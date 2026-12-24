@@ -75,7 +75,7 @@ fn write_bytes(file: &Path, bytes: &[u8]) -> Result<()> {
     write().with_context(|| format!("writing {}", file.display()))
 }
 
-/// What a needs file says; `None` if it isn't whole.
+/// What a needs file says; `None` if it isn't whole. It must read whatever the check does.
 fn parse(text: &str) -> Option<Vec<StoreNeed>> {
     let lines: Vec<&str> = text.strip_suffix('\n')?.split('\n').collect();
     let [NEEDS_HEADER, rows @ .., end] = lines.as_slice() else {

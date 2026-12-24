@@ -8,12 +8,11 @@
 
 judge_server_build() {
     local check=/usr/local/sbin/jkbase-start-check
-    trap - EXIT
     if [ ! -x "$check" ]; then
         echo "WARNING: no check before each start here; see docs/start-check.md"
         return 0
     fi
-    sudo "$check" judge server && return 0
+    sudo "$check" judge server && { trap - EXIT; return 0; }
     sudo "$check" restore server ||
         echo "ERROR: the refused build is still in place; install a newer one NOW"
     echo "ERROR: stopped, nothing was restarted"
@@ -23,5 +22,7 @@ judge_server_build() {
 # However the script ends once the build has begun (a crate that fails after the server is linked, a
 # dropped connection), a build nobody judged doesn't stay. Judged first and said after: writing to
 # a connection that is gone may end the script.
+# A signal ends the script too, once the command that runs has: bash waits for it.
+trap 'exit 143' HUP INT TERM
 # shellcheck disable=SC2154 # assigned in the trap itself
 trap 'said="$(judge_server_build 2>&1)" || true; echo "$said" >&2' EXIT

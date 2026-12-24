@@ -233,6 +233,8 @@ pub(crate) async fn restore(
     install::install(data, staged, m.old.is_some())?;
     m.live = Live::Restored;
     req.done(Step::Installed)?;
+    // The old store can't come back now, whatever the disk still had to write.
+    sync_dir(data)?;
     if let Some(swap) = &m.needs {
         swap.done(&needs)?;
     }

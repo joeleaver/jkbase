@@ -74,6 +74,8 @@ printf 'jkbase-needs v1\nmailboxes server\nend 2\n' > "$T/data/needs"; unreadabl
 printf 'jkbase-needs v1\nmailboxes server\nend 1\nx\n' > "$T/data/needs"; unreadable "more after the end"
 printf 'jkbase-needs v2\nend 0\n' > "$T/data/needs"; unreadable "another format"
 printf 'jkbase-needs v1\nmailboxes serv\0er\nend 1\n' > "$T/data/needs"; unreadable "a NUL"
+printf 'jkbase-needs v1\nend 0' > "$T/data/needs"; unreadable "no last newline"
+needs "$(printf 'x%.0s' {1..65}) server"; unreadable "a name too long"
 needs "mailboxes"; unreadable "no services"
 needs "mailboxes server;edge"; unreadable "strange services"
 head -c 300 /dev/urandom > "$T/data/needs"; unreadable "noise"
@@ -124,7 +126,27 @@ rm "$T/bin"
 printf '#!/bin/bash\nexec sleep 30\n' > "$T/bin"; chmod 0755 "$T/bin"
 SECONDS=0
 run check server --wait 1 && bad "a build that hangs passed"
-[ "$SECONDS" -lt 15 ] && ok "a build that hangs is refused" || bad "waited $SECONDS s for a build that hangs"
+[ "$SECONDS" -lt 15 ] && grep -q "can't do" "$T/said" && ok "a build that hangs is refused" || bad "waited $SECONDS s for a build that hangs"
+
+# tools/judge-server-build.sh, as a deploy sources it: sudo and the installed check are stand-ins.
+# $1: what the script does after sourcing it; $2: whether the check passes the build.
+deploy() {
+    sed "s#/usr/local/sbin/jkbase-start-check#$T/check#" "$HERE/judge-server-build.sh" > "$T/judge.sh"
+    printf '#!/bin/bash\necho "$1" >> "%s"\n[ "$1" = restore ] || exit %s\n' "$T/did" "$2" > "$T/check"
+    chmod 0755 "$T/check"
+    : > "$T/did"
+    timeout 20 bash -euo pipefail -c "sudo() { \"\$@\"; }; source '$T/judge.sh'; $1" > /dev/null 2>&1
+    code=$?
+    did="$(tr '\n' ' ' < "$T/did")"
+}
+deployed() {
+    [ "$code" = "$2" ] && [ "$did" = "$3" ] && ok "deploy: $1" || bad "deploy: $1: exit $code, did $did"
+}
+deploy "judge_server_build" 0; deployed "a good build" 0 "judge "
+deploy "judge_server_build; echo no >> '$T/did'" 1; deployed "a refused build stops it" 1 "judge restore judge restore "
+deploy "false; judge_server_build" 1; deployed "a build that failed halfway" 1 "judge restore "
+deploy "false" 0; deployed "a build that failed, the server's good" 1 "judge "
+deploy "(sleep 0.5; kill -TERM \$\$) & sleep 1" 1; deployed "a signal" 143 "judge restore "
 
 systemd_part() {
     local unit=/etc/systemd/system/jkbase-mail.service conf

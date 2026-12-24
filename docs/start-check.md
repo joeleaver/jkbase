@@ -38,7 +38,8 @@ rollback would bring an older one back: run it again when the script changes.
   build that has the command, then start.
 - **Replacing the edge by hand:** `sudo jkbase-start-check judge edge` before its restart; refused, `restore edge`.
 - **After `restore-control`:** it writes the restored store's list before the store goes live, so builds that are too
-  old for it are refused. Install newer ones.
+  old for it are refused. Install newer ones. If the restore was cut off and you go on with the old store, the list may
+  still ask for both stores' needs: `write-needs`, as above, puts that right.
 
 Don't remove the drop-in to get a start through: that is the mail loss it prevents.
 

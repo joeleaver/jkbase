@@ -76,12 +76,13 @@ read_needs() {
     fi
     bad="$NEEDS can't be read as a list of needs. Write it again from the control store, with the
 server stopped: 'jkbase-server write-needs' of any build that has it"
-    # mapfile would cut a line short at a NUL.
+    # mapfile would cut a line short at a NUL, and take a last line that isn't whole.
     [ "$(tr -d '\0' 2>/dev/null < "$NEEDS" | wc -c)" = "$(wc -c 2>/dev/null < "$NEEDS")" ] || refuse "$bad"
+    [ -z "$(tail -c 1 -- "$NEEDS" 2>/dev/null)" ] || refuse "$bad"
     { mapfile -t lines < "$NEEDS"; } 2>/dev/null || refuse "$bad"
     whole "jkbase-needs v1" || refuse "$bad"
     for line in "${lines[@]:1:${#lines[@]}-2}"; do
-        [[ "$line" =~ ^([a-z0-9][a-z0-9-]*)\ ([a-z]+(,[a-z]+)*)$ ]] || refuse "$bad"
+        [[ "$line" =~ ^([a-z0-9][a-z0-9-]{0,63})\ ([a-z]+(,[a-z]+)*)$ ]] || refuse "$bad"
         # A service this script has never heard of is a later release's, and not the one that starts.
         [[ ",${BASH_REMATCH[2]}," == *",$SERVICE,"* ]] && needed+=("${BASH_REMATCH[1]}")
     done
@@ -124,6 +125,8 @@ put() {
     local tmp
     # A name of its own: a deploy and a crash's restart may both be here.
     tmp="$(mktemp -- "$2.XXXXXX")" || return 1
+    # shellcheck disable=SC2064 # this name, now
+    trap "rm -f -- $(printf %q "$tmp")" EXIT
     if cp -p -- "$1" "$tmp" && sync -- "$tmp" && mv -fT -- "$tmp" "$2"; then
         return 0
     fi
