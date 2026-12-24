@@ -343,9 +343,9 @@ pub(crate) fn names(prefix: &str) -> Result<Vec<String>> {
         match std::fs::read_to_string(entry.path().join("dm/name")) {
             Ok(n) if n.starts_with(prefix) => found.push(n.trim_end().to_string()),
             Ok(_) => {}
-            // Removed while we looked.
+            // Removed while we looked. One that is just going answers EINVAL.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {}
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENODEV | libc::EINVAL)) => {}
             Err(e) => return Err(e.into()),
         }
     }

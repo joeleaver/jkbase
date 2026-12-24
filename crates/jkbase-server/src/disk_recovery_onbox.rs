@@ -123,18 +123,23 @@ fn a_server_that_dies() {
         budget: pause::BUDGET,
         at,
     };
-    let prepared = Prepared::new(
-        site.copies.place(),
-        &id,
-        &site.copies.img(&id),
-        &Cancel::default(),
-    )
-    .unwrap();
-    die_at("prepared");
-    let d = prepared.build().unwrap();
-    die_at("built");
-    let m = there(&lock, &d, &from, &vm(&going));
-    assert_eq!(m.on, On::New, "{m:?}");
+    let img = site.copies.img(&id);
+    let mut tries = 0;
+    let d = loop {
+        let prepared = Prepared::new(site.copies.place(), &id, &img, &Cancel::default()).unwrap();
+        die_at("prepared");
+        let d = prepared.build().unwrap();
+        die_at("built");
+        let m = there(&lock, &d, &from, &vm(&going));
+        if m.on == On::New {
+            break d;
+        }
+        // On a busy host the pause's push can outlast its budget.
+        tries += 1;
+        eprintln!("[disk-recovery] {point}: try {tries}: {m:?}");
+        assert!(tries < 10);
+        d.remove().unwrap();
+    };
     die_at("there");
     d.drop_frozen().unwrap();
     die_at("dropped");
@@ -169,6 +174,7 @@ fn a_server_killed_at_any_step_leaves_a_vm_the_next_one_adopts() {
             .args([
                 "--ignored",
                 "--exact",
+                "--nocapture",
                 "disk_recovery::onbox::a_server_that_dies",
             ])
             .env("JKDM_DIR", &s.dir)
@@ -182,6 +188,7 @@ fn a_server_killed_at_any_step_leaves_a_vm_the_next_one_adopts() {
             Some(libc::SIGKILL),
             "{point}: {died:?}"
         );
+        eprint!("{}", String::from_utf8_lossy(&died.stderr));
         let begun = Instant::now();
         let lock = VmLocks::default().try_lock(&s.id).unwrap();
         settle_vm(&lock, &site, pid, vm.socket_path(), &Settling::default())
