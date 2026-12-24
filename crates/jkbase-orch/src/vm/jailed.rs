@@ -338,6 +338,12 @@ impl Jail {
         Ok(())
     }
 
+    /// Whether a process may be left in it: [`reap`](Self::reap) removes the cgroup with the last.
+    pub(super) fn exists(&self) -> bool {
+        // An error isn't an answer, so it counts as yes.
+        self.layout.cgroup_dir.try_exists().unwrap_or(true)
+    }
+
     /// Kill whatever is in the jail and remove it. `Ok` only when no process is left: until then
     /// the data disk may still be written.
     pub(super) async fn reap(&self) -> Result<()> {
@@ -379,8 +385,8 @@ impl Jail {
 
     /// Put the finished snapshot into `dir`, `mem` before `snapshot`, so the second is there only
     /// with the memory it belongs to. Links, so that the VM can go on and be snapshotted again.
-    /// That one writes into the same files: whoever lets the VM go on drops this snapshot first,
-    /// and nobody uses it before the VM is dead.
+    /// That one writes into the same files, so this one is good only once the VM is dead, and
+    /// worthless if it goes on.
     pub(super) fn keep_snapshot(&self, dir: &Path) -> Result<()> {
         // Never an older snapshot next to this memory.
         for name in ["snapshot", "mem"] {

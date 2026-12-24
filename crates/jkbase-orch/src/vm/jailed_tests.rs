@@ -121,6 +121,37 @@ fn a_file_size_limit_counts_only_if_soft_and_hard_are_set() {
     assert!(!file_size_limited(""));
 }
 
+/// P0-JAIL-4: its disk is freed only once this says that the VM is gone.
+#[tokio::test]
+async fn a_vm_whose_process_died_exists_while_its_cgroup_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = JailConfig {
+        cgroup_mount: dir.path().into(),
+        ..config()
+    };
+    let jail = Jail::new(&config, Path::new("/bin/firecracker"), dir.path()).unwrap();
+    let leaf = jail.layout.cgroup_dir.clone();
+    std::fs::create_dir_all(&leaf).unwrap();
+    let vm = VmInstance {
+        id: "x".into(),
+        socket_path: dir.path().join("s"),
+        vsock_path: None,
+        log_path: dir.path().join("log"),
+        // Not a pid there can be.
+        handle: FcHandle::Adopted {
+            fc_pid: u32::MAX,
+            fc_starttime: 1,
+        },
+        client: FirecrackerClient::new(&dir.path().join("s")),
+        cgroup_leaf: None,
+        out_of_step: AtomicBool::new(false),
+        jail: Some(jail),
+    };
+    assert!(vm.alive());
+    std::fs::remove_dir(&leaf).unwrap();
+    assert!(!vm.alive());
+}
+
 /// A sleep that is called off drops its snapshot; the VM goes on and falls asleep again later.
 #[test]
 fn a_vm_that_went_on_can_be_snapshotted_again() {

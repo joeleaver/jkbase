@@ -373,7 +373,11 @@ impl VmInstance {
     }
 
     /// Whether the Firecracker process still exists, as after a [`stop`](Self::stop) that failed.
+    /// A jailed VM exists as long as its cgroup: a process we don't know may have the disk open.
     pub fn alive(&self) -> bool {
+        if self.jail.as_ref().is_some_and(|j| j.exists()) {
+            return true;
+        }
         match &self.handle {
             FcHandle::Owned(p) => p.id().is_some(),
             FcHandle::Adopted {
