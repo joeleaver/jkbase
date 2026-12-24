@@ -81,6 +81,13 @@ lists the places to decide. The ones where copying `.db` would be wrong:
 
 A `.mail` project needs no database and no deployed app.
 
+**An older server must not be able to delete mail.** At boot the server removes disks whose project it
+doesn't know (`boot_reconcile.rs:39`), and a binary from before the role would read `foo.mail` as an unknown
+app. So mail disks, their snapshots and their upgrade copies live under **`<data-dir>/mail/`, a directory no
+older binary looks in**. The new sweep there deletes a disk only when the store says its project was deleted,
+never because it finds no row. An older server would also answer `550` for every mailbox, so **from the first
+live mailbox on, the release that has PR 2 is the oldest one to roll back to**; the deploy script checks.
+
 ### 3.2 Image and layer
 
 Kernel, base and agent are shared with the other roles. Stalwart is one more dm-verity `erofs` layer,
@@ -100,12 +107,13 @@ Stalwart's file holds only where its store is. Everything else is objects in the
 
 1. The agent starts Stalwart in recovery mode, bound to loopback, with a random administrator that
    exists only in that process's environment.
-2. It applies the settings file from the layer, creates the host's management account with the secret
-   from the metadata image, writes `settings version N`, and stops it.
+2. It applies the settings file from the layer, sets the host's management account to the secret in the
+   metadata image, writes `settings version N` and a hash naming that secret, and stops it.
 3. It starts it normally, **without** the recovery administrator, which would otherwise be a full
    administrator that skips two-factor [M: Stalwart warns so].
 
-The same runs whenever the layer's settings version is newer than the store's. Each step can be repeated:
+The same runs at any cold boot where the settings version or the secret's hash differs from the store's: after
+an upgrade, a way back, or a restore, disk and host may disagree on both. Each step can be repeated:
 a crash in the middle starts again from step 1. This took 0.2 s where nothing waited on the network [M].
 
 What the settings must say, and why:
@@ -115,6 +123,9 @@ What the settings must say, and why:
 | Listeners | imap 1143, submission 1587, lmtp 1024, http 8080; none else | Defining any stops the default public set [M] |
 | Trusted PROXY source on the first three | `172.16.0.1/32` | Only the host may name a client address |
 | TLS | off on all | The host has terminated it; the session never leaves the machine |
+| Plain-text sign-in | IMAP `allowPlainTextAuth` on; SMTP `saslMechanisms` = plain, login on the submission listener only | Both refuse by default on a session without TLS [M: works with these] |
+| Sign-in required | on submission, not on LMTP | By default any port but 25 asks for it, which would refuse the host's deliveries [R] |
+| Header `From` | a system Sieve script at the DATA stage: must equal `MAIL FROM` on submission | §6.1 |
 | Resolver | custom, UDP only | No start-up probe. Nothing needs DNS |
 | Relay route | `172.16.0.1:587` for every non-local domain | The only way out |
 | SPF, DKIM, DMARC, ARC, reverse-DNS checks | off | The edge did them (§5.3); the VM has no DNS |
@@ -123,7 +134,7 @@ What the settings must say, and why:
 | Inbound throttles | one, disabled | An empty list brings the defaults back |
 | Caches (messages, large messages, large groupware) | 32, 48, 32 MiB | The defaults add up to about 1.6 GiB [R] |
 | Connections per account | 64 | Phones and desktops open several each |
-| Delivery retry for local mail | 30 days | The host's quota check makes it rare; expiry would lose accepted mail |
+| Delivery retry for local mail | 30 days | The host's quota check (§5.2) should leave it nothing to do; it alerts on any entry older than an hour |
 | Password sign-in for users | impossible in practice (§4.4) | |
 | Sieve `redirect`, `x:MailRule` forwarding, calendar alarm mail, public booking pages, file storage | off | §6.5; not offered |
 
@@ -167,13 +178,15 @@ Stalwart checks its schema version at start and refuses a newer or older one [R]
 done a range delete can't be opened by rhypedb 0.4.0 or older. So **going back means going back to a copy
 of the disk**, and the copy is only useful while nothing new has been accepted:
 
-1. Close the gate: clients get a "try again" refusal, inbound waits in the spool.
+1. Close the gate, **in all three directions**: clients get a "try again" refusal, inbound waits in the spool, and
+   `172.16.0.1:587` answers this VM `451`. Without the last, the new version would send its queue during the
+   checks, and the old one would send it again after a way back.
 2. Stop Stalwart cleanly, stop the VM, copy the image beside itself (sparse; space checked first).
 3. Boot the new layer with the gate still closed. Check: management answers, account and message counts
    match the ones read before step 2, a probe message to an internal mailbox arrives and reads back.
 4. **Good:** open the gate; the copy is deleted after 7 days. From here only forward.
    **Bad, or no answer in 5 minutes:** put the copy back and boot the old layer. Nothing was accepted in
-   between, so nothing is lost.
+   between and nothing sent, so nothing is lost or doubled.
 
 The step reached is recorded in the control store before each move, so a server restart continues or
 undoes it. VMs are upgraded one at a time by an operator command, first the platform's own project,
@@ -195,7 +208,8 @@ friendlier:
   later as an extra.
 
 People rarely type it: it comes with automatic setup (§8). The certificate is a `*.mail.<platform>`
-wildcard, issued as `*.db.<platform>` is today (`tls/platform.rs:72`). `mail.<platform>` itself stays the
+wildcard, issued as `*.db.<platform>` is today (`tls/platform.rs:72`). The resolver needs a third kind beside `Apex` and `Db`
+(`tls/resolver.rs:71`), or it answers these names with the apex certificate, which doesn't cover them. `mail.<platform>` itself stays the
 edge's page host.
 
 ### 4.2 The ports
@@ -245,18 +259,20 @@ The console shows failures per mailbox and the refused addresses, and can clear 
   never locks**, and nobody can lock a colleague or a customer out by guessing on purpose.
 - Each is created with a *replacing* permission list: sign in, IMAP, submission, CalDAV, CardDAV.
   Without that a stolen app password can create another and outlive its revocation [M]. That the list
-  takes away exactly this is [A: PR 6 tests each forbidden call].
+  takes away exactly this is [A: PR 5 tests each forbidden call].
 - The admin needn't see it: **a setup link**, valid once and for 7 days, shows the mailbox's owner their
   app password, the server names and a profile for Apple devices. The link's secret is in the URL's
   fragment, so it reaches no log, and a `GET` spends nothing: only a button does.
-- Revoking one closes that device's open sessions [A: PR 6]. The host's fallback is to cut all of the
-  project's sessions, which it always can.
+- Each carries **a random tag from the host in its description**. Stalwart numbers them "highest so far plus one" [R], so the
+  number of a revoked one is given out again; the host knows a password by its tag, never by its number.
+- For the same reason, revoking one **cuts all open sessions of the project**. A session is renewed by number, so the revoked
+  device could live on under its successor's. The other clients reconnect by themselves.
 - jkbase stores no password and no hash. They pass through once, on the management call.
 
 ### 4.5 Calendars and contacts
 
 `https://<mbx_id>.mail.<platform>` goes through the existing proxy with a new target role, `Mail`, which
-wakes and holds the mail VM and not the app's. HTTP methods are passed as they are, and WebDAV's are
+wakes and holds the mail VM and not the app's, on a port of its own (today one port serves all VMs). HTTP methods are passed as they are, and WebDAV's are
 just more of them [R: `forward.rs:178`].
 
 **Only these paths pass; all others are `404` at the proxy:** `/dav/cal`, `/dav/card`, `/dav/pal`,
@@ -287,24 +303,37 @@ between the two can deliver twice, never zero times.
 The host's own table answers at `RCPT`, with the VM asleep:
 
 1. Lower-case, canonical form as in Phase 1; `+tag` removed.
-2. Exactly a mailbox or alias of an approved project: **mailbox**.
+2. Exactly a mailbox or alias of an approved project: **mailbox**, then by its state:
+
+   | State | Answer |
+   |---|---|
+   | `active`, and **the VM has confirmed that this address exists there** | `250`, if there is room |
+   | Not confirmed yet; or the project's deliveries have failed for over an hour (§5.4) | `451 4.3.0`: the sender tries again |
+   | Suspended | as `active`: only signing in is stopped [A: PR 5, that it still takes deliveries] |
+   | Deleted | `550 5.1.1` |
+
 3. Otherwise the project's `[mail.inbound]` rule, if it takes the address: **app**, as today. A mailbox
-   always wins over a catch-all.
+   always wins over a catch-all, in any state, so a deleted one's mail never falls to the app.
 4. Otherwise `550 5.1.1`.
 
-A mailbox at its quota gets `452 4.2.2`, so the sender's server waits and tells its user. Usage comes from
-the VM, read after each delivery and every 5 minutes while awake. **Stalwart's own quota is set 10% plus
-64 MiB above the host's**, so mail in flight still fits. A lying VM can only fill its own disk.
+**Room** is the quota minus three things: what the VM last reported in use, what it holds queued, and **what the host has
+accepted for this mailbox and not yet delivered**. Without the last, a VM that is down for an afternoon would let far more
+through than fits. No room: `452 4.2.2`, so the sender's server waits and tells its user.
+
+Before each hand-over the host asks again, delivers to one mailbox one message at a time, and **keeps the message in its own
+spool if it won't fit**. That matters because LMTP says `250` for a full mailbox and then holds the message
+inside, where in the end it would expire with no one told. Stalwart's own quota is set 10% plus 64 MiB above the host's, a
+margin for calendar data and drafts that arrive meanwhile. A lying VM can only fill its own disk.
 
 `postmaster@` and `abuse@` of each mailbox domain must work (RFC 2142): the first mailbox gets them as
-aliases, and an admin can move them but not remove them.
+aliases, and an admin can move them but not remove them. Not on the platform's domain (§9).
 
 ### 5.3 What the VM may believe
 
 The edge is the only verifier. For a mailbox it **removes every `Authentication-Results` header**, not
 only those with our name, then adds its own. It also removes and re-adds `X-Jkbase-Auth: pass|fail|none`,
 a single word for a rule in the VM to act on: `fail` from a domain whose policy is `quarantine` goes to
-Junk. (`reject` never got this far.) That a system-wide rule in Stalwart can file on it is [A: PR 5].
+Junk. (`reject` never got this far.) That a system-wide rule in Stalwart can file on it is [A: PR 6].
 
 Stalwart's filter then scores content and learns from what each user moves to or from Junk. Its rules
 that need DNS don't fire.
@@ -312,6 +341,8 @@ that need DNS don't fire.
 ### 5.4 VM down, or full
 
 - Woken on demand. An answer of `4xx`, or none, leaves the message in the spool; retries as in Phase 1.
+- **So does a `5xx`.** The host accepted that recipient from its own list, so a refusal means the two disagree: hold,
+  reconcile, alert. For app mail a final answer drops the message (`inbound/dispatch.rs:456`); this path must not share that.
 - **After an hour of failures for a project, its mailboxes get `451 4.3.0` at `RCPT`**. The sender's
   server then holds the mail and in the end tells the sender, which we never may.
 - **Accepted mail isn't dropped at 3 days**, as app mail is. It stays until delivered, up to 14 days,
@@ -332,6 +363,9 @@ For each message the edge requires:
 - that address is a mailbox or alias **in the host's list**, on a verified domain;
 - the project is approved for outbound. Without that, mailboxes receive and write to each other only, and
   the console says so. `mail approval approve --with-outbound` grants both at once.
+
+Mail between two mailboxes of one project never leaves the VM, so there the Sieve script of §3.3 checks the header [A: PR 5; if it
+can't, a small change in the fork]. A hostile VM can skip it, but that only fools its own project.
 
 So a VM that is wholly taken over can write as its own project's mailboxes, within its caps, and nothing else.
 
@@ -397,8 +431,9 @@ A missing `Message-ID` is added at submission.
   host does it at the edge, only for mail that passed DMARC, with SRS and ARC there.
 - **Holiday replies: offered, but not in the first release.** Stalwart sends them with an empty envelope sender
   [R], which the edge otherwise refuses. It will take one only if the header `From` is a mailbox, `Auto-Submitted` says
-  so, and **the host itself accepted mail to that mailbox from that one address, passing DMARC, in the last 24 hours**;
-  then one a week per pair and 50 a day per project. Otherwise forged senders would get our replies.
+  so, and **the host itself accepted a message to that mailbox in the last 24 hours that passed DMARC, and whose header `From` and
+  envelope sender are both exactly the address the reply goes to**; then one a week per pair and 50 a day per project. Checking only one of the two would let an attacker pass DMARC as themselves and aim the reply at
+  someone else.
 - Any other empty sender is refused. That is what keeps the VM's own failure notices from leaving.
 - Calendar invitations go out as mail from the user, under the same rules.
 
@@ -430,15 +465,20 @@ hash, for a sample weekly and all of them monthly.
   messages, and the client would show the wrong ones or none. The restore must change every folder's `UIDVALIDITY`
   before the gate opens. Stalwart draws it at random once per folder and keeps it [R], so this is a small
   command in the fork.
-- App passwords revoked since the copy come back with it. The host re-applies its own list first: mailboxes,
-  states, and revoked credentials.
+- **CalDAV and CardDAV clients sync by counter.** A client whose counter is ahead of the restored one is told "no changes"
+  (`dav/src/common/propfind/get.rs:119`) [R] and misses everything until the count catches up. The same command moves every
+  change counter past any value given out, so old tokens lead to a full sync.
+- **App passwords revoked since the copy come back with it.** Before the gate opens the host lists them and destroys each whose
+  tag it doesn't hold as active. Then mailboxes and their states, the same way.
+- **The outbound queue in the copy is thrown away**, listed for the admin: it was sent long ago. The gate on `:587` stays closed
+  until then.
 - *One mailbox:* start the copy in a throwaway mail VM, export (§8.5) and import into a folder `Restored`. After
   the first release; until then an operator does it by hand.
 
 **Before real mail is accepted** (anyone's but the test mailbox): the copy job and the keeper's check cover `.mail`;
 one mailbox project has been restored on another machine, from the off-site copy alone, and read by a desktop client;
-the power-loss test passes; rhypedb has block checksums (rhypedb #135). Today a damaged value in a data block is
-returned as if good and copied on by merges [R], so every backup after it would hold the damage too.
+the power-loss test passes; rhypedb has block checksums (rhypedb #135), so that damage on a disk is noticed before it
+reaches every copy.
 
 ## 8. Control and setup
 
@@ -567,8 +607,9 @@ The exception:
 - **Its own call**, `POST /admin/mail/platform-domain {project}`, with the admin token. The ordinary one is unchanged, so no
   customer input reaches this code.
 - **One row in the store, holding one project.** A second project is refused until the first grant is withdrawn. The grant
-  names project *and* owner and dies with either. It takes the place of the verified-domain check in
-  `binding_valid_in` (`store/mail_domains.rs:133`) for the exact name `<platform>` only.
+  names project *and* owner and dies with either. It takes the place of the verified-domain row in
+  `binding_in` (`store/mail_domains.rs:151`) for the exact name `<platform>` only. There and not in `binding_valid_in`:
+  the sweep (`mail_domain_sweep.rs:84`) asks `binding_in` directly and would delete the domain and its keys. A test runs the sweep.
 - **Apex only.** Sending checks elsewhere allow subdomains of a mail domain (`mail/policy.rs:36`); for this one the address's
   domain must equal the apex. Otherwise the project could write as any customer's `<name>.<platform>`.
 - **Mailboxes only.** `[mail.inbound]` never matches it, so no app, and no catch-all, receives platform mail.
@@ -577,8 +618,7 @@ The exception:
   authorities take mail to the first five as proof of owning the domain.
 - `bounce` must be a reserved label before `bounce.jkbase.app` exists.
 
-**Records for Joe to approve. None has been created.** Read from public DNS on 2026-12-24: the apex has no MX, no DMARC, no
-CAA record and no SPF; names without a record of their own get the platform's wildcard address.
+**Records for Joe to approve. None has been created.** Names without a record of their own get the platform's wildcard address.
 
 | Name | Type | Value |
 |---|---|---|
@@ -588,8 +628,13 @@ CAA record and no SPF; names without a record of their own get the platform's wi
 | `jk2._domainkey.jkbase.app` | CNAME | `jk2.<dom_id>.dkim.<suffix>` |
 | `bounce.jkbase.app` | CNAME | `<dom_id>.bounce.<suffix>` |
 | `_dmarc.jkbase.app` | TXT | `v=DMARC1; p=none; sp=none` |
+| **`mail.jkbase.app`** | A | the server's address. **First of all, before the next line and before PR 7 is live** |
 | `*.mail.jkbase.app` | A | the server's address |
 | `_imaps._tcp`, `_submissions._tcp`, `_caldavs._tcp`, `_carddavs._tcp` `.jkbase.app` | SRV | as in §8.6; optional |
+
+Why `mail.jkbase.app` first: it answers only through the wildcard `*.jkbase.app`. As soon as any name exists below it, the wildcard
+stops covering it, and the send API and unsubscribe pages there go dark. The certificate's `_acme-challenge.mail` record is
+such a name. PR 7 refuses to ask for the certificate until `mail.<platform>` has an address of its own.
 
 `<suffix>` is the runbook's choice, and `<dom_id>` exists once the domain is added; the command prints the finished list. By hand,
 because our DNS writer refuses the apex by design. `sp=none` matters: without it a later, stricter policy would
@@ -671,7 +716,8 @@ prologue and the path test; the allowlist (every other method refused); the stre
 **Stalwart as a plain process**, cheap enough for each layer bake: the script that produced §2. Settings applied twice give
 one result; after a restart no default object is back; every forbidden call from an app password is refused.
 
-**Whole VMs run on the test laptop, not on a workstation or production**, and only for what a process can't show:
+**Anything with a VM or container, however small, and any load run over a minute or two, runs on the test laptop** (`joe-laptop`),
+never on a workstation or production, one at a time, cleaned up after. Only for what a process can't show:
 
 | Test | Question |
 |---|---|
@@ -699,22 +745,23 @@ else's.
 |---|---|---|---|
 | 1 | **Exhaustive VM roles**, then keep-warm keyed by VM id. No behaviour change | – | test |
 | 2 | **The host's tables**, mailbox and alias rules, `RCPT` decision, API and CLI for them. Nothing delivers yet | – | test |
-| 3 | **The layer**: bake, settings file, first boot in the agent, process test of §12. Fork: source offer in IMAP, `UIDVALIDITY` command | – | test |
+| 3 | **The layer**: bake, settings file, first boot in the agent, process test of §12. Fork: source offer in IMAP, after-restore command (§7) | – | test |
 | 4 | **The `.mail` VM**: role, disk, jail and caps, fence, memory budget, wake and sleep, teardown, re-adoption | 1, 3 | test |
-| 5 | **Inbound**: server's LMTP relay, header removal, quota, long outage | 2, 4 | test |
-| 6 | **Management client** and reconciler, app passwords, setup link | 2, 4 | test |
+| 5 | **Management client** and reconciler, app passwords, setup link, header `From` script | 2, 4 | test |
+| 6 | **Inbound**: server's LMTP relay, header removal, room, long outage | 5 | test |
 | 7 | **Client ports**: sockets, TLS names and wildcard certificate, 587 prologue, PROXY, limits | 1; whole path with 4 | test |
-| 8 | **`personal`**: reader first; then admission, one submission, events, failure notices, ids both ways | 2 | test |
-| 9 | **Platform-domain grant** and reserved labels | 2 | test |
+| 8 | **`personal`**, in two PRs. 8a: the stream's reader, records and rules. 8b: admission by VM role, one submission, failure notices, ids both ways | 8a: 2. 8b: 4, 6, 8a | test |
+| 9 | **Platform-domain grant** and reserved labels | 2, 8a | test |
 | 10 | **DAV through the proxy**, SRV checks, autoconfig, autodiscover, Apple profile | 4 | test (DAV); customers (rest) |
-| 11 | **Console** Mail section | 2, 6 | customers |
+| 11 | **Console** Mail section | 2, 5 | customers |
 | 12 | **Upgrade** with copy and way back | 4 | customers |
 | 13 | **Backups for `.mail`**: copy job, keeper's check, restore, rehearsal | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
-| 14 | **Export** | 6 | customers |
+| 14 | **Export** | 5 | customers |
 | 15 | **Source archive** and its URL | 3 | customers |
-| 16 | Holiday replies | 8 | later |
+| 16 | Holiday replies | 8b | later |
 
-**1, 2 and 3 can start now**, side by side. After 2: 8 and 9. After 1: 7, against a scripted backend. After 4: 5, 6, 10 and 12.
+**1, 2 and 3 can start now**, side by side. After 2: 8a, then 9. After 1: 7, against a scripted backend. After 4: 5, 10 and 12.
+Then 6, then 8b. Until 6 is in, PR 2's table is switched off and no mailbox address is accepted.
 
 In rhypedb and the fork:
 
