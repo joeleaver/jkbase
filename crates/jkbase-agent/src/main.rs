@@ -13,7 +13,9 @@ mod function_egress;
 mod function_runtime;
 mod http;
 mod l4_forward;
+mod layers;
 mod log_sink;
+mod mailbox;
 mod objectstore_host;
 mod routing;
 mod serve;
@@ -23,14 +25,14 @@ use anyhow::{Context, Result};
 use boot::{
     L4_GUEST_LOOPBACK_MTU, add_loopback_flow_source, is_pid1, load_db_reach_facts, load_l4_facts,
     load_platform_egress, load_runtime_layers, mount_content_drive, mount_data_disk,
-    mount_filesystems, mount_layers, seed_entropy, set_loopback_mtu,
+    mount_filesystems, seed_entropy, set_loopback_mtu,
 };
 use container_supervisor::ContainerSupervisor;
 use function_runtime::FunctionRuntime;
 use jkbase_common::layers::RuntimeLayers;
+use layers::{MountedLayers, mount_layers};
 use log_sink::LogSink;
 use routing::load_tables;
-use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -107,8 +109,7 @@ async fn main() -> Result<()> {
     );
     let servers_dir = serve_dir.join("_servers");
 
-    let mut layer_map: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    let mut db_lowerdirs: Option<Vec<PathBuf>> = None;
+    let mut mounted = MountedLayers::default();
     if is_pid1() {
         mount_content_drive(serve_dir.to_str().unwrap_or("/srv/www"));
         // The metadata image carries _layers.json describing this boot's device
@@ -134,9 +135,7 @@ async fn main() -> Result<()> {
                         RuntimeLayers::SCHEMA
                     );
                 } else {
-                    let (lm, db) = mount_layers(&rl);
-                    layer_map = lm;
-                    db_lowerdirs = db;
+                    mounted = mount_layers(&rl);
                 }
             }
             None => {
@@ -145,6 +144,12 @@ async fn main() -> Result<()> {
             }
         }
     }
+
+    let MountedLayers {
+        servers: layer_map,
+        database: mut db_lowerdirs,
+        mail: mail_lowerdirs,
+    } = mounted;
 
     // The single shared log sink: one `seq` source + one `boot_id` for the whole
     // agent process, constructed here and handed to every log producer. Both the
@@ -312,6 +317,18 @@ async fn main() -> Result<()> {
         ));
     }
 
+    // The `.mail` VM's Stalwart, in a task of its own: its first boot takes a while, and one that
+    // can't get through must not take the agent with it. Without valid facts it is never started.
+    let has_mail = mail_lowerdirs.is_some();
+    if let Some(lowerdirs) = mail_lowerdirs {
+        match mailbox::load_facts(&serve_dir) {
+            Ok(facts) => {
+                tokio::spawn(containers.clone().run_mail_server(facts, lowerdirs));
+            }
+            Err(e) => error!(error = format!("{e:#}"), "mail server not started"),
+        }
+    }
+
     let tables = load_tables(&serve_dir);
     for site in &tables.sites {
         info!(
@@ -323,7 +340,7 @@ async fn main() -> Result<()> {
         );
     }
 
-    if containers.is_supervising().await {
+    if has_mail || containers.is_supervising().await {
         let containers_for_health = containers.clone();
         tokio::spawn(async move {
             loop {

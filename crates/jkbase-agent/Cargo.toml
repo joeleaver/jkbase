@@ -24,6 +24,8 @@ wasmtime = "33"
 wasmtime-wasi = "33"
 wasmtime-wasi-http = "33"
 bytes = "1"
+sha2 = { workspace = true }
+base64 = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
 # Function egress gate (P1): a pinned DNS resolver (172.16.0.1:53, NOT ambient
