@@ -83,7 +83,7 @@ pub(crate) async fn wake_project(
     // Quota + deployability gate on the BASE project: waking a DB VM (`{id}.db`, driven by the DB
     // reach seams) is gated on its owning project's quota + content (the DB VM has no project row
     // of its own), while `wake_project_inner` boots the rendered id. For an app VM base == id.
-    let base = vm_identity::base_project_id(project_id);
+    let (base, role) = vm_identity::split_vm_id(project_id);
     {
         let plat = platform.lock().await;
         if let Ok(Some(status)) = plat.store.get_quota_status(base)
@@ -100,7 +100,9 @@ pub(crate) async fn wake_project(
         // and surface a clear "redeploy" rather than looping the proxy on the
         // transient "starting up" path. The boot reconcile marks these too; this also
         // catches a project whose artifacts go missing while the server is up.
-        if !project_can_wake(&plat.data_dir, &plat.store, base) {
+        if vm_identity::runs_deployment(role)
+            && !project_can_wake(&plat.data_dir, &plat.store, base)
+        {
             if let Ok(Some(mut proj)) = plat.store.get_project(base)
                 && proj.state != ProjectState::NeedsRedeploy
             {

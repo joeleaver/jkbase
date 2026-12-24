@@ -2,9 +2,9 @@
 //! managed-DB relay nor an established L4 flow has touched it for the idle timeout.
 
 use crate::hibernate::hibernate_project;
+use crate::keep_warm::held_awake;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
-use crate::vm_identity;
 use jkbase_proxy::ActivityTracker;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -65,25 +65,10 @@ pub(crate) async fn idle_detection_loop(
                 let plat = platform.lock().await;
                 plat.vm_states.get(&project_id) == Some(&VmLifecycle::Running)
             }
-            // §5: never hibernate a project with a LIVE managed-DB relay — a realtime
-            // subscription can be open but byte-silent, so last-byte activity alone would
-            // scale it to zero out from under the connection. Relays are keyed by the BASE
-            // project, so a dedicated DB VM (`{id}.db`) candidate is kept warm by the same count.
-            && db_registry
-                .as_ref()
-                .map(|r| r.conn_count(vm_identity::base_project_id(&project_id)) == 0)
-                .unwrap_or(true)
-            // §3(d): keep an L4 project warm ONLY while it has an ESTABLISHED flow (a byte-silent
-            // but live inbound-only/streaming app stays warm via conn_count > 0). PROVISIONAL
-            // (unpromoted, spoofable) flows deliberately do NOT count — they carry their own 5s
-            // timeout and must not pin the VM warm, else a spoof flood that never establishes would
-            // hold it warm for the full idle_timeout (P0-L4-12 / §3(d)). When established flows
-            // drain, conn_count → 0 (the per-port idle sweep evicts them) and the VM hibernates on
-            // the normal shared-seed idle path — never back-dating the shared ActivityTracker.
-            && l4_plane
-                .as_ref()
-                .map(|p| p.conn_count(vm_identity::base_project_id(&project_id)) == 0)
-                .unwrap_or(true);
+            // Nor while something live but silent holds it (see [`held_awake`]). The L4 half is only
+            // read, never written back: back-dating the shared ActivityTracker would hibernate a
+            // project another plane is serving.
+            && !held_awake(&project_id, db_registry.as_ref(), l4_plane.as_ref());
 
             if should_hibernate {
                 info!(project = %project_id, "idle timeout, hibernating");
