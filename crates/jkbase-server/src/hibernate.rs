@@ -90,9 +90,8 @@ async fn fall_asleep(
         // Re-check under the platform lock what the idle loop read without it: a DB relay or mail
         // session may have appeared since (both are reserved before their wake, so a racing
         // connection is already counted here), or an L4 flow been promoted, and the VM would be
-        // snapshotted out from under a live connection. A relay that slips in during this
-        // function's own critical section instead fails its bounded connect and the client
-        // retries, waking the VM cleanly.
+        // snapshotted out from under a live connection. One that comes later finds the VM
+        // falling asleep, and its wake calls the sleep off.
         Why::Idle { held } => {
             if held(project_id) {
                 return Ok(());
