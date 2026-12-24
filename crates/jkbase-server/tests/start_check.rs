@@ -25,7 +25,11 @@ fn writes_a_damaged_list_again() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().to_str().unwrap();
     // No store: an empty list would be a lie.
-    assert!(!server(&["write-needs", "--data-dir", data]).status.success());
+    assert!(
+        !server(&["write-needs", "--data-dir", data])
+            .status
+            .success()
+    );
     let file = dir.path().join(NEEDS_FILE);
     assert!(!file.exists());
 
