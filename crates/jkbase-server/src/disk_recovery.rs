@@ -20,6 +20,7 @@ use futures_util::future::join_all;
 use jkbase_orch::pause;
 use jkbase_substrate::DataDiskProvider;
 use jkbase_substrate::disk_copy::Copies;
+use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -116,18 +117,39 @@ fn settle_vm(lock: &VmGuard, site: &Site, pid: u32, sock: &Path) -> Result<()> {
     if !ours {
         return Ok(());
     }
-    if pause::resume_if_paused(sock)? {
-        warn!(project = %id, "the server before died in a pause of this VM: resumed");
+    let (known, resumed) = side_by_side(
+        // Let go of at once, it stays registered if there is a live device: a VM's adoption,
+        // hibernation and boot have to know what it is on.
+        || site.copies.take_over(id).map(drop),
+        || pause::resume_if_paused(sock),
+    );
+    match resumed {
+        Ok(true) => {
+            warn!(project = %id, "the server before died in a pause of this VM: resumed");
+        }
+        Ok(false) => {}
+        // It may run all the same: adoption's own check says.
+        Err(e) => {
+            error!(project = %id, error = %format!("{e:#}"), "whether a disk copy left this VM paused can't be told");
+        }
     }
-    // Let go of at once, it stays registered if there is a live device: a VM's hibernation and boot
-    // have to know what it is on.
-    let known = site.copies.take_over(id).map(drop);
     known.context("what is left of a disk copy isn't touched")?;
     let starttime = proc_starttime(pid).context("Firecracker is gone")?;
     if doubt(pid, starttime).check().is_err() {
         error!(project = %id, "the server before was killed while it wrote this disk's pages: no copies of it until its app is restarted");
     }
     Ok(())
+}
+
+/// Either can hang, the look at the devices and Firecracker's answer, and then the other is done all the
+/// same: a VM that is slow to answer may run, and is adopted only on a live device that is known.
+fn side_by_side<K: Send, R>(look: impl FnOnce() -> K + Send, ask: impl FnOnce() -> R) -> (K, R) {
+    std::thread::scope(|s| {
+        let known = s.spawn(look);
+        let answer = ask();
+        let known = known.join();
+        (known.unwrap_or_else(|p| resume_unwind(p)), answer)
+    })
 }
 
 /// The loop that adoption is to take for the VM's. The record of a server that died in a move, or

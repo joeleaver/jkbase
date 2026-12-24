@@ -183,3 +183,27 @@ fn a_vm_that_does_not_resume_after_its_way_back_is_not_left_paused() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// Firecracker answers nothing for longer than the start asks it. It runs again by the time it is
+/// adopted, so it is taken where it is.
+#[test]
+#[ignore = "on-box: needs root, loops and device-mapper"]
+fn a_vm_that_answers_late_is_adopted_on_its_live_device() {
+    let fs = Fs::new("late");
+    let (id, mut fc) = on_live(&fs.m(), "late", "Running", false);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let platform = server(&fs.m());
+    fc.hang(true);
+    let begun = Instant::now();
+    rt.block_on(settle(&platform));
+    let took = begun.elapsed();
+    fc.hang(false);
+    assert!(took > pause::ANSWER_WAIT, "it did answer: {took:?}");
+    rt.block_on(async {
+        adopt(&platform, &id).await;
+        let site = Site::of(&platform).await.unwrap();
+        sweep_disk(&platform, &site, &id).await.unwrap();
+        assert_eq!(site.copies.with_devices().unwrap(), Vec::<String>::new());
+    });
+    assert!(fc.runs());
+}

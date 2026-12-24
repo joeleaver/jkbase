@@ -25,6 +25,24 @@ async fn a_start_waits_only_so_long_for_one_vm() {
     drop(lock.expect("locked for good"));
 }
 
+/// Whichever of the two hangs, the other gets done.
+#[test]
+fn neither_the_look_nor_the_answer_waits_for_the_other() {
+    const LONG: Duration = Duration::from_secs(10);
+    let (tell, looked) = std::sync::mpsc::channel();
+    let look = move || tell.send(()).is_ok();
+    assert_eq!(
+        side_by_side(look, || looked.recv_timeout(LONG).is_ok()),
+        (true, true)
+    );
+    let (tell, asked) = std::sync::mpsc::channel();
+    let ask = move || tell.send(()).is_ok();
+    assert_eq!(
+        side_by_side(move || asked.recv_timeout(LONG).is_ok(), ask),
+        (true, true)
+    );
+}
+
 /// Found by its command line as Firecracker is, answers on its socket, and moves its open disk when it
 /// is told to. Says each request on stdout; `stuck`: refuses to resume.
 const FC: &str = r#"
@@ -101,6 +119,13 @@ impl Fc {
 
     pub(crate) fn runs(&mut self) -> bool {
         self.child.try_wait().unwrap().is_none()
+    }
+
+    /// Answers nobody until it is told to go on.
+    pub(crate) fn hang(&self, yes: bool) {
+        let signal = if yes { libc::SIGSTOP } else { libc::SIGCONT };
+        // SAFETY: no pointers; the child is ours and not reaped yet.
+        assert_eq!(unsafe { libc::kill(self.pid as i32, signal) }, 0);
     }
 
     pub(crate) fn heard(&self) -> Vec<String> {
