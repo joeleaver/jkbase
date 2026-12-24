@@ -13,6 +13,7 @@ mod logs;
 mod mail;
 mod mail_approval;
 mod mail_outbound;
+mod mailbox;
 mod project;
 mod quota;
 mod release_sig;
@@ -168,7 +169,7 @@ pub enum Command {
         /// --admin-token). `0` returns it to the server's default build-VM size.
         #[arg(long)]
         set_build_mem_mib: Option<u32>,
-        /// Set this project's build-VM timeout, in seconds (900..=3600; platform operator
+        /// Set this project's build-VM timeout, in seconds (1800..=3600; platform operator
         /// only). `0` returns it to the server's default. The network window stays fixed.
         #[arg(long)]
         set_build_timeout: Option<u32>,

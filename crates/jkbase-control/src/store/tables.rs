@@ -176,6 +176,10 @@ pub(super) const MAIL_PROVIDER_IDS: TableDefinition<&str, &[u8]> = TableDefiniti
 pub(super) const MAIL_DAILY: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_daily");
 /// The suppression list, `{mail_id}:{folded address}` → [`super::Suppression`].
 pub(super) const MAIL_SUPPRESSION: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_suppression");
+/// Hard bounces of the `personal` stream, `{mail_id}:{address}` → [`super::mail_personal::Bounces`].
+/// Never a suppression: it runs out by itself, and binds no other stream.
+pub(super) const MAIL_PERSONAL_BOUNCES: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mail_personal_bounces");
 /// Applied provider notification ids → applied-at (u64 LE): the event replay cache.
 pub(super) const MAIL_SNS_SEEN: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_sns_seen");
 /// Inbound ledger (M4), `{in_id}|{project_id}|{folded rcpt}` → [`super::InboundRecord`].
@@ -366,6 +370,22 @@ pub(super) const REMOTE_DELETE_QUEUE: TableDefinition<&str, &[u8]> =
 pub(super) const REMOTE_DELETE_DUE: TableDefinition<&str, &[u8]> =
     TableDefinition::new("remote_delete_due");
 
+/// What a build must be able to do to run on this store, name → [`super::StoreNeed`]
+/// ([`jkbase_common::needs`]). Nothing removes a row by itself.
+pub(super) const NEEDS: TableDefinition<&str, &[u8]> = TableDefinition::new("needs");
+
+/// Managed mailboxes (docs/managed-mailboxes-design.md §8.1): project → [`super::MailboxPlane`].
+pub(super) const MAILBOX_PLANE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mailbox_plane");
+/// `{mbx_id}|{main address}` → [`super::Mailbox`]. Under the plane, so an address says nothing
+/// about another customer's.
+pub(super) const MAILBOXES: TableDefinition<&str, &[u8]> = TableDefinition::new("mailboxes");
+/// `{mbx_id}|{seq, 16 hex}` → [`super::MailboxChangeEntry`].
+pub(super) const MAILBOX_LOG: TableDefinition<&str, &[u8]> = TableDefinition::new("mailbox_log");
+/// `{mbx_id}` or `{mbx_id}|{mailbox id}` → when it was purged. Outlives the project.
+pub(super) const MAILBOX_PURGED: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mailbox_purged");
+
 /// Every `&str → &[u8]` table. [`super::Store::open`] creates them all and
 /// [`super::Store::snapshot_to`] copies them all: a table missing here is neither, and a snapshot
 /// of a store holding one it doesn't know fails rather than leave it out of a backup.
@@ -418,6 +438,7 @@ pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     MAIL_PROVIDER_IDS,
     MAIL_DAILY,
     MAIL_SUPPRESSION,
+    MAIL_PERSONAL_BOUNCES,
     MAIL_SNS_SEEN,
     MAIL_INBOUND,
     MAIL_INBOUND_BY_PROJECT,
@@ -464,6 +485,11 @@ pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     KEEPER_STATE,
     PROJECTS_BY_OWNER,
     DB_INCARNATIONS,
+    NEEDS,
+    MAILBOX_PLANE,
+    MAILBOXES,
+    MAILBOX_LOG,
+    MAILBOX_PURGED,
 ];
 
 /// Every `&str → u64` table (see [`BYTES_TABLES`]).

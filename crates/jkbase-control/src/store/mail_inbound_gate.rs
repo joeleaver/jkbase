@@ -57,7 +57,7 @@ enum Decision {
 }
 
 /// The tables a decision reads, from either kind of transaction.
-struct GateTables<T> {
+pub(super) struct GateTables<T> {
     mail_domains: T,
     domains: T,
     projects: T,
@@ -69,7 +69,7 @@ struct GateTables<T> {
 type Def = TableDefinition<'static, &'static str, &'static [u8]>;
 
 impl<T: ReadableTable<&'static str, &'static [u8]>> GateTables<T> {
-    fn open<E: Into<anyhow::Error>>(open: impl Fn(Def) -> Result<T, E>) -> Result<Self> {
+    pub(super) fn open<E: Into<anyhow::Error>>(open: impl Fn(Def) -> Result<T, E>) -> Result<Self> {
         let o = |d| open(d).map_err(Into::into);
         Ok(Self {
             mail_domains: o(MAIL_DOMAINS)?,
@@ -84,7 +84,7 @@ impl<T: ReadableTable<&'static str, &'static [u8]>> GateTables<T> {
     /// The recipient's local part and mail domain, if the domain is ours, still bound, and its
     /// project mail-approved for the domain's tenant. Every decision goes through here, so no
     /// path admits mail for an unapproved project.
-    fn bound(&self, recipient: &str) -> Result<Option<(String, MailDomain)>> {
+    pub(super) fn bound(&self, recipient: &str) -> Result<Option<(String, MailDomain)>> {
         let Some((local, md)) = self.bound_domain(recipient)? else {
             return Ok(None);
         };

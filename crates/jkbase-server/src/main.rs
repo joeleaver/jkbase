@@ -100,6 +100,9 @@ use tokio::sync::{Mutex, RwLock};
 use tracing::info;
 
 fn main() -> Result<()> {
+    if jkbase_common::needs::answered_capabilities(jkbase_common::needs::SERVER_CAPABILITIES) {
+        return Ok(());
+    }
     // Single-threaded prologue (zero-bounce Phase 2): parse + scrub the systemd socket-activation
     // env (LISTEN_*) and arm FD_CLOEXEC on every inherited listener fd BEFORE the tokio runtime —
     // and thus any worker thread or fork+exec child (jailer/FC/buildpack) — exists. remove_var is
@@ -136,6 +139,11 @@ async fn async_main() -> Result<()> {
     // `jkbase-server restore-control …`: the control store itself, onto a new machine.
     if std::env::args().nth(1).as_deref() == Some("restore-control") {
         std::process::exit(offsite::restore_control::cli::run().await);
+    }
+
+    // `jkbase-server write-needs …`: the list the check before each start reads, by hand.
+    if std::env::args().nth(1).as_deref() == Some("write-needs") {
+        return boot::needs::write_needs();
     }
 
     tracing_subscriber::fmt::init();
@@ -179,6 +187,7 @@ async fn async_main() -> Result<()> {
     tokio::fs::create_dir_all(&deploy_dir).await?;
 
     let store = Store::open(&db_path)?;
+    boot::needs::enforce(&store, &data_dir)?;
     // Off-host backups and the slow tier's provider copies, if configured: checked now so a bad
     // config stops the boot early.
     let slow_wiring = boot::slow_tier::Wiring::load(&args, &store)?;
@@ -410,6 +419,16 @@ async fn async_main() -> Result<()> {
         }
     });
 
+    // The managed mailboxes' client ports, if on: with the proxy, once the platform is settled.
+    let mailbox_ports = boot::mailbox_ports::start(
+        &args,
+        &planes,
+        &store,
+        &activity_tracker,
+        cert_manager.as_ref(),
+        &proxy_shutdown,
+    );
+
     let (l4_registry, l4_plane) =
         boot::data_plane::spawn_data_plane(&store, &planes, &db_relay_registry).await;
 
@@ -438,8 +457,11 @@ async fn async_main() -> Result<()> {
         &planes,
         &activity_tracker,
         &db_backup_ctx,
-        &db_relay_registry,
-        &l4_plane,
+        boot::loops::Connections {
+            db_relays: db_relay_registry.clone(),
+            l4_plane: l4_plane.clone(),
+            mail: mailbox_ports.sessions.clone(),
+        },
         static_edge,
     );
 
@@ -494,6 +516,7 @@ async fn async_main() -> Result<()> {
     if upgrade_kind.load(std::sync::atomic::Ordering::SeqCst) {
         let _ = tokio::time::timeout(DRAIN_GRACE, async {
             let _ = proxy_join.await; // serve() returns once its in-flight connections drain
+            let _ = mailbox_ports.serving.await; // likewise, its sessions cut within 4 s
             let _ = storage_join.await; // axum storage graceful drain returns
             let _ = auth_join.await; // axum jkbase-auth graceful drain returns
             boot::slow_tier::stopped(slow_passes).await; // a move in flight discards its rows

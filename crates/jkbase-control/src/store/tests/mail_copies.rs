@@ -56,7 +56,7 @@ fn a_complaint_blames_only_the_recipient_of_that_copy() {
     let left = CheckResponse::Proceed {
         recipients: vec![Z.into()],
     };
-    assert_eq!(store.check_mail_send(&id, SUFFIX).unwrap(), left);
+    assert_eq!(store.check_mail_send(&id, SUFFIX, NOW).unwrap(), left);
     assert_eq!(complaint("n2", "py"), EventOutcome::Applied);
     assert_eq!(suppressed(), [X, Y]);
     assert_eq!(counts(&store).0.complaints, 2);
@@ -135,7 +135,7 @@ fn a_half_sent_message_whose_rest_is_suppressed_ends_as_submitted() {
     for to in [X, Y, Z] {
         store.put_test_suppression("a", to, SuppressionReason::HardBounce);
     }
-    let check = store.check_mail_send(&id, SUFFIX).unwrap();
+    let check = store.check_mail_send(&id, SUFFIX, NOW).unwrap();
     assert!(matches!(check, CheckResponse::Drop { .. }), "{check:?}");
     store.fail_mail_send(&id, None, "dropped", NOW).unwrap();
     let r = store.get_mail_send(&id).unwrap().unwrap();

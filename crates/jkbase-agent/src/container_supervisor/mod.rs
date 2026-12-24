@@ -1,9 +1,10 @@
 //! The in-VM process supervisor for a project's server apps (and the managed DB): spawn,
 //! reap, restart with backoff, health-probe, and route lookup. Spawning lives in [`spawn`],
-//! the managed-database specifics in [`database`].
+//! the managed-database specifics in [`database`], the mail server's in [`mail`].
 
 mod database;
 mod log_pipe;
+mod mail;
 mod readiness;
 mod spawn;
 #[cfg(test)]
@@ -11,6 +12,7 @@ pub(crate) mod test_support;
 
 use database::DB_SERVER_NAME;
 pub(crate) use database::{RHYPEDB_DATA_DIR, RHYPEDB_RESTORE_DIR, snapshot_is_complete};
+use mail::MAIL_SERVER_NAME;
 pub(crate) use readiness::{Phase, Readiness};
 use spawn::{bind_mount, extract_tarball, remount_rw, spawn_server_chroot, spawn_server_layered};
 
@@ -366,8 +368,9 @@ impl ContainerSupervisor {
             .iter()
             // The managed DB is loopback-only and never routed: exclude it so a stray
             // route named `rhypedb` can never be proxied to (defense in depth — the host
-            // also rejects such a route at deploy). See DB_SERVER_NAME.
-            .find(|s| s.name != DB_SERVER_NAME && s.name == route_name)
+            // also rejects such a route at deploy). See DB_SERVER_NAME. Nor is the mail server.
+            .find(|s| ![DB_SERVER_NAME, MAIL_SERVER_NAME].contains(&s.name.as_str()))
+            .filter(|s| s.name == route_name)
             .map(|s| RouteTarget {
                 port: s.manifest.port,
                 readiness: s.readiness.clone(),

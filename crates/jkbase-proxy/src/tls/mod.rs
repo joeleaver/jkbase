@@ -16,7 +16,7 @@
 //! `DomainTarget`), never to a tenant-chosen name.
 //!
 //! Layout: `resolver` picks a cert by SNI; `platform` issues the platform wildcards
-//! and runs the reconcile loop; `tenant` issues custom-domain / tenant-wildcard certs,
+//! and runs the reconcile loop, `mail` and `mx` add the mail names; `tenant` issues custom-domain / tenant-wildcard certs,
 //! gated by `precheck` (DNS) and `health` (backoff, budgets); `acme` holds the
 //! account and order flows, `cert_files` the on-disk cache; `dns_provider` and
 //! `rfc2136` are the DNS-01 backends.
@@ -25,6 +25,7 @@ mod acme;
 mod cert_files;
 mod dns_provider;
 mod health;
+mod mail;
 mod mx;
 mod platform;
 mod precheck;
@@ -137,6 +138,8 @@ pub struct CertManager {
     tenant_bucket: Mutex<TokenBucket>,
     /// Keep the `mx.{domain}` cert (a mail edge is configured): [`Self::enable_mx_cert`].
     mx_enabled: std::sync::atomic::AtomicBool,
+    /// Keep the `*.mail.{domain}` cert (the mail ports are on): [`Self::enable_mail_cert`].
+    mail_enabled: std::sync::atomic::AtomicBool,
 }
 
 impl CertManager {
@@ -157,6 +160,7 @@ impl CertManager {
             platform_domain: cfg.domain.clone(),
             wildcard: RwLock::new(None),
             db_wildcard: RwLock::new(None),
+            mail_wildcard: RwLock::new(None),
             hosts: RwLock::new(HashMap::new()),
         });
 
@@ -171,6 +175,7 @@ impl CertManager {
             health_flush: AsyncMutex::new(()),
             tenant_bucket: Mutex::new(tenant_bucket),
             mx_enabled: std::sync::atomic::AtomicBool::new(false),
+            mail_enabled: std::sync::atomic::AtomicBool::new(false),
         });
 
         mgr.ensure_wildcard().await?;
