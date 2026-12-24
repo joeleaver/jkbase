@@ -42,12 +42,11 @@ pub(crate) async fn handle_deploy(
     commit: jkbase_control::api::DeployCommit,
 ) -> Result<()> {
     let project_id = vm_guard.id();
-    // Releasing + re-fencing the disk under a wake would fail with LeaseHeld; under a hibernation it
-    // would start a second writer beside the paused Firecracker. Refused, not failed, when one
-    // outlasts the wait: nothing is touched yet, and the old VM serves the old `live`.
+    // Releasing + re-fencing the disk under a wake would fail with LeaseHeld. Refused, not failed,
+    // when one outlasts the wait: nothing is touched yet, and the old VM serves the old `live`.
     let Some(mut plat) = settled(&platform, vm_guard, DEPLOY_WAIT).await else {
         return Err(jkbase_control::api::DeployRefused(format!(
-            "project {project_id} busy (wake/hibernate still in flight after ~80s); retry deploy"
+            "project {project_id} busy (a wake still in flight after ~80s); retry deploy"
         ))
         .into());
     };

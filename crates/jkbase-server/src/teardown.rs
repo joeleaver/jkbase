@@ -56,7 +56,7 @@ async fn reap_vm(vm: &VmGuard, platform: &Arc<Mutex<PlatformState>>) -> Result<V
     let mut errors: Vec<String> = Vec::new();
     let (handle, dd, data_dir) = {
         let Some(mut plat) = settled(platform, vm, TEARDOWN_WAIT).await else {
-            anyhow::bail!("a wake/hibernate of {id} is still in flight; nothing torn down");
+            anyhow::bail!("a wake of {id} is still in flight; nothing torn down");
         };
         let handle = take_handle(&mut plat, vm);
         (handle, plat.data_disk.clone(), plat.data_dir.clone())
