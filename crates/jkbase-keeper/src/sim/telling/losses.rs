@@ -1,6 +1,8 @@
 //! A copy that loses a file and gets it back, day by day, as the server's own code takes it: which
 //! goes by dates, and never hears of what the keeper knows besides.
 
+mod unfetched;
+
 use super::*;
 use crate::checker::Checker;
 use jkbase_backup::report::Deletion;

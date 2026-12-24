@@ -399,3 +399,46 @@ async fn a_main_file_gone_with_its_record_is_read_again() {
         }
     }
 }
+
+/// A part and its record were gone, and are back, the part damaged, on a day whose listing leaves
+/// something else out: that is enough to tell the copy bad.
+#[tokio::test]
+async fn a_part_back_in_a_listing_that_is_not_whole_makes_its_copy_bad() {
+    let mut w = World::new().await;
+    let (c, parts, _) = project(&mut w).await;
+    let (_, _, other_list) = project(&mut w).await;
+    let part = take(&w, &names::object(&parts[1].id));
+    let record = take(&w, &c.name.record);
+    w.go().await.unwrap();
+    w.provider.lock().objects.extend([record, damaged(part)]);
+    w.tick(DAY);
+    w.provider.lock().unlisted = Some(other_list);
+    let r = w.go().await.unwrap().report;
+    assert!(r.listed.is_none());
+    assert_eq!(verdict(&r, &c), Some(false));
+}
+
+/// A part and its record are back, the part damaged, on the day another's loss can't be marked, so
+/// that the log goes: what was marked in it still counts that day.
+#[tokio::test]
+async fn marks_count_on_the_day_their_log_is_removed() {
+    let mut w = World::new().await;
+    let (c, parts, _) = project(&mut w).await;
+    let (_, others, _) = project(&mut w).await;
+    let part = take(&w, &names::object(&parts[1].id));
+    let record = take(&w, &c.name.record);
+    w.go().await.unwrap();
+    w.provider.lock().objects.extend([record, damaged(part)]);
+    take(&w, &names::object(&others[0].id));
+    w.tick(DAY);
+    let hook = |what: &'static str| match what == "change the log of parts" {
+        true => Err(std::io::Error::other("no luck")),
+        false => Ok(()),
+    };
+    HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    let o = w.go().await;
+    HOOK.with(|h| *h.borrow_mut() = None);
+    let o = o.unwrap();
+    assert!(o.problems.iter().any(|p| p.contains("and was removed")));
+    assert_eq!(verdict(&o.report, &c), Some(false));
+}

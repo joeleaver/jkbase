@@ -51,14 +51,20 @@ Otherwise a project's parts are read back once a year. The state directory's `pa
 read. A run whose listing is whole marks there each one the listing lacks, before anything tells of the loss. The mark
 goes by the file alone, so it doesn't matter whether the copy's record or part list was gone too or couldn't be read, on which day each
 comes back, whether that run was killed later, or whether the notes are lost. Once a marked file is listed again, every copy that names it is told
-bad until a check, which reads that file and none that was there all along. A copy whose part list can't be fetched that day gets no verdict
-while anything is marked. A mark stays until the file is read, or for 40 days, longer than any lock the keeper sets.
+bad until a check, which reads that file and no other part that was there all along (the main file is read by every check). A copy whose part
+list can't be fetched that day gets no verdict while anything is marked, and something nearly always is: also what the keeper itself deleted.
+That means unknown, not bad: the server takes nothing back for it for three days (below). A mark stays until the file is read, or for 40 days, longer than any lock the keeper sets.
 
 What this can't see:
 
 - A file gone and back between two whole listings. A listing that failed or isn't whole marks nothing, nor does a run killed before that.
 - A loss if the `parts` file is lost, or can't be read or marked: then it is removed, the report says so, and all parts are read again, each at its copy's next check.
-  A copy that shows the loss is told bad all the same, but one whose record was gone too may be called good until that check.
+  A copy that shows the loss is told bad all the same, but one whose record was gone too may be called good until that check. For an older
+  copy that was good none is due, so there it may last as long as the copy.
+- A record that comes back after more than 40 days in which no run saw everything: the mark has gone, and the old verdict may not have.
+
+A listing that is wrongly empty, and taken for whole, marks everything: every copy is bad until all is read again, which may take many
+days of `check_gib_per_day`.
 
 **A copy of more than 3 million files** is more than this keeper has the memory to check. It gets no verdict, and the report says so.
 Waiting doesn't help. It is a copy that never gets a verdict (below): nothing is lost by it and nobody else's deletions wait, but while the
@@ -309,7 +315,7 @@ passed over in silence could be the one you meant. The error names the entry.
   copies whose row in its catalogue names it. Rows from before that was kept don't: a file lost from such a copy shows only when
   the keeper finds the copy bad.
 - **Good is what the last whole report calls good.** A copy that one gives no verdict on is unknown until the next one does.
-  **A report that couldn't see everything** (a listing cut short, a record not served) takes nothing back by leaving a copy
+  **A report that couldn't see everything** (a listing cut short, a record or part list not served) takes nothing back by leaving a copy
   out: a good one stays good until such reports have gone on for three days, so a copy really missing isn't called good for
   long. If a report says that it went, or is about to, that ends it at once. One found bad stays bad until a later check finds it good.
 - **A run that deletes writes two reports.** The server may see both, only the second, or, if the run was cut off, only the

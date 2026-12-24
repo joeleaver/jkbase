@@ -92,7 +92,8 @@ pub struct KeeperReport {
     /// listing was incomplete, or there are more than fit, which says nothing about any file.
     pub listed: Option<FileIds>,
     /// What both buckets hold as this is written, for the operator: what is in `deleting` counts
-    /// still. `None` if a listing was incomplete.
+    /// still. `None` if not everything could be seen (a listing cut short, a record or part list not
+    /// served): then a copy without a verdict is only unknown.
     #[serde(default)]
     pub kept: Option<Kept>,
     pub alerts: Vec<Alert>,

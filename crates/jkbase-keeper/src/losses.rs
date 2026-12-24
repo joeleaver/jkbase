@@ -116,7 +116,7 @@ pub fn is_turn(inv: &Inventory, item: &Item, n: &Notes, now: u64, i: u32) -> boo
 
 /// The notes as a report tells them. A copy that seems to have lost something, in a listing that
 /// isn't whole and so doesn't say, has no verdict. Nor has one that may name a file to be read
-/// again.
+/// again; the report then says that it didn't see everything, so the server takes nothing back.
 pub fn as_listed(notes: &Notes, inv: &Inventory) -> Notes {
     let mut out = notes.clone();
     for c in inv.copies.iter().filter(|c| c.side == Side::Nightly) {
