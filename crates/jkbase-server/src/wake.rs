@@ -1,67 +1,19 @@
-//! Waking a project on demand: the single-flight wake entry points, the guard that resets a failed
-//! `Waking`, the proxy's two wake seams (app VM / DB reach plane), and the restore-vs-cold-boot
-//! decision.
+//! Waking a project on demand: who may be woken, the proxy's two wake seams (app VM / DB reach
+//! plane), and the restore-vs-cold-boot decision. The turn-taking is in [`crate::vm_ops`], the boot in
+//! [`crate::wake_vm`].
 
+use crate::boot::Planes;
 use crate::boot_reconcile::project_can_wake;
 use crate::log_shipper::LogShipper;
-use crate::platform::{PlatformState, VmLifecycle};
+use crate::platform::PlatformState;
 use crate::project_facts::db_reach_target_vm;
-use crate::wake_vm::wake_project_inner;
-use crate::{rootfs_cas, vm_identity};
-use anyhow::Result;
+use crate::{rootfs_cas, vm_identity, vm_ops};
 use jkbase_control::store::{ProjectState, SnapshotMeta};
-use jkbase_proxy::DomainMap;
+use jkbase_proxy::{DomainMap, WakeError};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-
-/// RAII reset of the in-memory `Waking` lifecycle for the task that elected itself the wake
-/// driver. On drop WITHOUT an explicit `commit()`, it removes the project's `Waking` entry so
-/// the project can be re-driven on the next request. This closes the brick (incident: nlnwt)
-/// where a client disconnect — the proxy awaits the wake inline per-request, so a disconnect
-/// DROPS this future mid-boot — or ANY early `?` exit (alloc read, `setup_tap`, `fence_data_disk`,
-/// the boot block) left `vm_states` stuck at `Waking` forever, recoverable only by a full service
-/// restart. Drop can't await the async mutex, so it spawns the removal (eventually-consistent),
-/// but it ALWAYS fires: the success path `commit()`s (disarming it); every other exit, including
-/// cancel/unwind, runs Drop. It only removes an entry that is STILL `Waking`, so it can't stomp a
-/// concurrent transition.
-pub(crate) struct WakingGuard {
-    platform: Arc<Mutex<PlatformState>>,
-    project_id: String,
-    committed: bool,
-}
-
-impl WakingGuard {
-    pub(crate) fn new(platform: Arc<Mutex<PlatformState>>, project_id: String) -> Self {
-        Self {
-            platform,
-            project_id,
-            committed: false,
-        }
-    }
-    /// The wake reached `Running`; disarm the reset.
-    pub(crate) fn commit(mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for WakingGuard {
-    fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        let platform = self.platform.clone();
-        let pid = self.project_id.clone();
-        tokio::spawn(async move {
-            let mut plat = platform.lock().await;
-            if plat.vm_states.get(&pid) == Some(&VmLifecycle::Waking) {
-                plat.vm_states.remove(&pid);
-                plat.vm_rootfs_hashes.remove(&pid);
-            }
-        });
-    }
-}
 
 /// How long after a failed wake to fast-fail subsequent wakes of the same project, so a broken
 /// app (or hostile traffic at a doomed project) can't spin unbounded full boot attempts — each
@@ -69,63 +21,65 @@ impl Drop for WakingGuard {
 /// self-healing "next request re-drives a boot" property.
 pub(crate) const WAKE_BACKOFF: Duration = Duration::from_secs(5);
 
-/// Wake a project, refusing if it is over an enforced quota. The quota gate
-/// reads QUOTA_STATUS (the metering loop's source of truth) so a request racing
-/// the over-quota hibernation is still refused. All other failures are transient
-/// (`Unavailable`) and the proxy retries them.
+/// Whether VM `id` may be woken. Asked before queueing for its lock, and again after: a wake that
+/// failed, a delete or a quota may have come meanwhile.
+///
+/// The quota gate reads QUOTA_STATUS (the metering loop's source of truth), so a request racing the
+/// over-quota hibernation is still refused. Quota and content are those of the BASE project: a DB VM
+/// (`{id}.db`, driven by the DB reach seams) has no project row of its own.
+pub(crate) fn may_wake(plat: &PlatformState, id: &str) -> std::result::Result<(), WakeError> {
+    let base = vm_identity::base_project_id(id);
+    if let Ok(Some(status)) = plat.store.get_quota_status(base)
+        && status.bandwidth_blocked
+    {
+        let why = status.blocked_reason;
+        return Err(WakeError::OverQuota(
+            why.unwrap_or_else(|| "over quota".to_string()),
+        ));
+    }
+    // Authoritative gate: a registered project with no deployable artifacts can
+    // never wake (cold-boot content + snapshot both gone). Persist NeedsRedeploy
+    // and surface a clear "redeploy" rather than looping the proxy on the
+    // transient "starting up" path. The boot reconcile marks these too; this also
+    // catches a project whose artifacts go missing while the server is up.
+    if !project_can_wake(&plat.data_dir, &plat.store, base) {
+        if let Ok(Some(mut proj)) = plat.store.get_project(base)
+            && proj.state != ProjectState::NeedsRedeploy
+        {
+            plat.mark_needs_redeploy(&mut proj);
+            let _ = plat.store.remove_snapshot_meta(base);
+        }
+        return Err(WakeError::Gone(
+            "no deployable content — redeploy to bring it back".to_string(),
+        ));
+    }
+    // `RateLimited`, distinct from a transient `Unavailable`, so that a throttled read is legible in
+    // metrics and the L4 wake plane can tell "throttled" from "boot failed".
+    if let Some(t) = plat.wake_failures.get(id)
+        && t.elapsed() < WAKE_BACKOFF
+    {
+        return Err(WakeError::RateLimited(format!(
+            "project {id} recently failed to wake; retry shortly"
+        )));
+    }
+    Ok(())
+}
+
+/// The address of VM `project_id`, woken if it sleeps ([`crate::vm_ops::wake`]).
 pub(crate) async fn wake_project(
     project_id: &str,
     platform: Arc<Mutex<PlatformState>>,
     routing: jkbase_proxy::RoutingTable,
     domain_map: DomainMap,
     shipper: Arc<LogShipper>,
-) -> std::result::Result<String, jkbase_proxy::WakeError> {
-    // Quota + deployability gate on the BASE project: waking a DB VM (`{id}.db`, driven by the DB
-    // reach seams) is gated on its owning project's quota + content (the DB VM has no project row
-    // of its own), while `wake_project_inner` boots the rendered id. For an app VM base == id.
-    let base = vm_identity::base_project_id(project_id);
-    {
-        let plat = platform.lock().await;
-        if let Ok(Some(status)) = plat.store.get_quota_status(base)
-            && status.bandwidth_blocked
-        {
-            return Err(jkbase_proxy::WakeError::OverQuota(
-                status
-                    .blocked_reason
-                    .unwrap_or_else(|| "over quota".to_string()),
-            ));
-        }
-        // Authoritative gate: a registered project with no deployable artifacts can
-        // never wake (cold-boot content + snapshot both gone). Persist NeedsRedeploy
-        // and surface a clear "redeploy" rather than looping the proxy on the
-        // transient "starting up" path. The boot reconcile marks these too; this also
-        // catches a project whose artifacts go missing while the server is up.
-        if !project_can_wake(&plat.data_dir, &plat.store, base) {
-            if let Ok(Some(mut proj)) = plat.store.get_project(base)
-                && proj.state != ProjectState::NeedsRedeploy
-            {
-                plat.mark_needs_redeploy(&mut proj);
-                let _ = plat.store.remove_snapshot_meta(base);
-            }
-            return Err(jkbase_proxy::WakeError::Gone(
-                "no deployable content — redeploy to bring it back".to_string(),
-            ));
-        }
-        // Surface the WAKE_BACKOFF throttle as `RateLimited` (distinct from a transient
-        // `Unavailable`) so a rate-cap read is legible in metrics and the L4 wake plane can
-        // tell "throttled" from "boot failed" — the design's promote-the-bail delta (§3(c)).
-        // `wake_project_inner` keeps its own backoff check as a TOCTOU backstop.
-        if let Some(t) = plat.wake_failures.get(project_id)
-            && t.elapsed() < WAKE_BACKOFF
-        {
-            return Err(jkbase_proxy::WakeError::RateLimited(format!(
-                "project {project_id} recently failed to wake; retry shortly"
-            )));
-        }
-    }
-    wake_project_inner(project_id, platform, routing, domain_map, shipper)
-        .await
-        .map_err(|e| jkbase_proxy::WakeError::Unavailable(e.to_string()))
+) -> std::result::Result<String, WakeError> {
+    let planes = Planes {
+        platform,
+        routing,
+        domains: domain_map,
+        shipper,
+    };
+    vm_ops::wake(planes, project_id).await
 }
 
 /// The wake seam for anything that then talks to the project's APP VM — HTTP/WebSocket routing
@@ -186,7 +140,7 @@ pub(crate) async fn wake_db_reach(
     routing: jkbase_proxy::RoutingTable,
     domain_map: DomainMap,
     shipper: Arc<LogShipper>,
-) -> std::result::Result<jkbase_proxy::DbReach, jkbase_proxy::WakeError> {
+) -> std::result::Result<jkbase_proxy::DbReach, WakeError> {
     let (target, store) = {
         let plat = platform.lock().await;
         let target = db_reach_target_vm(&plat.data_dir, project_id);
@@ -200,7 +154,7 @@ pub(crate) async fn wake_db_reach(
             && matches!(plat.store.get_vm_allocation(&target), Ok(None))
             && !plat.data_disk.exists(&target).await.unwrap_or(true)
         {
-            return Err(jkbase_proxy::WakeError::Unavailable(format!(
+            return Err(WakeError::Unavailable(format!(
                 "the dedicated database of {project_id} isn't provisioned (dropped, or its deploy \
                  is still booting it) — redeploy if it doesn't come up"
             )));
@@ -210,10 +164,8 @@ pub(crate) async fn wake_db_reach(
     let vm_ip = wake_project(&target, platform, routing, domain_map, shipper).await?;
     let splice_secret = store
         .get_db_splice_secret(project_id)
-        .map_err(|e| jkbase_proxy::WakeError::Unavailable(format!("splice secret: {e:#}")))?
-        .ok_or_else(|| {
-            jkbase_proxy::WakeError::Gone(format!("{project_id} has no managed database deployed"))
-        })?;
+        .map_err(|e| WakeError::Unavailable(format!("splice secret: {e:#}")))?
+        .ok_or_else(|| WakeError::Gone(format!("{project_id} has no managed database deployed")))?;
     Ok(jkbase_proxy::DbReach {
         vm_ip,
         splice_secret,
@@ -249,36 +201,6 @@ pub(crate) fn snapshot_restore_decision(
         Some(_) if m.deployment_version != current_version => (None, "skipped_version_drift"),
         Some(h) => (Some(h.to_string()), "restored"),
     }
-}
-
-/// A non-driver request waits here for the elected wake driver to publish the project's route.
-/// It also fast-fails the moment the driver leaves `Waking`/`Running` WITHOUT a route — i.e. the
-/// driver failed and reset the state — instead of hanging the full 30s, so the proxy returns
-/// Retry-After promptly and a fresh request re-drives a boot. (`Running` is tolerated: there's a
-/// brief window where the driver set `Running` but hasn't registered the route yet.)
-pub(crate) async fn wait_for_route(
-    project_id: &str,
-    platform: &Arc<Mutex<PlatformState>>,
-    routing: &jkbase_proxy::RoutingTable,
-) -> Result<String> {
-    for _ in 0..150 {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        {
-            let table = routing.read().await;
-            if let Some(ip) = table.get(project_id) {
-                return Ok(ip.clone());
-            }
-        }
-        let p = platform.lock().await;
-        match p.vm_states.get(project_id) {
-            Some(VmLifecycle::Waking) | Some(VmLifecycle::Running) => {}
-            _ => {
-                drop(p);
-                anyhow::bail!("wake of {project_id} did not complete; retry");
-            }
-        }
-    }
-    anyhow::bail!("timed out waiting for {project_id} to wake");
 }
 
 #[cfg(test)]

@@ -31,22 +31,6 @@ async fn a_deploy_whose_client_hangs_up_in_the_queue_still_runs() {
 }
 
 #[tokio::test]
-async fn a_deploy_whose_client_hangs_up_behind_a_wake_still_runs() {
-    let h = Host::new();
-    h.plat()
-        .await
-        .vm_states
-        .insert("vmops-a".into(), VmLifecycle::Waking);
-    hang_up(h.deploy("vmops-a")).await;
-    // The wake came up.
-    let child = h.run_vm("vmops-a").await;
-    h.stopping("vmops-a").await;
-    drop(child);
-    h.free("vmops-a").await;
-    h.assert_settled("vmops-a").await;
-}
-
-#[tokio::test]
 async fn an_operation_whose_client_hangs_up_during_the_stop_still_ends() {
     let h = Host::new();
     let child = h.run_vm("vmops-a").await;
@@ -230,39 +214,19 @@ async fn a_self_fence_leaves_a_vm_that_is_being_stopped() {
     h.assert_settled("vmops-a").await;
 }
 
-/// Visitors to a sleeping app queue behind whoever has its VM, and one of them wakes it.
-#[tokio::test]
-async fn visitors_take_turns_and_one_wakes_the_app() {
-    let h = Host::new();
-    let platform = &h.planes.platform;
-    let held = h.plat().await.vm_locks.try_lock("vmops-a");
-    let look = || async {
-        let (mut plat, turn) = look_for_wake(platform, "vmops-a").await.unwrap();
-        if turn.is_some() {
-            plat.vm_states.insert("vmops-a".into(), VmLifecycle::Waking);
-        }
-        turn.is_some()
-    };
-    hang_up(look()).await;
-    let (a, b, ()) = tokio::join!(look(), look(), async {
-        tokio::time::sleep(SOON).await;
-        assert_eq!(h.state("vmops-a").await, None);
-        drop(held);
-    });
-    assert!(a != b, "exactly one wakes it");
-    assert!(h.plat().await.vm_locks.try_lock("vmops-a").is_some());
-}
-
 /// A visitor who queued behind a delete, or asks for a database VM nobody deployed, boots nothing.
 #[tokio::test]
 async fn a_visitor_does_not_deploy_what_is_gone() {
     let h = Host::new();
+    std::fs::create_dir_all(h.live("vmops-a")).unwrap();
     let held = h.plat().await.vm_locks.try_lock("vmops-a");
     let (woken, ()) = tokio::join!(h.wake("vmops-a"), async {
         tokio::time::sleep(SOON).await;
+        std::fs::remove_dir(h.live("vmops-a")).unwrap();
         drop(held);
     });
-    assert!(woken.is_err());
+    assert!(matches!(woken, Err(WakeError::Gone(_))), "{woken:?}");
+    std::fs::create_dir_all(h.live("vmops-a")).unwrap();
     assert!(h.wake("vmops-a.db").await.is_err());
     let plat = h.plat().await;
     assert!(plat.vm_states.is_empty() && plat.wake_failures.is_empty());

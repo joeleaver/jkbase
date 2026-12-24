@@ -4,8 +4,10 @@
 use crate::adoption::proc_starttime;
 use crate::{handoff, vm_identity};
 use jkbase_control::store::{DomainRecord, VmAllocation};
+use jkbase_orch::vm::VmInstance;
 use jkbase_proxy::{DomainMap, DomainTarget};
 use std::path::Path;
+use std::time::Duration;
 use tracing::warn;
 
 /// Write the per-VM re-adoption record at commit-to-Running (deploy + wake). `fc_pid` +
@@ -77,6 +79,27 @@ pub(crate) async fn register_active_routes(
         table.insert(d.host.clone(), ip.to_string());
         map.insert(d.host.clone(), d.target());
     }
+}
+
+/// How long a Firecracker may take to be set up and started, or to load a snapshot. Its API has no bound
+/// of its own, and the caller holds the VM's lock.
+const START_WAIT: Duration = Duration::from_secs(60);
+
+/// Bound `start`, the start or restore of `id`'s Firecracker. One that failed is dead on return, as far
+/// as it can be confirmed: dropping it kills it without waiting, and the caller lets go of its disk.
+pub(crate) async fn started(
+    id: &str,
+    start: impl Future<Output = anyhow::Result<VmInstance>>,
+) -> anyhow::Result<VmInstance> {
+    let e = match tokio::time::timeout(START_WAIT, start).await {
+        Ok(Ok(vm)) => return Ok(vm),
+        Ok(Err(e)) => e,
+        Err(_) => anyhow::anyhow!("Firecracker didn't start within {START_WAIT:?}"),
+    };
+    if let Err(alive) = reap_firecracker(id).await {
+        return Err(e.context(alive));
+    }
+    Err(e)
 }
 
 /// Kill any Firecracker process still running for `project_id` and confirm it is gone. `Err`

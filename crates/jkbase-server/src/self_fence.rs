@@ -6,7 +6,7 @@ use crate::ha_lease::{
     evaluate_renew,
 };
 use crate::handoff;
-use crate::platform::{PlatformState, VmLifecycle, drop_routes};
+use crate::platform::{PlatformState, drop_routes};
 use crate::vm_lock::VmGuard;
 use crate::vm_retire::{release_hold, take_handle};
 use crate::vm_runtime::reap_firecracker;
@@ -204,10 +204,7 @@ pub(crate) async fn self_fence_project(
     plat.vm_incarnations.retire(project_id);
     handoff::remove(&plat.data_dir.join("run"), project_id);
 
-    // A wake doesn't hold the lock while it boots.
-    let waking = plat.vm_states.get(project_id) == Some(&VmLifecycle::Waking);
-    let vm = plat.vm_locks.try_lock(project_id).filter(|_| !waking);
-    let Some(vm) = vm else {
+    let Some(vm) = plat.vm_locks.try_lock(project_id) else {
         return Fenced::KilledOnly;
     };
     let handle = take_handle(&mut plat, &vm);

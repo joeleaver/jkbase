@@ -273,6 +273,7 @@ async fn async_main() -> Result<()> {
         wake_failures: HashMap::new(),
         vm_locks: Default::default(),
         fc_stopping: HashMap::new(),
+        closing: false,
         store: store.clone(),
         firecracker_bin: args
             .fc_dir

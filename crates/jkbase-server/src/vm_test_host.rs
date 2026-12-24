@@ -7,20 +7,25 @@ use crate::ha_lease::DISK_LEASE_TTL;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::vm_ops::{deploy, drop_dedicated_db, teardown, vm_locks};
-use crate::wake_vm::wake_project_inner;
+use crate::wake::wake_project;
 use anyhow::Result;
 use jkbase_control::api::{DbDropOutcome, DeployCommit};
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::{Project, ProjectState, Store, VmAllocation};
 use jkbase_orch::vm::VmInstance;
+use jkbase_proxy::WakeError;
+use jkbase_substrate::{Backend, BlockDevice, Caps, DataDiskProvider, Ensured, FenceToken};
+use std::os::unix::fs::PermissionsExt;
 use std::process::Child;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{Mutex, MutexGuard, Semaphore};
 
 pub(crate) const SOON: Duration = Duration::from_millis(300);
+pub(crate) const NO_TAP: &str = "vmops-none";
 
 /// Stands in for a Firecracker, dead only once this is dropped.
 pub(crate) struct StandIn(Child);
@@ -57,9 +62,15 @@ pub(crate) struct Guest {
     /// Requests whose path contains one of these wait for [`Guest::let_go`].
     held: Vec<&'static str>,
     go: Semaphore,
+    asked: std::sync::Mutex<Vec<String>>,
 }
 
 impl Guest {
+    /// Whether a request whose line contains `path` came.
+    pub(crate) fn was_asked(&self, path: &str) -> bool {
+        self.asked.lock().unwrap().iter().any(|l| l.contains(path))
+    }
+
     pub(crate) fn let_go(&self) {
         self.go.add_permits(1000);
     }
@@ -69,6 +80,7 @@ impl Guest {
         let n = conn.read(&mut buf).await.unwrap_or(0);
         let head = String::from_utf8_lossy(&buf[..n]).into_owned();
         let line = head.lines().next().unwrap_or_default();
+        self.asked.lock().unwrap().push(line.to_string());
         if self.held.iter().any(|h| line.contains(h)) {
             self.go.acquire().await.unwrap().forget();
         }
@@ -76,6 +88,50 @@ impl Guest {
             .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
             .await;
         while conn.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+    }
+}
+
+/// In `held`: the disk's attach waits for [`Disk::go`].
+pub(crate) const ATTACH: &str = "attach";
+
+/// A data disk without a loop device.
+pub(crate) struct Disk {
+    pub(crate) go: Semaphore,
+    pub(crate) attaching: AtomicBool,
+    /// The next boot panics at it.
+    pub(crate) panics: AtomicBool,
+}
+
+impl Backend for Disk {
+    fn backend_name(&self) -> &str {
+        "test"
+    }
+    fn caps(&self) -> Caps {
+        Caps::NODE_LOCAL_RWO
+    }
+}
+
+#[async_trait::async_trait]
+impl DataDiskProvider for Disk {
+    async fn ensure(&self, _: &str, _: u64) -> jkbase_substrate::Result<Ensured> {
+        Ok(Ensured::Unchanged)
+    }
+    async fn exists(&self, _: &str) -> jkbase_substrate::Result<bool> {
+        assert!(!self.panics.swap(false, SeqCst), "the test's panic");
+        Ok(true)
+    }
+    async fn attach_rwo(&self, _: &str, _: &FenceToken) -> jkbase_substrate::Result<BlockDevice> {
+        self.attaching.store(true, SeqCst);
+        self.go.acquire().await.unwrap().forget();
+        Ok(BlockDevice {
+            path: "/dev/null".into(),
+        })
+    }
+    async fn detach(&self, _: &str) -> jkbase_substrate::Result<()> {
+        Ok(())
+    }
+    async fn destroy(&self, _: &str) -> jkbase_substrate::Result<()> {
+        Ok(())
     }
 }
 
@@ -144,21 +200,28 @@ impl Host {
         let guest = Arc::new(Guest {
             held: held.to_vec(),
             go: Semaphore::new(0),
+            asked: Default::default(),
         });
         let agent = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ip = agent.local_addr().unwrap().to_string();
         let run = self.dir.path().join("run").join(id);
         std::fs::create_dir_all(&run).unwrap();
-        let api = UnixListener::bind(run.join("firecracker.sock")).unwrap();
+        let sock = run.join("firecracker.sock");
+        let mut api = UnixListener::bind(&sock).unwrap();
         let g = guest.clone();
         tokio::spawn(async move {
             loop {
+                // Whoever starts a Firecracker removes the socket, and waits for the new one's.
+                if !sock.exists() && run.exists() {
+                    api = UnixListener::bind(&sock).unwrap();
+                }
                 let g = g.clone();
                 tokio::select! {
                     c = agent.accept() => {
                         let (c, _) = c.unwrap();
                         tokio::spawn(async move { g.answer(c).await });
                     }
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
                     c = api.accept() => {
                         let (c, _) = c.unwrap();
                         tokio::spawn(async move { g.answer(c).await });
@@ -169,7 +232,7 @@ impl Host {
         let alloc = VmAllocation {
             project_id: id.into(),
             ip,
-            tap_device: "vmops-none".into(),
+            tap_device: NO_TAP.into(),
             mac: "02:00:00:00:00:01".into(),
             host_id: String::new(),
             placement_epoch: 0,
@@ -186,6 +249,68 @@ impl Host {
     pub(crate) async fn has_snapshot(&self, id: &str) -> bool {
         let plat = self.plat().await;
         plat.store.get_snapshot_meta(id).unwrap().is_some()
+    }
+
+    /// A deployed app that sleeps, for real wakes. Its id must be the test's own: Firecrackers are
+    /// killed by it, on the whole machine.
+    pub(crate) async fn sleeping(
+        &self,
+        id: &str,
+        held: &[&'static str],
+    ) -> (Arc<Guest>, Arc<Disk>) {
+        let base = crate::vm_identity::base_project_id(id);
+        std::fs::create_dir_all(self.live(base)).unwrap();
+        let guest = self.guest(id, held).await;
+        let disk = Arc::new(Disk {
+            go: Semaphore::new(0),
+            attaching: AtomicBool::new(false),
+            panics: AtomicBool::new(false),
+        });
+        if !held.contains(&ATTACH) {
+            disk.go.add_permits(1000);
+        }
+        // Waits to be killed, under a command line like the real one's.
+        let fc = self.dir.path().join("fc");
+        let script = "#!/bin/bash\necho >> \"$0.starts\"\nexec -a \"firecracker $*\" sleep 600\n";
+        std::fs::write(&fc, script).unwrap();
+        std::fs::set_permissions(&fc, PermissionsExt::from_mode(0o755)).unwrap();
+        let mut plat = self.plat().await;
+        if plat.store.get_project(base).unwrap().is_none() {
+            plat.store.create_project(&project(base)).unwrap();
+        }
+        plat.firecracker_bin = fc;
+        plat.data_disk = disk.clone();
+        plat.vm_states.insert(id.into(), VmLifecycle::Hibernated);
+        (guest, disk)
+    }
+
+    /// How many Firecrackers were started.
+    pub(crate) fn starts(&self) -> usize {
+        let starts = std::fs::read(self.dir.path().join("fc.starts"));
+        starts.map_or(0, |s| s.len())
+    }
+
+    pub(crate) fn live(&self, id: &str) -> std::path::PathBuf {
+        self.dir.path().join("hosting").join(id).join("live")
+    }
+
+    /// Up, as every wake leaves it: with its re-adoption record, and an app with its route.
+    pub(crate) async fn assert_up(&self, id: &str) {
+        let is_db = id.ends_with(".db");
+        assert_eq!(self.routed(id).await, !is_db);
+        assert!(self.record(id).exists());
+        let plat = self.plat().await;
+        assert_eq!(plat.vm_states.get(id), Some(&VmLifecycle::Running));
+        assert!(plat.vms.contains_key(id) && plat.disk_tokens.contains_key(id));
+    }
+
+    pub(crate) fn record(&self, id: &str) -> std::path::PathBuf {
+        let mut found = std::fs::read_dir(self.dir.path().join("run").join(id)).unwrap();
+        let named = found.find_map(|e| {
+            let p = e.unwrap().path();
+            (p.extension()? == "json").then_some(p)
+        });
+        named.unwrap_or_default()
     }
 
     /// The project's directory, without a `live`.
@@ -212,9 +337,12 @@ impl Host {
         drop_dedicated_db(self.planes.platform.clone(), id.into())
     }
 
-    pub(crate) async fn wake(&self, id: &str) -> Result<String> {
-        let p = self.planes.clone();
-        wake_project_inner(id, p.platform, p.routing, p.domains, p.shipper).await
+    pub(crate) fn wake(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<String, WakeError>> + Send + 'static {
+        let (p, id) = (self.planes.clone(), id.to_string());
+        async move { wake_project(&id, p.platform, p.routing, p.domains, p.shipper).await }
     }
 
     pub(crate) async fn plat(&self) -> MutexGuard<'_, PlatformState> {

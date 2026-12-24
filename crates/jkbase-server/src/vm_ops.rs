@@ -1,7 +1,7 @@
-//! The operations that replace or remove a project's VMs: deploy (a restart is one too), delete and
-//! database drop. Each holds the VM's lock ([`crate::vm_lock`]) from its first look at the VM to its
-//! last write, in a task of its own: whoever asked may hang up at any moment, and a half-replaced VM
-//! would be left behind if that ended the work.
+//! The operations that boot, replace or remove a project's VMs: wake, deploy (a restart is one too),
+//! delete and database drop. Each holds the VM's lock ([`crate::vm_lock`]) from its first look at the
+//! VM to its last write, in a task of its own: whoever asked may hang up at any moment, and a
+//! half-replaced VM would be left behind if that ended the work.
 //!
 //! A server that exits meanwhile ends these tasks like a crash would: a VM without its re-adoption
 //! record is reaped at the next start, and boots from `live` at the next request.
@@ -10,20 +10,26 @@ use crate::boot::Planes;
 use crate::deploy::handle_deploy;
 use crate::platform::{PlatformState, VmLifecycle, settle_failed_deploy};
 use crate::teardown::{handle_teardown, reap_dedicated_db};
-use crate::vm_identity::{VmRole, vm_id};
+use crate::vm_identity::{VmRole, base_project_id, split_vm_id, vm_id};
 use crate::vm_lock::{VmGuard, VmLocks};
+use crate::wake::may_wake;
+use crate::wake_vm::boot_vm;
 use anyhow::{Context, Result};
+use futures_util::FutureExt;
 use jkbase_control::api::{DbDropOutcome, DeployCommit, DeployRefused};
+use jkbase_proxy::WakeError;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 
 /// Outlasts a hibernation at its worst (3 s of logs, 60 s of snapshot).
 pub(crate) const DEPLOY_WAIT: Duration = Duration::from_secs(80);
 /// A delete or drop that finds the VM busy for longer is retried by whoever asked.
 pub(crate) const TEARDOWN_WAIT: Duration = Duration::from_secs(30);
-/// How long a visitor queues behind whoever is replacing the VM.
+/// How long a visitor queues behind whoever has the VM.
 const VISITOR_WAIT: Duration = Duration::from_secs(30);
 
 type Platform = Arc<Mutex<PlatformState>>;
@@ -64,7 +70,11 @@ pub(crate) async fn deploy(planes: Planes, project_id: String, commit: DeployCom
     .await
 }
 
-async fn deploy_locked(vm: &VmGuard, planes: &Planes, commit: DeployCommit) -> Result<()> {
+pub(crate) async fn deploy_locked(
+    vm: &VmGuard,
+    planes: &Planes,
+    commit: DeployCommit,
+) -> Result<()> {
     let done = handle_deploy(
         vm,
         planes.platform.clone(),
@@ -86,49 +96,83 @@ async fn deploy_locked(vm: &VmGuard, planes: &Planes, commit: DeployCommit) -> R
     done
 }
 
-/// Cold-boot an app that has no allocation yet, for the wake that holds `vm`.
-pub(crate) async fn deploy_for_wake(planes: Planes, vm: VmGuard) -> Result<()> {
-    to_the_end(async move {
-        // Boots the version already served: not an activation, so no commit to observe.
-        let done = deploy_locked(&vm, &planes, DeployCommit::unobserved()).await;
-        if done.is_err() {
-            // The visitors queued behind this one must not each repeat it.
+/// The address of VM `id`, for a visitor. One that runs is answered without its lock. Else the visitor
+/// queues for the lock like everybody else, looks again, and boots the VM if it still sleeps. Hanging
+/// up only leaves the queue: a boot once begun runs to its end.
+///
+/// A visitor in the queue is no task and holds nothing, and there is one boot per VM at most: a flood
+/// of visitors costs no more than their connections.
+pub(crate) async fn wake(planes: Planes, id: &str) -> Result<String, WakeError> {
+    let unavailable = |why: String| WakeError::Unavailable(format!("{id}: {why}"));
+    let is_db = split_vm_id(id).1 == VmRole::Db;
+    let generation = |plat: &PlatformState| {
+        let g = plat.store.project_generation(base_project_id(id));
+        g.map_err(|e| unavailable(format!("reading its project failed ({e:#})")))
+    };
+    let (locks, asked_for) = {
+        let plat = planes.platform.lock().await;
+        may_wake(&plat, id)?;
+        if let Some(ip) = address(&plat, &planes.routing, id).await {
+            return Ok(ip);
+        }
+        (plat.vm_locks.clone(), generation(&plat)?)
+    };
+    let Some(vm) = locks.lock(id, VISITOR_WAIT).await else {
+        return Err(unavailable("busy; retry shortly".into()));
+    };
+    {
+        let plat = planes.platform.lock().await;
+        // The visitor of a database was let in by the project of before.
+        if asked_for.is_none() || generation(&plat)? != asked_for {
+            return Err(unavailable("deleted meanwhile".into()));
+        }
+        may_wake(&plat, id)?;
+        if let Some(ip) = address(&plat, &planes.routing, id).await {
+            return Ok(ip);
+        }
+        // Only its project's deploy boots a DB VM anew, and whoever holds a `.db` lock never asks for
+        // the app's.
+        if is_db && !matches!(plat.store.get_vm_allocation(id), Ok(Some(_))) {
+            return Err(unavailable("not on this host; redeploy it".into()));
+        }
+    }
+    let ended = boot(planes, vm, asked_for).await.context("the wake ended");
+    ended.flatten().map_err(|e| unavailable(format!("{e:#}")))
+}
+
+/// Where a visitor finds the VM, if it runs. An app's is its route, there only once it can answer. A DB
+/// VM has none (a `foo.db` entry would be reachable via a `foo.db.jkbase.app` Host).
+async fn address(
+    plat: &PlatformState,
+    routing: &jkbase_proxy::RoutingTable,
+    id: &str,
+) -> Option<String> {
+    if plat.vm_states.get(id) != Some(&VmLifecycle::Running) {
+        return None;
+    }
+    if split_vm_id(id).1 == VmRole::Db {
+        return Some(plat.store.get_vm_allocation(id).ok()??.ip);
+    }
+    routing.read().await.get(id).cloned()
+}
+
+/// Boot the VM in a task of its own that keeps its lock to the end. Any failure throttles the visitors
+/// behind it, who would each repeat it. (Not `async`: the queued visitors would each carry its state.)
+fn boot(planes: Planes, vm: VmGuard, generation: Option<String>) -> JoinHandle<Result<String>> {
+    tokio::spawn(async move {
+        let booted = AssertUnwindSafe(boot_vm(&vm, &planes, generation))
+            .catch_unwind()
+            .await;
+        let booted = booted.unwrap_or_else(|_| Err(anyhow::anyhow!("the boot panicked")));
+        if let Err(e) = &booted {
+            // The visitor may be gone, and nobody else would tell.
+            tracing::warn!(project = %vm.id(), error = %format!("{e:#}"), "wake failed");
             let now = std::time::Instant::now();
             let mut plat = planes.platform.lock().await;
             plat.wake_failures.insert(vm.id().to_string(), now);
         }
-        done
+        booted
     })
-    .await
-}
-
-/// The platform lock for a wake's look at `id`. One that would have to boot the VM first takes its
-/// turn behind whoever is replacing it, and keeps the VM's lock until it has said what it does.
-/// The boot itself doesn't hold the VM's lock, so the operations here still wait for `Waking` to go.
-pub(crate) async fn look_for_wake<'a>(
-    platform: &'a Platform,
-    id: &str,
-) -> Result<(MutexGuard<'a, PlatformState>, Option<VmGuard>)> {
-    let locks = {
-        let plat = platform.lock().await;
-        if !asleep(&plat, id) {
-            return Ok((plat, None));
-        }
-        if let Some(vm) = plat.vm_locks.try_lock(id) {
-            return Ok((plat, Some(vm)));
-        }
-        plat.vm_locks.clone()
-    };
-    let Some(vm) = locks.lock(id, VISITOR_WAIT).await else {
-        anyhow::bail!("{id} is being deployed or removed; retry shortly");
-    };
-    let plat = platform.lock().await;
-    let vm = asleep(&plat, id).then_some(vm);
-    Ok((plat, vm))
-}
-
-fn asleep(plat: &PlatformState, id: &str) -> bool {
-    matches!(plat.vm_states.get(id), None | Some(VmLifecycle::Hibernated))
 }
 
 /// Remove everything a deleted project has on this host.
@@ -158,6 +202,10 @@ pub(crate) async fn drop_dedicated_db(
     })
     .await
 }
+
+#[cfg(test)]
+#[path = "wake_tests.rs"]
+mod wakes;
 
 #[cfg(test)]
 #[path = "vm_ops_tests.rs"]

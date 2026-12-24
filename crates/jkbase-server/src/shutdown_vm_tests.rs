@@ -1,7 +1,7 @@
 //! The shutdown's hibernation of VMs that another operation has.
 
 use super::*;
-use crate::vm_test_host::{Host, SOON};
+use crate::vm_test_host::{ATTACH, Host, SOON};
 use tokio::time::Instant;
 
 const A: &str = "vmops-a";
@@ -56,4 +56,23 @@ async fn a_vm_that_becomes_free_is_looked_at_again() {
         assert_eq!(h.plat().await.vms.contains_key(A), !still_runs);
         assert_eq!(h.has_snapshot(A).await, still_runs);
     }
+}
+
+/// A VM that a visitor wakes at the SIGTERM is hibernated once it is up, not killed with the server.
+#[tokio::test]
+async fn a_vm_that_is_waking_is_hibernated_too() {
+    let (h, id) = (Host::new(), "wake-stop");
+    let (_guest, disk) = h.sleeping(id, &[ATTACH]).await;
+    let woken = tokio::spawn(h.wake(id));
+    while !disk.attaching.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (outcome, ()) = tokio::join!(pass(&h, Instant::now()), async {
+        tokio::time::sleep(SOON).await;
+        disk.go.add_permits(1000);
+    });
+    woken.await.unwrap().unwrap();
+    assert!(outcome.left_running.is_empty() && outcome.unsettled == 0);
+    h.assert_settled(id).await;
+    assert!(h.has_snapshot(id).await);
 }

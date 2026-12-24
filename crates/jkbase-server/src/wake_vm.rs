@@ -1,148 +1,111 @@
-//! The body of a wake, run by the task that won the single-flight election in [`crate::wake`]:
-//! restore the VM from its snapshot when that is viable, else cold-boot it, then commit it to
-//! Running.
+//! The body of a wake, run under the VM's lock in a task of its own ([`crate::vm_ops::wake`]): restore
+//! the VM from its snapshot when that is viable, else cold-boot it, then commit it to Running.
 
-use crate::agent_client::{resync_clock_agent, wait_for_agent};
+use crate::agent_client::{agent_alive, resync_clock_agent, wait_for_agent};
 use crate::boot::Planes;
-use crate::boot_reconcile::project_can_wake;
 use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk};
-use crate::db_vm::wait_for_db_vm_running;
-use crate::log_shipper::LogShipper;
-use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
+use crate::platform::{RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::project_facts::{
     check_project_has_database, check_project_has_volumes, project_is_dedicated,
 };
 use crate::snapshot_single_use::{snapshots_root, take_restore_plan};
 use crate::tap::setup_tap;
-use crate::vm_ops::{deploy_for_wake, look_for_wake};
-use crate::vm_runtime::{register_active_routes, write_handoff_record};
-use crate::wake::{WAKE_BACKOFF, WakingGuard, wait_for_route};
+use crate::teardown::force_stop_and_cleanup;
+use crate::vm_lock::VmGuard;
+use crate::vm_ops::deploy_locked;
+use crate::vm_retire::{clear_leftover, take_handle};
+use crate::vm_runtime::{reap_firecracker, register_active_routes, started, write_handoff_record};
 use crate::wake_commit::{abort_wake, persist_active, still_this_incarnation};
 use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
+use jkbase_control::api::DeployCommit;
+use jkbase_control::store::VmAllocation;
 use jkbase_orch::vm::{VmConfig, VmInstance};
-use jkbase_proxy::DomainMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::Mutex;
 use tracing::info;
 
-pub(crate) async fn wake_project_inner(
-    project_id: &str,
-    platform: Arc<Mutex<PlatformState>>,
-    routing: jkbase_proxy::RoutingTable,
-    domain_map: DomainMap,
-    shipper: Arc<LogShipper>,
+/// Boot the VM `vm` is the lock of, which its caller saw asleep. The lock is held to the end, by when the
+/// VM has its re-adoption record and its routes, or its Firecracker is dead.
+///
+/// `generation` is the project's incarnation the wake serves: the commit proceeds only if the base
+/// project is still this one, so a delete (+ re-register, possibly by another tenant) at ANY point
+/// aborts the wake rather than handing the old incarnation's VM to the new row.
+pub(crate) async fn boot_vm(
+    vm: &VmGuard,
+    planes: &Planes,
+    generation: Option<String>,
 ) -> Result<String> {
-    // `turn` is held until this wake is `Waking`, or by the deploy it needs.
-    let (mut plat, turn) = look_for_wake(&platform, project_id).await?;
-
-    // Throttle a project that just failed to wake: fast-fail (the proxy retries) within
-    // WAKE_BACKOFF, so continuous traffic at a broken/doomed project can't spin unbounded full
-    // boot attempts — each of which bumps the data-disk lease epoch and spawns Firecracker(s).
-    if let Some(t) = plat.wake_failures.get(project_id)
-        && t.elapsed() < WAKE_BACKOFF
-    {
-        drop(plat);
-        anyhow::bail!("project {project_id} recently failed to wake; retry shortly");
+    let project_id = vm.id();
+    if let Some(ip) = already_up(vm, planes).await {
+        return Ok(ip);
     }
+    clear_leftover(&planes.platform, vm).await;
 
-    match plat.vm_states.get(project_id) {
-        Some(VmLifecycle::Hibernated) => {
+    let alloc = {
+        let mut plat = planes.platform.lock().await;
+        if plat.closing {
+            anyhow::bail!("the server is shutting down");
+        }
+        let alloc = plat.store.get_vm_allocation(project_id)?;
+        if alloc.is_some() {
             plat.vm_states
                 .insert(project_id.to_string(), VmLifecycle::Waking);
         }
-        Some(VmLifecycle::Waking) => {
-            drop(plat);
-            // A DB VM is never proxy-routed (§ security: a routing-table entry would expose it via a
-            // `foo.db.jkbase.app` Host), so a concurrent waiter waits on its lifecycle and resolves
-            // its IP from the allocation, not the routing table. An app VM waits for its route.
-            if vm_identity::split_vm_id(project_id).1 == vm_identity::VmRole::Db {
-                return wait_for_db_vm_running(project_id, &platform).await;
-            }
-            return wait_for_route(project_id, &platform, &routing).await;
-        }
-        Some(VmLifecycle::Running) => {
-            if vm_identity::split_vm_id(project_id).1 == vm_identity::VmRole::Db {
-                // Not in the routing table by design; the allocation is the DB VM's stable address.
-                if let Ok(Some(a)) = plat.store.get_vm_allocation(project_id) {
-                    return Ok(a.ip);
-                }
-                anyhow::bail!("DB VM {project_id} running but has no allocation");
-            }
-            let table = routing.read().await;
-            if let Some(ip) = table.get(project_id) {
-                return Ok(ip.clone());
-            }
-            anyhow::bail!("VM running but not in routing table");
-        }
-        Some(VmLifecycle::Hibernating) => {
-            // Wait for hibernation to complete, then wake
-            drop(plat);
-            for _ in 0..100 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let p = platform.lock().await;
-                if p.vm_states.get(project_id) == Some(&VmLifecycle::Hibernated) {
-                    drop(p);
-                    return Box::pin(wake_project_inner(
-                        project_id,
-                        platform.clone(),
-                        routing,
-                        domain_map,
-                        shipper,
-                    ))
-                    .await;
-                }
-            }
-            anyhow::bail!("timed out waiting for {project_id} to finish hibernating");
-        }
-        None => {
-            // No lifecycle state — cold boot
-            plat.vm_states
-                .insert(project_id.to_string(), VmLifecycle::Waking);
-        }
-    }
-
-    // We are now the elected wake driver in `Waking`. This guard resets that state on ANY exit
-    // that doesn't reach `Running` — including a client-disconnect cancellation that DROPS this
-    // future mid-boot, and every early `?` below — so the project can never get stuck `Waking`
-    // (the nlnwt brick). The success path `commit()`s it.
-    let waking_guard = WakingGuard::new(platform.clone(), project_id.to_string());
-
-    let alloc = match plat.store.get_vm_allocation(project_id)? {
-        Some(a) => a,
-        None => {
-            // No allocation — need full cold boot via a deploy (which drives its own
-            // lifecycle); drop our Waking driver state and disarm the guard so it no-ops.
-            plat.vm_states.remove(project_id);
-            // A visitor may have queued behind the delete that took it all away.
-            let can_wake = project_can_wake(&plat.data_dir, &plat.store, project_id);
-            drop(plat);
-            waking_guard.commit();
-            // Only its project's deploy boots a DB VM anew, and whoever holds a `.db` lock never
-            // asks for the app's.
-            let is_db = vm_identity::split_vm_id(project_id).1 == vm_identity::VmRole::Db;
-            let Some(vm) = turn.filter(|_| can_wake && !is_db) else {
-                anyhow::bail!("{project_id} isn't deployed on this host; redeploy it");
-            };
-            info!(project = %project_id, "no allocation, cold booting");
-            let planes = Planes {
-                platform,
-                routing: routing.clone(),
-                domains: domain_map,
-                shipper,
-            };
-            deploy_for_wake(planes, vm).await?;
-            let table = routing.read().await;
-            return table
-                .get(project_id)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("cold boot completed but no route"));
-        }
+        alloc
     };
+    let Some(alloc) = alloc else {
+        info!(project = %project_id, "no allocation, cold booting");
+        // Boots the version already served: not an activation, so no commit to observe.
+        deploy_locked(vm, planes, DeployCommit::unobserved()).await?;
+        let table = planes.routing.read().await;
+        let ip = table.get(project_id).cloned();
+        return ip.context("cold boot completed but no route");
+    };
+    let booted = restore_or_boot(vm, planes, alloc, generation).await;
+    if booted.is_err() {
+        let mut plat = planes.platform.lock().await;
+        plat.vm_states.remove(project_id);
+        plat.vm_rootfs_hashes.remove(project_id);
+    }
+    booted
+}
 
-    drop(turn);
+/// A VM that runs without a route: its deploy gave up waiting for its agent. Routed if the agent answers
+/// by now, ended if not.
+async fn already_up(vm: &VmGuard, planes: &Planes) -> Option<String> {
+    let id = vm.id();
+    let (alloc, domains) = {
+        let plat = planes.platform.lock().await;
+        if plat.vm_states.get(id) != Some(&VmLifecycle::Running) || !plat.vms.contains_key(id) {
+            return None;
+        }
+        let domains = plat.store.list_active_domains_for_project(id);
+        (plat.store.get_vm_allocation(id), domains)
+    };
+    if let Ok(Some(alloc)) = alloc
+        && agent_alive(&alloc.ip).await
+    {
+        if vm_identity::split_vm_id(id).1 == vm_identity::VmRole::App {
+            let (routing, map) = (&planes.routing, &planes.domains);
+            register_active_routes(routing, map, &domains.unwrap_or_default(), id, &alloc.ip).await;
+        }
+        return Some(alloc.ip);
+    }
+    tracing::warn!(project = %id, "running, but its agent never answered; booting it anew");
+    let handle = take_handle(&mut *planes.platform.lock().await, vm);
+    force_stop_and_cleanup(vm, &planes.platform, handle).await;
+    None
+}
+
+async fn restore_or_boot(
+    vm: &VmGuard,
+    planes: &Planes,
+    alloc: VmAllocation,
+    wake_generation: Option<String>,
+) -> Result<String> {
+    let project_id = vm.id();
+    let platform = &planes.platform;
+    let plat = platform.lock().await;
 
     // The metadata image already exists from deploy (with `_layers.json` baked in);
     // wake reuses it as-is — no rebuild.
@@ -162,10 +125,6 @@ pub(crate) async fn wake_project_inner(
         .ok()
         .flatten()
         .and_then(|p| p.current_version);
-    // The incarnation this wake serves: the commit below proceeds only if the base project is
-    // still this one, so a delete (+ re-register, possibly by another tenant) at ANY point during
-    // the wake aborts it rather than handing the old incarnation's VM to the new row.
-    let wake_generation = plat.store.project_generation(base_pid)?;
     let current_rootfs_hash = plat.base_rootfs_hash.clone();
     let cas_dir = plat.data_dir.join("base-rootfs");
     let snapshot_root = snapshots_root(&plat.data_dir, project_id);
@@ -246,8 +205,7 @@ pub(crate) async fn wake_project_inner(
 
     // CONSUME the snapshot record — the last step before anything boots over the data disk,
     // restore and cold boot alike (see [`crate::snapshot_single_use`]). From here on no record
-    // exists, so no later exit of this wake — an abort, a panic, this future being dropped by a
-    // client disconnect or the L4 wake timeout, a host crash — can leave a snapshot that a later
+    // exists, so no later exit of this wake — an abort, a panic, a host crash — can leave a snapshot that a later
     // wake would resume onto the disk this guest is about to write. Consuming it this late (after
     // the TAP and fence, which can fail before any guest runs) keeps it for the retry on those.
     //
@@ -273,11 +231,6 @@ pub(crate) async fn wake_project_inner(
             if let Some(g) = disk_guard {
                 g.release().await;
             }
-            platform
-                .lock()
-                .await
-                .wake_failures
-                .insert(project_id.to_string(), std::time::Instant::now());
             return Err(e.context(format!("consume snapshot record of {project_id}")));
         }
     };
@@ -299,7 +252,8 @@ pub(crate) async fn wake_project_inner(
             current_hash: &str,
             outcome: &'static str,
         ) -> Result<(VmInstance, String, &'static str)> {
-            let mut vm = VmInstance::start(project_id, config, runtime_dir).await?;
+            let start = VmInstance::start(project_id, config, runtime_dir);
+            let mut vm = started(project_id, start).await?;
             // Synchronous-to-death on agent-wait failure, mirroring the restore arm's
             // `restored.stop().await`: a bare `?` here would drop `vm` (SIGKILL via Drop, NOT
             // awaited), so the caller's `disk_guard.release()` could `losetup -d` the data disk
@@ -317,14 +271,14 @@ pub(crate) async fn wake_project_inner(
             let snap_path = PathBuf::from(&consumed.meta().snapshot_path);
             let mem_path = PathBuf::from(&consumed.meta().mem_file_path);
             info!(project = %project_id, "restoring from snapshot");
-            let restored = VmInstance::restore_from_snapshot(
+            let restore = VmInstance::restore_from_snapshot(
                 project_id,
                 &config,
                 &runtime_dir,
                 &snap_path,
                 &mem_path,
-            )
-            .await;
+            );
+            let restored = started(project_id, restore).await;
             // Loaded (Firecracker maps the mem file; unlinking it under the mapping is safe) or
             // failed: either way the consumed files are inert now.
             consumed.remove_files().await;
@@ -356,11 +310,12 @@ pub(crate) async fn wake_project_inner(
                 },
                 Err(e) => {
                     tracing::warn!(project = %project_id, error = %e, "snapshot restore failed, cold booting");
-                    // `restore_from_snapshot` reaped its Firecracker (SIGKILL + waitpid) before
-                    // returning Err, even if it had resumed the guest, so the cold boot can't
-                    // overlap it on the fenced disk. Clean up its socket by EXACT path — never a
+                    // Its Firecracker may have resumed the guest: it must be dead before the cold boot
+                    // reopens the fenced disk, or the wake fails. Clean up its socket by EXACT path — never a
                     // `pkill -f firecracker.*{id}` substring (which could reap a project whose id
                     // contains this one).
+                    let dead = reap_firecracker(project_id).await;
+                    dead.map_err(|e| anyhow::anyhow!("before a cold boot: {e}"))?;
                     let failed_sock = runtime_dir.join(project_id).join("firecracker.sock");
                     if failed_sock.exists() {
                         let _ = tokio::fs::remove_file(&failed_sock).await;
@@ -401,20 +356,17 @@ pub(crate) async fn wake_project_inner(
         Ok((vm, ran_hash, outcome))
     }
     .await;
-    let (vm, ran_hash, outcome) = match boot {
+    let (fc, ran_hash, outcome) = match boot {
         Ok(t) => t,
         Err(e) => {
-            // Release the fenced disk AWAITED, THEN record the failure. Ordering matters: the
-            // disk is fully released before the next request can re-fence, so the retry doesn't
-            // hit a transient LeaseHeld/RwoUnsafe. `waking_guard` (dropped on return) resets the
-            // `Waking` state so the project isn't bricked.
+            // A `stop` that failed left it alive. Its disk is let go of all the same: attaching
+            // refuses one that is still in use.
+            if let Err(alive) = reap_firecracker(project_id).await {
+                tracing::error!(project = %project_id, error = %alive, "wake failed, and its VM won't die");
+            }
             if let Some(g) = disk_guard {
                 g.release().await;
             }
-            let mut p = platform.lock().await;
-            p.wake_failures
-                .insert(project_id.to_string(), std::time::Instant::now());
-            drop(p);
             return Err(e);
         }
     };
@@ -422,22 +374,21 @@ pub(crate) async fn wake_project_inner(
     let mut plat = platform.lock().await;
 
     // Re-validate the project is still the incarnation this wake started for before committing
-    // the VM. handle_teardown waits out our `Waking` state, so a delete can't race the body above
-    // — but a delete that landed BEFORE we set Waking would leave us booting a ghost, and a
-    // re-register of the slug must not inherit this wake's VM. If so, abort (see [`abort_wake`]).
+    // the VM. A delete tears down under the VM's lock, but its row goes before that: don't boot a
+    // ghost, and a re-register of the slug must not inherit this wake's VM (see [`abort_wake`]).
     //
     // Look up the BASE project: a dedicated DB VM (`{id}.db`) has no project row of its own, so
     // checking the rendered id aborted EVERY DB-VM wake as "deleted" — a hibernated DB VM could
     // never come back short of a redeploy, and each attempt was a full unthrottled FC boot.
     if !still_this_incarnation(&plat.store, base_pid, wake_generation.as_deref()) {
-        abort_wake(plat, project_id, vm, disk_guard, &runtime_dir).await;
+        abort_wake(plat, project_id, fc, disk_guard, &runtime_dir).await;
         anyhow::bail!("project {project_id} was deleted or replaced during wake; aborting");
     }
 
     // Record Firecracker's PID as the data-disk writer (FATAL — see the deploy commit) and
     // capture the fence facts for the handoff. The guard stays ARMED until the VM is committed
     // below, so every abort before then releases the disk awaited.
-    let fc_pid = vm.pid();
+    let fc_pid = fc.pid();
     let mut writer_pid_err = None;
     let (loop_dev, lease_epoch) = if let Some(guard) = &disk_guard {
         if let Some(pid) = fc_pid {
@@ -452,7 +403,7 @@ pub(crate) async fn wake_project_inner(
         (None, None)
     };
     if let Some(e) = writer_pid_err {
-        abort_wake(plat, project_id, vm, disk_guard, &runtime_dir).await;
+        abort_wake(plat, project_id, fc, disk_guard, &runtime_dir).await;
         return Err(anyhow::anyhow!("commit set_writer_pid {project_id}: {e}"));
     }
 
@@ -461,7 +412,7 @@ pub(crate) async fn wake_project_inner(
     // during the wake, so the VM must not run; a store failure aborts too, rather than leaving a
     // VM marked Running whose wake reported an error.
     if let Err(e) = persist_active(&plat.store, project_id, wake_generation) {
-        abort_wake(plat, project_id, vm, disk_guard, &runtime_dir).await;
+        abort_wake(plat, project_id, fc, disk_guard, &runtime_dir).await;
         if jkbase_control::store::is_project_write_conflict(&e) {
             anyhow::bail!("{e} during wake; aborting");
         }
@@ -474,7 +425,7 @@ pub(crate) async fn wake_project_inner(
         plat.disk_tokens
             .insert(project_id.to_string(), guard.disarm());
     }
-    plat.vms.insert(project_id.to_string(), vm);
+    plat.vms.insert(project_id.to_string(), fc);
     plat.vm_states
         .insert(project_id.to_string(), VmLifecycle::Running);
     plat.vm_incarnations.commit(project_id);
@@ -484,8 +435,8 @@ pub(crate) async fn wake_project_inner(
         .insert(project_id.to_string(), ran_hash.clone());
     plat.wake_failures.remove(project_id);
     drop(plat);
-    waking_guard.commit();
 
+    // Both before the lock goes: a hibernation right after it takes them away again.
     // Persist the re-adoption record (mirrors the deploy commit; removed on every teardown).
     write_handoff_record(
         &runtime_dir,
@@ -503,8 +454,8 @@ pub(crate) async fn wake_project_inner(
     // below. App VMs register their fast-path route + domains as before.
     if vm_identity::split_vm_id(project_id).1 != vm_identity::VmRole::Db {
         register_active_routes(
-            &routing,
-            &domain_map,
+            &planes.routing,
+            &planes.domains,
             &active_domains,
             project_id,
             &alloc.ip,

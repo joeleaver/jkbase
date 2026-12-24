@@ -15,9 +15,8 @@ use crate::project_facts::{
 };
 use crate::tap::setup_tap;
 use crate::vm_lock::VmGuard;
-use crate::vm_ops::DEPLOY_WAIT;
-use crate::vm_retire::{release_hold, settled, take_handle};
-use crate::vm_runtime::{register_active_routes, write_handoff_record};
+use crate::vm_retire::{clear_leftover, release_hold, take_handle};
+use crate::vm_runtime::{register_active_routes, started, write_handoff_record};
 use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
 use jkbase_orch::vm::{VmConfig, VmInstance};
@@ -44,14 +43,8 @@ pub(crate) async fn handle_deploy(
     commit: jkbase_control::api::DeployCommit,
 ) -> Result<()> {
     let project_id = vm_guard.id();
-    // Releasing + re-fencing the disk under a wake would fail with LeaseHeld. Refused, not failed,
-    // when one outlasts the wait: nothing is touched yet, and the old VM serves the old `live`.
-    let Some(mut plat) = settled(&platform, vm_guard, DEPLOY_WAIT).await else {
-        return Err(jkbase_control::api::DeployRefused(format!(
-            "project {project_id} busy (a wake still in flight after ~80s); retry deploy"
-        ))
-        .into());
-    };
+    clear_leftover(&platform, vm_guard).await;
+    let mut plat = platform.lock().await;
 
     // The refusals the control plane already ran against this tree before swapping `live` to it
     // (`deploy_precheck_callback`), re-checked here under the platform lock as the last line
@@ -410,7 +403,12 @@ pub(crate) async fn handle_deploy(
     // If start fails, release the fenced disk + lease AWAITED (not via the Drop
     // backstop) so an immediate re-deploy/re-wake can't race a fire-and-forget cleanup
     // and fail transiently with LeaseHeld/RwoUnsafe.
-    let mut vm = match VmInstance::start(project_id, &config, &runtime_dir).await {
+    let mut vm = match started(
+        project_id,
+        VmInstance::start(project_id, &config, &runtime_dir),
+    )
+    .await
+    {
         Ok(vm) => vm,
         Err(e) => {
             if let Some(g) = disk_guard {

@@ -130,8 +130,7 @@ pub(crate) async fn shutdown_signal(
 
     // Normal shutdown: the VMs hibernate, so no agent survives to resume against. Drop any
     // hand-off rather than leaving the client 5-tuples of every live session on disk. (A VM the
-    // pass runs out of time for, or one a request wakes during it, is re-adopted without its L4
-    // flow identities: it keeps serving, at the cost of tuple continuity.)
+    // pass runs out of time for is re-adopted without its L4 flow identities: it keeps serving, at the cost of tuple continuity.)
     l4_runtime::handover::discard(&data_dir);
     // Kill the build VMs running at the SIGTERM first: their memory + I/O go to the snapshots, and
     // the out-of-time exit below skips the jailer's kill_on_drop, which otherwise ends them on a
@@ -154,8 +153,7 @@ pub(crate) async fn shutdown_signal(
 
     if outcome.left_running.is_empty() && outcome.unsettled == 0 {
         // Return: axum drains the api and `main` returns, running the destructors (build VMs die
-        // with their tasks). A VM a request woke during the pass dies with them, unsnapshotted, as
-        // before this pass was bounded.
+        // with their tasks).
         info!(vms = n, "all VMs hibernated, shutdown complete");
         return;
     }
@@ -164,7 +162,7 @@ pub(crate) async fn shutdown_signal(
     // an upgrade; a host going down takes them with it, as systemd's SIGKILL would have. A hibernation
     // still in flight has already dropped its hand-off record (hibernate.rs R4), so the next start
     // reaps its paused FC and it cold-boots: no snapshot meta was published, so nothing
-    // half-written is ever restored. A deploy or delete that has a VM ends as in a crash
+    // half-written is ever restored. A wake, deploy or delete that has a VM ends as in a crash
     // ([`crate::vm_ops`]). Exit WITHOUT destructors: returning would drop PlatformState, and
     // VmInstance's kill_on_drop would SIGKILL the very VMs left for re-adoption.
     tracing::warn!(
@@ -183,10 +181,13 @@ async fn hibernation_pass(
     sigterm_at: tokio::time::Instant,
 ) -> (usize, ShutdownOutcome) {
     let running_projects: Vec<String> = {
-        let plat = platform.lock().await;
+        let mut plat = platform.lock().await;
+        // A visitor queued behind a hibernation would wake the VM again, on the snapshot just written.
+        plat.closing = true;
+        // Those a wake has at work are waited for like any that is busy, then hibernated.
         plat.vm_states
             .iter()
-            .filter(|(_, state)| **state == VmLifecycle::Running)
+            .filter(|(_, s)| matches!(s, VmLifecycle::Running | VmLifecycle::Waking))
             .map(|(id, _)| id.clone())
             .collect()
     };

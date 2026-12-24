@@ -121,22 +121,6 @@ async fn a_fenced_vm_that_will_not_die_holds_up_no_other() {
     assert_fenced(&h, A).await;
 }
 
-/// A wake doesn't hold the lock: nothing is cleaned up under it.
-#[tokio::test]
-async fn a_waking_vm_is_not_cleaned_up_under_its_wake() {
-    let h = Host::new();
-    let _child = h.run_vm(A).await;
-    h.plat()
-        .await
-        .vm_states
-        .insert(A.into(), VmLifecycle::Waking);
-    let (mut fence, _lease) = fence_of(&h).await;
-    fence.tick().await;
-    let plat = h.plat().await;
-    assert_eq!(plat.vm_states.get(A), Some(&VmLifecycle::Waking));
-    assert!(plat.disk_tokens.contains_key(A));
-}
-
 #[test]
 fn self_fence_guard_only_fences_the_exact_lost_token() {
     // The split-brain safety guard (HA P2): fence ONLY the holder of the precise

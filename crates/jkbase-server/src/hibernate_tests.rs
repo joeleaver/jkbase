@@ -4,6 +4,7 @@ use super::*;
 use crate::self_fence::{Fenced, self_fence_project};
 use crate::vm_test_host::{Host, SOON};
 use jkbase_control::api::DbDropOutcome;
+use jkbase_proxy::WakeError;
 use std::time::Instant;
 use tokio::task::JoinHandle;
 
@@ -119,6 +120,7 @@ async fn a_visitor_waits_for_the_hibernation() {
     let h = Host::new();
     let _reaper = h.run_vm(A).await.dies_when_killed();
     let guest = h.guest(A, &[SNAPSHOT]).await;
+    std::fs::create_dir_all(h.live(A)).unwrap();
     let asleep = h.hibernating(A).await;
     let (woken, ()) = tokio::join!(h.wake(A), async {
         tokio::time::sleep(SOON).await;
@@ -128,14 +130,13 @@ async fn a_visitor_waits_for_the_hibernation() {
         drop(plat);
         guest.let_go();
     });
-    let e = woken.unwrap_err().to_string();
-    assert!(e.contains("recently failed"), "{e}");
+    assert!(matches!(woken, Err(WakeError::RateLimited(_))), "{woken:?}");
     assert!(asleep.await.unwrap());
     h.assert_settled(A).await;
     assert!(h.has_snapshot(A).await);
 }
 
-/// A wake at work doesn't hold the lock, and what sleeps already keeps its snapshot.
+/// What sleeps already keeps its snapshot, and what a wake left halfway is the next wake's to clear.
 #[tokio::test]
 async fn only_a_running_vm_is_hibernated() {
     let h = Host::new();
@@ -201,4 +202,20 @@ async fn a_stuck_guest_does_not_stall_another_project() {
         assert!(asleep.await.unwrap());
         h.assert_settled(A).await;
     }
+}
+
+/// The guest is asked to write its pages to the disk. One that never answers, to that and to the log
+/// fetch, costs the bound once.
+#[tokio::test]
+async fn a_guest_that_does_not_answer_the_sync_still_hibernates() {
+    let h = Host::new();
+    let _reaper = h.run_vm(A).await.dies_when_killed();
+    let guest = h.guest(A, &["/_jkbase/sync", "/_jkbase/logs"]).await;
+    let began = Instant::now();
+    let asleep = h.hibernating(A).await;
+    assert!(asleep.await.unwrap());
+    assert!(began.elapsed() < LAST_WORDS + Duration::from_secs(2));
+    assert!(guest.was_asked("/_jkbase/sync") && guest.was_asked("/_jkbase/logs"));
+    h.assert_settled(A).await;
+    assert!(h.has_snapshot(A).await);
 }

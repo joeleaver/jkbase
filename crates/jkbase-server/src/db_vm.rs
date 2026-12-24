@@ -1,19 +1,17 @@
-//! The dedicated managed-DB VM (`{project_id}.db`, P2): booting or replacing it on deploy, and
-//! waiting for it to come up.
+//! The dedicated managed-DB VM (`{project_id}.db`, P2): booting or replacing it on deploy.
 
 use crate::agent_client::wait_for_agent;
 use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk};
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::tap::setup_tap;
 use crate::vm_ops::{DEPLOY_WAIT, vm_locks};
-use crate::vm_retire::{release_hold, settled, take_handle};
-use crate::vm_runtime::write_handoff_record;
+use crate::vm_retire::{clear_leftover, release_hold, take_handle};
+use crate::vm_runtime::{started, write_handoff_record};
 use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
 use jkbase_orch::vm::{VmConfig, VmInstance};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::info;
 
@@ -40,9 +38,9 @@ pub(crate) async fn boot_db_vm(
 
     // Supersede a prior DB VM (redeploy), as the app's deploy does: its stale snapshot, the VM, its
     // hold on the disk.
+    clear_leftover(platform, &db_guard).await;
     let old = {
-        let plat = settled(platform, &db_guard, DEPLOY_WAIT).await;
-        let mut plat = plat.ok_or_else(busy)?;
+        let mut plat = platform.lock().await;
         let snapshot_dir = plat.data_dir.join("snapshots").join(&db_id);
         let _ = std::fs::remove_dir_all(&snapshot_dir);
         let _ = plat.store.remove_snapshot_meta(&db_id);
@@ -151,7 +149,7 @@ pub(crate) async fn boot_db_vm(
     };
     // On start failure, release the fenced disk AWAITED (not via the Drop backstop) so an immediate
     // redeploy/re-wake can't race a fire-and-forget cleanup into a transient LeaseHeld/RwoUnsafe.
-    let mut vm = match VmInstance::start(&db_id, &config, &runtime_dir).await {
+    let mut vm = match started(&db_id, VmInstance::start(&db_id, &config, &runtime_dir)).await {
         Ok(vm) => vm,
         Err(e) => {
             disk_guard.release().await;
@@ -211,33 +209,4 @@ pub(crate) async fn boot_db_vm(
     wait_for_agent(&alloc.ip).await?;
     info!(project = %project_id, db_vm = %db_id, ip = %alloc.ip, "DB VM ready");
     Ok(())
-}
-
-/// The DB-VM analogue of [`wait_for_route`]: a non-driver DB-reach request waits for the elected
-/// wake driver to bring the DB VM to `Running`, then resolves its IP from the allocation (the DB VM
-/// is never in the routing table — see the `wake_project_inner` commit). Fast-fails the moment the
-/// driver leaves `Waking`/`Running` without success, so the reach caller retries promptly.
-pub(crate) async fn wait_for_db_vm_running(
-    project_id: &str,
-    platform: &Arc<Mutex<PlatformState>>,
-) -> Result<String> {
-    for _ in 0..150 {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let p = platform.lock().await;
-        match p.vm_states.get(project_id) {
-            Some(VmLifecycle::Running) => {
-                if let Ok(Some(a)) = p.store.get_vm_allocation(project_id) {
-                    return Ok(a.ip);
-                }
-                drop(p);
-                anyhow::bail!("DB VM {project_id} running but has no allocation");
-            }
-            Some(VmLifecycle::Waking) => {}
-            _ => {
-                drop(p);
-                anyhow::bail!("wake of DB VM {project_id} did not complete; retry");
-            }
-        }
-    }
-    anyhow::bail!("timed out waiting for DB VM {project_id} to wake");
 }

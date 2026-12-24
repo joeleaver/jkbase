@@ -17,7 +17,7 @@
 //! - a hibernate never writes into the mem file a restored guest may still have mapped (Firecracker
 //!   maps it MAP_PRIVATE; unlinking it under the mapping is safe, rewriting it in place is not).
 //!
-//! Files a dropped wake never got to remove are collected by the next successful hibernate
+//! Files a wake cut short never got to remove are collected by the next successful hibernate
 //! ([`publish_snapshot`]), which removes everything under `snapshots/<id>` except its own new
 //! directory. Snapshots written by older binaries in the legacy in-place layout are retired once
 //! at boot ([`drop_legacy_snapshot_records`]): those binaries kept the record while the restored

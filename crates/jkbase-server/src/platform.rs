@@ -124,6 +124,9 @@ pub(crate) struct PlatformState {
     /// The Firecrackers whose handle the holder of the VM's lock has taken out of `vms`, until it
     /// lets go of the disk: a self-fence kills them without the handle ([`crate::vm_retire`]).
     pub(crate) fc_stopping: HashMap<String, FcProcess>,
+    /// The server is stopping: no VM is woken any more, as it would only die with the server, and its
+    /// snapshot with it.
+    pub(crate) closing: bool,
     pub(crate) store: Store,
     pub(crate) firecracker_bin: PathBuf,
     pub(crate) kernel_path: PathBuf,
@@ -183,6 +186,7 @@ impl PlatformState {
             vm_incarnations: Incarnations::default(),
             vm_locks: VmLocks::default(),
             fc_stopping: HashMap::new(),
+            closing: false,
             vm_rootfs_hashes: HashMap::new(),
             wake_failures: HashMap::new(),
             store,

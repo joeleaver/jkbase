@@ -6,6 +6,11 @@ use anyhow::{Context, Result};
 use tracing::info;
 
 pub(crate) async fn setup_tap(tap_name: &str) -> Result<()> {
+    // A test's VM has none, as that takes root.
+    #[cfg(test)]
+    if tap_name == crate::vm_test_host::NO_TAP {
+        return Ok(());
+    }
     let exists = tokio::process::Command::new("ip")
         .args(["link", "show", tap_name])
         .stdout(std::process::Stdio::null())

@@ -58,7 +58,7 @@ pub(crate) async fn hibernate_project(
     let mut plat = platform.lock().await;
 
     // The caller may have waited for the VM's lock: another hibernation, a deploy that failed or a
-    // delete may have come first, and a wake that boots doesn't hold it.
+    // delete may have come first.
     if plat.vm_states.get(project_id) != Some(&VmLifecycle::Running) {
         return;
     }
@@ -234,7 +234,7 @@ mod tests {
     use crate::rootfs_cas;
     use crate::tap::teardown_tap;
     use crate::vm_runtime::reap_firecracker;
-    use crate::wake_vm::wake_project_inner;
+    use crate::wake::wake_project;
     use jkbase_common::config::PlatformEgress;
     use jkbase_control::logstore::LogStore;
     use jkbase_control::store::{ProjectState, Store};
@@ -358,6 +358,7 @@ mod tests {
             vm_incarnations: Incarnations::default(),
             vm_locks: Default::default(),
             fc_stopping: HashMap::new(),
+            closing: false,
             vm_rootfs_hashes: HashMap::new(),
             wake_failures: HashMap::new(),
             store,
@@ -468,7 +469,7 @@ mod tests {
             }
 
             // Then the DB VM must still hibernate + WAKE normally (the reach plane's path): a
-            // settled hibernate leaves a snapshot, and `wake_project_inner` on the `.db` id brings
+            // settled hibernate leaves a snapshot, and `wake_project` on the `.db` id brings
             // it back Running — on main this aborted every DB-VM wake as "deleted".
             if !hibernate_if_free(&db_id, &platform, &routing, &shipper, None, None).await {
                 return Err("final hibernate: busy".into());
@@ -483,7 +484,7 @@ mod tests {
                 }
             }
             for wake in 1..=2 {
-                let ip = wake_project_inner(
+                let ip = wake_project(
                     &db_id,
                     platform.clone(),
                     routing.clone(),
@@ -491,7 +492,7 @@ mod tests {
                     shipper.clone(),
                 )
                 .await
-                .map_err(|e| format!("DB VM wake {wake}: {e:#}"))?;
+                .map_err(|e| format!("DB VM wake {wake}: {e:?}"))?;
                 let plat = platform.lock().await;
                 let state = plat.vm_states.get(&db_id).copied();
                 let has_vm = plat.vms.contains_key(&db_id);

@@ -4,33 +4,33 @@
 use crate::data_disk::release_data_disk;
 use crate::handoff;
 use crate::platform::{PlatformState, VmLifecycle};
+use crate::teardown::force_stop_and_cleanup;
 use crate::vm_lock::VmGuard;
 use jkbase_orch::vm::VmInstance;
 use jkbase_substrate::{DataDiskProvider, FenceToken, Lease};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::Mutex;
 
-/// The platform lock once no wake of the VM is in flight, or `None` after `wait`. A wake doesn't hold
-/// the VM's lock while it boots, and works on the disk and the allocation without the platform lock.
-/// (`Hibernating` under the VM's lock is what a hibernation that panicked left: nobody is at work.)
-pub(crate) async fn settled<'a>(
-    platform: &'a Mutex<PlatformState>,
-    vm: &VmGuard,
-    wait: Duration,
-) -> Option<MutexGuard<'a, PlatformState>> {
-    let asked = tokio::time::Instant::now();
-    loop {
-        let plat = platform.lock().await;
-        if plat.vm_states.get(vm.id()) != Some(&VmLifecycle::Waking) {
-            return Some(plat);
+/// End what an operation that panicked left of the VM: nobody else has it while its lock is held. A VM
+/// that runs, or sleeps holding nothing, is left alone.
+pub(crate) async fn clear_leftover(platform: &Mutex<PlatformState>, vm: &VmGuard) {
+    let id = vm.id();
+    let handle = {
+        let mut plat = platform.lock().await;
+        let whole = match plat.vm_states.get(id) {
+            Some(VmLifecycle::Running) => plat.vms.contains_key(id),
+            Some(VmLifecycle::Waking | VmLifecycle::Hibernating) => false,
+            None | Some(VmLifecycle::Hibernated) => {
+                !plat.vms.contains_key(id) && !plat.disk_tokens.contains_key(id)
+            }
+        };
+        if whole {
+            return;
         }
-        drop(plat);
-        if asked.elapsed() >= wait {
-            return None;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+        take_handle(&mut plat, vm)
+    };
+    tracing::error!(project = %id, "an operation on the VM ended halfway; clearing what it left");
+    force_stop_and_cleanup(vm, platform, handle).await;
 }
 
 /// Take the VM's handle, for the holder of its lock to stop. The disk token stays until the VM is

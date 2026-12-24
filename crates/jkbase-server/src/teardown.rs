@@ -7,7 +7,7 @@ use crate::platform::{PlatformState, VmLifecycle, unix_now};
 use crate::tap::teardown_tap;
 use crate::vm_lock::VmGuard;
 use crate::vm_ops::{TEARDOWN_WAIT, vm_locks};
-use crate::vm_retire::{release_hold, settled, take_handle};
+use crate::vm_retire::{release_hold, take_handle};
 use crate::vm_runtime::reap_firecracker;
 use crate::{handoff, vm_identity};
 use anyhow::Result;
@@ -47,24 +47,21 @@ pub(crate) async fn handle_teardown(
 }
 
 /// Reap the VM `vm` is the lock of: stop it, destroy its disk, free its lease, TAP and allocation,
-/// drop its rows and artifacts. No wake can begin meanwhile, as it takes its turn at the lock
-/// ([`crate::vm_ops::look_for_wake`]); one in flight is waited out. Returns the steps that failed.
-/// `Err`: still in flight, or its Firecracker survived. Nothing past that was touched: the disk must
-/// not be destroyed under a live VM, as another project could be handed its loop device.
+/// drop its rows and artifacts. Returns the steps that failed. `Err`: its Firecracker survived, and
+/// nothing past that was touched: the disk must not be destroyed under a live VM, as another project
+/// could be handed its loop device.
 async fn reap_vm(vm: &VmGuard, platform: &Arc<Mutex<PlatformState>>) -> Result<Vec<String>> {
     let id = vm.id();
     let mut errors: Vec<String> = Vec::new();
     let (handle, dd, data_dir) = {
-        let Some(mut plat) = settled(platform, vm, TEARDOWN_WAIT).await else {
-            anyhow::bail!("a wake of {id} is still in flight; nothing torn down");
-        };
+        let mut plat = platform.lock().await;
         let handle = take_handle(&mut plat, vm);
         (handle, plat.data_disk.clone(), plat.data_dir.clone())
     };
     if let Some(mut handle) = handle {
         note(&mut errors, "vm stop", handle.stop().await);
     }
-    // ANY Firecracker of this VM, including one a dropped wake never recorded in `vms`.
+    // ANY Firecracker of this VM, including one a boot that panicked never recorded in `vms`.
     if let Err(e) = reap_firecracker(id).await {
         errors.push(format!(
             "firecracker: {e}; disk and allocation left for the retry"
@@ -159,9 +156,9 @@ fn note<T, E: std::fmt::Display>(
 /// Unlike project teardown, the project lives on and DB wakes (gateway / `*.db` edge / console /
 /// backup executors) keep arriving. Destroying the disk under a boot that has fenced it but not yet
 /// started Firecracker would let that FC boot on a freed loop device another project may since hold
-/// (cross-tenant write). `db` keeps out deploys and new wakes, and one in flight is waited out; the
-/// DISK LEASE is the backstop: the running DB VM's, or one we acquire now (any fence in flight, such
-/// as a dropped wake's, holds it ⇒ `LeaseHeld`).
+/// (cross-tenant write). `db` keeps out deploys and wakes; the DISK LEASE is the backstop: the running
+/// DB VM's, or one we acquire now (any fence in flight, such as that of a boot that panicked, holds it
+/// ⇒ `LeaseHeld`).
 ///
 /// Anything still mid-flight ⇒ `Busy` with nothing touched (retryable 409).
 pub(crate) async fn reap_dedicated_db(
@@ -171,9 +168,7 @@ pub(crate) async fn reap_dedicated_db(
 ) -> Result<DbDropOutcome> {
     let db_id = db.id();
     let leased_here = {
-        let Some(mut plat) = settled(platform, db, TEARDOWN_WAIT).await else {
-            return Ok(DbDropOutcome::Busy);
-        };
+        let mut plat = platform.lock().await;
         let present = plat.vms.contains_key(db_id)
             || plat.store.get_vm_allocation(db_id)?.is_some()
             || plat.data_disk.exists(db_id).await.unwrap_or(false);

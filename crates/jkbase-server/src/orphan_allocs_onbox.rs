@@ -24,7 +24,7 @@ use crate::rootfs_cas;
 use crate::tap::{run_cmd, teardown_tap};
 use crate::vm_identity;
 use crate::vm_runtime::reap_firecracker;
-use crate::wake_vm::wake_project_inner;
+use crate::wake::wake_project;
 use jkbase_common::config::PlatformEgress;
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::{Project, ProjectState, Store, VmAllocation};
@@ -67,6 +67,7 @@ fn platform(env: &Env, store: Store) -> Arc<Mutex<PlatformState>> {
         vm_incarnations: Incarnations::default(),
         vm_locks: Default::default(),
         fc_stopping: HashMap::new(),
+        closing: false,
         vm_rootfs_hashes: HashMap::new(),
         wake_failures: HashMap::new(),
         store,
@@ -275,7 +276,7 @@ async fn hibernated_vm_restores_after_restart_onbox() {
 
         // 4. Wake: restore, not "no allocation, cold booting".
         logs.lock().unwrap().clear();
-        let ip = wake_project_inner(
+        let ip = wake_project(
             &vm,
             plat_now.clone(),
             routing.clone(),
@@ -283,7 +284,7 @@ async fn hibernated_vm_restores_after_restart_onbox() {
             shipper.clone(),
         )
         .await
-        .map_err(|e| format!("wake: {e:#}"))?;
+        .map_err(|e| format!("wake: {e:?}"))?;
         let log = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
         let restored = log.contains("restoring from snapshot")
             && (log.contains("wake_outcome=\"restored\"") || log.contains("wake_outcome=restored"));
