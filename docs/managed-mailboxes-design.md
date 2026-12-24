@@ -803,7 +803,7 @@ against a build with every name, one missing, and one that doesn't know the flag
 **Stalwart as a plain process**, cheap enough for each layer bake: the script that produced §2. Settings applied twice give
 one result; after a restart no default object is back; every forbidden call from an app password is refused.
 
-**Anything with a VM or container, however small, and any load run over a minute or two, runs on the test laptop** (`joe-laptop`),
+**Anything with a VM or container, however small, and any load run over a minute or two, runs on the test laptop**,
 never on a workstation or production, one at a time, cleaned up after. Only for what a process can't show:
 
 | Test | Question |
