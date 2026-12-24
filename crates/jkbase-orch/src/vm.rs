@@ -382,9 +382,10 @@ impl VmInstance {
             FcHandle::Adopted {
                 fc_pid,
                 fc_starttime,
-            } => {
+            } if self.jail.is_none() => {
                 kill_and_confirm(*fc_pid, *fc_starttime).await?;
             }
+            FcHandle::Adopted { .. } => {} // the jail's `reap` below kills and confirms
         }
 
         if self.jail.is_none() && self.socket_path.exists() {
@@ -438,9 +439,10 @@ impl VmInstance {
             FcHandle::Adopted {
                 fc_pid,
                 fc_starttime,
-            } => {
+            } if self.jail.is_none() => {
                 kill_and_confirm(*fc_pid, *fc_starttime).await?;
             }
+            FcHandle::Adopted { .. } => {} // the jail's `reap` below kills and confirms
         }
 
         if self.jail.is_none() && self.socket_path.exists() {

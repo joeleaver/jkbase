@@ -1,11 +1,14 @@
 use anyhow::{Context, Result};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::Request;
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::net::UnixStream;
+
+/// Firecracker's answers are a few KiB at most.
+const MAX_ANSWER: usize = 1 << 20;
 
 pub struct FirecrackerClient {
     socket_path: PathBuf,
@@ -74,7 +77,22 @@ impl FirecrackerClient {
         }
     }
 
+    /// One request. A [pinned](Self::pinned) VMM may be the attacker's, so its answer also has a
+    /// deadline: a long one where Firecracker writes or reads the guest's whole memory.
     async fn request(&self, method: &str, path: &str, body: Option<String>) -> Result<String> {
+        if self.pid.is_none() {
+            return self.exchange(method, path, body).await;
+        }
+        let limit = std::time::Duration::from_secs(match path {
+            "/snapshot/create" | "/snapshot/load" => 300,
+            _ => 10,
+        });
+        tokio::time::timeout(limit, self.exchange(method, path, body))
+            .await
+            .with_context(|| format!("Firecracker didn't answer {path} in {limit:?}"))?
+    }
+
+    async fn exchange(&self, method: &str, path: &str, body: Option<String>) -> Result<String> {
         // The jailer's socket can sit deeper than sun_path allows; `UdsAddr` reaches the same
         // inode through a short name (see `crate::uds`). Held until the connect returns.
         let addr = crate::uds::UdsAddr::resolve(&self.socket_path).with_context(|| {
@@ -83,14 +101,12 @@ impl FirecrackerClient {
                 self.socket_path.display()
             )
         })?;
-        let stream = UnixStream::connect(addr.path())
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to Firecracker socket at {}",
-                    self.socket_path.display()
-                )
-            })?;
+        let stream = UnixStream::connect(addr.path()).await.with_context(|| {
+            format!(
+                "failed to connect to Firecracker socket at {}",
+                self.socket_path.display()
+            )
+        })?;
 
         if let Some(pid) = self.pid {
             let peer = stream.peer_cred().context("who answers the socket")?.pid();
@@ -123,11 +139,10 @@ impl FirecrackerClient {
             .context("failed to send request to Firecracker")?;
 
         let status = resp.status();
-        let body = resp
-            .into_body()
+        let body = Limited::new(resp.into_body(), MAX_ANSWER)
             .collect()
             .await
-            .context("failed to read response body")?
+            .map_err(|e| anyhow::anyhow!("failed to read response body: {e}"))?
             .to_bytes();
         let body_str = String::from_utf8_lossy(&body).to_string();
 

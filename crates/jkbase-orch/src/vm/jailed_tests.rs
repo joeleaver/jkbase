@@ -108,7 +108,44 @@ fn shared_files_must_be_readable_by_all_and_changeable_by_root_alone() {
 #[test]
 fn a_data_disk_that_is_not_a_device_is_refused() {
     let file = tempfile::NamedTempFile::new().unwrap();
-    assert!(jail(&config()).unwrap().data_disk(file.path()).is_err());
+    let refused = jail(&config()).unwrap().data_disk(file.path());
+    assert!(format!("{:#}", refused.unwrap_err()).contains("is not a block device"));
+}
+
+#[test]
+fn a_file_size_limit_counts_only_if_soft_and_hard_are_set() {
+    let line = |v: &str| format!("Max cpu time  1 1 seconds\nMax file size   {v}   bytes\n");
+    assert!(file_size_limited(&line("603979776  603979776")));
+    assert!(!file_size_limited(&line("unlimited  unlimited")));
+    assert!(!file_size_limited(&line("603979776  unlimited")));
+    assert!(!file_size_limited(""));
+}
+
+#[tokio::test]
+async fn an_endless_answer_is_cut_off() {
+    use tokio::io::AsyncWriteExt;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("s");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+        while s.write_all(&[b'x'; 65536]).await.is_ok() {}
+    });
+    let client = FirecrackerClient::pinned(&socket, std::process::id());
+    let e = format!("{:#}", client.pause_vm().await.unwrap_err());
+    assert!(e.contains("failed to read response body"), "{e}");
+}
+
+/// The clock jumps ahead once nothing else can happen.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_never_comes_is_given_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("s");
+    let _silent = tokio::net::UnixListener::bind(&socket).unwrap();
+    let client = FirecrackerClient::pinned(&socket, std::process::id());
+    let e = format!("{:#}", client.pause_vm().await.unwrap_err());
+    assert!(e.contains("didn't answer"), "{e}");
 }
 
 /// P0-JAIL-2: a socket another process answers gets no request.

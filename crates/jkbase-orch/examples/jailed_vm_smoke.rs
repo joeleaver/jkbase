@@ -60,11 +60,17 @@ async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1).map(PathBuf::from);
     let assets = args.next().context("which .firecracker dir?")?;
     let work = args.next().context("which work dir?")?;
-    std::fs::create_dir_all(&work)?;
+    std::fs::create_dir(&work).context("the work dir must be new: it is deleted at the end")?;
     let result = smoke(&assets, &work).await;
     // Whatever happened, nothing stays behind.
     for uid in UIDS {
-        let _ = reap_jail(&fc(&assets), &jail(&assets, &work, uid)).await;
+        let _ = reap_jail(
+            "smoke",
+            &fc(&assets),
+            &jail(&assets, &work, uid),
+            &work.join("run"),
+        )
+        .await;
     }
     let _ = run("ip", &["link", "del", TAP]);
     let image = work.join("data.ext4");
@@ -131,6 +137,7 @@ async fn smoke(assets: &Path, work: &Path) -> Result<()> {
     let runtime = work.join("run");
     let snap = work.join("snap");
     let leaf = Path::new("/sys/fs/cgroup").join(PARENT).join("smoke");
+    let chroot = work.join("jail/firecracker-v1.15.1-x86_64/smoke/root");
 
     let dev = run("losetup", &["--find", "--show", image])?;
     tap_for(UIDS[0])?;
@@ -152,6 +159,18 @@ async fn smoke(assets: &Path, work: &Path) -> Result<()> {
         !Path::new(&format!("/proc/{pid}/root/etc")).exists(),
         "it sees the host's files"
     );
+
+    ensure!(chroot.exists(), "the chroot isn't where this test looks");
+    let uid = UIDS[0].to_string();
+    for dir in ["", "run", "dev", "dev/net", "drives", "snap"].map(|d| chroot.join(d)) {
+        let as_uid = ["--reuid", &uid, "--regid", &uid, "--clear-groups"];
+        let made = Command::new("setpriv")
+            .args(as_uid)
+            .args(["bash", "-c", "! : > new"])
+            .current_dir(&dir)
+            .output()?;
+        ensure!(made.status.success(), "its uid can write {}", dir.display());
+    }
 
     // Boots by itself: the guest uses all the CPU it gets at first.
     let (cpu, at) = (cpu_usec(&leaf)?, std::time::Instant::now());
@@ -199,10 +218,7 @@ async fn smoke(assets: &Path, work: &Path) -> Result<()> {
     let mut vm = adopt(&first, started)?;
     vm.hibernate(&snap).await?;
     ensure!(!leaf.exists(), "the cgroup is still there");
-    ensure!(
-        !work.join("jail").join("smoke").exists(),
-        "the chroot is still there"
-    );
+    ensure!(!chroot.exists(), "the chroot is still there");
     println!("adopted, then asleep");
 
     let other = run("losetup", &["--find", "--show", image])?;
@@ -216,11 +232,13 @@ async fn smoke(assets: &Path, work: &Path) -> Result<()> {
             .await?;
     let before = cpu_usec(&leaf)?;
     tokio::time::sleep(Duration::from_secs(3)).await;
-    ensure!(vm.pid().is_some(), "it died after waking");
+    let after = cpu_usec(&leaf)?;
+    let alive = std::fs::read_to_string(leaf.join("cgroup.procs"))?;
+    ensure!(!alive.trim().is_empty(), "it died after waking");
+    ensure!(after > before, "it doesn't run after waking");
     println!(
         "awake on {other} as uid {}, cpu {before} -> {}",
-        UIDS[1],
-        cpu_usec(&leaf)?
+        UIDS[1], after
     );
     vm.hibernate(&snap).await?;
     let mut vm =
@@ -232,10 +250,6 @@ async fn smoke(assets: &Path, work: &Path) -> Result<()> {
     let victim = work.join("victim");
     std::fs::create_dir_all(&victim)?;
     std::fs::write(victim.join("firecracker.socket"), "another VM's")?;
-    let chroot = PathBuf::from(format!(
-        "{}/firecracker-v1.15.1-x86_64/smoke/root",
-        second.chroot_base.display()
-    ));
     std::fs::rename(chroot.join("run"), chroot.join("run.old"))?;
     std::os::unix::fs::symlink(&victim, chroot.join("run"))?;
     vm.stop().await?;
