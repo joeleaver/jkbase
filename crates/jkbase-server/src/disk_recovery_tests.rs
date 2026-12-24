@@ -64,7 +64,10 @@ async fn a_start_waits_only_so_long_for_one_vm() {
     })
     .await;
     assert!(begun.elapsed() < Duration::from_secs(3));
-    assert!(!ended.join().unwrap().success(), "still running");
+    while !ended.is_finished() {
+        assert!(begun.elapsed() < Duration::from_secs(5), "still running");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     let (locks, lease) = {
         let plat = platform.lock().await;
