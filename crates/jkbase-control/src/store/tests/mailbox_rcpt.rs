@@ -1,13 +1,13 @@
 //! Who gets a message: every answer, and that the live gate gives none of them yet.
 
-use super::mailboxes::{NOW, mbx, spoil, two};
+use super::mailboxes::{FREE, NOW, ROOM, mbx, spoil, two};
 use super::*;
 use jkbase_common::mail_inbound::RcptReject;
 
 /// [`two`], with a mailbox the VM of `a` has confirmed.
 fn one() -> (tempfile::TempDir, Store, Mailbox) {
     let (d, s) = two();
-    let jo = s.add_mailbox("a", "t1", "jo@a.example", None, NOW);
+    let jo = s.add_mailbox("a", "t1", "jo@a.example", None, FREE, NOW);
     let jo = jo.unwrap().unwrap();
     assert_eq!(
         ask(&s, "jo@a.example"),
@@ -92,6 +92,9 @@ fn a_domain_that_is_lost_or_a_project_not_approved() {
     s.revoke_mail("a", "", NOW).unwrap();
     assert_eq!(ask(&s, "jo@a.example"), UNKNOWN_DOMAIN);
     s.approve_mail("a", "", NOW).unwrap();
+    // Approved again isn't running again: that is for the project to ask.
+    assert_eq!(ask(&s, "jo@a.example"), MailboxRcpt::TryLater);
+    s.enable_mailboxes("a", "t1", ROOM, NOW).unwrap();
     assert!(matches!(ask(&s, "jo@a.example"), MailboxRcpt::Take { .. }));
     s.remove_domain("a.example").unwrap();
     assert_eq!(ask(&s, "jo@a.example"), UNKNOWN_DOMAIN);

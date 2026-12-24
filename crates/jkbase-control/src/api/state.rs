@@ -350,6 +350,9 @@ pub struct AppState {
     /// Managed mailboxes are on: this build can take mail for them (its `mailboxes` capability,
     /// docs/start-check.md). `false` ⇒ nobody can enable or add any.
     pub mailboxes: bool,
+    /// The host's memory for mail VMs, in MiB (jkbase-server `--mail-vm-budget-mib`): each plane
+    /// reserves its VM's share when it is enabled. `0` ⇒ none can be.
+    pub mail_vm_budget_mib: u64,
     /// Platform apex (e.g. `jkbase.app`), for classifying subdomains vs custom domains.
     pub platform_domain: String,
     /// Optional platform-operator admin token (jkbase-server `--admin-token`).
@@ -408,6 +411,7 @@ impl AppState {
             backup_keys: None,
             backup_board: None,
             mailboxes: false,
+            mail_vm_budget_mib: 0,
             platform_domain: "jkbase.app".to_string(),
             admin_token: None,
             mail: crate::mail::reconcile::MailSettings::new("m.jkbase.app", "ca-central-1")

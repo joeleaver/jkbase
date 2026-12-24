@@ -3,8 +3,16 @@
 
 use super::*;
 use crate::store::test_support::mail_sender;
+use jkbase_common::storage::StorageInUse;
 
 pub(super) const NOW: u64 = 1_000_000;
+/// Nothing else in the project.
+pub(super) const FREE: StorageInUse = StorageInUse {
+    mail_disk: 0,
+    elsewhere: 0,
+};
+/// A budget nobody reaches.
+pub(super) const ROOM: u64 = 1 << 20;
 const DAY: u64 = 24 * 3600;
 const GIB: u64 = 1 << 30;
 
@@ -14,7 +22,7 @@ pub(super) fn two() -> (tempfile::TempDir, Store) {
     let s = Store::open(&dir.path().join("c.redb")).unwrap();
     for (p, t, d) in [("a", "t1", "a.example"), ("b", "t2", "b.example")] {
         mail_sender(&s, p, t, d, false, NOW);
-        let PlaneEnable::Enabled(_) = s.enable_mailboxes(p, t, NOW).unwrap() else {
+        let PlaneEnable::Enabled(_) = s.enable_mailboxes(p, t, ROOM, NOW).unwrap() else {
             panic!("not enabled");
         };
     }
@@ -26,13 +34,13 @@ pub(super) fn mbx(s: &Store, project: &str) -> String {
 }
 
 fn add(s: &Store, address: &str) -> Refused {
-    s.add_mailbox("a", "t1", address, None, NOW).unwrap()
+    s.add_mailbox("a", "t1", address, None, FREE, NOW).unwrap()
 }
 
 type Refused = std::result::Result<Mailbox, MailboxRefusal>;
 
 fn change(s: &Store, address: &str, c: MailboxChange) -> Refused {
-    s.change_mailbox("a", "t1", address, &c, NOW).unwrap()
+    s.change_mailbox("a", "t1", address, &c, FREE, NOW).unwrap()
 }
 
 fn plus(alias: &str) -> MailboxChange {
@@ -70,7 +78,7 @@ fn second_domain(s: &Store) {
 fn enabling_needs_the_operators_approval_and_repeats_do_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(&dir.path().join("c.redb")).unwrap();
-    let go = |t| s.enable_mailboxes("a", t, NOW).unwrap();
+    let go = |t| s.enable_mailboxes("a", t, ROOM, NOW).unwrap();
     assert_eq!(go("t1"), PlaneEnable::ProjectGone);
     mail_sender(&s, "a", "t1", "a.example", false, NOW);
     assert_eq!(go("t2"), PlaneEnable::ProjectGone);
@@ -99,7 +107,7 @@ fn a_mailbox_and_its_roles() {
     assert!(jo.pending() && jo.vm_account_id.is_none());
     // Again: the same one, nothing written.
     assert_eq!(add(&s, "jo@a.example").unwrap(), jo);
-    let again = |q| s.add_mailbox("a", "t1", "jo@a.example", Some(q), NOW);
+    let again = |q| s.add_mailbox("a", "t1", "jo@a.example", Some(q), FREE, NOW);
     assert_eq!(again(jo.quota_bytes).unwrap(), Ok(jo.clone()));
     assert_eq!(again(3 * GIB).unwrap(), Err(MailboxRefusal::Exists));
     let al = add(&s, "al@a.example").unwrap();
@@ -140,7 +148,9 @@ fn addresses_a_mailbox_cannot_have() {
 #[test]
 fn one_customer_cannot_see_claim_or_change_anothers() {
     let (_d, s) = two();
-    let his = s.add_mailbox("b", "t2", "jo@b.example", None, NOW).unwrap();
+    let his = s
+        .add_mailbox("b", "t2", "jo@b.example", None, FREE, NOW)
+        .unwrap();
     his.clone().unwrap();
     let not_ours = |d: &str| Err(MailboxRefusal::NotOurDomain(d.into()));
     assert_eq!(add(&s, "jo@b.example"), not_ours("b.example"));
@@ -167,7 +177,8 @@ fn one_customer_cannot_see_claim_or_change_anothers() {
     // And in b's name.
     let gone = Err(MailboxRefusal::ProjectGone);
     assert_eq!(
-        s.add_mailbox("b", "t1", "x@b.example", None, NOW).unwrap(),
+        s.add_mailbox("b", "t1", "x@b.example", None, FREE, NOW)
+            .unwrap(),
         gone
     );
     assert_eq!(
@@ -224,8 +235,12 @@ fn how_much_they_hold() {
         storage_bytes_max: max,
         ..DEFAULT_QUOTA
     };
-    s.set_quota("a", &quota(60 * GIB)).unwrap();
-    let add = |a: &str, q| s.add_mailbox("a", "t1", a, Some(q), NOW).unwrap();
+    s.set_quota("a", &quota(40 * GIB)).unwrap();
+    let with = |a: &str, q, storage| {
+        let r = s.add_mailbox("a", "t1", a, Some(q), storage, NOW);
+        r.unwrap()
+    };
+    let add = |a: &str, q| with(a, q, FREE);
     for q in [
         0,
         Store::MIN_MAILBOX_QUOTA - 1,
@@ -234,30 +249,49 @@ fn how_much_they_hold() {
     ] {
         assert_eq!(add("jo@a.example", q), Err(MailboxRefusal::QuotaRange));
     }
-    add("jo@a.example", Store::MAX_MAILBOX_QUOTA).unwrap();
-    let over = |others, max| {
+    // What counts is the disk: half a GiB, and 1.25 times the quotas.
+    let over = |mail_disk, elsewhere, max| {
         Err(MailboxRefusal::OverStorage {
-            others: others * GIB,
+            mail_disk,
+            elsewhere: elsewhere * GIB,
             max: max * GIB,
         })
     };
-    assert_eq!(add("al@a.example", 10 * GIB + 1), over(50, 60));
-    add("al@a.example", 10 * GIB).unwrap();
+    let disk = |quotas| GIB / 2 + quotas * GIB / 4 * 5;
+    assert_eq!(add("jo@a.example", 32 * GIB), over(disk(32), 0, 40));
+    // The project's other files count with it.
+    let used = |mail_disk, elsewhere| StorageInUse {
+        mail_disk,
+        elsewhere: elsewhere * GIB,
+    };
+    let r = with("jo@a.example", 28 * GIB, used(0, 5));
+    assert_eq!(r, over(disk(28), 5, 40));
+    with("jo@a.example", 28 * GIB, used(0, 4)).unwrap();
+    // The disk that is there is the same one, not another beside it.
+    let r = with("al@a.example", 2 * GIB, used(disk(28), 3));
+    assert_eq!(r, over(disk(30), 3, 40));
+    with("al@a.example", 2 * GIB, used(disk(28), 2)).unwrap();
+    assert_eq!(s.mail_disk_mib("a").unwrap(), disk(30) >> 20);
     // A deleted one still counts: it can come back.
     delete(&s, "al@a.example", NOW).unwrap();
-    assert_eq!(add("bo@a.example", GIB), over(60, 60));
-    // Over the limit after an operator lowered it: less is always allowed, more isn't.
+    assert_eq!(s.mail_disk_mib("a").unwrap(), disk(30) >> 20);
+    assert_eq!(add("bo@a.example", 2 * GIB), over(disk(32), 0, 40));
+    // Over the limit after an operator lowered it: less is always allowed, more isn't, and what
+    // fits on the disk that is there costs nothing.
     s.set_quota("a", &quota(20 * GIB)).unwrap();
-    let to = |q| {
+    let to = |q, storage| {
         let c = MailboxChange {
             quota_bytes: Some(q),
             ..Default::default()
         };
-        change(&s, "jo@a.example", c)
+        let r = s.change_mailbox("a", "t1", "jo@a.example", &c, storage, NOW);
+        r.unwrap()
     };
-    assert_eq!(to(40 * GIB).unwrap().quota_bytes, 40 * GIB);
-    assert_eq!(to(41 * GIB), over(10, 20));
-    assert_eq!(to(1), Err(MailboxRefusal::QuotaRange));
+    assert_eq!(to(24 * GIB, FREE).unwrap().quota_bytes, 24 * GIB);
+    assert_eq!(to(26 * GIB, FREE), over(disk(28), 0, 20));
+    to(26 * GIB, used(disk(28), 0)).unwrap();
+    assert_eq!(to(27 * GIB, used(disk(28), 0)), over(disk(29), 0, 20));
+    assert_eq!(to(1, FREE), Err(MailboxRefusal::QuotaRange));
 }
 
 #[test]
@@ -418,7 +452,7 @@ fn a_new_project_of_the_name_inherits_nothing() {
     assert!(s.mailbox_changes("a", 9).unwrap().is_empty());
     assert_eq!(s.list_mailbox_planes().unwrap().len(), 1, "b's");
     s.approve_mail("a", "", NOW).unwrap();
-    let PlaneEnable::Enabled(new) = s.enable_mailboxes("a", "t1", NOW).unwrap() else {
+    let PlaneEnable::Enabled(new) = s.enable_mailboxes("a", "t1", ROOM, NOW).unwrap() else {
         panic!("not enabled");
     };
     assert_ne!(new.mbx_id, old);
@@ -499,9 +533,12 @@ fn an_unreadable_mailbox_stops_changes() {
     let (_d, s) = two();
     add(&s, "jo@a.example").unwrap();
     spoil(&s, "zz@a.example", b"{");
-    assert!(s.add_mailbox("a", "t1", "al@a.example", None, NOW).is_err());
+    assert!(
+        s.add_mailbox("a", "t1", "al@a.example", None, FREE, NOW)
+            .is_err()
+    );
     assert!(s.list_mailboxes("a").is_err());
-    s.add_mailbox("b", "t2", "al@b.example", None, NOW)
+    s.add_mailbox("b", "t2", "al@b.example", None, FREE, NOW)
         .unwrap()
         .unwrap();
 }
@@ -564,6 +601,7 @@ fn roles_without_end() {
     let mut b = super::super::mailbox_rules::Book {
         max: 10,
         storage_max: u64::MAX,
+        storage: FREE,
         ready: domains().collect(),
         rows: vec![],
     };
@@ -623,7 +661,7 @@ fn a_huge_change_is_refused_unread() {
             remove_aliases: remove,
             ..Default::default()
         };
-        s.change_mailbox("nobody", "t1", "jo@a.example", &c, NOW)
+        s.change_mailbox("nobody", "t1", "jo@a.example", &c, FREE, NOW)
             .unwrap()
     };
     let no = Err(MailboxRefusal::TooManyAliases);

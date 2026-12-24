@@ -9,9 +9,10 @@
 //! project's in the transaction that writes it. A domain has one owner, so its addresses do too.
 
 use super::mail_domains::{binding_valid_in, decode, unreadable_row};
-use super::mailbox_plane::{entry, under};
+use super::mailbox_plane::{Purged, entry, under};
 use super::mailbox_rules::{Book, Refusable};
 use super::*;
+use jkbase_common::storage::StorageInUse;
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,11 +215,13 @@ impl Store {
     }
 
     /// Run `rule` on the project's mailboxes and write what it changed: each changed row under a
-    /// new revision, and one line in the log. Everything is read and decided in one transaction.
+    /// new revision, and one line in the log. Everything is read and decided in one transaction,
+    /// but for `storage`, a walk over files: it is as old as the caller's measuring.
     fn edit_mailboxes(
         &self,
         (project_id, tenant_id): (&str, &str),
         what: &str,
+        storage: StorageInUse,
         now: u64,
         rule: impl FnOnce(&mut Book) -> Refusable<usize>,
     ) -> Result<Refusable<Mailbox>> {
@@ -248,6 +251,7 @@ impl Store {
         let mut book = Book {
             max: plane.max_mailboxes,
             storage_max,
+            storage,
             ready: Self::ready_mail_domains_in(&txn, project_id, tenant_id)?,
             rows: before.clone(),
         };
@@ -284,16 +288,18 @@ impl Store {
         Ok(Ok(book.rows.swap_remove(i)))
     }
 
-    /// Add a mailbox. One that is there with the same quota (or none asked) is returned as it is.
+    /// Add a mailbox, if the disk it needs fits the project's storage quota beside `storage`. One
+    /// that is there with the same quota (or none asked) is returned as it is.
     pub fn add_mailbox(
         &self,
         project_id: &str,
         tenant_id: &str,
         address: &str,
         quota_bytes: Option<u64>,
+        storage: StorageInUse,
         now: u64,
     ) -> Result<Refusable<Mailbox>> {
-        self.edit_mailboxes((project_id, tenant_id), "add", now, |b| {
+        self.edit_mailboxes((project_id, tenant_id), "add", storage, now, |b| {
             b.add(address, quota_bytes, now)
         })
     }
@@ -304,12 +310,13 @@ impl Store {
         tenant_id: &str,
         address: &str,
         change: &MailboxChange,
+        storage: StorageInUse,
         now: u64,
     ) -> Result<Refusable<Mailbox>> {
         if change.too_long() {
             return Ok(Err(MailboxRefusal::TooManyAliases));
         }
-        self.edit_mailboxes((project_id, tenant_id), "change", now, |b| {
+        self.edit_mailboxes((project_id, tenant_id), "change", storage, now, |b| {
             b.change(address, change)
         })
     }
@@ -322,9 +329,13 @@ impl Store {
         address: &str,
         now: u64,
     ) -> Result<Refusable<Mailbox>> {
-        self.edit_mailboxes((project_id, tenant_id), "delete", now, |b| {
-            b.delete(address, now)
-        })
+        self.edit_mailboxes(
+            (project_id, tenant_id),
+            "delete",
+            StorageInUse::default(),
+            now,
+            |b| b.delete(address, now),
+        )
     }
 
     pub fn restore_mailbox(
@@ -334,9 +345,13 @@ impl Store {
         address: &str,
         now: u64,
     ) -> Result<Refusable<Mailbox>> {
-        self.edit_mailboxes((project_id, tenant_id), "restore", now, |b| {
-            b.restore(address, now)
-        })
+        self.edit_mailboxes(
+            (project_id, tenant_id),
+            "restore",
+            StorageInUse::default(),
+            now,
+            |b| b.restore(address, now),
+        )
     }
 
     /// The project's mailboxes by address, deleted ones included. `None` without a plane.
@@ -406,7 +421,11 @@ impl Store {
             t.remove(format!("{mbx_id}|{}", m.address).as_str())?;
             m
         };
-        Self::note_purged_in(&txn, &format!("{mbx_id}|{mailbox_id}"), now)?;
+        let purged = Purged {
+            at_unix: now,
+            ..Default::default()
+        };
+        Self::note_purged_in(&txn, &format!("{mbx_id}|{mailbox_id}"), &purged)?;
         let mut e = entry(now, "system", "purge");
         e.address = m.address;
         Self::log_mailbox_change_in(&txn, mbx_id, e)?;
