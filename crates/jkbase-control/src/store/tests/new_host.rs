@@ -291,6 +291,10 @@ const FATES: &[(&str, Fate)] = {
         ("remote_delete_due", Kept),
         // What the data needs of a build, wherever it is.
         ("needs", Kept),
+        ("mailbox_plane", Kept),
+        ("mailboxes", Kept),
+        ("mailbox_log", Kept),
+        ("mailbox_purged", Kept),
     ]
 };
 

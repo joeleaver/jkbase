@@ -101,6 +101,12 @@ fn revoke_credentials(state: &AppState, id: &str, f: &mut Failures) {
     // Inbound (M4): the signing secret and the ledger, so a recreated slug can neither verify
     // with nor read the old project's mail.
     f.note("mail inbound", s.delete_mail_inbound(id));
+    // Managed mailboxes: the plane is bound to the project's incarnation anyway. That it was purged
+    // stays on record, by its own id, for copies of its mail still on their way.
+    f.note(
+        "mailboxes",
+        s.delete_mailbox_plane(id, crate::auth::timestamp()),
+    );
     // DNS records and provider resources go on the next passes, not the next sweeps.
     state.mail.changed();
 }

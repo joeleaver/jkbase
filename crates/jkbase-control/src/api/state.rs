@@ -347,6 +347,9 @@ pub struct AppState {
     /// How all off-host backups stand, for the operator and the check outside the server. `None`
     /// ⇒ no `--backup-config`.
     pub backup_board: Option<Arc<BackupBoard>>,
+    /// Managed mailboxes are on: this build can take mail for them (its `mailboxes` capability,
+    /// docs/start-check.md). `false` ⇒ nobody can enable or add any.
+    pub mailboxes: bool,
     /// Platform apex (e.g. `jkbase.app`), for classifying subdomains vs custom domains.
     pub platform_domain: String,
     /// Optional platform-operator admin token (jkbase-server `--admin-token`).
@@ -404,6 +407,7 @@ impl AppState {
             db_drop_callback: None,
             backup_keys: None,
             backup_board: None,
+            mailboxes: false,
             platform_domain: "jkbase.app".to_string(),
             admin_token: None,
             mail: crate::mail::reconcile::MailSettings::new("m.jkbase.app", "ca-central-1")
