@@ -210,6 +210,9 @@ pub(crate) async fn adopt_one_survivor(
         // Agent-protocol skew: force-recycle (reap → cold-boot on the NEW agent) rather than
         // keep talking the old wire format. Absent header ⇒ compatible (pre-versioning agent).
         reap("agent protocol version skew");
+    } else if let Err(e) = crate::tap::pin_survivor(&rec.tap).await {
+        warn!(project = %id, tap = %rec.tap, error = %e, "re-adoption: MAC not pinned");
+        reap("its MAC can't be pinned to its bridge port");
     } else {
         // All checks passed — proceed to adopt below.
         return finish_adoption(
