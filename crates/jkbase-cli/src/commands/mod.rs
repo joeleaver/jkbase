@@ -13,6 +13,7 @@ mod logs;
 mod mail;
 mod mail_approval;
 mod mail_outbound;
+mod mailbox;
 mod project;
 mod quota;
 mod release_sig;

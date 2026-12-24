@@ -53,6 +53,7 @@ mod mail_approval;
 mod mail_keys;
 mod mail_marketing;
 mod mail_outbound;
+mod mailboxes;
 mod objectstore_hooks;
 mod offsite_backup;
 mod project_delete;
@@ -86,6 +87,7 @@ use mail_approval::*;
 use mail_keys::*;
 use mail_marketing::*;
 use mail_outbound::*;
+use mailboxes::*;
 pub use objectstore_hooks::{
     FilesBackup, HookFuture, LoopStatus, ObjectStoreHooks, SlowTierLoops, SlowTierStats, SlowUsage,
     WaitingRefused,
@@ -118,7 +120,13 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
                 .unwrap(),
             "http://localhost:3000".parse::<HeaderValue>().unwrap(),
         ])
-        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
         .allow_headers([hyper::header::AUTHORIZATION, hyper::header::CONTENT_TYPE])
         .max_age(std::time::Duration::from_secs(86400));
 
@@ -290,6 +298,28 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
             "/projects/{id}/mail/suppressions/{address}/lift",
             post(admin_lift_mail_suppression),
         )
+        .route(
+            "/projects/{id}/mail/plane",
+            get(get_mailbox_plane).post(enable_mailbox_plane),
+        )
+        .route(
+            "/projects/{id}/mail/mailboxes",
+            get(list_mailboxes).post(add_mailbox),
+        )
+        .route(
+            "/projects/{id}/mail/mailboxes/{address}",
+            delete(delete_mailbox).patch(change_mailbox),
+        )
+        .route(
+            "/projects/{id}/mail/mailboxes/{address}/restore",
+            post(restore_mailbox),
+        )
+        .route("/projects/{id}/mail/changes", get(list_mailbox_changes))
+        .route("/admin/mail/planes", get(admin_list_planes))
+        .route(
+            "/admin/mail/planes/{id}/limits",
+            post(admin_set_mailbox_limits),
+        )
         .route("/mail/approvals", get(admin_list_mail_approvals))
         .route("/mail/outbound", get(admin_list_mail_outbound))
         .route("/mail/pause", post(admin_global_mail_pause))
@@ -337,5 +367,7 @@ mod mail_approval_tests;
 mod mail_outbound_tests;
 #[cfg(test)]
 mod mail_tests;
+#[cfg(test)]
+mod mailboxes_tests;
 #[cfg(test)]
 mod tests;

@@ -370,6 +370,18 @@ pub(super) const REMOTE_DELETE_DUE: TableDefinition<&str, &[u8]> =
 /// ([`jkbase_common::needs`]). Nothing removes a row by itself.
 pub(super) const NEEDS: TableDefinition<&str, &[u8]> = TableDefinition::new("needs");
 
+/// Managed mailboxes (docs/managed-mailboxes-design.md §8.1): project → [`super::MailboxPlane`].
+pub(super) const MAILBOX_PLANE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mailbox_plane");
+/// `{mbx_id}|{main address}` → [`super::Mailbox`]. Under the plane, so an address says nothing
+/// about another customer's.
+pub(super) const MAILBOXES: TableDefinition<&str, &[u8]> = TableDefinition::new("mailboxes");
+/// `{mbx_id}|{seq, 16 hex}` → [`super::MailboxChangeEntry`].
+pub(super) const MAILBOX_LOG: TableDefinition<&str, &[u8]> = TableDefinition::new("mailbox_log");
+/// `{mbx_id}` or `{mbx_id}|{mailbox id}` → when it was purged. Outlives the project.
+pub(super) const MAILBOX_PURGED: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mailbox_purged");
+
 /// Every `&str → &[u8]` table. [`super::Store::open`] creates them all and
 /// [`super::Store::snapshot_to`] copies them all: a table missing here is neither, and a snapshot
 /// of a store holding one it doesn't know fails rather than leave it out of a backup.
@@ -469,6 +481,10 @@ pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     PROJECTS_BY_OWNER,
     DB_INCARNATIONS,
     NEEDS,
+    MAILBOX_PLANE,
+    MAILBOXES,
+    MAILBOX_LOG,
+    MAILBOX_PURGED,
 ];
 
 /// Every `&str → u64` table (see [`BYTES_TABLES`]).

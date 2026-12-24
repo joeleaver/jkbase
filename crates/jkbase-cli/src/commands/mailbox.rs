@@ -1,0 +1,321 @@
+//! `jkbase mail mailboxes|mailbox|admin`: managed mailboxes (docs/managed-mailboxes-design.md §10).
+
+use clap::{Args, Subcommand};
+use serde_json::{Value, json};
+
+use super::mail_outbound::{admin_post, project_segment};
+use super::usage::fmt_bytes;
+use super::{api_json, auth_client, resolve_project_id};
+
+/// Which project, on which server.
+#[derive(Args)]
+pub struct At {
+    #[arg(long)]
+    project: Option<String>,
+    #[arg(long, default_value = "https://api.jkbase.app")]
+    api: String,
+}
+
+impl At {
+    fn url(self, path: &str) -> anyhow::Result<String> {
+        let id = resolve_project_id(self.project)?;
+        Ok(format!("{}/projects/{id}/mail/{path}", self.api))
+    }
+}
+
+#[derive(Subcommand)]
+pub enum MailboxesCommand {
+    /// Give this project mailboxes (an operator approves its mail first: jkbase mail approval)
+    Enable {
+        #[command(flatten)]
+        at: At,
+    },
+    /// Whether this project has mailboxes, and how many it can have
+    Status {
+        #[command(flatten)]
+        at: At,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum MailboxCommand {
+    /// List mailboxes with their aliases, use and state
+    List {
+        #[command(flatten)]
+        at: At,
+    },
+    /// Add a mailbox on a verified mail domain of this project
+    Add {
+        address: String,
+        /// How much mail it can hold, such as 512M or 5G
+        #[arg(long, value_parser = parse_size)]
+        quota: Option<u64>,
+        #[command(flatten)]
+        at: At,
+    },
+    /// Change a mailbox's quota or aliases. Adding postmaster@ or abuse@ moves it here.
+    Set {
+        address: String,
+        #[arg(long, value_parser = parse_size)]
+        quota: Option<u64>,
+        #[arg(long, value_name = "ADDRESS")]
+        add_alias: Vec<String>,
+        #[arg(long, value_name = "ADDRESS")]
+        remove_alias: Vec<String>,
+        #[command(flatten)]
+        at: At,
+    },
+    /// Stop sign-in; mail still arrives
+    Suspend {
+        address: String,
+        #[command(flatten)]
+        at: At,
+    },
+    /// Allow sign-in again
+    Resume {
+        address: String,
+        #[command(flatten)]
+        at: At,
+    },
+    /// Delete a mailbox: mail to it is refused at once, and after 30 days its mail is destroyed
+    #[command(name = "rm", alias = "remove")]
+    Remove {
+        address: String,
+        #[command(flatten)]
+        at: At,
+    },
+    /// Bring back a mailbox deleted less than 30 days ago
+    Undelete {
+        address: String,
+        #[command(flatten)]
+        at: At,
+    },
+    /// Who changed which mailbox, newest first
+    Log {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[command(flatten)]
+        at: At,
+    },
+}
+
+/// Platform operators only.
+#[derive(Subcommand)]
+pub enum MailAdminCommand {
+    /// Every project with mailboxes
+    Planes {
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: String,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// How many mailboxes a project can have
+    Limits {
+        project: String,
+        #[arg(long)]
+        mailboxes: usize,
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: String,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+}
+
+/// `512M`, `2G`, or MiB if there is no unit.
+fn parse_size(s: &str) -> Result<u64, String> {
+    let t = s.trim().to_ascii_lowercase();
+    let t = t.strip_suffix("ib").or(t.strip_suffix('b')).unwrap_or(&t);
+    let (n, shift) = match t.as_bytes().last() {
+        Some(b'g') => (&t[..t.len() - 1], 30),
+        Some(b'm') => (&t[..t.len() - 1], 20),
+        _ => (t, 20),
+    };
+    n.parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(1 << shift))
+        .ok_or_else(|| format!("'{s}' is not a size such as 512M or 5G"))
+}
+
+/// An address as a URL path segment. Checked, not escaped: a mailbox's has nothing to escape.
+fn address_segment(address: &str) -> anyhow::Result<String> {
+    let a = address.trim().to_ascii_lowercase();
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+    match a.split_once('@') {
+        Some((l, d)) if !l.is_empty() && !d.is_empty() && l.bytes().chain(d.bytes()).all(plain) => {
+            Ok(a)
+        }
+        _ => anyhow::bail!("'{address}' is not a mailbox's address"),
+    }
+}
+
+fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or("")
+}
+
+fn date(v: &Value) -> Option<String> {
+    v.as_u64().map(|s| super::db::fmt_ms(s.saturating_mul(1000)))
+}
+
+fn mailbox_lines(m: &Value) -> String {
+    let size = |k: &str| fmt_bytes(m[k].as_u64().unwrap_or(0));
+    let pending = if m["pending"] == true { ", pending" } else { "" };
+    let mut out = format!(
+        "{}  [{}{pending}]  {} of {}",
+        text(m, "address"),
+        text(m, "state"),
+        size("used_bytes"),
+        size("quota_bytes")
+    );
+    if let Some(d) = date(&m["purge_unix"]) {
+        out.push_str(&format!("\n  its mail is destroyed after {d}"));
+    }
+    for a in m["aliases"].as_array().into_iter().flatten() {
+        out.push_str(&format!("\n  also {}", a.as_str().unwrap_or("")));
+    }
+    out
+}
+
+fn print_plane(v: &Value) {
+    println!("Mailboxes: {}, at most {}", text(v, "state"), v["max_mailboxes"]);
+}
+
+pub(super) async fn run_mailboxes(cmd: MailboxesCommand) -> anyhow::Result<()> {
+    let client = auth_client()?;
+    let req = match cmd {
+        MailboxesCommand::Enable { at } => client.post(at.url("plane")?),
+        MailboxesCommand::Status { at } => client.get(at.url("plane")?),
+    };
+    print_plane(&api_json(req.send().await?).await?);
+    Ok(())
+}
+
+pub(super) async fn run_mailbox(cmd: MailboxCommand) -> anyhow::Result<()> {
+    let client = auth_client()?;
+    let one = |at: At, address: &str, more: &str| -> anyhow::Result<String> {
+        at.url(&format!("mailboxes/{}{more}", address_segment(address)?))
+    };
+    let req = match cmd {
+        MailboxCommand::List { at } => {
+            let l: Vec<Value> = api_json(client.get(at.url("mailboxes")?).send().await?).await?;
+            if l.is_empty() {
+                println!("No mailboxes.");
+            }
+            for m in &l {
+                println!("{}", mailbox_lines(m));
+            }
+            return Ok(());
+        }
+        MailboxCommand::Log { limit, at } => {
+            let req = client.get(at.url("changes")?).query(&[("limit", limit)]);
+            let l: Vec<Value> = api_json(req.send().await?).await?;
+            for e in &l {
+                let at = date(&e["at_unix"]).unwrap_or_default();
+                let (what, address) = (text(e, "what"), text(e, "address"));
+                println!("{at}  {what:<8} {address}  {}  ({})", text(e, "detail"), text(e, "who"));
+            }
+            return Ok(());
+        }
+        MailboxCommand::Add { address, quota, at } => client
+            .post(at.url("mailboxes")?)
+            .json(&json!({ "address": address.trim(), "quota_bytes": quota })),
+        MailboxCommand::Set {
+            address,
+            quota,
+            add_alias,
+            remove_alias,
+            at,
+        } => {
+            if quota.is_none() && add_alias.is_empty() && remove_alias.is_empty() {
+                anyhow::bail!("nothing to change: give --quota, --add-alias or --remove-alias");
+            }
+            client.patch(one(at, &address, "")?).json(&json!({
+                "quota_bytes": quota,
+                "add_aliases": add_alias,
+                "remove_aliases": remove_alias,
+            }))
+        }
+        MailboxCommand::Suspend { address, at } => client
+            .patch(one(at, &address, "")?)
+            .json(&json!({ "suspended": true })),
+        MailboxCommand::Resume { address, at } => client
+            .patch(one(at, &address, "")?)
+            .json(&json!({ "suspended": false })),
+        MailboxCommand::Remove { address, at } => client.delete(one(at, &address, "")?),
+        MailboxCommand::Undelete { address, at } => client.post(one(at, &address, "/restore")?),
+    };
+    let m: Value = api_json(req.send().await?).await?;
+    println!("{}", mailbox_lines(&m));
+    Ok(())
+}
+
+fn print_admin(p: &Value) {
+    println!(
+        "{}  [{}]  {} of {} mailboxes  owner {}  {}",
+        text(p, "project_id"),
+        text(p, "state"),
+        p["mailboxes"].as_u64().map_or("?".into(), |n| n.to_string()),
+        p["max_mailboxes"],
+        text(p, "tenant_id"),
+        text(p, "mbx_id")
+    );
+}
+
+pub(super) async fn run_mail_admin(cmd: MailAdminCommand) -> anyhow::Result<()> {
+    match cmd {
+        MailAdminCommand::Planes { admin_token, api } => {
+            let req = auth_client()?.get(format!("{api}/admin/mail/planes"));
+            let resp = req.header("X-Admin-Token", admin_token).send().await?;
+            let l: Vec<Value> = api_json(resp).await?;
+            if l.is_empty() {
+                println!("No project has mailboxes.");
+            }
+            l.iter().for_each(print_admin);
+        }
+        MailAdminCommand::Limits {
+            project,
+            mailboxes,
+            admin_token,
+            api,
+        } => {
+            let path = format!("/admin/mail/planes/{}/limits", project_segment(&project)?);
+            let body = json!({ "max_mailboxes": mailboxes });
+            print_admin(&admin_post(&api, &path, &admin_token, body).await?);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes() {
+        for (s, want) in [("512M", 512 << 20), ("2G", 2 << 30), ("2gib", 2 << 30), ("700", 700 << 20)] {
+            assert_eq!(parse_size(s), Ok(want), "{s}");
+        }
+        for s in ["", "G", "-1G", "1.5G", "2T", "99999999999999G"] {
+            assert!(parse_size(s).is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn an_address_cannot_leave_its_path_segment() {
+        assert_eq!(address_segment(" Jo.B@X.example ").unwrap(), "jo.b@x.example");
+        for a in ["", "jo", "@x.example", "jo@", "a/b@x", "a@x/../y", "a?b@x", "a@b@c", "a%2f@x"] {
+            assert!(address_segment(a).is_err(), "{a}");
+        }
+    }
+
+    #[test]
+    fn a_mailbox_as_printed() {
+        let m = json!({
+            "address": "jo@x.example", "aliases": ["abuse@x.example"], "state": "active",
+            "pending": true, "quota_bytes": 2u64 << 30, "used_bytes": 0,
+        });
+        assert_eq!(
+            mailbox_lines(&m),
+            "jo@x.example  [active, pending]  0 B of 2.00 GiB\n  also abuse@x.example"
+        );
+    }
+}
