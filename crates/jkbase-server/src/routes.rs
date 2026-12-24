@@ -17,6 +17,17 @@ pub(crate) fn owns_key(map: &HashMap<String, DomainTarget>, id: &str) -> bool {
     map.get(id).is_none_or(|t| t.project_id == id)
 }
 
+/// Where the key `id` leads, if it is `id`'s own.
+pub(crate) async fn route_of(
+    routing: &RoutingTable,
+    domain_map: &DomainMap,
+    id: &str,
+) -> Option<String> {
+    let table = routing.read().await;
+    let own = owns_key(&*domain_map.read().await, id);
+    table.get(id).filter(|_| own).cloned()
+}
+
 /// Point all of project `id`'s Active hosts at its VM, and make sure that they resolve to it. Refused if
 /// the project isn't the incarnation `generation` any more: the address will be somebody else's.
 pub(crate) async fn register_active_routes(

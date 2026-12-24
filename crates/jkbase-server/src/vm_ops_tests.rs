@@ -167,7 +167,7 @@ async fn a_db_drop_and_a_db_boot_keep_out_of_each_other() {
     let child = h.run_vm("vmops-a.db").await;
     let held = h.plat().await.vm_locks.try_lock("vmops-a.db");
     assert_eq!(h.drop_db("vmops-a").await.unwrap(), DbDropOutcome::Busy);
-    let e = crate::db_vm::boot_db_vm("vmops-a", &h.planes.platform, None).await;
+    let e = crate::db_vm::boot_db_vm("vmops-a", &h.live("vmops-a"), &h.planes.platform, None).await;
     let e = e.unwrap_err();
     assert!(!is_refusal(&e), "past the app's commit point: {e:#}");
     assert!(
@@ -308,12 +308,12 @@ async fn a_deploy_syncs_the_old_vms() {
         let h = Host::new();
         let reaper = h.run_vm(id).await.dies_when_killed();
         let guest = h.guest(id, &["/_jkbase/sync"]).await;
-        let platform = h.planes.platform.clone();
+        let (platform, tree) = (h.planes.platform.clone(), h.live("vmops-a"));
         let deploy = h.deploy("vmops-a");
         let ended = tokio::spawn(async move {
             match id {
                 "vmops-a" => deploy.await,
-                _ => crate::db_vm::boot_db_vm("vmops-a", &platform, None).await,
+                _ => crate::db_vm::boot_db_vm("vmops-a", &tree, &platform, None).await,
             }
         });
         h.stopping(id).await;

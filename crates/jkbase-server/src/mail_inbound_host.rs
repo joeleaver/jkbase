@@ -70,6 +70,16 @@ pub(crate) fn commit_inbound_rules(
     data_dir: &std::path::Path,
     project_id: &str,
 ) -> std::io::Result<()> {
+    let live = data_dir.join("hosting").join(project_id).join("live");
+    commit_inbound_rules_of(&live, data_dir, project_id)
+}
+
+/// [`commit_inbound_rules`] from the deployment tree `tree`.
+pub(crate) fn commit_inbound_rules_of(
+    tree: &std::path::Path,
+    data_dir: &std::path::Path,
+    project_id: &str,
+) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if !plain_id(project_id) {
@@ -84,7 +94,7 @@ pub(crate) fn commit_inbound_rules(
     let sidecar = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(proj.join("live").join("_mail.json"));
+        .open(tree.join("_mail.json"));
     let rules = match sidecar {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e),

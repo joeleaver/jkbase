@@ -40,7 +40,14 @@ async fn a_busy_vm_is_left_running() {
 async fn a_vm_that_becomes_free_is_looked_at_again() {
     for still_runs in [true, false] {
         let h = Host::new();
-        let _reaper = h.run_vm(A).await.dies_when_killed();
+        let vm = h.run_vm(A).await;
+        // The one that nobody stops ends with the test.
+        let _left = if still_runs {
+            vm.dies_when_killed();
+            None
+        } else {
+            Some(vm)
+        };
         h.guest(A, &[]).await;
         let held = h.plat().await.vm_locks.try_lock(A);
         let (outcome, ()) = tokio::join!(pass(&h, Instant::now()), async {

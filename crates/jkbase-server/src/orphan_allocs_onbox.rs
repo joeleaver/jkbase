@@ -205,7 +205,7 @@ async fn hibernated_vm_restores_after_restart_onbox() {
     let outcome: Result<(), String> = async {
         let plat_now = slot.clone().unwrap();
         // 1. Boot + hibernate (the shutdown pass's per-VM step).
-        boot_db_vm(pid, &plat_now, Some(&reach)).await.map_err(|e| format!("boot: {e:#}"))?;
+        boot_db_vm(pid, &live, &plat_now, Some(&reach)).await.map_err(|e| format!("boot: {e:#}"))?;
         if !hibernate_if_free(&vm, &plat_now, &routing, &shipper, None, None).await {
             return Err("hibernate: busy".into());
         }

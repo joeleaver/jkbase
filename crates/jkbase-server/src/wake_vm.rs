@@ -1,12 +1,13 @@
 //! The body of a wake, run under the VM's lock in a task of its own ([`crate::vm_ops::wake`]): restore
 //! the VM from its snapshot when that is viable, else cold-boot it, then commit it to Running.
 
-use crate::agent_client::{agent_answers, resync_clock_agent, wait_for_agent};
+use crate::agent_client::{agent_answers, resync_clock_agent, sync_agent, wait_for_agent};
 use crate::boot::Planes;
 use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk};
+use crate::deploy::LAST_SYNC;
 use crate::platform::{RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::project_facts::{
-    check_project_has_database, check_project_has_volumes, project_is_dedicated,
+    check_project_has_database, check_project_has_volumes, live_tree, project_is_dedicated,
 };
 use crate::routes::{drop_routes, register_active_routes};
 use crate::snapshot_single_use::{snapshots_root, take_restore_plan};
@@ -70,15 +71,12 @@ pub(crate) async fn boot_vm(
 async fn deploy_anew(vm: &VmGuard, planes: &Planes, generation: Option<&str>) -> Result<String> {
     let id = vm.id();
     info!(project = %id, "no allocation, cold booting");
-    let live = {
-        let plat = planes.platform.lock().await;
-        plat.data_dir.join("hosting").join(id).join("live")
-    };
-    let version = std::fs::read_link(&live).ok();
+    let data_dir = planes.platform.lock().await.data_dir.clone();
+    let tree = live_tree(&data_dir, id);
     // Boots the version already served: not an activation, so no commit to observe.
-    let booted = deploy_locked(vm, planes, generation, DeployCommit::unobserved()).await;
+    let booted = deploy_locked(vm, planes, &tree, generation, DeployCommit::unobserved()).await;
     // It may have been one whose own deploy then gave up waiting for the lock, and was undone.
-    if std::fs::read_link(&live).ok() != version {
+    if live_tree(&data_dir, id) != tree {
         end_replaced(vm, planes).await;
         anyhow::bail!("another version of {id} went live meanwhile");
     }
@@ -98,6 +96,9 @@ async fn end_replaced(vm: &VmGuard, planes: &Planes) {
         let alloc = plat.store.get_vm_allocation(id).ok().flatten();
         (take_handle(&mut plat, vm), alloc)
     };
+    if let (Some(_), Some(alloc)) = (&handle, &alloc) {
+        sync_agent(&alloc.ip, LAST_SYNC).await;
+    }
     force_stop_and_cleanup(vm, &planes.platform, handle).await;
     if let Some(alloc) = alloc
         && reap_firecracker(id).await.is_ok()

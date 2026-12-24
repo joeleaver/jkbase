@@ -37,7 +37,7 @@ async fn deploy(dir: &std::path::Path, plat: Arc<Mutex<PlatformState>>) -> anyho
         domains: Default::default(),
         shipper,
     };
-    let e = handle_deploy(&vm, &planes, None, commit)
+    let e = handle_deploy(&vm, &planes, &dir.join("hosting/p1/live"), None, commit)
         .await
         .expect_err("refused before teardown");
     assert!(

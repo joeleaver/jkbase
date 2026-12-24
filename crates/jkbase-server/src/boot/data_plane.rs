@@ -73,6 +73,7 @@ pub(crate) async fn spawn_data_plane(
         tokio::spawn(l4_runtime::serve(
             store.clone(),
             planes.routing.clone(),
+            planes.domains.clone(),
             plane.clone(),
             l4_host_id,
             l4_data_dir.clone(),

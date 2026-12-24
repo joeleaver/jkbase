@@ -406,7 +406,7 @@ mod tests {
 
         // Run the body, then ALWAYS clean up (FCs, loops, TAP, bridge) before reporting.
         let outcome: std::result::Result<(), String> = async {
-            boot_db_vm(pid, &platform, Some(&reach))
+            boot_db_vm(pid, &live, &platform, Some(&reach))
                 .await
                 .map_err(|e| format!("initial boot_db_vm: {e:#}"))?;
             for round in 1..=rounds {
@@ -430,7 +430,7 @@ mod tests {
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                let redeploy = boot_db_vm(pid, &platform, Some(&reach)).await;
+                let redeploy = boot_db_vm(pid, &live, &platform, Some(&reach)).await;
                 let hib = hib.await.unwrap();
                 eprintln!("[dbrace] round {round}: redeploy={redeploy:?} hibernate={hib:?}");
                 redeploy.map_err(|e| format!("round {round}: redeploy failed: {e:#}"))?;

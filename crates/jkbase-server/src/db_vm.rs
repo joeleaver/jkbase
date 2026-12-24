@@ -11,7 +11,7 @@ use crate::vm_runtime::{started, write_handoff_record};
 use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
 use jkbase_orch::vm::{VmConfig, VmInstance};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::info;
@@ -21,12 +21,13 @@ use tracing::info;
 /// (`{id}.db.img`) + metadata image (`content-images/{id}.db.ext4`, built `DbOnly`), booted at
 /// [`vm_identity::DB_VM_SIZE`] and committed into the platform maps under the rendered id. All
 /// deployment/store reads use the BASE `project_id` (the DB VM has no `hosting/<id>.db/` — it
-/// reuses the app's live tree); all per-VM-instance state uses the rendered `db_id`. A boot error
+/// reuses `tree`, the app's); all per-VM-instance state uses the rendered `db_id`. A boot error
 /// propagates so the caller fails the deploy (retryable) rather than half-provisioning.
 ///
 /// Takes the DB VM's lock itself; a deploy calls this holding the app's (see [`crate::vm_lock`]).
 pub(crate) async fn boot_db_vm(
     project_id: &str,
+    tree: &Path,
     platform: &Arc<Mutex<PlatformState>>,
     db_reach: Option<&jkbase_common::config::DbReachFacts>,
 ) -> Result<()> {
@@ -90,7 +91,6 @@ pub(crate) async fn boot_db_vm(
         )
     };
 
-    let content_dir = data_dir.join("hosting").join(project_id).join("live");
     let runtime_dir = data_dir.join("run");
     setup_tap(&alloc.tap_device).await?;
 
@@ -100,7 +100,7 @@ pub(crate) async fn boot_db_vm(
         .join("content-images")
         .join(format!("{db_id}.ext4"));
     let plan = {
-        let content_dir = content_dir.clone();
+        let content_dir = tree.to_path_buf();
         let store_dir = data_dir.join("baselayers");
         let out = metadata_image_path.clone();
         let db_reach = db_reach.cloned();

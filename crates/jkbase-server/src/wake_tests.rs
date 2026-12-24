@@ -379,7 +379,7 @@ async fn a_busy_vm_without_a_route_is_not_restarted() {
 async fn a_vm_of_an_undone_version_is_ended() {
     for before in [None, Some("v0")] {
         let (h, id) = (Host::new(), "wake-undone");
-        let (guest, _disk) = h.sleeping(id, &[START]).await;
+        let (guest, _disk) = h.sleeping(id, &[START, "/_jkbase/sync"]).await;
         let live = h.live(id);
         std::fs::rename(&live, live.with_file_name("v1")).unwrap();
         std::os::unix::fs::symlink("v1", &live).unwrap();
@@ -391,6 +391,11 @@ async fn a_vm_of_an_undone_version_is_ended() {
             std::fs::create_dir(live.with_file_name(v)).unwrap();
             std::os::unix::fs::symlink(v, &live).unwrap();
         }
+        guest.go.add_permits(1);
+        // What the app wrote at its start is on the disk before the VM is killed.
+        until("synced", async || guest.was_asked("/_jkbase/sync")).await;
+        tokio::time::sleep(SOON).await;
+        assert!(runs(id), "killed before it synced");
         guest.let_go();
         assert!(woken.await.unwrap().is_err());
         assert!(!h.routed(id).await && !runs(id));
@@ -399,4 +404,37 @@ async fn a_vm_of_an_undone_version_is_ended() {
         let alloc = h.plat().await.store.get_vm_allocation(id).unwrap();
         assert!(alloc.is_none());
     }
+}
+
+/// `live` goes to another version after the boot has begun, and is back when it ends.
+#[tokio::test]
+async fn a_boot_stays_with_the_version_it_began_with() {
+    let (h, id) = (Host::new(), "wake-back");
+    h.sleeping(id, &[]).await;
+    let live = h.live(id);
+    std::fs::remove_dir(&live).unwrap();
+    for v in ["v1", "v2"] {
+        let tree = live.with_file_name(v);
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(tree.join("index.html"), format!("the page of {v}")).unwrap();
+        let rules = format!(r#"{{"inbound":{{"route":"/in","recipients":["{v}"]}}}}"#);
+        std::fs::write(tree.join("_mail.json"), rules).unwrap();
+    }
+    std::os::unix::fs::symlink("v1", &live).unwrap();
+    let data_dir = h.dir.path();
+    let tree = live_tree(data_dir, id);
+    std::fs::remove_file(&live).unwrap();
+    std::os::unix::fs::symlink("v2", &live).unwrap();
+
+    let vm = h.plat().await.vm_locks.try_lock(id).unwrap();
+    let generation = h.plat().await.store.project_generation(id).unwrap();
+    let commit = DeployCommit::unobserved();
+    deploy_locked(&vm, &h.planes, &tree, generation.as_deref(), commit)
+        .await
+        .unwrap();
+    let image = std::fs::read(data_dir.join(format!("content-images/{id}.ext4"))).unwrap();
+    let has = |text: &str| image.windows(text.len()).any(|w| w == text.as_bytes());
+    assert!(has("the page of v1") && !has("the page of v2"));
+    let rules = crate::mail_inbound_host::read_committed_inbound(data_dir, id).unwrap();
+    assert!(rules.accepts("v1") && !rules.accepts("v2"));
 }

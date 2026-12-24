@@ -70,7 +70,7 @@ impl StandIn {
 pub(crate) struct Guest {
     /// Requests whose path contains one of these wait for [`Guest::let_go`].
     held: Vec<&'static str>,
-    go: Semaphore,
+    pub(crate) go: Semaphore,
     asked: std::sync::Mutex<Vec<String>>,
 }
 

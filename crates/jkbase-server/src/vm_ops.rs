@@ -9,7 +9,8 @@
 use crate::boot::Planes;
 use crate::deploy::handle_deploy;
 use crate::platform::{PlatformState, VmLifecycle, settle_failed_deploy};
-use crate::routes::owns_key;
+use crate::project_facts::live_tree;
+use crate::routes::route_of;
 use crate::teardown::{handle_teardown, reap_dedicated_db};
 use crate::vm_identity::{VmRole, base_project_id, split_vm_id, vm_id};
 use crate::vm_lock::{VmGuard, VmLocks};
@@ -22,6 +23,7 @@ use jkbase_control::api::{DbDropOutcome, DeployCommit, DeployRefused};
 use jkbase_proxy::WakeError;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -68,20 +70,22 @@ pub(crate) async fn deploy(planes: Planes, project_id: String, commit: DeployCom
             return Err(refused("deleted meanwhile".into()).into());
         }
         clear_leftover(&planes.platform, &vm).await;
-        deploy_locked(&vm, &planes, asked_for.as_deref(), commit).await
+        let tree = live_tree(&planes.platform.lock().await.data_dir, &project_id);
+        deploy_locked(&vm, &planes, &tree, asked_for.as_deref(), commit).await
     })
     .await
 }
 
-/// Deploy the project's incarnation `generation`. What a panic before left of the VM is cleared already.
+/// Deploy the project's incarnation `generation` from `tree`, its [`live_tree`]. What a panic before left of the VM is cleared already.
 pub(crate) async fn deploy_locked(
     vm: &VmGuard,
     planes: &Planes,
+    tree: &Path,
     generation: Option<&str>,
     commit: DeployCommit,
 ) -> Result<()> {
     // One that panics after it took the old VM would leave its route, which visitors then keep fresh.
-    let done = AssertUnwindSafe(handle_deploy(vm, planes, generation, commit))
+    let done = AssertUnwindSafe(handle_deploy(vm, planes, tree, generation, commit))
         .catch_unwind()
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("the deploy of {} panicked", vm.id())));
@@ -153,9 +157,7 @@ async fn address(plat: &PlatformState, planes: &Planes, id: &str) -> Option<Stri
     if split_vm_id(id).1 == VmRole::Db {
         return Some(plat.store.get_vm_allocation(id).ok()??.ip);
     }
-    let table = planes.routing.read().await;
-    let own = owns_key(&*planes.domains.read().await, id);
-    table.get(id).filter(|_| own).cloned()
+    route_of(&planes.routing, &planes.domains, id).await
 }
 
 /// Boot the VM in a task of its own that keeps its lock to the end. Any failure throttles the visitors

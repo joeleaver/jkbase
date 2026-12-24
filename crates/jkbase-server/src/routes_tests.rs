@@ -168,3 +168,15 @@ async fn a_sleeping_vm_has_no_route_left() {
             .contains_key("new.example.com")
     );
 }
+
+/// The UDP ingress of a project whose key another one has isn't sent to that one's VM.
+#[tokio::test]
+async fn l4_goes_by_the_projects_own_key_only() {
+    let h = Host::new();
+    let planes = &h.planes;
+    let resolve = crate::l4_runtime::vm_ip_resolver(planes.routing.clone(), planes.domains.clone());
+    h.serve(A, A, IP).await;
+    assert_eq!(resolve(A.into()).await.as_deref(), Some(IP));
+    h.serve(A, B, IP).await;
+    assert_eq!(resolve(A.into()).await, None);
+}
