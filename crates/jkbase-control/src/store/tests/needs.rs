@@ -101,3 +101,55 @@ fn an_unreadable_need_is_an_error_not_a_shorter_list() {
         "the file stays as it was"
     );
 }
+
+/// While one store replaces another, the file speaks for both.
+#[test]
+fn a_swap_of_stores_never_leaves_the_file_behind_either() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(NEEDS_FILE);
+    let new = [StoreNeed {
+        name: "mailboxes".into(),
+        services: vec!["server".into(), "edge".into()],
+        added_unix: 1,
+    }];
+    let new_alone = "jkbase-needs v1\nmailboxes server,edge\nend 1\n";
+    // A new machine; and one whose server ran on an empty store.
+    for was in [None, Some(EMPTY)] {
+        let _ = std::fs::remove_file(&file);
+        if let Some(t) = was {
+            std::fs::write(&file, t).unwrap();
+        }
+        let swap = NeedsSwap::begin(file.clone()).unwrap();
+        swap.both(&new).unwrap();
+        assert_eq!(read(&file), new_alone);
+        swap.undo().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), was);
+    }
+    let was = "jkbase-needs v1\nmailboxes server,later\nold edge\nend 2\n";
+    std::fs::write(&file, was).unwrap();
+    let swap = NeedsSwap::begin(file.clone()).unwrap();
+    swap.both(&new).unwrap();
+    assert_eq!(
+        read(&file),
+        "jkbase-needs v1\nmailboxes server,later,edge\nold edge\nend 2\n"
+    );
+    swap.undo().unwrap();
+    assert_eq!(read(&file), was);
+    swap.both(&[]).unwrap();
+    assert_eq!(read(&file), was, "a store without needs takes none away");
+    swap.done(&new).unwrap();
+    assert_eq!(read(&file), new_alone);
+    // One that isn't whole refuses every start: it stays until the new store is live.
+    for torn in [
+        "",
+        "jkbase-needs v1\nold edge\n",
+        "jkbase-needs v1\nold edge\nend 2\n",
+    ] {
+        std::fs::write(&file, torn).unwrap();
+        let swap = NeedsSwap::begin(file.clone()).unwrap();
+        swap.both(&new).unwrap();
+        assert_eq!(read(&file), torn);
+        swap.done(&new).unwrap();
+        assert_eq!(read(&file), new_alone);
+    }
+}

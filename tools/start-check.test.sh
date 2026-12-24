@@ -73,6 +73,7 @@ printf 'jkbase-needs v1\nmailboxes server\n' > "$T/data/needs"; unreadable "no c
 printf 'jkbase-needs v1\nmailboxes server\nend 2\n' > "$T/data/needs"; unreadable "wrong count"
 printf 'jkbase-needs v1\nmailboxes server\nend 1\nx\n' > "$T/data/needs"; unreadable "more after the end"
 printf 'jkbase-needs v2\nend 0\n' > "$T/data/needs"; unreadable "another format"
+printf 'jkbase-needs v1\nmailboxes serv\0er\nend 1\n' > "$T/data/needs"; unreadable "a NUL"
 needs "mailboxes"; unreadable "no services"
 needs "mailboxes server;edge"; unreadable "strange services"
 head -c 300 /dev/urandom > "$T/data/needs"; unreadable "noise"
@@ -103,6 +104,27 @@ cmp -s "$T/hardlink" "$T/good" && bad "written in place" || ok "replaced by rena
 passes "the restored build" server
 needs "mailboxes server" "later server"
 if run restore server; then bad "restored a build that can't start"; else ok "a kept build is judged too"; fi
+
+# What is kept is the last build that started: not the first ever, nor one only judged.
+needs "mailboxes server"
+build "$T/bin" mailboxes second
+run judge server || bad "judge: $(cat "$T/said")"
+cmp -s "$T/keep/server" "$T/good" && ok "judging keeps nothing" || bad "a judged build was kept"
+passes "a newer good build" server
+cp "$T/bin" "$T/good"
+old
+if run judge server; then bad "judge passed the old build"; else ok "judge refuses"; fi
+mv "$T/bin" "$T/real"
+ln -s "$T/real" "$T/bin"
+run restore server || bad "restore through a link: $(cat "$T/said")"
+[ -L "$T/bin" ] && cmp -s "$T/real" "$T/good" && ok "restored the newer one, through a link" ||
+    bad "restore: the link or the newer build is gone"
+[ -z "$(find "$T" -name '*.??????')" ] && ok "no temporary files" || bad "temporary files left"
+rm "$T/bin"
+printf '#!/bin/bash\nexec sleep 30\n' > "$T/bin"; chmod 0755 "$T/bin"
+SECONDS=0
+run check server --wait 1 && bad "a build that hangs passed"
+[ "$SECONDS" -lt 15 ] && ok "a build that hangs is refused" || bad "waited $SECONDS s for a build that hangs"
 
 systemd_part() {
     local unit=/etc/systemd/system/jkbase-mail.service conf

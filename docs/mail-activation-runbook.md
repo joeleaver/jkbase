@@ -185,7 +185,8 @@ Check: all four flags are listed. If a flag was renamed since this runbook, fix 
 Undo: `sudo rm /usr/local/bin/jkbase-mail`.
 
 If `/usr/local/sbin/jkbase-start-check` is there, ask it before each restart of the edge on a new
-build: `sudo jkbase-start-check check edge` ([start-check.md](start-check.md)).
+build: `sudo jkbase-start-check judge edge` ([start-check.md](start-check.md)). Refused: don't restart. Run
+`sudo jkbase-start-check restore edge`, which puts the last build that started back, and install a newer one.
 
 ## 2. Deploy the host (restart 1 of 2: Joe's yes)
 

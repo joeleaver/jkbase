@@ -43,23 +43,11 @@ git pull --ff-only
 # helper is the version being deployed.
 source tools/join-ops-cgroup.sh
 
+source tools/judge-server-build.sh
 echo "Building jkbase-server + CLI..."
 cargo build --release -p jkbase-server -p jkbase-cli 2>&1 | tail -3
 
-# Would the machine's own check (docs/start-check.md) let this build start? Asked now: the server
-# still runs, and its path already holds the new build, so a refused one is replaced at once by the
-# last that passed. Otherwise the running server couldn't come back from its next crash.
-# Not re-synced from the repo like the helpers below: a rollback mustn't bring back an older check.
-if [ -x /usr/local/sbin/jkbase-start-check ]; then
-    if ! sudo /usr/local/sbin/jkbase-start-check check server; then
-        sudo /usr/local/sbin/jkbase-start-check restore server ||
-            echo "ERROR: the refused build is still in place; install a newer one NOW" >&2
-        echo "ERROR: deploy stopped, nothing was restarted" >&2
-        exit 1
-    fi
-else
-    echo "WARNING: no check before each start here; see docs/start-check.md" >&2
-fi
+judge_server_build
 
 echo "Building jkbase-agent (musl)..."
 cargo build --release -p jkbase-agent --target x86_64-unknown-linux-musl 2>&1 | tail -3
@@ -181,6 +169,10 @@ fi
 # before the restart.
 echo "Installing the udev rule for jkbase's disks..."
 sudo "$HOME/jkbase/tools/install-loop-rules.sh" /var/jkbase
+
+# Again: the running server may have come to need more since the build. Nothing was kept meanwhile,
+# so what a refusal restores is the build that runs.
+judge_server_build
 
 # VM re-adoption §8: mark this restart as an UPGRADE so the OUTGOING server leaves its tenant
 # VMs running (in the jkbase-runtime cgroup) for the incoming server to re-adopt, instead of

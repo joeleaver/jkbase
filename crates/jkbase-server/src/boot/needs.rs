@@ -8,7 +8,7 @@ use jkbase_control::store::{NEEDS_FILE, Store, StoreNeed, write_needs_file_offli
 use std::path::{Path, PathBuf};
 
 /// Right after the store opens, before anything answers or deletes. The check has normally judged
-/// already; this covers a store that came without its file, as after `restore-control`.
+/// already; this covers a store that came without its file, as one copied by hand.
 pub(crate) fn enforce(store: &Store, data_dir: &Path) -> Result<()> {
     let file = data_dir.join(NEEDS_FILE);
     if let Err(e) = store.write_needs_file(&file) {

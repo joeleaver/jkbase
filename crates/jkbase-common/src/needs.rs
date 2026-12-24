@@ -40,7 +40,7 @@ pub const SERVER_CAPABILITIES: &[Need] = &[];
 pub const EDGE_CAPABILITIES: &[Need] = &[];
 
 const CAPABILITIES_HEADER: &str = "jkbase-capabilities v1";
-const NEEDS_HEADER: &str = "jkbase-needs v1";
+pub const NEEDS_HEADER: &str = "jkbase-needs v1";
 
 /// A name the check can read: lowercase letters, digits and `-`, not first, at most 64.
 pub fn valid_name(name: &str) -> bool {

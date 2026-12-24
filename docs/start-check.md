@@ -36,7 +36,9 @@ rollback would bring an older one back: run it again when the script changes.
   (or `edge`) and start the service.
 - **"can't be read as a list of needs":** with the server stopped, run `sudo <jkbase-server> write-needs` with any
   build that has the command, then start.
-- **Replacing the edge by hand:** `sudo jkbase-start-check check edge` before its restart.
+- **Replacing the edge by hand:** `sudo jkbase-start-check judge edge` before its restart; refused, `restore edge`.
+- **After `restore-control`:** it writes the restored store's list before the store goes live, so builds that are too
+  old for it are refused. Install newer ones.
 
 Don't remove the drop-in to get a start through: that is the mail loss it prevents.
 

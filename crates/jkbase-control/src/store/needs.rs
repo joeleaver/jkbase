@@ -8,8 +8,9 @@
 //! the next start writes the file again.
 
 use super::*;
-use jkbase_common::needs::{Need, needs_text, valid_name};
+use jkbase_common::needs::{NEEDS_HEADER, Need, needs_text, valid_name};
 use std::io::Write;
+use std::path::PathBuf;
 
 /// The file's name in the server's data directory.
 pub const NEEDS_FILE: &str = "needs";
@@ -50,23 +51,110 @@ fn read_in(t: &impl ReadableTable<&'static str, &'static [u8]>) -> Result<Vec<St
     Ok(out)
 }
 
-/// Make `file` say exactly `needs`: temporary file, sync, rename, sync of the directory. A file
-/// that says it already is left alone, so a full disk doesn't stop an ordinary start.
+/// Make `file` say exactly `needs`.
 fn write_file(file: &Path, needs: &[StoreNeed]) -> Result<()> {
     let text = needs_text(needs.iter().map(|n| (n.name.as_str(), &n.services[..])));
-    if std::fs::read(file).is_ok_and(|cur| cur == text.as_bytes()) {
-        return Ok(());
-    }
+    write_bytes(file, text.as_bytes())
+}
+
+/// Temporary file, sync, rename, sync of the directory. A file that says it already isn't written,
+/// so a full disk doesn't stop an ordinary start; but its name may be from a try that failed at
+/// the last step, so the directory is synced even so.
+fn write_bytes(file: &Path, bytes: &[u8]) -> Result<()> {
     let dir = file.parent().context("the needs file has no directory")?;
     let tmp = file.with_extension("tmp");
     let write = || -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, file)?;
+        if !std::fs::read(file).is_ok_and(|cur| cur == bytes) {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, file)?;
+        }
         std::fs::File::open(dir)?.sync_all()
     };
     write().with_context(|| format!("writing {}", file.display()))
+}
+
+/// What a needs file says; `None` if it isn't whole.
+fn parse(text: &str) -> Option<Vec<StoreNeed>> {
+    let lines: Vec<&str> = text.strip_suffix('\n')?.split('\n').collect();
+    let [NEEDS_HEADER, rows @ .., end] = lines.as_slice() else {
+        return None;
+    };
+    let rows = rows.iter().map(|l| {
+        let (name, services) = l.split_once(' ')?;
+        let need = StoreNeed {
+            name: name.into(),
+            services: services.split(',').map(Into::into).collect(),
+            added_unix: 0,
+        };
+        need.writable().then_some(need)
+    });
+    let rows = rows.collect::<Option<Vec<_>>>()?;
+    (*end == format!("end {}", rows.len())).then_some(rows)
+}
+
+/// The needs file while another store takes the live one's place (`restore-control`): at every
+/// moment it says at least what the store then live needs, whichever that is.
+#[derive(Debug)]
+pub struct NeedsSwap {
+    file: PathBuf,
+    /// Absent if `None`.
+    was: Option<Vec<u8>>,
+}
+
+impl NeedsSwap {
+    pub fn begin(file: PathBuf) -> Result<Self> {
+        let was = match std::fs::read(&file) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
+        };
+        Ok(Self { file, was })
+    }
+
+    /// Before the swap: what the file said, and `new` too. One that can't be read stays, as it
+    /// refuses every start.
+    pub fn both(&self, new: &[StoreNeed]) -> Result<()> {
+        let mut all = match &self.was {
+            None => Vec::new(),
+            Some(b) => match std::str::from_utf8(b).ok().and_then(parse) {
+                Some(needs) => needs,
+                None => return Ok(()),
+            },
+        };
+        for n in new {
+            match all.iter_mut().find(|have| have.name == n.name) {
+                Some(have) => {
+                    for s in &n.services {
+                        if !have.services.contains(s) {
+                            have.services.push(s.clone());
+                        }
+                    }
+                }
+                None => all.push(n.clone()),
+            }
+        }
+        write_file(&self.file, &all)
+    }
+
+    /// The new store is live.
+    pub fn done(&self, new: &[StoreNeed]) -> Result<()> {
+        write_file(&self.file, new)
+    }
+
+    /// The old one stays.
+    pub fn undo(&self) -> Result<()> {
+        match &self.was {
+            Some(b) => write_bytes(&self.file, b),
+            None => match std::fs::remove_file(&self.file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    Err(e).with_context(|| format!("removing {}", self.file.display()))
+                }
+                _ => Ok(()),
+            },
+        }
+    }
 }
 
 impl Store {

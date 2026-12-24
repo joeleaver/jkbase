@@ -50,7 +50,8 @@ use disk::Stranger;
 use ending::Live;
 use fetch::{check_age, host_key};
 use jkbase_control::store::{
-    MovedToNewHost, Registered, SnapshotFacts, Store, inspect_snapshot, registered_projects,
+    MovedToNewHost, NEEDS_FILE, NeedsSwap, Registered, SnapshotFacts, Store, inspect_snapshot,
+    registered_projects,
 };
 use jkbase_objectstore::ObjectStore;
 use jkbase_s3::S3Client;
@@ -92,7 +93,7 @@ pub(crate) enum Step {
     Moved,
     /// Other projects' files are aside, the empty indexes are made.
     Guarded,
-    /// The old store has its second name.
+    /// The old store has its second name, and the list of needs speaks for both.
     Kept,
     Installed,
 }
@@ -215,6 +216,7 @@ pub(crate) async fn restore(
     let ids: Vec<&str> = projects.iter().map(|p| p.id.as_str()).collect();
     m.interrupt.placing(ending::HALFWAY);
     guard(&req, &store, &ids, &strangers, m).await?;
+    let needs = store.needs()?;
     // Closed: the file is what goes live.
     drop(store);
     req.done(Step::Guarded)?;
@@ -223,10 +225,17 @@ pub(crate) async fn restore(
         m.kept = Some(install::keep(data, old, req.now)?);
         sync_dir(data)?;
     }
+    // Before the store it speaks of: the mail edge may start before the server, which would write
+    // it, and an old build of either is refused by nothing else (docs/start-check.md).
+    let swap = m.needs.insert(NeedsSwap::begin(data.join(NEEDS_FILE))?);
+    swap.both(&needs)?;
     req.done(Step::Kept)?;
     install::install(data, staged, m.old.is_some())?;
     m.live = Live::Restored;
     req.done(Step::Installed)?;
+    if let Some(swap) = &m.needs {
+        swap.done(&needs)?;
+    }
     install::settle(data, staged)?;
     Ok(Report {
         facts,

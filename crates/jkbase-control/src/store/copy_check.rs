@@ -70,6 +70,8 @@ pub fn judge_control_copy(mut db: Database) -> std::result::Result<(), CopyFault
     }
     read_rows(&db).map_err(fault)?;
     let store = Store::start(db).map_err(fault)?;
+    // As a start reads it: a list it can't read refuses the store.
+    store.needs().map_err(fault)?;
     // The transaction is dropped: what matters is that it could be made.
     let move_it = || new_host::move_rows(&store.db.begin_write()?);
     move_it()

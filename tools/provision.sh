@@ -156,8 +156,10 @@ else
     cd "$JKBASE_DIR"
 fi
 
+source tools/judge-server-build.sh
 echo "Building jkbase-server..."
 cargo build --release -p jkbase-server -p jkbase-cli 2>&1 | tail -3
+judge_server_build
 
 echo "Building jkbase-agent (musl)..."
 cargo build --release -p jkbase-agent --target x86_64-unknown-linux-musl 2>&1 | tail -3
