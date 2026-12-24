@@ -2,6 +2,7 @@
 //! the re-adoption handoff record, the fast-path route registration, and the per-project FC reaper.
 
 use crate::adoption::proc_starttime;
+use crate::vm_identity::VmRole;
 use crate::{handoff, vm_identity};
 use jkbase_control::store::{DomainRecord, VmAllocation};
 use jkbase_proxy::{DomainMap, DomainTarget};
@@ -83,6 +84,11 @@ pub(crate) async fn register_active_routes(
 /// if `pkill` itself failed (bad pattern, no permission) or a matching process survived the
 /// wait — a caller about to free the VM's disk or IP must not treat the VM as dead then.
 pub(crate) async fn reap_firecracker(project_id: &str) -> Result<(), String> {
+    // A jailed one's command line has no such path, so it would be called gone while it runs.
+    match vm_identity::split_vm_id(project_id).1 {
+        VmRole::App | VmRole::Db => {}
+        VmRole::Mail => return Err(format!("{project_id} is jailed; reap its jail")),
+    }
     // Anchor to the EXACT api-sock path segment (/<id>/firecracker.sock), not an unanchored
     // `firecracker.*<id>` substring of the whole cmdline: project ids are user-chosen slugs
     // ([a-z0-9-]), and every FC cmdline carries `--api-sock .../run/<id>/firecracker.sock`, so

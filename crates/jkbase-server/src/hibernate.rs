@@ -2,7 +2,7 @@
 //! or the snapshot fails), release its data disk, and leave it wakeable. Races with a concurrent
 //! redeploy, teardown or self-fence are settled through the VM incarnation marker.
 
-use crate::agent_client::agent_alive;
+use crate::agent_client::{agent_alive, sync_agent};
 use crate::data_disk::release_data_disk;
 use crate::keep_warm::held_awake;
 use crate::log_shipper::LogShipper;
@@ -13,6 +13,7 @@ use crate::snapshot_single_use::{
 use crate::teardown::force_stop_and_cleanup;
 use crate::{handoff, vm_identity};
 use anyhow::Result;
+use jkbase_common::vm_paths;
 use jkbase_control::store::{ProjectState, SnapshotMeta};
 use std::sync::Arc;
 use std::time::Duration;
@@ -80,7 +81,7 @@ pub(crate) async fn hibernate_project(
     // re-adopt as "running" (the paused-FC-resurrection hole). Decoupled from the disk_tokens
     // clear, which is in the SECOND lock after the pause. The teardown paths that have no pause
     // (force-stop / self-fence / teardown) remove it beside their disk_tokens clear instead.
-    handoff::remove(&plat.data_dir.join("run"), project_id);
+    handoff::remove(&vm_paths::run(&plat.data_dir, project_id), project_id);
 
     // A fresh directory per hibernation, never a previous snapshot's (see
     // [`crate::snapshot_single_use`]): a restored guest may still map the last one's mem file.
@@ -102,8 +103,17 @@ pub(crate) async fn hibernate_project(
         Some(ip) => !agent_alive(ip).await,
         None => true, // no allocation/ip -> nothing to pause cleanly
     };
+    // One that must not be snapshotted yet is stopped too, once its agent has written out.
+    let wedged = wedged || {
+        let ip = agent_ip.as_deref().unwrap_or_default();
+        let unready = !crate::mail_vm::may_snapshot(project_id, ip).await;
+        if unready {
+            sync_agent(ip).await;
+        }
+        unready
+    };
     if wedged {
-        tracing::warn!(project = %project_id, "agent unreachable/wedged, force-stopping instead of hibernating");
+        tracing::warn!(project = %project_id, "agent unreachable/wedged (or a mail VM not ready), force-stopping instead of hibernating");
         // Kill OUR FC synchronously-to-death first (as the snapshot-failure arms do): the cleanup
         // below finds no `vms` handle (we took it) and stands down entirely if we've been
         // superseded, so it can't be relied on to reap this FC — and a bare drop() of an Adopted
@@ -178,7 +188,7 @@ pub(crate) async fn hibernate_project(
     // the next wake ⇒ non-viable ⇒ fail open to a clean cold boot. Drop the per-VM hash now: the
     // VM is down.
     let base_rootfs_hash = plat.vm_rootfs_hashes.remove(project_id);
-    let deployment_version = deployment_version(&plat.store, project_id);
+    let deployment_version = deployment_version(&plat.store, &plat.data_dir, project_id);
 
     // Stamp the snapshot with THIS VM's role-derived size so the restore (which reads these
     // fields back) maps the mem file at the identical geometry — an app VM at App sizing, a

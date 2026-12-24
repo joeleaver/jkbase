@@ -264,6 +264,7 @@ pub(crate) async fn metering_loop(
                     vm_identity::VmRole::App | vm_identity::VmRole::Db => {
                         reg.conn_count(base) > 0 && id == &db_reach_target_vm(&data_dir, base)
                     }
+                    vm_identity::VmRole::Mail => false,
                 };
                 if relays_hold_it && let Err(e) = store.add_warm_usage(id, hour_epoch, elapsed) {
                     tracing::warn!(project = %id, error = %e, "metering: add_warm_usage failed");

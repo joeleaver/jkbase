@@ -4,10 +4,10 @@
 
 use crate::agent_client::{agent_alive, agent_protocol_version};
 use crate::ha_lease::DISK_LEASE_TTL;
-use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
+use crate::platform::{PlatformState, VmLifecycle};
+use crate::vm_launch::{Launcher, frees_disk};
 use crate::vm_runtime::register_active_routes;
 use crate::{handoff, rootfs_cas, vm_identity};
-use jkbase_orch::vm::VmInstance;
 use jkbase_proxy::DomainMap;
 use jkbase_substrate::{DataDiskProvider, Lease, SubstrateError};
 use std::path::Path;
@@ -94,6 +94,19 @@ pub(crate) async fn reap_runtime_fc(fc_pid: u32, expected_sock: &Path) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     warn!(%fc_pid, "reaped runtime FC did not exit within 3s");
+}
+
+/// Reap a survivor the way its role is run. A mail VM that won't die keeps its disk and slot: the
+/// next wake must clear the jail before it touches either.
+async fn reap_survivor(launcher: &Launcher, id: &str, fc_pid: u32, sock: &Path) {
+    match vm_identity::split_vm_id(id).1 {
+        vm_identity::VmRole::App | vm_identity::VmRole::Db => reap_runtime_fc(fc_pid, sock).await,
+        vm_identity::VmRole::Mail => {
+            if let Err(e) = launcher.reap(id).await {
+                tracing::error!(project = %id, error = %e, "re-adoption: mail VM can't be killed");
+            }
+        }
+    }
 }
 
 /// Outcome of evaluating one surviving runtime Firecracker.
@@ -247,6 +260,16 @@ pub(crate) async fn finish_adoption(
     rec: handoff::HandoffRecord,
 ) -> AdoptOutcome {
     let sock = runtime_dir.join(id).join("firecracker.sock");
+    let launcher = Launcher::of(&*platform.lock().await);
+    let vm = match launcher.adopt(id, &rec.tap, fc_pid, rec.fc_starttime) {
+        Ok(vm) => vm,
+        Err(e) => {
+            tracing::warn!(project = %id, error = %format!("{e:#}"), "re-adoption: refused; reaping");
+            reap_survivor(&launcher, id, fc_pid, &sock).await;
+            handoff::remove(runtime_dir, id);
+            return AdoptOutcome::Reaped;
+        }
+    };
     // (3) Re-fence the data disk WITHOUT detaching — only for projects that have one. The old
     // process's flock released on its exit, so acquire wins at a fresh (higher) epoch.
     let token = if let Some(loop_dev) = rec.loop_dev.clone() {
@@ -263,7 +286,7 @@ pub(crate) async fn finish_adoption(
             }
             Err(e) => {
                 tracing::warn!(project = %id, error = %e, "re-adoption: lease acquire failed; reaping");
-                reap_runtime_fc(fc_pid, &sock).await;
+                reap_survivor(&launcher, id, fc_pid, &sock).await;
                 handoff::remove(runtime_dir, id);
                 return AdoptOutcome::Reaped;
             }
@@ -279,7 +302,7 @@ pub(crate) async fn finish_adoption(
             tracing::warn!(project = %id, error = %e,
                 "re-adoption: adopt_writer failed; releasing lease + reaping for cold boot");
             let _ = lease.release(&token).await;
-            reap_runtime_fc(fc_pid, &sock).await;
+            reap_survivor(&launcher, id, fc_pid, &sock).await;
             handoff::remove(runtime_dir, id);
             return AdoptOutcome::Reaped;
         }
@@ -290,13 +313,6 @@ pub(crate) async fn finish_adoption(
 
     // (4) Commit under the platform lock. Re-validate the project still exists (a delete could
     // have landed via the control API). If gone: kill the FC + release/detach AWAITED, reap.
-    let vm = VmInstance::adopt(
-        id,
-        runtime_dir,
-        fc_pid,
-        rec.fc_starttime,
-        Some(Path::new(RUNTIME_CGROUP_PARENT)),
-    );
     let (base_pid, vm_role) = vm_identity::split_vm_id(id);
     let over_quota;
     let active_domains;
@@ -308,8 +324,8 @@ pub(crate) async fn finish_adoption(
         if plat.store.get_project(base_pid).ok().flatten().is_none() {
             drop(plat);
             let mut vm = vm;
-            let _ = vm.stop().await; // synchronous-to-death before detaching the disk
-            if let Some(token) = token {
+            let stopped = vm.stop().await; // synchronous-to-death before detaching the disk
+            if let Some(token) = token.filter(|_| frees_disk(id, &stopped)) {
                 let _ = data_disk.detach(id).await;
                 let _ = lease.release(&token).await;
             }

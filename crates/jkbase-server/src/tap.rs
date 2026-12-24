@@ -3,15 +3,85 @@
 //! guest cannot spoof another tenant's address.
 
 use crate::vm_identity::VmRole;
+use crate::vm_launch::mail_uid;
 use anyhow::{Context, Result};
 use tracing::info;
+
+mod mail_fence;
+#[cfg(test)]
+mod mail_fence_onbox;
 
 /// Bring up `tap_name` behind the fence for a VM of `role`. A TAP name is reused by whichever VM
 /// gets its slot next, so this must (re)assert everything a role's fence consists of.
 pub(crate) async fn setup_tap(tap_name: &str, role: VmRole) -> Result<()> {
     match role {
-        VmRole::App | VmRole::Db => fence_as_tenant(tap_name).await,
+        VmRole::App | VmRole::Db => {
+            clear_of_mail(tap_name).await?;
+            fence_as_tenant(tap_name).await
+        }
+        VmRole::Mail => fence_as_mail(tap_name).await,
     }
+}
+
+/// The last octet of `tap`'s slot.
+fn octet(tap: &str) -> Result<u8> {
+    let (ip, _) = tap_identity(tap).with_context(|| format!("{tap:?} is no VM slot's TAP"))?;
+    Ok(ip.rsplit('.').next().unwrap_or_default().parse()?)
+}
+
+/// The uid a TAP was made for, `None` if there is no such TAP or it was made for nobody.
+fn tap_owner(tap: &str) -> Option<u32> {
+    let owner = std::fs::read_to_string(format!("/sys/class/net/{tap}/owner")).ok()?;
+    parse_owner(&owner)
+}
+
+/// The kernel writes -1 for none.
+fn parse_owner(owner: &str) -> Option<u32> {
+    owner.trim().parse().ok()
+}
+
+/// What a mail VM left in this slot, removed before another role gets it. The TAP goes first, so
+/// that a mail VM that should be gone and isn't is cut off before its fence falls.
+async fn clear_of_mail(tap: &str) -> Result<()> {
+    if tap_owner(tap).is_some() {
+        teardown_tap(tap).await?;
+    }
+    mail_fence::take_down(octet(tap)?)
+        .await
+        .context("clear the slot of a mail VM's fence")
+}
+
+/// Free the slot of a mail VM that is proven gone: its TAP, then its fence.
+pub(crate) async fn teardown_mail_slot(tap: &str) -> Result<()> {
+    teardown_tap(tap).await?;
+    mail_fence::take_down(octet(tap)?).await
+}
+
+/// A tenant's fence and P0-MBX-1. The TAP is always a new one, made for the slot's uid (the jailed
+/// Firecracker has no privilege to open another), and comes up only behind the whole fence.
+async fn fence_as_mail(tap: &str) -> Result<()> {
+    teardown_tap(tap).await?;
+    let uid = mail_uid(tap)?.to_string();
+    run_cmd(
+        "ip",
+        &["tuntap", "add", "dev", tap, "mode", "tap", "user", &uid],
+    )
+    .await?;
+    join_bridge(tap).await?;
+    pin_source(tap).await?;
+    assert_mail_fence(tap).await?;
+    run_cmd("ip", &["link", "set", tap, "up"]).await
+}
+
+/// Make sure of the mail fence around `tap`, and that the TAP is the slot's mail VM's. `Ok(true)`
+/// if something of the fence was missing.
+pub(crate) async fn assert_mail_fence(tap: &str) -> Result<bool> {
+    let (owner, uid) = (tap_owner(tap), mail_uid(tap)?);
+    anyhow::ensure!(
+        owner == Some(uid),
+        "{tap} belongs to {owner:?}, not to uid {uid}"
+    );
+    mail_fence::put_up(octet(tap)?).await
 }
 
 /// The fence around any untrusted guest: isolated from every other port at L2, no IPv6, and pinned
@@ -35,6 +105,13 @@ async fn fence_as_tenant(tap_name: &str) -> Result<()> {
     // (pre-isolation), must be brought to the current security posture rather than left
     // at whatever it had; all of these are idempotent. Without this, every project
     // already running when this fix first deploys would stay un-isolated.
+    join_bridge(tap_name).await?;
+    run_cmd("ip", &["link", "set", tap_name, "up"]).await?;
+    pin_source(tap_name).await
+}
+
+/// Make `tap_name` an isolated port of the runtime bridge, without IPv6.
+async fn join_bridge(tap_name: &str) -> Result<()> {
     run_cmd("ip", &["link", "set", tap_name, "master", "jkbr0"]).await?;
     // Bridge port isolation: isolated ports cannot forward to each other at L2, so one
     // tenant's runtime VM can't reach another's at 172.16.0.x on the shared bridge (the
@@ -64,8 +141,11 @@ async fn fence_as_tenant(tap_name: &str) -> Result<()> {
         &["-w", &format!("net.ipv6.conf.{tap_name}.disable_ipv6=1")],
     )
     .await;
-    run_cmd("ip", &["link", "set", tap_name, "up"]).await?;
+    Ok(())
+}
 
+/// Pin `tap_name` to its slot's MAC and address.
+async fn pin_source(tap_name: &str) -> Result<()> {
     // L2 source-guard (anti IP/MAC spoof): pin this TAP to its deterministic {MAC, IPv4
     // src, ARP src}. Port isolation (above) blocks cross-tenant *reach*; this closes
     // *spoofing* — without it a hostile guest can emit frames bearing another project's
@@ -258,6 +338,14 @@ mod source_guard_tests {
                 "tap_identity must invert slot_identity for octet {octet}"
             );
         }
+    }
+
+    #[test]
+    fn a_tap_made_for_nobody_has_no_owner() {
+        assert_eq!(super::parse_owner("-1\n"), None);
+        assert_eq!(super::parse_owner("200007\n"), Some(200_007));
+        assert_eq!(super::octet("tap5").unwrap(), 7);
+        assert!(super::octet("eth0").is_err());
     }
 
     #[test]

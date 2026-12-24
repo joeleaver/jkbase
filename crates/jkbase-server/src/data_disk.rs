@@ -2,6 +2,7 @@
 //! [`DiskLeaseGuard`] that releases it, and the quota-capped disk sizing ([`sizing`]).
 
 use crate::ha_lease::DISK_LEASE_TTL;
+use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_runtime::reap_firecracker;
 use anyhow::Result;
 use jkbase_substrate::{DataDiskProvider, Ensured, FenceToken, Lease, SubstrateError};
@@ -10,7 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info, warn};
 
+mod by_role;
 mod sizing;
+pub(crate) use by_role::DisksByRole;
 pub(crate) use sizing::{DiskBudget, data_disk_mib, disk_cap_bytes};
 
 /// Data disk size (MiB) created on first use for projects that declare volumes.
@@ -83,6 +86,13 @@ impl DiskLeaseGuard {
     pub(crate) fn disarm(mut self) -> FenceToken {
         self.armed = false;
         self.token.clone()
+    }
+
+    /// The VM can't be proven dead: the disk stays attached and its lease taken. Record the token in
+    /// `disk_tokens`, so that whoever proves the death later can release both.
+    pub(crate) fn hold(self) -> FenceToken {
+        error!(project = %self.project_id, "data disk kept: its last VM may still be writing");
+        self.disarm()
     }
 
     /// Failure-path release: detach the disk + release the lease **awaited inline**,
@@ -203,6 +213,11 @@ pub(crate) async fn fence_attach(
     let device = match data_disk.attach_rwo(project_id, token).await {
         Ok(d) => d,
         Err(e @ (SubstrateError::RwoUnsafe { .. } | SubstrateError::DiskInUse { .. })) => {
+            match split_vm_id(project_id).1 {
+                VmRole::App | VmRole::Db => {}
+                // Its jail was proven empty before this fence, so the user is one we don't know.
+                VmRole::Mail => anyhow::bail!("attach_rwo {project_id}: {e}"),
+            }
             warn!(project = %project_id, error = %e, "data disk held by a prior writer; reaping stale Firecracker and retrying attach");
             if let Err(e) = reap_firecracker(project_id).await {
                 warn!(project = %project_id, error = %e, "reaping the stale Firecracker failed; the retried attach refuses if it still holds the disk");

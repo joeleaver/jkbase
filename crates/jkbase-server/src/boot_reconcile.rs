@@ -5,6 +5,7 @@
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::{layer_plan, vm_identity};
 use anyhow::Result;
+use jkbase_common::vm_paths;
 use jkbase_control::store::{DomainKind, DomainRecord, DomainStatus, ProjectState, Store};
 use jkbase_proxy::DomainMap;
 use std::collections::HashSet;
@@ -242,12 +243,9 @@ pub(crate) fn baselayers_live_set(
     // (2) Each registered project's CURRENT metadata images (one per VM it may run) pin
     //     the exact base/runtime blobs they attach. If a layer map can't be read, abort the
     //     whole sweep (treating it as "references nothing" could reap a blob it still needs).
-    let content_images = data_dir.join("content-images");
-    let images = registered.iter().flat_map(|id| {
-        vm_identity::VmRole::ALL
-            .iter()
-            .map(|role| content_images.join(format!("{}.ext4", vm_identity::vm_id(id, *role))))
-    });
+    let images = registered
+        .iter()
+        .flat_map(|id| vm_paths::metadata_images(data_dir, id));
     for img in images {
         let paths = match read_paths(&img) {
             Ok(p) => p,
@@ -302,10 +300,7 @@ pub(crate) fn snapshot_on_disk(
     store: &Store,
     vm_id: &str,
 ) -> anyhow::Result<bool> {
-    let content_image = data_dir
-        .join("content-images")
-        .join(format!("{vm_id}.ext4"))
-        .is_file();
+    let content_image = vm_paths::metadata_image(data_dir, vm_id).is_file();
     let files = store.get_snapshot_meta(vm_id)?.is_some_and(|m| {
         Path::new(&m.snapshot_path).exists() && Path::new(&m.mem_file_path).exists()
     });
@@ -512,6 +507,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("jkbase-blgc-{nanos}"));
         let blob = |c: char| format!("sha256-{}.erofs", c.to_string().repeat(64));
         let (base, new_db, old_db, app) = (blob('a'), blob('b'), blob('c'), blob('d'));
+        let mail = blob('e');
         std::fs::create_dir_all(data.join("baselayers")).unwrap();
         std::fs::write(
             data.join("baselayers/platform.json"),
@@ -530,6 +526,10 @@ mod tests {
                 images.join("p.db.ext4"),
                 vec![PathBuf::from(&base), PathBuf::from(&old_db)],
             ),
+            (
+                data.join("mail/content-images/p.mail.ext4"),
+                vec![PathBuf::from(&mail)],
+            ),
         ]);
         let registered = vec!["p".to_string(), "q".to_string()];
 
@@ -537,7 +537,7 @@ mod tests {
             Ok(pins.get(img).cloned().unwrap_or_default())
         })
         .expect("readable manifest + layer maps ⇒ a live set");
-        for f in [&base, &new_db, &old_db, &app] {
+        for f in [&base, &new_db, &old_db, &app, &mail] {
             assert!(live.contains(f), "{f} must be live: {live:?}");
         }
 

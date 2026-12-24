@@ -4,6 +4,7 @@
 use crate::data_disk::DiskLeaseGuard;
 use crate::handoff;
 use crate::platform::PlatformState;
+use crate::vm_launch::frees_disk;
 use anyhow::Result;
 use jkbase_control::store::{ProjectState, Store};
 use jkbase_orch::vm::VmInstance;
@@ -68,10 +69,16 @@ pub(crate) async fn abort_wake(
     plat.vm_rootfs_hashes.remove(project_id);
     plat.wake_failures
         .insert(project_id.to_string(), std::time::Instant::now());
+    let platform = tokio::sync::MutexGuard::mutex(&plat);
     drop(plat);
-    let _ = vm.stop().await; // synchronous-to-death before detaching the disk it maps
+    let stopped = vm.stop().await; // synchronous-to-death before detaching the disk it maps
     if let Some(g) = disk_guard {
-        g.release().await; // detach + lease release inline; disarms so Drop no-ops
+        if frees_disk(project_id, &stopped) {
+            g.release().await; // detach + lease release inline; disarms so Drop no-ops
+        } else {
+            let mut plat = platform.lock().await;
+            plat.disk_tokens.insert(project_id.to_string(), g.hold());
+        }
     }
     handoff::remove(runtime_dir, project_id);
 }

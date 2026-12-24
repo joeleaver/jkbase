@@ -22,8 +22,9 @@
 
 use crate::boot_reconcile::snapshot_on_disk;
 use crate::platform::{PlatformState, VmLifecycle};
-use crate::tap::teardown_tap;
+use crate::tap::{teardown_mail_slot, teardown_tap};
 use crate::vm_identity;
+use crate::vm_launch::Launcher;
 use jkbase_control::store::{Store, VmAllocation};
 use std::collections::HashMap;
 use std::path::Path;
@@ -72,6 +73,11 @@ pub(crate) fn classify_allocation(
         // Deleted (or never-registered) owner: nothing will wake it. Still probed, so a leaked
         // guest that answers keeps its IP out of the free pool until it is gone.
         return AllocVerdict::Probe;
+    }
+    match vm_identity::split_vm_id(&alloc.project_id).1 {
+        vm_identity::VmRole::App | vm_identity::VmRole::Db => {}
+        // No deploy would ever give it another slot.
+        vm_identity::VmRole::Mail => return AllocVerdict::Keep("a mail VM's"),
     }
     match snapshot_on_disk(data_dir, store, &alloc.project_id) {
         Ok(true) => AllocVerdict::Keep("hibernated with a restorable snapshot"),
@@ -126,7 +132,19 @@ pub(crate) async fn cleanup_orphans(platform: &Arc<Mutex<PlatformState>>) {
             // (mail attestation, `jkbase_control::mail::attest`) counts on no frame from this
             // guest arriving after the slot is handed out. A TAP that won't go keeps the slot
             // for the next start.
-            if let Err(e) = teardown_tap(&alloc.tap_device).await {
+            // A mail VM's silence says nothing either: its jail does.
+            let freed = match vm_identity::split_vm_id(&alloc.project_id).1 {
+                vm_identity::VmRole::App | vm_identity::VmRole::Db => {
+                    teardown_tap(&alloc.tap_device).await
+                }
+                vm_identity::VmRole::Mail => {
+                    match Launcher::of(&plat).reap(&alloc.project_id).await {
+                        Ok(()) => teardown_mail_slot(&alloc.tap_device).await,
+                        Err(e) => Err(anyhow::anyhow!(e)),
+                    }
+                }
+            };
+            if let Err(e) = freed {
                 warn!(project = %alloc.project_id, tap = %alloc.tap_device, error = %e,
                       "orphaned allocation's TAP won't go; keeping its slot");
                 continue;
@@ -256,6 +274,18 @@ mod tests {
             verdict(&f, &alloc(&db, ""), &HashMap::new()),
             AllocVerdict::Keep(_)
         ));
+    }
+
+    /// A mail VM that is down keeps its slot while its project exists, with or without a snapshot;
+    /// once the project is gone it is looked at like any other.
+    #[test]
+    fn a_mail_vms_slot_is_kept_while_its_project_exists() {
+        let f = fx();
+        let none = HashMap::new();
+        let mail = alloc("shop.mail", "");
+        assert_eq!(verdict(&f, &mail, &none), AllocVerdict::Probe);
+        register(&f, "shop", ProjectState::Active);
+        assert!(matches!(verdict(&f, &mail, &none), AllocVerdict::Keep(_)));
     }
 
     /// Genuine orphans still go to the probe (and so are reaped when nothing answers): no

@@ -38,6 +38,8 @@ fn held_by(
         //   establishes would hold the VM for the full idle timeout (P0-L4-12). When established
         //   flows drain, the count goes to 0 and the VM sleeps on the normal idle path.
         VmRole::App | VmRole::Db => db_relays_of(project) > 0 || l4_flows_of(project) > 0,
+        // Neither is its traffic: a database client must not keep the project's mail VM up.
+        VmRole::Mail => false,
     }
 }
 
@@ -58,6 +60,7 @@ mod tests {
             let id = crate::vm_identity::vm_id("shop", *role);
             let (by_relay, by_flow) = match role {
                 VmRole::App | VmRole::Db => (true, true),
+                VmRole::Mail => (false, false),
             };
             assert_eq!(held_by(&id, count("shop"), none), by_relay, "{id}: relay");
             assert_eq!(held_by(&id, none, count("shop")), by_flow, "{id}: flow");

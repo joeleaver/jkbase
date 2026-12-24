@@ -1,0 +1,197 @@
+//! While a mail VM can't be proven dead, nothing it may still write to is let go. A project id no
+//! jail can have stands in for a jail that won't clear: looking for it is an error.
+
+use super::*;
+use crate::data_disk::fence_data_disk;
+use crate::ha_lease::self_fence_project;
+use crate::teardown::force_stop_and_cleanup;
+use crate::vm_launch::frees_disk;
+use crate::vm_runtime::reap_firecracker;
+use crate::wake_vm::wake_project_inner;
+use jkbase_substrate::{
+    Backend, BlockDevice, Caps, DataDiskProvider, Ensured, FenceToken, SubstrateError,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const UNPROVEN: &str = "no_jail.mail";
+const GONE: &str = "never-ran.mail";
+const APP: &str = "mbx-unproven-app";
+
+/// Counts what is asked of it; every disk is another's.
+#[derive(Default)]
+struct Disk {
+    attached: AtomicU32,
+    detached: AtomicU32,
+}
+
+impl Backend for Disk {
+    fn backend_name(&self) -> &str {
+        "counted"
+    }
+    fn caps(&self) -> Caps {
+        Caps::NODE_LOCAL_RWO
+    }
+}
+
+#[async_trait::async_trait]
+impl DataDiskProvider for Disk {
+    async fn ensure(&self, _: &str, _: u64) -> jkbase_substrate::Result<Ensured> {
+        Ok(Ensured::Unchanged)
+    }
+    async fn exists(&self, _: &str) -> jkbase_substrate::Result<bool> {
+        Ok(true)
+    }
+    async fn attach_rwo(&self, id: &str, _: &FenceToken) -> jkbase_substrate::Result<BlockDevice> {
+        self.attached.fetch_add(1, Ordering::SeqCst);
+        Err(SubstrateError::DiskInUse {
+            scope: id.into(),
+            by: "another".into(),
+            waited: std::time::Duration::ZERO,
+        })
+    }
+    async fn detach(&self, _: &str) -> jkbase_substrate::Result<()> {
+        self.detached.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn destroy(&self, _: &str) -> jkbase_substrate::Result<()> {
+        Ok(())
+    }
+}
+
+struct Host {
+    _dir: tempfile::TempDir,
+    disk: Arc<Disk>,
+    platform: Arc<Mutex<PlatformState>>,
+}
+
+fn host() -> Host {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("s.redb")).unwrap();
+    let mut plat = PlatformState::for_test(dir.path(), store);
+    let disk = Arc::new(Disk::default());
+    plat.data_disk = disk.clone();
+    Host {
+        _dir: dir,
+        disk,
+        platform: Arc::new(Mutex::new(plat)),
+    }
+}
+
+impl Host {
+    /// As if `id` ran: its lease is taken and its token on record.
+    async fn holds(&self, id: &str) -> FenceToken {
+        let mut plat = self.platform.lock().await;
+        let host = plat.host_id.clone();
+        let ttl = crate::ha_lease::DISK_LEASE_TTL;
+        let token = plat.lease.acquire(id, &host, ttl).await.unwrap();
+        plat.disk_tokens.insert(id.into(), token.clone());
+        token
+    }
+    async fn held(&self, id: &str) -> bool {
+        self.platform.lock().await.disk_tokens.contains_key(id)
+    }
+    fn detached(&self) -> u32 {
+        self.disk.detached.load(Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+async fn a_forced_stop_keeps_the_disk() {
+    let h = host();
+    h.holds(UNPROVEN).await;
+    force_stop_and_cleanup(UNPROVEN, &h.platform, None).await;
+    assert!(h.held(UNPROVEN).await);
+    assert_eq!(h.detached(), 0);
+
+    for id in [GONE, APP] {
+        h.holds(id).await;
+        force_stop_and_cleanup(id, &h.platform, None).await;
+        assert!(!h.held(id).await, "{id}");
+    }
+    assert_eq!(h.detached(), 2);
+}
+
+#[tokio::test]
+async fn a_lost_lease_doesnt_detach_the_disk() {
+    let h = host();
+    for (id, detached) in [(UNPROVEN, 0), (GONE, 1), (APP, 2)] {
+        let token = h.holds(id).await;
+        self_fence_project(&h.platform, id, &token).await;
+        assert_eq!(h.detached(), detached, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn the_next_start_lets_go_of_a_kept_disk_only_after_the_jail_is_clear() {
+    let h = host();
+    let launcher = Launcher::of(&*h.platform.lock().await);
+    h.holds(UNPROVEN).await;
+    assert!(
+        clear_earlier(&h.platform, &launcher, UNPROVEN)
+            .await
+            .is_err()
+    );
+    assert!(h.held(UNPROVEN).await);
+    assert_eq!(h.detached(), 0);
+
+    h.holds(GONE).await;
+    clear_earlier(&h.platform, &launcher, GONE).await.unwrap();
+    assert!(!h.held(GONE).await);
+    assert_eq!(h.detached(), 1);
+    h.holds(GONE).await; // its lease was released too
+    // One a lost lease left attached.
+    h.platform.lock().await.disk_tokens.clear();
+    clear_earlier(&h.platform, &launcher, GONE).await.unwrap();
+    assert_eq!(h.detached(), 2);
+}
+
+/// Whoever has a mail disk attached is no VM of ours by then: no second try.
+#[tokio::test]
+async fn a_disk_in_use_isnt_taken() {
+    let h = host();
+    let plat = h.platform.lock().await;
+    let (lease, host) = (plat.lease.clone(), plat.host_id.clone());
+    let disk = plat.data_disk.clone();
+    assert!(
+        fence_data_disk(&disk, &lease, &host, GONE, 1)
+            .await
+            .is_err()
+    );
+    assert_eq!(h.disk.attached.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_search_by_command_line_is_no_proof() {
+    assert!(reap_firecracker(GONE).await.is_err());
+    let failed = || Err(anyhow::anyhow!("still there"));
+    assert!(!frees_disk(GONE, &failed()) && frees_disk(GONE, &Ok(())));
+    assert!(frees_disk("shop", &failed()) && frees_disk("shop.db", &failed()));
+}
+
+/// Until the gate says otherwise nobody's mail VM starts, however complete the rest is.
+#[tokio::test]
+async fn no_wake_starts_one() {
+    let h = host();
+    let logs = jkbase_control::logstore::LogStore::new(h._dir.path().join("logs"));
+    let shipper = crate::log_shipper::LogShipper::new(logs, h._dir.path().join("cursors"));
+    let woken = wake_project_inner(
+        GONE,
+        h.platform.clone(),
+        Default::default(),
+        Default::default(),
+        shipper,
+    );
+    let e = woken.await.unwrap_err().to_string();
+    assert!(e.contains("may not run"), "{e}");
+    let plat = h.platform.lock().await;
+    assert!(plat.store.get_vm_allocation(GONE).unwrap().is_none());
+    assert!(!plat.vm_states.contains_key(GONE));
+}
+
+#[tokio::test]
+async fn one_that_doesnt_answer_isnt_snapshotted() {
+    // TEST-NET-1: nobody.
+    assert!(!may_snapshot(GONE, "192.0.2.1").await);
+    assert!(may_snapshot("shop", "192.0.2.1").await);
+}

@@ -68,6 +68,7 @@ pub(crate) async fn idle_detection_loop(
             // Nor while something live but silent holds it (see [`held_awake`]). The L4 half is only
             // read, never written back: back-dating the shared ActivityTracker would hibernate a
             // project another plane is serving.
+            && !crate::mail_vm::never_idle(&project_id)
             && !held_awake(&project_id, db_registry.as_ref(), l4_plane.as_ref());
 
             if should_hibernate {
