@@ -50,6 +50,7 @@ pub(super) const PARSED: &[(TableDefinition<&str, &[u8]>, Parses)] = &[
     (BACKUP_COPIES, is::<BackupCopy>),
     (BACKUP_NAMED, is::<NamedRow>),
     (PORT_ALLOCATIONS, is::<PortAllocation>),
+    (NEEDS, is::<StoreNeed>),
 ];
 
 /// Judge the control store in `db`, which is rewritten: give it a scratch view. A damaged

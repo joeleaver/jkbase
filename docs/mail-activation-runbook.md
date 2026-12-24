@@ -184,6 +184,9 @@ sudo install -m 0755 -o root -g root target/release/jkbase-mail /usr/local/bin/j
 Check: all four flags are listed. If a flag was renamed since this runbook, fix the runbook first.
 Undo: `sudo rm /usr/local/bin/jkbase-mail`.
 
+If `/usr/local/sbin/jkbase-start-check` is there, ask it before each restart of the edge on a new
+build: `sudo jkbase-start-check check edge` ([start-check.md](start-check.md)).
+
 ## 2. Deploy the host (restart 1 of 2: Joe's yes)
 
 Run step 0 first. Then, from Joe's machine at the repo root, on `main`:

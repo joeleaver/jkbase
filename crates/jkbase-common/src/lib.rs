@@ -25,6 +25,7 @@ pub mod mail_edge;
 /// Inbound mail (M4): the MX's edge ⇄ server calls and the app's signed POST.
 pub mod mail_inbound;
 pub mod mail_marketing;
+pub mod needs;
 pub mod routing;
 /// Which deployment each project serves: the proxy's version table (static edge, Part A).
 pub mod served_deployment;

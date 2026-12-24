@@ -351,6 +351,8 @@ WantedBy=multi-user.target
 SERVICE
 
 sudo systemctl daemon-reload
+# Judges each build before it starts (docs/start-check.md).
+sudo "$JKBASE_DIR/tools/install-start-check.sh"
 # enable (NOT --now): on a box where an old in-process server still holds :80/:443, starting the
 # socket now would fail EADDRINUSE. The service's Requires= pulls the sockets in during its OWN
 # start job (after any prior stop frees the ports); thereafter they stay bound across every restart.
