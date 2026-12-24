@@ -58,10 +58,15 @@ impl Scratch {
             .unwrap()
     }
 
-    /// Remove the devices and wait until the loop nobody runs on is gone: udev may be looking at it.
+    /// Remove the devices, and with them the loop nobody runs on.
     fn free(&self, d: CopyDevices) {
         d.remove().unwrap();
         drop(d);
+        self.one_loop_left();
+    }
+
+    /// Wait until the image's other loop has gone by itself: udev may be looking at it.
+    fn one_loop_left(&self) {
         let until = Instant::now() + Duration::from_secs(10);
         loop {
             let out = std::process::Command::new("losetup")
@@ -154,29 +159,57 @@ fn rounds(default: usize) -> usize {
     n.and_then(|n| n.parse().ok()).unwrap_or(default)
 }
 
-/// Round trips with nothing in their way: every copy is the disk at its pause, block for block, and
-/// the app never reads anything but what it wrote last.
+/// Whether `m` gave its copy up because loop A, `from`, was still held after the pause's whole wait
+/// for it, as udev may do. By design that costs the copy only: the app runs on, on the new device.
+fn held_too_long(m: &Moved, from: &Path) -> bool {
+    let held = format!("also on the image: {}", from.display());
+    let waited = m.pause.is_some_and(|p| p >= Duration::from_millis(100));
+    waited
+        && m.error
+            .as_ref()
+            .is_some_and(|e| format!("{e:#}").ends_with(&held))
+}
+
+/// Round trips with nothing of ours in their way: every copy is the disk at its pause, block for
+/// block, and the app never reads anything but what it wrote last. One copy in 20 may be given up to
+/// somebody who looks at loop A, as in the design.
 #[test]
 #[ignore = "on-box: needs root, loops and dm"]
 fn every_copy_is_the_disk_at_its_pause() {
     let s = Scratch::new("trips");
     let mut g = Guest::start(&s);
     let lock = VmLocks::default().try_lock(&s.id).unwrap();
-    let (mut out, mut home, mut retried) = (vec![], vec![], 0);
-    for _ in 0..rounds(30) {
+    let (mut out, mut home, mut retried, mut given_up) = (vec![], vec![], 0, 0);
+    let rounds = rounds(30);
+    for _ in 0..rounds {
         let (from, told) = (g.on(), Told::default());
         let d = s.devices();
         let vm = g.vm(&told, pause::BUDGET, &|_| {});
         let m = there(&lock, &d, &from, &vm);
-        assert!(m.error.is_none() && m.on == On::New, "{m:?}");
-        out.push(ms(&m));
+        let kept = m.error.is_none();
+        assert!(
+            m.on == On::New && (kept || held_too_long(&m, &from)),
+            "{m:?}"
+        );
+        assert_eq!(g.on(), d.node());
         assert_eq!(told.last().unwrap(), d.loop_dev());
         g.run_for(20);
+        if kept {
+            out.push(ms(&m));
+        } else {
+            given_up += 1;
+            assert!(given_up <= rounds / 20, "{given_up} given up: {m:?}");
+            assert!(d.open_frozen().is_err() && d.still_exact().is_err());
+            // Before the way back, which would unbind a loop A that the move forgot.
+            s.one_loop_left();
+        }
         // Somebody reads loop B meanwhile, and its cache keeps what will be stale by the way back.
         let reader = std::fs::File::open(d.loop_dev()).unwrap();
         reader.read_exact_at(&mut vec![0; guest::BYTES], 0).unwrap();
-        g.assert_was(&read_frozen(&d, guest::BYTES));
-        d.still_exact().unwrap();
+        if kept {
+            g.assert_was(&read_frozen(&d, guest::BYTES));
+            d.still_exact().unwrap();
+        }
         d.drop_frozen().unwrap();
         home.push(loop {
             let m = back(&lock, &d, &vm);
@@ -193,7 +226,7 @@ fn every_copy_is_the_disk_at_its_pause() {
     }
     worst("stand-in, there", out);
     worst("stand-in, back", home);
-    eprintln!("[disk-moves] back tried again {retried} times");
+    eprintln!("[disk-moves] back tried again {retried} times, {given_up} copies given up");
     g.stop_and_check(&s.img);
 }
 

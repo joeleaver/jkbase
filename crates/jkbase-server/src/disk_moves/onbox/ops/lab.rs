@@ -468,6 +468,11 @@ impl Lab {
         })
     }
 
+    /// Whether a self-fence killed the VM: only that ends one without its lock, which the caller has.
+    fn fenced(&self, lock: &VmGuard) -> bool {
+        self.plat(|p| p.vm_incarnations.current(lock.id()).is_none())
+    }
+
     /// Off the live device, if the VM is on it.
     pub fn home(&self, lock: &VmGuard, d: &CopyDevices) {
         d.drop_frozen().unwrap();
@@ -477,6 +482,9 @@ impl Lab {
                 _ => return,
             }
             let m = self.with_vm(|vm| back(lock, d, vm));
+            if m.on == On::Lost && self.fenced(lock) {
+                return;
+            }
             assert!(m.on != On::Lost && tried < 20, "{m:?}");
         }
     }
