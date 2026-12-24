@@ -53,6 +53,7 @@ fn restore(at: &Path, recovery: &Identity) -> Result<()> {
     let key = dir.path().join("host.key");
     let host = HostKey::create_file(&key)?;
     store.move_to_new_host(recovery, || Ok(HostKey::load(&key)?))?;
+    store.needs()?;
     drop(store);
     Store::open(&to)?.verify_host_wrappings(recovery, &host)?;
     Ok(())
@@ -66,6 +67,19 @@ fn put(at: &Path, def: TableDefinition<&str, &[u8]>, key: &str, row: Option<&[u8
         None => drop(w.open_table(def).unwrap().remove(key).unwrap()),
     }
     w.commit().unwrap();
+}
+
+/// A need that parses, but that no start and no restore can write to the file.
+#[test]
+fn a_need_no_start_can_read_is_no_good_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (at, recovery) = copy(dir.path());
+    let need = br#"{"name":"x","services":["server"],"added_unix":1}"#;
+    put(&at, NEEDS, "x", Some(need));
+    assert_eq!(judge(&at), Ok(()));
+    put(&at, NEEDS, "y", Some(need));
+    assert!(restore(&at, &recovery).is_err());
+    assert!(judge(&at).is_err());
 }
 
 #[test]

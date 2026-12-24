@@ -366,6 +366,10 @@ pub(super) const REMOTE_DELETE_QUEUE: TableDefinition<&str, &[u8]> =
 pub(super) const REMOTE_DELETE_DUE: TableDefinition<&str, &[u8]> =
     TableDefinition::new("remote_delete_due");
 
+/// What a build must be able to do to run on this store, name → [`super::StoreNeed`]
+/// ([`jkbase_common::needs`]). Nothing removes a row by itself.
+pub(super) const NEEDS: TableDefinition<&str, &[u8]> = TableDefinition::new("needs");
+
 /// Every `&str → &[u8]` table. [`super::Store::open`] creates them all and
 /// [`super::Store::snapshot_to`] copies them all: a table missing here is neither, and a snapshot
 /// of a store holding one it doesn't know fails rather than leave it out of a backup.
@@ -464,6 +468,7 @@ pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     KEEPER_STATE,
     PROJECTS_BY_OWNER,
     DB_INCARNATIONS,
+    NEEDS,
 ];
 
 /// Every `&str → u64` table (see [`BYTES_TABLES`]).
