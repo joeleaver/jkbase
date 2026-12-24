@@ -16,9 +16,12 @@ pub(crate) use sizing::{DiskBudget, data_disk_mib, disk_cap_bytes};
 /// Data disk size (MiB) created on first use for projects that declare volumes.
 pub(crate) const DATA_DISK_MIB: u64 = 1024;
 
-/// How long a boot waits for the disk lease: a dropped boot's attach may still be ending.
+/// How long a boot waits for the disk lease: the attach of one that panicked may still be ending.
 const LEASE_WAIT: Duration = Duration::from_secs(5);
 const LEASE_POLL: Duration = Duration::from_millis(20);
+/// How long an attach waits before a stale Firecracker is looked for. The disk's last user normally lets
+/// go at once.
+const REAP_AFTER: Duration = Duration::from_millis(500);
 
 /// Rename any legacy `{id}.ext4` data disks to LocalLoop's `{id}.img` convention so
 /// existing per-project data is picked up by the loop-device-backed provider. File
@@ -135,15 +138,11 @@ impl Drop for DiskLeaseGuard {
 }
 
 /// Acquire the data-disk lease + attach the disk **read-write-once**, fencing any
-/// prior writer, and return an armed [`DiskLeaseGuard`]. The attach waits until the disk's last
-/// user has let go. If one doesn't in time (`DiskInUse`), or is proven alive (`RwoUnsafe`), it
-/// reaps a stale Firecracker and retries once. After success the caller `disarm`s the guard.
+/// prior writer, and return an armed [`DiskLeaseGuard`]. After success the caller `disarm`s it.
 ///
-/// The caller may be dropped at any moment (the wake/deploy callback is awaited inline by the
-/// proxy, so a client disconnect cancels it), but an attach begun runs to its end in a task that
-/// owns the armed guard: a dropped boot releases the lease only then, so there is never a second
-/// attach beside the first. A boot that comes meanwhile waits for the lease, up to
-/// [`LEASE_WAIT`].
+/// The caller holds the VM's lock and isn't dropped. Should it be after all (a panic), an attach begun
+/// runs to its end in a task that owns the armed guard, and the lease is released only then: there is
+/// never a second attach beside the first. The next boot waits for the lease, up to [`LEASE_WAIT`].
 pub(crate) async fn fence_data_disk(
     data_disk: &Arc<dyn DataDiskProvider>,
     lease: &Arc<dyn Lease>,
@@ -186,6 +185,8 @@ pub(crate) async fn fence_data_disk(
     Ok(guard)
 }
 
+/// The attach waits until the disk's last user has let go, 10 s in all (LocalLoop's bound), then it is an
+/// error. A stale Firecracker is reaped within that time, not after it.
 pub(crate) async fn fence_attach(
     data_disk: &Arc<dyn DataDiskProvider>,
     project_id: &str,
@@ -200,23 +201,36 @@ pub(crate) async fn fence_attach(
         .ensure(project_id, disk_mib * 1024 * 1024)
         .await
         .map_err(|e| anyhow::anyhow!("ensure data disk {project_id}: {e}"))?;
-    let device = match data_disk.attach_rwo(project_id, token).await {
-        Ok(d) => d,
-        Err(e @ (SubstrateError::RwoUnsafe { .. } | SubstrateError::DiskInUse { .. })) => {
+    let attach = data_disk.attach_rwo(project_id, token);
+    tokio::pin!(attach);
+    let attached = match tokio::time::timeout(REAP_AFTER, &mut attach).await {
+        // Proven alive by its record: refused at once, so its reaping comes first.
+        Ok(Err(e @ SubstrateError::RwoUnsafe { .. })) => {
             warn!(project = %project_id, error = %e, "data disk held by a prior writer; reaping stale Firecracker and retrying attach");
-            if let Err(e) = reap_firecracker(project_id).await {
-                warn!(project = %project_id, error = %e, "reaping the stale Firecracker failed; the retried attach refuses if it still holds the disk");
+            if let Err(alive) = reap_firecracker(project_id).await {
+                anyhow::bail!("attach_rwo {project_id}: {e}; {alive}");
             }
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            data_disk.attach_rwo(project_id, token).await.map_err(|e| {
-                // For the operator: a later request tries again, but only a person can end a
-                // process that survives SIGKILL.
-                error!(project = %project_id, error = %e, "data disk still in use after reaping; the project can't boot until its last user lets go");
-                anyhow::anyhow!("attach_rwo after reap {project_id}: {e}")
-            })?
+            data_disk.attach_rwo(project_id, token).await
         }
-        Err(e) => return Err(anyhow::anyhow!("attach_rwo {project_id}: {e}")),
+        Ok(attached) => attached,
+        Err(_) => {
+            warn!(project = %project_id, "data disk still in use; reaping a stale Firecracker");
+            // Both to their end: a `pkill` left behind would hit the Firecracker started next.
+            let (attached, reaped) = tokio::join!(attach, reap_firecracker(project_id));
+            if let Err(e) = reaped {
+                warn!(project = %project_id, error = %e, "reaping the stale Firecracker failed");
+            }
+            attached
+        }
     };
+    let device = attached.map_err(|e| {
+        if matches!(e, SubstrateError::DiskInUse { .. }) {
+            // For the operator: a later request tries again, but only a person can end a process that
+            // survives SIGKILL.
+            error!(project = %project_id, error = %e, "data disk still in use; the project can't boot until its last user lets go");
+        }
+        anyhow::anyhow!("attach_rwo {project_id}: {e}")
+    })?;
     Ok((device.path, ensured))
 }
 
@@ -312,6 +326,105 @@ mod tests {
         assert_eq!(slow.running.load(Ordering::SeqCst), 0);
         assert!(slow.ended.load(Ordering::SeqCst) >= 2);
         guard.release().await;
+    }
+
+    /// A disk somebody has: attaching waits its 10 s, or until the process `by` is gone.
+    struct BusyDisk {
+        by: Option<u32>,
+        asked: AtomicU32,
+    }
+
+    impl Backend for BusyDisk {
+        fn backend_name(&self) -> &str {
+            "busy"
+        }
+        fn caps(&self) -> Caps {
+            Caps::NODE_LOCAL_RWO
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DataDiskProvider for BusyDisk {
+        async fn ensure(&self, _: &str, _: u64) -> jkbase_substrate::Result<Ensured> {
+            Ok(Ensured::Unchanged)
+        }
+        async fn exists(&self, _: &str) -> jkbase_substrate::Result<bool> {
+            Ok(true)
+        }
+        async fn attach_rwo(
+            &self,
+            id: &str,
+            _: &FenceToken,
+        ) -> jkbase_substrate::Result<BlockDevice> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            for _ in 0..1000 {
+                if self
+                    .by
+                    .is_some_and(|pid| crate::adoption::proc_starttime(pid).is_none())
+                {
+                    return Ok(BlockDevice {
+                        path: "/dev/busy".into(),
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(SubstrateError::DiskInUse {
+                scope: id.into(),
+                by: "/dev/loop-busy".into(),
+                waited: Duration::from_secs(10),
+            })
+        }
+        async fn detach(&self, _: &str) -> jkbase_substrate::Result<()> {
+            Ok(())
+        }
+        async fn destroy(&self, _: &str) -> jkbase_substrate::Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn attach_busy(id: &str, by: Option<u32>) -> (Result<PathBuf>, u32) {
+        let busy = Arc::new(BusyDisk {
+            by,
+            asked: AtomicU32::new(0),
+        });
+        let dd: Arc<dyn DataDiskProvider> = busy.clone();
+        let token = FenceToken {
+            scope: id.into(),
+            epoch: 1,
+            holder: "h".into(),
+            source_id: "s".into(),
+        };
+        let got = fence_attach(&dd, id, &token, 1).await;
+        (got.map(|d| d.0), busy.asked.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_disk_that_stays_in_use_is_an_error_after_one_wait() {
+        let began = std::time::Instant::now();
+        let (got, asked) = attach_busy("disk-stays-busy", None).await;
+        assert!(got.is_err());
+        assert_eq!(asked, 1);
+        assert!(began.elapsed() < Duration::from_secs(14));
+    }
+
+    /// Within the one wait, not after it.
+    #[tokio::test]
+    async fn a_stale_firecracker_is_reaped_while_the_attach_waits() {
+        let mut stale = std::process::Command::new("bash")
+            .args([
+                "-c",
+                "exec -a \"fc /run/disk-stale/firecracker.sock\" sleep 60",
+            ])
+            .spawn()
+            .unwrap();
+        let pid = stale.id();
+        let reaper = std::thread::spawn(move || stale.wait());
+        let began = std::time::Instant::now();
+        let (got, asked) = attach_busy("disk-stale", Some(pid)).await;
+        assert_eq!(got.unwrap(), PathBuf::from("/dev/busy"));
+        assert_eq!(asked, 1);
+        assert!(began.elapsed() < Duration::from_secs(5));
+        reaper.join().unwrap().unwrap();
     }
 
     #[tokio::test]
