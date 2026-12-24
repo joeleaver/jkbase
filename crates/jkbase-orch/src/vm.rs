@@ -409,6 +409,7 @@ impl VmInstance {
         Ok(())
     }
 
+    /// On an error the VM may be left paused: [`stop`](Self::stop) it then.
     pub async fn hibernate(&mut self, snapshot_dir: &Path) -> Result<(PathBuf, PathBuf)> {
         tokio::fs::create_dir_all(snapshot_dir).await?;
         let snapshot_path = snapshot_dir.join("snapshot");

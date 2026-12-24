@@ -85,6 +85,8 @@ impl FirecrackerClient {
         }
         let limit = std::time::Duration::from_secs(match path {
             "/snapshot/create" | "/snapshot/load" => 300,
+            // Starting reads the kernel, from a disk that may be busy.
+            "/actions" => 60,
             _ => 10,
         });
         tokio::time::timeout(limit, self.exchange(method, path, body))

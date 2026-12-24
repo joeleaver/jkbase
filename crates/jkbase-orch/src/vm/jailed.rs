@@ -5,7 +5,8 @@
 //!
 //! **Once the guest runs, assume the VMM is the attacker's.**
 //! - **P0-JAIL-1** It can create nothing on the host's disk. The jailer gives it four directories;
-//!   they are root's again before it hears of a guest. What it writes at a hibernate exists by then.
+//!   they are root's again before it hears of a guest. (Its copy of the Firecracker program stays its
+//!   own: one file, which the host never runs.) What it writes at a hibernate exists by then.
 //! - **P0-JAIL-2** The host doesn't trust the chroot even so. It stages every file before the spawn
 //!   and afterwards opens, creates or renames nothing by a path in there: the snapshot files are
 //!   made outside and hard-linked in, so a hibernate finds them outside again. The API socket is the
