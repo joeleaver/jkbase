@@ -46,6 +46,9 @@ Its cgroup is `/sys/fs/cgroup/jkbase-mail/<project>`: 640 MiB without swap, one 
 | `off`, `revoked` | Stopped. The memory is given back once it is proven dead; the disk stays |
 | deleted | VM, disk and all files go. Until they have, the project's next mailboxes wait |
 
+A project over its monthly bandwidth cap has its mail VM put to sleep with the rest and its client sessions cut. No
+client wakes it until the month turns or the cap is raised.
+
 An existing VM keeps its layer. A new one in the store is for new VMs only.
 
 ## When one fails

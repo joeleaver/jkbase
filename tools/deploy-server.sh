@@ -165,6 +165,12 @@ if ! command -v ebtables >/dev/null 2>&1; then
     sudo apt-get install -y -qq ebtables
 fi
 
+# The fence around every runtime VM needs iproute2's `bridge`: no VM starts without it.
+if ! command -v bridge >/dev/null 2>&1; then
+    echo "Installing iproute2 (runtime VM fence dependency)..."
+    sudo apt-get install -y -qq iproute2
+fi
+
 # udev leaves jkbase's own disks alone. Checked on the spot: a failure stops the deploy here,
 # before the restart.
 echo "Installing the udev rule for jkbase's disks..."

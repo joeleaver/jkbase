@@ -161,7 +161,7 @@ fn print_records(records: &Value) {
     }
 }
 
-fn print_domain(d: &Value) {
+pub(super) fn print_domain(d: &Value) {
     println!("{}  [{}]", d["domain"].as_str().unwrap_or(""), d["status"].as_str().unwrap_or(""));
     if let Some(active) = d["dkim"]["active_selector"].as_str() {
         let mut line = format!("  DKIM: signing with {active}");

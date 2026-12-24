@@ -31,7 +31,7 @@
 use super::boot::Platform;
 use super::keeper::Keeper;
 use crate::platform::PlatformState;
-use jkbase_control::store::{MailboxPlane, PlaneStep, Store};
+use jkbase_control::store::{By, MailboxPlane, PlaneStep, Store};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -138,7 +138,12 @@ async fn server() {
             }
             "grow" => {
                 let free = Default::default();
-                let made = store.add_mailbox("shop", "t1", "big@shop.example", None, free, 5);
+                let by = By {
+                    tenant_id: "t1",
+                    platform_domain: "jkbase.app",
+                    operator: false,
+                };
+                let made = store.add_mailbox("shop", by, "big@shop.example", None, free, 5);
                 json!(made.unwrap().err().map(|e| format!("{e:?}")))
             }
             "delete" => {

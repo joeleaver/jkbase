@@ -3,7 +3,7 @@
 
 use super::mailboxes::{FREE, NOW, ROOM, mbx, spoil, two};
 use super::*;
-use crate::store::test_support::mail_sender;
+use crate::store::test_support::{by, mail_sender};
 use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
 
 const SHARE: u64 = MAIL_VM_SHARE_MIB as u64;
@@ -363,11 +363,13 @@ fn how_large_the_disk_is() {
     assert_eq!(s.mail_disk_mib("a").unwrap(), 512);
     for (m, mib) in [("jo", 1024), ("al", 513)] {
         let (a, q) = (format!("{m}@a.example"), Some(mib << 20));
-        s.add_mailbox("a", "t1", &a, q, FREE, NOW).unwrap().unwrap();
+        s.add_mailbox("a", by("t1"), &a, q, FREE, NOW)
+            .unwrap()
+            .unwrap();
     }
     // 1537 × 1.25 = 1921.25, rounded up.
     assert_eq!(s.mail_disk_mib("a").unwrap(), 512 + 1922);
-    s.delete_mailbox("a", "t1", "al@a.example", NOW)
+    s.delete_mailbox("a", by("t1"), "al@a.example", NOW)
         .unwrap()
         .unwrap();
     assert_eq!(s.mail_disk_mib("a").unwrap(), 512 + 1922);

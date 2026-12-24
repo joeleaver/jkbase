@@ -5,7 +5,7 @@ use super::mail_outbound_tests::{admin, json, state, tenant};
 use super::mailboxes::*;
 use super::*;
 use crate::store::PlaneStep;
-use crate::store::test_support::mail_sender;
+use crate::store::test_support::{by, mail_sender};
 use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
 use jkbase_common::storage::StorageInUse;
 use serde_json::{Value, json as j};
@@ -101,7 +101,7 @@ async fn while_it_is_off_nothing_new_but_reading_and_deleting() {
     st.store.enable_mailboxes("a", "t1", ROOM, 1).unwrap();
     let jo = st
         .store
-        .add_mailbox("a", "t1", "jo@a.example", None, FREE, 1);
+        .add_mailbox("a", by("t1"), "jo@a.example", None, FREE, 1);
     jo.unwrap().unwrap();
     assert_eq!(
         t1("POST", ALL, j!({"address": "al@a.example"})).await.0,
@@ -128,7 +128,7 @@ async fn another_customer_gets_the_same_404_everywhere() {
     st.store.enable_mailboxes("b", "t2", ROOM, 1).unwrap();
     let add = |p, t, a| {
         st.store
-            .add_mailbox(p, t, a, None, FREE, 1)
+            .add_mailbox(p, by(t), a, None, FREE, 1)
             .unwrap()
             .unwrap()
     };

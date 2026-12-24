@@ -219,12 +219,14 @@ impl Store {
     /// but for `storage`, a walk over files: it is as old as the caller's measuring.
     fn edit_mailboxes(
         &self,
-        (project_id, tenant_id): (&str, &str),
+        project_id: &str,
+        by: By,
         what: &str,
         storage: StorageInUse,
         now: u64,
         rule: impl FnOnce(&mut Book) -> Refusable<usize>,
     ) -> Result<Refusable<Mailbox>> {
+        let tenant_id = by.tenant_id;
         let txn = self.db.begin_write()?;
         if !Self::project_owned_in(&txn, project_id, tenant_id)? {
             return Ok(Err(MailboxRefusal::ProjectGone));
@@ -249,6 +251,7 @@ impl Store {
         };
         let before = Self::mailbox_rows(&txn.open_table(MAILBOXES)?, &plane.mbx_id)?;
         let mut book = Book {
+            by,
             max: plane.max_mailboxes,
             storage_max,
             storage,
@@ -277,7 +280,9 @@ impl Store {
                 }
             }
             drop(t);
-            let mut e = entry(now, tenant_id, what);
+            // With the operator's token it may give what the owner alone can't.
+            let who = if by.operator { "operator" } else { tenant_id };
+            let mut e = entry(now, who, what);
             e.address = book.rows[i].address.clone();
             e.detail = describe(before.get(i), &book.rows[i]) + &others;
             // Addresses are ASCII, so any place is a boundary.
@@ -293,13 +298,13 @@ impl Store {
     pub fn add_mailbox(
         &self,
         project_id: &str,
-        tenant_id: &str,
+        by: By,
         address: &str,
         quota_bytes: Option<u64>,
         storage: StorageInUse,
         now: u64,
     ) -> Result<Refusable<Mailbox>> {
-        self.edit_mailboxes((project_id, tenant_id), "add", storage, now, |b| {
+        self.edit_mailboxes(project_id, by, "add", storage, now, |b| {
             b.add(address, quota_bytes, now)
         })
     }
@@ -307,7 +312,7 @@ impl Store {
     pub fn change_mailbox(
         &self,
         project_id: &str,
-        tenant_id: &str,
+        by: By,
         address: &str,
         change: &MailboxChange,
         storage: StorageInUse,
@@ -316,7 +321,7 @@ impl Store {
         if change.too_long() {
             return Ok(Err(MailboxRefusal::TooManyAliases));
         }
-        self.edit_mailboxes((project_id, tenant_id), "change", storage, now, |b| {
+        self.edit_mailboxes(project_id, by, "change", storage, now, |b| {
             b.change(address, change)
         })
     }
@@ -325,12 +330,13 @@ impl Store {
     pub fn delete_mailbox(
         &self,
         project_id: &str,
-        tenant_id: &str,
+        by: By,
         address: &str,
         now: u64,
     ) -> Result<Refusable<Mailbox>> {
         self.edit_mailboxes(
-            (project_id, tenant_id),
+            project_id,
+            by,
             "delete",
             StorageInUse::default(),
             now,
@@ -341,12 +347,13 @@ impl Store {
     pub fn restore_mailbox(
         &self,
         project_id: &str,
-        tenant_id: &str,
+        by: By,
         address: &str,
         now: u64,
     ) -> Result<Refusable<Mailbox>> {
         self.edit_mailboxes(
-            (project_id, tenant_id),
+            project_id,
+            by,
             "restore",
             StorageInUse::default(),
             now,

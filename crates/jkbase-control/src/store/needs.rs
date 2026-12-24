@@ -167,6 +167,18 @@ impl Store {
     /// keeps every service it bound.
     pub fn add_need(&self, file: &Path, need: &Need, now: u64) -> Result<()> {
         let txn = self.db.begin_write()?;
+        Self::add_need_in(&txn, file, need, now)?;
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// [`Self::add_need`] in the transaction that writes the first row depending on it.
+    pub(super) fn add_need_in(
+        txn: &redb::WriteTransaction,
+        file: &Path,
+        need: &Need,
+        now: u64,
+    ) -> Result<()> {
         {
             let mut t = txn.open_table(NEEDS)?;
             let mut row = match t.get(need.name)? {
@@ -186,7 +198,6 @@ impl Store {
             t.insert(need.name, serde_json::to_vec(&row)?.as_slice())?;
             write_file(file, &read_in(&t)?)?;
         }
-        txn.commit()?;
         Ok(())
     }
 

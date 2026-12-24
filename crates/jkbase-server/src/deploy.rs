@@ -34,6 +34,10 @@ pub(crate) async fn handle_deploy(
     shipper: Arc<LogShipper>,
     commit: jkbase_control::api::DeployCommit,
 ) -> Result<()> {
+    let deploying = platform.lock().await.deploying.clone();
+    // Until every VM is up and routed, or the deploy has failed.
+    let _deploying = deploying.begin(project_id);
+
     // Wait out any in-flight wake/hibernate before touching the disk: those drop the
     // platform lock during the slow VM op while still holding the data-disk lease, so
     // releasing + re-fencing underneath one would (a) fail transiently with LeaseHeld,

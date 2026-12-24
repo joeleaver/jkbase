@@ -2,12 +2,13 @@
 
 use super::mailboxes::{FREE, NOW, ROOM, mbx, spoil, two};
 use super::*;
+use crate::store::test_support::by;
 use jkbase_common::mail_inbound::RcptReject;
 
 /// [`two`], with a mailbox the VM of `a` has confirmed.
 fn one() -> (tempfile::TempDir, Store, Mailbox) {
     let (d, s) = two();
-    let jo = s.add_mailbox("a", "t1", "jo@a.example", None, FREE, NOW);
+    let jo = s.add_mailbox("a", by("t1"), "jo@a.example", None, FREE, NOW);
     let jo = jo.unwrap().unwrap();
     assert_eq!(
         ask(&s, "jo@a.example"),
@@ -186,7 +187,7 @@ fn the_live_gate_is_unchanged() {
     use jkbase_common::mail_inbound::RcptResponse;
     type Live<'a> = &'a dyn Fn(&str) -> Option<MailInboundConfig>;
     let (_d, s, _) = one();
-    s.delete_mailbox("a", "t1", "jo@a.example", NOW)
+    s.delete_mailbox("a", by("t1"), "jo@a.example", NOW)
         .unwrap()
         .unwrap();
     let none = |_: &str| None;

@@ -5,6 +5,7 @@ use super::mail_send::{NOW, SUFFIX, authorize, code, ok, provision, req, sender}
 use super::mailboxes::mbx;
 use super::mailboxes::{FREE, ROOM};
 use super::*;
+use crate::store::test_support::by;
 use jkbase_common::mail_edge::{
     AuthorizeResponse, CheckResponse, MAX_PERSONAL_MESSAGE_BYTES, RefusalCode, Stream,
 };
@@ -25,7 +26,7 @@ pub(super) fn ready() -> (tempfile::TempDir, Store, String) {
         panic!("not enabled");
     };
     for m in [JO, "al@a.example"] {
-        s.add_mailbox("a", "t1", m, None, FREE, NOW)
+        s.add_mailbox("a", by("t1"), m, None, FREE, NOW)
             .unwrap()
             .unwrap();
     }
@@ -66,7 +67,7 @@ pub(super) fn write(s: &Store, from: &str, to: &[&str], now: u64) -> AuthorizeRe
 }
 
 fn change(s: &Store, address: &str, c: MailboxChange) {
-    let r = s.change_mailbox("a", "t1", address, &c, FREE, NOW);
+    let r = s.change_mailbox("a", by("t1"), address, &c, FREE, NOW);
     r.unwrap().unwrap();
 }
 
@@ -193,7 +194,7 @@ fn only_an_active_mailbox_of_a_plane_that_is_on() {
     assert!(!proceeds(&s, &queued), "as with a revoked key");
     change(&s, JO, suspend(false));
     assert!(proceeds(&s, &queued));
-    s.delete_mailbox("a", "t1", JO, NOW).unwrap().unwrap();
+    s.delete_mailbox("a", by("t1"), JO, NOW).unwrap().unwrap();
     assert_eq!(code(write(&s, JO, &[X], NOW)), DENIED);
     assert!(!proceeds(&s, &queued));
     ok(write(&s, "al@a.example", &[X], NOW));
