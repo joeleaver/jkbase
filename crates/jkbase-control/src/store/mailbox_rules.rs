@@ -78,7 +78,7 @@ impl Mailbox {
         self.state != MailboxState::Deleted
     }
 
-    /// Everything in it can be written back as it was. A state of a newer binary's would be lost.
+    /// Every state in it can be written back as it was; a newer binary's would be lost.
     pub(super) fn known(&self) -> bool {
         let password = |p: &AppPassword| p.state != AppPasswordState::Unknown;
         self.state != MailboxState::Unknown && self.passwords.iter().all(password)
@@ -188,17 +188,19 @@ impl Book {
         }
     }
 
-    /// Another live mailbox with an address on `domain`; one whose main address it is, if any.
+    /// Another live mailbox with an address on `domain`: before all one that this build can write,
+    /// then one that somebody reads, then one whose main address is there.
     fn neighbour(&self, i: usize, domain: &str) -> Option<usize> {
-        let there = |j: &usize| {
-            let m = &self.rows[*j];
-            *j != i && m.live() && m.domains().contains(domain)
-        };
-        let all = || (0..self.rows.len()).filter(there);
-        all()
-            .find(|j| self.rows[*j].known() && domain_of(&self.rows[*j].address) == domain)
-            .or_else(|| all().find(|j| self.rows[*j].known()))
-            .or_else(|| all().next())
+        (0..self.rows.len())
+            .filter(|j| {
+                let m = &self.rows[*j];
+                *j != i && m.live() && m.domains().contains(domain)
+            })
+            .min_by_key(|j| {
+                let m = &self.rows[*j];
+                let read = m.state == MailboxState::Active;
+                (!m.known(), !read, domain_of(&m.address) != domain)
+            })
     }
 
     pub(super) fn add(&mut self, address: &str, quota: Option<u64>, now: u64) -> Refusable<usize> {

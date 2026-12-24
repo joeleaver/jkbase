@@ -57,6 +57,14 @@ async fn a_mailbox_from_first_to_last() {
     // A misspelt field is not a change that went well.
     let (s, _) = t1("PATCH", JO, j!({"quota": 5})).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let long = j!({"add_aliases": ["x".repeat(64 * 1024)]});
+    let app = routes().layer(tenant("t1")).with_state(st.clone());
+    let req = axum::http::Request::patch(JO)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(long.to_string()))
+        .unwrap();
+    let s = app.oneshot(req).await.unwrap().status();
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
     let (s, v) = t1("DELETE", JO, j!({})).await;
     assert_eq!((s, &v["state"]), (StatusCode::OK, &j!("deleted")));
     assert!(v["purge_unix"].is_u64());

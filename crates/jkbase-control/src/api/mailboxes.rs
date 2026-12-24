@@ -158,7 +158,7 @@ fn refusal(id: &str, r: MailboxRefusal) -> Response {
         )),
         TooManyDeleted => conflict("too many deleted mailboxes still wait for their purge".into()),
         TooManyAliases => conflict(format!(
-            "a mailbox can have {} aliases",
+            "a mailbox can have {} aliases, and postmaster and abuse of the domains it is on",
             Store::MAX_MAILBOX_ALIASES
         )),
         QuotaRange => bad_request(format!(

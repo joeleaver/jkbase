@@ -276,6 +276,8 @@ impl Store {
             let mut e = entry(now, tenant_id, what);
             e.address = book.rows[i].address.clone();
             e.detail = describe(before.get(i), &book.rows[i]) + &others;
+            // Addresses are ASCII, so any place is a boundary.
+            e.detail.truncate(4096);
             Self::log_mailbox_change_in(&txn, &plane.mbx_id, e)?;
             txn.commit()?;
         }

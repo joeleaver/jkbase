@@ -557,6 +557,56 @@ fn a_newer_builds_rows_stay_as_they_are() {
     assert!(s.delete_mailbox_plane("a", NOW).unwrap());
 }
 
+/// Roles count too: they can come from any number of domains.
+#[test]
+fn roles_without_end() {
+    let domains = || (0..40).map(|i| format!("d{i}.example"));
+    let mut b = super::super::mailbox_rules::Book {
+        max: 10,
+        storage_max: u64::MAX,
+        ready: domains().collect(),
+        rows: vec![],
+    };
+    b.add("jo@d0.example", None, NOW).unwrap();
+    let roles = |r: &str| MailboxChange {
+        add_aliases: domains().map(|d| format!("{r}@{d}")).collect(),
+        ..Default::default()
+    };
+    b.change("jo@d0.example", &roles("abuse")).unwrap();
+    let r = b.change("jo@d0.example", &roles("postmaster"));
+    assert_eq!(r, Err(MailboxRefusal::TooManyAliases));
+}
+
+/// Each domain's roles go to somebody there, and first to who can read them.
+#[test]
+fn roles_of_two_domains_are_handed_on() {
+    let (_d, s) = two();
+    second_domain(&s);
+    for a in [
+        "jo@a.example",
+        "al@a.example",
+        "bo@a.example",
+        "cy@two.example",
+    ] {
+        add(&s, a).unwrap();
+    }
+    change(&s, "jo@a.example", plus("abuse@two.example")).unwrap();
+    let suspended = MailboxChange {
+        suspended: Some(true),
+        ..Default::default()
+    };
+    change(&s, "al@a.example", suspended).unwrap();
+    delete(&s, "jo@a.example", NOW).unwrap();
+    let has = |a: &str, r: &str| list(&s).iter().any(|m| m.address == a && m.has(r));
+    assert!(has("bo@a.example", "postmaster@a.example"));
+    assert!(has("cy@two.example", "abuse@two.example"));
+    // On a domain that is lost the holder keeps them, and says so.
+    s.remove_domain("a.example").unwrap();
+    let role = "abuse@a.example";
+    let r = change(&s, "bo@a.example", minus(role));
+    assert_eq!(r, Err(MailboxRefusal::RoleNeeded(role.into())));
+}
+
 /// More than a mailbox can have is refused before anything is read, whoever asks.
 #[test]
 fn a_huge_change_is_refused_unread() {
