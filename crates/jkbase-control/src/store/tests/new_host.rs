@@ -246,6 +246,7 @@ const FATES: &[(&str, Fate)] = {
         ("mail_provider_ids", Kept),
         ("mail_daily", Kept),
         ("mail_suppression", Kept),
+        ("mail_personal_bounces", Kept),
         ("mail_sns_seen", Kept),
         ("mail_inbound", Kept),
         ("mail_inbound_by_project", Kept),

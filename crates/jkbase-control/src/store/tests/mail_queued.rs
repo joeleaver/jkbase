@@ -22,7 +22,7 @@ fn recipients_suppressed_while_queued_are_dropped() {
     let proceed = |r: &[&str]| CheckResponse::Proceed {
         recipients: r.iter().map(|s| s.to_string()).collect(),
     };
-    let check = |id: &str| store.check_mail_send(id, SUFFIX).unwrap();
+    let check = |id: &str| store.check_mail_send(id, SUFFIX, NOW).unwrap();
     assert_eq!(check(&id), proceed(&to));
     assert_eq!(reserved(), 3);
 
@@ -88,7 +88,7 @@ fn a_held_send_is_not_cut_down() {
     store.put_test_suppression("a", "x@d.example", SuppressionReason::HardBounce);
     store.pause_mail_outbound("a", None, "abuse", NOW).unwrap();
     assert!(matches!(
-        store.check_mail_send(&id, SUFFIX).unwrap(),
+        store.check_mail_send(&id, SUFFIX, NOW).unwrap(),
         CheckResponse::Hold { .. }
     ));
     let rec = store.get_mail_send(&id).unwrap().unwrap();
@@ -112,7 +112,7 @@ fn a_queued_marketing_send_to_a_suppressed_recipient_is_dropped() {
     store.put_test_suppression("a", "u@d.example", SuppressionReason::Complaint);
     for _ in 0..2 {
         assert!(matches!(
-            store.check_mail_send(&id, SUFFIX).unwrap(),
+            store.check_mail_send(&id, SUFFIX, NOW).unwrap(),
             CheckResponse::Drop { .. }
         ));
         assert_eq!(reserved(), 0);

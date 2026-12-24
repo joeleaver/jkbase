@@ -1,7 +1,7 @@
 # Managed mailboxes (mail Phase 2): detailed design
 
-Status: **design** (2026-12-24), being built in the order of §13. Built: PRs 1, 2, 3 and 7, none of them
-switched on. The decisions behind it (MB1–MB6) are in
+Status: **design** (2026-12-24), being built in the order of [§13](#13-order-of-work). Built: PRs 1, 2,
+3, 7 and 8a, none of them switched on. The decisions behind it (MB1–MB6) are in
 [managed-mail-design.md §12](managed-mail-design.md#12-phase-2-mailboxes-decisions-settled); this
 document says how to build them. Phase 1 (mail into apps, sending through SES) is that document's.
 
@@ -426,9 +426,17 @@ For each message the edge requires:
 
 - header `From`: one address, equal to `MAIL FROM`. Stalwart ties `MAIL FROM` to the signed-in user [M] but
   not the header, so one colleague could write as another;
-- that address is a mailbox or alias **in the host's list**, on a verified domain;
+- a `Sender` header, if there is one, names the same address;
+- that address is exactly (no `+tag`) a mailbox or alias **in the host's list**, and the mailbox is active. Its domain is verified
+  and bound at that moment, asked in the transaction that admits the message: aliases stay in the list when a domain is
+  removed. A subdomain of a verified domain doesn't count;
+- the project's mailboxes are on;
 - the project is approved for outbound. Without that, mailboxes receive and write to each other only, and
   the console says so. `mail approval approve --with-outbound` grants both at once.
+
+What waits in the spool is asked again before it goes: approval, pauses, address, mailbox and domain. Not whether the
+mailboxes are on: switching them off, or a mail server that fails, doesn't lose a letter already accepted. The record names the mailbox, so an address that moved to a colleague
+in the meantime takes no mail along.
 
 Mail between two mailboxes of one project never leaves the VM, so there the Sieve script of §3.3 checks the header [A: PR 5; if it
 can't, a small change in the fork]. A hostile VM can skip it, but that only fools its own project.
@@ -445,7 +453,8 @@ The send record therefore has one provider id and many recipients. Bounce and co
 recipients they are about; those are matched to the record's, and one that isn't in it is ignored
 (P0-MAIL-9 holds). `Stream` gets a third value everywhere it is matched: `mail_edge.rs:49`,
 `mail/provision.rs`, `store/mail_sends.rs`, `mail_outbound.rs`, `mail_events.rs`, the edge's `submit.rs`. An older
-binary can't read a record with it, so the reader ships one release before the writer.
+binary can't read a record with it, so the reader ships one release before the writer. Until then (8a) nothing writes it: the
+stream isn't provisioned, and the pause command refuses its name. The day's traffic counts every recipient, and the bytes once.
 
 `personal` has its own SES tenant and configuration set, so its gate can't be tripped by marketing. That makes
 three per project instead of two: SES's default quota of 10,000 then holds about 3,300 projects.
@@ -460,7 +469,12 @@ three per project instead of two: SES's default quota of 10,000 then holds about
 | Refused recipient | `550` for that recipient only, at `RCPT`; the rest go |
 
 The gate pauses only `personal`, on the same rates as transactional but never on fewer than 5 events, as
-small numbers prove nothing.
+small numbers prove nothing: hard bounces and complaints each need their own 5.
+
+Bounces of one address are kept in a table of their own, per project, not in the suppression list. When the third refuses the
+address, the count starts afresh; bounces of letters sent before that don't prolong it. A recipient refused between `RCPT` and
+admission refuses the whole message; one refused while the message waits is taken off, and the rest go. Nothing of `personal`
+goes to the project's event outbox, which is for its app; the send log shows its envelopes, as for all outbound mail.
 
 **The writer must learn of failures.** Stalwart reports a refusal at `RCPT` itself, inside the VM. For a bounce
 that comes later the host delivers a failure notice over LMTP to the mailbox that sent it, and to no
@@ -762,7 +776,7 @@ It depends on Phase 1 being switched on (the activation runbook), sending in par
 | Mail domains per project | 5 (Phase 1) | jkbase admin |
 | Message size | 25 MiB each way | – |
 | Mail received per project and day | 2,000 (Phase 1) | jkbase admin |
-| Recipients per project and day, `personal` | 200, then as Phase 1 | jkbase admin |
+| Recipients per project and day, `personal`: a count and a warm-up of its own, from its first message | 200, then as Phase 1 | jkbase admin (one ceiling, applied to each count) |
 
 Metered, on the existing hourly buckets: VM memory-hours, bytes in use, copies' bytes, recipients sent to, traffic on the
 client ports.

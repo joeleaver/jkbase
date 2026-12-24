@@ -149,12 +149,12 @@ async fn the_gate_and_the_parser_refuse_as_for_the_api() {
     let (code, _) = send(&mut c, &two).await;
     assert_eq!(code, 554);
     // A stream we don't have, and a marketing message without its list.
-    let (code, _) = send(
-        &mut c,
-        &message("receipts@acme.example", "Jkbase-Mail-Stream: bulk\r\n"),
-    )
-    .await;
-    assert_eq!(code, 554);
+    // `personal` is a mail VM's, never a header's.
+    for stream in ["bulk", "personal"] {
+        let header = format!("Jkbase-Mail-Stream: {stream}\r\n");
+        let (code, _) = send(&mut c, &message("receipts@acme.example", &header)).await;
+        assert_eq!(code, 554, "{stream}");
+    }
     let (code, _) = send(
         &mut c,
         &message("receipts@acme.example", "Jkbase-Mail-Stream: marketing\r\n"),
