@@ -26,7 +26,7 @@ while :; do
 done
 "#;
 
-fn sh(cmd: &str) -> String {
+pub(crate) fn sh(cmd: &str) -> String {
     let out = std::process::Command::new("sh")
         .args(["-c", cmd])
         .output()
@@ -35,7 +35,7 @@ fn sh(cmd: &str) -> String {
 }
 
 /// The last number the guest said is on its disk.
-fn confirmed(log: &Path) -> usize {
+pub(crate) fn confirmed(log: &Path) -> usize {
     let log = std::fs::read(log).unwrap_or_default();
     let log = String::from_utf8_lossy(&log);
     let last = log
@@ -45,7 +45,7 @@ fn confirmed(log: &Path) -> usize {
     last.unwrap_or(0)
 }
 
-fn wait_for(log: &Path, n: usize) {
+pub(crate) fn wait_for(log: &Path, n: usize) {
     let until = Instant::now() + Duration::from_secs(60);
     while confirmed(log) < n {
         let tail = || String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
@@ -56,7 +56,7 @@ fn wait_for(log: &Path, n: usize) {
 
 /// `img`, as after a power cut, is a sound filesystem with everything confirmed by `n`. It is this
 /// test's own guest, so its filesystem may be read here.
-fn check(img: &Path, n: usize) {
+pub(crate) fn check(img: &Path, n: usize) {
     let i = img.display();
     let replayed = sh(&format!("e2fsck -E journal_only -y {i}"));
     let fsck = sh(&format!("e2fsck -fn {i}; echo exit $?"));
@@ -75,15 +75,25 @@ fn check(img: &Path, n: usize) {
     }
 }
 
-#[test]
-#[ignore = "on-box: needs KVM + root + a static busybox"]
-fn real_vm_moves_there_and_back() {
+/// A VM at work on a 256 MiB disk.
+pub(crate) struct Real {
+    // First to go: a Firecracker that outlives its test is killed before its disk is cleaned up.
+    pub vm: VmInstance,
+    pub s: Scratch,
+    /// The loop it was started on.
+    pub on: PathBuf,
+    pub log: PathBuf,
+    pub rt: tokio::runtime::Runtime,
+}
+
+/// `None` where the variables aren't set.
+pub(crate) fn boot(tag: &str) -> Option<Real> {
     let var = |k: &str| std::env::var(k).ok().map(PathBuf::from);
     let (Some(fc_data), Some(fc_release)) = (var("JKB_DATA"), var("JKB_FC_RELEASE")) else {
         eprintln!("skip: set JKB_DATA, JKB_FC_RELEASE");
-        return;
+        return None;
     };
-    let s = Scratch::new("vm");
+    let s = Scratch::new(tag);
     let (root, rootfs) = (s.dir.join("guest"), s.dir.join("rootfs.ext4"));
     for d in ["bin", "sbin", "dev", "data", "proc"] {
         std::fs::create_dir_all(root.join(d)).unwrap();
@@ -96,7 +106,7 @@ fn real_vm_moves_there_and_back() {
         rootfs.display()
     ));
     assert!(made.contains("made"), "{made}");
-    let mut on = losetup(&s.img);
+    let on = losetup(&s.img);
     let config = VmConfig {
         firecracker_bin: fc_release.join("firecracker-v1.15.1-x86_64"),
         kernel_path: fc_data.join("vmlinux.bin"),
@@ -114,11 +124,26 @@ fn real_vm_moves_there_and_back() {
         runtime_cgroup_parent: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let mut vm = rt
+    let vm = rt
         .block_on(VmInstance::start(&s.id, &config, &s.dir.join("run")))
         .unwrap();
     let log = vm.log_path().to_path_buf();
     wait_for(&log, FILES + 5);
+    Some(Real { vm, s, on, log, rt })
+}
+
+#[test]
+#[ignore = "on-box: needs KVM + root + a static busybox"]
+fn real_vm_moves_there_and_back() {
+    let Some(real) = boot("vm") else { return };
+    let Real {
+        mut vm,
+        s,
+        mut on,
+        log,
+        rt,
+    } = real;
+    let i = s.img.display();
 
     let lock = VmLocks::default().try_lock(&s.id).unwrap();
     let (mut out, mut home, mut tried) = (vec![], vec![], 0);

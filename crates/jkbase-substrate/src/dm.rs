@@ -67,7 +67,7 @@ struct Spec {
 }
 
 /// A device's one target.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Target {
     pub sectors: u64,
     pub kind: String,
@@ -223,6 +223,16 @@ pub(crate) fn lookup(name: &str) -> Result<Option<Device>> {
 /// As [`lookup`], with the target's status in place of its table.
 pub(crate) fn status(name: &str) -> Result<Option<Device>> {
     read(name, 0)
+}
+
+/// Whether `name` exists and has no table at all, active or waiting.
+pub(crate) fn is_blank(name: &str) -> Result<bool> {
+    let mut b = Buf::new(name, 0)?;
+    match b.call(TABLE) {
+        Ok(()) => Ok(b.head().flags & (ACTIVE | INACTIVE) == 0),
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn read(name: &str, flags: u32) -> Result<Option<Device>> {

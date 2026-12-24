@@ -9,7 +9,7 @@
 //! hold; `real_vm` needs the two variables and KVM.
 
 mod guest;
-mod real_vm;
+pub(crate) mod real_vm;
 
 use super::*;
 use crate::vm_lock::VmLocks;
@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 /// A directory with an image; its devices and loops go with it.
-pub(super) struct Scratch {
+pub(crate) struct Scratch {
     pub dir: PathBuf,
     pub img: PathBuf,
     pub id: String,

@@ -12,6 +12,7 @@
 //! Everything here blocks: not for an async thread. The guest wrote what is on these devices; it is
 //! bytes to the host, never read as a filesystem.
 
+mod leftovers;
 mod steps;
 mod watch;
 
@@ -20,6 +21,7 @@ use crate::localloop_disk::validate_id;
 use crate::loop_dev::{self, backing};
 use crate::loops::{Loops, identity};
 use crate::{Result, SubstrateError};
+pub use leftovers::{Leftover, has_open, loop_open_by};
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -275,7 +277,7 @@ impl Prepared {
             node,
             frozen_name: frozen.0,
             frozen: frozen.1,
-            watch: self.watch,
+            watch: Some(self.watch),
             state: Mutex::new(State {
                 snapshot: Some((self.c, self.area)),
                 view: View::NotYet,
@@ -312,7 +314,8 @@ pub struct CopyDevices {
     node: PathBuf,
     frozen_name: String,
     frozen: Target,
-    watch: Watch,
+    /// None for a leftover, whose view is void for good.
+    watch: Option<Watch>,
     state: Mutex<State>,
 }
 
@@ -333,6 +336,14 @@ impl CopyDevices {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How often the image was closed by somebody who could write, since the last call.
+    fn closed(&self) -> Result<usize> {
+        match &self.watch {
+            Some(w) => w.closed(),
+            None => err("nobody watched the image"),
+        }
     }
 
     /// The loops on the image other than B. An error if B isn't there or the image was replaced.
@@ -380,7 +391,7 @@ impl CopyDevices {
     /// The caller holds the VM's lock and the disk's lease.
     pub fn freeze_asleep(&self) -> Result<()> {
         self.alone()?;
-        self.watch.closed()?;
+        self.closed()?;
         // Whatever came and went before the line above is on the image, and in the view.
         self.alone()?;
         self.check_live()?;
@@ -435,7 +446,7 @@ impl CopyDevices {
             // had just gone when we looked is given time to show. One that comes from here on is
             // too late to matter: the reading has ended.
             std::thread::sleep(SETTLE);
-            if self.watch.closed()? != 0 {
+            if self.closed()? != 0 {
                 return err("somebody else had the image open for writing");
             }
             self.check_live()?;
@@ -460,22 +471,7 @@ impl CopyDevices {
         if s.snapshot.is_none() {
             return Ok(());
         }
-        match dm::lookup(&self.frozen_name)? {
-            None => {}
-            Some(d) if d.target == self.frozen => dm::fail(&self.frozen_name, d.target.sectors)?,
-            // From a call before this one that didn't get to the end.
-            Some(d) if d.target.kind == "error" => {}
-            d => return err(format!("{} is not as it was made: {d:?}", self.frozen_name)),
-        }
-        remove(&self.frozen_name)?;
-        if let Some((c, area)) = s.snapshot.take() {
-            // The loop is ours alone now; only then is the file it writes to deleted.
-            if backing(&c.held)? != area.ino {
-                return err("the area's loop is another file's");
-            }
-            drop(c);
-        }
-        Ok(())
+        drop_view(&self.frozen_name, &self.frozen, &mut s.snapshot)
     }
 
     /// Remove the live device too; fails while a VM has it open, and can be called again. The caller
@@ -488,6 +484,27 @@ impl CopyDevices {
         self.check_live()?;
         remove(&self.live_name)
     }
+}
+
+/// Swap the frozen device's table for one that fails, remove it, then the area. What is left stays in
+/// `snapshot`, for another try.
+fn drop_view(name: &str, made: &Target, snapshot: &mut Option<(Loop, Area)>) -> Result<()> {
+    match dm::lookup(name)? {
+        None => {}
+        Some(d) if d.target == *made => dm::fail(name, d.target.sectors)?,
+        // From a call before this one that didn't get to the end.
+        Some(d) if d.target.kind == "error" => {}
+        d => return err(format!("{name} is not as it was made: {d:?}")),
+    }
+    remove(name)?;
+    if let Some((c, area)) = snapshot.take() {
+        // The loop is ours alone now; only then is the file it writes to deleted.
+        if backing(&c.held)? != area.ino {
+            return err("the area's loop is another file's");
+        }
+        drop(c);
+    }
+    Ok(())
 }
 
 /// Remove a device once its last reader has closed it.

@@ -106,7 +106,7 @@ impl There<'_> {
             let alone = self.d.alone();
             // The loop's own end closes the image too, a moment after it has gone from the list. That
             // one must be seen now, or it would count against the copy later.
-            closed += self.d.watch.closed()?;
+            closed += self.d.closed()?;
             match alone {
                 Ok(()) if closed != 0 => return Ok(()),
                 Ok(()) if Instant::now() > until => return err("loop A's end wasn't seen"),

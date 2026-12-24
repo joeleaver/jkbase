@@ -9,6 +9,8 @@
 //! Both block, for up to 20 s if Firecracker hangs: call them on a blocking thread, which owns the
 //! [`VmGuard`], so that a caller that goes away can't release the lock during a move.
 
+pub(crate) mod records;
+
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use jkbase_orch::pause::{self, Drive, Outcome, Resumed};
@@ -163,4 +165,4 @@ pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
 }
 
 #[cfg(test)]
-mod onbox;
+pub(crate) mod onbox;

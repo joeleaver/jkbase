@@ -342,6 +342,18 @@ pub trait DataDiskProvider: Backend {
         let _ = (id, token, pid);
         Ok(())
     }
+    /// Record that `id`'s writer is about to be, or is, on the loop `dev`: a copy moves it from one to
+    /// another while it runs. Guarded by `token` like
+    /// [`set_writer_pid`](DataDiskProvider::set_writer_pid). Default: unsupported.
+    async fn set_writer_loop(
+        &self,
+        id: &str,
+        token: &FenceToken,
+        dev: &std::path::Path,
+    ) -> Result<()> {
+        let _ = (id, token, dev);
+        Err(SubstrateError::Backend("this disk isn't on a loop".into()))
+    }
     /// Re-fence a disk whose loop binding + live writer SURVIVED a server restart,
     /// WITHOUT detaching it (the survivor's Firecracker still holds the device open).
     /// This is the re-adoption counterpart to [`attach_rwo`](DataDiskProvider::attach_rwo):

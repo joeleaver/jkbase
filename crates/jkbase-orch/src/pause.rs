@@ -302,27 +302,39 @@ fn finish(socket: &Path, pause: &mut Pause<'_>) -> Resumed {
             pause.drive = if status < 300 { Drive::New } else { Drive::Old };
         }
     }
-    let again = || -> Result<()> {
-        let mut s = Sending {
-            conn: connect(socket)?,
-            state: State::Frozen,
-            ended: None,
-        };
-        s.send("PATCH", "/vm", RESUME)?;
-        let mut a = Answers {
-            conn: s.conn,
-            buf: Vec::new(),
-            owed: 0,
-        };
-        match a.next(ANSWER_WAIT)? {
-            (status, _) if status < 300 => Ok(()),
-            (status, body) => bail!("resume: {status} {body}"),
-        }
-    };
-    match again() {
-        Ok(()) => Resumed::Yes,
+    match once(socket, "PATCH", "/vm", RESUME) {
+        Ok(_) => Resumed::Yes,
         Err(_) => Resumed::No,
     }
+}
+
+/// One request over a connection of its own.
+fn once(socket: &Path, method: &str, path: &str, body: &str) -> Result<String> {
+    let mut s = Sending {
+        conn: connect(socket)?,
+        state: State::Frozen,
+        ended: None,
+    };
+    s.send(method, path, body)?;
+    let mut a = Answers {
+        conn: s.conn,
+        buf: Vec::new(),
+        owed: 0,
+    };
+    match a.next(ANSWER_WAIT)? {
+        (status, body) if status < 300 => Ok(body),
+        (status, body) => bail!("{method} {path}: {status} {body}"),
+    }
+}
+
+/// Resume the VM if a server died in its pause. Whether it was paused.
+pub fn resume_if_paused(socket: &Path) -> Result<bool> {
+    let vm: serde_json::Value = serde_json::from_str(&once(socket, "GET", "/", "")?)?;
+    if vm["state"] != "Paused" {
+        return Ok(false);
+    }
+    once(socket, "PATCH", "/vm", RESUME)?;
+    Ok(true)
 }
 
 #[cfg(test)]

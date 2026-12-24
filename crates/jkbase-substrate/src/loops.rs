@@ -176,7 +176,7 @@ impl Loops {
     }
 
     /// The kernel's name for the file `dev` is bound to; `None` if to none (or no loop at all).
-    fn backing_file(&self, dev: &str) -> Result<Option<String>> {
+    pub(crate) fn backing_file(&self, dev: &str) -> Result<Option<String>> {
         let Some(name) = dev.strip_prefix("/dev/").filter(|n| n.starts_with("loop")) else {
             return Ok(None);
         };
@@ -208,7 +208,7 @@ pub(crate) fn identity(img: &Path) -> std::io::Result<(u64, u64)> {
 }
 
 /// What the kernel calls `img` once it is deleted. Its directory is still there.
-fn deleted(img: &Path) -> Result<PathBuf> {
+pub(crate) fn deleted(img: &Path) -> Result<PathBuf> {
     let (Some(dir), Some(name)) = (img.parent(), img.file_name()) else {
         return Err(SubstrateError::Backend(format!(
             "no image: {}",

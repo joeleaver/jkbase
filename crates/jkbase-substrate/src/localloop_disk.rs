@@ -312,6 +312,19 @@ impl DataDiskProvider for LocalLoop {
         }
     }
 
+    async fn set_writer_loop(&self, id: &str, token: &FenceToken, dev: &Path) -> Result<()> {
+        validate_id(id)?;
+        match self.read_holder(id) {
+            Some(h) if h.epoch == token.epoch && h.source_id == token.source_id => {
+                let loop_dev = dev.to_string_lossy().into_owned();
+                self.write_holder(id, &Holder { loop_dev, ..h })
+            }
+            _ => Err(SubstrateError::Fenced {
+                scope: id.to_string(),
+            }),
+        }
+    }
+
     async fn adopt_writer(
         &self,
         id: &str,
