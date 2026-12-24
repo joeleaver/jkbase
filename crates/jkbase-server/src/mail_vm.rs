@@ -1,8 +1,8 @@
 //! The mail VM (`{id}.mail`, `docs/managed-mailboxes-design.md` §3): what a wake, a hibernate and
 //! a server start ask about one.
 //!
-//! **None can run yet.** [`may_run`] and [`disk_mib`] refuse until the gate and the disk sizing
-//! exist; every path that would start or keep one asks them.
+//! **None can run yet**: the build's switch is off ([`available`]). Every path that would start or
+//! keep one asks [`may_run`].
 
 pub(crate) mod adopt;
 pub(crate) mod fence_loop;
@@ -11,7 +11,8 @@ use crate::data_disk::release_data_disk;
 use crate::platform::PlatformState;
 use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_launch::Launcher;
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
+use jkbase_common::needs::{MAILBOXES, SERVER_CAPABILITIES};
 use jkbase_common::vm_paths;
 use jkbase_control::store::Store;
 use sha2::{Digest, Sha256};
@@ -21,17 +22,38 @@ use tokio::sync::Mutex;
 /// The mail server's name in the agent's health answer; `MAIL_SERVER_NAME` in jkbase-agent.
 const HEALTH_NAME: &str = "stalwart.mail";
 
-/// Whether the project's mail VM may run now, asked by whatever starts one (first boot, wake) or
-/// keeps one (re-adoption). FAILS CLOSED: nobody may until it answers from the build's switch, the
-/// project's plane and its mail approval.
-pub(crate) fn may_run(_store: &Store, project_id: &str) -> Result<()> {
-    anyhow::bail!("managed mailboxes are not available; the mail VM of {project_id} may not run")
+/// Whether this build can take mail for mailboxes: the switch over all of it, the API's too.
+pub(crate) fn available() -> bool {
+    SERVER_CAPABILITIES.contains(&MAILBOXES)
 }
 
-/// The size of the project's mail disk. FAILS CLOSED until it is worked out from the mailboxes'
-/// quotas: a disk made too small is one mail can fill.
-pub(crate) fn disk_mib(_store: &Store, project_id: &str) -> Result<u64> {
-    anyhow::bail!("no size for the mail disk of {project_id} yet")
+/// Whether the project's mail VM may run now, asked by whatever starts one (first boot, wake) or
+/// keeps one (re-adoption): the build's switch, then what the store says of the project, and that
+/// the VM is on record as this plane's ([`Store::record_mail_vm`], which a first boot calls before
+/// it asks). FAILS CLOSED.
+pub(crate) fn may_run(store: &Store, project_id: &str) -> Result<()> {
+    may_run_if(available(), store, project_id)
+}
+
+fn may_run_if(available: bool, store: &Store, project_id: &str) -> Result<()> {
+    ensure!(
+        available,
+        "managed mailboxes are not available; the mail VM of {project_id} may not run"
+    );
+    let plane = store.mail_vm_may_run(project_id)?;
+    // Files in its places are then an earlier plane's, whatever the store has forgotten of that.
+    ensure!(
+        plane.vm_recorded,
+        "the mail VM of {project_id} was never recorded"
+    );
+    Ok(())
+}
+
+/// The size of the project's mail disk, from its mailboxes' quotas.
+pub(crate) fn disk_mib(store: &Store, project_id: &str) -> Result<u64> {
+    store
+        .mail_disk_mib(project_id)
+        .with_context(|| format!("no size for the mail disk of {project_id}"))
 }
 
 /// What a mail VM's snapshot is stamped with and compared to: its metadata image, byte for byte.
@@ -101,14 +123,50 @@ mod unproven_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jkbase_control::store::PlaneEnable;
     use serde_json::json;
 
-    #[test]
-    fn none_may_run_yet() {
+    /// A project with mailboxes whose VM may run, but for the switch.
+    fn shop() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("s.redb")).unwrap();
-        assert!(may_run(&store, "shop").is_err());
-        assert!(disk_mib(&store, "shop").is_err());
+        let project = json!({"id": "shop", "name": "shop", "tenant_id": "t1", "created_at": 1});
+        let project = serde_json::from_value(project).unwrap();
+        store.create_project(&project).unwrap();
+        store.approve_mail("shop", "", 1).unwrap();
+        let share = u64::from(jkbase_common::mailbox::MAIL_VM_SHARE_MIB);
+        let on = store.enable_mailboxes("shop", "t1", share, 1).unwrap();
+        assert!(matches!(on, PlaneEnable::Enabled(_)));
+        (dir, store)
+    }
+
+    #[test]
+    fn the_switch_the_store_and_the_record_must_all_say_yes() {
+        let (_d, store) = shop();
+        assert!(may_run_if(true, &store, "shop").is_err(), "not recorded");
+        let plane = store.mailbox_plane("shop").unwrap().unwrap();
+        store.record_mail_vm(&plane).unwrap();
+        may_run_if(true, &store, "shop").unwrap();
+        assert!(may_run_if(false, &store, "shop").is_err());
+        assert!(may_run(&store, "shop").is_err(), "off in every build yet");
+        assert!(may_run_if(true, &store, "blog").is_err());
+        store.revoke_mail("shop", "", 2).unwrap();
+        assert!(may_run_if(true, &store, "shop").is_err());
+    }
+
+    #[test]
+    fn no_memory_unless_the_operator_gives_some() {
+        use clap::Parser;
+        let base = ["jkbase-server", "--fc-dir", "/fc", "--agent-bin", "/agent"];
+        let args = crate::cli::Args::try_parse_from(base).unwrap();
+        assert_eq!(args.mail_vm_budget_mib, 0);
+    }
+
+    #[test]
+    fn a_disk_has_the_stores_size_or_none() {
+        let (_d, store) = shop();
+        assert_eq!(disk_mib(&store, "shop").unwrap(), 512);
+        assert!(disk_mib(&store, "blog").is_err());
     }
 
     #[test]

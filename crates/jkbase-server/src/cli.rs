@@ -305,6 +305,12 @@ pub(crate) struct Args {
     #[arg(long, value_delimiter = ',', num_args = 1, default_values_t = [993u16, 465, 587])]
     pub(crate) mailbox_port_numbers: Vec<u16>,
 
+    /// Host memory for the managed mailboxes' VMs, in MiB. A project's share (640) is reserved
+    /// when its mailboxes are enabled and held for as long as its VM may run; beyond the total
+    /// none can be enabled. 0: none at all.
+    #[arg(long, env = "JKBASE_MAIL_VM_BUDGET_MIB", default_value_t = 0)]
+    pub(crate) mail_vm_budget_mib: u64,
+
     /// The platform's own public/uplink IP(s) (comma-separated) — where the proxy /
     /// control API / object-store terminate. Stamped into each VM's `_platform.json` as the
     /// Zone-2 deny-set so a function cannot reach `api.{domain}` (control plane) by IP or
