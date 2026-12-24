@@ -185,26 +185,16 @@ pub(super) fn start_build_job(
     let build_id =
         record_build(state, id, |_| {}).map_err(|e| StartBuildError::Internal(e.to_string()))?;
 
-    let state_bg = state.clone();
-    let id_bg = id.to_string();
+    let state = state.clone();
+    let id = id.to_string();
     tokio::spawn(async move {
-        {
-            // Released on completion OR panic-unwind of the build task. P0-BC-2: held across the
-            // WHOLE job, including the orchestrator's build-cache promotion, which is what makes
-            // `DELETE` (409 while held) unable to purge `buildcache/{id}` — and the slug unable
-            // to be re-registered — under a build that is still writing there.
-            let _guard = guard;
-            let lock = _guard.witness();
-            run_build_job(
-                state_bg.clone(),
-                &id_bg,
-                build_id,
-                source_tar_gz,
-                options,
-                lock,
-            )
-            .await;
-        }
+        // Released on completion OR panic-unwind of the build task. P0-BC-2: held across the
+        // WHOLE job, including the orchestrator's build-cache promotion, which is what makes
+        // `DELETE` (409 while held) unable to purge `buildcache/{id}` — and the slug unable
+        // to be re-registered — under a build that is still writing there.
+        let _guard = guard;
+        let lock = _guard.witness();
+        run_build_job(state, &id, build_id, source_tar_gz, options, lock).await;
     });
 
     Ok(build_id)

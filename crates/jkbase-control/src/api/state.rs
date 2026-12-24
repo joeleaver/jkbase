@@ -256,10 +256,7 @@ pub type CertRemove = Arc<dyn Fn(String) + Send + Sync>;
 /// resolver outage against a tenant's give-up budget). Pluggable so the verification +
 /// conflict logic is testable offline; defaults to DoH ([`doh_lookup`]).
 pub type DnsLookup = Arc<
-    dyn Fn(
-            String,
-            &'static str,
-        ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<String>>> + Send>>
+    dyn Fn(String, &'static str) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<String>>> + Send>>
         + Send
         + Sync,
 >;

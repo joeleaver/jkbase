@@ -1,6 +1,7 @@
 //! A push that finds the project's deploy lock held is built once the lock frees, whatever held it.
 
 use super::DeployLockGuard;
+use super::builds::record_refused_push;
 use super::git::queue_git_push;
 use super::{AppState, data_dir};
 use crate::git_http::bare_repo_path;
@@ -83,4 +84,19 @@ async fn a_push_that_joins_too_late_is_built_too() {
     let (state, mut builds) = pushed(dir.path());
     queue_git_push(&state, "app".into(), "t".into());
     built(&mut builds).await;
+}
+
+#[tokio::test]
+async fn refused_pushes_do_not_pile_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _builds) = pushed(dir.path());
+    let mut last = 0;
+    for _ in 0..22 {
+        last = record_refused_push(&state, "app", "t", "c", "over")
+            .ok()
+            .unwrap();
+    }
+    let builds = state.store.list_builds("app").unwrap();
+    assert_eq!(builds.len(), 20);
+    assert_eq!(builds[0].build_id, last);
 }

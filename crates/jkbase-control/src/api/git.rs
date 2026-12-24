@@ -530,7 +530,7 @@ pub(super) fn queue_git_push(state: &Arc<AppState>, id: String, owner: String) {
 /// current tip, coalescing any pushes that arrived while the lock was held into a
 /// single rebuild of the newest commit.
 pub(super) fn drain_pending_git_push(state: &Arc<AppState>, id: &str) {
-    // None while the server exits, or in a test without one.
+    // Without a runtime (a test's), the push stays queued for the next release.
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };

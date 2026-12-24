@@ -877,7 +877,8 @@ jkbase deploy
 ```
 
 **2. Push-to-deploy over git.** `connect` only mints a token and adds a local `jkbase` remote (it
-touches `.git/config`, nothing tracked); a push to `main` builds and deploys:
+touches `.git/config`, nothing tracked); a push to `main` builds and deploys. One that arrives during
+another build, a restart or a rollback is built and deployed right after it:
 
 ```bash
 jkbase repo connect          # mint a push token + add the local `jkbase` remote
