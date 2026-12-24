@@ -2,10 +2,21 @@
 //! {IP, MAC} identity map, and the ebtables L2 source guard that pins each TAP to that identity so a
 //! guest cannot spoof another tenant's address.
 
+use crate::vm_identity::VmRole;
 use anyhow::{Context, Result};
 use tracing::info;
 
-pub(crate) async fn setup_tap(tap_name: &str) -> Result<()> {
+/// Bring up `tap_name` behind the fence for a VM of `role`. A TAP name is reused by whichever VM
+/// gets its slot next, so this must (re)assert everything a role's fence consists of.
+pub(crate) async fn setup_tap(tap_name: &str, role: VmRole) -> Result<()> {
+    match role {
+        VmRole::App | VmRole::Db => fence_as_tenant(tap_name).await,
+    }
+}
+
+/// The fence around any untrusted guest: isolated from every other port at L2, no IPv6, and pinned
+/// to its own MAC and address.
+async fn fence_as_tenant(tap_name: &str) -> Result<()> {
     let exists = tokio::process::Command::new("ip")
         .args(["link", "show", tap_name])
         .stdout(std::process::Stdio::null())
@@ -61,7 +72,7 @@ pub(crate) async fn setup_tap(tap_name: &str) -> Result<()> {
     // source IP, poisoning per-project egress attribution + the bandwidth meter (and any
     // future `-s`-scoped rule). Mirrors the build bridge's JKBUILD_SG. Fail-closed, to
     // match the port-isolation posture above. {ip,mac} derive from the TAP name via the
-    // same deterministic octet map as allocate_vm, so setup_tap needs no new args.
+    // same deterministic octet map as allocate_vm, so nothing more is passed in.
     if let Some((ip, mac)) = tap_identity(tap_name) {
         install_tap_source_guard(tap_name, &ip, &mac)
             .await
