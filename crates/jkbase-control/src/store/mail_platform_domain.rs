@@ -179,7 +179,8 @@ impl Store {
         Ok(())
     }
 
-    /// In the log the project's owner reads, if it has mailboxes.
+    /// In the log the project's owner reads, if it has mailboxes. One that can't be read never holds
+    /// up the operator, above all not in taking the domain back.
     fn log_platform_mail_in(
         txn: &redb::WriteTransaction,
         project_id: &str,
@@ -187,8 +188,13 @@ impl Store {
         platform: &str,
         now: u64,
     ) -> Result<()> {
-        let Some(plane) = Self::plane_bound_in(txn, project_id)? else {
-            return Ok(());
+        let plane = match Self::plane_bound_in(txn, project_id) {
+            Ok(Some(plane)) => plane,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                tracing::error!(project = %project_id, error = %e, "{what}: not in the mailbox log");
+                return Ok(());
+            }
         };
         let mut e = super::mailbox_plane::entry(now, "operator", what);
         e.detail = platform.into();

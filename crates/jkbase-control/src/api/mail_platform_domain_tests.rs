@@ -199,6 +199,40 @@ async fn ordinary_calls_never_reach_it() {
     assert!(st.store.list_all_domains().unwrap().is_empty());
 }
 
+/// A platform's domain may be below one a customer owns. An app sends from below its mail domain, so
+/// that one can't be a mail domain, though everything else about it is in order.
+#[tokio::test]
+async fn nor_is_a_domain_above_it_a_mail_domain() {
+    let mut st = Arc::into_inner(ready("pmd-above")).unwrap();
+    st.platform_domain = "Apps.Example.com".into();
+    let st = Arc::new(st);
+    for host in ["example.com", "other.example.com"] {
+        let row = DomainRecord {
+            host: host.into(),
+            project_id: "a".into(),
+            tenant_id: "t1".into(),
+            site: None,
+            kind: DomainKind::Custom,
+            status: DomainStatus::Active,
+            token: String::new(),
+            created_at: 0,
+            acme_delegation: None,
+        };
+        assert!(st.store.claim_domain(&row).unwrap());
+    }
+    let add = |d: &str| {
+        let (st, b) = (st.clone(), j!({ "domain": d }));
+        let url = "/projects/a/mail/domains";
+        async move { call(&st, "t1", HeaderMap::new(), "POST", url, b).await }
+    };
+    let (s, v) = add("example.com").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("can't be a mail domain"), "{e}");
+    assert!(st.store.get_mail_domain("example.com").unwrap().is_none());
+    assert_eq!(add("other.example.com").await.0, StatusCode::CREATED);
+}
+
 #[tokio::test]
 async fn deleting_the_project_takes_the_row_and_the_keys() {
     let st = ready("pmd-delete");

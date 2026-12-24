@@ -2,15 +2,21 @@
 //! incarnation; for mailboxes and never for apps; and official names an operator's to give.
 
 use super::mail::{added, key, variant};
-use super::mail_inbound::all;
+use super::mail_inbound::{all, report};
 use super::mail_send::{NOW, SUFFIX, authorize, code, ok, provision, req, sender};
 use super::mailboxes::mbx;
 use super::*;
 use crate::mail::dkim::Selector;
+use crate::mail::inbound::{AppOutcome, InboundEdge, InboundHost, inbound_router};
 use crate::store::test_support::by;
+use jkbase_common::config::MailInboundConfig;
 use jkbase_common::mail_edge::{CheckResponse, RefusalCode, Stream};
-use jkbase_common::mail_inbound::{AcceptedRecipient, RcptReject, RcptResponse};
+use jkbase_common::mail_inbound::{
+    AcceptedRecipient, DeliverMeta, DeliverResponse, PATH_INBOUND_DELIVER, RcptReject, RcptResponse,
+};
 use jkbase_common::needs::PLATFORM_MAIL_DOMAIN;
+use std::sync::Arc;
+use tower::ServiceExt;
 
 const APEX: &str = "jkbase.app";
 const WEEK: u64 = 7 * 24 * 3600;
@@ -252,8 +258,7 @@ fn people_send_from_it_and_apps_do_not() {
     assert!(!proceeds(&sent.send_id));
 }
 
-/// No app and no catch-all gets the platform's mail: not at `RCPT`, not by a report, not at
-/// delivery. And as nothing takes mail for mailboxes yet, the live gate takes none at all.
+/// No app and no catch-all gets the platform's mail. And as nothing takes mail for mailboxes yet, the live gate takes none at all.
 #[test]
 fn an_app_never_receives_for_it() {
     let (_d, s, _, md) = working();
@@ -295,6 +300,94 @@ fn an_app_never_receives_for_it() {
     assert_eq!(rcpt("x@a.example"), MailboxRcpt::NotAMailbox);
     s.delete_mailbox_plane("a", NOW).unwrap();
     assert_eq!(rcpt("jo@jkbase.app"), nobody);
+}
+
+struct TakesAll;
+
+#[async_trait::async_trait]
+impl InboundHost for TakesAll {
+    fn live_inbound(&self, _: &str) -> Option<MailInboundConfig> {
+        all("")
+    }
+    async fn post_to_app(
+        &self,
+        _: &str,
+        _: &str,
+        _: Vec<(&'static str, String)>,
+        _: axum::body::Bytes,
+    ) -> AppOutcome {
+        AppOutcome::Status(200)
+    }
+    fn mx_tls(&self) -> Option<(String, String)> {
+        None
+    }
+}
+
+/// Nor what was under way for an app when the domain became the platform's (an install that moved
+/// to it): one copy reserved, one already queued.
+#[tokio::test]
+async fn an_app_loses_what_was_under_way() {
+    let (_d, s, _, _) = working();
+    let kind = |kind| {
+        let mut row = s.get_domain(APEX).unwrap().unwrap();
+        row.kind = kind;
+        let txn = s.db.begin_write().unwrap();
+        txn.open_table(DOMAINS)
+            .unwrap()
+            .insert(APEX, serde_json::to_vec(&row).unwrap().as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+    };
+    let to = "x@jkbase.app";
+    let (queued, reserved) = (report("in_01", "a", &[to]), report("in_02", "a", &[to]));
+    kind(DomainKind::Custom);
+    for r in [&queued, &reserved] {
+        s.reserve_mail_inbound(&r.in_id, &r.recipients, NOW, &all)
+            .unwrap()
+            .unwrap();
+    }
+    assert!(s.record_mail_inbound_accepted(&queued, NOW, &all).unwrap());
+    kind(DomainKind::PlatformMail);
+    assert!(
+        !s.record_mail_inbound_accepted(&reserved, NOW, &all)
+            .unwrap()
+    );
+
+    let meta = DeliverMeta {
+        in_id: "in_01".into(),
+        project_id: "a".into(),
+        recipient: to.into(),
+        envelope_from: "a@sender.test".into(),
+        auth_results: "mx; spf=none".into(),
+        remote_ip: "192.0.2.1".into(),
+        body_sha256: jkbase_common::mail_inbound::sha256_hex(b"hi"),
+    };
+    let body = [&serde_json::to_vec(&meta).unwrap()[..], b"\nhi"].concat();
+    let edge = InboundEdge::new(s.clone(), Arc::new(TakesAll), SUFFIX);
+    let req = axum::http::Request::post(PATH_INBOUND_DELIVER)
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    let r = inbound_router(Arc::new(edge)).oneshot(req).await.unwrap();
+    let r = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+    let r: DeliverResponse = serde_json::from_slice(&r).unwrap();
+    let DeliverResponse::Failed { reason } = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(reason, "mail domain no longer this project's");
+}
+
+/// Taking it back works whatever state the project's own records are in.
+#[test]
+fn an_unreadable_plane_does_not_hold_it() {
+    let (_d, s, _, _) = working();
+    let txn = s.db.begin_write().unwrap();
+    txn.open_table(MAILBOX_PLANE)
+        .unwrap()
+        .insert("a", &b"{"[..])
+        .unwrap();
+    txn.commit().unwrap();
+    assert!(s.withdraw_platform_mail_domain(APEX, "a", NOW).unwrap());
+    assert_eq!(holder(&s), None);
 }
 
 #[test]

@@ -712,8 +712,8 @@ The exception:
 
 - **Its own call**, `POST /admin/mail/platform-domain {project}`, with the admin token (`api/mail_platform_domain.rs`,
   `store/mail_platform_domain.rs`). The ordinary one still refuses, so no customer input reaches this code. `GET` shows who has it and its
-  records; `DELETE …/{project}` takes it back and destroys its keys. Each grant and withdrawal is a warning in the server's log and an entry in
-  the project's mailbox log.
+  records; `DELETE …/{project}` takes it back and destroys its keys. Each grant and withdrawal is a warning in the server's log and, if the
+  project has mailboxes, an entry in their log.
 - **One row, holding one project: the `DOMAINS` row of `<platform>` itself**, which nothing else writes, with a new kind, `PlatformMail`. A second
   project is refused until the first grant is withdrawn. The row names project *and* owner and dies with either; the mail domain's
   row also names the project's `generation`, so a project deleted and made again under its name doesn't have it. `binding_in`
