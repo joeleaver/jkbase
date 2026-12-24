@@ -36,6 +36,9 @@ only copy**, on one disk ("If an owner can't be reached" below).
   with `#` are comments.
 - **No host key.** The lost one isn't needed, and the command makes a new one at `host_key_file`: 32 random bytes in base64,
   readable only by its owner.
+- A `jkbase-server` **at least as new as** the server that sent the copies. The records of newer copies say whose
+  they are, and an older build refuses such a record as one it can't read. The copy is fine: use a newer build.
+  This goes for `restore-db` and `restore-files`.
 - What the server needs to run projects, which no copy has and any new server gets: `base-rootfs.ext4`, `baselayers/` and
   `toolchains/` in the data directory, and the kernel and Firecracker in `--fc-dir`.
 - The data directory on one filesystem, `objectstore/` in it included: things are put in place by renames.
