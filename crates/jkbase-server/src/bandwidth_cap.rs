@@ -7,10 +7,14 @@ use crate::hibernate::hibernate_project;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::vm_identity::{VmRole, vm_id};
+use futures_util::StreamExt;
 use jkbase_control::store::{QuotaStatus, Store, month_start_epoch};
 use jkbase_proxy::db_relay::DbRelayRegistry;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+
+/// How many projects are put to sleep at a time: each writes its VMs' memory to disk.
+const ASLEEP_AT_ONCE: usize = 4;
 
 /// Set or clear the block of every project, and put to sleep whatever a blocked one still runs.
 pub(crate) async fn enforce_bandwidth_caps(
@@ -22,10 +26,11 @@ pub(crate) async fn enforce_bandwidth_caps(
     projects: &[String],
     now: u64,
 ) {
+    let mut over = Vec::new();
     for id in projects {
         match update_block(store, id, now) {
             // Every tick, not only when the block begins: a VM may have been waking then.
-            Ok(true) => put_to_sleep(id, platform, routing, shipper, db_relays).await,
+            Ok(true) => over.push(id),
             Ok(false) => {}
             // Unknown usage neither blocks a project nor lifts its block.
             Err(e) => {
@@ -33,6 +38,12 @@ pub(crate) async fn enforce_bandwidth_caps(
             }
         }
     }
+    // Every block is written by now, and a few sleep at a time: a slow one holds up nobody's block.
+    futures_util::stream::iter(over)
+        .for_each_concurrent(ASLEEP_AT_ONCE, |id| {
+            put_to_sleep(id, platform, routing, shipper, db_relays)
+        })
+        .await;
 }
 
 /// Bring `id`'s block in line with its usage this month; whether it is blocked now.
@@ -77,6 +88,9 @@ fn update_block(store: &Store, id: &str, now: u64) -> anyhow::Result<bool> {
 /// The app goes first ([`VmRole::ALL`]'s order), while what it writes to still runs: whatever it
 /// was told is written, is. Then the database connections are ended, so that their clients see them
 /// close, rather than hang on a VM that no longer answers.
+///
+/// A project being deployed is left for a later tick: its new VM is `Running` before it answers, so
+/// a hibernate would take it for a wedged one, and fail the deploy or cross its route registration.
 async fn put_to_sleep(
     project: &str,
     platform: &Arc<Mutex<PlatformState>>,
@@ -86,7 +100,13 @@ async fn put_to_sleep(
 ) {
     for role in VmRole::ALL {
         let id = vm_id(project, *role);
-        let state = platform.lock().await.vm_states.get(&id).copied();
+        let state = {
+            let plat = platform.lock().await;
+            if plat.deploying.contains(project) {
+                return;
+            }
+            plat.vm_states.get(&id).copied()
+        };
         if state == Some(VmLifecycle::Running) {
             tracing::warn!(vm = %id, "over its project's bandwidth cap; hibernating");
             let (platform, routing) = (platform.clone(), routing.clone());
@@ -318,6 +338,28 @@ mod tests {
         }
         h.tick(NOW + 60).await;
         for vm in vms_of("bwlate") {
+            assert!(!h.runs(&vm).await, "{vm} sleeps");
+        }
+    }
+
+    /// A deploy's VM runs before it answers: it is left alone until the deploy is done.
+    #[tokio::test]
+    async fn a_project_being_deployed_sleeps_once_that_is_done() {
+        let h = Host::new(&["bwdeploy"]);
+        h.moved("bwdeploy", 50);
+        h.cap("bwdeploy", 10);
+        for vm in vms_of("bwdeploy") {
+            h.run(&vm).await;
+        }
+        let deploy = h.platform.lock().await.deploying.begin("bwdeploy");
+        h.tick(NOW).await;
+        assert!(h.blocked("bwdeploy"));
+        for vm in vms_of("bwdeploy") {
+            assert!(h.runs(&vm).await, "{vm} runs on");
+        }
+        drop(deploy);
+        h.tick(NOW + 60).await;
+        for vm in vms_of("bwdeploy") {
             assert!(!h.runs(&vm).await, "{vm} sleeps");
         }
     }

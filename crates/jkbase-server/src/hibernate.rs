@@ -352,6 +352,7 @@ mod tests {
             vm_states: HashMap::new(),
             vm_incarnations: Incarnations::default(),
             db_boots: HashMap::new(),
+            deploying: Default::default(),
             vm_rootfs_hashes: HashMap::new(),
             wake_failures: HashMap::new(),
             store,
