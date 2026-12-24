@@ -170,6 +170,18 @@ async fn owner_routes_are_owner_scoped() {
     assert_eq!(v.as_array().unwrap().len(), 1);
 }
 
+/// Its pause would be a row that a build from before the stream can't read.
+#[test]
+fn personal_cannot_be_paused_by_name_yet() {
+    let body = |j: &str| serde_json::from_str::<PauseBody>(j).map(|b| b.stream);
+    let asked = |s: &str| body(&format!(r#"{{"stream":"{s}","note":""}}"#));
+    assert_eq!(asked("marketing").unwrap(), Some(Stream::Marketing));
+    assert_eq!(asked("transactional").unwrap(), Some(Stream::Transactional));
+    assert_eq!(body(r#"{"stream":null}"#).unwrap(), None);
+    assert_eq!(body("{}").unwrap(), None);
+    assert!(asked("personal").is_err() && asked("bulk").is_err());
+}
+
 #[tokio::test]
 async fn pauses_show_in_the_status() {
     let st = state("pause");

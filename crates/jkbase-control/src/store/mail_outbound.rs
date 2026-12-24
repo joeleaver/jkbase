@@ -59,7 +59,12 @@ pub struct MailOutbound {
     /// Warm-up clock (§4(f)): the cap doubles per clean week since this; a gate pause restarts it.
     #[serde(default)]
     pub warmup_start: u64,
-    /// Admin pause of the whole project (both streams).
+    /// The `personal` stream's own warm-up clock, so neither its trouble nor the app's slows the
+    /// other: from its first message, and again from a pause by its gate. Read it with
+    /// [`Self::warmup_for`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_warmup_start: Option<u64>,
+    /// Admin pause of the whole project (every stream).
     #[serde(default)]
     pub paused: Option<Pause>,
     /// Per-stream pauses (the gate's, or an admin's `--stream`).
@@ -84,6 +89,23 @@ impl MailOutbound {
         self.paused
             .as_ref()
             .or_else(|| self.stream_paused.get(&stream))
+    }
+
+    /// When `stream`'s warm-up began. `personal` hasn't begun before its first message: whatever
+    /// the time, that is its first week.
+    pub fn warmup_for(&self, stream: Stream) -> u64 {
+        match stream {
+            Stream::Transactional | Stream::Marketing => self.warmup_start,
+            Stream::Personal => self.personal_warmup_start.unwrap_or(u64::MAX),
+        }
+    }
+
+    /// Start `stream`'s warm-up again: its gate paused it, or that pause was lifted.
+    pub(super) fn restart_warmup(&mut self, stream: Stream, now: u64) {
+        match stream {
+            Stream::Transactional | Stream::Marketing => self.warmup_start = now,
+            Stream::Personal => self.personal_warmup_start = Some(now),
+        }
     }
 
     /// Provider tenant and configuration-set name for a stream. Fixed shape, `[a-z0-9-]`, 23
@@ -228,6 +250,7 @@ impl Store {
                 requested_unix: now,
                 approved_unix: None,
                 warmup_start: now,
+                personal_warmup_start: None,
                 paused: None,
                 stream_paused: BTreeMap::new(),
                 mail_approved: false,
@@ -293,20 +316,26 @@ impl Store {
         now: u64,
     ) -> Result<OutboundWrite> {
         self.update_outbound(project_id, |o| {
-            let lifted: Vec<Pause> = match stream {
-                None => o
-                    .paused
-                    .take()
-                    .into_iter()
-                    .chain(std::mem::take(&mut o.stream_paused).into_values())
-                    .collect(),
-                Some(s) => o.stream_paused.remove(&s).into_iter().collect(),
+            let project = match stream {
+                None => o.paused.take(),
+                Some(_) => None,
             };
-            if lifted.is_empty() {
+            let lifted: BTreeMap<Stream, Pause> = match stream {
+                None => std::mem::take(&mut o.stream_paused),
+                Some(s) => o
+                    .stream_paused
+                    .remove(&s)
+                    .map(|p| (s, p))
+                    .into_iter()
+                    .collect(),
+            };
+            if project.is_none() && lifted.is_empty() {
                 return Ok(OutboundWrite::Unchanged);
             }
-            if lifted.iter().any(|p| p.cause != PauseCause::Admin) {
-                o.warmup_start = now;
+            for (s, p) in lifted {
+                if p.cause != PauseCause::Admin {
+                    o.restart_warmup(s, now);
+                }
             }
             Ok(OutboundWrite::Done)
         })
@@ -413,6 +442,7 @@ impl Store {
             };
         if let Some(o) = &removed {
             Self::drop_suppressions_in(&txn, &o.mail_id)?;
+            Self::drop_personal_bounces_in(&txn, &o.mail_id)?;
             Self::drop_marketing_in(&txn, &o.mail_id)?;
         }
         Self::drop_sends_for_project_in(&txn, project_id)?;

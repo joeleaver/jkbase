@@ -38,10 +38,16 @@ pub struct HealthRequest {}
 pub const MAX_RECIPIENTS: usize = 50;
 /// Outbound message size cap (D9), checked on the final normalised bytes.
 pub const MAX_MESSAGE_BYTES: u64 = 10 * 1024 * 1024;
+/// The same on the `personal` stream: people attach photos.
+pub const MAX_PERSONAL_MESSAGE_BYTES: u64 = 25 * 1024 * 1024;
 
 /// A send stream (§4(l)). Each is its own provider tenant and its own reputation gate, so a
 /// newsletter's complaints can't pause password resets (P0-MAIL-6). A `Marketing` send names a
 /// list, has one recipient, and carries jkbase's one-click unsubscribe (P0-MAIL-11).
+///
+/// `Personal` is mail people write from their mailboxes (docs/managed-mailboxes-design.md §6). It
+/// comes from **who** sends, a project's mail VM, and never from anything a sender says:
+/// [`Self::parse`] doesn't know it.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
 )]
@@ -50,26 +56,30 @@ pub enum Stream {
     #[default]
     Transactional,
     Marketing,
+    Personal,
 }
 
 impl Stream {
-    pub const ALL: [Stream; 2] = [Stream::Transactional, Stream::Marketing];
+    pub const ALL: [Stream; 3] = [Stream::Transactional, Stream::Marketing, Stream::Personal];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Stream::Transactional => "transactional",
             Stream::Marketing => "marketing",
+            Stream::Personal => "personal",
         }
     }
 
-    /// Suffix of the provider tenant/configuration-set name (`prj-<mail-id>-tx` / `-mk`).
+    /// Suffix of the provider tenant/configuration-set name (`prj-<mail-id>-tx` / `-mk` / `-ps`).
     pub fn suffix(self) -> &'static str {
         match self {
             Stream::Transactional => "tx",
             Stream::Marketing => "mk",
+            Stream::Personal => "ps",
         }
     }
 
+    /// A stream a sender may ask for by name: an app's two, never `personal`.
     pub fn parse(s: &str) -> Option<Stream> {
         match s {
             "transactional" => Some(Stream::Transactional),
@@ -192,7 +202,7 @@ pub enum RefusalCode {
     TooLarge,
     /// A rate or daily cap has no room.
     RateLimited,
-    /// The stream isn't available yet. Kept for wire compatibility; no longer sent.
+    /// The stream isn't one this request can use: `personal`, which only a mail VM sends on.
     StreamUnavailable,
     /// A marketing send to an address that unsubscribed from its list, or from all of the
     /// project's marketing.
@@ -351,6 +361,7 @@ mod tests {
             serde_json::to_value(Stream::Transactional).unwrap(),
             "transactional"
         );
+        assert_eq!(serde_json::to_value(Stream::Personal).unwrap(), "personal");
         let k = KeyResponse::Known {
             tenant_id: "t".into(),
             project_id: "p".into(),
@@ -360,6 +371,14 @@ mod tests {
             serde_json::to_value(KeyResponse::Unknown).unwrap()["result"],
             "unknown"
         );
+    }
+
+    #[test]
+    fn a_sender_cannot_name_the_personal_stream() {
+        for s in Stream::ALL {
+            let asked = Stream::parse(s.as_str());
+            assert_eq!(asked, (s != Stream::Personal).then_some(s));
+        }
     }
 
     #[test]
