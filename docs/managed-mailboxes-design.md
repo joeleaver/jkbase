@@ -119,8 +119,9 @@ binary, the spam rules, and the first-boot settings. Built with
 binary carries an enterprise-only symbol. The layer records the fork commit and the hash of its source
 archive (§8.4).
 
-The metadata image pins the layer the VM boots, as for `.db`, so a new layer changes nothing until the
-VM is upgraded (§3.6).
+The metadata image pins the layers the VM boots, from the first try of its first boot, so a new layer changes
+nothing until the VM is upgraded (§3.6). When its facts change (host name, source address), the host makes a new image
+with the same layers and starts the VM cold. Operating it: [mail-vm.md](mail-vm.md).
 
 ### 3.3 Settings and first boot
 
@@ -137,6 +138,9 @@ Stalwart's file holds only where its store is. Everything else is objects in the
 The same runs at any cold boot where the settings version or the secret's hash differs from the store's: after
 an upgrade, a way back, or a restore, disk and host may disagree on both. Each step can be repeated:
 a crash in the middle starts again from step 1. This took 0.2 s where nothing waited on the network [M].
+
+The host gives the mail server 5 minutes to answer. If it doesn't, the VM is stopped and the plane is `failed` with
+the reason; the disk stays, and it is tried again after 30 s, then ever more rarely, up to once an hour.
 
 What the settings must say, and why:
 
@@ -177,6 +181,10 @@ What the settings must say, and why:
   `vm_recorded` before anything of its VM is made on the host. Deleted, the mark goes with it to its
   purge record, which stays until the server has removed the VM and its files; until then no newer plane
   of that name may run.
+- **A file beside the disk names its plane**, written before the disk is made. A control store put back from
+  a backup may know less than the disk does, so a disk that names another plane, or none, is neither
+  booted nor deleted.
+- **No room on the host to grow it:** the VM goes on with the disk it has, and growing is tried again.
 - Should it fill anyway, rhypedb refuses writes, keeps reading, and recovers by itself when space
   returns [R]. Then LMTP answers `4xx` and the host keeps the message (§5.4).
 
@@ -192,7 +200,8 @@ parses hostile mail all day. PR 4 doesn't merge without a test that shows each l
   minutes it hibernates as the others do. Any phone with push keeps it awake, so plan for mailboxes in
   use being **always on**; sleeping only pays for unused ones.
 - It isn't hibernated while its outbound queue is non-empty; after an hour of that it is allowed to
-  sleep and is woken hourly until the queue is empty.
+  sleep and is woken hourly until the queue is empty. **Until the host can ask for the queue and sees deliveries (PRs 5
+  and 6), a mail VM never sleeps by itself**, only at a stop of the server.
 - Timed jobs (expunge at midnight, body cleanup at 04:00) don't run while it sleeps. Whether they catch
   up after a wake is [A: PR 4].
 - **Memory is reserved when mail is enabled for a project, not when the VM wakes.** A new server
@@ -880,7 +889,7 @@ else's.
 | 1 | **Exhaustive VM roles**, then keep-warm keyed by VM id. No behaviour change | – | test |
 | 2 | **The host's tables**, mailbox and alias rules, `RCPT` decision, API and CLI for them. Nothing delivers yet. The list of needs and the check before each start (§3.1), with no name in it yet | – | test |
 | 3 | **The layer**: bake, settings file, first boot in the agent, process test of §12. Fork: source offer in IMAP, after-restore command (§7) | – | test |
-| 4 | **The `.mail` VM**: role, disk, jail and caps, fence, memory budget, wake and sleep, teardown, re-adoption | 1, 3 | test |
+| 4 | **The `.mail` VM**: role, disk, jail and caps, fence, memory budget, wake and sleep, teardown, re-adoption | 1, 3 | test. Built, off; its on-box pass is still to be run |
 | 5 | **Management client** and reconciler, app passwords, setup link, header `From` script | 2, 4 | test |
 | 6 | **Inbound**: server's LMTP relay, header removal, room, probe, held and set-aside mail (§5.4). Switches PR 2's table on; server and edge can now do `mailboxes` | 5 | test |
 | 7 | **Client ports**: sockets, TLS names and wildcard certificate, 587 prologue, PROXY, limits | 1; whole path with 4 | test. Built, off |
