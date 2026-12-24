@@ -160,10 +160,10 @@ The reading step can't be split between turns, as the frozen view would have to 
 **The new server's first act**, before it adopts, reaps or boots anything, for each VM with a handoff record:
 
 1. Firecracker says `Paused`: the old server died in a pause. **Resume it.** (Hibernation removes the handoff record before it pauses, so its VMs are never resumed by mistake.)
-2. Firecracker has the live dm device open, and its table is right: drop the snapshot and move to loop B. If that fails for 10 s, stop it, as after any failed adoption.
+2. Firecracker has the live dm device open, and its table is right: drop the snapshot and move to loop B. If that fails for 10 s, stop it, as after any failed adoption. The start waits at most 15 s for all of them together; a VM that isn't settled by then is stopped too.
 3. Firecracker has a loop on this image open: write that one into the records, and adopt as today.
 
-Then remove every `jkbdisk-*` device whose table checks out and that nobody has open, its loops, and all areas and temp files. If the image was deleted, its path as the kernel still shows it for the loop (`… (deleted)`) must be this id's. Leftover devices are never used again.
+Then, **in the background and again until it is done**, remove every `jkbdisk-*` device whose table checks out and that nobody has open, its loops, and all areas and temp files. If the image was deleted, its path as the kernel still shows it for the loop (`… (deleted)`) must be this id's. Leftover devices are never used again. A server killed inside a call can also leave a device without a table, or one with a table that waits to be swapped in; that table is checked in the same way. The sweep runs on while the server does, for a copy whose copier died without it. It holds only that app's lock, briefly, and a boot of that app removes the same by itself.
 
 | When | What happens |
 |---|---|
