@@ -53,6 +53,8 @@ pub(crate) struct FakeState {
     pub(crate) gets: usize,
     /// GETs past this many are never answered.
     pub(crate) hang_gets_past: Option<usize>,
+    /// GETs left unanswered by `hang_gets_past`, those since dropped included.
+    pub(crate) hung_gets: usize,
     /// The next ranged GET sends this many body bytes, signals the `Notify`, then stalls
     /// forever (a read cut off mid-body by whoever drops it).
     pub(crate) stall_get_body: Option<(usize, Arc<tokio::sync::Notify>)>,
@@ -262,7 +264,9 @@ async fn handle(
     let hang = {
         let mut s = state.lock().unwrap();
         s.gets += usize::from(matches!(method, Method::GET | Method::HEAD));
-        method == Method::GET && s.hang_gets_past.is_some_and(|n| s.gets > n)
+        let hang = method == Method::GET && s.hang_gets_past.is_some_and(|n| s.gets > n);
+        s.hung_gets += usize::from(hang);
+        hang
     };
     if hang {
         std::future::pending::<()>().await;

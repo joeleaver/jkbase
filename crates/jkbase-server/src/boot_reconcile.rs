@@ -239,13 +239,14 @@ pub(crate) fn baselayers_live_set(
         }
     }
 
-    // (2) Each registered project's CURRENT metadata images (app VM + dedicated DB VM) pin
+    // (2) Each registered project's CURRENT metadata images (one per VM it may run) pin
     //     the exact base/runtime blobs they attach. If a layer map can't be read, abort the
     //     whole sweep (treating it as "references nothing" could reap a blob it still needs).
     let content_images = data_dir.join("content-images");
     let images = registered.iter().flat_map(|id| {
-        [vm_identity::VmRole::App, vm_identity::VmRole::Db]
-            .map(|role| content_images.join(format!("{}.ext4", vm_identity::vm_id(id, role))))
+        vm_identity::VmRole::ALL
+            .iter()
+            .map(|role| content_images.join(format!("{}.ext4", vm_identity::vm_id(id, *role))))
     });
     for img in images {
         let paths = match read_paths(&img) {

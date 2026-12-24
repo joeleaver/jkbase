@@ -299,7 +299,7 @@ pub(crate) async fn handle_deploy(
     }
     drop(plat);
 
-    setup_tap(&alloc.tap_device).await?;
+    setup_tap(&alloc.tap_device, vm_identity::VmRole::App).await?;
 
     // Build the per-project metadata image (device map + manifests + static sites)
     // and resolve the erofs layer blobs to attach. Replaces the flat content image:

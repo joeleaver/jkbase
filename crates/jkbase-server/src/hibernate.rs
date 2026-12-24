@@ -4,10 +4,13 @@
 //! lock.
 
 use crate::agent_client::{agent_alive, sync_agent};
+use crate::keep_warm::held_awake;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::routes::drop_routes;
-use crate::snapshot_single_use::{new_snapshot_dir, publish_snapshot, snapshots_root};
+use crate::snapshot_single_use::{
+    deployment_version, new_snapshot_dir, publish_snapshot, snapshots_root,
+};
 use crate::teardown::force_stop_and_cleanup;
 use crate::vm_lock::VmGuard;
 use crate::vm_retire::{take_hold, take_running};
@@ -63,19 +66,12 @@ pub(crate) async fn hibernate_project(
     if plat.vm_states.get(project_id) != Some(&VmLifecycle::Running) {
         return;
     }
-    let base = vm_identity::base_project_id(project_id);
-    // §5: re-check under the platform lock that no live DB relay appeared since the idle loop's
-    // UNLOCKED conn_count read (db_ingress reserves the relay before its wake, so a racing
-    // connection is already counted here) — otherwise a byte-silent realtime subscription would be
-    // hibernated out from under itself. A relay that slips in during this function's own critical
-    // section instead fails its bounded connect and the client retries, waking the VM cleanly.
-    if db_registry.is_some_and(|r| r.conn_count(base) > 0) {
-        return;
-    }
-    // §3(d): symmetric L4 re-check — an ESTABLISHED L4 flow that promoted since the idle loop's
-    // unlocked read keeps the VM warm, so a live UDP session isn't snapshotted mid-stream.
-    // Provisional flows deliberately don't count (they can't pin warm).
-    if l4_plane.is_some_and(|p| p.conn_count(base) > 0) {
+    // Re-check under the platform lock what the idle loop read without it: a DB relay may have appeared
+    // since (db_ingress reserves it before its wake, so a racing connection is already counted here),
+    // or an L4 flow been promoted, and the VM would be snapshotted out from under a live connection. A
+    // relay that slips in during this function's own critical section instead fails its bounded connect
+    // and the client retries, waking the VM cleanly.
+    if held_awake(project_id, db_registry, l4_plane) {
         return;
     }
     plat.vm_states
@@ -174,14 +170,7 @@ pub(crate) async fn hibernate_project(
     // patches the drive.
     hold.release().await;
 
-    // Version-gate token from the BASE project (a DB VM has no project row of its own), so a DB
-    // VM's snapshot is stamped with — and on wake compared against — the same deploy version its
-    // metadata image was built at, keeping fast-restore viable within a deploy version.
-    let deployment_version = store
-        .get_project(base)
-        .ok()
-        .flatten()
-        .and_then(|p| p.current_version);
+    let deployment_version = deployment_version(&store, project_id);
 
     // Stamp the snapshot with THIS VM's role-derived size so the restore (which reads these
     // fields back) maps the mem file at the identical geometry — an app VM at App sizing, a

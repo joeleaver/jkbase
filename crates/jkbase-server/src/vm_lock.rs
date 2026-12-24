@@ -1,10 +1,11 @@
 //! One lock per VM id, held through the whole of whatever boots, stops or attaches that VM.
 //!
 //! LOCK ORDER, never the other way round:
-//! 1. the app's VM lock, 2. its database VM's (`{id}.db`: a deploy boots it, a delete reaps it),
+//! 1. the app's VM lock, 2. that of ONE of the project's other VMs (`{id}.db`: a deploy boots it, a
+//!    delete reaps it), never of two at once,
 //! 3. the platform lock, 4. the routing table, then the domain map.
 //!
-//! Whoever holds a `.db` lock never asks for an app's, and nobody waits for a VM lock while holding
+//! Whoever holds such another VM's lock never asks for an app's, and nobody waits for a VM lock while holding
 //! the platform lock. The lock is taken once, at the outermost call: inner functions are handed the
 //! [`VmGuard`]. Whoever gets it looks at the VM's state again, as it may have waited.
 

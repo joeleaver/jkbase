@@ -12,7 +12,9 @@ use crate::platform::{PlatformState, VmLifecycle, settle_failed_deploy};
 use crate::project_facts::live_tree;
 use crate::routes::route_of;
 use crate::teardown::{handle_teardown, reap_dedicated_db};
-use crate::vm_identity::{VmRole, base_project_id, split_vm_id, vm_id};
+use crate::vm_identity::{
+    VmRole, base_project_id, booted_by_deploy, deployed_by_wake, proxy_routed, split_vm_id, vm_id,
+};
 use crate::vm_lock::{VmGuard, VmLocks};
 use crate::vm_retire::clear_leftover;
 use crate::wake::may_wake;
@@ -91,12 +93,20 @@ pub(crate) async fn deploy_locked(
         .unwrap_or_else(|_| Err(anyhow::anyhow!("the deploy of {} panicked", vm.id())));
     if done.is_err() {
         let (platform, routing) = (&planes.platform, &planes.routing);
-        // Held by another (a delete, a drop): then what is left of the database VM is theirs.
-        let db_id = vm_id(vm.id(), VmRole::Db);
-        if let Some(_db) = vm_locks(platform).await.try_lock(&db_id) {
-            settle_failed_deploy(platform, routing, &db_id).await;
+        let locks = vm_locks(platform).await;
+        // The app VM last. It is the one whose lock is held already.
+        for role in VmRole::ALL.iter().rev().filter(|r| booted_by_deploy(**r)) {
+            let id = vm_id(vm.id(), *role);
+            let _sibling = match role {
+                VmRole::App => None,
+                VmRole::Db => match locks.try_lock(&id) {
+                    Some(held) => Some(held),
+                    // Held by another (a delete, a drop): then what is left of that VM is theirs.
+                    None => continue,
+                },
+            };
+            settle_failed_deploy(platform, routing, &id).await;
         }
-        settle_failed_deploy(platform, routing, vm.id()).await;
     }
     done
 }
@@ -109,7 +119,7 @@ pub(crate) async fn deploy_locked(
 /// of visitors costs no more than their connections.
 pub(crate) async fn wake(planes: Planes, id: &str) -> Result<String, WakeError> {
     let unavailable = |why: String| WakeError::Unavailable(format!("{id}: {why}"));
-    let is_db = split_vm_id(id).1 == VmRole::Db;
+    let role = split_vm_id(id).1;
     let generation = |plat: &PlatformState| {
         let g = plat.store.project_generation(base_project_id(id));
         g.map_err(|e| unavailable(format!("reading its project failed ({e:#})")))
@@ -135,9 +145,7 @@ pub(crate) async fn wake(planes: Planes, id: &str) -> Result<String, WakeError> 
         if let Some(ip) = address(&plat, &planes, id).await {
             return Ok(ip);
         }
-        // Only its project's deploy boots a DB VM anew, and whoever holds a `.db` lock never asks for
-        // the app's.
-        if is_db && !matches!(plat.store.get_vm_allocation(id), Ok(Some(_))) {
+        if !deployed_by_wake(role) && !matches!(plat.store.get_vm_allocation(id), Ok(Some(_))) {
             return Err(unavailable("not on this host; redeploy it".into()));
         }
     }
@@ -145,8 +153,8 @@ pub(crate) async fn wake(planes: Planes, id: &str) -> Result<String, WakeError> 
     ended.flatten().map_err(|e| unavailable(format!("{e:#}")))
 }
 
-/// Where a visitor finds the VM, if it runs. An app's is its route, there only once it can answer. A DB
-/// VM has none (a `foo.db` entry would be reachable via a `foo.db.jkbase.app` Host).
+/// Where a visitor finds the VM, if it runs. An app's is its route, there only once it can answer. One
+/// the proxy may not route to ([`proxy_routed`]) has none, and is found at its allocation's address.
 ///
 /// `Running` without a handle is a VM that is being stopped, or what a stop that failed left: whoever
 /// gets the lock next clears it.
@@ -154,7 +162,7 @@ async fn address(plat: &PlatformState, planes: &Planes, id: &str) -> Option<Stri
     if plat.vm_states.get(id) != Some(&VmLifecycle::Running) || !plat.vms.contains_key(id) {
         return None;
     }
-    if split_vm_id(id).1 == VmRole::Db {
+    if !proxy_routed(split_vm_id(id).1) {
         return Some(plat.store.get_vm_allocation(id).ok()??.ip);
     }
     route_of(&planes.routing, &planes.domains, id).await

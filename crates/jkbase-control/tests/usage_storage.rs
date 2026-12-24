@@ -59,6 +59,24 @@ async fn usage_reports_reserved_storage_with_disks_at_full_size() {
         })
         .unwrap();
 
+    // This month's usage of the app VM, of its database VM (whose disk is billed on the app's row, so
+    // a storage sample there must not show), and of a project whose id only looks like it.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let hour = now - now % 3600;
+    for (row, cpu, rx, tx, storage, warm) in [
+        ("app", 100, 1, 10, 0, 5),
+        ("app.db", 200, 2, 20, 777, 6),
+        ("app-db", 1000, 1000, 1000, 1000, 1000),
+    ] {
+        store
+            .add_usage(row, hour, cpu, rx, tx, storage, 60)
+            .unwrap();
+        store.add_warm_usage(row, hour, warm).unwrap();
+    }
+
     let state = AppState::new(store, LogStore::new(base.join("logs")), deploy_dir);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -84,7 +102,11 @@ async fn usage_reports_reserved_storage_with_disks_at_full_size() {
         .await
         .unwrap();
     assert_eq!(body["storage_reserved_bytes"].as_u64(), Some(1 << 30));
-    // No metering sample yet → billed is 0; the disk's reservation is reported regardless.
+    assert_eq!(body["cpu_seconds"].as_f64(), Some(3.0));
+    assert_eq!(body["rx_bytes"].as_u64(), Some(3));
+    assert_eq!(body["tx_bytes"].as_u64(), Some(30));
+    assert_eq!(body["warm_seconds"].as_u64(), Some(11));
+    // No storage sample on the project's row yet → billed is 0; the disk's reservation is reported regardless.
     assert_eq!(body["storage_bytes"].as_u64(), Some(0));
     let _ = std::fs::remove_dir_all(&base);
 }

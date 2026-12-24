@@ -36,6 +36,7 @@ mod ha_placement;
 mod handoff;
 mod hibernate;
 mod idle;
+mod keep_warm;
 mod key_pair_file;
 mod l4_ports;
 mod l4_runtime;

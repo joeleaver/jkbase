@@ -382,8 +382,8 @@ checks the selector.
 - **The inbound MX line** (`MX 10 mx.{domain}`) is in the record list since M4, marked not
   required and "only with [mail.inbound]": a tenant who publishes it moves their domain's mail here.
 - **Reserved labels `m`, `mail`, `mx`.** Once records exist under `m.jkbase.app`, `m` is an empty
-  non-terminal and the `*.jkbase.app` wildcard no longer covers it, so a project named `m` would
-  stop resolving. None of the three can be a project subdomain.
+  non-terminal, which by the DNS standard the `*.jkbase.app` wildcard no longer covers, so a project named `m`
+  could stop resolving (Cloudflare still answers for it, but we don't build on that). None of the three can be a project subdomain.
 - **Server flags**, separate from the ACME DNS-01 credential: `--mail-dns-zone-id` and
   `--mail-dns-token-file` (both or neither; a file so the token never shows in `ps`),
   `--mail-dns-suffix` (default `m.{domain}`, so M6 can choose a zone of its own) and
@@ -1522,7 +1522,10 @@ Phase 2 (mailboxes) is outlined in §12 and starts after M6.
 | D16 | How an unsubscribed recipient gets back on a list | **Capped confirmations** (§4(l)): recipient-started form with a proof-of-work challenge; only addresses the project mailed; one per address per 30 days; sent on the project's own marketing SES tenant and counted in its own gate (no shared tenant or breaker); per-project cap max(20, 1% of 30-day marketing reach), requests queued, never dropped. A bounce or complaint on a confirmation blocks the address from confirmations platform-wide; the resulting leak (a tenant can infer the address complained about another project's confirmation) accepted 2026-12-15, beside the gate-outcome probe. |
 
 
-## 12. Phase 2: mailboxes (decisions settled; detailed design next)
+## 12. Phase 2: mailboxes (decisions settled)
+
+**The detailed design is [managed-mailboxes-design.md](managed-mailboxes-design.md)** (2026-12-24). This section keeps the
+decisions and the reasons for them; where the two differ, that document is right.
 
 Real mailboxes (`alice@acme.example` read in Apple Mail, Thunderbird or a phone) for a project's
 domains. Built on **Stalwart**, the Rust mail server (IMAP4rev2, JMAP, CalDAV/CardDAV, a learning
@@ -1540,9 +1543,8 @@ One compromised or misbehaving instance reaches only its own project's mail, and
 AGPL is needed. Because we modify it, AGPL §13 makes us offer the **complete source of the running
 version** to *everyone who uses it over the network*. That includes someone who only has a mailbox
 and never sees the console, so the offer goes where they meet the service: the IMAP, SMTP and JMAP
-greetings or capabilities and the mailbox setup instructions (and the console's Mail pages, for project admins).
-Spike S2 confirms the Community edition has everything a single-tenant instance needs (accounts,
-aliases, quotas, the filter, JMAP) and its memory footprint per idle instance.
+greetings and the mailbox setup instructions (and the console's Mail pages, for project admins).
+The Community edition has what a single-tenant instance needs, measured at about 80 MiB idle.
 
 #### 12.1.1 Storage: rhypedb, in its own store (Joe, 2026-12-17)
 
@@ -1555,12 +1557,11 @@ Mailboxes are stored in **rhypedb, not RocksDB**: one storage engine to understa
 - **Mail has its own store, never the project's database.** It reuses the managed DB's machinery
   (sibling VM, data disk, backups, wake), but a project needs no managed DB to have mailboxes. The
   app has full access to its own database: mail kept there could be read or deleted by any bug or
-  break-in in the app, and `jkbase db drop` would take it. Apps that work with mail use JMAP, so
-  Stalwart's permissions apply.
+  break-in in the app, and `jkbase db drop` would take it.
 - **Message bodies** go in Stalwart's filesystem blob store on the same disk, not in the LSM tree.
-  A backup must therefore capture both consistently. The managed DB's backup stream comes from
-  `rhypedb-server`, which an embedded tree doesn't have, so mail needs its own: a tree snapshot
-  (`LsmTree::snapshot_to`), then the body files it refers to.
+  A backup must therefore capture both consistently: the nightly copy of the whole disk does, at one
+  moment. (The first plan, a tree snapshot and then the body files, can't: Stalwart deletes bodies on
+  its own schedule meanwhile.)
 - **We carry a fork.** Upstream takes neither new features nor AI-written code (its
   `CONTRIBUTING.md`), so the backend is ours to rebase on every release, security fixes included.
   The change stays small and additive: one backend module, its arms in the `Store` dispatch, a
@@ -1579,62 +1580,35 @@ Mailboxes are stored in **rhypedb, not RocksDB**: one storage engine to understa
 
 ### 12.2 How it plugs into Phase 1
 
-- **Approval:** mailboxes need the project's mail approval (§4(f), MB2), the same row as the rest
-  of mail; a revoke stops them like everything else.
-- **Inbound:** jkbase-mail stays the only MX. For a domain with mailboxes, an accepted message is
-  relayed over LMTP to the project's `.mail` VM through the wake path, carrying jkbase's
-  `Authentication-Results` (the VM trusts only jkbase's, stripped and re-added as in §4(h)).
-  Recipient checks at RCPT time ask the project's mailbox list, so P0-MAIL-3 holds.
-- **Outbound:** each Stalwart's only route out is jkbase-mail on `172.16.0.1:587` (its smarthost),
-  so P0-MAIL-1/2/6, approval, caps, suppression and the reputation gate apply unchanged, with a new
-  `personal` stream beside transactional and marketing. The `.mail` VM is admitted on `:587` as a
-  third kind of sender (today only app VMs are; §4(a) refuses others). Per-mailbox caps can't rest
-  on source IP alone, since every mailbox shares the VM's address, and the VM is tenant-controlled.
-  So jkbase enforces the per-project caps itself, and per-mailbox limits are Stalwart's, defence in
-  depth only. Two things must be settled before SES carries mailbox mail:
-  - **Complaints.** One copy per recipient (§4(f)) is right for transactional mail, not
-    necessarily here: a person writing to six colleagues is one message, and blocking their future
-    mail to an address because of one report is worse than in bulk mail. Suggested for `personal`:
-    one submission to everyone, and a complaint that could be any of several people counts once and
-    suppresses nobody. The stream needs its own suppression and gate rules.
-  - **`Message-ID`.** SES replaces it, so the copy in the user's Sent folder has a different id
-    from the one recipients get and reply to, which breaks threading by `In-Reply-To`. Either the
-    Sent copy takes SES's id after submission, or `personal` mail goes out another way.
+- **Approval:** the same row as the rest of mail (§4(f), MB2). A revoke stops mailboxes like
+  everything else.
+- **Inbound:** `jkbase-mail` stays the only MX. The server relays accepted mail over LMTP to the
+  project's `.mail` VM, through the wake path. The host's own mailbox list decides at RCPT time, so
+  P0-MAIL-3 holds.
+- **Outbound:** the VM's only way out is `172.16.0.1:587`, as a third kind of sender (§4(a) refuses
+  others today), on a third stream, `personal`.
 
-  Forwarding and auto-replies would relay inbound spam out through SES. Phase 2 needs
-  SRS and ARC for forwards, caps on both, and no forwarding of mail that failed DMARC.
-- **Spam:** Stalwart's built-in filter (including its Bayesian classifier, trained per mailbox by
-  moving mail to Junk) runs on the LMTP path. This is the open-source filtering D14 points to.
+### 12.3 What the detailed design settled
 
-### 12.3 What's new and hard
-
-- **Public client ports.** IMAPS 993 and submission 465/587 from the internet, which jkbase has no
-  L4 TCP ingress for today. The host terminates TLS (SNI on 993/465; STARTTLS on 587 handled by the
-  host before anything reaches the VM), using the tenant's `imap.`/`smtp.` names on the same ACME
-  path as sites, then forwards to the VM over its TAP. The client's AUTH then happens inside the
-  forwarded session, so Stalwart checks the credential, and the host only rate-limits by IP and
-  counts failures by the username it sees. The exact hand-off (plaintext over TAP vs. re-wrapped TLS,
-  and how Stalwart learns the client IP, e.g. PROXY protocol) is for the detailed design. These ports are a credential-stuffing target:
-  per-IP and per-account auth rate limits at the host, app passwords, and lockout events.
-- **Always-on VMs.** IMAP IDLE and push keep a client connected, so a `.mail` VM with active users
-  rarely hibernates. That's a capacity cost per mail-enabled project, which decides pricing and the
-  memory budget (S2 measures it).
-- **Mail is precious data.** Backups on the managed-DB schedule and storage, from mail's own snapshot
-  (§12.1.1), storage counted
-  against the project's quota, and export (mbox/JMAP) so a tenant can leave.
-- **Webmail.** Stalwart has an admin web UI but no full end-user webmail, and none is planned
-  (MB4): native clients only. Mailbox management for tenants is the console's job (§12.5).
-- **Autoconfig / autodiscover** records and SRV records so mail clients set themselves up.
+| Open here before | Settled as |
+|---|---|
+| How a client session reaches the VM, and how Stalwart learns the client's address | Plain session over the VM's own tap, PROXY v2 in front; the TLS name picks the project |
+| Counting wrong passwords per user on the host | No: the host doesn't parse IMAP. Passwords are generated, so there is nothing to guess; limits are per IP |
+| Complaints on `personal` | One submission for all recipients; a complaint counts once and suppresses nobody |
+| `Message-ID` replaced by SES | The edge translates ids in `In-Reply-To` and `References`, both ways |
+| Forwarding and automatic replies | No forwarding. Holiday replies after the first release, only to senders whose mail passed DMARC |
+| CalDAV and CardDAV | Through the HTTPS proxy, by a short list of paths; `/jmap` isn't public |
+| Memory | 512 MiB per project, reserved when mail is enabled |
 
 ### 12.4 Decisions for Phase 2 (all settled)
 
 | # | Decision | Outcome |
 |---|---|---|
 | MB1 | Stalwart Community per project VM, vs. one Enterprise instance with multi-tenancy | **Decided (Joe, 2026-12-21): per-project VM**: VM isolation, no commercial licence |
-| MB2 | Who can have mailboxes | **Decided (Joe, 2026-12-21): two levels.** A jkbase admin approves which projects get mail at all: mailboxes, and any other managed mail, inbound to the app included, not only outbound. Inside an approved project, the project's own admins create and manage its mailboxes in the console (§12.5), |
+| MB2 | Who can have mailboxes | **Decided (Joe, 2026-12-21): two levels.** A jkbase admin approves which projects get mail at all: mailboxes, and any other managed mail, inbound to the app included, not only outbound. Inside an approved project, the project's own admins create and manage its mailboxes in the console (§12.5) |
 | MB3 | Public client ports terminated on the host (TLS) and forwarded to the VM | **Decided (Joe, 2026-12-21): yes** |
 | MB4 | Webmail | **Decided (Joe, 2026-12-21): none, and none planned**; native clients only. The AGPL source offer (§12.1) still goes in the protocol greetings and setup instructions |
-| MB5 | Calendars/contacts (CalDAV/CardDAV), which Stalwart also serves | **Decided (Joe, 2026-12-21): on from the start.** How CalDAV/CardDAV (HTTPS) reach the VM is for the detailed design |
+| MB5 | Calendars/contacts (CalDAV/CardDAV), which Stalwart also serves | **Decided (Joe, 2026-12-21): on from the start.** They reach the VM through the HTTPS proxy |
 | MB6 | What Stalwart stores mail in | **Decided (Joe, 2026-12-17): rhypedb**, embedded, in a store separate from the project's database (§12.1.1) |
 
 **MB2 changes Phase 1** (built; §4(f)). Before it, only outbound waited for approval (D11): any
@@ -1649,16 +1623,7 @@ Mailboxes are only usable with a UI, so the console gets a **Mail** section per 
 the control API and mirrored by `jkbase mail` in the CLI. It also carries Phase 1's tenant-facing
 settings: M5's console tab, not built yet.
 
-What it covers is a proposal, to be settled in the detailed design:
-
-- **Project admins** (approved projects only): add and remove mailboxes and aliases;
-  reset passwords and issue app passwords for native clients; set per-mailbox storage limits; see
-  each domain's DNS status; export a mailbox (mbox/JMAP); calendar and contact sharing; and the
-  Phase 1 settings (send keys, unsubscribe, events).
-- **jkbase admins**: approve or revoke a project for mail, approve outbound, lift complaint
-  suppressions, raise mailbox counts, and see which projects run `.mail` VMs and their memory.
-- **Stalwart's own admin UI is never exposed to tenants.** It controls the whole server
-  (listeners, relaying, storage), and tenants are untrusted. The jkbase server drives each
-  instance's management API with a fixed allowlist of operations (create mailbox, set password,
-  add alias, set quota, and so on), and the console and CLI reach only that. The full Stalwart UI
-  stays reachable by jkbase admins alone, for debugging.
+Pages, API, CLI and the exact list of Stalwart operations are in the detailed design (§8 there).
+**Stalwart's own admin UI is exposed to nobody**: it controls the whole server (listeners, relaying,
+storage), and tenants are untrusted. The jkbase server drives each instance's management API with a
+fixed allowlist of operations, and the console and CLI reach only that.
