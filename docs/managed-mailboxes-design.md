@@ -91,18 +91,23 @@ never because it finds no row.
 settles mail already in the spool as failed (`mail/inbound.rs:474`); an edge without them drops a copy on `409`, on a final answer
 and after 3 days (`inbound/dispatch.rs`) [R]. Releases can't be told apart by "has the tables", since those come switched off. So:
 
-- **The store holds a list of needs**, by name: `mailboxes`, `platform-mail-domain`. A need is added before the first
+- **The store holds a list of needs**, each a name and the services it binds: `mailboxes` for server and edge,
+  `platform-mail-domain` for the server alone. A need is added before the first
   row that depends on it (the first mailbox that may get a `250`; the grant of §9), and first of all to a plain file,
-  `<data-dir>/needs`, which every start writes again from the store. Nothing removes one by itself.
+  `<data-dir>/needs`, which every server start writes again from the store (temporary file, sync, rename). Nothing removes one by itself.
 - **A build names what it can do:** `jkbase-server --capabilities` and `jkbase-mail --capabilities` print names and exit. A name is
   added by the PR that makes the thing *work*, not the one that adds its table.
-- **A check compares the two before every start**, as an `ExecStartPre` in a systemd drop-in of its own for both services. It lives on the
+- **A check compares the two before every start**, as an `ExecStartPre=+` in a systemd drop-in of its own for both services. The `+` matters: the
+  edge runs as its own user with `/var/jkbase` out of reach, so without it the edge's check could never read the file. Each service is
+  asked only for needs that bind it. No file passes, as on a first install; one that can't be read or parsed refuses, and says how to
+  write it again from the store. The check lives on the
   machine, not in the release, so it also stops a rollback done by hand or by an old deploy script, which leaves drop-ins it doesn't
   know alone. A binary from before all this refuses the unknown flag [R: clap], and that counts as "can do nothing". The deploy script
   runs the same check before it stops anything.
 
 A refused start is an outage of the platform, loud and undone by starting a newer build; lost mail is neither. So the check keeps a
-copy of the last build that passed, and going back to it takes a restart, not a compile.
+copy of the last build that passed. **When it refuses a deploy, the deploy script puts that copy back in the service's path**; the server that is
+still running would otherwise be refused at its next crash.
 
 ### 3.2 Image and layer
 
@@ -363,6 +368,7 @@ trouble it is**, and a customer's message can't answer that: one bad message or 
 minutes to an internal mailbox made at first boot, and deletes it again [A: PR 6]. A `250` proves waking, LMTP and a durable write. **After an hour with no
 good probe, all the project's mailboxes get `451 4.3.0` at `RCPT`**; the sender's server then holds the mail and in the end tells the
 sender, which we never may. The first good probe opens them. A stopped VM (revoked, upgrading) isn't probed.
+A `250` for any customer's message counts as a good probe too, so trouble with the internal mailbox alone shuts nothing.
 
 **One mailbox's: only that mailbox waits.** Its colleagues' mail goes on.
 
@@ -385,6 +391,10 @@ mailbox's main address, which never changes; the address the sender used goes al
 **Accepted mail isn't dropped at 3 days**, as app mail is, nor on a final answer (`inbound/dispatch.rs:456`):
 
 - From the first hour the console shows what is held, per mailbox, and why, and the project's admin gets a message.
+- **Its record must live as long as it does.** Today the store forgets every inbound row 30 days after acceptance, in any state
+  (`store/mail_inbound.rs:247`), then answers `409`, on which the edge drops the copy. Rows of mailbox copies are exempt until
+  settled, and no `409` or other final answer lets the edge drop one: only delivered, deleted by the rules here, or purged. PR 6 tests a
+  delivery on day 43.
 - After 14 days a copy is **set aside**: out of the queue and the project's ceiling, kept 30 more days. The admin is told again, and can have it
   delivered once the cause is gone (`mailbox held`). Then it is deleted, and recorded. Nobody loses mail without having been told twice.
 - **One mailbox may use a quarter of the project's spool ceiling**, set-aside mail included; past that it alone gets `452`. Else its pile would
@@ -677,6 +687,9 @@ The exception:
   project is refused until the first grant is withdrawn. The row names project *and* owner and dies with either. `binding_in`
   (`store/mail_domains.rs:151`) takes that kind as bound for the exact name `<platform>` only; it never routes. There and not in
   `binding_valid_in`: the sweep (`mail_domain_sweep.rs:84`) asks `binding_in` directly. A test runs the sweep.
+- **The row is reached only by the grant's own call.** The ordinary removal of a domain refuses its kind, or the project's owner could delete it and
+  the keys. The domain cache leaves it out (`domain_routing.rs:55`), or a stale entry could bring a withdrawn grant back at boot as an ordinary
+  domain that routes.
 - **Why that table:** with no row there, an older server's sweep finds the domain unbound and deletes it with its keys. A row of a kind it doesn't
   know it calls `Indeterminate` and keeps [R], so the keys survive even where the check of §3.1 was got round. It would still take the
   records out of DNS until the newer build is back, which is why the grant is a need (`platform-mail-domain`) as well.
@@ -785,7 +798,7 @@ sends it, so assume **the VM is theirs, or an attacker's**.
 
 Per PR, no VM: unit and store tests; the host's TLS, PROXY and 587 code against a scripted backend, with fuzzing of the 587
 prologue and the path test; the allowlist (every other method refused); the stream's rules on recorded SES events; the start check
-against a build with every name, one missing, and one that doesn't know the flag.
+against a build with every name, one missing, and one that doesn't know the flag, run under the edge's real unit settings.
 
 **Stalwart as a plain process**, cheap enough for each layer bake: the script that produced §2. Settings applied twice give
 one result; after a restart no default object is back; every forbidden call from an app password is refused.
