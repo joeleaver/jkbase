@@ -256,7 +256,7 @@ listening. (143, 110 and 995 stay closed.) They bind the public address, not `0.
 The host reads no byte of IMAP, and of SMTP only the lines before TLS. The plain session crosses only the
 VM's own tap device; VM-to-VM traffic is blocked.
 
-At a server upgrade, silent sessions are cut at once, and one with bytes moving or an answer due within 3 s. Clients reconnect.
+At a server upgrade, silent sessions are cut almost at once. One with bytes moving, or whose client may be waiting for an answer, gets up to 3 s. Clients reconnect.
 
 ### 4.3 Limits at the door
 

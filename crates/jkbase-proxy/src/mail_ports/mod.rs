@@ -103,10 +103,11 @@ pub struct MailLimits {
     pub stall: Duration,
     /// Once one side has closed: how long the other may stay silent.
     pub linger: Duration,
-    /// At a server upgrade: a session silent for this long is cut, unless the client waits for an
-    /// answer (cut before the `250`, it would send its message again)...
+    /// At a server upgrade: a session silent for this long is cut, unless the client may be owed
+    /// an answer (cut before the `250`, it would send its message again)...
     pub drain_quiet: Duration,
-    /// ...and any other after this. With the closing it must fit the server's drain grace.
+    /// ...and any other this long after the upgrade began. Also how recently before it the client
+    /// must have spoken to be owed one. With the closing it must fit the server's drain grace.
     pub drain_max: Duration,
 }
 

@@ -9,7 +9,6 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -34,19 +33,38 @@ pub(super) enum End {
 struct Clock {
     start: Instant,
     last_ms: AtomicU64,
+    /// When the client last spoke; 0 if it never has.
+    client_ms: AtomicU64,
     /// The client spoke last: it waits for an answer.
     asked: AtomicBool,
-    /// It got one: the deadline has moved closer.
-    answered: Notify,
+    /// Bytes from the VM are in hand, not yet taken by the client.
+    passing: AtomicBool,
 }
 
 impl Clock {
     fn mark(&self) {
-        let ms = self.start.elapsed().as_millis() as u64;
-        self.last_ms.fetch_max(ms, Ordering::Relaxed);
+        self.last_ms.store(self.now_ms(), Ordering::Relaxed);
+    }
+    fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+    fn at(&self, ms: &AtomicU64) -> Instant {
+        self.start + Duration::from_millis(ms.load(Ordering::Relaxed))
     }
     fn last(&self) -> Instant {
-        self.start + Duration::from_millis(self.last_ms.load(Ordering::Relaxed))
+        self.at(&self.last_ms)
+    }
+
+    /// Whether the client may still be owed an answer, in a drain begun at `drain`. A guess: the
+    /// relay doesn't read the protocol, so a byte from the VM may answer an earlier command, not
+    /// the message just sent. Hence a client that spoke shortly before the drain, or since, counts
+    /// whatever the VM has said. Still cut early: one whose message ended longer ago, got only
+    /// such an earlier reply since, and is being stored to this moment.
+    fn owed(&self, drain: Instant, recent: Duration) -> bool {
+        let spoke = self.client_ms.load(Ordering::Relaxed) > 0;
+        self.asked.load(Ordering::Relaxed)
+            || self.passing.load(Ordering::Relaxed)
+            || (spoke && self.at(&self.client_ms) + recent > drain)
     }
 }
 
@@ -68,8 +86,9 @@ where
     let clock = Clock {
         start: Instant::now(),
         last_ms: AtomicU64::new(0),
+        client_ms: AtomicU64::new(0),
         asked: AtomicBool::new(false),
-        answered: Notify::new(),
+        passing: AtomicBool::new(false),
     };
     let (mut client_rd, mut client_wr) = tokio::io::split(client);
     let (mut vm_rd, mut vm_wr) = tokio::io::split(vm);
@@ -85,24 +104,22 @@ where
             if up_done && down_done {
                 break End::Closed;
             }
-            let (quiet, end) = if drained_at.is_some() {
-                let waiting = clock.asked.load(Ordering::Relaxed) && !down_done;
-                let quiet = if waiting {
-                    limits.drain_max
+            let (due, end) = if let Some(at) = drained_at {
+                // Counted from the drain, not from the last byte: that may be long ago, and the
+                // answer about to come.
+                let hard = at + limits.drain_max;
+                let due = if clock.owed(at, limits.drain_max) {
+                    hard
                 } else {
-                    limits.drain_quiet
+                    hard.min(clock.last() + limits.drain_quiet)
                 };
-                (quiet, End::Drained)
+                (due, End::Drained)
             } else if up_done || down_done {
-                (limits.linger, End::Closed)
+                (clock.last() + limits.linger, End::Closed)
             } else {
-                (limits.idle, End::Idle)
+                (clock.last() + limits.idle, End::Idle)
             };
             let now = Instant::now();
-            let mut due = clock.last() + quiet;
-            if let Some(hard) = drained_at {
-                due = due.min(hard);
-            }
             if now >= due {
                 break end;
             }
@@ -117,7 +134,7 @@ where
             tokio::select! {
                 _ = cut.cancelled() => break End::Cut,
                 _ = drain.cancelled(), if drained_at.is_none() => {
-                    drained_at = Some(Instant::now() + limits.drain_max);
+                    drained_at = Some(Instant::now());
                 }
                 end = &mut up, if !up_done => {
                     if end == Pumped::Stalled { break End::Stalled; }
@@ -129,7 +146,6 @@ where
                     down_done = true;
                     clock.mark();
                 }
-                _ = clock.answered.notified() => {}
                 _ = tokio::time::sleep_until(due.min(next_stamp)) => {}
             }
         }
@@ -165,10 +181,15 @@ where
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        if clock.asked.swap(from_client, Ordering::Relaxed) && !from_client {
-            clock.answered.notify_one();
-        }
         clock.mark();
+        clock.asked.store(from_client, Ordering::Relaxed);
+        if from_client {
+            clock
+                .client_ms
+                .store(clock.now_ms().max(1), Ordering::Relaxed);
+        } else {
+            clock.passing.store(true, Ordering::Relaxed);
+        }
         let pass = async {
             wr.write_all(&buf[..n]).await?;
             // The flush matters: rustls may hold the tail of a large message until the next write.
@@ -179,7 +200,11 @@ where
             Ok(Err(_)) => break,
             Err(_) => return Pumped::Stalled,
         }
+        if !from_client {
+            clock.passing.store(false, Ordering::Relaxed);
+        }
     }
+    // Over TLS closing is a write too: a client that takes nothing would hold it up for good.
     match tokio::time::timeout(limits.linger, wr.shutdown()).await {
         Ok(_) => Pumped::Ended,
         Err(_) => Pumped::Stalled,

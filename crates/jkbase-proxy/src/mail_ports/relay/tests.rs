@@ -1,8 +1,10 @@
 //! On a paused clock: waiting costs nothing and the deadlines are exact.
 
 use super::*;
+use std::pin::Pin;
 use std::sync::atomic::AtomicU32;
-use tokio::io::{DuplexStream, duplex};
+use std::task::{Context, Poll};
+use tokio::io::{DuplexStream, ReadBuf, duplex};
 
 struct Run {
     client: DuplexStream,
@@ -126,6 +128,16 @@ async fn an_upgrade_ends_a_quiet_session_at_once_and_a_busy_one_soon() {
     assert_eq!(end, End::Drained);
     about(took, 60.0);
 
+    // Nor does what the VM tells of its own accord make it wait for more.
+    let mut r = start();
+    pass(&mut r.client, &mut r.vm, b"a1 IDLE\r\n").await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    pass(&mut r.vm, &mut r.client, b"* 5 EXISTS\r\n").await;
+    r.drain.cancel();
+    let (end, took, _) = r.relay.await.unwrap();
+    assert_eq!(end, End::Drained);
+    about(took, 60.5);
+
     // A message on its way: it is finished if that takes a moment...
     let mut r = start();
     r.drain.cancel();
@@ -133,12 +145,11 @@ async fn an_upgrade_ends_a_quiet_session_at_once_and_a_busy_one_soon() {
         tokio::time::sleep(100 * MS).await;
         pass(&mut r.client, &mut r.vm, b"part of a message").await;
     }
-    // The VM is silent while it stores it: cut now, the client would send it all again.
     tokio::time::sleep(Duration::from_secs(1)).await;
     pass(&mut r.vm, &mut r.client, b"250 Stored\r\n").await;
     let (end, took, _) = r.relay.await.unwrap();
     assert_eq!(end, End::Drained);
-    about(took, 2.5);
+    about(took, 3.0);
 
     // ...but nobody holds the upgrade up.
     let mut r = start();
@@ -151,6 +162,106 @@ async fn an_upgrade_ends_a_quiet_session_at_once_and_a_busy_one_soon() {
     let (end, took, _) = r.relay.await.unwrap();
     assert_eq!(end, End::Drained);
     about(took, 3.0);
+}
+
+/// The VM is silent while it stores a message: cut then, the client would send it all again. The
+/// time for the answer runs from the upgrade, however long ago the message ended.
+#[tokio::test(start_paused = true)]
+async fn an_upgrade_waits_for_the_answer_to_a_message() {
+    for before in [0, 3200, 60_000] {
+        let mut r = start();
+        pass(&mut r.client, &mut r.vm, b"the end\r\n.\r\n").await;
+        tokio::time::sleep(before * MS).await;
+        r.drain.cancel();
+        tokio::time::sleep(2900 * MS).await;
+        pass(&mut r.vm, &mut r.client, b"250 Stored\r\n").await;
+        let (end, took, _) = r.relay.await.unwrap();
+        assert_eq!(end, End::Drained);
+        about(took, f64::from(before) / 1000.0 + 3.0);
+    }
+}
+
+/// Commands sent in one go: the reply to the first is not the answer to the message.
+#[tokio::test(start_paused = true)]
+async fn an_earlier_reply_isnt_taken_for_the_answer() {
+    for before in [0, 2500] {
+        let mut r = start();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        pass(&mut r.client, &mut r.vm, b"MAIL, RCPT, BDAT LAST").await;
+        pass(&mut r.vm, &mut r.client, b"250 Sender ok\r\n").await;
+        tokio::time::sleep(before * MS).await;
+        r.drain.cancel();
+        tokio::time::sleep(2900 * MS).await;
+        pass(&mut r.vm, &mut r.client, b"250 Stored\r\n").await;
+        assert_eq!(r.relay.await.unwrap().0, End::Drained);
+    }
+}
+
+/// The answer has left the VM, but the client is slow to take it: it still gets all of it.
+#[tokio::test(start_paused = true)]
+async fn an_upgrade_doesnt_cut_an_answer_in_half() {
+    let (mut client, a) = duplex(16);
+    let (mut vm, b) = duplex(64 * 1024);
+    let (cut, drain) = (CancellationToken::new(), CancellationToken::new());
+    let d = drain.clone();
+    let relay = tokio::spawn(async move {
+        let limits = MailLimits::default();
+        relay(a, b, &limits, &cut, &d, || std::future::ready(())).await
+    });
+    pass(&mut client, &mut vm, b"DATA").await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    vm.write_all(&[1; 100]).await.unwrap();
+    // The relay has it in hand by then.
+    tokio::time::sleep(MS).await;
+    drain.cancel();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut got = Vec::new();
+    client.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got.len(), 100);
+    assert_eq!(relay.await.unwrap(), End::Drained);
+}
+
+/// A client whose TLS can't be closed, because it takes no more bytes.
+struct NeverCloses(DuplexStream);
+
+impl AsyncRead for NeverCloses {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for NeverCloses {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_cant_be_closed_doesnt_keep_its_slot() {
+    let (_client, a) = duplex(1024);
+    let (vm, b) = duplex(1024);
+    drop(vm);
+    let (cut, drain) = (CancellationToken::new(), CancellationToken::new());
+    let (t, limits) = (Instant::now(), MailLimits::default());
+    let stamp = || std::future::ready(());
+    let end = relay(NeverCloses(a), b, &limits, &cut, &drain, stamp).await;
+    assert_eq!(end, End::Stalled);
+    // `linger`, then the goodbye.
+    about(t.elapsed(), 6.0);
 }
 
 /// The VM has hung up, and the client doesn't read what it was still sent: neither the host's
