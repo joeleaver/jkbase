@@ -5,6 +5,7 @@ use crate::hibernate::{Why, hibernate_project};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::sleeps::ready_to_sleep;
+use crate::vm_identity::split_vm_id;
 use jkbase_proxy::ActivityTracker;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -63,6 +64,8 @@ pub(crate) async fn idle_detection_loop(
             let should_hibernate = {
                 let plat = platform.lock().await;
                 plat.vm_states.get(&project_id) == Some(&VmLifecycle::Running)
+                    // Its VMs may not answer yet. Next time.
+                    && !plat.deploying.contains(split_vm_id(&project_id).0)
             }
             // Nor while something live but silent holds it.
             && !held(&project_id);

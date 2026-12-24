@@ -92,8 +92,14 @@ async fn fall_asleep(
         // connection is already counted here), or an L4 flow been promoted, and the VM would be
         // snapshotted out from under a live connection. One that comes later finds the VM
         // falling asleep, and its wake calls the sleep off.
+        // Nor one that a deploy has just started: it is `Running` before it answers. A deploy that
+        // begins later waits for the VM, and calls the sleep off.
         Why::Idle { held } => {
-            if held(project_id) {
+            if held(project_id)
+                || plat
+                    .deploying
+                    .contains(vm_identity::split_vm_id(project_id).0)
+            {
                 return Ok(());
             }
             let Some(calls) = plat.sleeps.begin(project_id) else {

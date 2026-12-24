@@ -56,6 +56,24 @@ async fn a_vm_that_something_live_holds_doesnt_go_to_sleep() {
     assert_eq!(vm.asked("PATCH /vm "), 0);
 }
 
+/// It is `Running` before it answers. Its database's VM goes by the project's name too.
+#[tokio::test]
+async fn a_vm_being_deployed_doesnt_go_to_sleep() {
+    for (id, project) in [
+        ("sleeps-deploy", "sleeps-deploy"),
+        ("sleeps-dep.db", "sleeps-dep"),
+    ] {
+        let vm = Vm::running(id, Makes::Small).await;
+        let deploy = vm.platform.lock().await.deploying.begin(project);
+        vm.sleep(false).await.unwrap().unwrap();
+        vm.assert_goes_on().await;
+        assert_eq!(vm.asked("PATCH /vm "), 0);
+        drop(deploy);
+        vm.sleep(false).await.unwrap().unwrap();
+        vm.assert_stopped().await;
+    }
+}
+
 #[tokio::test]
 async fn a_vm_that_must_stop_stops_without_a_snapshot_too() {
     let vm = Vm::running("sleeps-must", Makes::Fails).await;

@@ -130,8 +130,8 @@ pub(crate) async fn settle_failed_deploy(
 }
 
 /// The projects a [`crate::deploy::handle_deploy`] is at work on. It commits a VM to `Running` before
-/// that VM's agent answers and its routes are registered, so the bandwidth cap leaves such a project
-/// alone until the deploy is done.
+/// that VM's agent answers and its routes are registered, so the bandwidth cap and the idle loop
+/// leave such a project alone until the deploy is done.
 #[derive(Clone, Default)]
 pub(crate) struct Deploying(Arc<std::sync::Mutex<HashMap<String, u32>>>);
 
