@@ -76,7 +76,7 @@ fn status_of(state: &AppState, o: MailOutbound) -> anyhow::Result<OutboundStatus
         streams.push(StreamStatus {
             stream,
             paused: o.pause_for(stream).cloned(),
-            daily_cap: policy::effective_daily_cap(ceiling, o.warmup_start, now),
+            daily_cap: policy::effective_daily_cap(ceiling, o.warmup_for(stream), now),
             reserved_today,
             window_days: GATE_WINDOW_DAYS,
             window_sent: c.sent,
@@ -390,10 +390,21 @@ pub(super) async fn admin_lift_mail_suppression(
     }
 }
 
+/// The streams that can be paused by name: those a project has. A pause of `personal` would be
+/// written into its outbound row, which a build from before that stream then couldn't read.
+fn pausable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Stream>, D::Error> {
+    let Some(s) = Option::<String>::deserialize(d)? else {
+        return Ok(None);
+    };
+    Stream::parse(&s)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom(format!("unknown stream {s:?}")))
+}
+
 #[derive(Deserialize, Default)]
 pub struct PauseBody {
     /// One stream; absent pauses (or unpauses) the whole project.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "pausable")]
     pub stream: Option<Stream>,
     #[serde(default)]
     pub note: String,

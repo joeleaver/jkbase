@@ -131,14 +131,16 @@ async fn refusals_capture_nothing() {
         assert_eq!((s, v["code"].as_str()), (want, Some(code)), "{v}");
     }
     // Unknown stream, bad JSON.
-    let body = serde_json::to_vec(&json!({"from": ok_from, "to": ["a@b.example"],
-        "subject": "s", "text": "t", "stream": "bulk"}))
-    .unwrap();
-    let (s, v) = post(&edge.app, "/v1/send", Some(&h.secret), body).await;
-    assert_eq!(
-        (s, v["code"].as_str()),
-        (StatusCode::UNPROCESSABLE_ENTITY, Some("bad_stream"))
-    );
+    for stream in ["bulk", "personal"] {
+        let body = serde_json::to_vec(&json!({"from": ok_from, "to": ["a@b.example"],
+            "subject": "s", "text": "t", "stream": stream}))
+        .unwrap();
+        let (s, v) = post(&edge.app, "/v1/send", Some(&h.secret), body).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("bad_stream"))
+        );
+    }
     let (s, _) = post(&edge.app, "/v1/send", Some(&h.secret), b"{".to_vec()).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 

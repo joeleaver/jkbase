@@ -3,7 +3,7 @@
 //! from the store that feeds them.
 
 use jkbase_common::mail_address::canonical_address;
-use jkbase_common::mail_edge::address_domain;
+use jkbase_common::mail_edge::{Stream, address_domain};
 
 /// Default daily send cap once a project is approved (D11a), counted per recipient. Admin-raised
 /// through the `mail_sent_per_day` quota, which is also the warm-up ceiling.
@@ -12,6 +12,9 @@ pub const DEFAULT_DAILY_CAP: u64 = 200;
 pub const BURST_PER_MINUTE: u32 = 20;
 /// The reputation gate counts only once a stream has sent this many (recipients) in the window.
 pub const GATE_MIN_SENT: u64 = 100;
+/// The `personal` stream is never paused over fewer hard bounces, or fewer complaints, than this:
+/// people send little, and small numbers prove nothing (docs/managed-mailboxes-design.md §6.3).
+pub const GATE_MIN_PERSONAL_EVENTS: u64 = 5;
 /// Rolling window of the gate, in UTC days (7 × 24 h buckets).
 pub const GATE_WINDOW_DAYS: u64 = 7;
 /// Warm-up doubles the cap once per week of clean sending.
@@ -98,6 +101,18 @@ pub fn gate_verdict(c: GateCounts) -> GateVerdict {
     GateVerdict::Clean
 }
 
+/// [`gate_verdict`] with `stream`'s own floor ([`GATE_MIN_PERSONAL_EVENTS`]), for each cause apart.
+pub fn stream_verdict(stream: Stream, mut c: GateCounts) -> GateVerdict {
+    if stream == Stream::Personal {
+        for n in [&mut c.hard_bounces, &mut c.complaints] {
+            if *n < GATE_MIN_PERSONAL_EVENTS {
+                *n = 0;
+            }
+        }
+    }
+    gate_verdict(c)
+}
+
 /// An outbound envelope address in its canonical form ([`canonical_address`]), re-derived on the
 /// server rather than trusting the edge's parser; `None` refuses it. ASCII only: the provider
 /// takes no SMTPUTF8 local parts (a U-label domain is fine, it canonicalises to A-labels).
@@ -178,6 +193,31 @@ mod tests {
         assert_eq!(g(10_000, 0, 9), GateVerdict::Complaints);
         assert_eq!(g(100, 0, 1), GateVerdict::Complaints, "1 in 100 is 1%");
         assert_eq!(g(u64::MAX, u64::MAX, 0), GateVerdict::Bounces);
+    }
+
+    #[test]
+    fn personal_is_never_paused_over_a_handful() {
+        let v = |stream, sent, hard_bounces, complaints| {
+            let c = GateCounts {
+                sent,
+                hard_bounces,
+                complaints,
+            };
+            stream_verdict(stream, c)
+        };
+        let p = Stream::Personal;
+        assert_eq!(v(p, 100, 4, 4), GateVerdict::Clean, "4 of each, not 8");
+        assert_eq!(v(p, 100, 5, 0), GateVerdict::Bounces);
+        assert_eq!(v(p, 100, 0, 5), GateVerdict::Complaints);
+        assert_eq!(v(p, 100, 4, 5), GateVerdict::Complaints);
+        // The rates and the minimum volume are everyone's.
+        assert_eq!(v(p, 1000, 30, 0), GateVerdict::Clean);
+        assert_eq!(v(p, 10_000, 0, 8), GateVerdict::Clean);
+        assert_eq!(v(p, 99, 99, 99), GateVerdict::Clean);
+        for s in [Stream::Transactional, Stream::Marketing] {
+            assert_eq!(v(s, 100, 4, 0), GateVerdict::Bounces);
+            assert_eq!(v(s, 100, 0, 1), GateVerdict::Complaints);
+        }
     }
 
     #[test]

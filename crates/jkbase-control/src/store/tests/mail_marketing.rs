@@ -509,17 +509,17 @@ fn an_unsubscribe_stops_a_send_already_in_the_spool() {
         NOW + 1,
     ));
     assert!(matches!(
-        store.check_mail_send(&held.send_id, SUFFIX).unwrap(),
+        store.check_mail_send(&held.send_id, SUFFIX, NOW).unwrap(),
         CheckResponse::Proceed { .. }
     ));
     unsub(&store, &tok, false, NOW + 2);
     assert!(matches!(
-        store.check_mail_send(&held.send_id, SUFFIX).unwrap(),
+        store.check_mail_send(&held.send_id, SUFFIX, NOW).unwrap(),
         CheckResponse::Drop { .. }
     ));
     // Only the list it left.
     assert!(matches!(
-        store.check_mail_send(&other.send_id, SUFFIX).unwrap(),
+        store.check_mail_send(&other.send_id, SUFFIX, NOW).unwrap(),
         CheckResponse::Proceed { .. }
     ));
     let _ = std::fs::remove_file(&path);
