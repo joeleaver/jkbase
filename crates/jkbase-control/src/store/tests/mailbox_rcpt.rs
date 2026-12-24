@@ -27,7 +27,12 @@ fn plane(s: &Store, change: impl FnOnce(&mut MailboxPlane)) {
     let mut p = s.mailbox_plane("a").unwrap().unwrap();
     change(&mut p);
     let txn = s.db.begin_write().unwrap();
-    Store::put_plane_in(&txn, &p).unwrap();
+    // As a newer build would: ours refuses to write an unknown state.
+    let row = serde_json::to_vec(&p).unwrap();
+    txn.open_table(MAILBOX_PLANE)
+        .unwrap()
+        .insert("a", row.as_slice())
+        .unwrap();
     txn.commit().unwrap();
 }
 

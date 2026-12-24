@@ -2,7 +2,8 @@
 //! in memory. [`super::mailboxes`] reads them and writes what changed, in one transaction.
 //!
 //! **`postmaster@` and `abuse@` always reach somebody** (RFC 2142): whoever first has an address on
-//! a domain holds them as aliases. They can be moved, but not dropped while the domain is in use.
+//! a domain holds them as aliases. They can be moved, but not dropped while the domain is in use;
+//! deleting their holder moves them to another mailbox there.
 
 use super::*;
 use jkbase_common::mail_address::canonical_address;
@@ -77,6 +78,12 @@ impl Mailbox {
         self.state != MailboxState::Deleted
     }
 
+    /// Everything in it can be written back as it was. A state of a newer binary's would be lost.
+    pub(super) fn known(&self) -> bool {
+        let password = |p: &AppPassword| p.state != AppPasswordState::Unknown;
+        self.state != MailboxState::Unknown && self.passwords.iter().all(password)
+    }
+
     /// Its domains, but for those where it only holds a role.
     fn domains(&self) -> BTreeSet<&str> {
         std::iter::once(&self.address)
@@ -93,6 +100,15 @@ pub(super) struct Book {
     /// The project's verified mail domains.
     pub(super) ready: HashSet<String>,
     pub(super) rows: Vec<Mailbox>,
+}
+
+impl MailboxChange {
+    /// More addresses than a mailbox can have, each way. Asked before the write transaction, which
+    /// every other customer waits for.
+    pub(super) fn too_long(&self) -> bool {
+        let max = Store::MAX_MAILBOX_ADDRESSES;
+        self.add_aliases.len() > max || self.remove_aliases.len() > max
+    }
 }
 
 impl Book {
@@ -172,20 +188,17 @@ impl Book {
         }
     }
 
-    /// Whether `role` must have a holder: its domain works and has other live addresses. (On a
-    /// domain the project lost nothing arrives, and a role there could not be moved either.)
-    fn check_role_droppable(&self, role: &str, without: Option<usize>) -> Refusable<()> {
-        let domain = domain_of(role);
-        let used = self.ready.contains(domain)
-            && self
-                .rows
-                .iter()
-                .enumerate()
-                .any(|(j, m)| Some(j) != without && m.live() && m.domains().contains(domain));
-        if used {
-            return Err(MailboxRefusal::RoleNeeded(role.into()));
-        }
-        Ok(())
+    /// Another live mailbox with an address on `domain`; one whose main address it is, if any.
+    fn neighbour(&self, i: usize, domain: &str) -> Option<usize> {
+        let there = |j: &usize| {
+            let m = &self.rows[*j];
+            *j != i && m.live() && m.domains().contains(domain)
+        };
+        let all = || (0..self.rows.len()).filter(there);
+        all()
+            .find(|j| self.rows[*j].known() && domain_of(&self.rows[*j].address) == domain)
+            .or_else(|| all().find(|j| self.rows[*j].known()))
+            .or_else(|| all().next())
     }
 
     pub(super) fn add(&mut self, address: &str, quota: Option<u64>, now: u64) -> Refusable<usize> {
@@ -279,9 +292,17 @@ impl Book {
         if own > Store::MAX_MAILBOX_ALIASES {
             return Err(MailboxRefusal::TooManyAliases);
         }
+        if !c.add_aliases.is_empty() && self.rows[i].aliases.len() > Store::MAX_MAILBOX_ADDRESSES {
+            return Err(MailboxRefusal::TooManyAliases);
+        }
         for role in dropped_roles {
-            if self.holder(&role).is_none() {
-                self.check_role_droppable(&role, None)?;
+            let domain = domain_of(&role);
+            let used = self
+                .rows
+                .iter()
+                .any(|m| m.live() && m.domains().contains(domain));
+            if used && self.holder(&role).is_none() {
+                return Err(MailboxRefusal::RoleNeeded(role));
             }
         }
         self.give_roles(i);
@@ -294,8 +315,14 @@ impl Book {
             Err(MailboxRefusal::Deleted) => return self.find(address),
             r => r?,
         };
-        for role in self.rows[i].aliases.iter().filter(|a| is_role(a)) {
-            self.check_role_droppable(role, Some(i))?;
+        // Its roles go to who is left there. Asking first would leave a project that may only
+        // delete unable to.
+        let mut roles = self.rows[i].aliases.clone();
+        roles.retain(|a| is_role(a));
+        for role in roles {
+            if let Some(j) = self.neighbour(i, domain_of(&role)) {
+                self.move_role(j, role);
+            }
         }
         let m = &mut self.rows[i];
         m.was_suspended = m.state == MailboxState::Suspended;

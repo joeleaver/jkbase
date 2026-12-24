@@ -149,6 +149,9 @@ impl Store {
     pub const MAX_MAILBOX_QUOTA: u64 = 50 << 30;
     /// Beside the roles, which a mailbox may get without asking.
     pub const MAX_MAILBOX_ALIASES: usize = 20;
+    /// Aliases with the roles: two for each domain the mailbox can have an address on.
+    pub const MAX_MAILBOX_ADDRESSES: usize =
+        Self::MAX_MAILBOX_ALIASES + 2 * (Self::MAX_MAILBOX_ALIASES + 1);
     /// How long a deleted mailbox can come back and its addresses stay taken.
     pub const MAILBOX_KEPT_SECS: u64 = 30 * 24 * 3600;
 
@@ -161,6 +164,18 @@ impl Store {
         t.range(lo.as_str()..hi.as_str())?
             .map(|e| decode(e?.1.value()))
             .collect()
+    }
+
+    /// Every write of a row.
+    fn put_mailbox(
+        t: &mut redb::Table<&'static str, &'static [u8]>,
+        mbx_id: &str,
+        m: &Mailbox,
+    ) -> Result<()> {
+        anyhow::ensure!(m.known(), "mailbox {} is a newer version's", m.id);
+        let key = format!("{mbx_id}|{}", m.address);
+        t.insert(key.as_str(), serde_json::to_vec(m)?.as_slice())?;
+        Ok(())
     }
 
     /// The project's mail domains that are verified and still its own.
@@ -240,19 +255,27 @@ impl Store {
             Ok(i) => i,
             Err(r) => return Ok(Err(r)),
         };
-        if book.rows != before {
+        let changed = |j: &usize| before.get(*j) != Some(&book.rows[*j]);
+        let changed: Vec<usize> = (0..book.rows.len()).filter(changed).collect();
+        if changed.iter().any(|j| !book.rows[*j].known()) {
+            return Ok(Err(MailboxRefusal::Unknown));
+        }
+        if !changed.is_empty() {
             let mut t = txn.open_table(MAILBOXES)?;
-            for (j, m) in book.rows.iter_mut().enumerate() {
-                if before.get(j) != Some(&*m) {
-                    m.revision += 1;
-                    let key = format!("{}|{}", plane.mbx_id, m.address);
-                    t.insert(key.as_str(), serde_json::to_vec(m)?.as_slice())?;
+            // Who else it touched: a role has one holder.
+            let mut others = String::new();
+            for j in changed {
+                let m = &mut book.rows[j];
+                m.revision += 1;
+                Self::put_mailbox(&mut t, &plane.mbx_id, m)?;
+                if j != i {
+                    others += &format!("; {}: {}", m.address, describe(before.get(j), m));
                 }
             }
             drop(t);
             let mut e = entry(now, tenant_id, what);
             e.address = book.rows[i].address.clone();
-            e.detail = describe(before.get(i), &book.rows[i]);
+            e.detail = describe(before.get(i), &book.rows[i]) + &others;
             Self::log_mailbox_change_in(&txn, &plane.mbx_id, e)?;
             txn.commit()?;
         }
@@ -281,6 +304,9 @@ impl Store {
         change: &MailboxChange,
         now: u64,
     ) -> Result<Refusable<Mailbox>> {
+        if change.too_long() {
+            return Ok(Err(MailboxRefusal::TooManyAliases));
+        }
         self.edit_mailboxes((project_id, tenant_id), "change", now, |b| {
             b.change(address, change)
         })
@@ -339,6 +365,10 @@ impl Store {
         revision: u64,
         vm_account_id: &str,
     ) -> Result<bool> {
+        // The VM's word, kept in a row that every `RCPT` reads.
+        let sound = (1..=64).contains(&vm_account_id.len())
+            && vm_account_id.bytes().all(|b| b.is_ascii_graphic());
+        anyhow::ensure!(sound, "not an account id");
         let txn = self.db.begin_write()?;
         {
             let mut t = txn.open_table(MAILBOXES)?;
@@ -353,8 +383,7 @@ impl Store {
             }
             m.applied = revision;
             m.vm_account_id = Some(vm_account_id.into());
-            let key = format!("{mbx_id}|{}", m.address);
-            t.insert(key.as_str(), serde_json::to_vec(&m)?.as_slice())?;
+            Self::put_mailbox(&mut t, mbx_id, &m)?;
         }
         txn.commit()?;
         Ok(true)

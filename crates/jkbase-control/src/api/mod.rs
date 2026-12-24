@@ -87,7 +87,6 @@ use mail_approval::*;
 use mail_keys::*;
 use mail_marketing::*;
 use mail_outbound::*;
-use mailboxes::*;
 pub use objectstore_hooks::{
     FilesBackup, HookFuture, LoopStatus, ObjectStoreHooks, SlowTierLoops, SlowTierStats, SlowUsage,
     WaitingRefused,
@@ -298,28 +297,7 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
             "/projects/{id}/mail/suppressions/{address}/lift",
             post(admin_lift_mail_suppression),
         )
-        .route(
-            "/projects/{id}/mail/plane",
-            get(get_mailbox_plane).post(enable_mailbox_plane),
-        )
-        .route(
-            "/projects/{id}/mail/mailboxes",
-            get(list_mailboxes).post(add_mailbox),
-        )
-        .route(
-            "/projects/{id}/mail/mailboxes/{address}",
-            delete(delete_mailbox).patch(change_mailbox),
-        )
-        .route(
-            "/projects/{id}/mail/mailboxes/{address}/restore",
-            post(restore_mailbox),
-        )
-        .route("/projects/{id}/mail/changes", get(list_mailbox_changes))
-        .route("/admin/mail/planes", get(admin_list_planes))
-        .route(
-            "/admin/mail/planes/{id}/limits",
-            post(admin_set_mailbox_limits),
-        )
+        .merge(mailboxes::routes())
         .route("/mail/approvals", get(admin_list_mail_approvals))
         .route("/mail/outbound", get(admin_list_mail_outbound))
         .route("/mail/pause", post(admin_global_mail_pause))

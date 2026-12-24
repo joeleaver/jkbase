@@ -2,6 +2,7 @@
 //! switch is off, and answers that say nothing of another customer.
 
 use super::mail_outbound_tests::{admin, json, state, tenant};
+use super::mailboxes::*;
 use super::*;
 use crate::store::test_support::mail_sender;
 use serde_json::{Value, json as j};
@@ -25,26 +26,7 @@ async fn call(
     path: &str,
     body: Value,
 ) -> (StatusCode, Value) {
-    let app = Router::new()
-        .route(
-            "/projects/{id}/mail/plane",
-            get(get_mailbox_plane).post(enable_mailbox_plane),
-        )
-        .route(
-            "/projects/{id}/mail/mailboxes",
-            get(list_mailboxes).post(add_mailbox),
-        )
-        .route(
-            "/projects/{id}/mail/mailboxes/{address}",
-            delete(delete_mailbox).patch(change_mailbox),
-        )
-        .route(
-            "/projects/{id}/mail/mailboxes/{address}/restore",
-            post(restore_mailbox),
-        )
-        .route("/projects/{id}/mail/changes", get(list_mailbox_changes))
-        .layer(tenant(who))
-        .with_state(st.clone());
+    let app = routes().layer(tenant(who)).with_state(st.clone());
     let req = axum::http::Request::builder()
         .method(method)
         .uri(path)
@@ -217,4 +199,29 @@ async fn deleting_the_project_deletes_its_mailboxes() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].project_id, "b");
     assert!(st.store.mailbox_purged(&id, "any").unwrap());
+}
+
+/// The API as it is served has these routes, and lets the console's PATCH through.
+#[tokio::test]
+async fn they_are_served_behind_the_sign_in() {
+    let st = ready("mbx-served", true);
+    let send = |method: &str, path: &str| {
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("origin", "https://console.p.example")
+            .header("access-control-request-method", "PATCH")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        router(st.clone(), "p.example".into()).oneshot(req)
+    };
+    for (m, p) in [("GET", PLANE), ("POST", ALL), ("PATCH", JO), ("DELETE", JO)] {
+        let s = send(m, p).await.unwrap().status();
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{m} {p}");
+    }
+    let r = send("OPTIONS", JO).await.unwrap();
+    let allowed = r.headers()["access-control-allow-methods"]
+        .to_str()
+        .unwrap();
+    assert!(allowed.contains("PATCH"), "{allowed}");
 }

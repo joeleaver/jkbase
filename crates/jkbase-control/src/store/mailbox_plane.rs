@@ -224,7 +224,14 @@ impl Store {
         Ok(Some(plane))
     }
 
-    pub(super) fn put_plane_in(txn: &redb::WriteTransaction, plane: &MailboxPlane) -> Result<()> {
+    fn put_plane_in(txn: &redb::WriteTransaction, plane: &MailboxPlane) -> Result<()> {
+        // Written back, a newer binary's state would be lost.
+        let known = plane.state != PlaneState::Unknown;
+        anyhow::ensure!(
+            known,
+            "the mailboxes of {} are a newer version's",
+            plane.project_id
+        );
         txn.open_table(MAILBOX_PLANE)?.insert(
             plane.project_id.as_str(),
             serde_json::to_vec(plane)?.as_slice(),
@@ -242,7 +249,12 @@ impl Store {
 
     /// Whatever plane the row names, bound or not.
     fn drop_plane_in(txn: &redb::WriteTransaction, project_id: &str, now: u64) -> Result<bool> {
-        let plane: MailboxPlane = {
+        /// All that a teardown needs, so that a row it can't read otherwise doesn't stop it.
+        #[derive(Deserialize)]
+        struct Named {
+            mbx_id: String,
+        }
+        let plane: Named = {
             let mut planes = txn.open_table(MAILBOX_PLANE)?;
             let Some(row) = planes.remove(project_id)? else {
                 return Ok(false);

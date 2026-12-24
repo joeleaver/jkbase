@@ -179,6 +179,35 @@ fn refusal(id: &str, r: MailboxRefusal) -> Response {
     }
 }
 
+/// Every route here, behind the API's own sign-in.
+pub(super) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            "/projects/{id}/mail/plane",
+            get(get_mailbox_plane).post(enable_mailbox_plane),
+        )
+        .route(
+            "/projects/{id}/mail/mailboxes",
+            get(list_mailboxes).post(add_mailbox),
+        )
+        .route(
+            "/projects/{id}/mail/mailboxes/{address}",
+            delete(delete_mailbox).patch(change_mailbox),
+        )
+        .route(
+            "/projects/{id}/mail/mailboxes/{address}/restore",
+            post(restore_mailbox),
+        )
+        .route("/projects/{id}/mail/changes", get(list_mailbox_changes))
+        .route("/admin/mail/planes", get(admin_list_planes))
+        .route(
+            "/admin/mail/planes/{id}/limits",
+            post(admin_set_mailbox_limits),
+        )
+        // A change is a few addresses.
+        .layer(DefaultBodyLimit::max(64 * 1024))
+}
+
 /// `GET /projects/{id}/mail/plane`
 pub(super) async fn get_mailbox_plane(
     State(state): State<Arc<AppState>>,

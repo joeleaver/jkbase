@@ -310,14 +310,20 @@ fn postmaster_and_abuse_always_reach_somebody() {
     let role = "postmaster@a.example";
     let needed = |r: &str| Err(MailboxRefusal::RoleNeeded(r.into()));
     assert_eq!(change(&s, "jo@a.example", minus(role)), needed(role));
-    assert_eq!(delete(&s, "jo@a.example", NOW), needed(role));
     // Moved, not doubled.
     change(&s, "al@a.example", plus(role)).unwrap();
-    assert_eq!(delete(&s, "jo@a.example", NOW), needed("abuse@a.example"));
-    change(&s, "al@a.example", plus("abuse@a.example")).unwrap();
     let holders = |r: &str| list(&s).iter().filter(|m| m.has(r)).count();
     assert_eq!((holders(role), holders("abuse@a.example")), (1, 1));
+    // Deleting a holder hands them on.
+    change(&s, "jo@a.example", plus(role)).unwrap();
     delete(&s, "jo@a.example", NOW).unwrap();
+    assert_eq!((holders(role), holders("abuse@a.example")), (1, 1));
+    assert!(list(&s)[0].has(role) && list(&s)[0].pending());
+    let said = &s.mailbox_changes("a", 1).unwrap()[0].detail;
+    assert!(
+        said.ends_with("; al@a.example: +abuse@a.example, +postmaster@a.example"),
+        "{said}"
+    );
     // The last one on the domain may go; the next has the roles, and keeps them.
     delete(&s, "al@a.example", NOW).unwrap();
     assert!(add(&s, "bo@a.example").unwrap().has(role));
@@ -384,9 +390,10 @@ fn deleted_for_thirty_days() {
 fn a_revoked_project_can_only_delete() {
     let (_d, s) = two();
     add(&s, "jo@a.example").unwrap();
+    add(&s, "al@a.example").unwrap();
     s.revoke_mail("a", "", NOW).unwrap();
     let no = Err(MailboxRefusal::NotApproved);
-    assert_eq!(add(&s, "al@a.example"), no);
+    assert_eq!(add(&s, "bo@a.example"), no);
     assert_eq!(change(&s, "jo@a.example", plus("x@a.example")), no);
     delete(&s, "jo@a.example", NOW).unwrap();
     assert_eq!(restore(&s, "jo@a.example", NOW), no);
@@ -443,6 +450,9 @@ fn what_the_vm_has() {
         !applied(&mbx(&s, "b"), jo.revision),
         "another customer's VM"
     );
+    for bad in ["", "7 7", "\n", &"7".repeat(65)] {
+        assert!(s.mailbox_applied(&id, &jo.id, jo.revision, bad).is_err());
+    }
     assert!(applied(&id, jo.revision));
     let m = &list(&s)[0];
     assert!(!m.pending() && m.vm_account_id.as_deref() == Some("7"));
@@ -494,6 +504,82 @@ fn an_unreadable_mailbox_stops_changes() {
     s.add_mailbox("b", "t2", "al@b.example", None, NOW)
         .unwrap()
         .unwrap();
+}
+
+/// What a newer build wrote is never written back as "unknown".
+#[test]
+fn a_newer_builds_rows_stay_as_they_are() {
+    let (_d, s) = two();
+    let jo = add(&s, "jo@a.example").unwrap();
+    add(&s, "al@a.example").unwrap();
+    let raw = || {
+        let key = format!("{}|jo@a.example", mbx(&s, "a"));
+        let t = s.db.begin_read().unwrap().open_table(MAILBOXES).unwrap();
+        t.get(key.as_str()).unwrap().unwrap().value().to_vec()
+    };
+    let newer = Err(MailboxRefusal::Unknown);
+    let mut state = serde_json::to_value(&jo).unwrap();
+    state["state"] = "migrating".into();
+    let mut password = serde_json::to_value(&jo).unwrap();
+    password["passwords"] = serde_json::json!([{"tag": "t", "name": "n", "state": "expiring"}]);
+    for row in [state, password] {
+        let row = row.to_string().into_bytes();
+        spoil(&s, "jo@a.example", &row);
+        assert_eq!(
+            change(&s, "al@a.example", plus("postmaster@a.example")),
+            newer
+        );
+        assert_eq!(change(&s, "jo@a.example", plus("x@a.example")), newer);
+        assert_eq!(delete(&s, "jo@a.example", NOW), newer);
+        assert!(s.mailbox_applied(&mbx(&s, "a"), &jo.id, 1, "7").is_err());
+        assert_eq!(raw(), row);
+        change(&s, "al@a.example", plus("y@a.example")).expect("another one");
+        change(&s, "al@a.example", minus("y@a.example")).unwrap();
+    }
+    let plane = |p: &[u8]| {
+        let txn = s.db.begin_write().unwrap();
+        txn.open_table(MAILBOX_PLANE)
+            .unwrap()
+            .insert("a", p)
+            .unwrap();
+        txn.commit().unwrap();
+    };
+    let id = mbx(&s, "a");
+    let mut p = serde_json::to_value(s.mailbox_plane("a").unwrap()).unwrap();
+    p["state"] = "moving".into();
+    plane(p.to_string().as_bytes());
+    assert!(s.set_max_mailboxes("a", 3, NOW).is_err());
+    let max = s.mailbox_plane("a").unwrap().unwrap().max_mailboxes;
+    assert_eq!(max, Store::DEFAULT_MAX_MAILBOXES);
+    // A teardown needs only the name.
+    plane(format!(r#"{{"mbx_id":"{id}"}}"#).as_bytes());
+    assert!(s.mailbox_plane("a").is_err());
+    assert!(s.delete_mailbox_plane("a", NOW).unwrap());
+}
+
+/// More than a mailbox can have is refused before anything is read, whoever asks.
+#[test]
+fn a_huge_change_is_refused_unread() {
+    let (_d, s) = two();
+    let many = |n: usize| {
+        (0..n)
+            .map(|i| format!("x{i}@a.example"))
+            .collect::<Vec<_>>()
+    };
+    let max = Store::MAX_MAILBOX_ADDRESSES;
+    let ask = |add, remove| {
+        let c = MailboxChange {
+            add_aliases: add,
+            remove_aliases: remove,
+            ..Default::default()
+        };
+        s.change_mailbox("nobody", "t1", "jo@a.example", &c, NOW)
+            .unwrap()
+    };
+    let no = Err(MailboxRefusal::TooManyAliases);
+    assert_eq!(ask(many(max + 1), vec![]), no);
+    assert_eq!(ask(vec![], many(max + 1)), no);
+    assert_eq!(ask(many(max), many(max)), Err(MailboxRefusal::ProjectGone));
 }
 
 /// Write `row` as project a's mailbox `address`.

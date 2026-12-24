@@ -124,7 +124,8 @@ pub enum MailAdminCommand {
 /// `512M`, `2G`, or MiB if there is no unit.
 fn parse_size(s: &str) -> Result<u64, String> {
     let t = s.trim().to_ascii_lowercase();
-    let t = t.strip_suffix("ib").or(t.strip_suffix('b')).unwrap_or(&t);
+    let unit = |t: &&str| t.ends_with(['g', 'm']);
+    let t = t.strip_suffix("ib").or(t.strip_suffix('b')).filter(unit).unwrap_or(&t);
     let (n, shift) = match t.as_bytes().last() {
         Some(b'g') => (&t[..t.len() - 1], 30),
         Some(b'm') => (&t[..t.len() - 1], 20),
@@ -294,7 +295,7 @@ mod tests {
         for (s, want) in [("512M", 512 << 20), ("2G", 2 << 30), ("2gib", 2 << 30), ("700", 700 << 20)] {
             assert_eq!(parse_size(s), Ok(want), "{s}");
         }
-        for s in ["", "G", "-1G", "1.5G", "2T", "99999999999999G"] {
+        for s in ["", "G", "-1G", "1.5G", "2T", "512B", "99999999999999G"] {
             assert!(parse_size(s).is_err(), "{s}");
         }
     }
