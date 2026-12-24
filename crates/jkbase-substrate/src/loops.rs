@@ -215,7 +215,7 @@ pub(crate) fn identity(img: &Path) -> std::io::Result<(u64, u64)> {
     std::fs::metadata(img).map(|m| (m.dev(), m.ino()))
 }
 
-/// What the kernel calls `img` once it is deleted. Its directory is still there.
+/// What the kernel calls `img` once it is deleted, also if its directory went with it.
 pub(crate) fn deleted(img: &Path) -> Result<PathBuf> {
     let (Some(dir), Some(name)) = (img.parent(), img.file_name()) else {
         return Err(SubstrateError::Backend(format!(
@@ -225,7 +225,13 @@ pub(crate) fn deleted(img: &Path) -> Result<PathBuf> {
     };
     let mut name = name.to_os_string();
     name.push(" (deleted)");
-    Ok(std::fs::canonicalize(dir)?.join(name))
+    let dir = match (std::fs::canonicalize(dir), dir.parent(), dir.file_name()) {
+        (Err(e), Some(above), Some(of)) if e.kind() == ErrorKind::NotFound => {
+            std::fs::canonicalize(above)?.join(of)
+        }
+        (dir, ..) => dir?,
+    };
+    Ok(dir.join(name))
 }
 
 /// Opening, unbinding and closing a loop can wait for its pages.

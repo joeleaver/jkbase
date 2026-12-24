@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// `cachestat`, Linux 6.5; the libc crate lacks its structs. Where it is missing there is no move:
@@ -46,11 +47,30 @@ pub(crate) fn pages(dev: &File) -> io::Result<Pages> {
 /// Write the device's unwritten pages one level down, into the image's cache, and wait for that. No
 /// disk flush: a pause doesn't wait for the platters.
 pub(crate) fn push(dev: &File) -> io::Result<()> {
+    push_range(dev, 0, 0)
+}
+
+/// How much is pushed between two looks at whether to stop.
+const STEP: u64 = 16 << 20;
+
+/// As [`push`], in steps, until `stop` is set. Whether it got to the end: if not, no step failed.
+pub(crate) fn push_until(dev: &File, bytes: u64, stop: &AtomicBool) -> io::Result<bool> {
+    for at in (0..bytes).step_by(STEP as usize) {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        push_range(dev, at, STEP)?;
+    }
+    Ok(true)
+}
+
+/// `len` 0: to the end.
+fn push_range(dev: &File, at: u64, len: u64) -> io::Result<()> {
     let all = libc::SYNC_FILE_RANGE_WAIT_BEFORE
         | libc::SYNC_FILE_RANGE_WRITE
         | libc::SYNC_FILE_RANGE_WAIT_AFTER;
     // SAFETY: the descriptor is open.
-    if unsafe { libc::sync_file_range(dev.as_raw_fd(), 0, 0, all) } != 0 {
+    if unsafe { libc::sync_file_range(dev.as_raw_fd(), at as _, len as _, all) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

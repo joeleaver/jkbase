@@ -1,5 +1,5 @@
 //! The ones that need root make real loops and dm devices over small files in /var/tmp, all named
-//! `jkdm-…`, and remove them also when they fail:
+//! `jkdm-…` or as JKDM_PREFIX says, and remove them also when they fail:
 //!
 //!   cargo test -p jkbase-substrate --no-run
 //!   sudo timeout -k 5 120 <test-bin> --ignored disk_copy
@@ -7,9 +7,16 @@
 use super::*;
 use std::os::unix::fs::FileExt;
 
+mod leftovers;
 mod registry;
 
 const MB: usize = 1 << 20;
+
+/// What every name here starts with, so that two runs at once don't meet.
+fn prefix() -> &'static str {
+    static P: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::env::var("JKDM_PREFIX").unwrap_or_else(|_| "jkdm-".into()))
+}
 
 /// An image of 16 MiB of ones, and a "VM" that has it open through loop A.
 struct Lab {
@@ -23,13 +30,13 @@ struct Lab {
 
 impl Lab {
     fn new(tag: &str) -> Self {
-        let id = format!("jkdm-{tag}-{}", std::process::id());
+        let id = format!("{}{tag}-{}", prefix(), std::process::id());
         let dir = PathBuf::from("/var/tmp").join(&id);
         std::fs::create_dir(&dir).unwrap();
         let img = dir.join(format!("{id}.img"));
         std::fs::write(&img, vec![1u8; 16 * MB]).unwrap();
         let place = Place {
-            prefix: "jkdm-",
+            prefix: prefix(),
             ..Place::new(dir.join("areas"))
         };
         let mut lab = Self {
@@ -84,7 +91,8 @@ impl Drop for Lab {
     fn drop(&mut self) {
         self.vm = None;
         for name in [self.place.frozen(&self.id), self.place.live(&self.id)] {
-            let _ = remove(&name);
+            let _ = dm::clear_waiting(&name);
+            let _ = remove(&name, &self.id, Instant::now() + CLOSE_WAIT);
         }
         let _ = std::process::Command::new("sh")
             .arg("-c")
@@ -142,7 +150,7 @@ fn an_area_holds_a_small_disk_whole_and_is_capped() {
 
 #[test]
 fn a_cancelled_preparation_leaves_nothing() {
-    let dir = std::env::temp_dir().join(format!("jkdm-cancel-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("{}cancel-{}", prefix(), std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let c = Cancel::default();
     c.cancel();
@@ -341,7 +349,7 @@ fn a_failed_write_bars_every_later_move() {
         assert!(done.unwrap().success(), "{c}");
     };
     for way in ["there", "back"] {
-        let id = format!("jkdm-err{way}-{}", std::process::id());
+        let id = format!("{}err{way}-{}", prefix(), std::process::id());
         let dir = PathBuf::from("/var/tmp").join(&id);
         let areas = PathBuf::from("/var/tmp").join(format!("{id}-areas"));
         std::fs::create_dir(&dir).unwrap();
@@ -354,7 +362,7 @@ fn a_failed_write_bars_every_later_move() {
         sparse.set_len(16 * MB as u64).unwrap();
         drop(sparse);
         let place = Place {
-            prefix: "jkdm-",
+            prefix: prefix(),
             ..Place::new(&areas)
         };
         let mut lab = Lab {
@@ -411,7 +419,7 @@ fn a_failed_write_bars_every_later_move() {
         drop(lab);
         let (dir, areas) = (dir.display(), areas.display());
         sh(format!(
-            "sleep 1; umount {dir}; rmdir {dir}; rm -rf {areas} {areas}.doubt"
+            "sleep 1; umount {dir}; rmdir {dir}; rm -rf {areas} {areas}.doubt*"
         ));
         ran.unwrap();
     }

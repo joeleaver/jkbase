@@ -15,6 +15,7 @@
 mod doubt;
 mod leftovers;
 mod registry;
+mod removal;
 mod steps;
 mod watch;
 
@@ -25,7 +26,8 @@ use crate::loops::{Loops, identity};
 use crate::{Result, SubstrateError};
 pub use doubt::Doubt;
 pub use leftovers::{Leftover, has_open, loop_open_by};
-pub use registry::Copies;
+pub use registry::{AtWork, Copies, TakenOver};
+use removal::remove;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -227,6 +229,13 @@ impl Area {
     }
 }
 
+impl Area {
+    /// Leave the file: a device is still on it, and is known by it.
+    fn keep(self) {
+        std::mem::forget(self);
+    }
+}
+
 impl Drop for Area {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
@@ -307,16 +316,16 @@ impl Prepared {
             },
         );
         // The snapshot first: the origin learns the chunk size from it when it starts.
-        dm::create(&frozen.0, &frozen.1, true)?;
-        let made = dm::create(&live.0, &live.1, false).and_then(|d| {
-            let node = d.node()?;
-            Ok((d, node))
-        });
-        let (device, node) = match made {
+        let made = dm::create(&frozen.0, &frozen.1, true)
+            .and_then(|_| dm::create(&live.0, &live.1, false))
+            .and_then(|d| Ok((d.node()?, d)));
+        let (node, device) = match made {
             Ok(d) => d,
             Err(e) => {
-                // Udev may still be looking at it.
-                let _ = remove(&frozen.0);
+                // By the tables, as what is there may be an earlier copy's. What stays is the sweep's.
+                self.area.keep();
+                drop((self.b, self.c));
+                let _ = self.place.clear(&self.id, &self.img, CLOSE_WAIT);
                 return Err(e);
             }
         };
@@ -332,6 +341,8 @@ impl Prepared {
             frozen_name: frozen.0,
             frozen: frozen.1,
             watch: Some(self.watch),
+            stray: None,
+            removed: AtomicBool::new(false),
             snapshot: Mutex::new(Some((self.c, self.area))),
             view: Mutex::new(View::NotYet),
         })
@@ -348,7 +359,8 @@ enum View {
 /// The two devices over one image. While they exist, whoever attaches this disk is given
 /// [`node`](Self::node), never a new loop: a write that passes the origin by is missing in the copy.
 ///
-/// Dropping it removes nothing, as a VM may run on them: [`remove`](Self::remove) does.
+/// Dropped by a copier that gave up or panicked, it takes along what nobody uses. The rest stays as it
+/// is, a VM on the live device too, and is the sweep's ([`Place::leftover`]).
 pub struct CopyDevices {
     id: String,
     img: PathBuf,
@@ -362,6 +374,10 @@ pub struct CopyDevices {
     frozen: Target,
     /// None for a leftover, whose view is void for good.
     watch: Option<Watch>,
+    /// Why a leftover's frozen device isn't ours to touch.
+    stray: Option<String>,
+    /// The live device is gone. One of its name is a later copy's.
+    removed: AtomicBool,
     /// Loop C and its area, while the frozen device exists. Taken before `view`.
     snapshot: Mutex<Option<(Loop, Area)>>,
     /// Never held while anything waits: a VM that is fenced voids it.
@@ -546,65 +562,6 @@ impl CopyDevices {
             self.void(e.to_string());
         }
         checked
-    }
-
-    /// End the frozen view: the copy is read, void or cancelled. Whoever still reads gets `EIO`. The
-    /// app isn't touched. The caller holds the VM's lock. Can be called again if it fails.
-    pub fn drop_frozen(&self) -> Result<()> {
-        self.void("the frozen view was dropped");
-        let mut snapshot = self.snapshot();
-        if snapshot.is_none() {
-            return Ok(());
-        }
-        drop_view(&self.frozen_name, &self.frozen, &mut snapshot)
-    }
-
-    /// Remove the live device too; fails while a VM has it open, and can be called again. The caller
-    /// holds the VM's lock. Loop B goes when `self` is dropped, or with the VM that moved on to it.
-    pub fn remove(&self) -> Result<()> {
-        self.drop_frozen()?;
-        if dm::lookup(&self.live_name)?.is_none() {
-            return Ok(());
-        }
-        self.check_live()?;
-        remove(&self.live_name)
-    }
-}
-
-/// Swap the frozen device's table for one that fails, remove it, then the area. What is left stays in
-/// `snapshot`, for another try.
-fn drop_view(name: &str, made: &Target, snapshot: &mut Option<(Loop, Area)>) -> Result<()> {
-    // From a swap that was interrupted, by a signal or a crash.
-    dm::clear_waiting(name)?;
-    match dm::lookup(name)? {
-        None => {}
-        Some(d) if d.target == *made => dm::fail(name, d.target.sectors)?,
-        // From a call before this one that didn't get to the end.
-        Some(d) if d.target.kind == "error" => {}
-        d => return err(format!("{name} is not as it was made: {d:?}")),
-    }
-    remove(name)?;
-    if let Some((c, area)) = snapshot.take() {
-        // The loop is ours alone now; only then is the file it writes to deleted.
-        if backing(&c.held)? != area.ino {
-            return err("the area's loop is another file's");
-        }
-        drop(c);
-    }
-    Ok(())
-}
-
-/// Remove a device once its last reader has closed it.
-fn remove(name: &str) -> Result<()> {
-    let until = Instant::now() + CLOSE_WAIT;
-    loop {
-        match dm::remove(name) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::EBUSY) && Instant::now() < until => {
-                std::thread::sleep(POLL)
-            }
-            Err(e) => return err(format!("{name} can't be removed: {e}")),
-        }
     }
 }
 

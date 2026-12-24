@@ -33,6 +33,8 @@ const INACTIVE: u32 = 1 << 6;
 const BUFFER_FULL: u32 = 1 << 8;
 const SKIP_LOCKFS: u32 = 1 << 10;
 const NOFLUSH: u32 = 1 << 11;
+/// Asks for the waiting table in place of the active one.
+const QUERY_INACTIVE: u32 = 1 << 12;
 
 /// libdevmapper's flags for udev, in the upper half of an event's cookie: a real event (0x40), and no
 /// dm links, subsystem, disk or other rules (1, 2, 4, 8). So nothing probes or links the contents.
@@ -193,12 +195,9 @@ impl Buf {
 
 /// Create `name` with `target`, active on return. Nothing of it is left if that fails.
 pub(crate) fn create(name: &str, target: &Target, read_only: bool) -> Result<Device> {
-    let ro = if read_only { READONLY } else { 0 };
-    Buf::new(name, 0)?.call(CREATE)?;
+    create_blank(name)?;
     let made = (|| -> Result<Device> {
-        let mut b = Buf::new(name, ro)?;
-        b.put(target)?;
-        b.call(LOAD)?;
+        load(name, target, read_only)?;
         resume(name, 0)?;
         lookup(name)?.ok_or_else(|| SubstrateError::NotFound(name.to_string()))
     })();
@@ -206,6 +205,18 @@ pub(crate) fn create(name: &str, target: &Target, read_only: bool) -> Result<Dev
         let _ = remove(name);
     }
     made
+}
+
+/// The first step of [`create`]: a device without a table.
+pub(crate) fn create_blank(name: &str) -> io::Result<()> {
+    Buf::new(name, 0)?.call(CREATE)
+}
+
+/// Give `name` a table that waits until it is swapped in.
+pub(crate) fn load(name: &str, target: &Target, read_only: bool) -> io::Result<()> {
+    let mut b = Buf::new(name, if read_only { READONLY } else { 0 })?;
+    b.put(target)?;
+    b.call(LOAD)
 }
 
 /// Make the table loaded last the device's. Without a new table this only resumes.
@@ -236,6 +247,26 @@ pub(crate) fn is_blank(name: &str) -> Result<bool> {
     }
 }
 
+/// The table `name` was given and that was never swapped in, by a server killed in between. `None` if
+/// there is none, or no device.
+pub(crate) fn waiting(name: &str) -> Result<Option<Target>> {
+    let mut b = Buf::new(name, STATUS_TABLE | QUERY_INACTIVE)?;
+    match b.call(TABLE) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    if b.head().flags & INACTIVE == 0 {
+        return Ok(None);
+    }
+    match b.target() {
+        Some(t) => Ok(Some(t)),
+        None => Err(SubstrateError::Backend(format!(
+            "{name}: not one target waiting"
+        ))),
+    }
+}
+
 fn read(name: &str, flags: u32) -> Result<Option<Device>> {
     let mut b = Buf::new(name, flags)?;
     match b.call(TABLE) {
@@ -258,19 +289,22 @@ fn read(name: &str, flags: u32) -> Result<Option<Device>> {
 /// Give `name` a table on which every request fails, so that whoever reads it stops and what it was
 /// built on is let go. Waits for requests in flight, writes nothing.
 pub(crate) fn fail(name: &str, sectors: u64) -> Result<()> {
-    let mut b = Buf::new(name, READONLY)?;
-    b.put(&Target {
-        sectors,
-        kind: "error".to_string(),
-        params: String::new(),
-    })?;
-    b.call(LOAD)?;
+    load(name, &failing(sectors), true)?;
     if let Err(e) = resume(name, SKIP_LOCKFS | NOFLUSH) {
         // Else the table stays waiting, and every later look at the device is refused.
         clear_waiting(name)?;
         return Err(e.into());
     }
     Ok(())
+}
+
+/// The table on which every request fails.
+pub(crate) fn failing(sectors: u64) -> Target {
+    Target {
+        sectors,
+        kind: "error".to_string(),
+        params: String::new(),
+    }
 }
 
 /// Drop a table that was loaded and never swapped in. Fine if there is none, or no device.

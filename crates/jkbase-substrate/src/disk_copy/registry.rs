@@ -11,20 +11,73 @@ use std::sync::Weak;
 
 enum At {
     /// No device yet. Once cancelled it stays until its thread is done, and is passed over.
-    Preparing(Cancel),
+    Preparing(Cancel, Weak<()>),
     Built(Built),
+    /// What was left of a copy is being removed.
+    Clearing,
+}
+
+impl At {
+    /// Whether somebody still does something here. Else its copier gave up or panicked.
+    fn is_at_work(&self) -> bool {
+        match self {
+            // Once cancelled, whoever drops it forgets it too.
+            At::Preparing(c, copier) => copier.strong_count() != 0 || c.is_cancelled(),
+            At::Built(b) => b.copier.strong_count() != 0,
+            At::Clearing => true,
+        }
+    }
+}
+
+/// The copier's sign of life, held from before [`Copies::prepare`] to the copy's end. Without it the
+/// copy is the sweep's.
+#[must_use = "a copy without it is swept"]
+pub struct AtWork(#[allow(dead_code)] Arc<()>);
+
+/// What was left of one disk's copy, for whoever removes it. Until it is dropped no other is made.
+///
+/// If the live device is still there then, it stays registered: a VM may run on it, and its
+/// hibernation has to know.
+pub struct TakenOver {
+    copies: Copies,
+    id: String,
+    pub devices: Option<Arc<CopyDevices>>,
+}
+
+impl Drop for TakenOver {
+    fn drop(&mut self) {
+        let left = self.devices.take().filter(|d| !d.is_removed());
+        let mut map = self.copies.map();
+        let Some(d) = left else {
+            map.remove(&self.id);
+            return;
+        };
+        let built = Built {
+            d,
+            copier: Weak::new(),
+            lease: None,
+            on_loop: false,
+        };
+        map.insert(self.id.clone(), At::Built(built));
+    }
 }
 
 struct Built {
     d: Arc<CopyDevices>,
+    copier: Weak<()>,
     /// The disk's lease while no VM has it, so that no other server attaches the disk.
     lease: Option<FenceToken>,
     /// A VM may have loop B open, going to sleep. Its last pages would pass the live device by.
     on_loop: bool,
 }
 
-#[derive(Clone, Default)]
-pub struct Copies(Arc<Mutex<HashMap<String, At>>>);
+#[derive(Clone)]
+pub struct Copies {
+    map: Arc<Mutex<HashMap<String, At>>>,
+    place: Place,
+    /// Where the images are, `<id>.img`.
+    disks: PathBuf,
+}
 
 /// Ends a preparation: drops what it made, and only then forgets it.
 struct Ended {
@@ -45,35 +98,57 @@ impl Drop for Ended {
 
 impl Copies {
     fn map(&self) -> MutexGuard<'_, HashMap<String, At>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.map.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn new(place: Place, disks: PathBuf) -> Self {
+        Self {
+            map: Arc::default(),
+            place,
+            disks,
+        }
+    }
+
+    /// Where these copies are made.
+    pub fn place(&self) -> &Place {
+        &self.place
+    }
+
+    pub fn img(&self, id: &str) -> PathBuf {
+        self.disks.join(format!("{id}.img"))
     }
 
     /// All that is slow, without the VM's lock, whether the app runs or sleeps. Refused while another
-    /// copy of the disk is at work.
-    pub fn prepare(&self, place: &Place, id: &str, img: &Path) -> Result<()> {
-        let cancel = Cancel::default();
+    /// copy of the disk is at work, or anything is left of one.
+    pub fn prepare(&self, id: &str) -> Result<AtWork> {
+        validate_id(id)?;
+        let (cancel, alive) = (Cancel::default(), Arc::new(()));
         {
             let mut map = self.map();
             if map.contains_key(id) {
                 return err(format!("a copy of {id} is at work"));
             }
-            map.insert(id.to_string(), At::Preparing(cancel.clone()));
+            let at = At::Preparing(cancel.clone(), Arc::downgrade(&alive));
+            map.insert(id.to_string(), at);
         }
         let mut ended = Ended {
             copies: self.clone(),
             id: Some(id.to_string()),
             made: None,
         };
-        cancel.park(Prepared::new(place, id, img, &cancel)?)?;
+        if self.place.has(id)? {
+            return err(format!("something is left of an earlier copy of {id}"));
+        }
+        cancel.park(Prepared::new(&self.place, id, &self.img(id), &cancel)?)?;
         ended.id = None;
-        Ok(())
+        Ok(AtWork(alive))
     }
 
     /// Create the devices of a finished preparation. The copier gets no share in them that would keep
     /// loop B once the copy has given way.
     pub fn build(&self, id: &str) -> Result<Weak<CopyDevices>> {
-        let cancel = match self.map().get(id) {
-            Some(At::Preparing(c)) => c.clone(),
+        let (cancel, copier) = match self.map().get(id) {
+            Some(At::Preparing(c, copier)) => (c.clone(), copier.clone()),
             _ => return err(format!("no copy of {id} is prepared")),
         };
         let prepared = cancel.take()?;
@@ -87,6 +162,7 @@ impl Copies {
         let weak = Arc::downgrade(&d);
         let built = Built {
             d,
+            copier,
             lease: None,
             on_loop: false,
         };
@@ -104,7 +180,7 @@ impl Copies {
     /// Give up a preparation, without waiting for it.
     fn give_up(&self, id: &str) {
         let cancel = match self.map().get(id) {
-            Some(At::Preparing(c)) => c.clone(),
+            Some(At::Preparing(c, _)) => c.clone(),
             _ => return,
         };
         if let Some(p) = cancel.stop() {
@@ -121,7 +197,7 @@ impl Copies {
     /// Whether `dev` is the loop of a preparation given up: nobody ever wrote to it or will.
     pub(crate) fn passed_over(&self, id: &str, dev: &str) -> bool {
         match self.map().get(id) {
-            Some(At::Preparing(c)) => c.is_cancelled() && c.binds(dev),
+            Some(At::Preparing(c, _)) => c.is_cancelled() && c.binds(dev),
             _ => false,
         }
     }
@@ -129,7 +205,7 @@ impl Copies {
     /// An attach has bound `dev` to the disk: from now on it is no preparation's, whatever one that
     /// lost the race for its number still says.
     pub(crate) fn attached(&self, id: &str, dev: &str) {
-        if let Some(At::Preparing(c)) = self.map().get(id)
+        if let Some(At::Preparing(c, _)) = self.map().get(id)
             && c.binds(dev)
         {
             c.binding(None);
@@ -137,13 +213,21 @@ impl Copies {
     }
 
     /// For an attach: the live device and loop B, once the disk's last user is gone, if a frozen view
-    /// is being read. Any other copy gives way, and the attach goes on as if there were none.
+    /// is being read. Any other copy gives way, and what is left of an earlier one goes too, and the
+    /// attach goes on as if there were none.
     pub(crate) fn attach(&self, id: &str) -> Result<Option<(PathBuf, PathBuf)>> {
         self.give_up(id);
         // The map is let go of before anything that ends a copy.
         let (d, usable) = match self.map().get(id) {
-            Some(At::Built(b)) => (b.d.clone(), !b.on_loop && b.d.is_exact()),
-            _ => return Ok(None),
+            Some(At::Built(b)) => (Some(b.d.clone()), !b.on_loop && b.d.is_exact()),
+            _ => (None, false),
+        };
+        let Some(d) = d else {
+            return match self.clear(id, CLOSE_WAIT) {
+                Err(e @ SubstrateError::DiskInUse { .. }) => Err(e),
+                // If what is there has the disk, the attach finds its loop. The sweep says why it stays.
+                _ => Ok(None),
+            };
         };
         if !usable {
             drop(d);
@@ -167,12 +251,66 @@ impl Copies {
     pub fn end(&self, id: &str) -> Result<Option<FenceToken>> {
         self.give_up(id);
         let Some(d) = self.devices(id) else {
+            // Nobody is to wait or fail for it: whatever stays is the sweep's.
+            let _ = self.clear(id, Duration::ZERO);
             return Ok(None);
         };
-        d.remove()?;
+        let removed = d.remove();
+        if !d.is_removed() {
+            removed?;
+        }
+        // If the frozen device stays, that is the sweep's.
         match self.map().remove(id) {
             Some(At::Built(b)) => Ok(b.lease),
             _ => Ok(None),
+        }
+    }
+
+    /// The disks of which something is left that nobody works on.
+    pub fn left(&self) -> Result<Vec<String>> {
+        let mut ids = self.place.left()?;
+        let map = self.map();
+        ids.extend(map.keys().cloned());
+        ids.sort();
+        ids.dedup();
+        ids.retain(|id| !map.get(id).is_some_and(At::is_at_work));
+        Ok(ids)
+    }
+
+    /// Take over what is left of `id`'s copy, whether this server or one before made it. `None` if
+    /// somebody works on it. The caller holds the VM's lock and the disk's lease, which the copy may
+    /// have had ([`take_lease`](Self::take_lease)). `wait` as in [`Place::clear`].
+    pub fn take_over(&self, id: &str, wait: Duration) -> Result<Option<TakenOver>> {
+        let old = {
+            let mut map = self.map();
+            if map.get(id).is_some_and(At::is_at_work) {
+                return Ok(None);
+            }
+            map.insert(id.to_string(), At::Clearing)
+        };
+        let mut taken = TakenOver {
+            copies: self.clone(),
+            id: id.to_string(),
+            devices: None,
+        };
+        match old {
+            Some(At::Built(b)) => taken.devices = Some(b.d),
+            Some(At::Preparing(c, _)) => c.cancel(),
+            _ => {}
+        }
+        if taken.devices.is_none()
+            && let Leftover::Devices(d) = self.place.leftover(id, &self.img(id), wait)?
+        {
+            taken.devices = Some(Arc::from(d));
+        }
+        Ok(Some(taken))
+    }
+
+    fn clear(&self, id: &str, wait: Duration) -> Result<()> {
+        let taken = self.take_over(id, wait)?;
+        match taken.as_ref().and_then(|t| t.devices.as_ref()) {
+            Some(d) => d.remove_within(wait),
+            None => Ok(()),
         }
     }
 
@@ -220,7 +358,8 @@ impl Copies {
 impl Copies {
     /// A preparation whose thread hangs.
     pub(super) fn pretend_preparing(&self, id: &str, c: Cancel) {
-        self.map().insert(id.to_string(), At::Preparing(c));
+        self.map()
+            .insert(id.to_string(), At::Preparing(c, Weak::new()));
     }
 
     /// That thread has ended.

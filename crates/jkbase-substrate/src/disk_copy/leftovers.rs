@@ -1,6 +1,7 @@
 //! What a server that died left of a copy: found by name, believed only by its tables. The devices are
 //! taken over as they are, never for a copy: the VM that runs on them moves on, and they are removed.
 
+use super::removal::drop_view;
 use super::*;
 use crate::loops::deleted;
 
@@ -12,8 +13,7 @@ pub enum Leftover {
     None,
     /// The live device is there, as it was made. Its frozen view is void.
     Devices(Box<CopyDevices>),
-    /// No live device, so no VM: there was only a frozen one, or a device without a table yet, and
-    /// it is removed.
+    /// No live device, so no VM: there was only a frozen one, or one not finished, and it is removed.
     Removed,
 }
 
@@ -48,84 +48,143 @@ impl Place {
         Ok(ids)
     }
 
-    /// Take over what is left of a copy of `img`. An error if anything isn't what this place makes:
-    /// then nothing was touched. The caller holds the disk's lease, and nobody else copies this disk.
-    pub fn leftover(&self, id: &str, img: &Path) -> Result<Leftover> {
-        validate_id(id)?;
-        let (live_name, frozen_name) = (self.live(id), self.frozen(id));
-        let mut removed = false;
-        for name in [&live_name, &frozen_name] {
-            // Killed between creating it and its table. It maps nothing, and nobody can have it open.
-            if dm::is_blank(name)? {
-                dm::remove(name)?;
-                removed = true;
-            }
+    /// Whether anything is there by `id`'s names, whoever's it is. Asks the kernel's device-mapper
+    /// nothing, as most ids never had a copy.
+    pub fn has(&self, id: &str) -> Result<bool> {
+        if self.area(id).parent().is_some_and(Path::exists) {
+            return Ok(true);
         }
+        let (live, frozen) = (self.live(id), self.frozen(id));
+        Ok(self.devices()?.iter().any(|d| *d == live || *d == frozen))
+    }
+
+    /// Take over what is left of a copy of `img` and remove it, waiting only so long for whoever has
+    /// a device open. The caller holds the VM's lock, and nobody else copies this disk.
+    pub fn clear(&self, id: &str, img: &Path, wait: Duration) -> Result<()> {
+        match self.leftover(id, img, wait)? {
+            Leftover::Devices(d) => d.remove_within(wait),
+            Leftover::None | Leftover::Removed => Ok(()),
+        }
+    }
+
+    /// Take over what is left of a copy of `img`. An error if the live device isn't what this place
+    /// makes: then it wasn't touched. The caller holds the disk's lease, and nobody else copies this
+    /// disk.
+    pub fn leftover(&self, id: &str, img: &Path, wait: Duration) -> Result<Leftover> {
+        validate_id(id)?;
+        if !self.has(id)? {
+            return Ok(Leftover::None);
+        }
+        let (live_name, frozen_name) = (self.live(id), self.frozen(id));
+        let until = Instant::now() + wait;
+        let mut removed = self.unfinished(&live_name, id, img, until)?;
         let live = dm::lookup(&live_name)?;
-        // Its server may have died between loading the failing table and swapping it in.
-        dm::clear_waiting(&frozen_name)?;
-        let frozen = dm::lookup(&frozen_name)?;
         let b = match &live {
-            Some(d) if d.target.kind == "snapshot-origin" => {
-                Some(loop_on(&d.target.params, img, &live_name)?)
-            }
-            Some(d) => return err(format!("{live_name} is a {}", d.target.kind)),
+            Some(d) => Some(self.checked(&live_name, id, img, &d.target)?.0),
             None => None,
         };
-        let mut snapshot = match &frozen {
-            Some(d) if d.target.kind == "snapshot" => {
-                let p: Vec<&str> = d.target.params.split_whitespace().collect();
-                let [origin, area, "N", _] = p[..] else {
-                    return err(format!("{frozen_name} is another snapshot"));
-                };
-                match (&live, &b) {
-                    (Some(l), Some(_)) if l.target.params == origin => {}
-                    (None, None) => drop(loop_on(origin, img, &frozen_name)?),
-                    _ => return err(format!("{frozen_name} is over another disk")),
-                }
-                let path = self.area(id);
-                let c = loop_on(area, &path, &frozen_name)?;
-                let ino = backing(&c.held)?;
-                Some((c, Area { path, ino }))
+        let frozen = (|| {
+            removed |= self.unfinished(&frozen_name, id, img, until)?;
+            let Some(d) = dm::lookup(&frozen_name)? else {
+                return Ok(None);
+            };
+            // Dropping it was begun: it maps nothing any more.
+            if d.target.kind == "error" {
+                remove(&frozen_name, id, until)?;
+                removed = true;
+                return Ok(None);
             }
-            // Dropping it was begun.
-            Some(d) if d.target.kind == "error" => None,
-            Some(d) => return err(format!("{frozen_name} is a {}", d.target.kind)),
-            None => None,
-        };
+            let (origin, area) = self.checked(&frozen_name, id, img, &d.target)?;
+            if let Some(b) = &b
+                && b.number()? != origin.number()?
+            {
+                return err(format!("{frozen_name} is over another loop"));
+            }
+            let c = area.expect("a snapshot has one");
+            let ino = backing(&c.held)?;
+            let path = self.area(id);
+            Ok(Some((d.target, (c, Area { path, ino }))))
+        })();
         let (Some(live), Some(b)) = (live, b) else {
-            if let Some(d) = frozen {
-                drop_view(&frozen_name, &d.target, &mut snapshot)?;
+            if let Some((made, on)) = frozen? {
+                let mut snapshot = Some(on);
+                let gone = drop_view(&frozen_name, &made, &mut snapshot, until);
+                if let Some((_, area)) = snapshot {
+                    area.keep();
+                }
+                gone?;
                 removed = true;
             }
             self.clear_area(id)?;
-            return Ok(if removed {
-                Leftover::Removed
-            } else {
-                Leftover::None
+            return Ok(match removed {
+                true => Leftover::Removed,
+                false => Leftover::None,
             });
         };
-        if snapshot.is_none() {
-            if frozen.is_some() {
-                remove(&frozen_name)?;
-            }
+        // The VM on the live device isn't to suffer from a frozen one that can't be told.
+        let (frozen, stray) = match frozen {
+            Ok(f) => (f, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        if frozen.is_none() && stray.is_none() {
             self.clear_area(id)?;
         }
+        let (made, snapshot) = frozen.unzip();
         Ok(Leftover::Devices(Box::new(CopyDevices {
             id: id.to_string(),
             img: img.to_path_buf(),
             ino: backing(&b.held)?,
+            node: live.node()?,
             b,
             loops: Loops::new(),
             live_name,
-            node: live.node()?,
             live,
             frozen_name,
-            frozen: frozen.map_or_else(Target::default, |d| d.target),
+            frozen: made.unwrap_or_default(),
             watch: None,
+            stray,
+            removed: AtomicBool::new(false),
             snapshot: Mutex::new(snapshot),
             view: Mutex::new(View::Void("its server died".into())),
         })))
+    }
+
+    /// Take back what a server killed inside a call left of `name`: a table that waits, if it is one
+    /// we load, and a device that never had one. Whether the device is gone.
+    fn unfinished(&self, name: &str, id: &str, img: &Path, until: Instant) -> Result<bool> {
+        if let Some(t) = dm::waiting(name)? {
+            // What the frozen view is swapped for when it is dropped.
+            if t.kind != "error" || name != self.frozen(id) {
+                self.checked(name, id, img, &t)?;
+            }
+            dm::clear_waiting(name)?;
+        }
+        // It maps nothing.
+        let blank = dm::is_blank(name)?;
+        if blank {
+            remove(name, id, until)?;
+        }
+        Ok(blank)
+    }
+
+    /// The loops under a table, held, if it is the one this place gives `name` for `img`: the disk's,
+    /// and for a snapshot its area's.
+    fn checked(
+        &self,
+        name: &str,
+        id: &str,
+        img: &Path,
+        t: &Target,
+    ) -> Result<(Loop, Option<Loop>)> {
+        let p: Vec<&str> = t.params.split_whitespace().collect();
+        match (t.kind.as_str(), &p[..]) {
+            ("snapshot-origin", [b]) if name == self.live(id) => Ok((loop_on(b, img, name)?, None)),
+            ("snapshot", [b, c, "N", _]) if name == self.frozen(id) => Ok((
+                loop_on(b, img, name)?,
+                Some(loop_on(c, &self.area(id), name)?),
+            )),
+            _ => err(format!("{name} is not one of ours: {t:?}")),
+        }
     }
 
     /// Delete an area no device is on. Its loop unbound itself with its last user.

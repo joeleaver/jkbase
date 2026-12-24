@@ -3,12 +3,15 @@
 //! as it outlives a server. Run as `disk_moves/onbox.rs` says, with the filter `disk_recovery`.
 
 use super::*;
+use crate::disk_moves::onbox::prefix;
 use crate::disk_moves::onbox::real_vm::{Real, boot, check, confirmed, sh, wait_for};
 use crate::disk_moves::records::DiskRecords;
 use crate::disk_moves::{Step, there};
+use crate::disk_sweep::{Sweeper, sweep_disk};
 use crate::handoff::HandoffRecord;
 use crate::vm_lock::VmLocks;
-use jkbase_substrate::disk_copy::{Cancel, Prepared};
+use jkbase_control::store::Store;
+use jkbase_substrate::disk_copy::{Cancel, Place, Prepared};
 use jkbase_substrate::{DataDiskProvider, FlockLease, Lease, LocalLoop};
 
 const POINTS: [&str; 14] = [
@@ -28,14 +31,43 @@ const POINTS: [&str; 14] = [
     "removed",
 ];
 
+fn disks(dir: &Path) -> LocalLoop {
+    let place = Place {
+        prefix: prefix(),
+        ..Place::new(dir.join("areas"))
+    };
+    LocalLoop::open_with(dir, place).unwrap()
+}
+
 fn site(dir: &Path) -> Site {
     Site {
-        place: Place {
-            prefix: "jkdm-",
-            ..Place::new(dir.join("areas"))
-        },
-        disks: dir.to_path_buf(),
+        copies: disks(dir).copies().unwrap().clone(),
         runtime_dir: dir.join("run"),
+    }
+}
+
+/// A server over `dir`, which has the images and `run`.
+fn server(dir: &Path) -> Arc<Mutex<PlatformState>> {
+    let store = Store::open(&dir.join("control.redb")).unwrap();
+    let mut plat = PlatformState::for_test(dir, store);
+    plat.data_disk = Arc::new(disks(dir));
+    Arc::new(Mutex::new(plat))
+}
+
+fn record(id: &str, pid: u32, starttime: u64, on: &Path) -> HandoffRecord {
+    HandoffRecord {
+        schema_version: handoff::SCHEMA_VERSION,
+        project_id: id.to_string(),
+        role: crate::vm_identity::VmRole::App,
+        fc_pid: pid,
+        fc_starttime: starttime,
+        ip: String::new(),
+        tap: String::new(),
+        mac: String::new(),
+        loop_dev: Some(on.to_string_lossy().into_owned()),
+        lease_epoch: None,
+        base_rootfs_hash: String::new(),
+        deployment_version: None,
     }
 }
 
@@ -58,8 +90,8 @@ fn a_server_that_dies() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let rec = handoff::read_strict(&site.runtime_dir, &id).unwrap();
     let from = PathBuf::from(rec.loop_dev.clone().unwrap());
-    let disks: Arc<dyn DataDiskProvider> = Arc::new(LocalLoop::open(&site.disks).unwrap());
-    let lease = FlockLease::open(site.disks.join("leases"), "jkdm-old").unwrap();
+    let disks: Arc<dyn DataDiskProvider> = Arc::new(disks(Path::new(&dir)));
+    let lease = FlockLease::open(Path::new(&dir).join("leases"), "jkdm-old").unwrap();
     let token = runtime.block_on(async {
         let token = lease
             .acquire(&id, "jkdm-old", DISK_LEASE_TTL)
@@ -87,11 +119,17 @@ fn a_server_that_dies() {
         api: &sock,
         drive_id: "data",
         records: &records,
-        doubt: doubt(&site.runtime_dir, &id, rec.fc_pid, rec.fc_starttime),
+        doubt: doubt(rec.fc_pid, rec.fc_starttime),
         budget: pause::BUDGET,
         at,
     };
-    let prepared = Prepared::new(&site.place, &id, &site.img(&id), &Cancel::default()).unwrap();
+    let prepared = Prepared::new(
+        site.copies.place(),
+        &id,
+        &site.copies.img(&id),
+        &Cancel::default(),
+    )
+    .unwrap();
     die_at("prepared");
     let d = prepared.build().unwrap();
     die_at("built");
@@ -123,22 +161,9 @@ fn a_server_killed_at_any_step_leaves_a_vm_the_next_one_adopts() {
     let site = site(&s.dir);
     let pid = rootfs_cas::list_runtime_firecrackers(&site.runtime_dir)[0].0;
     let starttime = crate::adoption::proc_starttime(pid).unwrap();
-    let rec = HandoffRecord {
-        schema_version: handoff::SCHEMA_VERSION,
-        project_id: s.id.clone(),
-        role: crate::vm_identity::VmRole::App,
-        fc_pid: pid,
-        fc_starttime: starttime,
-        ip: String::new(),
-        tap: String::new(),
-        mac: String::new(),
-        loop_dev: Some(on.to_string_lossy().into_owned()),
-        lease_epoch: None,
-        base_rootfs_hash: String::new(),
-        deployment_version: None,
-    };
+    let rec = record(&s.id, pid, starttime, &on);
     handoff::write(&site.runtime_dir, &s.id, &rec).unwrap();
-    let lock = VmLocks::default().try_lock(&s.id).unwrap();
+    let platform = server(&s.dir);
     for point in POINTS {
         let died = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -158,9 +183,11 @@ fn a_server_killed_at_any_step_leaves_a_vm_the_next_one_adopts() {
             "{point}: {died:?}"
         );
         let begun = Instant::now();
-        settle_vm(&lock, &site, pid, vm.socket_path()).unwrap_or_else(|e| panic!("{point}: {e:#}"));
+        let lock = VmLocks::default().try_lock(&s.id).unwrap();
+        settle_vm(&lock, &site, pid, vm.socket_path(), &Settling::default())
+            .unwrap_or_else(|e| panic!("{point}: {e:#}"));
         let took = begun.elapsed();
-        sweep_disk(&lock, &site).unwrap();
+        rt.block_on(sweep_disk(&platform, &site, &s.id)).unwrap();
 
         let rec = handoff::read_strict(&site.runtime_dir, &s.id).unwrap();
         let named = rec.loop_dev.unwrap();
@@ -176,15 +203,15 @@ fn a_server_killed_at_any_step_leaves_a_vm_the_next_one_adopts() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(has_open(pid, Path::new(&named)).unwrap(), "{point}");
-        assert_eq!(site.place.left().unwrap(), Vec::<String>::new(), "{point}");
+        assert_eq!(site.copies.left().unwrap(), Vec::<String>::new(), "{point}");
         // The next server's own check, as adoption makes it.
         rt.block_on(async {
-            let lease = FlockLease::open(site.disks.join("leases"), "jkdm-new").unwrap();
+            let lease = FlockLease::open(s.dir.join("leases"), "jkdm-new").unwrap();
             let token = lease
                 .acquire(&s.id, "jkdm-new", DISK_LEASE_TTL)
                 .await
                 .unwrap();
-            let disks = LocalLoop::open(&site.disks).unwrap();
+            let disks = disks(&s.dir);
             let adopted = disks
                 .adopt_writer(&s.id, &token, &named, pid, starttime)
                 .await;
@@ -212,4 +239,167 @@ fn a_server_killed_at_any_step_leaves_a_vm_the_next_one_adopts() {
     for bad in ["GUEST stale", "GUEST error", "I/O error", "EXT4-fs error"] {
         assert!(!log.contains(bad), "{bad}");
     }
+}
+
+/// Look again and again, as the running server does, until nothing is left.
+async fn swept(sweeper: &mut Sweeper, copies: &Copies, wait: Duration) -> bool {
+    let until = Instant::now() + wait;
+    while Instant::now() < until {
+        sweeper.round().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if copies.left().unwrap().is_empty()
+            && !copies.place().devices().unwrap().iter().any(|d| ours(d))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn ours(device: &str) -> bool {
+    device.ends_with(&format!("-{}", std::process::id()))
+}
+
+/// The copier panics while the server runs on: with the VM on the live device, whether the devices are
+/// registered or were dropped, the sweep brings it back without a restart. A write we saw fail bars
+/// that, and then the device goes with the VM.
+#[test]
+#[ignore = "on-box: needs KVM + root + a static busybox"]
+fn an_abandoned_copy_is_swept_while_the_server_runs() {
+    let Some(real) = boot("abandon") else { return };
+    let Real {
+        vm, s, on, log, rt, ..
+    } = real;
+    let site = site(&s.dir);
+    let fc = vm.process().unwrap();
+    let api = vm.socket_path().to_path_buf();
+    let rec = record(&s.id, fc.pid, fc.starttime, &on);
+    handoff::write(&site.runtime_dir, &s.id, &rec).unwrap();
+    let platform = server(&s.dir);
+    let (copies, records, locks) = rt.block_on(async {
+        let mut plat = platform.lock().await;
+        let host = plat.host_id.clone();
+        let token = plat.lease.acquire(&s.id, &host, DISK_LEASE_TTL).await;
+        let token = token.unwrap();
+        let adopted =
+            plat.data_disk
+                .adopt_writer(&s.id, &token, on.to_str().unwrap(), fc.pid, fc.starttime);
+        adopted.await.unwrap();
+        plat.vms.insert(s.id.clone(), vm);
+        plat.disk_tokens.insert(s.id.clone(), token.clone());
+        let records = DiskRecords {
+            disks: plat.data_disk.clone(),
+            token,
+            runtime_dir: site.runtime_dir.clone(),
+            id: s.id.clone(),
+            runtime: rt.handle().clone(),
+        };
+        let copies = plat.data_disk.copies().unwrap().clone();
+        (copies, records, plat.vm_locks.clone())
+    });
+    let site = rt.block_on(Site::of(&platform)).unwrap();
+    let mut sweeper = Sweeper::new(platform.clone(), site.clone());
+    let to_vm = Vm {
+        api: &api,
+        drive_id: "data",
+        records: &records,
+        doubt: doubt(fc.pid, fc.starttime),
+        budget: pause::BUDGET,
+        at: &|_| {},
+    };
+    let mut from = on;
+    let mark = PathBuf::from(format!(
+        "/run/jkbase-disk-write-lost-{}-{}",
+        fc.pid, fc.starttime
+    ));
+    for way in ["registered", "dropped", "write lost"] {
+        let lock = locks.try_lock(&s.id).unwrap();
+        if way == "dropped" {
+            let img = copies.img(&s.id);
+            let p = Prepared::new(copies.place(), &s.id, &img, &Cancel::default()).unwrap();
+            let d = p.build().unwrap();
+            let m = there(&lock, &d, &from, &to_vm);
+            assert!(m.on == On::New, "{m:?}");
+        } else {
+            let copier = copies.prepare(&s.id).unwrap();
+            let d = copies.build(&s.id).unwrap().upgrade().unwrap();
+            let m = there(&lock, &d, &from, &to_vm);
+            assert!(m.on == On::New, "{m:?}");
+            drop(copier);
+        }
+        drop(lock);
+        let heard = confirmed(&log);
+        if way == "write lost" {
+            std::fs::write(&mark, "").unwrap();
+            assert!(!rt.block_on(swept(&mut sweeper, &copies, Duration::from_secs(2))));
+            wait_for(&log, heard + 3);
+            // Its next stop ends it.
+            let mut vm = rt.block_on(async { platform.lock().await.vms.remove(&s.id).unwrap() });
+            rt.block_on(vm.stop()).unwrap();
+            std::fs::remove_file(&mark).unwrap();
+        }
+        let done = rt.block_on(swept(&mut sweeper, &copies, Duration::from_secs(20)));
+        assert!(done, "{way}: left");
+        if way != "write lost" {
+            let named = handoff::read_strict(&site.runtime_dir, &s.id).unwrap();
+            from = named.loop_dev.unwrap().into();
+            assert!(has_open(fc.pid, &from).unwrap(), "{way}: {from:?}");
+            wait_for(&log, heard + 3);
+        }
+    }
+    check(&s.img, confirmed(&log));
+    let log = String::from_utf8_lossy(&std::fs::read(&log).unwrap()).into_owned();
+    for bad in ["GUEST stale", "GUEST error", "I/O error", "EXT4-fs error"] {
+        assert!(!log.contains(bad), "{bad}");
+    }
+}
+
+/// The VM of a dead server lets go of the live device only after many tries: other disks are swept
+/// meanwhile, the VM's lock is free for a boot, and in the end nothing is left.
+#[test]
+#[ignore = "on-box: needs root, loops and dm"]
+fn the_sweep_comes_back_until_a_slow_death_is_over() {
+    let dir = PathBuf::from("/var/tmp").join(format!("{}sweep-{}", prefix(), std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ran = std::panic::catch_unwind(|| {
+        let site = site(&dir);
+        let id = |n: &str| format!("{}{n}-{}", prefix(), std::process::id());
+        let mut dying = None;
+        for n in ["slow", "quick"] {
+            let img = site.copies.img(&id(n));
+            std::fs::write(&img, vec![0u8; 1 << 20]).unwrap();
+            let place = site.copies.place();
+            let p = Prepared::new(place, &id(n), &img, &Cancel::default()).unwrap();
+            let d = p.build().unwrap();
+            let vm = std::fs::File::open(d.node()).unwrap();
+            // Dropped with the live device in use, so it stays.
+            drop(d);
+            if n == "slow" {
+                dying = Some(vm);
+            }
+        }
+        rt.block_on(async {
+            let platform = server(&dir);
+            let of_server = Site::of(&platform).await.unwrap();
+            let copies = of_server.copies.clone();
+            let mut sweeper = Sweeper::new(platform.clone(), of_server);
+            assert!(!swept(&mut sweeper, &copies, Duration::from_secs(3)).await);
+            assert_eq!(copies.left().unwrap(), [id("slow")]);
+            let locks = platform.lock().await.vm_locks.clone();
+            let boot = locks.lock(&id("slow"), Duration::from_secs(1)).await;
+            drop(boot.expect("a boot gets the lock"));
+            drop(dying);
+            assert!(swept(&mut sweeper, &copies, Duration::from_secs(10)).await);
+        });
+    });
+    if ran.is_err() {
+        let mine = format!("-{}", std::process::id());
+        sh(&format!(
+            "for d in $(dmsetup ls | cut -f1 | grep '^{}.*{mine}$'); do dmsetup remove --retry $d; done",
+            prefix()
+        ));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    ran.unwrap();
 }

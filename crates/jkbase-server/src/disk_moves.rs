@@ -17,6 +17,7 @@ use jkbase_orch::pause::{self, Drive, Outcome, Resumed};
 use jkbase_orch::vm::FcProcess;
 use jkbase_substrate::disk_copy::{Copies, CopyDevices, Doubt, has_open};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
 use std::time::Duration;
 
@@ -92,10 +93,10 @@ impl Moved {
     }
 }
 
-/// The mark of the Firecracker `pid`, started at `starttime`, beside its handoff record.
-pub(crate) fn doubt(runtime_dir: &Path, id: &str, pid: u32, starttime: u64) -> Doubt {
-    let path = runtime_dir.join(id).join("disk-write-lost");
-    Doubt::new(path, &format!("{pid} {starttime}"))
+/// The mark of the Firecracker `pid`, started at `starttime`. On a tmpfs, and not in a directory that
+/// systemd empties when the server stops: it is for the next server.
+pub(crate) fn doubt(pid: u32, starttime: u64) -> Doubt {
+    Doubt::new("/run/jkbase-disk-write-lost", &format!("{pid}-{starttime}"))
 }
 
 fn is_of(lock: &VmGuard, d: &CopyDevices) -> Result<()> {
@@ -108,12 +109,13 @@ fn is_of(lock: &VmGuard, d: &CopyDevices) -> Result<()> {
 /// Move the VM from `from`, its loop, to the live device. If there is no error, the frozen device
 /// shows the disk as it was in the pause, and may be read without the lock.
 pub(crate) fn there(lock: &VmGuard, d: &CopyDevices, from: &Path, vm: &Vm<'_>) -> Moved {
-    let mut step = match is_of(lock, d).and_then(|()| Ok(d.there(from, &vm.doubt)?)) {
-        Ok(s) => s,
+    let _going = match may_move() {
+        Ok(g) => g,
         Err(e) => return Moved::not(e),
     };
-    let _going = match may_pause() {
-        Ok(g) => g,
+    let doubt = vm.doubt.clone().stopped_by(&LEAVING);
+    let mut step = match is_of(lock, d).and_then(|()| Ok(d.there(from, &doubt)?)) {
+        Ok(s) => s,
         Err(e) => return Moved::not(e),
     };
     // Before the move: a server that starts after a crash finds the VM on this loop or on the live
@@ -160,12 +162,13 @@ pub(crate) fn there(lock: &VmGuard, d: &CopyDevices, from: &Path, vm: &Vm<'_>) -
 /// Move the VM from the live device on to loop B, which its records name already. Tried again later
 /// if it fails: meanwhile the app runs on where it is. The frozen view must have been dropped.
 pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
-    let step = match is_of(lock, d).and_then(|()| Ok(d.back(&vm.doubt)?)) {
-        Ok(s) => s,
+    let _going = match may_move() {
+        Ok(g) => g,
         Err(e) => return Moved::not(e),
     };
-    let _going = match may_pause() {
-        Ok(g) => g,
+    let doubt = vm.doubt.clone().stopped_by(&LEAVING);
+    let step = match is_of(lock, d).and_then(|()| Ok(d.back(&doubt)?)) {
+        Ok(s) => s,
         Err(e) => return Moved::not(e),
     };
     let paused = pause::paused(vm.api, vm.budget, |p| {
@@ -182,13 +185,18 @@ pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
     }
 }
 
-/// Whether this server is going. A move holds it for reading.
-static GOING: RwLock<bool> = RwLock::new(false);
+/// Held for reading by every move, its push before the pause included: that one leaves a mark if it is
+/// cut off, and then the app has no copies until it boots anew.
+static MOVING: RwLock<()> = RwLock::new(());
+/// This server is about to exit. Ends the pushes that are outside a pause.
+static LEAVING: AtomicBool = AtomicBool::new(false);
+/// For a push to get to its next step, or a pause to its end.
+const LEAVE_WAIT: Duration = Duration::from_secs(3);
 
-/// A planned restart waits for a pause in progress, and lets none begin.
-fn may_pause() -> Result<RwLockReadGuard<'static, bool>> {
-    let going = GOING.read().unwrap_or_else(|e| e.into_inner());
-    if *going {
+/// A planned restart waits for a move in progress, and lets none begin.
+fn may_move() -> Result<RwLockReadGuard<'static, ()>> {
+    let going = MOVING.read().unwrap_or_else(|e| e.into_inner());
+    if LEAVING.load(Ordering::SeqCst) {
         bail!("the server is going down");
     }
     Ok(going)
@@ -197,10 +205,11 @@ fn may_pause() -> Result<RwLockReadGuard<'static, bool>> {
 /// Called when the server is about to exit and leave its VMs running. A pause that hangs is left to the
 /// next server, which resumes the VM.
 pub(crate) async fn no_more_pauses() {
+    LEAVING.store(true, Ordering::SeqCst);
     let last = tokio::task::spawn_blocking(|| {
-        *GOING.write().unwrap_or_else(|e| e.into_inner()) = true;
+        drop(MOVING.write().unwrap_or_else(|e| e.into_inner()));
     });
-    let _ = tokio::time::timeout(2 * pause::BUDGET, last).await;
+    let _ = tokio::time::timeout(LEAVE_WAIT, last).await;
 }
 
 /// A VM going to sleep, whose disk may be in a copy.
@@ -212,12 +221,12 @@ pub(crate) struct Sleeper {
 }
 
 impl Sleeper {
-    pub(crate) fn new(copies: &Copies, id: &str, fc: FcProcess, runtime_dir: &Path) -> Self {
+    pub(crate) fn new(copies: &Copies, id: &str, fc: FcProcess) -> Self {
         Self {
             copies: copies.clone(),
             id: id.to_string(),
             fc,
-            doubt: doubt(runtime_dir, id, fc.pid, fc.starttime),
+            doubt: doubt(fc.pid, fc.starttime),
         }
     }
 

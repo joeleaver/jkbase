@@ -1,5 +1,5 @@
 //! On-box: the moves on real loops and dm devices, under a writer that never stops. Small files in
-//! /var/tmp, everything named `jkdm-…` and removed also when a test fails.
+//! /var/tmp, everything named `jkdm-…` or as JKDM_PREFIX says, and removed also when a test fails.
 //!
 //!   cargo test -p jkbase-server --no-run
 //!   sudo env JKB_DATA=/abs/.firecracker JKB_FC_RELEASE=/abs/.firecracker/release-v1.15.1-x86_64 \
@@ -20,6 +20,12 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Instant;
 
+/// What every name here starts with, so that two runs at once don't meet.
+pub(crate) fn prefix() -> &'static str {
+    static P: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::env::var("JKDM_PREFIX").unwrap_or_else(|_| "jkdm-".into()))
+}
+
 /// A directory with an image; its devices and loops go with it.
 pub(crate) struct Scratch {
     pub dir: PathBuf,
@@ -30,13 +36,13 @@ pub(crate) struct Scratch {
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let id = format!("jkdm-{tag}-{}", std::process::id());
+        let id = format!("{}{tag}-{}", prefix(), std::process::id());
         let dir = PathBuf::from("/var/tmp").join(&id);
         std::fs::create_dir(&dir).unwrap();
         Self {
             img: dir.join(format!("{id}.img")),
             place: Place {
-                prefix: "jkdm-",
+                prefix: prefix(),
                 ..Place::new(dir.join("areas"))
             },
             dir,

@@ -31,6 +31,7 @@ mod disk_io_priority;
 #[allow(dead_code)]
 mod disk_moves;
 mod disk_recovery;
+mod disk_sweep;
 mod dns_forwarder;
 mod egress;
 mod egress_peers;
@@ -400,7 +401,7 @@ async fn async_main() -> Result<()> {
     // A server killed during a disk copy leaves its VM paused or on the copy's device: first of all.
     disk_recovery::settle(&platform).await;
     adopt_or_reap_runtime_vms(&platform, &routing_table, &domain_map).await;
-    disk_recovery::sweep(&platform).await;
+    tokio::spawn(disk_sweep::run(platform.clone()));
     // Adoption is complete — clear the upgrade flag so a later operator `stop`/`restart` without a
     // fresh flag drains/hibernates normally (and a crashed deploy's stale flag never lingers).
     let _ = std::fs::remove_file(upgrade_flag_path(&data_dir));

@@ -135,7 +135,7 @@ pub(crate) async fn hibernate_project(
     // (Pause itself is sub-second). Any timeout or error -> clean force-stop.
     let copies = platform.lock().await.data_disk.copies().cloned();
     let sleeper = match (fc.process(), &copies) {
-        (Some(fc), Some(copies)) => Some(Sleeper::new(copies, project_id, fc, &run_dir)),
+        (Some(fc), Some(copies)) => Some(Sleeper::new(copies, project_id, fc)),
         _ => None,
     };
     let disk = async {

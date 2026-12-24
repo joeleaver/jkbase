@@ -26,7 +26,7 @@ const PHASES: [Phase; 5] = [
     Phase::OnLoop,
 ];
 
-fn token() -> FenceToken {
+pub(super) fn token() -> FenceToken {
     FenceToken {
         scope: "jkdm".into(),
         epoch: 1,
@@ -50,7 +50,7 @@ fn asleep(lab: &mut Lab, copies: &Copies, phase: Phase) -> Option<File> {
         copies.pretend_preparing(&lab.id, c);
         return Some(held);
     }
-    copies.prepare(&lab.place, &lab.id, &lab.img).unwrap();
+    let _ = copies.prepare(&lab.id).unwrap();
     if phase == Phase::Prepared {
         return None;
     }
@@ -66,7 +66,7 @@ fn asleep(lab: &mut Lab, copies: &Copies, phase: Phase) -> Option<File> {
 }
 
 /// Nothing is left of the copy, once the kernel and udev have let go.
-fn all_gone(lab: &Lab, what: &str) {
+pub(super) fn all_gone(lab: &Lab, what: &str) {
     let until = Instant::now() + CLOSE_WAIT;
     loop {
         let loops = match lab.img.exists() {
@@ -88,7 +88,7 @@ fn all_gone(lab: &Lab, what: &str) {
 async fn a_boot_waits_for_no_copy_and_writes_past_none() {
     for phase in PHASES {
         let mut lab = Lab::new("boot");
-        let disks = LocalLoop::open(&lab.dir).unwrap();
+        let disks = LocalLoop::open_with(&lab.dir, lab.place.clone()).unwrap();
         let copies = disks.copies().unwrap().clone();
         let held = asleep(&mut lab, &copies, phase);
         copies.take_lease(&lab.id);
@@ -133,7 +133,7 @@ async fn growing_and_destroying_a_disk_end_its_copy() {
         for destroy in [false, true] {
             let what = format!("{phase:?}, destroy {destroy}");
             let mut lab = Lab::new("end");
-            let disks = LocalLoop::open(&lab.dir).unwrap();
+            let disks = LocalLoop::open_with(&lab.dir, lab.place.clone()).unwrap();
             let copies = disks.copies().unwrap().clone();
             let held = asleep(&mut lab, &copies, phase);
             let reader = (phase == Phase::Reading)

@@ -14,7 +14,7 @@
 //! jkbase-server by the systemd cgroup, so "owner dead ⇒ writer dead" holds; the
 //! restore-path-fence card refines this to track the Firecracker PID directly.
 
-use crate::disk_copy::Copies;
+use crate::disk_copy::{Copies, Place};
 use crate::loops::{Loops, Pin};
 use crate::{
     Backend, BlockDevice, Caps, DataDiskProvider, Ensured, FenceToken, Result, SubstrateError,
@@ -129,15 +129,22 @@ async fn run(cmd: &str, args: &[&str]) -> Result<String> {
 }
 
 impl LocalLoop {
-    /// Open (creating if absent) a data-disk provider rooted at `dir`.
+    /// Open (creating if absent) a data-disk provider rooted at `dir`. The areas of its disks' copies
+    /// are beside it.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        let areas = dir.as_ref().with_file_name("disk-areas");
+        Self::open_with(dir, Place::new(areas))
+    }
+
+    /// As [`open`](Self::open), its copies made at `place`.
+    pub fn open_with(dir: impl AsRef<Path>, place: Place) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
         Ok(Self {
+            copies: Copies::new(place, dir.clone()),
             dir,
             loops: Loops::new(),
             pins: Mutex::default(),
-            copies: Copies::default(),
         })
     }
 

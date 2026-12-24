@@ -60,7 +60,7 @@ impl CopyDevices {
             return err(format!("{dev} has another size"));
         }
         let live = File::open(&self.node)?;
-        doubt.push(&a)?;
+        doubt.push_ahead(&a)?;
         empty(&live, EMPTY_WAIT)?;
         Ok(There {
             d: self,
@@ -85,7 +85,7 @@ impl CopyDevices {
         }
         self.alone()?;
         let live = File::open(&self.node)?;
-        doubt.push(&live)?;
+        doubt.push_ahead(&live)?;
         empty(&self.b.held, EMPTY_WAIT)?;
         Ok(Back {
             d: self,
@@ -101,7 +101,7 @@ impl CopyDevices {
     pub fn asleep<'a>(&'a self, doubt: &'a Doubt) -> Result<Back<'a>> {
         self.check_live()?;
         let live = File::open(&self.node)?;
-        doubt.push(&live)?;
+        doubt.push_ahead(&live)?;
         empty(&self.b.held, EMPTY_WAIT)?;
         Ok(Back {
             d: self,
