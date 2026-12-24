@@ -165,6 +165,7 @@ pub fn oom_failure(mem_size_mib: u32, kills: u64, log: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jkbase_control::store::BUILD_TIMEOUT_SECS_DEFAULT;
 
     #[test]
     fn no_override_is_the_host_default_exactly() {
@@ -207,13 +208,17 @@ mod tests {
 
     #[test]
     fn timeout_is_the_host_default_or_the_bounded_override() {
-        let d = Duration::from_secs(900);
+        let d = Duration::from_secs(u64::from(BUILD_TIMEOUT_SECS_DEFAULT));
+        assert_eq!(d, Duration::from_secs(1800));
         assert_eq!(timeout_for(d, None), d);
         assert_eq!(timeout_for(d, Some(2700)), Duration::from_secs(2700));
         assert_eq!(timeout_for(d, Some(3600)), Duration::from_secs(3600));
         // Out-of-range stored values (the API refuses them) are clamped, never trusted.
         assert_eq!(timeout_for(d, Some(86_400)), Duration::from_secs(3600));
-        assert_eq!(timeout_for(d, Some(10)), Duration::from_secs(900));
+        assert_eq!(timeout_for(d, Some(10)), d);
+        // A grant from when the default was 900 s never leaves a project with less than it.
+        assert_eq!(timeout_for(d, Some(900)), d);
+        assert_eq!(timeout_for(d, Some(1200)), d);
     }
 
     #[test]
@@ -234,13 +239,13 @@ mod tests {
         let d = BuildVmDefaults {
             mem_size_mib: 4096,
             cgroup_mem_max_bytes: 4608 * MIB,
-            timeout: Duration::from_secs(900),
+            timeout: Duration::from_secs(1800),
             vcpu_count: 4,
             cgroup_cpu_max: "400000 100000",
         };
         let host = ProjectBuildVm {
             size: size_for(4096, 4608 * MIB, None),
-            timeout: Duration::from_secs(900),
+            timeout: Duration::from_secs(1800),
             vcpu_count: 4,
             cgroup_cpu_max: "400000 100000".into(),
         };
@@ -275,7 +280,7 @@ mod tests {
     #[test]
     fn budget_wait_covers_two_of_the_longest_build() {
         assert_eq!(budget_max_wait(), Duration::from_secs(7200));
-        assert!(budget_max_wait() >= 2 * timeout_for(Duration::from_secs(900), Some(u32::MAX)));
+        assert!(budget_max_wait() >= 2 * timeout_for(Duration::from_secs(1800), Some(u32::MAX)));
     }
 
     #[test]

@@ -155,7 +155,8 @@ pub(crate) fn prepare_build_deps(
     // every build at runtime, so it is refused here instead.
     const BUILD_VM_MEM_MIB: u32 = 4096;
     const BUILD_VM_CGROUP_MEM_BYTES: u64 = 4608 * 1024 * 1024;
-    const BUILD_VM_TIMEOUT: Duration = Duration::from_secs(900);
+    const BUILD_VM_TIMEOUT: Duration =
+        Duration::from_secs(jkbase_control::store::BUILD_TIMEOUT_SECS_DEFAULT as u64);
     let default_build_vm =
         build_sizing::size_for(BUILD_VM_MEM_MIB, BUILD_VM_CGROUP_MEM_BYTES, None);
     if args.build_mem_budget_mib < default_build_vm.reserve_mib() {
