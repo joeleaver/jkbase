@@ -111,7 +111,9 @@ pub(crate) async fn wake_project_inner(
         Some(a) => a,
         None => {
             // No allocation — need full cold boot via handle_deploy (which drives its own
-            // lifecycle), for a VM that one boots; drop our Waking driver state and disarm the guard so it no-ops.
+            // lifecycle); drop our Waking driver state and disarm the guard so it no-ops. It boots
+            // from the id's own deployment tree, which only an app VM has: for a DB VM it fails,
+            // and the project's next deploy boots it.
             anyhow::ensure!(
                 vm_identity::booted_by_deploy(vm_role),
                 "{project_id} has no allocation, and no deploy boots it"

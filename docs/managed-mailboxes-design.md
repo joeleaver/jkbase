@@ -64,7 +64,7 @@ Behaviour that shaped the design, all [M] unless marked:
 
 ### 3.1 The role
 
-`VmRole` (`jkbase-server/src/vm_identity.rs:32`) gains `Mail`, suffix `.mail`. Today
+`VmRole` (`jkbase-common/src/vm_role.rs`) gains `Mail`, suffix `.mail`. Today
 `split_vm_id` takes any id not ending in `.db` for an app VM, so **the first PR makes every match on
 the role exhaustive, with no behaviour change**, and only then adds the variant. The compiler then
 lists the places to decide. The ones where copying `.db` would be wrong:

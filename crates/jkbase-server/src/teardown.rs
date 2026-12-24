@@ -529,6 +529,7 @@ mod tests {
         let other = "tdshop-db".to_string();
         let images = dir.path().join("content-images");
         std::fs::create_dir_all(&images).unwrap();
+        let disks = dir.path().join("data-disks");
         for (n, id) in ours.iter().chain([&other]).enumerate() {
             let alloc = VmAllocation {
                 project_id: id.clone(),
@@ -541,6 +542,7 @@ mod tests {
             };
             store.save_vm_allocation(&alloc).unwrap();
             std::fs::write(images.join(format!("{id}.ext4")), b"x").unwrap();
+            std::fs::write(disks.join(format!("{id}.img")), b"x").unwrap();
             plat.vm_states.insert(id.clone(), VmLifecycle::Hibernated);
         }
         let platform = Arc::new(Mutex::new(plat));
@@ -553,6 +555,8 @@ mod tests {
             assert_eq!(alloc.is_some(), left, "{id}: allocation");
             let image = images.join(format!("{id}.ext4"));
             assert_eq!(image.exists(), left, "{id}: metadata image");
+            let disk = disks.join(format!("{id}.img"));
+            assert_eq!(disk.exists(), left, "{id}: data disk");
             assert_eq!(plat.vm_states.contains_key(id), left, "{id}: state");
         }
     }
