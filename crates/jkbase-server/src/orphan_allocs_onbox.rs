@@ -67,6 +67,7 @@ fn platform(env: &Env, store: Store) -> Arc<Mutex<PlatformState>> {
         vm_incarnations: Incarnations::default(),
         db_boots: HashMap::new(),
         sleeps: Default::default(),
+        deploying: Default::default(),
         vm_rootfs_hashes: HashMap::new(),
         wake_failures: HashMap::new(),
         store,

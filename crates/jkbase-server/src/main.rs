@@ -2,6 +2,7 @@ mod adoption;
 mod agent_client;
 mod agent_watchdog;
 mod auth_service;
+mod bandwidth_cap;
 mod boot;
 mod boot_reconcile;
 mod build_ca;
@@ -278,6 +279,7 @@ async fn async_main() -> Result<()> {
         wake_failures: HashMap::new(),
         db_boots: HashMap::new(),
         sleeps: Default::default(),
+        deploying: Default::default(),
         store: store.clone(),
         firecracker_bin: args
             .fc_dir

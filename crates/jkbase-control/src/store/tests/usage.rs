@@ -79,3 +79,38 @@ fn usage_accumulates_and_sums_month_to_date() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+/// A project's month is the sum over its VMs' rows, but for storage (the app row has every disk);
+/// a project whose id begins or ends like one of the rows isn't in it.
+#[test]
+fn a_projects_month_adds_up_its_vms() {
+    let (store, _p) = tmp_db();
+    let h0 = month_start_epoch(1_700_000_000);
+    for (row, n) in [("p", 1), ("p.db", 2), ("p-db", 100), ("p2", 100), ("o", 100), ("q.db", 100)] {
+        store.add_usage(row, h0, n, 10 * n, 100 * n, 1000 * n, 60).unwrap();
+        store.add_warm_usage(row, h0, n).unwrap();
+    }
+    let mtd = store.project_month_to_date("p", h0).unwrap();
+    assert_eq!((mtd.cpu_jiffies, mtd.rx_bytes, mtd.tx_bytes, mtd.warm_seconds), (3, 30, 300, 3));
+    assert_eq!(mtd.bandwidth_bytes(), 330);
+    assert_eq!(mtd.storage_bytes, 1000);
+    assert_eq!(store.sum_month_to_date("p", h0).unwrap().rx_bytes, 10, "one row");
+}
+
+#[test]
+fn mail_bytes_count_against_the_bandwidth_cap() {
+    let mtd = MonthToDate {
+        rx_bytes: 10,
+        tx_bytes: 20,
+        mail_bytes: 5,
+        mail_sent: 99,
+        ..Default::default()
+    };
+    assert_eq!(mtd.bandwidth_bytes(), 35, "messages sent are not bytes");
+    let huge = MonthToDate {
+        rx_bytes: u64::MAX,
+        mail_bytes: 1,
+        ..Default::default()
+    };
+    assert_eq!(huge.bandwidth_bytes(), u64::MAX);
+}

@@ -143,7 +143,7 @@ impl Store {
                 "From, Sender and the envelope sender must be the same address",
             ));
         };
-        let verified = Self::sendable_domains_in(&txn, project_id, &provisioned)?;
+        let verified = Self::sendable_domains_in(&txn, project_id, Stream::Personal, &provisioned)?;
         let mailbox = match policy::sending_domain(&from, &verified, mail_suffix) {
             Some(_) => Self::mailbox_sender_in(&txn, project_id, &from, &verified)?,
             None => None,

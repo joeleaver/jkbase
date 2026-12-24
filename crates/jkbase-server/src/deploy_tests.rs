@@ -43,6 +43,27 @@ async fn deploy(dir: &std::path::Path, plat: Arc<Mutex<PlatformState>>) -> anyho
     e
 }
 
+/// A deploy is marked as such from before it touches a VM, and no longer once it ends, even when it
+/// is dropped midway.
+#[tokio::test]
+async fn a_deploy_is_marked_until_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plat, _live) = setup(dir.path());
+    let deploying = plat.lock().await.deploying.clone();
+    // The deploy waits this wake out.
+    let waking = VmLifecycle::Waking;
+    plat.lock().await.vm_states.insert("p1".into(), waking);
+    {
+        let running = deploy(dir.path(), plat);
+        tokio::pin!(running);
+        let waited = tokio::time::timeout(Duration::from_millis(50), &mut running).await;
+        assert!(waited.is_err(), "still waiting");
+        assert!(deploying.contains("p1"));
+        assert!(!deploying.contains("p2"));
+    }
+    assert!(!deploying.contains("p1"));
+}
+
 fn accepts(dir: &std::path::Path, who: &str) -> bool {
     crate::mail_inbound_host::read_committed_inbound(dir, "p1").is_some_and(|c| c.accepts(who))
 }

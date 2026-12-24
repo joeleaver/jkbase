@@ -298,7 +298,7 @@ impl Store {
             Ok(p) => p,
             Err(refusal) => return Ok(refusal),
         };
-        let verified = Self::sendable_domains_in(&txn, project_id, &provisioned)?;
+        let verified = Self::sendable_domains_in(&txn, project_id, req.stream, &provisioned)?;
         let aligned = |addr: &str| {
             policy::outbound_address(addr)
                 .filter(|a| policy::sending_domain(a, &verified, ctx.mail_suffix).is_some())
@@ -538,11 +538,14 @@ impl Store {
         Ok(Ok(quota))
     }
 
-    /// The mail domains `project_id` may send from now: verified, still bound, and registered
-    /// with the provider (in `provisioned`).
+    /// The mail domains `project_id` may send from on `stream` now: verified, still bound, and
+    /// registered with the provider (in `provisioned`). The platform's own only as a person
+    /// ([`Stream::Personal`]): an app that could use it could write as any customer's
+    /// `<name>.<platform>` too, since an app's sender may be below its mail domain.
     pub(super) fn sendable_domains_in(
         txn: &redb::WriteTransaction,
         project_id: &str,
+        stream: Stream,
         provisioned: &MailProvisioned,
     ) -> Result<Vec<String>> {
         let index = txn.open_table(MAIL_DOMAINS_BY_PROJECT)?;
@@ -561,7 +564,10 @@ impl Store {
             let md: MailDomain = decode(row.value())?;
             if md.project_id == project_id
                 && md.status == MailDomainStatus::Verified
-                && binding_valid_in(&domains, &projects, &md)?
+                && match stream {
+                    Stream::Personal => binding_valid_in(&domains, &projects, &md)?,
+                    _ => app_bound_in(&domains, &projects, &md)?,
+                }
                 && provisioned
                     .identities
                     .get(&md.domain)

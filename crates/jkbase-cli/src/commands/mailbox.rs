@@ -23,6 +23,26 @@ impl At {
     }
 }
 
+/// The operator's token, sent along only when asked: it lets a mailbox have the names on the
+/// platform's own domain that only an operator gives (postmaster, admin, …).
+#[derive(Args)]
+pub struct AsOperator {
+    /// Act as the platform's operator too, to give an official name on its own domain
+    #[arg(long, requires = "admin_token")]
+    as_operator: bool,
+    #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
+    admin_token: Option<String>,
+}
+
+impl AsOperator {
+    fn on(self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self.admin_token {
+            Some(t) if self.as_operator => req.header("X-Admin-Token", t),
+            _ => req,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum MailboxesCommand {
     /// Give this project mailboxes (an operator approves its mail first: jkbase mail approval)
@@ -51,6 +71,8 @@ pub enum MailboxCommand {
         #[arg(long, value_parser = parse_size)]
         quota: Option<u64>,
         #[command(flatten)]
+        operator: AsOperator,
+        #[command(flatten)]
         at: At,
     },
     /// Change a mailbox's quota or aliases. Adding postmaster@ or abuse@ moves it here.
@@ -62,6 +84,8 @@ pub enum MailboxCommand {
         add_alias: Vec<String>,
         #[arg(long, value_name = "ADDRESS")]
         remove_alias: Vec<String>,
+        #[command(flatten)]
+        operator: AsOperator,
         #[command(flatten)]
         at: At,
     },
@@ -114,6 +138,30 @@ pub enum MailAdminCommand {
         project: String,
         #[arg(long)]
         mailboxes: usize,
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: String,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// Which project has mail on the platform's own domain, and its DNS records
+    PlatformDomain {
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: String,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// Give one project mail on the platform's own domain: it can then write as the platform.
+    /// Install the start check on the server first (docs/start-check.md)
+    GrantPlatformDomain {
+        project: String,
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: String,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// Take the platform's own domain back from a project; its signing keys are destroyed
+    WithdrawPlatformDomain {
+        project: String,
         #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
         admin_token: String,
         #[arg(long, default_value = "https://api.jkbase.app")]
@@ -216,20 +264,27 @@ pub(super) async fn run_mailbox(cmd: MailboxCommand) -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        MailboxCommand::Add { address, quota, at } => client
-            .post(at.url("mailboxes")?)
+        MailboxCommand::Add {
+            address,
+            quota,
+            operator,
+            at,
+        } => operator
+            .on(client.post(at.url("mailboxes")?))
             .json(&json!({ "address": address.trim(), "quota_bytes": quota })),
         MailboxCommand::Set {
             address,
             quota,
             add_alias,
             remove_alias,
+            operator,
             at,
         } => {
             if quota.is_none() && add_alias.is_empty() && remove_alias.is_empty() {
                 anyhow::bail!("nothing to change: give --quota, --add-alias or --remove-alias");
             }
-            client.patch(one(at, &address, "")?).json(&json!({
+            let req = client.patch(one(at, &address, "")?);
+            operator.on(req).json(&json!({
                 "quota_bytes": quota,
                 "add_aliases": add_alias,
                 "remove_aliases": remove_alias,
@@ -261,6 +316,13 @@ fn print_admin(p: &Value) {
     );
 }
 
+const PLATFORM_DOMAIN: &str = "/admin/mail/platform-domain";
+
+fn print_platform_domain(v: &Value) {
+    println!("Held by {} (owner {})", text(v, "project_id"), text(v, "tenant_id"));
+    super::mail::print_domain(v);
+}
+
 pub(super) async fn run_mail_admin(cmd: MailAdminCommand) -> anyhow::Result<()> {
     match cmd {
         MailAdminCommand::Planes { admin_token, api } => {
@@ -281,6 +343,35 @@ pub(super) async fn run_mail_admin(cmd: MailAdminCommand) -> anyhow::Result<()> 
             let path = format!("/admin/mail/planes/{}/limits", project_segment(&project)?);
             let body = json!({ "max_mailboxes": mailboxes });
             print_admin(&admin_post(&api, &path, &admin_token, body).await?);
+        }
+        MailAdminCommand::PlatformDomain { admin_token, api } => {
+            let req = auth_client()?.get(format!("{api}{PLATFORM_DOMAIN}"));
+            let resp = req.header("X-Admin-Token", admin_token).send().await?;
+            print_platform_domain(&api_json(resp).await?);
+        }
+        MailAdminCommand::GrantPlatformDomain {
+            project,
+            admin_token,
+            api,
+        } => {
+            let body = json!({ "project": project_segment(&project)? });
+            let v = admin_post(&api, PLATFORM_DOMAIN, &admin_token, body).await?;
+            print_platform_domain(&v);
+            let domain = text(&v, "domain");
+            println!("\nAdd the records, then: jkbase mail domain verify {domain} --project {project}");
+        }
+        MailAdminCommand::WithdrawPlatformDomain {
+            project,
+            admin_token,
+            api,
+        } => {
+            let path = format!("{api}{PLATFORM_DOMAIN}/{}", project_segment(&project)?);
+            let req = auth_client()?.delete(path);
+            let resp = req.header("X-Admin-Token", admin_token).send().await?;
+            if !resp.status().is_success() {
+                api_json::<Value>(resp).await?;
+            }
+            println!("'{project}' no longer has the platform's domain. Delete its DNS records now.");
         }
     }
     Ok(())
@@ -318,5 +409,19 @@ mod tests {
             mailbox_lines(&m),
             "jo@x.example  [active, pending]  0 B of 2.00 GiB\n  also abuse@x.example"
         );
+    }
+
+    /// The operator's token goes along only when asked, though it may be in the environment.
+    #[test]
+    fn the_operators_token_is_sent_only_when_asked() {
+        let sent = |as_operator| {
+            let op = AsOperator {
+                as_operator,
+                admin_token: Some("adm".into()),
+            };
+            let req = op.on(reqwest::Client::new().get("http://localhost/"));
+            req.build().unwrap().headers().contains_key("X-Admin-Token")
+        };
+        assert!(sent(true) && !sent(false));
     }
 }

@@ -1,0 +1,423 @@
+//! The monthly bandwidth cap. It is held against the traffic of ALL of a project's VMs
+//! ([`Store::project_month_to_date`], the figure the usage page shows too), and a project over it
+//! has all of them put to sleep: nothing it runs may go on moving bytes. It stays blocked (the wake
+//! gate reads the block) until the month turns or its cap is raised above what it used.
+
+use crate::hibernate::{Why, hibernate_project};
+use crate::log_shipper::LogShipper;
+use crate::platform::{PlatformState, VmLifecycle};
+use crate::vm_identity::{VmRole, vm_id};
+use futures_util::StreamExt;
+use jkbase_control::store::{QuotaStatus, Store, month_start_epoch};
+use jkbase_proxy::db_relay::DbRelayRegistry;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+/// How many projects are put to sleep at a time: each writes its VMs' memory to disk.
+const ASLEEP_AT_ONCE: usize = 4;
+
+/// Set or clear the block of every project, and put to sleep whatever a blocked one still runs.
+pub(crate) async fn enforce_bandwidth_caps(
+    platform: &Arc<Mutex<PlatformState>>,
+    routing: &jkbase_proxy::RoutingTable,
+    shipper: &Arc<LogShipper>,
+    db_relays: Option<&Arc<DbRelayRegistry>>,
+    store: &Store,
+    projects: &[String],
+    now: u64,
+) {
+    let mut over = Vec::new();
+    for id in projects {
+        match update_block(store, id, now) {
+            // Every tick, not only when the block begins: a VM may have been waking then.
+            Ok(true) => over.push(id),
+            Ok(false) => {}
+            // Unknown usage neither blocks a project nor lifts its block.
+            Err(e) => {
+                tracing::error!(project = %id, error = %e, "bandwidth cap: not checked this tick")
+            }
+        }
+    }
+    // Every block is written by now, and a few sleep at a time: a slow one holds up nobody's block.
+    futures_util::stream::iter(over)
+        .for_each_concurrent(ASLEEP_AT_ONCE, |id| {
+            put_to_sleep(id, platform, routing, shipper, db_relays)
+        })
+        .await;
+}
+
+/// Bring `id`'s block in line with its usage this month; whether it is blocked now.
+fn update_block(store: &Store, id: &str, now: u64) -> anyhow::Result<bool> {
+    let month_start = month_start_epoch(now);
+    let cap = store.get_quota(id)?.bandwidth_bytes_per_month;
+    let used = store
+        .project_month_to_date(id, month_start)?
+        .bandwidth_bytes();
+    let blocked = store.get_quota_status(id)?;
+    let blocked = blocked.filter(|s| s.bandwidth_blocked);
+
+    if used > cap {
+        if blocked.is_none_or(|s| s.blocked_month != month_start) {
+            store.save_quota_status(&QuotaStatus {
+                project_id: id.to_string(),
+                bandwidth_blocked: true,
+                blocked_reason: Some("monthly bandwidth cap exceeded".to_string()),
+                blocked_at: now,
+                blocked_month: month_start,
+            })?;
+            tracing::warn!(project = %id, used, cap, "bandwidth cap exceeded; blocking wake");
+        }
+        return Ok(true);
+    }
+    if blocked.is_some() {
+        store.save_quota_status(&QuotaStatus {
+            project_id: id.to_string(),
+            bandwidth_blocked: false,
+            blocked_reason: None,
+            blocked_at: 0,
+            blocked_month: month_start,
+        })?;
+        tracing::info!(project = %id, "bandwidth block cleared");
+    }
+    Ok(false)
+}
+
+/// Hibernate every VM of `project` that is up, whatever holds it awake. The caller has written the
+/// block, so nothing that is put to sleep, or cut off, here can wake one again.
+///
+/// The app goes first ([`VmRole::ALL`]'s order), while what it writes to still runs: whatever it
+/// was told is written, is. Then the database connections are ended, so that their clients see them
+/// close, rather than hang on a VM that no longer answers.
+///
+/// A project being deployed is left for a later tick: its new VM is `Running` before it answers, so
+/// a hibernate would take it for a wedged one, and fail the deploy or cross its route registration.
+async fn put_to_sleep(
+    project: &str,
+    platform: &Arc<Mutex<PlatformState>>,
+    routing: &jkbase_proxy::RoutingTable,
+    shipper: &Arc<LogShipper>,
+    db_relays: Option<&Arc<DbRelayRegistry>>,
+) {
+    for role in VmRole::ALL {
+        let id = vm_id(project, *role);
+        let state = {
+            let plat = platform.lock().await;
+            if plat.deploying.contains(project) {
+                return;
+            }
+            plat.vm_states.get(&id).copied()
+        };
+        // One that is falling asleep because it is idle would go on running if somebody wanted it.
+        if matches!(state, Some(VmLifecycle::Running | VmLifecycle::Hibernating)) {
+            tracing::warn!(vm = %id, "over its project's bandwidth cap; hibernating");
+            let (platform, routing) = (platform.clone(), routing.clone());
+            // A live connection doesn't keep it awake.
+            let slept = hibernate_project(&id, platform, routing, shipper.clone(), Why::MustStop);
+            if let Err(e) = slept.await {
+                tracing::error!(vm = %id, error = %e, "failed to hibernate over-quota VM");
+            }
+        }
+        match (role, db_relays) {
+            (VmRole::App, Some(relays)) => {
+                relays.cancel_project(project);
+            }
+            (VmRole::App, None) | (VmRole::Db, _) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adoption::proc_starttime;
+    use crate::wake::wake_project;
+    use jkbase_control::logstore::LogStore;
+    use jkbase_control::store::{Project, ProjectState};
+    use jkbase_orch::vm::VmInstance;
+    use jkbase_proxy::WakeError;
+
+    const NOW: u64 = 1_800_000_000;
+    const NEXT_MONTH: u64 = NOW + 32 * 86400;
+
+    /// A host whose Firecrackers are `sleep`s without an agent, which a hibernate force-stops.
+    struct Host {
+        dir: tempfile::TempDir,
+        platform: Arc<Mutex<PlatformState>>,
+        routing: jkbase_proxy::RoutingTable,
+        shipper: Arc<LogShipper>,
+        relays: Arc<DbRelayRegistry>,
+        store: Store,
+        projects: Vec<String>,
+    }
+
+    impl Host {
+        fn new(projects: &[&str]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&dir.path().join("control.redb")).unwrap();
+            for id in projects {
+                store
+                    .create_project(&Project {
+                        id: id.to_string(),
+                        name: id.to_string(),
+                        tenant_id: None,
+                        current_version: Some(1),
+                        state: ProjectState::Active,
+                        vm_ip: None,
+                        domains: vec![],
+                        generation: None,
+                        offsite_backup: false,
+                    })
+                    .unwrap();
+            }
+            let logs = dir.path().join("logs");
+            Host {
+                platform: Arc::new(Mutex::new(PlatformState::for_test(
+                    dir.path(),
+                    store.clone(),
+                ))),
+                routing: Default::default(),
+                shipper: LogShipper::new(LogStore::new(logs.clone()), logs.join(".cursors.json")),
+                relays: DbRelayRegistry::new(),
+                projects: projects.iter().map(|p| p.to_string()).collect(),
+                store,
+                dir,
+            }
+        }
+
+        async fn run(&self, vm: &str) -> u32 {
+            self.run_until(vm, || {}).await
+        }
+
+        /// A running VM; `at_death` is called once its process is gone. Its pid.
+        async fn run_until(&self, vm: &str, at_death: impl FnOnce() + Send + 'static) -> u32 {
+            let mut child = std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let started = proc_starttime(pid).unwrap();
+            // Reaped as soon as it is killed, as a Firecracker is.
+            std::thread::spawn(move || {
+                child.wait().unwrap();
+                at_death();
+            });
+            let run = self.dir.path().join("run");
+            let mut plat = self.platform.lock().await;
+            let handle = VmInstance::adopt(vm, &run, pid, started, None);
+            plat.vms.insert(vm.into(), handle);
+            plat.vm_states.insert(vm.into(), VmLifecycle::Running);
+            plat.vm_incarnations.commit(vm);
+            pid
+        }
+
+        fn cap(&self, id: &str, bytes: u64) {
+            let mut limits = self.store.get_quota(id).unwrap();
+            limits.bandwidth_bytes_per_month = bytes;
+            self.store.set_quota(id, &limits).unwrap();
+        }
+
+        /// `bytes` in and as many out, on one usage row.
+        fn moved(&self, row: &str, bytes: u64) {
+            let hour = NOW / 3600 * 3600;
+            self.store
+                .add_usage(row, hour, 0, bytes, bytes, 0, 60)
+                .unwrap();
+        }
+
+        async fn tick(&self, now: u64) {
+            enforce_bandwidth_caps(
+                &self.platform,
+                &self.routing,
+                &self.shipper,
+                Some(&self.relays),
+                &self.store,
+                &self.projects,
+                now,
+            )
+            .await;
+        }
+
+        fn blocked(&self, id: &str) -> bool {
+            let status = self.store.get_quota_status(id).unwrap();
+            status.is_some_and(|s| s.bandwidth_blocked)
+        }
+
+        async fn runs(&self, vm: &str) -> bool {
+            let plat = self.platform.lock().await;
+            plat.vm_states.get(vm) == Some(&VmLifecycle::Running)
+        }
+
+        async fn wake(&self, vm: &str) -> Result<String, WakeError> {
+            let (platform, routing) = (self.platform.clone(), self.routing.clone());
+            wake_project(
+                vm,
+                platform,
+                routing,
+                Default::default(),
+                self.shipper.clone(),
+            )
+            .await
+        }
+    }
+
+    fn vms_of(project: &str) -> Vec<String> {
+        VmRole::ALL.iter().map(|r| vm_id(project, *r)).collect()
+    }
+
+    /// The bytes of every VM count, none of them alone being over; then every VM sleeps and none
+    /// wakes. A project that only looks like it, and one at its cap exactly, run on.
+    #[tokio::test]
+    async fn the_traffic_of_all_vms_counts_and_all_of_them_sleep() {
+        let h = Host::new(&["bwshop", "bwshop-db", "bwfull"]);
+        for id in ["bwshop", "bwshop-db", "bwfull"] {
+            for vm in vms_of(id) {
+                h.run(&vm).await;
+            }
+        }
+        let vms = vms_of("bwshop");
+        for vm in &vms {
+            h.moved(vm, 50);
+        }
+        let all = 100 * vms.len() as u64;
+        h.cap("bwshop", all - 1);
+        h.moved("bwfull", 50);
+        h.cap("bwfull", 100);
+
+        h.tick(NOW).await;
+        assert!(h.blocked("bwshop"));
+        for vm in &vms {
+            assert!(!h.runs(vm).await, "{vm} sleeps");
+            let woke = h.wake(vm).await;
+            assert!(matches!(woke, Err(WakeError::OverQuota(_))), "{vm}");
+        }
+        for id in ["bwshop-db", "bwfull"] {
+            assert!(!h.blocked(id), "{id}");
+            for vm in vms_of(id) {
+                assert!(h.runs(&vm).await, "{vm} runs on");
+            }
+        }
+    }
+
+    /// It would get up again for its next visitor.
+    #[tokio::test]
+    async fn a_vm_falling_asleep_must_stop_too() {
+        let h = Host::new(&["bwdozing"]);
+        h.moved("bwdozing", 50);
+        h.cap("bwdozing", 10);
+        let calls = {
+            let mut plat = h.platform.lock().await;
+            plat.vm_states
+                .insert("bwdozing".into(), VmLifecycle::Hibernating);
+            plat.sleeps.begin("bwdozing").unwrap()
+        };
+        h.tick(NOW).await;
+        h.platform.lock().await.sleeps.call_off("bwdozing");
+        let wanted = tokio::time::timeout(std::time::Duration::ZERO, calls.wanted()).await;
+        assert!(wanted.is_err(), "nobody can call it off now");
+    }
+
+    /// An open connection to the database keeps neither VM awake. The app goes first, then the
+    /// connection is ended, then the database goes; another project's connection stays.
+    #[tokio::test]
+    async fn an_open_database_connection_is_ended() {
+        let h = Host::new(&["bwrelay", "bwother"]);
+        let relay = |id| h.relays.try_register(id, None, "k", 8, 0, 0).unwrap();
+        let (_held, ended) = relay("bwrelay");
+        let app = h.run("bwrelay").await;
+        let (tell, before_db) = std::sync::mpsc::channel();
+        let cut = ended.clone();
+        h.run_until("bwrelay.db", move || {
+            let app_gone = proc_starttime(app).is_none();
+            tell.send((app_gone, cut.is_cancelled())).unwrap();
+        })
+        .await;
+        let (_other_held, other) = relay("bwother");
+        h.moved("bwrelay.db", 50);
+        h.cap("bwrelay", 99);
+
+        h.tick(NOW).await;
+        for vm in vms_of("bwrelay") {
+            assert!(!h.runs(&vm).await, "{vm} sleeps");
+        }
+        let soon = std::time::Duration::from_secs(10);
+        assert_eq!(before_db.recv_timeout(soon), Ok((true, true)));
+        assert!(!other.is_cancelled());
+    }
+
+    /// One that came up as the block began, or was deployed since, is put to sleep on a later tick.
+    #[tokio::test]
+    async fn a_vm_that_comes_up_while_blocked_sleeps_on_the_next_tick() {
+        let h = Host::new(&["bwlate"]);
+        h.moved("bwlate", 50);
+        h.cap("bwlate", 10);
+        h.tick(NOW).await;
+        assert!(h.blocked("bwlate"));
+        for vm in vms_of("bwlate") {
+            h.run(&vm).await;
+        }
+        h.tick(NOW + 60).await;
+        for vm in vms_of("bwlate") {
+            assert!(!h.runs(&vm).await, "{vm} sleeps");
+        }
+    }
+
+    /// A deploy's VM runs before it answers: it is left alone until the deploy is done.
+    #[tokio::test]
+    async fn a_project_being_deployed_sleeps_once_that_is_done() {
+        let h = Host::new(&["bwdeploy"]);
+        h.moved("bwdeploy", 50);
+        h.cap("bwdeploy", 10);
+        for vm in vms_of("bwdeploy") {
+            h.run(&vm).await;
+        }
+        let deploy = h.platform.lock().await.deploying.begin("bwdeploy");
+        h.tick(NOW).await;
+        assert!(h.blocked("bwdeploy"));
+        for vm in vms_of("bwdeploy") {
+            assert!(h.runs(&vm).await, "{vm} runs on");
+        }
+        drop(deploy);
+        h.tick(NOW + 60).await;
+        for vm in vms_of("bwdeploy") {
+            assert!(!h.runs(&vm).await, "{vm} sleeps");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_raised_cap_or_a_new_month_unblocks() {
+        let h = Host::new(&["bwfree"]);
+        h.moved("bwfree.db", 50);
+        for (freed_by_cap, now) in [(true, NOW), (false, NEXT_MONTH)] {
+            h.cap("bwfree", 99);
+            h.tick(NOW).await;
+            assert!(h.blocked("bwfree"));
+            if freed_by_cap {
+                h.cap("bwfree", 100);
+            }
+            h.tick(now).await;
+            assert!(!h.blocked("bwfree"), "by cap: {freed_by_cap}");
+            for vm in vms_of("bwfree") {
+                h.run(&vm).await;
+            }
+            h.tick(now).await;
+            for vm in vms_of("bwfree") {
+                assert!(h.runs(&vm).await, "{vm} runs on");
+            }
+        }
+    }
+
+    /// Over again already as the month turns: the block goes on, as this month's.
+    #[tokio::test]
+    async fn a_project_over_in_the_new_month_too_stays_blocked() {
+        let h = Host::new(&["bwboth"]);
+        h.moved("bwboth", 50);
+        h.cap("bwboth", 10);
+        h.tick(NOW).await;
+        let hour = NEXT_MONTH / 3600 * 3600;
+        h.store.add_usage("bwboth", hour, 0, 11, 0, 0, 60).unwrap();
+        h.tick(NEXT_MONTH).await;
+        let status = h.store.get_quota_status("bwboth").unwrap().unwrap();
+        assert!(status.bandwidth_blocked);
+        assert_eq!(status.blocked_month, month_start_epoch(NEXT_MONTH));
+    }
+}

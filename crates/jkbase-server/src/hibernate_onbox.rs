@@ -131,6 +131,7 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
         vm_incarnations: Incarnations::default(),
         db_boots: HashMap::new(),
         sleeps: Default::default(),
+        deploying: Default::default(),
         vm_rootfs_hashes: HashMap::new(),
         wake_failures: HashMap::new(),
         store,

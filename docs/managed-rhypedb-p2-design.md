@@ -161,7 +161,8 @@ Introduce `VmKey{project_id, role}` and thread it through, **additively** (App r
 2. **Identity separator** — `{project_id}.db` (recommended; validator-legal, App unchanged) vs a
    `VmKey` struct serialized elsewhere. Rec: the `.db` render + a `VmKey` type in memory.
 3. **Metering rollup** — bill the DB VM as a separate line, or fold into the project's usage? Rec:
-   separate rows (visibility), rolled up in console/CLI display.
+   separate rows (visibility), rolled up in console/CLI display. The monthly bandwidth cap is held
+   against the same rolled-up figure (`Store::project_month_to_date`).
 4. **IP budget** — dedicated consumes a 2nd octet → ~126 dedicated-DB-projects/host (co-located
    projects still 1 octet). Acceptable at current scale; revisit with a /23 or per-host islands if
    dedicated adoption is high. No action for P2 beyond a `log()` when the octet pool crosses a
@@ -292,7 +293,8 @@ reaches it via own-agent→host→DB-VM (host-mediated, F2), splice-gated on the
 8. **metering** (`main.rs:5466`) — DB-VM cpu (`running_pids`) + bw (`allocs`) are captured under the
    `foo.db` key but the per-project roll iterates `list_projects()` (base) → dropped. Add a `.db` roll
    (`add_usage("foo.db",…)`); roll up base+`.db` in the usage GET / console (decision #3). Over-quota
-   enforcement should hibernate BOTH VMs.
+   enforcement hibernates BOTH VMs, the app first, then ends the open database connections
+   (`bandwidth_cap.rs`).
 9. **`cleanup_orphans` `main.rs:2032`** — iterates `list_vm_allocations()` (sees the `foo.db` row);
    make the reachability probe / alloc-reap role-aware so a hibernated DB VM's alloc isn't churned.
 
