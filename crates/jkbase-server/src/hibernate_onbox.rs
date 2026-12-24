@@ -244,33 +244,34 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
         // leaves the same process serving, and its memory whole enough to sleep and wake below.
         let pid_of = |plat: &PlatformState| plat.vms.get(&db_id).and_then(|vm| vm.pid());
         let before = pid_of(&*platform.lock().await);
-        // As the idle loop does first, with the guest running.
+        // As the idle loop does first, with the guest running: its memory read in, and its writes
+        // through the loop device on the disk.
         let reader = platform.lock().await.vms.get(&db_id).and_then(|vm| vm.memory_reader());
-        tokio::task::spawn_blocking(move || reader.expect("a VM").read_in(&AtomicBool::new(false)))
-            .await
-            .unwrap()
-            .map_err(|e| format!("reading the memory in: {e:#}"))?;
-        let hib = tokio::spawn({
+        let reader = reader.expect("a VM");
+        if !holds_loop_device(before.unwrap_or(0)) {
+            return Err("Firecracker has no loop device open: nothing would be flushed".into());
+        }
+        tokio::task::spawn_blocking(move || {
+            let stop = AtomicBool::new(false);
+            reader.read_in(&stop)?;
+            reader.flush_drives(&stop)
+        })
+        .await
+        .unwrap()
+        .map_err(|e| format!("readying it for its sleep: {e:#}"))?;
+        let sleep_idle = || {
             let (platform, routing, shipper) = (platform.clone(), routing.clone(), shipper.clone());
             let db_id = db_id.clone();
-            async move {
+            tokio::spawn(async move {
                 let why = Why::Idle { held: &|_| false };
                 hibernate_project(&db_id, platform, routing, shipper, why).await
-            }
-        });
-        // Called off with the snapshot taken: its copy has begun.
+            })
+        };
         let snapshots = data_dir.join("snapshots").join(&db_id);
-        let began = std::time::Instant::now();
-        while !std::fs::read_dir(&snapshots)
-            .into_iter()
-            .flatten()
-            .any(|d| d.is_ok_and(|d| d.path().join("mem").exists()))
-        {
-            if hib.is_finished() || began.elapsed() > Duration::from_secs(60) {
-                return Err("the idle sleep never began its copy".into());
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        let earlier = with_memory(&snapshots);
+        let hib = sleep_idle();
+        // Called off with the snapshot taken: its copy has begun.
+        copy_begun(&snapshots, &earlier, &hib).await?;
         platform.lock().await.sleeps.call_off(&db_id);
         hib.await.unwrap().map_err(|e| format!("called off: {e:#}"))?;
         {
@@ -352,6 +353,86 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
                 .map_err(|e| format!("re-hibernate: {e:#}"))?;
             }
         }
+
+        // One look at the VM, for what follows.
+        let look = || async {
+            let plat = platform.lock().await;
+            let state = plat.vm_states.get(&db_id).copied();
+            let (pid, snapshot) = (pid_of(&plat), plat.store.get_snapshot_meta(&db_id));
+            let out_of_step = plat.vms.get(&db_id).is_some_and(|vm| vm.out_of_step());
+            let ip = plat.store.get_vm_allocation(&db_id).unwrap().unwrap().ip;
+            drop(plat);
+            let alive = agent_alive(&ip).await;
+            (state, pid, snapshot.unwrap().is_some(), out_of_step, alive)
+        };
+        let wake = || async {
+            let (p, r, d, s) =
+                (platform.clone(), routing.clone(), domain_map.clone(), shipper.clone());
+            wake_project_inner(&db_id, p, r, d, s).await
+        };
+
+        // A vCPU that misses Firecracker's 30 s for a pause: the VM goes on all the same, but isn't
+        // snapshotted again. Its next sleep is a stop, and the visitor after it boots it afresh.
+        let before = look().await.1;
+        let hib = {
+            // Its last step before the pause needs the lock a second time. Queued for it between the
+            // two, we hold it there, until it is done with the agent.
+            let first = platform.lock().await;
+            let hib = sleep_idle();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut second = Box::pin(platform.lock());
+            let queued = tokio::time::timeout(Duration::from_millis(200), &mut second).await;
+            assert!(queued.is_err(), "we hold it");
+            drop(first);
+            let plat = second.await;
+            assert_eq!(plat.vm_states.get(&db_id), Some(&VmLifecycle::Hibernating));
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            hold_vcpu(before.unwrap_or(0), Duration::from_secs(33))?;
+            hib
+        };
+        hib.await.unwrap().map_err(|e| format!("late vCPU: {e:#}"))?;
+        let seen = look().await;
+        eprintln!("[dbrace] late vCPU: {before:?} -> {seen:?} (state, pid, snapshot, out of step, alive)");
+        if seen != (Some(VmLifecycle::Running), before, false, true, true) {
+            return Err("a failed pause must leave the same VM serving".into());
+        }
+        sleep_idle().await.unwrap().map_err(|e| format!("out of step: {e:#}"))?;
+        let seen = look().await;
+        eprintln!("[dbrace] its next sleep: {seen:?}, fcs={} loops={}", fc_count(), loop_count());
+        if seen != (Some(VmLifecycle::Hibernated), None, false, false, false)
+            || (fc_count(), loop_count()) != (0, 0)
+        {
+            return Err("a VM out of step must sleep without a snapshot".into());
+        }
+        wake().await.map_err(|e| format!("wake after a stop: {e:#}"))?;
+
+        // A Firecracker that doesn't answer while somebody waits: the VM is ended after the grace,
+        // its disk let go, and they boot it afresh.
+        let (_, before, ..) = look().await;
+        let fc = before.ok_or("no VM after the wake")? as i32;
+        let earlier = with_memory(&snapshots);
+        let hib = sleep_idle();
+        copy_begun(&snapshots, &earlier, &hib).await?;
+        // SAFETY: a signal to our own Firecracker, which `platform` holds unreaped.
+        unsafe { libc::kill(fc, libc::SIGSTOP) };
+        let began = std::time::Instant::now();
+        let ip = wake().await.map_err(|e| format!("visitor at a hung Firecracker: {e:#}"))?;
+        let took = began.elapsed();
+        hib.await.unwrap().map_err(|e| format!("hung: {e:#}"))?;
+        let seen = look().await;
+        eprintln!(
+            "[dbrace] hung: {before:?} -> {seen:?} ip={ip} after {took:?} (grace {:?}) fcs={} loops={}",
+            crate::sleeps::GRACE,
+            fc_count(),
+            loop_count()
+        );
+        if (seen.0, seen.2, seen.4) != (Some(VmLifecycle::Running), false, true)
+            || seen.1 == before
+            || took < crate::sleeps::GRACE
+            || (fc_count(), loop_count()) != (1, 1)
+        {
+            return Err("a visitor at a hung Firecracker must get a fresh VM".into());
+        }
         Ok(())
     }
     .await;
@@ -379,4 +460,73 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
 
     outcome.unwrap();
     println!("PASS: {rounds} round(s) of DB-VM redeploy-during-hibernate left one coherent VM");
+}
+
+fn holds_loop_device(pid: u32) -> bool {
+    let fds = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten();
+    fds.flatten()
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .any(|to| to.to_string_lossy().starts_with("/dev/loop"))
+}
+
+/// The snapshot directories whose memory file exists, be it only in part.
+fn with_memory(snapshots: &std::path::Path) -> Vec<PathBuf> {
+    let dirs = std::fs::read_dir(snapshots).into_iter().flatten().flatten();
+    dirs.map(|d| d.path())
+        .filter(|d| d.join("mem").exists())
+        .collect()
+}
+
+/// Until `sleep` copies its snapshot to the disk, into a directory that isn't one of `earlier`.
+async fn copy_begun(
+    snapshots: &std::path::Path,
+    earlier: &[PathBuf],
+    sleep: &tokio::task::JoinHandle<Result<()>>,
+) -> std::result::Result<(), String> {
+    let began = std::time::Instant::now();
+    while with_memory(snapshots).iter().all(|d| earlier.contains(d)) {
+        if sleep.is_finished() || began.elapsed() > Duration::from_secs(60) {
+            return Err("the idle sleep never began its copy".into());
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    Ok(())
+}
+
+/// Stop the first vCPU's thread of Firecracker `fc`, and only that, `time` long; returns once it
+/// stands. A tracer can do that to a single thread, and lets go when its own ends.
+fn hold_vcpu(fc: u32, time: Duration) -> std::result::Result<(), String> {
+    let tasks = std::fs::read_dir(format!("/proc/{fc}/task")).map_err(|e| e.to_string())?;
+    let tid = tasks
+        .flatten()
+        .find(|t| {
+            let name = std::fs::read_to_string(t.path().join("comm")).unwrap_or_default();
+            name.trim() == "fc_vcpu 0"
+        })
+        .and_then(|t| t.file_name().to_str()?.parse::<libc::pid_t>().ok())
+        .ok_or("no vCPU thread")?;
+    let (tx, stands) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let none = std::ptr::null_mut::<libc::c_void>();
+        let mut status = 0;
+        // SAFETY: requests without memory of ours, but for `status`, which outlives the wait.
+        let ok = unsafe {
+            libc::ptrace(libc::PTRACE_SEIZE, tid, none, none) == 0
+                && libc::ptrace(libc::PTRACE_INTERRUPT, tid, none, none) == 0
+                && libc::waitpid(tid, &mut status, libc::__WALL) == tid
+        };
+        let _ = tx.send(if ok {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error().to_string())
+        });
+        if ok {
+            std::thread::sleep(time);
+            // SAFETY: as above.
+            unsafe { libc::ptrace(libc::PTRACE_DETACH, tid, none, none) };
+        }
+    });
+    stands.recv().map_err(|e| e.to_string())?
 }
