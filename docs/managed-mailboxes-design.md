@@ -171,7 +171,12 @@ What the settings must say, and why:
   storing and deleting in a loop can fill the disk in between. Before customers (§13), Stalwart must count what isn't cleaned
   up yet: a mailbox's use plus that stays under 1.25 × its quota.
 - The image is sparse. The project's storage quota counts its full size, as for other disks; billing
-  counts what is in use.
+  counts what is in use. Adding a mailbox or raising a quota is refused when the size the disk would
+  need doesn't fit beside the project's other files. Deleted mailboxes count until they are purged.
+- **A disk belongs to one plane (`mbx_id`), not to a project name.** The plane is marked
+  `vm_recorded` before anything of its VM is made on the host. Deleted, the mark goes with it to its
+  purge record, which stays until the server has removed the VM and its files; until then no newer plane
+  of that name may run.
 - Should it fill anyway, rhypedb refuses writes, keeps reading, and recovers by itself when space
   returns [R]. Then LMTP answers `4xx` and the host keeps the message (§5.4).
 
@@ -191,10 +196,13 @@ parses hostile mail all day. PR 4 doesn't merge without a test that shows each l
 - Timed jobs (expunge at midnight, body cleanup at 04:00) don't run while it sleeps. Whether they catch
   up after a wake is [A: PR 4].
 - **Memory is reserved when mail is enabled for a project, not when the VM wakes.** A new server
-  setting, `--mail-vm-budget-mib`, is the total. Enabling beyond it is refused with a clear message to
-  the operator; a wake is never refused for memory. Mail that can't be delivered because the host is
+  setting, `--mail-vm-budget-mib` (default 0: none), is the total. Enabling beyond it is refused with a
+  clear message to the operator, and the customer hears only that mailboxes aren't available now; a wake
+  is never refused for memory. A plane that is off, revoked or deleted gives its memory back once its VM
+  is proven gone; a `failed` one keeps it, as it is to be tried again. Mail that can't be delivered because the host is
   full is worse than a project that must wait.
-- How many fit: `budget / (512 + about 50 overhead)` [A], so a 16 GiB budget holds about 29 projects.
+- How many fit: `budget / 640`, the VM's memory limit (512 for the guest, 128 for the VMM), so a 16 GiB
+  budget holds 25 projects.
   Each also uses one of the host's 253 VM addresses.
 
 ### 3.6 Upgrade and rollback
@@ -588,7 +596,8 @@ reaches every copy.
 Two tables in the control store, bound to the project's owner like the approval, so a re-used project name inherits nothing.
 
 - `mailbox_plane`: `mbx_id`, state (`off`, `starting`, `on`, `upgrading`, `revoked`, `failed`), layer, settings version,
-  reserved memory, disk size.
+  reserved memory, why it failed, whether it may have a VM on the host, and the management secret, which no
+  answer or log shows. The disk's size is computed from the mailboxes.
 - `mailboxes`: a random id of the host's own, never used twice (§5.4), domain, local part, aliases, quota, last known use, state (`active`, `suspended`, `deleted` + date), its
   id in the VM, and for each app password its **tag** (§4.4), name and state (`active`, `revoked`, `lost`: §7). Never its number, which
   is used again, nor a secret.
@@ -639,7 +648,7 @@ All under the project's usual authorisation; "admin" is the project's.
 | `POST mailboxes/{addr}/export` | `mailbox export` | admin |
 | `GET mailboxes/{addr}/held` · `POST …/held/deliver` | `mailbox held <address> [--deliver]` | admin |
 | `GET client-settings` | `mailbox settings` | admin |
-| `/admin/mail/planes` … | `mail admin planes`, `limits`, `upgrade`, `grant-platform-domain` | jkbase admin, by token |
+| `/admin/mail/planes` …, `/admin/mail/budget` | `mail admin planes`, `limits`, `upgrade`, `grant-platform-domain` | jkbase admin, by token |
 
 **Every change is recorded** (who, what, when; never a secret). An admin can make a password for any mailbox in the
 project, and so read it. That is inherent in "the project's admins manage mailboxes", so the mailbox's owner gets a
