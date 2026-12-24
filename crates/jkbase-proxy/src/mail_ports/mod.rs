@@ -32,10 +32,6 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-/// Where the mail VM listens, in the clear, for the host alone.
-pub const VM_IMAP_PORT: u16 = 1143;
-pub const VM_SUBMISSION_PORT: u16 = 1587;
-
 /// The label under the platform's domain that all mail names hang from: `<mbx_id>.mail.<domain>`.
 pub const MAIL_ZONE_LABEL: &str = "mail";
 

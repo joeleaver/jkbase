@@ -9,11 +9,11 @@ use crate::cli::Args;
 use crate::socket_activation;
 use crate::wake::app_wake_callback;
 use async_trait::async_trait;
+use jkbase_common::mailbox::{IMAP_PORT, SUBMISSION_PORT};
 use jkbase_control::store::{MailboxPlane, PlaneState, Store};
 use jkbase_proxy::mail_ports::sessions::MailSessions;
 use jkbase_proxy::mail_ports::{
-    MailBackend, MailLimits, MailLookup, MailPort, MailPortsConfig, MailRoute, VM_IMAP_PORT,
-    VM_SUBMISSION_PORT, serve,
+    MailBackend, MailLimits, MailLookup, MailPort, MailPortsConfig, MailRoute, serve,
 };
 use jkbase_proxy::tls::CertManager;
 use jkbase_proxy::{ActivityTracker, WakeCallback, WakeError};
@@ -95,8 +95,8 @@ pub(crate) fn start(
         sessions: sessions.clone(),
         activity: Some(activity.clone()),
         limits: MailLimits::default(),
-        vm_imap_port: VM_IMAP_PORT,
-        vm_submission_port: VM_SUBMISSION_PORT,
+        vm_imap_port: IMAP_PORT,
+        vm_submission_port: SUBMISSION_PORT,
     };
     MailboxPorts {
         sessions,

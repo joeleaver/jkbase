@@ -81,7 +81,7 @@ First values, in `MailLimits` (`jkbase-proxy/src/mail_ports/mod.rs`). An IPv6 ad
 | Silence, both ways | 35 minutes | closed |
 | One side doesn't take the next bytes | 60 s | closed |
 | Silence once one side has closed | 5 s | closed |
-| At an upgrade: no byte either way, if the client is owed no answer and last spoke over 3 s before it | 0.5 s | closed |
+| At an upgrade: no byte either way, if at its start the client was owed no answer and had last spoken over 3 s before | 0.5 s | closed |
 | At an upgrade: any other session | 3 s from the start of the upgrade | closed |
 
 Each connection is up to two file descriptors: 8,192 take 16,384 of the unit's 65,536.
