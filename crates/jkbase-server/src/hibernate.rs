@@ -3,7 +3,7 @@
 //! lock ([`crate::vm_lock`]), and what waits for the guest or its Firecracker without the platform
 //! lock.
 
-use crate::agent_client::agent_alive;
+use crate::agent_client::{agent_alive, sync_agent};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle, drop_routes};
 use crate::snapshot_single_use::{new_snapshot_dir, publish_snapshot, snapshots_root};
@@ -18,6 +18,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::info;
+
+/// How long the last log fetch and sync may hold up a hibernation.
+const LAST_WORDS: Duration = Duration::from_secs(3);
 
 /// [`hibernate_project`] for the loops that serve every app: they don't wait for a VM another
 /// operation has. Returns whether it was free; a caller that insists tries again on its next tick.
@@ -118,10 +121,11 @@ pub(crate) async fn hibernate_project(
         }
     };
 
-    // Final flush of the agent's buffer before we pause it. Bounded so a wedged
-    // agent (that passed the probe but then stalls) can't block shutdown.
-    let last_logs = shipper.ship(project_id, &agent_ip);
-    let _ = tokio::time::timeout(Duration::from_secs(3), last_logs).await;
+    // Final flush of the agent's buffer, and of the guest's dirty pages to its disk, before we pause
+    // it. At once and bounded, so that a wedged agent (that passed the probe but then stalls) can't
+    // block shutdown.
+    let last_logs = tokio::time::timeout(LAST_WORDS, shipper.ship(project_id, &agent_ip));
+    let _ = tokio::join!(last_logs, sync_agent(&agent_ip, LAST_WORDS));
 
     // Bound pause+snapshot so one bad VM can't stall the drain of the rest. The
     // budget is generous because snapshotting a 1 GiB mem file is legit slow I/O

@@ -29,6 +29,8 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+/// How long the old VM's last sync may take. A guest `sync(2)` of a busy data disk can take seconds.
+const LAST_SYNC: Duration = Duration::from_secs(10);
 /// How long the last log fetch may hold up the end of the old VM (a hibernation's bound).
 const LAST_LOGS: Duration = Duration::from_secs(3);
 
@@ -97,7 +99,7 @@ pub(crate) async fn handle_deploy(
     if let Some(mut old_vm) = old_vm {
         info!(project = %project_id, "syncing and stopping old VM for redeploy");
         if let Some(alloc) = old_ip {
-            sync_agent(&alloc.ip).await;
+            sync_agent(&alloc.ip, LAST_SYNC).await;
             // Capture any final log lines before the old agent goes away.
             let last_logs = shipper.ship(project_id, &alloc.ip);
             let _ = tokio::time::timeout(LAST_LOGS, last_logs).await;

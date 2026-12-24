@@ -143,7 +143,7 @@ fn load_cursors(path: &Path) -> HashMap<String, Cursor> {
 }
 
 async fn fetch_logs(ip: &str, since: u64) -> Result<LogsResponse> {
-    fetch_logs_at(&format!("{ip}:{}", crate::agent_client::AGENT_PORT), since).await
+    fetch_logs_at(&crate::agent_client::agent_addr(ip), since).await
 }
 
 /// Pull from the agent at `addr` directly — never through the public proxy, which refuses

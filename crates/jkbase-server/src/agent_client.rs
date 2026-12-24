@@ -12,7 +12,7 @@ use tracing::info;
 /// The port the guest agent serves its control endpoints (and tenant HTTP) on.
 pub(crate) const AGENT_PORT: u16 = 80;
 
-fn agent_addr(ip: &str) -> String {
+pub(crate) fn agent_addr(ip: &str) -> String {
     // A test's agent can't have port 80: its address comes with one.
     #[cfg(test)]
     if ip.contains(':') {
@@ -81,25 +81,22 @@ async fn agent_protocol_version_at(addr: &str) -> Option<u32> {
         .flatten()
 }
 
-/// Ask the agent to flush the guest's dirty pages before its VM is stopped. Best-effort and
-/// bounded: callers hold the VM's lock across it, and a wedged agent whose accept backlog is full
-/// leaves the connect's SYN unanswered — unbounded, for the kernel's ~2 min of SYN retries.
-pub(crate) async fn sync_agent(ip: &str) {
-    sync_agent_at(&agent_addr(ip)).await
+/// Ask the agent to flush the guest's dirty pages before its VM is stopped or put to sleep.
+/// Best-effort and bounded: callers hold the VM's lock across it, and a wedged agent whose accept
+/// backlog is full leaves the connect's SYN unanswered, for the kernel's ~2 min of SYN retries.
+pub(crate) async fn sync_agent(ip: &str, budget: Duration) {
+    sync_agent_at(&agent_addr(ip), budget).await
 }
 
-async fn sync_agent_at(addr: &str) {
+async fn sync_agent_at(addr: &str, budget: Duration) {
     let send = agent_call(addr, hyper::Method::GET, "/_jkbase/sync");
-    if tokio::time::timeout(SYNC_BUDGET, send).await.is_err() {
+    if tokio::time::timeout(budget, send).await.is_err() {
         tracing::warn!(
             addr,
-            "agent did not answer the pre-stop sync in time; stopping anyway"
+            "agent did not answer the sync in time; going on without it"
         );
     }
 }
-
-/// How long a pre-stop sync may take. A guest `sync(2)` of a busy data disk can take seconds.
-const SYNC_BUDGET: Duration = Duration::from_secs(10);
 
 /// Ask the agent to step the guest wall clock to its PTP reference now (the agent
 /// runs `chronyc makestep`). Used after wake/restore so a restored snapshot — whose
@@ -114,17 +111,29 @@ async fn resync_clock_agent_at(addr: &str) {
     let _ = tokio::time::timeout(Duration::from_secs(3), send).await;
 }
 
+/// Wait for the agent to accept connections. Bounded whatever the guest does: one that swallows the SYNs
+/// would otherwise keep each connect, and with it the VM's lock, for the kernel's ~2 min of retries.
 pub(crate) async fn wait_for_agent(ip: &str) -> Result<()> {
-    for i in 0..50 {
-        if let Ok(stream) = tokio::net::TcpStream::connect(format!("{ip}:{AGENT_PORT}")).await {
-            drop(stream);
-            info!(ip, attempts = i + 1, "agent is ready");
-            return Ok(());
+    let addr = agent_addr(ip);
+    let accepts = async {
+        for i in 0..50 {
+            let connect = tokio::net::TcpStream::connect(&addr);
+            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(1), connect).await {
+                info!(ip, attempts = i + 1, "agent is ready");
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        false
+    };
+    match tokio::time::timeout(AGENT_WAIT, accepts).await {
+        Ok(true) => Ok(()),
+        _ => anyhow::bail!("agent at {ip} did not become ready"),
     }
-    anyhow::bail!("agent at {ip} did not become ready within 10 seconds");
 }
+
+/// The 50 tries take 10 s at a guest that refuses, and are cut here at one that doesn't answer.
+const AGENT_WAIT: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -185,12 +194,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// A guest that swallows the connects, as one with a full backlog does.
+    #[tokio::test]
+    async fn waiting_for_an_agent_that_never_answers_ends() {
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let silent = sock.listen(0).unwrap();
+        let addr = silent.local_addr().unwrap();
+        let mut queued = Vec::new();
+        while let Ok(c) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+            queued.push(c);
+        }
+        let began = std::time::Instant::now();
+        assert!(wait_for_agent(&addr.to_string()).await.is_err());
+        assert!(began.elapsed() < AGENT_WAIT + Duration::from_secs(5));
+    }
+
     #[tokio::test]
     async fn host_agent_calls_reach_the_control_endpoints_unstamped() {
         let (addr, seen) = recording_agent().await;
         assert!(agent_alive_at(&addr).await);
         assert_eq!(agent_protocol_version_at(&addr).await, Some(1));
-        sync_agent_at(&addr).await;
+        sync_agent_at(&addr, Duration::from_secs(5)).await;
         resync_clock_agent_at(&addr).await;
         assert_host_shaped(
             &seen.lock().unwrap(),
