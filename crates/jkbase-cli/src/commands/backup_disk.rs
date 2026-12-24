@@ -67,12 +67,24 @@ pub(super) async fn run(command: BackupCommand) -> anyhow::Result<()> {
     .await
 }
 
-/// Anything but yes is no, the end of input included.
+/// Puts `question` to the operator; see [`reply`].
 fn ask(question: &str) -> std::io::Result<bool> {
     print!("{question} [y/N] ");
     std::io::stdout().flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
+    if line.is_empty() {
+        println!();
+    }
+    reply(&line)
+}
+
+/// What a line read from the operator says: anything but yes is no. No line at all (the end of
+/// input) is an error, so that a script isn't told a change was made that wasn't.
+fn reply(line: &str) -> std::io::Result<bool> {
+    if line.is_empty() {
+        return Err(std::io::Error::other("not changed: answer, or pass --yes"));
+    }
     Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
@@ -96,6 +108,11 @@ async fn set(
             anyhow::bail!(NOT_OFFERED);
         };
         let price = disk.pricing.micro_usd_per_gb_month;
+        if disk.enabled == on {
+            let state = if on { "on" } else { "off" };
+            say(&format!("Disk backups of '{id}' are already {state}."));
+            return Ok(());
+        }
         if let Some((old, why)) = refused.take() {
             // Refused for something else than the price: asking again would not help.
             if old == price {
@@ -103,11 +120,6 @@ async fn set(
             }
             say("The price has changed.");
             yes = false;
-        }
-        if disk.enabled == on {
-            let state = if on { "on" } else { "off" };
-            say(&format!("Disk backups of '{id}' are already {state}."));
-            return Ok(());
         }
         let question = if on {
             for line in terms(&id, &disk)? {

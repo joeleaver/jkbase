@@ -186,6 +186,39 @@ async fn a_changed_price_is_shown_and_asked_again() {
     }
 }
 
+#[test]
+fn only_yes_is_yes_and_no_line_is_an_error() {
+    for (line, yes) in [
+        ("\n", false),
+        ("n\n", false),
+        ("y\n", true),
+        ("YES\n", true),
+    ] {
+        assert_eq!(reply(line).unwrap(), yes, "{line:?}");
+    }
+    assert_eq!(
+        reply("").unwrap_err().to_string(),
+        "not changed: answer, or pass --yes"
+    );
+}
+
+/// Somebody else turned them on, at a new price, between the refusal and the second look: there is
+/// nothing left to agree to.
+#[tokio::test]
+async fn already_on_is_said_before_a_changed_price() {
+    let mut now = on();
+    now.pricing.micro_usd_per_gb_month = 400_000;
+    let answers = vec![
+        summary(Some(disk())),
+        (409, json!({ "error": "the price isn't the one" })),
+        summary(Some(now)),
+    ];
+    let ran = run(true, true, &[], answers).await;
+    ran.result.unwrap();
+    assert!(ran.said.ends_with("are already on."), "{}", ran.said);
+    assert!(!ran.said.contains("price has changed"), "{}", ran.said);
+}
+
 /// A 409 at the same price is about something else: said, not retried.
 #[tokio::test]
 async fn another_refusal_is_passed_on_escaped() {

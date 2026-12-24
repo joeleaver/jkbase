@@ -155,10 +155,12 @@ impl Store {
     ///   change, a past month's too.
     /// - A copy without a figure (an older server's write drops it) leaves the one before standing,
     ///   within its limit.
-    /// - **Whatever the clock did, in doubt less** (P0-DISK-2): nothing before the item was turned
-    ///   on; nothing after the turn-off, nor after the last copy if the turn-off's own time can't be
-    ///   believed; and only one item is ever on, so one ends where the next begins. A turn-off dated
-    ///   less than [`LATE_AFTER_SECS`] ahead can't be told from a right one once that has passed.
+    /// - **A wrong clock is only partly caught** (P0-DISK-2): nothing before the recorded turn-on;
+    ///   nothing after the turn-off, nor after the last copy if the turn-off's own time can't be
+    ///   believed; and only one item is ever on, so one ends where the next begins.
+    /// - Accepted: a clock wrong by days can bill up to [`LATE_AFTER_SECS`] too much for each
+    ///   stretch it was wrong: copies or a turn-off dated ahead, once those dates have passed; a
+    ///   turn-on and first copy dated behind, before the real turn-on.
     /// - Accepted: turned on before the nightly copy and off after it, every day, this bills
     ///   minutes for copies that are kept a month. The daily limit on copies bounds what that costs
     ///   us.

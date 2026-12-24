@@ -31,9 +31,14 @@ export function setDiskBackup(projectId, confirm) {
   state.diskBackupBusy = true;
   state.diskBackupError = null;
   render();
-  api("POST", "/projects/" + projectId + "/backup/disk", body).then(function() {
+  api("POST", "/projects/" + projectId + "/backup/disk", body).then(function(disk) {
+    // Since left: nothing here is this project's, and a load now would drop the open one's.
+    if (!still(projectId)) return;
+    // The change is made: shown from the server's own answer, whether or not the reload works.
+    if (state.diskBackup) state.diskBackup.disk = disk;
     return loadDiskBackup(projectId).then(function() { done(projectId, null, null); });
   }).catch(function(e) {
+    if (!still(projectId)) return;
     return loadDiskBackup(projectId).then(function() {
       var now = state.diskBackup && state.diskBackup.disk;
       var repriced = confirm.enable && e.status === 409 && now &&
