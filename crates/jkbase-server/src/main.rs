@@ -2,6 +2,7 @@ mod adoption;
 mod agent_client;
 mod agent_watchdog;
 mod auth_service;
+mod bandwidth_cap;
 mod boot;
 mod boot_reconcile;
 mod build_ca;
