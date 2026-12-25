@@ -7,7 +7,7 @@ use hyper::Request;
 use hyper::body::Bytes;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderValue};
 use hyper_util::rt::TokioIo;
-use jkbase_common::mailbox::{HOST_ACCOUNT, INTERNAL_DOMAIN};
+use jkbase_common::mailbox::{HOST_ACCOUNT, HTTP_PORT, INTERNAL_DOMAIN};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::net::Ipv4Addr;
@@ -21,10 +21,12 @@ const MAX_HEAD: usize = 64 << 10;
 /// The host's end of the bridge: the only address the management account signs in from.
 const HOST_ADDRESS: Ipv4Addr = Ipv4Addr::new(172, 16, 0, 1);
 
-/// Opens a connection to the management port of one project's mail VM.
+/// Opens a connection to one port of one project's mail VM: [`HTTP_PORT`] for a [`Client`],
+/// [`LMTP_PORT`](jkbase_common::mailbox::LMTP_PORT) for [`deliver`](crate::deliver).
 ///
-/// **The secret goes out on what this returns**, so an implementation returns a stream only once it
-/// has made sure, after connecting, that the other end is that project's current VM (P0-MBX-7).
+/// **The secret, or a customer's mail, goes out on what this returns**, so an implementation returns
+/// a stream only once it has made sure, after connecting, that the other end is that project's
+/// current VM (P0-MBX-7).
 pub trait Dial: Sync {
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
     fn dial(&self) -> impl Future<Output = anyhow::Result<Self::Stream>> + Send;
@@ -108,7 +110,10 @@ impl<D: Dial> Client<D> {
             "methodCalls": [[method, arguments, "0"]],
         });
         let mut stream = self.dial.dial().await.map_err(Error::Broken)?;
-        stream.write_all(&proxy_header()).await.map_err(broken)?;
+        stream
+            .write_all(&proxy_header(HTTP_PORT))
+            .await
+            .map_err(broken)?;
         let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
             .max_buf_size(MAX_HEAD)
             .handshake(TokioIo::new(stream))
@@ -165,13 +170,14 @@ pub(crate) fn taken(answer: &mut Value, at: &str) -> Value {
     answer.pointer_mut(at).map(Value::take).unwrap_or_default()
 }
 
-/// PROXY v2: a TCP over IPv4 connection from the host itself.
-fn proxy_header() -> Vec<u8> {
+/// PROXY v2: a TCP over IPv4 connection from the host itself, to `port`. The VM takes mail and
+/// management from no other address, so mail is never announced as from its sender's.
+pub(crate) fn proxy_header(port: u16) -> Vec<u8> {
     let mut header = b"\r\n\r\n\x00\r\nQUIT\n\x21\x11\x00\x0c".to_vec();
     header.extend(HOST_ADDRESS.octets());
     header.extend(HOST_ADDRESS.octets());
     header.extend(1u16.to_be_bytes());
-    header.extend(jkbase_common::mailbox::HTTP_PORT.to_be_bytes());
+    header.extend(port.to_be_bytes());
     header
 }
 
