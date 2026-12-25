@@ -164,6 +164,7 @@ pub(super) async fn reconcile_deploy_domains(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::ProjectState;
 
     /// A host claimed anew leads to its project's VM, or to none while that sleeps: never on to the
     /// VM of whoever had it, nor to the one that a host named like the project leads to.
@@ -194,5 +195,35 @@ mod tests {
         routes.write().await.insert(vm_key("b"), "ip-b".into());
         activate_domain(&state, &claimed).await;
         assert_eq!(routes.read().await["shop"], "ip-b");
+    }
+
+    /// A route left behind would lead a recreated project to whoever has the address by then.
+    #[tokio::test]
+    async fn a_deleted_projects_vm_has_no_route_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db.redb")).unwrap();
+        let project = Project {
+            id: "app".into(),
+            name: "app".into(),
+            tenant_id: Some("t".into()),
+            current_version: None,
+            state: ProjectState::Active,
+            vm_ip: None,
+            domains: vec![],
+            generation: None,
+            offsite_backup: false,
+        };
+        store.create_project(&project).unwrap();
+        store.tombstone_project("app").unwrap().unwrap();
+        let logs = LogStore::new(dir.path().join("logs"));
+        let mut state = AppState::new(store, logs, dir.path().join("hosting"));
+        let routes = RoutingTable::default();
+        state.routing_table = Some(routes.clone());
+        for (key, ip) in [(vm_key("app"), "ip-a"), (vm_key("b"), "ip-b")] {
+            routes.write().await.insert(key, ip.into());
+        }
+        project_delete::finish_project_delete(&state, "app").await;
+        let routes = routes.read().await;
+        assert_eq!(routes.keys().collect::<Vec<_>>(), [&vm_key("b")]);
     }
 }

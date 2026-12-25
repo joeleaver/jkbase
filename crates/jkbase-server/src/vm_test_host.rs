@@ -4,6 +4,7 @@
 use crate::adoption::proc_starttime;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
+use crate::vm_identity::fc_sock_pkill_pattern;
 use crate::wake::wake_project;
 use jkbase_common::routing::vm_key;
 use jkbase_control::logstore::LogStore;
@@ -228,6 +229,24 @@ impl Host {
     pub(crate) fn starts(&self) -> usize {
         let starts = std::fs::read(self.dir.path().join("fc.starts"));
         starts.map_or(0, |s| s.len())
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let kill = |how: [&str; 3], whom: &str| {
+            let _ = std::process::Command::new(how[0])
+                .args(&how[1..])
+                .arg(whom)
+                .status();
+        };
+        kill(["pkill", "-KILL", "-f"], &fc_sock_pkill_pattern(self.id));
+        // The one of `run_unrouted` has no such command line.
+        if let Ok(plat) = self.platform.try_lock() {
+            for pid in plat.vms.values().filter_map(|vm| vm.pid()) {
+                kill(["kill", "-KILL", "--"], &pid.to_string());
+            }
+        }
     }
 }
 
