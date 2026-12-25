@@ -118,9 +118,9 @@ mod tests {
 
     /// A wake that RESTORED the guest and then failed to commit (the Active write or
     /// `set_writer_pid` failed, or the project was deleted) is thrown away by `abort_wake`: the
-    /// VM is stopped, and only then is the wake's state cleared. (That the VM's
-    /// lock is held till then, and the wake throttled: `wake_tests`.) The restored guest may have written its data disk, and no snapshot
-    /// survives to resume onto it — the wake consumed it.
+    /// VM is stopped, and only then is the wake's state cleared. (That the VM's lock is held till
+    /// then, and the wake throttled: `wake_tests`.) The restored guest may have written its data
+    /// disk, and no snapshot survives to resume onto it — the wake consumed it.
     #[tokio::test]
     async fn abort_after_restore_stops_the_vm_and_leaves_no_snapshot() {
         let root = tempfile::tempdir().unwrap();
