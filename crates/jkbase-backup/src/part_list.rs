@@ -19,8 +19,9 @@
 //! temp files hold sealed bytes only.
 
 use crate::record::{FileRef, FileRole};
-use crate::transfer::{Sealed, blocking, open_into, seal_reader};
+use crate::transfer::{Sealed, TempFile, blocking, open_into, seal_reader};
 use crate::{Error, Result, names};
+use jkbase_pace::scratch;
 use jkbase_s3::S3Client;
 use jkbase_seal::{Encoding, ObjectId, ObjectKey};
 use std::collections::HashSet;
@@ -212,7 +213,7 @@ pub(crate) fn seal_local(
     id: &ObjectId,
     entries: Vec<FileRef>,
     work: &Path,
-) -> Result<(tempfile::NamedTempFile, Sealed)> {
+) -> Result<(TempFile, Sealed)> {
     seal_reader(key, id, Encoding::Zstd, Lines::new(entries)?, work)
 }
 
@@ -233,7 +234,7 @@ pub fn open(f: &FileRef, sealed: &Path) -> Result<Vec<FileRef>> {
 /// Download, check and open one part list a record names (the sealed bytes go to a scratch
 /// directory in `work_dir`, removed after).
 pub async fn fetch_part_list(s3: &S3Client, f: &FileRef, work_dir: &Path) -> Result<Vec<FileRef>> {
-    let scratch = tempfile::TempDir::new_in(work_dir)?;
+    let scratch = scratch::temp(|| tempfile::TempDir::new_in(work_dir))?;
     let sealed = scratch.path().join("sealed");
     s3.get_to_file(&names::object(&f.id), &f.version_id, &sealed, f.sealed_size)
         .await?;

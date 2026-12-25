@@ -11,7 +11,7 @@ use crate::project_facts::{
 };
 use crate::routes::{drop_routes, register_routes, route_of};
 use crate::snapshot_single_use::{deployment_version, snapshots_root, take_restore_plan};
-use crate::tap::{setup_tap, teardown_tap};
+use crate::tap::setup_tap;
 use crate::teardown::force_stop_and_cleanup;
 use crate::vm_identity::VmRole;
 use crate::vm_launch::Launcher;
@@ -104,8 +104,9 @@ async fn deploy_anew(vm: &VmGuard, planes: &Planes, generation: Option<&str>) ->
     Ok(alloc.context("cold boot completed but no allocation")?.ip)
 }
 
-/// End what [`deploy_anew`] booted, or began to, if it failed or its version isn't live any more. Its
-/// allocation goes too, where that is safe: with one, the next wake would boot from the metadata image,
+/// End what [`deploy_anew`] booted, or began to, if it failed or its version isn't live any more, and
+/// give up its slot, so that the next one starts over, in the same slot if it comes soon
+/// (`Store::allocate_vm`). Kept with its allocation, the VM would next be booted from the metadata image,
 /// which is that version's or may never have been built.
 async fn undo_cold_boot(vm: &VmGuard, planes: &Planes) {
     let id = vm.id();
@@ -118,12 +119,19 @@ async fn undo_cold_boot(vm: &VmGuard, planes: &Planes) {
     if let (Some(_), Some(alloc)) = (&handle, &alloc) {
         sync_agent(&alloc.ip, LAST_SYNC).await;
     }
+    // It takes the TAP down too. One that won't go keeps the slot from everybody else, until the
+    // release deletes it.
     force_stop_and_cleanup(vm, &planes.platform, handle).await;
-    if let Some(alloc) = alloc
-        && reap_firecracker(id).await.is_ok()
-        && teardown_tap(&alloc.tap_device).await.is_ok()
-    {
-        let _ = planes.platform.lock().await.store.remove_vm_allocation(id);
+    if alloc.is_none() {
+        return;
+    }
+    // Once it has rested, the address may go to another project, so nothing may still speak from it.
+    let freed = match reap_firecracker(id).await {
+        Ok(()) => planes.platform.lock().await.store.remove_vm_allocation(id),
+        Err(e) => Err(anyhow::anyhow!("firecracker: {e}")),
+    };
+    if let Err(e) = freed {
+        tracing::warn!(project = %id, error = %e, "the slot of a failed cold boot is kept");
     }
 }
 

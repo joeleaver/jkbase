@@ -3,6 +3,7 @@
 use super::*;
 use crate::vm_ops::TEARDOWN_WAIT;
 use crate::vm_test_host::{AGENT, Guest, Host, until};
+use crate::wake::wake_db_reach;
 use jkbase_control::store::{DomainKind, DomainRecord, DomainStatus};
 use jkbase_proxy::WakeError;
 use std::sync::Arc;
@@ -139,6 +140,53 @@ async fn a_cold_boot_that_fails_without_its_visitor_leaves_nothing() {
     a.guest.agent_up();
     assert_eq!(a.wake().await.unwrap(), a.ip);
     assert_up(&a, 2).await;
+}
+
+/// However often it fails, it has the one slot: they'd run out for everybody else.
+#[tokio::test]
+async fn a_cold_boot_that_keeps_failing_keeps_to_one_slot() {
+    let a = App::cold("wvt-fails-on", &[]).await;
+    a.guest.broken.store(true, SeqCst);
+    for n in 1..=4 {
+        assert!(a.wake().await.is_err());
+        assert_cleaned_up(&a).await;
+        assert_eq!(a.h.starts(), n);
+        let plat = a.h.plat().await;
+        let resting = plat.store.retired_slots(&plat.host_id).unwrap();
+        assert_eq!(resting.len(), 1, "after {n}");
+        assert_eq!(resting[0].alloc.ip, a.ip);
+    }
+}
+
+/// The database's slot is taken with the app's. While the app comes up nobody wakes a database that
+/// isn't there yet, and if it doesn't, the slot is given up.
+#[tokio::test]
+async fn a_new_databases_slot_waits_for_its_boot_or_goes() {
+    let a = App::cold("wvt-db-slot", &[START]).await;
+    let database = a.h.live(a.id).join("_database.json");
+    std::fs::write(database, r#"{"tier":"dedicated"}"#).unwrap();
+    {
+        // One without disks yet.
+        let mut plat = a.h.plat().await;
+        let fresh = PlatformState::for_test(a.h.dir.path(), plat.store.clone());
+        plat.data_disk = fresh.data_disk;
+    }
+    a.guest.broken.store(true, SeqCst);
+    a.visitor_leaves("start", async || a.guest.was_asked(START))
+        .await;
+    let store = a.h.plat().await.store.clone();
+    let db = "wvt-db-slot.db";
+    assert!(store.get_vm_allocation(db).unwrap().is_some());
+    let p = a.h.planes.clone();
+    let reach = wake_db_reach(a.id, p.platform, p.routing, p.domains, p.shipper).await;
+    let Err(WakeError::Unavailable(why)) = reach else {
+        panic!("woken");
+    };
+    assert!(why.contains("isn't provisioned"), "{why}");
+
+    a.guest.let_go();
+    assert_cleaned_up(&a).await;
+    assert!(store.get_vm_allocation(db).unwrap().is_none());
 }
 
 /// It fails after the VM is committed: the agent never answers.

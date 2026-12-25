@@ -4,11 +4,22 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 
-# One rate that everything the backup job reads from this server's disk shares. A crate of its
-# own because the readers are in several (jkbase-s3, jkbase-backup, jkbase-objectstore, the
-# server), which otherwise need nothing of each other.
+# One rate that everything the backup job reads from this server's disk shares, and the priority its
+# threads run at. A crate of its own because the readers, and the stores that must not be held up,
+# are in several (jkbase-s3, jkbase-backup, jkbase-objectstore, jkbase-control, the server), which
+# otherwise need nothing of each other.
 [dependencies]
+libc = "0.2"
+redb = { workspace = true, optional = true }
 tokio = { workspace = true }
 
+[features]
+# Scratch files as redb's storage (`scratch::ScratchDb`), for the crates that keep redb stores.
+redb = ["dep:redb"]
+# Test-only seams (`scratch::noted`, `priority::watch`). Enabled by dependents' dev-dependencies ONLY.
+test-support = []
+
 [dev-dependencies]
+redb = { workspace = true }
+tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }

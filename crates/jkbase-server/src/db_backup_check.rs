@@ -189,7 +189,7 @@ pub(crate) fn record(store: &Store, backup: &DbBackup, at_ms: u64, damaged: Opti
 /// Check all backups, over and over, on a thread that yields the machine to tenants.
 pub(crate) fn start(store: Store, files: Arc<BackupStore>) -> std::io::Result<()> {
     let run = move || {
-        if let Err(e) = crate::offsite::priority::lower_this_thread() {
+        if let Err(e) = jkbase_pace::priority::lower_this_thread() {
             warn!(error = %e, "couldn't lower the priority of the thread that checks db backups");
         }
         let rt = tokio::runtime::Builder::new_current_thread()

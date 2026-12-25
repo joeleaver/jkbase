@@ -201,7 +201,7 @@ fn backup_snapshot_from(r: ReadTransaction, dst: &Path) -> Result<BackupView> {
         }
     }
     publish(dst, |file: File| {
-        let copy = db_builder().create_file(file)?;
+        let copy = new_scratch(file)?;
         let w = copy.begin_write()?;
         let view = fill(&r, &w)?;
         w.commit()?;

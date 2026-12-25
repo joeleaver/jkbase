@@ -16,6 +16,7 @@
 //! keeper_report_dir = "/var/lib/jkbase-keeper/reports" # the default
 //! watch_token_sha256 = "…"                         # optional: lets the outside check read the alerts
 //! read_limit_mb_per_s = 5                          # the default; 1 to 1000: see below
+//! file_charge_mb = 4                               # the default; 0 to 100: see below
 //! set_aside_items = []                             # `<item>@<time>`: docs/keeper.md, "Not in the catalogue"
 //!
 //! [hourly]                                         # optional: no section, no hourly copies
@@ -36,10 +37,22 @@
 //! - **`read_limit_mb_per_s` holds for the whole job**: whatever it reads of this server's disk to
 //!   back it up, all of it together, in the first round and every later one, at that many million
 //!   bytes a second. Tenants' VMs snapshot to the same disks, and the idle priority alone
-//!   ([`super::priority`]) doesn't keep a steady read out of their way. A read counts whether or
+//!   ([`jkbase_pace::priority`]) doesn't keep a steady read out of their way. A read counts whether or
 //!   not memory served it, so a file sent counts about three times (read, hashed, uploaded). What
 //!   the limit costs is time: see [`super::lanes`]. There is no "none": 0 is refused, and where the
 //!   disks can take more, say how much. Restores aren't limited.
+//! - **`file_charge_mb` counts against that limit too**, besides the bytes read, for the commits
+//!   that sending object files takes: four, each flushed to disk, and some 26 small writes to the
+//!   server's own stores with them, however small the file is (six for one that replaces one sent
+//!   before, which pays no more). Files of up to 8 MB together share them, 16 at most
+//!   (`super::send_group`): the first counts the whole charge, each other an eighth of it, as one
+//!   more adds two or three writes if the files' names follow each other, more as an index grows,
+//!   and about two or three times that if they are scattered or long. A hard disk (or a mirrored
+//!   pair) does 100 to 150 such writes a second for everyone together. At 4 MB and 5 MB/s the
+//!   smallest files go at 1.25 a second alone and 7 together, some 30 to 40 writes a second either
+//!   way: a quarter to a third of it, but half or more with scattered names. The two settings go
+//!   together: twice the read limit is also twice the files a second. Where the stores are on an
+//!   SSD, 0 turns it off.
 //! - **Never our own object store**: the endpoint may not be `storage.<domain>` (backing the
 //!   store up into itself is circular).
 //! - **The hourly bucket is another bucket with another key** (design, "The life of a
@@ -90,6 +103,8 @@ struct ConfigFile {
     watch_token_sha256: Option<String>,
     #[serde(default = "default_read_limit")]
     read_limit_mb_per_s: u64,
+    #[serde(default = "default_file_charge")]
+    file_charge_mb: u64,
     #[serde(default)]
     set_aside_items: Vec<String>,
     #[serde(default)]
@@ -117,6 +132,8 @@ enum Class {
 /// Everything the backup job needs, checked.
 pub(crate) struct Setup {
     pub(crate) sender: Sender,
+    /// Bytes an object file sent alone counts against the read limit besides those read.
+    pub(crate) file_charge: u64,
     /// The `[hourly]` bucket's, if configured: hourly index and control-store copies.
     pub(crate) hourly: Option<Sender>,
     /// Shared with the rest of the server ([`super::Offsite::keys`]): one load, one copy.
@@ -144,11 +161,28 @@ fn read_limit(cfg: &ConfigFile) -> Result<ReadLimit> {
     Ok(ReadLimit::bytes_per_sec(mb * 1_000_000))
 }
 
+fn default_file_charge() -> u64 {
+    4
+}
+
+/// The most `file_charge_mb` may say: at the slowest read limit that is a wait of under two
+/// minutes for a file sent alone, five for 16 together; more is a slip of the unit.
+const MAX_FILE_CHARGE: u64 = 100;
+
+/// `file_charge_mb`, in bytes.
+fn file_charge(cfg: &ConfigFile) -> Result<u64> {
+    let mb = cfg.file_charge_mb;
+    if mb > MAX_FILE_CHARGE {
+        bail!("file_charge_mb must be from 0 (off) to {MAX_FILE_CHARGE} (MB a file), not {mb}");
+    }
+    Ok(mb * 1_000_000)
+}
+
 /// Where the keeper leaves its reports unless its config says otherwise.
 const KEEPER_REPORT_DIR: &str = "/var/lib/jkbase-keeper/reports";
 
-/// Names of the files the job leaves in `work_dir` (snapshots, and the temp files
-/// `jkbase-backup` seals into): the only ones it may hold at start-up, which removes them.
+/// Names of what the job leaves in `work_dir` (snapshots, and the temp files and directories
+/// `jkbase-backup` seals and checks in): the only ones it may hold at start-up, which removes them.
 pub(crate) const SNAPSHOT_PREFIX: &str = "control-store-";
 /// Index copies staged for sending; the engine builds each in `.<name>.tmp-…` beside it.
 pub(crate) const INDEX_PREFIX: &str = "index-";
@@ -291,6 +325,7 @@ fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
     }
     let reports = reports(&cfg)?;
     let limit = read_limit(&cfg)?;
+    let file_charge = file_charge(&cfg)?;
     let (nightly, hourly) = clients(&cfg, domain, false)?;
     prepare_work_dir(&cfg.work_dir)?;
     let hourly = hourly
@@ -313,6 +348,7 @@ fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
     .with_read_limit(limit);
     Ok(Setup {
         sender,
+        file_charge,
         hourly,
         keys: Arc::new(BackupKeys { host_key, recovery }),
         work_dir: cfg.work_dir,
@@ -435,7 +471,9 @@ fn prepare_work_dir(dir: &Path) -> Result<()> {
             .iter()
             .any(|p| n.starts_with(p))
         });
-        if !named_ours || !entry.file_type()?.is_file() {
+        let kind = entry.file_type()?;
+        let is_dir = kind.is_dir();
+        if !named_ours || !(kind.is_file() || is_dir && is_check_dir(&entry)?) {
             bail!(
                 "work_dir {} holds {:?}, which the backup job didn't make; give it a directory \
                  of its own",
@@ -443,15 +481,40 @@ fn prepare_work_dir(dir: &Path) -> Result<()> {
                 name
             );
         }
-        ours.push(entry.path());
+        ours.push((entry.path(), is_dir));
     }
     // Snapshots hold every secret in the control store: nobody else may even list them.
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    for path in ours {
-        std::fs::remove_file(&path)
-            .with_context(|| format!("removing stale {}", path.display()))?;
+    for (path, is_dir) in ours {
+        // Neither follows a link.
+        let removed = if is_dir {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        removed.with_context(|| format!("removing stale {}", path.display()))?;
     }
     Ok(())
+}
+
+/// Is `entry`, a directory, one that a download is checked in (`Sender::verify_stream`): a
+/// tempfile's name, ours, nothing in it but regular files? A restart in mid-check leaves it, and
+/// it mustn't fail the next start.
+fn is_check_dir(entry: &std::fs::DirEntry) -> Result<bool> {
+    let name = entry.file_name();
+    let random = name.to_str().and_then(|n| n.strip_prefix(TEMPFILE_PREFIX));
+    // As tempfile names them.
+    let named =
+        random.is_some_and(|r| r.len() == 6 && r.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if !named || entry.metadata()?.uid() != euid() {
+        return Ok(false);
+    }
+    for inner in std::fs::read_dir(entry.path())? {
+        if !inner?.file_type()?.is_file() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

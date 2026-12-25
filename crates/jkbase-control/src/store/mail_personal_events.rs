@@ -22,7 +22,7 @@ impl Store {
     /// Apply one event about `rec`, whose provider id was recorded for `sent_to`. The notification
     /// is already marked seen in `txn`, which this commits.
     pub(super) fn apply_personal_event_in(
-        txn: redb::WriteTransaction,
+        txn: WriteTxn,
         mut rec: SendRecord,
         sent_to: &BTreeSet<String>,
         kind: &ProviderEventKind,

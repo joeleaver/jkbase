@@ -30,7 +30,7 @@ use tokio::sync::{Mutex, MutexGuard, Semaphore};
 pub(crate) const SOON: Duration = Duration::from_millis(300);
 pub(crate) const NO_TAP: &str = "vmops-none";
 
-/// The slots that VMs get at their next allocations, see [`Host::unallocate`].
+/// The first slot of each test's host, which its app's VM gets, see [`Host::unallocate`].
 static SLOTS: std::sync::Mutex<Vec<VmAllocation>> = std::sync::Mutex::new(vec![]);
 
 pub(crate) fn take_slot(vm_id: &str) -> Option<VmAllocation> {
@@ -66,6 +66,24 @@ impl StandIn {
         }
         false
     }
+}
+
+/// The slots of the host of the test whose app is the first of `vm_ids`. In all but the first, where
+/// the guest is, nobody answers.
+pub(crate) fn slots_of(vm_ids: &[&str]) -> Option<impl Fn(u8) -> (String, String, String)> {
+    let first = take_slot(crate::vm_identity::base_project_id(vm_ids[0]))?;
+    Some(move |octet| match octet {
+        2 => (
+            first.tap_device.clone(),
+            first.ip.clone(),
+            first.mac.clone(),
+        ),
+        n => (
+            format!("{NO_TAP}{n}"),
+            format!("127.0.0.{n}"),
+            String::new(),
+        ),
+    })
 }
 
 /// A guest agent and a Firecracker API that answer, but for what is held back.
@@ -207,7 +225,7 @@ impl Host {
         Host { planes, dir }
     }
 
-    /// A Running VM with a leased disk.
+    /// A Running VM with a leased disk. Its deploys fail, see [`Host::unbootable`].
     pub(crate) async fn run_vm(&self, id: &str) -> StandIn {
         let child = std::process::Command::new("sleep")
             .arg("600")
@@ -230,7 +248,8 @@ impl Host {
             }
         }
         std::fs::write(self.image(id), b"disk").unwrap();
-        self.make_tree(id);
+        drop(plat);
+        self.unbootable(id).await;
         StandIn(child)
     }
 
@@ -275,7 +294,7 @@ impl Host {
             ip,
             tap_device: NO_TAP.into(),
             mac: "02:00:00:00:00:01".into(),
-            host_id: String::new(),
+            host_id: "test-host".into(),
             placement_epoch: 0,
             held_since: None,
         };
@@ -382,9 +401,23 @@ impl Host {
         named.unwrap_or_default()
     }
 
-    /// The project's directory, without a `live`.
-    pub(crate) fn make_tree(&self, id: &str) {
-        std::fs::create_dir_all(self.dir.path().join("hosting").join(id)).unwrap();
+    /// A deployment no image can be built of, and a slot without a TAP where nobody answers: a deploy
+    /// of `id` fails past its commit point and the old VM's end.
+    pub(crate) async fn unbootable(&self, id: &str) {
+        make_unbootable(&self.live(id));
+        let store = &self.plat().await.store;
+        if store.get_vm_allocation(id).unwrap().is_none() {
+            let alloc = VmAllocation {
+                project_id: id.into(),
+                ip: "127.0.0.1:1".into(),
+                tap_device: NO_TAP.into(),
+                mac: String::new(),
+                host_id: "test-host".into(),
+                placement_epoch: 0,
+                held_since: None,
+            };
+            store.save_vm_allocation(&alloc).unwrap();
+        }
     }
 
     pub(crate) fn image(&self, id: &str) -> std::path::PathBuf {
@@ -469,6 +502,12 @@ impl Drop for Host {
             }
         }
     }
+}
+
+/// Make `live` a deployment whose server's manifest can't be read.
+pub(crate) fn make_unbootable(live: &std::path::Path) {
+    std::fs::create_dir_all(live.join("_servers")).unwrap();
+    std::fs::write(live.join("_servers/web.json"), b"{").unwrap();
 }
 
 pub(crate) async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {

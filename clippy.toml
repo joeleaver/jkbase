@@ -1,0 +1,5 @@
+# The priority is the thread's: over an await it would be other tasks' too, and stay with a thread
+# the task has left.
+await-holding-invalid-types = [
+    { path = "jkbase_pace::priority::Normal", reason = "it raises the thread, not the task" },
+]

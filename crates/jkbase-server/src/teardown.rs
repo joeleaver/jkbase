@@ -103,7 +103,9 @@ pub(crate) async fn free_vm(
     // The lease goes last, so that nobody can attach a disk that is being destroyed.
     note(&mut errors, "data disk", dd.destroy(id).await);
     release_lease_or_keep(platform, id, &mut errors).await;
-    // The TAP goes before the allocation: its name is the slot's, which the next VM may get.
+    // The TAP goes before the allocation: the VM may take its slot back at once, and mustn't lose its
+    // TAP. An app's or database's that won't go keeps the slot from everybody else, until the release
+    // deletes it ([`crate::slot_release`]).
     let alloc = platform.lock().await.store.get_vm_allocation(id);
     let slot_free = match (alloc, split_vm_id(id).1) {
         (Ok(None), _) => true,
@@ -119,9 +121,10 @@ pub(crate) async fn free_vm(
                 false
             }
         },
-        (Err(e), role) => {
+        // Which TAP and address it has isn't known, so neither is shown free: the retry reads it again.
+        (Err(e), _) => {
             errors.push(format!("vm allocation read: {e}"));
-            matches!(role, VmRole::App | VmRole::Db)
+            false
         }
     };
     {
@@ -398,6 +401,7 @@ mod tests {
     use super::*;
     use crate::vm_test_host::{Host, NO_TAP, project};
     use jkbase_control::store::VmAllocation;
+    use jkbase_control::store::test_support::put_raw_vm_allocation;
 
     /// A deleted project leaves no VM behind, whatever its role: a leftover allocation or disk
     /// would be the next owner's of the id. A project whose id only looks like its VM's is not
@@ -487,6 +491,44 @@ mod tests {
         let errors = free_vm(&vm, &h.planes.platform, Vec::new()).await;
         assert!(errors.iter().any(|e| e.starts_with("slot: ")), "{errors:?}");
         assert!(store.get_vm_allocation(id).unwrap().is_some());
+    }
+
+    /// Its VM may take the slot back at once, so no TAP is left to delete after the slot goes.
+    #[tokio::test]
+    async fn a_db_vms_tap_isnt_left_for_after_its_slot() {
+        let h = Host::new();
+        let id = "tdtap.db";
+        let (platform, wait) = (&h.planes.platform, TEARDOWN_WAIT);
+        h.plat().await.allocate_vm(id).unwrap();
+        let vm = lock_vm(platform, id, wait).await.unwrap();
+        let errors = free_vm(&vm, platform, Vec::new()).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let plat = h.plat().await;
+        assert!(plat.store.get_vm_allocation(id).unwrap().is_none());
+        let resting = plat.store.retired_slots(&plat.host_id).unwrap();
+        assert_eq!(resting.len(), 1);
+    }
+
+    /// Whatever its role, a VM whose slot can't be read keeps it: which TAP to take down first isn't
+    /// known.
+    #[tokio::test]
+    async fn a_slot_that_cant_be_read_stays_with_its_vm() {
+        let h = Host::new();
+        let platform = &h.planes.platform;
+        let store = h.plat().await.store.clone();
+        for role in VmRole::ALL {
+            let id = &vm_id("tdraw", *role);
+            put_raw_vm_allocation(&store, id, b"{");
+            let vm = lock_vm(platform, id, TEARDOWN_WAIT).await.unwrap();
+            let errors = free_vm(&vm, platform, Vec::new()).await;
+            // The one step that failed: giving the slot up wasn't even tried.
+            assert_eq!(errors.len(), 1, "{id}: {errors:?}");
+            assert!(errors[0].starts_with("vm allocation read: "), "{errors:?}");
+            assert!(
+                store.get_vm_allocation(id).is_err(),
+                "{id}: its row is gone"
+            );
+        }
     }
 
     /// Absent artifacts count as removed (teardown is retried, so it must be idempotent), but a

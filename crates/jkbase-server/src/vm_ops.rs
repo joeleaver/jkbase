@@ -8,6 +8,7 @@
 
 use crate::boot::Planes;
 use crate::deploy::handle_deploy;
+use crate::deploy_slots::NewSlots;
 use crate::platform::{PlatformState, VmLifecycle, settle_failed_deploy};
 use crate::project_facts::live_tree;
 use crate::routes::route_of;
@@ -83,13 +84,18 @@ pub(crate) async fn deploy_locked(
     generation: Option<&str>,
     commit: DeployCommit,
 ) -> Result<()> {
+    // Until every VM is up and routed, or what the failed deploy leaves is seen to.
+    let _deploying = planes.platform.lock().await.deploying.begin(vm.id());
+    let mut slots = NewSlots::default();
     // One that panics after it took the old VM would leave its route, which visitors then keep fresh.
-    let done = AssertUnwindSafe(handle_deploy(vm, planes, tree, generation, commit))
+    let deploy = handle_deploy(vm, planes, tree, generation, commit, &mut slots);
+    let done = AssertUnwindSafe(deploy)
         .catch_unwind()
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("the deploy of {} panicked", vm.id())));
     if done.is_err() {
         let (platform, routing) = (&planes.platform, &planes.routing);
+        slots.give_back(vm, platform).await;
         // The app VM last. It is the one whose lock is held already.
         for role in VmRole::ALL.iter().rev().filter(|r| booted_by_deploy(**r)) {
             let id = vm_id(vm.id(), *role);

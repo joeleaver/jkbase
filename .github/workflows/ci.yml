@@ -172,6 +172,9 @@ jobs:
   # console's asset-hash generator (sites/console has no build step).
   tools:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -208,11 +211,25 @@ jobs:
       - name: runtime bridge egress policy (netns)
         if: steps.scope.outputs.docs_only != 'true'
         run: sudo tools/setup-bridge.test.sh
+      # The real units, armed over a made-up server: does the watcher read the journal in its sandbox?
+      # Before the next step, which leaves a jkbase.service behind; this one takes all of its own away.
+      - name: backup watcher, armed (systemd)
+        if: steps.scope.outputs.docs_only != 'true'
+        run: sudo tools/install-backup-watch.test.sh --systemd
       # The script alone as an ordinary user (root can read everything), then with its drop-ins
       # under the mail edge's real sandbox settings.
       - name: check before each start (systemd)
         if: steps.scope.outputs.docs_only != 'true'
         run: tools/start-check.test.sh && sudo tools/start-check.test.sh --systemd
+      # The stop rule on made-up journals, and the switch-off cut off at every step (docs/backup-watch.md).
+      - name: backup watcher and its switch-off
+        if: steps.scope.outputs.docs_only != 'true'
+        run: |
+          python3 tools/backup-watch/rule.test.py
+          python3 tools/backup-watch/watch.test.py
+          python3 tools/backup-watch/off.test.py
+          python3 tools/backup-watch/ctl.test.py
+          tools/install-backup-watch.test.sh
       # Installs the rule on the runner and checks it against that Ubuntu release's own udev rules,
       # plus bcache-tools' (part of a server install): its rule probes disks by itself. `data-disks` is a
       # link here, so both of the rule's paths are checked.
@@ -225,6 +242,18 @@ jobs:
           ln -s "$RUNNER_TEMP/disks" "$RUNNER_TEMP/jkbase/data-disks"
           sudo tools/install-loop-rules.sh "$RUNNER_TEMP/jkbase"
 
+  # The same step as in `tools`, on an older systemd: sandbox settings and journalctl differ by version.
+  backup-watch-systemd-255:
+    needs: tools
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: backup watcher, armed (systemd)
+        if: needs.tools.outputs.docs_only != 'true'
+        run: sudo tools/install-backup-watch.test.sh --systemd
+
   # Per landing: marks the commit as promotable. Runs only for a push to `develop`, and only when
   # every job above succeeded (the implicit `success()` of `needs`: a failed, cancelled or skipped
   # job skips this one). Promote (promote.yml) requires this job's success in a develop push run of
@@ -233,7 +262,7 @@ jobs:
   # The `landing` environment (develop only) keeps this job from succeeding on any other ref.
   landing-gate:
     if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
-    needs: [build-test-lint, js-sdk, tools]
+    needs: [build-test-lint, js-sdk, tools, backup-watch-systemd-255]
     runs-on: ubuntu-latest
     environment: landing
     permissions:

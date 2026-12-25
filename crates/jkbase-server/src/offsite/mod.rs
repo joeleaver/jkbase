@@ -5,7 +5,8 @@
 //! The job runs on its own OS thread with its own single-threaded runtime, at the lowest CPU
 //! and I/O priority ([`priority`]), in three lanes side by side ([`lanes`]) that together read this
 //! server's disk no faster than one set rate ([`config`]): it never competes with tenants' requests
-//! for the server's runtime, and leaves the disk to them. Database copies reach it through a
+//! for the server's runtime, and leaves the disk to them. Only what they may wait for, a store's
+//! commit above all, runs at normal priority ([`priority::Normal`]). Database copies reach it through a
 //! [`queue`] with one slot per project, newest wins, so no tenant can crowd out another's copies;
 //! the local backup is never held up or failed by anything off-host.
 
@@ -16,16 +17,18 @@ mod copy_turns;
 mod files_copy;
 pub(crate) mod files_ledger;
 mod files_resolve;
+mod files_round;
 pub(crate) mod files_send;
 pub(crate) mod keys;
 mod lanes;
 mod late_copies;
 mod part_lists;
-pub(crate) mod priority;
 mod queue;
 pub(crate) mod restore;
 pub(crate) mod restore_control;
 pub(crate) mod restore_db;
+mod send_group;
+mod send_pass;
 mod send_version;
 mod waiting_files;
 mod warm;
@@ -36,6 +39,7 @@ use crate::objectstore_service::ObjectStoreService;
 use anyhow::{Context, Result};
 use jkbase_control::api::BackupBoard;
 use jkbase_control::store::Store;
+use jkbase_pace::priority;
 use keys::BackupKeys;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -102,8 +106,9 @@ pub(crate) fn start(config: Option<&Path>, domain: &str, store: &Store) -> Resul
     Ok(Some(offsite))
 }
 
-/// The worker, the watch and their handle from one loaded [`config::Setup`]: worker and handle hold the same keys, so
-/// the host key is loaded once and `AppState.backup_keys` wraps exactly as the job does.
+/// The worker, the watch and their handle from one loaded [`config::Setup`]: worker and handle hold
+/// the same keys, so the host key is loaded once and `AppState.backup_keys` wraps exactly as the
+/// job does.
 fn assemble(mut setup: config::Setup, store: &Store) -> (worker::Worker, watch::Watch, Offsite) {
     let keys = setup.keys.clone();
     let files = FilesSource::default();
