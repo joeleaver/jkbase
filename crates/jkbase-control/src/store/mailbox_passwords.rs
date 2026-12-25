@@ -301,6 +301,20 @@ impl Store {
         Ok(same.then_some((m, spent)))
     }
 
+    /// Whether a setup link would be taken now, and then whether its mailbox can have a password: a
+    /// look, which writes nothing. `None` as for [`Self::spend_mailbox_setup`].
+    pub fn mailbox_setup_waits(
+        &self,
+        mbx_id: &str,
+        mailbox_id: &str,
+        secret: &str,
+        now: u64,
+    ) -> Result<Option<Refusable<()>>> {
+        let txn = self.db.begin_read()?;
+        let link = Self::setup_link_in(&txn, mbx_id, mailbox_id, secret, now)?;
+        Ok(link.map(|(m, _)| m.can_have_password()))
+    }
+
     /// Take a setup link: of any number that come at once with the right secret, one gets it.
     /// `None` for a wrong one, a spent one, an expired one and one whose mailbox or plane isn't
     /// there or may not be used: whoever asks learns nothing of which.
@@ -313,8 +327,8 @@ impl Store {
     ) -> Result<Option<SpentLink>> {
         // First without the write transaction, which every customer waits for and any stranger
         // could keep taking.
-        let txn = self.db.begin_read()?;
-        if Self::setup_link_in(&txn, mbx_id, mailbox_id, secret, now)?.is_none() {
+        let waits = self.mailbox_setup_waits(mbx_id, mailbox_id, secret, now)?;
+        if waits.is_none() {
             return Ok(None);
         }
         let txn = self.db.begin_write()?;

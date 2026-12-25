@@ -196,6 +196,8 @@ pub(super) struct Notes {
     pub(super) asked: HashSet<String>,
     /// How often a plane was woken since its last good run, and when it may be again.
     pub(super) wakes: HashMap<String, (u32, Instant)>,
+    /// How many are waiting for an app password of a plane.
+    pub(super) asking: HashMap<String, usize>,
 }
 
 pub(crate) struct Reconciler {

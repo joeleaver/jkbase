@@ -31,6 +31,9 @@ const WAKE_MOST: Duration = Duration::from_secs(60);
 const TURN_MOST: Duration = Duration::from_secs(20);
 /// No call begins later than this into making one, or into undoing it.
 const CALLS_MOST: Duration = Duration::from_secs(20);
+/// For one plane, how many may wait for a password at once: each goes on to its end though whoever
+/// asked is gone, and looks at the platform's state while the VM wakes.
+const ASKING_MOST: usize = 4;
 /// After the first wake that led to no good run; twice as long after each more.
 const WAKE_AGAIN: Duration = Duration::from_secs(30);
 const WAKE_AGAIN_MOST: Duration = Duration::from_secs(600);
@@ -73,7 +76,32 @@ impl MailAccess for Reconciler {
     }
 }
 
+/// One of the few that may wait at a plane; its place is free again when this goes.
+struct Asking<'a>(&'a Reconciler, &'a str);
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        let mut notes = self.0.notes.lock().unwrap();
+        if let Some(n) = notes.asking.get_mut(self.1) {
+            *n -= 1;
+            if *n == 0 {
+                notes.asking.remove(self.1);
+            }
+        }
+    }
+}
+
 impl Reconciler {
+    fn asking<'a>(&'a self, mbx_id: &'a str) -> Option<Asking<'a>> {
+        let mut notes = self.notes.lock().unwrap();
+        let n = notes.asking.entry(mbx_id.into()).or_default();
+        if *n >= ASKING_MOST {
+            return None;
+        }
+        *n += 1;
+        Some(Asking(self, mbx_id))
+    }
+
     /// End the project's mail sessions.
     pub(super) fn cut(&self, project: &str) {
         let n = self.sessions.cut_vm(&vm_id(project, VmRole::Mail));
@@ -118,6 +146,8 @@ impl Reconciler {
         }
         // Refused without waking anything for it; and asked again below.
         ready(store, what)?;
+        let place = self.asking(&plane.mbx_id);
+        let _place = place.context("too many ask for one at once")?;
         if self.marker(project).await.is_none() {
             let wake = (self.wake)(vm_id(project, VmRole::Mail));
             let woken = timeout(WAKE_MOST, wake).await;

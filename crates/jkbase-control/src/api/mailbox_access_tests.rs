@@ -257,9 +257,50 @@ async fn tries_are_limited_by_caller_and_links_by_project() {
     servers.down.store(false, Ordering::Relaxed);
     let (s, _) = take(&st, "198.51.100.77", &link).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
-    // The link wasn't lost by it.
+    // The link wasn't lost by it, and what is refused leaves no line in the owner's record.
+    let lines = || st.store.mailbox_changes("a", 1000).unwrap().len();
+    let before = lines();
+    take(&st, "198.51.100.78", &link).await;
+    assert_eq!(lines(), before);
     let row = st.store.list_mailboxes("a").unwrap().unwrap().remove(0);
     assert!(row.setup.is_some());
+}
+
+#[tokio::test]
+async fn a_link_to_a_mailbox_with_all_its_passwords_is_not_spent() {
+    let (st, servers) = with_jo("mbx-link-full").await;
+    for n in 0..Store::MAX_APP_PASSWORDS {
+        let (s, _) = call(&st, "t1", "POST", OF_JO, j!({"name": format!("p{n}")})).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    let one = format!("{OF_JO}/pw-0");
+    call(&st, "t1", "DELETE", &one, j!({})).await;
+    let link = invite(&st).await;
+    call(&st, "t1", "POST", OF_JO, j!({"name": "last"})).await;
+    let made = servers.made.load(Ordering::Relaxed);
+    let lines = || st.store.mailbox_changes("a", 1000).unwrap().len();
+    let before = lines();
+    for _ in 0..12 {
+        let (s, _) = take(&st, "192.0.2.1", &link).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+    }
+    assert_eq!(
+        (lines(), servers.made.load(Ordering::Relaxed)),
+        (before, made)
+    );
+    // One goes, and the link works.
+    call(&st, "t1", "DELETE", &format!("{OF_JO}/pw-1"), j!({})).await;
+    assert_eq!(take(&st, "192.0.2.1", &link).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_address_is_found_however_it_is_written() {
+    let (st, _) = with_jo("mbx-pw-case").await;
+    let shouted = OF_JO.replace("jo@", "Jo@");
+    for (m, p) in [("POST", &*shouted), ("GET", &shouted)] {
+        let (s, _) = call(&st, "t1", m, p, j!({"name": "phone"})).await;
+        assert_eq!(s, StatusCode::OK, "{m}");
+    }
 }
 
 #[tokio::test]

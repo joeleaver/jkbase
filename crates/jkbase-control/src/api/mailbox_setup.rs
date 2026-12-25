@@ -3,14 +3,15 @@
 //!
 //! - **Looking spends nothing**, since mail scanners and previews open links: only the button does.
 //! - **The link is spent first**, in one write transaction, and the password made then: two clicks at
-//!   once get one password. If none could be made, the link works again.
+//!   once get one password. If none could be made, the link works again; if the host stops in
+//!   between, it stays spent, and a new one is needed.
 //! - A link that is wrong, spent, expired or withdrawn gets one answer.
 //! - Its secret is 256 random bits, so nobody guesses it. The limits are for the load.
 
 use super::mailbox_access::{mail_server_away, make_password, unkept};
 use super::mailboxes::{answer, not_available};
 use super::*;
-use crate::store::SpentLink;
+use crate::store::{MailboxRefusal, SpentLink};
 use axum::http::header;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -154,23 +155,44 @@ async fn take(
     {
         return too_often();
     }
-    // To its end without the client: a link is never left spent with nothing made of it.
+    // To its end without the client: one that leaves doesn't cost the link.
     match tokio::spawn(async move { spend(&state, b).await }).await {
         Ok(response) => unkept(response),
         Err(e) => internal_error(e),
     }
 }
 
+fn no_link() -> Response {
+    answer(
+        StatusCode::NOT_FOUND,
+        "this link doesn't work: it was used, has expired or was replaced",
+    )
+}
+
+fn no_password_now() -> Response {
+    answer(
+        StatusCode::CONFLICT,
+        "this mailbox can't get a password now; ask whoever sent you the link",
+    )
+}
+
 async fn spend(state: &Arc<AppState>, b: TakeBody) -> Response {
     let (store, now) = (&state.store, crate::auth::timestamp());
+    // All that can say no does before anything is written: a link can be tried for as long as it
+    // works, and each spending is a line in the project's record.
+    match store.mailbox_setup_waits(&b.plane, &b.mailbox, &b.secret, now) {
+        Ok(Some(Ok(()))) => {}
+        Ok(Some(Err(_))) => return no_password_now(),
+        Ok(None) => return no_link(),
+        Err(e) => return internal_error(e),
+    }
+    let within = &state.setup_limits.by_plane;
+    if !within.allows(b.plane.clone(), PER_PLANE, Instant::now()) {
+        return too_often();
+    }
     let spent = match store.spend_mailbox_setup(&b.plane, &b.mailbox, &b.secret, now) {
         Ok(Some(spent)) => spent,
-        Ok(None) => {
-            return answer(
-                StatusCode::NOT_FOUND,
-                "this link doesn't work: it was used, has expired or was replaced",
-            );
-        }
+        Ok(None) => return no_link(),
         Err(e) => return internal_error(e),
     };
     let SpentLink {
@@ -178,20 +200,14 @@ async fn spend(state: &Arc<AppState>, b: TakeBody) -> Response {
         tenant_id,
         link,
     } = spent;
-    let within = &state.setup_limits.by_plane;
-    let made = if within.allows(b.plane.clone(), PER_PLANE, Instant::now()) {
-        let what = PasswordRequest {
-            project_id,
-            tenant_id,
-            operator: false,
-            mailbox_id: b.mailbox.clone(),
-            name: "setup link".into(),
-        };
-        make_password(state, &b.plane, what).await.map_err(Some)
-    } else {
-        Err(None)
+    let what = PasswordRequest {
+        project_id,
+        tenant_id,
+        operator: false,
+        mailbox_id: b.mailbox.clone(),
+        name: "setup link".into(),
     };
-    let why = match made {
+    let why = match make_password(state, &b.plane, what).await {
         Ok(made) => return Json(made).into_response(),
         Err(why) => why,
     };
@@ -199,12 +215,11 @@ async fn spend(state: &Arc<AppState>, b: TakeBody) -> Response {
         tracing::warn!(error = %e, "a setup link stays spent, and gave no password");
     }
     match why {
-        None => too_often(),
-        Some(PasswordError::Unavailable) => mail_server_away(),
-        Some(PasswordError::Refused(_)) => answer(
-            StatusCode::CONFLICT,
-            "this mailbox can't get a password now; ask whoever sent you the link",
-        ),
+        // Its mail server hasn't made the mailbox yet: that takes a moment.
+        PasswordError::Unavailable | PasswordError::Refused(MailboxRefusal::NotReady) => {
+            mail_server_away()
+        }
+        PasswordError::Refused(_) => no_password_now(),
     }
 }
 

@@ -34,7 +34,7 @@ const WAIT: Duration = Duration::from_secs(20);
 
 pub struct Mail {
     dir: tempfile::TempDir,
-    pub paths: Paths,
+    pub(super) paths: Paths,
     pub facts: MailboxFacts,
     child: Option<Child>,
     /// How often the program was started.

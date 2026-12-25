@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::boot::mailbox_ports::backend;
+use futures_util::future::join_all;
 use jkbase_control::api::{MadePassword, MailAccess, PasswordError, PasswordRequest};
 use jkbase_control::store::{AppPasswordState, MailboxRefusal};
 use jkbase_proxy::WakeError;
@@ -257,6 +258,24 @@ async fn a_vm_that_hangs_ends_it_in_time_and_holds_no_lock() {
     let begun = Instant::now();
     assert!(r.make_over(&r.vms()).await.is_err());
     assert_eq!(begun.elapsed().as_secs(), 20);
+}
+
+/// A tenant who asks and asks, of a VM of theirs that never answers.
+#[tokio::test(start_paused = true)]
+async fn only_a_few_wait_at_one_plane() {
+    let r = with_jo().await;
+    let hung = hangs();
+    let ask = async || {
+        let begun = Instant::now();
+        assert!(r.make_over(&hung).await.is_err());
+        begun.elapsed()
+    };
+    let mut took: Vec<Duration> = join_all((0..7).map(|_| ask())).await;
+    took.sort();
+    assert!(took[..3].iter().all(Duration::is_zero), "{took:?}");
+    assert!(took[3..].iter().all(|t| !t.is_zero()), "{took:?}");
+    // Their places are free again.
+    r.make().await;
 }
 
 #[tokio::test(start_paused = true)]

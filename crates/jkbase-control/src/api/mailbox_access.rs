@@ -119,7 +119,9 @@ fn mailbox_at(
         .list_mailboxes(id)
         .map_err(|e| Box::new(internal_error(e)))?;
     let mut rows = rows.unwrap_or_default().into_iter();
-    let row = rows.find(|m| m.address == address);
+    // Written as the changes take it.
+    let address = jkbase_common::mail_address::canonical_address(address);
+    let row = rows.find(|m| Some(&m.address) == address.as_ref());
     let row = row.ok_or_else(|| Box::new(refusal(id, MailboxRefusal::NotFound)))?;
     Ok((plane, row))
 }
