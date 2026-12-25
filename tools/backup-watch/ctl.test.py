@@ -5,6 +5,7 @@
 """
 import json
 import os
+import signal
 import unittest
 
 from fakes import CONF, URL, Case
@@ -21,6 +22,20 @@ class Command(Case):
         self.ready = 0
         self.patch(ctl, "as_watcher", lambda *a, **kw: self.ready)
         self.patch(ctl.socket, "getaddrinfo", lambda *a, **kw: [(0, 0, 0, "", ("203.0.113.9", 443))])
+        for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            self.addCleanup(signal.signal, s, signal.getsignal(s))
+        # The watcher that systemd starts, and what it says of itself.
+        self.state, self.fails, real = {"follows": True}, None, ctl.systemctl
+        self.patch(ctl, "FOLLOW_WAIT", 0.01)
+
+        def systemctl(*args):
+            if self.fails and self.fails == args[0]:
+                raise ctl.Refused("systemctl failed")
+            real(*args)
+            if args == ("enable", "--now", ctl.WATCH_UNIT):
+                self.put(self.paths.watch + "/state.json", json.dumps({"arming": self.latch().split()[1], **self.state}))
+
+        self.patch(ctl, "systemctl", systemctl)
         self.printed = []
         ctl.print = self.printed.append
         self.addCleanup(delattr, ctl, "print")
@@ -80,6 +95,48 @@ class Command(Case):
         self.put(self.paths.etc + "/sites", "")
         self.put(self.paths.proc + "/100/environ", "A=1\0")
         self.refused("aren't on")
+
+    def not_armed(self, why):
+        with self.assertRaisesRegex(ctl.Refused, why):
+            ctl.arm(self.paths)
+        self.assertRegex(self.latch(), "^disarmed ")
+        self.assertFalse(os.path.exists(self.paths.watch_dropin))
+        self.assertIn('"disable", "--now", "jkbase-backup-off.path", "jkbase-backup-watch.service"', self.calls())
+        os.unlink(self.root + "/calls")
+
+    def test_arm_leaves_nothing_armed_if_the_watcher_gets_no_journal(self):
+        for state in ({"follows": False}, {}, {"follows": "yes"}, {"follows": True, "arming": "1"}):
+            self.latch("armed 1700000000 - -\n")  # an earlier arming doesn't come back either
+            self.state = state
+            self.not_armed("journal doesn't get to the running watcher.*Nothing is armed")
+        self.state = {"follows": True}
+        ctl.arm(self.paths)
+        self.assertRegex(self.latch(), "^armed ")
+
+    def test_arm_cut_off_leaves_nothing_armed(self):
+        self.fails = "enable"
+        self.not_armed("systemctl failed.*Nothing is armed")
+        self.fails = None
+        for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            signal.signal(s, signal.default_int_handler)
+            self.patch(ctl, "follows", lambda *_, s=s: signal.raise_signal(s))
+            self.not_armed("interrupted.*Nothing is armed")
+        self.fails = "disable"
+        with self.assertRaisesRegex(ctl.Refused, "Not all of it could be undone"):
+            ctl.arm(self.paths)
+        self.assertRegex(self.latch(), "^disarmed ")
+
+    def test_arm_leaves_a_switch_off_that_came_meanwhile_alone(self):
+        for state in ("firing", "done"):
+            def came(_, arming, state=state):
+                self.latch(f"{state} {arming} panic -\n")
+                return False
+
+            self.latch("disarmed 0 - -\n")
+            self.patch(ctl, "follows", came)
+            with self.assertRaisesRegex(ctl.Refused, "a switch-off is at work, or was"):
+                ctl.arm(self.paths)
+            self.assertRegex(self.latch(), f"^{state} ")
 
     def test_arm_wants_the_address_kept_secret(self):
         os.chmod(self.paths.etc + "/alarm-url", 0o640)

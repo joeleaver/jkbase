@@ -230,7 +230,8 @@ class Watcher:
         self.answered = old.get("answered")  # the sites that did at the start
         self.sites_ok = bool(self.answered)  # no pings before the first round of visits is over
         self.cursor = old.get("cursor")
-        self.read_to = old.get("read_to", time.time())
+        # A new arming reads back to the last sign of life, so that it soon shows if the journal gets here.
+        self.read_to = old.get("read_to", time.time() - BEAT_MAX)
         self.beat = old.get("beat", 0.0)  # the server's last sign of life in the journal
         for q in ("wakes", "failed", "forced"):
             getattr(self.window, q).extend(map(tuple, old.get(q, [])))
@@ -243,7 +244,7 @@ class Watcher:
                  "doubt": self.doubt, "slow_at": self.slow_at, "asked": self.asked,
                  "answered": self.answered, "cursor": self.cursor, "read_to": self.read_to, "beat": self.beat,
                  "wakes": list(w.wakes), "failed": list(w.failed), "forced": list(w.forced),
-                 "waking": w.waking, "last_ping": self.next_ping - PING, "hour": w.sums()}
+                 "waking": w.waking, "follows": self.following(), "last_ping": self.next_ping - PING, "hour": w.sums()}
         write(self.paths.watch + "/state.json", json.dumps(s))
 
     # --- the journal, followed in a thread of its own: a panicking thread may be gone in seconds ---
@@ -265,6 +266,8 @@ class Watcher:
             t, kind, project, cursor = self.read_to, "doubt", None, self.cursor
         with self.lock:
             self.cursor, self.read_to = cursor, t
+            if t < int(self.arming) and kind != "beat":
+                return  # from before the arming: no harm of this round's
             if kind == "panic":
                 self.panic = True
                 self.poke.set()

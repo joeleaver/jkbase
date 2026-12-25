@@ -329,7 +329,7 @@ class Watching(Case):
     def test_a_forged_panic_stops_the_pings_and_nothing_else(self):
         self.tick()
         pings = self.pings()
-        self.feed(entry(PANIC.replace("77", "123")))
+        self.feed(entry(PANIC.replace("77", "123"), self.clock))
         self.assertIsNone(self.tick(30))
         self.w = self.watcher()  # nor is it forgotten
         self.assertIsNone(self.tick(30))
@@ -502,6 +502,53 @@ class Watching(Case):
         self.assertEqual(self.pings(), pings)
         self.tick()
         self.assertEqual(self.pings(), pings + 1)
+
+    def test_it_says_whether_the_journal_gets_to_it(self):
+        def says():
+            with open(self.paths.watch + "/state.json", encoding="ascii") as f:
+                return json.load(f)["follows"]
+
+        self.tick()
+        self.assertIs(says(), True)
+        self.w.follower[0].ended = 1
+        self.tick()
+        self.assertIs(says(), False)
+
+    def test_a_reader_that_dies_while_armed_stops_the_pings(self):
+        self.tick(11)
+        pings = self.pings()
+        # As systemd's journalctl does in a sandbox it can't work in, each time it is started again.
+        self.put(self.root + "/bin/journalctl", "#!/bin/sh\nexit 1\n", 0o755)
+        ticks = []
+
+        class Done(Exception):
+            pass
+
+        real = time.sleep
+
+        def sleep(seconds):
+            if seconds < 1:
+                return real(seconds)
+            self.assertIsNone(self.tick())
+            ticks.append(seconds)
+            if len(ticks) == 15:
+                raise Done
+
+        self.patch(watch.time, "sleep", sleep)
+        with self.assertRaises(Done):
+            self.w.follow()
+        self.assertEqual(self.pings(), pings)
+
+    def test_what_was_before_the_arming_is_only_a_sign_of_life(self):
+        self.clock = float(int(self.clock))
+        new = watch.Watcher(self.paths, str(int(self.clock)), self.credentials)
+        self.assertIn(f"--since=@{int(self.clock) - watch.BEAT_MAX}", new.follow_command())
+        for x in (entry(BEAT, self.clock - 60), entry(PANIC, self.clock - 50), entry(PANIC.replace("77", "78"), self.clock - 50),
+                  *failures(self.clock - 40, 9)):
+            new.take_line(x)
+        self.assertEqual((new.beat, new.panic, new.doubt, new.window.sums()["failed"]), (self.clock - 60, False, False, 0))
+        new.take_line(entry(PANIC, self.clock + 1))
+        self.assertTrue(new.panic)
 
     def test_no_ping_until_a_site_answers(self):
         new = watch.Watcher(self.paths, "1700000000", self.credentials)

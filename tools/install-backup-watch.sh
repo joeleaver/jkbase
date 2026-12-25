@@ -83,6 +83,11 @@ if [ "${1:-}" = --uninstall ]; then
     # After a switch-off nobody disarmed, both still wait. Units that aren't there are no fault.
     systemctl disable --now jkbase-backup-off.path "$NAME.service" 2>/dev/null || true
     systemctl stop jkbase-backup-off.service 2>/dev/null || true
+    # Whatever else runs as the watcher's user (a hung `sudo -u`) could write again, and keeps `userdel` from it.
+    for _ in {1..50}; do
+        pkill -KILL -U "$NAME" 2>/dev/null || break
+        sleep 0.1
+    done
     for f in "${UNITS[@]}"; do rm -f "$UNIT_DIR/$f"; done
     rm -rf "$UNIT_DIR/$NAME.service.d" "$LIB" "$WATCH"
     rm -f "$COMMAND" "$OFF/latch" "$OFF/latch.lock" "$OFF/unfinished"

@@ -13,6 +13,7 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import socket
 import stat
 import subprocess
@@ -30,6 +31,9 @@ UNREADY = {3: "there is no baseline: run `jkbase-backup-watch baseline` first",
            5: "the watcher can't read the server's journal",
            6: "the server's journal has no sign of life of the last minutes: a server from before it "
               "gave one, or RUST_LOG hides it"}
+
+
+FOLLOW_WAIT = 180  # for the running watcher to say it gets the journal: it looks once a minute
 
 
 class Refused(Exception):
@@ -86,6 +90,32 @@ def systemctl(*args):
         raise Refused(f"`systemctl {' '.join(args)}` failed")
 
 
+def own_word(paths, name):
+    """A file of the watcher's, which it can make anything at all: for numbers and booleans, never text."""
+    fd = os.open(f"{paths.watch}/{name}.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with open(fd, encoding="ascii") as f:
+        return json.loads(f.read(64 << 20))
+
+
+UNREADABLE = (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError)
+
+
+def follows(paths, arming):
+    """Does the journal get to the watcher that runs now? Asked of itself: `ready` runs outside its sandbox."""
+    end = time.monotonic() + FOLLOW_WAIT
+    while time.monotonic() < end:
+        with contextlib.suppress(*UNREADABLE):
+            state = own_word(paths, "state")
+            if state["arming"] == arming and state["follows"] is True:
+                return True
+        time.sleep(1)
+    return False
+
+
+def hung_up(*_):
+    raise KeyboardInterrupt
+
+
 def arm(paths):
     now = read_latch(paths)
     if now and now.name in GOING:
@@ -113,13 +143,35 @@ def arm(paths):
     os.makedirs(os.path.dirname(paths.watch_dropin), mode=0o755, exist_ok=True)
     off.write(paths.watch_dropin, "# From `jkbase-backup-watch arm`: the alarm's addresses, and the resolver's.\n"
               "[Service]\n" + "".join(f"IPAddressAllow={a}\n" for a in allowed))
-    # What an earlier arming's watcher still asked for is not asked of this one.
-    if not off.move_latch(paths, (None, "armed", *ENDS), Latch("armed", str(int(time.time())))):
-        raise Refused("a switch-off is at work")
-    off.clear(paths)
-    systemctl("daemon-reload")
-    systemctl("enable", "--now", PATH_UNIT)
-    systemctl("enable", "--now", WATCH_UNIT)
+    arming = str(int(time.time()))
+    # A lost connection is no way to leave it half armed, unless told to outlive one (nohup).
+    for s in (signal.SIGHUP, signal.SIGTERM):
+        if signal.getsignal(s) != signal.SIG_IGN:
+            signal.signal(s, hung_up)
+    try:
+        if not off.move_latch(paths, (None, "armed", *ENDS), Latch("armed", arming)):
+            raise Refused("a switch-off is at work")
+        # What an earlier arming's watcher still asked for is not asked of this one.
+        off.clear(paths)
+        systemctl("daemon-reload")
+        systemctl("enable", "--now", PATH_UNIT)
+        systemctl("enable", "--now", WATCH_UNIT)
+        print("started: waiting up to 3 minutes for the watcher to get the server's journal")
+        if not follows(paths, arming):
+            raise Refused("the server's journal doesn't get to the running watcher: see "
+                          f"`journalctl -u {WATCH_UNIT}`")
+    except (Refused, OSError, KeyboardInterrupt) as e:
+        why = str(e) or "interrupted"
+        for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):  # the undoing is seen through
+            signal.signal(s, signal.SIG_IGN)
+        now = read_latch(paths)
+        if now and (now.name in GOING or (now.arming == arming and now.name != "armed")):
+            raise Refused("a switch-off is at work, or was: see `status`") from None
+        try:
+            disarm(paths)
+        except (Refused, OSError) as left:
+            raise Refused(f"{why}. Not all of it could be undone ({left}): see `status`") from None
+        raise Refused(f"{why}. Nothing is armed") from None
     print("armed: watching the server" + (f" and {len(sites)} sites" if sites else "; no sites are listed, so rule D is off"))
 
 
@@ -164,8 +216,7 @@ def status(paths):
     # The watcher's own word, from files it can write as it likes: numbers only, never text.
     for name in ("base", "state"):
         try:
-            with open(os.open(f"{paths.watch}/{name}.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding="ascii") as f:
-                d = json.loads(f.read(64 << 20))
+            d = own_word(paths, name)
             if name == "base":
                 print("usual      " + numbers(d) + f", over {float(d['hours']):.1f} h")
             elif latch and d.get("arming") == latch.arming:
@@ -175,7 +226,7 @@ def status(paths):
                                        if d["answered"] else "none answered yet: rule D is off"))
                 if d.get("doubt") is True:
                     print("DOUBT      a line like a panic's that can't be shown to be the server's: look, then arm again")
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
+        except UNREADABLE:
             print(f"{name:11}nothing readable")
 
 
