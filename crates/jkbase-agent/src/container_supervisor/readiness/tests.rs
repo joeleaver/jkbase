@@ -173,6 +173,6 @@ fn overlapping_requests_never_deadlock_the_runtime() {
     rt.shutdown_background();
     assert_eq!(
         ended, WORKERS,
-        "requests stuck: the runtime's workers are deadlocked"
+        "requests never finished: workers deadlocked, unless a task's own panic is printed above"
     );
 }
