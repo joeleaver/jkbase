@@ -422,7 +422,6 @@ class Watcher:
             return False
         if self.asked:
             if latch is None or latch.name in GOING or os.path.lexists(self.paths.request):
-                self.save()  # `arm` may still wait to hear that the journal gets here
                 return True
             # Put aside: somebody restarted the server. look() sees that for itself and forgets what
             # was before; if it isn't so, what was judged still stands, and is asked again.
@@ -430,6 +429,10 @@ class Watcher:
             self.asked = None
         now = time.time()
         code, well = self.look(now)
+        if latch and latch.name == "arming":
+            # Nothing can be asked yet, and nothing is lost: look() says a harm again until it is.
+            self.save()
+            return True
         if code:
             self.ask(code)
             return True

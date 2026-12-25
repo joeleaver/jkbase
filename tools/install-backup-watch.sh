@@ -73,8 +73,8 @@ if [ "${1:-}" = --check ]; then
 fi
 
 case "$(cut -d' ' -f1 "$OFF/latch" 2>/dev/null || true)" in
-armed | firing | restarting)
-    echo "it is armed, or a switch-off is at work: run \`$NAME disarm\` first. Nothing was changed" >&2
+arming | armed | firing | restarting)
+    echo "it is armed or being armed, or a switch-off is at work: run \`$NAME disarm\` first. Nothing was changed" >&2
     exit 1
     ;;
 esac
@@ -90,7 +90,7 @@ if [ "${1:-}" = --uninstall ]; then
     done
     for f in "${UNITS[@]}"; do rm -f "$UNIT_DIR/$f"; done
     rm -rf "$UNIT_DIR/$NAME.service.d" "$LIB" "$WATCH"
-    rm -f "$COMMAND" "$OFF/latch" "$OFF/latch.lock" "$OFF/unfinished"
+    rm -f "$COMMAND" "$OFF/latch" "$OFF/latch.lock" "$OFF/arm.lock" "$OFF/unfinished"
     systemctl daemon-reload
     ! id "$NAME" >/dev/null 2>&1 || userdel "$NAME"
     # What a switch-off moved is the only copy of the backup setting; the rest is a person's too.

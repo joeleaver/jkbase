@@ -332,14 +332,26 @@ class Watching(Case):
         self.tick()
         self.assertIs(says(), False)
 
-    def test_it_says_so_also_after_a_stop_asked_for_at_once(self):
-        self.w.follower = (Reader(), time.monotonic())
-        self.feed(entry(PANIC, self.clock))
-        self.assertEqual(self.tick(), "panic")
-        self.w.follower = (Reader(), time.monotonic() - 60)
-        self.assertEqual(self.tick(), "panic")
-        with open(self.paths.watch + "/state.json", encoding="ascii") as f:
-            self.assertIs(json.load(f)["follows"], True)
+    def test_it_asks_and_pings_only_once_armed(self):
+        for harm, code in ((lambda: self.feed(entry(PANIC, self.clock)), "panic"), (lambda: self.restarted(1), "restart"),
+                           (lambda: self.set(health=7), "api"), (lambda: self.feed(*failures(self.clock, 9)), "failed"),
+                           (lambda: None, None)):
+            self.latch("arming 1700000000 - -\n")
+            self.tick()
+            harm()
+            self.assertIsNone(self.tick(12), code)
+            self.assertEqual(self.pings(), 0)
+            with open(self.paths.watch + "/state.json", encoding="ascii") as f:
+                self.assertIs(json.load(f)["follows"], True)
+            # And then what it saw meanwhile isn't lost.
+            self.latch("armed 1700000000 - -\n")
+            self.assertEqual(self.tick(), code)
+            if code:
+                os.unlink(self.paths.request)
+            self.set(health=0)
+            os.unlink(self.paths.watch + "/state.json")
+            self.w = self.watcher()
+        self.assertEqual(self.pings(), 1)
 
     def test_a_reader_that_dies_while_armed_stops_the_pings(self):
         self.tick(11)

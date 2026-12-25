@@ -35,7 +35,7 @@ every 5; a stuck reader, dropped lines or another log level all end that), its `
 again every 10 seconds, and goes on where it was), or no listed site answered yet, so that rule D has nothing to go by.
 
 It also goes silent, without a stop, over a line that looks like a panic's but can't be shown to be the server's: `status` says
-`DOUBT`. Look at the journal, then arm again.
+`DOUBT`. Look at the journal, then disarm and arm.
 
 ## Install it
 
@@ -71,15 +71,18 @@ sudo jkbase-backup-watch disarm      # when the round is over
 `arm` refuses whatever would make a switch-off refuse later. A deploy may change that: `status` looks again, and says `WOULD REFUSE` and
 why. The arming outlasts reboots.
 
-Then it waits, a minute or so, until the running watcher says that its `journalctl` stays up and that it read a sign of life of the last 15
+It also refuses while armed: **`disarm` first**, also after a change of `alarm-url` or `sites`. In between nothing watches and the pings stop, so
+an `arm` that then refuses, or is forgotten, rings the alarm.
+
+It starts the watcher with the latch at `arming`, in which nothing can be asked for or switched off, and waits, a minute or so, until the running watcher says that its `journalctl` stays up and that it read a sign of life of the last 15
 minutes: only that shows that its sandbox lets it read. That line may be from before the arming, so it doesn't show that new ones arrive; if
-they don't, the pings stop within 15 minutes.
+they don't, the pings stop within 15 minutes. `armed` is the last step; a harm seen while it waited is asked about then, within a minute or so.
 
-If the watcher doesn't say so within 3 minutes, or `arm` fails or is cut off while it changes things, all is undone and nothing is armed, not
-even what was before. If something can't be undone (a full disk), it says what is left. Cut off or refused earlier, during its checks, it has
-changed nothing: an earlier arming goes on. A switch-off that began meanwhile is left alone.
+So an `arm` that fails or is cut off has armed nothing, wherever that was. It clears away what it began, or says what is left; killed outright, it
+leaves the latch at `arming` and maybe the units running, which do nothing: no request, no ping. `arm` again, or `disarm`.
 
-Changed `alarm-url` or `sites`: arm again.
+`disarm` is the only way to take back a switch-off that was asked for and hasn't begun. It ends an `arm` at work too. One that has begun goes on.
+On a full disk it removes the latch instead of writing it.
 
 ## What the switch-off does
 
@@ -132,7 +135,7 @@ A tenant can still *behave* so that rules B to D see it: two projects whose apps
 - read the journal, and the lists of sites and the alarm's address.
 
 It can't write anything else, hold up a deploy (the lock is root's), see `/var/jkbase`, or reach other addresses than
-this machine's, the alarm's and the DNS server's. `arm` looks those up; if the alarm's change, the pings fail: arm again.
+this machine's, the alarm's and the DNS server's. `arm` looks those up; if the alarm's change, the pings fail: disarm and arm.
 
 ## Tests
 

@@ -119,7 +119,7 @@ expect "again" 0 "Nothing is started or armed"
 if [ "$(cat "$R/etc/jkbase-backup-watch/sites")" = a.example ]; then ok "the settings stay"; else bad "the settings went"; fi
 if [ "$(grep -c useradd "$T/calls")" = 1 ]; then ok "one user"; else bad "a second useradd"; fi
 
-for state in armed firing restarting; do
+for state in arming armed firing restarting; do
     echo "$state 1 - -" >"$OFF/latch"
     echo "# old" >>"$R/usr/local/lib/jkbase-backup-watch/off.py"
     expect "not while $state" 1 "disarm"

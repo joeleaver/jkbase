@@ -7,11 +7,29 @@ import errno
 import json
 import os
 import signal
+import threading
+import time
 import unittest
 
 from fakes import CONF, URL, Case
 import common
 import ctl
+import off
+
+
+OWN_WORD = ctl.own_word
+
+
+def send(*signals):
+    """Real ones, all there before the first is dealt with: what the end of a login session does."""
+    signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+    for s in signals:
+        os.kill(os.getpid(), s)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
+
+
+class Killed(BaseException):
+    """As SIGKILL: nothing of `arm` runs after it."""
 
 
 class Command(Case):
@@ -34,7 +52,7 @@ class Command(Case):
             if self.fails and self.fails == args[0]:
                 raise ctl.Refused("systemctl failed")
             real(*args)
-            if args == ("enable", "--now", ctl.WATCH_UNIT):
+            if args[0] == "enable" and ctl.WATCH_UNIT in args:
                 self.put(self.paths.watch + "/state.json", json.dumps({"arming": self.latch().split()[1], **self.state}))
 
         self.patch(ctl, "systemctl", systemctl)
@@ -98,115 +116,216 @@ class Command(Case):
         self.put(self.paths.proc + "/100/environ", "A=1\0")
         self.refused("aren't on")
 
-    def not_armed(self, why):
-        with self.assertRaisesRegex(ctl.Refused, why):
-            ctl.arm(self.paths)
+    def nothing_armed(self):
         self.assertRegex(self.latch(), "^disarmed ")
         self.assertFalse(os.path.exists(self.paths.watch_dropin))
         self.assertIn('"disable", "--now", "jkbase-backup-off.path", "jkbase-backup-watch.service"', self.calls())
         os.unlink(self.root + "/calls")
 
+    def not_armed(self, why):
+        with self.assertRaisesRegex(ctl.Refused, why):
+            ctl.arm(self.paths)
+        self.nothing_armed()
+
     def test_arm_leaves_nothing_armed_if_the_watcher_gets_no_journal(self):
         for state in ({"follows": False}, {}, {"follows": "yes"}, {"follows": True, "arming": "1"}):
-            self.latch("armed 1700000000 - -\n")  # an earlier arming doesn't come back either
             self.state = state
             self.not_armed("journal doesn't get to the running watcher.*Nothing is armed")
         self.state = {"follows": True}
         ctl.arm(self.paths)
         self.assertRegex(self.latch(), "^armed ")
 
-    def test_arm_cut_off_leaves_nothing_armed(self):
-        self.fails = "enable"
-        self.not_armed("systemctl failed.*Nothing is armed")
-        self.fails = None
-        for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
-            signal.signal(s, signal.default_int_handler)
-            self.patch(ctl, "follows", lambda *_, s=s: signal.raise_signal(s))
-            self.not_armed("interrupted.*Nothing is armed")
-        self.fails = "disable"
-        with self.assertRaisesRegex(ctl.Refused, "Not all of it could be undone"):
+    def at(self, step, then):
+        """`then` happens while the units are being stopped, or while `arm` waits for the watcher."""
+        def run(argv, *a, **kw):
+            if step == "stop" and argv[:2] == ["systemctl", "stop"]:
+                then()
+            return common.run(argv, *a, **kw)
+
+        def own_word(*a):
+            if step == "wait":
+                then()
+            return OWN_WORD(*a)
+
+        self.patch(ctl, "run", run)
+        self.patch(ctl, "own_word", own_word)
+        self.patch(ctl, "FOLLOW_WAIT", 5)
+
+    def test_signals_leave_nothing_armed(self):
+        hup, term, int_ = signal.SIGHUP, signal.SIGTERM, signal.SIGINT
+        for step in ("stop", "wait"):
+            for sent in ((hup,), (term,), (int_,), (term, hup), (hup, term), (int_, term)):
+                for s in (hup, term, int_):
+                    signal.signal(s, signal.default_int_handler)
+                with self.subTest(step=step, sent=sent):
+                    self.at(step, lambda sent=sent: send(*sent))
+                    try:
+                        self.not_armed("interrupted.*Nothing is armed")
+                    except KeyboardInterrupt:
+                        self.fail("not undone")
+
+    def test_told_to_outlive_a_lost_connection_it_does(self):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        self.at("stop", lambda: os.kill(os.getpid(), signal.SIGHUP))
+        ctl.arm(self.paths)
+        self.assertRegex(self.latch(), "^armed ")
+
+    def every_step(self, error):
+        """`arm`, ended by `error` at its first change, then at its second, and so on until none is left."""
+        real = {(m, n): getattr(m, n) for m, n in ((off, "write"), (off, "clear"), (ctl, "systemctl"), (ctl, "await_journal"))}
+        for last in range(1, 50):
+            steps = []
+
+            def step(do, *a, last=last, steps=steps):
+                steps.append(1)
+                if len(steps) == last:
+                    raise error
+                return do(*a)
+
+            for (m, n), do in real.items():
+                setattr(m, n, lambda *a, do=do: step(do, *a))
+            self.latch("done 1700000000 api -\n")
+            try:
+                ctl.arm(self.paths)
+            except (ctl.Refused, Killed) as e:
+                yield e
+            else:
+                self.assertGreater(last, 6)
+                self.assertRegex(self.latch(), "^armed ")
+                return
+            finally:
+                for (m, n), do in real.items():
+                    setattr(m, n, do)
+
+    def test_killed_at_any_step_it_has_armed_nothing(self):
+        for _ in self.every_step(Killed()):
+            self.assertRegex(self.latch(), "^(arming|done) ")
+            ctl.status(self.paths)
+            # What the watcher's user asks for now is nothing, and arming again needs no clearing up.
+            self.put(self.paths.request, "api\n")
+            self.assertEqual(off.switch_off(self.paths), 0)
+            self.assertEqual(self.sys()["restarts"], 0)
+            ctl.arm(self.paths)
+            self.assertRegex(self.latch(), "^armed ")
+
+    def test_failed_at_any_step_it_is_undone(self):
+        for e in self.every_step(OSError(errno.ENOSPC, "No space left on device")):
+            self.assertRegex(str(e), "No space left.*Nothing is armed$")
+            self.assertRegex(self.latch(), "^(disarmed|done) ")
+            self.assertFalse(os.path.exists(self.paths.watch_dropin))
+            self.assertIn('"disable"', self.calls())
+
+    def full_disk(self, room=0):
+        """No file can be written any more, after `room` of them."""
+        real, left = off.write, [room]
+
+        def write(*a):
+            left[0] -= 1
+            if left[0] < 0:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real(*a)
+
+        self.patch(off, "write", write)
+
+    def test_arm_on_a_disk_that_fills_up(self):
+        self.full_disk(room=1)  # nor can the undoing write
+        with self.assertRaisesRegex(ctl.Refused, "No space left.*Nothing is armed$"):
+            ctl.arm(self.paths)
+        self.assertRegex(self.latch(), "^arming ")
+        self.assertIn('"disable"', self.calls())
+
+    def test_arm_says_what_it_could_not_undo(self):
+        self.state, self.fails = {}, "disable"
+        with self.assertRaisesRegex(ctl.Refused, "Nothing is armed, but not all was cleared away: systemctl failed"):
             ctl.arm(self.paths)
         self.assertRegex(self.latch(), "^disarmed ")
 
-    def at_stop(self, then):
-        """`then` happens while an earlier arming's units are being stopped."""
-        real = common.run
+    def test_an_arming_that_was_made_and_then_failed_is_left_whole(self):
+        real = off.sync_dir
 
-        def run(argv, *a, **kw):
-            if argv[:2] == ["systemctl", "stop"]:
-                then()
-            return real(argv, *a, **kw)
+        def sync_dir(path):
+            if self.latch().startswith("armed"):
+                raise OSError(errno.EIO, "Input/output error")
+            real(path)
 
-        self.patch(ctl, "run", run)
-
-    def test_arming_again_cut_off_while_the_units_stop(self):
-        for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
-            signal.signal(s, signal.default_int_handler)
-            self.latch("armed 1700000000 - -\n")
-            self.at_stop(lambda s=s: signal.raise_signal(s))
-            try:
-                self.not_armed("interrupted.*Nothing is armed")
-            except KeyboardInterrupt:
-                self.fail("not undone")
-
-    def test_arming_again_on_a_full_disk(self):
-        real, full = ctl.off.write, [self.paths.watch_dropin]
-
-        def write(path, *a):
-            if path in full:
-                raise OSError(errno.ENOSPC, "No space left on device")
-            real(path, *a)
-
-        self.patch(ctl.off, "write", write)
-        self.latch("armed 1700000000 - -\n")
-        self.not_armed("No space left.*Nothing is armed")
-        # Nor can the undoing write: the units are off all the same, and it says what is left.
-        full.append(self.paths.latch)
-        self.latch("armed 1700000000 - -\n")
-        with self.assertRaisesRegex(ctl.Refused, "Not all of it could be undone.*still says armed.*units are off"):
+        self.patch(off, "sync_dir", sync_dir)
+        with self.assertRaisesRegex(ctl.Refused, "the latch says armed, and the units run"):
             ctl.arm(self.paths)
-        self.assertIn('"disable", "--now", "jkbase-backup-off.path", "jkbase-backup-watch.service"', self.calls())
-
-    def test_a_switch_off_that_begins_during_the_checks_keeps_its_unit(self):
-        def fire(*_, **kw):
-            self.latch("firing 1700000000 api -\n")
-            return 0
-
-        self.latch("armed 1700000000 - -\n")
-        self.patch(ctl, "as_watcher", fire)
-        with self.assertRaisesRegex(ctl.Refused, "meanwhile"):
-            ctl.arm(self.paths)
-        self.assertNotIn('"stop"', self.calls())
-
-    def test_a_switch_off_that_begins_while_the_units_stop_gets_its_unit_back(self):
-        self.latch("armed 1700000000 - -\n")
-        self.at_stop(lambda: self.latch("firing 1700000000 api -\n"))
-        with self.assertRaisesRegex(ctl.Refused, "switch-off is at work"):
-            ctl.arm(self.paths)
-        self.assertEqual(self.latch(), "firing 1700000000 api -\n")
-        self.assertIn('"start", "jkbase-backup-off.path"', self.calls().split('"stop"')[1])
         self.assertNotIn('"disable"', self.calls())
 
-    def test_arm_says_if_a_switch_off_is_asked_for_already(self):
-        def asked(_, arming):
-            self.latch(f"armed {arming} panic inv100\n")
-            return True
+    def test_arm_leaves_an_earlier_arming_alone(self):
+        for asked in (False, True):
+            for state in ("armed 1700000000 - -\n", "armed 1700000000 api inv100\n"):
+                self.latch(state)
+                if asked:
+                    self.put(self.paths.request, "api\n")
+                self.refused("armed already.*disarm` first")
+                self.assertEqual(os.path.exists(self.paths.request), asked)
+                self.assertEqual(self.calls(), "")
 
-        self.patch(ctl, "follows", asked)
+    def test_a_switch_off_asked_for_is_never_taken_back(self):
+        for state in ("armed 1700000000 api inv100\n", "firing 1700000000 api -\n"):
+            for sent in ((), (signal.SIGTERM, signal.SIGHUP)):
+                def lands(state=state, sent=sent):
+                    self.latch(state)
+                    send(*sent)
+
+                self.latch("armed 1700000000 - -\n")
+                self.at("stop", lands)
+                with self.assertRaises(ctl.Refused):
+                    ctl.arm(self.paths)
+                self.assertIn(self.latch(), ("armed 1700000000 - -\n", state))
+                self.assertNotIn('"stop"', self.calls())
+                self.assertNotIn('"disable"', self.calls())
+
+    def test_a_person_may_disarm_while_it_arms(self):
+        for step in ("stop", "wait"):
+            others = []
+
+            def disarm(others=others):
+                if not others:
+                    others.append(threading.Thread(target=ctl.disarm, args=(self.paths,)))
+                    others[0].start()
+                    while not self.latch().startswith("disarmed"):
+                        time.sleep(0.01)
+                return {}
+
+            self.at(step, disarm)
+            self.not_armed("disarmed meanwhile.*Nothing is armed")
+            others[0].join(20)
+            self.assertFalse(others[0].is_alive())
+            self.assertEqual(self.printed[-1], "disarmed")
+
+    def test_a_disarm_during_the_checks_has_the_last_word(self):
+        other = threading.Thread(target=ctl.disarm, args=(self.paths,))
+
+        def ready(*_):
+            other.start()
+            while not any("waiting for" in x for x in self.printed):
+                time.sleep(0.01)
+            return 0
+
+        self.patch(ctl, "as_watcher", ready)
         ctl.arm(self.paths)
-        self.assertIn("asked for already", self.printed[-1])
+        other.join(20)
+        self.nothing_armed()
 
-    def test_arm_leaves_a_switch_off_that_came_meanwhile_alone(self):
-        for state in ("firing", "done"):
-            def came(_, arming, state=state):
-                self.latch(f"{state} {arming} panic -\n")
-                return False
+    def test_one_arm_at_a_time(self):
+        with ctl.alone(self.paths):
+            self.refused("another `arm`")
+        ctl.arm(self.paths)
 
-            self.latch("disarmed 0 - -\n")
-            self.patch(ctl, "follows", came)
-            with self.assertRaisesRegex(ctl.Refused, "A switch-off is at work, or was"):
-                ctl.arm(self.paths)
-            self.assertRegex(self.latch(), f"^{state} ")
+    def test_disarm_on_a_full_disk(self):
+        for state in ("armed 1700000000 - -\n", "armed 1700000000 api inv100\n"):
+            self.latch(state)
+            self.full_disk()
+            ctl.disarm(self.paths)
+            self.assertFalse(os.path.exists(self.paths.latch))
+            self.assertIn('"disable"', self.calls())
+            # A switch-off that still waits for a deploy then finds nothing armed.
+            self.put(self.paths.request, "api\n")
+            self.assertEqual(off.switch_off(self.paths), 0)
+            self.assertEqual(self.sys()["restarts"], 0)
 
     def test_arm_wants_the_address_kept_secret(self):
         os.chmod(self.paths.etc + "/alarm-url", 0o640)
