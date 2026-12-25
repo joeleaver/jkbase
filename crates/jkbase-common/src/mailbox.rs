@@ -14,6 +14,13 @@ pub const SUBMISSION_PORT: u16 = 1587;
 pub const LMTP_PORT: u16 = 1024;
 pub const HTTP_PORT: u16 = 8080;
 
+/// The mail VM's memory, and what its VMM needs besides.
+pub const MAIL_VM_MEM_MIB: u32 = 512;
+pub const MAIL_VMM_MEM_MIB: u32 = 128;
+/// What one mail VM can use of the host's memory: its jail's limit, and what is reserved for it out
+/// of `--mail-vm-budget-mib` for as long as it may run.
+pub const MAIL_VM_SHARE_MIB: u32 = MAIL_VM_MEM_MIB + MAIL_VMM_MEM_MIB;
+
 /// The domain of the two accounts no customer sees. `.internal` is reserved, so no customer domain
 /// can be it.
 pub const INTERNAL_DOMAIN: &str = "jkbase.internal";

@@ -2,12 +2,13 @@
 //! hourly rollup buckets (host-side reads only, see [`crate::metering`]), then has
 //! [`crate::bandwidth_cap`] block and put to sleep the projects over their monthly cap.
 
-use crate::bandwidth_cap::enforce_bandwidth_caps;
+use crate::bandwidth_cap::{Clients, enforce_bandwidth_caps};
 use crate::hibernate::{Why, hibernate_project};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::project_facts::db_reach_target_vm;
 use crate::{metering, vm_identity};
+use jkbase_proxy::mail_ports::sessions::MailSessions;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -57,6 +58,8 @@ pub(crate) async fn metering_loop(
     // The static edge: bytes it served never cross a TAP, so its meter is drained into the same
     // rollups here; its compare-mode outcomes are logged per tick.
     static_edge: Option<jkbase_proxy::edge::StaticEdge>,
+    // Cut when the bandwidth cap puts a mail VM to sleep.
+    mail_sessions: Arc<MailSessions>,
 ) {
     let mut state = metering::SamplerState::default();
     let mut last_sample = Instant::now();
@@ -261,6 +264,7 @@ pub(crate) async fn metering_loop(
                     vm_identity::VmRole::App | vm_identity::VmRole::Db => {
                         reg.conn_count(base) > 0 && id == &db_reach_target_vm(&data_dir, base)
                     }
+                    vm_identity::VmRole::Mail => false,
                 };
                 if relays_hold_it && let Err(e) = store.add_warm_usage(id, hour_epoch, elapsed) {
                     tracing::warn!(project = %id, error = %e, "metering: add_warm_usage failed");
@@ -272,7 +276,10 @@ pub(crate) async fn metering_loop(
             &platform,
             &routing,
             &shipper,
-            db_registry.as_ref(),
+            Clients {
+                db_relays: db_registry.as_ref(),
+                mail: &mail_sessions,
+            },
             &store,
             &projects,
             now,

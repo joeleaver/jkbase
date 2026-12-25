@@ -7,11 +7,14 @@
 //! **Off until this build can take mail for them** ([`AppState::mailboxes`]): what would give a
 //! project something it can't use answers 503. Reading and deleting work even so.
 
+use super::git::data_dir;
 use super::*;
 use crate::store::{
-    By, Mailbox, MailboxChange, MailboxChangeEntry, MailboxPlane, MailboxRefusal, MailboxState,
-    PlaneEnable, PlaneState,
+    By, MailVmMemory, Mailbox, MailboxChange, MailboxChangeEntry, MailboxPlane, MailboxRefusal,
+    MailboxState, PlaneEnable, PlaneState,
 };
+use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
+use jkbase_common::storage::{StorageInUse, storage_in_use};
 
 #[derive(Serialize)]
 pub struct PlaneStatus {
@@ -29,11 +32,24 @@ pub struct AdminPlaneStatus {
     pub mbx_id: String,
     #[serde(flatten)]
     pub status: PlaneStatus,
+    /// Why it is `failed`.
+    pub failure: Option<String>,
     pub layer: Option<String>,
     pub reserved_mem_mib: u32,
-    pub disk_bytes: u64,
+    /// The size its mail disk must have; `None` if a row can't be read.
+    pub disk_mib: Option<u64>,
     /// Not deleted ones; `None` if a row can't be read.
     pub mailboxes: Option<usize>,
+}
+
+/// The host's memory for mail VMs, for the operator.
+#[derive(Serialize)]
+pub struct MailBudget {
+    pub budget_mib: u64,
+    /// What one project takes.
+    pub per_project_mib: u32,
+    #[serde(flatten)]
+    pub memory: MailVmMemory,
 }
 
 #[derive(Serialize)]
@@ -117,7 +133,7 @@ fn answer(status: StatusCode, error: impl Into<String>) -> Response {
 fn not_available() -> Response {
     answer(
         StatusCode::SERVICE_UNAVAILABLE,
-        "managed mailboxes aren't available yet",
+        "managed mailboxes aren't available now",
     )
 }
 
@@ -167,11 +183,17 @@ fn refusal(id: &str, r: MailboxRefusal) -> Response {
             mib(Store::MIN_MAILBOX_QUOTA),
             mib(Store::MAX_MAILBOX_QUOTA)
         )),
-        OverStorage { others, max } => conflict(format!(
-            "the project's storage quota is {} MiB, and its other mailboxes have {} MiB of it, \
-             deleted ones that can still come back included",
+        OverStorage {
+            mail_disk,
+            elsewhere,
+            max,
+        } => conflict(format!(
+            "the project's storage quota is {} MiB: its mail disk would need {} MiB (512 MiB, and \
+             1.25 times the quotas of all mailboxes, deleted ones that can still come back \
+             included), and everything else has {} MiB",
             mib(max),
-            mib(others)
+            mib(mail_disk),
+            mib(elsewhere)
         )),
         OperatorOnly(a) => answer(
             StatusCode::FORBIDDEN,
@@ -205,6 +227,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         )
         .route("/projects/{id}/mail/changes", get(list_mailbox_changes))
         .route("/admin/mail/planes", get(admin_list_planes))
+        .route("/admin/mail/budget", get(admin_mail_budget))
         .route(
             "/admin/mail/planes/{id}/limits",
             post(admin_set_mailbox_limits),
@@ -241,13 +264,25 @@ pub(super) async fn enable_mailbox_plane(
     if !state.mailboxes {
         return not_available();
     }
-    let now = crate::auth::timestamp();
-    match state.store.enable_mailboxes(&id, &tenant.id, now) {
+    let (budget, now) = (state.mail_vm_budget_mib, crate::auth::timestamp());
+    match state.store.enable_mailboxes(&id, &tenant.id, budget, now) {
         Ok(PlaneEnable::Enabled(p) | PlaneEnable::Already(p)) => {
             Json(plane_status(&p)).into_response()
         }
         Ok(PlaneEnable::ProjectGone) => project_not_found(&id),
         Ok(PlaneEnable::NotApproved) => mail_not_approved(&id),
+        // How full the host is, is the operator's to know: the customer hears what it hears when
+        // the switch is off.
+        Ok(PlaneEnable::NoRoom {
+            reserved_mib,
+            budget_mib,
+        }) => {
+            tracing::warn!(
+                project = %id, reserved_mib, budget_mib, needs_mib = MAIL_VM_SHARE_MIB,
+                "mailboxes refused: over --mail-vm-budget-mib"
+            );
+            not_available()
+        }
         Err(e) => internal_error(e),
     }
 }
@@ -268,27 +303,44 @@ pub(super) async fn list_mailboxes(
     }
 }
 
-/// What every change does around its rule. `gives`: it would give the project something.
-fn change(
+/// What a change may do to the project.
+#[derive(Clone, Copy, PartialEq)]
+enum Gives {
+    Nothing,
+    Something,
+    /// A larger mail disk, which its storage quota must have room for.
+    Storage,
+}
+
+/// What every change does around its rule.
+async fn change(
     state: &AppState,
     tenant: &Tenant,
     headers: &HeaderMap,
     id: &str,
-    gives: bool,
-    rule: impl FnOnce(By, u64) -> anyhow::Result<Result<Mailbox, MailboxRefusal>>,
+    gives: Gives,
+    rule: impl FnOnce(By, StorageInUse, u64) -> anyhow::Result<Result<Mailbox, MailboxRefusal>>,
 ) -> Response {
     if !owns_project(state, tenant, id) {
         return project_not_found(id);
     }
-    if gives && !state.mailboxes {
+    if gives != Gives::Nothing && !state.mailboxes {
         return not_available();
+    }
+    let mut storage = StorageInUse::default();
+    if gives == Gives::Storage {
+        let (dir, project) = (data_dir(state).to_path_buf(), id.to_string());
+        storage = match tokio::task::spawn_blocking(move || storage_in_use(&dir, &project)).await {
+            Ok(s) => s,
+            Err(e) => return internal_error(e),
+        };
     }
     let by = By {
         tenant_id: &tenant.id,
         platform_domain: &jkbase_common::routing::normalize_host(&state.platform_domain),
         operator: state.is_admin_request(headers),
     };
-    match rule(by, crate::auth::timestamp()) {
+    match rule(by, storage, crate::auth::timestamp()) {
         Ok(Ok(m)) => Json(status_of(&m)).into_response(),
         Ok(Err(r)) => refusal(id, r),
         Err(e) => internal_error(e),
@@ -303,10 +355,18 @@ pub(super) async fn add_mailbox(
     Path(id): Path<String>,
     Json(b): Json<AddMailboxBody>,
 ) -> Response {
-    change(&state, &tenant, &headers, &id, true, |by, now| {
-        let s = &state.store;
-        s.add_mailbox(&id, by, &b.address, b.quota_bytes, now)
-    })
+    change(
+        &state,
+        &tenant,
+        &headers,
+        &id,
+        Gives::Storage,
+        |by, storage, now| {
+            let s = &state.store;
+            s.add_mailbox(&id, by, &b.address, b.quota_bytes, storage, now)
+        },
+    )
+    .await
 }
 
 /// `PATCH /projects/{id}/mail/mailboxes/{address}`: all of it or nothing.
@@ -323,10 +383,15 @@ pub(super) async fn change_mailbox(
         remove_aliases: b.remove_aliases,
         add_aliases: b.add_aliases,
     };
-    change(&state, &tenant, &headers, &id, true, |by, now| {
+    let gives = match c.quota_bytes {
+        Some(_) => Gives::Storage,
+        None => Gives::Something,
+    };
+    change(&state, &tenant, &headers, &id, gives, |by, storage, now| {
         let s = &state.store;
-        s.change_mailbox(&id, by, &address, &c, now)
+        s.change_mailbox(&id, by, &address, &c, storage, now)
     })
+    .await
 }
 
 /// `DELETE /projects/{id}/mail/mailboxes/{address}`: it can come back for 30 days.
@@ -336,9 +401,15 @@ pub(super) async fn delete_mailbox(
     headers: HeaderMap,
     Path((id, address)): Path<(String, String)>,
 ) -> Response {
-    change(&state, &tenant, &headers, &id, false, |by, now| {
-        state.store.delete_mailbox(&id, by, &address, now)
-    })
+    change(
+        &state,
+        &tenant,
+        &headers,
+        &id,
+        Gives::Nothing,
+        |by, _, now| state.store.delete_mailbox(&id, by, &address, now),
+    )
+    .await
 }
 
 /// `POST /projects/{id}/mail/mailboxes/{address}/restore`
@@ -348,9 +419,16 @@ pub(super) async fn restore_mailbox(
     headers: HeaderMap,
     Path((id, address)): Path<(String, String)>,
 ) -> Response {
-    change(&state, &tenant, &headers, &id, true, |by, now| {
-        state.store.restore_mailbox(&id, by, &address, now)
-    })
+    // Deleted, it still counted: it needs no more storage now.
+    change(
+        &state,
+        &tenant,
+        &headers,
+        &id,
+        Gives::Something,
+        |by, _, now| state.store.restore_mailbox(&id, by, &address, now),
+    )
+    .await
 }
 
 /// `GET /projects/{id}/mail/changes?limit=`: who changed which mailbox, newest first.
@@ -382,9 +460,10 @@ fn admin_status(state: &AppState, p: &MailboxPlane) -> AdminPlaneStatus {
         tenant_id: p.tenant_id.clone(),
         mbx_id: p.mbx_id.clone(),
         status: plane_status(p),
+        failure: p.failure.clone(),
         layer: p.layer.clone(),
         reserved_mem_mib: p.reserved_mem_mib,
-        disk_bytes: p.disk_bytes,
+        disk_mib: state.store.mail_disk_mib(&p.project_id).ok(),
         mailboxes: list.ok().flatten().map(count),
     }
 }
@@ -402,6 +481,25 @@ pub(super) async fn admin_list_planes(
             let l: Vec<_> = l.iter().map(|p| admin_status(&state, p)).collect();
             Json(l).into_response()
         }
+        Err(e) => internal_error(e),
+    }
+}
+
+/// `GET /admin/mail/budget` (operator): how much of `--mail-vm-budget-mib` is taken.
+pub(super) async fn admin_mail_budget(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if !state.is_admin_request(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match state.store.mail_vm_memory() {
+        Ok(memory) => Json(MailBudget {
+            budget_mib: state.mail_vm_budget_mib,
+            per_project_mib: MAIL_VM_SHARE_MIB,
+            memory,
+        })
+        .into_response(),
         Err(e) => internal_error(e),
     }
 }

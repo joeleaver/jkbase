@@ -380,7 +380,7 @@ impl Gateway {
 fn dials_db(role: vm_identity::VmRole) -> bool {
     match role {
         vm_identity::VmRole::App => true,
-        vm_identity::VmRole::Db => false,
+        vm_identity::VmRole::Db | vm_identity::VmRole::Mail => false,
     }
 }
 
