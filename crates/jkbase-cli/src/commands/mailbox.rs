@@ -1,9 +1,11 @@
 //! `jkbase mail mailboxes|mailbox|admin`: managed mailboxes (docs/managed-mailboxes-design.md §10).
 
 use clap::{Args, Subcommand};
+use jkbase_common::backup::printable;
 use serde_json::{Value, json};
 
 use super::mailbox_access::{PasswordCommand, run_invite, run_password, run_settings};
+use super::mailbox_held::{HeldCommand, run_held};
 use super::mail_outbound::{admin_post, project_segment};
 use super::usage::fmt_bytes;
 use super::{api_json, auth_client, resolve_project_id};
@@ -127,6 +129,9 @@ pub enum MailboxCommand {
         #[command(flatten)]
         at: At,
     },
+    /// Mail that waits because it couldn't be delivered: see it, have it tried again, delete it
+    #[command(subcommand)]
+    Held(HeldCommand),
     /// The server names and ports to enter in a mail program
     Settings {
         #[command(flatten)]
@@ -274,6 +279,7 @@ pub(super) async fn run_mailbox(cmd: MailboxCommand) -> anyhow::Result<()> {
         }
         MailboxCommand::Password(c) => return run_password(c).await,
         MailboxCommand::Invite { address, cancel, at } => return run_invite(&address, cancel, at).await,
+        MailboxCommand::Held(c) => return run_held(c).await,
         MailboxCommand::Settings { at } => return run_settings(at).await,
         MailboxCommand::Log { limit, at } => {
             let req = client.get(at.url("changes")?).query(&[("limit", limit)]);
@@ -281,7 +287,14 @@ pub(super) async fn run_mailbox(cmd: MailboxCommand) -> anyhow::Result<()> {
             for e in &l {
                 let at = date(&e["at_unix"]).unwrap_or_default();
                 let (what, address) = (text(e, "what"), text(e, "address"));
-                println!("{at}  {what:<8} {address}  {}  ({})", text(e, "detail"), text(e, "who"));
+                // A lost letter's sender is in it: a stranger's text.
+                let detail = printable(text(e, "detail"));
+                let letters = match e["count"].as_u64().unwrap_or(0) {
+                    0 => String::new(),
+                    1 => "1 letter: ".into(),
+                    n => format!("{n} letters, the last: "),
+                };
+                println!("{at}  {what:<8} {address}  {letters}{detail}  ({})", text(e, "who"));
             }
             return Ok(());
         }

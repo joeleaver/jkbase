@@ -318,6 +318,7 @@ impl Store {
                 size,
                 created_unix: now,
                 past_since: None,
+                count: None,
                 state: MailboxCopyState::Reserved { day },
             };
             let mut rows = txn.open_table(MAIL_INBOUND)?;
@@ -401,6 +402,7 @@ impl Store {
                 size: r.size,
                 created_unix: now,
                 past_since: None,
+                count: None,
                 state: MailboxCopyState::Waiting { held: None },
             };
             {

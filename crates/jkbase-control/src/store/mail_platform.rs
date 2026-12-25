@@ -24,6 +24,10 @@ pub struct PlatformMailIdentity {
     /// The provider has the identity, signing with `key` (set by the provisioner).
     #[serde(default)]
     pub provider_ready: bool,
+    /// The provider has the tenant that notices about held mail go through
+    /// ([`super::mailbox_notices`]), and it may send as `domain`.
+    #[serde(default)]
+    pub notices_ready: bool,
 }
 
 impl Store {
@@ -58,6 +62,19 @@ impl Store {
 
     /// The provisioner registered the identity with this key.
     pub fn mark_platform_mail_identity_ready(&self, public_spki_b64: &str) -> Result<()> {
+        self.mark_platform_identity(public_spki_b64, |e| e.provider_ready = true)
+    }
+
+    /// The provisioner made the notices' tenant, for the identity with this key.
+    pub fn mark_mailbox_notices_ready(&self, public_spki_b64: &str) -> Result<()> {
+        self.mark_platform_identity(public_spki_b64, |e| e.notices_ready = true)
+    }
+
+    fn mark_platform_identity(
+        &self,
+        public_spki_b64: &str,
+        mark: impl FnOnce(&mut PlatformMailIdentity),
+    ) -> Result<()> {
         let txn = self.db.begin_write()?;
         let existing: Option<PlatformMailIdentity> =
             match txn.open_table(MAIL_GLOBAL)?.get(PLATFORM_KEY)? {
@@ -65,7 +82,7 @@ impl Store {
                 None => None,
             };
         if let Some(mut e) = existing.filter(|e| e.key.public_spki_b64 == public_spki_b64) {
-            e.provider_ready = true;
+            mark(&mut e);
             txn.open_table(MAIL_GLOBAL)?
                 .insert(PLATFORM_KEY, serde_json::to_vec(&e)?.as_slice())?;
         }

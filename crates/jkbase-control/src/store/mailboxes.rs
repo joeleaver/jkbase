@@ -9,6 +9,7 @@
 //! project's in the transaction that writes it. A domain has one owner, so its addresses do too.
 
 use super::mail_domains::{binding_valid_in, decode, unreadable_row};
+use super::mailbox_log::MAIL_DELETED;
 use super::mailbox_plane::{Purged, entry, under};
 use super::mailbox_rules::{Book, Refusable};
 use super::*;
@@ -528,7 +529,15 @@ impl Store {
             ..Default::default()
         };
         Self::note_purged_in(&txn, &format!("{mbx_id}|{mailbox_id}"), &purged)?;
-        Self::drop_copies_in(&txn, mbx_id, Some(mailbox_id))?;
+        let waited = Self::drop_copies_in(&txn, mbx_id, Some(mailbox_id))?;
+        if waited > 0 {
+            // Letters of their own, so that they stay in the sum of deleted ones.
+            let mut e = entry(now, "system", MAIL_DELETED);
+            e.address = m.address.clone();
+            e.detail = "held when the mailbox was purged".into();
+            e.count = waited;
+            Self::log_mailbox_change_in(&txn, mbx_id, e)?;
+        }
         let mut e = entry(now, "system", "purge");
         e.address = m.address;
         Self::log_mailbox_change_in(&txn, mbx_id, e)?;

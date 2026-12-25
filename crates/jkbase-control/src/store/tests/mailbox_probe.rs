@@ -214,7 +214,8 @@ async fn a_lost_message_ends_on_record_and_the_project_can_see_it() {
     assert_eq!(vms.got(), 1, "a VM hears nothing of it");
     let told = s.mailbox_changes("a", 100).unwrap();
     let told: Vec<_> = told.iter().filter(|e| e.what == "mail_lost").collect();
-    assert!(told.len() == 2 && told[0].address == JO && told[0].detail.contains("in_02"));
+    assert!(told.len() == 1 && told[0].count == 2, "one entry a day");
+    assert!(told[0].address == JO && told[0].detail.contains("in_02"));
     // It is there after all.
     assert_eq!(edge.deliver("in_01", &t).await, DeliverResponse::Delivered);
     assert_eq!(edge.give(&lost("in_01")).await, DeliverResponse::Delivered);

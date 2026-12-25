@@ -117,7 +117,13 @@ impl Store {
                 .get(ev.provider_message_id.as_str())?
                 .map(|v| String::from_utf8_lossy(v.value()).into_owned());
             let Some(conf_id) = conf_id else {
-                return applied(EventOutcome::Unknown);
+                if !Self::notice_event_in(&txn, ev)? {
+                    return applied(EventOutcome::Unknown);
+                }
+                txn.open_table(MAIL_SNS_SEEN)?
+                    .insert(ev.notification_id.as_str(), now.to_le_bytes().as_slice())?;
+                txn.commit()?;
+                return applied(EventOutcome::Applied);
             };
             txn.open_table(MAIL_SNS_SEEN)?
                 .insert(ev.notification_id.as_str(), now.to_le_bytes().as_slice())?;
