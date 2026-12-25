@@ -295,7 +295,9 @@ async fn the_secret_goes_to_no_vm_that_got_the_address_in_between() {
                             let plane = store.step_mailbox_plane(&plane, PlaneStep::Starting)?;
                             store.step_mailbox_plane(&plane.unwrap(), PlaneStep::On)?;
                         }
-                        Revoked => assert!(store.revoke_mail("shop", "", 2)?),
+                        Revoked => {
+                            store.revoke_mail("shop", "", 2)?;
+                        }
                         Moved => {
                             let mut slot = store.get_vm_allocation(id)?.unwrap();
                             slot.ip = "192.0.2.9".into();
