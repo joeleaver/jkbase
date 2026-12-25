@@ -183,7 +183,16 @@ async fn a_vm_that_just_got_up_isnt_taken_for_one_that_stops() {
         while vm.state().await != Some(VmLifecycle::Running) {
             tokio::task::yield_now().await;
         }
-        let done = vm.sleep(true).await.unwrap();
+        let mut must = vm.sleep(true);
+        let Ok(done) = timeout(SOON, &mut must).await else {
+            // Too late for the gap: the first sleep was over, so this is one of its own, which stops
+            // the VM only at the end of its time.
+            assert_eq!(vm.state().await, Some(VmLifecycle::Hibernating));
+            must.abort();
+            assert!(sleep.await.unwrap());
+            continue;
+        };
+        let done = done.unwrap();
         assert!(sleep.await.unwrap());
         let up = vm.state().await == Some(VmLifecycle::Running);
         assert!(!(done && up), "said to be done, and runs on");
