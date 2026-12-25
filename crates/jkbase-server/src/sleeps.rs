@@ -311,6 +311,11 @@ async fn restore_routes(
         return;
     }
     let mut table = routing.write().await;
+    // A delete drops the project's record before its routes, then calls the sleep off to stop the VM.
+    // Its address is free after that: a route put back here would lead to the next one's app.
+    if !matches!(plat.store.get_project(id), Ok(Some(_))) {
+        return;
+    }
     table.insert(id.to_string(), ip.to_string());
     for d in plat
         .store
