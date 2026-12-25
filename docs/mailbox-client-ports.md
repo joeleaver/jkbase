@@ -12,6 +12,10 @@ While a project's VM hasn't yet been told of a revoked password or a suspended o
 get "try again later" ([mail-vm.md](mail-vm.md), "Its accounts"). Its open sessions are cut then too, and mail programs connect
 again by themselves.
 
+With the ports come **calendars and contacts** (CalDAV, CardDAV; design §4.5) at `https://<mbx_id>.mail.<domain>`, on the public 443
+that is there already: no socket of their own, but TLS and the same `*.mail` certificate. Without `--mailbox-ports` these names
+are like any that nobody has: "project not found".
+
 ## Before
 
 | What | Why |
@@ -87,5 +91,21 @@ First values, in `MailLimits` (`jkbase-proxy/src/mail_ports/mod.rs`). An IPv6 ad
 | Silence once one side has closed | 5 s | closed |
 | At an upgrade: no byte either way, if at its start the client was owed no answer and had last spoken over 3 s before | 0.5 s | closed |
 | At an upgrade: any other session | 3 s from the start of the upgrade | closed |
+
+Calendars and contacts, in `DavLimits` (`jkbase-proxy/src/mail_dav/mod.rs`), per request:
+
+| Limit | Value | Beyond it |
+|---|---|---|
+| Requests per address | 1,200 a minute | `429` |
+| At once in all | 4,096 | `429` |
+| At once per address and project; per project | 32; 128 | `503` |
+| Body | 25 MiB | `413` |
+| Waking the VM; connecting to it | 60 s; 10 s | `503` |
+| Silence of whoever's turn it is | 60 s | `504`, or cut short |
+| Request and answer in all | 10 minutes | `504`, or cut short |
+| Wrong passwords per address and project | 20 in 10 minutes | `429` for 15 minutes |
+| Wakes by addresses not let in within 7 days, per project | 4 an hour | `503` until it is awake |
+
+The last two are kept in memory: a restart of the server forgets them, and who was let in.
 
 Each connection is up to two file descriptors: 8,192 take 16,384 of the unit's 65,536.

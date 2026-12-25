@@ -2955,6 +2955,7 @@ name = "jkbase-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
  "bytes",
  "flate2",
@@ -2966,6 +2967,7 @@ dependencies = [
  "hyper-util",
  "jkbase-common",
  "jkbase-mail-admin",
+ "jkbase-proxy",
  "jkbase-routing",
  "jkbase-wsproxy",
  "libc",
@@ -2977,6 +2979,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls 0.26.4",
+ "tokio-util",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
