@@ -45,6 +45,8 @@ pub struct Wanted {
     /// The deletion that stands if `access` says deleted, else the last one undone: a number that
     /// rises with each deletion of this mailbox. 0 if there was none.
     pub deletion: u64,
+    /// The tags of the app passwords it may have: any other is destroyed.
+    pub passwords: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +62,11 @@ pub struct Usage {
 pub struct Report {
     /// These are as the table wants them, as these accounts.
     pub applied: Vec<(String, String)>,
+    /// Nobody gets into these but as the table says: signing in is off where it should be, and no
+    /// app password is left but those it lists. Whatever else of them was refused.
+    pub shut: Vec<String>,
+    /// App passwords the table lists and the VM hasn't, by mailbox and tag.
+    pub lost: Vec<(String, String)>,
     /// Their accounts are destroyed, looked for and not found.
     pub gone: Vec<String>,
     /// The VM says no to these, while others work.
@@ -87,6 +94,10 @@ impl Account {
     fn mark_for(&self, mailbox: &str) -> Option<Mark> {
         let (id, mark) = read(self.description.as_deref()?)?;
         (id == mailbox).then_some(mark)
+    }
+
+    pub(crate) fn belongs_to(&self, mailbox: &str) -> bool {
+        self.kind == "User" && self.mark_for(mailbox).is_some()
     }
 
     /// What it says of itself once it is the account of `w`, which isn't deleted.
@@ -129,6 +140,7 @@ pub async fn reconcile<D: Dial>(
         accounts: Vec::new(),
         owner: HashMap::new(),
         contested: HashSet::new(),
+        ajar: HashSet::new(),
     };
     if let Err(e) = run.all(purged).await {
         run.report.broken = Some(match e {
@@ -139,17 +151,19 @@ pub async fn reconcile<D: Dial>(
     run.report
 }
 
-struct Run<'a, D> {
-    client: &'a Client<D>,
-    wanted: &'a [Wanted],
-    report: Report,
+pub(crate) struct Run<'a, D> {
+    pub(crate) client: &'a Client<D>,
+    pub(crate) wanted: &'a [Wanted],
+    pub(crate) report: Report,
     domains: Vec<Domain>,
     /// As they are now: every change done is entered here.
-    accounts: Vec<Account>,
+    pub(crate) accounts: Vec<Account>,
     /// Which of `accounts` belongs to which of `wanted`.
-    owner: HashMap<usize, usize>,
+    pub(crate) owner: HashMap<usize, usize>,
     /// Deleted by the table, which the account's mark doesn't allow: see `Run::close`.
     contested: HashSet<usize>,
+    /// Which of `wanted` may still have an app password it shouldn't.
+    pub(crate) ajar: HashSet<usize>,
 }
 
 impl<D: Dial> Run<'_, D> {
@@ -174,6 +188,7 @@ impl<D: Dial> Run<'_, D> {
 
         // First what someone may no longer do or have, and it waits for nothing else.
         self.close().await?;
+        self.passwords().await?;
         self.mark_undone().await?;
         self.strangers(purged).await?;
         self.purge().await?;
@@ -185,6 +200,8 @@ impl<D: Dial> Run<'_, D> {
                 continue;
             }
             match self.bring_in_line(i).await {
+                // Reported as refused already.
+                Ok(_) if self.ajar.contains(&i) => {}
                 Ok(account) => self.report.applied.push((w.id.clone(), account)),
                 Err(Error::Refused(why)) => self.report.refused.push((w.id.clone(), why)),
                 Err(e) => return Err(e),

@@ -254,6 +254,7 @@ async fn many_accounts_and_domains_are_soon_looked_through() {
             access: Access::Purge,
             account_id: None,
             deletion: 1,
+            passwords: Vec::new(),
         })
         .collect();
     let begun = std::time::Instant::now();

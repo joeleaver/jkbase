@@ -95,6 +95,7 @@ fn wanted(n: u32, address: &str, aliases: &[&str], access: Access) -> Wanted {
         quota_bytes: 10 << 20,
         access,
         account_id: None,
+        passwords: Vec::new(),
         deletion: match access {
             Access::Deleted | Access::Purge => DELETION,
             _ => 0,

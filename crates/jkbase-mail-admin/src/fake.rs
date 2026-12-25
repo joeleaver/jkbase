@@ -46,6 +46,8 @@ pub struct State {
     pub domains: BTreeMap<String, Value>,
     pub accounts: BTreeMap<String, Value>,
     pub queued: Vec<Value>,
+    /// By account, then by number: what one app password's `/get` tells, and its secret.
+    pub passwords: BTreeMap<String, BTreeMap<u32, Value>>,
     made: u32,
     /// Every change that was asked for, in order.
     pub asked: Vec<(String, Value)>,
@@ -87,6 +89,7 @@ impl State {
             domains: BTreeMap::new(),
             accounts: BTreeMap::new(),
             queued: Vec::new(),
+            passwords: BTreeMap::new(),
             made: 0,
             asked: Vec::new(),
             refuses: None,
@@ -165,6 +168,7 @@ impl State {
             let found = self.accounts.contains_key(id);
             if !self.lies {
                 self.accounts.remove(id);
+                self.passwords.remove(id);
             }
             return found.then_some(()).ok_or(no("notFound"));
         }
@@ -173,6 +177,69 @@ impl State {
             return Err(no("objectIsLinked"));
         }
         self.domains.remove(id).map(drop).ok_or(no("notFound"))
+    }
+
+    /// Numbered as the real one does: the highest there is plus one, so a number comes again.
+    pub fn add_password(&mut self, account: &str, fields: &Value) -> Result<Value, Value> {
+        if !self.accounts.contains_key(account) {
+            return Err(no("accountNotFound"));
+        }
+        self.made += 1;
+        let secret = format!("app-password-{:04}", self.made);
+        let own = self.passwords.entry(account.into()).or_default();
+        let id = own.keys().last().map_or(1, |n| n + 1);
+        let mut new = fields.clone();
+        new["id"] = id.to_string().into();
+        new["secret"] = secret.as_str().into();
+        own.insert(id, new);
+        Ok(json!({"id": id.to_string(), "secret": secret}))
+    }
+
+    /// The tags of the app passwords of all accounts.
+    pub fn tags(&self) -> Vec<String> {
+        let all = self.passwords.values().flat_map(BTreeMap::values);
+        all.map(|p| p["description"].as_str().unwrap().into())
+            .collect()
+    }
+
+    /// Whether somebody with this secret gets in.
+    pub fn lets_in(&self, secret: &str) -> bool {
+        self.passwords.iter().any(|(account, own)| {
+            let permissions = &self.accounts[account]["permissions"];
+            permissions["disabledPermissions"]["authenticate"] != true
+                && own.values().any(|p| p["secret"] == secret)
+        })
+    }
+
+    fn password(&mut self, verb: &str, arguments: &Value) -> Value {
+        let account = arguments["accountId"].as_str().unwrap().to_string();
+        if verb == "get" {
+            let own = self.passwords.get(&account);
+            let own = own.into_iter().flat_map(BTreeMap::values);
+            let told = own.map(|p| json!({"id": p["id"], "description": p["description"]}));
+            return json!({"list": told.collect::<Vec<_>>()});
+        }
+        self.asked
+            .push(("x:AppPassword/set".into(), arguments.clone()));
+        let refuses = |what: &str| self.refuses.is_some_and(|word| what.contains(word));
+        if let Some(new) = arguments["create"].get("new") {
+            if refuses("add-password") {
+                return json!({"notCreated": {"new": no("forbidden")}});
+            }
+            return match self.add_password(&account, new) {
+                Ok(made) => json!({"created": {"new": made}}),
+                Err(why) => json!({"notCreated": {"new": why}}),
+            };
+        }
+        let id = arguments["destroy"][0].as_str().unwrap();
+        if refuses("remove-password") {
+            return json!({"notDestroyed": {id: no("forbidden")}});
+        }
+        let own = self.passwords.entry(account).or_default();
+        match own.remove(&id.parse().unwrap()) {
+            Some(_) => json!({"destroyed": [id]}),
+            None => json!({"notDestroyed": {id: no("notFound")}}),
+        }
     }
 
     fn set(&mut self, method: &str, arguments: &Value) -> Value {
@@ -211,6 +278,9 @@ impl State {
 
     fn answer(&mut self, method: &str, arguments: &Value) -> Value {
         let (kind, verb) = method.split_once('/').unwrap();
+        if kind == "x:AppPassword" {
+            return self.password(verb, arguments);
+        }
         if verb == "set" {
             return self.set(method, arguments);
         }

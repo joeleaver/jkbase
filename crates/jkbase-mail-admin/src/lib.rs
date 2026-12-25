@@ -13,9 +13,11 @@ mod client;
 pub mod fake;
 mod mark;
 mod ops;
+mod passwords;
 mod reconcile;
 #[cfg(test)]
 mod tests;
 
 pub use client::{Client, Dial, Error};
+pub use passwords::{NewPassword, add_password, remove_password};
 pub use reconcile::{Access, Report, Usage, Wanted, reconcile, vm_quota};
