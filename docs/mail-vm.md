@@ -13,7 +13,7 @@ For the operator. The design is [managed-mailboxes-design.md](managed-mailboxes-
 | The jailer of the same Firecracker release, beside its binary | `<fc-dir>/release-v1.15.1-x86_64/jailer-v1.15.1-x86_64`, by `tools/fetch-firecracker.sh`; builds use it too |
 | cgroup v2 with `cpu`, `memory` and `pids` handed down from the root | `cat /sys/fs/cgroup/cgroup.subtree_control`. The jailer makes `/sys/fs/cgroup/jkbase-mail` itself |
 | uids and gids 200002 to 200254 used by nobody | Slot address `172.16.0.N` runs as 200000 + N. Look in `/etc/passwd`, `/etc/subuid`, `/etc/subgid` |
-| `iptables` with the `mangle` table and conntrack, `ebtables` with `nat` | The fence is made with them, and no VM starts without it |
+| `iptables` with the `mangle` table and conntrack, `ebtables` with `nat`, `ebtables-save` | The fence is made with them, and no VM starts without it |
 | Kernel, rootfs and layers that every user can read and only root can write, on the filesystem of `<data-dir>` | They are hard-linked into the jail. A start names the file that isn't |
 | The mail layer in the store | `tools/ship-stalwart-layer.sh <host>`; `runtimes.stalwart` in `<data-dir>/baselayers/platform.json` |
 | `JKBASE_MAIL_SOURCE_URL` | Where users get the source of the mail server that runs (design §8.4). Plain `https`. Without it no VM starts |

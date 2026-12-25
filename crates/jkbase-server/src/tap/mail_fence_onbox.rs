@@ -2,10 +2,10 @@
 //! tests only imitate. No VM; packets are for the test with one.
 //!
 //!   cargo test -p jkbase-server --no-run
-//!   sudo <test-bin> --ignored --nocapture mail_fence_onbox
+//!   sudo tools/onbox-ns.sh <test-bin> --ignored --nocapture mail_fence_onbox
 //!
-//! Flushes `INPUT` of the host's `mangle` table and `PREROUTING` of ebtables' `nat`: only on a
-//! machine for tests, and it **refuses** one with anything of a jkbase on it. Needs root. The bridge
+//! Flushes `INPUT` of the `mangle` table and `PREROUTING` of ebtables' `nat`, by `onbox-ns.sh` those
+//! of a network namespace of its own. Without it: only on a machine for tests, and it **refuses** one with anything of a jkbase on it. Needs root. The bridge
 //! `jkbr0` and all rules are its own, and are removed at the end.
 
 use super::*;
@@ -59,6 +59,7 @@ async fn mail_fence_onbox() {
         ("flushed", "ebtables", "-t nat -F JKMAIL_L2"),
         ("unhooked", "ebtables", "-t nat -F PREROUTING"),
         ("let through", "ebtables", "-t nat -P JKMAIL_L2 ACCEPT"),
+        ("others' dropped", "ebtables", "-t nat -P JKMAIL_L2 DROP"),
         (
             "let through",
             "iptables",

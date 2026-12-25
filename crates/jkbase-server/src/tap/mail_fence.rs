@@ -243,6 +243,18 @@ fn has_l2_chain(listing: &str) -> bool {
         .any(|l| l.starts_with(&format!("Bridge chain: {L2},")))
 }
 
+/// Whether our chain's policy is RETURN, by an `ebtables-save`. Not by `ebtables -L`: over nf_tables
+/// that prints RETURN for any chain that isn't built in, also with an ACCEPT or DROP at its end.
+fn l2_returns(saved: &str) -> bool {
+    let mut table = "";
+    saved.lines().any(|l| {
+        if l.starts_with('*') {
+            table = l;
+        }
+        table == "*nat" && l == format!(":{L2} RETURN")
+    })
+}
+
 /// Whether the slot's fence is complete, by what the kernel lists. An error if it can't be read.
 async fn stands(slot: &Slot) -> Result<bool> {
     let listing = iptables(&["-S"]).await?;
@@ -255,7 +267,7 @@ async fn stands(slot: &Slot) -> Result<bool> {
     }
     let chain = ebtables(&["-L", L2]).await?;
     let hook = ebtables(&["-L", "PREROUTING"]).await?;
-    Ok(chain.contains("policy: RETURN")
+    Ok(l2_returns(&output("ebtables-save", &[]).await?)
         && hooked_first(&listed(&hook, None), &jump(L2))
         && whole(&listed(&chain, None), slot, l2))
 }
