@@ -78,6 +78,15 @@ export var state = {
   objError: null,             // inline object-browser error
   uploadBusy: false,
   deleteObjectConfirm: null,  // object key awaiting delete confirm
+  // mail that waits for mailboxes (CONTROL API: /projects/{id}/mail/held)
+  mailboxesOn: false,         // the project has mailboxes; no Mail tab otherwise
+  heldMail: null,             // the letters loaded so far, or null before the first page
+  heldNext: null,             // where the next page begins (null = end)
+  heldLoading: false,
+  heldError: null,
+  heldNote: null,
+  heldBusy: null,             // letter id with a request in flight
+  heldDeleteConfirm: null,    // letter id awaiting delete confirm
   // database / managed-DB reach-plane keys (CONTROL API: /projects/{id}/db-keys)
   dbKeys: [],
   dbKeysLoading: false,
