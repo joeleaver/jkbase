@@ -15,9 +15,13 @@
 //! - **After** ([`dispatch`]): the server records the message (metering, the daily count), then
 //!   each recipient's copy is handed to it to sign and POST into the project's app, with retries
 //!   for three days. Nothing is ever bounced: what's never deliverable is dropped and logged.
+//! - **Managed mailboxes** ([`mailbox`]) share the session and the ceilings, and nothing after them:
+//!   their mail has its own transactions, headers, spool and dispatcher.
 
 pub mod auth;
+mod bodies;
 pub mod dispatch;
+pub mod mailbox;
 pub mod mx;
 mod platform;
 pub mod policy;
@@ -34,6 +38,8 @@ use jkbase_common::mail_inbound::{
 use tokio::sync::Notify;
 
 use self::auth::{Authenticator, Verdict, check_headers, strip_our_results, unfold};
+use self::mailbox::spool::MailboxSpool;
+use self::mailbox::{Mailboxes, Taken};
 use self::policy::InboundPolicy;
 use self::spool::{Copy, InboundEnvelope, InboundSpool, InboundSpoolError, new_in_id};
 use crate::smtp::{Envelope, Handler, Reply, SessionInfo};
@@ -49,28 +55,31 @@ pub struct Accepted {
     pub queued_bytes_max: u64,
 }
 
-/// An accepted recipient: a tenant's, or one of jkbase's own ([`platform`]). One transaction
-/// holds one kind.
+/// An accepted recipient: a tenant's app, a managed mailbox, or one of jkbase's own ([`platform`]).
+/// One transaction holds one kind.
 #[derive(Debug, Clone)]
 pub enum InboundRcpt {
     Project(Accepted),
+    Mailbox(Taken),
     Platform { action: PlatformRcpt, max_size: u64 },
 }
 
 impl InboundRcpt {
-    fn is_platform(&self) -> bool {
-        matches!(self, InboundRcpt::Platform { .. })
+    fn same_kind(&self, other: &InboundRcpt) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
     }
 
     fn max_size(&self) -> u64 {
         match self {
             InboundRcpt::Project(a) => a.max_size,
+            // The server's limit is on the message with our headers.
+            InboundRcpt::Mailbox(t) => t.max_size.saturating_sub(auth::PREPEND_ROOM as u64),
             InboundRcpt::Platform { max_size, .. } => *max_size,
         }
     }
 }
 
-/// The later RCPT of a transaction that would mix jkbase's address with a tenant's. `452` (RFC
+/// The later RCPT of a transaction that would mix the kinds of recipient. `452` (RFC
 /// 5321 §4.5.3.1.10): the sender sends the rest in a transaction of its own.
 fn mixed() -> Reply {
     Reply::new(
@@ -78,12 +87,6 @@ fn mixed() -> Reply {
         "4.5.3",
         "send to this recipient in a separate transaction",
     )
-}
-
-/// This edge can't keep a mailbox's mail yet: the sender does, as with an edge that doesn't know
-/// the server's answer at all.
-fn no_mailboxes() -> Reply {
-    Reply::new(451, "4.3.0", "temporary failure; try again")
 }
 
 pub struct InboundHandler {
@@ -95,6 +98,8 @@ pub struct InboundHandler {
     budget: Arc<SpoolBudget>,
     /// Woken after each accept, so the dispatcher reports and delivers at once.
     wake: Arc<Notify>,
+    /// `None`: this edge can't keep a mailbox's mail, so its sender does (`451`).
+    mailboxes: Option<Mailboxes>,
 }
 
 impl InboundHandler {
@@ -113,7 +118,14 @@ impl InboundHandler {
             spool,
             budget,
             wake,
+            mailboxes: None,
         }
+    }
+
+    /// Take mail for managed mailboxes too, into `spool`.
+    pub fn with_mailboxes(mut self, spool: Arc<MailboxSpool>) -> Self {
+        self.mailboxes = Some(Mailboxes::new(spool));
+        self
     }
 }
 
@@ -142,7 +154,7 @@ impl InboundHandler {
             }) => Err(Reply::new(452, "4.3.0", "recipient unavailable; try later")),
             Ok(InboundReserveResponse::Defer {
                 reason: RcptDefer::MailboxFull | RcptDefer::MailboxUnavailable,
-            }) => Err(no_mailboxes()),
+            }) => Err(mailbox::unavailable()),
             Err(e) => {
                 tracing::warn!(error = %e, "inbound: reserve failed");
                 // The server may have reserved and lost the answer.
@@ -154,7 +166,7 @@ impl InboundHandler {
 
     /// Best effort: a place not given back only lowers that day's cap.
     async fn release(&self, in_id: &str) {
-        if let Err(e) = self.policy.release(in_id).await {
+        if let Err(e) = self.policy.release(in_id, &[]).await {
             tracing::warn!(error = %e, %in_id, "inbound: release failed");
         }
     }
@@ -202,7 +214,10 @@ impl Handler for InboundHandler {
         env: &Envelope<InboundRcpt>,
         to: &str,
     ) -> Result<InboundRcpt, Reply> {
-        let platform_txn = env.recipients.first().map(|(_, r)| r.is_platform());
+        let mixes = |r: &InboundRcpt| {
+            let first = env.recipients.first();
+            first.is_some_and(|(_, f)| !f.same_kind(r))
+        };
         let answer = match self.policy.rcpt(to).await {
             Ok(a) => a,
             Err(e) => {
@@ -218,7 +233,13 @@ impl Handler for InboundHandler {
                 tenant,
                 ..
             } => {
-                if platform_txn == Some(true) {
+                let accepted = InboundRcpt::Project(Accepted {
+                    project_id: project_id.clone(),
+                    tenant,
+                    max_size,
+                    queued_bytes_max,
+                });
+                if mixes(&accepted) {
                     return Err(mixed());
                 }
                 if self.budget.host_full() {
@@ -227,21 +248,40 @@ impl Handler for InboundHandler {
                 if self.budget.project(&project_id) >= queued_bytes_max {
                     return Err(Reply::new(452, "4.2.2", "mailbox full; try later"));
                 }
-                Ok(InboundRcpt::Project(Accepted {
-                    project_id,
-                    tenant,
-                    max_size,
-                    queued_bytes_max,
-                }))
+                Ok(accepted)
             }
             // Spools nothing, so neither ceiling applies.
             RcptResponse::Platform { action, max_size } => {
-                if platform_txn == Some(false) {
+                let accepted = InboundRcpt::Platform { action, max_size };
+                if mixes(&accepted) {
                     return Err(mixed());
                 }
-                Ok(InboundRcpt::Platform { action, max_size })
+                Ok(accepted)
             }
-            RcptResponse::Mailbox { .. } => Err(no_mailboxes()),
+            RcptResponse::Mailbox {
+                project_id,
+                tenant,
+                mailbox,
+                address: _,
+                max_size,
+                room,
+                queued_bytes_max,
+                mailbox_queued_bytes_max,
+            } => {
+                let taken = Taken {
+                    project_id,
+                    tenant,
+                    mailbox,
+                    max_size,
+                    room,
+                    queued_bytes_max,
+                    mailbox_queued_bytes_max,
+                };
+                if mixes(&InboundRcpt::Mailbox(taken.clone())) {
+                    return Err(mixed());
+                }
+                mailbox::rcpt(self, env, taken)
+            }
             RcptResponse::Reject { reason } => Err(match reason {
                 RcptReject::UnknownDomain => Reply::new(550, "5.7.1", "relay not permitted"),
                 RcptReject::UnknownRecipient => Reply::new(550, "5.1.1", "no such recipient"),
@@ -252,7 +292,8 @@ impl Handler for InboundHandler {
                 RcptDefer::Unavailable => {
                     Reply::new(452, "4.3.0", "recipient unavailable; try later")
                 }
-                RcptDefer::MailboxFull | RcptDefer::MailboxUnavailable => no_mailboxes(),
+                RcptDefer::MailboxFull => mailbox::full(),
+                RcptDefer::MailboxUnavailable => mailbox::unavailable(),
             }),
         }
     }
@@ -273,9 +314,11 @@ impl Handler for InboundHandler {
     ) -> Reply {
         let mut recipients: Vec<(String, Accepted)> = Vec::with_capacity(env.recipients.len());
         let mut platform = Vec::new();
+        let mut mailboxes = Vec::new();
         for (to, r) in env.recipients {
             match r {
                 InboundRcpt::Project(a) => recipients.push((to, a)),
+                InboundRcpt::Mailbox(t) => mailboxes.push((to, t)),
                 InboundRcpt::Platform { action, .. } => platform.push(action),
             }
         }
@@ -286,6 +329,9 @@ impl Handler for InboundHandler {
             return platform::apply(&*self.policy, info.peer, platform).await;
         }
         let from = env.from;
+        if !mailboxes.is_empty() {
+            return mailbox::data(self, info, from, mailboxes, message).await;
+        }
         if let Err(why) = check_headers(&message) {
             return Reply::new(552, "5.3.4", why);
         }

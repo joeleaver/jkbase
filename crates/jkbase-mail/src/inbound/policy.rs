@@ -28,7 +28,8 @@ pub trait InboundPolicy: Send + Sync {
         req: &InboundReserveRequest,
     ) -> Result<InboundReserveResponse, PolicyError>;
     /// A reserved message was never spooled.
-    async fn release(&self, in_id: &str) -> Result<(), PolicyError>;
+    /// `mailboxes`: those it was reserved for; none for app mail.
+    async fn release(&self, in_id: &str, mailboxes: &[MailboxTarget]) -> Result<(), PolicyError>;
     /// A spooled message's recipients. `Final(409)`: the server refused it (a recipient's domain
     /// changed hands since RCPT); drop it.
     async fn accepted(&self, report: &AcceptedReport) -> Result<(), PolicyError>;
@@ -85,10 +86,10 @@ impl InboundPolicy for UdsInboundPolicy {
         self.short.call(PATH_INBOUND_RESERVE, req).await
     }
 
-    async fn release(&self, in_id: &str) -> Result<(), PolicyError> {
+    async fn release(&self, in_id: &str, mailboxes: &[MailboxTarget]) -> Result<(), PolicyError> {
         let req = InboundReleaseRequest {
             in_id: in_id.to_string(),
-            mailboxes: Vec::new(),
+            mailboxes: mailboxes.to_vec(),
         };
         self.short.report(PATH_INBOUND_RELEASE, &req).await
     }
