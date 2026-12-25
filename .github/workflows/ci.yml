@@ -241,12 +241,6 @@ jobs:
           ln -s "$RUNNER_TEMP/disks" "$RUNNER_TEMP/jkbase/data-disks"
           sudo tools/install-loop-rules.sh "$RUNNER_TEMP/jkbase"
 
-  # Per landing: marks the commit as promotable. Runs only for a push to `develop`, and only when
-  # every job above succeeded (the implicit `success()` of `needs`: a failed, cancelled or skipped
-  # job skips this one). Promote (promote.yml) requires this job's success in a develop push run of
-  # this file: that is the real gate. The `landing` status it posts backs up `main`'s ruleset and
-  # shows on the commit, but proves little alone: any branch's workflow could post the same status.
-  # The `landing` environment (develop only) keeps this job from succeeding on any other ref.
   # The same step as in `tools`, on an older systemd: sandbox settings and journalctl differ by version.
   backup-watch-systemd-255:
     needs: tools
@@ -259,6 +253,12 @@ jobs:
         if: needs.tools.outputs.docs_only != 'true'
         run: sudo tools/install-backup-watch.test.sh --systemd
 
+  # Per landing: marks the commit as promotable. Runs only for a push to `develop`, and only when
+  # every job above succeeded (the implicit `success()` of `needs`: a failed, cancelled or skipped
+  # job skips this one). Promote (promote.yml) requires this job's success in a develop push run of
+  # this file: that is the real gate. The `landing` status it posts backs up `main`'s ruleset and
+  # shows on the commit, but proves little alone: any branch's workflow could post the same status.
+  # The `landing` environment (develop only) keeps this job from succeeding on any other ref.
   landing-gate:
     if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
     needs: [build-test-lint, js-sdk, tools, backup-watch-systemd-255]

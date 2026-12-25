@@ -22,8 +22,8 @@ if [ "${1:-}" = --systemd ]; then
     NAME=jkbase-backup-watch
     UNIT=/etc/systemd/system/jkbase.service
     [ "$(id -u)" = 0 ] || { echo "run it with sudo" >&2; exit 1; }
-    # A machine that has either is no throwaway one.
-    if [ -e "$UNIT" ] || [ -e "$UNIT.d" ] || id "$NAME" >/dev/null 2>&1; then
+    # A machine that has any of these is no throwaway one.
+    if [ -e "$UNIT" ] || [ -e "$UNIT.d" ] || [ -e /usr/local/bin/jkbase-server ] || id "$NAME" >/dev/null 2>&1; then
         echo "there is a jkbase here already: not on this machine" >&2
         exit 1
     fi
