@@ -31,10 +31,11 @@ While all is well it pings one address (healthchecks.io or the like) every 10 mi
 **Silence is the alarm**: give the check there a period of 10 minutes and a grace of 20 to 30. Pings that fail never lead to a stop.
 
 No pings either when it is blind: no sign of life from the server in the journal for 15 minutes (the server logs `still logging`
-every 5; a stuck reader, dropped lines or another log level all end that), or no listed site answered yet, so that rule D has nothing to go by.
+every 5; a stuck reader, dropped lines or another log level all end that), its `journalctl` doesn't stay up (it is started
+again every 10 seconds, and goes on where it was), or no listed site answered yet, so that rule D has nothing to go by.
 
 It also goes silent, without a stop, over a line that looks like a panic's but can't be shown to be the server's: `status` says
-`DOUBT`. Look at the journal, then arm again.
+`DOUBT`. Look at the journal, then disarm and arm.
 
 ## Install it
 
@@ -47,8 +48,8 @@ sudoedit /etc/jkbase-backup-watch/sites       # host names to visit, one a line
 
 List only sites whose owners you trust: an owner who makes a listed site fail causes a stop. Each visit wakes the app.
 
-`sudo tools/install-backup-watch.sh --uninstall` takes it away again. It refuses while armed or while a switch-off is at work, and leaves
-`/etc/jkbase-backup-watch` and a drop-in that was moved.
+`sudo tools/install-backup-watch.sh --uninstall` takes it away again, and ends whatever still runs as the watcher's user. It
+refuses while armed or while a switch-off is at work, and leaves `/etc/jkbase-backup-watch` and a drop-in that was moved.
 
 **Not with the slow tier.** With `JKBASE_SLOW_TIER_CONFIG` (or `--slow-tier-config`) set, the backup setting also holds the keys to the objects
 moved there ([cold-storage-tier-design.md](cold-storage-tier-design.md)); without it each read of one answers 500. So `arm` refuses, and so does a
@@ -67,8 +68,23 @@ sudo jkbase-backup-watch status
 sudo jkbase-backup-watch disarm      # when the round is over
 ```
 
+`arm` doesn't check that a ping arrives: wait until `status` shows a `last ping`, and look at the check itself. One that was never pinged may never ring.
+
 `arm` refuses whatever would make a switch-off refuse later. A deploy may change that: `status` looks again, and says `WOULD REFUSE` and
-why. The arming outlasts reboots. Changed `alarm-url` or `sites`: arm again.
+why. The arming outlasts reboots.
+
+It also refuses while armed: **`disarm` first**, also after a change of `alarm-url` or `sites`. In between nothing watches and the pings stop, so
+an `arm` that then refuses, or is forgotten, rings the alarm.
+
+It starts the watcher with the latch at `arming`, in which nothing can be asked for or switched off, and waits, a minute or so, until the running watcher says that its `journalctl` stays up and that it read a sign of life of the last 15
+minutes: only that shows that its sandbox lets it read. That line may be from before the arming, so it doesn't show that new ones arrive; if
+they don't, the pings stop within 15 minutes. `armed` is the last step; a harm seen while it waited is asked about then, within a minute or so.
+
+So an `arm` that fails or is cut off has armed nothing, wherever that was. It clears away what it began, or says what is left; killed outright, it
+leaves the latch at `arming` and maybe the units running, which do nothing: no request, no ping. `arm` again, or `disarm`.
+
+`disarm` is the only way to take back a switch-off that was asked for and hasn't begun. It ends an `arm` at work too. One that has begun goes on.
+On a full disk it removes the latch instead of writing it.
 
 ## What the switch-off does
 
@@ -121,11 +137,13 @@ A tenant can still *behave* so that rules B to D see it: two projects whose apps
 - read the journal, and the lists of sites and the alarm's address.
 
 It can't write anything else, hold up a deploy (the lock is root's), see `/var/jkbase`, or reach other addresses than
-this machine's, the alarm's and the DNS server's. `arm` looks those up; if the alarm's change, the pings fail: arm again.
+this machine's, the alarm's and the DNS server's. `arm` looks those up; if the alarm's change, the pings fail: disarm and arm.
 
 ## Tests
 
-`tools/backup-watch/` `watch.test.py`, `off.test.py` and `ctl.test.py`, and `tools/install-backup-watch.test.sh`: made-up servers, no root.
+`tools/backup-watch/` `rule.test.py`, `watch.test.py`, `off.test.py` and `ctl.test.py`, and `tools/install-backup-watch.test.sh`: made-up servers, no root.
+Its `--systemd` (root, a throwaway machine such as CI's only) installs and arms the real units, so that the watcher reads the real journal.
+
 **Try the switch-off once** on a test host (never production) with backups on: `baseline`, `arm`, then
 
 ```bash
