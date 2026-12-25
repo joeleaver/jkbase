@@ -250,6 +250,7 @@ impl<H: Handler> Session<H> {
                 self.txn = Some(Envelope {
                     from: from.address,
                     smtputf8,
+                    size: from.size as u64,
                     recipients: Vec::new(),
                     charge,
                 });

@@ -25,7 +25,7 @@ use jkbase_control::mail::edge::{EdgeState, edge_router};
 use jkbase_control::mail::inbound::{AppOutcome, InboundEdge, InboundHost, inbound_router};
 use jkbase_control::store::TenantEventKind;
 use jkbase_mail::inbound::InboundHandler;
-use jkbase_mail::inbound::auth::{AuthOutcome, Authenticator, Verdict};
+use jkbase_mail::inbound::auth::{AuthOutcome, AuthWord, Authenticator, Verdict};
 use jkbase_mail::inbound::policy::UdsInboundPolicy;
 use jkbase_mail::inbound::spool::InboundSpool;
 use jkbase_mail::smtp::SmtpConfig;
@@ -72,6 +72,7 @@ impl Authenticator for CountingAuth {
         self.0.fetch_add(1, Ordering::SeqCst);
         AuthOutcome {
             results: format!("{MX}; spf=pass"),
+            word: AuthWord::Pass,
             verdict: Verdict::Accept,
         }
     }

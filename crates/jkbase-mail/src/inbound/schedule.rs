@@ -63,6 +63,26 @@ pub const USAGE_HALF_LIFE: Duration = Duration::from_secs(300);
 /// Below this (slot-seconds) a tenant's usage is forgotten.
 const USAGE_FORGET: f64 = 0.01;
 
+/// How many copies may be in flight. The app's are the default; mailboxes' copies have a schedule
+/// of their own ([`super::mailbox::dispatch`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub slots: usize,
+    pub per_tenant: usize,
+    /// Of one [`CopyKey::project`].
+    pub per_project: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            slots: CONCURRENCY,
+            per_tenant: PER_TENANT,
+            per_project: PER_TENANT,
+        }
+    }
+}
+
 /// One copy: message, project, recipient.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CopyKey {
@@ -180,6 +200,7 @@ impl Usage {
 
 #[derive(Default)]
 pub struct Schedule {
+    limits: Limits,
     queues: HashMap<String, Queue>,
     /// Copy in flight → its tenant and when it started.
     pub(super) flight: HashMap<CopyKey, (String, Instant)>,
@@ -196,6 +217,35 @@ pub struct Schedule {
 }
 
 impl Schedule {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
+        }
+    }
+
+    /// Queue a copy that is neither queued nor in flight; one that is stays as it is.
+    pub fn add_missing(&mut self, key: CopyKey, unit: String, at: u64) {
+        let id = (key.in_id.clone(), key.recipient.clone());
+        let queued = self.queues.get(&key.project);
+        let queued = queued.is_some_and(|q| q.at.contains_key(&id));
+        if !queued && !self.flight.contains_key(&key) {
+            self.insert(key, unit, at);
+        }
+    }
+
+    /// Whatever is queued for later than `latest`, by a clock that was wrong, is due at `now`.
+    pub fn mend(&mut self, latest: u64, now: u64) {
+        for q in self.queues.values_mut() {
+            while let Some(last) = q.due.last().filter(|d| d.0 > latest).cloned() {
+                q.due.remove(&last);
+                let (_, in_id, recipient) = last;
+                q.at.insert((in_id.clone(), recipient.clone()), now);
+                q.due.insert((now, in_id, recipient));
+            }
+        }
+    }
+
     /// Replace the queue with a fresh read of the spool, leaving out what's in flight. A copy
     /// settled since that read may come back stale: its try re-reads it first.
     pub fn rebuild(&mut self, copies: Vec<(CopyKey, String, u64)>, now: Instant) {
@@ -205,6 +255,11 @@ impl Schedule {
                 self.insert(key, unit, at);
             }
         }
+        self.forget(now);
+    }
+
+    /// Drop what is remembered of tenants and projects with nothing queued or in flight.
+    pub fn forget(&mut self, now: Instant) {
         self.rest.retain(|_, t| *t > now);
         let projects: HashSet<&str> = self
             .queues
@@ -249,7 +304,7 @@ impl Schedule {
 
     /// Take the next copy to try, if a slot, its tenant, its project and the gate allow one now.
     pub fn pick(&mut self, now: Instant, now_unix: u64) -> Option<Claim> {
-        if self.flight.len() >= CONCURRENCY {
+        if self.flight.len() >= self.limits.slots {
             return None;
         }
         let gated = self.gate.strikes > 0;
@@ -259,10 +314,12 @@ impl Schedule {
         let (_, _, project) = self
             .queues
             .iter()
-            .filter(|(_, q)| {
+            .filter(|(p, q)| {
                 q.due.first().is_some_and(|h| h.0 <= now_unix)
                     && self.rest.get(&q.unit).is_none_or(|t| *t <= now)
-                    && self.per_unit.get(&q.unit).copied().unwrap_or(0) < PER_TENANT
+                    && self.per_unit.get(&q.unit).copied().unwrap_or(0) < self.limits.per_tenant
+                    && self.flight.keys().filter(|k| k.project == **p).count()
+                        < self.limits.per_project
             })
             .map(|(p, q)| {
                 (

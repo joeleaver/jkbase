@@ -11,8 +11,7 @@
 //! deletes it. Removal runs the other way (envelope, then body).
 
 use std::collections::BTreeSet;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -21,12 +20,12 @@ use jkbase_substrate::redb_control::RedbControlStore;
 use jkbase_substrate::{ControlStore, Guard, SubstrateError, Write};
 use serde::{Deserialize, Serialize};
 
+use super::bodies::{Bodies, valid_in_id};
 use crate::spool_budget::{Over, SpoolBudget};
 
+pub use super::bodies::new_in_id;
+
 const ENVELOPES: &str = "in";
-const BODIES: &str = "bodies";
-/// `in_` + hex, as [`new_in_id`] mints and the server's ledger checks.
-const MAX_IN_ID: usize = 64;
 
 /// One recipient's copy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,29 +74,13 @@ pub enum InboundSpoolError {
     Io(String),
 }
 
-/// A fresh message id: `in_` + 32 hex.
-pub fn new_in_id() -> String {
-    format!("in_{}", crate::random_hex(16))
-}
-
-fn valid_in_id(id: &str) -> bool {
-    id.len() <= MAX_IN_ID
-        && id
-            .strip_prefix("in_")
-            .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
 fn sub(e: SubstrateError) -> InboundSpoolError {
     InboundSpoolError::Io(e.to_string())
 }
 
-fn fsync_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
-}
-
 pub struct InboundSpool {
     store: RedbControlStore,
-    bodies: PathBuf,
+    bodies: Bodies,
     budget: Arc<SpoolBudget>,
     /// Envelope changes are read-modify-write of the stored row under this lock, so copies of
     /// one message settled at the same time can't write each other's state back.
@@ -109,9 +92,7 @@ impl InboundSpool {
     /// spooled into `budget`.
     pub async fn open(dir: impl AsRef<Path>, budget: Arc<SpoolBudget>) -> anyhow::Result<Self> {
         let dir = dir.as_ref();
-        let bodies = dir.join(BODIES);
-        std::fs::create_dir_all(&bodies)
-            .with_context(|| format!("creating {}", bodies.display()))?;
+        let bodies = Bodies::open(dir)?;
         let store = RedbControlStore::open(dir.join("inbound.redb"))
             .context("opening the inbound spool's envelope store")?;
         let spool = InboundSpool {
@@ -129,22 +110,8 @@ impl InboundSpool {
             let projects: Vec<&str> = e.projects().into_iter().collect();
             spool.budget.restore(e.size, e.size, &projects);
         }
-        for entry in std::fs::read_dir(&spool.bodies)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if valid_in_id(&name) && live.contains(&name) {
-                continue;
-            }
-            // A temp file, or a body whose envelope never committed: never answered `250`.
-            tracing::warn!(file = %name, "inbound spool: removing a body without envelope");
-            std::fs::remove_file(entry.path())?;
-        }
-        fsync_dir(&spool.bodies)?;
+        spool.bodies.sweep(&live)?;
         Ok(spool)
-    }
-
-    fn body_path(&self, in_id: &str) -> PathBuf {
-        self.bodies.join(in_id)
     }
 
     /// Spool one message. `projects` names each recipient project with its queued-bytes ceiling.
@@ -177,28 +144,10 @@ impl InboundSpool {
         env: &InboundEnvelope,
         message: Vec<u8>,
     ) -> Result<(), InboundSpoolError> {
-        let path = self.body_path(&env.in_id);
-        let dir = self.bodies.clone();
-        let tmp = dir.join(format!(".tmp-{}", env.in_id));
-        let written = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            let r = (|| {
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp)?;
-                f.write_all(&message)?;
-                f.sync_all()?;
-                std::fs::rename(&tmp, &path)?;
-                fsync_dir(&dir)
-            })();
-            if r.is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            r
-        })
-        .await
-        .map_err(|e| InboundSpoolError::Io(e.to_string()))?;
-        written.map_err(|e| InboundSpoolError::Io(e.to_string()))?;
+        self.bodies
+            .write(&env.in_id, message)
+            .await
+            .map_err(|e| InboundSpoolError::Io(e.to_string()))?;
         let put = self
             .store
             .transact(
@@ -231,7 +180,7 @@ impl InboundSpool {
     }
 
     pub async fn read_body(&self, in_id: &str) -> std::io::Result<Vec<u8>> {
-        tokio::fs::read(self.body_path(in_id)).await
+        self.bodies.read(in_id).await
     }
 
     /// The envelope as stored now.
@@ -360,11 +309,10 @@ impl InboundSpool {
     }
 
     async fn remove_body(&self, in_id: &str) -> Result<(), InboundSpoolError> {
-        match tokio::fs::remove_file(self.body_path(in_id)).await {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(InboundSpoolError::Io(e.to_string())),
-        }
+        self.bodies
+            .remove(in_id)
+            .await
+            .map_err(|e| InboundSpoolError::Io(e.to_string()))
     }
 }
 
@@ -379,6 +327,8 @@ fn put(env: &InboundEnvelope) -> Write {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BODIES: &str = "bodies";
 
     fn env(id: &str, copies: &[(&str, &str)], size: u64) -> InboundEnvelope {
         InboundEnvelope {
