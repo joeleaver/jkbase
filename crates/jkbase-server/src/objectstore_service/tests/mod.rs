@@ -181,3 +181,20 @@ fn bearer(method: &str, path: &str, token: &str, ct: &str, body: &str) -> Reques
         .body(Body::from(body.to_string()))
         .unwrap()
 }
+
+/// Every object request takes the map's lock, which a backup lane takes too.
+#[test]
+fn a_lane_waits_for_the_open_stores_at_normal_priority() {
+    let dir = tmp("lane-lock");
+    let store = store_at(&dir);
+    let svc = Arc::new(ObjectStoreService::new(
+        dir.join("data"),
+        store,
+        "storage.test".to_string(),
+        Default::default(),
+    ));
+    let theirs = svc.clone();
+    let held = svc.projects.lock().unwrap();
+    let look = move || assert!(theirs.cached_store("none").is_none());
+    assert!(jkbase_pace::priority::watch::waits_at_normal(held, look));
+}

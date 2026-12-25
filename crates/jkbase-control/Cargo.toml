@@ -8,7 +8,7 @@ jkbase-common = { workspace = true }
 jkbase-routing = { workspace = true }
 jkbase-seal = { workspace = true }
 jkbase-backup = { workspace = true }
-jkbase-pace = { workspace = true }
+jkbase-pace = { workspace = true, features = ["redb"] }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 axum = { workspace = true }
@@ -44,6 +44,7 @@ test-support = []
 # This crate's own integration tests (`tests/`) build it as a dependency: enable its test-only
 # hooks for them (`Store::fail_slow_set_writes`). Dev-only, so never in a binary.
 jkbase-control = { path = ".", features = ["test-support"] }
+jkbase-pace = { workspace = true, features = ["test-support"] }
 # Paused-clock tests of the mail reconciler loop (`tokio::time::pause`).
 tokio = { workspace = true, features = ["test-util"] }
 # The mail edge router driven in-process (`mail::attest` tests).

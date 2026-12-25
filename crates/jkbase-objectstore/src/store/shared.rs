@@ -98,15 +98,19 @@ impl Shared {
         file_ident(&self.index_path).is_ok_and(|id| id == self.ident)
     }
 
-    /// Run `f` against the index on the blocking pool.
+    /// Run `f` against the index on the blocking pool. In the normal I/O class, whoever calls: a
+    /// commit that writes a page waits for whoever is reading it.
     pub(super) async fn ix<T: Send + 'static>(
         self: &Arc<Self>,
         f: impl FnOnce(&Index) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let inner = self.clone();
-        tokio::task::spawn_blocking(move || f(&inner.index))
-            .await
-            .map_err(|e| ObjectError::Io(std::io::Error::other(e)))?
+        tokio::task::spawn_blocking(move || {
+            let _live = Normal::io();
+            f(&inner.index)
+        })
+        .await
+        .map_err(|e| ObjectError::Io(std::io::Error::other(e)))?
     }
 
     /// [`ix`](Self::ix) for a write transaction: queued behind this project's

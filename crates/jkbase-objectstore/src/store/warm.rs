@@ -3,7 +3,7 @@
 //! one random page after another; the file from start to end is one long read.
 
 use super::*;
-use jkbase_pace::ReadLimit;
+use jkbase_pace::{ReadLimit, priority::Normal};
 use std::fs::File;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -30,7 +30,8 @@ impl ObjectStore {
     /// It takes no lock and no transaction, only a second handle on the file: what a write
     /// changes meanwhile is in the cache by that write. Nothing read is looked at. Plain reads,
     /// not `posix_fadvise(WILLNEED)` or `readahead`: those can't be stopped, nor say when they are
-    /// done, so the walk would compete with them.
+    /// done, so the walk would compete with them. In the normal I/O class: a commit that writes a
+    /// page being read waits for the read, and `limit` is what keeps it out of tenants' way.
     pub async fn warm_index(&self, max_bytes: u64, limit: &ReadLimit) -> Result<Option<u64>> {
         let limit = limit.clone();
         // The path alone: a read given up doesn't keep the store open.
@@ -88,6 +89,7 @@ async fn read_through<R: Read>(
     let stop = StopOnDrop(Arc::default());
     let stopped = stop.0.clone();
     let read = tokio::task::spawn_blocking(move || {
+        let _live = Normal::io();
         let Some(mut from) = open()? else {
             return Ok(None);
         };
@@ -145,6 +147,29 @@ mod tests {
         fn drop(&mut self) {
             let _ = self.0.send(());
         }
+    }
+
+    /// Says whether it is read in the idle class.
+    struct Class(mpsc::Sender<bool>);
+
+    impl Read for Class {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.0.send(jkbase_pace::priority::io_is_idle()).unwrap();
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn a_lowered_thread_reads_it_in_the_normal_class() {
+        let lane = || {
+            jkbase_pace::priority::lower_this_thread().unwrap();
+            let (tx, idle) = mpsc::channel();
+            let rt = tokio::runtime::Builder::new_current_thread().build();
+            let read = read_through(move || Ok(Some(Class(tx))));
+            assert_eq!(rt.unwrap().block_on(read).unwrap(), Some(0));
+            assert!(!idle.recv().unwrap());
+        };
+        std::thread::spawn(lane).join().unwrap();
     }
 
     #[test]

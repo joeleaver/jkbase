@@ -5,7 +5,7 @@
 //! And [`Db`], through which alone the store writes.
 
 use anyhow::Result;
-use jkbase_pace::priority::Normal;
+use jkbase_pace::priority::{AtNormal, Normal};
 use redb::{
     Database, Key, ReadTransaction, ReadableTable, TableDefinition, Value, WriteTransaction,
 };
@@ -14,7 +14,8 @@ use std::ops::Deref;
 /// The store's database. It has one writer lock, which a wake needs too, so whoever writes does so at
 /// normal priority, from before it asks for the lock until it has let go: a commit of the backup
 /// job, whose threads run at the lowest, would hold up everybody ([`jkbase_pace::priority`]).
-/// Nothing here hands out the [`Database`] itself, so no write can miss that.
+/// Nothing here hands out the [`Database`] itself, so no write can miss that. Reads are in the
+/// normal I/O class alone: a commit that writes a page waits for whoever is reading it.
 pub(super) struct Db(Database);
 
 impl Db {
@@ -22,16 +23,14 @@ impl Db {
         Self(db)
     }
 
-    pub(super) fn begin_read(&self) -> Result<ReadTransaction> {
-        Ok(self.0.begin_read()?)
+    pub(super) fn begin_read(&self) -> Result<LiveRead> {
+        let txn = AtNormal::make(Normal::io(), || anyhow::Ok(self.0.begin_read()?))?;
+        Ok(LiveRead(txn))
     }
 
     pub(super) fn begin_write(&self) -> Result<WriteTxn> {
-        let normal = Normal::enter();
-        Ok(WriteTxn {
-            txn: self.0.begin_write()?,
-            _normal: normal,
-        })
+        let txn = AtNormal::make(Normal::enter(), || anyhow::Ok(self.0.begin_write()?))?;
+        Ok(WriteTxn(txn))
     }
 
     #[cfg(test)]
@@ -41,19 +40,15 @@ impl Db {
 }
 
 /// A write transaction, aborted if dropped, and its thread's priority meanwhile.
-pub(super) struct WriteTxn {
-    // Before the priority: fields drop in this order, and an abort is under the lock too.
-    txn: WriteTransaction,
-    _normal: Normal,
-}
+pub(super) struct WriteTxn(AtNormal<WriteTransaction>);
 
 impl WriteTxn {
     pub(super) fn commit(self) -> Result<()> {
-        Ok(self.txn.commit()?)
+        Ok(self.0.end(WriteTransaction::commit)?)
     }
 
     pub(super) fn abort(self) -> Result<()> {
-        Ok(self.txn.abort()?)
+        Ok(self.0.end(WriteTransaction::abort)?)
     }
 }
 
@@ -61,7 +56,18 @@ impl Deref for WriteTxn {
     type Target = WriteTransaction;
 
     fn deref(&self) -> &WriteTransaction {
-        &self.txn
+        &self.0
+    }
+}
+
+/// A read transaction, and its thread's I/O class meanwhile.
+pub(super) struct LiveRead(AtNormal<ReadTransaction>);
+
+impl Deref for LiveRead {
+    type Target = ReadTransaction;
+
+    fn deref(&self) -> &ReadTransaction {
+        &self.0
     }
 }
 
@@ -76,7 +82,7 @@ pub(super) trait ReadTxn {
     ) -> Result<Self::Table<'_, K, V>>;
 }
 
-impl ReadTxn for redb::ReadTransaction {
+impl ReadTxn for LiveRead {
     type Table<'a, K: Key + 'static, V: Value + 'static> = redb::ReadOnlyTable<K, V>;
 
     fn read_table<K: Key + 'static, V: Value + 'static>(
@@ -105,6 +111,6 @@ impl ReadTxn for WriteTxn {
         &self,
         def: TableDefinition<K, V>,
     ) -> Result<Self::Table<'_, K, V>> {
-        self.txn.read_table(def)
+        self.0.read_table(def)
     }
 }

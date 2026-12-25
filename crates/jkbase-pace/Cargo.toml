@@ -10,7 +10,16 @@ license.workspace = true
 # otherwise need nothing of each other.
 [dependencies]
 libc = "0.2"
+redb = { workspace = true, optional = true }
 tokio = { workspace = true }
 
+[features]
+# Scratch files as redb's storage (`scratch::ScratchDb`), for the crates that keep redb stores.
+redb = ["dep:redb"]
+# Test-only seams (`scratch::noted`, `priority::watch`). Enabled by dependents' dev-dependencies ONLY.
+test-support = []
+
 [dev-dependencies]
+redb = { workspace = true }
+tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }

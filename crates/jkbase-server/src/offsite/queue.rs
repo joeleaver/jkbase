@@ -213,6 +213,15 @@ mod tests {
         assert_eq!(got, ["small", "mid", "big"]);
     }
 
+    #[test]
+    fn a_lane_waits_for_the_slots_at_normal_priority() {
+        let q = Queue::new();
+        let theirs = q.clone();
+        let held = q.slots.lock().unwrap();
+        let take = move || assert!(theirs.take_next().is_none());
+        assert!(jkbase_pace::priority::watch::waits_at_normal(held, take));
+    }
+
     /// Offers `project`'s copy of `size` bytes, taken at `taken_unix`.
     fn offer(q: &Queue, dir: &tempfile::TempDir, project: &str, taken_unix: u64, size: usize) {
         let tar = dir.path().join(format!("{project}-{taken_unix}"));
