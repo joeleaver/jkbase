@@ -122,10 +122,17 @@ const KINDS: &[&str] = &[
 ];
 
 impl Drop for Mail {
-    /// A failed test says what the program said.
+    /// A failed test says what the program said. And the program is gone before its folder is, or
+    /// it would write into what is being deleted.
     fn drop(&mut self) {
         if std::thread::panicking() {
             println!("--- the program's log\n{}", self.log());
+        }
+        let Some(child) = &mut self.child else { return };
+        let _ = child.start_kill();
+        let until = std::time::Instant::now() + WAIT;
+        while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -194,7 +201,7 @@ impl Mail {
 
     /// Everything the program has printed.
     pub fn log(&self) -> String {
-        std::fs::read_to_string(self.dir.path().join("log")).unwrap()
+        std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
     }
 
     pub async fn serve(&mut self) {
