@@ -9,6 +9,7 @@
 
 pub(crate) mod adopt;
 mod boot;
+pub(crate) mod deliver;
 mod end;
 pub(crate) mod fence_loop;
 pub(crate) mod keeper;

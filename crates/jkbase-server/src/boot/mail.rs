@@ -10,6 +10,7 @@ use jkbase_control::api::AppState;
 use jkbase_control::mail::dns::DnsProvider;
 use jkbase_control::mail::edge::{EdgeState, edge_router, ledger_gc_loop};
 use jkbase_control::mail::inbound::{InboundEdge, inbound_router};
+use jkbase_control::mail::mailbox_deliver::MailboxHost;
 use jkbase_control::mail::edge_marketing::digest_loop;
 use jkbase_control::mail::provision::{LocalProvider, MailProvider, provision_loop};
 use jkbase_control::mail::reconcile::{MailSettings, reconcile_loop};
@@ -152,6 +153,7 @@ pub(crate) fn spawn(
     data_dir: &std::path::Path,
     cert_manager: Option<Arc<jkbase_proxy::tls::CertManager>>,
     host_id: &str,
+    mailbox_host: Arc<dyn MailboxHost>,
 ) {
     if boot.provider.is_none() {
         tracing::info!("mail DNS reconciler: no provider configured; mail records are not published");
@@ -201,6 +203,7 @@ pub(crate) fn spawn(
             };
             let mut inbound = InboundEdge::new(state.store.clone(), Arc::new(host), mail.guard.suffix());
             inbound.mailboxes = state.mailboxes;
+            inbound.mailbox_host = Some(mailbox_host);
             let edge = Arc::new(edge);
             let router = edge_router(edge.clone()).merge(inbound_router(Arc::new(inbound)));
             tracing::info!(edge_uid = uid, "mail edge socket: serving");

@@ -451,6 +451,8 @@ async fn async_main() -> Result<()> {
     let mail_accounts =
         mail_vm::reconcile::Reconciler::new(&planes, store.clone(), mailbox_ports.sessions.clone());
     let _ = state.mail_access.set(mail_accounts.clone()); // set nowhere else
+    let mail_deliveries =
+        mail_vm::deliver::Deliverer::new(mail_accounts.clone(), activity_tracker.clone());
     tokio::spawn(mail_vm::reconcile::run(mail_accounts));
 
     let (l4_registry, l4_plane) =
@@ -469,6 +471,7 @@ async fn async_main() -> Result<()> {
         &data_dir,
         cert_manager.clone(),
         &host_id,
+        mail_deliveries,
     );
 
     // Retry the cleanup of every project whose delete didn't finish (failed step or crash): the

@@ -18,6 +18,7 @@ use super::reconcile::{Connect, Door, Reconciler, Tcp, incarnation, is_on};
 use crate::vm_identity::{VmRole, vm_id};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
+use jkbase_common::mailbox::HTTP_PORT;
 use jkbase_control::api::{MadePassword, MailAccess, PasswordError, PasswordRequest};
 use jkbase_control::store::{By, Mailbox, MailboxPlane, MailboxRefusal, NewAppPassword, Store};
 use jkbase_mail_admin::{Client, add_password, remove_password};
@@ -111,7 +112,7 @@ impl Reconciler {
     }
 
     /// Have the plane looked at at the next round, and its VM woken for it if need be.
-    fn ask(&self, mbx_id: &str) {
+    pub(super) fn ask(&self, mbx_id: &str) {
         let mut notes = self.notes.lock().unwrap();
         notes.asked.insert(mbx_id.into());
         notes.wakes.remove(mbx_id);
@@ -169,6 +170,7 @@ impl Reconciler {
                 plane: &plane,
                 incarnation,
                 until: Instant::now() + CALLS_MOST,
+                port: HTTP_PORT,
                 connect,
             };
             Client::new(door, secret.expose())
@@ -199,7 +201,7 @@ impl Reconciler {
         }
     }
 
-    async fn marker(&self, project: &str) -> Option<u64> {
+    pub(super) async fn marker(&self, project: &str) -> Option<u64> {
         let plat = self.platform.lock().await;
         incarnation(&plat, &vm_id(project, VmRole::Mail))
     }
