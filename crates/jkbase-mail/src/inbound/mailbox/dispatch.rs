@@ -47,12 +47,12 @@ pub const SELDOM: u64 = 4 * 3600;
 /// server's.
 const UNANSWERED_MAX: u64 = 300;
 pub const RESCAN: Duration = Duration::from_secs(600);
-/// After a failed write the spool is opened again after this, and as often as it takes.
+/// After a failure the spool is opened again after this, and as often as it takes.
 const REOPEN: Duration = Duration::from_secs(30);
 /// A report that got no answer is tried again after this, doubling to five minutes; a refused one,
 /// which no answer explains, to an hour.
 const REPORT_RETRY: Duration = Duration::from_secs(30);
-/// So many reports in a row without an answer: it's the server, so the rest wait too.
+/// So many reports in a row without an answer: it's the server, or our disk, so the rest wait too.
 const REPORTS_DOWN: u32 = 3;
 
 /// Clones share one dispatcher.
@@ -85,9 +85,8 @@ struct Report {
 enum Reported {
     /// The server has it, or it's gone from the spool.
     Done,
-    /// No answer.
+    /// No answer, or the spool failed.
     Unanswered,
-    /// Refused, or our own fault.
     Refused,
 }
 
@@ -245,7 +244,16 @@ impl MailboxDispatcher {
     /// Add what is spooled and not known here.
     async fn rescan(&self) {
         self.inner.spool.recover().await;
-        lock(&self.inner.sched).forget(Instant::now());
+        if !self.inner.spool.takes_mail() {
+            // It may hold a message that got no `250` and is yet to be removed.
+            return;
+        }
+        {
+            let mut sched = lock(&self.inner.sched);
+            sched.forget(Instant::now());
+            let now = now_unix();
+            sched.mend(now + SELDOM + 60, now);
+        }
         let all = match self.inner.spool.all().await {
             Ok(a) => a,
             Err(e) => {
@@ -299,6 +307,10 @@ impl MailboxDispatcher {
     async fn report_pass(&self) -> Option<Instant> {
         let mut unanswered = 0;
         loop {
+            if !self.inner.spool.takes_mail() {
+                // What the server says couldn't be noted.
+                return Some(Instant::now() + REPORT_RETRY);
+            }
             let first = {
                 let reports = lock(&self.inner.reports);
                 let first = reports.iter().min_by_key(|(_, r)| r.next);
@@ -340,7 +352,7 @@ impl MailboxDispatcher {
             Ok(None) => return Reported::Done,
             Err(e) => {
                 tracing::error!(%in_id, error = %e, "inbound: mailbox envelope unreadable");
-                return Reported::Refused;
+                return Reported::Unanswered;
             }
         };
         if !env.reported {
@@ -367,7 +379,7 @@ impl MailboxDispatcher {
             }
             if let Err(e) = spool.mark_reported(in_id).await {
                 tracing::error!(%in_id, error = %e, "inbound: marking reported failed");
-                return Reported::Refused;
+                return Reported::Unanswered;
             }
             env.reported = true;
         }
@@ -411,6 +423,10 @@ impl MailboxDispatcher {
         let began = Instant::now();
         let spool = &self.inner.spool;
         let (id, mailbox) = (&claim.key.in_id, &claim.key.project);
+        if !spool.takes_mail() {
+            // The answer couldn't be noted, so the copy would be offered over and over.
+            return Outcome::requeue(claim.at, FAULT_REST, Server::Silent);
+        }
         let env = match spool.get(id).await {
             Ok(Some(env)) => env,
             Ok(None) => return Outcome::settled(Server::Silent),

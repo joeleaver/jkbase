@@ -323,6 +323,27 @@ async fn a_failed_write_stops_the_mail_only_for_a_while() {
     run.await.unwrap();
 }
 
+/// A read can be what fails, and with no new mail to notice it.
+#[tokio::test(start_paused = true)]
+async fn held_mail_goes_on_after_a_failed_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path()).await;
+    let p = Arc::new(Script::default());
+    spool(&s, "in_01", &[taken("p", "a")], vec![1], 5)
+        .await
+        .unwrap();
+    *s.store().fault.lock().unwrap() = Fault::Latched;
+    let (stop, rx) = watch::channel(false);
+    let run = tokio::spawn(dispatcher(&s, &p).run(rx));
+    let t0 = Instant::now();
+    while p.offered().is_empty() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(t0.elapsed() < 3 * REOPEN, "never offered");
+    }
+    stop.send(true).unwrap();
+    run.await.unwrap();
+}
+
 /// Its next mail waits as long as the try that hung, though slots are free.
 #[tokio::test(start_paused = true)]
 async fn a_tenant_rests_after_a_hang() {

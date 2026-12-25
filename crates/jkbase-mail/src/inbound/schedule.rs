@@ -224,14 +224,25 @@ impl Schedule {
         }
     }
 
-    /// Queue a copy that is neither queued nor in flight. One that is queued for later than `at`
-    /// is due then: its time came from a clock that was wrong.
+    /// Queue a copy that is neither queued nor in flight; one that is stays as it is.
     pub fn add_missing(&mut self, key: CopyKey, unit: String, at: u64) {
         let id = (key.in_id.clone(), key.recipient.clone());
-        let q = self.queues.get(&key.project);
-        let soon = q.and_then(|q| q.at.get(&id)).is_some_and(|t| *t <= at);
-        if !soon && !self.flight.contains_key(&key) {
+        let queued = self.queues.get(&key.project);
+        let queued = queued.is_some_and(|q| q.at.contains_key(&id));
+        if !queued && !self.flight.contains_key(&key) {
             self.insert(key, unit, at);
+        }
+    }
+
+    /// Whatever is queued for later than `latest`, by a clock that was wrong, is due at `now`.
+    pub fn mend(&mut self, latest: u64, now: u64) {
+        for q in self.queues.values_mut() {
+            while let Some(last) = q.due.last().filter(|d| d.0 > latest).cloned() {
+                q.due.remove(&last);
+                let (_, in_id, recipient) = last;
+                q.at.insert((in_id.clone(), recipient.clone()), now);
+                q.due.insert((now, in_id, recipient));
+            }
         }
     }
 

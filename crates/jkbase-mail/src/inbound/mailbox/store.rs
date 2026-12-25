@@ -1,5 +1,5 @@
 //! The mailbox spool's envelope store, which can be closed and opened again: after one I/O error (a
-//! full disk is enough) redb refuses every later write on that handle, and most reads.
+//! full disk is enough), at a read too, redb refuses every later write on that handle, and most reads.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -17,7 +17,7 @@ pub(super) struct EnvelopeStore {
     path: PathBuf,
     /// `None` while it can't be opened.
     db: RwLock<Option<RedbControlStore>>,
-    /// A write failed since the last open.
+    /// Something failed since the last open.
     failed: AtomicBool,
     #[cfg(test)]
     pub fault: std::sync::Mutex<Fault>,
@@ -59,7 +59,7 @@ impl EnvelopeStore {
         self.failed.load(SeqCst)
     }
 
-    /// After a failed write. An error leaves it closed, and `failed`.
+    /// After a failure. An error leaves it closed, and `failed`.
     pub async fn reopen(&self) -> Result<(), InboundSpoolError> {
         let mut db = self.db.write().await;
         // Closed first, as one file can't be open twice.
@@ -87,8 +87,23 @@ impl EnvelopeStore {
         )
     }
 
+    fn note<T>(&self, done: Result<T, InboundSpoolError>) -> Result<T, InboundSpoolError> {
+        if done.is_err() {
+            self.failed.store(true, SeqCst);
+        }
+        done
+    }
+
     /// Every envelope with its id, in id order.
     pub async fn rows(&self) -> Result<Vec<(Bytes, Bytes)>, InboundSpoolError> {
+        self.note(self.read_rows().await)
+    }
+
+    pub async fn get(&self, in_id: &str) -> Result<Option<Bytes>, InboundSpoolError> {
+        self.note(self.read_row(in_id).await)
+    }
+
+    async fn read_rows(&self) -> Result<Vec<(Bytes, Bytes)>, InboundSpoolError> {
         #[cfg(test)]
         if self.latched() {
             return Err(io("previous I/O error"));
@@ -98,7 +113,7 @@ impl EnvelopeStore {
         db.scan_prefix(ENVELOPES, b"").await.map_err(io)
     }
 
-    pub async fn get(&self, in_id: &str) -> Result<Option<Bytes>, InboundSpoolError> {
+    async fn read_row(&self, in_id: &str) -> Result<Option<Bytes>, InboundSpoolError> {
         #[cfg(test)]
         if self.latched() {
             return Err(io("previous I/O error"));
@@ -114,11 +129,7 @@ impl EnvelopeStore {
         guards: Vec<Guard>,
         write: Write,
     ) -> Result<(), InboundSpoolError> {
-        let done = self.write(guards, write).await;
-        if done.is_err() {
-            self.failed.store(true, SeqCst);
-        }
-        done
+        self.note(self.write(guards, write).await)
     }
 
     async fn write(&self, guards: Vec<Guard>, write: Write) -> Result<(), InboundSpoolError> {

@@ -233,12 +233,12 @@ impl MailboxSpool {
         self.arrived.notify_one();
     }
 
-    /// `false` from a failed write until [`MailboxSpool::recover`].
+    /// `false` from a failed write or read until [`MailboxSpool::recover`].
     pub fn takes_mail(&self) -> bool {
         !self.store.failed() && lock(&self.unsure).is_empty()
     }
 
-    /// After a failed write: open the store again and settle what it left unsure. Then mail is
+    /// After a failure: open the store again and settle what it left unsure. Then mail is
     /// taken again. To be repeated while [`MailboxSpool::takes_mail`] says no.
     pub(super) async fn recover(&self) {
         if self.takes_mail() {
@@ -299,7 +299,8 @@ impl MailboxSpool {
 
     /// Every envelope, in id order. An unreadable row is left in place and logged, never dropped.
     pub async fn all(&self) -> Result<Vec<MailboxEnvelope>, InboundSpoolError> {
-        let rows = self.store.rows().await?;
+        let rows = self.store.rows().await;
+        let rows = rows.inspect_err(|_| self.arrived.notify_one())?;
         let mut out = Vec::with_capacity(rows.len());
         for (k, v) in rows {
             match serde_json::from_slice(&v) {
@@ -317,7 +318,8 @@ impl MailboxSpool {
 
     /// The envelope as stored now.
     pub async fn get(&self, in_id: &str) -> Result<Option<MailboxEnvelope>, InboundSpoolError> {
-        let v = self.store.get(in_id).await?;
+        let v = self.store.get(in_id).await;
+        let v = v.inspect_err(|_| self.arrived.notify_one())?;
         v.map(|v| serde_json::from_slice(&v))
             .transpose()
             .map_err(|e| io(format!("unreadable envelope: {e}")))
