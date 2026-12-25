@@ -483,7 +483,7 @@ mailbox's main address, which never changes; the address the sender used goes al
 - After 14 days a copy is **set aside**: out of the queue and the project's ceiling. The owner is told again, and can have it
   delivered once the cause is gone (`mailbox held`). The edge asks about it every 4 hours, so that takes up to 4 hours. Set-aside mail
   can fill at most as much again as the project's ceiling. 30 days after the owner was told, it is deleted, and recorded.
-- **Nobody loses mail without having been told twice.** A copy is set aside only once its owner was told that it is held, 3 days before at least, and the 30
+- **Nobody loses mail without having been told twice.** A copy is set aside only once its owner was told that it is held, 6 days before at least, and the 30
   days begin when the second notice went. Told means that the provider took the notice; if it comes back, the copies it told of
   count as untold. While none can be sent, all of it waits.
 - **A wrong clock deletes nothing.** The days are counted, not taken from dates: the server sums up its own running time, by the machine's
