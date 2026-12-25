@@ -108,7 +108,8 @@ async fn while_it_is_off_nothing_new_but_reading_and_deleting() {
         off
     );
     assert_eq!(t1("PATCH", JO, j!({})).await.0, off);
-    assert_eq!(t1("GET", PLANE, j!({})).await.0, StatusCode::OK);
+    let (s, plane) = t1("GET", PLANE, j!({})).await;
+    assert_eq!((s, &plane["available"]), (StatusCode::OK, &j!(false)));
     assert_eq!(t1("GET", ALL, j!({})).await.1[0]["address"], "jo@a.example");
     assert_eq!(t1("DELETE", JO, j!({})).await.0, StatusCode::OK);
     assert_eq!(t1("POST", &format!("{JO}/restore"), j!({})).await.0, off);

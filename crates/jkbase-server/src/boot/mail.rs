@@ -11,6 +11,7 @@ use jkbase_control::mail::dns::DnsProvider;
 use jkbase_control::mail::edge::{EdgeState, edge_router, ledger_gc_loop};
 use jkbase_control::mail::inbound::{InboundEdge, inbound_router};
 use jkbase_control::mail::mailbox_deliver::MailboxHost;
+use jkbase_control::mail::mailbox_notices::mailbox_age_loop;
 use jkbase_control::mail::edge_marketing::digest_loop;
 use jkbase_control::mail::provision::{LocalProvider, MailProvider, provision_loop};
 use jkbase_control::mail::reconcile::{MailSettings, reconcile_loop};
@@ -166,11 +167,18 @@ pub(crate) fn spawn(
     spawn_supervised("mail dns reconcile", move || {
         reconcile_loop(store.clone(), provider.clone(), lookup.clone(), settings.clone())
     });
+    let notices = boot.mail_provider.clone();
     let (store, provider) = (state.store.clone(), boot.mail_provider);
     let (kick, dns_kick) = (mail.provision_kick.clone(), mail.kick.clone());
     spawn_supervised("mail provision", move || {
         provision_loop(store.clone(), provider.clone(), kick.clone(), dns_kick.clone())
     });
+    if state.mailboxes {
+        let store = state.store.clone();
+        spawn_supervised("mailbox mail that waits", move || {
+            mailbox_age_loop(store.clone(), notices.clone())
+        });
+    }
     let store = state.store.clone();
     spawn_supervised("mail ledger gc", move || ledger_gc_loop(store.clone()));
     let store = state.store.clone();

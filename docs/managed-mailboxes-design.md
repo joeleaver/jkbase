@@ -463,14 +463,14 @@ mailbox's main address, which never changes; the address the sender used goes al
 
 - *Alias removed or moved:* no effect. The mail goes where it was accepted for, and the VM is never asked about the alias.
 - *Mailbox deleted:* held, not offered to the VM, whose closed account takes no mail. `undelete` has it delivered. The purge takes
-  whatever is still held or set aside with the rest.
+  whatever is still held or set aside with the rest, and the change log says how many letters that were.
 - *Domain removed, lost or taken over:* the same, and the account keeps its address until the purge. Phase 1 drops such mail, on the edge's report
   (`409`) and at delivery; mailbox copies must not take that path.
 - *Project deleted:* its spooled mail goes with it.
 
 **Accepted mail isn't dropped at 3 days**, as app mail is, nor on a final answer (`inbound/dispatch.rs:456`):
 
-- From the first hour the console shows what is held, per mailbox, and why, and the project's admin gets a message.
+- From the first hour the console shows what is held, per mailbox, and why, and the project's owner gets a message.
 - **Its record must live as long as it does.** Today the store forgets every inbound row 30 days after acceptance, in any state
   (`store/mail_inbound.rs:247`), then answers `409`, on which the edge drops the copy. Rows of mailbox copies are exempt until
   settled, and then kept 30 days **from settling**, not from acceptance: if the edge missed the answer to a delivery on day 43, its next try must
@@ -480,9 +480,24 @@ mailbox's main address, which never changes; the address the sender used goes al
   its rows, so "purged" needs a record of its own, kept 60 days, longer than any copy lives: the purged mailboxes, and the `<mbx_id>` of deleted
   projects. **Never a project's name**, which the next owner can take at once: their new mail would be dropped as the old one's. A mailbox's
   id is the host's own (§8.1), as random; the host's answer at `RCPT` gives both and the spooled copy carries them. No row and no such record: hold and alert.
-- After 14 days a copy is **set aside**: out of the queue and the project's ceiling, kept 30 more days. The admin is told again, and can have it
+- After 14 days a copy is **set aside**: out of the queue and the project's ceiling. The owner is told again, and can have it
   delivered once the cause is gone (`mailbox held`). The edge asks about it every 4 hours, so that takes up to 4 hours. Set-aside mail
-  can fill at most as much again as the project's ceiling. Then it is deleted, and recorded. Nobody loses mail without having been told twice.
+  can fill at most as much again as the project's ceiling. 30 days after the owner was told, it is deleted, and recorded.
+- **Nobody loses mail without having been told twice.** A copy is set aside only once its owner was told that it is held, 6 days before at least, and the 30
+  days begin when the second notice went. Told means that the provider took the notice; if it comes back, the copies it told of
+  count as untold. While none can be sent, all of it waits.
+- **A wrong clock deletes nothing.** The days are counted, not taken from dates: the server sums up its own running time, by the machine's
+  monotonic clock (`store/mailbox_age.rs`). What passes while it is down doesn't count, so mail can only wait longer. The count
+  stands still, and begins anew after, while the mailbox is deleted or the project's mail is off.
+- **Notices** go to the owner's sign-in address, on a provider tenant of the platform's own (`prj-platform`, from
+  `notices@unsub.<suffix>`), never only into a mailbox of the project, which may be the one that is down. One tells of everything
+  new in a project: held, set aside, lost, shut. At most one a day, or one in 6 hours if mail was lost or shut out; one a week to an
+  address that sent one back. The server decides, the edge has the words and sends. They name numbers and the project's own
+  mailboxes, never a sender or anything else a stranger wrote, and have no link. A lost letter that is found again is no longer told of.
+- **With mailboxes switched off** a project that has some keeps the console's tab, which says so: what is held can be seen and deleted, and
+  is neither delivered nor aged.
+- **The change log** (1,000 entries) counts letters: one entry a day per mailbox, person and kind. If entries of lost or deleted mail
+  are too old to be kept, their letters stay in a sum at the log's end.
 - **One mailbox may use a quarter of the project's spool ceiling**, set-aside mail included; past that it alone gets `452`. Else its pile would
   fill the ceiling and stop its colleagues after all. The ceilings per project and for the host still hold: there, `452`.
 
@@ -712,7 +727,7 @@ All under the project's usual authorisation; "admin" is the project's.
 | `GET`, `POST`, `DELETE mailboxes/{addr}/passwords` | `mailbox password add <address> --name <name>`, `list <address>`, `rm <address> <tag>` | admin |
 | `GET`, `POST`, `DELETE mailboxes/{addr}/setup-link` | `mailbox invite <address> [--cancel]`; an open one is shown by `password list` | admin |
 | `POST mailboxes/{addr}/export` | `mailbox export` | admin |
-| `GET mailboxes/{addr}/held` · `POST …/held/deliver` | `mailbox held <address> [--deliver]` | admin |
+| `GET held?mailbox=&after=&limit=` · `POST held/deliver`, `held/delete` (ids) | `mailbox held list [<address>]`, `deliver`, `rm` (ids, or `--all <address>`) | admin |
 | `GET client-settings` | `mailbox settings` | admin |
 | `/admin/mail/planes` …, `/admin/mail/budget` | `mail admin planes`, `limits`, `upgrade`, `platform-domain`, `grant-platform-domain`, `withdraw-platform-domain` | jkbase admin, by token |
 

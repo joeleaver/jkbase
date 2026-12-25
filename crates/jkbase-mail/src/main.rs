@@ -28,6 +28,7 @@ use jkbase_mail::inbound::mx::{self, MxOptions};
 use jkbase_mail::inbound::policy::UdsInboundPolicy;
 use jkbase_mail::marketing::MarketingClient;
 use jkbase_mail::marketing::confirm::ConfirmWorker;
+use jkbase_mail::notices::NoticeWorker;
 use jkbase_mail::marketing::pages::{self, PagesState, forward_resubscribes};
 use jkbase_mail::policy::{PolicyClient, UdsPolicyClient};
 use jkbase_mail::sns::{HttpsCertFetcher, SnsConfig, SnsVerifier};
@@ -250,6 +251,7 @@ async fn run() -> anyhow::Result<()> {
     let marketing: Arc<dyn MarketingClient> = policy.clone();
     let (pages, resubs) = PagesState::new(marketing.clone());
     let confirms = ConfirmWorker::new(marketing.clone(), backend.clone());
+    let notices = NoticeWorker::new(policy.clone(), backend.clone());
     let worker = Worker::new(spool.clone(), policy.clone(), backend);
     let state = Arc::new(ApiState::new(policy, spool, worker.wake_handle()));
     let listener = tokio::net::TcpListener::bind(args.listen)
@@ -300,6 +302,7 @@ async fn run() -> anyhow::Result<()> {
     // the queue and the leases).
     tokio::spawn(forward_resubscribes(marketing, resubs));
     tokio::spawn(confirms.run());
+    tokio::spawn(notices.run());
     let app = api::router(state).merge(pages::router(pages));
     let events_ended = async {
         match events.as_mut() {

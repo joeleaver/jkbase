@@ -5,6 +5,7 @@ import { renderNewProjectModal, renderOnboarding } from "./auth.js";
 import { renderDatabaseView } from "./database.js";
 import { renderDeploymentsView, renderFunctionsView, renderServersView } from "./deployments.js";
 import { renderDomainsView } from "./domains.js";
+import { renderHeldMailView } from "./held-mail.js";
 import { renderHostingView, renderOverviewView } from "./overview.js";
 import { renderSecretsView, renderSettingsView } from "./secrets-settings.js";
 import { renderStorageView } from "./storage.js";
@@ -21,6 +22,7 @@ export function renderFeatureContent(project) {
     case "deployments": return renderDeploymentsView(project);
     case "storage":     return renderStorageView(project);
     case "database":    return renderDatabaseView(project);
+    case "mail":        return renderHeldMailView(project);
     case "secrets":     return renderSecretsView(project);
     case "settings":    return renderSettingsView(project);
     default:            return renderOverviewView(project);
