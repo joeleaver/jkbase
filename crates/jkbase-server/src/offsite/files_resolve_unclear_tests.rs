@@ -13,8 +13,8 @@ use jkbase_objectstore::StorageClass::Standard;
 use jkbase_seal::sealed_len;
 use std::collections::BTreeSet;
 
-/// Answers come at once here or not at all.
-const SOON: Duration = Duration::from_millis(300);
+/// Only for a provider that never answers: any other, however busy this machine, has to be in time.
+const SOON: Duration = Duration::from_secs(2);
 
 fn asking(look: LookUps) -> SendLimits {
     SendLimits {
@@ -85,13 +85,17 @@ async fn no_clear_answer_records_nothing() {
         Unclear::Unread,
         Unclear::CutShort,
     ] {
+        let look = match how {
+            Unclear::Hangs | Unclear::Unread => soon(),
+            Unclear::Refused | Unclear::CutShort => LookUps::default(), // an error, not a wait
+        };
         let mut r = rig().await;
         let key = r.confirm_key();
         let objects = in_doubt(&r, &key, 1, true).await;
         r.put("other", b"fine", Standard).await;
         unclear(&r, &objects, how);
         for again in [false, true] {
-            let sent = pass(&mut r, &key, soon()).await;
+            let sent = pass(&mut r, &key, look).await;
             let found = sent.resolved;
             assert_eq!(
                 (
@@ -112,7 +116,7 @@ async fn no_clear_answer_records_nothing() {
             assert_eq!(counted, (1, 1, 0), "{how:?}");
         }
         r.s3.state().unclear.clear();
-        let sent = pass(&mut r, &key, soon()).await;
+        let sent = pass(&mut r, &key, look).await;
         assert_eq!((sent.resolved.finished, sent.named, sent.files), (1, 1, 0));
         assert_eq!((r.versions(), r.usage().tail.files), (2, 1), "{how:?}");
         r.assert_settled().await;
@@ -189,16 +193,22 @@ async fn a_provider_that_answers_nothing_is_asked_little() {
 #[tokio::test]
 async fn a_pass_looks_up_a_bounded_part() {
     let one = sealed_len(8).unwrap();
-    let files = LookUps { files: 4, ..soon() };
+    let files = LookUps {
+        files: 4,
+        ..LookUps::default()
+    };
     let bytes = LookUps {
         bytes: 4 * one + 1,
-        ..soon()
+        ..LookUps::default()
     };
     let wall = LookUps {
         wall: Duration::ZERO,
-        ..soon()
+        ..LookUps::default()
     };
-    let tiny = LookUps { bytes: 0, ..soon() };
+    let tiny = LookUps {
+        bytes: 0,
+        ..LookUps::default()
+    };
     for (look, each, passes) in [(files, 4, 3), (bytes, 4, 3), (wall, 1, 10), (tiny, 1, 10)] {
         let mut r = rig().await;
         let key = r.confirm_key();
@@ -228,7 +238,10 @@ async fn uploads_in_doubt_hold_up_nothing_later() {
     let key = r.confirm_key();
     let objects = in_doubt(&r, &key, 5, true).await;
     unclear(&r, &objects, Unclear::Refused);
-    let look = LookUps { files: 2, ..soon() };
+    let look = LookUps {
+        files: 2,
+        ..LookUps::default()
+    };
     // Two, two, then one, and the sending begins.
     for tried in [0, 0, 0] {
         assert_eq!(pass(&mut r, &key, look).await.tried, tried);
@@ -238,6 +251,44 @@ async fn uploads_in_doubt_hold_up_nothing_later() {
     assert_eq!((sent.resolved.unclear, sent.resolved.more), (2, true));
     assert_eq!((sent.named, sent.failed), (1, 0));
     assert_eq!((pending(&r).await, r.usage().tail.files), (5, 5));
+
+    // Three in vain and rows left over: the provider is down, so no further pass this round.
+    let sent = pass(&mut r, &key, LookUps { files: 3, ..look }).await;
+    let found = sent.resolved;
+    assert_eq!((found.down, found.more, sent.cut), (true, true, false));
+}
+
+/// While what a crash left is swept, a page a pass, nothing is asked for again.
+#[tokio::test]
+async fn a_sweep_under_way_asks_for_nothing() {
+    let mut r = rig().await;
+    let key = r.confirm_key();
+    for k in ["a", "b", "c"] {
+        r.put(k, b"fine", Standard).await;
+    }
+    assert_eq!(r.pass(&key).await.named, 3);
+    let objects = in_doubt(&r, &key, 1, true).await;
+    unclear(&r, &objects, Unclear::Refused);
+    r.state = FilesState::default();
+    let before = r.s3.state().heads;
+    let limits = SendLimits {
+        wall: Duration::ZERO,
+        sweep: 1,
+        ..SendLimits::default()
+    };
+    for n in 0..2 {
+        let (gate, inc) = (r.gates.try_enter(PROJECT).unwrap(), r.inc());
+        let ctx = FilesCtx {
+            control: &r.control,
+            sender: &r.sender,
+            limits,
+            file_charge: 0,
+        };
+        let sent = send_project(ctx, &r.svc, &r.store, &inc, &key, &gate, &mut r.state).await;
+        let sent = sent.unwrap();
+        assert_eq!((sent.cut, sent.resolved.unclear), (true, 1 - n));
+        assert_eq!(r.s3.state().heads, before + 1);
+    }
 }
 
 /// The first walk of a journal none of which gets an answer ends too: every upload counted, then
@@ -261,7 +312,10 @@ async fn a_stuck_provider_does_not_stop_a_project_for_good() {
         .unwrap();
     let keys = r.control.pending_project_data_keys().unwrap();
     r.control.confirm_project_data_keys(&keys).unwrap();
-    let look = LookUps { files: 3, ..soon() };
+    let look = LookUps {
+        files: 3,
+        ..LookUps::default()
+    };
     r.round_with(asking(look)).await;
     assert_eq!(left(&r).await.len(), 7, "all but the new one");
     assert_eq!(r.usage().tail.files, 7);
@@ -278,7 +332,7 @@ async fn an_upload_long_in_doubt_is_sent_again() {
     unclear(&r, &objects[..1], Unclear::Refused);
     let look = LookUps {
         give_up: Duration::ZERO,
-        ..soon()
+        ..LookUps::default()
     };
     let sent = pass(&mut r, &key, look).await;
     let found = sent.resolved;
@@ -298,7 +352,10 @@ async fn a_walk_cut_off_begins_again() {
     let key = r.confirm_key();
     let objects = in_doubt(&r, &key, 5, false).await;
     unclear(&r, &objects, Unclear::Refused);
-    let look = LookUps { files: 2, ..soon() };
+    let look = LookUps {
+        files: 2,
+        ..LookUps::default()
+    };
     pass(&mut r, &key, look).await;
     assert_eq!(r.usage().tail.files, 2);
     r.state = FilesState::default();

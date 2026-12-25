@@ -4,7 +4,8 @@
 use super::super::files_resolve::LookUps;
 use super::super::files_send::charge_tests::limited;
 use super::super::files_send::crash_tests::{
-    assert_held, count, crash_everywhere, held, on_a_runtime, restart, try_round, two_segments,
+    assert_held, count, crash_everywhere, held, on_a_runtime, put_two_segments, restart, try_round,
+    two_segments,
 };
 use super::super::files_send::tests::{PROJECT, Rig, rig, with_held_put};
 use super::super::files_send::unreadable_tests::{Damage, damage, job, left};
@@ -150,8 +151,8 @@ async fn a_group_ends_as_its_files_do_one_by_one() {
     assert_eq!(ends[0], ends[1]);
 }
 
-/// Together up to [`GROUP_FILES`] and [`GROUP_BYTES`], oldest first: one too large, or that doesn't
-/// open, ends a group and goes in its place.
+/// Together up to [`GROUP_FILES`] and [`GROUP_BYTES`], oldest first: one too large, of several
+/// segments, or that doesn't open, ends a group and goes in its place.
 #[tokio::test]
 async fn a_group_keeps_to_its_bounds_and_the_order() {
     let r = small(0).await;
@@ -161,6 +162,7 @@ async fn a_group_keeps_to_its_bounds_and_the_order() {
     r.put("one", &[4; 5_000], Standard).await;
     r.put("large", &vec![3; GROUP_BYTES as usize], Standard)
         .await;
+    put_two_segments(&r).await;
     put(&r, 0..20).await;
     r.put("bad", b"x", Standard).await;
     r.put("last", b"x", Standard).await;
@@ -173,7 +175,7 @@ async fn a_group_keeps_to_its_bounds_and_the_order() {
     );
     let queue = r.store.next_backup_batch(99).await.unwrap();
     let keys: Vec<_> = queue.iter().map(|j| j.key.clone()).collect();
-    assert_eq!(keys[..5], ["half", "other", "one", "large", "k00"]);
+    assert_eq!(keys[..6], ["half", "other", "one", "large", "big", "k00"]);
     let mut queue: VecDeque<_> = queue.into();
     let mut groups = Vec::new();
     let retries = super::super::send_version::Retries::due(&r.store, 1, Duration::ZERO);
@@ -201,12 +203,12 @@ async fn a_group_keeps_to_its_bounds_and_the_order() {
         queue.drain(..n.max(1));
         groups.push(n);
     }
-    // half + other are at the bound; "one" is too much; the large one alone; 20; "bad" alone.
-    assert_eq!(groups, [2, 1, 0, 16, 4, 0, 1]);
+    // half + other are at the bound; "one" is too much; the large and the big one alone; 20; "bad" alone.
+    assert_eq!(groups, [2, 1, 0, 0, 16, 4, 0, 1]);
     // No more than the turn has left.
     pass.report.tried = pass.ctx.limits.versions - 3;
     let mut queue: VecDeque<_> = r.store.next_backup_batch(99).await.unwrap().into();
-    queue.drain(..4);
+    queue.drain(..5);
     assert_eq!(pass.together(&mut queue).await, 3);
 }
 
@@ -410,36 +412,50 @@ async fn an_unreadable_member_is_marked_and_the_others_sent() {
 }
 
 /// Near the limit the sum doesn't fit, so they go one by one: the oldest that do, and the refusal
-/// is of the one that doesn't.
+/// is of the one that doesn't. If the provider takes none, three end the pass here too.
 #[tokio::test]
 async fn a_group_over_the_limit_goes_one_by_one() {
+    let one = sealed_len(7).unwrap();
     let mut r = small(6).await;
     let key = r.confirm_key();
-    let one = sealed_len(7).unwrap();
+    allow(&r, 4, one);
+    let sent = r.pass(&key).await;
+    assert_eq!((sent.named, sent.refused), (4, Some(one)));
+    assert_eq!(left(&r).await, ["k04", "k05"]);
+    r.assert_settled().await;
+
+    let mut r = small(6).await;
+    let key = r.confirm_key();
+    allow(&r, 4, one);
+    r.s3.state().refuse_puts = true;
+    let sent = r.pass(&key).await;
+    assert_eq!((sent.tried, sent.failed, sent.refused), (3, 3, None));
+}
+
+/// Set the project's quota so that `files` of `one` bytes each may be off-host, and not one more.
+fn allow(r: &Rig, files: u64, one: u64) {
     // The limit follows the plan's storage; what it leaves for backups is the store's to say.
     let mut q = DEFAULT_QUOTA;
     q.storage_bytes_max = 1;
     let (mut lo, mut hi) = (0u64, one * 100);
-    let mut limit = |r: &Rig, bytes: u64| {
+    let mut limit = |bytes: u64| {
         q.storage_bytes_max = bytes;
         r.control.set_quota(PROJECT, &q).unwrap();
         r.usage().limit.bytes
     };
-    // The quota that allows four files, not five.
     while lo < hi {
         let mid = (lo + hi) / 2;
-        if limit(&r, mid) >= 4 * one {
+        if limit(mid) >= files * one {
             hi = mid
         } else {
             lo = mid + 1
         }
     }
-    let allowed = limit(&r, lo);
-    assert!((4 * one..5 * one).contains(&allowed), "{allowed}");
-    let sent = r.pass(&key).await;
-    assert_eq!((sent.named, sent.refused), (4, Some(one)));
-    assert_eq!(left(&r).await, ["k04", "k05"]);
-    r.assert_settled().await;
+    let allowed = limit(lo);
+    assert!(
+        (files * one..(files + 1) * one).contains(&allowed),
+        "{allowed}"
+    );
 }
 
 /// The shared booking, refused, leaves no trace: no refused send, no notice, no commit.

@@ -126,6 +126,12 @@ async fn small_files() -> Rig {
 pub(in crate::offsite) async fn two_segments() -> Rig {
     let r = rig().await;
     r.confirm_key();
+    put_two_segments(&r).await;
+    r
+}
+
+/// `big`, of 5 MiB and a tail.
+pub(in crate::offsite) async fn put_two_segments(r: &Rig) {
     let up = r.store.create_multipart("bkt", "big", "text/plain", None);
     let up = up.await.unwrap();
     for (n, body) in [(1, &vec![1u8; 5 << 20][..]), (2, b"tail")] {
@@ -134,7 +140,6 @@ pub(in crate::offsite) async fn two_segments() -> Rig {
     }
     let done = r.store.complete_multipart("bkt", "big", &up, &[1, 2]);
     done.await.unwrap();
-    r
 }
 
 /// What the provider holds: name and size.
