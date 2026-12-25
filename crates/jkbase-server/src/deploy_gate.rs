@@ -52,6 +52,12 @@ pub(crate) async fn deploy_refusal(
         }
     }
 
+    // Over the bandwidth cap, maybe only since the deploy began: the old version stays, asleep.
+    let now = jkbase_control::auth::timestamp();
+    if let Some(why) = plat.store.bandwidth_block(project_id, now)? {
+        anyhow::bail!(why);
+    }
+
     // [R4] Refuse an in-place managed-DB TIER FLIP (colocated↔dedicated). Flipping the tier between
     // deploys would strand the existing DB data on the OLD tier's disk (colocated data on the app
     // VM's `{id}.img`; dedicated data on the sibling `{id}.db.img`) and silently start an EMPTY DB

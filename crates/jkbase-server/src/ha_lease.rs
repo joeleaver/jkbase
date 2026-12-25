@@ -264,7 +264,7 @@ pub(crate) async fn self_fence_project(
         // / Ceph blocklist on `attach_rwo`) until the op releases the token, after which the
         // next tick self-fences if still lost. (A genuine loss is NOT dropped — FenceNow
         // recurs every tick and bypasses the deadline.) NB the guest may still be writing
-        // in hibernate's brief pre-pause window, so this is defense-in-depth deferral, not
+        // in hibernate's brief pre-pause window, or once an idle VM's sleep is called off, so this is defense-in-depth deferral, not
         // a "no writes" guarantee — the storage-layer fence is the actual backstop.
         if matches!(
             plat.vm_states.get(project_id),

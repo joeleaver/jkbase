@@ -117,3 +117,30 @@ async fn a_failed_rules_commit_refuses_before_teardown() {
     assert!(snapshot.exists(), "refused before teardown");
     assert!(accepts(dir.path(), "support"), "the previous rules stand");
 }
+
+/// The block began after the control plane's check: the VM and rules of the old version stand, and
+/// the owner is told why.
+#[tokio::test]
+async fn a_project_over_its_bandwidth_cap_is_refused_before_teardown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plat, live) = setup(dir.path());
+    let sales = RULE.replace("support", "sales");
+    std::fs::write(live.join("_mail.json"), sales).unwrap();
+    let store = plat.lock().await.store.clone();
+    let now = jkbase_control::auth::timestamp();
+    let mut limits = store.get_quota("p1").unwrap();
+    limits.bandwidth_bytes_per_month = 1;
+    store.set_quota("p1", &limits).unwrap();
+    let hour = now / 3600 * 3600;
+    store.add_usage("p1", hour, 0, 2, 0, 0, 60).unwrap();
+    assert!(store.update_bandwidth_block("p1", now).unwrap());
+    let snapshot = dir.path().join("snapshots/p1");
+    std::fs::create_dir_all(&snapshot).unwrap();
+
+    let e = deploy(dir.path(), plat).await;
+    let refused = e.downcast_ref::<jkbase_control::api::DeployRefused>();
+    let told = store.bandwidth_block("p1", now).unwrap();
+    assert_eq!(refused.map(|r| r.0.clone()), told, "{e:#}");
+    assert!(snapshot.exists(), "refused before teardown");
+    assert!(accepts(dir.path(), "support") && !accepts(dir.path(), "sales"));
+}

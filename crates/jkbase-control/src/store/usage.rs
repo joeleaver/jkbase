@@ -139,11 +139,15 @@ pub fn month_start_epoch(now: u64) -> u64 {
         .unwrap_or(0)
 }
 
+/// [`month_start_epoch`] of the month after the one containing `now`.
+pub fn next_month_start_epoch(now: u64) -> u64 {
+    // Any day 32 days after a 1st lies in the next month.
+    month_start_epoch(month_start_epoch(now) + 32 * 86_400)
+}
+
 /// `[start, end)` of the UTC calendar month containing `now`.
 pub fn month_bounds(now: u64) -> (u64, u64) {
-    let start = month_start_epoch(now);
-    // 32 days after a month's start always lies in the next one.
-    (start, month_start_epoch(start + 32 * 86_400))
+    (month_start_epoch(now), next_month_start_epoch(now))
 }
 
 impl Store {
