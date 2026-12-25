@@ -35,7 +35,10 @@
 //! `L` is one version's upload, which only its owner's storage quota limits, after one read as
 //! long, if a marked file's ended in vain past the time: one version more is tried then. Or it is a
 //! pass's first steps: up to `B` more of sweeping, and the uploads [`files_resolve`] looks up.
+//! Each holds one version's charge besides ([`FilesCtx::file_charge`]): with three lanes reading, 2.4 s
+//! at the defaults, 5 minutes at the highest charge and the lowest read limit.
 //!
+//! [`FilesCtx::file_charge`]: super::files_send::FilesCtx::file_charge
 //! [`files_resolve`]: super::files_resolve
 //! [`SendLimits`]: super::files_send::SendLimits
 //! [`SendLimits::round`]: super::files_send::SendLimits::round

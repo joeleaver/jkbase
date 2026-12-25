@@ -42,8 +42,9 @@
 //!   the limit costs is time: see [`super::lanes`]. There is no "none": 0 is refused, and where the
 //!   disks can take more, say how much. Restores aren't limited.
 //! - **`file_charge_mb` counts against that limit too**, once for each object file sent, besides the
-//!   bytes read: sending one costs some 30 small writes to the server's own stores, four of them
-//!   waited for on the disk, however small the file is. A hard disk (or a mirrored pair) does
+//!   bytes read: sending one costs some 30 small writes to the server's own stores, in four commits
+//!   each flushed to disk (six for a file that replaces one sent before, which pays no more),
+//!   however small the file is. A hard disk (or a mirrored pair) does
 //!   100 to 150 such writes a second for everyone together. At 4 MB and 5 MB/s the smallest files
 //!   go at 1.25 a second at most, some 40 writes a second: about a third of it. The two
 //!   settings go together: twice the read limit is also twice the files a second. Where the stores
