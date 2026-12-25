@@ -50,12 +50,13 @@ impl Hangs {
 
     /// Another project's wake, which needs the platform lock.
     async fn another_wakes(&self) {
-        let blog = "blog".to_string();
         let mut plat = self.h.platform.lock().await;
-        plat.vm_states.insert(blog.clone(), VmLifecycle::Running);
+        plat.vm_states.insert("blog".into(), VmLifecycle::Running);
         drop(plat);
         let routes = jkbase_proxy::RoutingTable::default();
-        routes.write().await.insert(blog, "192.0.2.99".into());
+        let mut table = routes.write().await;
+        table.insert(jkbase_common::routing::vm_key("blog"), "192.0.2.99".into());
+        drop(table);
         let dir = self.h.dir.path();
         let logs = jkbase_control::logstore::LogStore::new(dir.join("logs"));
         let shipper = crate::log_shipper::LogShipper::new(logs, dir.join("cursors"));
