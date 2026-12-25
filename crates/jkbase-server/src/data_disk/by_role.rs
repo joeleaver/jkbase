@@ -81,11 +81,13 @@ impl DataDiskProvider for DisksByRole {
 mod tests {
     use super::*;
 
-    /// Asked by the only call that differs: an id no disk can have is refused by both, not passed over.
+    /// Mail disks alone stay pinned. An id no disk can have is refused by both, not passed over.
     #[tokio::test]
     async fn a_pins_end_is_passed_on() {
         let dir = tempfile::tempdir().unwrap();
         let disks = DisksByRole::open(dir.path()).unwrap();
+        assert!(disks.of("shop.mail").keeps_pins());
+        assert!(!disks.of("shop").keeps_pins());
         assert!(disks.close_pin("../shop.mail").await.is_err());
         disks.close_pin("shop.mail").await.unwrap();
     }

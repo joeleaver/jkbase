@@ -46,14 +46,14 @@ async fn a_mail_vm_sleeps_once_its_disk_is_written_out() {
         let vm = Vm::running(id, Makes::Small).await;
         let disk = Arc::new(Disk::default());
         disk.pinned.lock().unwrap().insert(id.into());
-        disk.pages.store(1000, SeqCst);
+        disk.pages.store(3000, SeqCst);
         disk.stuck.store(stuck, SeqCst);
         vm.platform.lock().await.data_disk = disk.clone();
         let sleep = vm.sleep(true);
         while vm.alive() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let free = timeout(Duration::from_millis(500), vm.state()).await;
+        let free = timeout(Duration::from_millis(1500), vm.state()).await;
         assert_eq!(free.expect("locked"), Some(VmLifecycle::Hibernating));
         sleep.await.unwrap().unwrap();
         let plat = vm.platform.lock().await;

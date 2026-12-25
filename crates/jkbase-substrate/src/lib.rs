@@ -369,8 +369,9 @@ pub trait DataDiskProvider: Backend {
     /// writes the disk's pages, which takes as long as the storage does: never under a lock others
     /// need. Afterwards [`detach`](DataDiskProvider::detach) and
     /// [`destroy`](DataDiskProvider::destroy) have nothing left to write. [`SubstrateError::DiskInUse`]
-    /// if it takes too long: it goes on by itself, so let go of nothing and ask again. Default:
-    /// nothing is held.
+    /// if it takes too long: it goes on by itself, so let go of nothing and ask again. Any other error,
+    /// said once: it is closed, but the image lacks some of what was written, so nothing may go on
+    /// from the writer's memory. Default: nothing is held.
     async fn close_pin(&self, id: &str) -> Result<()> {
         let _ = id;
         Ok(())

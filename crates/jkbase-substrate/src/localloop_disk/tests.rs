@@ -148,7 +148,7 @@ async fn a_pin_that_hangs_is_not_taken_for_closed() {
         move || {
             let _pages = fake.pages.lock().unwrap();
             hangs.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(1500));
         }
     });
     go.recv().unwrap();
@@ -159,11 +159,25 @@ async fn a_pin_that_hangs_is_not_taken_for_closed() {
     fake.move_on();
     assert_eq!(*fake.bound.lock().unwrap(), Some(img));
     slow.join().unwrap();
-    p.unpin("a").await;
+    p.unpin("a").await.unwrap();
     assert!(p.pins.lock().unwrap().is_empty());
     assert_eq!(fake.written.load(SeqCst), 1);
     fake.move_on();
     assert_eq!(*fake.bound.lock().unwrap(), Some(fake.other.clone()));
+    let _ = std::fs::remove_dir_all(&p.dir);
+}
+
+/// Its pages have no room on the host. Whoever closes it hears of it once, and it is closed.
+#[tokio::test]
+async fn pages_that_cant_be_written_are_reported() {
+    let (p, fake, img) = pinned("full", true);
+    p.hold("a", p.loops.pin("/dev/loop-n", &img).await.unwrap());
+    fake.full.store(true, SeqCst);
+    let e = p.close_pin("a").await.unwrap_err();
+    assert!(matches!(e, SubstrateError::Backend(_)), "{e}");
+    fake.move_on();
+    assert_eq!(*fake.bound.lock().unwrap(), Some(fake.other.clone()));
+    p.close_pin("a").await.unwrap();
     let _ = std::fs::remove_dir_all(&p.dir);
 }
 

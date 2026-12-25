@@ -118,8 +118,9 @@ impl DiskLeaseGuard {
         self.token.clone()
     }
 
-    /// The VM can't be proven dead, or its disk isn't written out: the disk stays attached and its lease taken. Record the token in
-    /// `disk_tokens`, so that whoever proves the death later can release both.
+    /// The VM can't be proven dead, or its disk isn't written out: the disk stays attached and its
+    /// lease taken. Record the token in `disk_tokens`, so that whoever proves the end later can
+    /// release both.
     pub(crate) fn hold(self) -> FenceToken {
         error!(project = %self.project_id, "data disk kept: its last VM may still be writing, or its pages are");
         self.disarm()

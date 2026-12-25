@@ -42,10 +42,10 @@ impl Pin {
     /// writer has closed it, and would otherwise leave them to the next one who closes it. Only once
     /// the writer is dead: a live one keeps making more.
     pub(crate) fn close(self, write_out: bool) -> Closing {
-        let (closed, closing) = watch::channel(());
+        let (closed, closing) = watch::channel(None);
         tokio::task::spawn_blocking(move || {
-            if write_out {
-                let _ = self.0.write_out();
+            if write_out && let Err(e) = self.0.write_out() {
+                let _ = closed.send(Some(e.to_string()));
             }
             drop(self);
             drop(closed);
@@ -56,12 +56,13 @@ impl Pin {
 
 /// A [`Pin`] being closed.
 #[derive(Clone)]
-pub(crate) struct Closing(watch::Receiver<()>);
+pub(crate) struct Closing(watch::Receiver<Option<String>>);
 
 impl Closing {
-    /// Until it is closed.
-    pub(crate) async fn done(&mut self) {
+    /// Until it is closed. `Err`: something written since it was opened never got to the image.
+    pub(crate) async fn done(&mut self) -> std::result::Result<(), String> {
         while self.0.changed().await.is_ok() {}
+        self.0.borrow().clone().map_or(Ok(()), Err)
     }
 
     pub(crate) fn is(&self, other: &Self) -> bool {
@@ -300,6 +301,8 @@ pub(crate) mod tests {
         /// Its pages are being written for as long as somebody holds this.
         pub(crate) pages: Mutex<()>,
         pub(crate) written: AtomicUsize,
+        /// No room for them.
+        pub(crate) full: AtomicBool,
     }
 
     impl Fake {
@@ -344,6 +347,9 @@ pub(crate) mod tests {
         fn write_out(&self) -> std::io::Result<()> {
             let _written = self.0.pages.lock().unwrap();
             self.0.written.fetch_add(1, SeqCst);
+            if self.0.full.load(SeqCst) {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
             Ok(())
         }
     }
@@ -371,6 +377,7 @@ pub(crate) mod tests {
             autoclear: AtomicBool::new(false),
             pages: Mutex::default(),
             written: AtomicUsize::new(0),
+            full: AtomicBool::new(false),
         });
         l.kernel = Arc::new(FakeKernel(fake.clone()));
         // Nothing here waits for a loop to go, so a busy machine must not run into the limit.
@@ -412,7 +419,7 @@ pub(crate) mod tests {
         let pin = l.pin("/dev/loop-n", &img).await.unwrap();
         fake.move_on();
         assert_eq!(*fake.bound.lock().unwrap(), Some(img.clone()));
-        pin.close(false).done().await;
+        pin.close(false).done().await.unwrap();
         assert!(l.release("/dev/loop-n", &img).await.unwrap());
         assert_eq!(*fake.bound.lock().unwrap(), None, "still bound");
         let _ = std::fs::remove_dir_all(&d);

@@ -90,7 +90,7 @@ An existing VM keeps its layer. A new one in the store is for new VMs only.
 | `died or doesn't answer` | See `console.log`. If it comes back, the guest or its Firecracker keeps crashing |
 | `a deleted mail plane can't be read; none starts` | A damaged record may be of any project's VM. Ends go on, no mail VM starts or wakes |
 | `can't be proven dead` | A process in its cgroup survives SIGKILL, usually in disk I/O. Slot and disk stay taken, its TAP is taken down. It is tried again by itself. Look at `cgroup.procs` and its `stack` |
-| `is dead, but its disk isn't written out` | The host's storage is slow or hangs: see `dmesg`. Slot and disk stay taken, and it is tried again by itself |
+| `is dead, but its disk isn't written out` | The host's storage is slow or hangs: see `dmesg`. Slot and disk stay taken, and it is tried again by itself. With an I/O error in it, or no space left: the last writes are lost, and the VM starts from cold, never from its memory |
 | `fence was incomplete; put back` | Somebody changed the host's rules. Find out who |
 | `a mail VM's file no mailboxes are known for` | At a start: left alone for you to judge |
 

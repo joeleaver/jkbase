@@ -119,28 +119,34 @@ impl LocalLoop {
         self
     }
 
+    pub fn keeps_pins(&self) -> bool {
+        self.keeps_pins
+    }
+
     fn hold(&self, id: &str, pin: Pin) {
         let mut pins = self.pins.lock().unwrap();
         pins.insert(id.to_string(), PinState::Held(pin));
     }
 
-    /// Close the pin of `id`, or wait for the one who does. Dropped, it closes all the same.
-    async fn unpin(&self, id: &str) {
+    /// Close the pin of `id`, or wait for the one who does. Dropped, it closes all the same. `Err`: it
+    /// is closed, but not all of the disk's pages are on the image. Said once.
+    async fn unpin(&self, id: &str) -> std::result::Result<(), String> {
         let mut closing = {
             let mut pins = self.pins.lock().unwrap();
             let closing = match pins.remove(id) {
-                None => return,
+                None => return Ok(()),
                 Some(PinState::Held(pin)) => pin.close(self.keeps_pins),
                 Some(PinState::Closing(closing)) => closing,
             };
             pins.insert(id.to_string(), PinState::Closing(closing.clone()));
             closing
         };
-        closing.done().await;
+        let written = closing.done().await;
         let mut pins = self.pins.lock().unwrap();
         if matches!(pins.get(id), Some(PinState::Closing(c)) if c.is(&closing)) {
             pins.remove(id);
         }
+        written
     }
 
     fn img_path(&self, id: &str) -> PathBuf {
@@ -248,7 +254,7 @@ impl DataDiskProvider for LocalLoop {
         }
         // Whatever the record says, a boot waits until the disk's last user has let go. That goes by
         // what the kernel has bound to the image.
-        self.unpin(id).await;
+        let _ = self.unpin(id).await;
         self.loops.let_go(id, &img).await?;
         // Bind a fresh loop device read-write.
         let dev = run("losetup", &["--find", "--show", img.to_str().unwrap()])
@@ -294,7 +300,7 @@ impl DataDiskProvider for LocalLoop {
                 )?;
                 // From here the writer's own descriptor keeps the number, if the writer is to be trusted.
                 if opened && !self.keeps_pins {
-                    self.unpin(id).await;
+                    let _ = self.unpin(id).await;
                 }
                 Ok(())
             }
@@ -368,16 +374,17 @@ impl DataDiskProvider for LocalLoop {
     async fn close_pin(&self, id: &str) -> Result<()> {
         validate_id(id)?;
         let closed = tokio::time::timeout(self.close_wait, self.unpin(id)).await;
-        closed.map_err(|_| SubstrateError::DiskInUse {
+        let written = closed.map_err(|_| SubstrateError::DiskInUse {
             scope: id.to_string(),
             by: "its own pages, still being written".into(),
             waited: self.close_wait,
-        })
+        })?;
+        written.map_err(|e| SubstrateError::Backend(format!("write out the disk of '{id}': {e}")))
     }
 
     async fn detach(&self, id: &str) -> Result<()> {
         validate_id(id)?;
-        self.unpin(id).await;
+        let _ = self.unpin(id).await;
         if let Some(h) = self.read_holder(id) {
             // The record is a hint: the loop is unbound only if it is this disk's.
             let _ = self.loops.release(&h.loop_dev, &self.img_path(id)).await;
