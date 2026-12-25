@@ -21,10 +21,13 @@ CODES = URGENT + ("failed", "forced", "slow", "site")
 
 # The latch: state, arming, code, detail. `armed` is the only state a switch-off begins in; with a code
 # it was asked for one, of the server run in its detail, and that stands. `firing` and `restarting` are
-# one that goes on; the others are ends, left only by a person's `arm`.
+# one that goes on. In the IDLE ones nothing can be switched off, or asked for: `arming` is an `arm` at
+# work or cut off, with the watcher running already; the others are ends. Only `arm` leads out of those to `armed`.
 GOING = ("firing", "restarting")
+LIVE = ("armed", *GOING)
 ENDS = ("disarmed", "already-off", "refused", "done", "failed")
-STATE = re.compile(r"(armed|%s) (\d{1,12}) ([a-z]+|-) ([0-9a-z-]{1,64})\n" % "|".join(GOING + ENDS))
+IDLE = ("arming", *ENDS)
+STATE = re.compile(r"(%s) (\d{1,12}) ([a-z]+|-) ([0-9a-z-]{1,64})\n" % "|".join(LIVE + IDLE))
 
 
 class Paths:
@@ -46,6 +49,7 @@ class Paths:
         self.latch = self.off + "/latch"
         self.latch_lock = self.off + "/latch.lock"
         self.unfinished = self.off + "/unfinished"
+        self.arm_lock = self.off + "/arm.lock"
         # Shared with tools/restart-lock.sh. Root's alone: who can open it can hold it.
         self.restart_lock = root + "/run/jkbase-restart.lock"
         self.build_cgroup = root + "/sys/fs/cgroup/jkbase-build"

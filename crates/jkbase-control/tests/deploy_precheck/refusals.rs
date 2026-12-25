@@ -273,6 +273,35 @@ async fn callback_refusal_undoes_the_activation_but_a_boot_failure_does_not() {
     assert_eq!(h.current_version(), Some(3));
 }
 
+/// No free slot on the host: undone as any refusal is, and the client is told to come back.
+#[tokio::test]
+async fn a_full_host_is_a_503_that_changes_nothing() {
+    let h = spawn("cb-full").await;
+    let told = async |r: reqwest::Response| {
+        assert_eq!(r.status().as_u16(), 503);
+        assert_eq!(r.headers()["retry-after"], "60");
+        assert!(r.text().await.unwrap().contains("try again"));
+    };
+    told(h.deploy(&[("index.html", "v1"), (CB_FULL, "")]).await).await;
+    assert!(std::fs::symlink_metadata(h.deploy_dir.join("app").join("live")).is_err());
+    assert_eq!(h.current_version(), None);
+
+    let ok = h.deploy(&[("index.html", "v1")]).await;
+    assert_eq!(ok.status().as_u16(), 200, "{}", ok.text().await.unwrap());
+    let v = h.current_version().unwrap();
+    told(h.deploy(&[("index.html", "v2"), (CB_FULL, "")]).await).await;
+    assert!(same(&h.live_target(), &h.version_dir(v)));
+    assert_eq!(h.current_version(), Some(v));
+    assert_eq!(h.history(), vec![v]);
+
+    let ok = h.deploy(&[("index.html", "v3")]).await;
+    assert_eq!(ok.status().as_u16(), 200);
+    let now = h.current_version();
+    std::fs::write(h.version_dir(v).join(CB_FULL), "").unwrap();
+    told(h.rollback(v).await).await;
+    assert_eq!(h.current_version(), now);
+}
+
 /// A refused FIRST deploy has no previous version: `live` is removed, not left on the refused
 /// tree, and the project stays undeployed.
 #[tokio::test]

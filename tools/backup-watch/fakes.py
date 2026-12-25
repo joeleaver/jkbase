@@ -1,5 +1,5 @@
-"""A made-up server for the tests: a directory tree, and `systemctl`, `curl` and `journalctl` on PATH
-that act on it. Nothing of the machine the tests run on is asked or changed."""
+"""A made-up server for the tests: a directory tree, `systemctl`, `curl` and `journalctl` on PATH
+that act on it, and lines as the server writes them. Nothing of the machine the tests run on is asked or changed."""
 import json
 import os
 import sys
@@ -76,6 +76,48 @@ elif tool == "journalctl":
     with open(root + "/journal") as f:
         sys.stdout.write(f.read())
 '''
+
+E = "\x1b"
+OFF = E + "[0m"
+
+
+def framed(level, message, target="jkbase_server::wake_vm", **fields):
+    """A line as the server writes it, colours and all."""
+    colour = {"INFO": 32, "WARN": 33, "ERROR": 31, "DEBUG": 34}[level]
+    said = "".join(f" {E}[3m{k}{E}[0m{E}[2m={E}[0m{v}" for k, v in fields.items())
+    return (f"{E}[2m2026-01-01T00:00:00.123456Z{E}[0m {E}[{colour}m{level:>5}{E}[0m "
+            f"{E}[2m{target}{E}[0m{E}[2m:{E}[0m {message}{said}")
+
+
+def entry(line, t=1000.0, pid=100, **more):
+    """As journalctl prints it: text with a colour in it is a list of bytes."""
+    m = list(line.encode()) if E in line else line
+    return json.dumps({"MESSAGE": m, "_PID": str(pid), "__REALTIME_TIMESTAMP": str(int(t * 1e6)),
+                       "__CURSOR": f"s=a;i={int(t)}", **more}, ensure_ascii=False)
+
+
+def waking(p, t):
+    return entry(framed("INFO", "waking hibernated project", "jkbase_proxy", project=p, host="a.example"), t)
+
+
+def awake(p, t):
+    return entry(framed("INFO", "VM awake", project=p, ip="172.16.0.9", wake_outcome='"restored"'), t)
+
+
+FAILED = framed("ERROR", "failed to wake project", "jkbase_proxy", project="p", error="no room")
+
+
+def failures(t, n):
+    """Of as many projects."""
+    return [entry(FAILED.replace(f"{OFF}p ", f"{OFF}p{i} "), t) for i in range(n)]
+
+
+FORCED = framed("ERROR", "hibernate failed, force-stopping", "jkbase_server::hibernate", project="p", error='"x"')
+WEDGED = framed("WARN", "agent unreachable/wedged (or a mail VM not ready), force-stopping instead of hibernating", project="p")
+LOOP = framed("ERROR", "background loop PANICKED; restarting", "jkbase_server::boot::supervise", task='"idle"', panic="x")
+BEAT = framed("INFO", "still logging", "jkbase_server::log_lines")
+PANIC = "thread 'tokio-runtime-worker' (77) panicked at crates/x.rs:1:2:"
+USUAL = {"wakes": 100, "wake": 1.0, "slow": 0.01, "failed": 2, "forced": 1, "hours": 4.0}
 
 
 class Case(unittest.TestCase):

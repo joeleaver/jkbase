@@ -6,6 +6,7 @@ use crate::agent_client::{sync_agent, wait_for_agent};
 use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk, release_data_disk};
 use crate::db_vm::boot_db_vm;
 use crate::deploy_gate::{deploy_refusal, record_deployed_tier};
+use crate::deploy_slots::NewSlots;
 use crate::l4_ports::read_l4_port_decls;
 use crate::log_shipper::LogShipper;
 use crate::platform::{
@@ -73,6 +74,30 @@ async fn deploy_vms(
     let deploying = platform.lock().await.deploying.clone();
     // Until every VM is up and routed, or the deploy has failed.
     let _deploying = deploying.begin(project_id);
+    let mut slots = NewSlots::default();
+    let done = replace_vms(
+        project_id, &platform, routing, domain_map, shipper, commit, in_wake, &mut slots,
+    )
+    .await;
+    if done.is_err() {
+        slots.give_back(&platform).await;
+    }
+    done
+}
+
+/// The work of [`deploy_vms`], which marks it and sees to the `slots` that a failure leaves unused.
+#[allow(clippy::too_many_arguments)]
+async fn replace_vms(
+    project_id: &str,
+    platform: &Arc<Mutex<PlatformState>>,
+    routing: jkbase_proxy::RoutingTable,
+    domain_map: DomainMap,
+    shipper: Arc<LogShipper>,
+    commit: jkbase_control::api::DeployCommit,
+    in_wake: bool,
+    slots: &mut NewSlots,
+) -> Result<()> {
+    let deploying = platform.lock().await.deploying.clone();
 
     // Wait out any in-flight wake/hibernate before touching the disk: those drop the
     // platform lock during the slow VM op while still holding the data-disk lease, so
@@ -120,6 +145,15 @@ async fn deploy_vms(
     deploy_refusal(&plat, project_id, &live_dir)
         .await
         .map_err(|e| jkbase_control::api::DeployRefused(format!("{e:#}")))?;
+    // As with a DB VM's id, which has no tree of its own: it needs no slot either.
+    if !live_dir.exists() {
+        let why = format!("no deployed content for project {project_id}");
+        return Err(jkbase_control::api::DeployRefused(why).into());
+    }
+    // Every VM's slot, before anything is touched: with none free, what is live stays so. A VM that
+    // has one keeps it.
+    let dedicated = project_is_dedicated(&plat.data_dir, project_id);
+    let alloc = slots.take(&plat, project_id, dedicated)?;
     // Past the last policy refusal: this tree's inbound mail rules apply from now on (RCPT and
     // delivery read the committed copy, never `live` itself, which swaps before here). The copy
     // is the deploy's commit point, so its failure is a refusal too: the copy is failure-atomic
@@ -136,6 +170,7 @@ async fn deploy_vms(
     // here on nothing returns `DeployRefused`, and a failure below (e.g. the new VM not
     // booting) leaves both `live` and that record on the new version.
     commit.commit();
+    slots.app_used();
 
     // A deploy/rollback supersedes any prior snapshot UNCONDITIONALLY — not only when
     // `Hibernated`. A wake consumes its snapshot record before booting (`snapshot_single_use`), so
@@ -175,24 +210,6 @@ async fn deploy_vms(
         release_data_disk(&dd, &ls, project_id, token).await;
     }
 
-    let content_dir = plat.data_dir.join("hosting").join(project_id).join("live");
-    if !content_dir.exists() {
-        anyhow::bail!("no deployed content for project {project_id}");
-    }
-
-    // Reuse the persisted slot, or choose + record one in a single store transaction (HA P3: the
-    // host that first deploys a project owns it; the leader reassigns on host death).
-    let alloc = match plat.allocate_vm(project_id)? {
-        (alloc, false) => {
-            info!(project = %project_id, ip = %alloc.ip, "reusing persisted IP");
-            alloc
-        }
-        (alloc, true) => {
-            info!(project = %project_id, ip = %alloc.ip, "allocated new IP");
-            alloc
-        }
-    };
-
     // Read what the slow build + fence + boot need, then DROP the platform lock: the
     // metadata-image build (mkfs + sha256 layer verify), the RWO attach (first-deploy
     // mkfs / reap+300ms / losetup), and the VM boot must NOT head-of-line block every
@@ -200,7 +217,6 @@ async fn deploy_vms(
     // Dedicated projects run their managed DB in a SIBLING VM, so the app VM must NOT be forced a
     // data disk on account of the DB (`check_project_has_database`) — it only fences a disk for its
     // OWN volumes. A co-located project (the default) keeps forcing the disk for the loopback DB.
-    let dedicated = project_is_dedicated(&plat.data_dir, project_id);
     let has_disk = check_project_has_volumes(&plat.data_dir, project_id)
         || (!dedicated && check_project_has_database(&plat.data_dir, project_id))
         || plat.data_disk.exists(project_id).await.unwrap_or(false);
@@ -412,7 +428,7 @@ async fn deploy_vms(
         }
     }
     let plan = {
-        let content_dir = content_dir.clone();
+        let content_dir = live_dir.clone();
         let store_dir = data_dir.join("baselayers");
         let out = metadata_image_path.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<layer_plan::LayerPlan> {
@@ -565,7 +581,7 @@ async fn deploy_vms(
     wait_for_agent(&alloc.ip).await?;
 
     route_if_current(
-        &platform,
+        platform,
         &routing,
         &domain_map,
         project_id,
@@ -581,7 +597,8 @@ async fn deploy_vms(
     // a half-provisioned dedicated project whose app can't reach a DB. Co-located projects skip
     // this entirely (their DB is the loopback process inside the app VM booted above).
     if dedicated {
-        boot_db_vm(project_id, &platform, db_reach_for_db_vm.as_ref()).await?;
+        slots.db_used();
+        boot_db_vm(project_id, platform, db_reach_for_db_vm.as_ref()).await?;
     }
     Ok(())
 }

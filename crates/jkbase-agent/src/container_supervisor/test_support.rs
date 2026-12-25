@@ -1,10 +1,16 @@
-//! Test fixtures for code that waits on a server process's readiness.
+//! Test fixtures for code that routes to a server process or waits on its readiness.
 
+use super::{ContainerSupervisor, ManagedServer, ServerManifest};
+use crate::log_sink::LogSink;
+use std::collections::HashMap;
 use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
+use tokio::sync::RwLock;
 
 /// A port nothing is listening on, and that nothing else in the test run will be handed. A port
 /// picked with `bind(:0)` and released is back in the kernel's pool: a parallel test's own
@@ -51,4 +57,23 @@ pub(crate) fn alive_child() -> Child {
         .kill_on_drop(true)
         .spawn()
         .unwrap()
+}
+
+/// A supervisor of `servers` (name, port), in that order, each with a stand-in process.
+pub(crate) fn supervising(servers: &[(&str, u16)]) -> ContainerSupervisor {
+    let server = |&(name, port): &(&str, u16)| {
+        let manifest = ServerManifest {
+            port,
+            cmd: Vec::new(),
+            env: HashMap::new(),
+            working_dir: None,
+            health_check: None,
+            volumes: Vec::new(),
+        };
+        ManagedServer::new(name.into(), manifest, PathBuf::new(), None, alive_child())
+    };
+    ContainerSupervisor {
+        servers: RwLock::new(servers.iter().map(server).collect()),
+        ..ContainerSupervisor::new(PathBuf::new(), HashMap::new(), Arc::new(LogSink::new()))
+    }
 }
