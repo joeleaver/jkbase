@@ -233,11 +233,7 @@ impl Store {
     /// Decide on a copy the edge hands over, by its ids alone.
     pub fn mailbox_delivery(&self, t: &MailboxTarget, in_id: &str) -> Result<MailboxDelivery> {
         let answer = |a| Ok(MailboxDelivery::Answer(a));
-        let later = |why: &str| {
-            Ok(MailboxDelivery::Answer(DeliverResponse::Retry {
-                reason: why.into(),
-            }))
-        };
+        let later = |why: &str| Ok(MailboxDelivery::Answer(DeliverResponse::retry(why)));
         let txn = self.db.begin_read()?;
         if Self::mailbox_purged_in(&txn, &t.mbx_id, &t.mailbox_id)? {
             return answer(DeliverResponse::Purged);
@@ -474,9 +470,7 @@ impl Store {
                 // Purged or settled meanwhile: the store knows which.
                 Ok(match self.mailbox_delivery(t, in_id)? {
                     MailboxDelivery::Answer(answer) => answer,
-                    MailboxDelivery::Ready(_) => DeliverResponse::Retry {
-                        reason: "the copy has changed".into(),
-                    },
+                    MailboxDelivery::Ready(_) => DeliverResponse::retry("the copy has changed"),
                 })
             }
             MailboxDelivery::Answer(answer) => Ok(answer),

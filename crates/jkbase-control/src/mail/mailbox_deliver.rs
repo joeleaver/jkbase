@@ -6,17 +6,21 @@
 //! by the store. If the server stops between the VM's `250` and the record of it, the edge hands the
 //! same bytes over again: the letter arrives twice, never not at all (P0-MAIL-3).
 //!
-//! **A VM may use all the time it is given**, so what is held meanwhile is its own: see [`super::mailbox_places`]. None
-//! of them is an app's.
+//! **A VM may use all the time it is given**, so what is held meanwhile is its own: a place
+//! ([`super::mailbox_places`]), none of them an app's, and no more of the message than a piece
+//! ([`Message`]). Memory is nothing that one project could take from another.
+//!
+//! **Whose trouble it was** goes back with the answer: a VM that is waking, down or busy is asked
+//! again soon, and only what is known against the letter itself makes it wait longer each time.
 
-use super::deliver_body::{BODY_READ, Rest};
-use super::inbound::{InboundEdge, blocking, retry};
+use super::deliver_body::Rest;
+pub use super::deliver_body::{Broken, Message};
+use super::inbound::{InboundEdge, blocking, retry, retry_soon};
 use crate::store::{
     HeldWhy, InboundSettle, MailboxCopyEnd, MailboxCopyState, MailboxDelivery, MailboxState,
     ReadyCopy,
 };
 use axum::Json;
-use axum::body::Bytes;
 use axum::response::{IntoResponse, Response};
 use jkbase_common::mail_inbound::{DeliverMeta, DeliverResponse, MailboxTarget};
 use std::sync::Arc;
@@ -46,6 +50,8 @@ pub enum Tried {
     /// It hasn't, or it isn't known. The reason is for the log and the edge: nothing of the VM's own
     /// words.
     Held(HeldWhy, String),
+    /// It hasn't, and the letter had no part in that: the VM is waking, down, or no mail server.
+    NoVm(String),
     /// It hasn't, but took the mailbox at `RCPT`: so it knows it, whatever is wrong with this letter.
     NotThisOne(String),
     /// The store has changed its mind: this is what it says now.
@@ -56,7 +62,9 @@ pub enum Tried {
 #[async_trait::async_trait]
 pub trait MailboxHost: Send + Sync {
     /// Offer the letter to the VM, once, if it fits. Called for one letter at a time of a mailbox.
-    async fn deliver(&self, copy: &ReadyCopy, message: &[u8], times: Times) -> Tried;
+    /// [`Tried::Stored`] only after `message` said that it was whole. If that breaks off, what is
+    /// answered here doesn't matter.
+    async fn deliver(&self, copy: &ReadyCopy, message: &mut Message, times: Times) -> Tried;
 }
 
 /// What the store says of the copy now: it to be delivered, or the answer.
@@ -141,23 +149,20 @@ pub(super) async fn deliver(
         false => timeout(PLACE_WAIT, st.places.take(&to)).await.ok(),
     };
     let Some(place) = place.flatten().filter(|_| !st.places.rests(&to.mbx_id)) else {
-        return message.unread(retry("busy")).await;
+        return message.unread(retry_soon("busy")).await;
     };
     let times = Times {
         send_by: begun + SEND_WITHIN,
         over_by: begun + OVER_AFTER,
     };
-    let within = times.send_by.saturating_duration_since(Instant::now());
-    let message = match message.read(&meta.body_sha256, within.min(BODY_READ)).await {
-        Ok(message) => message,
-        Err(answer) => return answer,
-    };
+    let mut message = message.message(&meta.body_sha256);
     // Its own task: if the edge hangs up now, what the VM has is still written down, and the edge's
     // next try waits for the place until it is.
     let st = st.clone();
     let tried = tokio::spawn(async move {
-        let _place = place;
-        attempt(&st, &*host, &to, &meta.in_id, message, times).await
+        let answer = attempt(&st, &*host, &to, &meta.in_id, &mut message, times).await;
+        drop(place);
+        message.unread(answer).await
     });
     tried.await.unwrap_or_else(|e| {
         tracing::error!(error = %e, "a delivery to a mailbox ended early");
@@ -170,7 +175,7 @@ async fn attempt(
     host: &dyn MailboxHost,
     to: &MailboxTarget,
     in_id: &str,
-    message: Bytes,
+    message: &mut Message,
     times: Times,
 ) -> Response {
     // Again: whoever had the place before may have delivered this very copy.
@@ -179,17 +184,22 @@ async fn attempt(
         Err(answer) => return answer,
     };
     let began = Instant::now();
-    let tried = host.deliver(&copy, &message, times).await;
-    st.places.took(&to.mbx_id, began.elapsed());
-    drop(message);
+    let tried = host.deliver(&copy, message, times).await;
+    if let Some(answer) = message.broken() {
+        // No try of the VM's: it was never told that the letter was over.
+        return answer;
+    }
+    let stored = matches!(tried, Tried::Stored);
+    st.places.took(&to.mbx_id, began.elapsed(), stored);
     let project = &copy.plane.project_id;
     let (store, t, id, now) = (st.store.clone(), to.clone(), in_id.to_string(), (st.now)());
-    let (tried, knows) = match tried {
-        Tried::NotThisOne(reason) => (Tried::Held(HeldWhy::Failed, reason), true),
-        tried => (tried, false),
+    let (tried, knows, soon) = match tried {
+        Tried::NotThisOne(reason) => (Tried::Held(HeldWhy::Failed, reason), true, false),
+        Tried::NoVm(reason) => (Tried::Held(HeldWhy::Failed, reason), false, true),
+        tried => (tried, false, false),
     };
     let (known, answer) = match tried {
-        Tried::NotThisOne(_) => unreachable!("made a `Held` above"),
+        Tried::NotThisOne(_) | Tried::NoVm(_) => unreachable!("made a `Held` above"),
         Tried::Answer(a) => return Json(a).into_response(),
         Tried::Stored => {
             let settled = blocking("mailbox settle", move || {
@@ -214,6 +224,7 @@ async fn attempt(
                 store.hold_mailbox_copy(&t, &id, why, knows, now)
             });
             match held.await {
+                Ok(known) if soon => (known, retry_soon(&reason)),
                 Ok(known) => (known, retry(&reason)),
                 Err(answer) => return answer,
             }

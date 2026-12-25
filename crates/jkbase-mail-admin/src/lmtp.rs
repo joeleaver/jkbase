@@ -9,6 +9,7 @@
 //! Who is to blame decides who has to wait (§5.4), so the answer names the step it came at.
 
 use crate::client::{Dial, proxy_header};
+use hyper::body::Bytes;
 use jkbase_common::mail_address::envelope_address;
 use jkbase_common::mailbox::LMTP_PORT;
 use std::time::Duration;
@@ -27,16 +28,33 @@ const MAX_ANSWER: usize = 8 << 10;
 /// letter.
 pub const HDR_SENT_TO: &str = "X-Original-To";
 
-/// A letter that can be sent as it is. Checked before anything is connected, for no answer of the
-/// VM's could make good on these.
+/// Whom a letter is from and for, each as [`envelope_address`] writes it. Checked before anything is
+/// connected, for no answer of the VM's could make good on these.
 #[derive(Debug)]
-pub struct Letter<'a> {
-    /// All three as [`envelope_address`] writes them.
+pub struct Envelope {
     from: String,
     mailbox: String,
     sent_to: String,
+}
+
+/// A letter that is in memory, and can be sent as it is.
+#[derive(Debug)]
+pub struct Letter<'a> {
+    envelope: Envelope,
     message: &'a [u8],
 }
+
+/// A letter's message as it comes in, for one too large to be kept in memory while a VM takes its
+/// time.
+pub trait Pieces: Send {
+    /// The next piece; `None` once that was all, **and all of it is as it should be**: the VM is told
+    /// that the letter is over on this word alone.
+    fn next(&mut self) -> impl Future<Output = Result<Option<Bytes>, BrokenOff>> + Send;
+}
+
+/// The message didn't come to its end, or isn't the right one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrokenOff;
 
 /// Why a [`Letter`] can't be sent, ever. **The edge has to refuse all of these before its `250`**
 /// once it takes mail for mailboxes, or the letter could only be held; one here is a fault of ours.
@@ -66,45 +84,87 @@ impl std::fmt::Display for Unsendable {
 
 impl std::error::Error for Unsendable {}
 
-impl<'a> Letter<'a> {
-    /// `from` is the envelope's, `""` for none. `mailbox` is its main address, which never changes;
-    /// `sent_to` the one the sender used. Reads all of `message`.
-    pub fn new(
-        from: &str,
-        mailbox: &str,
-        sent_to: &str,
-        message: &'a [u8],
-    ) -> Result<Self, Unsendable> {
+impl Envelope {
+    /// `from` is `""` for none. `mailbox` is its main address, which never changes; `sent_to` the one
+    /// the sender used.
+    pub fn new(from: &str, mailbox: &str, sent_to: &str) -> Result<Self, Unsendable> {
         let from = match from {
             "" => String::new(),
             from => envelope_address(from).ok_or(Unsendable::Sender)?,
         };
         let mailbox = envelope_address(mailbox).ok_or(Unsendable::Mailbox)?;
         let sent_to = envelope_address(sent_to).ok_or(Unsendable::SentTo)?;
-        if matches!(message.first(), None | Some(b' ' | b'\t')) {
-            return Err(Unsendable::NoHeader);
-        }
-        if !whole_newlines(message) {
-            return Err(Unsendable::BareNewline);
-        }
         Ok(Self {
             from,
             mailbox,
             sent_to,
-            message,
         })
     }
 }
 
-fn whole_newlines(message: &[u8]) -> bool {
-    let mut before = 0;
-    for &b in message {
-        if (before == b'\r') != (b == b'\n') {
-            return false;
-        }
-        before = b;
+impl<'a> Letter<'a> {
+    /// See [`Envelope::new`]. Reads all of `message`.
+    pub fn new(
+        from: &str,
+        mailbox: &str,
+        sent_to: &str,
+        message: &'a [u8],
+    ) -> Result<Self, Unsendable> {
+        let envelope = Envelope::new(from, mailbox, sent_to)?;
+        let mut read = Read::default();
+        read.on(message)?;
+        read.end()?;
+        Ok(Self { envelope, message })
     }
-    before != b'\r'
+
+    /// For [`deliver_pieces`].
+    pub fn parts(&self) -> (&Envelope, AtOnce<'a>) {
+        (&self.envelope, AtOnce(self.message))
+    }
+}
+
+/// What was read of a message so far, as far as it matters for what follows.
+#[derive(Default)]
+struct Read {
+    /// `None`: nothing yet.
+    last: Option<u8>,
+}
+
+impl Read {
+    fn on(&mut self, piece: &[u8]) -> Result<(), Unsendable> {
+        if self.last.is_none() && matches!(piece.first(), Some(b' ' | b'\t')) {
+            return Err(Unsendable::NoHeader);
+        }
+        for &b in piece {
+            if (self.last == Some(b'\r')) != (b == b'\n') {
+                return Err(Unsendable::BareNewline);
+            }
+            self.last = Some(b);
+        }
+        Ok(())
+    }
+
+    fn end(&self) -> Result<(), Unsendable> {
+        match self.last {
+            None => Err(Unsendable::NoHeader),
+            Some(b'\r') => Err(Unsendable::BareNewline),
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn begins_a_line(&self) -> bool {
+        matches!(self.last, None | Some(b'\n'))
+    }
+}
+
+/// A [`Letter`]'s message, in one piece.
+pub struct AtOnce<'a>(&'a [u8]);
+
+impl Pieces for AtOnce<'_> {
+    async fn next(&mut self) -> Result<Option<Bytes>, BrokenOff> {
+        let all = std::mem::take(&mut self.0);
+        Ok((!all.is_empty()).then(|| Bytes::copy_from_slice(all)))
+    }
 }
 
 /// How far a delivery got.
@@ -132,6 +192,11 @@ pub enum Delivery {
     Refused { at: Step, code: u16 },
     /// No answer, or one that makes no sense.
     Silent { at: Step, why: String },
+    /// The message broke off ([`Pieces`]), so the VM was never told that it was over: it has no
+    /// letter. Nothing is said about the VM.
+    BrokenOff,
+    /// As it was sent, the message turned out to be one that can't be. The VM has no letter.
+    Unsendable(Unsendable),
 }
 
 /// Deliver `letter` over a connection to the VM's [`LMTP_PORT`].
@@ -139,8 +204,20 @@ pub enum Delivery {
 /// `within` is for everything, connecting included, and a hostile VM can use all of it. It should
 /// leave a slow disk time to answer after the last line: cut there, the letter comes twice.
 pub async fn deliver<D: Dial>(dial: &D, letter: &Letter<'_>, within: Duration) -> Delivery {
+    let (envelope, mut message) = letter.parts();
+    deliver_pieces(dial, envelope, &mut message, within).await
+}
+
+/// [`deliver`], with the message sent on as it comes. It isn't looked at before the VM has taken the
+/// mailbox, so after another answer it may be unread.
+pub async fn deliver_pieces<D: Dial, P: Pieces>(
+    dial: &D,
+    envelope: &Envelope,
+    message: &mut P,
+    within: Duration,
+) -> Delivery {
     let mut at = Step::Connect;
-    let done = tokio::time::timeout(within, talk(dial, letter, &mut at)).await;
+    let done = tokio::time::timeout(within, talk(dial, envelope, message, &mut at)).await;
     match done {
         Ok(Ok(())) => Delivery::Stored,
         Ok(Err(No::Said(code @ 400..500))) => Delivery::Later { at, code },
@@ -150,6 +227,8 @@ pub async fn deliver<D: Dial>(dial: &D, letter: &Letter<'_>, within: Duration) -
             why: format!("answered {code}, which is none here"),
         },
         Ok(Err(No::Broken(why))) => Delivery::Silent { at, why },
+        Ok(Err(No::Message(BrokenOff))) => Delivery::BrokenOff,
+        Ok(Err(No::Unsendable(why))) => Delivery::Unsendable(why),
         Err(_) => Delivery::Silent {
             at,
             why: format!("not done in {within:?}"),
@@ -162,13 +241,20 @@ enum No {
     /// Another code than the one that means yes.
     Said(u16),
     Broken(String),
+    Message(BrokenOff),
+    Unsendable(Unsendable),
 }
 
 fn broken(why: impl std::fmt::Display) -> No {
     No::Broken(why.to_string())
 }
 
-async fn talk<D: Dial>(dial: &D, letter: &Letter<'_>, at: &mut Step) -> Result<(), No> {
+async fn talk<D: Dial, P: Pieces>(
+    dial: &D,
+    envelope: &Envelope,
+    message: &mut P,
+    at: &mut Step,
+) -> Result<(), No> {
     let stream = tokio::time::timeout(STEP_TIMEOUT, dial.dial())
         .await
         .map_err(|_| broken("no connection in time"))?
@@ -187,14 +273,14 @@ async fn talk<D: Dial>(dial: &D, letter: &Letter<'_>, at: &mut Step) -> Result<(
     line.ask("LHLO localhost", 250).await?;
     *at = Step::Sender;
     // A sender in other than ASCII needs no word of its own: the program takes it as it is.
-    line.ask(&format!("MAIL FROM:<{}>", letter.from), 250)
+    line.ask(&format!("MAIL FROM:<{}>", envelope.from), 250)
         .await?;
     *at = Step::Mailbox;
-    line.ask(&format!("RCPT TO:<{}>", letter.mailbox), 250)
+    line.ask(&format!("RCPT TO:<{}>", envelope.mailbox), 250)
         .await?;
     *at = Step::Message;
     line.ask("DATA", 354).await?;
-    line.send(letter).await?;
+    line.send(envelope, message).await?;
     *at = Step::Answer;
     line.answer(250).await
 }
@@ -241,13 +327,13 @@ where
 
     /// The letter with its last line. A VM that speaks meanwhile may have stopped listening, so it
     /// gets only a moment more to take the rest; its no then counts, a yes to half a letter doesn't.
-    async fn send(&mut self, letter: &Letter<'_>) -> Result<(), No> {
+    async fn send<P: Pieces>(&mut self, envelope: &Envelope, message: &mut P) -> Result<(), No> {
         if !self.from_vm.buffer().is_empty() {
             return Err(broken("it answered more than it was asked"));
         }
         let Self { from_vm, to_vm } = self;
         {
-            let writing = write_letter(to_vm, letter);
+            let writing = write_letter(to_vm, envelope, message);
             tokio::pin!(writing);
             let sent = tokio::select! {
                 biased;
@@ -255,8 +341,11 @@ where
                 // Only looked at, not taken: it may be the answer to the last line, just sent.
                 _ = from_vm.fill_buf() => tokio::time::timeout(EARLY_GRACE, writing).await.ok(),
             };
-            if let Some(Ok(())) = sent {
-                return Ok(());
+            match sent {
+                Some(Ok(())) => return Ok(()),
+                // Whatever the VM says to that.
+                Some(Err(no @ (No::Message(_) | No::Unsendable(_)))) => return Err(no),
+                Some(Err(_)) | None => {}
             }
         }
         // Also when it took no more: it says why, and hangs up.
@@ -269,30 +358,52 @@ where
     }
 }
 
-async fn write_letter<W: AsyncWrite + Unpin>(
+/// The last line is written only once the message said it was whole, and sound: without that line the
+/// VM has no letter, whatever it got before.
+async fn write_letter<W: AsyncWrite + Unpin, P: Pieces>(
     to: &mut W,
-    letter: &Letter<'_>,
+    envelope: &Envelope,
+    message: &mut P,
+) -> Result<(), No> {
+    let head = format!("{HDR_SENT_TO}: {}\r\n", envelope.sent_to);
+    to.write_all(head.as_bytes()).await.map_err(broken)?;
+    let mut read = Read::default();
+    while let Some(piece) = message.next().await.map_err(No::Message)? {
+        let begins_a_line = read.begins_a_line();
+        read.on(&piece).map_err(No::Unsendable)?;
+        write_piece(to, &piece, begins_a_line)
+            .await
+            .map_err(broken)?;
+    }
+    read.end().map_err(No::Unsendable)?;
+    let end: &[u8] = match read.begins_a_line() {
+        true => b".\r\n",
+        false => b"\r\n.\r\n",
+    };
+    to.write_all(end).await.map_err(broken)?;
+    to.flush().await.map_err(broken)
+}
+
+/// A dot alone on a line would end the letter, and what follows be read as commands. So each line that
+/// begins with one gets another, which the VM takes off.
+async fn write_piece<W: AsyncWrite + Unpin>(
+    to: &mut W,
+    piece: &[u8],
+    begins_a_line: bool,
 ) -> std::io::Result<()> {
-    let head = format!("{HDR_SENT_TO}: {}\r\n", letter.sent_to);
-    to.write_all(head.as_bytes()).await?;
-    let mut rest = letter.message;
-    // A dot alone on a line would end the letter, and what follows be read as commands. So each
-    // line that begins with one gets another, which the VM takes off.
-    if rest.starts_with(b".") {
-        to.write_all(b".").await?;
+    let mut written = 0;
+    for (i, _) in piece.iter().enumerate().filter(|(_, b)| **b == b'.') {
+        let first = match i {
+            0 => begins_a_line,
+            i => piece[i - 1] == b'\n',
+        };
+        if first {
+            to.write_all(&piece[written..i]).await?;
+            to.write_all(b".").await?;
+            written = i;
+        }
     }
-    while let Some(end) = rest.windows(2).position(|w| w == b"\n.") {
-        let (line, more) = rest.split_at(end + 1);
-        to.write_all(line).await?;
-        to.write_all(b".").await?;
-        rest = more;
-    }
-    to.write_all(rest).await?;
-    if !rest.ends_with(b"\r\n") {
-        to.write_all(b"\r\n").await?;
-    }
-    to.write_all(b".\r\n").await?;
-    to.flush().await
+    to.write_all(&piece[written..]).await
 }
 
 /// One answer's code. Leaves what follows it in the buffer.

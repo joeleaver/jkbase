@@ -7,7 +7,8 @@
 //! - Two more for each come out of a small pool of their own: a VM that takes its letters is served
 //!   faster, and one that doesn't can only slow down others that also want more than one.
 //! - One that was slow has its first place alone, and *rests* after it: its letters hear "busy" at
-//!   once, so that they don't hold the edge's slots either.
+//!   once, so that they don't hold the edge's slots either. The rest grows only while nothing
+//!   arrives: one that is slow but takes its letters is at them half of the time.
 //!
 //! The edge has the same first and further slots (`inbound/mailbox/slots.rs` in jkbase-mail).
 
@@ -18,7 +19,7 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
-/// Each place has a message of up to 25 MiB in memory.
+/// A place has a piece of its message in memory, not the message.
 pub(crate) const FIRST: usize = 32;
 pub(crate) const MORE: usize = 6;
 /// Of one VM, beside its first.
@@ -32,7 +33,8 @@ const FORGET: Duration = Duration::from_secs(3600);
 /// The last tries of a VM, all of them slow.
 struct Slow {
     rests_until: Instant,
-    tries: u32,
+    /// How many in a row brought nothing.
+    vain: u32,
 }
 
 pub(super) struct Places {
@@ -96,8 +98,9 @@ impl Places {
     }
 
     /// A try with this VM is over. A slow one costs a rest as long as itself, and twice as long each
-    /// time: whatever a VM does, half of its first place's time is the most it can waste.
-    pub(super) fn took(&self, mbx_id: &str, time: Duration) {
+    /// time that no letter was `stored`: whatever a VM does, half of its first place's time is the
+    /// most it can waste.
+    pub(super) fn took(&self, mbx_id: &str, time: Duration, stored: bool) {
         let now = Instant::now();
         let mut slow = self.slow.lock().unwrap();
         slow.retain(|_, s| now < s.rests_until + FORGET);
@@ -110,13 +113,16 @@ impl Places {
         }
         let s = slow.entry(mbx_id.into()).or_insert(Slow {
             rests_until: now,
-            tries: 0,
+            vain: 0,
         });
+        if stored {
+            s.vain = 0;
+        }
         // Those that were slow together count once.
         if now >= s.rests_until {
-            let rest = time.saturating_mul(1 << s.tries.min(8));
+            let rest = time.saturating_mul(1 << s.vain.min(8));
             s.rests_until = now + rest.min(REST_MOST);
-            s.tries += 1;
+            s.vain += u32::from(!stored);
         }
     }
 }

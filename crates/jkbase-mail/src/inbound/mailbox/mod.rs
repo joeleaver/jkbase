@@ -11,6 +11,7 @@
 //! - **After** ([`dispatch`], [`slots`], [`offer`]): the copy goes when the server says delivered,
 //!   deleted or purged, or has the loss of its message on record, and on nothing else.
 
+mod body;
 pub mod dispatch;
 pub mod headers;
 mod offer;
@@ -292,6 +293,7 @@ pub(super) async fn data(
         cost: 0,
         reported: false,
         body_missing_since: None,
+        body_damage: None,
         copies,
     };
     let Err(e) = m.spool.accept(envelope, &limits, full_message).await else {
