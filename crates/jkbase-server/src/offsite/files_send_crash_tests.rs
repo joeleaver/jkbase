@@ -54,6 +54,7 @@ async fn try_round(r: &mut Rig) {
     let ctx = FilesCtx {
         control: &r.control,
         sender: &r.sender,
+        file_charge: 0,
         limits: SendLimits::default(),
     };
     let _ = files_round(ctx, MoverKeys::of(&r.keys), &r.svc, &mut r.state).await;

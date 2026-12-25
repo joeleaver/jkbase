@@ -364,6 +364,7 @@ impl Worker {
             control: &self.store,
             sender: &self.setup.sender,
             limits: SendLimits::default(),
+            file_charge: self.setup.file_charge,
         };
         let keys = MoverKeys::of(&self.setup.keys);
         let began = now_unix();

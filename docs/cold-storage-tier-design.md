@@ -308,7 +308,12 @@ Tenants' VMs snapshot to the same disks, and an idle priority alone doesn't keep
 
 - **One limit for all of it**, in the first round and every later one: databases, object files, indexes, the control store, part lists, every hash and check, and each time a file is read again to upload
   it or to retry. A read counts whether or not memory answered it. So a file counts about three times (read to seal it, the sealed file hashed, then uploaded): a GB that doesn't compress takes 10 minutes at 5 MB/s.
-- **Writes aren't counted apart.** What the job writes to its work directory it makes from what it reads, at the same pace, and it is counted twice when read back, though that mostly comes from memory.
+- <a id="file-charge"></a>**Each object file sent counts 4 MB more,** `file_charge_mb` in the backup config (0 to 100; 0 turns it off, for stores on an SSD). However small a file is, sending it takes four commits, two in the
+  project's index and two in the control store. Each is flushed to disk, and together they write some 30 pages. A hard disk, or a mirrored pair, does 100 to 150 such writes a second for everyone together, and the bytes of a small file
+  would hardly slow the job down. At 4 MB and 5 MB/s at most 1.25 files a second go, about a third of what such a disk can do. Raising the read limit raises that too.
+  It is counted by the version, once it is recorded as sent, and waited for before the next: nothing is locked, booked or being uploaded meanwhile, and a project's delete ends the wait. A version that failed
+  counts too, one found deleted or overwritten before anything of it was sent doesn't. Many small files therefore take long the first time: 10,000 of them over two hours alone.
+- **Writes aren't counted apart** otherwise. What the job writes to its work directory it makes from what it reads, at the same pace, and it is counted twice when read back, though that mostly comes from memory.
 - **Two things run at full speed, and are waited for before or after:** the engine's snapshot of an index, and the control store's. Each holds a read transaction, and while one is open the tenant's (or the
   server's) writes make that store grow. The index is read ahead under the limit, so its snapshot mostly reads memory; one too large to read ahead is read at full speed. Both write their copy at full speed.
 - **Three things go on side by side**, each with an equal share of the limit while they read: databases, object files, and the index copies with the control store. So hourly copies don't wait for a

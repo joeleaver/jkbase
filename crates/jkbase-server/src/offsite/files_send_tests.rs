@@ -211,6 +211,7 @@ impl Rig {
             control: &self.control,
             sender: &self.sender,
             limits,
+            file_charge: 0,
         };
         files_round(ctx, keys, &self.svc, &mut self.state)
             .await
@@ -225,6 +226,7 @@ impl Rig {
             control: &self.control,
             sender: &self.sender,
             limits: SendLimits::default(),
+            file_charge: 0,
         };
         send_project(
             ctx,

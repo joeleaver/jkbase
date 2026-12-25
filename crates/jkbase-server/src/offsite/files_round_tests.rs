@@ -229,6 +229,7 @@ async fn round_held(r: &mut Rig, limits: SendLimits, pass: usize, by: Duration) 
         control: &r.control,
         sender: &r.sender,
         limits,
+        file_charge: 0,
     };
     let round = files_round(ctx, MoverKeys::of(&r.keys), &r.svc, &mut r.state);
     with_held_put(&r.s3, pass, by, round).await.unwrap()

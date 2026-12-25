@@ -40,6 +40,7 @@ fn ctx(r: &Rig) -> FilesCtx<'_> {
         control: &r.control,
         sender: &r.sender,
         limits: SendLimits::default(),
+        file_charge: 0,
     }
 }
 

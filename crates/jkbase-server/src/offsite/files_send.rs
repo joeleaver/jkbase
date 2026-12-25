@@ -37,6 +37,13 @@
 //!    A version let go of unnamed (a delete's drain, an error, bytes unreadable or reclaimed by
 //!    an overwrite) has its files counted first ([`files_ledger::let_go`], P0-LED-2); if that
 //!    fails the booking is kept.
+//! 5. A file's commits are paid for ([`FilesCtx::file_charge`]). A file of one segment costs four,
+//!    each flushed to disk, however small it is, and the read limit alone counts next to nothing
+//!    for a small one. So each version tried counts a fixed amount against that limit too, and is
+//!    waited for before the next: once it is settled, so no booking, pin or upload waits. One that
+//!    turned out gone costs nothing, nor does a marked file read again in vain (those are few a
+//!    pass). By the version, not the segment: each further segment costs two commits more, but
+//!    all but the last hold 5 MiB at least, read three times under the same limit.
 //!
 //! **Who sends.** One sender, on the off-host job's own low-priority thread, one pass at a
 //! time, beside the database and index copies ([`super::lanes`]); reservations are reset at its start
@@ -135,6 +142,9 @@ pub(crate) struct FilesCtx<'a> {
     pub(crate) control: &'a Store,
     pub(crate) sender: &'a Sender,
     pub(crate) limits: SendLimits,
+    /// Bytes each version counts against the sender's read limit besides those read, for the disk
+    /// writes its commits cost.
+    pub(crate) file_charge: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -382,6 +392,10 @@ pub(crate) async fn send_project(
                         .await
                         .context("handing a named version to the ledger")?;
                     in_a_row = 0;
+                    if !pay(ctx, gate).await {
+                        report.interrupted = true;
+                        break 'pass;
+                    }
                     continue;
                 }
                 Some(Ok(Sent::Unread(u))) => Some(Ok(Some(u))),
@@ -406,39 +420,55 @@ pub(crate) async fn send_project(
                     return Err(e.context("counting a let-go version's files"));
                 }
             }
-            match sent {
+            let uploaded = report.files > files_before;
+            let pays = match sent {
                 None => {
                     report.interrupted = true;
                     break 'pass;
                 }
-                Some(Ok(u)) => {
-                    let u = match u {
-                        Some(u) if u.note(store, &job, retries.now).await? => u,
-                        // An overwrite or a delete replaced it: the tenant's change, no failure.
-                        _ => {
-                            report.stale += 1;
-                            continue;
+                Some(Ok(u)) => match u {
+                    Some(u) if u.note(store, &job, retries.now).await? => {
+                        if marked {
+                            retries.failed(start.elapsed());
                         }
-                    };
-                    if marked {
-                        retries.failed(start.elapsed());
+                        u.report(&inc.id, &mut report);
+                        if !job.uploaded.is_empty() || uploaded {
+                            keep_loose(state, inc, job);
+                        }
+                        uploaded || !marked
                     }
-                    u.report(&inc.id, &mut report);
-                    if !job.uploaded.is_empty() || report.files > files_before {
-                        keep_loose(state, inc, job);
+                    // An overwrite or a delete replaced it: the tenant's change, no failure.
+                    _ => {
+                        report.stale += 1;
+                        uploaded
                     }
-                }
+                },
                 Some(Err(e)) => {
                     in_a_row += 1;
                     report.failed += 1;
                     warn!(project = %inc.id, bucket = %job.bucket, error = %format!("{e:#}"),
                         "off-host files: a version failed to send; retried next pass");
                     keep_loose(state, inc, job);
+                    true
                 }
+            };
+            if pays && !pay(ctx, gate).await {
+                report.interrupted = true;
+                break 'pass;
             }
         }
     }
     Ok(report)
+}
+
+/// Wait until a version's commits are paid for (module docs, step 5). False, at once, if a delete
+/// begins to drain the project first.
+async fn pay(ctx: FilesCtx<'_>, gate: &ProjectWriteGuard) -> bool {
+    tokio::select! {
+        biased;
+        _ = gate.draining() => false,
+        () = ctx.sender.read_limit().take(ctx.file_charge) => true,
+    }
 }
 
 /// `job` was let go of while live: its uploads, kept for the retry, go to the outbox once it no
@@ -459,6 +489,9 @@ fn keep_loose(state: &mut FilesState, inc: &Incarnation, job: BackupJob) {
 #[cfg(test)]
 #[path = "files_send_altered_tests.rs"]
 mod altered_tests;
+#[cfg(test)]
+#[path = "files_send_charge_tests.rs"]
+mod charge_tests;
 #[cfg(test)]
 #[path = "files_send_crash_tests.rs"]
 mod crash_tests;
