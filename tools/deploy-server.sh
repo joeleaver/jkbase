@@ -43,6 +43,11 @@ git pull --ff-only
 # helper is the version being deployed.
 source tools/join-ops-cgroup.sh
 
+# From before the build until the API answers: the backups' switch-off mustn't restart the server in
+# between (tools/restart-lock.sh).
+source tools/restart-lock.sh
+jkbase_restart_lock
+
 source tools/judge-server-build.sh
 echo "Building jkbase-server + CLI..."
 cargo build --release -p jkbase-server -p jkbase-cli 2>&1 | tail -3
@@ -244,6 +249,7 @@ while :; do
     echo "  ...waiting ($(( now - start ))s): ${last_line:0:120}"
     sleep 5
 done
+jkbase_restart_unlock
 
 # The backup keeper's check VM knows the index layouts and tables of the version it was built from
 # (docs/keeper.md). Not essential to the deploy: an old one answers "could not tell". While the
