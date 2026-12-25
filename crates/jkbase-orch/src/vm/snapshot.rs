@@ -222,9 +222,9 @@ impl MemoryReader {
 
     /// Writes out what the guest left in the host's cache of its loop-backed drives, also of one under
     /// a disk copy's live device, which would otherwise be done with the guest paused. Blocks. The
-    /// device is let go within
-    /// one step of `stop` or the VM's death, as whoever attaches the disk next waits for that. One
-    /// drive's error doesn't keep the others from it. [`WriteFailed`] is told before any other.
+    /// device is let go within one step of `stop` or the VM's death, as whoever attaches the disk next
+    /// waits for that. One drive's error doesn't keep the others from it. [`WriteFailed`] is told
+    /// before any other.
     pub fn flush_drives(&self, stop: &dyn Fn() -> bool) -> Result<()> {
         let mut failed: Option<anyhow::Error> = None;
         let lost = |e: &anyhow::Error| e.is::<WriteFailed>();
