@@ -1,0 +1,14 @@
+[Unit]
+Description=Waits for the backup watcher to ask for the backups to be switched off (docs/backup-watch.md)
+
+# Install: tools/install-backup-watch.sh. `jkbase-backup-watch arm` starts it, nothing else.
+
+[Path]
+# The watcher's request. What is in it is one of a few fixed words, or it is thrown away.
+PathExists=/var/lib/jkbase-backup-watch/request
+# A switch-off that was cut off, by a crash or a reboot: it goes on, and is never begun twice.
+PathExists=/var/lib/jkbase-backup-off/unfinished
+Unit=jkbase-backup-off.service
+
+[Install]
+WantedBy=multi-user.target

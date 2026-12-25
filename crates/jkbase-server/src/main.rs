@@ -42,6 +42,7 @@ mod key_pair_file;
 mod l4_ports;
 mod l4_runtime;
 mod layer_plan;
+mod log_lines;
 mod log_shipper;
 mod mail_dns_cloudflare;
 mod mail_edge;
@@ -153,7 +154,8 @@ async fn async_main() -> Result<()> {
         return boot::needs::write_needs();
     }
 
-    tracing_subscriber::fmt::init();
+    log_lines::init();
+    tokio::spawn(log_lines::sign_of_life());
 
     let args = Args::parse();
 

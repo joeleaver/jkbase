@@ -172,6 +172,7 @@ jobs:
   # console's asset-hash generator (sites/console has no build step).
   tools:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
         with:
@@ -213,6 +214,14 @@ jobs:
       - name: check before each start (systemd)
         if: steps.scope.outputs.docs_only != 'true'
         run: tools/start-check.test.sh && sudo tools/start-check.test.sh --systemd
+      # The stop rule on made-up journals, and the switch-off cut off at every step (docs/backup-watch.md).
+      - name: backup watcher and its switch-off
+        if: steps.scope.outputs.docs_only != 'true'
+        run: |
+          python3 tools/backup-watch/watch.test.py
+          python3 tools/backup-watch/off.test.py
+          python3 tools/backup-watch/ctl.test.py
+          tools/install-backup-watch.test.sh
       # Installs the rule on the runner and checks it against that Ubuntu release's own udev rules,
       # plus bcache-tools' (part of a server install): its rule probes disks by itself. `data-disks` is a
       # link here, so both of the rule's paths are checked.
