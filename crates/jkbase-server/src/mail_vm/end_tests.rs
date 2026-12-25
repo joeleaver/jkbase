@@ -41,6 +41,13 @@ impl Hangs {
         std::fs::remove_dir_all(&self.leaf).unwrap();
     }
 
+    /// The VM's state, which nobody keeps from being read: a look that waited for the reap would
+    /// find the lock free again and miss that it was held.
+    async fn seen(&self) -> Option<VmLifecycle> {
+        let state = timeout(SECOND, self.h.state(ID)).await;
+        state.expect("the lock is held")
+    }
+
     /// Another project's wake, which needs the platform lock.
     async fn another_wakes(&self) {
         let blog = "blog".to_string();
@@ -92,11 +99,11 @@ async fn while_one_hangs_the_others_go_on_and_its_disk_is_held() {
             }
         });
         // An agent that isn't there gets its time to write out, first.
-        while s.h.state(ID).await == Some(VmLifecycle::Running) {
+        while s.seen().await == Some(VmLifecycle::Running) {
             sleep(SECOND / 10).await;
         }
         let mut seen = 0;
-        while s.h.state(ID).await == Some(VmLifecycle::Hibernating) {
+        while s.seen().await == Some(VmLifecycle::Hibernating) {
             timeout(SECOND, s.another_wakes())
                 .await
                 .unwrap_or_else(|_| panic!("{way}: the lock is held"));

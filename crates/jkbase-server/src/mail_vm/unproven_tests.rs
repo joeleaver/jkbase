@@ -104,7 +104,9 @@ impl Host {
     }
     /// Until nothing is in flight for `id`.
     pub(super) async fn settled(&self, id: &str) {
+        let begun = std::time::Instant::now();
         while self.state(id).await == Some(VmLifecycle::Hibernating) {
+            assert!(begun.elapsed().as_secs() < 45, "{id} is marked for ever");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }
