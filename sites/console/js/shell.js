@@ -45,6 +45,7 @@ export var featureNavItems = [
   { key: "deployments",label: "Deployments", icon: "^" },
   { key: "storage",    label: "Storage",     icon: "&" },
   { key: "database",   label: "Database",    icon: ":" },
+  { key: "mail",       label: "Mail",        icon: "=", hidden: function() { return !state.mailboxesOn; } },
   { key: "usage",      label: "Usage",       icon: "$" },
   { key: "secrets",    label: "Secrets",     icon: "*" },
   { key: "settings",   label: "Settings",    icon: "%" },
@@ -105,7 +106,9 @@ export function renderSidebar() {
   var featureNav = null;
   if (state.currentProject) {
     featureNav = h("nav", { className: "sidebar-nav" },
-      featureNavItems.map(function(item) {
+      featureNavItems.filter(function(item) {
+        return !item.hidden || !item.hidden();
+      }).map(function(item) {
         return h("button", {
           className: "sidebar-nav-item" + (state.projectTab === item.key ? " active" : ""),
           onClick: function() { setProjectTab(item.key); },
