@@ -1,17 +1,21 @@
 //! On-box, real Firecracker: a boot waits until the data disk's last user has let go. A guest
 //! writes to its disk, its boot is dropped as a cancelled wake drops it, and the next boot fences
-//! the same disk at once.
+//! the same disk at once. And a wake that can't be committed, of an app's VM and of a database's.
 //!
 //!   cargo test -p jkbase-server --no-run
 //!   sudo env JKB_DATA=/abs/.firecracker JKB_FC_RELEASE=/abs/.firecracker/release-v1.15.1-x86_64 \
-//!       <test-bin> --ignored --nocapture boot_waits_for_the_disk_onbox
+//!       <test-bin> --ignored --nocapture --test-threads=1 data_disk::onbox
 //!
 //! The guest is a static busybox (`/usr/bin/busybox`), so it needs no baselayers and no network.
 
 use super::*;
+use crate::platform::{PlatformState, VmLifecycle};
+use crate::wake::WakingGuard;
+use crate::wake_commit::abort_wake;
 use jkbase_orch::vm::{VmConfig, VmInstance};
 use jkbase_substrate::{FlockLease, LocalLoop};
 use std::time::Instant;
+use tokio::sync::Mutex;
 
 const ID: &str = "disk-let-go";
 
@@ -64,53 +68,78 @@ async fn console(vm: &VmInstance, want: &str) -> String {
     }
 }
 
+/// A directory with the guest's rootfs, and what else a boot needs.
+struct Host {
+    root: tempfile::TempDir,
+    rootfs: PathBuf,
+    kernel: PathBuf,
+    firecracker: PathBuf,
+}
+
+impl Host {
+    /// `None` without the test's inputs.
+    fn new() -> Option<Self> {
+        let var = |k: &str| std::env::var(k).ok().map(PathBuf::from);
+        let (Some(fc_data), Some(fc_release)) = (var("JKB_DATA"), var("JKB_FC_RELEASE")) else {
+            eprintln!("skip: set JKB_DATA, JKB_FC_RELEASE");
+            return None;
+        };
+        let root = tempfile::Builder::new()
+            .prefix("jkb-let-go-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let work = root.path();
+        let guest = work.join("guest");
+        for d in ["bin", "sbin", "dev", "data"] {
+            std::fs::create_dir_all(guest.join(d)).unwrap();
+        }
+        std::fs::copy("/usr/bin/busybox", guest.join("bin/busybox")).unwrap();
+        std::fs::write(guest.join("sbin/init"), INIT).unwrap();
+        let rootfs = work.join("rootfs.ext4");
+        let made = sh(&format!(
+            "chmod 755 {g}/sbin/init && mkfs.ext4 -q -d {g} {r} 32M",
+            g = guest.display(),
+            r = rootfs.display()
+        ));
+        assert!(rootfs.exists(), "{made}");
+        Some(Self {
+            rootfs,
+            kernel: fc_data.join("vmlinux.bin"),
+            firecracker: fc_release.join("firecracker-v1.15.1-x86_64"),
+            root,
+        })
+    }
+
+    fn config(&self, dev: PathBuf) -> VmConfig {
+        VmConfig {
+            firecracker_bin: self.firecracker.clone(),
+            kernel_path: self.kernel.clone(),
+            rootfs_path: self.rootfs.clone(),
+            metadata_image_path: None,
+            layer_paths: Vec::new(),
+            data_disk_path: Some(dev),
+            vcpu_count: 1,
+            mem_size_mib: 512,
+            tap_device: None,
+            guest_mac: None,
+            guest_ip: None,
+            gateway_ip: None,
+            vsock_cid: None,
+            runtime_cgroup_parent: None,
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "on-box: needs KVM + root + a static busybox"]
 async fn boot_waits_for_the_disk_onbox() {
-    let var = |k: &str| std::env::var(k).ok().map(PathBuf::from);
-    let (Some(fc_data), Some(fc_release)) = (var("JKB_DATA"), var("JKB_FC_RELEASE")) else {
-        eprintln!("skip: set JKB_DATA, JKB_FC_RELEASE");
-        return;
-    };
-    let root = tempfile::Builder::new()
-        .prefix("jkb-let-go-")
-        .tempdir_in("/var/tmp")
-        .unwrap();
-    let work = root.path();
-    let guest = work.join("guest");
-    for d in ["bin", "sbin", "dev", "data"] {
-        std::fs::create_dir_all(guest.join(d)).unwrap();
-    }
-    std::fs::copy("/usr/bin/busybox", guest.join("bin/busybox")).unwrap();
-    std::fs::write(guest.join("sbin/init"), INIT).unwrap();
-    let rootfs = work.join("rootfs.ext4");
-    let made = sh(&format!(
-        "chmod 755 {g}/sbin/init && mkfs.ext4 -q -d {g} {r} 32M",
-        g = guest.display(),
-        r = rootfs.display()
-    ));
-    assert!(rootfs.exists(), "{made}");
-
+    let Some(host) = Host::new() else { return };
+    let work = host.root.path();
     let disks = work.join("data-disks");
     let img = disks.join(format!("{ID}.img"));
     let dd: Arc<dyn DataDiskProvider> = Arc::new(LocalLoop::open(&disks).unwrap());
     let ls: Arc<dyn Lease> = Arc::new(FlockLease::open(work.join("leases"), "h").unwrap());
-    let config = |dev: PathBuf| VmConfig {
-        firecracker_bin: fc_release.join("firecracker-v1.15.1-x86_64"),
-        kernel_path: fc_data.join("vmlinux.bin"),
-        rootfs_path: rootfs.clone(),
-        metadata_image_path: None,
-        layer_paths: Vec::new(),
-        data_disk_path: Some(dev),
-        vcpu_count: 1,
-        mem_size_mib: 512,
-        tap_device: None,
-        guest_mac: None,
-        guest_ip: None,
-        gateway_ip: None,
-        vsock_cid: None,
-        runtime_cgroup_parent: None,
-    };
+    let config = |dev| host.config(dev);
     let run = work.join("run");
 
     let t = Instant::now();
@@ -194,4 +223,65 @@ async fn boot_waits_for_the_disk_onbox() {
         .filter(|l| *l != "Fix? yes")
         .collect();
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The VM booted, writes to its disk, and its project turns out to be gone. Until that VM is dead and
+/// its disk free the wake counts as going on; then the next one has the disk, with what was synced.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "on-box: needs KVM + root + a static busybox"]
+async fn an_aborted_wake_onbox() {
+    let Some(host) = Host::new() else { return };
+    let work = host.root.path();
+    let disks = work.join("data-disks");
+    let dd: Arc<dyn DataDiskProvider> = Arc::new(LocalLoop::open(&disks).unwrap());
+    let ls: Arc<dyn Lease> = Arc::new(FlockLease::open(work.join("leases"), "h").unwrap());
+    let store = jkbase_control::store::Store::open(&work.join("s.redb")).unwrap();
+    let mut plat = PlatformState::for_test(work, store);
+    (plat.data_disk, plat.lease) = (dd.clone(), ls.clone());
+    let platform = Arc::new(Mutex::new(plat));
+    let run = work.join("run");
+
+    for id in ["aborted", "aborted.db"] {
+        let img = disks.join(format!("{id}.img"));
+        let guard = fence_data_disk(&dd, &ls, "h", id, 2048).await.unwrap();
+        let vm = VmInstance::start(id, &host.config(guard.device()), &run)
+            .await
+            .unwrap();
+        let pid = vm.pid().unwrap();
+        console(&vm, "GUEST wrote 200").await;
+
+        let mut plat = platform.lock().await;
+        plat.vm_states.insert(id.into(), VmLifecycle::Waking);
+        let waking = WakingGuard::new(platform.clone(), id.into());
+        let t = Instant::now();
+        abort_wake(plat, id, vm, Some(guard), &run).await;
+        eprintln!("[abort] {id}: over after {:?}", t.elapsed());
+        assert_eq!(crate::adoption::proc_starttime(pid), None, "{id} runs");
+        let state = platform.lock().await.vm_states.get(id).copied();
+        assert_eq!(state, Some(VmLifecycle::Waking), "{id}: ended too early");
+        waking.failed().await;
+        {
+            let plat = platform.lock().await;
+            assert!(!plat.vm_states.contains_key(id) && !plat.disk_tokens.contains_key(id));
+            assert!(plat.wake_failures.contains_key(id), "{id}: not throttled");
+        }
+
+        // At once: neither lease nor loop is left.
+        let guard = fence_data_disk(&dd, &ls, "h", id, 2048).await.unwrap();
+        assert_eq!(loops(&img).len(), 1, "{id}");
+        let mut vm = VmInstance::start(id, &host.config(guard.device()), &run)
+            .await
+            .unwrap();
+        let log = console(&vm, "GUEST found").await;
+        let found = log.lines().find_map(|l| l.split_once("GUEST found "));
+        let found: u32 = found.unwrap().1.trim().parse().unwrap();
+        eprintln!("[abort] {id}: the next guest found {found}");
+        assert!(found >= 200, "{log}");
+        assert!(!log.contains("EXT4-fs error"), "{log}");
+        vm.stop().await.unwrap();
+        guard.release().await;
+        while !loops(&img).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 }
