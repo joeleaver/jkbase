@@ -4,6 +4,7 @@
 //! no way out.
 
 mod access;
+mod dav;
 mod delivery;
 mod harness;
 mod junk;
@@ -97,6 +98,22 @@ async fn the_host_brings_the_real_program_in_line() {
     passwords::the_hosts_app_passwords_begin_and_end_when_it_says(&mut mail).await;
     passwords::a_cut_run_never_calls_a_way_in_shut_that_is_open(&mail).await;
     passwords::one_made_by_halves_is_gone_after_the_next_run(&mail).await;
+    mail.stop().await;
+}
+
+/// Calendars and contacts as clients get them: through the platform's proxy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn calendars_and_contacts_through_the_proxy() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    let user = mail.make_mailbox("alice", "customer.example").await;
+    let other = mail.make_mailbox("bob", "customer.example").await;
+    let host = dav::Host::start().await;
+    host.events_and_contacts_come_change_and_go(&user).await;
+    host.nothing_else_is_there(&user, &other).await;
+    host.a_password_that_is_gone_is_refused(&mail, &user).await;
     mail.stop().await;
 }
 

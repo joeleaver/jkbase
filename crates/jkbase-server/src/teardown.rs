@@ -363,7 +363,15 @@ pub(crate) async fn free_vm_locked(
         errors.push(format!("snapshot meta: {e}"));
     }
     match vm_identity::split_vm_id(db_id).1 {
-        vm_identity::VmRole::App | vm_identity::VmRole::Db => {}
+        // Before the row goes too: the VM may take its slot back at once, and mustn't lose its TAP.
+        // One that won't go keeps the slot from everybody else, until the release deletes it.
+        vm_identity::VmRole::App | vm_identity::VmRole::Db => {
+            if let Some(a) = alloc.take()
+                && let Err(e) = teardown_tap(&a.tap_device).await
+            {
+                errors.push(format!("tap: {e}"));
+            }
+        }
         // P0-MBX-1: under the lock and before the row goes, so that a fence only ever changes with
         // its slot. A fence that won't go keeps the slot.
         vm_identity::VmRole::Mail => {
@@ -641,6 +649,19 @@ mod tests {
         assert!(alloc.is_none(), "nothing for the unlocked half to free");
         assert!(errors.iter().any(|e| e.starts_with("slot: ")), "{errors:?}");
         assert!(store.get_vm_allocation(id).unwrap().is_some());
+    }
+
+    /// Its VM may take the slot back as soon as the lock is let go, so nothing is left to delete then.
+    #[tokio::test]
+    async fn a_db_vms_tap_isnt_left_for_after_its_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("control.redb")).unwrap();
+        let mut plat = PlatformState::for_test(dir.path(), store.clone());
+        let id = "tdtap.db";
+        plat.allocate_vm(id).unwrap();
+        let (left, _, errors) = free_vm_locked(&mut plat, id, Vec::new()).await;
+        assert!(left.is_none() && errors.is_empty(), "{errors:?}");
+        assert!(store.get_vm_allocation(id).unwrap().is_none());
     }
 
     /// Absent artifacts count as removed (teardown is retried, so it must be idempotent), but a

@@ -198,3 +198,34 @@ fn a_lane_deletes_a_segment_at_normal_priority() {
     .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Each step of a group is a commit of the lane's own.
+#[test]
+fn a_lanes_group_is_written_at_normal_priority() {
+    use super::backup_group::{objects, sent_of, upload_of};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dir, s) = rt.block_on(objects("priority-group", &["a", "b"]));
+    lane(|| async move {
+        let jobs = super::backup::queued(&s).await;
+        let idle = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let commits = idle.clone();
+        s.set_commit_hook(move || {
+            commits.lock().unwrap().push(io_is_idle());
+            true
+        });
+        let noted = || std::mem::take(&mut *idle.lock().unwrap());
+        let files = jobs.iter().map(upload_of).collect();
+        s.begin_group_send(files).await.unwrap();
+        assert_eq!(noted(), [false], "begun");
+        let sent = jobs.iter().map(|j| sent_of(j, b"payload")).collect();
+        s.finish_group_send(sent, Vec::new()).await.unwrap();
+        assert_eq!(noted(), [false], "finished");
+        s.release_jobs(&jobs).await.unwrap();
+        assert_eq!(noted(), [false], "released");
+        let pool = tokio::task::spawn_blocking(io_is_idle).await.unwrap();
+        assert!(pool, "the lane's pool, after them");
+        let _ = std::fs::remove_dir_all(&dir);
+    })
+    .join()
+    .unwrap();
+}

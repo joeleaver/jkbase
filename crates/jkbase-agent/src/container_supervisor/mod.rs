@@ -60,6 +60,9 @@ struct ManagedServer {
     /// `None` ⇒ legacy flat chroot server.
     layers: Option<Vec<PathBuf>>,
     process: Option<Child>,
+    /// `process` was killed to be replaced and may not be gone yet: until it is, nothing else is
+    /// started, and it isn't probed. Whoever sees it gone starts the next one.
+    replacing: bool,
     /// Whether the CURRENT `process` is accepting on `manifest.port` yet — the signal the request
     /// path waits on during a cold start instead of failing on the first refused connect. Replaced
     /// with each spawn ([`ManagedServer::set_process`]); see [`readiness`].
@@ -89,6 +92,7 @@ impl ManagedServer {
             rootfs_dir,
             layers,
             process: Some(process),
+            replacing: false,
             readiness,
             healthy: false,
             restart_count: 0,
@@ -103,6 +107,7 @@ impl ManagedServer {
         self.readiness.mark_exited();
         self.readiness = track(&self.name, &self.manifest, &process);
         self.process = Some(process);
+        self.replacing = false;
         self.healthy = false;
     }
 }
@@ -287,6 +292,7 @@ impl ContainerSupervisor {
                         server.process = None;
                         server.readiness.mark_exited();
                     }
+                    Ok(None) if server.replacing => continue,
                     Ok(None) => {}
                     Err(e) => {
                         error!(server = %server.name, error = %e, "failed to check server status");
@@ -369,8 +375,10 @@ impl ContainerSupervisor {
             // The managed DB is loopback-only and never routed: exclude it so a stray
             // route named `rhypedb` can never be proxied to (defense in depth — the host
             // also rejects such a route at deploy). See DB_SERVER_NAME. Nor is the mail server.
-            .find(|s| ![DB_SERVER_NAME, MAIL_SERVER_NAME].contains(&s.name.as_str()))
-            .filter(|s| s.name == route_name)
+            .find(|s| {
+                s.name == route_name
+                    && ![DB_SERVER_NAME, MAIL_SERVER_NAME].contains(&s.name.as_str())
+            })
             .map(|s| RouteTarget {
                 port: s.manifest.port,
                 readiness: s.readiness.clone(),
@@ -422,6 +430,36 @@ mod tests {
         for n in 1..200u32 {
             assert!(restart_backoff(n) >= Duration::from_secs(1));
             assert!(restart_backoff(n + 1) >= restart_backoff(n));
+        }
+    }
+
+    /// Every server is reachable by its own name wherever it stands in the list, the reserved
+    /// ones never, and an unknown name reaches none.
+    #[tokio::test]
+    async fn each_server_is_routed_by_name_in_any_order() {
+        const DB: (&str, u16) = (DB_SERVER_NAME, 4);
+        const MAIL: (&str, u16) = (MAIL_SERVER_NAME, 5);
+        let (web, api, jobs) = (("web", 1), ("api", 2), ("jobs", 3));
+        for list in [
+            &[web, api][..],
+            &[api, web],
+            &[web, api, jobs],
+            &[jobs, web, api],
+            &[api, jobs, web],
+            &[DB, MAIL, web, api, jobs],
+            &[jobs, DB, api, MAIL, web],
+            &[web, api, jobs, MAIL, DB],
+            &[DB, MAIL],
+            &[],
+        ] {
+            let containers = test_support::supervising(list);
+            for &(name, port) in list {
+                let reserved = [DB, MAIL].contains(&(name, port));
+                let routed = containers.get_server_for_route(name).await.map(|t| t.port);
+                assert_eq!(routed, (!reserved).then_some(port), "{name} in {list:?}");
+            }
+            let unknown = containers.get_server_for_route("nope").await;
+            assert!(unknown.is_none(), "{list:?}");
         }
     }
 }
