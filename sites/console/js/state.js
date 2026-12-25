@@ -80,6 +80,7 @@ export var state = {
   deleteObjectConfirm: null,  // object key awaiting delete confirm
   // mail that waits for mailboxes (CONTROL API: /projects/{id}/mail/held)
   mailboxesOn: false,         // the project has mailboxes; no Mail tab otherwise
+  mailboxesOff: false,        // it has, and the platform has them switched off
   heldMail: null,             // the letters loaded so far, or null before the first page
   heldNext: null,             // where the next page begins (null = end)
   heldLoading: false,

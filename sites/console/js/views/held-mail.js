@@ -15,6 +15,7 @@ function reason(l) {
 }
 
 function fate(l) {
+  if (state.mailboxesOff) return "We keep it, and don't try to deliver it now.";
   if (!l.set_aside) return "We keep trying.";
   if (l.deleted_in_secs == null) return "Set aside: we no longer try.";
   var days = Math.max(1, Math.ceil(l.deleted_in_secs / 86400));
@@ -38,7 +39,7 @@ function actions(project, l) {
     );
   }
   return h("div", { className: "domain-actions" },
-    h("button", {
+    state.mailboxesOff ? null : h("button", {
       className: "btn btn-secondary btn-sm",
       disabled: busy,
       onClick: function() { settleHeldMail(project.id, l.id, "deliver"); },
@@ -76,7 +77,8 @@ export function renderHeldMailView(project) {
   } else if (!letters.length) {
     body = h("div", { className: "empty-state" },
       h("div", { className: "empty-state-title" }, "No mail is waiting"),
-      h("div", { className: "empty-state-desc" }, "Letters show here when we can't deliver them at once.")
+      state.mailboxesOff ? null
+        : h("div", { className: "empty-state-desc" }, "Letters show here when we can't deliver them at once.")
     );
   } else {
     body = letters.map(function(l) { return letter(project, l); });
@@ -89,8 +91,11 @@ export function renderHeldMailView(project) {
       h("div", { className: "card-static" },
         h("div", { className: "card-title", style: "margin-bottom: 6px" }, "Mail that is waiting"),
         h("div", { className: "section-desc", style: "margin-bottom: 10px" },
-          "Letters we accepted for your mailboxes and couldn't deliver yet. After 14 days we set a " +
-          "letter aside, and at least 30 days later we delete it. We write to you before each step."),
+          state.mailboxesOff
+            ? "Mailboxes are switched off on this platform. New mail isn't accepted, and the letters " +
+              "here aren't delivered. We keep them until mailboxes are on again; you can delete them."
+            : "Letters we accepted for your mailboxes and couldn't deliver yet. After 14 days we set a " +
+              "letter aside, and at least 30 days later we delete it. We write to you before each step."),
         body,
         again ? h("button", {
           className: "btn btn-secondary btn-sm",

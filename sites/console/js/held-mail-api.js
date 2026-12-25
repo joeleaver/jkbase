@@ -4,8 +4,10 @@ import { state } from "./state.js";
 
 // --- Mail that waits for the project's mailboxes (Mail tab) ---
 // GET /projects/{id}/mail/plane says whether the project has mailboxes at all: while it doesn't,
-// or the platform has none, the tab isn't shown. GET /projects/{id}/mail/held gives envelopes in
-// pages, POST .../held/deliver and .../held/delete take letter ids.
+// or the platform has none, the tab isn't shown. If the platform has them switched off (`available`
+// is false), the tab says so: letters can be seen and deleted, not delivered.
+// GET /projects/{id}/mail/held gives envelopes in pages, POST .../held/deliver and .../held/delete
+// take letter ids.
 
 function open(projectId) {
   return state.currentProject && state.currentProject.id === projectId;
@@ -13,6 +15,7 @@ function open(projectId) {
 
 export function resetHeldMail() {
   state.mailboxesOn = false;
+  state.mailboxesOff = false;
   state.heldMail = null;
   state.heldNext = null;
   state.heldLoading = false;
@@ -23,9 +26,10 @@ export function resetHeldMail() {
 }
 
 export function loadMailboxesOn(projectId) {
-  api("GET", "/projects/" + projectId + "/mail/plane").then(function() {
+  api("GET", "/projects/" + projectId + "/mail/plane").then(function(plane) {
     if (!open(projectId)) return;
     state.mailboxesOn = true;
+    state.mailboxesOff = plane.available === false;
     render();
   }).catch(function() {
     // No mailboxes, or it can't be told: no tab.
