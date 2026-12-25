@@ -68,7 +68,8 @@ struct Built {
     copier: Weak<()>,
     /// The disk's lease while no VM has it, so that no other server attaches the disk.
     lease: Option<FenceToken>,
-    /// A VM may have loop B open, going to sleep. Its last pages would pass the live device by.
+    /// A VM may have loop B open, going to sleep. Its last pages would pass the live device by. Says
+    /// nothing any more once the view is void.
     on_loop: bool,
 }
 
@@ -380,7 +381,21 @@ impl Copies {
         }
     }
 
-    /// The VM is about to open loop B, or is dead and has closed it.
+    /// The VM gets up again and may write past the view: the copy is worth nothing from this call on.
+    /// Its copier has no say in it any more either, so what is left is the sweep's. The devices, for the
+    /// view to be [dropped](CopyDevices::end_view) before the VM runs.
+    pub fn void_for_run(&self, id: &str) -> Option<Arc<CopyDevices>> {
+        let mut map = self.map();
+        let Some(At::Built(b)) = map.get_mut(id) else {
+            return None;
+        };
+        b.d.void("the app got up again on the copier's loop");
+        b.copier = Weak::new();
+        Some(b.d.clone())
+    }
+
+    /// The VM is about to be told to open loop B, or is dead and has closed it. One that gets up again
+    /// ends the copy instead ([`void_for_run`](Self::void_for_run)).
     pub fn on_loop(&self, id: &str, may_be: bool) {
         if let Some(At::Built(b)) = self.map().get_mut(id) {
             b.on_loop = may_be;

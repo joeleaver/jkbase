@@ -1,8 +1,8 @@
 //! The tables against the rows they are written from, which others change meanwhile.
 
 use super::*;
-use crate::vm_test_host::{Host, project};
-use jkbase_control::store::{DomainKind, DomainRecord};
+use crate::vm_test_host::{Host, StandIn, project};
+use jkbase_control::store::{DomainKind, DomainRecord, DomainStatus};
 
 const A: &str = "vmops-a";
 const B: &str = "vmops-b";
@@ -24,9 +24,15 @@ fn row(host: &str, id: &str) -> DomainRecord {
 
 impl Host {
     async fn register(&self, id: &str, generation: Option<&str>) -> Result<()> {
-        let store = self.plat().await.store.clone();
         let (routing, map) = (&self.planes.routing, &self.planes.domains);
-        register_active_routes(&store, routing, map, id, generation, IP).await
+        register_routes(&*self.plat().await, routing, map, id, generation, IP).await
+    }
+
+    /// A VM that runs and isn't routed.
+    async fn runs(&self, id: &str) -> StandIn {
+        let child = self.run_vm(id).await;
+        self.unroute(id).await;
+        child
     }
 
     async fn generation(&self, id: &str) -> Option<String> {
@@ -56,6 +62,7 @@ impl Host {
 #[tokio::test]
 async fn an_earlier_incarnation_registers_nothing() {
     let h = Host::new();
+    let _child = h.runs(A).await;
     let old = h.generation(A).await;
     {
         let store = &h.plat().await.store;
@@ -81,11 +88,24 @@ async fn an_earlier_incarnation_registers_nothing() {
     }
 }
 
+/// A fence kills the VM without waiting for its lock, which a deploy may hold until the agent answers.
+#[tokio::test]
+async fn a_vm_that_was_fenced_or_stopped_is_not_routed() {
+    let h = Host::new();
+    let generation = h.generation(A).await;
+    assert!(h.register(A, generation.as_deref()).await.is_err());
+    let _child = h.runs(A).await;
+    h.plat().await.vm_incarnations.retire(A);
+    assert!(h.register(A, generation.as_deref()).await.is_err());
+    assert!(h.planes.routing.read().await.is_empty());
+}
+
 /// The host is given up while the registration waits for the tables: the row goes first, and its
 /// removal from the tables queues behind the registration, or has just happened.
 #[tokio::test]
 async fn a_host_given_up_meanwhile_is_not_registered() {
     let h = Host::new();
+    let _child = h.runs(A).await;
     let store = h.plat().await.store.clone();
     for host in ["gone.example.com", "moved.example.com", "kept.example.com"] {
         store.claim_domain(&row(host, A)).unwrap();
@@ -108,16 +128,16 @@ async fn a_host_given_up_meanwhile_is_not_registered() {
 #[tokio::test]
 async fn a_primary_host_that_another_project_took_stays_with_it() {
     let h = Host::new();
-    let _child = h.run_vm(A).await;
+    let _child = h.runs(A).await;
+    h.plat().await.store.claim_domain(&row(A, B)).unwrap();
     h.serve(A, B, "192.0.2.2").await;
     let generation = h.generation(A).await;
     h.register(A, generation.as_deref()).await.unwrap();
     assert_eq!(h.route(A).await.as_deref(), Some("192.0.2.2"));
     assert_eq!(h.owner(A).await.as_deref(), Some(B));
-    // Nor is A's visitor sent there. (Its VM has no allocation here, so nothing answers.)
-    h.plat().await.closing = true;
+    // Nor is A's visitor sent there.
     std::fs::create_dir_all(h.live(A)).unwrap();
-    assert!(h.wake(A).await.is_err());
+    assert_eq!(h.wake(A).await.unwrap(), IP);
 
     let h = Host::new();
     h.serve(A, B, "192.0.2.2").await;
@@ -131,7 +151,15 @@ async fn a_primary_host_that_another_project_took_stays_with_it() {
 async fn a_teardown_takes_the_project_out_of_both_tables() {
     let h = Host::new();
     h.guest(A, &[]).await;
-    let ip = address_of(&h.plat().await.store, A).unwrap();
+    let ip = h
+        .plat()
+        .await
+        .store
+        .get_vm_allocation(A)
+        .unwrap()
+        .unwrap()
+        .ip;
+    h.planes.routing.write().await.insert(vm_key(A), ip.clone());
     for host in [A, "a.example.com", "*.a.example.com"] {
         h.serve(host, A, &ip).await;
     }
@@ -151,13 +179,21 @@ async fn a_teardown_takes_the_project_out_of_both_tables() {
 async fn a_sleeping_vm_has_no_route_left() {
     let h = Host::new();
     h.guest(A, &[]).await;
-    let ip = address_of(&h.plat().await.store, A).unwrap();
+    let ip = h
+        .plat()
+        .await
+        .store
+        .get_vm_allocation(A)
+        .unwrap()
+        .unwrap()
+        .ip;
+    h.planes.routing.write().await.insert(vm_key(A), ip.clone());
     h.serve(A, A, &ip).await;
     h.serve("new.example.com", A, &ip).await;
     // B took A's primary host.
     h.serve(B, B, "192.0.2.2").await;
     h.serve(A, B, "192.0.2.2").await;
-    drop_routes(&*h.plat().await, &h.planes.routing, A).await;
+    h.unroute(A).await;
     let table = h.planes.routing.read().await;
     assert!(table.values().all(|to| to == "192.0.2.2") && table.len() == 2);
     assert!(
@@ -174,9 +210,10 @@ async fn a_sleeping_vm_has_no_route_left() {
 async fn l4_goes_by_the_projects_own_key_only() {
     let h = Host::new();
     let planes = &h.planes;
-    let resolve = crate::l4_runtime::vm_ip_resolver(planes.routing.clone(), planes.domains.clone());
-    h.serve(A, A, IP).await;
-    assert_eq!(resolve(A.into()).await.as_deref(), Some(IP));
-    h.serve(A, B, IP).await;
+    let resolve = crate::l4_runtime::vm_ip_resolver(planes.routing.clone());
+    // B took A's primary host.
+    h.serve(A, B, "192.0.2.2").await;
     assert_eq!(resolve(A.into()).await, None);
+    planes.routing.write().await.insert(vm_key(A), IP.into());
+    assert_eq!(resolve(A.into()).await.as_deref(), Some(IP));
 }

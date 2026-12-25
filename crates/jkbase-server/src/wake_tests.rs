@@ -4,25 +4,16 @@
 
 use super::*;
 use crate::ha_lease::DISK_LEASE_TTL;
-use crate::hibernate::{hibernate_if_free, regardless};
-use crate::vm_test_host::{ATTACH, Disk, Guest, Host, SOON, project};
+use crate::hibernate::{Why, hibernate_if_free};
+use crate::vm_test_host::{ATTACH, Disk, Guest, Host, SOON, project, until};
 use std::sync::atomic::Ordering::SeqCst;
-use std::time::Instant;
 
 const START: &str = "/actions";
-
-async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
-    let asked = Instant::now();
-    while !done().await {
-        assert!(asked.elapsed() < Duration::from_secs(10), "never: {what}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
 
 impl Host {
     async fn hibernate(&self, id: &str) -> bool {
         let p = &self.planes;
-        hibernate_if_free(id, &p.platform, &p.routing, &p.shipper, regardless).await
+        hibernate_if_free(id, &p.platform, &p.routing, &p.shipper, Why::MustStop).await
     }
 
     /// A wake of `id`, held up at `at`.
@@ -255,7 +246,7 @@ async fn what_a_panic_left_is_cleared_by_the_next_visitor() {
         plat.vm_states.insert(id.into(), VmLifecycle::Hibernating);
         std::mem::forget(vm);
     }
-    h.planes.routing.write().await.remove(id);
+    h.unroute(id).await;
     h.wake(id).await.unwrap();
     h.assert_up(id).await;
     assert_eq!(h.starts(), 2);
@@ -272,12 +263,12 @@ async fn a_vm_that_runs_without_a_route_is_picked_up() {
     let (h, id) = (Host::new(), "wake-unrouted");
     h.sleeping(id, &[]).await;
     let ip = h.wake(id).await.unwrap();
-    h.planes.routing.write().await.remove(id);
+    h.unroute(id).await;
     assert_eq!(h.wake(id).await.unwrap(), ip);
     assert_eq!(h.starts(), 1);
     h.assert_up(id).await;
 
-    h.planes.routing.write().await.remove(id);
+    h.unroute(id).await;
     let silent = {
         let plat = h.plat().await;
         let alloc = plat.store.get_vm_allocation(id).unwrap().unwrap();
@@ -310,7 +301,7 @@ async fn no_vm_is_woken_while_the_server_stops() {
 /// A delete, as the control plane does it: the row, the hosts, then the teardown.
 async fn delete(h: &Host, id: &str) -> JoinHandle<Result<()>> {
     h.plat().await.store.delete_project(id).unwrap();
-    h.planes.routing.write().await.remove(id);
+    h.unroute(id).await;
     h.planes.domains.write().await.remove(id);
     let teardown = tokio::spawn(h.teardown(id));
     tokio::time::sleep(SOON).await;
@@ -330,7 +321,7 @@ async fn a_delete_during_a_wake_leaves_no_route() {
             h.unallocate(id).await;
         } else {
             h.wake(id).await.unwrap();
-            h.planes.routing.write().await.remove(id);
+            h.unroute(id).await;
         }
         let woken = tokio::spawn(h.wake(id));
         until("held", async || guest.was_asked(held)).await;
@@ -363,7 +354,7 @@ async fn a_busy_vm_without_a_route_is_not_restarted() {
     let (h, id) = (Host::new(), "wake-busy");
     let (guest, _disk) = h.sleeping(id, &["/_jkbase/health"]).await;
     let ip = h.wake(id).await.unwrap();
-    h.planes.routing.write().await.remove(id);
+    h.unroute(id).await;
     let (woken, ()) = tokio::join!(h.wake(id), async {
         until("probed", async || guest.was_asked("/_jkbase/health")).await;
         tokio::time::sleep(Duration::from_millis(2500)).await;

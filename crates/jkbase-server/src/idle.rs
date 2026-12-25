@@ -1,14 +1,27 @@
 //! Idle hibernation: the loop that hibernates a project once neither HTTP activity, a live
 //! managed-DB relay, an established L4 flow nor a mail session has touched it for the idle timeout.
 
-use crate::hibernate::hibernate_if_free;
+use crate::hibernate::{Why, hibernate_if_free};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
+use crate::sleeps::ready_to_sleep;
+use crate::vm_identity::split_vm_id;
 use jkbase_proxy::ActivityTracker;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::info;
+
+/// An idle clock for each VM that runs, from now unless it has one, and none for any other. A stamp
+/// from before a VM stopped would put it to sleep right after its next boot, before anyone uses it.
+fn set_clocks(tracker: &mut HashMap<String, Instant>, running: HashSet<String>) {
+    tracker.retain(|id, _| running.contains(id));
+    let now = Instant::now();
+    for id in running {
+        tracker.entry(id).or_insert(now);
+    }
+}
 
 pub(crate) async fn idle_detection_loop(
     platform: Arc<Mutex<PlatformState>>,
@@ -33,7 +46,7 @@ pub(crate) async fn idle_detection_loop(
         // hibernation candidate and never scale to zero. Seeding `now` gives it an
         // idle clock that ages out after `idle_timeout` of no further activity.
         {
-            let running: Vec<String> = {
+            let running: HashSet<String> = {
                 let plat = platform.lock().await;
                 plat.vm_states
                     .iter()
@@ -41,11 +54,7 @@ pub(crate) async fn idle_detection_loop(
                     .map(|(id, _)| id.clone())
                     .collect()
             };
-            let mut tracker = activity.write().await;
-            let now = Instant::now();
-            for id in running {
-                tracker.entry(id).or_insert(now);
-            }
+            set_clocks(&mut *activity.write().await, running);
         }
 
         let candidates: Vec<String> = {
@@ -62,14 +71,27 @@ pub(crate) async fn idle_detection_loop(
             let should_hibernate = {
                 let plat = platform.lock().await;
                 plat.vm_states.get(&project_id) == Some(&VmLifecycle::Running)
+                    // Its VMs may not answer yet. Next time.
+                    && !plat.deploying.contains(split_vm_id(&project_id).0)
             }
             // Nor while something live but silent holds it.
             && !held(&project_id);
 
             if should_hibernate {
+                // While it still runs and serves, so nobody waits for this.
+                if !ready_to_sleep(&platform, &project_id).await {
+                    // Not again right away, on a disk that has enough to do.
+                    activity.write().await.remove(&project_id);
+                    continue;
+                }
+                // That may have taken a while, as may the VMs before this one.
+                let used = activity.read().await.get(&project_id).copied();
+                if used.is_some_and(|at| at.elapsed() <= idle_timeout) {
+                    continue;
+                }
                 info!(project = %project_id, "idle timeout, hibernating");
-                let free =
-                    hibernate_if_free(&project_id, &platform, &routing, &shipper, &held).await;
+                let why = Why::Idle { held: &held };
+                let free = hibernate_if_free(&project_id, &platform, &routing, &shipper, why).await;
                 if !free {
                     // Its idle clock stands: a candidate again next time.
                     continue;
@@ -79,5 +101,24 @@ pub(crate) async fn idle_detection_loop(
                 tracker.remove(&project_id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vm_that_slept_starts_with_a_new_idle_clock() {
+        let long_ago = Instant::now() - Duration::from_secs(3600);
+        let mut tracker: HashMap<_, _> = ["asleep", "runs"]
+            .map(|id| (id.to_string(), long_ago))
+            .into();
+        set_clocks(&mut tracker, HashSet::from(["runs".into(), "new".into()]));
+        assert_eq!(tracker["runs"], long_ago, "still idle since then");
+        assert!(!tracker.contains_key("asleep"));
+        assert!(tracker["new"] > long_ago);
+        set_clocks(&mut tracker, HashSet::from(["asleep".into()]));
+        assert!(tracker["asleep"] > long_ago);
     }
 }

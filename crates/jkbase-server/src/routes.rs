@@ -1,102 +1,98 @@
 //! The proxy's two tables: host → VM address ([`RoutingTable`]) and host → project ([`DomainMap`]).
-//! The control API changes them too, for one host at a time, after it has changed the host's row. So
-//! whoever writes here holds both tables, the routing table first, and reads the rows under them: a row
-//! removed later is then also taken out of the tables later.
+//!
+//! A route is a promise that everything arriving for a host reaches the project that owns it. So all
+//! that is written here is written under the platform lock, by the holder of the VM's lock, for the VM
+//! committed right now, and only for the hosts that the domain registry gives its project. Beside them
+//! the VM has a key of its own ([`vm_key`]), there while it is up and routed: by its address its routes
+//! are found again, whatever became of the hosts' rows.
+//!
+//! The control API changes the tables too, for one host at a time, after it has changed the host's row.
+//! So whoever writes here reads the rows with the routing table held: a row removed later is then also
+//! taken out of the tables later. Order: the routing table, then the domain map.
 
 use crate::boot::Planes;
-use crate::platform::PlatformState;
+use crate::platform::{PlatformState, VmLifecycle};
 use crate::wake_commit::still_this_incarnation;
-use anyhow::Result;
-use jkbase_control::store::{DomainStatus, Store};
+use anyhow::{Result, ensure};
+use jkbase_common::routing::{drop_vm_routes, vm_key};
 use jkbase_proxy::{DomainMap, DomainTarget, RoutingTable};
 use std::collections::HashMap;
 
-/// Whether the key `id` is `id`'s own. A project that gave up its primary host doesn't have it any
-/// more, and another one may.
-pub(crate) fn owns_key(map: &HashMap<String, DomainTarget>, id: &str) -> bool {
-    map.get(id).is_none_or(|t| t.project_id == id)
+/// Where project `id`'s app VM is, if it is up and routed.
+pub(crate) async fn route_of(routing: &RoutingTable, id: &str) -> Option<String> {
+    routing.read().await.get(&vm_key(id)).cloned()
 }
 
-/// Where the key `id` leads, if it is `id`'s own.
-pub(crate) async fn route_of(
-    routing: &RoutingTable,
-    domain_map: &DomainMap,
-    id: &str,
-) -> Option<String> {
-    let table = routing.read().await;
-    let own = owns_key(&*domain_map.read().await, id);
-    table.get(id).filter(|_| own).cloned()
-}
-
-/// Point all of project `id`'s Active hosts at its VM, and make sure that they resolve to it. Refused if
-/// the project isn't the incarnation `generation` any more: the address will be somebody else's.
-pub(crate) async fn register_active_routes(
-    store: &Store,
+/// Point all of project `id`'s Active hosts at its VM, and make sure that they resolve to it. Refused
+/// if the project isn't the incarnation `generation` any more, as the address will be somebody else's,
+/// or if the VM isn't its running one: a self-fence doesn't wait for the VM's lock.
+pub(crate) async fn register_routes(
+    plat: &PlatformState,
     routing: &RoutingTable,
     domain_map: &DomainMap,
     id: &str,
     generation: Option<&str>,
     ip: &str,
 ) -> Result<()> {
-    // Listed before the tables are held, as that reads every row. A host that is added meanwhile gets
-    // its route at its first request, one that is removed is noticed below.
-    let listed = store
-        .list_active_domains_for_project(id)
-        .unwrap_or_default();
     let mut table = routing.write().await;
     let mut map = domain_map.write().await;
-    anyhow::ensure!(
-        still_this_incarnation(store, id, generation),
-        "project {id} was deleted or replaced meanwhile"
-    );
-    // The primary label always routes, even if its DomainRecord predates the registry.
-    if owns_key(&map, id) {
-        table.insert(id.to_string(), ip.to_string());
-        map.entry(id.to_string()).or_insert_with(|| DomainTarget {
-            project_id: id.to_string(),
-            site: None,
-            acme_delegation: None,
-        });
-    }
-    for host in listed.iter().map(|d| &d.host) {
-        if let Ok(Some(d)) = store.get_domain(host)
-            && d.project_id == id
-            && d.status == DomainStatus::Active
-        {
-            table.insert(host.clone(), ip.to_string());
-            map.insert(host.clone(), d.target());
-        }
-    }
+    map.extend(route_hosts(plat, &mut table, id, generation, ip)?);
     Ok(())
 }
 
-/// The address of `id`'s VM, by which its routes are found whatever became of their rows.
-fn address_of(store: &Store, id: &str) -> Option<String> {
-    Some(store.get_vm_allocation(id).ok()??.ip)
+/// [`register_routes`] for the locked `table`. Returns the hosts, for the domain map.
+pub(crate) fn route_hosts(
+    plat: &PlatformState,
+    table: &mut HashMap<String, String>,
+    id: &str,
+    generation: Option<&str>,
+    ip: &str,
+) -> Result<Vec<(String, DomainTarget)>> {
+    let store = &plat.store;
+    ensure!(
+        still_this_incarnation(store, id, generation),
+        "project {id} was deleted or replaced meanwhile"
+    );
+    ensure!(
+        plat.vm_incarnations.current(id).is_some()
+            && plat.vms.contains_key(id)
+            && plat.vm_states.get(id) == Some(&VmLifecycle::Running),
+        "the VM of {id} was stopped before it was routed"
+    );
+    let mut hosts = vec![];
+    // The primary label always routes, even if its DomainRecord predates the registry, but for one
+    // that the project gave up and another has now.
+    if store.get_domain(id)?.is_none_or(|d| d.project_id == id) {
+        let primary = DomainTarget {
+            project_id: id.to_string(),
+            site: None,
+            acme_delegation: None,
+        };
+        hosts.push((id.to_string(), primary));
+    }
+    let active = store.list_active_domains_for_project(id)?;
+    hosts.extend(active.into_iter().map(|d| (d.host.clone(), d.target())));
+    // First whatever it had: a host may have moved on.
+    drop_vm_routes(table, id);
+    for host in hosts.iter().map(|(h, _)| h.clone()).chain([vm_key(id)]) {
+        table.insert(host, ip.to_string());
+    }
+    Ok(hosts)
 }
 
-/// Take a project's fast-path routes away: its next request goes through a wake. The domain map stays,
-/// so that its hosts still resolve. By the address, as the key `id` may be another project's
-/// ([`owns_key`]).
-pub(crate) async fn drop_routes(plat: &PlatformState, routing: &RoutingTable, id: &str) {
-    let ip = address_of(&plat.store, id);
-    let mut table = routing.write().await;
-    match ip {
-        Some(ip) => table.retain(|_, to| *to != ip),
-        None => drop(table.remove(id)),
-    }
+/// Take the routes to project `id`'s VM away: its next request goes through a wake. The domain map
+/// stays, so that its hosts still resolve.
+pub(crate) async fn drop_routes(routing: &RoutingTable, id: &str) {
+    drop_vm_routes(&mut *routing.write().await, id);
 }
 
 /// Take a deleted project out of both tables. By what they say, as its rows are gone by now. The caller
 /// holds the VM's lock and hasn't freed its address yet, which the next VM gets.
 pub(crate) async fn forget_project(planes: &Planes, id: &str) {
-    let store = planes.platform.lock().await.store.clone();
-    let ip = address_of(&store, id);
+    let _plat = planes.platform.lock().await;
     let mut table = planes.routing.write().await;
     let mut map = planes.domains.write().await;
-    if owns_key(&map, id) {
-        table.remove(id);
-    }
+    drop_vm_routes(&mut table, id);
     map.retain(|host, target| {
         let gone = target.project_id == id;
         if gone {
@@ -104,7 +100,6 @@ pub(crate) async fn forget_project(planes: &Planes, id: &str) {
         }
         !gone
     });
-    table.retain(|_, to| Some(&*to) != ip.as_ref());
 }
 
 #[cfg(test)]

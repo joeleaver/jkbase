@@ -264,3 +264,38 @@ fn only_a_frozen_device_that_fails_holds_nothing() {
     assert!(p.holds(&frozen, &err("a table waits")));
     assert!(p.holds(&live, &on("snapshot-origin")) && p.holds(&live, &on("error")));
 }
+
+/// A VM that gets up on loop B: its copy's reader gets nothing more, nor does its copier have a say, and
+/// what is left goes with the sweep, though that reader still has the frozen device open.
+#[test]
+#[ignore = "on-box: needs root, loops and device-mapper"]
+fn a_view_is_gone_before_its_vm_runs_on() {
+    let mut lab = Lab::new("up");
+    lab.vm = None;
+    let until = Instant::now() + CLOSE_WAIT;
+    while !Loops::new().bound_to(&lab.img).unwrap().is_empty() {
+        assert!(Instant::now() < until, "loop A stays");
+        std::thread::sleep(POLL);
+    }
+    let disks = LocalLoop::open_with(&lab.dir, lab.place.clone()).unwrap();
+    let copies = disks.copies().unwrap().clone();
+    let _copier = copies.prepare(&lab.id).unwrap();
+    let d = copies.build(&lab.id).unwrap().upgrade().unwrap();
+    d.freeze_asleep().unwrap();
+    let reader = d.open_frozen().unwrap();
+    copies.on_loop(&lab.id, true);
+    assert!(copies.left().unwrap().is_empty(), "its copier is at work");
+
+    copies
+        .void_for_run(&lab.id)
+        .unwrap()
+        .end_view(CLOSE_WAIT)
+        .unwrap();
+    assert!(d.open_frozen().is_err() && d.still_exact().is_err());
+    let area = lab.place.area(&lab.id);
+    assert!(!area.exists(), "the area is still there");
+    assert_eq!(copies.left().unwrap(), [lab.id.clone()]);
+    drop((reader, d));
+    copies.end(&lab.id).unwrap();
+    all_gone(&lab, "after the VM got up");
+}

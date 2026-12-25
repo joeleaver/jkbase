@@ -20,6 +20,23 @@ impl CopyDevices {
         self.drop_frozen_by(Instant::now() + DROP_WAIT)
     }
 
+    /// Void the frozen view and drop it, for a VM that is to write past it: `Ok` only once nobody can
+    /// read it any more. Reads in flight are waited for, `wait` at most. That somebody still has the
+    /// device open is no error.
+    pub fn end_view(&self, wait: Duration) -> Result<()> {
+        let until = Instant::now() + wait;
+        loop {
+            let dropped = self.drop_frozen_by(Instant::now());
+            if self.snapshot().is_none() {
+                return Ok(());
+            }
+            if Instant::now() >= until {
+                return dropped.and_then(|()| err("the frozen view is still there"));
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
     fn drop_frozen_by(&self, until: Instant) -> Result<()> {
         self.void("the frozen view was dropped");
         if let Some(why) = &self.stray {

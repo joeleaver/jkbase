@@ -14,12 +14,11 @@ pub(crate) mod records;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use jkbase_orch::pause::{self, Drive, Outcome, Resumed};
-use jkbase_orch::vm::FcProcess;
-use jkbase_substrate::disk_copy::{Copies, CopyDevices, Doubt, has_open};
-use std::path::{Path, PathBuf};
+use jkbase_substrate::disk_copy::{CopyDevices, Doubt};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Where the records say that the VM's disk is: the disk's holder and the handoff record.
 pub(crate) trait Records {
@@ -185,16 +184,16 @@ pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
     }
 }
 
-/// Held for reading by every move, its push before the pause included: that one leaves a mark if it is
+/// Held for reading by every move, a sleep's too, its push before the pause included: that one leaves a mark if it is
 /// cut off, and then the app has no copies until it boots anew.
 static MOVING: RwLock<()> = RwLock::new(());
 /// This server is about to exit. Ends the pushes that are outside a pause.
-static LEAVING: AtomicBool = AtomicBool::new(false);
+pub(crate) static LEAVING: AtomicBool = AtomicBool::new(false);
 /// For a push to get to its next step, or a pause to its end.
 const LEAVE_WAIT: Duration = Duration::from_secs(3);
 
 /// A planned restart waits for a move in progress, and lets none begin.
-fn may_move() -> Result<RwLockReadGuard<'static, ()>> {
+pub(crate) fn may_move() -> Result<RwLockReadGuard<'static, ()>> {
     let going = MOVING.read().unwrap_or_else(|e| e.into_inner());
     if LEAVING.load(Ordering::SeqCst) {
         bail!("the server is going down");
@@ -210,49 +209,6 @@ pub(crate) async fn no_more_pauses() {
         drop(MOVING.write().unwrap_or_else(|e| e.into_inner()));
     });
     let _ = tokio::time::timeout(LEAVE_WAIT, last).await;
-}
-
-/// A VM going to sleep, whose disk may be in a copy.
-pub(crate) struct Sleeper {
-    copies: Copies,
-    id: String,
-    fc: FcProcess,
-    doubt: Doubt,
-}
-
-impl Sleeper {
-    pub(crate) fn new(copies: &Copies, id: &str, fc: FcProcess) -> Self {
-        Self {
-            copies: copies.clone(),
-            id: id.to_string(),
-            fc,
-            doubt: doubt(fc.pid, fc.starttime),
-        }
-    }
-
-    /// In the hibernation's pause: if the VM is on a copy's live device, push that down and name loop B
-    /// for it to go to. A memory snapshot thus always names a loop, and the copy reads on. An error
-    /// means: no memory snapshot.
-    pub(crate) async fn leave_live(&self) -> Result<Option<PathBuf>> {
-        let Some(d) = self.copies.devices(&self.id) else {
-            return Ok(None);
-        };
-        let (copies, id, pid) = (self.copies.clone(), self.id.clone(), self.fc.pid);
-        let doubt = self.doubt.clone();
-        tokio::task::spawn_blocking(move || {
-            if !has_open(pid, d.node())? {
-                return Ok(None);
-            }
-            let begun = Instant::now();
-            d.asleep(&doubt)?.ready()?;
-            copies.on_loop(&id, true);
-            // The VM is paused: this adds to how long its sleep takes.
-            let ms = begun.elapsed().as_millis();
-            tracing::info!(project = %id, ms, "going to sleep off a copy's live device");
-            Ok(Some(d.loop_dev().to_path_buf()))
-        })
-        .await?
-    }
 }
 
 #[cfg(test)]

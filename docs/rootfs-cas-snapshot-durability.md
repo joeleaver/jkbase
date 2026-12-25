@@ -70,15 +70,19 @@ files, so a tenant can't engineer hostile RAM to force the expensive restore→t
 on every wake), then cold-boot **reusing the already-held disk fence** (do not re-`fence_data_disk`
 → RWO self-deadlock). Net: a base-image/agent mismatch can never brick; worst case is one cold boot.
 
-### 4. Never leak `Waking` (RAII) + no hot-loop
-`Waking` is committed/reset via a **RAII `WakingGuard`** that wraps the *entire* post-`Waking` body.
-On drop, if the wake didn't commit to `Running`, it removes the entry — so a client **disconnect /
-cancellation** mid-boot (the most common trigger) and every early `?` exit (`get_vm_allocation`,
-`setup_tap`, `fence_data_disk`, the boot block) all reset cleanly. The reset is ordered **after** the
-awaited disk-fence release so the retry doesn't hit a transient `LeaseHeld`/`RwoUnsafe`. A short
-per-project **negative-cache** after a failed wake fast-fails (Retry-After) instead of letting
-hostile traffic spin unbounded full-boot attempts. `wait_for_route` waiters bail early when the
-driver leaves `Waking` without a route, instead of hanging the full 30s.
+### 4. Never leave a half-done boot (one lock per VM) + no hot-loop
+A wake's boot is a **task of its own** that holds the VM's lock (`vm_lock`) from its first look at the
+VM to its last write, so a client **disconnect / cancellation** mid-boot (once the most common trigger)
+no longer cuts it off: it ends with a VM that is up and routed, or with everything it set up released.
+The lock goes last, **after** the awaited disk-fence release, so the retry doesn't hit a transient
+`LeaseHeld`/`RwoUnsafe`; what a panic left is cleared by whoever gets the lock next. `Waking` only tells
+a shutdown that the VM is at work. A short per-project **negative-cache** after a failed wake fast-fails
+(Retry-After) instead of letting hostile traffic spin unbounded full-boot attempts. Visitors behind a
+boot queue for the lock, at most 30s, look again when they have it, and are throttled if it failed.
+
+A VM that is `Running` without a route is put right by the next visit that gets its lock: routed if it
+is the project's committed VM and its agent answers, else stopped and booted afresh. Routes are only
+ever written under the platform lock (`routes`), for the current VM of a project that still exists.
 
 ### 5. GC, fail-closed, before anything can boot
 At startup, **before** any boot-capable loop is spawned and before the listener binds:

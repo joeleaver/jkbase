@@ -11,11 +11,12 @@ mod handover;
 mod lab;
 
 use super::real_vm::sh;
-use crate::hibernate::{hibernate_project, regardless};
+use crate::hibernate::{Why, hibernate_project};
 use crate::platform::VmLifecycle;
 use crate::self_fence::self_fence_project;
 use crate::teardown::force_stop_and_cleanup;
 use crate::vm_retire::take_running;
+use jkbase_substrate::disk_copy::has_open;
 use lab::{LOST, Lab, PHASES, Phase};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -31,11 +32,15 @@ fn timed(op: impl FnOnce()) -> u128 {
     begun.elapsed().as_millis()
 }
 
-fn hibernate(lab: &Lab) {
+fn sleep(lab: &Lab, why: Why<'_>) {
     let lock = lab.lock();
     let p = &lab.planes;
-    let done = hibernate_project(&lock, &p.platform, &p.routing, &p.shipper, regardless);
+    let done = hibernate_project(&lock, &p.platform, &p.routing, &p.shipper, why);
     lab.rt.block_on(done);
+}
+
+fn hibernate(lab: &Lab) {
+    sleep(lab, Why::MustStop);
     assert_eq!(lab.state(), Some(VmLifecycle::Hibernated));
 }
 
@@ -115,6 +120,46 @@ fn a_hibernation_and_its_wake() {
         lab.finish();
         lab.assert_up(&boot, heard);
     }
+}
+
+/// Wanted again when it is on the copier's loop already: the same VM runs on there, and the copy, which
+/// misses what it writes from now on, is refused.
+#[test]
+#[ignore = "on-box: needs KVM + root + a static busybox + a netns"]
+fn a_sleep_called_off_after_its_switch() {
+    let Some(lab) = Lab::new("off") else { return };
+    let copy = lab.copy_at(Phase::Moved);
+    let (boot, heard) = (lab.get("boot"), lab.confirmed());
+    let (loop_b, pid) = (lab.recorded(), lab.fc().unwrap().pid);
+    let called_off = std::thread::scope(|s| {
+        let caller = s.spawn(|| {
+            let until = Instant::now() + Duration::from_secs(30);
+            while !has_open(pid, &loop_b).unwrap_or(false) {
+                if Instant::now() > until {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            lab.plat(|p| p.sleeps.call_off(&lab.id));
+            true
+        });
+        sleep(&lab, Why::Idle { held: &|_| false });
+        caller.join().unwrap()
+    });
+    assert!(called_off, "it never switched");
+    assert_eq!(
+        lab.state(),
+        Some(VmLifecycle::Running),
+        "called off too late"
+    );
+    assert!(!lab.on_live());
+    let d = lab.copies().devices(&lab.id).unwrap();
+    assert!(d.open_frozen().is_err() && d.still_exact().is_err());
+    drop(d);
+    assert!(lab.assert_up(&boot, heard), "a cold boot");
+    drop(copy);
+    lab.finish();
+    lab.assert_up(&boot, heard);
 }
 
 /// The app wakes from its memory while a copy that began in its sleep is at work.

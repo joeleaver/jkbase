@@ -96,13 +96,15 @@ impl CopyDevices {
 }
 
 impl CopyDevices {
-    /// App running on the live device and about to be hibernated: the move on to loop B, on which the
-    /// VM never runs again. So nothing is written past the frozen view, and its reader reads on.
+    /// VM paused on the live device and falling asleep: the move on to loop B. Nothing is written there
+    /// unless it gets up again, so the frozen view's reader reads on. If it does get up, the view goes
+    /// first ([`end_view`](Self::end_view)).
     pub fn asleep<'a>(&'a self, doubt: &'a Doubt) -> Result<Back<'a>> {
         self.check_live()?;
         let live = File::open(&self.node)?;
         doubt.push_ahead(&live)?;
-        empty(&self.b.held, EMPTY_WAIT)?;
+        empty(&self.b.held, doubt.at_most(EMPTY_WAIT))?;
+        doubt.go_on()?;
         Ok(Back {
             d: self,
             doubt,

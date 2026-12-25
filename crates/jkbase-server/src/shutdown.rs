@@ -2,11 +2,11 @@
 //! VMs running for the successor to re-adopt; a real shutdown hibernates every running VM it can
 //! within systemd's stop timeout and leaves the rest running for re-adoption.
 
-use crate::hibernate::{hibernate_project, regardless};
+use crate::hibernate::{Why, hibernate_project};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
-use crate::vm_ops::vm_locks;
-use crate::{build_reaper, l4_runtime};
+use crate::vm_lock::lock_vm;
+use crate::{build_reaper, l4_runtime, sleeps};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,6 +84,9 @@ pub(crate) async fn shutdown_signal(
     // jkbase-runtime cgroup, untouched by KillMode=mixed. A real shutdown (no fresh flag) falls
     // through and drains/hibernates as before.
     let data_dir = { platform.lock().await.data_dir.clone() };
+    // Who is falling asleep gets up first: up, a VM survives the restart, or gets its turn in the
+    // pass below. Its half-made snapshot is worth nothing to the next process.
+    sleeps::end_all(&platform).await;
     if upgrade_in_progress(&data_dir) {
         let n = platform.lock().await.vms.len();
         info!(
@@ -175,6 +178,8 @@ pub(crate) async fn shutdown_signal(
         unsettled = outcome.unsettled,
         "shutdown hibernation out of time or a VM busy; leaving the rest running for re-adoption"
     );
+    // One of those may be on its way off a copy's live device: not left paused in the middle of it.
+    crate::disk_moves::no_more_pauses().await;
     std::process::exit(0);
 }
 
@@ -212,13 +217,13 @@ async fn hibernation_pass(
                 // The wait ends with the launch window: a hibernation begun later may not settle.
                 let window = sigterm_at + SHUTDOWN_LAUNCH_WINDOW;
                 let left = window.saturating_duration_since(tokio::time::Instant::now());
-                let locks = vm_locks(&platform).await;
-                let Some(vm) = locks.lock(&id, SHUTDOWN_LOCK_WAIT.min(left)).await else {
+                let wait = SHUTDOWN_LOCK_WAIT.min(left);
+                let Some(vm) = lock_vm(&platform, &id, wait).await else {
                     tracing::warn!(project = %id, "busy at shutdown, not hibernated");
                     return false;
                 };
                 info!(project = %id, "hibernating for shutdown");
-                hibernate_project(&vm, &platform, &routing, &shipper, regardless).await;
+                hibernate_project(&vm, &platform, &routing, &shipper, Why::MustStop).await;
                 true
             }
         },

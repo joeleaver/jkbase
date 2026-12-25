@@ -9,8 +9,8 @@ use crate::platform::{PlatformState, VmLifecycle, unix_now};
 use crate::routes::forget_project;
 use crate::tap::teardown_tap;
 use crate::vm_identity::{VmRole, vm_id};
-use crate::vm_lock::VmGuard;
-use crate::vm_ops::{TEARDOWN_WAIT, vm_locks};
+use crate::vm_lock::{VmGuard, lock_vm};
+use crate::vm_ops::TEARDOWN_WAIT;
 use crate::vm_retire::{release_hold, take_handle};
 use crate::vm_runtime::reap_firecracker;
 use anyhow::Result;
@@ -248,8 +248,7 @@ async fn teardown_db_vm_sibling(
     platform: &Arc<Mutex<PlatformState>>,
 ) -> Result<()> {
     let db_id = vm_id(project_id, VmRole::Db);
-    let locks = vm_locks(platform).await;
-    let Some(db) = locks.lock(&db_id, TEARDOWN_WAIT).await else {
+    let Some(db) = lock_vm(platform, &db_id, TEARDOWN_WAIT).await else {
         anyhow::bail!("{db_id} is busy; nothing torn down");
     };
     let errors = reap_vm(&db, platform).await?;

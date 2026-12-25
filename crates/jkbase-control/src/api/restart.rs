@@ -34,7 +34,7 @@ pub enum RestartRefused {
     NotFound,
     /// Never deployed: nothing to restart.
     NoDeployment,
-    /// Its monthly bandwidth cap is exhausted; a restart would hand it unmetered egress.
+    /// It is over its monthly bandwidth cap ([`Store::bandwidth_block`]'s words).
     BandwidthBlocked(String),
     /// The live deployment's on-disk artifacts are gone (corrupt/half-pruned state).
     ArtifactsMissing(u64),
@@ -135,19 +135,12 @@ async fn restart_as_owner(
         RestartRefused::NoDeployment
     })?;
 
-    // A project whose monthly bandwidth cap is exhausted is hibernated and its wake
-    // is blocked (see the metering loop + `wake_project`'s `bandwidth_blocked` gate).
-    // Restart drives the deploy callback DIRECTLY, bypassing that wake gate — so gate
-    // here too, else a restart boots the blocked VMs back into service until the
-    // next metering tick puts them to sleep again. Fail closed (402).
-    if let Ok(Some(status)) = state.store.get_quota_status(id)
-        && status.bandwidth_blocked
-    {
-        return Err(RestartRefused::BandwidthBlocked(
-            status
-                .blocked_reason
-                .unwrap_or_else(|| "monthly bandwidth cap exceeded".to_string()),
-        ));
+    // Restart drives the deploy callback directly, not through the wake gate, so it is
+    // gated here. Fail closed.
+    match state.store.bandwidth_block(id, auth::timestamp()) {
+        Ok(None) => {}
+        Ok(Some(why)) => return Err(RestartRefused::BandwidthBlocked(why)),
+        Err(e) => return Err(RestartRefused::Store(e.to_string())),
     }
 
     // Defence in depth: the live deployment's on-disk artifacts must still exist

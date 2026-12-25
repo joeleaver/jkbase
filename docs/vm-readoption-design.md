@@ -107,7 +107,7 @@ For a verified survivor:
    own `lease.acquire` hits `LeaseHeld` against the lease this very process just took (flock conflicts
    across fds within one process — there's a repo test for it) and the project bricks.
 4. Only after the lease is held + `adopt_writer` succeeded: insert `vms` (adopted), `vm_states=Running`,
-   `vm_rootfs_hashes`, `disk_tokens`; `register_active_routes`. Make the commit-time `set_writer_pid`
+   `vm_rootfs_hashes`, `disk_tokens`; `register_routes`. Make the commit-time `set_writer_pid`
    on the *normal* boot paths **fatal** (drop the `let _ =` at main.rs:2534/3199) so the holder is
    always FC-accurate before any handoff is written.
 
@@ -146,6 +146,10 @@ correctly falls back to hibernate instead of silently leaking running tenants on
 `stop`. `deploy-server.sh` `trap`s to remove the flag on its own failure; the new server clears it once
 adoption completes. **§6 ordering still removes `handoff.json` first on hibernate**, so even a SIGKILL
 mid-drain can't resurrect a paused VM.
+
+An idle VM's sleep can be called off until its snapshot is on the disk (`sleeps.rs`): the VM resumes and
+its record is written again. Both kinds of restart start with that, so an upgrade doesn't lose the VMs
+that were falling asleep.
 
 ### 9. Agent protocol skew
 § keeps survivors on the **old** agent; the new server keeps talking to them over unversioned :80

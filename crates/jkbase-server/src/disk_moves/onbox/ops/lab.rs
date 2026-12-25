@@ -11,7 +11,7 @@ use crate::vm_lock::VmGuard;
 use crate::{handoff, rootfs_cas};
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::Store;
-use jkbase_substrate::disk_copy::AtWork;
+use jkbase_substrate::disk_copy::{AtWork, Copies, has_open};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Weak};

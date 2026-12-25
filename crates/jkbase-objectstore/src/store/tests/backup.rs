@@ -21,7 +21,7 @@ pub(super) fn sent_for(seg: &SegRef) -> SentSegment {
 
 /// The MD5 of what a sender reads of `seg`.
 pub(super) async fn md5(s: &ObjectStore, seg: &SegRef) -> [u8; 16] {
-    s.local_md5(seg).await.unwrap()
+    s.local_md5(seg, &ReadLimit::none()).await.unwrap()
 }
 
 /// Upload every segment of `job` not yet uploaded, reading it as the sender would.

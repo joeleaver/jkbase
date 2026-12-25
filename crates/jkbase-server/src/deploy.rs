@@ -13,7 +13,7 @@ use crate::project_facts::{
     deployment_db_rules_enabled, deployment_has_database, deployment_has_volumes,
     deployment_is_dedicated,
 };
-use crate::routes::register_active_routes;
+use crate::routes::register_routes;
 use crate::tap::setup_tap;
 use crate::vm_lock::VmGuard;
 use crate::vm_retire::{release_hold, take_handle};
@@ -473,7 +473,6 @@ pub(crate) async fn handle_deploy(
         .ok()
         .flatten()
         .and_then(|p| p.current_version);
-    let store = plat.store.clone();
     drop(plat);
 
     // Persist the re-adoption record so a future jkbase-server upgrade re-adopts this VM (no
@@ -492,9 +491,9 @@ pub(crate) async fn handle_deploy(
 
     wait_for_agent(&alloc.ip).await?;
 
-    // Refused: its teardown is queued for the lock, and ends the VM.
-    register_active_routes(
-        &store,
+    // Refused: its teardown is queued for the lock, and ends the VM, or a fence has killed it.
+    register_routes(
+        &*platform.lock().await,
         &planes.routing,
         &planes.domains,
         project_id,

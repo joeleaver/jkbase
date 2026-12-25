@@ -67,7 +67,7 @@ impl S3Client {
         let mut number = 1u32;
         while offset < size {
             let len = self.part_size.min(size - offset);
-            let d = digest_file(path, offset, len).await?;
+            let d = digest_file(path, offset, len, &self.limit).await?;
             let resp = self
                 .send(Req {
                     method: Method::PUT,

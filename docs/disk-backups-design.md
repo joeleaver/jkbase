@@ -131,8 +131,10 @@ Fencing stays as it is: `adopt_writer` still demands that Firecracker has exactl
 
 ### Apps that go to sleep or are asleep
 
-- **Hibernating during a copy:** in hibernation's own pause, push the origin down, `PATCH` to loop B, then take the memory snapshot and kill. So a memory snapshot always names a loop's path, as today, and the copy reads on. If that fails, no memory snapshot is
-  kept and the next wake is a cold boot.
+- **Hibernating during a copy:** in hibernation's own pause, push the origin down, `PATCH` to loop B, then take the memory snapshot and kill. So a memory snapshot always names a loop's path, as today, and the copy reads on.
+- **A hibernation that is called off or fails** lets the same VM run on. Before the `PATCH` it is still on the live device, and the copy goes on. After it, answered or not, the VM may write past the
+  snapshot from its first write on: **so the copy is void and the frozen view gone before the VM is resumed**, and if the view can't be dropped within 10 s the VM is killed and boots anew. It then runs on loop B, as after the way back.
+  Writing its last pages down may take 30 s of the pause; then it runs on and sleeps later. One whose guest is owed a write error can't change devices: it is synced, which tells the guest, and stopped.
 - **Waking during a copy:** attach returns the live dm device, and a wake already repoints `data` before it resumes. It takes over the copier's lease, and the empty-cache rule applies to that `PATCH` too. Tested with the copier still reading, 4 of 4 copies exact.
 - **Add a sync before hibernating**, for at most 3 s: hibernation doesn't flush the guest, so the disk of a sleeping app is as after a power cut. Everything the app had confirmed with `fsync` is there, but newer writes are only in its memory snapshot.
 - Copying only sleeping apps isn't enough. A busy app may never sleep, and it has the most to lose.

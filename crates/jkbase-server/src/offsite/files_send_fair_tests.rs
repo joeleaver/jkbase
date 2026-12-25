@@ -532,3 +532,23 @@ async fn a_cut_pass_that_sent_a_segment_goes_on_in_its_round() {
     r.assert_settled().await;
     assert_eq!(r.versions(), 4, "no segment twice");
 }
+
+/// A round names the projects whose files had their turn: not one it ended before, nor one that
+/// only had what its owner's others left of a turn, nor one whose key is pending.
+#[tokio::test]
+async fn a_round_tells_whose_files_had_their_turn() {
+    let mut r = rig().await;
+    waiting(&r, "a1", HOSTILE, 3).await;
+    waiting(&r, "a2", HOSTILE, 3).await;
+    r.confirm_key();
+    r.put("k", b"mine", StorageClass::Standard).await;
+    let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<HashSet<_>>();
+    let limits = one_turn_a_round(4);
+    assert_eq!(r.round_with(limits).await.served, ids(&["a1"]));
+    assert_eq!(r.round_with(limits).await.served, ids(&[PROJECT]));
+    assert!(r.round_with(limits).await.served.contains("a2"));
+    waiting(&r, "b", "another", 1).await;
+    let all = r.round().await;
+    assert!(all.keys_pending);
+    assert_eq!(all.served, ids(&["a1", "a2", PROJECT]));
+}

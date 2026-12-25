@@ -6,6 +6,7 @@ use crate::l4_ports::{
     L4_PORT_RANGE, l4_bind_probe, l4_port_candidates, next_agent_udp_port, validate_l4_port_range,
 };
 use crate::routes::drop_routes;
+use crate::sleeps::Sleeps;
 use crate::tap::slot_identity;
 use crate::vm_lock::VmLocks;
 use anyhow::{Context, Result};
@@ -84,14 +85,15 @@ pub(crate) async fn settle_failed_deploy(
     {
         return;
     }
-    drop_routes(&plat, routing, id).await;
+    drop_routes(routing, id).await;
     plat.vm_states
         .insert(id.to_string(), VmLifecycle::Hibernated);
     tracing::warn!(project = %id, "no VM after a failed deploy; the next request boots it");
 }
 
 /// The projects a [`crate::deploy::handle_deploy`] is at work on. The app's VM lock says so of the app
-/// alone: the bandwidth cap leaves the project's other VMs alone too until the deploy is done.
+/// alone: the bandwidth cap and the idle loop leave the project's other VMs alone too until the deploy
+/// is done.
 #[derive(Clone, Default)]
 pub(crate) struct Deploying(Arc<std::sync::Mutex<HashMap<String, u32>>>);
 
@@ -137,6 +139,8 @@ pub(crate) struct PlatformState {
     pub(crate) vm_states: HashMap<String, VmLifecycle>,
     /// See [`Incarnations`]: lets a lock-dropping hibernate tell "my VM" from a newer one.
     pub(crate) vm_incarnations: Incarnations,
+    /// The VMs falling asleep that can still be kept awake, see [`Sleeps`].
+    pub(crate) sleeps: Sleeps,
     /// The base-rootfs hash each RUNNING VM is ACTUALLY mapped against (cold boot ⇒ the current
     /// hash; a restored VM ⇒ the hash it restored from, which after a redeploy is the OLD blob,
     /// not `base_rootfs_hash`). Stamped into the snapshot at hibernate so the next restore + the
@@ -217,6 +221,7 @@ impl PlatformState {
             vm_locks: VmLocks::default(),
             fc_stopping: HashMap::new(),
             closing: false,
+            sleeps: Sleeps::default(),
             deploying: Deploying::default(),
             vm_rootfs_hashes: HashMap::new(),
             wake_failures: HashMap::new(),
@@ -399,6 +404,7 @@ pub(crate) fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jkbase_common::routing::vm_key;
 
     #[test]
     fn a_project_is_deploying_until_its_last_deploy_ends() {
@@ -421,7 +427,10 @@ mod tests {
         let routing: jkbase_proxy::RoutingTable = Default::default();
         for (id, ip) in [("gone", "192.0.2.1"), ("up", "192.0.2.2")] {
             plat.vm_states.insert(id.into(), VmLifecycle::Running);
-            routing.write().await.insert(id.into(), ip.into());
+            let mut table = routing.write().await;
+            for key in [vm_key(id), id.into(), format!("{id}.example.com")] {
+                table.insert(key, ip.into());
+            }
         }
         plat.vm_incarnations.commit("up");
         let plat = tokio::sync::Mutex::new(plat);
@@ -432,7 +441,8 @@ mod tests {
         assert_eq!(plat.vm_states.get("gone"), Some(&VmLifecycle::Hibernated));
         assert_eq!(plat.vm_states.get("up"), Some(&VmLifecycle::Running));
         assert!(!plat.vm_states.contains_key("unknown"));
-        assert!(routes.contains_key("up") && !routes.contains_key("gone"));
+        assert_eq!(routes.len(), 3);
+        assert!(routes.values().all(|ip| ip == "192.0.2.2"));
     }
 
     /// A hibernation captures its VM's marker and works without the platform lock; a self-fence

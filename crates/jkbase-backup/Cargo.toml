@@ -9,6 +9,7 @@ license.workspace = true
 # fetching sealed files over jkbase-s3. Design: docs/cold-storage-tier-design.md.
 [dependencies]
 jkbase-common = { workspace = true }
+jkbase-pace = { workspace = true }
 jkbase-seal = { workspace = true }
 jkbase-s3 = { workspace = true }
 futures-util = { workspace = true }

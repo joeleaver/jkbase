@@ -529,6 +529,9 @@ fn a_mark_is_one_runs_and_stays_only_after_a_failure() {
     let seen = |r: std::io::Result<bool>| {
         let r = doubt.marked(|| {
             assert!(mark.exists(), "there before the push");
+            // Another push would end by taking this one's mark along.
+            assert!(doubt.marked(|| unreachable!("two at once")).is_err());
+            assert!(doubt.check().is_err() && !doubt.is_lasting());
             r
         });
         (r, mark.exists())
@@ -539,6 +542,7 @@ fn a_mark_is_one_runs_and_stays_only_after_a_failure() {
     let (failed, left) = seen(Err(ErrorKind::Other.into()));
     assert!(matches!(failed, Err(SubstrateError::WriteLost(_))) && left);
     assert!(matches!(doubt.check(), Err(SubstrateError::WriteLost(_))));
+    assert!(doubt.is_lasting());
     Doubt::new(dir.join("mark"), "1-2").check().unwrap();
 
     let file = File::create(dir.join("dev")).unwrap();
