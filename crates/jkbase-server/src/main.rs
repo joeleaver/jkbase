@@ -66,9 +66,9 @@ mod project_facts;
 mod rootfs_cas;
 mod scheduler;
 mod shutdown;
+mod sleeps;
 mod slot_release;
 mod slow_remote;
-mod sleeps;
 mod snapshot_single_use;
 mod socket_activation;
 mod tap;
@@ -450,7 +450,9 @@ async fn async_main() -> Result<()> {
         &args,
     )));
     // And what is in them: the accounts follow the store's mailboxes.
-    let mail_accounts = mail_vm::reconcile::Reconciler::new(planes.platform.clone());
+    let mail_accounts =
+        mail_vm::reconcile::Reconciler::new(&planes, store.clone(), mailbox_ports.sessions.clone());
+    let _ = state.mail_access.set(mail_accounts.clone()); // set nowhere else
     tokio::spawn(mail_vm::reconcile::run(mail_accounts));
 
     let (l4_registry, l4_plane) =

@@ -2,6 +2,7 @@
 //! (§8.2). What comes back is parsed into the types here.
 
 use crate::client::{Client, Dial, Error, broken, taken};
+use jkbase_common::mailbox::APP_PASSWORD_PERMISSIONS;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -29,6 +30,11 @@ pub(crate) enum Op<'a> {
     SetAccount(&'a str, &'a Fields),
     /// Its mail with it: only `Run::destroy` may, by the rule in [`crate::mark`].
     RemoveAccount(&'a str),
+    /// The app passwords of an account, by id and description: never the secret.
+    Passwords(&'a str),
+    /// For an account, with this tag. The answer holds the secret, once.
+    AddPassword(&'a str, &'a str),
+    RemovePassword(&'a str, &'a str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +237,15 @@ pub(crate) struct Queued {
     pub recipients: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
+/// An app password, without its secret. Its id is given out again once it is gone, so the host
+/// knows it by the tag in its description.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Password {
+    pub id: String,
+    #[serde(default)]
+    pub description: String,
+}
+
 impl Kind {
     fn name(self) -> &'static str {
         match self {
@@ -276,6 +291,7 @@ impl Op<'_> {
     pub fn wire(&self) -> (&'static str, Value) {
         const DOMAIN: &str = "x:Domain/set";
         const ACCOUNT: &str = "x:Account/set";
+        const PASSWORD: &str = "x:AppPassword/set";
         let manual = || json!({"@type": "Manual"});
         match self {
             Op::Ids(kind, from) => {
@@ -325,12 +341,33 @@ impl Op<'_> {
             }
             Op::SetAccount(id, fields) => (ACCOUNT, json!({"update": {*id: fields.wire()}})),
             Op::RemoveAccount(id) => (ACCOUNT, json!({"destroy": [id]})),
+            Op::Passwords(account) => {
+                let what = ["id", "description"];
+                let all = json!({"accountId": account, "ids": null, "properties": what});
+                ("x:AppPassword/get", all)
+            }
+            Op::AddPassword(account, tag) => {
+                let may = APP_PASSWORD_PERMISSIONS.iter();
+                let may: Map<_, _> = may.map(|p| (p.to_string(), true.into())).collect();
+                // Replacing: with the role's own it could make another and outlive itself (§4.4).
+                let new = json!({
+                    "description": tag,
+                    "permissions": {"@type": "Replace", "permissions": may},
+                });
+                (
+                    PASSWORD,
+                    json!({"accountId": account, "create": {"new": new}}),
+                )
+            }
+            Op::RemovePassword(account, id) => {
+                (PASSWORD, json!({"accountId": account, "destroy": [id]}))
+            }
         }
     }
 }
 
 /// An id the VM gave, before it goes into a request or a row.
-fn sound(id: &str) -> bool {
+pub(crate) fn sound(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic())
 }
 

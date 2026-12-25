@@ -25,6 +25,7 @@ use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
 use jkbase_common::routing::vm_key;
 use jkbase_common::vm_paths;
+use jkbase_control::store::Store;
 use jkbase_orch::vm::{VmConfig, VmInstance};
 use jkbase_proxy::DomainMap;
 use std::path::PathBuf;
@@ -213,6 +214,7 @@ async fn drive(
     let disk_budget = DiskBudget::of(&plat, base_pid);
     let ls = plat.lease.clone();
     let hid = plat.host_id.clone();
+    let store = plat.store.clone();
     let data_dir = plat.data_dir.clone();
 
     // The erofs layer attach order for the cold-boot fallback (restore re-derives
@@ -343,10 +345,15 @@ async fn drive(
             project_id: &str,
             config: &VmConfig,
             launcher: &Launcher,
+            store: &Store,
             agent_ip: &str,
             current_hash: &str,
             outcome: &'static str,
         ) -> Result<(VmInstance, String, &'static str)> {
+            match vm_identity::split_vm_id(project_id) {
+                (_, VmRole::App | VmRole::Db) => {}
+                (base, VmRole::Mail) => store.mail_vm_starts_cold(base)?,
+            }
             let mut vm = launcher.start(project_id, config).await?;
             // Synchronous-to-death on agent-wait failure, mirroring the restore arm's
             // `restored.stop().await`: a bare `?` here would drop `vm` (SIGKILL via Drop, NOT
@@ -390,6 +397,7 @@ async fn drive(
                             project_id,
                             &config,
                             &launcher,
+                            &store,
                             &alloc.ip,
                             &current_rootfs_hash,
                             "restore_ok_agent_fail_coldboot",
@@ -412,6 +420,7 @@ async fn drive(
                         project_id,
                         &config,
                         &launcher,
+                        &store,
                         &alloc.ip,
                         &current_rootfs_hash,
                         "restore_failed_coldboot",
@@ -428,6 +437,7 @@ async fn drive(
                 project_id,
                 &config,
                 &launcher,
+                &store,
                 &alloc.ip,
                 &current_rootfs_hash,
                 plan.outcome,

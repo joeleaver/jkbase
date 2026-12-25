@@ -9,6 +9,8 @@ use tokio::io::{AsyncReadExt, DuplexStream};
 
 #[path = "reconcile_older_store_tests.rs"]
 mod older_store;
+#[path = "passwords_tests.rs"]
+mod passwords;
 
 const FREE: StorageInUse = StorageInUse {
     mail_disk: 0,
@@ -38,6 +40,8 @@ struct Rig {
     store: Store,
     platform: Arc<Mutex<PlatformState>>,
     reconciler: Arc<Reconciler>,
+    /// The VMs that were to be woken, in turn. Each is up then.
+    woken: Arc<SyncMutex<Vec<String>>>,
     /// What the reconciler takes for now.
     clock: Arc<AtomicU64>,
     shop: &'static Vm,
@@ -76,10 +80,25 @@ async fn rig_on(
     }
     let clock = Arc::new(AtomicU64::new(unix_now()));
     let now = clock.clone();
+    let woken: Arc<SyncMutex<Vec<String>>> = Arc::default();
+    let wake: WakeCallback = {
+        let (woken, platform) = (woken.clone(), platform.clone());
+        Arc::new(move |id: String| {
+            let (woken, platform) = (woken.clone(), platform.clone());
+            Box::pin(async move {
+                woken.lock().unwrap().push(id.clone());
+                started(&platform, id.strip_suffix(".mail").unwrap()).await;
+                Ok("192.0.2.1".to_string())
+            })
+        })
+    };
+    let now = move || now.load(Ordering::Relaxed);
+    let (p, s) = (platform.clone(), store.clone());
     Rig {
         dir,
         store,
-        reconciler: Reconciler::with_clock(platform.clone(), move || now.load(Ordering::Relaxed)),
+        woken,
+        reconciler: Reconciler::with_clock(p, s, MailSessions::new(), wake, now),
         clock,
         platform,
         shop,

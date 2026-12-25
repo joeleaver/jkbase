@@ -84,6 +84,13 @@ pub enum MailboxRefusal {
     OperatorOnly(String),
     /// The address must reach somebody while the domain has other addresses: move it first.
     RoleNeeded(String),
+    /// Nobody can get into a suspended one.
+    Suspended,
+    /// The mail server hasn't made it yet.
+    NotReady,
+    BadPasswordName,
+    TooManyPasswords,
+    NoSuchPassword,
     /// Written by a newer binary.
     Unknown,
 }
@@ -158,7 +165,7 @@ impl Book<'_> {
         Ok(())
     }
 
-    fn find(&self, address: &str) -> Refusable<usize> {
+    pub(super) fn find(&self, address: &str) -> Refusable<usize> {
         let address = mailbox_address(address)?;
         self.rows
             .iter()
@@ -167,7 +174,7 @@ impl Book<'_> {
     }
 
     /// As [`Self::find`], for a mailbox that is there to be changed.
-    fn find_live(&self, address: &str) -> Refusable<usize> {
+    pub(super) fn find_live(&self, address: &str) -> Refusable<usize> {
         let i = self.find(address)?;
         match self.rows[i].state {
             MailboxState::Active | MailboxState::Suspended => Ok(i),
@@ -303,6 +310,9 @@ impl Book<'_> {
             vm_account_id: None,
             refused: false,
             passwords: Vec::new(),
+            closing: None,
+            setup: None,
+            setups: 0,
             revision: 0,
             applied: 0,
             created_unix: now,

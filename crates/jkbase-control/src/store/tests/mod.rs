@@ -40,6 +40,7 @@ mod mail_queued;
 mod mail_send;
 mod mailbox_deletion;
 mod mailbox_names;
+mod mailbox_passwords;
 mod mailbox_rcpt;
 mod mailbox_use;
 mod mailbox_vm;

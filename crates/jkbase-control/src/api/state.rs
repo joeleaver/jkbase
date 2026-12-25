@@ -120,6 +120,41 @@ pub type DbQueryCallback = Arc<
         + Sync,
 >;
 
+/// An app password to be made, once whoever asks was found to be allowed it.
+pub struct PasswordRequest {
+    pub project_id: String,
+    pub tenant_id: String,
+    /// The request came with the operator's token too.
+    pub operator: bool,
+    /// The host's id of the mailbox.
+    pub mailbox_id: String,
+    pub name: String,
+}
+
+/// A new app password. Its secret is known here for this one answer: no `Debug`, on purpose.
+pub struct MadePassword {
+    pub tag: String,
+    pub name: String,
+    pub address: String,
+    pub secret: String,
+}
+
+pub enum PasswordError {
+    Refused(crate::store::MailboxRefusal),
+    /// The mail server doesn't answer now, or not in order. Nothing was made that works.
+    Unavailable,
+}
+
+/// What the server does at the mail VMs for app passwords (jkbase-server `mail_vm/passwords.rs`).
+#[async_trait::async_trait]
+pub trait MailAccess: Send + Sync {
+    /// Run it to its end: dropped halfway, the password stays in the VM until the next look at it.
+    async fn add_password(&self, what: PasswordRequest) -> Result<MadePassword, PasswordError>;
+    /// The store took a way into one of the project's mailboxes away: end its clients' sessions and
+    /// have the VM told soon.
+    fn close(&self, project_id: &str);
+}
+
 /// Inputs handed to the server-provided build orchestrator for one build job.
 pub struct BuildContext {
     pub project_id: String,
@@ -351,6 +386,11 @@ pub struct AppState {
     /// Managed mailboxes are on: this build can take mail for them (its `mailboxes` capability,
     /// docs/start-check.md). `false` ⇒ nobody can enable or add any.
     pub mailboxes: bool,
+    /// The mail servers' side of who gets into a mailbox; set once they are reachable. Not set ⇒ no
+    /// app password can be made (503). Taking one away works even so: the store does that.
+    pub mail_access: std::sync::OnceLock<Arc<dyn MailAccess>>,
+    /// How often setup links may be tried.
+    pub(super) setup_limits: super::mailbox_setup::Limits,
     /// The host's memory for mail VMs, in MiB (jkbase-server `--mail-vm-budget-mib`): each plane
     /// reserves its VM's share when it is enabled. `0` ⇒ none can be.
     pub mail_vm_budget_mib: u64,
@@ -414,6 +454,8 @@ impl AppState {
             db_drop_callback: None,
             backup_keys: None,
             backup_board: None,
+            mail_access: Default::default(),
+            setup_limits: Default::default(),
             mailboxes: false,
             mail_vm_budget_mib: 0,
             needs_file: None,

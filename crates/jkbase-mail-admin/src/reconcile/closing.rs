@@ -21,16 +21,20 @@ impl<D: Dial> Run<'_, D> {
         self.set(a, fields).await
     }
 
-    /// Nobody signs in to account `a` any more. What else it can't do stays so: it may be closed as
-    /// a deleted one is.
-    async fn keep_out(&mut self, a: usize) -> Result<(), Error> {
+    /// Whether nobody can sign in to account `a`.
+    pub(crate) fn is_out(&self, a: usize) -> bool {
         let own = self.accounts[a].permissions.as_ref();
-        let out = own.is_some_and(|p| {
+        own.is_some_and(|p| {
             p.kind == "Merge"
                 && p.enabled.is_empty()
                 && p.disabled.get("authenticate") == Some(&true)
-        });
-        match out {
+        })
+    }
+
+    /// Nobody signs in to account `a` any more. What else it can't do stays so: it may be closed as
+    /// a deleted one is.
+    async fn keep_out(&mut self, a: usize) -> Result<(), Error> {
+        match self.is_out(a) {
             true => Ok(()),
             false => self.restrict(a, closed(Access::Suspended)).await,
         }

@@ -16,7 +16,7 @@ use tokio::net::TcpStream;
 
 /// How a call ends that the host doesn't get through.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Cut {
+pub enum Cut {
     /// It never got there.
     Unsent,
     /// It was done, and the answer is lost.
@@ -24,14 +24,35 @@ enum Cut {
 }
 
 /// The way to the VM, broken at one call.
-struct Way {
+pub struct Way {
     calls: AtomicUsize,
     cut: Option<(usize, Cut)>,
 }
 
-struct Stream {
+pub struct Stream {
     inner: TcpStream,
     deaf: bool,
+}
+
+impl Way {
+    pub fn whole() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            cut: None,
+        }
+    }
+
+    /// Broken at the `at`th call, from 1.
+    pub fn cut(at: usize, how: Cut) -> Self {
+        Self {
+            cut: Some((at, how)),
+            ..Self::whole()
+        }
+    }
+
+    pub fn client(&self, mail: &Mail) -> Client<&Self> {
+        Client::new(self, &mail.facts.admin_secret)
+    }
 }
 
 impl Dial for &Way {
@@ -83,11 +104,11 @@ impl AsyncWrite for Stream {
 /// The deletion of every mailbox that is deleted, if a test doesn't say otherwise.
 const DELETION: u64 = 100;
 
-fn mailbox_id(n: u32) -> String {
+pub fn mailbox_id(n: u32) -> String {
     format!("mb-{n:032x}")
 }
 
-fn wanted(n: u32, address: &str, aliases: &[&str], access: Access) -> Wanted {
+pub fn wanted(n: u32, address: &str, aliases: &[&str], access: Access) -> Wanted {
     Wanted {
         id: mailbox_id(n),
         address: address.into(),
@@ -95,6 +116,7 @@ fn wanted(n: u32, address: &str, aliases: &[&str], access: Access) -> Wanted {
         quota_bytes: 10 << 20,
         access,
         account_id: None,
+        passwords: Vec::new(),
         deletion: match access {
             Access::Deleted | Access::Purge => DELETION,
             _ => 0,
@@ -103,10 +125,17 @@ fn wanted(n: u32, address: &str, aliases: &[&str], access: Access) -> Wanted {
 }
 
 /// One run, with the way there as it is; `purged` are on record as purged, for [`DELETION`].
-async fn once(mail: &Mail, table: &[Wanted], cut: Option<(usize, Cut)>, purged: &[u32]) -> Report {
-    let calls = AtomicUsize::new(0);
-    let way = Way { calls, cut };
-    let client = Client::new(&way, &mail.facts.admin_secret);
+pub async fn once(
+    mail: &Mail,
+    table: &[Wanted],
+    cut: Option<(usize, Cut)>,
+    purged: &[u32],
+) -> Report {
+    let way = Way {
+        cut,
+        ..Way::whole()
+    };
+    let client = way.client(mail);
     let was_purged = |id: &str| {
         let mut purged = purged.iter();
         purged.any(|n| mailbox_id(*n) == id).then_some(DELETION)
@@ -115,7 +144,7 @@ async fn once(mail: &Mail, table: &[Wanted], cut: Option<(usize, Cut)>, purged: 
 }
 
 /// A run that gets to its end, and another that finds nothing left to do.
-async fn settle(mail: &Mail, table: &[Wanted], purged: &[u32]) -> Report {
+pub async fn settle(mail: &Mail, table: &[Wanted], purged: &[u32]) -> Report {
     let first = once(mail, table, None, purged).await;
     assert!(first.broken.is_none(), "{first:?}");
     let again = once(mail, table, None, purged).await;
@@ -176,7 +205,7 @@ async fn account_of(mail: &Mail, n: u32) -> Option<Value> {
     list.iter().find(says).cloned()
 }
 
-async fn account_id(mail: &Mail, n: u32) -> String {
+pub async fn account_id(mail: &Mail, n: u32) -> String {
     let account = account_of(mail, n).await.expect("an account");
     account["id"].as_str().unwrap().into()
 }
@@ -202,7 +231,7 @@ async fn deliver(to: &str, subject: &str) -> String {
     c.smtp(&letter).await
 }
 
-async fn signs_in(user: &Mailbox) -> bool {
+pub async fn signs_in(user: &Mailbox) -> bool {
     let mut c = Line::open(CLIENT, IMAP_PORT).await;
     c.line().await;
     let (name, password) = user.login();
@@ -214,6 +243,12 @@ async fn signs_in(user: &Mailbox) -> bool {
     let imap = said.contains("a1 OK");
     assert_eq!(imap, smtp.starts_with("235"), "{said}{smtp}");
     imap
+}
+
+/// All at once: the program takes seconds over each no.
+pub async fn none_signs_in(users: &[&Mailbox]) -> bool {
+    let tries = futures_util::future::join_all(users.iter().map(|u| signs_in(u)));
+    !tries.await.contains(&true)
 }
 
 fn before() -> Vec<Wanted> {
@@ -491,10 +526,15 @@ pub async fn what_was_changed_by_hand_is_put_right(mail: &Mail) {
 /// Suspended: takes mail, and nobody signs in. Deleted: neither.
 pub async fn a_closed_mailbox_does_as_little_as_it_should(mail: &Mail) {
     let table = |access| {
-        vec![
+        let mut both = vec![
             wanted(11, "grace@e.example", &["g@e.example"], access),
             wanted(12, "heidi@e.example", &[], Access::Open),
-        ]
+        ];
+        // The one each gets from the harness.
+        for w in &mut both {
+            w.passwords = vec!["phone".into()];
+        }
+        both
     };
     // The mailboxes of the tests before go, all by a later deletion than any they had.
     let mut others = after();

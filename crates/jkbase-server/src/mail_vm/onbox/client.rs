@@ -101,6 +101,12 @@ impl Mail {
         }
     }
 
+    /// `Err` with what it said.
+    pub(super) fn signs_in(&self, user: &User) -> Result<(), String> {
+        let stream = dial(&self.ip, IMAP_PORT, [198, 51, 100, 7]).unwrap();
+        Imap::signs_in(stream, user).map(drop)
+    }
+
     fn imap(&self, user: &User) -> Imap {
         Imap::login(dial(&self.ip, IMAP_PORT, [198, 51, 100, 7]).unwrap(), user)
     }
@@ -128,12 +134,25 @@ pub(super) struct Imap<S: Read + Write = TcpStream>(BufReader<S>);
 impl<S: Read + Write> Imap<S> {
     /// On a connection that hasn't said anything yet.
     pub(super) fn login(stream: S, user: &User) -> Self {
+        Self::signs_in(stream, user).unwrap()
+    }
+
+    /// `Err` with the greeting, if it is no welcome, or with the answer to the password.
+    pub(super) fn signs_in(stream: S, user: &User) -> Result<Self, String> {
         let mut imap = Self(BufReader::new(stream));
-        let greeting = imap.line().unwrap();
-        assert!(greeting.starts_with("* OK"), "{greeting}");
-        imap.say(&format!("LOGIN {} {}", user.address, user.password))
-            .unwrap();
-        imap
+        let greeting = imap.line()?;
+        if !greeting.starts_with("* OK") {
+            return Err(greeting);
+        }
+        let login = format!("LOGIN {} {}", user.address, user.password);
+        let said = imap.say(&login);
+        said.map_err(|said| said.lines().last().unwrap_or_default().to_string())?;
+        Ok(imap)
+    }
+
+    /// Returns when the other side has ended it.
+    pub(super) fn ends(&mut self) {
+        while self.line().is_ok() {}
     }
 
     pub(super) fn count(&mut self) -> usize {

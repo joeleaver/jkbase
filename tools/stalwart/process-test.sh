@@ -20,8 +20,22 @@ bins = [m["executable"] for m in map(json.loads, sys.stdin)
         and m["target"]["name"] == "jkbase-agent" and m["profile"]["test"]]
 print(bins[-1])')"
 export STALWART_LAYER="$LAYER"
-exec unshare --user --map-root-user --net sh -euc '
+# Nothing outlives this script, however it ends. The test is the first process of a process
+# namespace: when it goes, the kernel kills the mail servers it started, and it goes with this
+# script. Its files are in memory, which a busy disk doesn't slow down, on a mount that ends with
+# the namespace.
+DIR="$(mktemp -d)"
+trap 'rmdir "$DIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+setpriv --pdeathsig KILL \
+    unshare --user --map-root-user --net --pid --mount-proc --kill-child sh -euc '
     ip link set lo up
     for n in 1 2 3; do ip addr add 172.16.0.$n/32 dev lo; done
+    mount -t tmpfs -o size=2g,mode=700 process-test "$3"
+    export TMPDIR="$3"
     exec "$1" --ignored --nocapture --test-threads=1 "mailbox::process_test::$2"
-' sh "$TEST" "${2:-}"
+' sh "$TEST" "${2:-}" "$DIR" &
+RUN=$!
+trap 'kill -KILL "$RUN" 2>/dev/null || true; wait "$RUN" 2>/dev/null || true; rmdir "$DIR"' EXIT
+wait "$RUN"

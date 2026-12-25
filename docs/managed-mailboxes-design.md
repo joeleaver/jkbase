@@ -312,7 +312,8 @@ The console shows failures per mailbox and the refused addresses, and can clear 
   takes away exactly this is [A: PR 5 tests each forbidden call].
 - The admin needn't see it: **a setup link**, valid once and for 7 days, shows the mailbox's owner their
   app password, the server names and a profile for Apple devices. The link's secret is in the URL's
-  fragment, so it reaches no log, and a `GET` spends nothing: only a button does.
+  fragment, so it reaches no log, and a `GET` spends nothing: only a button does. The admin sees that one is open, since
+  when and until when, and can cancel it.
 - Each carries **a random tag from the host in its description**. Stalwart numbers them "highest so far plus one" [R], so the
   number of a revoked one is given out again; the host knows a password by its tag, never by its number.
 - For the same reason, revoking one **cuts all open sessions of the project**. A session is renewed by number, so the revoked
@@ -620,7 +621,10 @@ Two tables in the control store, bound to the project's owner like the approval,
 
 **The host's table is the truth and the VM follows.** A change is written there first; a reconciler brings the VM into
 line, and the API says `pending` until it has. Creating a password is the exception, since its answer is the secret: it
-needs the VM awake and fails if it isn't.
+needs the VM awake: the call wakes it, and fails if that doesn't work.
+
+**Taking a way in away doesn't wait for the VM either:** the same write shuts the project's client ports, and they open once
+the VM has it and the sessions are cut (`docs/mail-vm.md`).
 
 ### 8.2 What the host may ask Stalwart
 
@@ -658,8 +662,8 @@ All under the project's usual authorisation; "admin" is the project's.
 | `POST plane` · `GET plane` | `mailboxes enable`, `status` | admin of an approved project |
 | `GET`, `POST mailboxes` | `mailbox list`, `add <address> [--quota 2G]` | admin |
 | `PATCH`, `DELETE mailboxes/{addr}` · `POST …/restore` | `mailbox set`, `suspend`, `rm`, `undelete` | admin |
-| `GET`, `POST`, `DELETE mailboxes/{addr}/passwords` | `mailbox password add <name>`, `list`, `rm` | admin |
-| `POST mailboxes/{addr}/setup-link` | `mailbox invite <address>` | admin |
+| `GET`, `POST`, `DELETE mailboxes/{addr}/passwords` | `mailbox password add <address> --name <name>`, `list <address>`, `rm <address> <tag>` | admin |
+| `GET`, `POST`, `DELETE mailboxes/{addr}/setup-link` | `mailbox invite <address> [--cancel]`; an open one is shown by `password list` | admin |
 | `POST mailboxes/{addr}/export` | `mailbox export` | admin |
 | `GET mailboxes/{addr}/held` · `POST …/held/deliver` | `mailbox held <address> [--deliver]` | admin |
 | `GET client-settings` | `mailbox settings` | admin |
@@ -904,7 +908,7 @@ else's.
 | 3 | **The layer**: bake, settings file, first boot in the agent, process test of §12. Fork: source offer in IMAP, after-restore command (§7) | – | test |
 | 4 | **The `.mail` VM**: role, disk, jail and caps, fence, memory budget, wake and sleep, teardown, re-adoption | 1, 3 | test. Built, off; passed on a real VM |
 | 5a | **The VM follows the table**: management client, reconciler, header `From` script | 2, 4 | test. Built, off |
-| 5b | **People get in**: app passwords, setup link and its page, cutting sessions | 5a | test |
+| 5b | **People get in**: app passwords, setup link and its page, cutting sessions | 5a | test. Built, off |
 | 6 | **Inbound**: server's LMTP relay, header removal, room, probe, held and set-aside mail (§5.4). Switches PR 2's table on; server and edge can now do `mailboxes` | 5 | test |
 | 7 | **Client ports**: sockets, TLS names and wildcard certificate, 587 prologue, PROXY, limits | 1; whole path with 4 | test. Built, off |
 | 8 | **`personal`**, in two PRs. 8a: the stream's reader, records and rules. 8b: admission by VM role, one submission, failure notices, ids both ways | 8a: 2. 8b: 4, 6, 8a | test |

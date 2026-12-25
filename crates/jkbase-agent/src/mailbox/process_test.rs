@@ -8,6 +8,7 @@ mod harness;
 mod lifecycle;
 mod management;
 mod own_address;
+mod passwords;
 
 use harness::Mail;
 
@@ -46,6 +47,9 @@ async fn the_host_brings_the_real_program_in_line() {
     management::a_run_cut_anywhere_is_made_good_by_the_next(&mail).await;
     management::what_was_changed_by_hand_is_put_right(&mail).await;
     management::a_closed_mailbox_does_as_little_as_it_should(&mail).await;
+    passwords::the_hosts_app_passwords_begin_and_end_when_it_says(&mut mail).await;
+    passwords::a_cut_run_never_calls_a_way_in_shut_that_is_open(&mail).await;
+    passwords::one_made_by_halves_is_gone_after_the_next_run(&mail).await;
     mail.stop().await;
 }
 

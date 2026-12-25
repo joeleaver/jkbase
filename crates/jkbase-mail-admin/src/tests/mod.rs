@@ -5,3 +5,4 @@
 mod answers;
 mod logic;
 mod older_store;
+mod passwords;

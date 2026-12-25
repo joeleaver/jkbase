@@ -46,6 +46,8 @@ pub struct AppPassword {
     pub tag: String,
     pub name: String,
     pub state: AppPasswordState,
+    #[serde(default)]
+    pub created_unix: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +85,16 @@ pub struct Mailbox {
     pub refused: bool,
     #[serde(default)]
     pub passwords: Vec<AppPassword>,
+    /// The revision that last took a way in from somebody, until the VM is known to have done so:
+    /// as long as it is set, nobody gets to the plane's VM ([`Store::mail_sign_in_shut`]).
+    #[serde(default)]
+    pub closing: Option<u64>,
+    /// The link that gives its owner an app password, until it is used, replaced or withdrawn.
+    #[serde(default)]
+    pub setup: Option<SetupLink>,
+    /// How many links there were, those withdrawn counted too: which one was the last.
+    #[serde(default)]
+    pub setups: u64,
     /// Counts the changes made here; `applied` is the last one the VM has.
     pub revision: u64,
     #[serde(default)]
@@ -104,6 +116,16 @@ impl Mailbox {
     /// The number of the deletion that stands, or else of the last one undone; 0 without any.
     pub fn deletion(&self) -> u64 {
         self.deleted_unix.or(self.undeleted).unwrap_or(0)
+    }
+
+    /// Nothing the VM is told differs.
+    fn same_in_vm(&self, other: &Self) -> bool {
+        let told = |m: &Self| Self {
+            setup: None,
+            setups: 0,
+            ..m.clone()
+        };
+        told(self) == told(other)
     }
 
     pub(super) fn has(&self, address: &str) -> bool {
@@ -149,6 +171,18 @@ fn describe(old: Option<&Mailbox>, new: &Mailbox) -> String {
         out.push(format!("{:?}", new.state).to_lowercase());
     }
     let had = old.map_or(&[][..], |o| &o.aliases);
+    if old.is_some_and(|o| new.setup.is_some() && o.setups != new.setups) {
+        out.push("setup link".into());
+    }
+    if old.is_some_and(|o| o.setup.is_some()) && new.setup.is_none() {
+        out.push("setup link withdrawn".into());
+    }
+    out.extend(new.passwords.iter().filter_map(|p| {
+        let had = old.and_then(|o| o.passwords.iter().find(|h| h.tag == p.tag));
+        let state = format!("{:?}", p.state).to_lowercase();
+        (had.map(|h| h.state) != Some(p.state))
+            .then(|| format!("password {} ({}) {state}", p.tag, p.name))
+    }));
     out.extend(
         new.aliases
             .iter()
@@ -176,7 +210,7 @@ impl Store {
     pub const MAILBOX_KEPT_SECS: u64 = 30 * 24 * 3600;
 
     /// Every row of a plane. `Err` if one can't be read: the rules can't be kept without it.
-    fn mailbox_rows(
+    pub(super) fn mailbox_rows(
         t: &impl ReadableTable<&'static str, &'static [u8]>,
         mbx_id: &str,
     ) -> Result<Vec<Mailbox>> {
@@ -187,7 +221,7 @@ impl Store {
     }
 
     /// Every write of a row.
-    fn put_mailbox(
+    pub(super) fn put_mailbox(
         t: &mut redb::Table<&'static str, &'static [u8]>,
         mbx_id: &str,
         m: &Mailbox,
@@ -236,7 +270,7 @@ impl Store {
     /// Run `rule` on the project's mailboxes and write what it changed: each changed row under a
     /// new revision, and one line in the log. Everything is read and decided in one transaction,
     /// but for `storage`, a walk over files: it is as old as the caller's measuring.
-    fn edit_mailboxes(
+    pub(super) fn edit_mailboxes(
         &self,
         project_id: &str,
         by: By,
@@ -250,8 +284,8 @@ impl Store {
         if !Self::project_owned_in(&txn, project_id, tenant_id)? {
             return Ok(Err(MailboxRefusal::ProjectGone));
         }
-        // Deleting is the one thing a project without approval can still do.
-        if what != "delete"
+        // Taking away is the one thing a project without approval can still do.
+        if !["delete", "revoke password", "cancel setup link"].contains(&what)
             && !Self::mail_approved_in(
                 &txn.open_table(MAIL_APPROVALS)?,
                 &txn.open_table(PROJECTS)?,
@@ -292,7 +326,15 @@ impl Store {
             let mut others = String::new();
             for j in changed {
                 let m = &mut book.rows[j];
-                m.revision += 1;
+                if m.state != MailboxState::Active {
+                    m.withdraw_setup();
+                }
+                if before.get(j).is_none_or(|old| !m.same_in_vm(old)) {
+                    m.revision += 1;
+                }
+                if before.get(j).is_some_and(|old| m.takes_a_way_in(old)) {
+                    m.closing = Some(m.revision);
+                }
                 Self::put_mailbox(&mut t, &plane.mbx_id, m)?;
                 if j != i {
                     others += &format!("; {}: {}", m.address, describe(before.get(j), m));
@@ -304,8 +346,9 @@ impl Store {
             let mut e = entry(now, who, what);
             e.address = book.rows[i].address.clone();
             e.detail = describe(before.get(i), &book.rows[i]) + &others;
-            // Addresses are ASCII, so any place is a boundary.
-            e.detail.truncate(4096);
+            // A password's name need not be ASCII.
+            let end = (0..=4096).rev().find(|i| e.detail.is_char_boundary(*i));
+            e.detail.truncate(end.unwrap_or(0));
             Self::log_mailbox_change_in(&txn, &plane.mbx_id, e)?;
             txn.commit()?;
         }
@@ -390,7 +433,7 @@ impl Store {
     }
 
     /// The row of `mailbox_id`, by the ids alone: what the VM's side knows.
-    fn mailbox_by_id_in(
+    pub(super) fn mailbox_by_id_in(
         t: &impl ReadableTable<&'static str, &'static [u8]>,
         mbx_id: &str,
         mailbox_id: &str,
