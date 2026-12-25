@@ -9,7 +9,6 @@ use super::super::files_send::{FilesCtx, SendLimits, SendReport, send_project};
 use super::unclear_tests::{in_doubt, pass, pending, unclear};
 use super::*;
 use crate::slow_remote::tests::fake_s3::Unclear;
-use jkbase_common::backup::WaitingWhy;
 use jkbase_control::store::{BackupUsage, DEFAULT_QUOTA, LimitLevel, QuotaLimits, Usage};
 use jkbase_objectstore::StorageClass::Standard;
 use std::collections::BTreeSet;
@@ -91,7 +90,11 @@ async fn an_outage_costs_three_uploads() {
         // Whatever the provider clearly hasn't got holds up no other file.
         let sent = pass(&mut r, &key, soon_after()).await;
         assert_eq!((sent.resolved.awaited, sent.named), (3, 13));
-        assert_eq!(sent.held_up(), Some(WaitingWhy::SendingFailing));
+        assert_eq!(
+            sent.held_up(),
+            None,
+            "the provider is back: nothing fails now"
+        );
         let sent = r.pass(&key).await;
         assert_eq!((sent.resolved.abandoned, sent.named), (3, 3));
         if days == 0 {

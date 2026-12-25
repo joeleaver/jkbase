@@ -26,7 +26,8 @@
 //!
 //! Both times run from the first such answer this process got ([`Doubts`]), not from the journalled
 //! start: an upload may have ended long after that, but surely before it was first asked for. A
-//! restart begins them again.
+//! restart begins them again: a server restarted within every hour takes nothing back, one restarted
+//! within every day gives nothing up. The files in doubt then wait, and count, for longer.
 //!
 //! **Bounded** ([`LookUps`]): a pass asks for so many files, bytes and minutes at most, and the
 //! next goes on where it stopped, round to the start. After [`MAX_VAIN`] unclear answers in a row it

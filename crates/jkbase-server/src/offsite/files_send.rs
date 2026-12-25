@@ -223,7 +223,8 @@ impl SendReport {
         if self.refused.is_some() {
             Some(WaitingWhy::LimitReached)
         } else {
-            let failing = self.failed + self.resolved.unclear + self.resolved.awaited > 0;
+            // Not one waiting out its hour (`awaited`): a restart alone leaves such, all being well.
+            let failing = self.failed > 0 || self.resolved.unclear > 0;
             failing.then_some(WaitingWhy::SendingFailing)
         }
     }
