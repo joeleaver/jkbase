@@ -2,15 +2,19 @@
 //! other facts. What differs from any wake is prepared here, the VM being down (whose the places
 //! are, slot, image, room); then the ordinary wake starts it, in its jail and behind its fence.
 
-use super::{HEALTH_NAME, keeper::Keeper, may_run, may_snapshot, places, room::Reserved, stop};
+use super::{
+    HEALTH_NAME, keeper::Keeper, may_run, may_snapshot, places, room::Reserved, stop, watch,
+};
 use crate::layer_plan;
+use crate::platform::PlatformState;
 use crate::vm_identity::{VmRole, vm_id};
 use crate::wake::wake_project;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use jkbase_common::mailbox::MailboxFacts;
 use jkbase_common::vm_paths;
 use jkbase_control::store::{MailboxPlane, Store};
 use std::time::Duration;
+use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 /// From the agent's first answer to the mail server's. The first boot sets the server up.
@@ -66,18 +70,29 @@ async fn start(k: &Keeper, plane: &MailboxPlane) -> Result<()> {
     )
     .await
     .map_err(|e| anyhow!("the VM didn't start: {e:?}"))?;
+    server_answers(&k.platform, &plane.project_id, &ip).await
+}
+
+/// Wait for the mail server of a VM that was just started. This holds one of the few places for a
+/// boot, so it ends with the VM.
+async fn server_answers(platform: &Mutex<PlatformState>, project: &str, ip: &str) -> Result<()> {
+    let id = vm_id(project, VmRole::Mail);
     let asked = Instant::now();
-    while !may_snapshot(&id, &ip).await {
+    while !may_snapshot(&id, ip).await {
         if asked.elapsed() > SERVER_WAIT {
             bail!(
                 "{HEALTH_NAME} didn't answer within {} s",
                 SERVER_WAIT.as_secs()
             );
         }
-        // Ended meanwhile: nobody waits five minutes for that.
         {
-            let plat = k.platform.lock().await;
-            may_run(&plat.store, &plat.data_dir, &plane.project_id)?;
+            let plat = platform.lock().await;
+            ensure!(
+                watch::is_up(&plat, &id),
+                "the VM went down before {HEALTH_NAME} answered"
+            );
+            // Its plane was ended meanwhile.
+            may_run(&plat.store, &plat.data_dir, project)?;
         }
         tokio::time::sleep(SERVER_POLL).await;
     }
@@ -109,4 +124,32 @@ async fn prepare(k: &Keeper, plane: &MailboxPlane, id: &str) -> Result<Option<Re
         .await??;
     k.platform.lock().await.allocate_vm(id)?;
     Ok(room)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::VmLifecycle;
+
+    /// Put to sleep by the bandwidth cap, or stopped: five minutes for its server help nobody.
+    #[tokio::test]
+    async fn the_wait_for_the_server_ends_with_the_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("s.redb")).unwrap();
+        let platform = Mutex::new(PlatformState::for_test(dir.path(), store));
+        for (state, up) in [
+            (VmLifecycle::Running, true),
+            (VmLifecycle::Hibernating, false),
+            (VmLifecycle::Hibernated, false),
+        ] {
+            let mut plat = platform.lock().await;
+            plat.vm_states.insert("shop.mail".into(), state);
+            drop(plat);
+            // Nobody listens there.
+            let e = server_answers(&platform, "shop", "127.0.0.9").await;
+            let e = e.unwrap_err().to_string();
+            // One that is up may not run either, in a build without mailboxes.
+            assert_eq!(e.contains("went down"), !up, "{state:?}: {e}");
+        }
+    }
 }

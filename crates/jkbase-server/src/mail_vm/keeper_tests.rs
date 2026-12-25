@@ -1,5 +1,4 @@
 use super::*;
-use crate::platform::VmLifecycle;
 use jkbase_control::store::PlaneEnable;
 use serde_json::json;
 
@@ -203,6 +202,11 @@ fn what_comes_next() {
         facts: true,
         ..same
     };
+    let lost = Differs {
+        disk_lost: true,
+        ..facts
+    };
+    assert_eq!(of("on", lost), Next::Lost);
     assert!(matches!(of("on", grows), Next::Again(_)));
     assert!(matches!(of("on", facts), Next::Again(_)));
     let dead = Differs {
@@ -370,6 +374,55 @@ async fn one_that_sleeps_owes_no_answer() {
         assert_eq!(r.plane().state, PlaneState::On);
         assert_eq!(r.vm().await, Some(state));
     }
+}
+
+/// Found while nobody asks for it, not at its next start; one that runs is left with what it has.
+#[tokio::test]
+async fn one_asleep_without_its_disk_has_failed() {
+    for state in [None, Some(VmLifecycle::Hibernated)] {
+        let r = rig();
+        r.on().await;
+        std::fs::remove_file(r.disk()).unwrap();
+        r.round(true).await;
+        assert_eq!(r.plane().state, PlaneState::On);
+        assert_eq!(r.vm().await, Some(VmLifecycle::Running));
+        {
+            let mut plat = r.keeper.platform.lock().await;
+            plat.vm_states.remove("shop.mail");
+            plat.vm_states
+                .extend(state.map(|s| ("shop.mail".into(), s)));
+        }
+        r.round(true).await;
+        let plane = r.plane();
+        assert_eq!(plane.state, PlaneState::Failed);
+        assert!(plane.failure.as_deref().unwrap().contains("is missing"));
+        r.round(true).await;
+        assert_eq!(r.plane(), plane, "and rests");
+    }
+}
+
+/// Its memory stays taken until the proof, asked for again after a pause that is the end's own.
+#[tokio::test(start_paused = true)]
+async fn a_revoked_vm_that_hangs_is_ended_once_it_can_be() {
+    let r = rig();
+    r.on().await;
+    let leaf = r.dir.path().join("cgroup/jkbase-mail/shop");
+    std::fs::create_dir_all(leaf.join("held")).unwrap();
+    // Found silent and to be revived, which its hanging prevents.
+    while r.plane().state == PlaneState::On {
+        r.round(true).await;
+    }
+    r.store.revoke_mail("shop", "", 2).unwrap();
+    assert!(r.keeper.pace(|p| p.may_end("shop")), "its first end");
+    r.round(true).await;
+    assert!(r.plane().reserved_mem_mib > 0);
+    assert!(!r.keeper.pace(|p| p.may_end("shop")));
+    std::fs::remove_dir_all(leaf).unwrap();
+    r.round(true).await;
+    assert!(r.plane().reserved_mem_mib > 0, "not hammered");
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    r.round(true).await;
+    assert_eq!(r.plane().reserved_mem_mib, 0);
 }
 
 /// Whatever way it comes to a boot, the lost disk is missed.

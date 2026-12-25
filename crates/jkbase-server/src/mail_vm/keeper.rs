@@ -16,7 +16,7 @@ use crate::boot::Planes;
 use crate::cli::Args;
 use crate::layer_plan;
 use crate::log_shipper::LogShipper;
-use crate::platform::PlatformState;
+use crate::platform::{PlatformState, VmLifecycle};
 use crate::vm_identity::{VmRole, vm_id};
 use anyhow::Result;
 use jkbase_common::vm_paths;
@@ -70,6 +70,8 @@ enum Next {
     Retry,
     /// Down and up again, for this.
     Again(&'static str),
+    /// It sleeps, and its disk is gone: `failed`, for no start can help.
+    Lost,
     /// It should be running and isn't: down for good, then an ordinary boot.
     Revive,
 }
@@ -78,6 +80,8 @@ enum Next {
 #[derive(Clone, Copy, Default)]
 struct Differs {
     dead: bool,
+    /// Never of one that runs: what it has open is the last there is of the mail.
+    disk_lost: bool,
     disk_grows: bool,
     facts: bool,
 }
@@ -102,6 +106,7 @@ fn next(left: bool, plane: Option<&MailboxPlane>, differs: Differs) -> Next {
             }
         }
         PlaneState::On if differs.dead => Next::Revive,
+        PlaneState::On if differs.disk_lost => Next::Lost,
         PlaneState::On if differs.disk_grows => Next::Again("a larger disk"),
         PlaneState::On if differs.facts => Next::Again("other facts"),
         // An upgrade is driven by whoever began it (PR 12); a newer version's state isn't ours.
@@ -226,8 +231,17 @@ impl Keeper {
         }
         let wanted = store.mail_disk_mib(&plane.project_id)?;
         let has = places::disk_mib(data_dir, &plane.project_id)?;
+        let sleeps = {
+            let id = vm_id(&plane.project_id, VmRole::Mail);
+            let plat = self.platform.lock().await;
+            matches!(
+                plat.vm_states.get(&id),
+                None | Some(VmLifecycle::Hibernated)
+            )
+        };
         Ok(Differs {
             dead: false,
+            disk_lost: sleeps && has.is_none(),
             disk_grows: has.is_some_and(|has| wanted > has),
             facts: self.facts_differ(store, data_dir, plane),
         })
@@ -255,6 +269,7 @@ impl Keeper {
             Next::Remove | Next::Stop | Next::Revive => {
                 (&self.ends, self.pace(|p| p.may_end(project)))
             }
+            Next::Lost => (&self.ends, true),
             Next::Boot | Next::Retry => (&self.boots, self.pace(|p| p.may(mbx_id, Try::Boot))),
             Next::Again(_) => (&self.boots, self.pace(|p| p.may(mbx_id, Try::Again))),
         };
@@ -290,6 +305,14 @@ impl Keeper {
                 store.step_mailbox_plane(&plane, PlaneStep::Starting)?;
                 self.sessions.cut_vm(&id);
                 stop::stop(&self.platform, project).await?; // or else the boot sees to it
+            }
+            (Next::Lost, Some(plane)) => {
+                // Asked again, and in the same words as a boot would.
+                if let Err(e) = places::check(&data_dir, &plane) {
+                    error!(%project, error = %format!("{e:#}"), "mail VM asleep has no disk");
+                    self.pace(|p| p.tried(&plane.mbx_id, Try::Boot));
+                    store.step_mailbox_plane(&plane, PlaneStep::Failed(&format!("{e:#}")))?;
+                }
             }
             (Next::Boot, Some(plane)) => self.boot(&store, &plane).await?,
             (Next::Retry, Some(plane)) => {

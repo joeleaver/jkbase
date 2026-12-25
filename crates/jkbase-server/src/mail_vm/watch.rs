@@ -10,7 +10,9 @@ use tokio::sync::Mutex;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Seen {
-    /// Not running by the platform's own account, or another VM by now: no business of ours.
+    /// Not running by the platform's own account, or another VM by now: no business of ours. Or cut
+    /// off by [`super::fence_loop`], so that it can't answer: a new one would need the same fence,
+    /// which can't be proven just now, while this one goes on as soon as it can.
     Rests,
     Answers,
     Silent,
@@ -19,12 +21,32 @@ pub(super) enum Seen {
 }
 
 pub(super) async fn look(platform: &Mutex<PlatformState>, id: &str) -> Seen {
-    look_with(platform, id, async |ip| agent_health(ip).await.is_some()).await
+    let answers = async |ip: &str| agent_health(ip).await.is_some();
+    look_with(platform, id, is_down, answers).await
+}
+
+/// Whether `id` runs by the platform's account, and its process lives.
+pub(super) fn is_up(plat: &PlatformState, id: &str) -> bool {
+    plat.vm_states.get(id) == Some(&VmLifecycle::Running)
+        && !plat.vms.get(id).is_some_and(|vm| gone(vm.pid()))
+}
+
+/// Whether the TAP is there, but down. One that isn't there never comes back by itself.
+fn is_down(tap: &str) -> bool {
+    let flags = std::fs::read_to_string(format!("/sys/class/net/{tap}/flags"));
+    flags.is_ok_and(|f| !says_up(&f))
+}
+
+/// `IFF_UP` in what sysfs says of a device. What can't be read counts as up: it is then asked.
+fn says_up(flags: &str) -> bool {
+    let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16);
+    !flags.is_ok_and(|f| f & 1 == 0)
 }
 
 async fn look_with(
     platform: &Mutex<PlatformState>,
     id: &str,
+    cut_off: impl FnOnce(&str) -> bool,
     answers: impl AsyncFnOnce(&str) -> bool,
 ) -> Seen {
     let running = |plat: &PlatformState| plat.vm_states.get(id) == Some(&VmLifecycle::Running);
@@ -33,10 +55,13 @@ async fn look_with(
         if !running(&plat) {
             return Seen::Rests;
         }
-        if plat.vms.get(id).is_some_and(|vm| gone(vm.pid())) {
+        if !is_up(&plat, id) {
             return Seen::Dead;
         }
         let slot = plat.store.get_vm_allocation(id).ok().flatten();
+        if slot.as_ref().is_some_and(|s| cut_off(&s.tap_device)) {
+            return Seen::Rests;
+        }
         (slot.map(|s| s.ip), plat.vm_incarnations.current(id))
     };
     // Without a slot it has no network either.
@@ -97,7 +122,7 @@ mod tests {
                 p.vm_states.remove(ID);
                 p.vm_states.extend(state.map(|s| (ID.to_string(), s)));
             }
-            let seen = look_with(&plat, ID, async |_| panic!("asked")).await;
+            let seen = look_with(&plat, ID, |_| false, async |_| panic!("asked")).await;
             assert_eq!(seen, Seen::Rests, "{state:?}");
         }
         plat.lock()
@@ -105,8 +130,11 @@ mod tests {
             .vm_states
             .insert(ID.into(), VmLifecycle::Running);
         let at = async |ip: &str| ip == "192.0.2.2";
-        assert_eq!(look_with(&plat, ID, at).await, Seen::Answers);
-        assert_eq!(look_with(&plat, ID, async |_| false).await, Seen::Silent);
+        assert_eq!(look_with(&plat, ID, |_| false, at).await, Seen::Answers);
+        assert_eq!(
+            look_with(&plat, ID, |_| false, async |_| false).await,
+            Seen::Silent
+        );
     }
 
     /// Put to sleep, or replaced, while it was asked.
@@ -124,13 +152,27 @@ mod tests {
             p.vm_states.insert(ID.into(), VmLifecycle::Hibernating);
             false
         };
-        assert_eq!(look_with(&plat, ID, sleeps).await, Seen::Rests);
+        assert_eq!(look_with(&plat, ID, |_| false, sleeps).await, Seen::Rests);
         run().await;
         let replaced = async |_: &str| {
             run().await;
             false
         };
-        assert_eq!(look_with(&plat, ID, replaced).await, Seen::Rests);
+        assert_eq!(look_with(&plat, ID, |_| false, replaced).await, Seen::Rests);
+    }
+
+    #[tokio::test]
+    async fn one_the_fence_loop_cut_off_isnt_silent() {
+        let (_d, plat) = platform();
+        let mut p = plat.lock().await;
+        p.vm_states.insert(ID.into(), VmLifecycle::Running);
+        drop(p);
+        let down = |tap: &str| tap == "tap2";
+        let seen = look_with(&plat, ID, down, async |_| panic!("asked")).await;
+        assert_eq!(seen, Seen::Rests);
+        assert!(!says_up("0x1002\n") && says_up("0x1003\n") && says_up("?"));
+        // Every host has this one, and it is up; the other one isn't there.
+        assert!(!is_down("lo") && !is_down("no-such-tap"));
     }
 
     #[test]
