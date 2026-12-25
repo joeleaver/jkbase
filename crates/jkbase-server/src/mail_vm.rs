@@ -19,6 +19,7 @@ mod watch;
 pub(crate) use end::{force_stop, self_fence};
 pub(crate) use stop::teardown;
 
+use crate::data_disk::close_pin;
 use crate::platform::PlatformState;
 use crate::tap::teardown_tap;
 use crate::vm_identity::{VmRole, split_vm_id};
@@ -34,7 +35,7 @@ use tokio::sync::Mutex;
 use tracing::error;
 
 /// The mail server's name in the agent's health answer; `MAIL_SERVER_NAME` in jkbase-agent.
-const HEALTH_NAME: &str = "stalwart.mail";
+pub(crate) const HEALTH_NAME: &str = "stalwart.mail";
 
 /// Whether this build can take mail for mailboxes: the switch over all of it, the API's too.
 pub(crate) fn available() -> bool {
@@ -121,7 +122,7 @@ static CUT_OFF: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new()
 
 /// Kill what runs as `id` and prove it gone, or else cut it off. May take [`Launcher::reap`]'s whole
 /// limit: never called with the platform lock held.
-pub(crate) async fn prove_dead(
+async fn prove_dead(
     platform: &Mutex<PlatformState>,
     launcher: &Launcher,
     id: &str,
@@ -134,6 +135,21 @@ pub(crate) async fn prove_dead(
     dead
 }
 
+/// [`prove_dead`], and its disk written out: the loop of a mail disk stays pinned as long as its VM
+/// may run, and closing the pin writes the pages. After an `Ok` its disk and slot may be let go,
+/// under the platform lock too. The `Err` goes on from "the VM ...".
+pub(crate) async fn prove_over(
+    platform: &Mutex<PlatformState>,
+    launcher: &Launcher,
+    id: &str,
+) -> Result<(), String> {
+    let dead = prove_dead(platform, launcher, id).await;
+    dead.map_err(|e| format!("can't be proven dead: {e}"))?;
+    let disk = platform.lock().await.data_disk.clone();
+    let written = close_pin(&disk, id).await;
+    written.map_err(|e| format!("is dead, but its disk isn't written out: {e:#}"))
+}
+
 /// Before a mail VM gets its TAP and disk: nothing of an earlier one runs, and a disk kept because
 /// that wasn't sure is let go.
 pub(crate) async fn clear_earlier(
@@ -141,11 +157,12 @@ pub(crate) async fn clear_earlier(
     launcher: &Launcher,
     id: &str,
 ) -> Result<()> {
-    let dead = prove_dead(platform, launcher, id).await;
-    dead.map_err(|e| anyhow!("an earlier {id} may still run: {e}"))?;
+    let over = prove_over(platform, launcher, id).await;
+    over.map_err(|e| anyhow!("an earlier {id} {e}"))?;
     let mut plat = platform.clone().lock_owned().await;
     let id = id.to_string();
-    // Its own task: a wake dropped in the middle would take the token along, and the lease with it.
+    // Its own task: a caller dropped in the middle would take the token along, and the lease with it.
+    // (No wake is dropped with its client: its driver is a task too.)
     tokio::spawn(async move { end::free_disk(&mut plat, &id).await }).await?
 }
 
@@ -196,7 +213,7 @@ mod end_tests;
 #[cfg(test)]
 pub(crate) mod onbox;
 #[cfg(test)]
-mod unproven_tests;
+pub(crate) mod unproven_tests;
 
 #[cfg(test)]
 mod tests {

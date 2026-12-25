@@ -5,16 +5,16 @@
 //! 1. Under the lock [`begin`] marks the VM: `Hibernating`, which every other path takes for an
 //!    operation in flight and stays away from, under a marker of its own in `vm_incarnations`.
 //! 2. Without the lock it is killed and reaped, [`Launcher::reap`]'s limit at most, and cut off if
-//!    that gives no proof.
+//!    that gives no proof. Then its disk is written out ([`super::prove_over`]), which can hang too.
 //! 3. Under the lock again, and only if the mark is still this one, the state is settled. Disk and
-//!    slot are let go only with the proof; without it the next start asks for it first
+//!    slot are let go only after both; else the next start asks for them first
 //!    ([`super::clear_earlier`]).
 //!
 //! 2 and 3 run in a task of their own, so whoever began it may be dropped. A server that crashes
 //! anywhere here leaves a jail without a hand-off record, which the next one reaps
 //! ([`super::adopt`]).
 
-use super::prove_dead;
+use super::prove_over;
 use crate::data_disk::release_data_disk;
 use crate::handoff;
 use crate::platform::{PlatformState, VmLifecycle, settle_superseded_hibernate};
@@ -57,13 +57,13 @@ pub(super) fn begin(
     let mark = plat.vm_incarnations.commit(id);
     let (platform, launcher, id) = (platform.clone(), Launcher::of(plat), id.to_string());
     tokio::spawn(async move {
-        let dead = {
+        let over = {
             // Its own task, so that a panic in it is no proof rather than a mark for ever.
             let (platform, id) = (platform.clone(), id.clone());
-            tokio::spawn(async move { prove_dead(&platform, &launcher, &id).await }).await
+            tokio::spawn(async move { prove_over(&platform, &launcher, &id).await }).await
         };
-        let dead = dead.unwrap_or_else(|e| Err(e.to_string()));
-        settle(&platform, &id, mark, dead, then).await
+        let over = over.unwrap_or_else(|e| Err(format!("can't be proven dead: {e}")));
+        settle(&platform, &id, mark, over, then).await
     })
 }
 
@@ -71,7 +71,7 @@ async fn settle(
     platform: &Mutex<PlatformState>,
     id: &str,
     mark: u64,
-    dead: Result<(), String>,
+    over: Result<(), String>,
     then: Then,
 ) -> Result<()> {
     let mut plat = platform.lock().await;
@@ -88,7 +88,7 @@ async fn settle(
         Then::Asleep => drop(plat.vm_states.insert(id.into(), VmLifecycle::Hibernated)),
     }
     let no_snapshot = plat.store.remove_snapshot_meta(id);
-    dead.map_err(|e| anyhow!("its mail VM can't be proven dead: {e}"))?;
+    over.map_err(|e| anyhow!("its mail VM {e}"))?;
     if then == Then::Removed {
         let (slot, data_dir, mut errors) = free_vm_locked(&mut plat, id, Vec::new()).await;
         drop(plat);
@@ -110,7 +110,7 @@ async fn settle(
     }
 }
 
-/// The VM is proven dead: its disk is let go, with or without a lease still on it.
+/// The VM is proven over: its disk is let go, with or without a lease still on it.
 pub(super) async fn free_disk(plat: &mut PlatformState, id: &str) -> Result<()> {
     let Some(token) = plat.disk_tokens.remove(id) else {
         return Ok(plat.data_disk.detach(id).await?);

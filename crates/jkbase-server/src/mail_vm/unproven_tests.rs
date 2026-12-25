@@ -9,11 +9,14 @@ use crate::teardown::force_stop_and_cleanup;
 use crate::vm_launch::frees_disk;
 use crate::vm_runtime::reap_firecracker;
 use crate::wake_vm::wake_project_inner;
+use jkbase_orch::vm::VmInstance;
 use jkbase_substrate::{
     Backend, BlockDevice, Caps, DataDiskProvider, Ensured, FenceToken, SubstrateError,
 };
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
 
 const UNPROVEN: &str = "no_jail.mail";
 const GONE: &str = "never-ran.mail";
@@ -21,11 +24,23 @@ const APP: &str = "mbx-unproven-app";
 
 /// Counts what is asked of it; every disk is another's.
 #[derive(Default)]
-pub(super) struct Disk {
+pub(crate) struct Disk {
     attached: AtomicU32,
     detached: AtomicU32,
     /// How long a detach takes, in seconds.
     pub(super) slow: AtomicU32,
+    /// The disks whose loop is pinned.
+    pub(crate) pinned: std::sync::Mutex<HashSet<String>>,
+    /// How long closing a pin takes, in milliseconds.
+    pub(crate) pages: AtomicU32,
+    /// After that time it isn't closed either.
+    pub(crate) stuck: AtomicBool,
+}
+
+impl Disk {
+    pub(crate) fn detached(&self) -> u32 {
+        self.detached.load(Ordering::SeqCst)
+    }
 }
 
 impl Backend for Disk {
@@ -53,9 +68,25 @@ impl DataDiskProvider for Disk {
             waited: std::time::Duration::ZERO,
         })
     }
-    async fn detach(&self, _: &str) -> jkbase_substrate::Result<()> {
+    async fn close_pin(&self, id: &str) -> jkbase_substrate::Result<()> {
+        let wait = Duration::from_millis(self.pages.load(Ordering::SeqCst).into());
+        tokio::time::sleep(wait).await;
+        if self.stuck.load(Ordering::SeqCst) {
+            return Err(SubstrateError::DiskInUse {
+                scope: id.into(),
+                by: "its pages".into(),
+                waited: wait,
+            });
+        }
+        self.pinned.lock().unwrap().remove(id);
+        Ok(())
+    }
+    async fn detach(&self, id: &str) -> jkbase_substrate::Result<()> {
+        // It would write the pages, under its caller's lock.
+        let pinned = self.pinned.lock().unwrap().contains(id);
+        assert!(!pinned, "{id} detached with its pin");
         let slow = self.slow.load(Ordering::SeqCst);
-        tokio::time::sleep(std::time::Duration::from_secs(slow.into())).await;
+        tokio::time::sleep(Duration::from_secs(slow.into())).await;
         self.detached.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -91,13 +122,16 @@ impl Host {
         let ttl = crate::ha_lease::DISK_LEASE_TTL;
         let token = plat.lease.acquire(id, &host, ttl).await.unwrap();
         plat.disk_tokens.insert(id.into(), token.clone());
+        if split_vm_id(id).1 == VmRole::Mail {
+            self.disk.pinned.lock().unwrap().insert(id.into());
+        }
         token
     }
     pub(super) async fn held(&self, id: &str) -> bool {
         self.platform.lock().await.disk_tokens.contains_key(id)
     }
     pub(super) fn detached(&self) -> u32 {
-        self.disk.detached.load(Ordering::SeqCst)
+        self.disk.detached()
     }
     pub(super) async fn state(&self, id: &str) -> Option<VmLifecycle> {
         self.platform.lock().await.vm_states.get(id).copied()
@@ -141,9 +175,47 @@ async fn a_dropped_boot_keeps_the_disk() {
         };
         let mut guard = crate::data_disk::DiskLeaseGuard::for_test(disk, lease, id, token);
         guard.reap_first(launcher.clone());
+        // It detaches in a task of its own, with no lock: there the pin may be closed with it.
+        h.disk.pinned.lock().unwrap().clear();
         drop(guard);
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         assert_eq!(h.detached(), detached, "{id}");
+    }
+}
+
+/// A wake that can't be committed lets go of its disk only once that is written out; else the next
+/// start does.
+#[tokio::test]
+async fn an_aborted_wake_keeps_a_disk_that_isnt_written_out() {
+    for stuck in [false, true] {
+        let h = host();
+        let token = h.holds(GONE).await;
+        h.disk.stuck.store(stuck, Ordering::SeqCst);
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let since = crate::adoption::proc_starttime(child.id()).unwrap();
+        let run = h.dir.path().join("run");
+        let vm = VmInstance::adopt(GONE, &run, child.id(), since, None);
+        let reaper = std::thread::spawn(move || child.wait());
+
+        let mut plat = h.platform.lock().await;
+        plat.disk_tokens.clear();
+        let (disk, lease) = (plat.data_disk.clone(), plat.lease.clone());
+        let guard = crate::data_disk::DiskLeaseGuard::for_test(disk, lease, GONE, token);
+        crate::wake_commit::abort_wake(plat, GONE, vm, Some(guard), &run).await;
+        reaper.join().unwrap().unwrap();
+        assert_eq!(
+            (h.held(GONE).await, h.detached()),
+            (stuck, u32::from(!stuck))
+        );
+
+        h.disk.stuck.store(false, Ordering::SeqCst);
+        let launcher = Launcher::of(&*h.platform.lock().await);
+        clear_earlier(&h.platform, &launcher, GONE).await.unwrap();
+        assert!(!h.held(GONE).await);
+        h.holds(GONE).await; // its lease was released too
     }
 }
 

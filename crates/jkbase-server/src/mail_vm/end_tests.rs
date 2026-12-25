@@ -1,5 +1,6 @@
-//! A mail VM whose process doesn't die, as with a disk whose I/O hangs. Its jail's cgroup is one in a
-//! directory here, that can't be removed as long as the test keeps something in it.
+//! A mail VM whose process doesn't die, as with a disk whose I/O hangs, or whose disk isn't written out
+//! once it is dead. Its jail's cgroup is one in a directory here, that can't be removed as long as the
+//! test keeps something in it.
 
 use super::end::{Then, begin, end};
 use super::unproven_tests::{Host, host};
@@ -16,7 +17,7 @@ use tokio::time::{Instant, sleep, timeout};
 const ID: &str = "shop.mail";
 const SECOND: Duration = Duration::from_secs(1);
 
-/// `shop.mail` runs and hangs.
+/// `shop.mail` runs and hangs, or, once it [`dies_at_once`](Self::dies_at_once), its disk does.
 struct Hangs {
     h: Host,
     leaf: PathBuf,
@@ -37,8 +38,19 @@ async fn hangs() -> Hangs {
 }
 
 impl Hangs {
+    /// What hangs hangs no more.
     fn dies(&self) {
-        std::fs::remove_dir_all(&self.leaf).unwrap();
+        self.h.disk.stuck.store(false, Ordering::SeqCst);
+        if self.leaf.exists() {
+            std::fs::remove_dir_all(&self.leaf).unwrap();
+        }
+    }
+
+    /// But its disk isn't written out, however long one waits (30 s).
+    fn dies_at_once(&self) {
+        self.dies();
+        self.h.disk.stuck.store(true, Ordering::SeqCst);
+        self.h.disk.pages.store(30_000, Ordering::SeqCst);
     }
 
     /// The VM's state, which nobody keeps from being read: a look that waited for the reap would
@@ -69,15 +81,19 @@ impl Hangs {
 /// Every way to bring one down.
 #[tokio::test(start_paused = true)]
 async fn while_one_hangs_the_others_go_on_and_its_disk_is_held() {
-    for way in [
+    let ways = [
         "stop",
         "removal",
         "deletion",
         "forced",
         "hibernate",
         "fence",
-    ] {
+    ];
+    for (way, dies_at_once) in ways.into_iter().flat_map(|w| [(w, false), (w, true)]) {
         let s = hangs().await;
+        if dies_at_once {
+            s.dies_at_once();
+        }
         let platform = s.h.platform.clone();
         let ending = tokio::spawn(async move {
             match way {
@@ -114,7 +130,7 @@ async fn while_one_hangs_the_others_go_on_and_its_disk_is_held() {
         }
         assert!(seen > 20, "{way}: marked for {seen} s");
         ending.await.unwrap();
-        // Not proven dead, so nothing is let go and nothing starts.
+        // Not proven dead, or not written out, so nothing is let go and nothing starts.
         assert_eq!(s.h.held(ID).await, way != "fence", "{way}");
         assert_eq!(s.h.detached(), 0, "{way}");
         let launcher = Launcher::of(&*s.h.platform.lock().await);
@@ -182,15 +198,15 @@ async fn an_end_that_comes_late_leaves_the_next_vm_alone() {
     assert!(plat.store.get_vm_allocation(ID).unwrap().is_some());
 }
 
-/// A wake dropped while it lets an earlier disk go: the lease must not be lost with it.
+/// Its caller dropped while an earlier disk is let go: the lease must not be lost with it.
 #[tokio::test(start_paused = true)]
-async fn a_dropped_wake_still_lets_the_old_disk_go() {
+async fn a_dropped_caller_still_lets_the_old_disk_go() {
     let s = hangs().await;
     s.dies();
     s.h.disk.slow.store(5, Ordering::SeqCst);
     let launcher = Launcher::of(&*s.h.platform.lock().await);
-    let wake = clear_earlier(&s.h.platform, &launcher, ID);
-    assert!(timeout(SECOND, wake).await.is_err(), "dropped halfway");
+    let clear = clear_earlier(&s.h.platform, &launcher, ID);
+    assert!(timeout(SECOND, clear).await.is_err(), "dropped halfway");
     sleep(10 * SECOND).await;
     assert_eq!(s.h.detached(), 1);
     s.h.holds(ID).await;
