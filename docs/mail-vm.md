@@ -92,6 +92,10 @@ log. While the ports are shut, a VM that runs is told again 30 s after each run 
 and is well again opens within about a minute. A VM that sleeps is woken for it, at first at once, then after 30 s, and twice as long each time, up to 10 minutes. After a
 start from cold the same holds for everything that was ever taken away, since the VM's disk may have lost the last of it.
 
+**A setup link** is shown to the project's owner while it is open, with its two times and never its secret, and can be
+cancelled. If somebody uses it at that moment, one of the two wins; if they did and got no password after all, it stays
+cancelled.
+
 **An app password** is made by the VM, listed in the store, and only then shown, once. The host has its tag, name and state, never
 the password or a hash of it. If anything fails in between, whoever asked gets nothing, and the VM's is destroyed at once or by the
 next run: a VM keeps none that the store doesn't list. The store says `lost` of one that the VM no longer has: make a new one.
@@ -138,5 +142,6 @@ The log names a trouble of a run once, not at each run, after `mail accounts:`
 ## Test on a machine of its own
 
 `crates/jkbase-server/src/mail_vm/onbox.rs`: the whole life of a mail VM. Its header has the commands. It
-refuses a machine with a jkbase on it. `crates/jkbase-server/src/tap/mail_fence_onbox.rs`: the fence alone. Run both through
+refuses a machine with a jkbase on it. `mail_vm/onbox/access.rs` beside it: app passwords revoked while the VM runs, while
+it sleeps, and right before it is killed. `crates/jkbase-server/src/tap/mail_fence_onbox.rs`: the fence alone. Run both through
 `tools/onbox-ns.sh`, which gives them a network and mounts of their own, so that the machine's rules stay as they are.
