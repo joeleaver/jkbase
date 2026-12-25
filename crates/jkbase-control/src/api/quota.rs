@@ -533,9 +533,13 @@ pub(super) async fn set_project_quota(
         return (status, Json(ErrorResponse { error })).into_response();
     }
     let limits = resolve_quota(&req, &current, is_admin);
-    match state.store.set_quota(&id, &limits) {
-        // A fresh write: reported unblocked, as before (enforcement re-evaluates on its loop).
-        Ok(()) => Json(QuotaResponse::new(&limits, true, None)).into_response(),
+    // The block follows the new cap at once, not on the next metering tick.
+    let stored = state.store.set_quota(&id, &limits).and_then(|()| {
+        state.store.update_bandwidth_block(&id, auth::timestamp())?;
+        state.store.get_quota_status(&id)
+    });
+    match stored {
+        Ok(status) => Json(QuotaResponse::new(&limits, true, status)).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse {

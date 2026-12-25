@@ -139,6 +139,12 @@ pub fn month_start_epoch(now: u64) -> u64 {
         .unwrap_or(0)
 }
 
+/// [`month_start_epoch`] of the month after the one containing `now`.
+pub fn next_month_start_epoch(now: u64) -> u64 {
+    // Any day 32 days after a 1st lies in the next month.
+    month_start_epoch(month_start_epoch(now) + 32 * 86_400)
+}
+
 impl Store {
     // -- Usage (metering rollups) --
 

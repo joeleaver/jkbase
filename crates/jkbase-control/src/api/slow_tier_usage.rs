@@ -10,8 +10,6 @@
 use super::*;
 use jkbase_common::slow_tier::{self, EstimateInputs, SlowStored, SlowTierSummary};
 
-const DAY: u64 = 86_400;
-
 pub(super) async fn get_project_slow_tier(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
@@ -54,8 +52,7 @@ async fn summary(
     let id = project.id.as_str();
     let limits = state.store.get_quota(id)?;
     let month_start = crate::store::month_start_epoch(now);
-    // The first second of next month: any day 32 days on lies in it.
-    let month_end = crate::store::month_start_epoch(month_start + 32 * DAY);
+    let month_end = crate::store::next_month_start_epoch(now);
     let read_bytes = state
         .store
         .sum_month_to_date(id, month_start)?

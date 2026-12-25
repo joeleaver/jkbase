@@ -367,6 +367,8 @@ mod domain_routing_tests;
 #[cfg(test)]
 mod hang_up_tests;
 #[cfg(test)]
+mod push_queue_tests;
+#[cfg(test)]
 mod mail_approval_tests;
 #[cfg(test)]
 mod mail_outbound_tests;

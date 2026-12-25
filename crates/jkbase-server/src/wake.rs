@@ -24,18 +24,23 @@ pub(crate) const WAKE_BACKOFF: Duration = Duration::from_secs(5);
 /// Whether VM `id` may be woken. Asked before queueing for its lock, and again after: a wake that
 /// failed, a delete or a quota may have come meanwhile.
 ///
-/// The quota gate reads QUOTA_STATUS (the metering loop's source of truth), so a request racing the
-/// over-quota hibernation is still refused. Quota and content are those of the BASE project: a DB VM
-/// (`{id}.db`, driven by the DB reach seams) has no project row of its own.
+/// Refused by the block the metering loop writes before it hibernates a project over its bandwidth
+/// cap, so a request racing that is refused too. Block and content are those of the BASE project: a
+/// DB VM (`{id}.db`, driven by the DB reach seams) has no project row of its own.
 pub(crate) fn may_wake(plat: &PlatformState, id: &str) -> std::result::Result<(), WakeError> {
     let (base, role) = vm_identity::split_vm_id(id);
-    if let Ok(Some(status)) = plat.store.get_quota_status(base)
-        && status.bandwidth_blocked
+    match plat
+        .store
+        .bandwidth_block(base, jkbase_control::auth::timestamp())
     {
-        let why = status.blocked_reason;
-        return Err(WakeError::OverQuota(
-            why.unwrap_or_else(|| "over quota".to_string()),
-        ));
+        Ok(None) => {}
+        // Any visitor reads this one, not only the project's owner.
+        Ok(Some(_)) => {
+            return Err(WakeError::OverQuota(
+                "monthly bandwidth cap exceeded".to_string(),
+            ));
+        }
+        Err(e) => return Err(WakeError::Unavailable(e.to_string())),
     }
     // Authoritative gate: a registered project with no deployable artifacts can
     // never wake (cold-boot content + snapshot both gone). Persist NeedsRedeploy
