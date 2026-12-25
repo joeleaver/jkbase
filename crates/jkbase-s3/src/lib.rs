@@ -12,6 +12,8 @@
 //! checked after they come back; this crate moves bytes and never interprets them.
 
 use bytes::Bytes;
+use futures_util::StreamExt;
+use jkbase_pace::ReadLimit;
 use reqwest::{Method, StatusCode};
 use std::time::Duration;
 
@@ -20,6 +22,7 @@ mod error;
 mod multipart;
 mod objects;
 mod retention;
+mod stall;
 pub mod time;
 mod versions;
 mod xml;
@@ -115,6 +118,12 @@ pub struct S3Client {
     base: String,
     host: String,
     http: reqwest::Client,
+    /// For sending files: without the read timeout, which also runs while a body is sent and
+    /// would end any upload that takes longer than it. [`stall`] watches these instead.
+    http_files: reqwest::Client,
+    stall: Duration,
+    /// What reading the files it sends, and writing those it fetches, waits for.
+    limit: ReadLimit,
     /// Files larger than this go up in parts ([`S3Client::with_multipart`]).
     multipart_above: u64,
     part_size: u64,
@@ -126,6 +135,10 @@ const MAX_PART: u64 = 5 << 30;
 
 impl S3Client {
     pub fn new(cfg: S3Config) -> Result<Self> {
+        Self::stalling_after(cfg, stall::STALL)
+    }
+
+    fn stalling_after(cfg: S3Config, stall: Duration) -> Result<Self> {
         let shape = || {
             Error::Config(format!(
                 "endpoint {} must be scheme://host[:port]",
@@ -170,21 +183,28 @@ impl S3Client {
         if cfg.bucket.is_empty() || cfg.bucket.contains('/') {
             return Err(Error::Config("bad bucket name".into()));
         }
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(20))
-            // No overall timeout: a multi-GiB upload is legitimately long. Stalls are caught
-            // by the read timeout.
-            .read_timeout(Duration::from_secs(120))
-            // A redirect is an answer like any other that isn't 2xx: an error. Followed, some
-            // other page's 200 to a DELETE or a lock would be read as done.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| Error::Config(format!("http client: {e}")))?;
+        let builder = || {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(20))
+                // A redirect is an answer like any other that isn't 2xx: an error. Followed, some
+                // other page's 200 to a DELETE or a lock would be read as done.
+                .redirect(reqwest::redirect::Policy::none())
+        };
+        let built = |b: reqwest::ClientBuilder| {
+            b.build()
+                .map_err(|e| Error::Config(format!("http client: {e}")))
+        };
+        // No overall timeout: a multi-GiB transfer is legitimately long. Stalls are caught.
+        let http = built(builder().read_timeout(stall))?;
+        let http_files = built(builder())?;
         Ok(Self {
             cfg,
             base,
             host,
             http,
+            http_files,
+            stall,
+            limit: ReadLimit::none(),
             multipart_above: objects::SINGLE_PUT_MAX,
             part_size: multipart::PART,
         })
@@ -201,6 +221,16 @@ impl S3Client {
         self.multipart_above = above;
         self.part_size = part;
         Ok(self)
+    }
+
+    /// Read the files it sends no faster than `limit`, each time they are read: once for their
+    /// digests, then as they go out, and again on every retry. What [`get_to_file`] writes counts
+    /// as well.
+    ///
+    /// [`get_to_file`]: Self::get_to_file
+    pub fn with_read_limit(mut self, limit: ReadLimit) -> Self {
+        self.limit = limit;
+        self
     }
 
     pub fn bucket(&self) -> &str {
@@ -272,8 +302,11 @@ impl S3Client {
             &self.cfg.region,
             now,
         );
-        let mut rb = self
-            .http
+        let http = match &req.body {
+            Body::File { .. } => &self.http_files,
+            _ => &self.http,
+        };
+        let mut rb = http
             .request(req.method.clone(), url)
             .header("authorization", auth)
             .header("x-amz-date", amzd)
@@ -281,26 +314,50 @@ impl S3Client {
         for (k, v) in &req.headers {
             rb = rb.header(*k, v.trim());
         }
-        rb = match &req.body {
-            Body::Empty => rb.header("content-length", "0"),
-            Body::Bytes(b) => rb.body(b.clone()),
+        let resp = match &req.body {
+            Body::Empty => rb.header("content-length", "0").send().await,
+            Body::Bytes(b) => rb.body(b.clone()).send().await,
             Body::File { path, offset, len } => {
                 use tokio::io::{AsyncReadExt, AsyncSeekExt};
                 let mut f = tokio::fs::File::open(path).await?;
                 f.seek(std::io::SeekFrom::Start(*offset)).await?;
-                let stream = tokio_util::io::ReaderStream::with_capacity(f.take(*len), 256 * 1024);
-                rb.header("content-length", len.to_string())
-                    .body(reqwest::Body::wrap_stream(stream))
+                let progress = stall::Progress::new();
+                let (moved, limit) = (progress.clone(), self.limit.clone());
+                let chunks = tokio_util::io::ReaderStream::with_capacity(f.take(*len), 256 * 1024);
+                let stream = chunks.then(move |chunk| {
+                    let (moved, limit) = (moved.clone(), limit.clone());
+                    async move {
+                        limit
+                            .take(chunk.as_ref().map_or(0, |c| c.len() as u64))
+                            .await;
+                        moved.made();
+                        chunk
+                    }
+                });
+                let rb = rb
+                    .header("content-length", len.to_string())
+                    .body(reqwest::Body::wrap_stream(stream));
+                // The answer to an upload is short, and an error's text is read under the same
+                // watch: the client has no timeout of its own.
+                return progress
+                    .watch(self.stall, async {
+                        answered(rb.send().await.map_err(Error::Http)?).await
+                    })
+                    .await?;
             }
         };
-        let resp = rb.send().await.map_err(Error::Http)?;
-        if resp.status().is_success() {
-            return Ok(resp);
-        }
-        let status = resp.status();
-        let text = body::prefix(resp, body::ERROR_MAX).await;
-        Err(Error::api(status, &text))
+        answered(resp.map_err(Error::Http)?).await
     }
+}
+
+/// `resp`, or the error it says.
+async fn answered(resp: reqwest::Response) -> Result<reqwest::Response> {
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let status = resp.status();
+    let text = body::prefix(resp, body::ERROR_MAX).await;
+    Err(Error::api(status, &text))
 }
 
 /// Exponential, with jitter so a fleet of retries doesn't arrive in step: 250 ms, 1 s, 4 s,

@@ -252,14 +252,14 @@ async fn a_drain_ends_a_copy_under_way() {
     drop(drained);
 }
 
-/// A turn whose new copy is reading the index ahead when `then` runs, and still is when the turn
-/// ends: however fast the disk, the read is never done first.
+/// A turn whose new copy is reading the index ahead when `then` runs, and still is a moment after,
+/// however fast the disk.
 async fn turn_while_reading<T>(
     c: &CopyRig,
     state: &mut CopyState,
     then: impl Future<Output = T>,
 ) -> (Result<Outcome>, T) {
-    let (begun, _held) = c.r.store.hold_next_warm();
+    let (begun, held) = c.r.store.hold_next_warm();
     let turn = async {
         let limit = c.budget + Duration::from_secs(60);
         let out = tokio::time::timeout(limit, c.turn(state)).await;
@@ -268,7 +268,11 @@ async fn turn_while_reading<T>(
     };
     let then = async {
         begun.notified().await;
-        then.await
+        let out = then.await;
+        // Time for a turn that ends in the read to do so before the read goes on.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(held);
+        out
     };
     tokio::join!(turn, then)
 }
@@ -277,8 +281,8 @@ fn warmed(state: &CopyState) -> Option<u64> {
     state.turns.job(PROJECT).unwrap().0.warmed
 }
 
-/// The index is read ahead of a new copy's snapshot while its turn lasts; with no time left the
-/// copy starts without, and no read is begun.
+/// The index is read ahead of a new copy's snapshot; with no time left only if the copy has a place
+/// to wait in, and without one no read is begun.
 #[tokio::test]
 async fn the_index_is_read_before_the_snapshot_if_there_is_time() {
     let mut c = copy_rig(false).await;
@@ -292,15 +296,19 @@ async fn the_index_is_read_before_the_snapshot_if_there_is_time() {
 
     c.budget = Duration::ZERO;
     let mut state = CopyState::default();
+    assert_eq!(c.turn(&mut state).await.unwrap(), Outcome::Paused);
+    assert!(warmed(&state).is_some_and(|read| read > 0));
+    c.max_paused = 0;
     let (begun, held) = c.r.store.hold_next_warm();
     drop(held);
-    assert_eq!(c.turn(&mut state).await.unwrap(), Outcome::Paused);
-    assert_eq!(warmed(&state), None);
+    let mut state = CopyState::default();
+    assert_eq!(c.turn(&mut state).await.unwrap(), Outcome::NoPlace);
     assert!(begun.notified().now_or_never().is_none());
 }
 
-/// A turn that ends while the index is read: a copy with a place to wait in is snapshotted all
-/// the same; one without queues for a place, with no snapshot made only to be dropped, and gets
+/// A turn that ends while the index is read: a copy with a place to wait in reads on to the end,
+/// as the snapshot must wait for the read limit before it begins, and is then snapshotted; one
+/// without queues for a place, with no snapshot made only to be dropped, and gets
 /// its snapshot with the place.
 #[tokio::test]
 async fn a_turn_ending_in_the_read_makes_no_snapshot_without_a_place() {
@@ -314,7 +322,7 @@ async fn a_turn_ending_in_the_read_makes_no_snapshot_without_a_place() {
     let mut state = CopyState::default();
     let (outcome, ()) = turn_while_reading(&c, &mut state, turn_ends(c.budget)).await;
     assert_eq!(outcome.unwrap(), Outcome::Paused);
-    assert_eq!(warmed(&state), None);
+    assert!(warmed(&state).is_some_and(|read| read > 0));
 
     std::fs::remove_dir_all(&c.work).unwrap(); // a snapshot fails
     let mut state = CopyState::default();

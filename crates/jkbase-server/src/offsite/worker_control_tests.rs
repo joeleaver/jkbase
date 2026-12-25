@@ -1,12 +1,13 @@
 //! When the control store itself is sent. The provider and the worker are `worker_tests`'.
 
 use super::*;
+use crate::offsite::control_copy::{CONTROL_STORE_EVERY_SECS, HOURLY_CONTROL_STORE_EVERY};
 
 /// A control-store copy dated a month ahead, by a clock since set right, doesn't put off the
 /// next; that one is dated right, so it does.
 #[tokio::test]
 async fn a_control_store_copy_dated_in_the_future_puts_off_no_other() {
-    let mut h = harness().await;
+    let h = harness().await;
     let ahead = super::now_unix() + 30 * 24 * 3600;
     h.store.record_control_store_sent(ahead, "v1").unwrap();
     for _ in 0..2 {
@@ -17,7 +18,7 @@ async fn a_control_store_copy_dated_in_the_future_puts_off_no_other() {
 
 #[tokio::test]
 async fn the_control_store_goes_when_due_even_with_nothing_new() {
-    let mut h = harness().await;
+    let h = harness().await;
     h.worker.round(vec![]).await;
     assert_eq!(h.provider.keys(), ["control-store"]);
     h.worker.round(vec![]).await;
@@ -32,7 +33,7 @@ async fn the_control_store_goes_when_due_even_with_nothing_new() {
 /// One the keeper found bad is sent again at once, and once.
 #[tokio::test]
 async fn a_control_store_copy_found_bad_is_sent_again() {
-    let mut h = harness().await;
+    let h = harness().await;
     h.store
         .record_control_store_sent(now_unix() - 60, "v1")
         .unwrap();
@@ -54,7 +55,7 @@ async fn a_control_store_copy_found_bad_is_sent_again() {
 #[tokio::test]
 async fn a_control_store_copy_that_is_gone_is_sent_again_once() {
     use jkbase_control::store::{Absence, CopyAbsent, KeeperState, NewestControl};
-    let mut h = harness().await;
+    let h = harness().await;
     let sent = now_unix() - 60;
     h.store.record_control_store_sent(sent, "gone").unwrap();
     let missing = |version: &str| KeeperState {
@@ -98,7 +99,7 @@ async fn the_hourly_control_store_goes_hourly_and_only_when_changed() {
         forbid_host: None,
     })
     .unwrap();
-    h.worker.hourly_locked = true;
+    h.worker.hourly_locked.set(true);
     h.worker.setup.hourly = Some(
         jkbase_backup::Sender::new(
             s3,
@@ -126,15 +127,16 @@ async fn the_hourly_control_store_goes_hourly_and_only_when_changed() {
 
     h.worker.send_hourly_control_store().await.unwrap();
     assert_eq!(hourly.keys().len(), 1, "not again within the hour");
-    let rewind = |w: &mut Worker| {
-        let (_, hash) = w.hourly_sent.unwrap();
-        w.hourly_sent = Some((Instant::now() - HOURLY_CONTROL_STORE_EVERY, hash));
+    let rewind = |w: &Worker| {
+        let (_, hash) = w.hourly_sent.get().unwrap();
+        let hour_ago = Instant::now() - HOURLY_CONTROL_STORE_EVERY;
+        w.hourly_sent.set(Some((hour_ago, hash)));
     };
-    rewind(&mut h.worker);
+    rewind(&h.worker);
     h.worker.send_hourly_control_store().await.unwrap();
     assert_eq!(hourly.keys().len(), 1, "unchanged");
     h.project_with_tar("p2");
-    rewind(&mut h.worker);
+    rewind(&h.worker);
     h.worker.send_hourly_control_store().await.unwrap();
     assert_eq!(hourly.keys().len(), 2, "changed, an hour on");
     assert!(h.work_dir_is_empty());

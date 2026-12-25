@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 /// Every PUT in order, as (key, version, body); `fail` makes every request a 500, and
 /// `miss_heads` makes that many HEADs of data files (`o/`) answer 404 as if never stored;
 /// `lock_days` is the bucket's Compliance default retention (0: no Object Lock), and
-/// `deny_lock` refuses to say (403).
+/// `deny_lock` refuses to say (403). `hold_file` holds the next data file's PUT: it tells the first
+/// that it arrived and waits for the second.
 #[derive(Default)]
 struct Provider {
     puts: Mutex<Vec<(String, String, Vec<u8>)>>,
@@ -24,6 +25,7 @@ struct Provider {
     miss_heads: AtomicUsize,
     lock_days: AtomicU64,
     deny_lock: AtomicBool,
+    hold_file: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 impl Provider {
@@ -88,6 +90,13 @@ async fn serve(p: Arc<Provider>) -> String {
                     .query()
                     .and_then(|q| q.strip_prefix("versionId="))
                     .map(str::to_string);
+                if method == Method::PUT && key.starts_with("o/") {
+                    let hold = p.hold_file.lock().unwrap().take();
+                    if let Some((arrived, release)) = hold {
+                        arrived.notify_one();
+                        release.notified().await;
+                    }
+                }
                 let mut headers = HeaderMap::new();
                 let mut puts = p.puts.lock().unwrap();
                 if method == Method::PUT {
@@ -237,7 +246,7 @@ impl Harness {
 
 #[tokio::test]
 async fn a_first_copy_sends_the_key_home_before_using_it() {
-    let mut h = harness().await;
+    let h = harness().await;
     let job = h.project_with_tar("p1");
     h.worker.round(vec![job.clone()]).await;
     // P0-KEY-1: the control store holding the new key, then the file, its record, and the
@@ -280,7 +289,7 @@ async fn a_first_copy_sends_the_key_home_before_using_it() {
 
 #[tokio::test]
 async fn a_project_deleted_or_recreated_since_the_backup_gets_nothing() {
-    let mut h = harness().await;
+    let h = harness().await;
     let mut job = h.project_with_tar("p1");
     job.generation = "an-older-incarnation".into();
     h.worker.round(vec![job.clone()]).await;
@@ -299,7 +308,7 @@ async fn a_project_deleted_or_recreated_since_the_backup_gets_nothing() {
 
 #[tokio::test]
 async fn a_delete_sends_a_retire_note_then_the_control_store_once() {
-    let mut h = harness().await;
+    let h = harness().await;
     let job = h.project_with_tar("p1");
     h.worker.round(vec![job]).await;
     let item = h.store.list_backup_items("p1").unwrap()[0].0;
@@ -319,10 +328,10 @@ async fn a_delete_sends_a_retire_note_then_the_control_store_once() {
 
 #[tokio::test]
 async fn a_failing_provider_changes_nothing_and_the_next_round_catches_up() {
-    let mut h = harness().await;
+    let h = harness().await;
     let job = h.project_with_tar("p1");
     // The locks were found right before the provider started failing.
-    h.worker.nightly_locked = true;
+    h.worker.nightly_locked.set(true);
     h.provider.fail.store(true, Ordering::SeqCst);
     h.worker.round(vec![job.clone()]).await;
     assert!(h.provider.keys().is_empty());
@@ -347,7 +356,7 @@ async fn a_failing_provider_changes_nothing_and_the_next_round_catches_up() {
 
 #[tokio::test]
 async fn a_pruned_tar_is_skipped_and_the_rest_of_the_round_runs() {
-    let mut h = harness().await;
+    let h = harness().await;
     let gone = h.project_with_tar("p1");
     std::fs::remove_file(&gone.tar).unwrap();
     let kept = h.project_with_tar("p2");
@@ -367,7 +376,7 @@ async fn a_pruned_tar_is_skipped_and_the_rest_of_the_round_runs() {
 /// stays the last.
 #[tokio::test]
 async fn a_tar_altered_on_disk_is_not_sent() {
-    let mut h = harness().await;
+    let h = harness().await;
     let good = h.project_with_tar("p1");
     h.worker.round(vec![good]).await;
     let item = h.store.list_backup_items("p1").unwrap()[0].0;
@@ -392,7 +401,7 @@ async fn a_tar_altered_on_disk_is_not_sent() {
 
 #[tokio::test]
 async fn a_database_dropped_between_offer_and_round_sends_nothing_and_leaves_no_live_item() {
-    let mut h = harness().await;
+    let h = harness().await;
     h.project_with_tar("p1");
     h.worker.round(vec![h.copy_of("p1")]).await;
     let old = h.live_db_items("p1");
@@ -423,7 +432,7 @@ async fn a_database_dropped_between_offer_and_round_sends_nothing_and_leaves_no_
 
 #[tokio::test]
 async fn a_file_the_provider_lost_is_sent_again_and_the_record_names_the_resend() {
-    let mut h = harness().await;
+    let h = harness().await;
     let job = h.project_with_tar("p1");
     h.provider.miss_heads.store(1, Ordering::SeqCst);
     h.worker.round(vec![job]).await;
@@ -445,7 +454,7 @@ async fn a_file_the_provider_lost_is_sent_again_and_the_record_names_the_resend(
 
 #[tokio::test]
 async fn a_file_still_missing_after_the_resend_gets_no_record() {
-    let mut h = harness().await;
+    let h = harness().await;
     let job = h.project_with_tar("p1");
     h.provider.miss_heads.store(2, Ordering::SeqCst);
     h.worker.round(vec![job]).await;
@@ -461,10 +470,10 @@ async fn a_file_still_missing_after_the_resend_gets_no_record() {
 
 #[tokio::test]
 async fn one_tenant_flooding_the_queue_does_not_crowd_out_another() {
-    let mut h = harness().await;
+    let h = harness().await;
     h.project_with_tar("flood");
     h.project_with_tar("quiet");
-    let queue = super::super::queue::Queue::new();
+    let queue = h.worker.queue().clone();
     for _ in 0..500 {
         queue.offer(h.copy_of("flood"));
     }
@@ -472,7 +481,7 @@ async fn one_tenant_flooding_the_queue_does_not_crowd_out_another() {
     for _ in 0..500 {
         queue.offer(h.copy_of("flood"));
     }
-    h.worker.round(queue.drain()).await;
+    h.worker.round(vec![]).await;
     assert_eq!(h.provider.bodies("o/").len(), 2, "one copy each");
     for p in ["flood", "quiet"] {
         let item = h.live_db_items(p)[0];
@@ -482,7 +491,7 @@ async fn one_tenant_flooding_the_queue_does_not_crowd_out_another() {
 
 #[tokio::test]
 async fn a_bad_retire_queue_entry_does_not_hold_up_the_rest() {
-    let mut h = harness().await;
+    let h = harness().await;
     h.project_with_tar("p1");
     h.worker.round(vec![h.copy_of("p1")]).await;
     let item = h.live_db_items("p1")[0];
@@ -496,12 +505,58 @@ async fn a_bad_retire_queue_entry_does_not_hold_up_the_rest() {
     assert_eq!(note.item, item);
 }
 
+/// A database dropped while its copy is on its way: its note waits until that has ended, or the
+/// copy's record would follow it.
+#[tokio::test]
+async fn a_retire_note_waits_for_a_copy_on_its_way() {
+    let h = harness().await;
+    h.project_with_tar("p1");
+    h.worker.round(vec![h.copy_of("p1")]).await;
+    let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *h.provider.hold_file.lock().unwrap() = Some((arrived.clone(), release.clone()));
+    let job = h.copy_of("p1");
+    let meanwhile = async {
+        arrived.notified().await;
+        h.store.record_db_dropped("p1").unwrap();
+        let sent = h.worker.send_retire_notes().await;
+        release.notify_one();
+        sent.unwrap()
+    };
+    let both = async { tokio::join!(h.worker.send_db_copy(&job), meanwhile) };
+    let (copy, notes) = tokio::time::timeout(Duration::from_secs(60), both)
+        .await
+        .expect("the copy never reached the provider");
+    assert_eq!(notes, 0, "a copy is on its way");
+    assert!(copy.unwrap());
+    assert_eq!(h.worker.send_retire_notes().await.unwrap(), 1);
+    assert_eq!(h.provider.keys().last().unwrap(), "t/");
+}
+
+/// A copy that fails keeps its project's wait in the queue; one sent, or skipped as today's were
+/// already, ends it.
+#[tokio::test]
+async fn only_a_failed_copy_keeps_its_wait() {
+    let h = harness().await;
+    h.project_with_tar("p1");
+    h.provider.fail.store(true, Ordering::SeqCst);
+    h.worker.queue().offer(h.copy_of("p1"));
+    h.worker.send_databases().await;
+    assert!(h.worker.queue().remembers("p1"), "failed");
+    h.provider.fail.store(false, Ordering::SeqCst);
+    for n in 0..=DB_COPIES_PER_DAY {
+        h.worker.queue().offer(h.copy_of("p1"));
+        h.worker.send_databases().await;
+        assert!(!h.worker.queue().remembers("p1"), "copy {n}");
+    }
+    assert_eq!(h.provider.bodies("r/").len(), DB_COPIES_PER_DAY);
+}
+
 /// A bucket whose Object Lock isn't on, or keeps copies the wrong number of days, gets
 /// nothing, and no key is minted for it. The database copies offered meanwhile are kept, the
 /// newest of each project: fixed, the next round sends them, with none offered again.
 #[tokio::test]
 async fn a_bucket_with_the_wrong_lock_gets_nothing() {
-    let mut h = harness().await;
+    let h = harness().await;
     let job = h.project_with_tar("p1");
     for days in [0, 1, 31] {
         h.provider.lock_days.store(days, Ordering::SeqCst);
@@ -521,7 +576,7 @@ async fn a_bucket_with_the_wrong_lock_gets_nothing() {
 /// permission and the bucket, not a lock to fix.
 #[tokio::test]
 async fn a_refused_lock_check_names_the_permission() {
-    let mut h = harness().await;
+    let h = harness().await;
     let job = h.project_with_tar("p1");
     h.provider.deny_lock.store(true, Ordering::SeqCst);
     let err = check_lock(&h.worker.setup.sender, NIGHTLY_LOCK_DAYS).await;
@@ -544,7 +599,7 @@ async fn a_refused_lock_check_names_the_permission() {
 /// two days on reports it, once: whatever is wrong, the missing copies are not silent.
 #[tokio::test]
 async fn a_round_that_sends_nothing_still_notes_and_reports_late_copies() {
-    let mut h = harness().await;
+    let h = harness().await;
     h.provider.lock_days.store(0, Ordering::SeqCst); // the wrong lock
     h.project_with_tar("p");
     let data = h.dir.path().join("data");
@@ -577,7 +632,7 @@ async fn a_round_that_sends_nothing_still_notes_and_reports_late_copies() {
 #[tokio::test]
 async fn a_round_that_sends_nothing_still_tells_of_a_limit_reached() {
     use jkbase_control::store::{LedgerOwner, LimitLevel};
-    let mut h = harness().await;
+    let h = harness().await;
     h.provider.lock_days.store(0, Ordering::SeqCst); // the wrong lock
     h.project_with_tar("p");
     let owner = LedgerOwner::Tenant("t1");
@@ -606,7 +661,7 @@ async fn a_round_that_sends_nothing_still_tells_of_a_limit_reached() {
         h.store.backup_alerts().unwrap().is_empty(),
         "told by the round"
     );
-    assert!(h.worker.pruned_unix.is_some());
+    assert!(h.worker.pruned_unix.get().is_some());
 }
 
 #[path = "worker_control_tests.rs"]

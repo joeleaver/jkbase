@@ -27,6 +27,7 @@ use jkbase_control::store::{CopySchedule, DataKeyState, Store};
 use jkbase_objectstore::{
     BackupCopyReader, CheckedCopy, ObjectStore, SentSegment, check_backup_copy,
 };
+use jkbase_pace::ReadLimit;
 use jkbase_s3::S3Client;
 use jkbase_seal::{DataKey, ObjectId, SealError};
 use sha2::{Digest, Sha256};
@@ -288,7 +289,11 @@ async fn by_lists(
     room: Room<'_>,
     lost: &mut BTreeMap<String, String>,
 ) -> Result<()> {
-    let (by_file, _) = parts.order_by_file(&st.scratch.join("by-file.redb"), &HashSet::new())?;
+    let (by_file, _) = parts.order_by_file(
+        &st.scratch.join("by-file.redb"),
+        &HashSet::new(),
+        &ReadLimit::none(),
+    )?;
     // Each list validates only on its own: a file named by two is for us to refuse.
     let mut seen: HashSet<ObjectId> = record.files.iter().map(|f| f.id).collect();
     let mut lists_lost = 0;

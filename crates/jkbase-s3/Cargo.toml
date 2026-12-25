@@ -11,6 +11,7 @@ license.workspace = true
 # tenant store (see `S3Config::forbid_host`).
 [dependencies]
 jkbase-sigv4 = { workspace = true }
+jkbase-pace = { workspace = true }
 reqwest = { workspace = true, features = ["stream"] }
 bytes = { workspace = true }
 futures-util = { workspace = true }
