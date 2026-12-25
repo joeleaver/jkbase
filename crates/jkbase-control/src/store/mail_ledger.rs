@@ -31,10 +31,19 @@ impl Store {
                 reason: "unknown send".into(),
             });
         };
-        if rec.state != SendState::Authorized {
-            return Ok(CheckResponse::Drop {
-                reason: "send already settled".into(),
-            });
+        match rec.state {
+            SendState::Authorized => {}
+            // Only a newer build knows what became of this letter: not sent, not thrown away.
+            SendState::Unknown if rec.stream == Stream::Personal => {
+                return Ok(CheckResponse::Hold {
+                    reason: "the letter's record is a newer server's".into(),
+                });
+            }
+            _ => {
+                return Ok(CheckResponse::Drop {
+                    reason: "send already settled".into(),
+                });
+            }
         }
         let stop = match rec.stream {
             Stream::Personal => Self::letter_stopped_in(&txn, &rec, mail_suffix)?,

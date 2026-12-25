@@ -44,6 +44,13 @@ impl Stop {
         })
     }
 
+    fn not_approved() -> Self {
+        Stop::never(
+            RefusalCode::NotApproved,
+            "outbound mail is not approved for this project",
+        )
+    }
+
     pub(super) fn at_gate(self) -> AuthorizeResponse {
         match self {
             Stop::Wait(r) | Stop::Never(r) => AuthorizeResponse::Refused(r),
@@ -79,17 +86,9 @@ impl Store {
         mail_suffix: &str,
     ) -> Result<std::result::Result<LetterSender, Stop>> {
         const STREAM: Stream = Stream::Personal;
-        let outbound = Self::outbound_bound_in(
-            &txn.open_table(MAIL_OUTBOUND)?,
-            &txn.open_table(PROJECTS)?,
-            &txn.open_table(MAIL_APPROVALS)?,
-            project_id,
-        )?;
-        let Some(outbound) = outbound.filter(|o| o.approved() && o.tenant_id == tenant_id) else {
-            return Ok(Err(Stop::never(
-                RefusalCode::NotApproved,
-                "outbound mail is not approved for this project",
-            )));
+        let outbound = match Self::letters_approved_in(txn, project_id, tenant_id)? {
+            Ok(o) => o,
+            Err(stop) => return Ok(Err(stop)),
         };
         if let Some(paused) = Self::paused_in(txn, &outbound, STREAM)? {
             return Ok(Err(Stop::Wait(paused)));
@@ -146,6 +145,38 @@ impl Store {
             )));
         }
         Ok(Ok(LetterSender { outbound, mailbox }))
+    }
+
+    /// The project's outbound row, if it is approved for `tenant_id`, by both approvals.
+    ///
+    /// [`MailOutbound::approved`] takes a state from a newer build for a no. That is right for
+    /// letting mail out, but no verdict on a letter: after a rollback it waits. A plain no from
+    /// either approval is one whatever the other says.
+    fn letters_approved_in(
+        txn: &redb::WriteTransaction,
+        project_id: &str,
+        tenant_id: &str,
+    ) -> Result<std::result::Result<MailOutbound, Stop>> {
+        let projects = txn.open_table(PROJECTS)?;
+        let approvals = txn.open_table(MAIL_APPROVALS)?;
+        let outbounds = txn.open_table(MAIL_OUTBOUND)?;
+        let outbound = Self::outbound_bound_in(&outbounds, &projects, &approvals, project_id)?
+            .filter(|o| o.tenant_id == tenant_id);
+        let approval = Self::approval_bound_in(&approvals, &projects, project_id)?
+            .filter(|a| a.tenant_id == tenant_id);
+        let (Some(outbound), Some(approval)) = (outbound, approval) else {
+            return Ok(Err(Stop::not_approved()));
+        };
+        Ok(match (outbound.state, approval.state) {
+            (OutboundState::Approved, MailApprovalState::Approved) => Ok(outbound),
+            (OutboundState::Requested, _)
+            | (_, MailApprovalState::Requested | MailApprovalState::Revoked) => {
+                Err(Stop::not_approved())
+            }
+            (OutboundState::Unknown, _) | (_, MailApprovalState::Unknown) => Err(Stop::wait(
+                "outbound mail can't be used at the moment; try again later",
+            )),
+        })
     }
 
     /// The project's mailbox that has exactly `address` (canonical), no `+tag`, whatever its state.

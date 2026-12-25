@@ -338,6 +338,12 @@ fn the_gate_and_the_worker_judge_a_letter_alike() {
                 p.identities.get_mut("sub.a.example").unwrap().dom_id = "old".into();
             });
         }),
+        ("a newer build's outbound state", Wait, |s| {
+            newer(s, MAIL_OUTBOUND, "a", "state");
+        }),
+        ("a newer build's mail approval", Wait, |s| {
+            newer(s, MAIL_APPROVALS, "a", "state");
+        }),
         ("a newer build's mail domain", Wait, |s| {
             newer(s, MAIL_DOMAINS, "sub.a.example", "status");
         }),
@@ -367,6 +373,14 @@ fn the_gate_and_the_worker_judge_a_letter_alike() {
         ("mail is no longer approved", Never, |s| {
             s.revoke_mail("a", "", NOW).unwrap();
         }),
+        (
+            "mail is no longer approved, outbound is a newer build's",
+            Never,
+            |s| {
+                s.revoke_mail("a", "", NOW).unwrap();
+                newer(s, MAIL_OUTBOUND, "a", "state");
+            },
+        ),
         ("outbound mail is gone", Never, |s| {
             s.delete_mail_outbound("a").unwrap();
         }),
@@ -378,6 +392,38 @@ fn the_gate_and_the_worker_judge_a_letter_alike() {
         change(&s);
         assert_eq!(gate_says(&s), *says, "{what}: at the gate");
         assert_eq!(worker_says(&s, &accepted), *says, "{what}: once accepted");
+    }
+}
+
+/// A letter whose own record a newer build moved on is neither sent nor thrown away; a settled one
+/// is not kept.
+#[test]
+fn a_letter_in_a_newer_builds_state_is_held() {
+    let (_d, s) = with_subdomain();
+    let mail_vm = || Some(peer(MAIL, "a", VmRole::Mail));
+    let accepted = ok(write(&s, &from_sub(), mail_vm())).send_id;
+    newer(&s, MAIL_SENDS, &accepted, "state");
+    assert_eq!(worker_says(&s, &accepted), Wait);
+
+    let settled = ok(write(&s, &from_sub(), mail_vm())).send_id;
+    s.fail_mail_send(&settled, None, "refused", NOW).unwrap();
+    assert_eq!(worker_says(&s, &settled), Never);
+}
+
+/// An app's send keeps its own answer: a state this build doesn't know drops it.
+#[test]
+fn an_apps_send_in_a_newer_builds_state_is_dropped() {
+    let newer_row: [(redb::TableDefinition<_, _>, Option<&str>); 3] = [
+        (MAIL_OUTBOUND, Some("a")),
+        (MAIL_APPROVALS, Some("a")),
+        (MAIL_SENDS, None),
+    ];
+    for (table, key) in newer_row {
+        let (_d, s, secret) = ready();
+        let id = ok(authorize(&s, &req(&secret, JO, &[X]))).send_id;
+        assert_eq!(worker_says(&s, &id), Go);
+        newer(&s, table, key.unwrap_or(&id), "state");
+        assert_eq!(worker_says(&s, &id), Never, "{table}");
     }
 }
 
