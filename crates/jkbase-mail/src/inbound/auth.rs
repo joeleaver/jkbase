@@ -47,12 +47,47 @@ pub enum Verdict {
     Defer(&'static str),
 }
 
+/// What a mailbox's mail server is told of the sender's domain, in one word (`X-Jkbase-Auth`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthWord {
+    /// DMARC passed.
+    Pass,
+    /// DMARC failed, and the domain's policy asks for such mail to be set apart (`quarantine`):
+    /// it goes to Junk. A domain that only watches (`p=none`) isn't acted on.
+    Fail,
+    /// Anything else.
+    None,
+}
+
+impl AuthWord {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuthWord::Pass => "pass",
+            AuthWord::Fail => "fail",
+            AuthWord::None => "none",
+        }
+    }
+
+    fn of(policy: Policy, result: &DmarcResult, trusted_arc: bool) -> Self {
+        match result {
+            DmarcResult::Pass => AuthWord::Pass,
+            DmarcResult::Fail(_)
+                if !trusted_arc && matches!(policy, Policy::Quarantine | Policy::Reject) =>
+            {
+                AuthWord::Fail
+            }
+            _ => AuthWord::None,
+        }
+    }
+}
+
 /// What authentication concluded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthOutcome {
     /// The `Authentication-Results` value (after `Authentication-Results: `), folded with
     /// `CRLF TAB` between results. [`unfold`] gives the one-line form.
     pub results: String,
+    pub word: AuthWord,
     pub verdict: Verdict,
 }
 
@@ -140,12 +175,9 @@ pub fn author_domain(msg: &AuthenticatedMessage<'_>) -> Option<String> {
     domain
 }
 
-/// Remove every `Authentication-Results` field whose authserv-id is `ours` (case-insensitive),
-/// with its continuation lines. Everything else, body included, is kept byte for byte.
-pub fn strip_our_results(message: &[u8], ours: &str) -> Vec<u8> {
-    let block_len = header_block(message).len();
-    let (head, rest) = message.split_at(block_len);
-    // Split the header block into fields (a field is its line plus continuation lines).
+/// The header fields, each its line plus continuation lines, and what follows the header block.
+pub(super) fn split_fields(message: &[u8]) -> (Vec<&[u8]>, &[u8]) {
+    let (head, rest) = message.split_at(header_block(message).len());
     let mut fields: Vec<&[u8]> = Vec::new();
     let mut start = 0;
     let mut i = 0;
@@ -164,6 +196,13 @@ pub fn strip_our_results(message: &[u8], ours: &str) -> Vec<u8> {
     if start < head.len() {
         fields.push(&head[start..]);
     }
+    (fields, rest)
+}
+
+/// Remove every `Authentication-Results` field whose authserv-id is `ours` (case-insensitive),
+/// with its continuation lines. Everything else, body included, is kept byte for byte.
+pub fn strip_our_results(message: &[u8], ours: &str) -> Vec<u8> {
+    let (fields, rest) = split_fields(message);
     // Room for the `Received` and `Authentication-Results` fields the caller puts in front.
     let mut out = Vec::with_capacity(message.len() + PREPEND_ROOM);
     for f in fields {
@@ -235,6 +274,7 @@ impl MailAuthenticator {
         let host = self.hostname.as_str();
         let no_author = |results| AuthOutcome {
             results,
+            word: AuthWord::None,
             verdict: Verdict::Reject("message must have one From field with one domain"),
         };
         let Some(mut msg) = AuthenticatedMessage::parse(raw) else {
@@ -281,6 +321,7 @@ impl MailAuthenticator {
         };
         AuthOutcome {
             results: sanitize(&ar.to_string(), true),
+            word: AuthWord::of(dmarc.policy(), &dmarc.result(), trusted_arc),
             verdict,
         }
     }
@@ -293,6 +334,7 @@ impl Authenticator for MailAuthenticator {
             Ok(o) => o,
             Err(_) => AuthOutcome {
                 results: format!("{}; auth=temperror (timeout)", self.hostname),
+                word: AuthWord::None,
                 verdict: Verdict::Defer("sender authentication timed out; try later"),
             },
         }
@@ -413,6 +455,27 @@ mod tests {
             !dmarc_rejects(Policy::Reject, &temp, false),
             "DNS trouble never rejects"
         );
+    }
+
+    #[test]
+    fn the_word_is_fail_only_where_the_domain_asks_for_it() {
+        let fail = DmarcResult::Fail(mail_auth::Error::NotAligned);
+        let temp = DmarcResult::TempError(mail_auth::Error::Io("dns".into()));
+        for (policy, result, arc, want) in [
+            (Policy::Quarantine, &DmarcResult::Pass, false, "pass"),
+            (Policy::Quarantine, &fail, false, "fail"),
+            (Policy::Quarantine, &fail, true, "none"),
+            (Policy::Reject, &fail, false, "fail"),
+            (Policy::None, &fail, false, "none"),
+            (Policy::Quarantine, &temp, false, "none"),
+            (Policy::None, &DmarcResult::None, false, "none"),
+        ] {
+            assert_eq!(
+                AuthWord::of(policy, result, arc).as_str(),
+                want,
+                "{policy:?} {result:?}"
+            );
+        }
     }
 
     #[test]

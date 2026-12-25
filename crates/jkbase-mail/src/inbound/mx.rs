@@ -15,6 +15,8 @@ use tokio::sync::{Notify, watch};
 use super::InboundHandler;
 use super::auth::MailAuthenticator;
 use super::dispatch::Dispatcher;
+use super::mailbox::dispatch::MailboxDispatcher;
+use super::mailbox::spool::MailboxSpool;
 use super::policy::InboundPolicy;
 use super::spool::InboundSpool;
 use crate::api::{Pool, PoolLimits};
@@ -143,28 +145,53 @@ pub async fn run(
             .await
             .context("opening the inbound spool")?,
     );
+    // Mailboxes' trouble is not the apps': without it, mailbox mail waits at its senders.
+    let mailboxes = MailboxSpool::open(opts.spool_dir.join("mailbox"), budget.clone())
+        .await
+        .map(Arc::new)
+        .inspect_err(|e| {
+            tracing::error!(error = %format!("{e:#}"),
+                "mx: the mailbox spool can't be opened; mailboxes take and deliver no mail")
+        })
+        .ok();
     let auth = Arc::new(authenticator(&opts)?);
     let wake = Arc::new(Notify::new());
-    let handler = Arc::new(InboundHandler::new(
+    let mut handler = InboundHandler::new(
         opts.hostname.clone(),
         policy.clone(),
         auth,
         spool.clone(),
         budget,
         wake.clone(),
-    ));
+    );
+    if let Some(m) = &mailboxes {
+        handler = handler.with_mailboxes(m.clone());
+    }
     let mut cfg = SmtpConfig::new(opts.hostname.clone(), MAX_INBOUND_MESSAGE_BYTES);
     cfg.drain_grace = opts.drain_grace;
     let tls = TlsSource::new();
     let refresher = tokio::spawn(refresh_tls(policy.clone(), tls.clone(), stop.clone()));
+    let mailbox_dispatcher = mailboxes
+        .map(|m| tokio::spawn(MailboxDispatcher::new(m, policy.clone()).run(stop.clone())));
     let dispatcher = tokio::spawn(Dispatcher::new(spool, policy, wake).run(stop.clone()));
     tracing::info!(hostname = %opts.hostname, max_connections = opts.max_connections,
         "mx: listening");
-    smtp::serve(listener, Arc::new(cfg), handler, Some(tls), pool, stop).await;
+    smtp::serve(
+        listener,
+        Arc::new(cfg),
+        Arc::new(handler),
+        Some(tls),
+        pool,
+        stop,
+    )
+    .await;
     // `stop` is set: the dispatcher cuts its deliveries in flight (each copy stays spooled and
     // is tried again) and returns.
     refresher.abort();
     let _ = dispatcher.await;
+    if let Some(d) = mailbox_dispatcher {
+        let _ = d.await;
+    }
     Ok(())
 }
 

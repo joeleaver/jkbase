@@ -386,14 +386,16 @@ aliases, and an admin can move them but not remove them. Deleting their holder h
 The edge is the only verifier. For a mailbox it **removes every `Authentication-Results` header**, not
 only those with our name, then adds its own. It also removes and re-adds `X-Jkbase-Auth: pass|fail|none`,
 a single word for a rule in the VM to act on: `fail` from a domain whose policy is `quarantine` goes to
-Junk. (`reject` never got this far.) That a system-wide rule in Stalwart can file on it is [A: PR 6].
+Junk. (`reject` never got this far; a failure under policy `none` is `none`.) That a system-wide rule in Stalwart can file on it is [A: PR 6].
 
 Stalwart's filter then scores content and learns from what each user moves to or from Junk. Its rules
 that need DNS don't fire.
 
 ### 5.4 VM down, or full
 
-Woken on demand. Anything but a `250` leaves the message in the spool, retried as in Phase 1. The question is then **whose
+Woken on demand. Anything but a `250` leaves the message in the spool, retried as in Phase 1. **At the edge, mailbox copies have a
+spool directory and a dispatcher of their own** (`inbound/mailbox/`): a VM that hangs takes no delivery slot from app mail, and an
+older edge binary, which can't read them, doesn't touch them. The host's ceiling counts both spools. The question is then **whose
 trouble it is**, and a customer's message can't answer that: one bad message or one full mailbox would speak for everybody.
 
 **The VM's: asked with a message of our own.** While anything waits after a failed try, or the project is shut, the host delivers a small probe every 5
@@ -435,7 +437,8 @@ mailbox's main address, which never changes; the address the sender used goes al
   projects. **Never a project's name**, which the next owner can take at once: their new mail would be dropped as the old one's. A mailbox's
   id is the host's own (§8.1), as random; the host's answer at `RCPT` gives both and the spooled copy carries them. No row and no such record: hold and alert.
 - After 14 days a copy is **set aside**: out of the queue and the project's ceiling, kept 30 more days. The admin is told again, and can have it
-  delivered once the cause is gone (`mailbox held`). Then it is deleted, and recorded. Nobody loses mail without having been told twice.
+  delivered once the cause is gone (`mailbox held`). The edge asks about it every 4 hours, so that takes up to 4 hours. Set-aside mail
+  can fill at most as much again as the project's ceiling. Then it is deleted, and recorded. Nobody loses mail without having been told twice.
 - **One mailbox may use a quarter of the project's spool ceiling**, set-aside mail included; past that it alone gets `452`. Else its pile would
   fill the ceiling and stop its colleagues after all. The ceilings per project and for the host still hold: there, `452`.
 
