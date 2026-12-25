@@ -15,6 +15,8 @@
 //! restore-path-fence card refines this to track the Firecracker PID directly.
 
 use crate::loops::{Loops, Pin};
+use crate::new_image;
+use crate::writer::{pid_holds, process_alive_with_identity, process_starttime};
 use crate::{
     Backend, BlockDevice, Caps, DataDiskProvider, Ensured, FenceToken, Result, SubstrateError,
 };
@@ -49,50 +51,6 @@ struct Holder {
     loop_dev: String,
 }
 
-/// Process start time (jiffies since boot) from field 22 of `/proc/<pid>/stat`, or
-/// `None` if the process is gone / the stat line is unparseable. Used to detect PID
-/// reuse: a recycled PID gets a different start time. The `comm` field (field 2) is
-/// parenthesised and may itself contain spaces and `)`, so split the tail AFTER the
-/// last `)` — there, field 22 is index 19 (field 3 `state` is index 0).
-fn process_starttime(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after = stat.rsplit_once(')')?.1;
-    after.split_whitespace().nth(19)?.parse().ok()
-}
-
-/// Whether process `pid` currently holds `target` (e.g. `/dev/loopN`) open as any of its
-/// file descriptors, by resolving the `/proc/<pid>/fd/*` symlinks. Used by
-/// [`adopt_writer`](LocalLoop::adopt_writer) to PROVE a re-adopted survivor Firecracker is
-/// the actual live writer of the loop device before re-pinning the holder to it — so a
-/// stale/forged `loop_dev` (or a `fc_pid` that no longer maps that device) can never be
-/// re-fenced as the writer. Conservative: any read error (`/proc` unreadable, fd raced
-/// away) reads as "does not hold it" (fail-closed for the adopt path's purposes).
-fn pid_holds_path(pid: u32, target: &str) -> bool {
-    let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return false;
-    };
-    for entry in rd.flatten() {
-        if let Ok(link) = std::fs::read_link(entry.path())
-            && link.to_string_lossy() == target
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Liveness with PID-reuse resistance. With a known `expected_starttime` the process
-/// counts as alive only if its current start time still matches (same incarnation).
-/// `expected_starttime == 0` is a legacy holder with no recorded start time: fall
-/// back to the conservative PID-only check (`/proc/<pid>` exists iff the process does).
-fn process_alive_with_identity(pid: u32, expected_starttime: u64) -> bool {
-    match process_starttime(pid) {
-        Some(st) if expected_starttime != 0 => st == expected_starttime,
-        Some(_) => true, // legacy holder (unknown start time): PID exists ⇒ alive
-        None => false,   // process gone (or /proc unreadable) ⇒ not alive
-    }
-}
-
 /// Ids become filenames; reject traversal so a disk id can't escape the dir.
 fn validate_id(id: &str) -> Result<()> {
     let ok = !id.is_empty()
@@ -110,7 +68,7 @@ fn validate_id(id: &str) -> Result<()> {
     }
 }
 
-async fn run(cmd: &str, args: &[&str]) -> Result<String> {
+pub(crate) async fn run(cmd: &str, args: &[&str]) -> Result<String> {
     let out = tokio::process::Command::new(cmd)
         .args(args)
         .output()
@@ -206,7 +164,7 @@ impl DataDiskProvider for LocalLoop {
     async fn ensure(&self, id: &str, size_bytes: u64) -> Result<Ensured> {
         validate_id(id)?;
         let img = self.img_path(id);
-        if tokio::fs::try_exists(&img).await.unwrap_or(false) {
+        if tokio::fs::try_exists(&img).await? {
             // Idempotent: an existing disk keeps its data; never reformat, never shrink.
             // Grow = extend the (sparse) backing file only — the host never parses the guest
             // fs; the agent grows ext4 online to the new device size at its next mount.
@@ -221,12 +179,7 @@ impl DataDiskProvider for LocalLoop {
         if let Some(p) = img.parent() {
             tokio::fs::create_dir_all(p).await?;
         }
-        // Sparse-allocate then format the FILE directly — mkfs.ext4 on a regular
-        // file needs no loop device and no root (so `ensure` stays unprivileged).
-        let f = tokio::fs::File::create(&img).await?;
-        f.set_len(size_bytes).await?;
-        drop(f);
-        run("mkfs.ext4", &["-F", "-q", img.to_str().unwrap()]).await?;
+        new_image::create(&img, size_bytes).await?;
         Ok(Ensured::Created)
     }
 
@@ -289,7 +242,7 @@ impl DataDiskProvider for LocalLoop {
                 // Re-pin the liveness identity to the NEW pid's incarnation; if it's
                 // already gone (None) record 0 so the holder falls back to PID-only.
                 let pid_starttime = process_starttime(pid).unwrap_or(0);
-                let opened = pid_holds_path(pid, &h.loop_dev);
+                let opened = pid_holds(pid, &h.loop_dev);
                 self.write_holder(
                     id,
                     &Holder {
@@ -346,7 +299,7 @@ impl DataDiskProvider for LocalLoop {
         }
         // (b) `fc_pid` must actually hold `loop_dev` open — proves it is the real writer,
         // not merely a live process that happens to carry the right pid+starttime.
-        if !pid_holds_path(fc_pid, loop_dev) {
+        if !pid_holds(fc_pid, loop_dev) {
             return Err(SubstrateError::RwoUnsafe {
                 scope: id.to_string(),
             });
@@ -388,7 +341,7 @@ impl DataDiskProvider for LocalLoop {
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(())
+        new_image::clear(&self.img_path(id))
     }
 }
 
@@ -418,26 +371,6 @@ mod tests {
             holder: "node-a".into(),
             source_id: "src".into(),
         }
-    }
-
-    #[test]
-    fn process_starttime_reads_self_and_handles_dead() {
-        assert!(process_starttime(std::process::id()).is_some_and(|st| st > 0)); // ourselves
-        assert_eq!(process_starttime(0), None); // /proc/0 never exists
-        assert_eq!(process_starttime(4_000_000_000), None); // implausible PID
-    }
-
-    #[test]
-    fn liveness_detects_pid_reuse() {
-        let me = std::process::id();
-        let st = process_starttime(me).unwrap();
-        // Same PID + matching start time ⇒ same incarnation ⇒ alive.
-        assert!(process_alive_with_identity(me, st));
-        // Same PID, DIFFERENT start time ⇒ the PID was recycled ⇒ NOT the prior writer.
-        assert!(!process_alive_with_identity(me, st.wrapping_add(1)));
-        // Legacy holder (start time 0/UNKNOWN) ⇒ PID-only fallback.
-        assert!(process_alive_with_identity(me, 0));
-        assert!(!process_alive_with_identity(4_000_000_000, 0));
     }
 
     #[test]
@@ -513,24 +446,6 @@ mod tests {
         ));
         assert_eq!(p.read_holder("d").unwrap().pid, 4242); // unchanged
         let _ = std::fs::remove_dir_all(&p.dir);
-    }
-
-    #[test]
-    fn pid_holds_path_detects_open_fd() {
-        // An open file shows up as a /proc/self/fd/* symlink to its absolute path.
-        let dir = dir("fd");
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("held.bin");
-        let f = std::fs::File::create(&p).unwrap();
-        let me = std::process::id();
-        let target = p.to_string_lossy().to_string();
-        assert!(pid_holds_path(me, &target)); // we hold it open right now
-        assert!(!pid_holds_path(me, "/dev/loop-does-not-exist-99999")); // not held
-        assert!(!pid_holds_path(4_000_000_000, &target)); // dead pid ⇒ false
-        drop(f);
-        // After close, the fd is gone, so we no longer "hold" it.
-        assert!(!pid_holds_path(me, &target));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -52,6 +52,7 @@ mod mail_live_marketing;
 #[cfg(test)]
 mod mail_live_tests;
 mod mail_ses;
+mod mail_vm;
 mod metering;
 mod metering_loop;
 mod mirror;
@@ -70,6 +71,7 @@ mod socket_activation;
 mod tap;
 mod teardown;
 mod vm_identity;
+mod vm_launch;
 mod vm_repair;
 mod vm_routes;
 mod vm_runtime;
@@ -96,7 +98,7 @@ use jkbase_control::api;
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::Store;
 use jkbase_proxy::{self, ActivityTracker, DomainMap, new_domain_map, new_routing_table};
-use jkbase_substrate::{DataDiskProvider, FlockLease, Lease, LocalLoop};
+use jkbase_substrate::{DataDiskProvider, FlockLease, Lease};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -263,7 +265,7 @@ async fn async_main() -> Result<()> {
     // from --host-id / the hostname at startup, above.)
     let data_disks_dir = data_dir.join("data-disks");
     migrate_legacy_data_disks(&data_disks_dir).await?;
-    let data_disk: Arc<dyn DataDiskProvider> = Arc::new(LocalLoop::open(&data_disks_dir)?);
+    let data_disk: Arc<dyn DataDiskProvider> = Arc::new(data_disk::DisksByRole::open(&data_dir)?);
     let lease: Arc<dyn Lease> =
         Arc::new(FlockLease::open(data_dir.join("leases"), host_id.clone())?);
 
@@ -402,6 +404,8 @@ async fn async_main() -> Result<()> {
     // Replaces the old blunt `pkill -9 firecracker` that would have SIGKILLed every survivor. Must
     // precede the reconcilers below so they see the adopted Running state (they are survivor-aware).
     adopt_or_reap_runtime_vms(&platform, &routing_table, &domain_map).await;
+    mail_vm::adopt::adopt_or_reap(&platform, &routing_table, &domain_map).await;
+    tokio::spawn(mail_vm::fence_loop::run(platform.clone()));
     // Adoption is complete — clear the upgrade flag so a later operator `stop`/`restart` without a
     // fresh flag drains/hibernates normally (and a crashed deploy's stale flag never lingers).
     let _ = std::fs::remove_file(upgrade_flag_path(&data_dir));
@@ -434,6 +438,13 @@ async fn async_main() -> Result<()> {
         cert_manager.as_ref(),
         &proxy_shutdown,
     );
+
+    // Makes, changes and removes the mail VMs; nothing while mailboxes are off in this build.
+    tokio::spawn(mail_vm::keeper::run(mail_vm::keeper::Keeper::new(
+        &planes,
+        mailbox_ports.sessions.clone(),
+        &args,
+    )));
 
     let (l4_registry, l4_plane) =
         boot::data_plane::spawn_data_plane(&store, &planes, &db_relay_registry).await;

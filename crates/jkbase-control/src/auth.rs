@@ -298,6 +298,14 @@ pub fn generate_mailbox_id(prefix: &str) -> String {
     format!("{prefix}-{hex}")
 }
 
+/// Mint the password of the host's own account in one mail VM (64 hex, 256 bits); the VM takes only
+/// plain characters (`jkbase_common::mailbox::MailboxFacts::validate`).
+pub fn generate_mail_management_secret() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Whether `s` has the form [`generate_mailbox_id`] gives.
 pub fn is_mailbox_id(prefix: &str, s: &str) -> bool {
     let hex = s.strip_prefix(prefix).and_then(|r| r.strip_prefix('-'));

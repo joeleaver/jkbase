@@ -8,8 +8,10 @@
 //! is random and never used twice.
 
 use super::mail_domains::decode;
+use super::mailbox_vm::VmFacts;
 use super::txn::ReadTxn;
 use super::*;
+use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -36,15 +38,26 @@ pub struct MailboxPlane {
     /// [`Project::generation`] when it was enabled.
     pub generation: String,
     pub state: PlaneState,
+    /// Counts the changes of `state`: an answer about an earlier `starting` isn't one about this.
+    #[serde(default)]
+    pub state_seq: u64,
+    /// Why it is `failed`. The operator's to know, not the customer's.
+    #[serde(default)]
+    pub failure: Option<String>,
+    /// Something of its VM may be on the host ([`Store::record_mail_vm`]).
+    #[serde(default)]
+    pub vm_recorded: bool,
+    /// It was `on` once, so there is a disk with mail. Ask [`Self::had_disk`].
+    #[serde(default)]
+    pub disk_made: bool,
     /// The mail server's layer; none until the VM first starts.
     #[serde(default)]
     pub layer: Option<String>,
     #[serde(default)]
     pub settings_version: u32,
+    /// Its share of the host's budget for mail VMs; how it goes back: [`super::mailbox_vm`].
     #[serde(default)]
     pub reserved_mem_mib: u32,
-    #[serde(default)]
-    pub disk_bytes: u64,
     /// The VM has been down so long that new mail waits at its sender (§5.4).
     #[serde(default)]
     pub shut: bool,
@@ -60,6 +73,11 @@ pub enum PlaneEnable {
     Already(MailboxPlane),
     ProjectGone,
     NotApproved,
+    /// The host has no memory left for another mail VM.
+    NoRoom {
+        reserved_mib: u64,
+        budget_mib: u64,
+    },
 }
 
 /// One change to a project's mailboxes. Never a secret.
@@ -76,9 +94,17 @@ pub struct MailboxChangeEntry {
 }
 
 /// Something purged, for the edge's copies that are still on their way ([`Store::mailbox_purged`]).
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct Purged {
-    at_unix: u64,
+    pub(super) at_unix: u64,
+    /// A plane's only: whose VM it was, whether something of it may still be on the host, and the
+    /// memory it holds until that is known ([`super::mailbox_vm`]).
+    #[serde(default)]
+    pub(super) project_id: Option<String>,
+    #[serde(default)]
+    pub(super) vm_recorded: bool,
+    #[serde(default)]
+    pub(super) reserved_mem_mib: u32,
 }
 
 /// The keys of everything filed under `mbx_id`: `{mbx_id}|…`.
@@ -167,11 +193,13 @@ impl Store {
     }
 
     /// Give `project_id` mailboxes, or start them again after they were off, revoked or failed.
-    /// What an earlier incarnation of the project left is dropped first.
+    /// What an earlier incarnation of the project left is dropped first. The VM's memory is
+    /// reserved in the same transaction, out of `budget_mib` for the whole host.
     pub fn enable_mailboxes(
         &self,
         project_id: &str,
         tenant_id: &str,
+        budget_mib: u64,
         now: u64,
     ) -> Result<PlaneEnable> {
         let txn = self.db.begin_write()?;
@@ -186,18 +214,16 @@ impl Store {
         )? {
             return Ok(PlaneEnable::NotApproved);
         }
-        let plane = match Self::plane_bound_in(&txn, project_id)? {
-            Some(p)
-                if !matches!(
-                    p.state,
-                    PlaneState::Off | PlaneState::Revoked | PlaneState::Failed
-                ) =>
-            {
-                return Ok(PlaneEnable::Already(p));
-            }
-            Some(p) => MailboxPlane {
-                state: PlaneState::Starting,
-                ..p
+        let mut plane = match Self::plane_bound_in(&txn, project_id)? {
+            Some(p) => match p.state {
+                PlaneState::Unknown => return Ok(PlaneEnable::Already(p)),
+                PlaneState::Starting | PlaneState::On | PlaneState::Upgrading
+                    // Without memory, from before that was reserved: as if it were new.
+                    if p.reserved_mem_mib > 0 =>
+                {
+                    return Ok(PlaneEnable::Already(p));
+                }
+                _ => p,
             },
             None => {
                 Self::drop_plane_in(&txn, project_id, now)?;
@@ -211,17 +237,31 @@ impl Store {
                     project_id: project_id.into(),
                     tenant_id: tenant_id.into(),
                     generation: generation.context("the project has no generation")?,
-                    state: PlaneState::Starting,
+                    state: PlaneState::Off,
+                    state_seq: 0,
+                    failure: None,
+                    vm_recorded: false,
+                    disk_made: false,
                     layer: None,
                     settings_version: 0,
                     reserved_mem_mib: 0,
-                    disk_bytes: 0,
                     shut: false,
                     max_mailboxes: Self::DEFAULT_MAX_MAILBOXES,
                     created_unix: now,
                 }
             }
         };
+        // What it still holds is its own.
+        let more = MAIL_VM_SHARE_MIB.saturating_sub(plane.reserved_mem_mib);
+        let reserved_mib = Self::mail_vm_memory_in(&txn)?.reserved_mib;
+        if more > 0 && reserved_mib.saturating_add(more.into()) > budget_mib {
+            return Ok(PlaneEnable::NoRoom {
+                reserved_mib,
+                budget_mib,
+            });
+        }
+        plane.reserved_mem_mib += more;
+        plane.go(PlaneState::Starting);
         Self::put_plane_in(&txn, &plane)?;
         Self::log_mailbox_change_in(&txn, &plane.mbx_id, entry(now, tenant_id, "enable"))?;
         txn.commit()?;
@@ -256,21 +296,6 @@ impl Store {
         Ok(Some(plane))
     }
 
-    fn put_plane_in(txn: &redb::WriteTransaction, plane: &MailboxPlane) -> Result<()> {
-        // Written back, a newer binary's state would be lost.
-        let known = plane.state != PlaneState::Unknown;
-        anyhow::ensure!(
-            known,
-            "the mailboxes of {} are a newer version's",
-            plane.project_id
-        );
-        txn.open_table(MAILBOX_PLANE)?.insert(
-            plane.project_id.as_str(),
-            serde_json::to_vec(plane)?.as_slice(),
-        )?;
-        Ok(())
-    }
-
     /// Project teardown: the plane, its mailboxes and its log. That it is gone is recorded.
     pub fn delete_mailbox_plane(&self, project_id: &str, now: u64) -> Result<bool> {
         let txn = self.db.begin_write()?;
@@ -286,33 +311,49 @@ impl Store {
         struct Named {
             mbx_id: String,
         }
-        let plane: Named = {
+        let (plane, vm): (Named, _) = {
             let mut planes = txn.open_table(MAILBOX_PLANE)?;
             let Some(row) = planes.remove(project_id)? else {
                 return Ok(false);
             };
-            decode(row.value())?
+            (decode(row.value())?, VmFacts::of(project_id, row.value()))
         };
         let (lo, hi) = under(&plane.mbx_id);
         for table in [MAILBOXES, MAILBOX_LOG] {
             txn.open_table(table)?
                 .retain_in(lo.as_str()..hi.as_str(), |_, _| false)?;
         }
-        Self::note_purged_in(txn, &plane.mbx_id, now)?;
+        // Its VM may run on for a while, on its disk and in its memory.
+        let reserved_mem_mib = if vm.vm_recorded {
+            vm.reserved_mem_mib
+        } else {
+            0
+        };
+        let purged = Purged {
+            at_unix: now,
+            project_id: Some(project_id.into()),
+            vm_recorded: vm.vm_recorded,
+            reserved_mem_mib,
+        };
+        Self::note_purged_in(txn, &plane.mbx_id, &purged)?;
         Ok(true)
     }
 
     /// Record that `key`, a plane's id or `{mbx_id}|{mailbox id}`, is gone for good. Never a
     /// project's name, which its next owner's mail would go by.
-    pub(super) fn note_purged_in(txn: &redb::WriteTransaction, key: &str, now: u64) -> Result<()> {
+    pub(super) fn note_purged_in(
+        txn: &redb::WriteTransaction,
+        key: &str,
+        purged: &Purged,
+    ) -> Result<()> {
         let mut t = txn.open_table(MAILBOX_PURGED)?;
         t.retain(|_, v| {
-            // One that can't be read is kept.
+            // One that can't be read is kept, and one of a VM that may still be here.
             decode::<Purged>(v).map_or(true, |p| {
-                now.saturating_sub(p.at_unix) <= Self::PURGED_KEPT_SECS
+                p.vm_recorded || purged.at_unix.saturating_sub(p.at_unix) <= Self::PURGED_KEPT_SECS
             })
         })?;
-        let row = serde_json::to_vec(&Purged { at_unix: now })?;
+        let row = serde_json::to_vec(purged)?;
         t.insert(key, row.as_slice())?;
         Ok(())
     }

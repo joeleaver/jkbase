@@ -31,16 +31,18 @@ use std::path::{Path, PathBuf};
 
 /// `snapshots/<vm id>`: the directory holding every snapshot (current or leftover) of one VM.
 pub(crate) fn snapshots_root(data_dir: &Path, vm_id: &str) -> PathBuf {
-    data_dir.join("snapshots").join(vm_id)
+    jkbase_common::vm_paths::snapshots(data_dir, vm_id)
 }
 
 /// The deployment version a VM's snapshot is stamped with at hibernate and compared against on
 /// wake: the BASE project's (a DB VM has no project row of its own), which is the version its
 /// metadata image was built at, so fast-restore stays viable within a deploy version.
-pub(crate) fn deployment_version(store: &Store, vm_id: &str) -> Option<u64> {
+pub(crate) fn deployment_version(store: &Store, data_dir: &Path, vm_id: &str) -> Option<u64> {
     let (base, role) = split_vm_id(vm_id);
     match role {
         VmRole::App | VmRole::Db => store.get_project(base).ok().flatten()?.current_version,
+        // No deployment: what it runs is its image.
+        VmRole::Mail => crate::mail_vm::image_version(data_dir, vm_id),
     }
 }
 

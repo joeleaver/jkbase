@@ -7,6 +7,7 @@ use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::teardown::force_stop_and_cleanup;
 use crate::{build_reaper, l4_runtime, sleeps};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -153,14 +154,7 @@ pub(crate) async fn shutdown_signal(
         "shutdown signal received, build VMs killed; hibernating running VMs..."
     );
 
-    let running_projects: Vec<String> = {
-        let plat = platform.lock().await;
-        plat.vm_states
-            .iter()
-            .filter(|(_, state)| **state == VmLifecycle::Running)
-            .map(|(id, _)| id.clone())
-            .collect()
-    };
+    let running_projects = to_hibernate(&platform.lock().await.vm_states);
 
     let n = running_projects.len();
     let outcome = bounded_shutdown(
@@ -207,6 +201,14 @@ pub(crate) async fn shutdown_signal(
         "shutdown hibernation out of time; leaving the rest running for re-adoption"
     );
     std::process::exit(0);
+}
+
+/// The VMs that run, in the order they are seen to.
+fn to_hibernate(states: &HashMap<String, VmLifecycle>) -> Vec<String> {
+    let running = states.iter().filter(|(_, s)| **s == VmLifecycle::Running);
+    let mut ids: Vec<String> = running.map(|(id, _)| id.clone()).collect();
+    ids.sort_by_key(|id| crate::mail_vm::goes_last(id));
+    ids
 }
 
 /// Hibernations run at once during a real shutdown. Serial hibernation of a busy host overran
@@ -289,6 +291,19 @@ mod tests {
 
     fn ids(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("p{i}")).collect()
+    }
+
+    #[test]
+    fn a_mail_vm_that_may_hang_takes_nobodys_turn() {
+        let mut states: HashMap<_, _> = ids(9)
+            .into_iter()
+            .flat_map(|id| [format!("{id}.mail"), format!("{id}.db"), id])
+            .map(|id| (id, VmLifecycle::Running))
+            .collect();
+        states.insert("asleep".into(), VmLifecycle::Hibernated);
+        let order = to_hibernate(&states);
+        assert_eq!(order.len(), 27);
+        assert!(order[..18].iter().all(|id| !id.ends_with(".mail")));
     }
 
     /// Fast hibernations all run, never more than `concurrency` at once, and settle the pass.
