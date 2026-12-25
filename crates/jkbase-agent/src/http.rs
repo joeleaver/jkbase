@@ -258,7 +258,7 @@ pub(crate) async fn logs_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::container_supervisor::ContainerSupervisor;
+    use crate::container_supervisor::{ContainerSupervisor, test_support::supervising};
     use crate::function_egress;
     use crate::function_runtime::FunctionRuntime;
     use crate::log_sink::LogSink;
@@ -267,7 +267,6 @@ mod tests {
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
-    use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::path::Path;
     use tokio::net::TcpListener;
@@ -285,6 +284,17 @@ mod tests {
         db_admin_token: Option<&str>,
         from_guest: bool,
     ) -> SocketAddr {
+        let secrets = (db_splice_secret, db_admin_token);
+        serve_agent_of(serve_dir, supervising(&[]), secrets, from_guest).await
+    }
+
+    /// [`serve_agent_with`] with the servers it routes to; `db_secrets` = (splice, admin).
+    async fn serve_agent_of(
+        serve_dir: &Path,
+        containers: ContainerSupervisor,
+        db_secrets: (Option<&str>, Option<&str>),
+        from_guest: bool,
+    ) -> SocketAddr {
         let log_sink = Arc::new(LogSink::new());
         let egress = function_egress::EgressContext::new(
             &jkbase_common::config::PlatformEgress::default(),
@@ -295,15 +305,11 @@ mod tests {
             serve_dir: serve_dir.to_path_buf(),
             functions_dir: serve_dir.join("_functions"),
             functions: FunctionRuntime::new(egress),
-            containers: Arc::new(ContainerSupervisor::new(
-                serve_dir.join("_servers"),
-                HashMap::new(),
-                log_sink.clone(),
-            )),
+            containers: Arc::new(containers),
             log_sink,
             tables: load_tables(serve_dir),
-            db_splice_secret: db_splice_secret.map(str::to_string),
-            db_admin_token: db_admin_token.map(str::to_string),
+            db_splice_secret: db_secrets.0.map(str::to_string),
+            db_admin_token: db_secrets.1.map(str::to_string),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -633,5 +639,37 @@ mod tests {
         );
         assert_eq!(get(addr, bound, "/old/").await, (200, "OLD".into()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two servers, each behind its own route: both answer, not just the first one started.
+    #[tokio::test]
+    async fn every_server_of_a_project_answers_its_route() {
+        async fn server(body: &'static str) -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let svc = service_fn(move |_| async move {
+                        Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
+                            body,
+                        ))))
+                    });
+                    tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(stream), svc));
+                }
+            });
+            port
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("_routes.json"),
+            r#"{"/": {"service":"server","name":"web"},
+                "/api/*": {"service":"server","name":"api"}}"#,
+        )
+        .unwrap();
+        let containers = supervising(&[("web", server("WEB").await), ("api", server("API").await)]);
+        let addr = serve_agent_of(dir.path(), containers, (None, None), true).await;
+        assert_eq!(get(addr, None, "/").await, (200, "WEB".into()));
+        assert_eq!(get(addr, None, "/api/x").await, (200, "API".into()));
     }
 }
