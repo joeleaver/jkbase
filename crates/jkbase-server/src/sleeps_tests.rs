@@ -68,6 +68,18 @@ async fn a_mail_vm_sleeps_once_its_disk_is_written_out() {
     }
 }
 
+/// A mail VM whose server isn't up is stopped without a snapshot, once its agent has written out.
+#[tokio::test]
+async fn a_mail_vm_that_isnt_ready_is_stopped_without_a_snapshot() {
+    let vm = Vm::running("sleeps-unready.mail", Makes::NotReady).await;
+    assert!(vm.sleep(false).await.unwrap());
+    vm.assert_stopped().await;
+    assert_eq!(vm.asked("GET /_jkbase/sync"), 1);
+    assert_eq!(vm.asked("PUT /snapshot/create"), 0);
+    let plat = vm.platform.lock().await;
+    assert!(plat.store.get_snapshot_meta(vm.id).unwrap().is_none());
+}
+
 /// A full disk, say. The app did nothing wrong.
 #[tokio::test]
 async fn a_failed_snapshot_leaves_an_idle_vm_running() {
