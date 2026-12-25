@@ -116,7 +116,8 @@ impl InboundPolicy for Script {
     }
 }
 
-/// Mailbox `mailbox` of project `p`, whose spool ceiling is 1 MiB.
+/// Mailbox `mailbox` of project `project`, whose spool ceiling is 1 MiB. It has room for any message
+/// it takes.
 pub fn taken(project: &str, mailbox: &str) -> Taken {
     Taken {
         project_id: project.into(),
@@ -125,7 +126,7 @@ pub fn taken(project: &str, mailbox: &str) -> Taken {
             mbx_id: format!("mbx-{project}"),
             mailbox_id: mailbox.into(),
         },
-        max_size: MAX_INBOUND_MESSAGE_BYTES,
+        max_size: 100_000,
         room: 1 << 30,
         queued_bytes_max: 1 << 20,
         mailbox_queued_bytes_max: 1 << 18,
