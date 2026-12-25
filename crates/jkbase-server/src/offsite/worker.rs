@@ -38,7 +38,8 @@
 use super::config::{HOURLY_LOCK_DAYS, NIGHTLY_LOCK_DAYS, Setup, check_lock};
 use super::copy_job::catalogue_file;
 use super::files_copy::{CopyCtx, CopyState, FIRST_WAITS_SECS, copy_round};
-use super::files_send::{FilesCtx, FilesState, SendLimits, files_round};
+use super::files_round::files_round;
+use super::files_send::{FilesCtx, FilesState, SendLimits};
 use super::late_copies::{LateCopy, LateReports, REPORT_EVERY_SECS, late_copies, note_due};
 use super::queue::Queue;
 use super::waiting_files::WaitingReports;

@@ -3,7 +3,7 @@
 //!
 //! 1. **Databases**: whatever is queued, as it is offered, the smallest first, but for what waited
 //!    too long ([`super::queue`]).
-//! 2. **Files**: a round of [`super::files_send`], then a pause of [`TICK`].
+//! 2. **Files**: a round of [`super::files_round`], then a pause of [`TICK`].
 //! 3. **Copies**: what is late or waiting is said, then a round of [`super::files_copy`], retire
 //!    notes, and the control store ([`super::control_copy`]). It comes every [`TICK`], and when
 //!    another lane has something for it.

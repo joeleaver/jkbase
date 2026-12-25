@@ -3,12 +3,14 @@
 //! several, an upload held till the round's time is up shows how far it got. The rig is
 //! `files_send_tests`'.
 
-use super::tests::{PROJECT, Rig, TENANT, rig, with_held_put};
 use super::*;
 use crate::offsite::files_ledger::tests::three_segments;
+use crate::offsite::files_send::SendLimits;
+use crate::offsite::files_send::tests::{PROJECT, Rig, TENANT, rig, with_held_put};
 use jkbase_objectstore::StorageClass;
 use jkbase_seal::ObjectId;
 use std::path::Path;
+use std::time::Duration;
 
 /// Sorts before the rig's tenant, as `a…` does before its project: it is served first, the
 /// worst case for the rest.
