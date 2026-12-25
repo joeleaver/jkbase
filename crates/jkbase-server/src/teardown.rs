@@ -651,6 +651,19 @@ mod tests {
         assert!(store.get_vm_allocation(id).unwrap().is_some());
     }
 
+    /// Its VM may take the slot back as soon as the lock is let go, so nothing is left to delete then.
+    #[tokio::test]
+    async fn a_db_vms_tap_isnt_left_for_after_its_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("control.redb")).unwrap();
+        let mut plat = PlatformState::for_test(dir.path(), store.clone());
+        let id = "tdtap.db";
+        plat.allocate_vm(id).unwrap();
+        let (left, _, errors) = free_vm_locked(&mut plat, id, Vec::new()).await;
+        assert!(left.is_none() && errors.is_empty(), "{errors:?}");
+        assert!(store.get_vm_allocation(id).unwrap().is_none());
+    }
+
     /// Absent artifacts count as removed (teardown is retried, so it must be idempotent), but a
     /// removal that fails must be REPORTED: the control plane keeps the id tombstoned until a
     /// retry removes it, so the next owner of the slug can never reopen e.g. `{id}.img`.

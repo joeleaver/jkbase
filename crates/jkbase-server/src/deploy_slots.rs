@@ -35,8 +35,8 @@ impl NewSlots {
             warn!(project = %project_id, error = %e, "deploy refused: no slot for its VMs");
             match e.is::<NoFreeSlot>() {
                 true => anyhow::Error::new(HostFull(
-                    "the server has no room for another VM at the moment. Nothing was changed: \
-                     what was live still is. Please try again in a minute"
+                    "the server has no room for another VM at the moment, so nothing was \
+                     changed. Please try again in a minute"
                         .into(),
                 )),
                 false => DeployRefused(format!("project {project_id}: {e:#}; retry deploy")).into(),
@@ -84,6 +84,36 @@ impl NewSlots {
             if let Err(e) = freed {
                 warn!(vm = %id, error = %e, "the unused slot of a failed deploy is kept");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jkbase_control::store::Store;
+
+    /// A database that was there before, without a slot since a restart, may be woken while the app
+    /// comes up. Then the slot is its own, though the deploy fails.
+    #[tokio::test]
+    async fn a_slot_whose_vm_was_woken_meanwhile_is_kept() {
+        for (woken, kept) in [(None, false), (Some(VmLifecycle::Running), true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&dir.path().join("s.redb")).unwrap();
+            let platform = Mutex::new(PlatformState::for_test(dir.path(), store.clone()));
+            let mut slots = NewSlots::default();
+            {
+                let mut plat = platform.lock().await;
+                slots.take(&plat, "dslwoken", true).unwrap();
+                slots.app_used();
+                if let Some(state) = woken {
+                    plat.vm_states.insert("dslwoken.db".into(), state);
+                }
+            }
+            slots.give_back(&platform).await;
+            let db = store.get_vm_allocation("dslwoken.db").unwrap();
+            assert_eq!(db.is_some(), kept, "{woken:?}");
+            assert!(store.get_vm_allocation("dslwoken").unwrap().is_some());
         }
     }
 }

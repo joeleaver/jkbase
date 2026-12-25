@@ -145,6 +145,11 @@ async fn replace_vms(
     deploy_refusal(&plat, project_id, &live_dir)
         .await
         .map_err(|e| jkbase_control::api::DeployRefused(format!("{e:#}")))?;
+    // As with a DB VM's id, which has no tree of its own: it needs no slot either.
+    if !live_dir.exists() {
+        let why = format!("no deployed content for project {project_id}");
+        return Err(jkbase_control::api::DeployRefused(why).into());
+    }
     // Every VM's slot, before anything is touched: with none free, what is live stays so. A VM that
     // has one keeps it.
     let dedicated = project_is_dedicated(&plat.data_dir, project_id);
@@ -203,11 +208,6 @@ async fn replace_vms(
         let dd = plat.data_disk.clone();
         let ls = plat.lease.clone();
         release_data_disk(&dd, &ls, project_id, token).await;
-    }
-
-    let content_dir = plat.data_dir.join("hosting").join(project_id).join("live");
-    if !content_dir.exists() {
-        anyhow::bail!("no deployed content for project {project_id}");
     }
 
     // Read what the slow build + fence + boot need, then DROP the platform lock: the
@@ -428,7 +428,7 @@ async fn replace_vms(
         }
     }
     let plan = {
-        let content_dir = content_dir.clone();
+        let content_dir = live_dir.clone();
         let store_dir = data_dir.join("baselayers");
         let out = metadata_image_path.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<layer_plan::LayerPlan> {
