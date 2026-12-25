@@ -14,20 +14,20 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 /// The commits each store made.
 #[derive(Default)]
-struct Commits {
+pub(in crate::offsite) struct Commits {
     index: AtomicU64,
     ledger: AtomicU64,
 }
 
 impl Commits {
-    fn both(&self) -> (u64, u64) {
+    pub(in crate::offsite) fn both(&self) -> (u64, u64) {
         (self.index.load(SeqCst), self.ledger.load(SeqCst))
     }
 }
 
-/// Count the commits of `r`'s stores, and let them die after `allowed`. If `cut_puts`, the provider
-/// gets nothing after the last of those either: an upload then begun never arrives.
-fn count(r: &Rig, allowed: u64, cut_puts: bool) -> Arc<Commits> {
+/// Count the commits of `r`'s stores, and let them die after `allowed`. After the last of those the
+/// provider gets no more than `arrive` uploads either: any other then begun never arrives.
+pub(in crate::offsite) fn count(r: &Rig, allowed: u64, arrive: usize) -> Arc<Commits> {
     let made = Arc::new(Commits::default());
     let hook = |of: fn(&Commits) -> &AtomicU64| {
         let (made, s3) = (made.clone(), r.s3.state.clone());
@@ -37,8 +37,10 @@ fn count(r: &Rig, allowed: u64, cut_puts: bool) -> Arc<Commits> {
             if index + ledger >= allowed {
                 return false;
             }
-            if index + ledger + 1 == allowed && cut_puts {
-                s3.lock().unwrap().refuse_puts = true;
+            if index + ledger + 1 == allowed && arrive < usize::MAX {
+                let mut s3 = s3.lock().unwrap();
+                s3.puts_allowed = s3.puts + arrive;
+                s3.refuse_puts_after = true;
             }
             of(&made).fetch_add(1, SeqCst);
             true
@@ -50,7 +52,7 @@ fn count(r: &Rig, allowed: u64, cut_puts: bool) -> Arc<Commits> {
 }
 
 /// A round that may fail, as one the server dies in does.
-async fn try_round(r: &mut Rig) {
+pub(in crate::offsite) async fn try_round(r: &mut Rig) {
     let ctx = FilesCtx {
         control: &r.control,
         sender: &r.sender,
@@ -61,7 +63,7 @@ async fn try_round(r: &mut Rig) {
 }
 
 /// The server started again: both stores opened afresh, and nothing kept in memory.
-fn restart(r: Rig) -> Rig {
+pub(in crate::offsite) fn restart(r: Rig) -> Rig {
     let data = r.data_dir();
     let Rig {
         _dir,
@@ -86,7 +88,7 @@ fn restart(r: Rig) -> Rig {
         }
         tries += 1;
     };
-    s3.state().refuse_puts = false;
+    s3.state().refuse_puts_after = false;
     let svc = ObjectStoreService::new(
         data.clone(),
         control.clone(),
@@ -121,7 +123,7 @@ async fn small_files() -> Rig {
 }
 
 /// One file of two segments.
-async fn two_segments() -> Rig {
+pub(in crate::offsite) async fn two_segments() -> Rig {
     let r = rig().await;
     r.confirm_key();
     let up = r.store.create_multipart("bkt", "big", "text/plain", None);
@@ -136,7 +138,7 @@ async fn two_segments() -> Rig {
 }
 
 /// What the provider holds: name and size.
-fn held(r: &Rig) -> Vec<(String, u64)> {
+pub(in crate::offsite) fn held(r: &Rig) -> Vec<(String, u64)> {
     let s = r.s3.state();
     let size = |v: &crate::slow_remote::tests::fake_s3::FakeVersion| {
         let data = v.data.as_ref().expect("no delete markers");
@@ -158,7 +160,7 @@ fn sum<'a>(files: impl Iterator<Item = &'a (String, u64)>) -> Usage {
 }
 
 /// Every file the index names is at the provider, as it says, and nothing is there twice.
-async fn assert_held(r: &Rig, at: &str) {
+pub(in crate::offsite) async fn assert_held(r: &Rig, at: &str) {
     for p in r.view().await {
         let mut s = r.s3.state();
         let v = s.only_version(&format!("o/{}", p.sent.file_id));
@@ -168,13 +170,16 @@ async fn assert_held(r: &Rig, at: &str) {
     }
 }
 
-/// Crash `files`' round at every commit there is, with an upload under way then having arrived
-/// and not, and check what the next start's round makes of it against a round nothing cut.
-/// Returns the commits a whole round makes.
-fn crash_everywhere(files: AsyncRig) -> u64 {
+/// How many of the uploads under way at a crash had arrived: none, all, or some of a group's, which
+/// is a crash between two of them.
+const ARRIVED: [usize; 4] = [0, 1, 5, usize::MAX];
+
+/// Crash `files`' round at every commit there is, for each of [`ARRIVED`], and check what the next
+/// start's round makes of it against a round nothing cut. Returns the commits a whole round makes.
+pub(in crate::offsite) fn crash_everywhere(files: AsyncRig) -> u64 {
     let (all, versions, want) = on_a_runtime(async {
         let mut clean = files().await;
-        let made = count(&clean, u64::MAX, false);
+        let made = count(&clean, u64::MAX, usize::MAX);
         clean.round().await;
         clean.assert_settled().await;
         assert_held(&clean, "clean").await;
@@ -188,11 +193,12 @@ fn crash_everywhere(files: AsyncRig) -> u64 {
             s.spawn(|| {
                 loop {
                     let case = next.fetch_add(1, SeqCst);
-                    if case >= 2 * all {
+                    let ways = ARRIVED.len() as u64;
+                    if case >= ways * all {
                         break;
                     }
-                    let (n, arrives) = (case / 2, case.is_multiple_of(2));
-                    let at = format!("dead after commit {n} of {all}, upload arrives: {arrives}");
+                    let (n, arrives) = (case / ways, ARRIVED[(case % ways) as usize]);
+                    let at = format!("dead after commit {n} of {all}, uploads arrived: {arrives}");
                     let left = on_a_runtime(crash_at(files, n, arrives, &at));
                     assert_eq!(left.versions, versions, "{at}: sent twice or not");
                     let u = left.usage;
@@ -209,10 +215,10 @@ fn crash_everywhere(files: AsyncRig) -> u64 {
 }
 
 /// The round after a crash at commit `n`; returns what it left.
-async fn crash_at(files: AsyncRig, n: u64, arrives: bool, at: &str) -> Left {
+async fn crash_at(files: AsyncRig, n: u64, arrives: usize, at: &str) -> Left {
     let mut r = files().await;
     let before: BTreeSet<_> = held(&r).into_iter().collect();
-    let made = count(&r, n, !arrives);
+    let made = count(&r, n, arrives);
     try_round(&mut r).await;
     let (index, ledger) = made.both();
     assert_eq!(index + ledger, n, "{at}");
@@ -255,20 +261,21 @@ struct Left {
     cut: Usage,
 }
 
-fn on_a_runtime<T>(f: impl Future<Output = T>) -> T {
+pub(in crate::offsite) fn on_a_runtime<T>(f: impl Future<Output = T>) -> T {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
     rt.unwrap().block_on(f)
 }
 
-type AsyncRig = fn() -> std::pin::Pin<Box<dyn Future<Output = Rig>>>;
+pub(in crate::offsite) type AsyncRig = fn() -> std::pin::Pin<Box<dyn Future<Output = Rig>>>;
 
 #[test]
 fn a_crash_at_any_commit_of_small_files_loses_and_repeats_nothing() {
     let all = crash_everywhere(|| Box::pin(small_files()));
-    // The pass's first named total, four a file, and two for the version one of them replaced.
-    assert_eq!(all, 1 + 4 * 4 + 2);
+    // The pass's first named total, four for all of them together, and two for the version one of
+    // them replaced.
+    assert_eq!(all, 1 + 4 + 2);
 }
 
 #[test]
@@ -279,25 +286,36 @@ fn a_crash_at_any_commit_of_a_file_of_several_segments_loses_and_repeats_nothing
     assert_eq!(all, 3 + 4 + 2);
 }
 
-/// Each commit is a flush to disk, of which there are few to be had: a file of one segment makes
-/// two in each store, and no more however many there are.
+/// Each commit is a flush to disk, of which there are few to be had: files sent together make two
+/// in each store, and one sent alone, here as a turn's only one, as many.
 #[tokio::test]
-async fn a_small_file_costs_four_commits() {
+async fn files_sent_together_cost_four_commits() {
     let mut made = Vec::new();
-    for files in [2, 7] {
+    for (files, turn) in [(16, 1_000), (16 * 6, 1_000), (6, 1)] {
         let mut r = rig().await;
         r.confirm_key();
         for i in 0..files {
             r.put(&format!("k{i}"), b"small", StorageClass::Standard)
                 .await;
         }
-        let commits = count(&r, u64::MAX, false);
-        r.round().await;
+        let commits = count(&r, u64::MAX, usize::MAX);
+        let limits = SendLimits {
+            versions: turn,
+            ..SendLimits::default()
+        };
+        r.round_with(limits).await;
         assert_eq!(r.usage().named.files, files);
         made.push(commits.both());
     }
-    let each = (made[1].0 - made[0].0, made[1].1 - made[0].1);
-    assert_eq!(each, (2 * 5, 2 * 5), "index, ledger");
+    // Besides: the start's reset, sweep and first named total.
+    let (index, ledger) = made[0];
+    assert_eq!(made[1], (index + 2 * 5, ledger + 2 * 5), "index, ledger");
+    // And each of the other turns' own named total.
+    assert_eq!(
+        made[2],
+        (made[1].0, made[1].1 + 5),
+        "a file alone costs what 16 do"
+    );
 }
 
 /// A version named as its project was deleted: the ledger hears of it after the tombstone is there.
@@ -308,7 +326,7 @@ async fn a_version_settled_after_its_project_was_deleted_is_counted_once() {
     r.confirm_key();
     r.put("a", b"alpha", StorageClass::Standard).await;
     // Dead before the last commit: named, not settled.
-    let made = count(&r, 3 + 3, false);
+    let made = count(&r, 3 + 3, usize::MAX);
     try_round(&mut r).await;
     assert_eq!(made.both(), (3, 3));
     let (bytes, files) = r.store.backup_named().await.unwrap();

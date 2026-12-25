@@ -2,6 +2,7 @@
 //! fast files go by it, which pay, and that nobody waits for it but the next file.
 
 use super::super::files_ledger::tests::three_segments;
+use super::super::send_pass::pay;
 use super::super::send_version::RETRY_SECS;
 use super::tests::{PROJECT, Rig, rig};
 use super::unreadable_tests::marked;
@@ -15,7 +16,7 @@ use tokio::sync::Notify;
 const MB: u64 = 1_000_000;
 
 /// `r`'s sender, reading under `limit`.
-fn limited(r: &mut Rig, limit: &ReadLimit) {
+pub(in crate::offsite) fn limited(r: &mut Rig, limit: &ReadLimit) {
     let work = r._dir.path().join("work");
     let keys = vec![r.keys.recovery.clone()];
     let class = jkbase_s3::StorageClass::Standard;
@@ -53,7 +54,7 @@ async fn files_go_no_faster_than_their_charge() {
     let ten = async {
         let start = Instant::now();
         for _ in 0..10 {
-            assert!(pay(ctx(&r, 4 * MB), &gate).await);
+            assert!(pay(&limit, &gate, 4 * MB).await);
         }
         start.elapsed().as_secs_f64()
     };
@@ -63,7 +64,7 @@ async fn files_go_no_faster_than_their_charge() {
     let start = Instant::now();
     let files = async {
         for _ in 0..10 {
-            pay(ctx(&r, 4 * MB), &gate).await;
+            pay(&limit, &gate, 4 * MB).await;
         }
         start.elapsed().as_secs_f64()
     };
@@ -84,13 +85,14 @@ async fn no_charge_waits_for_nothing() {
     limited(&mut r, &limit);
     let gate = r.gates.try_enter(PROJECT).unwrap();
     let start = Instant::now();
-    assert!(pay(ctx(&r, 0), &gate).await);
+    assert!(pay(&limit, &gate, 0).await);
     assert!(start.elapsed().is_zero());
     assert_eq!(limit.taken(), 0);
 }
 
-/// Each version sent pays once, whatever its size and segments, and so does one that failed to
-/// send or was found unreadable. One found gone pays nothing, nor does a second pass over nothing.
+/// Each version sent pays once, whatever its size and segments, those sent together once between
+/// them, and so does one that failed to send or was found unreadable. One found gone pays nothing,
+/// nor does a second pass over nothing.
 #[tokio::test]
 async fn every_version_tried_pays_once_but_one_that_is_gone() {
     const CHARGE: u64 = 1 << 40;
@@ -109,7 +111,7 @@ async fn every_version_tried_pays_once_but_one_that_is_gone() {
     three_segments(&r).await;
     let sent = pass(&mut r, &key, CHARGE).await;
     assert_eq!((sent.named, sent.files), (3, 5));
-    assert_eq!(charges(), 3);
+    assert_eq!(charges(), 2, "two together, one alone");
     pass(&mut r, &key, CHARGE).await;
     assert_eq!(charges(), 0, "nothing to send");
 
@@ -139,8 +141,10 @@ async fn a_file_gone_by_its_turn_pays_nothing() {
     // Two seconds a charge: long enough to overwrite "b" in.
     let limit = ReadLimit::bytes_per_sec(50 * MB);
     limited(&mut r, &limit);
+    // Too large to go together.
+    let body = vec![1; 4 * MB as usize];
     for k in ["a", "b"] {
-        r.put(k, b"first", StorageClass::Standard).await;
+        r.put(k, &body, StorageClass::Standard).await;
     }
     let (store, control) = (r.store.clone(), r.control.clone());
     let overwrite = async {
@@ -200,11 +204,12 @@ async fn a_delete_ends_the_wait_for_a_charge() {
         .expect("the pass lets go");
     drained.unwrap();
     assert!(sent.interrupted);
-    assert_eq!((sent.named, sent.files), (1, 1));
-    assert_eq!(r.usage().named.files, 1);
+    assert_eq!((sent.named, sent.files), (2, 2), "together");
+    assert_eq!(r.usage().named.files, 2);
 }
 
-/// A file whose first part was sent before its delete took the rest away pays: its commits were made.
+/// A file whose first part was sent before its delete took the rest away pays: its commits were
+/// made.
 #[tokio::test]
 async fn a_file_replaced_after_an_upload_pays() {
     const CHARGE: u64 = 1 << 40;

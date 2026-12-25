@@ -64,7 +64,7 @@ async fn fault(r: &Rig, key: &str, how: Option<ReadFault>) {
         .set_read_fault(&job.segments.last().unwrap().id, how);
 }
 
-pub(super) async fn left(r: &Rig) -> Vec<String> {
+pub(in crate::offsite) async fn left(r: &Rig) -> Vec<String> {
     let jobs = r.store.next_backup_batch(1_000).await.unwrap();
     jobs.into_iter().map(|j| j.key).collect()
 }
@@ -76,7 +76,7 @@ async fn put(r: &Rig, keys: &[&str]) {
 }
 
 /// Say that the file `key` was found unreadable `secs` ago.
-pub(super) async fn marked(r: &Rig, key: &str, secs: u64) {
+pub(in crate::offsite) async fn marked(r: &Rig, key: &str, secs: u64) {
     let job = job(&r.store, key).await;
     let at = Some(now_unix() - secs);
     assert!(r.store.note_unreadable(&job, at).await.unwrap());

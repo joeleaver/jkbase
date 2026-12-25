@@ -4,6 +4,7 @@
 use super::super::files_send::tests::{PROJECT, Rig, rig};
 use super::super::files_send::unreadable_tests::{Damage, damage};
 use super::super::files_send::{FilesCtx, SendLimits, SendReport, send_project};
+use super::LookUps;
 use super::resolve;
 use jkbase_backup::FileRole;
 use jkbase_objectstore::{BackupJob, ReadFault, StorageClass};
@@ -18,7 +19,7 @@ async fn head_job(r: &Rig) -> BackupJob {
 
 /// Upload `job`'s first segment under `id` as a send would, journal included, and stop
 /// before recording it: a sender that died (or lost the reply) after the upload.
-async fn upload_unrecorded(r: &Rig, key: &DataKey, job: &BackupJob, id: ObjectId) {
+pub(super) async fn upload_unrecorded(r: &Rig, key: &DataKey, job: &BackupJob, id: ObjectId) {
     let seg = &job.segments[0];
     r.store
         .begin_segment_send(
@@ -267,7 +268,14 @@ async fn an_upload_is_not_given_up_for_want_of_handles() {
         upload_unrecorded(&r, &key, &job, ObjectId::random()).await;
         let segment = &job.segments[0].id;
         r.store.set_read_fault(segment, Some(how.clone()));
-        let resolved = resolve(&r.control, &r.sender, &r.store, &r.inc(), &key).await;
+        let resolved = resolve(
+            (&r.control, &r.sender, LookUps::default()),
+            &r.store,
+            &r.inc(),
+            &key,
+            None,
+        )
+        .await;
         assert!(resolved.is_err(), "{how:?}");
         assert_eq!(r.store.pending_sends(None, 9).await.unwrap().len(), 1);
         assert_eq!(r.usage().tail.files, 0);

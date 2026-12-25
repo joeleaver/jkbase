@@ -41,14 +41,16 @@
 //!   not memory served it, so a file sent counts about three times (read, hashed, uploaded). What
 //!   the limit costs is time: see [`super::lanes`]. There is no "none": 0 is refused, and where the
 //!   disks can take more, say how much. Restores aren't limited.
-//! - **`file_charge_mb` counts against that limit too**, once for each object file sent, besides the
-//!   bytes read: sending one costs some 30 small writes to the server's own stores, in four commits
-//!   each flushed to disk (six for a file that replaces one sent before, which pays no more),
-//!   however small the file is. A hard disk (or a mirrored pair) does
+//! - **`file_charge_mb` counts against that limit too**, besides the bytes read, for the commits
+//!   that sending object files takes: four, each flushed to disk, and some 30 small writes to the
+//!   server's own stores with them, however small the file is (six for one that replaces one sent
+//!   before, which pays no more). Files of up to 8 MB together share them, 16 at most
+//!   (`super::send_group`): the first counts the whole charge, each other an eighth of it, as one
+//!   more adds some three writes, and more as an index grows. A hard disk (or a mirrored pair) does
 //!   100 to 150 such writes a second for everyone together. At 4 MB and 5 MB/s the smallest files
-//!   go at 1.25 a second at most, some 40 writes a second: about a third of it. The two
-//!   settings go together: twice the read limit is also twice the files a second. Where the stores
-//!   are on an SSD, 0 turns it off.
+//!   go at 1.25 a second alone and 7 together, some 40 writes a second either way: a quarter to a
+//!   third of it. The two settings go together: twice the read limit is also twice the files a
+//!   second. Where the stores are on an SSD, 0 turns it off.
 //! - **Never our own object store**: the endpoint may not be `storage.<domain>` (backing the
 //!   store up into itself is circular).
 //! - **The hourly bucket is another bucket with another key** (design, "The life of a
@@ -128,7 +130,7 @@ enum Class {
 /// Everything the backup job needs, checked.
 pub(crate) struct Setup {
     pub(crate) sender: Sender,
-    /// Bytes each object file sent counts against the read limit besides those read.
+    /// Bytes an object file sent alone counts against the read limit besides those read.
     pub(crate) file_charge: u64,
     /// The `[hourly]` bucket's, if configured: hourly index and control-store copies.
     pub(crate) hourly: Option<Sender>,
@@ -162,7 +164,7 @@ fn default_file_charge() -> u64 {
 }
 
 /// The most `file_charge_mb` may say: at the slowest read limit that is a wait of under two
-/// minutes a file, alone; more is a slip of the unit.
+/// minutes for a file sent alone, five for 16 together; more is a slip of the unit.
 const MAX_FILE_CHARGE: u64 = 100;
 
 /// `file_charge_mb`, in bytes.
