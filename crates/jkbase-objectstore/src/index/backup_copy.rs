@@ -22,6 +22,7 @@
 use super::backup::{COPY_SEQ, SegmentSentRow};
 use super::*;
 use crate::store::{SentSegment, ViewPart};
+use jkbase_pace::ReadLimit;
 
 /// `meta` key: the [`COPY_SEQ`] of the last copy that reached the provider. Never copied: a
 /// restored root's first copy always goes.
@@ -207,11 +208,14 @@ impl BackupCopyReader {
 
     /// Write the copy's parts into a new scratch file at `dst`, by file id, leaving out those
     /// whose list is in `skip`; and count, per list any part points at, the parts that do. One
-    /// pass, one transaction. A file id named twice is refused: a copy names each file once.
+    /// pass, one transaction, reading no faster than `limit`: both files are the caller's own, so
+    /// nobody waits for that transaction. A file id named twice is refused: a copy names each file
+    /// once.
     pub fn order_by_file(
         &self,
         dst: &Path,
         skip: &std::collections::HashSet<String>,
+        limit: &ReadLimit,
     ) -> Result<(PartsByFile, std::collections::HashMap<String, u64>)> {
         let db = db_builder().create(dst)?;
         let mut live = std::collections::HashMap::new();
@@ -223,7 +227,10 @@ impl BackupCopyReader {
                 let page = self.parts(after.as_deref(), 4096)?;
                 let Some(last) = page.last() else { break };
                 after = Some(last.segment.clone());
+                let mut read = 0;
                 for p in page {
+                    let row = json(&p);
+                    read += row.len() as u64;
                     if let Some(l) = &p.sent.list {
                         *live.entry(l.clone()).or_insert(0u64) += 1;
                         if skip.contains(l) {
@@ -231,12 +238,13 @@ impl BackupCopyReader {
                         }
                     }
                     let id = p.sent.file_id.clone();
-                    if by_file.insert(id.as_str(), json(&p).as_slice())?.is_some() {
+                    if by_file.insert(id.as_str(), row.as_slice())?.is_some() {
                         return Err(ObjectError::CorruptMeta(format!(
                             "copy names file {id} twice"
                         )));
                     }
                 }
+                limit.take_blocking(read)?;
             }
         }
         w.commit()?;

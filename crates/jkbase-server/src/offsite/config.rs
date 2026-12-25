@@ -15,6 +15,7 @@
 //! keeper_report_key = "…"                          # optional: `jkbase-keeper new-key --kind signing`
 //! keeper_report_dir = "/var/lib/jkbase-keeper/reports" # the default
 //! watch_token_sha256 = "…"                         # optional: lets the outside check read the alerts
+//! read_limit_mb_per_s = 5                          # the default; 1 to 1000: see below
 //! set_aside_items = []                             # `<item>@<time>`: docs/keeper.md, "Not in the catalogue"
 //!
 //! [hourly]                                         # optional: no section, no hourly copies
@@ -32,6 +33,13 @@
 //!   `watch_token_sha256` is the SHA-256 in hex of a random token the check outside the server
 //!   shows (`GET /backup/watch`): the token itself is never on this machine. Set without the key it
 //!   is told of an alert, not that all is well.
+//! - **`read_limit_mb_per_s` holds for the whole job**: whatever it reads of this server's disk to
+//!   back it up, all of it together, in the first round and every later one, at that many million
+//!   bytes a second. Tenants' VMs snapshot to the same disks, and the idle priority alone
+//!   ([`super::priority`]) doesn't keep a steady read out of their way. A read counts whether or
+//!   not memory served it, so a file sent counts about three times (read, hashed, uploaded). What
+//!   the limit costs is time: see [`super::lanes`]. There is no "none": 0 is refused, and where the
+//!   disks can take more, say how much. Restores aren't limited.
 //! - **Never our own object store**: the endpoint may not be `storage.<domain>` (backing the
 //!   store up into itself is circular).
 //! - **The hourly bucket is another bucket with another key** (design, "The life of a
@@ -56,6 +64,7 @@ use super::watch::ReportsSetup;
 use crate::key_pair_file::read_key_pair;
 use anyhow::{Context, Result, bail};
 use jkbase_backup::{ItemId, Sender};
+use jkbase_pace::ReadLimit;
 use jkbase_s3::{S3Client, S3Config, StorageClass};
 use jkbase_seal::{HostKey, Recipient};
 use serde::Deserialize;
@@ -79,6 +88,8 @@ struct ConfigFile {
     keeper_report_key: Option<String>,
     keeper_report_dir: Option<PathBuf>,
     watch_token_sha256: Option<String>,
+    #[serde(default = "default_read_limit")]
+    read_limit_mb_per_s: u64,
     #[serde(default)]
     set_aside_items: Vec<String>,
     #[serde(default)]
@@ -112,6 +123,25 @@ pub(crate) struct Setup {
     pub(crate) keys: Arc<BackupKeys>,
     pub(crate) work_dir: PathBuf,
     pub(crate) reports: ReportsSetup,
+}
+
+fn default_read_limit() -> u64 {
+    5
+}
+
+/// The most `read_limit_mb_per_s` may say: past any disk here, so more is a slip of the unit.
+const MAX_READ_LIMIT: u64 = 1000;
+
+/// The job's one read limit, which both senders and all that is read for them share.
+fn read_limit(cfg: &ConfigFile) -> Result<ReadLimit> {
+    let mb = cfg.read_limit_mb_per_s;
+    if !(1..=MAX_READ_LIMIT).contains(&mb) {
+        bail!(
+            "read_limit_mb_per_s must be from 1 to {MAX_READ_LIMIT} (MB a second), not {mb}; \
+             there is no value for no limit"
+        );
+    }
+    Ok(ReadLimit::bytes_per_sec(mb * 1_000_000))
 }
 
 /// Where the keeper leaves its reports unless its config says otherwise.
@@ -260,12 +290,14 @@ fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
         bail!("keeper_recipient and recovery_recipient must be different keys");
     }
     let reports = reports(&cfg)?;
+    let limit = read_limit(&cfg)?;
     let (nightly, hourly) = clients(&cfg, domain, false)?;
     prepare_work_dir(&cfg.work_dir)?;
     let hourly = hourly
         .map(|s3| {
             let recipients = vec![keeper.clone(), recovery.clone()];
             Sender::new(s3, recipients, StorageClass::Standard, cfg.work_dir.clone())
+                .map(|s| s.with_read_limit(limit.clone()))
         })
         .transpose()?;
     let class = match cfg.storage_class {
@@ -277,7 +309,8 @@ fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
         vec![keeper, recovery.clone()],
         class,
         cfg.work_dir.clone(),
-    )?;
+    )?
+    .with_read_limit(limit);
     Ok(Setup {
         sender,
         hourly,

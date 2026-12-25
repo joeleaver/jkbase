@@ -6,7 +6,8 @@
 //! Per project, under its write gate (a delete's drain ends the copy at once, before its
 //! record), as one [`CopyJob`] carried across rounds:
 //!
-//! 1. The live index is read into the page cache if it fits ([`super::warm`]), then the engine
+//! 1. The live index is read into the page cache if it fits, under the job's read limit, which is
+//!    waited for here and not under the snapshot's transaction ([`super::warm`]). Then the engine
 //!    writes a copy holding only what is off-host (`backup_snapshot`) into a
 //!    private staging file in the work dir, removed however the copy ends.
 //! 2. Its parts get lists ([`super::part_lists`]), each part listed checked at the provider
@@ -57,6 +58,9 @@
 //! version, a write, a delete). Both are bounded per item and per tenant
 //! ([`FILES_COPIES_PER_DAY`]), so no tenant's churn buys more copies. A copy dated in the future
 //! (the clock was ahead, then set right) puts off neither: the next is taken now, and counts.
+//! **A project's first copy waits for its files**: until a round of sending files that began after
+//! the project was noted has ended, an hour at most ([`FIRST_WAITS_SECS`]). Files are sent beside
+//! the copies ([`super::lanes`]), and a copy made before them names nothing for a day.
 //! A round is bounded in time and resumes at the owner after the last it served.
 //!
 //! **Hostile tenants.** The index's bytes are the tenant's: it is sealed, never opened here
@@ -89,6 +93,8 @@ pub(crate) const FILES_ITEM: &str = "objects";
 const NIGHTLY_EVERY_SECS: u64 = 24 * 60 * 60 - 30 * 60;
 /// An hourly copy is due this long after the last copy of either kind.
 const HOURLY_EVERY_SECS: u64 = 60 * 60 - 5 * 60;
+/// Longest a first copy waits for the project's files to have had their turn.
+const FIRST_WAITS_SECS: u64 = 60 * 60;
 /// Copies a day per Files item, and per tenant that many per live item: one nightly, about
 /// 24 hourly, and slack.
 pub(crate) const FILES_COPIES_PER_DAY: usize = 27;
@@ -136,6 +142,9 @@ pub(crate) struct CopyCtx<'a> {
     /// [`MAX_PAUSED`] and [`CONFIRMS`], smaller in tests.
     pub(crate) max_paused: usize,
     pub(crate) confirms: usize,
+    /// When the last ended round of sending files that found no key pending began: a first copy
+    /// waits for one begun after its item was made. The end of time if there is none to wait for.
+    pub(crate) files_through: u64,
 }
 
 impl<'a> CopyCtx<'a> {
@@ -156,6 +165,7 @@ impl<'a> CopyCtx<'a> {
             round_wall: ROUND_WALL,
             max_paused: MAX_PAUSED,
             confirms: CONFIRMS,
+            files_through: u64::MAX,
         }
     }
 
@@ -472,14 +482,18 @@ pub(crate) async fn project_copy(
                     info!(project = %pid, "off-host index copy skipped: today's copies already sent");
                     return Ok(Some((None, Outcome::Skipped)));
                 }
+                // Without a place to wait in, no longer than the turn: the snapshot would be dropped
+                // as soon as it was made. With one, to its end: begun again it would only take
+                // as long.
+                let until = (!may_pause).then_some(deadline);
+                let limit = ctx.sender(schedule)?.read_limit();
                 let warmed = tokio::select! {
                     biased;
                     // Unlike the snapshot, this can be cut short for a delete.
                     _ = gate.draining() => return Ok(Some((None, Outcome::Skipped))),
-                    w = warm_index(&store, pid, deadline) => w,
+                    w = warm_index(&store, pid, limit, until) => w,
                 };
                 if !may_pause && Instant::now() >= deadline {
-                    // The snapshot would be dropped as soon as it was made.
                     return Ok(Some((None, Outcome::NoPlace)));
                 }
                 let job = CopyJob::start(ctx, &store, item, &generation, schedule, warmed).await?;
@@ -537,9 +551,12 @@ async fn due(ctx: CopyCtx<'_>, store: &ObjectStore, item: &ItemId) -> Result<Opt
     };
     let nightly = ctx
         .control
-        .latest_backup_copy(item, Some(CopySchedule::Nightly), now)?
-        // One found bad, or gone, is none: the next is due at once.
-        .filter(|c| c.unfit_since().is_none());
+        .latest_backup_copy(item, Some(CopySchedule::Nightly), now)?;
+    if nightly.is_none() && first_waits(ctx, item, now)? {
+        return Ok(None);
+    }
+    // One found bad, or gone, is none: the next is due at once.
+    let nightly = nightly.filter(|c| c.unfit_since().is_none());
     if older(nightly, NIGHTLY_EVERY_SECS) {
         return Ok(Some(CopySchedule::Nightly));
     }
@@ -552,6 +569,15 @@ async fn due(ctx: CopyCtx<'_>, store: &ObjectStore, item: &ItemId) -> Result<Opt
     }
     let latest = ctx.control.latest_backup_copy(item, None, now)?;
     Ok(older(latest, HOURLY_EVERY_SECS).then_some(CopySchedule::Hourly))
+}
+
+/// Whether `item`'s first copy still waits for its files to be sent (module docs, "When"). One
+/// made in the future, by a clock since set right, waits for nothing.
+fn first_waits(ctx: CopyCtx<'_>, item: &ItemId, now: u64) -> Result<bool> {
+    let made = ctx.control.get_backup_item(item)?.map(|i| i.created_unix);
+    Ok(made.is_some_and(|t| {
+        t >= ctx.files_through && now.checked_sub(t).is_some_and(|age| age < FIRST_WAITS_SECS)
+    }))
 }
 
 /// One whole copy of `store` for `item`, however many steps it takes (module docs, steps
@@ -579,6 +605,9 @@ mod check_tests;
 #[cfg(test)]
 #[path = "files_copy_fair_tests.rs"]
 mod fair_tests;
+#[cfg(test)]
+#[path = "files_copy_limit_tests.rs"]
+mod limit_tests;
 #[cfg(test)]
 #[path = "files_copy_place_tests.rs"]
 mod place_tests;

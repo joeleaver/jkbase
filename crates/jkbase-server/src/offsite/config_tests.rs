@@ -132,6 +132,34 @@ fn anything_off_fails_the_boot() {
     }
 }
 
+/// One limit for both buckets' senders, 5 MB/s unless the config says otherwise; nothing that
+/// can't be meant is taken for one.
+#[test]
+fn the_read_limit_is_one_and_within_bounds() {
+    let f = fixture();
+    let creds = hourly_creds(&f, "h.env", "AK-H");
+    let hourly = format!("[hourly]\nbucket = \"hourly\"\n{creds}");
+    let with = |line: &str| f.load(&f.toml("https://s3.example.com", &format!("{line}\n{hourly}")));
+    let setup = with("").unwrap();
+    assert_eq!(setup.sender.read_limit().rate(), Some(5_000_000));
+    for mb in [1, 1000] {
+        let setup = with(&format!("read_limit_mb_per_s = {mb}")).unwrap();
+        assert_eq!(setup.sender.read_limit().rate(), Some(mb * 1_000_000));
+    }
+    let hourly = setup.hourly.expect("configured");
+    futures_util::FutureExt::now_or_never(hourly.read_limit().take(7)).expect("at once");
+    assert_eq!(setup.sender.read_limit().taken(), 7, "one limit, shared");
+    for bad in ["0", "1001", "5000000", "-1", "2.5", "\"5\"", "\"none\""] {
+        let err = with(&format!("read_limit_mb_per_s = {bad}"))
+            .err()
+            .expect(bad);
+        assert!(
+            format!("{err:#}").contains("read_limit_mb_per_s"),
+            "{bad}: {err:#}"
+        );
+    }
+}
+
 #[test]
 fn a_config_or_secret_others_could_touch_is_refused() {
     let f = fixture();

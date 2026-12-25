@@ -1,9 +1,10 @@
-//! One round of off-host backups: database copies, local object-store files, retire notes,
-//! then the control store.
+//! What the off-host backup job sends: database copies, local object-store files, index copies,
+//! retire notes, and the control store, side by side in three lanes ([`super::lanes`]).
 //! Design: docs/cold-storage-tier-design.md, "What is backed up" and "Encryption and keys".
 //!
-//! - **Order in each round** (P0-OFF-1): files first, then a copy record naming exactly the
-//!   versions the provider confirmed holding, then the control store last. A copy without a
+//! - **Order in each lane** (P0-OFF-1): files first, then a copy record naming exactly the
+//!   versions the provider confirmed holding, then the control store last ([`super::control_copy`]),
+//!   after whichever lane's records. A copy without a
 //!   record doesn't exist; a record whose catalogue row isn't off-host yet is still a copy.
 //! - **No key is used before it is safe** (P0-KEY-1): a project's data key seals nothing sent
 //!   away until a control-store copy holding its wrapped form is off-host. A pending key makes
@@ -12,61 +13,51 @@
 //!   the project generation and DB incarnation read before the local tar was taken; a project
 //!   deleted or recreated since gets no key, no item and no copy, and a database dropped since
 //!   gets no item and no copy.
-//! - **A retire note follows the item's last record.** Rounds run one at a time on one thread,
-//!   and notes go after the round's copies, so a note is never overtaken by a record for its
-//!   item (the keeper ignores, and alerts on, a note with copies still arriving).
+//! - **A retire note follows the item's last record** (the keeper ignores, and alerts on, a note
+//!   with copies still arriving). Index copies and notes go one after the other in one lane; a
+//!   note for a database whose copy is on its way in another waits for the pass after it. A copy
+//!   can't begin once its item is retired.
 //! - **Failures never touch local backups**: they are logged, and the next night's local
 //!   backup is offered again.
-//! - **Local files go after the database copies** ([`super::files_send`]): their passes are
-//!   bounded, but a round over many projects is long, and a database copy is due now. A data
-//!   key a files pass minted or found pending makes the round end with the control store,
-//!   which confirms it for the next round.
-//! - **Index copies follow the files** ([`super::files_copy`]), so a round's copies name what
-//!   its passes sent, and go before retire notes and the control store. A nightly copy's
-//!   catalogue row makes the nightly control store due; an hourly one's goes in the hourly
+//! - **A data key a files pass minted or found pending** ([`super::files_send`]) makes the control
+//!   store due, which confirms it for the next round of files.
+//! - **Index copies name the files sent before them** ([`super::files_copy`]), a project's first
+//!   waiting for a round of those, and go before retire notes and the control store. A nightly
+//!   copy's catalogue row makes the nightly control store due; an hourly one's goes in the hourly
 //!   control-store copy.
-//! - **The hourly control store** (`[hourly]` only) is a version of the same fixed name in
-//!   the hourly bucket, at most about hourly and only when its snapshot's bytes changed. It
-//!   confirms no data key: a key is safe only once a copy that is kept 30 days holds it.
 //! - **No project goes without a nightly index copy in silence** ([`super::late_copies`]): each
-//!   round starts by noting whose first is due and logging an error for each two days late,
-//!   whatever then keeps the round from sending.
+//!   round of copies starts by noting whose first is due and logging an error for each two days late,
+//!   whatever then keeps it from sending.
 //! - **Nor do files that wait, or a limit reached** ([`super::waiting_files`], [`report_limits`]):
 //!   said at the same point of the round, the first about daily, the second once a crossing.
 //! - **Nothing goes to a bucket whose lock is wrong** or can't be read ([`check_lock`]): each is
-//!   checked before the first round, and before each round until it passes. Without the nightly
-//!   bucket a round sends nothing (hourly copies name files in it) and keeps its database
-//!   copies for the next; without the hourly one only the hourly copies wait.
+//!   checked before a lane's first round, and before each until it passes. Without the nightly
+//!   bucket nothing is sent (hourly copies name files in it) and database copies stay queued;
+//!   without the hourly one only the hourly copies wait.
 
-use super::FilesSource;
-use super::config::{HOURLY_LOCK_DAYS, NIGHTLY_LOCK_DAYS, SNAPSHOT_PREFIX, Setup, check_lock};
+use super::config::{HOURLY_LOCK_DAYS, NIGHTLY_LOCK_DAYS, Setup, check_lock};
 use super::copy_job::catalogue_file;
 use super::files_copy::{CopyCtx, CopyState, copy_round};
 use super::files_send::{FilesCtx, FilesState, SendLimits, files_round};
 use super::late_copies::{LateCopy, LateReports, REPORT_EVERY_SECS, late_copies, note_due};
 use super::queue::Queue;
 use super::waiting_files::WaitingReports;
+use super::{FilesSource, TICK};
 use crate::slow_remote::keys::MoverKeys;
 use anyhow::{Context, Result, bail};
-use jkbase_backup::{CopyRecord, FileRole, ItemKind, RetireNote};
-use jkbase_control::store::{
-    DataKeyState, LimitLevel, LimitNotice, SentObject, Store, is_to_come, stamp_snapshot,
-};
-use jkbase_seal::{Encoding, ObjectId};
-use sha2::{Digest, Sha256};
+use jkbase_backup::{CopyRecord, FileRole, ItemId, ItemKind, RetireNote};
+use jkbase_control::store::{DataKeyState, LimitLevel, LimitNotice, SentObject, Store};
+use jkbase_seal::Encoding;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, Notify};
 use tracing::{error, info, warn};
 
 /// Copies a day per database (one nightly, one on demand), and per tenant that many per live
 /// database: sent copies are locked for 30 days and nobody can undo that.
 pub(crate) const DB_COPIES_PER_DAY: usize = 2;
-/// The control store goes off-host at least this often, changed or not.
-pub(crate) const CONTROL_STORE_EVERY_SECS: u64 = 24 * 60 * 60;
-/// The hourly control store goes at most this often (rounds wake every 15 minutes).
-const HOURLY_CONTROL_STORE_EVERY: Duration = Duration::from_secs(55 * 60);
-
 /// A completed local database backup to copy off-host.
 #[derive(Debug, Clone)]
 pub(crate) struct DbCopy {
@@ -84,24 +75,44 @@ pub(crate) struct DbCopy {
 }
 
 pub(crate) struct Worker {
-    setup: Setup,
-    store: Store,
+    pub(super) setup: Setup,
+    pub(super) store: Store,
     /// Something reached the provider that the last control-store copy doesn't describe.
-    dirty: bool,
+    pub(super) dirty: Cell<bool>,
     files: FilesSource,
-    files_state: FilesState,
-    copy_state: CopyState,
-    late: LateReports,
-    waiting: WaitingReports,
+    files_state: Mutex<FilesState>,
+    /// When the last round of files that found no key pending began, for the first index copies ([`CopyCtx`]).
+    files_through: Cell<u64>,
+    copy_state: Mutex<CopyState>,
+    late: RefCell<LateReports>,
+    waiting: Mutex<WaitingReports>,
     /// When the ledger's expired rows were last dropped.
-    pruned_unix: Option<u64>,
+    pruned_unix: Cell<Option<u64>>,
+    /// Held while the nightly control store is sent: two lanes may.
+    pub(super) sending_control: Mutex<()>,
     /// When the hourly control store last went, and the SHA-256 of what it sent.
-    hourly_sent: Option<(Instant, [u8; 32])>,
+    pub(super) hourly_sent: Cell<Option<(Instant, [u8; 32])>>,
     /// The bucket's Object Lock was found as it must be.
-    nightly_locked: bool,
-    hourly_locked: bool,
-    /// Database copies no round could send yet: one a project, newest wins, as in the job's queue.
-    held: Arc<Queue>,
+    nightly_locked: Cell<bool>,
+    pub(super) hourly_locked: Cell<bool>,
+    checking_locks: Mutex<()>,
+    /// Database copies to send: one a project, newest wins. They wait here while none may go.
+    queue: Arc<Queue>,
+    /// The item a database copy is on its way for.
+    in_flight: Cell<Option<ItemId>>,
+    /// Something the copies lane should look at now.
+    pub(super) copies_wanted: Notify,
+    /// [`TICK`], shorter in tests.
+    pub(super) tick: Duration,
+}
+
+/// Names the item of the database copy on its way, until dropped.
+struct InFlight<'a>(&'a Cell<Option<ItemId>>);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.set(None);
+    }
 }
 
 pub(crate) fn now_unix() -> u64 {
@@ -150,18 +161,29 @@ impl Worker {
         Self {
             setup,
             store,
-            dirty: false,
+            dirty: Cell::default(),
             files,
-            files_state: FilesState::default(),
-            copy_state: CopyState::default(),
-            late: LateReports::default(),
-            waiting: WaitingReports::default(),
-            pruned_unix: None,
-            hourly_sent: None,
-            nightly_locked: false,
-            hourly_locked: false,
-            held: Queue::new(),
+            files_state: Mutex::default(),
+            files_through: Cell::default(),
+            copy_state: Mutex::default(),
+            late: RefCell::default(),
+            waiting: Mutex::default(),
+            pruned_unix: Cell::default(),
+            sending_control: Mutex::default(),
+            hourly_sent: Cell::default(),
+            nightly_locked: Cell::default(),
+            hourly_locked: Cell::default(),
+            checking_locks: Mutex::default(),
+            queue: Queue::new(),
+            in_flight: Cell::default(),
+            copies_wanted: Notify::new(),
+            tick: TICK,
         }
+    }
+
+    /// Where database copies are offered.
+    pub(super) fn queue(&self) -> &Arc<Queue> {
+        &self.queue
     }
 
     #[cfg(test)]
@@ -169,29 +191,43 @@ impl Worker {
         &self.setup.keys
     }
 
-    /// One round: `jobs`, then local files, then index copies, then retire notes, then the
-    /// control store if anything was sent, a data key waits for it, it is due, or an earlier
-    /// round's final copy failed; then the hourly control store, if configured and due.
-    pub(crate) async fn round(&mut self, jobs: Vec<DbCopy>) {
+    /// Every lane's work once, one after the other: the queue's database copies and `jobs`, local
+    /// files, then what the copies lane does. For tests; the job runs the lanes side by side.
+    #[cfg(test)]
+    pub(crate) async fn round(&self, jobs: Vec<DbCopy>) {
         for job in jobs {
-            self.held.offer(job);
+            self.queue.offer(job);
         }
+        if !self.report_and_check().await {
+            return;
+        }
+        self.send_databases().await;
+        self.send_files().await;
+        self.copies_and_control().await;
+    }
+
+    /// Say what is to be said, whatever then keeps anything from being sent, and check the locks.
+    /// Whether anything may be sent.
+    pub(super) async fn report_and_check(&self) -> bool {
         let now = now_unix();
         self.report_late(now).await;
         if let Some(svc) = self.files.get() {
-            self.waiting.report(&self.store, svc, now).await;
+            let mut waiting = self.waiting.lock().await;
+            waiting.report(&self.store, svc, now).await;
         }
         self.tend_ledger(now);
-        self.check_locks().await;
+        let open = self.check_locks().await;
         if let Some(svc) = self.files.get() {
-            svc.backups_stopped(!self.nightly_locked);
+            svc.backups_stopped(!open);
         }
-        if !self.nightly_locked {
-            return;
-        }
-        for job in self.held.drain() {
+        open
+    }
+
+    /// The database copies waiting, those offered meanwhile included, the smallest tar first.
+    pub(super) async fn send_databases(&self) {
+        while let Some(job) = self.queue.take_smallest() {
             match self.send_db_copy(&job).await {
-                Ok(true) => self.dirty = true,
+                Ok(true) => self.dirty.set(true),
                 Ok(false) => {}
                 Err(e) => {
                     warn!(project = %job.project_id, error = %format!("{e:#}"),
@@ -200,30 +236,21 @@ impl Worker {
                 }
             }
         }
-        self.send_files().await;
+    }
+
+    /// Index copies, then retire notes, then the control store if anything was sent, a data key
+    /// waits for it, it is due, or an earlier copy of it failed; then the hourly control store, if
+    /// configured and due.
+    pub(super) async fn copies_and_control(&self) {
         self.send_copies().await;
         match self.send_retire_notes().await {
             Ok(0) => {}
-            Ok(_) => self.dirty = true,
+            Ok(_) => self.dirty.set(true),
             Err(e) => {
                 warn!(error = %format!("{e:#}"), "sending retire notes failed; retried next round")
             }
         }
-        let due = match self.store.control_store_sent_unix() {
-            Ok(Some(t)) => {
-                let now = now_unix();
-                self.control_copy_bad_since(t)
-                    || self.store.control_copy_missing().unwrap_or(false)
-                    || is_to_come(t, now)
-                    || now.saturating_sub(t) >= CONTROL_STORE_EVERY_SECS
-            }
-            Ok(None) => true,
-            Err(e) => {
-                warn!(error = %e, "reading the control-store backup clock failed");
-                true
-            }
-        };
-        if (self.dirty || due)
+        if (self.dirty.get() || self.control_store_due())
             && let Err(e) = self.send_control_store().await
         {
             warn!(error = %format!("{e:#}"), "off-host control-store copy failed; retried next round");
@@ -235,14 +262,14 @@ impl Worker {
 
     /// Note whose first index copy is due and report the late ones, about once a day each
     /// (module docs). Returns those reported.
-    async fn report_late(&mut self, now: u64) -> Vec<LateCopy> {
+    async fn report_late(&self, now: u64) -> Vec<LateCopy> {
         if let Some(svc) = self.files.get()
             && let Err(e) = note_due(&self.store, svc).await
         {
             warn!(error = %format!("{e:#}"), "off-host index copies: couldn't note which are due");
         }
         match late_copies(&self.store, now) {
-            Ok(late) => self.late.report(late, now),
+            Ok(late) => self.late.borrow_mut().report(late, now),
             Err(e) => {
                 error!(error = %format!("{e:#}"), "off-host index copies: can't tell which are late");
                 Vec::new()
@@ -252,65 +279,65 @@ impl Worker {
 
     /// Tell the operator of each owner's limit crossed since the last round, whatever then keeps
     /// this one from sending, and about daily drop what no longer counts.
-    fn tend_ledger(&mut self, now: u64) {
+    fn tend_ledger(&self, now: u64) {
         if let Err(e) = report_limits(&self.store) {
             error!(error = %format!("{e:#}"), "off-host backups: can't tell whose limit is reached");
         }
         if self
             .pruned_unix
+            .get()
             .is_some_and(|t| now.abs_diff(t) < REPORT_EVERY_SECS)
         {
             return;
         }
         match self.store.prune_backup_ledger(now) {
-            Ok(_) => self.pruned_unix = Some(now),
+            Ok(_) => self.pruned_unix.set(Some(now)),
             Err(e) => warn!(error = %format!("{e:#}"),
                 "off-host backups: dropping expired ledger rows failed; retried next round"),
         }
     }
 
-    /// Whether the keeper found a control-store copy bad since one was last `sent`.
-    fn control_copy_bad_since(&self, sent: u64) -> bool {
-        self.store.keeper_state().is_ok_and(|k| {
-            k.control_bad_unix
-                .is_some_and(|bad| bad > sent && !is_to_come(bad, now_unix()))
-        })
-    }
-
-    /// Check each bucket not yet found locked as it must be (module docs).
-    async fn check_locks(&mut self) {
-        if !self.nightly_locked {
+    /// Check each bucket not yet found locked as it must be (module docs). Whether the nightly one
+    /// is, without which nothing is sent.
+    pub(super) async fn check_locks(&self) -> bool {
+        let _one_lane = self.checking_locks.lock().await;
+        if !self.nightly_locked.get() {
             match check_lock(&self.setup.sender, NIGHTLY_LOCK_DAYS).await {
-                Ok(()) => self.nightly_locked = true,
+                Ok(()) => self.nightly_locked.set(true),
                 Err(e) => error!(error = %format!("{e:#}"),
                     "off-host backups: the nightly bucket's lock check failed; nothing is sent until it passes"),
             }
         }
         if let Some(hourly) = &self.setup.hourly
-            && !self.hourly_locked
+            && !self.hourly_locked.get()
         {
             match check_lock(hourly, HOURLY_LOCK_DAYS).await {
-                Ok(()) => self.hourly_locked = true,
+                Ok(()) => self.hourly_locked.set(true),
                 Err(e) => error!(error = %format!("{e:#}"),
                     "off-host backups: the hourly bucket's lock check failed; no hourly copies until it passes"),
             }
         }
+        self.nightly_locked.get()
     }
 
     /// One round of index copies, if boot has handed over the object-store service.
-    async fn send_copies(&mut self) {
+    async fn send_copies(&self) {
         let Some(svc) = self.files.get().cloned() else {
             return;
         };
-        let ctx = CopyCtx::new(
-            &self.store,
-            &self.setup.sender,
-            self.setup.hourly.as_ref().filter(|_| self.hourly_locked),
-            &self.setup.work_dir,
-        );
+        let hourly = self.setup.hourly.as_ref();
+        let ctx = CopyCtx {
+            files_through: self.files_through.get(),
+            ..CopyCtx::new(
+                &self.store,
+                &self.setup.sender,
+                hourly.filter(|_| self.hourly_locked.get()),
+                &self.setup.work_dir,
+            )
+        };
         let keys = MoverKeys::of(&self.setup.keys);
-        match copy_round(ctx, keys, &svc, &mut self.copy_state).await {
-            Ok(r) if r.keys_pending || r.nightly > 0 => self.dirty = true,
+        match copy_round(ctx, keys, &svc, &mut *self.copy_state.lock().await).await {
+            Ok(r) if r.keys_pending || r.nightly > 0 => self.dirty.set(true),
             Ok(_) => {}
             Err(e) => {
                 warn!(error = %format!("{e:#}"), "off-host index copies: round failed; retried next round")
@@ -318,50 +345,8 @@ impl Worker {
         }
     }
 
-    /// Send the control store to the hourly bucket, if there is one whose lock is right, it is due, and its
-    /// snapshot differs from the last one sent there (module docs).
-    pub(crate) async fn send_hourly_control_store(&mut self) -> Result<()> {
-        let Some(hourly) = self.setup.hourly.as_ref().filter(|_| self.hourly_locked) else {
-            return Ok(());
-        };
-        if self
-            .hourly_sent
-            .is_some_and(|(t, _)| t.elapsed() < HOURLY_CONTROL_STORE_EVERY)
-        {
-            return Ok(());
-        }
-        let path = self.setup.work_dir.join(format!(
-            "{SNAPSHOT_PREFIX}{}.redb",
-            ObjectId::random().to_hex()
-        ));
-        let scratch = Scratch(path.clone());
-        let store = self.store.clone();
-        let taken = now_unix();
-        let hash = tokio::task::spawn_blocking(move || -> Result<[u8; 32]> {
-            store.snapshot_to(&path)?;
-            let mut h = Sha256::new();
-            std::io::copy(&mut std::fs::File::open(&path)?, &mut h)?;
-            Ok(h.finalize().into())
-        })
-        .await
-        .context("snapshot task")??;
-        if self.hourly_sent.is_some_and(|(_, h)| h == hash) {
-            self.hourly_sent = Some((Instant::now(), hash));
-            return Ok(());
-        }
-        let snapshot = scratch.0.clone();
-        tokio::task::spawn_blocking(move || stamp_snapshot(&snapshot, taken))
-            .await
-            .context("snapshot stamp task")??;
-        let put = hourly.send_control_store(&scratch.0).await?;
-        drop(scratch);
-        self.hourly_sent = Some((Instant::now(), hash));
-        info!(version = %put.version_id, size = put.size, "control store copied to the hourly bucket");
-        Ok(())
-    }
-
     /// One round of local files, if boot has handed over the object-store service.
-    async fn send_files(&mut self) {
+    pub(super) async fn send_files(&self) {
         let Some(svc) = self.files.get().cloned() else {
             return;
         };
@@ -371,44 +356,23 @@ impl Worker {
             limits: SendLimits::default(),
         };
         let keys = MoverKeys::of(&self.setup.keys);
-        match files_round(ctx, keys, &svc, &mut self.files_state).await {
-            // A pending key waits for the copy to confirm it; a moved ledger is what a restore
-            // of the control store must not lose (the tail outlives the files' projects).
-            Ok(r) if r.keys_pending || r.ledger_changed => self.dirty = true,
-            Ok(_) => {}
+        let began = now_unix();
+        match files_round(ctx, keys, &svc, &mut *self.files_state.lock().await).await {
+            Ok(r) => {
+                // A pending key waits for the copy to confirm it; a moved ledger is what a restore
+                // of the control store must not lose (the tail outlives the files' projects).
+                if r.keys_pending || r.ledger_changed {
+                    self.dirty.set(true);
+                }
+                // One whose key was pending had nothing sent yet: its first copy waits on.
+                if !r.keys_pending {
+                    self.files_through.set(began);
+                }
+            }
             Err(e) => {
                 warn!(error = %format!("{e:#}"), "off-host files: round failed; retried next round")
             }
         }
-    }
-
-    /// Snapshot the control store and send it as a new version of its fixed name; then mark
-    /// confirmed the data keys that were pending *before* the snapshot (a key minted during it
-    /// stays pending until the next copy).
-    pub(crate) async fn send_control_store(&mut self) -> Result<()> {
-        let pending = self.store.pending_project_data_keys()?;
-        let path = self.setup.work_dir.join(format!(
-            "{SNAPSHOT_PREFIX}{}.redb",
-            ObjectId::random().to_hex()
-        ));
-        let scratch = Scratch(path.clone());
-        let store = self.store.clone();
-        let taken = now_unix();
-        tokio::task::spawn_blocking(move || {
-            store.snapshot_to(&path)?;
-            stamp_snapshot(&path, taken)
-        })
-        .await
-        .context("snapshot task")??;
-        let put = self.setup.sender.send_control_store(&scratch.0).await?;
-        drop(scratch);
-        let confirmed = self.store.confirm_project_data_keys(&pending)?;
-        self.store
-            .record_control_store_sent(now_unix(), &put.version_id)?;
-        self.dirty = false;
-        info!(version = %put.version_id, size = put.size, keys_confirmed = confirmed,
-            "control store copied off-host");
-        Ok(())
     }
 
     /// If `why` a copy wasn't sent is that its tar read otherwise than it was stored, have the local
@@ -425,7 +389,7 @@ impl Worker {
     }
 
     /// Copy one database backup. `Ok(false)` if it was skipped (over the daily allowance).
-    pub(crate) async fn send_db_copy(&mut self, job: &DbCopy) -> Result<bool> {
+    pub(crate) async fn send_db_copy(&self, job: &DbCopy) -> Result<bool> {
         let (pid, generation) = (job.project_id.as_str(), job.generation.as_str());
         // Cheap early refusal for a database dropped since: no key minted, nothing sent. The
         // binding check is `db_backup_item`'s, in one transaction with making the item.
@@ -454,6 +418,9 @@ impl Worker {
         let item = self
             .store
             .db_backup_item(pid, generation, &job.db_incarnation)?;
+        // Live a moment ago: its retire note, if it is dropped now, waits for this copy.
+        self.in_flight.set(Some(item));
+        let _until_recorded = InFlight(&self.in_flight);
         if !self.store.may_send_backup_copy(&item, DB_COPIES_PER_DAY)? {
             info!(project = %pid, "off-host database copy skipped: today's copies already sent");
             return Ok(false);
@@ -506,10 +473,14 @@ impl Worker {
         Ok(true)
     }
 
-    /// Send a retire note for every retired item whose note isn't off-host. Returns how many.
-    pub(crate) async fn send_retire_notes(&mut self) -> Result<usize> {
+    /// Send a retire note for every retired item whose note isn't off-host, but for one a copy is
+    /// on its way for: the next pass sends that. Returns how many.
+    pub(crate) async fn send_retire_notes(&self) -> Result<usize> {
         let mut sent = 0;
         for item in self.store.pending_retire_notes()? {
+            if self.in_flight.get() == Some(item) {
+                continue;
+            }
             // One bad entry must not hold up every later note: log it and go on.
             let retired = match self.store.get_backup_item(&item)? {
                 Some(row) => match row.retired_unix {

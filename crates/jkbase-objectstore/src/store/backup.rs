@@ -6,6 +6,7 @@
 use super::*;
 use crate::segments::ByteStream;
 use futures_util::StreamExt;
+use jkbase_pace::ReadLimit;
 use md5::{Digest, Md5};
 use tokio::sync::oneshot;
 
@@ -103,12 +104,14 @@ impl ObjectStore {
     }
 
     /// Read local segment `seg` to its end, as [`Self::local_source`]'s caller would, for its MD5.
-    /// Opening it refuses one that holds less than its size.
-    pub async fn local_md5(&self, seg: &SegRef) -> Result<[u8; 16]> {
+    /// Opening it refuses one that holds less than its size. No faster than `limit`.
+    pub async fn local_md5(&self, seg: &SegRef, limit: &ReadLimit) -> Result<[u8; 16]> {
         let mut src = self.local_source(seg).await?;
         let mut md5 = Md5::new();
         while let Some(chunk) = src.next().await {
-            md5.update(&chunk?);
+            let chunk = chunk?;
+            limit.take(chunk.len() as u64).await;
+            md5.update(&chunk);
         }
         Ok(md5.finalize().into())
     }

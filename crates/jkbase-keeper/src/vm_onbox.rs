@@ -171,7 +171,10 @@ async fn index(dir: &Path, objects: u64, longer: usize, batches: usize) -> Sampl
                 s.begin_segment_send(&job, &seg.id, &sent.file_id, sent.sealed_size)
                     .await
                     .unwrap();
-                let md5 = s.local_md5(seg).await.unwrap();
+                let md5 = s
+                    .local_md5(seg, &jkbase_objectstore::ReadLimit::none())
+                    .await
+                    .unwrap();
                 s.finish_segment_send(&seg.id, &sent, md5).await.unwrap();
             }
             s.mark_sent(&job).await.unwrap();

@@ -38,7 +38,7 @@
 //!    ([`files_ledger::let_go`], P0-LED-2); if that fails the booking is kept.
 //!
 //! **Who sends.** One sender, on the off-host job's own low-priority thread, one pass at a
-//! time; reservations are reset at its start ([`FilesState`]).
+//! time, beside the database and index copies ([`super::lanes`]); reservations are reset at its start ([`FilesState`]).
 //!
 //! **Shared by owner first**, then among that owner's projects, with the index copies' turns
 //! ([`super::copy_turns`]; not their places, as a pass keeps all it did and nothing waits half
@@ -510,7 +510,7 @@ pub(crate) async fn send_project(
             let opened = tokio::select! {
                 biased;
                 _ = gate.draining() => None,
-                o = unreadable(store, &mut job) => Some(o),
+                o = unreadable(store, &mut job, ctx.sender.read_limit()) => Some(o),
             };
             let read_again = marked && matches!(opened, Some(Ok(None)));
             let gone = read_again && !store.note_unreadable(&job, None).await?;

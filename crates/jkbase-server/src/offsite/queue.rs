@@ -36,17 +36,18 @@ impl Queue {
         self.wake.notify_one();
     }
 
-    /// Take everything queued, oldest data first (so a round is fair to whoever waited longest).
-    pub(crate) fn drain(&self) -> Vec<DbCopy> {
-        let mut jobs: Vec<DbCopy> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .drain()
-            .map(|(_, c)| c)
-            .collect();
-        jobs.sort_by_key(|c| c.taken_unix);
-        jobs
+    /// Take the copy with the smallest tar, the oldest data first among equals: under the read limit
+    /// a large one takes hours, which the others needn't wait. One whose tar is gone counts as
+    /// empty: it ends at once.
+    pub(crate) fn take_smallest(&self) -> Option<DbCopy> {
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let size = |c: &DbCopy| std::fs::metadata(&c.tar).map_or(0, |m| m.len());
+        let next = pending
+            .values()
+            .min_by_key(|c| (size(c), c.taken_unix))?
+            .project_id
+            .clone();
+        pending.remove(&next)
     }
 
     /// Resolves once something is offered (at once if an offer came since the last wait).
@@ -79,13 +80,28 @@ mod tests {
             q.offer(copy("flood", 10 + t));
         }
         q.offer(copy("flood", 1)); // an older copy finishing late doesn't replace a newer one
-        let jobs = q.drain();
-        let got: Vec<_> = jobs
-            .iter()
-            .map(|c| (c.project_id.as_str(), c.taken_unix))
+        let got: Vec<_> = std::iter::from_fn(|| q.take_smallest())
+            .map(|c| (c.project_id, c.taken_unix))
             .collect();
-        assert_eq!(got, [("other", 5), ("flood", 10_009)]);
-        assert!(q.drain().is_empty());
+        assert_eq!(got, [("other".into(), 5), ("flood".into(), 10_009)]);
+    }
+
+    #[test]
+    fn the_smallest_goes_first_whoever_waited_longest() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = Queue::new();
+        for (project, taken, size) in [("big", 1, 900), ("small", 3, 10), ("mid", 2, 500)] {
+            let tar = dir.path().join(project);
+            std::fs::write(&tar, vec![0; size]).unwrap();
+            q.offer(DbCopy {
+                tar,
+                ..copy(project, taken)
+            });
+        }
+        let got: Vec<_> = std::iter::from_fn(|| q.take_smallest())
+            .map(|c| c.project_id)
+            .collect();
+        assert_eq!(got, ["small", "mid", "big"]);
     }
 
     #[tokio::test]
