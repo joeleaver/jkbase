@@ -60,6 +60,9 @@ struct ManagedServer {
     /// `None` ⇒ legacy flat chroot server.
     layers: Option<Vec<PathBuf>>,
     process: Option<Child>,
+    /// `process` was killed to be replaced and may not be gone yet: until it is, nothing else is
+    /// started, and it isn't probed. Whoever sees it gone starts the next one.
+    replacing: bool,
     /// Whether the CURRENT `process` is accepting on `manifest.port` yet — the signal the request
     /// path waits on during a cold start instead of failing on the first refused connect. Replaced
     /// with each spawn ([`ManagedServer::set_process`]); see [`readiness`].
@@ -89,6 +92,7 @@ impl ManagedServer {
             rootfs_dir,
             layers,
             process: Some(process),
+            replacing: false,
             readiness,
             healthy: false,
             restart_count: 0,
@@ -103,6 +107,7 @@ impl ManagedServer {
         self.readiness.mark_exited();
         self.readiness = track(&self.name, &self.manifest, &process);
         self.process = Some(process);
+        self.replacing = false;
         self.healthy = false;
     }
 }
@@ -287,6 +292,7 @@ impl ContainerSupervisor {
                         server.process = None;
                         server.readiness.mark_exited();
                     }
+                    Ok(None) if server.replacing => continue,
                     Ok(None) => {}
                     Err(e) => {
                         error!(server = %server.name, error = %e, "failed to check server status");
