@@ -3,6 +3,7 @@
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
+use super::mailbox_access::{PasswordCommand, run_invite, run_password, run_settings};
 use super::mail_outbound::{admin_post, project_segment};
 use super::usage::fmt_bytes;
 use super::{api_json, auth_client, resolve_project_id};
@@ -17,7 +18,7 @@ pub struct At {
 }
 
 impl At {
-    fn url(self, path: &str) -> anyhow::Result<String> {
+    pub(super) fn url(self, path: &str) -> anyhow::Result<String> {
         let id = resolve_project_id(self.project)?;
         Ok(format!("{}/projects/{id}/mail/{path}", self.api))
     }
@@ -114,6 +115,20 @@ pub enum MailboxCommand {
         #[command(flatten)]
         at: At,
     },
+    /// App passwords: one for each mail program that signs in to a mailbox
+    #[command(subcommand)]
+    Password(PasswordCommand),
+    /// Make a link for whoever is to have the mailbox: it shows them one app password, once
+    Invite {
+        address: String,
+        #[command(flatten)]
+        at: At,
+    },
+    /// The server names and ports to enter in a mail program
+    Settings {
+        #[command(flatten)]
+        at: At,
+    },
     /// Who changed which mailbox, newest first
     Log {
         #[arg(long, default_value_t = 50)]
@@ -186,7 +201,7 @@ fn parse_size(s: &str) -> Result<u64, String> {
 }
 
 /// An address as a URL path segment. Checked, not escaped: a mailbox's has nothing to escape.
-fn address_segment(address: &str) -> anyhow::Result<String> {
+pub(super) fn address_segment(address: &str) -> anyhow::Result<String> {
     let a = address.trim().to_ascii_lowercase();
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
     match a.split_once('@') {
@@ -197,11 +212,11 @@ fn address_segment(address: &str) -> anyhow::Result<String> {
     }
 }
 
-fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+pub(super) fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("")
 }
 
-fn date(v: &Value) -> Option<String> {
+pub(super) fn date(v: &Value) -> Option<String> {
     v.as_u64().map(|s| super::db::fmt_ms(s.saturating_mul(1000)))
 }
 
@@ -254,6 +269,9 @@ pub(super) async fn run_mailbox(cmd: MailboxCommand) -> anyhow::Result<()> {
             }
             return Ok(());
         }
+        MailboxCommand::Password(c) => return run_password(c).await,
+        MailboxCommand::Invite { address, at } => return run_invite(&address, at).await,
+        MailboxCommand::Settings { at } => return run_settings(at).await,
         MailboxCommand::Log { limit, at } => {
             let req = client.get(at.url("changes")?).query(&[("limit", limit)]);
             let l: Vec<Value> = api_json(req.send().await?).await?;
