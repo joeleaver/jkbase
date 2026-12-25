@@ -141,6 +141,21 @@ async fn the_copies_of_one_message_dont_add_up() {
     assert_eq!(e.body_damage.unwrap().tries, 2);
 }
 
+/// A disk that comes and goes: only looks one after the other count, also if the file goes bad again on
+/// the very try that found it right.
+#[tokio::test]
+async fn one_that_was_right_in_between_starts_anew() {
+    let c = Case::new(b"mm").await;
+    for _ in 1..DAMAGED_TRIES {
+        c.look(0).await;
+    }
+    c.holds(b"mmm");
+    *c.p.cuts.lock().unwrap() = Some(c.file());
+    c.look(LOST_AFTER).await;
+    assert_eq!(c.env().await.body_damage.map(|d| d.tries), Some(1));
+    assert_eq!(c.told_lost(), 0);
+}
+
 /// Many looks in a short time are no loss: whatever it is may pass.
 #[tokio::test]
 async fn it_takes_the_hour_too() {

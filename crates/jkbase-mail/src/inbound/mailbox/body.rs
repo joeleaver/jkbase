@@ -122,7 +122,10 @@ impl MailboxDispatcher {
         why: &str,
     ) -> Result<Message, InboundSpoolError> {
         let (in_id, now) = (&env.in_id, now_unix());
-        let before = env.body_damage.filter(|d| d.since <= now && d.last <= now);
+        // As noted now: this try, or another copy's, may have found it right since `env` was read.
+        let noted = self.inner.spool.get(in_id).await?;
+        let noted = noted.and_then(|e| e.body_damage);
+        let before = noted.filter(|d| d.since <= now && d.last <= now);
         let damage = match before {
             None => Damage {
                 since: now,
