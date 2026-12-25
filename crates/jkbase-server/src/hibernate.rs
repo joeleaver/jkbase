@@ -196,21 +196,23 @@ async fn fall_asleep(
     // flush + pause/snapshot entirely and go straight to a clean force-stop. A
     // wedged guest can't complete a Firecracker Pause+snapshot anyway, and
     // attempting it is what produces the "failed to pause VM" stall.
-    let agent_ip = match alloc {
-        Some(a) if agent_alive(&a.ip).await => a.ip,
-        _ => {
-            tracing::warn!(project = %project_id, "agent unreachable/wedged, force-stopping instead of hibernating");
+    let alive = match alloc {
+        Some(a) if agent_alive(&a.ip).await => Some(a.ip),
+        _ => None,
+    };
+    let agent_ip = match alive {
+        Some(ip) if crate::mail_vm::may_snapshot(project_id, &ip).await => ip,
+        alive => {
+            // `tools/backup-watch/watch.py` counts forced stops by this text, whichever of the two it is.
+            tracing::warn!(project = %project_id, "agent unreachable/wedged (or a mail VM not ready), force-stopping instead of hibernating");
+            // One that must not be snapshotted yet is stopped once its agent has written out.
+            if let Some(ip) = alive {
+                sync_agent(&ip, LAST_SYNC).await;
+            }
             end(vm, platform, fc, disk.as_ref()).await;
             return;
         }
     };
-    // One that must not be snapshotted yet is stopped too, once its agent has written out.
-    if !crate::mail_vm::may_snapshot(project_id, &agent_ip).await {
-        tracing::warn!(project = %project_id, "not ready to be snapshotted, stopping instead of hibernating");
-        sync_agent(&agent_ip, LAST_SYNC).await;
-        end(vm, platform, fc, disk.as_ref()).await;
-        return;
-    }
 
     // Never again a snapshot of this one, so it sleeps without: the next visitor boots it afresh.
     // Stopping a healthy VM is right here because the alternative is to keep an idle one in memory

@@ -94,6 +94,39 @@ pub enum RcptResponse {
         /// Largest message taken ([`MAX_PLATFORM_MESSAGE_BYTES`]).
         max_size: u64,
     },
+    /// Accept for a managed mailbox (docs/managed-mailboxes-design.md §5.2). An edge that doesn't
+    /// know this answer can't read it and says `451`, so it never takes mail it would later drop.
+    Mailbox {
+        project_id: String,
+        /// The project's owner, as in `Accept`.
+        tenant: String,
+        /// Goes with the copy, unchanged, into every later request ([`MailboxTarget`]).
+        mailbox: MailboxTarget,
+        /// The mailbox's main address, whichever of its addresses was asked for.
+        address: String,
+        /// Larger never fits: `552`.
+        max_size: u64,
+        /// Larger doesn't fit now: `452`, never a refusal for good.
+        room: u64,
+        /// The project's spool ceiling, as in `Accept`.
+        queued_bytes_max: u64,
+        /// The most of it this one mailbox may fill, copies set aside included.
+        mailbox_queued_bytes_max: u64,
+    },
+}
+
+/// The mailbox a copy was accepted for, by ids the host made up and never uses twice: whatever
+/// becomes of the address, the domain or the project's name, the copy is this mailbox's.
+///
+/// Requests refuse fields they don't know, so where one has a target it is left out for app mail:
+/// an older server reads that as before.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailboxTarget {
+    /// The project's set of mailboxes, `mbx-…`.
+    pub mbx_id: String,
+    /// `mb-…`
+    pub mailbox_id: String,
 }
 
 /// What a message to one of jkbase's own addresses does.
@@ -128,6 +161,10 @@ pub enum RcptDefer {
     DailyCap,
     /// The project is blocked (quota) or can't be woken now.
     Unavailable,
+    /// No room in the mailbox: `452 4.2.2`. Only said of mailboxes, as is the next.
+    MailboxFull,
+    /// The mailbox can't take mail now: `451 4.3.0`.
+    MailboxUnavailable,
 }
 
 /// One accepted recipient of a spooled message.
@@ -136,6 +173,9 @@ pub enum RcptDefer {
 pub struct AcceptedRecipient {
     pub project_id: String,
     pub recipient: String,
+    /// Set for a mailbox's mail. A message is for mailboxes or for apps, never for both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailbox: Option<MailboxTarget>,
 }
 
 /// A message was spooled (fsync'd, answered `250`). Idempotent: a retry after a lost answer is a
@@ -160,6 +200,10 @@ pub struct AcceptedReport {
 pub struct InboundReserveRequest {
     pub in_id: String,
     pub recipients: Vec<AcceptedRecipient>,
+    /// Bytes as they will be spooled. Needed for mailboxes, whose room is reserved too; left out
+    /// for app mail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +220,9 @@ pub enum InboundReserveResponse {
 #[serde(deny_unknown_fields)]
 pub struct InboundReleaseRequest {
     pub in_id: String,
+    /// The mailboxes it was reserved for; left out for app mail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mailboxes: Vec<MailboxTarget>,
 }
 
 /// Longest envelope sender kept (RFC 5321 §4.5.3.1.3's reverse-path, brackets aside).
@@ -205,6 +252,26 @@ pub struct DeliverMeta {
     pub remote_ip: String,
     /// SHA-256 of the message, hex: the server checks it before it signs.
     pub body_sha256: String,
+    /// Set for a mailbox's copy, which goes by it alone and not by `recipient`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailbox: Option<MailboxTarget>,
+    /// The edge has lost the message of this mailbox's copy for good and sends none. If the copy is
+    /// still to be delivered, the server records its loss and answers [`DeliverResponse::Lost`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub body_lost: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
+impl DeliverResponse {
+    pub fn retry(reason: impl Into<String>) -> Self {
+        Self::Retry {
+            reason: reason.into(),
+            soon: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,10 +280,30 @@ pub enum DeliverResponse {
     /// The app answered 2xx: delete this copy.
     Delivered,
     /// Try again later (5xx, 408, 429, timeout, the app couldn't be woken).
-    Retry { reason: String },
+    Retry {
+        reason: String,
+        /// Of a mailbox's copy: its mail VM is waking, down or busy, and nothing is known against
+        /// this message. So it doesn't wait longer each time. Never said of an app's; an older edge
+        /// passes over it, and waits as after any other try.
+        #[serde(default, skip_serializing_if = "is_false")]
+        soon: bool,
+    },
     /// Never deliverable (another 4xx, inbound turned off, the domain changed hands): delete it.
-    /// No bounce is sent (we accepted it; P0-MAIL-3).
+    /// No bounce is sent (we accepted it; P0-MAIL-3). Never said of a mailbox's copy.
     Failed { reason: String },
+    /// A mailbox's copy its owner had deleted: delete it. Only this, `Delivered`, `Purged` and `Lost`
+    /// let the edge drop a mailbox's copy; after anything else, an HTTP status included, it keeps it.
+    Deleted,
+    /// The mailbox, or its whole project, is gone for good: delete the copy.
+    Purged,
+    /// It is on record that this copy's message was lost ([`DeliverMeta::body_lost`]): delete what is
+    /// left of the copy. To an edge that still has the message this is no reason to drop it.
+    Lost,
+    /// Kept, but out of the queue and the project's spool ceiling until somebody asks for it: try
+    /// seldom.
+    SetAside,
+    /// The server knows nothing of this mailbox's copy, which can't be right: keep it, and alert.
+    Hold { reason: String },
 }
 
 /// The copy's retry window ran out.
@@ -361,117 +448,5 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn envelope_senders_the_ledger_takes() {
-        for ok in ["", "a@b.test", "\"a b\"@b.test", "ü@bücher.test"] {
-            assert!(valid_envelope_from(ok), "{ok:?}");
-        }
-        let long = format!("{}@b.test", "a".repeat(MAX_ENVELOPE_FROM));
-        let bad = ["nobody", "a@b.test\r\nX: y", "a\0@b.test", "<a@b.test>", "a@b\u{85}.test"];
-        for bad in bad.iter().copied().chain([long.as_str()]) {
-            assert!(!valid_envelope_from(bad), "{bad:?}");
-        }
-    }
-
-    fn fields<'a>(sha: &'a str, ts: u64) -> SignedFields<'a> {
-        SignedFields {
-            id: "in_1",
-            timestamp: ts,
-            envelope_from: "a@b.example",
-            recipient: "support@acme.example",
-            auth_results: "mx.jkbase.app; spf=pass smtp.mailfrom=b.example",
-            remote_ip: "192.0.2.1",
-            body_sha256: sha,
-        }
-    }
-
-    #[test]
-    fn header_values_are_printable_ascii_and_round_trip() {
-        for s in [
-            "support@acme.example",
-            "ünï@exämple.de",
-            "a%b@x",
-            "a\x7f@x",
-            "q\"x y\"@x",
-        ] {
-            let v = header_value(s);
-            assert!(v.bytes().all(|b| (0x20..0x7f).contains(&b)), "{v}");
-            assert_eq!(decode_header_value(&v).as_deref(), Some(s));
-        }
-        assert_eq!(header_value("support@acme.example"), "support@acme.example");
-        assert_eq!(header_value("ü@x"), "%C3%BC@x");
-        assert_eq!(header_value(" a b "), "%20a b%20");
-        assert_eq!(decode_header_value("%20a b%20").as_deref(), Some(" a b "));
-        assert_eq!(decode_header_value("%zz"), None);
-        assert_eq!(decode_header_value("%C3"), None, "not UTF-8");
-        let f = |from| SignedFields {
-            id: "in_00",
-            timestamp: 1,
-            envelope_from: from,
-            recipient: "a@x",
-            auth_results: "mx; none",
-            remote_ip: "192.0.2.1",
-            body_sha256: "00",
-        };
-        assert!(canonical(&f("ü@x")).is_none(), "raw UTF-8 is never signed");
-        assert!(canonical(&f("a\x7f@x")).is_none());
-        assert!(canonical(&f(&header_value("ü@x"))).is_some());
-    }
-
-    #[test]
-    fn sign_verify_and_tamper() {
-        let body = b"Subject: hi\r\n\r\nhello\r\n";
-        let sha = sha256_hex(body);
-        let f = fields(&sha, 1_000);
-        let sig = sign(b"k", &f).unwrap();
-        assert!(verify(b"k", &f, body, &sig, 1_100));
-        assert!(!verify(b"other", &f, body, &sig, 1_100), "wrong key");
-        assert!(!verify(b"k", &f, b"tampered", &sig, 1_100), "body changed");
-        assert!(
-            !verify(b"k", &f, body, &sig, 1_000 + MAX_SIGNATURE_AGE_SECS + 1),
-            "stale"
-        );
-        let mut g = f;
-        g.recipient = "other@acme.example";
-        assert!(!verify(b"k", &g, body, &sig, 1_100), "header changed");
-        let mut g = f;
-        g.auth_results = "mx.jkbase.app; dkim=pass";
-        assert!(!verify(b"k", &g, body, &sig, 1_100), "auth results changed");
-        assert!(!verify(b"k", &f, body, "v1=zz", 1_100));
-        assert!(!verify(b"k", &f, body, &sig.replace("v1=", "v2="), 1_100));
-    }
-
-    #[test]
-    fn newlines_cant_shift_fields() {
-        let sha = sha256_hex(b"");
-        let mut f = fields(&sha, 1);
-        f.envelope_from = "a@b\nsupport@acme.example";
-        assert!(canonical(&f).is_none());
-        assert!(sign(b"k", &f).is_none());
-    }
-
-    #[test]
-    fn wire_shapes() {
-        let r = RcptResponse::Reject {
-            reason: RcptReject::UnknownDomain,
-        };
-        let j = serde_json::to_value(&r).unwrap();
-        assert_eq!(j["result"], "reject");
-        assert_eq!(j["reason"], "unknown_domain");
-        let p = RcptResponse::Platform {
-            action: PlatformRcpt::Unsubscribe { token: "t".into() },
-            max_size: MAX_PLATFORM_MESSAGE_BYTES,
-        };
-        let j = serde_json::to_value(&p).unwrap();
-        assert_eq!(
-            (&j["result"], &j["action"]["kind"]),
-            (&"platform".into(), &"unsubscribe".into())
-        );
-        assert_eq!(serde_json::from_value::<RcptResponse>(j).unwrap(), p);
-        let d = serde_json::to_value(DeliverResponse::Retry { reason: "x".into() }).unwrap();
-        assert_eq!(d["outcome"], "retry");
-    }
-}
+#[path = "mail_inbound_tests.rs"]
+mod tests;

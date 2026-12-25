@@ -75,9 +75,9 @@ mod routes;
 mod scheduler;
 mod self_fence;
 mod shutdown;
+mod sleeps;
 mod slot_release;
 mod slow_remote;
-mod sleeps;
 mod snapshot_single_use;
 mod socket_activation;
 mod tap;
@@ -403,7 +403,7 @@ async fn async_main() -> Result<()> {
     let state = Arc::new(state);
     let router = api::router(state.clone(), args.domain.clone());
 
-    let proxy_config = boot::proxy::proxy_config(
+    let mut proxy_config = boot::proxy::proxy_config(
         &args,
         &store,
         &planes,
@@ -412,6 +412,15 @@ async fn async_main() -> Result<()> {
         &db_relay_registry,
         static_edge.clone(),
     )?;
+    // The managed mailboxes' clients, on all their ports.
+    let mail_sessions = jkbase_proxy::mail_ports::sessions::MailSessions::new();
+    proxy_config.mail_dav = boot::mailbox_ports::dav(
+        &args,
+        &planes,
+        &store,
+        cert_manager.as_ref(),
+        &mail_sessions,
+    );
     let proxy_port = proxy_config.http_port;
     let proxy_routes = routing_table.clone();
 
@@ -457,6 +466,7 @@ async fn async_main() -> Result<()> {
         &store,
         &activity_tracker,
         cert_manager.as_ref(),
+        mail_sessions,
         &proxy_shutdown,
     );
 
@@ -466,6 +476,15 @@ async fn async_main() -> Result<()> {
         mailbox_ports.sessions.clone(),
         &args,
     )));
+    // And what is in them: the accounts follow the store's mailboxes.
+    let mail_accounts =
+        mail_vm::reconcile::Reconciler::new(&planes, store.clone(), mailbox_ports.sessions.clone());
+    let _ = state.mail_access.set(mail_accounts.clone()); // set nowhere else
+    let mail_deliveries =
+        mail_vm::deliver::Deliverer::new(mail_accounts.clone(), activity_tracker.clone());
+    tokio::spawn(mail_vm::reconcile::run(mail_accounts));
+    // Whether each of them takes mail at all.
+    tokio::spawn(mail_vm::probe::run(mail_vm::probe::Prober::new(mail_deliveries.clone())));
 
     let (l4_registry, l4_plane) =
         boot::data_plane::spawn_data_plane(&store, &planes, &db_relay_registry).await;
@@ -483,6 +502,7 @@ async fn async_main() -> Result<()> {
         &data_dir,
         cert_manager.clone(),
         &host_id,
+        mail_deliveries,
     );
 
     // Retry the cleanup of every project whose delete didn't finish (failed step or crash): the

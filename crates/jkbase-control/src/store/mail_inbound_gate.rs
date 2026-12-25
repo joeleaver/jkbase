@@ -172,7 +172,7 @@ fn defer(reason: RcptDefer) -> RcptResponse {
     RcptResponse::Defer { reason }
 }
 
-fn count_in(t: &impl ReadableTable<&'static str, &'static [u8]>, key: &str) -> Result<u64> {
+pub(super) fn count_in(t: &impl ReadableTable<&'static str, &'static [u8]>, key: &str) -> Result<u64> {
     Ok(match t.get(key)? {
         Some(v) => decode(v.value())?,
         None => 0,
@@ -230,7 +230,10 @@ impl Store {
         now: u64,
         live: LiveInbound,
     ) -> Result<Option<InboundReserveResponse>> {
-        if !valid_in_id(in_id) || recipients.is_empty() || recipients.len() > MAX_INBOUND_RECIPIENTS
+        if !valid_in_id(in_id)
+            || recipients.is_empty()
+            || recipients.len() > MAX_INBOUND_RECIPIENTS
+            || recipients.iter().any(|a| a.mailbox.is_some())
         {
             return Ok(None);
         }
@@ -343,6 +346,7 @@ impl Store {
         if !valid_in_id(&r.in_id)
             || r.recipients.is_empty()
             || r.recipients.len() > MAX_INBOUND_RECIPIENTS
+            || r.recipients.iter().any(|a| a.mailbox.is_some())
             || r.size > MAX_INBOUND_MESSAGE_BYTES
             || !valid_envelope_from(&r.envelope_from)
         {

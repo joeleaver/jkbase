@@ -38,6 +38,8 @@ pub(super) enum Makes {
     ResumeHangs,
     /// An ordinary one, but the agent never answers a sync.
     SyncHangs,
+    /// An ordinary one, but the agent says that the mail server isn't up.
+    NotReady,
     /// An ordinary one, but the drive's switch isn't answered before [`Vm::let_go_on`].
     SwitchWaits,
     /// The same, but the connection ends without an answer to the switch.
@@ -268,7 +270,8 @@ async fn answer(mut conn: impl AsyncRead + AsyncWrite + Unpin, api: Arc<Api>) {
         "400 Bad Request"
     };
     // As a mail VM's agent says it; nobody asks another's.
-    let server = serde_json::json!({ "name": HEALTH_NAME, "running": true, "healthy": true });
+    let healthy = api.makes != Makes::NotReady;
+    let server = serde_json::json!({ "name": HEALTH_NAME, "running": true, "healthy": healthy });
     let body = serde_json::json!({ "servers": [server] }).to_string();
     let head = format!(
         "HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n",

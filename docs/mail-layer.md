@@ -45,6 +45,11 @@ says why it is there. Traps, all found by running it:
 - `X-Forwarded-For` is believed from any peer, whatever the trusted networks say. So it is off, and the client's address is
   the connection's.
 - A refused command ends an IMAP session. What mail programs send unasked must be permitted.
+- **The script `own-address`** lets a mail program send only as itself: one `From` with one address, the envelope sender's,
+  and the same for `Sender` if there is one. It refuses first and accepts at the end, for a script that runs into its limit
+  counts as accepted. In it `$${` stands for `${`. It can't see a bare CR within a header.
+
+A changed settings file reaches a VM only in a layer: raise its `version`, bake and ship again.
 
 ## What the host has to do
 
@@ -74,5 +79,5 @@ tools/stalwart/process-test.sh <layer-dir>
 ```
 
 It runs the real program under the agent's own first boot, in a network namespace with the bridge's
-addresses and no way out: no VM, no root, under a minute. It isn't in CI, which has no mail program.
+addresses and no way out: no VM, no root, about 8 minutes; its files are in memory and nothing of it stays. It isn't in CI, which has no mail program.
 Run it for every change to the settings, the first boot or the program, and before a layer ships.

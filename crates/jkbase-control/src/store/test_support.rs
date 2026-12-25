@@ -128,3 +128,20 @@ pub fn queue_retire_note_raw(store: &Store, item: &jkbase_backup::ItemId) {
         .unwrap();
     txn.commit().unwrap();
 }
+
+/// The project's mail plane without its management secret.
+pub fn drop_mail_secret(store: &Store, project_id: &str) {
+    let txn = store.db.begin_write().unwrap();
+    {
+        let mut t = txn.open_table(MAILBOX_PLANE).unwrap();
+        let mut row: serde_json::Value = {
+            let row = t.get(project_id).unwrap().unwrap();
+            serde_json::from_slice(row.value()).unwrap()
+        };
+        let secret = row.as_object_mut().unwrap().remove("management_secret");
+        assert!(secret.is_some_and(|s| s.is_string()));
+        let bytes = serde_json::to_vec(&row).unwrap();
+        t.insert(project_id, bytes.as_slice()).unwrap();
+    }
+    txn.commit().unwrap();
+}

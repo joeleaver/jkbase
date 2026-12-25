@@ -84,6 +84,13 @@ pub enum MailboxRefusal {
     OperatorOnly(String),
     /// The address must reach somebody while the domain has other addresses: move it first.
     RoleNeeded(String),
+    /// Nobody can get into a suspended one.
+    Suspended,
+    /// The mail server hasn't made it yet.
+    NotReady,
+    BadPasswordName,
+    TooManyPasswords,
+    NoSuchPassword,
     /// Written by a newer binary.
     Unknown,
 }
@@ -110,7 +117,7 @@ impl Mailbox {
     }
 
     /// Every state in it can be written back as it was; a newer binary's would be lost.
-    pub(super) fn known(&self) -> bool {
+    pub fn known(&self) -> bool {
         let password = |p: &AppPassword| p.state != AppPasswordState::Unknown;
         self.state != MailboxState::Unknown && self.passwords.iter().all(password)
     }
@@ -158,7 +165,7 @@ impl Book<'_> {
         Ok(())
     }
 
-    fn find(&self, address: &str) -> Refusable<usize> {
+    pub(super) fn find(&self, address: &str) -> Refusable<usize> {
         let address = mailbox_address(address)?;
         self.rows
             .iter()
@@ -167,7 +174,7 @@ impl Book<'_> {
     }
 
     /// As [`Self::find`], for a mailbox that is there to be changed.
-    fn find_live(&self, address: &str) -> Refusable<usize> {
+    pub(super) fn find_live(&self, address: &str) -> Refusable<usize> {
         let i = self.find(address)?;
         match self.rows[i].state {
             MailboxState::Active | MailboxState::Suspended => Ok(i),
@@ -298,10 +305,14 @@ impl Book<'_> {
             used_unix: None,
             state: MailboxState::Active,
             deleted_unix: None,
+            undeleted: None,
             was_suspended: false,
             vm_account_id: None,
             refused: false,
             passwords: Vec::new(),
+            closing: None,
+            setup: None,
+            setups: 0,
             revision: 0,
             applied: 0,
             created_unix: now,
@@ -388,7 +399,9 @@ impl Book<'_> {
         let m = &mut self.rows[i];
         m.was_suspended = m.state == MailboxState::Suspended;
         m.state = MailboxState::Deleted;
-        m.deleted_unix = Some(now);
+        // Later than the last, whatever the clock says.
+        let after = m.undeleted.map_or(0, |n| n.saturating_add(1));
+        m.deleted_unix = Some(now.max(after));
         Ok(i)
     }
 
@@ -409,7 +422,7 @@ impl Book<'_> {
             MailboxState::Active
         };
         m.was_suspended = false;
-        m.deleted_unix = None;
+        m.undeleted = m.deleted_unix.take();
         self.give_roles(i);
         Ok(i)
     }

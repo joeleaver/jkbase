@@ -4,12 +4,19 @@
 //! no way out.
 
 mod access;
+mod dav;
+mod delivery;
 mod harness;
+mod junk;
 mod lifecycle;
+mod management;
+mod own_address;
+mod passwords;
+mod probe;
 
 use harness::Mail;
 
-/// One test, as every part needs the ports and the first boot is most of its time.
+/// The tests share the ports, so the script runs them one after another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
 async fn the_layers_settings_on_the_real_program() {
@@ -23,6 +30,7 @@ async fn the_layers_settings_on_the_real_program() {
     access::only_the_host_reaches_management(&mail, &user).await;
     access::an_app_password_is_for_mail_calendars_and_contacts(&mail, &user).await;
     access::mail_arrives_from_the_host_and_leaves_as_its_owner(&mail, &user, &other).await;
+    own_address::the_header_from_is_the_senders_own(&mail, &user).await;
     access::only_the_host_writes_to_the_probe(&mail, &user, &other).await;
     access::the_source_is_offered(&mail, &user).await;
     access::failures_are_logged_and_secrets_are_not(&mail, &user).await;
@@ -31,4 +39,87 @@ async fn the_layers_settings_on_the_real_program() {
     lifecycle::no_default_is_back(&mut mail, &fresh).await;
     lifecycle::a_new_secret_replaces_the_old(&mut mail, &user).await;
     lifecycle::a_restore_makes_clients_start_over_once(&mut mail, &user).await;
+}
+
+/// Mail on its way in, by the host's own LMTP client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn the_hosts_letters_reach_the_real_program() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    let user = mail.make_mailbox("alice", "customer.example").await;
+    delivery::a_letter_arrives_whole_or_the_host_hears_why(&mail, &user).await;
+    let other = mail.make_mailbox("bob", "customer.example").await;
+    delivery::the_largest_letter_fits(&mail, &other).await;
+    mail.stop().await;
+}
+
+/// Where a letter goes by the edge's word and the spam filter's, once the filter has its rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn what_the_edge_says_failed_is_junk_and_nothing_is_lost() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.wait_for_rules(lifecycle::RULES).await;
+    mail.serve().await;
+    let user = mail.make_mailbox("alice", "customer.example").await;
+    let other = mail.make_mailbox("bob", "customer.example").await;
+    junk::only_a_fail_goes_to_junk(&user).await;
+    junk::no_score_loses_a_letter(&user).await;
+    junk::a_failed_letter_joins_no_conversation(&user).await;
+    junk::a_colleagues_forged_word_loses_nothing(&user, &other).await;
+    mail.stop().await;
+}
+
+/// The host's own probes (design §5.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn the_probes_account_is_emptied_and_made_anew() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    let user = mail.make_mailbox("alice", "customer.example").await;
+    probe::emptied_and_nobody_elses_is(&mail, &user).await;
+    probe::made_anew_it_takes_letters_again(&mut mail, &user).await;
+    mail.stop().await;
+}
+
+/// The host's own client and reconcile logic (`jkbase-mail-admin`) against the real program.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn the_host_brings_the_real_program_in_line() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    management::a_run_cut_anywhere_is_made_good_by_the_next(&mail).await;
+    management::what_was_changed_by_hand_is_put_right(&mail).await;
+    management::a_closed_mailbox_does_as_little_as_it_should(&mail).await;
+    passwords::the_hosts_app_passwords_begin_and_end_when_it_says(&mut mail).await;
+    passwords::a_cut_run_never_calls_a_way_in_shut_that_is_open(&mail).await;
+    passwords::one_made_by_halves_is_gone_after_the_next_run(&mail).await;
+    mail.stop().await;
+}
+
+/// Calendars and contacts as clients get them: through the platform's proxy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn calendars_and_contacts_through_the_proxy() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    let user = mail.make_mailbox("alice", "customer.example").await;
+    let other = mail.make_mailbox("bob", "customer.example").await;
+    let host = dav::Host::start().await;
+    host.events_and_contacts_come_change_and_go(&user).await;
+    host.nothing_else_is_there(&user, &other).await;
+    host.a_password_that_is_gone_is_refused(&mail, &user).await;
+    mail.stop().await;
+}
+
+/// Apart, as it changes the settings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn a_check_of_a_message_that_breaks_off_refuses_it() {
+    own_address::a_check_that_breaks_off_refuses().await;
 }

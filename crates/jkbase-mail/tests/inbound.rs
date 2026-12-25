@@ -17,8 +17,10 @@ use jkbase_common::mail_inbound::*;
 use jkbase_control::mail::inbound::{AppOutcome, InboundEdge, InboundHost, inbound_router};
 use jkbase_control::store::{InboundState, Store};
 use jkbase_mail::inbound::InboundHandler;
-use jkbase_mail::inbound::auth::{AuthOutcome, Authenticator, Verdict};
+use jkbase_mail::inbound::auth::{AuthOutcome, AuthWord, Authenticator, Verdict};
 use jkbase_mail::inbound::dispatch::Dispatcher;
+use jkbase_mail::inbound::mailbox::dispatch::MailboxDispatcher;
+use jkbase_mail::inbound::mailbox::spool::{MailboxSpool, mailbox_key};
 use jkbase_mail::inbound::policy::{InboundPolicy, UdsInboundPolicy};
 use jkbase_mail::inbound::spool::InboundSpool;
 use jkbase_mail::smtp::SmtpConfig;
@@ -99,6 +101,7 @@ impl Authenticator for StubAuth {
         };
         AuthOutcome {
             results: format!("{MX};\r\n\tspf=pass smtp.mailfrom={from}"),
+            word: AuthWord::Pass,
             verdict,
         }
     }
@@ -111,6 +114,7 @@ struct Mx {
     policy: Arc<dyn InboundPolicy>,
     budget: Arc<SpoolBudget>,
     spool: Arc<InboundSpool>,
+    mailboxes: Arc<MailboxSpool>,
     srv: common::smtp::Server,
     edge: tokio::task::JoinHandle<()>,
 }
@@ -121,6 +125,11 @@ fn spool_dir(dir: &tempfile::TempDir) -> PathBuf {
 
 impl Mx {
     async fn new(host_max: u64) -> Mx {
+        Self::with(host_max, false).await
+    }
+
+    /// `mailboxes`: they are switched on at the server.
+    async fn with(host_max: u64, mailboxes: bool) -> Mx {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("control.redb")).unwrap();
         common::sender(&store, common::PROJECT, common::TENANT, DOMAIN, false);
@@ -129,11 +138,9 @@ impl Mx {
         let host = Arc::new(StubHost::default());
         let sock = dir.path().join("edge.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        let router = inbound_router(Arc::new(InboundEdge::new(
-            store.clone(),
-            host.clone(),
-            common::SUFFIX,
-        )));
+        let mut server = InboundEdge::new(store.clone(), host.clone(), common::SUFFIX);
+        server.mailboxes = mailboxes;
+        let router = inbound_router(Arc::new(server));
         let edge = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let policy: Arc<dyn InboundPolicy> = Arc::new(UdsInboundPolicy::new(&sock));
         let budget = SpoolBudget::new(host_max);
@@ -142,14 +149,17 @@ impl Mx {
                 .await
                 .unwrap(),
         );
-        let handler = Arc::new(InboundHandler::new(
+        let mailboxes = MailboxSpool::open(spool_dir(&dir).join("mailbox"), budget.clone());
+        let mailboxes = Arc::new(mailboxes.await.unwrap());
+        let handler = InboundHandler::new(
             MX,
             policy.clone(),
             Arc::new(StubAuth),
             spool.clone(),
             budget.clone(),
             Arc::new(Notify::new()),
-        ));
+        );
+        let handler = Arc::new(handler.with_mailboxes(mailboxes.clone()));
         let cfg = SmtpConfig::new(MX, MAX_INBOUND_MESSAGE_BYTES);
         let srv = start(cfg, handler, None, limits(10)).await;
         Mx {
@@ -159,6 +169,7 @@ impl Mx {
             policy,
             budget,
             spool,
+            mailboxes,
             srv,
             edge,
         }
@@ -200,6 +211,62 @@ async fn send(
 
 fn in_id(reply: &str) -> String {
     reply.rsplit(' ').next().unwrap().to_string()
+}
+
+/// A mailbox's mail, from its sender to the server's record of it, with the app's beside it.
+#[tokio::test]
+async fn a_mailboxs_mail_is_kept_until_the_server_has_it() {
+    use jkbase_common::storage::StorageInUse;
+    let mx = Mx::with(1 << 30, true).await;
+    let (s, p, t) = (&mx.store, common::PROJECT, common::TENANT);
+    s.enable_mailboxes(p, t, 1 << 20, 1).unwrap();
+    let who = || jkbase_control::store::test_support::by(t);
+    let free = StorageInUse {
+        mail_disk: 0,
+        elsewhere: 0,
+    };
+    let to = "support@acme.example";
+    let m = s.add_mailbox(p, who(), to, None, free, 1).unwrap().unwrap();
+    let mbx = s.mailbox_plane(p).unwrap().unwrap().mbx_id;
+    let mut c = mx.client().await;
+    assert_eq!(c.cmd("MAIL FROM:<alice@sender.example>").await, 250);
+    assert_eq!(c.cmd("RCPT TO:<support@acme.example>").await, 451);
+    assert!(s.mailbox_applied(&mbx, &m.id, m.revision, "7").unwrap());
+    assert_eq!(c.cmd("RCPT TO:<support@acme.example>").await, 250);
+    assert_eq!(c.cmd("RCPT TO:<reply+abc@acme.example>").await, 452);
+    assert_eq!(c.cmd("RSET").await, 250);
+
+    let forged = "X-Jkbase-Auth: fail\r\nSubject: hi\r\n\r\nbody";
+    let (code, text) = send(&mut c, &[to], forged).await;
+    assert_eq!(code, 250, "{text}");
+    let id = in_id(&text);
+    let body = mx.mailboxes.read_body(&id).await.unwrap();
+    let body = String::from_utf8(body).unwrap();
+    assert!(
+        body.ends_with("\r\nX-Jkbase-Auth: pass\r\nSubject: hi\r\n\r\nbody\r\n"),
+        "{body}"
+    );
+    let (code, _) = send(&mut c, &["reply+abc@acme.example"], "Subject: app\r\n\r\nb").await;
+    assert_eq!(code, 250);
+    mx.dispatcher().settle().await;
+    assert_eq!(mx.posts().len(), 1, "the app has its own, and nothing else");
+
+    // Reported and offered. Not taken yet by this server, nor by one that is gone: it stays.
+    let gone = Arc::new(UdsInboundPolicy::new(mx.dir.path().join("no.sock")));
+    let mut tries = 0;
+    for policy in [mx.policy.clone(), gone] {
+        MailboxDispatcher::new(mx.mailboxes.clone(), policy)
+            .settle()
+            .await;
+        tries += 1;
+        let env = mx.mailboxes.get(&id).await.unwrap().unwrap();
+        assert!(env.reported && env.copies[0].attempts == tries);
+        assert!(mx.mailboxes.read_body(&id).await.is_ok());
+        let key = mailbox_key(&env.copies[0].mailbox);
+        mx.mailboxes.keep_copy(&id, &key, 0, None).await.unwrap();
+        tries += 1;
+    }
+    assert_eq!(mx.posts().len(), 1);
 }
 
 #[tokio::test]
@@ -249,6 +316,7 @@ async fn accepted_mail_survives_a_restart_and_is_delivered_signed() {
         srv,
         edge,
         spool,
+        mailboxes: _,
         budget,
     } = mx;
     srv.task.abort();
@@ -553,5 +621,9 @@ async fn a_revoked_project_that_no_longer_wants_the_mail_bounces_it() {
         .get_mail_inbound(&id, common::PROJECT, "support@acme.example")
         .unwrap()
         .unwrap();
-    assert!(matches!(row.state, InboundState::Failed { .. }), "{:?}", row.state);
+    assert!(
+        matches!(row.state, InboundState::Failed { .. }),
+        "{:?}",
+        row.state
+    );
 }

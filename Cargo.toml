@@ -16,6 +16,7 @@ members = [
     "crates/jkbuild",
     "crates/jkbuild-types",
     "crates/jkbase-mail",
+    "crates/jkbase-mail-admin",
     "crates/jkbase-routing",
     "crates/jkbase-seal",
     "crates/jkbase-copycheck",
@@ -44,6 +45,7 @@ jkbase-orch = { path = "crates/jkbase-orch" }
 jkbase-substrate = { path = "crates/jkbase-substrate" }
 jkbase-seal = { path = "crates/jkbase-seal" }
 jkbase-pace = { path = "crates/jkbase-pace" }
+jkbase-mail-admin = { path = "crates/jkbase-mail-admin" }
 jkbase-s3 = { path = "crates/jkbase-s3" }
 jkbase-backup = { path = "crates/jkbase-backup" }
 jkbase-objectstore = { path = "crates/jkbase-objectstore" }
