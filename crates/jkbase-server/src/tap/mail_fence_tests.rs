@@ -349,3 +349,12 @@ fn only_a_slot_a_mail_vm_had_needs_the_listing() {
     std::fs::write(dir.path().join("file"), "").unwrap();
     assert!(notes::may_have(&dir.path().join("file"), 7));
 }
+
+#[test]
+fn only_the_first_jump_stays() {
+    let listing = "Bridge table: nat\n\nBridge chain: PREROUTING, entries: 4, policy: ACCEPT\n\
+        -j JKMAIL_L2 \n-p IPv4 -j ACCEPT \n-j JKMAIL_L2 \n-j JKMAIL_L2 \n";
+    let have = listed(listing, None);
+    assert_eq!(older_jumps(&have, &jump(L2)), [4, 3]);
+    assert!(older_jumps(&have[..2], &jump(L2)).is_empty());
+}

@@ -83,6 +83,21 @@ async fn mail_fence_onbox() {
     .await
     .unwrap();
 
+    // Somebody else's rule before the jump: it goes first again, and the old one goes.
+    run_cmd(
+        "ebtables",
+        &["-t", "nat", "-I", "PREROUTING", "-j", "CONTINUE"],
+    )
+    .await
+    .unwrap();
+    assert!(assert_mail_fence(tap).await.unwrap(), "passed by");
+    let hooks = std::process::Command::new("ebtables")
+        .args(["-t", "nat", "-L", "PREROUTING"])
+        .output()
+        .unwrap();
+    let hooks = String::from_utf8(hooks.stdout).unwrap();
+    assert_eq!(hooks.matches("JKMAIL_L2").count(), 1, "{hooks}");
+
     // The source guard's chain isn't part of it: without it the fence is still whole.
     let guard = ["-t", "filter", "-F", RUNTIME_SOURCE_GUARD_CHAIN];
     run_ebtables(&guard).await.unwrap();

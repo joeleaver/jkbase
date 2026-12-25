@@ -188,6 +188,12 @@ fn hooked_first(have: &[Rule], jump: &Rule) -> bool {
     have.first().is_some_and(|f| normal(f) == normal(jump))
 }
 
+/// Where in a built-in chain `jump` is, once more, below the one just put first: those that were too
+/// far down, which would pile up.
+fn older_jumps(have: &[Rule], jump: &Rule) -> Vec<usize> {
+    places(have, |i, r| i > 0 && normal(r) == normal(jump))
+}
+
 /// The chains in `mangle`: ours, the built-in one it hangs on, a slot's rules.
 type L3 = (&'static str, &'static str, fn(&Slot) -> Vec<Rule>);
 const L3: [L3; 2] = [(TO_HOST, "INPUT", to_host), (THROUGH, "FORWARD", through)];
@@ -281,9 +287,8 @@ pub(crate) async fn put_up(octet: u8) -> Result<bool> {
         let jump = jump(chain);
         if !hooked_first(&listed(&listing, Some(hook)), &jump) {
             iptables(&args(&["-I", hook, "1"], &jump)).await?;
-            // The one that was too far down, if any: else they'd pile up.
             let have = listed(&iptables(&["-S", hook]).await?, Some(hook));
-            for n in places(&have, |i, r| i > 0 && normal(r) == normal(&jump)) {
+            for n in older_jumps(&have, &jump) {
                 iptables(&["-D", hook, &n.to_string()]).await?;
             }
         }
@@ -295,16 +300,14 @@ pub(crate) async fn put_up(octet: u8) -> Result<bool> {
         let place = (i + 1).to_string();
         run_ebtables(&args(&["-t", "nat", "-I", L2, &place], r)).await?;
     }
-    delete_l2(&stale(
-        &listed(&ebtables(&["-L", L2]).await?, None),
-        &slot,
-        l2,
-    ))
-    .await?;
+    let have = listed(&ebtables(&["-L", L2]).await?, None);
+    delete_l2(L2, &stale(&have, &slot, l2)).await?;
     run_ebtables(&["-t", "nat", "-P", L2, "RETURN"]).await?;
     let hook = ebtables(&["-L", "PREROUTING"]).await?;
     if !hooked_first(&listed(&hook, None), &jump(L2)) {
         run_ebtables(&args(&["-t", "nat", "-I", "PREROUTING"], &jump(L2))).await?;
+        let have = listed(&ebtables(&["-L", "PREROUTING"]).await?, None);
+        delete_l2("PREROUTING", &older_jumps(&have, &jump(L2))).await?;
     }
     ensure!(
         stands(&slot).await?,
@@ -314,11 +317,11 @@ pub(crate) async fn put_up(octet: u8) -> Result<bool> {
     Ok(true)
 }
 
-/// Delete the rules of the L2 chain at `places`, the last first.
-async fn delete_l2(places: &[usize]) -> Result<()> {
+/// Delete the rules at `places` of an ebtables chain, the last first.
+async fn delete_l2(chain: &str, places: &[usize]) -> Result<()> {
     for n in places {
         // A lone number means "from here on" to some versions (ebtables(8), `-D`).
-        run_ebtables(&["-t", "nat", "-D", L2, &format!("{n}:{n}")]).await?;
+        run_ebtables(&["-t", "nat", "-D", chain, &format!("{n}:{n}")]).await?;
     }
     Ok(())
 }
@@ -349,7 +352,7 @@ pub(crate) async fn take_down(octet: u8, was_mail: bool) -> Result<()> {
     };
     if has_l2_chain(&tables) {
         let old = mine(&listed(&ebtables(&["-L", L2]).await?, None));
-        delete_l2(&old).await?;
+        delete_l2(L2, &old).await?;
         if !old.is_empty() {
             let left = mine(&listed(&ebtables(&["-L", L2]).await?, None));
             ensure!(left.is_empty(), "{} still has a mail fence", slot.tap);
