@@ -269,6 +269,10 @@ impl MailDav {
             biased;
             _ = slot.cut.cancelled() => return Err(unavailable("cut while connecting")),
             vm = self.reach(&route, known) => vm?,
+            // Whatever else the platform is busy with.
+            _ = tokio::time::sleep(limits.wake + limits.connect) => {
+                return Err(unavailable("the mail VM took too long"));
+            }
         };
         let exchange = Exchange {
             client,

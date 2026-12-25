@@ -308,8 +308,10 @@ async fn neither_a_wake_nor_a_trickle_goes_on_for_ever() {
     }
     assert_eq!(&first, b"HTTP/1.1 504");
     host.all_gone().await;
-    host.plane.stuck.store(true, Ordering::SeqCst);
-    assert_eq!(host.status(1, "GET /dav/cal/", LOGIN).await, 503);
+    for stuck in [&host.plane.stuck, &host.plane.busy] {
+        stuck.store(true, Ordering::SeqCst);
+        assert_eq!(host.status(1, "GET /dav/cal/", LOGIN).await, 503);
+    }
 }
 
 #[tokio::test]

@@ -71,8 +71,8 @@ pub(super) struct Exchange {
 }
 
 impl Exchange {
-    /// Ask the VM, with `head` for the request's own headers. `answered` learns the status before the client does; `held` is kept until the
-    /// last byte is out.
+    /// Ask the VM, with `head` for the request's own headers. `answered` learns the status before
+    /// the client does; `held` is kept until the last byte is out.
     pub(super) async fn run<H: Send + 'static>(
         self,
         mut vm: TcpStream,

@@ -32,6 +32,8 @@ pub struct Plane {
     pub wakes: AtomicUsize,
     /// A wake never ends.
     pub stuck: AtomicBool,
+    /// Nor does the question whether it runs.
+    pub busy: AtomicBool,
     /// Names asked, and after how many of them it is shut; 0: never.
     pub finds: AtomicUsize,
     pub shut_after: AtomicUsize,
@@ -66,6 +68,9 @@ impl MailBackend for Plane {
     }
     async fn running(&self, vm_id: &str) -> Option<String> {
         assert_eq!(vm_id, VM);
+        if self.busy.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         let runs = !self.asleep.load(Ordering::SeqCst) && !self.moved.load(Ordering::SeqCst);
         runs.then(|| "127.0.0.1".into())
     }
