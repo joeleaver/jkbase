@@ -2965,6 +2965,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jkbase-common",
+ "jkbase-mail-admin",
  "jkbase-routing",
  "jkbase-wsproxy",
  "libc",

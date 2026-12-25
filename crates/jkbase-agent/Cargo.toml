@@ -36,5 +36,6 @@ webpki-roots = { workspace = true }
 hickory-resolver = { workspace = true }
 
 [dev-dependencies]
+jkbase-mail-admin = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
