@@ -118,10 +118,11 @@ impl DiskLeaseGuard {
         self.token.clone()
     }
 
-    /// The VM can't be proven dead: the disk stays attached and its lease taken. Record the token in
-    /// `disk_tokens`, so that whoever proves the death later can release both.
+    /// The VM can't be proven dead, or its disk isn't written out: the disk stays attached and its
+    /// lease taken. Record the token in `disk_tokens`, so that whoever proves the end later can
+    /// release both.
     pub(crate) fn hold(self) -> FenceToken {
-        error!(project = %self.project_id, "data disk kept: its last VM may still be writing");
+        error!(project = %self.project_id, "data disk kept: its last VM may still be writing, or its pages are");
         self.disarm()
     }
 
@@ -187,11 +188,10 @@ impl Drop for DiskLeaseGuard {
 /// user has let go. If one doesn't in time (`DiskInUse`), or is proven alive (`RwoUnsafe`), it
 /// reaps a stale Firecracker and retries once. After success the caller `disarm`s the guard.
 ///
-/// The caller may be dropped at any moment (the wake/deploy callback is awaited inline by the
-/// proxy, so a client disconnect cancels it), but an attach begun runs to its end in a task that
-/// owns the armed guard: a dropped boot releases the lease only then, so there is never a second
-/// attach beside the first. A boot that comes meanwhile waits for the lease, up to
-/// [`LEASE_WAIT`].
+/// An attach begun runs to its end in a task that owns the armed guard, also if the caller is
+/// dropped. No wake or deploy is because its client has gone; but should one be, it releases the
+/// lease only when the attach is over, so there is never a second attach beside the first. A boot
+/// that comes meanwhile waits for the lease, up to [`LEASE_WAIT`].
 pub(crate) async fn fence_data_disk(
     data_disk: &Arc<dyn DataDiskProvider>,
     lease: &Arc<dyn Lease>,
@@ -272,6 +272,21 @@ pub(crate) async fn fence_attach(
         Err(e) => return Err(anyhow::anyhow!("attach_rwo {project_id}: {e}")),
     };
     Ok((device.path, ensured))
+}
+
+/// The VM of `id` is proven dead: write out and close what a mail disk is still held by, which
+/// [`release_data_disk`] would otherwise do under its caller's lock. `Err` = not done yet, or not all of
+/// it could be written: no snapshot of this VM is good, and the disk is kept until asked again.
+pub(crate) async fn close_pin(data_disk: &Arc<dyn DataDiskProvider>, id: &str) -> Result<()> {
+    match split_vm_id(id).1 {
+        VmRole::App | VmRole::Db => Ok(()), // held no longer than until their VM has it
+        VmRole::Mail => {
+            let closed = data_disk.close_pin(id).await;
+            // Logged here: that writes were lost is said once, and not every caller passes it on.
+            closed.inspect_err(|e| error!(vm = %id, error = %e, "mail disk not written out"))?;
+            Ok(())
+        }
+    }
 }
 
 /// Release a project's data disk: detach the device + release the lease so another

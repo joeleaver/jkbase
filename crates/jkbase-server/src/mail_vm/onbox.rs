@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 mod client;
+mod escaped;
 mod ports;
 mod probe;
 pub(crate) mod world;
@@ -392,6 +393,21 @@ fn a_mail_vms_whole_life() {
         mail.append(&user, 10 + round, 1 << 10).unwrap();
     }
 
+    // Its VMM can't free its loop's number for another disk, nor is anything lost by its trying.
+    let attacked = |server: &Server, what: &str| {
+        assert_eq!(
+            escaped::loop_fds(server.child.id()).len(),
+            1,
+            "{what}: no pin"
+        );
+        escaped::unbind_own_disk(vmm().unwrap());
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(world.loops(&disk), 1, "{what}: unbound");
+        mail.append(&user, 50, 1 << 20).unwrap();
+        kept(what);
+    };
+    attacked(&server, "attacked");
+
     // The client that wakes it leaves at once. It comes up all the same, and not from cold.
     server.sleeps();
     server.does("wake and leave");
@@ -415,6 +431,12 @@ fn a_mail_vms_whole_life() {
     server.on("re-adopted", None);
     assert_eq!(vmm(), before, "the same VM");
     kept("re-adoption");
+    attacked(&server, "attacked after re-adoption");
+    server.sleeps();
+    assert_eq!(world.loops(&disk), 0, "the disk is let go");
+    server.does("wake");
+    server.restored();
+    kept("a sleep after re-adoption");
 
     // It dies, and the next one hangs: each time another one comes, with the mail.
     for (signal, what) in [("-KILL", "dead"), ("-STOP", "hung")] {
