@@ -490,3 +490,65 @@ async fn a_project_over_its_bandwidth_waits_and_hasnt_failed() {
     r.round(true).await;
     assert_eq!(r.plane(), failed);
 }
+
+/// A project deleted while its mail VM's boot is at work: the deletion waits for the boot's end, and then
+/// removes what that made.
+#[tokio::test]
+async fn a_deletion_during_a_boot_removes_what_it_made() {
+    let r = rig();
+    layer_plan::mail_layer_store(&r.dir.path().join("baselayers"), b"b", Some(b"m"), true);
+    // Of no device: only root can make or free one.
+    let alloc = json!({"project_id": "shop.mail", "ip": "192.0.2.2", "mac": "",
+        "tap_device": crate::vm_test_host::NO_TAP});
+    let alloc = serde_json::from_value(alloc).unwrap();
+    r.store.save_vm_allocation(&alloc).unwrap();
+    let (k, plane) = (r.keeper.clone(), r.plane());
+    let boot = tokio::spawn(async move { boot::boot(&k, &plane).await });
+    // The first thing it makes, before the image.
+    while !r.disk().with_extension("mbx").exists() {
+        assert!(!boot.is_finished());
+        tokio::task::yield_now().await;
+    }
+    let locks = r.keeper.platform.lock().await.vm_locks.clone();
+    assert!(locks.try_lock("shop.mail").is_none(), "nobody holds it");
+    r.store.delete_project("shop").unwrap();
+    r.store.delete_mailbox_plane("shop", 2).unwrap();
+    // (Its slot, which has no TAP to show for it, stays for a retry.)
+    let (booted, _) = tokio::join!(boot, stop::teardown(&r.keeper.platform, "shop"));
+    let why = format!("{:#}", booted.unwrap().unwrap_err());
+    assert!(why.contains("deleted meanwhile"), "{why}");
+    assert!(!vm_paths::metadata_image(r.dir.path(), "shop.mail").exists());
+    assert_eq!(r.vm().await, None);
+}
+
+/// A boot that gets the lock only after the project's deletion makes nothing, also if somebody has the
+/// name and new mailboxes by then.
+#[tokio::test]
+async fn a_boot_after_the_deletion_makes_nothing() {
+    for reused in [false, true] {
+        let r = rig();
+        layer_plan::mail_layer_store(&r.dir.path().join("baselayers"), b"b", Some(b"m"), true);
+        let old = r.plane();
+        r.store.delete_project("shop").unwrap();
+        r.store.delete_mailbox_plane("shop", 2).unwrap();
+        stop::teardown(&r.keeper.platform, "shop").await.unwrap();
+        r.store.clear_project_tombstone("shop").unwrap();
+        if reused {
+            let project = json!({"id": "shop", "name": "shop", "tenant_id": "t1", "created_at": 3});
+            let project = serde_json::from_value(project).unwrap();
+            r.store.create_project(&project).unwrap();
+            r.store.approve_mail("shop", "", 3).unwrap();
+            assert_ne!(enable(&r.store).mbx_id, old.mbx_id);
+        }
+        boot::boot(&r.keeper, &old).await.unwrap_err();
+        let disks = vm_paths::data_disks(r.dir.path(), VmRole::Mail);
+        assert_eq!(std::fs::read_dir(disks).unwrap().count(), 0, "{reused}");
+        assert!(!vm_paths::metadata_image(r.dir.path(), "shop.mail").exists());
+        assert!(r.store.get_vm_allocation("shop.mail").unwrap().is_none());
+        assert_eq!(r.vm().await, None);
+        assert!(r.store.mail_vms_to_remove().unwrap().is_empty());
+        if reused {
+            assert!(!r.plane().vm_recorded, "the new one's isn't made either");
+        }
+    }
+}
