@@ -2,10 +2,12 @@
 //! the deploy-time domain reconciliation.
 
 use super::*;
+use jkbase_common::routing::vm_key;
 
 /// Insert an Active domain into the in-memory maps. Adds to `routes` only when
-/// the owning project is already running (its primary key is present), so we
-/// never point traffic at a hibernated VM's stale IP.
+/// the owning project is already running (its VM's key is present), so we
+/// never point traffic at a hibernated VM's stale IP, nor leave the host with a
+/// VM of whoever had it before.
 pub(super) async fn activate_domain(state: &AppState, record: &DomainRecord) {
     if let Some(ref dm) = state.domain_map {
         dm.write()
@@ -14,9 +16,10 @@ pub(super) async fn activate_domain(state: &AppState, record: &DomainRecord) {
     }
     if let Some(ref rt) = state.routing_table {
         let mut table = rt.write().await;
-        if let Some(ip) = table.get(&record.project_id).cloned() {
-            table.insert(record.host.clone(), ip);
-        }
+        match table.get(&vm_key(&record.project_id)).cloned() {
+            Some(ip) => table.insert(record.host.clone(), ip),
+            None => table.remove(&record.host),
+        };
     }
 }
 
@@ -155,5 +158,41 @@ pub(super) async fn reconcile_deploy_domains(
                 tracing::warn!(project = %project.id, host = %host, error = %e, "failed to claim declared domain");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host claimed anew leads to its project's VM, or to none while that sleeps: never on to the
+    /// VM of whoever had it, nor to the one that a host named like the project leads to.
+    #[tokio::test]
+    async fn a_claimed_host_leads_to_its_projects_vm_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db.redb")).unwrap();
+        let logs = LogStore::new(dir.path().join("logs"));
+        let mut state = AppState::new(store, logs, dir.path().into());
+        let routes = RoutingTable::default();
+        state.routing_table = Some(routes.clone());
+        let claimed = DomainRecord {
+            host: "shop".into(),
+            project_id: "b".into(),
+            tenant_id: "t".into(),
+            site: None,
+            kind: DomainKind::Subdomain,
+            status: DomainStatus::Active,
+            token: String::new(),
+            created_at: 0,
+            acme_delegation: None,
+        };
+        for (host, ip) in [("shop", "ip-a"), ("b", "ip-a")] {
+            routes.write().await.insert(host.into(), ip.into());
+        }
+        activate_domain(&state, &claimed).await;
+        assert_eq!(routes.read().await.get("shop"), None);
+        routes.write().await.insert(vm_key("b"), "ip-b".into());
+        activate_domain(&state, &claimed).await;
+        assert_eq!(routes.read().await["shop"], "ip-b");
     }
 }

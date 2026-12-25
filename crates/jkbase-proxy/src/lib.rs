@@ -443,7 +443,7 @@ async fn proxy_request(
 
     // Fast path: VM running. Routes are keyed by host-key too. Activity is recorded per project (the
     // VM), not per host, and before the table is unlocked: a hibernation has to lock it to take the
-    // route away, so no VM goes to sleep between a visitor finding it and its stamp.
+    // route away, so whoever finds a route has stamped it before the VM goes to sleep.
     let backend_ip = {
         let table = shared.routes.read().await;
         let ip = table.get(&host_key).cloned();

@@ -9,6 +9,7 @@ use crate::project_facts::db_reach_target_vm;
 use crate::wake_vm::wake_project_inner;
 use crate::{rootfs_cas, vm_identity};
 use anyhow::Result;
+use jkbase_common::routing::vm_key;
 use jkbase_control::store::{ProjectState, SnapshotMeta};
 use jkbase_proxy::DomainMap;
 use std::path::Path;
@@ -281,7 +282,7 @@ pub(crate) async fn wait_for_route(
         tokio::time::sleep(Duration::from_millis(200)).await;
         // Both under the platform lock, under which a VM becomes `Running` and routed.
         let plat = platform.lock().await;
-        if let Some(ip) = routing.read().await.get(project_id) {
+        if let Some(ip) = routing.read().await.get(&vm_key(project_id)) {
             return Ok(ip.clone());
         }
         if plat.vm_states.get(project_id) != Some(&VmLifecycle::Waking)

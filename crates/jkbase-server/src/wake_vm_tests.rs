@@ -4,7 +4,9 @@ use super::*;
 use crate::deploy::handle_deploy;
 use crate::teardown::handle_teardown;
 use crate::vm_test_host::{Host, until};
-use jkbase_proxy::{DomainTarget, WakeError};
+use jkbase_common::routing::drop_vm_routes;
+use jkbase_control::store::{DomainKind, DomainRecord, DomainStatus};
+use jkbase_proxy::WakeError;
 use std::sync::atomic::Ordering::SeqCst;
 
 /// Firecracker's request to start the guest.
@@ -185,20 +187,63 @@ async fn a_deleted_projects_vm_is_not_routed() {
     assert_eq!(h.state().await, Some(VmLifecycle::Running), "for teardown");
 }
 
-/// A host that belongs to another project stays with it, whatever its name.
+/// The app gave its id's own label up and another tenant claimed it: neither gets the other's VM.
 #[tokio::test]
-async fn another_projects_host_is_not_routed_here() {
-    let h = Host::new("wvt-other-host", "");
-    let theirs = DomainTarget {
-        project_id: "someone-else".into(),
+async fn an_app_whose_label_is_another_projects_keeps_to_its_own_vm() {
+    let h = Host::new("wvt-other-label", "");
+    let host = |host: &str, project: &str| DomainRecord {
+        host: host.into(),
+        project_id: project.into(),
+        tenant_id: "t".into(),
         site: None,
+        kind: DomainKind::Custom,
+        status: DomainStatus::Active,
+        token: String::new(),
+        created_at: 0,
         acme_delegation: None,
     };
-    h.domains.write().await.insert(h.id.into(), theirs);
+    {
+        let plat = h.plat().await;
+        for d in [host(h.id, "someone-else"), host("a.example.com", h.id)] {
+            assert!(plat.store.claim_domain(&d).unwrap());
+        }
+    }
+    let theirs = [(h.id, "192.0.2.9"), ("vm:someone-else", "192.0.2.9")];
+    let theirs = theirs.map(|(k, ip)| (k.to_string(), ip.to_string()));
+    h.routing.write().await.extend(theirs.clone());
+
+    h.guest.agent_up();
+    let (first, second) = tokio::join!(h.wake(), h.wake());
+    assert_eq!(
+        (first.unwrap(), second.unwrap()),
+        (h.ip.clone(), h.ip.clone())
+    );
+    assert_eq!(h.wake().await.unwrap(), h.ip);
+    assert_up(&h, 1).await;
+    {
+        let routes = h.routing.read().await;
+        assert_eq!(routes[h.id], "192.0.2.9");
+        assert_eq!(routes["a.example.com"], h.ip);
+    }
+
+    // Its VM goes, and only its own routes with it.
+    drop_vm_routes(&mut *h.routing.write().await, h.id);
+    assert_eq!(*h.routing.read().await, theirs.into());
+}
+
+/// A cold boot that fails once it is routed, but whose VM is gone, leaves no route to its address.
+#[tokio::test]
+async fn an_undone_cold_boot_leaves_no_route() {
+    let h = Host::new("wvt-undone", "");
+    h.run_unrouted().await;
     register_routes(&*h.plat().await, &h.routing, &h.domains, h.id, &h.ip)
         .await
         .unwrap();
-    assert_eq!(h.route().await, None);
+    let vm = h.plat().await.vms.remove(h.id);
+    undo_cold_boot(h.id, &h.platform, &h.routing).await;
+    assert!(h.routing.read().await.is_empty());
+    assert_eq!(h.state().await, Some(VmLifecycle::Waking), "the caller's");
+    vm.unwrap().stop().await.unwrap();
 }
 
 /// A delete and a deploy wait for the cold boot, also past its commit, rather than working on its VM.

@@ -21,6 +21,7 @@ use crate::wake::{WAKE_BACKOFF, WakingGuard, wait_for_route};
 use crate::wake_commit::{abort_wake, persist_active, still_this_incarnation};
 use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
+use jkbase_common::routing::vm_key;
 use jkbase_orch::vm::{VmConfig, VmInstance};
 use jkbase_proxy::DomainMap;
 use std::path::{Path, PathBuf};
@@ -73,7 +74,7 @@ pub(crate) async fn wake_project_inner(
                 anyhow::bail!("VM {project_id} running but has no allocation");
             }
             let table = routing.read().await;
-            if let Some(ip) = table.get(project_id) {
+            if let Some(ip) = table.get(&vm_key(project_id)) {
                 return Ok(ip.clone());
             }
             // Without a route: its deploy is still at work, or it is ours to put right (below).

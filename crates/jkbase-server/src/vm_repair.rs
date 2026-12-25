@@ -8,6 +8,7 @@ use crate::teardown::force_stop_locked;
 use crate::vm_routes::register_routes;
 use crate::vm_runtime::reap_firecracker;
 use anyhow::Result;
+use jkbase_common::routing::{drop_vm_routes, vm_key};
 use jkbase_proxy::{DomainMap, RoutingTable};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -60,10 +61,13 @@ pub(crate) async fn undo_cold_boot(
     routing: &RoutingTable,
 ) {
     let mut plat = platform.lock().await;
-    if plat.vms.contains_key(id) && routing.read().await.contains_key(id) {
+    if plat.vms.contains_key(id) && routing.read().await.contains_key(&vm_key(id)) {
         return;
     }
+    drop_vm_routes(&mut *routing.write().await, id);
     force_stop_locked(&mut plat, id).await;
+    // Still the caller's to end, once the failure is on record.
+    plat.vm_states.insert(id.to_string(), VmLifecycle::Waking);
     // The address may go to another project next, so nothing may still speak from it.
     match reap_firecracker(id).await {
         Ok(()) => {

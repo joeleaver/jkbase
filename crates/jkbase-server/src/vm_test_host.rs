@@ -5,6 +5,7 @@ use crate::adoption::proc_starttime;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::wake::wake_project;
+use jkbase_common::routing::vm_key;
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::{Project, ProjectState, Store, VmAllocation};
 use jkbase_orch::vm::VmInstance;
@@ -220,7 +221,7 @@ impl Host {
     }
 
     pub(crate) async fn route(&self) -> Option<String> {
-        self.routing.read().await.get(self.id).cloned()
+        self.routing.read().await.get(&vm_key(self.id)).cloned()
     }
 
     /// How many Firecrackers were started.

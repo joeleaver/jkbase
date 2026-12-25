@@ -2,6 +2,7 @@
 //! (writer) so the in-memory domain map they share is the same concrete type.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Resolution target for a claimed host: which project owns it (so the proxy can
 /// wake the right VM even while hibernated) and which site within that project
@@ -29,6 +30,21 @@ pub const WILDCARD_PREFIX: &str = "*.";
 pub fn normalize_host(host: &str) -> String {
     let h = host.strip_suffix('.').unwrap_or(host);
     h.to_ascii_lowercase()
+}
+
+/// The routing table's key for the address of project `id`'s app VM, there while the VM is up and
+/// routed. Apart from the hosts, its id's own label included: a project can give that up and another
+/// tenant claim it, so `table[id]` may well be somebody else's VM. No host contains a `:`.
+pub fn vm_key(id: &str) -> String {
+    format!("vm:{id}")
+}
+
+/// Take every route to project `id`'s app VM out of the table, whichever hosts it was routed for
+/// (by address, as the registry may have moved on since), and none of another VM's.
+pub fn drop_vm_routes(table: &mut HashMap<String, String>, id: &str) {
+    if let Some(ip) = table.remove(&vm_key(id)) {
+        table.retain(|_, to| *to != ip);
+    }
 }
 
 /// The ONE wildcard key that may cover `host`: strip exactly one leading label and
@@ -88,5 +104,25 @@ mod tests {
         assert_eq!(wildcard_key("a..example.com"), None);
         assert_eq!(wildcard_key("*.sub.example.com"), None);
         assert_eq!(wildcard_key("abc."), None);
+    }
+
+    #[test]
+    fn a_vms_routes_go_with_it_and_no_others() {
+        // `a` gave its own label up, and `b` has it now.
+        let mut table: HashMap<String, String> = [
+            (vm_key("a"), "ip-a"),
+            ("a.example.com".into(), "ip-a"),
+            (vm_key("b"), "ip-b"),
+            ("a".into(), "ip-b"),
+        ]
+        .map(|(k, ip)| (k, ip.to_string()))
+        .into();
+        drop_vm_routes(&mut table, "a");
+        assert_eq!(
+            table,
+            HashMap::from([(vm_key("b"), "ip-b".into()), ("a".into(), "ip-b".into())])
+        );
+        drop_vm_routes(&mut table, "a");
+        assert_eq!(table.len(), 2);
     }
 }
