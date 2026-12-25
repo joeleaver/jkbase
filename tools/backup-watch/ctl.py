@@ -139,18 +139,21 @@ def arm(paths):
         raise Refused(UNREADY.get(rc, "the watcher can't start"))
     allowed = way_out(paths, host)
 
-    run(["systemctl", "stop", WATCH_UNIT, PATH_UNIT], 60)
-    os.makedirs(os.path.dirname(paths.watch_dropin), mode=0o755, exist_ok=True)
-    off.write(paths.watch_dropin, "# From `jkbase-backup-watch arm`: the alarm's addresses, and the resolver's.\n"
-              "[Service]\n" + "".join(f"IPAddressAllow={a}\n" for a in allowed))
-    arming = str(int(time.time()))
+    # Those checks took a while, and an earlier arming still ran.
+    if str(read_latch(paths)) != str(now):
+        raise Refused("a switch-off began or was asked for meanwhile: see `status`")
     # A lost connection is no way to leave it half armed, unless told to outlive one (nohup).
     for s in (signal.SIGHUP, signal.SIGTERM):
         if signal.getsignal(s) != signal.SIG_IGN:
             signal.signal(s, hung_up)
-    try:
+    try:  # from the first change on
+        run(["systemctl", "stop", WATCH_UNIT, PATH_UNIT], 60)
+        os.makedirs(os.path.dirname(paths.watch_dropin), mode=0o755, exist_ok=True)
+        off.write(paths.watch_dropin, "# From `jkbase-backup-watch arm`: the alarm's addresses, and the resolver's.\n"
+                  "[Service]\n" + "".join(f"IPAddressAllow={a}\n" for a in allowed))
+        arming = str(int(time.time()))
         if not off.move_latch(paths, (None, "armed", *ENDS), Latch("armed", arming)):
-            raise Refused("a switch-off is at work")
+            raise Refused("not armed")
         # What an earlier arming's watcher still asked for is not asked of this one.
         off.clear(paths)
         systemctl("daemon-reload")
@@ -164,26 +167,49 @@ def arm(paths):
         why = str(e) or "interrupted"
         for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):  # the undoing is seen through
             signal.signal(s, signal.SIG_IGN)
-        now = read_latch(paths)
-        if now and (now.name in GOING or (now.arming == arming and now.name != "armed")):
-            raise Refused("a switch-off is at work, or was: see `status`") from None
+        raise Refused(f"{why}. {undo(paths, now)}") from None
+    print("armed: watching the server" + (f" and {len(sites)} sites" if sites else "; no sites are listed, so rule D is off"))
+    if str(read_latch(paths)) != str(Latch("armed", arming)):
+        print("a switch-off was asked for already: see `status`")
+
+
+def undo(paths, before):
+    """Takes back what `arm` began, with the latch at `before` or at its own arming; says how it stands
+    then. A switch-off that began meanwhile is left alone, and gets back the unit that resumes it."""
+    now, left = read_latch(paths), None
+    if now is None or now.name == "armed" or str(now) == str(before):
         try:
             disarm(paths)
-        except (Refused, OSError) as left:
-            raise Refused(f"{why}. Not all of it could be undone ({left}): see `status`") from None
-        raise Refused(f"{why}. Nothing is armed") from None
-    print("armed: watching the server" + (f" and {len(sites)} sites" if sites else "; no sites are listed, so rule D is off"))
+            return "Nothing is armed"
+        except (Refused, OSError) as e:
+            now, left = read_latch(paths), e
+    if now and now.name in GOING:
+        left = None
+        if run(["systemctl", "start", PATH_UNIT], 60)[0] != 0:
+            return (f"A switch-off is at work, and `systemctl start {PATH_UNIT}` failed: "
+                    "without it nothing resumes one that is cut off")
+    if left:
+        return f"Not all of it could be undone ({left}): see `status`"
+    return "A switch-off is at work, or was: see `status`"
 
 
 def disarm(paths):
-    now = read_latch(paths)
-    if not off.move_latch(paths, (None, "armed", *ENDS), Latch("disarmed", now.arming if now else "0")):
+    now, full = read_latch(paths), None
+    try:
+        moved = off.move_latch(paths, (None, "armed", *ENDS), Latch("disarmed", now.arming if now else "0"))
+    except OSError as e:  # a full disk, say: no reason to leave the units on
+        now, full = read_latch(paths), e
+        moved = not (now and now.name in GOING)
+    if not moved:
         raise Refused("a switch-off is at work: see `status`")
     systemctl("disable", "--now", PATH_UNIT, WATCH_UNIT)
     off.clear(paths)
     with contextlib.suppress(FileNotFoundError):
         os.unlink(paths.watch_dropin)
     systemctl("daemon-reload")
+    if full:
+        raise Refused(f"{full}: the latch still says {now.name if now else 'nothing readable'}, but the units are "
+                      "off and stay off; run `jkbase-backup-watch disarm` once it can be written")
     print("disarmed")
 
 

@@ -3,12 +3,14 @@
 
   python3 tools/backup-watch/ctl.test.py
 """
+import errno
 import json
 import os
 import signal
 import unittest
 
 from fakes import CONF, URL, Case
+import common
 import ctl
 
 
@@ -126,6 +128,74 @@ class Command(Case):
             ctl.arm(self.paths)
         self.assertRegex(self.latch(), "^disarmed ")
 
+    def at_stop(self, then):
+        """`then` happens while an earlier arming's units are being stopped."""
+        real = common.run
+
+        def run(argv, *a, **kw):
+            if argv[:2] == ["systemctl", "stop"]:
+                then()
+            return real(argv, *a, **kw)
+
+        self.patch(ctl, "run", run)
+
+    def test_arming_again_cut_off_while_the_units_stop(self):
+        for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            signal.signal(s, signal.default_int_handler)
+            self.latch("armed 1700000000 - -\n")
+            self.at_stop(lambda s=s: signal.raise_signal(s))
+            try:
+                self.not_armed("interrupted.*Nothing is armed")
+            except KeyboardInterrupt:
+                self.fail("not undone")
+
+    def test_arming_again_on_a_full_disk(self):
+        real, full = ctl.off.write, [self.paths.watch_dropin]
+
+        def write(path, *a):
+            if path in full:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real(path, *a)
+
+        self.patch(ctl.off, "write", write)
+        self.latch("armed 1700000000 - -\n")
+        self.not_armed("No space left.*Nothing is armed")
+        # Nor can the undoing write: the units are off all the same, and it says what is left.
+        full.append(self.paths.latch)
+        self.latch("armed 1700000000 - -\n")
+        with self.assertRaisesRegex(ctl.Refused, "Not all of it could be undone.*still says armed.*units are off"):
+            ctl.arm(self.paths)
+        self.assertIn('"disable", "--now", "jkbase-backup-off.path", "jkbase-backup-watch.service"', self.calls())
+
+    def test_a_switch_off_that_begins_during_the_checks_keeps_its_unit(self):
+        def fire(*_, **kw):
+            self.latch("firing 1700000000 api -\n")
+            return 0
+
+        self.latch("armed 1700000000 - -\n")
+        self.patch(ctl, "as_watcher", fire)
+        with self.assertRaisesRegex(ctl.Refused, "meanwhile"):
+            ctl.arm(self.paths)
+        self.assertNotIn('"stop"', self.calls())
+
+    def test_a_switch_off_that_begins_while_the_units_stop_gets_its_unit_back(self):
+        self.latch("armed 1700000000 - -\n")
+        self.at_stop(lambda: self.latch("firing 1700000000 api -\n"))
+        with self.assertRaisesRegex(ctl.Refused, "switch-off is at work"):
+            ctl.arm(self.paths)
+        self.assertEqual(self.latch(), "firing 1700000000 api -\n")
+        self.assertIn('"start", "jkbase-backup-off.path"', self.calls().split('"stop"')[1])
+        self.assertNotIn('"disable"', self.calls())
+
+    def test_arm_says_if_a_switch_off_is_asked_for_already(self):
+        def asked(_, arming):
+            self.latch(f"armed {arming} panic inv100\n")
+            return True
+
+        self.patch(ctl, "follows", asked)
+        ctl.arm(self.paths)
+        self.assertIn("asked for already", self.printed[-1])
+
     def test_arm_leaves_a_switch_off_that_came_meanwhile_alone(self):
         for state in ("firing", "done"):
             def came(_, arming, state=state):
@@ -134,7 +204,7 @@ class Command(Case):
 
             self.latch("disarmed 0 - -\n")
             self.patch(ctl, "follows", came)
-            with self.assertRaisesRegex(ctl.Refused, "a switch-off is at work, or was"):
+            with self.assertRaisesRegex(ctl.Refused, "A switch-off is at work, or was"):
                 ctl.arm(self.paths)
             self.assertRegex(self.latch(), f"^{state} ")
 

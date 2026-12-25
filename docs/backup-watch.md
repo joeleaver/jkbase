@@ -71,8 +71,13 @@ sudo jkbase-backup-watch disarm      # when the round is over
 `arm` refuses whatever would make a switch-off refuse later. A deploy may change that: `status` looks again, and says `WOULD REFUSE` and
 why. The arming outlasts reboots.
 
-Then it waits, a minute or so, until the running watcher says that the server's journal gets to it: only that shows that its sandbox lets it
-read. If it doesn't within 3 minutes, or `arm` is cut off, all is undone and nothing is armed, not even what was before.
+Then it waits, a minute or so, until the running watcher says that its `journalctl` stays up and that it read a sign of life of the last 15
+minutes: only that shows that its sandbox lets it read. That line may be from before the arming, so it doesn't show that new ones arrive; if
+they don't, the pings stop within 15 minutes.
+
+If the watcher doesn't say so within 3 minutes, or `arm` fails or is cut off while it changes things, all is undone and nothing is armed, not
+even what was before. If something can't be undone (a full disk), it says what is left. Cut off or refused earlier, during its checks, it has
+changed nothing: an earlier arming goes on. A switch-off that began meanwhile is left alone.
 
 Changed `alarm-url` or `sites`: arm again.
 

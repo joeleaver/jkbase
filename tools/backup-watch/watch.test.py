@@ -514,6 +514,15 @@ class Watching(Case):
         self.tick()
         self.assertIs(says(), False)
 
+    def test_it_says_so_also_after_a_stop_asked_for_at_once(self):
+        self.w.follower = (Reader(), time.monotonic())
+        self.feed(entry(PANIC, self.clock))
+        self.assertEqual(self.tick(), "panic")
+        self.w.follower = (Reader(), time.monotonic() - 60)
+        self.assertEqual(self.tick(), "panic")
+        with open(self.paths.watch + "/state.json", encoding="ascii") as f:
+            self.assertIs(json.load(f)["follows"], True)
+
     def test_a_reader_that_dies_while_armed_stops_the_pings(self):
         self.tick(11)
         pings = self.pings()
