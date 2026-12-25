@@ -1,0 +1,180 @@
+//! What a server that died in the middle of a disk copy left of its VMs, seen to by the next one before
+//! it adopts them (docs/disk-backups-design.md, "If something crashes").
+//!
+//! - A VM whose disk has no device of a copy is none of this module's business. A copy pauses a VM only
+//!   while its devices exist, so without one there is nothing to look for, wait for or write.
+//! - Otherwise the VM is resumed if it is paused, and a live device it may be on is made known, as the
+//!   server that made it knew it. Adoption takes the VM where it is, and the sweep (`disk_sweep.rs`)
+//!   brings it back on to a loop while the server runs, as it does after a copier that gave up.
+//! - No VM is stopped here. Adoption stops one that stays paused, as its agent doesn't answer, or one on
+//!   a live device that isn't known here. Nothing here writes to a disk, so no slow one leads to that.
+
+use crate::adoption::{proc_alive_at, proc_starttime, socket_peer_pid};
+use crate::disk_moves::{MARKS, doubt, forget_the_gone};
+use crate::ha_lease::DISK_LEASE_TTL;
+use crate::platform::PlatformState;
+use crate::vm_lock::VmGuard;
+use crate::{handoff, rootfs_cas};
+use anyhow::{Context, Result, bail};
+use futures_util::future::join_all;
+use jkbase_orch::pause;
+use jkbase_substrate::DataDiskProvider;
+use jkbase_substrate::disk_copy::Copies;
+use std::panic::resume_unwind;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+use tracing::{error, warn};
+
+/// How long a start waits for the VMs with a device of a copy, all at once. Whatever hangs then keeps
+/// its thread and that VM's lock, and adoption goes on.
+const SETTLE_WAIT: Duration = Duration::from_secs(15);
+
+/// Where a server's copies are, and where one of before may have left its VMs.
+#[derive(Clone)]
+pub(crate) struct Site {
+    pub copies: Copies,
+    pub runtime_dir: PathBuf,
+}
+
+impl Site {
+    /// `None` if this server's disks can't be copied, so that nothing can be left.
+    pub(crate) async fn of(platform: &Mutex<PlatformState>) -> Option<Self> {
+        let plat = platform.lock().await;
+        Some(Self {
+            copies: plat.data_disk.copies()?.clone(),
+            runtime_dir: plat.data_dir.join("run"),
+        })
+    }
+}
+
+/// Before adoption: the VMs that a copy may have paused run, and the live devices are known.
+pub(crate) async fn settle(platform: &Arc<Mutex<PlatformState>>) {
+    if let Err(e) = forget_the_gone(Path::new(MARKS)) {
+        warn!(error = %e, "marks of VMs that are gone stay");
+    }
+    let Some(site) = Site::of(platform).await else {
+        return;
+    };
+    let ids = match site.copies.with_devices() {
+        Ok(ids) if ids.is_empty() => return,
+        Ok(ids) => ids,
+        Err(e) => return error!(error = %e, "devices of disk copies can't be listed"),
+    };
+    let (locks, lease, host) = {
+        let plat = platform.lock().await;
+        (
+            plat.vm_locks.clone(),
+            plat.lease.clone(),
+            plat.host_id.clone(),
+        )
+    };
+    let runtime = tokio::runtime::Handle::current();
+    let vms = rootfs_cas::list_runtime_firecrackers(&site.runtime_dir);
+    let each = vms.into_iter().filter_map(|(pid, sock)| {
+        let id = sock.parent()?.file_name()?.to_string_lossy().into_owned();
+        if !ids.contains(&id) {
+            return None;
+        }
+        let lock = locks.try_lock(&id)?;
+        let (site, lease, host) = (site.clone(), lease.clone(), host.clone());
+        let runtime = runtime.clone();
+        Some(settle_within(SETTLE_WAIT, id, move || {
+            let is_held = lease.is_held(lock.id(), &host, DISK_LEASE_TTL);
+            // Another live server's VM may be in a pause that is meant.
+            if runtime.block_on(is_held)? {
+                bail!("its disk is another live server's");
+            }
+            settle_vm(&lock, &site, pid, &sock)
+        }))
+    });
+    join_all(each).await;
+}
+
+/// `work`, which blocks, on one VM. Not waited for beyond `wait`.
+async fn settle_within(
+    wait: Duration,
+    id: String,
+    work: impl FnOnce() -> Result<()> + Send + 'static,
+) {
+    let task = tokio::task::spawn_blocking(work);
+    let e = match tokio::time::timeout(wait, task).await {
+        Ok(Ok(Ok(()))) => return,
+        Ok(Ok(Err(e))) => format!("{e:#}"),
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => format!("not done after {wait:?}"),
+    };
+    error!(project = %id, error = %e, "what a disk copy left of this VM can't be put right before adoption");
+}
+
+fn settle_vm(lock: &VmGuard, site: &Site, pid: u32, sock: &Path) -> Result<()> {
+    let id = lock.id();
+    // No record: it was being hibernated or stopped, and must not be resumed.
+    let ours = handoff::read_strict(&site.runtime_dir, id).is_some_and(|rec| {
+        rec.loop_dev.is_some()
+            && rec.fc_pid == pid
+            && proc_alive_at(pid, rec.fc_starttime)
+            && socket_peer_pid(sock) == Some(pid)
+    });
+    if !ours {
+        return Ok(());
+    }
+    let (known, resumed) = side_by_side(
+        // Let go of at once, it stays registered if there is a live device: a VM's adoption,
+        // hibernation and boot have to know what it is on.
+        || site.copies.take_over(id).map(drop),
+        || pause::resume_if_paused(sock),
+    );
+    match resumed {
+        Ok(true) => {
+            warn!(project = %id, "the server before died in a pause of this VM: resumed");
+        }
+        Ok(false) => {}
+        // It may run all the same: adoption's own check says.
+        Err(e) => {
+            error!(project = %id, error = %format!("{e:#}"), "whether a disk copy left this VM paused can't be told");
+        }
+    }
+    known.context("what is left of a disk copy isn't touched")?;
+    let starttime = proc_starttime(pid).context("Firecracker is gone")?;
+    if doubt(pid, starttime).check().is_err() {
+        error!(project = %id, "the server before was killed while it wrote this disk's pages: no copies of it until its app is restarted");
+    }
+    Ok(())
+}
+
+/// Either can hang, the look at the devices and Firecracker's answer, and then the other is done all the
+/// same: a VM that is slow to answer may run, and is adopted only on a live device that is known.
+fn side_by_side<K: Send, R>(look: impl Fn() -> K + Sync, ask: impl FnOnce() -> R) -> (K, R) {
+    std::thread::scope(|s| {
+        let known = std::thread::Builder::new().spawn_scoped(s, &look);
+        let answer = ask();
+        // No thread to be had: one after the other, the VM first.
+        let Ok(known) = known else {
+            return (look(), answer);
+        };
+        let known = known.join();
+        (known.unwrap_or_else(|p| resume_unwind(p)), answer)
+    })
+}
+
+/// The loop that adoption is to take for the VM's. The record of a server that died in a move, or
+/// whose move failed, can name another. Reads no disk if the record is right.
+pub(crate) fn loop_of(disks: &dyn DataDiskProvider, id: &str, pid: u32, recorded: &str) -> String {
+    let on = disks
+        .copies()
+        .map(|c| c.loop_of(id, pid, Path::new(recorded)));
+    match on {
+        Some(Ok(Some(dev))) => dev.to_string_lossy().into_owned(),
+        // Adoption's own checks refuse it.
+        _ => recorded.to_string(),
+    }
+}
+
+#[cfg(test)]
+#[path = "disk_recovery_onbox.rs"]
+pub(crate) mod onbox;
+#[cfg(test)]
+#[path = "disk_recovery_tests.rs"]
+pub(crate) mod tests;

@@ -40,6 +40,80 @@ pub(super) enum Makes {
     SyncHangs,
     /// An ordinary one, but the agent says that the mail server isn't up.
     NotReady,
+    /// An ordinary one, but the drive's switch isn't answered before [`Vm::let_go_on`].
+    SwitchWaits,
+    /// The same, but the connection ends without an answer to the switch.
+    SwitchLost,
+}
+
+/// How the disk's copy takes a sleep.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Copy {
+    /// The VM can leave the live device at once.
+    Lets,
+    /// Never: the disk hangs until the sleep gives up.
+    HoldsOn,
+    /// It lets the VM go, but its view can't be dropped.
+    ViewStays,
+    /// The VM can't leave the live device, ever.
+    Stuck,
+}
+
+/// Notes in the VM's requests what is asked of the copy.
+struct Copied {
+    how: Copy,
+    pid: u32,
+    api: Arc<Api>,
+}
+
+impl Copied {
+    fn note(&self, what: &str) {
+        self.api.asked.lock().unwrap().push(format!("COPY {what}"));
+    }
+}
+
+impl crate::disk_sleep::Copied for Copied {
+    fn leave(
+        &self,
+        given_up: Arc<AtomicBool>,
+        _: std::time::Instant,
+    ) -> Result<Option<std::path::PathBuf>> {
+        self.note("leave");
+        if self.how == Copy::HoldsOn {
+            while !given_up.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            bail!("given up");
+        }
+        Ok(Some("/dev/loop-b".into()))
+    }
+
+    fn on_loop(&self, may_be: bool) {
+        let dead = proc_starttime(self.pid).is_none();
+        self.note(match (may_be, dead) {
+            (true, false) => "on its way to loop B",
+            (false, true) => "VM dead",
+            _ => "told something wrong",
+        });
+    }
+
+    fn void(&self) {
+        self.note("void");
+    }
+
+    fn end_view(&self) -> Result<()> {
+        // A resume that didn't wait for this would come first.
+        std::thread::sleep(Duration::from_millis(100));
+        if self.how == Copy::ViewStays {
+            bail!("reads in flight");
+        }
+        self.note("view gone");
+        Ok(())
+    }
+
+    fn is_stuck(&self) -> bool {
+        self.how == Copy::Stuck
+    }
 }
 
 pub(super) const USED: [u64; 2] = [0, (8 << 20) - 1];
@@ -181,6 +255,13 @@ async fn answer(mut conn: impl AsyncRead + AsyncWrite + Unpin, api: Arc<Api>) {
     api.asked.lock().unwrap().push(format!("{line} {what}"));
     if line.contains("/_jkbase/sync") && api.makes == Makes::SyncHangs {
         std::future::pending::<()>().await;
+    }
+    if line.starts_with("PATCH /drives/data") {
+        match api.makes {
+            Makes::SwitchWaits => api.may_pause.acquire().await.unwrap().forget(),
+            Makes::SwitchLost => return,
+            _ => {}
+        }
     }
     let of_vm = line.starts_with("PATCH /vm ") || line.contains("/snapshot/create");
     let status = if !of_vm || api.vm_request(&got).await {
@@ -346,6 +427,32 @@ impl Vm {
     /// How often.
     pub(super) fn asked(&self, what: &str) -> usize {
         self.api.count(what)
+    }
+
+    /// From now on its disk is in a copy, and the VM on that one's live device.
+    pub(super) async fn copied(&self, how: Copy) {
+        let (pid, api) = (self.pid, self.api.clone());
+        self.platform.lock().await.sleeps.copied_in_test = Some(Arc::new(Copied { how, pid, api }));
+    }
+
+    /// All that Firecracker and the disk's copy were asked, in order.
+    pub(super) fn steps(&self) -> Vec<String> {
+        let asked = self.api.asked.lock().unwrap();
+        let steps = asked.iter().filter_map(|l| {
+            Some(match l.as_str() {
+                l if l.starts_with("PATCH /vm ") && l.contains("Paused") => "pause",
+                l if l.starts_with("PATCH /vm ") => "resume",
+                l if l.starts_with("PATCH /drives/data") => "switch",
+                l if l.starts_with("PUT /snapshot/create") => "snapshot",
+                l => l.strip_prefix("COPY ")?,
+            })
+        });
+        steps.map(String::from).collect()
+    }
+
+    /// Answer what waits: a pause or a switch.
+    pub(super) fn let_go_on(&self) {
+        self.let_pause();
     }
 
     pub(super) fn let_pause(&self) {

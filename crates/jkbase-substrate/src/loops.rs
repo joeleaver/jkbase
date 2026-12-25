@@ -111,12 +111,20 @@ impl Loops {
     /// Wait until no loop is bound to `img`, asking the kernel to unbind those that are: one that
     /// nobody uses (left by a crash) goes at once, one in use when its last user closes it.
     /// [`SubstrateError::DiskInUse`] if one is still there after the wait.
-    pub(crate) async fn let_go(&self, id: &str, img: &Path) -> Result<()> {
+    ///
+    /// Loops that `pass` are left out: nobody writes to them.
+    pub(crate) async fn let_go(
+        &self,
+        id: &str,
+        img: &Path,
+        pass: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<()> {
         let mut bound = Vec::new();
         let gone = async {
             let mut asked: Vec<String> = Vec::new();
             loop {
                 bound = self.bound_to(img)?;
+                bound.retain(|dev| !pass(dev));
                 if bound.is_empty() {
                     return Ok(());
                 }
@@ -188,25 +196,27 @@ impl Loops {
     /// descriptor.
     async fn unbind(&self, dev: &str, img: &Path) -> Result<bool> {
         let (l, dev, img) = (self.clone(), dev.to_string(), img.to_path_buf());
-        blocking(move || {
-            let held = l.kernel.open(&dev)?;
-            let bound = held.backing()?;
-            let ours = match identity(&img) {
-                Ok(want) if want == bound => true,
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-                // This disk's own image of before: deleted, or replaced.
-                _ => l.backing_file(&dev)?.map(PathBuf::from) == Some(deleted(&img)?),
-            };
-            if ours {
-                held.clear()?;
-            }
-            Ok(ours)
-        })
-        .await
+        blocking(move || l.unbind_now(&dev, &img)).await
+    }
+
+    /// [`unbind`](Self::unbind) for a thread that may wait.
+    pub(crate) fn unbind_now(&self, dev: &str, img: &Path) -> Result<bool> {
+        let held = self.kernel.open(dev)?;
+        let bound = held.backing()?;
+        let ours = match identity(img) {
+            Ok(want) if want == bound => true,
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+            // This disk's own image of before: deleted, or replaced.
+            _ => self.backing_file(dev)?.map(PathBuf::from) == Some(deleted(img)?),
+        };
+        if ours {
+            held.clear()?;
+        }
+        Ok(ours)
     }
 
     /// The kernel's name for the file `dev` is bound to; `None` if to none (or no loop at all).
-    fn backing_file(&self, dev: &str) -> Result<Option<String>> {
+    pub(crate) fn backing_file(&self, dev: &str) -> Result<Option<String>> {
         let Some(name) = dev.strip_prefix("/dev/").filter(|n| n.starts_with("loop")) else {
             return Ok(None);
         };
@@ -233,12 +243,12 @@ fn names(file: &Path, img: &Path, want: Option<(u64, u64)>) -> bool {
     }
 }
 
-fn identity(img: &Path) -> std::io::Result<(u64, u64)> {
+pub(crate) fn identity(img: &Path) -> std::io::Result<(u64, u64)> {
     std::fs::metadata(img).map(|m| (m.dev(), m.ino()))
 }
 
-/// What the kernel calls `img` once it is deleted. Its directory is still there.
-fn deleted(img: &Path) -> Result<PathBuf> {
+/// What the kernel calls `img` once it is deleted, also if its directory went with it.
+pub(crate) fn deleted(img: &Path) -> Result<PathBuf> {
     let (Some(dir), Some(name)) = (img.parent(), img.file_name()) else {
         return Err(SubstrateError::Backend(format!(
             "no image: {}",
@@ -247,7 +257,13 @@ fn deleted(img: &Path) -> Result<PathBuf> {
     };
     let mut name = name.to_os_string();
     name.push(" (deleted)");
-    Ok(std::fs::canonicalize(dir)?.join(name))
+    let dir = match (std::fs::canonicalize(dir), dir.parent(), dir.file_name()) {
+        (Err(e), Some(above), Some(of)) if e.kind() == ErrorKind::NotFound => {
+            std::fs::canonicalize(above)?.join(of)
+        }
+        (dir, ..) => dir?,
+    };
+    Ok(dir.join(name))
 }
 
 /// Opening, unbinding and closing a loop can wait for its pages.
@@ -396,7 +412,7 @@ pub(crate) mod tests {
             if by_record {
                 assert!(!l.release("/dev/loop-n", &img).await.unwrap());
             } else {
-                l.let_go("a", &img).await.unwrap();
+                l.let_go("a", &img, &|_| false).await.unwrap();
             }
             let bound = fake.bound.lock().unwrap().clone();
             assert_eq!(bound, Some(fake.other.clone()), "by_record: {by_record}");
@@ -493,7 +509,7 @@ pub(crate) mod tests {
         let img = d.join("a.img");
         std::fs::write(&img, b"").unwrap();
         let mut l = sys(&d, &[("loop-held", &img.to_string_lossy())]);
-        match l.let_go("a", &img).await {
+        match l.let_go("a", &img, &|_| false).await {
             Err(SubstrateError::DiskInUse { scope, by, .. }) => {
                 assert_eq!((scope.as_str(), by.as_str()), ("a", "/dev/loop-held"));
             }
@@ -505,7 +521,7 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             std::fs::remove_dir_all(held).unwrap();
         });
-        l.let_go("a", &img).await.unwrap();
+        l.let_go("a", &img, &|_| false).await.unwrap();
         assert!(gone.is_finished(), "went ahead before the loop was gone");
         let _ = std::fs::remove_dir_all(&d);
     }

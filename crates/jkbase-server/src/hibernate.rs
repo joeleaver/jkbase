@@ -9,6 +9,7 @@
 use crate::agent_client::{agent_alive, sync_agent};
 use crate::data_disk::close_pin;
 use crate::deploy::LAST_SYNC;
+use crate::disk_sleep::Sleeper;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::routes::drop_routes;
@@ -63,9 +64,17 @@ async fn stop_for_good(vm: &mut VmInstance) {
     }
 }
 
-/// [`stop_for_good`], and leave the project asleep without a snapshot.
-async fn end(vm: &VmGuard, platform: &Mutex<PlatformState>, mut fc: VmInstance) {
+/// [`stop_for_good`], and leave the project asleep without a snapshot. A copy of its `disk` may read on.
+async fn end(
+    vm: &VmGuard,
+    platform: &Mutex<PlatformState>,
+    mut fc: VmInstance,
+    disk: Option<&Sleeper>,
+) {
     stop_for_good(&mut fc).await;
+    if let Some(disk) = disk {
+        disk.dead();
+    }
     force_stop_and_cleanup(vm, platform, None).await;
 }
 
@@ -156,6 +165,7 @@ async fn fall_asleep(
     // A self-fence doesn't wait for the VM's lock: no marker any more says that it killed the VM.
     let incarnation = plat.vm_incarnations.current(project_id);
     let handle = take_running(&mut plat, vm);
+    let disk = Sleeper::of(&plat, project_id, handle.as_ref());
 
     // VM re-adoption §6/R4: remove the handoff record FIRST — before the pause below — so even a
     // SIGKILL of this server mid-snapshot can't leave a PAUSED FC that the next start would
@@ -199,7 +209,7 @@ async fn fall_asleep(
             if let Some(ip) = alive {
                 sync_agent(&ip, LAST_SYNC).await;
             }
-            end(vm, platform, fc).await;
+            end(vm, platform, fc, disk.as_ref()).await;
             return;
         }
     };
@@ -208,7 +218,13 @@ async fn fall_asleep(
     // Stopping a healthy VM is right here because the alternative is to keep an idle one in memory
     // for ever, and it comes when nobody uses the VM, its files written out. Somebody who wants it
     // by now still has it back.
-    let no_snapshot = fc.out_of_step();
+    // The same for one that can't leave a copy's live device, as its guest is owed a write error: the
+    // sync below still tells it.
+    let no_snapshot = fc.out_of_step()
+        || match &disk {
+            Some(disk) => disk.is_stuck().await,
+            None => false,
+        };
     // Final flush of the agent's buffer, and of the guest's dirty pages to its disk, before we pause
     // it. At once and bounded, so that a wedged agent (that passed the probe but then stalls) can't
     // block shutdown.
@@ -226,7 +242,7 @@ async fn fall_asleep(
     };
     if no_snapshot && unwanted {
         tracing::warn!(project = %project_id, "the VM can't be snapshotted any more; stopping it");
-        end(vm, platform, fc).await;
+        end(vm, platform, fc, disk.as_ref()).await;
         return;
     }
 
@@ -235,7 +251,7 @@ async fn fall_asleep(
     // dedicated DB VM at DB sizing.
     let size = vm_identity::vm_size_for(vm_identity::split_vm_id(project_id).1);
     let room = platform.lock().await.sleeps.room(size.mem_size_mib);
-    let take = take_snapshot(&fc, &snapshot_dir, room, heard);
+    let take = take_snapshot(&fc, &snapshot_dir, room, heard, disk.as_ref());
     let taken = match &calls {
         Some(_) => take.await,
         // Bounded so one bad VM can't stall the drain of the rest.
@@ -257,6 +273,7 @@ async fn fall_asleep(
                 agent_ip: &agent_ip,
                 generation,
                 calls,
+                disk: disk.as_ref(),
             };
             match up.resume(&fc).await {
                 Ok(()) => match up.run_on(fc).await {
@@ -273,7 +290,7 @@ async fn fall_asleep(
             }
         }
         tracing::error!(project = %project_id, error = format!("{e:#}"), "hibernate failed, force-stopping");
-        end(vm, platform, fc).await;
+        end(vm, platform, fc, disk.as_ref()).await;
         let _ = tokio::fs::remove_dir_all(&snapshot_dir).await;
         return;
     }
@@ -286,10 +303,14 @@ async fn fall_asleep(
     };
     if let Err(e) = ended.await {
         tracing::error!(project = %project_id, error = %e, "hibernate failed, force-stopping");
-        end(vm, platform, fc).await;
+        end(vm, platform, fc, disk.as_ref()).await;
         return;
     }
     let (snapshot_path, mem_file_path) = files_in(&snapshot_dir);
+
+    if let Some(disk) = &disk {
+        disk.dead();
+    }
 
     let mut plat = platform.lock().await;
     // Fenced meanwhile: the disk's lease is lost and another host may write it, so this RAM must

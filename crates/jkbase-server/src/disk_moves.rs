@@ -1,0 +1,265 @@
+//! The two moves of a running VM's data disk, for copying it (docs/disk-backups-design.md): there,
+//! from its loop to the live device, and back, on to the copier's loop. Each is one short pause with
+//! a hard end (`jkbase_orch::pause`); what must hold about the devices is
+//! `jkbase_substrate::disk_copy`'s.
+//!
+//! At every instant of both, resuming the VM is safe. After any error the app runs on, on a device
+//! that has all it was told is written, unless [`On::Lost`] says otherwise.
+//!
+//! Both block, for up to 10 s and the devices' own waits if Firecracker hangs: call them on a blocking thread, which owns the
+//! [`VmGuard`], so that a caller that goes away can't release the lock during a move.
+
+pub(crate) mod records;
+
+use crate::adoption::proc_alive_at;
+use crate::vm_lock::VmGuard;
+use anyhow::{Context, Result, bail};
+use jkbase_orch::pause::{self, Drive, Outcome, Resumed};
+use jkbase_substrate::disk_copy::{CopyDevices, Doubt};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{RwLock, RwLockReadGuard};
+use std::time::Duration;
+
+/// Where the records say that the VM's disk is: the disk's holder and the handoff record.
+pub(crate) trait Records {
+    fn name(&self, loop_dev: &Path) -> Result<()>;
+}
+
+/// The running VM and how to move it.
+pub(crate) struct Vm<'a> {
+    /// Firecracker's API socket.
+    pub api: &'a Path,
+    pub drive_id: &'a str,
+    pub records: &'a dyn Records,
+    /// Whether a write of this VM failed that its guest hasn't heard of ([`doubt`]).
+    pub doubt: Doubt,
+    pub budget: Duration,
+    /// Called at each step, for tests that stall or kill there.
+    pub at: &'a dyn Fn(Step),
+}
+
+/// The points between which a move is at all times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// The records name loop B; the app runs.
+    Recorded,
+    Paused,
+    /// Pushed down and checked, still on the old device.
+    Ready,
+    Moved,
+    /// Loop A is gone and nobody else can write; not committed yet.
+    Alone,
+}
+
+/// Where the VM is after a move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum On {
+    Old,
+    New,
+    /// Firecracker didn't say where the disk is, or that the VM runs. The caller stops it and boots
+    /// it anew, which waits for its loops as any boot does: nothing written is lost.
+    Lost,
+}
+
+#[derive(Debug)]
+pub(crate) struct Moved {
+    pub on: On,
+    /// `None` if the VM wasn't paused.
+    pub pause: Option<Duration>,
+    /// Why it isn't what was asked for. Going there, any error means that there is no copy.
+    pub error: Option<anyhow::Error>,
+}
+
+impl Moved {
+    fn not(error: anyhow::Error) -> Self {
+        Self {
+            on: On::Old,
+            pause: None,
+            error: Some(error),
+        }
+    }
+
+    fn after(o: Outcome) -> Self {
+        Self {
+            on: match (o.resumed, o.drive) {
+                (Resumed::Yes, Drive::Old) => On::Old,
+                (Resumed::Yes, Drive::New) => On::New,
+                _ => On::Lost,
+            },
+            pause: Some(o.length),
+            error: o.error,
+        }
+    }
+}
+
+/// The mark of the Firecracker `pid`, started at `starttime`. On a tmpfs, and not in a directory that
+/// systemd empties when the server stops: it is for the next server.
+pub(crate) fn doubt(pid: u32, starttime: u64) -> Doubt {
+    Doubt::new(Path::new(MARKS).join(MARK), &format!("{pid}-{starttime}"))
+}
+
+pub(crate) const MARKS: &str = "/run";
+const MARK: &str = "jkbase-disk-write-lost";
+
+/// Remove the marks in `dir` of Firecrackers that are gone: they say nothing about any other. That of
+/// one that runs stays, whatever left it ([`Doubt`]).
+pub(crate) fn forget_the_gone(dir: &Path) -> std::io::Result<()> {
+    for f in std::fs::read_dir(dir)? {
+        let f = f?;
+        let name = f.file_name();
+        let run = name.to_str().and_then(|n| n.strip_prefix(MARK));
+        let run = run.and_then(|r| r.strip_prefix('-')?.split_once('-'));
+        let Some((Ok(pid), Ok(starttime))) = run.map(|(p, s)| (p.parse(), s.parse())) else {
+            continue;
+        };
+        if !proc_alive_at(pid, starttime) {
+            std::fs::remove_file(f.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn is_of(lock: &VmGuard, d: &CopyDevices) -> Result<()> {
+    if lock.id() != d.id() {
+        bail!("the lock of {} for the disk of {}", lock.id(), d.id());
+    }
+    Ok(())
+}
+
+/// Move the VM from `from`, its loop, to the live device. If there is no error, the frozen device
+/// shows the disk as it was in the pause, and may be read without the lock.
+pub(crate) fn there(lock: &VmGuard, d: &CopyDevices, from: &Path, vm: &Vm<'_>) -> Moved {
+    let _going = match may_move() {
+        Ok(g) => g,
+        Err(e) => return Moved::not(e),
+    };
+    let doubt = vm.doubt.clone().stopped_by(&LEAVING);
+    let mut step = match is_of(lock, d).and_then(|()| Ok(d.there(from, &doubt)?)) {
+        Ok(s) => s,
+        Err(e) => return Moved::not(e),
+    };
+    // Before the move: a server that starts after a crash finds the VM on this loop or on the live
+    // device over it, or it is still on the old one, which it then sees.
+    let named = vm.records.name(d.loop_dev()).context("records");
+    let mut moved = match named {
+        Err(e) => Moved::not(e),
+        Ok(()) => {
+            (vm.at)(Step::Recorded);
+            let paused = pause::paused(vm.api, vm.budget, |p| {
+                (vm.at)(Step::Paused);
+                step.ready()?;
+                (vm.at)(Step::Ready);
+                p.move_drive(vm.drive_id, d.node())?;
+                (vm.at)(Step::Moved);
+                step.left()?;
+                (vm.at)(Step::Alone);
+                Ok(())
+            });
+            match paused {
+                Err(e) => Moved::not(e),
+                Ok(o) => {
+                    if o.committed {
+                        d.committed();
+                    }
+                    Moved::after(o)
+                }
+            }
+        }
+    };
+    if let Some(e) = &moved.error {
+        d.void(format!("the move there: {e:#}"));
+        if moved.on == On::Old
+            && let Err(r) = vm.records.name(from)
+        {
+            moved.error = moved
+                .error
+                .map(|e| e.context(format!("and the records still name the new loop: {r:#}")));
+        }
+    }
+    moved
+}
+
+/// Move the VM from the live device on to loop B, which its records name already. Tried again later
+/// if it fails: meanwhile the app runs on where it is. The frozen view must have been dropped.
+pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
+    let _going = match may_move() {
+        Ok(g) => g,
+        Err(e) => return Moved::not(e),
+    };
+    let doubt = vm.doubt.clone().stopped_by(&LEAVING);
+    let step = match is_of(lock, d).and_then(|()| Ok(d.back(&doubt)?)) {
+        Ok(s) => s,
+        Err(e) => return Moved::not(e),
+    };
+    let paused = pause::paused(vm.api, vm.budget, |p| {
+        (vm.at)(Step::Paused);
+        step.ready()?;
+        (vm.at)(Step::Ready);
+        p.move_drive(vm.drive_id, d.loop_dev())?;
+        (vm.at)(Step::Moved);
+        Ok(())
+    });
+    match paused {
+        Err(e) => Moved::not(e),
+        Ok(o) => Moved::after(o),
+    }
+}
+
+/// Held for reading by every move, a sleep's too, its push before the pause included, and by the flush
+/// before a sleep: a push leaves a mark if it is cut off, and then the app has no copies until it boots
+/// anew. One in a disk's own sync can't be stopped, and is cut off if that takes longer than
+/// [`LEAVE_WAIT`].
+pub(crate) static MOVING: RwLock<()> = RwLock::new(());
+/// This server is about to exit. Ends the pushes that are outside a pause.
+pub(crate) static LEAVING: AtomicBool = AtomicBool::new(false);
+/// For a push to get to its next step, or a pause to its end.
+pub(crate) const LEAVE_WAIT: Duration = Duration::from_secs(3);
+
+/// A planned restart waits for a move in progress, and lets none begin.
+pub(crate) fn may_move() -> Result<RwLockReadGuard<'static, ()>> {
+    let going = MOVING.read().unwrap_or_else(|e| e.into_inner());
+    if LEAVING.load(Ordering::SeqCst) {
+        bail!("the server is going down");
+    }
+    Ok(going)
+}
+
+/// Called when the server is about to exit and leave its VMs running. A pause that hangs is left to the
+/// next server, which resumes the VM.
+pub(crate) async fn no_more_pauses() {
+    LEAVING.store(true, Ordering::SeqCst);
+    let last = tokio::task::spawn_blocking(|| {
+        drop(MOVING.write().unwrap_or_else(|e| e.into_inner()));
+    });
+    let _ = tokio::time::timeout(LEAVE_WAIT, last).await;
+}
+
+#[cfg(test)]
+pub(crate) mod onbox;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_marks_of_firecrackers_that_are_gone_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let began = crate::adoption::proc_starttime(me).unwrap();
+        let mark = |rest: &str| dir.path().join(format!("{MARK}{rest}"));
+        let stay = [
+            mark(&format!("-{me}-{began}")),
+            mark("-of-another-kind"),
+            dir.path().join("1-1"),
+        ];
+        // Its pid is another's now.
+        let gone = mark(&format!("-{me}-{}", began + 1));
+        for f in stay.iter().chain([&gone]) {
+            std::fs::write(f, "").unwrap();
+        }
+        forget_the_gone(dir.path()).unwrap();
+        assert!(!gone.exists());
+        assert!(stay.iter().all(|f| f.exists()));
+    }
+}

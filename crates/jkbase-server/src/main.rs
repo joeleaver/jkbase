@@ -29,6 +29,13 @@ mod deploy;
 mod deploy_gate;
 mod deploy_slots;
 mod disk_io_priority;
+mod disk_leave;
+// Not called yet: the copy job and the start of the server are its callers.
+#[allow(dead_code)]
+mod disk_moves;
+mod disk_recovery;
+mod disk_sleep;
+mod disk_sweep;
 mod dns_forwarder;
 mod egress;
 mod egress_peers;
@@ -422,8 +429,12 @@ async fn async_main() -> Result<()> {
     // disk at a fresh epoch WITHOUT detaching, rebuild vms/vm_states/routing) and reap the rest.
     // Replaces the old blunt `pkill -9 firecracker` that would have SIGKILLed every survivor. Must
     // precede the reconcilers below so they see the adopted Running state (they are survivor-aware).
+    // First of all, as a server killed during a disk copy leaves its VM paused or on the copy's device.
+    // For any other VM that does nothing.
+    disk_recovery::settle(&platform).await;
     adopt_or_reap_runtime_vms(&platform, &routing_table, &domain_map).await;
     mail_vm::adopt::adopt_or_reap(&platform, &routing_table, &domain_map).await;
+    tokio::spawn(disk_sweep::run(platform.clone()));
     tokio::spawn(mail_vm::fence_loop::run(platform.clone()));
     // Adoption is complete — clear the upgrade flag so a later operator `stop`/`restart` without a
     // fresh flag drains/hibernates normally (and a crashed deploy's stale flag never lingers).

@@ -120,7 +120,7 @@ mod tests {
     const LONG: Duration = Duration::from_secs(10);
 
     impl VmLocks {
-        async fn lock(&self, id: &str, wait: Duration) -> Option<VmGuard> {
+        pub(crate) async fn lock(&self, id: &str, wait: Duration) -> Option<VmGuard> {
             Self::queue(self.seat(id), wait).await
         }
     }
