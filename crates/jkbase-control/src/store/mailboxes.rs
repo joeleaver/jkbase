@@ -65,8 +65,13 @@ pub struct Mailbox {
     #[serde(default)]
     pub used_unix: Option<u64>,
     pub state: MailboxState,
+    /// Also the number of this deletion, which the VM's account is marked with: higher than that of
+    /// any before it, so a second or two late if they come that fast.
     #[serde(default)]
     pub deleted_unix: Option<u64>,
+    /// The last deletion it came back from, by its `deleted_unix`.
+    #[serde(default)]
+    pub undeleted: Option<u64>,
     /// It was suspended when it was deleted, and is again when it comes back.
     #[serde(default)]
     pub was_suspended: bool,
@@ -94,6 +99,11 @@ impl Mailbox {
     pub fn purge_unix(&self) -> Option<u64> {
         self.deleted_unix
             .map(|t| t.saturating_add(Store::MAILBOX_KEPT_SECS))
+    }
+
+    /// The number of the deletion that stands, or else of the last one undone; 0 without any.
+    pub fn deletion(&self) -> u64 {
+        self.deleted_unix.or(self.undeleted).unwrap_or(0)
     }
 
     pub(super) fn has(&self, address: &str) -> bool {
@@ -464,6 +474,7 @@ impl Store {
         };
         let purged = Purged {
             at_unix: now,
+            deletion: m.deleted_unix,
             ..Default::default()
         };
         Self::note_purged_in(&txn, &format!("{mbx_id}|{mailbox_id}"), &purged)?;

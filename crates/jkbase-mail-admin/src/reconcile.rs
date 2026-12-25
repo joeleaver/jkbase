@@ -1,18 +1,22 @@
 //! Brings one mail server in line with the host's mailboxes. **It can stop at any call and be run
 //! again:** it keeps nothing, but looks at what is there and does what is missing.
 //!
-//! **Whose an account is, its description says** ([`tag`]): the host's id of the mailbox, which is
+//! **Whose an account is, its description says** ([`crate::mark`]): the host's id of the mailbox, which is
 //! never used twice. An address alone proves it only for an account whose description names no
 //! mailbox: one that names another may hold that one's mail, as when the host's store was put back
 //! from an older copy.
 //!
-//! **Mail is destroyed only on the host's record:** a mailbox whose time is up, or one that was
-//! purged before. Of any other account the host doesn't know, only signing in is taken away.
+//! **Mail is destroyed only where the host's record and the account agree** on the deletion that is
+//! over: the rule is in [`crate::mark`], and `Run::destroy` keeps it. Of any other account the host
+//! doesn't know, only signing in is taken away.
 
 use crate::client::{Client, Dial, Error};
+use crate::mark::{Mark, describe, read};
 use crate::ops::{Account, Domain, Fields, Op, Permissions};
 use jkbase_common::mailbox::{HOST_ACCOUNT, INTERNAL_DOMAIN, PROBE_ACCOUNT};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+mod closing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
@@ -38,8 +42,9 @@ pub struct Wanted {
     pub access: Access,
     /// Its account, if the VM ever confirmed one.
     pub account_id: Option<String>,
-    /// The VM has confirmed all of this, as far as the table knows.
-    pub confirmed: bool,
+    /// The deletion that stands if `access` says deleted, else the last one undone: a number that
+    /// rises with each deletion of this mailbox. 0 if there was none.
+    pub deletion: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,15 +82,18 @@ pub fn vm_quota(host_quota: u64) -> u64 {
         .saturating_add(64 << 20)
 }
 
-fn tag(id: &str) -> String {
-    format!("jkbase {id}")
-}
+impl Account {
+    /// Its mark, if its description says that it is `mailbox`'s.
+    fn mark_for(&self, mailbox: &str) -> Option<Mark> {
+        let (id, mark) = read(self.description.as_deref()?)?;
+        (id == mailbox).then_some(mark)
+    }
 
-/// The mailbox an account's description names, known or not.
-fn tagged(account: &Account) -> Option<&str> {
-    let id = account.description.as_deref()?.strip_prefix("jkbase ")?;
-    let hex = id.strip_prefix("mb-")?;
-    (hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
+    /// What it says of itself once it is the account of `w`, which isn't deleted.
+    fn description_when_live(&self, w: &Wanted) -> String {
+        let mark = self.mark_for(&w.id).unwrap_or(Mark::Unmarked);
+        describe(&w.id, mark.when_live(w.deletion))
+    }
 }
 
 fn closed(access: Access) -> &'static [&'static str] {
@@ -98,26 +106,20 @@ fn closed(access: Access) -> &'static [&'static str] {
     }
 }
 
-/// Whether it isn't closed as a deleted one is, whatever else that takes away.
-fn takes_mail(account: &Account) -> bool {
-    let own = account.permissions.as_ref();
-    own.and_then(|p| p.disabled.get("emailReceive")) != Some(&true)
-}
-
 fn split(address: &str) -> Result<(&str, &str), Error> {
     let parts = address.rsplit_once('@');
     parts.ok_or_else(|| Error::Refused("not an address".into()))
 }
 
 /// Make the server behind `client` match `wanted`, which is all mailboxes of its project.
-/// `was_purged` says of a host's id whether that mailbox was purged; `false` when in doubt.
+/// `purged` says of a host's id with which deletion that mailbox was purged; `None` when in doubt.
 ///
 /// `wanted` must have been read before this is called, and nothing else may change this server's
 /// accounts meanwhile.
 pub async fn reconcile<D: Dial>(
     client: &Client<D>,
     wanted: &[Wanted],
-    was_purged: impl Fn(&str) -> bool + Send + Sync,
+    purged: impl Fn(&str) -> Option<u64> + Send + Sync,
 ) -> Report {
     let mut run = Run {
         client,
@@ -128,7 +130,7 @@ pub async fn reconcile<D: Dial>(
         owner: HashMap::new(),
         contested: HashSet::new(),
     };
-    if let Err(e) = run.all(was_purged).await {
+    if let Err(e) = run.all(purged).await {
         run.report.broken = Some(match e {
             Error::Broken(e) => e,
             refused => anyhow::anyhow!("{refused}"),
@@ -146,12 +148,12 @@ struct Run<'a, D> {
     accounts: Vec<Account>,
     /// Which of `accounts` belongs to which of `wanted`.
     owner: HashMap<usize, usize>,
-    /// Deleted by the table, but in use by the VM's account: see [`Run::close`].
+    /// Deleted by the table, which the account's mark doesn't allow: see `Run::close`.
     contested: HashSet<usize>,
 }
 
 impl<D: Dial> Run<'_, D> {
-    async fn all(&mut self, was_purged: impl Fn(&str) -> bool) -> Result<(), Error> {
+    async fn all(&mut self, purged: impl Fn(&str) -> Option<u64>) -> Result<(), Error> {
         self.domains = self.client.domains().await?;
         self.accounts = self.client.accounts().await?;
         let host = |a: &Account| {
@@ -172,7 +174,8 @@ impl<D: Dial> Run<'_, D> {
 
         // First what someone may no longer do or have, and it waits for nothing else.
         self.close().await?;
-        self.strangers(was_purged).await?;
+        self.mark_undone().await?;
+        self.strangers(purged).await?;
         self.purge().await?;
         self.make_domains().await?;
         self.let_go().await?;
@@ -224,8 +227,8 @@ impl<D: Dial> Run<'_, D> {
             (HashMap::new(), HashMap::new(), HashMap::new());
         let users = self.accounts.iter().enumerate();
         for (a, account) in users.filter(|(_, a)| a.kind == "User") {
-            if let Some(tag) = tagged(account) {
-                by_tag.entry(tag).or_insert_with(Vec::new).push(a);
+            if let Some((id, _)) = account.description.as_deref().and_then(read) {
+                by_tag.entry(id).or_insert_with(Vec::new).push(a);
                 continue;
             }
             by_id.insert(account.id.as_str(), a);
@@ -283,130 +286,12 @@ impl<D: Dial> Run<'_, D> {
             let aliases = aliases.into_iter().map(alias).enumerate();
             account.aliases = aliases.map(|(i, a)| (i.to_string(), a)).collect();
         }
+        if fields.description.is_some() {
+            account.description = fields.description;
+        }
         if fields.permissions.is_some() {
             account.permissions = fields.permissions;
         }
-        Ok(())
-    }
-
-    /// Take from account `a` what `without` names, if it still has it.
-    async fn restrict(&mut self, a: usize, without: &[&str]) -> Result<(), Error> {
-        let should = Permissions::without(without);
-        if self.accounts[a].permissions.as_ref() == Some(&should) {
-            return Ok(());
-        }
-        let fields = Fields {
-            permissions: Some(should),
-            ..Fields::default()
-        };
-        self.set(a, fields).await
-    }
-
-    /// **One whose deletion the VM confirmed, by the table, and that takes mail here, is contested:**
-    /// the table is then older than the VM, put back from a copy, and the mailbox may have come back
-    /// since. Nobody signs in to it, as the table says; but it isn't closed as a deleted one is, for
-    /// that it isn't is all that shows this, and once it is due it would be destroyed.
-    async fn close(&mut self) -> Result<(), Error> {
-        for (i, w) in self.wanted.iter().enumerate() {
-            let (mut without, Some(a)) = (closed(w.access), self.owner.get(&i).copied()) else {
-                continue;
-            };
-            if without.is_empty() {
-                continue;
-            }
-            let deleted = matches!(w.access, Access::Deleted | Access::Purge);
-            if deleted && w.confirmed && takes_mail(&self.accounts[a]) {
-                self.contested.insert(i);
-                let why = "deleted, but it is open".to_string();
-                self.report.refused.push((w.id.clone(), why));
-                without = closed(Access::Suspended);
-            }
-            match self.restrict(a, without).await {
-                // Said again, and reported, when it is brought in line.
-                Ok(()) | Err(Error::Refused(_)) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-
-    /// Accounts no mailbox is known for.
-    async fn strangers(&mut self, was_purged: impl Fn(&str) -> bool) -> Result<(), Error> {
-        let known: HashSet<usize> = self.owner.values().copied().collect();
-        let mut destroyed = HashSet::new();
-        for a in (0..self.accounts.len()).filter(|a| !known.contains(a)) {
-            let account = &self.accounts[a];
-            let id = account.id.clone();
-            let purged = tagged(account)
-                .filter(|tag| !self.wanted.iter().any(|w| w.id == *tag))
-                .is_some_and(&was_purged);
-            let done = match (account.kind == "User", purged) {
-                (true, true) => {
-                    let done = self.client.change(Op::RemoveAccount(&id), &id).await;
-                    if done.is_ok() {
-                        self.report.changes += 1;
-                        destroyed.insert(id);
-                        continue;
-                    }
-                    done
-                }
-                // Its mail and its addresses stay, for whoever has to find out.
-                (true, false) => self.restrict(a, &["authenticate"]).await,
-                (false, _) => Ok(()),
-            };
-            self.report.strangers += 1;
-            if let Err(e @ Error::Broken(_)) = done {
-                return Err(e);
-            }
-        }
-        self.forget(&destroyed);
-        Ok(())
-    }
-
-    /// Accounts that are gone; the places of the others in the list change with it.
-    fn forget(&mut self, destroyed: &HashSet<String>) {
-        let ids: HashMap<usize, String> = (self.owner.iter())
-            .map(|(i, a)| (*i, self.accounts[*a].id.clone()))
-            .collect();
-        self.accounts.retain(|a| !destroyed.contains(&a.id));
-        let at = |id: &String| self.accounts.iter().position(|a| a.id == *id);
-        self.owner = ids
-            .into_iter()
-            .filter_map(|(i, id)| Some((i, at(&id)?)))
-            .collect();
-    }
-
-    async fn purge(&mut self) -> Result<(), Error> {
-        let mut destroyed = HashSet::new();
-        for (i, w) in self.wanted.iter().enumerate() {
-            if w.access != Access::Purge || self.contested.contains(&i) {
-                continue;
-            }
-            if let Some(a) = self.owner.get(&i) {
-                let id = self.accounts[*a].id.clone();
-                let done = self.client.change(Op::RemoveAccount(&id), &id).await;
-                let gone = match done {
-                    Ok(()) => self.client.is_gone(&id).await,
-                    Err(e) => Err(e),
-                };
-                match gone {
-                    Ok(true) => self.report.changes += 1,
-                    Ok(false) => {
-                        let why = "destroyed, but still there".to_string();
-                        self.report.refused.push((w.id.clone(), why));
-                        continue;
-                    }
-                    Err(Error::Refused(why)) => {
-                        self.report.refused.push((w.id.clone(), why));
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
-                destroyed.insert(id);
-            }
-            self.report.gone.push(w.id.clone());
-        }
-        self.forget(&destroyed);
         Ok(())
     }
 
@@ -514,10 +399,15 @@ impl<D: Dial> Run<'_, D> {
         let aliases = aliases.collect::<Result<BTreeSet<_>, _>>()?;
         let permissions = Permissions::without(closed(w.access));
         let quota = vm_quota(w.quota_bytes);
+        let deleted = w.access == Access::Deleted;
         let Some(a) = self.owner.get(&i).copied() else {
+            let mark = match deleted {
+                true => Mark::Deleted(w.deletion),
+                false => Mark::Unmarked.when_live(w.deletion),
+            };
             let fields = Fields {
                 name: Some(name),
-                description: Some(tag(&w.id)),
+                description: Some(describe(&w.id, mark)),
                 aliases: Some(aliases),
                 permissions: Some(permissions),
                 quota: Some(quota),
@@ -531,6 +421,10 @@ impl<D: Dial> Run<'_, D> {
             return Ok(id);
         };
         let is = &self.accounts[a];
+        let description = match deleted {
+            true => describe(&w.id, Mark::Deleted(w.deletion)),
+            false => is.description_when_live(w),
+        };
         let has: BTreeSet<_> = (is.aliases.values())
             .map(|a| (a.name.clone(), a.domain_id.clone()))
             .collect();
@@ -541,7 +435,7 @@ impl<D: Dial> Run<'_, D> {
         let plain = is.roles.as_ref().is_some_and(|r| r.kind == "User") && !is.in_groups;
         let fields = Fields {
             name: ((&is.name, &is.domain_id) != (&name.0, &name.1)).then_some(name),
-            description: (is.description != Some(tag(&w.id))).then(|| tag(&w.id)),
+            description: (is.description.as_ref() != Some(&description)).then_some(description),
             aliases: (!same_aliases).then_some(aliases),
             permissions: (is.permissions.as_ref() != Some(&permissions)).then_some(permissions),
             quota: (!same_quota).then_some(quota),

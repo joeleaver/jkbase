@@ -253,11 +253,11 @@ async fn many_accounts_and_domains_are_soon_looked_through() {
             quota_bytes: 1,
             access: Access::Purge,
             account_id: None,
-            confirmed: false,
+            deletion: 1,
         })
         .collect();
     let begun = std::time::Instant::now();
-    let report = reconcile(&client, &wanted, |_| false).await;
+    let report = reconcile(&client, &wanted, |_| None).await;
     // It said yes to nothing that was asked of it.
     assert!(report.broken.is_some() && report.gone.is_empty());
     assert!(begun.elapsed().as_secs() < 4, "{:?}", begun.elapsed());
@@ -343,7 +343,7 @@ async fn nothing_it_says_is_in_an_error() {
                 true => result(m, json!({"ids": ["a"]})),
                 false => result(m, json!({ "list": list })),
             });
-            let report = reconcile(&client, &[], |_| false).await;
+            let report = reconcile(&client, &[], |_| None).await;
             assert!(report.broken.is_some());
             let said = format!("{report:?}");
             assert!(!said.contains(&word), "{said}");

@@ -80,6 +80,9 @@ impl AsyncWrite for Stream {
     }
 }
 
+/// The deletion of every mailbox that is deleted, if a test doesn't say otherwise.
+const DELETION: u64 = 100;
+
 fn mailbox_id(n: u32) -> String {
     format!("mb-{n:032x}")
 }
@@ -92,16 +95,22 @@ fn wanted(n: u32, address: &str, aliases: &[&str], access: Access) -> Wanted {
         quota_bytes: 10 << 20,
         access,
         account_id: None,
-        confirmed: false,
+        deletion: match access {
+            Access::Deleted | Access::Purge => DELETION,
+            _ => 0,
+        },
     }
 }
 
-/// One run, with the way there as it is.
+/// One run, with the way there as it is; `purged` are on record as purged, for [`DELETION`].
 async fn once(mail: &Mail, table: &[Wanted], cut: Option<(usize, Cut)>, purged: &[u32]) -> Report {
     let calls = AtomicUsize::new(0);
     let way = Way { calls, cut };
     let client = Client::new(&way, &mail.facts.admin_secret);
-    let was_purged = |id: &str| purged.iter().any(|n| mailbox_id(*n) == id);
+    let was_purged = |id: &str| {
+        let mut purged = purged.iter();
+        purged.any(|n| mailbox_id(*n) == id).then_some(DELETION)
+    };
     reconcile(&client, table, was_purged).await
 }
 
@@ -115,7 +124,8 @@ async fn settle(mail: &Mail, table: &[Wanted], purged: &[u32]) -> Report {
     first
 }
 
-/// The accounts and domains there are, by address and without the ids the program gave them.
+/// The accounts and domains there are, by address and without the ids the program gave them, or the
+/// numbers of deletions.
 async fn state(mail: &Mail) -> BTreeMap<String, Value> {
     let domains = mail.manage("x:Domain/get", json!({})).await;
     let domains: BTreeMap<&str, &str> = (domains["list"].as_array().unwrap().iter())
@@ -138,6 +148,16 @@ async fn state(mail: &Mail) -> BTreeMap<String, Value> {
         for field in ["description", "permissions", "quotas", "roles"] {
             kept[field] = account[field].clone();
         }
+        if let Some(said) = account["description"].as_str() {
+            let n = |c: char| c.is_ascii_digit();
+            let marked = said.contains("deleted ");
+            kept["description"] = if marked {
+                said.trim_end_matches(n)
+            } else {
+                said
+            }
+            .into();
+        }
         out.insert(address(account), kept);
     }
     out.extend(domains.values().map(|d| (d.to_string(), Value::Null)));
@@ -148,7 +168,12 @@ async fn account_of(mail: &Mail, n: u32) -> Option<Value> {
     let accounts = mail.manage("x:Account/get", json!({})).await;
     let tag = format!("jkbase {}", mailbox_id(n));
     let list = accounts["list"].as_array().unwrap();
-    list.iter().find(|a| a["description"] == tag).cloned()
+    let says = |a: &&Value| {
+        a["description"]
+            .as_str()
+            .is_some_and(|d| d.starts_with(&tag))
+    };
+    list.iter().find(says).cloned()
 }
 
 async fn account_id(mail: &Mail, n: u32) -> String {
@@ -221,8 +246,23 @@ fn after() -> Vec<Wanted> {
     table
 }
 
+/// `before()` again, `n` rounds on: who is deleted in `after()` was `n` times, and came back.
+fn before_round(n: u64) -> Vec<Wanted> {
+    let mut table = before();
+    table[2].deletion = DELETION + n;
+    // One that `after()` made: its time is up, for the same end each round.
+    table.push(wanted(6, "frank@d.example", &[], Access::Purge));
+    table
+}
+
+fn after_round(n: u64) -> Vec<Wanted> {
+    let mut table = after();
+    table[2].deletion = DELETION + n + 1;
+    table
+}
+
 pub async fn a_run_cut_anywhere_is_made_good_by_the_next(mail: &Mail) {
-    let first = settle(mail, &before(), &[]).await;
+    let first = settle(mail, &before_round(0)[..5], &[]).await;
     assert_eq!(first.applied.len(), 5, "{first:?}");
     let start = state(mail).await;
     let mut ids = Vec::new();
@@ -235,7 +275,7 @@ pub async fn a_run_cut_anywhere_is_made_good_by_the_next(mail: &Mail) {
             .starts_with("250")
     );
 
-    let report = settle(mail, &after(), &[]).await;
+    let report = settle(mail, &after_round(0), &[]).await;
     assert_eq!(report.gone, [mailbox_id(4)], "{report:?}");
     assert!(
         report.refused.is_empty() && report.remade.is_empty(),
@@ -262,15 +302,17 @@ pub async fn a_run_cut_anywhere_is_made_good_by_the_next(mail: &Mail) {
     let quota = &end["erin@a.example"]["quotas"]["maxDiskQuota"];
     assert_eq!(*quota, vm_quota(20 << 20));
 
+    let mut n = 0;
     for how in [Cut::Unsent, Cut::Unheard] {
         let mut at = 1;
         loop {
-            // The sixth is one the table never had, and the host knows it as purged.
-            settle(mail, &before(), &[6]).await;
+            n += 1;
+            settle(mail, &before_round(n), &[]).await;
             assert_eq!(state(mail).await, start, "back, before {how:?} at {at}");
-            let cut = once(mail, &after(), Some((at, how)), &[]).await;
+            let after = after_round(n);
+            let cut = once(mail, &after, Some((at, how)), &[]).await;
             let through = cut.broken.is_none();
-            let next = settle(mail, &after(), &[]).await;
+            let next = settle(mail, &after, &[]).await;
             assert!(next.refused.is_empty(), "{how:?} at {at}: {next:?}");
             assert!(next.gone == [mailbox_id(4)], "{how:?} at {at}: {next:?}");
             assert_eq!(state(mail).await, end, "{how:?} at {at}");
@@ -286,7 +328,7 @@ pub async fn a_run_cut_anywhere_is_made_good_by_the_next(mail: &Mail) {
     for (n, id) in [1, 2, 3, 5].into_iter().zip(ids) {
         assert_eq!(account_id(mail, n).await, id);
     }
-    let mut table = after();
+    let mut table = after_round(n);
     table[0].access = Access::Open;
     settle(mail, &table, &[]).await;
     let account_id = account_id(mail, 1).await;
@@ -300,7 +342,8 @@ pub async fn a_run_cut_anywhere_is_made_good_by_the_next(mail: &Mail) {
 
 /// `after()` holds, and somebody changes the program's own data.
 pub async fn what_was_changed_by_hand_is_put_right(mail: &Mail) {
-    let mut table = after();
+    // Later than any round of the test before.
+    let mut table = after_round(1000);
     table.remove(3);
     settle(mail, &table, &[]).await;
     let end = state(mail).await;
@@ -309,7 +352,6 @@ pub async fn what_was_changed_by_hand_is_put_right(mail: &Mail) {
         let n = u32::from_str_radix(&w.id[3..], 16).unwrap();
         let account = account_id(mail, n).await;
         w.account_id = Some(account.clone());
-        w.confirmed = true;
         id.insert(n, account);
     }
     let domains = mail.manage("x:Domain/get", json!({})).await;
@@ -360,12 +402,8 @@ pub async fn what_was_changed_by_hand_is_put_right(mail: &Mail) {
             "opened",
             vec![
                 (1, json!({"permissions": {"@type": "Inherit"}})),
-                // Deleted. One that took mail again would be the operator's to judge.
-                (
-                    3,
-                    json!({"permissions": {"@type": "Merge", "enabledPermissions": {},
-                        "disabledPermissions": {"emailReceive": true}}}),
-                ),
+                // Deleted, and it still says so.
+                (3, json!({"permissions": {"@type": "Inherit"}})),
             ],
         ),
         (
@@ -424,7 +462,11 @@ pub async fn what_was_changed_by_hand_is_put_right(mail: &Mail) {
     let stranger = account_of(mail, 9).await.expect("still there");
     let without = &stranger["permissions"]["disabledPermissions"];
     assert_eq!(*without, json!({"authenticate": true}), "{stranger}");
-    // Once the host has it on record as purged, it goes.
+    // The host has it on record as purged: it goes only if it carries that deletion.
+    let report = settle(mail, &table, &[9]).await;
+    assert_eq!(report.strangers, 1, "{report:?}");
+    let marked = format!("{other} deleted {DELETION}");
+    change(mail, &made, json!({"description": marked})).await;
     let report = settle(mail, &table, &[9]).await;
     assert!(account_of(mail, 9).await.is_none(), "{report:?}");
     assert_eq!(state(mail).await, end);
@@ -454,7 +496,13 @@ pub async fn a_closed_mailbox_does_as_little_as_it_should(mail: &Mail) {
             wanted(12, "heidi@e.example", &[], Access::Open),
         ]
     };
-    let report = settle(mail, &table(Access::Open), &[1, 2, 3, 5, 6]).await;
+    // The mailboxes of the tests before go, all by a later deletion than any they had.
+    let mut others = after();
+    for w in &mut others {
+        (w.access, w.deletion) = (Access::Purge, DELETION + 5000);
+    }
+    assert_eq!(settle(mail, &others, &[]).await.gone.len(), 6);
+    let report = settle(mail, &table(Access::Open), &[]).await;
     assert_eq!(
         (report.applied.len(), report.strangers),
         (2, 0),
@@ -529,12 +577,18 @@ pub async fn a_closed_mailbox_does_as_little_as_it_should(mail: &Mail) {
     );
 
     // A table older than the VM says it is due: its mail stays.
-    let mut old = table(Access::Purge);
-    old[0].confirmed = true;
-    let report = once(mail, &old, None, &[]).await;
+    let old = table(Access::Purge);
+    let report = settle(mail, &old, &[11]).await;
     let kept = report.gone.is_empty() && report.refused.len() == 1;
     assert!(kept, "{report:?}");
     assert!(!signs_in(grace).await, "deleted, the table says");
     settle(mail, &table(Access::Open), &[]).await;
     mail.brings(grace, "Subject: two").await;
+
+    // Deleted again, it goes once that is over.
+    let mut last = table(Access::Purge);
+    last[0].deletion = DELETION + 1;
+    let report = settle(mail, &last, &[]).await;
+    assert_eq!(report.gone, [mailbox_id(11)], "{report:?}");
+    assert!(account_of(mail, 11).await.is_none());
 }

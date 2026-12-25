@@ -158,6 +158,23 @@ struct Last {
     told: Vec<String>,
 }
 
+impl Last {
+    /// What of `says` the operator wasn't told yet: once, not at every run.
+    fn news(&mut self, says: Vec<String>) -> Vec<String> {
+        if says.is_empty() || self.told.len() > TOLD_MOST {
+            self.told.clear();
+        }
+        let news = says.into_iter().filter(|what| {
+            let new = !self.told.contains(what);
+            if new {
+                self.told.push(what.clone());
+            }
+            new
+        });
+        news.collect()
+    }
+}
+
 #[derive(Default)]
 struct Notes {
     /// Planes with a run, by `mbx_id`.
@@ -169,6 +186,7 @@ pub(crate) struct Reconciler {
     platform: Arc<Mutex<PlatformState>>,
     turns: Turns,
     notes: SyncMutex<Notes>,
+    clock: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
 /// How a run ended.
@@ -195,7 +213,15 @@ const TOLD_MOST: usize = 1000;
 
 impl Reconciler {
     pub(crate) fn new(platform: Arc<Mutex<PlatformState>>) -> Arc<Self> {
+        Self::with_clock(platform, unix_now)
+    }
+
+    fn with_clock(
+        platform: Arc<Mutex<PlatformState>>,
+        clock: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            clock: Box::new(clock),
             platform,
             turns: Turns::default(),
             notes: SyncMutex::default(),
@@ -286,15 +312,8 @@ impl Reconciler {
             false => doubled(RETRY_FIRST, RETRY_MOST, last.failures),
         };
         last.next = Instant::now() + pause;
-        if outcome.says.is_empty() || last.told.len() > TOLD_MOST {
-            last.told.clear();
-        }
-        // Once, not at every run.
-        for what in outcome.says {
-            if !last.told.contains(&what) {
-                warn!(project = %plane.project_id, "mail accounts: {what}");
-                last.told.push(what);
-            }
+        for what in last.news(outcome.says) {
+            warn!(project = %plane.project_id, "mail accounts: {what}");
         }
     }
 
@@ -308,7 +327,7 @@ impl Reconciler {
         let turn = self.turns.of(&plane.mbx_id);
         let _turn = turn.lock().await;
         // Before the rows: one that came back in its last second must not count as due.
-        let now = unix_now();
+        let now = (self.clock)();
         // The rows only now: whoever had the turn before may have changed them.
         let rows = store.list_mailboxes(&plane.project_id);
         let rows = match rows.and_then(|rows| rows.context("the plane is gone")) {
@@ -330,8 +349,8 @@ impl Reconciler {
         let client = Client::new(door, secret.expose());
         let wanted: Vec<Wanted> = rows.iter().map(|m| wanted(m, now)).collect();
         // In doubt it wasn't: then its mail stays.
-        let was_purged = |id: &str| store.mailbox_purged(&plane.mbx_id, id).unwrap_or(false);
-        let report = reconcile(&client, &wanted, was_purged).await;
+        let purged = |id: &str| store.purged_deletion(&plane.mbx_id, id).ok().flatten();
+        let report = reconcile(&client, &wanted, purged).await;
         debug!(project = %plane.project_id, changes = report.changes, "mail accounts looked at");
         enter(store, &plane.mbx_id, rows, report, now)
     }
@@ -354,7 +373,7 @@ fn wanted(m: &Mailbox, now: u64) -> Wanted {
         quota_bytes: m.quota_bytes,
         access,
         account_id: m.vm_account_id.clone(),
-        confirmed: !m.pending(),
+        deletion: m.deletion(),
     }
 }
 

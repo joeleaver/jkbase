@@ -298,6 +298,7 @@ impl Book<'_> {
             used_unix: None,
             state: MailboxState::Active,
             deleted_unix: None,
+            undeleted: None,
             was_suspended: false,
             vm_account_id: None,
             refused: false,
@@ -388,7 +389,9 @@ impl Book<'_> {
         let m = &mut self.rows[i];
         m.was_suspended = m.state == MailboxState::Suspended;
         m.state = MailboxState::Deleted;
-        m.deleted_unix = Some(now);
+        // Later than the last, whatever the clock says.
+        let after = m.undeleted.map_or(0, |n| n.saturating_add(1));
+        m.deleted_unix = Some(now.max(after));
         Ok(i)
     }
 
@@ -409,7 +412,7 @@ impl Book<'_> {
             MailboxState::Active
         };
         m.was_suspended = false;
-        m.deleted_unix = None;
+        m.undeleted = m.deleted_unix.take();
         self.give_roles(i);
         Ok(i)
     }

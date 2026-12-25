@@ -4,7 +4,11 @@ use jkbase_common::storage::StorageInUse;
 use jkbase_control::store::test_support::{by, mail_sender};
 use jkbase_control::store::{MailboxChange, PlaneStep};
 use jkbase_mail_admin::fake::{Cut, Vm};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, DuplexStream};
+
+#[path = "reconcile_older_store_tests.rs"]
+mod older_store;
 
 const FREE: StorageInUse = StorageInUse {
     mail_disk: 0,
@@ -30,10 +34,12 @@ where
 
 /// The projects `shop` and `blog` of two customers, each with a mail VM that runs.
 struct Rig {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     store: Store,
     platform: Arc<Mutex<PlatformState>>,
     reconciler: Arc<Reconciler>,
+    /// What the reconciler takes for now.
+    clock: Arc<AtomicU64>,
     shop: &'static Vm,
     blog: &'static Vm,
 }
@@ -53,15 +59,31 @@ async fn rig() -> Rig {
         let id = vm_id(project, VmRole::Mail);
         let slot = |o: u8| (format!("tap{o}"), format!("192.0.2.{o}"), format!("m{o}"));
         store.allocate_vm(&id, "", &slot).unwrap();
+    }
+    let vm = || -> &'static Vm { Box::leak(Box::default()) };
+    rig_on(dir, store, platform, (vm(), vm())).await
+}
+
+/// The host as it starts with this store, and these VMs run.
+async fn rig_on(
+    dir: tempfile::TempDir,
+    store: Store,
+    platform: Arc<Mutex<PlatformState>>,
+    (shop, blog): (&'static Vm, &'static Vm),
+) -> Rig {
+    for project in ["shop", "blog"] {
         started(&platform, project).await;
     }
+    let clock = Arc::new(AtomicU64::new(unix_now()));
+    let now = clock.clone();
     Rig {
-        _dir: dir,
+        dir,
         store,
-        reconciler: Reconciler::new(platform.clone()),
+        reconciler: Reconciler::with_clock(platform.clone(), move || now.load(Ordering::Relaxed)),
+        clock,
         platform,
-        shop: Box::leak(Box::default()),
-        blog: Box::leak(Box::default()),
+        shop,
+        blog,
     }
 }
 
@@ -185,7 +207,9 @@ async fn a_mailbox_whose_time_is_up_goes_from_the_vm_first() {
     back.unwrap().unwrap();
     r.round(&vms).await;
 
-    delete(1);
+    delete(unix_now());
+    let due = r.row("shop", "jo").purge_unix().unwrap();
+    r.clock.store(due, Ordering::Relaxed);
     // It says it did, and didn't: then its address isn't free either.
     r.shop.state.lock().unwrap().lies = true;
     assert_eq!(r.round(&vms).await, 1);

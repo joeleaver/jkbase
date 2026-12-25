@@ -84,13 +84,20 @@ and every 5 minutes for whatever changed inside. Until then the API says `pendin
 looked at when it runs again. If a run doesn't get everything done, the next is after 30 s, then twice as long each time, up
 to 10 minutes, and at once after another change.
 
+**An account is destroyed only while it carries, itself, the very deletion of its own mailbox that the host says is over.** Each
+deletion has a number (its time, always higher than the last). The VM's account keeps the highest it heard of in its description
+(`jkbase mb-… deleted <n>`), and an undelete makes that `undeleted <n>`, never nothing: so a control store put back from an older
+copy can't delete again what came back since. The host asks the account right before it destroys it. The rule and its reasons:
+`jkbase-mail-admin/src/mark.rs`. What it can't cover: an undelete that the lost store had and the VM never heard of.
+
 The log names a trouble once, not at each run, after `mail accounts:`
 
 | It says | Then |
 |---|---|
 | `had an account, and it was gone: made again, empty` | The VM lost a mailbox it had confirmed, mail and all. Look at the disk and the last crash |
-| `accounts of no known mailbox` | The VM has accounts that the store doesn't know, as after a restore of the control store. Their sign-in is taken away and **their mail stays**, for you to judge |
-| `deleted, but it is open` | The store is older than the VM, as after a restore of the control store, and the mailbox may have come back since. Its sign-in is taken away, and its mail stays even when its time is up. Restore the mailbox, and delete it again if it should go |
+| `accounts of no known mailbox` | The VM has accounts that the store doesn't know, as after a restore of the control store. Their sign-in is taken away and **their mail stays**, for you to judge. One that was purged goes only if it carries that deletion: not from a VM disk older than it |
+| `deleted, but its account knows better` | The account knows that this deletion was undone, or of a later one: the store is older than the VM, as after a restore of the control store. Or its description was changed. Its sign-in is taken away, and its mail stays even when its time is up. Undelete the mailbox before that, and delete it again if it should go |
+| `its account doesn't carry this deletion` | Its time is up, but the VM didn't take the mark, so nothing was destroyed. It is tried again |
 | `isn't as it should be` | The VM refuses this one mailbox; the others work |
 | `mail server call …` | No answer, or none that makes sense: the VM is slow, hangs or is on its way down. Whether it starts again is decided above, not here |
 

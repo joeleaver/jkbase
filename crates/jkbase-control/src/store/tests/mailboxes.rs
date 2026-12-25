@@ -403,7 +403,9 @@ fn deleted_for_thirty_days() {
         MailboxPurge::NotDue,
         "not deleted"
     );
+    // In the same second as the last, so it counts as a second later.
     delete(&s, "jo@a.example", NOW).unwrap();
+    let due = due + 1;
     assert_eq!(purge(&jo.id, due - 1), MailboxPurge::NotDue);
     assert!(!s.mailbox_purged(&id, &jo.id).unwrap());
     assert_eq!(

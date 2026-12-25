@@ -11,6 +11,7 @@
 mod client;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
+mod mark;
 mod ops;
 mod reconcile;
 #[cfg(test)]

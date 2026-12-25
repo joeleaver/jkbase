@@ -27,6 +27,7 @@ pub(crate) enum Op<'a> {
     RemoveDomain(&'a str),
     AddAccount(&'a Fields),
     SetAccount(&'a str, &'a Fields),
+    /// Its mail with it: only `Run::destroy` may, by the rule in [`crate::mark`].
     RemoveAccount(&'a str),
 }
 
@@ -399,9 +400,9 @@ impl<D: Dial> Client<D> {
             .await
     }
 
-    pub(crate) async fn is_gone(&self, account: &str) -> Result<bool, Error> {
-        let ids = [account.to_string()];
-        Ok(self.get::<Account>(Kind::Account, &ids).await?.is_empty())
+    /// The account as it is now; `None` if it isn't there.
+    pub(crate) async fn account(&self, id: &str) -> Result<Option<Account>, Error> {
+        Ok(self.get(Kind::Account, &[id.to_string()]).await?.pop())
     }
 
     pub(crate) async fn queued(&self) -> Result<Vec<Queued>, Error> {

@@ -6,11 +6,14 @@ use crate::reconcile::{Access, Report, Usage, Wanted, reconcile, vm_quota};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 
-fn mailbox_id(n: u32) -> String {
+/// The deletion of every mailbox that is deleted, if a test doesn't say otherwise.
+pub(super) const DELETION: u64 = 100;
+
+pub(super) fn mailbox_id(n: u32) -> String {
     format!("mb-{n:032x}")
 }
 
-fn wanted(n: u32, address: &str, aliases: &[&str], access: Access) -> Wanted {
+pub(super) fn wanted(n: u32, address: &str, aliases: &[&str], access: Access) -> Wanted {
     Wanted {
         id: mailbox_id(n),
         address: address.into(),
@@ -18,16 +21,19 @@ fn wanted(n: u32, address: &str, aliases: &[&str], access: Access) -> Wanted {
         quota_bytes: 10 << 20,
         access,
         account_id: None,
-        confirmed: false,
+        deletion: match access {
+            Access::Deleted | Access::Purge => DELETION,
+            _ => 0,
+        },
     }
 }
 
-fn vm() -> &'static Vm {
+pub(super) fn vm() -> &'static Vm {
     Box::leak(Box::new(Vm::new()))
 }
 
-/// One run; `purged` are those the host has on record as purged.
-async fn once(
+/// One run; `purged` are those the host has on record as purged, for [`DELETION`].
+pub(super) async fn once(
     vm: &'static Vm,
     table: &[Wanted],
     cut: Option<(usize, Cut)>,
@@ -35,12 +41,15 @@ async fn once(
 ) -> Report {
     vm.calls.store(0, Ordering::Relaxed);
     *vm.cut.lock().unwrap() = cut;
-    let was_purged = |id: &str| purged.iter().any(|n| mailbox_id(*n) == id);
+    let was_purged = |id: &str| {
+        let mut purged = purged.iter();
+        purged.any(|n| mailbox_id(*n) == id).then_some(DELETION)
+    };
     reconcile(&Client::new(vm, SECRET), table, was_purged).await
 }
 
 /// A run that gets to its end, and another that finds nothing left to do.
-async fn settle(vm: &'static Vm, table: &[Wanted], purged: &[u32]) -> Report {
+pub(super) async fn settle(vm: &'static Vm, table: &[Wanted], purged: &[u32]) -> Report {
     let first = once(vm, table, None, purged).await;
     assert!(first.broken.is_none(), "{first:?}");
     let again = once(vm, table, None, purged).await;
@@ -48,15 +57,20 @@ async fn settle(vm: &'static Vm, table: &[Wanted], purged: &[u32]) -> Report {
     first
 }
 
-fn account(vm: &Vm, n: u32) -> Option<Value> {
+pub(super) fn account(vm: &Vm, n: u32) -> Option<Value> {
     let tag = format!("jkbase {}", mailbox_id(n));
     let state = vm.state.lock().unwrap();
     let mut all = state.accounts.values();
-    all.find(|a| a["description"] == tag).cloned()
+    let says = |a: &&Value| {
+        a["description"]
+            .as_str()
+            .is_some_and(|d| d.starts_with(&tag))
+    };
+    all.find(says).cloned()
 }
 
 /// Changes the account of mailbox `n` behind the host's back.
-fn edit(vm: &Vm, n: u32, fields: Value) {
+pub(super) fn edit(vm: &Vm, n: u32, fields: Value) {
     let id = account(vm, n).unwrap()["id"].as_str().unwrap().to_string();
     let mut state = vm.state.lock().unwrap();
     let account = state.accounts.get_mut(&id).unwrap();
@@ -65,7 +79,7 @@ fn edit(vm: &Vm, n: u32, fields: Value) {
     }
 }
 
-fn without(account: &Value) -> Vec<&str> {
+pub(super) fn without(account: &Value) -> Vec<&str> {
     let off = account["permissions"]["disabledPermissions"].as_object();
     off.into_iter().flatten().map(|(p, _)| p.as_str()).collect()
 }
@@ -139,7 +153,8 @@ async fn a_run_cut_at_any_call_is_made_good_by_the_next() {
             for (id, account) in &cut.applied {
                 let state = vm.state.lock().unwrap();
                 let tag = format!("jkbase {id}");
-                assert_eq!(state.accounts[account]["description"], tag, "{how:?} {at}");
+                let says = state.accounts[account]["description"].as_str().unwrap();
+                assert!(says.starts_with(&tag), "{how:?} {at}");
             }
             assert!(cut.gone.is_empty() || account(vm, 4).is_none());
             let next = settle(vm, &after(), &[]).await;
@@ -180,8 +195,18 @@ async fn an_unknown_account_is_closed_and_only_a_purged_one_destroyed() {
     settle(vm, &table, &[]).await;
     // An older table: it knows neither 3 nor 4.
     table.retain(|w| ![mailbox_id(3), mailbox_id(4)].contains(&w.id));
+    // On record as purged, but 4 itself never heard of that deletion: it stays too.
     let report = settle(vm, &table, &[4]).await;
-    assert_eq!(report.strangers, 1);
+    assert_eq!(report.strangers, 2);
+    for (mark, stays) in [("undeleted 100", 2), ("deleted 99", 2), ("deleted 100", 1)] {
+        edit(
+            vm,
+            4,
+            json!({"description": format!("jkbase {} {mark}", mailbox_id(4))}),
+        );
+        let report = settle(vm, &table, &[4]).await;
+        assert_eq!(report.strangers, stays, "{mark}");
+    }
     assert!(account(vm, 4).is_none());
     assert_eq!(without(&account(vm, 3).unwrap()), ["authenticate"]);
     // Its address isn't free, for a new mailbox either: who has it is told, the others go on.
@@ -212,45 +237,6 @@ async fn a_mailbox_in_the_table_is_no_purged_one() {
     let report = settle(vm, &before(), &[1, 2, 3, 4, 5]).await;
     assert_eq!(report.strangers, 1);
     assert_eq!(vm.state.lock().unwrap().accounts.len(), 2 + 6);
-}
-
-#[tokio::test]
-async fn a_table_older_than_the_vm_destroys_nothing() {
-    let vm = vm();
-    settle(vm, &before(), &[]).await;
-    let mut table = before();
-    table[0].access = Access::Purge;
-    table[0].confirmed = true;
-    // Confirmed closed, the table says, but it is open. The same before it is due, however often
-    // it is looked at: that must not make it look closed by the time it is.
-    for access in [
-        Access::Purge,
-        Access::Deleted,
-        Access::Deleted,
-        Access::Purge,
-    ] {
-        table[0].access = access;
-        let report = once(vm, &table, None, &[1]).await;
-        assert!(report.broken.is_none() && report.gone.is_empty());
-        let why = "deleted, but it is open".to_string();
-        assert_eq!(report.refused, [(mailbox_id(1), why)]);
-        assert!(!report.applied.iter().any(|(id, _)| *id == mailbox_id(1)));
-        assert_eq!(without(&account(vm, 1).unwrap()), ["authenticate"]);
-    }
-    // Back by the table too, deleted again, closed, confirmed, and then due.
-    table[0].access = Access::Open;
-    settle(vm, &table, &[]).await;
-    assert!(without(&account(vm, 1).unwrap()).is_empty());
-    table[0].access = Access::Deleted;
-    table[0].confirmed = false;
-    settle(vm, &table, &[]).await;
-    table[0].confirmed = true;
-    settle(vm, &table, &[]).await;
-    assert_eq!(without(&account(vm, 1).unwrap()).len(), 3);
-    table[0].access = Access::Purge;
-    let report = settle(vm, &table, &[]).await;
-    assert_eq!(report.gone, [mailbox_id(1)]);
-    assert!(account(vm, 1).is_none());
 }
 
 #[tokio::test]
