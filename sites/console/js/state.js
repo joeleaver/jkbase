@@ -84,6 +84,7 @@ export var state = {
   heldMail: null,             // the letters loaded so far, or null before the first page
   heldNext: null,             // where the next page begins (null = end)
   heldLoading: false,
+  heldMore: false,            // the last load was for a further page: what a retry asks for
   heldError: null,
   heldNote: null,
   heldBusy: null,             // letter id with a request in flight

@@ -112,6 +112,8 @@ export function setProjectTab(tab) {
     loadSlowTier(state.currentProject.id);
   }
   if (tab === "mail" && state.currentProject) {
+    // They may have been switched off since the project was opened.
+    loadMailboxesOn(state.currentProject.id);
     loadHeldMail(state.currentProject.id, false);
   }
   // Re-fetch DB keys + backups + schema when entering the Database tab.

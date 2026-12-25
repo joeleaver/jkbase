@@ -84,6 +84,8 @@ export function renderHeldMailView(project) {
     body = letters.map(function(l) { return letter(project, l); });
   }
   var again = state.heldError || (letters && state.heldNext);
+  var more = state.heldError ? state.heldMore : true;
+  var label = !state.heldError ? "Show more" : letters && !more ? "Reload" : "Try again";
   return h("div", { className: "feature-content-inner" },
     state.heldError ? h("div", { className: "error-banner" }, state.heldError) : null,
     state.heldNote ? h("div", { className: "success-banner" }, state.heldNote) : null,
@@ -100,8 +102,8 @@ export function renderHeldMailView(project) {
         again ? h("button", {
           className: "btn btn-secondary btn-sm",
           disabled: state.heldLoading ? "disabled" : null,
-          onClick: function() { loadHeldMail(project.id, !!letters); },
-        }, state.heldLoading ? "Loading..." : (state.heldError ? "Try again" : "Show more")) : null
+          onClick: function() { loadHeldMail(project.id, more); },
+        }, state.heldLoading ? "Loading..." : label) : null
       )
     )
   );

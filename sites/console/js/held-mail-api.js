@@ -19,6 +19,7 @@ export function resetHeldMail() {
   state.heldMail = null;
   state.heldNext = null;
   state.heldLoading = false;
+  state.heldMore = false;
   state.heldError = null;
   state.heldNote = null;
   state.heldBusy = null;
@@ -40,6 +41,7 @@ export function loadMailboxesOn(projectId) {
 export function loadHeldMail(projectId, more) {
   if (state.heldLoading) return;
   state.heldLoading = true;
+  state.heldMore = !!more;
   state.heldError = null;
   render();
   var path = "/projects/" + projectId + "/mail/held?limit=50";
@@ -82,6 +84,7 @@ export function settleHeldMail(projectId, letterId, what) {
   }).catch(function(e) {
     if (!open(projectId)) return;
     state.heldBusy = null;
+    state.heldMore = false;
     state.heldError = e.message;
     render();
   });
