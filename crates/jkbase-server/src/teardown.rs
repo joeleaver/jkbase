@@ -119,9 +119,10 @@ pub(crate) async fn free_vm(
                 false
             }
         },
-        (Err(e), role) => {
+        // Which TAP and address it has isn't known, so neither is shown free: the retry reads it again.
+        (Err(e), _) => {
             errors.push(format!("vm allocation read: {e}"));
-            matches!(role, VmRole::App | VmRole::Db)
+            false
         }
     };
     {
@@ -384,6 +385,7 @@ mod tests {
     use super::*;
     use crate::vm_test_host::{Host, NO_TAP, project};
     use jkbase_control::store::VmAllocation;
+    use jkbase_control::store::test_support::put_raw_vm_allocation;
 
     /// A deleted project leaves no VM behind, whatever its role: a leftover allocation or disk
     /// would be the next owner's of the id. A project whose id only looks like its VM's is not
@@ -489,6 +491,28 @@ mod tests {
         assert!(plat.store.get_vm_allocation(id).unwrap().is_none());
         let resting = plat.store.retired_slots(&plat.host_id).unwrap();
         assert_eq!(resting.len(), 1);
+    }
+
+    /// Whatever its role, a VM whose slot can't be read keeps it: which TAP to take down first isn't
+    /// known.
+    #[tokio::test]
+    async fn a_slot_that_cant_be_read_stays_with_its_vm() {
+        let h = Host::new();
+        let platform = &h.planes.platform;
+        let store = h.plat().await.store.clone();
+        for role in VmRole::ALL {
+            let id = &vm_id("tdraw", *role);
+            put_raw_vm_allocation(&store, id, b"{");
+            let vm = lock_vm(platform, id, TEARDOWN_WAIT).await.unwrap();
+            let errors = free_vm(&vm, platform, Vec::new()).await;
+            // The one step that failed: giving the slot up wasn't even tried.
+            assert_eq!(errors.len(), 1, "{id}: {errors:?}");
+            assert!(errors[0].starts_with("vm allocation read: "), "{errors:?}");
+            assert!(
+                store.get_vm_allocation(id).is_err(),
+                "{id}: its row is gone"
+            );
+        }
     }
 
     /// Absent artifacts count as removed (teardown is retried, so it must be idempotent), but a
