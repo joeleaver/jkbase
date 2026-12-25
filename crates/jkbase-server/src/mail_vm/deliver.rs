@@ -10,7 +10,8 @@
 //! open for longer than a call is, so the VM is watched, and the line cut once it is gone: what the
 //! kernel still had to send would go to whoever gets the address next.
 //!
-//! The guest is hostile: whatever waits for it here has an end, and no lock is held meanwhile.
+//! The guest is hostile: whatever waits for it here has an end, and no lock is held meanwhile. Nor is
+//! the letter: it comes from the edge as fast as the VM takes it.
 
 use super::reconcile::{Connect, Door, Reconciler, Tcp, incarnation, is_on};
 use crate::platform::PlatformState;
@@ -19,11 +20,14 @@ use anyhow::{Context, Result};
 use jkbase_common::mail_address::envelope_address;
 use jkbase_common::mail_inbound::MailboxTarget;
 use jkbase_common::mailbox::{HTTP_PORT, LMTP_PORT};
-use jkbase_control::mail::mailbox_deliver::{MailboxHost, Times, Tried};
+use jkbase_control::mail::mailbox_deliver::{MailboxHost, Message, Times, Tried};
 use jkbase_control::store::{
     HeldWhy, MailboxDelivery, MailboxPlane, MailboxState, MailboxUse, ReadyCopy, Store,
 };
-use jkbase_mail_admin::{Client, Delivery, Dial, InUse, Letter, Step, deliver, in_use};
+use jkbase_mail_admin::{
+    BrokenOff, Client, Delivery, Dial, Envelope, InUse, Pieces, Step, Unsendable, deliver_pieces,
+    in_use,
+};
 use jkbase_proxy::ActivityTracker;
 use std::io::ErrorKind;
 use std::sync::Arc;
@@ -46,8 +50,22 @@ pub(crate) struct Deliverer<C = Tcp> {
     pub(super) connect: C,
 }
 
+/// For this letter, or its mailbox.
 fn failed(why: impl std::fmt::Display) -> Tried {
     Tried::Held(HeldWhy::Failed, why.to_string())
+}
+
+/// For whatever letter it might have been.
+fn no_vm(why: impl std::fmt::Display) -> Tried {
+    Tried::NoVm(why.to_string())
+}
+
+struct FromEdge<'a>(&'a mut Message);
+
+impl Pieces for FromEdge<'_> {
+    async fn next(&mut self) -> Result<Option<bytes::Bytes>, BrokenOff> {
+        self.0.next().await.map_err(|_| BrokenOff)
+    }
 }
 
 /// Also when the mail server isn't listening yet, as after a cold start.
@@ -82,42 +100,38 @@ impl Deliverer {
 
 #[async_trait::async_trait]
 impl<C: Connect> MailboxHost for Deliverer<C> {
-    async fn deliver(&self, copy: &ReadyCopy, message: &[u8], times: Times) -> Tried {
+    async fn deliver(&self, copy: &ReadyCopy, message: &mut Message, times: Times) -> Tried {
         // Before a VM is woken for it: no answer of its could make good on this.
-        let letter = match letter(copy, message) {
-            Ok(letter) => letter,
-            Err(why) => {
-                error!(in_id = %copy.copy.in_id, project = %copy.plane.project_id, %why,
-                    "accepted mail that can't be delivered; the edge keeps it");
-                return failed(why);
-            }
+        let envelope = match envelope(copy) {
+            Ok(envelope) => envelope,
+            Err(why) => return failed(unsendable(copy, why)),
         };
-        let size = message.len() as u64;
+        let size = message.size();
         let vm = match timeout_at(times.send_by, self.ready(copy, size, times.send_by)).await {
             Ok(Ok(incarnation)) => incarnation,
             Ok(Err(tried)) => return tried,
-            Err(_) => return failed("its VM isn't ready in time"),
+            Err(_) => return no_vm("its VM isn't ready in time"),
         };
         self.stamp(&copy.plane).await;
-        let tried = self.send(copy, &letter, vm, times.over_by).await;
+        let tried = self.send(copy, &envelope, message, vm, times.over_by).await;
         self.stamp(&copy.plane).await;
         tried
     }
 }
 
-fn letter<'a>(copy: &ReadyCopy, message: &'a [u8]) -> Result<Letter<'a>, String> {
+fn unsendable(copy: &ReadyCopy, why: Unsendable) -> Unsendable {
+    error!(in_id = %copy.copy.in_id, project = %copy.plane.project_id, %why,
+        "accepted mail that can't be delivered; the edge keeps it");
+    why
+}
+
+fn envelope(copy: &ReadyCopy) -> Result<Envelope, Unsendable> {
     let main = &copy.mailbox.address;
     // As the edge sent them, and one goes into a header. The same one each time: a letter that
     // comes twice is the same letter.
     let mut sent_to = copy.copy.recipients.iter();
     let sent_to = sent_to.find(|a| envelope_address(a).is_some());
-    Letter::new(
-        &copy.copy.envelope_from,
-        main,
-        sent_to.unwrap_or(main),
-        message,
-    )
-    .map_err(|e| e.to_string())
+    Envelope::new(&copy.copy.envelope_from, main, sent_to.unwrap_or(main))
 }
 
 impl<C: Connect> Deliverer<C> {
@@ -165,10 +179,10 @@ impl<C: Connect> Deliverer<C> {
         let (plane, mailbox) = (&copy.plane, &copy.mailbox);
         let project = &plane.project_id;
         if !is_on(plane) {
-            return Err(failed("its mail server isn't on"));
+            return Err(no_vm("its mail server isn't on"));
         }
         self.stamp(plane).await;
-        let incarnation = self.awake(plane).await.map_err(failed)?;
+        let incarnation = self.awake(plane).await.map_err(no_vm)?;
         let Some(account) = &mailbox.vm_account_id else {
             self.reconciler.ask(&plane.mbx_id);
             return Err(failed("it has no account yet"));
@@ -176,11 +190,11 @@ impl<C: Connect> Deliverer<C> {
 
         let store = &self.reconciler.store;
         let secret = store.mail_management_secret(project, &plane.mbx_id);
-        let secret = secret.map_err(|e| failed(format_args!("{e:#}")))?;
+        let secret = secret.map_err(|e| no_vm(format_args!("{e:#}")))?;
         let door = || self.door(plane, incarnation, HTTP_PORT, by);
         // A cold start may take longer than a call.
         let listens = door().dial().await;
-        listens.map_err(|e| failed(format_args!("{e:#}")))?;
+        listens.map_err(|e| no_vm(format_args!("{e:#}")))?;
         let client = Client::new(door(), secret.expose());
         let has = in_use(
             &client,
@@ -199,7 +213,7 @@ impl<C: Connect> Deliverer<C> {
                 self.reconciler.ask(&plane.mbx_id);
                 return Err(failed("its account isn't open yet"));
             }
-            Err(e) => return Err(failed(e)),
+            Err(e) => return Err(no_vm(e)),
         };
         let said = MailboxUse {
             mailbox_id: mailbox.id.clone(),
@@ -215,7 +229,7 @@ impl<C: Connect> Deliverer<C> {
         let (store, in_id) = (store.clone(), copy.copy.in_id.clone());
         let again = tokio::task::spawn_blocking(move || noted(&store, &target, &in_id, said, now));
         let again = again.await.context("stopped").and_then(|again| again);
-        match again.map_err(|e| failed(format_args!("{e:#}")))? {
+        match again.map_err(|e| no_vm(format_args!("{e:#}")))? {
             MailboxDelivery::Answer(answer) => Err(Tried::Answer(answer)),
             MailboxDelivery::Ready(now) if now.mailbox.state == MailboxState::Deleted => {
                 Err(failed("the mailbox is deleted"))
@@ -228,10 +242,11 @@ impl<C: Connect> Deliverer<C> {
     }
 
     /// The VM's answer to a letter; `None` if that VM went away over it.
-    pub(super) async fn offer(
+    pub(super) async fn offer<P: Pieces>(
         &self,
         plane: &MailboxPlane,
-        letter: &Letter<'_>,
+        envelope: &Envelope,
+        message: &mut P,
         incarnation: u64,
         by: Instant,
     ) -> Option<Delivery> {
@@ -241,7 +256,7 @@ impl<C: Connect> Deliverer<C> {
         tokio::select! {
             // An answer that came counts, whatever became of the VM since.
             biased;
-            said = deliver(&door, letter, within) => Some(said),
+            said = deliver_pieces(&door, envelope, message, within) => Some(said),
             () = gone(&self.reconciler.platform, &id, incarnation) => None,
         }
     }
@@ -249,12 +264,16 @@ impl<C: Connect> Deliverer<C> {
     async fn send(
         &self,
         copy: &ReadyCopy,
-        letter: &Letter<'_>,
+        envelope: &Envelope,
+        message: &mut Message,
         incarnation: u64,
         by: Instant,
     ) -> Tried {
         let plane = &copy.plane;
-        let Some(said) = self.offer(plane, letter, incarnation, by).await else {
+        let message = &mut FromEdge(message);
+        let said = self.offer(plane, envelope, message, incarnation, by).await;
+        // It may be this very letter that ended the VM.
+        let Some(said) = said else {
             return failed("its VM went away");
         };
         match said {
@@ -271,6 +290,8 @@ impl<C: Connect> Deliverer<C> {
                 not_stored(at, format!("answered {code} at {at:?}"))
             }
             Delivery::Silent { at, why } => not_stored(at, format!("at {at:?}: {why}")),
+            Delivery::BrokenOff => failed("the message broke off"),
+            Delivery::Unsendable(why) => Tried::NotThisOne(unsendable(copy, why).to_string()),
         }
     }
 }
@@ -279,7 +300,10 @@ fn not_stored(at: Step, why: String) -> Tried {
     match at {
         // It only gets there once it has taken the mailbox.
         Step::Message | Step::Answer => Tried::NotThisOne(why),
-        _ => failed(why),
+        // It has heard nothing of the letter yet.
+        Step::Connect | Step::Hello => no_vm(why),
+        // A sender is a stranger's to choose, and must not speak for the VM.
+        Step::Sender | Step::Mailbox => failed(why),
     }
 }
 

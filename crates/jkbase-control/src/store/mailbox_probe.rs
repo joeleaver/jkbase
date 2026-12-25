@@ -3,7 +3,7 @@
 //! its mailboxes take no more at `RCPT`, so that the sender's server holds the mail and in the end
 //! tells the sender, which we never may.
 //!
-//! **Only the probe can shut a project**, and only by hearing nothing or "later". What becomes of a
+//! **Only the probe can shut a project**, and only by hearing nothing, "later" or a no to all mail. What becomes of a
 //! customer's letter can open it, never shut it: one bad message would speak for everybody.
 //!
 //! The hour is counted, not taken from two clocks: a server that was down for a day, or a clock that
@@ -34,9 +34,9 @@ pub struct Silent {
 pub enum Probed {
     /// The VM took it.
     Good,
-    /// It is up and refuses the probe: the internal mailbox's trouble, nobody else's.
+    /// It takes mail and refuses the probe's mailbox: that one's trouble, nobody else's.
     Refused,
-    /// No answer, or "later".
+    /// No answer, "later", or a no before it was told whom the letter is for.
     Silent,
 }
 

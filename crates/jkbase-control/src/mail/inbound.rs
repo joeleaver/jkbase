@@ -27,8 +27,8 @@ use tokio::sync::Semaphore;
 use super::deliver_body::{self, BODY_READ};
 use super::edge::MAX_EDGE_BODY;
 use super::mailbox_deliver::{self, MailboxHost};
-use super::mailbox_places::Places;
 use super::mailbox_inbound;
+use super::mailbox_places::Places;
 
 /// Deliveries the server runs at once (each may wake a VM and wait on its app).
 pub const DELIVER_CONCURRENCY: usize = 8;
@@ -402,7 +402,13 @@ fn classify(o: &AppOutcome) -> Classified {
 }
 
 pub(super) fn retry(why: &str) -> Response {
-    Json(DeliverResponse::Retry { reason: clip(why) }).into_response()
+    Json(DeliverResponse::retry(clip(why))).into_response()
+}
+
+/// For a mailbox's copy, when it was no fault of its own.
+pub(super) fn retry_soon(why: &str) -> Response {
+    let (reason, soon) = (clip(why), true);
+    Json(DeliverResponse::Retry { reason, soon }).into_response()
 }
 
 /// Record a final outcome and answer with it. A copy someone else settled first answers with
@@ -493,15 +499,15 @@ fn prepare(st: &InboundEdge, meta: &DeliverMeta) -> anyhow::Result<Option<Prepar
     // approval doesn't come back inside the retry window. Checked after the tenant's own config,
     // so mail it no longer wants still bounces at once.
     if !st.store.mail_approved(&row.project_id)? {
-        return Ok(Some(Prepared::Done(DeliverResponse::Retry {
-            reason: "mail is not approved for this project".into(),
-        })));
+        return Ok(Some(Prepared::Done(DeliverResponse::retry(
+            "mail is not approved for this project",
+        ))));
     }
     let Some(secret) = st.store.get_mail_inbound_secret(&row.project_id)? else {
         // Minted at deploy; until a deploy has put it in the app's env it can't verify anything.
-        return Ok(Some(Prepared::Done(DeliverResponse::Retry {
-            reason: "no signing secret yet (redeploy)".into(),
-        })));
+        return Ok(Some(Prepared::Done(DeliverResponse::retry(
+            "no signing secret yet (redeploy)",
+        ))));
     };
     Ok(Some(Prepared::Ready {
         route: cfg.route,

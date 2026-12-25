@@ -254,7 +254,7 @@ impl Reconciler {
         Self::with_clock(planes.platform.clone(), store, sessions, wake, unix_now)
     }
 
-    fn with_clock(
+    pub(super) fn with_clock(
         platform: Arc<Mutex<PlatformState>>,
         store: Store,
         sessions: Arc<MailSessions>,

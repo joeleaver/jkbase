@@ -72,9 +72,7 @@ impl InboundPolicy for Script {
                 return std::future::pending().await;
             };
             tokio::time::sleep(d).await;
-            return Ok(DeliverResponse::Retry {
-                reason: "app timed out".into(),
-            });
+            return Ok(DeliverResponse::retry("app timed out"));
         }
         if m.project_id == "boom" && !self.boomed.swap(true, Ordering::SeqCst) {
             panic!("a bug in the delivery path");

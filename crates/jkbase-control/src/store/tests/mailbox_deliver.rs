@@ -6,7 +6,7 @@ use super::mailbox_held::{accept, one, target, to};
 use super::mailboxes::{FREE, NOW, mbx};
 use super::*;
 use crate::mail::inbound::{AppOutcome, InboundEdge, InboundHost, inbound_router};
-use crate::mail::mailbox_deliver::{MailboxHost, OVER_AFTER, Times, Tried};
+use crate::mail::mailbox_deliver::{MailboxHost, Message, OVER_AFTER, Times, Tried};
 use crate::store::test_support::by;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{Request, StatusCode};
@@ -20,6 +20,8 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 use tower::ServiceExt;
 
+#[path = "mailbox_pieces.rs"]
+mod pieces;
 #[path = "mailbox_probe.rs"]
 mod probe;
 
@@ -65,13 +67,23 @@ impl Vms {
 
 #[async_trait::async_trait]
 impl MailboxHost for Vms {
-    async fn deliver(&self, copy: &ReadyCopy, message: &[u8], times: Times) -> Tried {
+    async fn deliver(&self, copy: &ReadyCopy, message: &mut Message, times: Times) -> Tried {
         assert!(times.send_by < times.over_by);
         let address = copy.mailbox.address.clone();
         let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
         self.most.fetch_max(now, Ordering::SeqCst);
-        let message = Bytes::copy_from_slice(message);
-        self.got.lock().unwrap().push((address.clone(), message));
+        let mut all = Vec::new();
+        loop {
+            match message.next().await {
+                Ok(Some(piece)) => all.extend_from_slice(&piece),
+                Ok(None) => break,
+                Err(_) => {
+                    self.now.fetch_sub(1, Ordering::SeqCst);
+                    return Tried::Held(HeldWhy::Refused, "of no matter".into());
+                }
+            }
+        }
+        self.got.lock().unwrap().push((address.clone(), all.into()));
         let hangs = self.hang.lock().unwrap().contains(&address);
         if hangs {
             tokio::select! {
@@ -195,8 +207,17 @@ fn state(s: &Store, t: &MailboxTarget, in_id: &str) -> MailboxCopyState {
 }
 
 fn is_later(r: &DeliverResponse, why: &str) {
-    let said = matches!(r, DeliverResponse::Retry { reason } if reason.contains(why));
+    let said = matches!(r, DeliverResponse::Retry { reason, .. } if reason.contains(why));
     assert!(said, "{r:?}, not {why}");
+}
+
+/// It has nothing to do with the letter.
+fn is_soon(r: &DeliverResponse, why: &str) {
+    is_later(r, why);
+    assert!(
+        matches!(r, DeliverResponse::Retry { soon: true, .. }),
+        "{r:?}"
+    );
 }
 
 fn takes(s: &Store) -> bool {
@@ -454,7 +475,7 @@ async fn an_early_answer_waits_until_the_edge_has_said_all() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_body_that_isnt_right_is_offered_to_nobody() {
+async fn a_body_that_isnt_right_is_nobodys_letter_and_no_try() {
     let (_d, s, jo) = one();
     let t = target(&s, &jo);
     accept(&s, "in_01", &to(&s, &jo, &[JO]));
