@@ -62,9 +62,9 @@ pub(super) async fn open(keeper: &Keeper, store: Store, data: &Path) -> Vec<u16>
     numbers
 }
 
-type Tls = StreamOwned<ClientConnection, TcpStream>;
+pub(super) type Tls = StreamOwned<ClientConnection, TcpStream>;
 
-fn dial(port: u16) -> TcpStream {
+pub(super) fn dial(port: u16) -> TcpStream {
     let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let wait = Some(Duration::from_secs(60));
     stream.set_read_timeout(wait).unwrap();
@@ -72,7 +72,7 @@ fn dial(port: u16) -> TcpStream {
     stream
 }
 
-fn tls(data: &Path, name: &str, stream: TcpStream) -> Tls {
+pub(super) fn tls(data: &Path, name: &str, stream: TcpStream) -> Tls {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut roots = RootCertStore::empty();
     let cert = std::fs::read(data.join(CERT)).unwrap();
