@@ -46,6 +46,8 @@ pub struct AppPassword {
     pub tag: String,
     pub name: String,
     pub state: AppPasswordState,
+    #[serde(default)]
+    pub created_unix: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,8 +67,13 @@ pub struct Mailbox {
     #[serde(default)]
     pub used_unix: Option<u64>,
     pub state: MailboxState,
+    /// Also the number of this deletion, which the VM's account is marked with: higher than that of
+    /// any before it, so a second or two late if they come that fast.
     #[serde(default)]
     pub deleted_unix: Option<u64>,
+    /// The last deletion it came back from, by its `deleted_unix`.
+    #[serde(default)]
+    pub undeleted: Option<u64>,
     /// It was suspended when it was deleted, and is again when it comes back.
     #[serde(default)]
     pub was_suspended: bool,
@@ -78,6 +85,16 @@ pub struct Mailbox {
     pub refused: bool,
     #[serde(default)]
     pub passwords: Vec<AppPassword>,
+    /// The revision that last took a way in from somebody, until the VM is known to have done so:
+    /// as long as it is set, nobody gets to the plane's VM ([`Store::mail_sign_in_shut`]).
+    #[serde(default)]
+    pub closing: Option<u64>,
+    /// The link that gives its owner an app password, until it is used, replaced or withdrawn.
+    #[serde(default)]
+    pub setup: Option<SetupLink>,
+    /// How many links there were, those withdrawn counted too: which one was the last.
+    #[serde(default)]
+    pub setups: u64,
     /// Counts the changes made here; `applied` is the last one the VM has.
     pub revision: u64,
     #[serde(default)]
@@ -96,6 +113,21 @@ impl Mailbox {
             .map(|t| t.saturating_add(Store::MAILBOX_KEPT_SECS))
     }
 
+    /// The number of the deletion that stands, or else of the last one undone; 0 without any.
+    pub fn deletion(&self) -> u64 {
+        self.deleted_unix.or(self.undeleted).unwrap_or(0)
+    }
+
+    /// Nothing the VM is told differs.
+    fn same_in_vm(&self, other: &Self) -> bool {
+        let told = |m: &Self| Self {
+            setup: None,
+            setups: 0,
+            ..m.clone()
+        };
+        told(self) == told(other)
+    }
+
     pub(super) fn has(&self, address: &str) -> bool {
         self.address == address || self.aliases.iter().any(|a| a == address)
     }
@@ -109,6 +141,15 @@ pub struct MailboxChange {
     /// Taken off first, then `add_aliases` are put on.
     pub remove_aliases: Vec<String>,
     pub add_aliases: Vec<String>,
+}
+
+/// What the VM says of one mailbox, for [`Store::note_mailbox_use`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxUse {
+    pub mailbox_id: String,
+    pub used_bytes: u64,
+    /// Held in the VM's own queue.
+    pub queued_bytes: u64,
 }
 
 /// Outcome of [`Store::purge_mailbox`].
@@ -130,6 +171,18 @@ fn describe(old: Option<&Mailbox>, new: &Mailbox) -> String {
         out.push(format!("{:?}", new.state).to_lowercase());
     }
     let had = old.map_or(&[][..], |o| &o.aliases);
+    if old.is_some_and(|o| new.setup.is_some() && o.setups != new.setups) {
+        out.push("setup link".into());
+    }
+    if old.is_some_and(|o| o.setup.is_some()) && new.setup.is_none() {
+        out.push("setup link withdrawn".into());
+    }
+    out.extend(new.passwords.iter().filter_map(|p| {
+        let had = old.and_then(|o| o.passwords.iter().find(|h| h.tag == p.tag));
+        let state = format!("{:?}", p.state).to_lowercase();
+        (had.map(|h| h.state) != Some(p.state))
+            .then(|| format!("password {} ({}) {state}", p.tag, p.name))
+    }));
     out.extend(
         new.aliases
             .iter()
@@ -157,7 +210,7 @@ impl Store {
     pub const MAILBOX_KEPT_SECS: u64 = 30 * 24 * 3600;
 
     /// Every row of a plane. `Err` if one can't be read: the rules can't be kept without it.
-    fn mailbox_rows(
+    pub(super) fn mailbox_rows(
         t: &impl ReadableTable<&'static str, &'static [u8]>,
         mbx_id: &str,
     ) -> Result<Vec<Mailbox>> {
@@ -168,7 +221,7 @@ impl Store {
     }
 
     /// Every write of a row.
-    fn put_mailbox(
+    pub(super) fn put_mailbox(
         t: &mut redb::Table<&'static str, &'static [u8]>,
         mbx_id: &str,
         m: &Mailbox,
@@ -217,7 +270,7 @@ impl Store {
     /// Run `rule` on the project's mailboxes and write what it changed: each changed row under a
     /// new revision, and one line in the log. Everything is read and decided in one transaction,
     /// but for `storage`, a walk over files: it is as old as the caller's measuring.
-    fn edit_mailboxes(
+    pub(super) fn edit_mailboxes(
         &self,
         project_id: &str,
         by: By,
@@ -231,8 +284,8 @@ impl Store {
         if !Self::project_owned_in(&txn, project_id, tenant_id)? {
             return Ok(Err(MailboxRefusal::ProjectGone));
         }
-        // Deleting is the one thing a project without approval can still do.
-        if what != "delete"
+        // Taking away is the one thing a project without approval can still do.
+        if !["delete", "revoke password", "cancel setup link"].contains(&what)
             && !Self::mail_approved_in(
                 &txn.open_table(MAIL_APPROVALS)?,
                 &txn.open_table(PROJECTS)?,
@@ -273,7 +326,15 @@ impl Store {
             let mut others = String::new();
             for j in changed {
                 let m = &mut book.rows[j];
-                m.revision += 1;
+                if m.state != MailboxState::Active {
+                    m.withdraw_setup();
+                }
+                if before.get(j).is_none_or(|old| !m.same_in_vm(old)) {
+                    m.revision += 1;
+                }
+                if before.get(j).is_some_and(|old| m.takes_a_way_in(old)) {
+                    m.closing = Some(m.revision);
+                }
                 Self::put_mailbox(&mut t, &plane.mbx_id, m)?;
                 if j != i {
                     others += &format!("; {}: {}", m.address, describe(before.get(j), m));
@@ -285,8 +346,9 @@ impl Store {
             let mut e = entry(now, who, what);
             e.address = book.rows[i].address.clone();
             e.detail = describe(before.get(i), &book.rows[i]) + &others;
-            // Addresses are ASCII, so any place is a boundary.
-            e.detail.truncate(4096);
+            // A password's name need not be ASCII.
+            let end = (0..=4096).rev().find(|i| e.detail.is_char_boundary(*i));
+            e.detail.truncate(end.unwrap_or(0));
             Self::log_mailbox_change_in(&txn, &plane.mbx_id, e)?;
             txn.commit()?;
         }
@@ -371,7 +433,7 @@ impl Store {
     }
 
     /// The row of `mailbox_id`, by the ids alone: what the VM's side knows.
-    fn mailbox_by_id_in(
+    pub(super) fn mailbox_by_id_in(
         t: &impl ReadableTable<&'static str, &'static [u8]>,
         mbx_id: &str,
         mailbox_id: &str,
@@ -381,7 +443,8 @@ impl Store {
     }
 
     /// The VM has `revision` of this mailbox, as `vm_account_id`. `false` if there is no such
-    /// mailbox or revision; an older one than was already applied changes nothing.
+    /// mailbox or revision; an older one than was already applied changes nothing. One the VM had
+    /// refused takes mail again, unless a copy is still being tried: that then tells.
     pub fn mailbox_applied(
         &self,
         mbx_id: &str,
@@ -393,7 +456,12 @@ impl Store {
         let sound = (1..=64).contains(&vm_account_id.len())
             && vm_account_id.bytes().all(|b| b.is_ascii_graphic());
         anyhow::ensure!(sound, "not an account id");
+        let target = jkbase_common::mail_inbound::MailboxTarget {
+            mbx_id: mbx_id.into(),
+            mailbox_id: mailbox_id.into(),
+        };
         let txn = self.db.begin_write()?;
+        let refusing = Self::refused_copy_in(&txn, &target)?;
         {
             let mut t = txn.open_table(MAILBOXES)?;
             let Some(mut m) = Self::mailbox_by_id_in(&t, mbx_id, mailbox_id)? else {
@@ -407,10 +475,36 @@ impl Store {
             }
             m.applied = revision;
             m.vm_account_id = Some(vm_account_id.into());
+            m.refused &= refusing;
             Self::put_mailbox(&mut t, mbx_id, &m)?;
         }
         txn.commit()?;
         Ok(true)
+    }
+
+    /// What the plane's VM reports as in use. The guest's word, so it is cut to what an honest one
+    /// could come near, and is no change of the mailbox: nothing becomes pending by it. One that
+    /// isn't this plane's, or is a newer version's, is passed over.
+    pub fn note_mailbox_use(&self, mbx_id: &str, uses: &[MailboxUse], now: u64) -> Result<()> {
+        const MOST: u64 = 2 * Store::MAX_MAILBOX_QUOTA;
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(MAILBOXES)?;
+            for mut m in Self::mailbox_rows(&t, mbx_id)? {
+                let Some(said) = uses.iter().find(|u| u.mailbox_id == m.id) else {
+                    continue;
+                };
+                if !m.known() {
+                    continue;
+                }
+                m.used_bytes = said.used_bytes.min(MOST);
+                m.queued_bytes = said.queued_bytes.min(MOST);
+                m.used_unix = Some(now);
+                Self::put_mailbox(&mut t, mbx_id, &m)?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     /// Forget a deleted mailbox whose time is up, and free its addresses. Call it once the VM has
@@ -430,9 +524,11 @@ impl Store {
         };
         let purged = Purged {
             at_unix: now,
+            deletion: m.deleted_unix,
             ..Default::default()
         };
         Self::note_purged_in(&txn, &format!("{mbx_id}|{mailbox_id}"), &purged)?;
+        Self::drop_copies_in(&txn, mbx_id, Some(mailbox_id))?;
         let mut e = entry(now, "system", "purge");
         e.address = m.address;
         Self::log_mailbox_change_in(&txn, mbx_id, e)?;

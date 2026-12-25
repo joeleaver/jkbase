@@ -18,7 +18,7 @@ const FREE: StorageInUse = StorageInUse {
 const ROOM: u64 = 2 * MAIL_VM_SHARE_MIB as u64;
 
 /// `state`, with a verified mail domain each and mailboxes on or off.
-fn ready(tag: &str, on: bool) -> Arc<AppState> {
+pub(super) fn ready(tag: &str, on: bool) -> Arc<AppState> {
     let mut st = Arc::into_inner(state(tag)).unwrap();
     st.mailboxes = on;
     st.mail_vm_budget_mib = ROOM;
@@ -29,7 +29,7 @@ fn ready(tag: &str, on: bool) -> Arc<AppState> {
 }
 
 /// A tenant's request, by the routes as they are served.
-async fn call(
+pub(super) async fn call(
     st: &Arc<AppState>,
     who: &str,
     method: &str,

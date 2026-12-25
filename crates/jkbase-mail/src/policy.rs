@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::StatusCode;
+use hyper::body::Body;
 use hyper_util::rt::TokioIo;
 #[cfg(doc)]
 use jkbase_common::mail_attest::{ATTEST_GATEWAY, ATTEST_TICKET};
@@ -23,6 +24,7 @@ use jkbase_common::mail_attest::{AttestResponse, attest_socket_path};
 use jkbase_common::mail_edge::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::task::JoinSet;
 
 /// Whole-request deadline (connect, send, read). The server answers from one store transaction; a
 /// call that takes longer than this is a stuck server, and the caller retries.
@@ -134,17 +136,31 @@ impl UdsPolicyClient {
         path: &str,
         body: Vec<u8>,
     ) -> Result<(StatusCode, Bytes), PolicyError> {
+        self.post_body(path, Full::new(Bytes::from(body))).await
+    }
+
+    /// As [`Self::post`], with a body that may be read as it is sent: only as fast as the server
+    /// takes it, and all within the one time limit.
+    pub(crate) async fn post_body<B>(
+        &self,
+        path: &str,
+        body: B,
+    ) -> Result<(StatusCode, Bytes), PolicyError>
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         match tokio::time::timeout(self.timeout, self.post_inner(path, body)).await {
             Ok(r) => r,
             Err(_) => Err(PolicyError::Retryable("timed out".into())),
         }
     }
 
-    async fn post_inner(
-        &self,
-        path: &str,
-        body: Vec<u8>,
-    ) -> Result<(StatusCode, Bytes), PolicyError> {
+    async fn post_inner<B>(&self, path: &str, body: B) -> Result<(StatusCode, Bytes), PolicyError>
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         let io_err =
             |what: &str, e: &dyn std::fmt::Display| PolicyError::Retryable(format!("{what}: {e}"));
         let stream = tokio::net::UnixStream::connect(&self.path)
@@ -153,12 +169,13 @@ impl UdsPolicyClient {
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|e| io_err("handshake", &e))?;
-        // The connection task ends with the response (or with this future, on timeout).
-        let conn = tokio::spawn(conn);
+        // The connection ends with the response, or with this future, on timeout.
+        let mut task = JoinSet::new();
+        task.spawn(conn);
         let req = hyper::Request::post(path)
             .header(hyper::header::HOST, "jkbase-server")
             .header(hyper::header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(body)))
+            .body(body)
             .map_err(|e| io_err("request", &e))?;
         let res = sender.send_request(req).await;
         let out = async {
@@ -172,7 +189,7 @@ impl UdsPolicyClient {
             Ok((status, body))
         }
         .await;
-        conn.abort();
+        drop(task);
         out
     }
 

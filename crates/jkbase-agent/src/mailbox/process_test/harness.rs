@@ -34,7 +34,7 @@ const WAIT: Duration = Duration::from_secs(20);
 
 pub struct Mail {
     dir: tempfile::TempDir,
-    pub paths: Paths,
+    pub(super) paths: Paths,
     pub facts: MailboxFacts,
     child: Option<Child>,
     /// How often the program was started.
@@ -122,10 +122,17 @@ const KINDS: &[&str] = &[
 ];
 
 impl Drop for Mail {
-    /// A failed test says what the program said.
+    /// A failed test says what the program said. And the program is gone before its folder is, or
+    /// it would write into what is being deleted.
     fn drop(&mut self) {
         if std::thread::panicking() {
             println!("--- the program's log\n{}", self.log());
+        }
+        let Some(child) = &mut self.child else { return };
+        let _ = child.start_kill();
+        let until = std::time::Instant::now() + WAIT;
+        while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -194,7 +201,7 @@ impl Mail {
 
     /// Everything the program has printed.
     pub fn log(&self) -> String {
-        std::fs::read_to_string(self.dir.path().join("log")).unwrap()
+        std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
     }
 
     pub async fn serve(&mut self) {
@@ -306,6 +313,28 @@ impl Mail {
             .manage("x:Account/set", json!({"create": {"a": account}}))
             .await;
         let account_id = made["created"]["a"]["id"].as_str().unwrap().to_string();
+        Mailbox {
+            address: format!("{name}@{domain}"),
+            password: self.app_password(&account_id).await,
+            account_id,
+        }
+    }
+
+    /// Waits until `user` has a letter with this text in it.
+    pub async fn brings(&self, user: &Mailbox, text: &str) {
+        let mut has = Vec::new();
+        for _ in 0..120 {
+            has = letters(user).await;
+            if has.iter().any(|l| l.contains(text)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        panic!("no {text:?}: {has:?}");
+    }
+
+    /// An app password for an account, made as the host's API will.
+    pub async fn app_password(&self, account_id: &str) -> String {
         let permissions: serde_json::Map<String, Value> = APP_PASSWORD_PERMISSIONS
             .iter()
             .map(|p| (p.to_string(), true.into()))
@@ -320,12 +349,35 @@ impl Mail {
                 json!({"accountId": account_id, "create": {"p": password}}),
             )
             .await;
-        Mailbox {
-            address: format!("{name}@{domain}"),
-            account_id,
-            password: made["created"]["p"]["secret"].as_str().unwrap().into(),
-        }
+        made["created"]["p"]["secret"].as_str().unwrap().into()
     }
+}
+
+/// All letters of `user`, each as the program tells it. The spam rules are loaded in the
+/// background, so in which of the two folders one is depends on when it came.
+pub async fn letters(user: &Mailbox) -> Vec<String> {
+    let mut out = letters_in(user, INBOX).await;
+    out.extend(letters_in(user, JUNK).await);
+    out
+}
+
+pub const INBOX: &str = "INBOX";
+pub const JUNK: &str = "\"Junk Mail\"";
+
+/// The letters in one folder.
+pub async fn letters_in(user: &Mailbox, folder: &str) -> Vec<String> {
+    let mut c = Line::imap_as(user).await;
+    let said = c.imap(&format!("SELECT {folder}")).await;
+    assert!(said.contains("a1 OK"), "{said}");
+    let mut out = Vec::new();
+    for n in 1.. {
+        let said = c.imap(&format!("FETCH {n} BODY[]")).await;
+        if !said.contains("BODY[]") {
+            break;
+        }
+        out.push(said);
+    }
+    out
 }
 
 /// A connection from an address on the bridge, and nothing said yet.
@@ -372,8 +424,30 @@ pub async fn http(
     headers: &[(&str, &str)],
     body: &str,
 ) -> Answer {
+    let stream = dial(who, HTTP_PORT).await.unwrap();
+    http_on(
+        stream,
+        "dav.example.test",
+        login,
+        method,
+        path,
+        headers,
+        body,
+    )
+    .await
+}
+
+/// One request over a connection there is, as whoever it is for.
+pub async fn http_on(
+    stream: TcpStream,
+    host: &str,
+    login: Option<(&str, &str)>,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Answer {
     let exchange = async {
-        let stream = dial(who, HTTP_PORT).await.unwrap();
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .unwrap();
@@ -381,7 +455,7 @@ pub async fn http(
         let mut req = Request::builder()
             .method(method)
             .uri(path)
-            .header("host", "dav.example.test");
+            .header("host", host);
         if let Some((user, password)) = login {
             let basic = base64::engine::general_purpose::STANDARD;
             let basic = basic.encode(format!("{user}:{password}"));
@@ -503,6 +577,16 @@ impl Line {
         }
     }
 
+    /// A submission connection signed in as `user`.
+    pub async fn submission_as(user: &Mailbox) -> Self {
+        let mut c = Self::open(CLIENT, SUBMISSION_PORT).await;
+        c.smtp_answer().await;
+        c.smtp("EHLO laptop").await;
+        let said = c.smtp(&format!("AUTH PLAIN {}", plain(user))).await;
+        assert!(said.starts_with("235"), "{said}");
+        c
+    }
+
     /// An IMAP connection signed in as `user`.
     pub async fn imap_as(user: &Mailbox) -> Self {
         let mut c = Self::open(CLIENT, IMAP_PORT).await;
@@ -512,4 +596,10 @@ impl Line {
         assert!(said.contains("a1 OK"), "{said}");
         c
     }
+}
+
+/// What `AUTH PLAIN` sends for a mailbox.
+pub fn plain(user: &Mailbox) -> String {
+    let text = format!("\0{}\0{}", user.address, user.password);
+    base64::engine::general_purpose::STANDARD.encode(text)
 }

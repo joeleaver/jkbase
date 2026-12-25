@@ -133,6 +133,7 @@ fn base_config(proxy_port: u16) -> ProxyConfig {
         db_preauth_per_ip_max: 32,
         db_max_per_project: 64,
         static_edge: None,
+        mail_dav: None,
     }
 }
 

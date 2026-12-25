@@ -2955,6 +2955,7 @@ name = "jkbase-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
  "bytes",
  "flate2",
@@ -2965,6 +2966,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jkbase-common",
+ "jkbase-mail-admin",
+ "jkbase-proxy",
  "jkbase-routing",
  "jkbase-wsproxy",
  "libc",
@@ -2976,6 +2979,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls 0.26.4",
+ "tokio-util",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -3184,6 +3188,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "jkbase-mail-admin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jkbase-common",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "jkbase-objectstore"
 version = "0.1.0"
 dependencies = [
@@ -3360,6 +3379,7 @@ dependencies = [
  "jkbase-common",
  "jkbase-control",
  "jkbase-mail",
+ "jkbase-mail-admin",
  "jkbase-objectstore",
  "jkbase-orch",
  "jkbase-pace",

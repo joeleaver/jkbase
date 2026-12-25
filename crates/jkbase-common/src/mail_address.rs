@@ -7,6 +7,7 @@
 //! having done so.
 
 use crate::config::is_local_char;
+use crate::mail_inbound::valid_envelope_from;
 
 /// RFC 5321 §4.5.3.1.1.
 const MAX_LOCAL: usize = 64;
@@ -49,6 +50,38 @@ pub fn canonical_domain(domain: &str) -> Option<String> {
     // Strict UTS #46 also refuses an empty label, a trailing root dot and an over-long name.
     let d = idna::domain_to_ascii_strict(domain).ok()?;
     d.contains('.').then_some(d)
+}
+
+/// An envelope address as it is written in an SMTP command or a header, from the form our SMTP
+/// parser keeps, which is without the quotes of its local part: `some one@example.com` gets them
+/// back, as every server refuses it so. `None` if no server would take it: the parser also lets
+/// through `a@` and, by quotes in the domain, `a@b c`.
+///
+/// Not an identity ([`canonical_address`] is). A single label and `_` are allowed in the domain,
+/// as senders in use have them. The result ends neither a command nor a header.
+pub fn envelope_address(kept: &str) -> Option<String> {
+    if !valid_envelope_from(kept) {
+        return None;
+    }
+    let (local, domain) = kept.rsplit_once('@')?;
+    let in_label = |c: char| c.is_ascii_alphanumeric() || !c.is_ascii() || c == '-' || c == '_';
+    if local.is_empty()
+        || !domain
+            .split('.')
+            .all(|label| !label.is_empty() && label.chars().all(in_label))
+    {
+        return None;
+    }
+    let plain =
+        |c: char| c.is_ascii_alphanumeric() || !c.is_ascii() || "!#$%&'*+-/=?^_`{|}~".contains(c);
+    if local
+        .split('.')
+        .all(|atom| !atom.is_empty() && atom.chars().all(plain))
+    {
+        return Some(kept.to_string());
+    }
+    let local = local.replace('\\', "\\\\").replace('"', "\\\"");
+    Some(format!("\"{local}\"@{domain}"))
 }
 
 /// A quoted-string's content (between the quotes): quoted-pairs unescaped. `None` on a bare `"`

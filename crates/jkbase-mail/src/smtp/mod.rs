@@ -163,6 +163,8 @@ pub struct Envelope<R> {
     /// `""` for the null reverse-path.
     pub from: String,
     pub smtputf8: bool,
+    /// The `SIZE` the client declared (RFC 1870); 0 if it didn't. Its claim.
+    pub size: u64,
     pub recipients: Vec<(String, R)>,
     /// Where this transaction's DATA bytes are charged, when [`Handler::transaction`] named a
     /// ticket (else the session's accept-time one). It lives exactly as long as the transaction:

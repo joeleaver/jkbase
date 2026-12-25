@@ -28,6 +28,8 @@
 //! `onbox-ns.sh` keeps it away from the machine's own rules, links and `/var/jkbase`. Its cgroup is
 //! directly under the root all the same, so it can't sit inside a slice.
 //!
+//! `access.rs` has a second, shorter one: app passwords revoked, with the host's reconciler.
+//!
 //! Not covered: a message a client submits, a client on another machine, space that comes back by
 //! Stalwart's own hourly cleanup, a power cut, a Firecracker upgrade.
 
@@ -44,6 +46,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
+mod access;
 mod client;
 mod escaped;
 mod ports;
@@ -108,6 +111,7 @@ async fn server() {
     super::adopt::adopt_or_reap(&plat, &keeper.routing, &keeper.domains).await;
     tokio::spawn(super::fence_loop::run(plat.clone()));
     tokio::spawn(super::keeper::run(keeper.clone()));
+    let mut accounts = access::Accounts::new(&keeper, store.clone());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
@@ -179,7 +183,7 @@ async fn server() {
                 store.delete_mailbox_plane("shop", 9).unwrap();
                 Value::Null
             }
-            other => panic!("{other:?}"),
+            other => accounts.does(other).await,
         };
         println!("\n@@{answer}");
     }

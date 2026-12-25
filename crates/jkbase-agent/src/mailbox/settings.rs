@@ -10,6 +10,7 @@
 //!
 //! In any string, `${hostname}`, `${source_url}`, `${layer}`, `${data}` and `${internal_domain}`
 //! are filled in, and `${id:<kind>:<key>}` is the id of an object an earlier step named.
+//! `$${` stands for `${` itself, which Sieve scripts use too.
 
 use super::Paths;
 use super::jmap::Client;
@@ -199,6 +200,11 @@ impl Fill<'_> {
     }
 
     fn text(&self, text: &str) -> Result<String> {
+        let parts = text.split("$${").map(|part| self.names(part));
+        Ok(parts.collect::<Result<Vec<_>>>()?.join("${"))
+    }
+
+    fn names(&self, text: &str) -> Result<String> {
         if !text.contains("${") {
             return Ok(text.to_string());
         }
@@ -262,6 +268,9 @@ mod tests {
             fill.value(&value).unwrap(),
             json!({"id7": true, "l": ["/data/blobs", 3], "p": "$1 {x}"})
         );
+        let script = "$${envelope.from} at ${hostname}, $${1}";
+        let filled = format!("${{envelope.from}} at {}, ${{1}}", facts.hostname);
+        assert_eq!(fill.text(script).unwrap(), filled);
         for bad in ["${nothing}", "${id:x:Role:other}", "${id:x:Role", "${id:}"] {
             assert!(fill.text(bad).is_err(), "{bad}");
         }
@@ -330,6 +339,64 @@ mod tests {
             assert!(!p.ends_with("Acl") && !p.contains("AclSet"), "{p}");
         }
         assert!(!APP_PASSWORD_PERMISSIONS.contains(&"impersonate"));
+    }
+
+    /// No score loses a letter, and the edge's `fail` outweighs all that speaks for one.
+    #[test]
+    fn the_filter_loses_no_letter_and_files_what_the_edge_says_failed() {
+        let s = shipped();
+        let set = |kind: &str| {
+            let mut steps = s.steps.iter();
+            let found = steps.find_map(|s| match s {
+                Step::Set { set, value, .. } if set == kind => Some(value),
+                _ => None,
+            });
+            found.unwrap_or_else(|| panic!("no step for {kind}"))
+        };
+        let spam = set("x:SpamSettings");
+        assert_eq!(
+            (&spam["scoreDiscard"], &spam["scoreReject"]),
+            (&json!(0), &json!(0))
+        );
+        assert_eq!(spam["enable"], true);
+
+        let [rule] = objects(&s, "x:SpamRule") else {
+            panic!("one rule")
+        };
+        let [tag, always @ ..] = objects(&s, "x:SpamTag") else {
+            panic!("a tag")
+        };
+        assert!(!always.is_empty() && always.iter().all(|t| t["score"] == 0));
+        let when = &rule["condition"]["match"]["0"];
+        assert_eq!(
+            when["if"],
+            "name_lower == 'x-jkbase-auth' && value_lower == 'fail'"
+        );
+        assert_eq!(when["then"], format!("'{}'", tag["tag"].as_str().unwrap()));
+        assert_eq!(rule["condition"]["else"], "false");
+        assert_eq!(
+            (&rule["enable"], &tag["@type"]),
+            (&json!(true), &json!("Score"))
+        );
+        // The layer's rules give at most 8 for a letter each, a few of them at once.
+        assert!(tag["score"].as_f64().unwrap() >= 500.0);
+
+        // Both scripts there are run, each on its own port.
+        let when = &set("x:MtaStageData")["script"]["match"];
+        for (i, port, name) in [
+            ("0", "submission", "own-address"),
+            ("1", "lmtp", "unproven-sender"),
+        ] {
+            assert_eq!(when[i]["if"], format!("listener == '{port}'"));
+            assert_eq!(when[i]["then"], format!("'{name}'"));
+            let mut scripts = objects(&s, "x:SieveSystemScript").iter();
+            assert!(scripts.any(|s| s["name"] == name && s["isActive"] == true));
+        }
+    }
+
+    #[test]
+    fn the_probes_address_is_that_of_its_account() {
+        assert_eq!(PROBE_ADDRESS, format!("{PROBE_ACCOUNT}@{INTERNAL_DOMAIN}"));
     }
 
     /// Kinds that Stalwart fills with its defaults when it finds none.

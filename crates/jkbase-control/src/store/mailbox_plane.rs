@@ -61,6 +61,9 @@ pub struct MailboxPlane {
     /// The VM has been down so long that new mail waits at its sender (§5.4).
     #[serde(default)]
     pub shut: bool,
+    /// The host's probes hear nothing of it ([`super::mailbox_probe`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent: Option<Silent>,
     pub max_mailboxes: usize,
     pub created_unix: u64,
 }
@@ -97,6 +100,9 @@ pub struct MailboxChangeEntry {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct Purged {
     pub(super) at_unix: u64,
+    /// A mailbox's only: the deletion that was over.
+    #[serde(default)]
+    pub(super) deletion: Option<u64>,
     /// A plane's only: whose VM it was, whether something of it may still be on the host, and the
     /// memory it holds until that is known ([`super::mailbox_vm`]).
     #[serde(default)]
@@ -164,6 +170,24 @@ impl Store {
     /// mail program's TLS name leads to. Asked with any label a stranger sends, so one that can't
     /// be an id reads nothing.
     pub fn mailbox_plane_named(&self, mbx_id: &str) -> Result<Option<MailboxPlane>> {
+        Self::plane_named_in(&self.db.begin_read()?, mbx_id)
+    }
+
+    pub(super) fn plane_named_in(txn: &impl ReadTxn, mbx_id: &str) -> Result<Option<MailboxPlane>> {
+        let Some(plane) = Self::plane_by_id_in(txn, mbx_id)? else {
+            return Ok(None);
+        };
+        let approved = Self::mail_approved_in(
+            &txn.read_table(MAIL_APPROVALS)?,
+            &txn.read_table(PROJECTS)?,
+            &plane.project_id,
+            &plane.tenant_id,
+        )?;
+        Ok(approved.then_some(plane))
+    }
+
+    /// The plane named `mbx_id` while it is its project's, approved or not.
+    pub(super) fn plane_by_id_in(txn: &impl ReadTxn, mbx_id: &str) -> Result<Option<MailboxPlane>> {
         #[derive(Deserialize)]
         struct Named {
             mbx_id: String,
@@ -171,25 +195,23 @@ impl Store {
         if !auth::is_mailbox_id("mbx", mbx_id) {
             return Ok(None);
         }
-        let txn = self.db.begin_read()?;
-        for e in txn.open_table(MAILBOX_PLANE)?.iter()? {
-            let (project, row) = e?;
-            // One that can't be read is somebody else's trouble.
-            if !decode::<Named>(row.value()).is_ok_and(|n| n.mbx_id == mbx_id) {
-                continue;
+        // Closed again before it is read as its project's: a write transaction opens a table once.
+        let project = {
+            let mut found = None;
+            for e in txn.read_table(MAILBOX_PLANE)?.iter()? {
+                let (project, row) = e?;
+                // One that can't be read is somebody else's trouble.
+                if decode::<Named>(row.value()).is_ok_and(|n| n.mbx_id == mbx_id) {
+                    found = Some(project.value().to_string());
+                    break;
+                }
             }
-            let Some(plane) = Self::plane_bound_in(&txn, project.value())? else {
-                return Ok(None);
-            };
-            let approved = Self::mail_approved_in(
-                &txn.open_table(MAIL_APPROVALS)?,
-                &txn.open_table(PROJECTS)?,
-                &plane.project_id,
-                &plane.tenant_id,
-            )?;
-            return Ok(approved.then_some(plane));
-        }
-        Ok(None)
+            found
+        };
+        let Some(project) = project else {
+            return Ok(None);
+        };
+        Self::plane_bound_in(txn, &project)
     }
 
     /// Give `project_id` mailboxes, or start them again after they were off, revoked or failed.
@@ -246,6 +268,7 @@ impl Store {
                     settings_version: 0,
                     reserved_mem_mib: 0,
                     shut: false,
+                    silent: None,
                     max_mailboxes: Self::DEFAULT_MAX_MAILBOXES,
                     created_unix: now,
                 }
@@ -296,7 +319,8 @@ impl Store {
         Ok(Some(plane))
     }
 
-    /// Project teardown: the plane, its mailboxes and its log. That it is gone is recorded.
+    /// Project teardown: the plane, its mailboxes, the record of their mail, and its log. That it is
+    /// gone is recorded.
     pub fn delete_mailbox_plane(&self, project_id: &str, now: u64) -> Result<bool> {
         let txn = self.db.begin_write()?;
         let had = Self::drop_plane_in(&txn, project_id, now)?;
@@ -323,6 +347,7 @@ impl Store {
             txn.open_table(table)?
                 .retain_in(lo.as_str()..hi.as_str(), |_, _| false)?;
         }
+        Self::drop_copies_in(txn, &plane.mbx_id, None)?;
         // Its VM may run on for a while, on its disk and in its memory.
         let reserved_mem_mib = if vm.vm_recorded {
             vm.reserved_mem_mib
@@ -332,6 +357,7 @@ impl Store {
         let purged = Purged {
             at_unix: now,
             project_id: Some(project_id.into()),
+            deletion: None,
             vm_recorded: vm.vm_recorded,
             reserved_mem_mib,
         };
@@ -361,8 +387,24 @@ impl Store {
     /// Was this mailbox, or its whole plane, purged? What lets the edge drop a copy for it; no row
     /// and no such record means something is wrong, and the copy is kept (§5.4).
     pub fn mailbox_purged(&self, mbx_id: &str, mailbox_id: &str) -> Result<bool> {
-        let t = self.db.begin_read()?.open_table(MAILBOX_PURGED)?;
+        Self::mailbox_purged_in(&self.db.begin_read()?, mbx_id, mailbox_id)
+    }
+
+    pub(super) fn mailbox_purged_in(
+        txn: &impl ReadTxn,
+        mbx_id: &str,
+        mailbox_id: &str,
+    ) -> Result<bool> {
+        let t = txn.read_table(MAILBOX_PURGED)?;
         Ok(t.get(mbx_id)?.is_some() || t.get(format!("{mbx_id}|{mailbox_id}").as_str())?.is_some())
+    }
+
+    /// The deletion this mailbox was purged for, if it was.
+    pub fn purged_deletion(&self, mbx_id: &str, mailbox_id: &str) -> Result<Option<u64>> {
+        let t = self.db.begin_read()?.open_table(MAILBOX_PURGED)?;
+        let record = t.get(format!("{mbx_id}|{mailbox_id}").as_str())?;
+        let record = record.map(|r| decode::<Purged>(r.value())).transpose()?;
+        Ok(record.and_then(|p| p.deletion))
     }
 
     pub(super) fn log_mailbox_change_in(

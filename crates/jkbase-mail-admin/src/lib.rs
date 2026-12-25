@@ -1,0 +1,30 @@
+//! What the host asks of a project's mail server (docs/managed-mailboxes-design.md §8.2), and how
+//! it brings that server in line with the host's own tables (§8.1); and how a letter gets into a
+//! mailbox (§5.1).
+//!
+//! **The guest is hostile.** Every answer is bounded in size and time and parsed into fixed types;
+//! an id it gave is checked before it goes into a request; nothing it says is quoted, for it knows
+//! the secret and could say it back (P0-MBX-7). What it says decides about its own project alone.
+//!
+//! No infrastructure here: the caller opens the connections ([`Dial`]) and vouches for where they
+//! lead. So the test against the real program runs the very code the server does.
+
+mod client;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake;
+mod in_use;
+mod lmtp;
+mod mark;
+mod ops;
+mod passwords;
+mod probe;
+mod reconcile;
+#[cfg(test)]
+mod tests;
+
+pub use client::{Client, Dial, Error};
+pub use in_use::{InUse, in_use};
+pub use lmtp::{Delivery, HDR_SENT_TO, Letter, Step, Unsendable, deliver};
+pub use passwords::{NewPassword, add_password, remove_password};
+pub use probe::{clear_probe, remake_probe};
+pub use reconcile::{Access, Report, Usage, Wanted, reconcile, vm_quota};

@@ -56,6 +56,7 @@ pub(super) fn report(in_id: &str, p: &str, rcpts: &[&str]) -> AcceptedReport {
             .map(|r| AcceptedRecipient {
                 project_id: p.into(),
                 recipient: r.to_string(),
+                mailbox: None,
             })
             .collect(),
         received_unix: NOW,

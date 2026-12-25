@@ -51,14 +51,16 @@ fn assert_same(before: &BTreeMap<String, Value>, after: &BTreeMap<String, Value>
     assert!(changed.is_empty(), "changed:\n{changed}");
 }
 
+/// The spam rules there are: the layer's, and our own one.
+pub const RULES: usize = 66 + 1;
+
 /// Stalwart fills a kind it finds empty with its defaults at each normal start: open listeners,
 /// roles, routes to anywhere. After normal starts all settings are still ours.
 pub async fn no_default_is_back(mail: &mut Mail, fresh: &BTreeMap<String, Value>) {
-    let rules = 66;
-    mail.wait_for_rules(rules).await;
+    mail.wait_for_rules(RULES).await;
     let mut now = mail.dump().await;
     let loaded = now.remove("x:SpamRule").unwrap();
-    assert_eq!(loaded.as_array().unwrap().len(), rules);
+    assert_eq!(loaded.as_array().unwrap().len(), RULES);
     let mut fresh = fresh.clone();
     fresh.remove("x:SpamRule");
     // It makes itself a key for links to its public pages, so this one is stored now. The pages

@@ -425,7 +425,7 @@ impl Keeper {
 }
 
 /// As a wake sees it: over the cap, none starts.
-fn blocked(store: &Store, project: &str) -> bool {
+pub(super) fn blocked(store: &Store, project: &str) -> bool {
     matches!(store.get_quota_status(project), Ok(Some(s)) if s.bandwidth_blocked)
 }
 

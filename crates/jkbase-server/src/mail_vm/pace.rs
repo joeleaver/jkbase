@@ -34,7 +34,7 @@ pub(super) struct Pace {
     silent: HashMap<String, u32>,
 }
 
-fn doubled(first: Duration, most: Duration, failures: u32) -> Duration {
+pub(super) fn doubled(first: Duration, most: Duration, failures: u32) -> Duration {
     first
         .saturating_mul(1 << failures.saturating_sub(1).min(16))
         .min(most)

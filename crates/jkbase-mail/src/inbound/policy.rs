@@ -11,6 +11,7 @@ use jkbase_common::mail_inbound::*;
 
 use jkbase_common::mail_marketing::UnsubResponse;
 
+use super::mailbox::upload::Spooled;
 use crate::marketing::MarketingClient;
 use crate::policy::{PolicyError, UdsPolicyClient, classify};
 
@@ -28,7 +29,8 @@ pub trait InboundPolicy: Send + Sync {
         req: &InboundReserveRequest,
     ) -> Result<InboundReserveResponse, PolicyError>;
     /// A reserved message was never spooled.
-    async fn release(&self, in_id: &str) -> Result<(), PolicyError>;
+    /// `mailboxes`: those it was reserved for; none for app mail.
+    async fn release(&self, in_id: &str, mailboxes: &[MailboxTarget]) -> Result<(), PolicyError>;
     /// A spooled message's recipients. `Final(409)`: the server refused it (a recipient's domain
     /// changed hands since RCPT); drop it.
     async fn accepted(&self, report: &AcceptedReport) -> Result<(), PolicyError>;
@@ -38,6 +40,16 @@ pub trait InboundPolicy: Send + Sync {
         meta: &DeliverMeta,
         message: &[u8],
     ) -> Result<DeliverResponse, PolicyError>;
+    /// The same for a mailbox's copy, whose message is read from the spool as it is sent. An error
+    /// may be the file's: [`Trouble`](super::mailbox::upload::Trouble) knows.
+    async fn deliver_spooled(
+        &self,
+        meta: &DeliverMeta,
+        message: Spooled,
+    ) -> Result<DeliverResponse, PolicyError> {
+        let _ = (meta, message);
+        Err(PolicyError::Retryable("mailboxes not supported".into()))
+    }
     /// The copy's retry window ran out.
     async fn failed(&self, report: &InboundFailedReport) -> Result<(), PolicyError>;
     /// The `mx.{domain}` certificate, or `None` while there isn't one.
@@ -61,12 +73,26 @@ impl UdsInboundPolicy {
     }
 }
 
-/// The deliver body: the metadata as one JSON line, `\n`, then the message as spooled.
+/// The metadata as one JSON line, `\n`.
+fn deliver_head(meta: &DeliverMeta) -> Vec<u8> {
+    let mut head = serde_json::to_vec(meta).expect("deliver meta serializes");
+    head.push(b'\n');
+    head
+}
+
+/// The deliver body: [`deliver_head`], then the message as spooled.
 pub fn deliver_body(meta: &DeliverMeta, message: &[u8]) -> Vec<u8> {
-    let mut body = serde_json::to_vec(meta).expect("deliver meta serializes");
-    body.push(b'\n');
+    let mut body = deliver_head(meta);
     body.extend_from_slice(message);
     body
+}
+
+fn deliver_answer(
+    (status, body): (StatusCode, bytes::Bytes),
+) -> Result<DeliverResponse, PolicyError> {
+    classify(status)?;
+    serde_json::from_slice(&body)
+        .map_err(|_| PolicyError::Retryable("deliver: unreadable answer".into()))
 }
 
 #[async_trait]
@@ -85,9 +111,10 @@ impl InboundPolicy for UdsInboundPolicy {
         self.short.call(PATH_INBOUND_RESERVE, req).await
     }
 
-    async fn release(&self, in_id: &str) -> Result<(), PolicyError> {
+    async fn release(&self, in_id: &str, mailboxes: &[MailboxTarget]) -> Result<(), PolicyError> {
         let req = InboundReleaseRequest {
             in_id: in_id.to_string(),
+            mailboxes: mailboxes.to_vec(),
         };
         self.short.report(PATH_INBOUND_RELEASE, &req).await
     }
@@ -101,13 +128,17 @@ impl InboundPolicy for UdsInboundPolicy {
         meta: &DeliverMeta,
         message: &[u8],
     ) -> Result<DeliverResponse, PolicyError> {
-        let (status, body) = self
-            .long
-            .post(PATH_INBOUND_DELIVER, deliver_body(meta, message))
-            .await?;
-        classify(status)?;
-        serde_json::from_slice(&body)
-            .map_err(|_| PolicyError::Retryable("deliver: unreadable answer".into()))
+        let body = deliver_body(meta, message);
+        deliver_answer(self.long.post(PATH_INBOUND_DELIVER, body).await?)
+    }
+
+    async fn deliver_spooled(
+        &self,
+        meta: &DeliverMeta,
+        message: Spooled,
+    ) -> Result<DeliverResponse, PolicyError> {
+        let body = message.upload(deliver_head(meta));
+        deliver_answer(self.long.post_body(PATH_INBOUND_DELIVER, body).await?)
     }
 
     async fn failed(&self, report: &InboundFailedReport) -> Result<(), PolicyError> {
@@ -128,5 +159,65 @@ impl InboundPolicy for UdsInboundPolicy {
 
     async fn unsubscribe_mailto(&self, token: &str) -> Result<UnsubResponse, PolicyError> {
         MarketingClient::unsubscribe_mailto(&self.short, token).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    fn meta() -> DeliverMeta {
+        DeliverMeta {
+            in_id: "in_01".into(),
+            project_id: "p".into(),
+            recipient: "a@b.test".into(),
+            envelope_from: String::new(),
+            auth_results: "mx; none".into(),
+            remote_ip: "192.0.2.1".into(),
+            body_sha256: "00".into(),
+            mailbox: None,
+            body_lost: false,
+        }
+    }
+
+    /// An app's copy on the wire, as every server so far has had it.
+    #[tokio::test]
+    async fn an_apps_copy_is_the_same_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("s");
+        let l = UnixListener::bind(&sock).unwrap();
+        let want = concat!(
+            "POST /v1/inbound/deliver HTTP/1.1\r\n",
+            "host: jkbase-server\r\n",
+            "content-type: application/json\r\n",
+            "content-length: 167\r\n",
+            "\r\n",
+            r#"{"in_id":"in_01","project_id":"p","recipient":"a@b.test","envelope_from":"","#,
+            r#""auth_results":"mx; none","remote_ip":"192.0.2.1","body_sha256":"00"}"#,
+            "\nSubject: s\r\n\r\nhello\r\n",
+        );
+        let server = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut got = vec![0; want.len()];
+            c.read_exact(&mut got).await.unwrap();
+            let answer = r#"{"outcome":"delivered"}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
+                answer.len()
+            );
+            c.write_all(format!("{head}{answer}").as_bytes())
+                .await
+                .unwrap();
+            let mut more = Vec::new();
+            c.read_to_end(&mut more).await.unwrap();
+            assert!(more.is_empty());
+            String::from_utf8(got).unwrap()
+        });
+        let p = UdsInboundPolicy::new(&sock);
+        let said = p.deliver(&meta(), b"Subject: s\r\n\r\nhello\r\n").await;
+        assert_eq!(said.unwrap(), DeliverResponse::Delivered);
+        assert_eq!(server.await.unwrap(), want);
     }
 }
