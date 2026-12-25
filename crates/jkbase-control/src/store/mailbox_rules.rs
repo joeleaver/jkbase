@@ -110,7 +110,7 @@ impl Mailbox {
     }
 
     /// Every state in it can be written back as it was; a newer binary's would be lost.
-    pub(super) fn known(&self) -> bool {
+    pub fn known(&self) -> bool {
         let password = |p: &AppPassword| p.state != AppPasswordState::Unknown;
         self.state != MailboxState::Unknown && self.passwords.iter().all(password)
     }

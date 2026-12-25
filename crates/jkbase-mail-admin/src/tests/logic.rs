@@ -1,7 +1,7 @@
 //! What a run does to the accounts, and in which order.
 
-use super::vm::{Cut, SECRET, Vm};
 use crate::client::Client;
+use crate::fake::{Cut, SECRET, Vm};
 use crate::reconcile::{Access, Report, Usage, Wanted, reconcile, vm_quota};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;

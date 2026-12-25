@@ -9,6 +9,8 @@
 //! lead. So the test against the real program runs the very code the server does.
 
 mod client;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake;
 mod ops;
 mod reconcile;
 #[cfg(test)]

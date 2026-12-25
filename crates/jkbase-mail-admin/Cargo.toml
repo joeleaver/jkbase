@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 
+[features]
+# The mail server `fake`, for the tests of dependents; enabled by their dev-dependencies ONLY.
+test-support = []
+
 [dependencies]
 jkbase-common = { workspace = true }
 anyhow = { workspace = true }

@@ -111,6 +111,15 @@ pub struct MailboxChange {
     pub add_aliases: Vec<String>,
 }
 
+/// What the VM says of one mailbox, for [`Store::note_mailbox_use`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxUse {
+    pub mailbox_id: String,
+    pub used_bytes: u64,
+    /// Held in the VM's own queue.
+    pub queued_bytes: u64,
+}
+
 /// Outcome of [`Store::purge_mailbox`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum MailboxPurge {
@@ -411,6 +420,31 @@ impl Store {
         }
         txn.commit()?;
         Ok(true)
+    }
+
+    /// What the plane's VM reports as in use. The guest's word, so it is cut to what an honest one
+    /// could come near, and is no change of the mailbox: nothing becomes pending by it. One that
+    /// isn't this plane's, or is a newer version's, is passed over.
+    pub fn note_mailbox_use(&self, mbx_id: &str, uses: &[MailboxUse], now: u64) -> Result<()> {
+        const MOST: u64 = 2 * Store::MAX_MAILBOX_QUOTA;
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(MAILBOXES)?;
+            for mut m in Self::mailbox_rows(&t, mbx_id)? {
+                let Some(said) = uses.iter().find(|u| u.mailbox_id == m.id) else {
+                    continue;
+                };
+                if !m.known() {
+                    continue;
+                }
+                m.used_bytes = said.used_bytes.min(MOST);
+                m.queued_bytes = said.queued_bytes.min(MOST);
+                m.used_unix = Some(now);
+                Self::put_mailbox(&mut t, mbx_id, &m)?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     /// Forget a deleted mailbox whose time is up, and free its addresses. Call it once the VM has

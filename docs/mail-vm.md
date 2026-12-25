@@ -72,6 +72,24 @@ client wakes it until the month turns or the cap is raised. One that is `startin
 
 An existing VM keeps its layer. A new one in the store is for new VMs only.
 
+## Its accounts
+
+The mailboxes in the control store are the truth. A loop of its own (`mail_vm/reconcile.rs`, with the calls in
+`jkbase-mail-admin`) brings the accounts of each VM that is `on` and runs into line: within seconds of a change or a start,
+and every 5 minutes for whatever changed inside. Until then the API says `pending`. It wakes no VM; one that sleeps is
+looked at when it runs again. If a run doesn't get everything done, the next is after 30 s, then twice as long each time, up
+to 10 minutes, and at once after another change.
+
+The log names a trouble once, not at each run, after `mail accounts:`
+
+| It says | Then |
+|---|---|
+| `had an account, and it was gone: made again, empty` | The VM lost a mailbox it had confirmed, mail and all. Look at the disk and the last crash |
+| `accounts of no known mailbox` | The VM has accounts that the store doesn't know, as after a restore of the control store. Their sign-in is taken away and **their mail stays**, for you to judge |
+| `due to be destroyed, but it is open` | The store is older than the VM. Nothing is destroyed: find out whether the mailbox was restored since |
+| `isn't as it should be` | The VM refuses this one mailbox; the others work |
+| `mail server call …` | No answer, or none that makes sense: the VM is slow, hangs or is on its way down. Whether it starts again is decided above, not here |
+
 ## When one fails
 
 1. The reason in `/admin/mail/planes`, then the log: `journalctl -u jkbase | grep -i 'mail'`.

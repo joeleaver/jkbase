@@ -1,7 +1,8 @@
 //! The mail VM (`{id}.mail`, `docs/managed-mailboxes-design.md` §3): what a wake, a hibernate and
 //! a server start ask about one.
 //!
-//! [`keeper`] is the loop that makes, changes and removes them.
+//! [`keeper`] is the loop that makes, changes and removes them; [`reconcile`] the one that gives those
+//! that run the accounts the store has.
 //!
 //! **None can run yet**: the build's switch is off ([`available`]). Every path that would start or
 //! keep one asks [`may_run`].
@@ -13,6 +14,7 @@ pub(crate) mod fence_loop;
 pub(crate) mod keeper;
 mod pace;
 mod places;
+pub(crate) mod reconcile;
 mod room;
 mod stop;
 mod watch;

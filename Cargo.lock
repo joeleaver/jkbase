@@ -3371,6 +3371,7 @@ dependencies = [
  "jkbase-common",
  "jkbase-control",
  "jkbase-mail",
+ "jkbase-mail-admin",
  "jkbase-objectstore",
  "jkbase-orch",
  "jkbase-pace",

@@ -1,4 +1,5 @@
-//! A mail server as far as the host's calls go: its rules on addresses and domains, no mail.
+//! A mail server as far as the host's calls go: its rules on addresses and domains, no mail. For
+//! tests, those of the server too.
 
 use crate::client::Dial;
 use anyhow::{Result, bail};
@@ -261,6 +262,12 @@ impl State {
     }
 }
 
+impl Default for Vm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Vm {
     pub fn new() -> Self {
         Self {
@@ -283,7 +290,10 @@ impl Dial for &'static Vm {
         }
         let (ours, mut theirs) = tokio::io::duplex(4096);
         tokio::spawn(async move {
-            let (_, _, body) = request(&mut theirs).await.unwrap();
+            // The host may think better of it before it says anything.
+            let Ok((_, _, body)) = request(&mut theirs).await else {
+                return;
+            };
             let call = &body["methodCalls"][0];
             let method = call[0].as_str().unwrap();
             let answer = vm.state.lock().unwrap().answer(method, &call[1]);

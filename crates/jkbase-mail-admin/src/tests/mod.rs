@@ -4,4 +4,3 @@
 
 mod answers;
 mod logic;
-mod vm;

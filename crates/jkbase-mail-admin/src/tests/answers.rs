@@ -1,7 +1,7 @@
 //! What a VM may answer, and what the host makes of it.
 
-use super::vm::{SECRET, request, response};
 use crate::client::{CALL_TIMEOUT, Client, Dial, Error, MAX_ANSWER};
+use crate::fake::{SECRET, request, response};
 use crate::ops::{Kind, Op};
 use crate::reconcile::reconcile;
 use anyhow::Result;

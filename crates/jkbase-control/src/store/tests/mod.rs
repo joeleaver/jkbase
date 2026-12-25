@@ -39,6 +39,7 @@ mod mail_queued;
 mod mail_send;
 mod mailbox_rcpt;
 mod mailbox_names;
+mod mailbox_use;
 mod mailbox_vm;
 mod mailboxes;
 mod needs;
