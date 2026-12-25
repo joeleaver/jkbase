@@ -83,6 +83,7 @@ impl Edge {
             remote_ip: "192.0.2.1".into(),
             body_sha256: jkbase_common::mail_inbound::sha256_hex(b"hi"),
             mailbox: Some(mailbox),
+            body_lost: false,
         };
         let body = [&serde_json::to_vec(&meta).unwrap()[..], b"\nhi"].concat();
         let (code, body) = self.send(PATH_INBOUND_DELIVER, body).await;

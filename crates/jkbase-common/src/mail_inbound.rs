@@ -255,6 +255,14 @@ pub struct DeliverMeta {
     /// Set for a mailbox's copy, which goes by it alone and not by `recipient`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox: Option<MailboxTarget>,
+    /// The edge has lost the message of this mailbox's copy for good and sends none. If the copy is
+    /// still to be delivered, the server records its loss and answers [`DeliverResponse::Lost`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub body_lost: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,11 +275,14 @@ pub enum DeliverResponse {
     /// Never deliverable (another 4xx, inbound turned off, the domain changed hands): delete it.
     /// No bounce is sent (we accepted it; P0-MAIL-3). Never said of a mailbox's copy.
     Failed { reason: String },
-    /// A mailbox's copy its owner had deleted: delete it. Only this, `Delivered` and `Purged` let
-    /// the edge drop a mailbox's copy; after anything else, an HTTP status included, it keeps it.
+    /// A mailbox's copy its owner had deleted: delete it. Only this, `Delivered`, `Purged` and `Lost`
+    /// let the edge drop a mailbox's copy; after anything else, an HTTP status included, it keeps it.
     Deleted,
     /// The mailbox, or its whole project, is gone for good: delete the copy.
     Purged,
+    /// It is on record that this copy's message was lost ([`DeliverMeta::body_lost`]): delete what is
+    /// left of the copy. To an edge that still has the message this is no reason to drop it.
+    Lost,
     /// Kept, but out of the queue and the project's spool ceiling until somebody asks for it: try
     /// seldom.
     SetAside,

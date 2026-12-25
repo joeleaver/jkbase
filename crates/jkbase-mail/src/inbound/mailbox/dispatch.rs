@@ -502,6 +502,7 @@ impl MailboxDispatcher {
             remote_ip: env.remote_ip.clone(),
             body_sha256: env.sha256.clone(),
             mailbox: Some(c.mailbox.clone()),
+            body_lost: false,
         };
         let (in_id, mailbox) = (&env.in_id, &c.mailbox.mailbox_id);
         let answer = self.inner.policy.deliver(&meta, body).await;

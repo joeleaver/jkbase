@@ -363,6 +363,7 @@ async fn an_app_loses_what_was_under_way() {
         auth_results: "mx; spf=none".into(),
         remote_ip: "192.0.2.1".into(),
         body_sha256: jkbase_common::mail_inbound::sha256_hex(b"hi"),
+        body_lost: false,
     };
     let body = [&serde_json::to_vec(&meta).unwrap()[..], b"\nhi"].concat();
     let edge = InboundEdge::new(s.clone(), Arc::new(TakesAll), SUFFIX);

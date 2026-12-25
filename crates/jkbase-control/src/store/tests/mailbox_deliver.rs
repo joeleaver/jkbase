@@ -118,6 +118,7 @@ fn meta(in_id: &str, mailbox: Option<MailboxTarget>) -> DeliverMeta {
         remote_ip: "192.0.2.1".into(),
         body_sha256: jkbase_common::mail_inbound::sha256_hex(LETTER),
         mailbox,
+        body_lost: false,
     }
 }
 
