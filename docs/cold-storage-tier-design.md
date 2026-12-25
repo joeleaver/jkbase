@@ -609,6 +609,7 @@ need the backup keys, so the tier also needs `--backup-config`: without it the p
 keys don't start, and that is logged once. Draining and the provider check run either way. A boot
 missing either config while objects were already moved is not refused, but those objects answer
 500 until both are back (their copies are intact); the boot logs at `error` how many there are.
+So the watcher that can switch the backups off ([backup-watch.md](backup-watch.md)) can't be armed with the tier on.
 
 The passes (`slow_remote::runner`), each holding the project's write gate per step and stopping
 at shutdown or when a delete drains the project:
