@@ -10,6 +10,7 @@
 //! 4. In one commit, each file recorded and its version named or not by what its own key is by
 //!    then, and the rows of those that never left dropped. If that commit fails, one each: a row
 //!    that can't be written keeps no other file from being recorded, and is looked up next pass.
+//!    Those commits are paid for too.
 //! 5. The files of versions not named counted in the tail ([`let_go`]), the outbox after them, then
 //!    the named total and the booking in one commit.
 //!
@@ -42,9 +43,13 @@ pub(super) const GROUP_FILES: usize = 16;
 pub(super) const GROUP_BYTES: u64 = 8_000_000;
 
 /// Files after a group's first count this much of a commit set's charge each. One sent alone costs
-/// some 27 pages and four flushes; with thousands of files in the index each further one adds 2.4
-/// pages, and more as it grows, as the rows of each lie apart: so an eighth, not the twelfth.
+/// some 26 pages and four flushes; with thousands of files in the index each further one adds 2.4
+/// pages if their keys follow each other, more as the index grows, and two to three times that if the
+/// keys lie scattered or are long, as each file's rows are then on pages of their own: so an eighth,
+/// not the eleventh.
 const EACH_FURTHER: u64 = 8;
+/// Commits a file sent alone takes.
+const ALONE: u64 = 4;
 
 /// What `files` sent together count against the read limit where one alone counts `alone`.
 fn charge(alone: u64, files: usize) -> u64 {
@@ -175,7 +180,9 @@ impl Pass<'_> {
             });
         }
 
-        let mut outcomes = self.record(sent, never).await.into_iter();
+        let (outcomes, commits) = self.record(sent, never).await;
+        let mut outcomes = outcomes.into_iter();
+        let charge = charge.saturating_add((ctx.file_charge / ALONE).saturating_mul(commits));
         for w in &mut went {
             if matches!(w, Went::Sent(_)) {
                 *w = match outcomes.next() {
@@ -224,18 +231,18 @@ impl Pass<'_> {
     }
 
     /// Step 4: what became of each of `sent`, in order, and `never`'s rows dropped. In one commit
-    /// if it can be, else in one each.
+    /// if it can be, else in one each: returns how many commits that took besides.
     async fn record(
         &mut self,
         sent: Vec<GroupSent>,
         never: Vec<String>,
-    ) -> Vec<Result<MarkOutcome>> {
+    ) -> (Vec<Result<MarkOutcome>>, u64) {
         if sent.is_empty() && never.is_empty() {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let store = self.store;
         match store.finish_group_send(sent.clone(), never.clone()).await {
-            Ok(outcomes) => return outcomes.into_iter().map(Ok).collect(),
+            Ok(outcomes) => return (outcomes.into_iter().map(Ok).collect(), 0),
             Err(e) => warn!(project = %self.inc.id, error = %format!("{e:#}"),
                 "off-host files: small files couldn't be recorded together; recorded one by one"),
         }
@@ -251,7 +258,7 @@ impl Pass<'_> {
                     "off-host files: an upload never begun stays journalled");
             }
         }
-        outcomes
+        (outcomes, (sent.len() + never.len()) as u64)
     }
 }
 

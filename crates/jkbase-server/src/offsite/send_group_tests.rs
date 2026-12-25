@@ -567,6 +567,35 @@ async fn a_group_pays_once_and_a_little_for_each_file() {
     assert_eq!(limit.taken() >> 40, 2, "one, and eight eighths");
 }
 
+/// If a group's record can't be made in one commit, each of those made instead is paid for.
+#[tokio::test]
+async fn files_recorded_one_by_one_pay_for_it() {
+    let mut r = small(0).await;
+    let key = r.confirm_key();
+    r.pass(&key).await;
+    put(&r, 0..8).await;
+    let limit = jkbase_pace::ReadLimit::bytes_per_sec(u64::MAX);
+    limited(&mut r, &limit);
+    // The journal's commit goes well, the group's record doesn't.
+    let made = AtomicU64::new(0);
+    r.store
+        .set_commit_hook(move || made.fetch_add(1, SeqCst) != 1);
+    let (gate, inc) = (r.gates.try_enter(PROJECT).unwrap(), r.inc());
+    let ctx = FilesCtx {
+        control: &r.control,
+        sender: &r.sender,
+        limits: SendLimits::default(),
+        file_charge: 8 << 40,
+    };
+    let sent = send_project(ctx, &r.svc, &r.store, &inc, &key, &gate, &mut r.state).await;
+    assert_eq!(sent.unwrap().named, 8);
+    assert_eq!(
+        limit.taken() >> 40,
+        8 + 7 + 8 * 2,
+        "eight commits, a quarter each"
+    );
+}
+
 /// What a crash leaves of a group, one pass looks up, with room for what else is in doubt.
 #[test]
 fn a_group_is_well_within_what_a_pass_looks_up() {

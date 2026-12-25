@@ -42,15 +42,17 @@
 //!   the limit costs is time: see [`super::lanes`]. There is no "none": 0 is refused, and where the
 //!   disks can take more, say how much. Restores aren't limited.
 //! - **`file_charge_mb` counts against that limit too**, besides the bytes read, for the commits
-//!   that sending object files takes: four, each flushed to disk, and some 30 small writes to the
+//!   that sending object files takes: four, each flushed to disk, and some 26 small writes to the
 //!   server's own stores with them, however small the file is (six for one that replaces one sent
 //!   before, which pays no more). Files of up to 8 MB together share them, 16 at most
 //!   (`super::send_group`): the first counts the whole charge, each other an eighth of it, as one
-//!   more adds some three writes, and more as an index grows. A hard disk (or a mirrored pair) does
-//!   100 to 150 such writes a second for everyone together. At 4 MB and 5 MB/s the smallest files
-//!   go at 1.25 a second alone and 7 together, some 40 writes a second either way: a quarter to a
-//!   third of it. The two settings go together: twice the read limit is also twice the files a
-//!   second. Where the stores are on an SSD, 0 turns it off.
+//!   more adds two or three writes if the files' names follow each other, more as an index grows,
+//!   and about two or three times that if they are scattered or long. A hard disk (or a mirrored
+//!   pair) does 100 to 150 such writes a second for everyone together. At 4 MB and 5 MB/s the
+//!   smallest files go at 1.25 a second alone and 7 together, some 30 to 40 writes a second either
+//!   way: a quarter to a third of it, but half or more with scattered names. The two settings go
+//!   together: twice the read limit is also twice the files a second. Where the stores are on an
+//!   SSD, 0 turns it off.
 //! - **Never our own object store**: the endpoint may not be `storage.<domain>` (backing the
 //!   store up into itself is circular).
 //! - **The hourly bucket is another bucket with another key** (design, "The life of a
