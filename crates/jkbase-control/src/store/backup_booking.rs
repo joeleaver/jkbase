@@ -26,6 +26,16 @@ fn release_in(
             table.insert(key.as_str(), serde_json::to_vec(&left)?.as_slice())?;
         }
     }
+    level_in(txn, owner, now)
+}
+
+/// `owner`'s level by what `txn` leaves it using.
+pub(super) fn level_in(
+    txn: &redb::WriteTransaction,
+    owner: LedgerOwner<'_>,
+    now: u64,
+) -> Result<()> {
+    let key = owner.key()?;
     let (named, tail, reserved) = used_parts(txn, &key, now)?;
     let used = named.plus(tail).plus(reserved);
     update_level_in(txn, owner, used, limit_in(txn, &key)?, false, now)
