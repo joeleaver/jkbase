@@ -54,12 +54,18 @@ proven dead, or when the jails can't be listed at a server's start.
 | `starting` | Being made, or started cold for a larger disk, for other facts or because it died. Clients hear "try again later" |
 | `on` | Runs, or sleeps and is woken by a client |
 | `failed` | Stopped. Tried again after 30 s, then twice as long each time, up to an hour; at once after a server restart. Keeps disk and memory |
-| `off`, `revoked` | Stopped. The memory is given back once it is proven dead; the disk stays. Tried every 15 s until it is |
-| deleted | VM, disk and all files go. Until they have, the project's next mailboxes wait. Tried every 15 s too |
+| `off`, `revoked` | Stopped. The memory is given back once it is proven dead; the disk stays. Tried until it is: after 15 s, then twice as long each time, up to 4 minutes |
+| deleted | VM, disk and all files go. Until they have, the project's next mailboxes wait. Tried as often |
 
 One that runs is asked every 5 seconds whether it is well. If its Firecracker is gone, or it hasn't answered 12 times in a
 row, it is started again from cold: the first time at once, then after 30 s, and twice as long each time it dies again. Ten
 minutes of good health after the pause make it a first time again.
+
+One whose TAP is down, because its fence couldn't be proven, can't answer and is left running: a new one would need the
+same fence. It goes on as soon as the fence is whole.
+
+A stop kills the VM and waits up to 30 seconds for the proof that it is dead. Other projects' wakes and deploys go on
+meanwhile; this VM neither starts nor wakes until the proof is there.
 
 A project over its monthly bandwidth cap has its mail VM put to sleep with the rest and its client sessions cut. No
 client wakes it until the month turns or the cap is raised. One that is `starting` stays so till then.
@@ -76,10 +82,10 @@ An existing VM keeps its layer. A new one in the store is for new VMs only.
 | `no mail layer in the layer store` | Ship one |
 | `not enough room on the host` | A new disk needs its full size, beside what every other disk was promised and 10 GiB. One that can't grow goes on at its size |
 | `the mail disk of … is of …`, `files of another mail VM` | The disk is another plane's, as after a restore of the control store. **Don't delete it before you know whose mail it is.** With the right store it works again by itself |
-| `the mail disk of … is missing` | The plane was on once and its disk is gone. It is not replaced by an empty one, whatever its state is now |
+| `the mail disk of … is missing` | The plane was on once and its disk is gone. It is not replaced by an empty one, whatever its state is now. One that sleeps fails at once; one that runs is left running, as the deleted file it has open is the last of that mail: save it before you stop it |
 | `died or doesn't answer` | See `console.log`. If it comes back, the guest or its Firecracker keeps crashing |
 | `a deleted mail plane can't be read; none starts` | A damaged record may be of any project's VM. Ends go on, no mail VM starts or wakes |
-| `can't be proven dead` | A process in its cgroup survives SIGKILL, usually in disk I/O. Slot and disk stay taken, its TAP is taken down. Look at `cgroup.procs` and its `stack` |
+| `can't be proven dead` | A process in its cgroup survives SIGKILL, usually in disk I/O. Slot and disk stay taken, its TAP is taken down. It is tried again by itself. Look at `cgroup.procs` and its `stack` |
 | `fence was incomplete; put back` | Somebody changed the host's rules. Find out who |
 | `a mail VM's file no mailboxes are known for` | At a start: left alone for you to judge |
 
