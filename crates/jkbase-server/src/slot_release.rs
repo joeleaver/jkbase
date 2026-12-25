@@ -76,6 +76,9 @@ impl Releaser {
             Ok(r) => r,
             Err(e) => return error!(error = %e, "retired VM slots can't be read; none is released"),
         };
+        // One that isn't listed now begins its rest anew if it is again.
+        self.resting
+            .retain(|ip, _| retired.iter().any(|slot| slot.ip == *ip));
         if !retired.is_empty() && !self.destroys_sockets {
             self.destroys_sockets = destroys_sockets(&*self.host).await;
         }
@@ -91,10 +94,7 @@ impl Releaser {
                 continue;
             }
             match clean.and_then(|()| self.store.release_slot(&slot).map_err(|e| e.to_string())) {
-                Ok(()) => {
-                    self.resting.remove(&slot.ip);
-                    info!(vm = %slot.project_id, ip = %slot.ip, "VM slot released");
-                }
+                Ok(()) => info!(vm = %slot.project_id, ip = %slot.ip, "VM slot released"),
                 Err(e) => {
                     let resting = self.resting.get_mut(&slot.ip);
                     if resting.is_some_and(|r| !std::mem::replace(&mut r.told, true)) {

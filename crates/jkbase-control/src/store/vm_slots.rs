@@ -201,14 +201,18 @@ impl Store {
         Ok(Some(alloc))
     }
 
-    /// The retired slots on `host_id`'s island, each as the allocation that last held it.
+    /// The retired slots on `host_id`'s island, each as the allocation that last held it. Not one
+    /// that an allocation still has, as with [`Store::allocate_vm`]'s duplicates: that is a VM's.
     pub fn retired_slots(&self, host_id: &str) -> Result<Vec<VmAllocation>> {
+        let held = self.list_vm_allocations()?;
         let table = self.db.begin_read()?.open_table(RETIRED_SLOTS)?;
         let mut rows: Vec<VmAllocation> = Vec::new();
         for entry in table.iter()? {
             rows.push(serde_json::from_slice(entry?.1.value())?);
         }
-        rows.retain(|a| on_island(a, host_id));
+        rows.retain(|a| {
+            on_island(a, host_id) && !held.iter().any(|h| on_island(h, host_id) && h.ip == a.ip)
+        });
         Ok(rows)
     }
 

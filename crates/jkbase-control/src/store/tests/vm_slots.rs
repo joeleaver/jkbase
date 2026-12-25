@@ -271,3 +271,15 @@ fn a_move_retires_the_slot_it_leaves_and_takes_no_retired_one() {
     assert_eq!(store.retired_slots("alive").unwrap().len(), 1);
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn a_duplicates_slot_is_not_offered_for_release_while_the_other_has_it() {
+    let (store, path) = tmp_db();
+    row(&store, "stale", 5, "h");
+    row(&store, "live", 5, "h");
+    store.remove_vm_allocation("stale").unwrap();
+    assert!(store.retired_slots("h").unwrap().is_empty());
+    store.remove_vm_allocation("live").unwrap();
+    assert_eq!(store.retired_slots("h").unwrap().len(), 1);
+    let _ = std::fs::remove_file(path);
+}

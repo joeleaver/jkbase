@@ -202,6 +202,28 @@ mod tests {
         assert!(f.store.get_vm_allocation("gone.mail").unwrap().is_some());
     }
 
+    /// Nothing answers for it, but its process is there: it ends before the slot is let go.
+    #[tokio::test]
+    async fn an_orphans_silent_firecracker_dies_before_its_slot_goes() {
+        let f = fx();
+        let mut slot = alloc("orphan-reap-test", "");
+        slot.ip = "127.0.0.9".into(); // nobody listens there
+        slot.tap_device = "jkbor9".into();
+        f.store.save_vm_allocation(&slot).unwrap();
+        let sock = f.data.join("run/orphan-reap-test/firecracker.sock");
+        let name = format!("vmm --api-sock {}", sock.display());
+        let mut vmm = tokio::process::Command::new("bash")
+            .args(["-c", "exec -a \"$0\" sleep 60", &name])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let plat = PlatformState::for_test(&f.data, f.store.clone());
+        cleanup_orphans(&Arc::new(Mutex::new(plat))).await;
+        assert!(f.store.list_vm_allocations().unwrap().is_empty());
+        let ended = tokio::time::timeout(Duration::from_secs(1), vmm.wait()).await;
+        assert!(ended.is_ok(), "it still runs");
+    }
+
     fn alloc(id: &str, host: &str) -> VmAllocation {
         VmAllocation {
             project_id: id.into(),
