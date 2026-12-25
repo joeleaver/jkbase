@@ -252,6 +252,12 @@ impl Jail {
         Ok(INSIDE.into())
     }
 
+    /// The same for a VM that has one: from now on that path is `src`. What Firecracker has open stays.
+    pub(super) fn replace_data_disk(&self, src: &Path) -> Result<PathBuf> {
+        remove_if_there(&self.layout.chroot_root.join("drives/data"))?;
+        self.data_disk(src)
+    }
+
     /// Start the VMM and wait until it answers, jailed as asked.
     async fn spawn(&self, config: &VmConfig, vm_dir: &Path) -> Result<(Child, FirecrackerClient)> {
         let log = crate::console_log::fresh(&vm_dir.join("console.log"))

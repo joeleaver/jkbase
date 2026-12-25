@@ -183,6 +183,7 @@ pub(crate) fn proxy_config(
         db_preauth_per_ip_max: 32,
         db_max_per_project: 64,
         static_edge,
+        mail_setup: false,
         mail_dav: None, // `mailbox_ports::dav`
     })
 }

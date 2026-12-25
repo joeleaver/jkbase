@@ -256,7 +256,7 @@ pub(crate) async fn finish_adoption(
     host_id: &str,
     id: &str,
     fc_pid: u32,
-    rec: handoff::HandoffRecord,
+    mut rec: handoff::HandoffRecord,
 ) -> AdoptOutcome {
     let sock = runtime_dir.join(id).join("firecracker.sock");
     let launcher = Launcher::of(&*platform.lock().await);
@@ -271,7 +271,9 @@ pub(crate) async fn finish_adoption(
     };
     // (3) Re-fence the data disk WITHOUT detaching — only for projects that have one. The old
     // process's flock released on its exit, so acquire wins at a fresh (higher) epoch.
-    let token = if let Some(loop_dev) = rec.loop_dev.clone() {
+    let token = if let Some(recorded) = rec.loop_dev.clone() {
+        let loop_dev = crate::disk_recovery::loop_of(data_disk.as_ref(), id, fc_pid, &recorded);
+        rec.loop_dev = Some(loop_dev.clone());
         let token = match lease.acquire(id, host_id, DISK_LEASE_TTL).await {
             Ok(t) => t,
             Err(SubstrateError::LeaseHeld { .. }) => {
@@ -357,7 +359,7 @@ pub(crate) async fn finish_adoption(
     }
 
     // Rewrite the handoff with the refreshed lease epoch so run/<id>/handoff.json stays
-    // consistent with disk_tokens (pid/starttime/loop_dev unchanged — same FC, same loop).
+    // consistent with disk_tokens (pid/starttime unchanged — same FC; loop_dev is the loop found above).
     let mut rec2 = rec;
     rec2.lease_epoch = token.as_ref().map(|t| t.epoch);
     let _ = handoff::write(runtime_dir, id, &rec2);

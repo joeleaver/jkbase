@@ -131,8 +131,10 @@ Fencing stays as it is: `adopt_writer` still demands that Firecracker has exactl
 
 ### Apps that go to sleep or are asleep
 
-- **Hibernating during a copy:** in hibernation's own pause, push the origin down, `PATCH` to loop B, then take the memory snapshot and kill. So a memory snapshot always names a loop's path, as today, and the copy reads on. If that fails, no memory snapshot is
-  kept and the next wake is a cold boot.
+- **Hibernating during a copy:** in hibernation's own pause, push the origin down, `PATCH` to loop B, then take the memory snapshot and kill. So a memory snapshot always names a loop's path, as today, and the copy reads on.
+- **A hibernation that is called off or fails** lets the same VM run on. Before the `PATCH` it is still on the live device, and the copy goes on. After it, answered or not, the VM may write past the
+  snapshot from its first write on: **so the copy is void and the frozen view gone before the VM is resumed**, and if the view can't be dropped within 10 s the VM is killed and boots anew. It then runs on loop B, as after the way back.
+  Writing its last pages down may take 30 s of the pause; then it runs on and sleeps later. One whose guest is owed a write error can't change devices: it is synced, which tells the guest, and stopped.
 - **Waking during a copy:** attach returns the live dm device, and a wake already repoints `data` before it resumes. It takes over the copier's lease, and the empty-cache rule applies to that `PATCH` too. Tested with the copier still reading, 4 of 4 copies exact.
 - **Add a sync before hibernating**, for at most 3 s: hibernation doesn't flush the guest, so the disk of a sleeping app is as after a power cut. Everything the app had confirmed with `fsync` is there, but newer writes are only in its memory snapshot.
 - Copying only sleeping apps isn't enough. A busy app may never sleep, and it has the most to lose.
@@ -157,27 +159,47 @@ The reading step can't be split between turns, as the frozen view would have to 
 
 ## If something crashes
 
-**The new server's first act**, before it adopts, reaps or boots anything, for each VM with a handoff record:
+Four rules decide everything here:
 
-1. Firecracker says `Paused`: the old server died in a pause. **Resume it.** (Hibernation removes the handoff record before it pauses, so its VMs are never resumed by mistake.)
-2. Firecracker has the live dm device open, and its table is right: drop the snapshot and move to loop B. If that fails for 10 s, stop it, as after any failed adoption.
-3. Firecracker has a loop on this image open: write that one into the records, and adopt as today.
+- **An app without a device of a copy is started as if this feature didn't exist.** A copy pauses a VM only while its devices exist, so the names of the host's dm devices tell; nothing else is looked at, waited for or written.
+- **No app is stopped because a disk is slow.** Nothing is written before a VM is adopted. One is stopped only if it stays paused, or if it is on a live device that can't be recognised.
+- **Only a live device somebody has open can delay or fail a boot,** as that may be a writer. A frozen view, its reader or a failing table can't.
+- **No confirmed write is lost, no failed one hidden, there are never two writers,** and the sweep leaves no VM paused.
 
-Then remove every `jkbdisk-*` device whose table checks out and that nobody has open, its loops, and all areas and temp files. If the image was deleted, its path as the kernel still shows it for the loop (`… (deleted)`) must be this id's. Leftover devices are never used again.
+**The new server's first act**, before it adopts, reaps or boots anything, for each VM with a handoff record whose disk has such a device:
+
+1. If Firecracker says `Paused`, the old server died in a pause. **Resume it.** (Hibernation removes the handoff record before it pauses, so its VMs are never resumed by mistake.)
+2. If there is a live device and its table is right, make it known, as the server that made it knew it.
+
+Both are done side by side, so that neither waits for the other: a Firecracker that is slow to answer may well run again when it is adopted, and it is adopted on a live device only if that is known.
+
+The start waits at most 15 s for all of them together, and nothing in it writes to a disk. Then **adoption takes each VM where it is**: on the loop its record names, on another loop of this image if the server died in a move, or on the live device, whose loop B the record names. That one counts as a copy whose copier gave up.
+
+After that the **sweep** does the rest, in the background and again until it is done: it moves a VM off the live device on to loop B, as at the end of any copy, and removes every `jkbdisk-*` device whose table checks out, its loops, and all areas. If the image was deleted, its path as the kernel still shows it for the loop (`… (deleted)`) must be this id's. Leftover devices are never used for a copy again. A server killed inside a call can also leave a device without a table, or one with a table that waits to be swapped in; that table is checked in the same way. The sweep runs on while the server does, for a copy whose copier died without it. It holds only that app's lock, normally for less than a few seconds (writing the app's pages down stops after 2 s and goes on at the next try), and a boot of that app removes the same by itself. If a VM doesn't run after its way back, the sweep resumes it, or else kills it, and the app boots anew as after any crash.
+
+A frozen view that is dropped gets a table that fails, and its area is deleted at once. A reader that still has the device open holds nothing then: the device goes when the sweep finds it closed. Until then no new copy of that disk starts.
 
 | When | What happens |
 |---|---|
 | Server killed before, between or after the moves | As above. **Tested by killing it at eleven points**, from "devices built" to "on loop B": all eleven VMs ran on without a restart and were adopted, with nothing lost |
-| The same, and an **older server** starts | It can't adopt a paused VM or one that isn't on the recorded loop, so it stops and cold-boots it, as after any failed adoption. Nothing hangs. The leftover devices do nothing until a newer server removes them. Tested at the same points with today's `LocalLoop` code: nine cold boots, two adoptions, nothing lost |
+| The same, and an **older server** starts | It adopts a VM that is still on its own loop. It stops any other, and then **refuses to boot it**, and any app whose disk still has the devices: it waits 10 s for the loop under them, which never goes ("still in use by /dev/loopN"). Nothing is lost, but the app is down until the devices are removed, [see below](#going-back-to-an-older-server). Tested at each phase |
+| Server restarted or stopped in the planned way | It ends its copies first, 3 s at most: views dropped, VMs back on a loop, devices removed. An app whose turn hangs holds up no other's. The next server, older or not, finds no VM and no loop on them. Tested at each phase. A frozen device that a reader still has open may stay: it holds nothing, hinders no boot, and a newer server's sweep removes it |
 | Rolling back with no copy running | Nothing to do: VMs, records and memory snapshots are as today |
 | Firecracker killed at any point | The kernel writes a device's cache down when its last user closes it. The next boot uses the dm device if a copy is running, else a new loop. Tested at four points |
 | Firecracker killed, or a wake given up, just before a copy | No copy until its loop is gone. [Tested](#who-else-could-write-one-condition) |
+| Server gone while it writes a running app's pages down, for a move or before a sleep | A mark in `/run` stays, as if a write had failed: nobody can tell the two apart. The app runs and sleeps as ever, but has no copies until it boots anew. A planned exit waits up to 3 s for such a push to stop, and then none stays. A server's start deletes the marks of VMs that are gone |
 | Host crash or power cut | All dm and loop devices are gone. The image is the live disk, as today. The snapshot isn't persistent, so nothing can bring an old one back |
 | The way back keeps failing | The app runs on through the dm device, reported after an hour, and no new copy of it starts. We never restart it for this: its next sleep, deploy or stop ends it |
 | Snapshot area full or failing | The kernel marks the snapshot invalid, the reader gets `EIO`, the copy fails. Tested: the app ran on and its disk was intact |
 | The copy can't be sealed, uploaded or recorded | Snapshot dropped, retried with backoff, reported after two days as for any item |
 
-A planned restart waits for a pause in progress. It doesn't wait for a copy.
+A planned restart waits for a pause in progress. It doesn't wait for a copy to be read: it ends it.
+
+### Going back to an older server
+
+- **From a server that runs:** stop or upgrade it in the usual way. If it logs `a disk copy's devices stay for the next server`, do as after a crash.
+- **After a crash:** start the newer server once more, let it come up, and stop it in the usual way. Then start the older one.
+- **If the newer one doesn't come up, or the older one runs already:** for each name that `dmsetup ls` shows with `jkbdisk-`, the frozen ones first: `dmsetup remove --retry '<name>'`. A live device that is busy still has its app on it: the older server stops that app when it starts, and the device can go then. The app boots at its next request. Then delete what is left in `disk-areas`, next to `data-disks`. A newer server also does all this by itself when it starts.
 
 ## What was measured
 
@@ -247,7 +269,7 @@ space with zeros and delete the file, which also makes the copies smaller. Givin
 
 - **A project setting in the control store**, `disk_backup`, off by default. Not in `jkbase.toml`: it costs money, and a deploy token or an old branch mustn't change it.
 - **The project's owner sets it** (`jkbase backup disk on|off`, console). An admin can too. Each change is logged with who and when.
-- It covers the project's app disk. A dedicated database VM's disk isn't copied: managed databases have their own backups, always.
+- It covers the project's app disk. A dedicated database VM's disk isn't copied: managed databases have their own backups, always. Nor is a mail VM's: it stays on its own loop for as long as it runs, so it can't be moved to a copy's device.
 - **Off, or the disk deleted:** the job stops, then a retire note goes, so every copy is gone about 30 days later. On again starts a **new item** (`data-disk:<incarnation>`, as databases do), because
   copies arriving for a retired item raise an alert.
 - **Billed on the image's allocated bytes** at each nightly copy, averaged over the month. Not on compressed size, which the tenant can't predict. Retired copies aren't billed.
