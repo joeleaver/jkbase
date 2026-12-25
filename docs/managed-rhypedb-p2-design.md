@@ -294,7 +294,8 @@ reaches it via own-agent→host→DB-VM (host-mediated, F2), splice-gated on the
    `foo.db` key but the per-project roll iterates `list_projects()` (base) → dropped. Add a `.db` roll
    (`add_usage("foo.db",…)`); roll up base+`.db` in the usage GET / console (decision #3). Over-quota
    enforcement hibernates BOTH VMs, the app first, then ends the open database connections
-   (`bandwidth_cap.rs`).
+   (`bandwidth_cap.rs`); while it lasts, whatever would start either is refused
+   (`Store::bandwidth_block`).
 9. **`cleanup_orphans` `main.rs:2032`** — iterates `list_vm_allocations()` (sees the `foo.db` row);
    make the reachability probe / alloc-reap role-aware so a hibernated DB VM's alloc isn't churned.
 

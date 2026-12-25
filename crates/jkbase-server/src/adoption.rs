@@ -321,11 +321,8 @@ pub(crate) async fn finish_adoption(
         }
         over_quota = plat
             .store
-            .get_quota_status(base_pid)
-            .ok()
-            .flatten()
-            .map(|s| s.bandwidth_blocked)
-            .unwrap_or(false);
+            .bandwidth_block(base_pid, jkbase_control::auth::timestamp())
+            .is_ok_and(|block| block.is_some());
         if let Some(token) = &token {
             plat.disk_tokens.insert(id.to_string(), token.clone());
         }

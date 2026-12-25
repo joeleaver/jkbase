@@ -14,7 +14,7 @@ use std::time::Duration;
 use jkbase_control::api::{router, AppState};
 use jkbase_control::auth::{self, ApiToken};
 use jkbase_control::logstore::LogStore;
-use jkbase_control::store::{Project, ProjectState, QuotaStatus, Store};
+use jkbase_control::store::{Project, ProjectState, QuotaStatus, Store, month_start_epoch};
 
 struct Harness {
     addr: std::net::SocketAddr,
@@ -136,7 +136,7 @@ async fn restart_refuses_a_bandwidth_blocked_project_without_booting() {
             bandwidth_blocked: true,
             blocked_reason: Some("monthly bandwidth cap exceeded".to_string()),
             blocked_at: 1,
-            blocked_month: 1,
+            blocked_month: month_start_epoch(auth::timestamp()),
         })
         .unwrap();
 

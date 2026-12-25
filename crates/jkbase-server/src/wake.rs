@@ -85,10 +85,8 @@ impl Drop for WakingGuard {
 /// self-healing "next request re-drives a boot" property.
 pub(crate) const WAKE_BACKOFF: Duration = Duration::from_secs(5);
 
-/// Wake a project, refusing if it is over an enforced quota. The quota gate
-/// reads QUOTA_STATUS (the metering loop's source of truth) so a request racing
-/// the over-quota hibernation is still refused. All other failures are transient
-/// (`Unavailable`) and the proxy retries them.
+/// Wake a project, refusing if it is over its bandwidth cap: by the block the metering loop
+/// writes before it hibernates one, so a request racing that is refused too.
 pub(crate) async fn wake_project(
     project_id: &str,
     platform: Arc<Mutex<PlatformState>>,
@@ -102,14 +100,18 @@ pub(crate) async fn wake_project(
     let (base, role) = vm_identity::split_vm_id(project_id);
     {
         let plat = platform.lock().await;
-        if let Ok(Some(status)) = plat.store.get_quota_status(base)
-            && status.bandwidth_blocked
+        match plat
+            .store
+            .bandwidth_block(base, jkbase_control::auth::timestamp())
         {
-            return Err(jkbase_proxy::WakeError::OverQuota(
-                status
-                    .blocked_reason
-                    .unwrap_or_else(|| "over quota".to_string()),
-            ));
+            Ok(None) => {}
+            // Any visitor reads this one, not only the project's owner.
+            Ok(Some(_)) => {
+                return Err(jkbase_proxy::WakeError::OverQuota(
+                    "monthly bandwidth cap exceeded".to_string(),
+                ));
+            }
+            Err(e) => return Err(jkbase_proxy::WakeError::Unavailable(e.to_string())),
         }
         // Authoritative gate: a registered project with no deployable artifacts can
         // never wake (cold-boot content + snapshot both gone). Persist NeedsRedeploy
