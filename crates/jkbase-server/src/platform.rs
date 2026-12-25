@@ -5,6 +5,7 @@
 use crate::l4_ports::{
     L4_PORT_RANGE, l4_bind_probe, l4_port_candidates, next_agent_udp_port, validate_l4_port_range,
 };
+use crate::sleeps::Sleeps;
 use crate::tap::slot_identity;
 use anyhow::{Context, Result};
 use jkbase_common::config::{L4Proto, PlatformEgress};
@@ -129,8 +130,8 @@ pub(crate) async fn settle_failed_deploy(
 }
 
 /// The projects a [`crate::deploy::handle_deploy`] is at work on. It commits a VM to `Running` before
-/// that VM's agent answers and its routes are registered, so the bandwidth cap leaves such a project
-/// alone until the deploy is done.
+/// that VM's agent answers and its routes are registered, so the bandwidth cap and the idle loop
+/// leave such a project alone until the deploy is done.
 #[derive(Clone, Default)]
 pub(crate) struct Deploying(Arc<std::sync::Mutex<HashMap<String, u32>>>);
 
@@ -176,6 +177,8 @@ pub(crate) struct PlatformState {
     pub(crate) vm_states: HashMap<String, VmLifecycle>,
     /// See [`Incarnations`]: lets a lock-dropping hibernate tell "my VM" from a newer one.
     pub(crate) vm_incarnations: Incarnations,
+    /// The VMs falling asleep that can still be kept awake, see [`Sleeps`].
+    pub(crate) sleeps: Sleeps,
     /// The base-rootfs hash each RUNNING VM is ACTUALLY mapped against (cold boot ⇒ the current
     /// hash; a restored VM ⇒ the hash it restored from, which after a redeploy is the OLD blob,
     /// not `base_rootfs_hash`). Stamped into the snapshot at hibernate so the next restore + the
@@ -251,6 +254,7 @@ impl PlatformState {
             vm_states: HashMap::new(),
             vm_incarnations: Incarnations::default(),
             db_boots: HashMap::new(),
+            sleeps: Sleeps::default(),
             deploying: Deploying::default(),
             vm_rootfs_hashes: HashMap::new(),
             wake_failures: HashMap::new(),

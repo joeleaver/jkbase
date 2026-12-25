@@ -22,6 +22,7 @@ use crate::jailer::{JailerConfig, JailerLayout, chown_to, sanitize_id, stage_ro}
 use anyhow::{Context, Result, bail, ensure};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::process::{Child, Command};
 use tracing::{info, warn};
@@ -339,6 +340,12 @@ impl Jail {
         Ok(())
     }
 
+    /// Whether a process may be left in it: [`reap`](Self::reap) removes the cgroup with the last.
+    pub(super) fn exists(&self) -> bool {
+        // An error isn't an answer, so it counts as yes.
+        self.layout.cgroup_dir.try_exists().unwrap_or(true)
+    }
+
     /// Kill whatever is in the jail and remove it. `Ok` only when no process is left: until then
     /// the data disk may still be written.
     pub(super) async fn reap(&self) -> Result<()> {
@@ -370,18 +377,25 @@ impl Jail {
         }
     }
 
-    /// Write the paused VM's state to `snapshot_dir`, `mem` before `snapshot`, so the second
-    /// is there only with the memory it belongs to. The VM has to be stopped after this, whatever it answers.
-    pub(super) async fn snapshot(
-        &self,
-        client: &FirecrackerClient,
-        snapshot_dir: &Path,
-    ) -> Result<()> {
-        client.create_snapshot(SNAP_OUT.0, SNAP_OUT.1).await?;
+    /// Where Firecracker writes a snapshot: state and memory, by their paths in the chroot.
+    pub(super) const SNAPSHOT: (&str, &str) = SNAP_OUT;
+
+    /// The memory of that snapshot, by its path outside.
+    pub(super) fn memory_file(&self) -> &Path {
+        &self.next.1
+    }
+
+    /// Put the finished snapshot into `dir`, `mem` before `snapshot`, so the second is there only
+    /// with the memory it belongs to. Links, so that the VM can go on and be snapshotted again.
+    /// That one writes into the same files, so this one is good only once the VM is dead, and
+    /// worthless if it goes on.
+    pub(super) fn keep_snapshot(&self, dir: &Path) -> Result<()> {
         // Never an older snapshot next to this memory.
-        remove_if_there(&snapshot_dir.join("snapshot"))?;
+        for name in ["snapshot", "mem"] {
+            remove_if_there(&dir.join(name))?;
+        }
         for (from, name) in [(&self.next.1, "mem"), (&self.next.0, "snapshot")] {
-            std::fs::rename(from, snapshot_dir.join(name))
+            std::fs::hard_link(from, dir.join(name))
                 .with_context(|| format!("keep the snapshot's {name}"))?;
         }
         Ok(())
@@ -505,6 +519,7 @@ impl VmInstance {
             handle: FcHandle::Owned(process),
             client,
             cgroup_leaf: None,
+            out_of_step: AtomicBool::new(false),
             jail: Some(jail),
         })
     }
@@ -538,6 +553,7 @@ impl VmInstance {
             },
             client: FirecrackerClient::pinned(&jail.layout.host_socket, fc_pid),
             cgroup_leaf: None,
+            out_of_step: AtomicBool::new(false),
             jail: Some(jail),
         })
     }

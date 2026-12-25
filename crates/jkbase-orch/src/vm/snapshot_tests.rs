@@ -1,0 +1,143 @@
+use super::*;
+
+const MIB: u64 = 1 << 20;
+
+fn staged(mem: &[(u64, u8)], len: u64) -> Staged {
+    let s = Staged::empty(Room(0)).unwrap();
+    s.state.write_all_at(b"state", 0).unwrap();
+    s.mem.set_len(len).unwrap();
+    for (at, byte) in mem {
+        s.mem.write_all_at(&[*byte], *at).unwrap();
+    }
+    s
+}
+
+/// Byte for byte the guest's memory, but only what it used takes up the disk.
+#[test]
+fn a_copy_is_whole_and_leaves_out_the_empty_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    // The first byte, both sides of a piece's end, and a last piece that isn't a full one.
+    let len = 300 * MIB + 4096;
+    let edge = PIECE as u64;
+    let used = [
+        (0, 1),
+        (edge - 1, 2),
+        (edge, 3),
+        (70 * MIB, 4),
+        (len - 1, 5),
+    ];
+    staged(&used, len)
+        .copy_to(dir.path(), &AtomicBool::new(false))
+        .unwrap();
+
+    let (state, mem) = files_in(dir.path());
+    assert_eq!(std::fs::read(state).unwrap(), b"state");
+    let got = std::fs::read(&mem).unwrap();
+    assert_eq!(got.len() as u64, len);
+    let set: Vec<(u64, u8)> = (0..).zip(got).filter(|(_, b)| *b != 0).collect();
+    assert_eq!(set, used);
+    assert!(std::fs::metadata(&mem).unwrap().blocks() * 512 <= MIB);
+}
+
+#[test]
+fn a_stopped_copy_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = staged(&[], MIB).copy_to(dir.path(), &AtomicBool::new(true));
+    assert!(format!("{:#}", r.unwrap_err()).contains("stopped"));
+}
+
+/// Firecracker opens the RAM file by a path, as a process of its own.
+#[test]
+fn another_process_can_write_a_staged_file() {
+    let s = Staged::empty(Room(0)).unwrap();
+    let done = std::process::Command::new("sh")
+        .args(["-c", "printf abc > \"$0\"", &seen_from_outside(&s.mem)])
+        .status()
+        .unwrap();
+    assert!(done.success());
+    let mut got = [0; 3];
+    s.mem.read_exact_at(&mut got, 0).unwrap();
+    assert_eq!(&got, b"abc");
+}
+
+#[test]
+fn snapshots_share_the_ram_that_is_free() {
+    let promised = AtomicU64::new(0);
+    let free = RAM_KEPT + 5 * MIB;
+    let first = Room::within(3 * MIB, free, &promised);
+    assert!(first.is_some());
+    assert!(Room::within(3 * MIB, free, &promised).is_none());
+    assert_eq!(
+        promised.load(Ordering::SeqCst),
+        3 * MIB,
+        "a refusal keeps nothing"
+    );
+    assert!(Room::within(2 * MIB, free, &promised).is_some());
+    // They would give back to the real counter.
+    std::mem::forget(first);
+    assert_eq!(
+        available("MemFree: 1 kB\nMemAvailable:   2048 kB\n"),
+        Some(2 * MIB)
+    );
+}
+
+#[test]
+fn guest_memory_is_the_large_writable_mappings() {
+    let maps = "\
+7f0000000000-7f00c0000000 rw-p 00000000 00:00 0 \n\
+7f00c0000000-7f00c0001000 ---p 00000000 00:00 0 \n\
+7f0100000000-7f0100100000 rw-p 00000000 00:00 0 [heap]\n\
+7f0200000000-7f0240000000 r--p 00000000 fd:00 7 /big\n\
+7f0300000000-7f0340000000 rw-p 00000000 fd:00 9 /snapshots/mem (deleted)\n";
+    let got = large_mappings(maps, 64 * MIB);
+    assert_eq!(
+        got,
+        [
+            (0x7f00_0000_0000, 0x7f00_c000_0000),
+            (0x7f03_0000_0000, 0x7f03_4000_0000)
+        ]
+    );
+}
+
+/// On ourselves, as a process may always read its own memory.
+#[test]
+fn a_running_process_is_read_and_a_gone_one_refused() {
+    let _guest = vec![1u8; 80 << 20];
+    let pid = std::process::id();
+    let starttime = proc_starttime(pid).unwrap();
+    let go = AtomicBool::new(false);
+    MemoryReader { pid, starttime }.read_in(&go).unwrap();
+    let reused = MemoryReader {
+        pid,
+        starttime: starttime + 1,
+    };
+    assert!(reused.read_in(&go).is_err());
+    let stop = AtomicBool::new(true);
+    assert!(MemoryReader { pid, starttime }.read_in(&stop).is_err());
+}
+
+/// A busy disk makes a snapshot slow, which is no reason to give the VM up; one that hangs is.
+#[tokio::test(start_paused = true)]
+async fn only_a_snapshot_that_stands_still_is_given_up() {
+    let quiet = Duration::from_secs(60);
+    let began = Instant::now();
+    let slow = async {
+        tokio::time::sleep(Duration::from_secs(1000)).await;
+        Ok(())
+    };
+    while_it_moves(slow, || began.elapsed().as_secs() / 30, quiet)
+        .await
+        .unwrap();
+
+    let began = Instant::now();
+    let hung = std::future::pending();
+    assert!(while_it_moves(hung, || 7, quiet).await.is_err());
+    assert!(began.elapsed() < Duration::from_secs(70));
+}
+
+#[test]
+fn a_drive_is_known_by_its_device() {
+    assert_eq!(loop_number(true, libc::makedev(7, 300)), Some(300));
+    assert_eq!(loop_number(true, libc::makedev(8, 0)), None);
+    assert_eq!(loop_number(false, libc::makedev(7, 3)), None);
+}

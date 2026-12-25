@@ -3,7 +3,7 @@
 //! [`crate::bandwidth_cap`] block and put to sleep the projects over their monthly cap.
 
 use crate::bandwidth_cap::{Clients, enforce_bandwidth_caps};
-use crate::hibernate::hibernate_project;
+use crate::hibernate::{Why, hibernate_project};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::project_facts::db_reach_target_vm;
@@ -20,6 +20,15 @@ pub(crate) const METERING_TICK: Duration = Duration::from_secs(60);
 
 /// Keep ~3 months of hourly buckets; prune older so month-to-date is never lost.
 pub(crate) const USAGE_RETENTION_SECS: u64 = 90 * 86400;
+
+/// Whether the VM would go on running if nobody stopped it: an idle one that is falling asleep may.
+async fn up_or_falling_asleep(platform: &Mutex<PlatformState>, id: &str) -> bool {
+    let plat = platform.lock().await;
+    matches!(
+        plat.vm_states.get(id),
+        Some(VmLifecycle::Running | VmLifecycle::Hibernating)
+    )
+}
 
 /// Add what the static edge served (per project: request bytes in, response bytes out) to the
 /// TAP deltas. The edge counts only what it answered itself, which never crossed the TAP, so
@@ -116,17 +125,15 @@ pub(crate) async fn metering_loop(
             // iterating it here would never see a suspected project (the kill-switch would be dead
             // code). reflection_suspected_projects() returns exactly the set to force-hibernate.
             for base in plane.reflection_suspected_projects() {
-                let is_running =
-                    { platform.lock().await.vm_states.get(&base) == Some(&VmLifecycle::Running) };
-                if is_running {
+                let may_run = up_or_falling_asleep(&platform, &base).await;
+                if may_run {
                     tracing::warn!(project = %base, "l4 reflection kill-switch: force-hibernating high-ratio/high-entropy flows");
                     if let Err(e) = hibernate_project(
                         &base,
                         platform.clone(),
                         routing.clone(),
                         shipper.clone(),
-                        None,
-                        None,
+                        Why::MustStop,
                     )
                     .await
                     {

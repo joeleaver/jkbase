@@ -927,6 +927,9 @@ didn't get out. It slept, woke, was adopted by the next server, and was replaced
 server killed during launches and hibernates, and a full disk that then grew. A client at PR 7's ports woke it, signed in by IMAP and
 on both submission ports, and stored a message. Not looked at: submitting a message, timed jobs, many mail VMs side by side.
 
+A jailed VM isn't snapshotted into the host's RAM as other VMs are: Firecracker can't open our file from inside the jail. It
+writes to the disk itself (`snapshot_into_dir`), and until that is done the sleep can't be called off.
+
 **1, 2 and 3 can start now**, side by side. After 2: 8a, then 9. After 1: 7, against a scripted backend. After 4: 5, 10 and 12.
 Then 6, then 8b. Until 6 is in, PR 2's table is switched off and no mailbox address is accepted. The check of §3.1 must be installed on
 the server before 6 or 9 is used.

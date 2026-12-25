@@ -374,8 +374,8 @@ pub struct AppState {
     /// `PACK_MAX_BYTES`) so the unauthenticated-at-the-router git endpoint can't
     /// be used to OOM the shared control plane.
     pub(super) git_pack_permits: Arc<tokio::sync::Semaphore>,
-    /// Projects whose git-push build was deferred because a build was already
-    /// running; drained (rebuilding the latest tip) when the deploy lock frees.
+    /// Projects whose git-push build was deferred because their deploy lock was held (by a
+    /// build, a restart, a rollback, …); drained (rebuilding the latest tip) when it frees.
     /// Keyed by project id → the tenant that owned it at push time (re-checked under the
     /// deploy lock when the rebuild starts).
     pub(super) pending_git_pushes: std::sync::Mutex<std::collections::HashMap<String, String>>,
@@ -514,6 +514,12 @@ impl DeployLockGuard {
         }
     }
 
+    /// Whether anything holds `id`'s lock now.
+    pub(super) fn is_held(state: &AppState, id: &str) -> bool {
+        let locks = state.deploy_locks.lock().unwrap_or_else(|p| p.into_inner());
+        locks.contains(id)
+    }
+
     /// A witness that reads held exactly as long as this guard lives (P0-BC-2).
     pub(super) fn witness(&self) -> DeployLockWitness {
         DeployLockWitness(Arc::downgrade(&self.held))
@@ -540,5 +546,8 @@ impl Drop for DeployLockGuard {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         locks.remove(&self.id);
+        drop(locks);
+        // Whatever held the lock, a push may have been waiting for it.
+        drain_pending_git_push(&self.state, &self.id);
     }
 }

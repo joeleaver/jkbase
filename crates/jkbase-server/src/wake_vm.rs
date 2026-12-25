@@ -11,6 +11,7 @@ use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::project_facts::{
     check_project_has_database, check_project_has_volumes, project_is_dedicated,
 };
+use crate::sleeps::GRACE;
 use crate::snapshot_single_use::{deployment_version, snapshots_root, take_restore_plan};
 use crate::tap::setup_tap;
 use crate::vm_identity::VmRole;
@@ -28,6 +29,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::info;
+
+/// How long a request waits for a VM that is falling asleep to be up again or asleep. Either takes
+/// seconds; what may take minutes is called off, or given up after [`GRACE`].
+const SETTLE_WAIT: Duration = Duration::from_secs(30);
+const _: () = assert!(GRACE.as_secs() * 2 <= SETTLE_WAIT.as_secs());
 
 pub(crate) async fn wake_project_inner(
     project_id: &str,
@@ -83,12 +89,14 @@ pub(crate) async fn wake_project_inner(
             anyhow::bail!("VM running but not in routing table");
         }
         Some(VmLifecycle::Hibernating) => {
-            // Wait for hibernation to complete, then wake
+            // Keep it awake, or wait until it sleeps if it is past that; then look again.
+            plat.sleeps.call_off(project_id);
             drop(plat);
-            for _ in 0..100 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            let asked = tokio::time::Instant::now();
+            while asked.elapsed() < SETTLE_WAIT {
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 let p = platform.lock().await;
-                if p.vm_states.get(project_id) == Some(&VmLifecycle::Hibernated) {
+                if p.vm_states.get(project_id) != Some(&VmLifecycle::Hibernating) {
                     drop(p);
                     return Box::pin(wake_project_inner(
                         project_id,
@@ -100,7 +108,7 @@ pub(crate) async fn wake_project_inner(
                     .await;
                 }
             }
-            anyhow::bail!("timed out waiting for {project_id} to finish hibernating");
+            anyhow::bail!("timed out waiting for {project_id}, which was falling asleep");
         }
         None => {
             // No lifecycle state — cold boot

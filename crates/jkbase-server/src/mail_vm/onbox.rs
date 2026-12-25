@@ -138,8 +138,7 @@ async fn server() {
                     plat.clone(),
                     routing,
                     logs,
-                    None,
-                    None,
+                    crate::hibernate::Why::MustStop,
                 );
                 json!(r.await.map_err(|e| format!("{e:#}")).err())
             }

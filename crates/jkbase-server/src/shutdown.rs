@@ -2,11 +2,11 @@
 //! VMs running for the successor to re-adopt; a real shutdown hibernates every running VM it can
 //! within systemd's stop timeout and leaves the rest running for re-adoption.
 
-use crate::hibernate::hibernate_project;
+use crate::hibernate::{Why, hibernate_project};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::teardown::force_stop_and_cleanup;
-use crate::{build_reaper, l4_runtime};
+use crate::{build_reaper, l4_runtime, sleeps};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -85,6 +85,9 @@ pub(crate) async fn shutdown_signal(
     // jkbase-runtime cgroup, untouched by KillMode=mixed. A real shutdown (no fresh flag) falls
     // through and drains/hibernates as before.
     let data_dir = { platform.lock().await.data_dir.clone() };
+    // Who is falling asleep gets up first: up, a VM survives the restart, or gets its turn in the
+    // pass below. Its half-made snapshot is worth nothing to the next process.
+    sleeps::end_all(&platform).await;
     if upgrade_in_progress(&data_dir) {
         let n = platform.lock().await.vms.len();
         info!(
@@ -165,7 +168,7 @@ pub(crate) async fn shutdown_signal(
             async move {
                 info!(project = %project_id, "hibernating for shutdown");
                 if let Err(e) =
-                    hibernate_project(&project_id, platform.clone(), routing, shipper, None, None)
+                    hibernate_project(&project_id, platform.clone(), routing, shipper, Why::MustStop)
                         .await
                 {
                     // hibernate_project self-cleans its own wedge/timeout paths; this is a

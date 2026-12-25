@@ -1,8 +1,11 @@
+pub mod snapshot;
+
 use crate::firecracker::{
     BootSource, Drive, FirecrackerClient, MachineConfig, NetworkInterface, VsockConfig,
 };
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use tokio::process::{Child, Command};
 use tracing::info;
 
@@ -50,6 +53,8 @@ pub struct VmInstance {
     /// The runtime cgroup leaf (`<parent>/<id>`) this FC was migrated into, if any. Best-effort
     /// `rmdir`'d by `stop()` once the FC is dead so empty per-id leaves don't accumulate.
     cgroup_leaf: Option<PathBuf>,
+    /// See [`out_of_step`](Self::out_of_step).
+    out_of_step: AtomicBool,
     /// Set for a VM that runs under the jailer.
     jail: Option<jailed::Jail>,
 }
@@ -157,6 +162,7 @@ impl VmInstance {
             handle: FcHandle::Owned(process),
             client,
             cgroup_leaf: config.runtime_cgroup_parent.as_ref().map(|p| p.join(id)),
+            out_of_step: AtomicBool::new(false),
             jail: None,
         })
     }
@@ -341,6 +347,7 @@ impl VmInstance {
             client,
             // The survivor's leaf was created by the prior server; clean it up when we stop it.
             cgroup_leaf: cgroup_parent.map(|p| p.join(id)),
+            out_of_step: AtomicBool::new(false),
             jail: None,
         }
     }
@@ -363,6 +370,21 @@ impl VmInstance {
         match &self.handle {
             FcHandle::Owned(p) => p.id(),
             FcHandle::Adopted { fc_pid, .. } => Some(*fc_pid),
+        }
+    }
+
+    /// Whether the Firecracker process still exists, as after a [`stop`](Self::stop) that failed.
+    /// A jailed VM exists as long as its cgroup: a process we don't know may have the disk open.
+    pub fn alive(&self) -> bool {
+        if self.jail.as_ref().is_some_and(|j| j.exists()) {
+            return true;
+        }
+        match &self.handle {
+            FcHandle::Owned(p) => p.id().is_some(),
+            FcHandle::Adopted {
+                fc_pid,
+                fc_starttime,
+            } => proc_alive_at(*fc_pid, *fc_starttime),
         }
     }
 
@@ -411,34 +433,6 @@ impl VmInstance {
             let _ = tokio::fs::remove_file(&self.socket_path).await;
         }
         Ok(())
-    }
-
-    /// On an error the VM may be left paused: [`stop`](Self::stop) it then.
-    pub async fn hibernate(&mut self, snapshot_dir: &Path) -> Result<(PathBuf, PathBuf)> {
-        tokio::fs::create_dir_all(snapshot_dir).await?;
-        let snapshot_path = snapshot_dir.join("snapshot");
-        let mem_file_path = snapshot_dir.join("mem");
-
-        info!(self.id, "pausing VM for snapshot");
-        self.client.pause_vm().await?;
-
-        info!(self.id, "creating snapshot");
-        match &self.jail {
-            Some(jail) => jail.snapshot(&self.client, snapshot_dir).await?,
-            None => {
-                self.client
-                    .create_snapshot(
-                        snapshot_path.to_str().unwrap(),
-                        mem_file_path.to_str().unwrap(),
-                    )
-                    .await?
-            }
-        }
-
-        info!(self.id, "snapshot created, killing process");
-        self.kill().await?;
-
-        Ok((snapshot_path, mem_file_path))
     }
 
     pub async fn restore_from_snapshot(
@@ -567,6 +561,7 @@ impl VmInstance {
             handle: FcHandle::Owned(process),
             client,
             cgroup_leaf: config.runtime_cgroup_parent.as_ref().map(|p| p.join(id)),
+            out_of_step: AtomicBool::new(false),
             jail: None,
         })
     }

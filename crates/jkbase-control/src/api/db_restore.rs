@@ -80,6 +80,9 @@ pub(super) async fn restore_db_backup(
         let told = state.store.damaged_backup_told(&backup);
         return refuse(StatusCode::CONFLICT, told);
     }
+    if let Some(refused) = start_refusal(&state, &id) {
+        return refused;
+    }
     // Before the restore goes on record: nothing would end it.
     let Some(cb) = state.db_restore_callback.clone() else {
         return refuse(
