@@ -4,6 +4,7 @@ use super::decide::{FIRST_BACKOFF, MAX_BACKOFF};
 use super::probe::ProbeOutcome;
 use super::*;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -43,7 +44,8 @@ impl App {
 
 struct Fake {
     start: Instant,
-    apps: RefCell<HashMap<String, App>>,
+    /// Listed in the order of their names.
+    apps: RefCell<BTreeMap<String, App>>,
 }
 
 impl Host for Fake {
@@ -101,7 +103,7 @@ impl Host for Fake {
 async fn watch(
     apps: impl IntoIterator<Item = (String, App)>,
     during: Duration,
-) -> HashMap<String, App> {
+) -> BTreeMap<String, App> {
     let host = Fake {
         start: Instant::now(),
         apps: RefCell::new(apps.into_iter().collect()),
@@ -187,12 +189,12 @@ async fn a_sleep_is_neither_health_nor_a_hang() {
 #[tokio::test(start_paused = true)]
 async fn many_wedged_at_once_are_restarted_a_few_at_a_time_and_newcomers_first() {
     // Thirty that wedge at every boot, all in step; one that wedges for the first time as the
-    // others' restarts fall due again.
-    let mut apps: HashMap<String, App> = (0..30)
+    // others' restarts fall due again, and is listed after them all.
+    let mut apps: BTreeMap<String, App> = (0..30)
         .map(|i| (format!("bad{i}"), App::wedging_after(Duration::ZERO)))
         .collect();
     let newcomer = 13 * MINUTE;
-    apps.insert("good".into(), App::wedging_after(newcomer));
+    apps.insert("newcomer".into(), App::wedging_after(newcomer));
     let apps = watch(apps, 24 * HOUR).await;
 
     let mut at: HashMap<Instant, usize> = HashMap::new();
@@ -204,10 +206,10 @@ async fn many_wedged_at_once_are_restarted_a_few_at_a_time_and_newcomers_first()
         assert!(app.restarts.len() >= 10, "{id}: {}", app.restarts.len());
     }
     // In the round of its last miss: it waited for none of them.
-    let misses = decide::MISSES_TO_ACT * (PROBE_EVERY + probe::PROBE_BUDGET);
+    let misses = decide::MISSES_TO_ACT * PROBE_EVERY;
     assert!(
-        apps["good"].restarts[0].1 <= misses,
+        apps["newcomer"].restarts[0].1 <= misses,
         "{:?}",
-        apps["good"].restarts[0].1
+        apps["newcomer"].restarts[0].1
     );
 }

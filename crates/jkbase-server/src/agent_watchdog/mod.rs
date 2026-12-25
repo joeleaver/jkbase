@@ -8,7 +8,7 @@
 //! (bounded, see [`probe`]); after [`decide::MISSES_TO_ACT`] consecutive misses it writes a
 //! host-side report ([`diagnostics`]) and restarts the project through the same gated path as
 //! `jkbase restart` ([`jkbase_control::api::restart_unresponsive`]), backing off if the new VM
-//! wedges too, and starting only [`RESTARTS_PER_ROUND`] at a time if many wedge at once.
+//! wedges too, and starting at most [`RESTARTS_PER_ROUND`] per probe round if many wedge at once.
 
 mod decide;
 mod diagnostics;
