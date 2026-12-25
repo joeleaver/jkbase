@@ -151,7 +151,7 @@ impl Plan {
         let staged = staged.to_path_buf();
         let (paced, _wanted) = limit.while_wanted();
         let live = tokio::task::spawn_blocking(move || {
-            let copy = BackupCopyReader::open(&staged)?;
+            let copy = BackupCopyReader::open_scratch(&staged)?;
             let (_, live) = copy.order_by_file(&order_path, &skip, &paced)?;
             Ok::<_, jkbase_objectstore::ObjectError>(live)
         })

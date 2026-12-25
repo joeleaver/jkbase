@@ -45,6 +45,7 @@ mod mailbox_vm;
 mod mailboxes;
 mod needs;
 mod new_host;
+mod priority;
 mod project_owners;
 mod projects;
 mod quota;

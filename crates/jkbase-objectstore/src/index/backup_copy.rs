@@ -22,7 +22,7 @@
 use super::backup::{COPY_SEQ, SegmentSentRow};
 use super::*;
 use crate::store::{SentSegment, ViewPart};
-use jkbase_pace::ReadLimit;
+use jkbase_pace::{ReadLimit, scratch};
 
 /// `meta` key: the [`COPY_SEQ`] of the last copy that reached the provider. Never copied: a
 /// restored root's first copy always goes.
@@ -130,15 +130,16 @@ const BY_FILE: TableDefinition<&str, &[u8]> = TableDefinition::new("parts_by_fil
 /// A copy's parts in file-id order ([`BackupCopyReader::order_by_file`]), in a scratch file
 /// the caller removes.
 pub struct PartsByFile {
-    db: Database,
+    db: DropAtNormal<Database>,
 }
 
 impl PartsByFile {
     /// Open the scratch file at `path` again; never creates one. A copy that waits for its next
     /// turn keeps only the file, not an open database and its cache.
     pub fn open(path: &Path) -> Result<Self> {
+        let db = db_builder().create_with_backend(ScratchDb::open(path)?)?;
         Ok(Self {
-            db: db_builder().open(path)?,
+            db: DropAtNormal::new(db),
         })
     }
 
@@ -182,20 +183,28 @@ impl PartsByFile {
 ///
 /// A hand restore reads a copy it fetched the same way (once [`super::check_backup_copy`] passed
 /// it), and a closed root's index: every sent file it knows of, named by its versions or not.
+/// So what opening and closing write is synced, unless it was opened as [scratch](Self::open_scratch).
 pub struct BackupCopyReader {
-    db: Database,
+    db: DropAtNormal<Database>,
 }
 
 impl BackupCopyReader {
     /// Open the copy at `path`; never creates one.
     pub fn open(path: &Path) -> Result<Self> {
-        Ok(Self {
-            db: once_closed(|| db_builder().open(path))?,
-        })
+        let _normal = Normal::enter();
+        Ok(Self::of(once_closed(|| db_builder().open(path))?))
+    }
+
+    /// [`open`](Self::open) for the copy's maker, whose file a crash throws away: nothing is synced.
+    pub fn open_scratch(path: &Path) -> Result<Self> {
+        let db = db_builder().create_with_backend(ScratchDb::open(path)?)?;
+        Ok(Self::of(db))
     }
 
     pub(super) fn of(db: Database) -> Self {
-        Self { db }
+        Self {
+            db: DropAtNormal::new(db),
+        }
     }
 
     /// The swap sequence the index holds ([`Index::index_seq`]). Unlike opening the store,
@@ -217,7 +226,7 @@ impl BackupCopyReader {
         skip: &std::collections::HashSet<String>,
         limit: &ReadLimit,
     ) -> Result<(PartsByFile, std::collections::HashMap<String, u64>)> {
-        let db = db_builder().create(dst)?;
+        let db = new_scratch(scratch::create(dst)?)?;
         let mut live = std::collections::HashMap::new();
         let w = db.begin_write()?;
         {
@@ -248,6 +257,7 @@ impl BackupCopyReader {
             }
         }
         w.commit()?;
+        let db = DropAtNormal::new(db);
         Ok((PartsByFile { db }, live))
     }
 

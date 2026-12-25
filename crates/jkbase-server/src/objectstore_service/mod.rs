@@ -35,6 +35,7 @@ use jkbase_control::api::LayerCaches;
 use jkbase_control::project_gate::{ProjectWriteGates, ProjectWriteGuard};
 use jkbase_control::store::Store;
 use jkbase_objectstore::{ObjectStore, OpenOptions};
+use jkbase_pace::priority::Normal;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -297,6 +298,8 @@ impl ObjectStoreService {
 
     /// `project_id`'s cached store, if one is open and still current. Never opens one.
     fn cached_store(&self, project_id: &str) -> Option<Arc<ObjectStore>> {
+        // Every object request takes this lock, on a thread that serves tenants.
+        let _normal = Normal::enter();
         let map = self.projects.lock().unwrap();
         map.get(project_id)
             .filter(|e| e.store.is_current())

@@ -161,7 +161,7 @@ impl Store {
     /// notification already marked seen in `txn`). Counts only in the project's marketing gate,
     /// blocks confirmations to the address, and reaches no tenant surface. Commits `txn`.
     pub(super) fn apply_confirm_event_in(
-        txn: redb::WriteTransaction,
+        txn: WriteTxn,
         conf_id: &str,
         ev: &ProviderEvent,
         now: u64,
