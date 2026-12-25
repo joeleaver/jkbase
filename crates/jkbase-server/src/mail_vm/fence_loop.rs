@@ -3,6 +3,7 @@
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::tap::{assert_mail_fence, run_cmd};
 use crate::vm_identity::{VmRole, split_vm_id};
+use anyhow::Result;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -21,25 +22,35 @@ pub(crate) async fn run(platform: Arc<Mutex<PlatformState>>) {
                 continue;
             };
             let tap = &slot.tap_device;
-            match assert_mail_fence(tap).await {
-                Ok(false) => {}
-                Ok(true) => {
-                    error!(vm = %id, %tap, "a running mail VM's fence was incomplete; put back")
-                }
-                Err(e) => {
-                    error!(vm = %id, %tap, error = %format!("{e:#}"),
-                        "a running mail VM's fence can't be proven; cutting it off");
-                    if let Err(e) = run_cmd("ip", &["link", "set", tap, "down"]).await {
-                        error!(vm = %id, %tap, error = %e, "nor can it be cut off");
-                    }
-                    continue;
-                }
-            }
-            // It may have been cut off in an earlier round.
-            if let Err(e) = run_cmd("ip", &["link", "set", tap, "up"]).await {
-                error!(vm = %id, %tap, error = %e, "a mail VM's TAP won't come up");
-            }
+            let link = async |to: &str| run_cmd("ip", &["link", "set", tap, to]).await;
+            see_to(&id, tap, assert_mail_fence(tap).await, link).await;
         }
+    }
+}
+
+/// `fence`: whether something of it had to be put back, or why it can't be proven. `link` sets the
+/// TAP up or down.
+async fn see_to(
+    id: &str,
+    tap: &str,
+    fence: Result<bool>,
+    link: impl AsyncFnOnce(&'static str) -> Result<()>,
+) {
+    match fence {
+        Ok(false) => {}
+        Ok(true) => error!(vm = %id, %tap, "a running mail VM's fence was incomplete; put back"),
+        Err(e) => {
+            error!(vm = %id, %tap, error = %format!("{e:#}"),
+                "a running mail VM's fence can't be proven; cutting it off");
+            if let Err(e) = link("down").await {
+                error!(vm = %id, %tap, error = %e, "nor can it be cut off");
+            }
+            return;
+        }
+    }
+    // It may have been cut off in an earlier round.
+    if let Err(e) = link("up").await {
+        error!(vm = %id, %tap, error = %e, "a mail VM's TAP won't come up");
     }
 }
 
@@ -61,6 +72,22 @@ fn running(plat: &PlatformState) -> Vec<String> {
 mod tests {
     use super::*;
     use jkbase_control::store::Store;
+
+    #[tokio::test]
+    async fn only_a_proven_fence_lets_the_tap_be_up() {
+        let did = async |fence: Result<bool>| {
+            let mut did = Vec::new();
+            see_to("a.mail", "tap3", fence, async |to| {
+                did.push(to);
+                Ok(())
+            })
+            .await;
+            did
+        };
+        assert_eq!(did(Ok(false)).await, ["up"]);
+        assert_eq!(did(Ok(true)).await, ["up"], "put back");
+        assert_eq!(did(Err(anyhow::anyhow!("no iptables"))).await, ["down"]);
+    }
 
     #[test]
     fn only_running_mail_vms_are_looked_at() {

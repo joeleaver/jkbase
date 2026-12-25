@@ -455,7 +455,7 @@ pub(super) fn read_regular(path: &Path) -> Result<Option<Vec<u8>>> {
 
 mod mail;
 mod metadata;
-pub(crate) use mail::{mail_facts_of, write_mail_image};
+pub(crate) use mail::{mail_facts_of, sweep_mail_temp, write_mail_image};
 #[cfg(test)]
 pub use metadata::build_metadata_image;
 pub use metadata::{build_metadata_image_with, read_layer_paths};

@@ -23,6 +23,22 @@ fn beside(image: &Path, kind: &str) -> Result<PathBuf> {
     Ok(parent.join(format!(".mail.{}.{seq}.{kind}", std::process::id())))
 }
 
+/// What a crash left of those: they may hold a secret. Before anything here makes one.
+pub(crate) fn sweep_mail_temp(images: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(images) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        // No project's image: an id doesn't begin with a dot.
+        if entry.file_name().to_string_lossy().starts_with(".mail.") {
+            std::fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// The secret passes through it.
 fn private_dir(dir: &Path) -> Result<()> {
     Ok(std::fs::DirBuilder::new().mode(0o700).create(dir)?)

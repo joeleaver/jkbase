@@ -1,20 +1,16 @@
-//! Whose the files in a mail VM's places are, and whether there is room for its disk.
+//! Whose the files in a mail VM's places are.
 //!
 //! Everything of a mail VM goes by its project's name, which can get another plane and another
 //! owner. So a file beside each disk names the plane it was made for (P0-MBX-HOST), written before
 //! the disk is: **a disk that names nobody, or somebody else, is never booted and never deleted**,
 //! whatever the store says. The store may have been put back from a backup and know less.
 
-use crate::build_disk_budget::statvfs_free_bytes;
 use crate::vm_identity::{VmRole, vm_id};
 use anyhow::{Context, Result, ensure};
-use jkbase_common::{storage, vm_paths};
-use jkbase_control::store::{MailVmLeft, MailboxPlane, PlaneState};
+use jkbase_common::vm_paths;
+use jkbase_control::store::{MailVmLeft, MailboxPlane};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-
-/// Left free on the host's filesystem whatever a mail disk wants.
-const KEEP_FREE: u64 = 10 << 30;
 
 fn marker(data_dir: &Path, project: &str) -> PathBuf {
     let id = vm_id(project, VmRole::Mail);
@@ -36,8 +32,8 @@ fn owner(data_dir: &Path, project: &str) -> Result<Option<String>> {
     }
 }
 
-/// `Ok` if what is there is `plane`'s. One that was `on` has a disk: without it, its mail is gone,
-/// and an empty one must not take its place in silence.
+/// `Ok` if what is there is `plane`'s. One that was ever `on` has a disk: without it, its mail
+/// is gone, and an empty one must not take its place in silence, whatever its state is by now.
 pub(super) fn check(data_dir: &Path, plane: &MailboxPlane) -> Result<()> {
     let project = &plane.project_id;
     let owner = owner(data_dir, project)?;
@@ -47,7 +43,7 @@ pub(super) fn check(data_dir: &Path, plane: &MailboxPlane) -> Result<()> {
         plane.mbx_id
     );
     ensure!(
-        plane.state != PlaneState::On || disk(data_dir, project).try_exists()?,
+        !plane.had_disk() || disk(data_dir, project).try_exists()?,
         "the mail disk of {project} is missing"
     );
     Ok(())
@@ -111,24 +107,6 @@ pub(super) fn disk_mib(data_dir: &Path, project: &str) -> Result<Option<u64>> {
     }
 }
 
-/// `Err` says why if a disk can't get `more_mib`: every byte promised to a data disk counts as used.
-pub(super) fn room_for(data_dir: &Path, more_mib: u64) -> Result<()> {
-    if more_mib == 0 {
-        return Ok(());
-    }
-    let promised = storage::data_disks_unallocated_bytes(data_dir)?;
-    enough(statvfs_free_bytes(data_dir)?, promised, more_mib)
-}
-
-fn enough(free: u64, promised: u64, more_mib: u64) -> Result<()> {
-    let room = free.saturating_sub(promised).saturating_sub(KEEP_FREE) >> 20;
-    ensure!(
-        more_mib <= room,
-        "not enough room on the host: the mail disk needs {more_mib} MiB more, {room} are left"
-    );
-    Ok(())
-}
-
 /// The projects with something in `mail/` that isn't in `known`: left alone, and told.
 pub(super) fn unknown(data_dir: &Path, known: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     let root = vm_paths::root(data_dir, VmRole::Mail);
@@ -188,6 +166,11 @@ mod tests {
         assert!(claim(d, &new, true).is_err() && claim(d, &new, false).is_err());
 
         assert!(check(d, &plane("old", "on")).is_err(), "on, but no disk");
+        for state in ["starting", "failed", "revoked"] {
+            let mut was_on = plane("old", state);
+            was_on.disk_made = true;
+            assert!(check(d, &was_on).is_err(), "{state}, and was on");
+        }
         std::fs::write(disk(d, "shop"), b"mail").unwrap();
         check(d, &plane("old", "on")).unwrap();
     }
@@ -211,13 +194,6 @@ mod tests {
         may_delete(dir.path(), "shop", &[left("old"), left("new")]).unwrap();
         unclaim(dir.path(), "shop").unwrap();
         may_delete(dir.path(), "shop", &[left("old")]).unwrap();
-    }
-
-    #[test]
-    fn promised_bytes_and_a_reserve_arent_room() {
-        assert!(enough(KEEP_FREE + (5 << 20), 0, 5).is_ok());
-        assert!(enough(KEEP_FREE + (5 << 20), 0, 6).is_err());
-        assert!(enough(KEEP_FREE + (5 << 20), 1 << 20, 5).is_err());
     }
 
     #[test]

@@ -2,16 +2,17 @@
 //! behind their fence; otherwise reaped. They are found by their jails, since a jailed Firecracker's
 //! command line names no host path.
 
-use super::may_run;
+use super::{cut_off, may_run};
 use crate::adoption::{AdoptOutcome, finish_adoption, proc_alive_at};
 use crate::agent_client::{agent_alive, agent_protocol_version};
 use crate::handoff::{self, HandoffRecord};
 use crate::platform::PlatformState;
-use crate::tap::{assert_mail_fence, teardown_tap};
-use crate::vm_identity::{VmRole, vm_id};
+use crate::tap::assert_mail_fence;
+use crate::vm_identity::{VmRole, split_vm_id, vm_id};
 use crate::vm_launch::Launcher;
 use anyhow::{Context, Result, ensure};
 use jkbase_common::vm_paths;
+use jkbase_control::store::Store;
 use jkbase_proxy::DomainMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -27,7 +28,11 @@ pub(crate) async fn adopt_or_reap(
     let projects = match launcher.mail_jails() {
         Ok(p) => p,
         // Each wake reaps before it boots, and an orphan's slot isn't freed before a reap.
-        Err(e) => return error!(error = %e, "mail jails can't be listed; none is re-adopted"),
+        // Till then one that survived must reach nothing: no record says it may run.
+        Err(e) => {
+            error!(error = %e, "mail jails can't be listed; none is re-adopted, all are cut off");
+            return cut_off_all(&platform.lock().await.store).await;
+        }
     };
     for project in projects {
         let id = vm_id(&project, VmRole::Mail);
@@ -64,11 +69,20 @@ async fn reap(platform: &Mutex<PlatformState>, launcher: &Launcher, id: &str, wh
     handoff::remove(&vm_paths::run(&plat.data_dir, id), id);
     if let Err(e) = launcher.reap(id).await {
         error!(vm = %id, error = %e, "mail VM can't be killed; its slot and disk stay taken");
-        // At least nothing it sends arrives.
-        if let Ok(Some(a)) = plat.store.get_vm_allocation(id)
-            && let Err(e) = teardown_tap(&a.tap_device).await
-        {
-            error!(vm = %id, error = %e, "nor can its TAP be removed");
+        cut_off(&plat.store, id).await;
+    }
+}
+
+/// Every mail VM with a slot on record.
+pub(super) async fn cut_off_all(store: &Store) {
+    let slots = match store.list_vm_allocations() {
+        Ok(slots) => slots,
+        Err(e) => return error!(error = %e, "nor can their slots; mail VMs may be running"),
+    };
+    for slot in slots {
+        match split_vm_id(&slot.project_id).1 {
+            VmRole::App | VmRole::Db => {}
+            VmRole::Mail => cut_off(store, &slot.project_id).await,
         }
     }
 }

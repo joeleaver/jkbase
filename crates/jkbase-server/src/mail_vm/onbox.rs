@@ -330,6 +330,18 @@ fn a_mail_vms_whole_life() {
     assert_eq!(vmm(), before, "the same VM");
     kept("re-adoption");
 
+    // It dies, and the next one hangs: each time another one comes, with the mail.
+    for (signal, what) in [("-KILL", "dead"), ("-STOP", "hung")] {
+        let before = vmm();
+        let kill = Command::new("kill")
+            .args([signal, &before.unwrap().to_string()])
+            .status();
+        assert!(kill.unwrap().success());
+        server.on(what, before);
+        assert!(world.fenced(&ip));
+        kept(what);
+    }
+
     // The server dies while it starts one: at once, and later.
     for after in [0, 300, 1500, 6000] {
         let old = vmm();

@@ -10,12 +10,16 @@ pub(crate) mod adopt;
 mod boot;
 pub(crate) mod fence_loop;
 pub(crate) mod keeper;
+mod pace;
 mod places;
+mod room;
 mod stop;
+mod watch;
 pub(crate) use stop::teardown;
 
 use crate::data_disk::release_data_disk;
 use crate::platform::PlatformState;
+use crate::tap::teardown_tap;
 use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_launch::Launcher;
 use anyhow::{Context, Result, ensure};
@@ -25,6 +29,7 @@ use jkbase_control::store::Store;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use tokio::sync::Mutex;
+use tracing::error;
 
 /// The mail server's name in the agent's health answer; `MAIL_SERVER_NAME` in jkbase-agent.
 const HEALTH_NAME: &str = "stalwart.mail";
@@ -70,7 +75,7 @@ pub(crate) fn disk_mib(store: &Store, data_dir: &Path, project_id: &str) -> Resu
         .mail_disk_mib(project_id)
         .with_context(|| format!("no size for the mail disk of {project_id}"))?;
     let has = places::disk_mib(data_dir, project_id)?;
-    match has.map(|has| (has, places::room_for(data_dir, wanted.saturating_sub(has)))) {
+    match has.map(|has| (has, room::room_for(data_dir, wanted.saturating_sub(has)))) {
         Some((has, Err(e))) => {
             tracing::warn!(project = %project_id, error = %format!("{e:#}"), "mail disk stays as it is");
             Ok(has)
@@ -91,6 +96,27 @@ pub(crate) fn image_version(data_dir: &Path, vm_id: &str) -> Option<u64> {
     Some(u64::from_be_bytes(hash.finalize()[..8].try_into().ok()?))
 }
 
+/// The mail VM `id` may still run and shouldn't: at least nothing it sends arrives. Its slot and
+/// fence stay. The error is told, not returned, for the caller has a worse one.
+pub(crate) async fn cut_off(store: &Store, id: &str) {
+    let slot = match store.get_vm_allocation(id) {
+        Ok(Some(slot)) => slot,
+        Ok(None) => return,
+        Err(e) => {
+            return error!(vm = %id, error = %e, "its slot can't be read, so it isn't cut off");
+        }
+    };
+    #[cfg(test)]
+    CUT_OFF.lock().unwrap().push(slot.tap_device.clone());
+    if let Err(e) = teardown_tap(&slot.tap_device).await {
+        error!(vm = %id, error = %e, "a mail VM that may still run can't be cut off");
+    }
+}
+
+/// The TAPs that [`cut_off`] was to take down, of all tests of the process.
+#[cfg(test)]
+static CUT_OFF: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Before a mail VM gets its TAP and disk: nothing of an earlier one runs, and a disk kept because
 /// that wasn't sure is let go, with or without a lease still on it.
 pub(crate) async fn clear_earlier(
@@ -98,10 +124,10 @@ pub(crate) async fn clear_earlier(
     launcher: &Launcher,
     id: &str,
 ) -> Result<()> {
-    launcher
-        .reap(id)
-        .await
-        .map_err(|e| anyhow::anyhow!("an earlier {id} may still run: {e}"))?;
+    if let Err(e) = launcher.reap(id).await {
+        cut_off(&platform.lock().await.store, id).await;
+        anyhow::bail!("an earlier {id} may still run: {e}");
+    }
     let mut plat = platform.lock().await;
     if let Some(token) = plat.disk_tokens.remove(id) {
         let (disk, lease) = (plat.data_disk.clone(), plat.lease.clone());

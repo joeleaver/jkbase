@@ -1,12 +1,16 @@
 //! The loop that makes what runs match what the store says of each project's mailboxes: first boot
 //! and retries, a larger disk, other facts, and the end of a plane that is off, revoked, deleted
-//! or replaced. One step at a time per project; the projects don't wait for each other.
+//! or replaced; and a VM that died or hangs is started again. One step at a time per project; the
+//! projects don't wait for each other, and an end never waits for a boot.
 //!
 //! **The order of an end:** the state changes first (in the store, by whoever ends it), then the
 //! client sessions are cut, the VM is proven dead, what belongs to it is removed, and only then is
 //! the store told, which frees its memory and the project's name.
 
 use super::boot::{self, Platform};
+use super::pace::{Pace, Try};
+use super::room::Room;
+use super::watch::{self, Seen};
 use super::{available, places, stop};
 use crate::boot::Planes;
 use crate::cli::Args;
@@ -19,20 +23,17 @@ use jkbase_common::vm_paths;
 use jkbase_control::store::{MailboxPlane, PlaneState, PlaneStep, Store};
 use jkbase_proxy::DomainMap;
 use jkbase_proxy::mail_ports::sessions::MailSessions;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore};
-use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 const EVERY: Duration = Duration::from_secs(5);
-/// Cold boots and removals at once, on the whole host.
+/// Cold boots at once, on the whole host; and as many ends beside them. A boot may take minutes,
+/// as long as its guest likes.
 const AT_ONCE: usize = 2;
-/// After the first failure; twice as long after each more.
-const RETRY_FIRST: Duration = Duration::from_secs(30);
-const RETRY_MOST: Duration = Duration::from_secs(3600);
 
 pub(crate) struct Keeper {
     pub(super) platform: Arc<Mutex<PlatformState>>,
@@ -41,15 +42,17 @@ pub(crate) struct Keeper {
     pub(super) shipper: Arc<LogShipper>,
     pub(super) sessions: Arc<MailSessions>,
     pub(super) about: Platform,
+    pub(super) room: Arc<Room>,
     notes: SyncMutex<Notes>,
-    slots: Semaphore,
+    boots: Semaphore,
+    ends: Semaphore,
 }
 
-/// Per project. Lost at a restart, which only means trying again sooner.
 #[derive(Default)]
 struct Notes {
+    /// Projects at a step.
     busy: HashSet<String>,
-    failures: HashMap<String, (u32, Instant)>,
+    pace: Pace,
     /// Planes whose image was compared with the facts of this server.
     facts_seen: HashSet<String>,
 }
@@ -67,11 +70,14 @@ enum Next {
     Retry,
     /// Down and up again, for this.
     Again(&'static str),
+    /// It should be running and isn't: down for good, then an ordinary boot.
+    Revive,
 }
 
-/// What of a running plane differs from what its VM was booted with.
+/// What of a running plane isn't as it should be.
 #[derive(Clone, Copy, Default)]
 struct Differs {
+    dead: bool,
     disk_grows: bool,
     facts: bool,
 }
@@ -95,17 +101,12 @@ fn next(left: bool, plane: Option<&MailboxPlane>, differs: Differs) -> Next {
                 Next::Nothing
             }
         }
+        PlaneState::On if differs.dead => Next::Revive,
         PlaneState::On if differs.disk_grows => Next::Again("a larger disk"),
         PlaneState::On if differs.facts => Next::Again("other facts"),
         // An upgrade is driven by whoever began it (PR 12); a newer version's state isn't ours.
         PlaneState::On | PlaneState::Upgrading | PlaneState::Unknown => Next::Nothing,
     }
-}
-
-fn retry_after(failures: u32) -> Duration {
-    RETRY_FIRST
-        .saturating_mul(1 << failures.saturating_sub(1).min(16))
-        .min(RETRY_MOST)
 }
 
 impl Keeper {
@@ -120,8 +121,10 @@ impl Keeper {
                 domain: args.domain.clone(),
                 source_url: args.mail_source_url.clone(),
             },
+            room: Arc::default(),
             notes: SyncMutex::default(),
-            slots: Semaphore::new(AT_ONCE),
+            boots: Semaphore::new(AT_ONCE),
+            ends: Semaphore::new(AT_ONCE),
         })
     }
 
@@ -140,8 +143,10 @@ impl Keeper {
             shipper: LogShipper::new(logs, dir.join("cursors")),
             sessions: MailSessions::new(),
             about,
+            room: Arc::default(),
             notes: SyncMutex::default(),
-            slots: Semaphore::new(AT_ONCE),
+            boots: Semaphore::new(AT_ONCE),
+            ends: Semaphore::new(AT_ONCE),
         })
     }
 
@@ -150,25 +155,8 @@ impl Keeper {
         (plat.store.clone(), plat.data_dir.clone())
     }
 
-    fn waits(&self, project: &str) -> bool {
-        let notes = self.notes.lock().unwrap();
-        notes.busy.contains(project)
-            || notes
-                .failures
-                .get(project)
-                .is_some_and(|(_, until)| Instant::now() < *until)
-    }
-
-    fn failed(&self, project: &str) {
-        let mut notes = self.notes.lock().unwrap();
-        let n = notes
-            .failures
-            .get(project)
-            .map_or(0, |f| f.0)
-            .saturating_add(1);
-        notes
-            .failures
-            .insert(project.into(), (n, Instant::now() + retry_after(n)));
+    fn pace<T>(&self, ask: impl FnOnce(&mut Pace) -> T) -> T {
+        ask(&mut self.notes.lock().unwrap().pace)
     }
 
     /// Whether the image says something else than this server would. Asked until it doesn't, then
@@ -203,19 +191,50 @@ impl Keeper {
         }
     }
 
-    fn differs(&self, store: &Store, data_dir: &Path, plane: &MailboxPlane) -> Result<Differs> {
+    /// Whether the VM of `plane`, which is `on`, died or hasn't answered for too long.
+    async fn dead(&self, plane: &MailboxPlane) -> bool {
+        let id = vm_id(&plane.project_id, VmRole::Mail);
+        let seen = watch::look(&self.platform, &id).await;
+        self.pace(|p| match seen {
+            Seen::Dead => true,
+            Seen::Silent => p.silent(&plane.mbx_id),
+            Seen::Answers => {
+                p.answered(&plane.mbx_id);
+                false
+            }
+            Seen::Rests => {
+                p.rests(&plane.mbx_id);
+                false
+            }
+        })
+    }
+
+    async fn differs(
+        &self,
+        store: &Store,
+        data_dir: &Path,
+        plane: &MailboxPlane,
+    ) -> Result<Differs> {
         if plane.state != PlaneState::On {
             return Ok(Differs::default());
+        }
+        if self.dead(plane).await {
+            return Ok(Differs {
+                dead: true,
+                ..Differs::default()
+            });
         }
         let wanted = store.mail_disk_mib(&plane.project_id)?;
         let has = places::disk_mib(data_dir, &plane.project_id)?;
         Ok(Differs {
+            dead: false,
             disk_grows: has.is_some_and(|has| wanted > has),
             facts: self.facts_differ(store, data_dir, plane),
         })
     }
 
-    /// One step for `project`; `Err` = try again later.
+    /// One step for `project`; `Err` = try again later. One that may not be taken yet, or finds no
+    /// slot free, is left to a later round, which asks the store again.
     async fn step(&self, project: &str) -> Result<()> {
         let (store, data_dir) = self.store_and_dir().await;
         let left = store.mail_vms_to_remove()?;
@@ -225,33 +244,72 @@ impl Keeper {
             false => store.mailbox_plane(project)?,
         };
         let differs = match &plane {
-            Some(p) => self.differs(&store, &data_dir, p)?,
+            Some(p) => self.differs(&store, &data_dir, p).await?,
             None => Differs::default(),
         };
         let id = vm_id(project, VmRole::Mail);
-        match (next(has_left, plane.as_ref(), differs), plane) {
+        let next = next(has_left, plane.as_ref(), differs);
+        let mbx_id = plane.as_ref().map_or("", |p| &p.mbx_id);
+        let (slots, may) = match next {
+            Next::Nothing => return Ok(()),
+            Next::Remove | Next::Stop | Next::Revive => {
+                (&self.ends, self.pace(|p| p.may_end(project)))
+            }
+            Next::Boot | Next::Retry => (&self.boots, self.pace(|p| p.may(mbx_id, Try::Boot))),
+            Next::Again(_) => (&self.boots, self.pace(|p| p.may(mbx_id, Try::Again))),
+        };
+        if !may {
+            return Ok(());
+        }
+        let Ok(_slot) = slots.try_acquire() else {
+            return Ok(());
+        };
+        match (next, plane) {
             (Next::Remove, _) => {
                 self.sessions.cut_vm(&id);
-                stop::remove(&self.platform, project, &left).await?;
+                let removed = stop::remove(&self.platform, project, &left).await;
+                self.pace(|p| p.ended(project, removed.is_ok()));
+                removed?;
+                for l in left.iter().filter(|l| l.project_id == project) {
+                    self.pace(|p| p.forget(&l.mbx_id));
+                }
                 info!(%project, "what a deleted mail VM left is removed");
             }
             (Next::Stop, Some(plane)) => {
                 self.sessions.cut_vm(&id);
-                stop::stop(&self.platform, project).await?;
+                let stopped = stop::stop(&self.platform, project).await;
+                self.pace(|p| p.ended(project, stopped.is_ok()));
+                stopped?;
                 store.mail_vm_stopped(&plane)?;
                 info!(%project, "mail VM stopped");
             }
+            (Next::Revive, Some(plane)) => {
+                error!(%project, "mail VM died or doesn't answer; starting it again from cold");
+                self.pace(|p| p.died(&plane.mbx_id));
+                // The state first, so that no client wakes it before its boot.
+                store.step_mailbox_plane(&plane, PlaneStep::Starting)?;
+                self.sessions.cut_vm(&id);
+                stop::stop(&self.platform, project).await?; // or else the boot sees to it
+            }
             (Next::Boot, Some(plane)) => self.boot(&store, &plane).await?,
             (Next::Retry, Some(plane)) => {
+                if blocked(&store, project) {
+                    return Ok(());
+                }
                 if let Some(plane) = store.step_mailbox_plane(&plane, PlaneStep::Starting)? {
                     self.boot(&store, &plane).await?;
                 }
             }
             (Next::Again(why), Some(plane)) => {
+                if blocked(&store, project) {
+                    return Ok(());
+                }
+                // One that serves on without the change isn't restarted for it at every round.
+                self.pace(|p| p.tried(&plane.mbx_id, Try::Again));
+                store.mail_vm_records_readable()?;
                 let wanted = store.mail_disk_mib(project)?;
-                let has = places::disk_mib(&data_dir, project)?.unwrap_or(0);
                 // Asked before it goes down: it serves on with the disk it has.
-                places::room_for(&data_dir, wanted.saturating_sub(has))?;
+                let _room = self.room.reserve(&data_dir, project, wanted)?;
                 info!(%project, why, "mail VM restarts");
                 if let Some(plane) = store.step_mailbox_plane(&plane, PlaneStep::Starting)? {
                     self.boot(&store, &plane).await?;
@@ -262,18 +320,33 @@ impl Keeper {
         Ok(())
     }
 
+    /// A project over its bandwidth cap stays `starting` and waits: no wake would start its VM, and
+    /// nothing failed.
     async fn boot(&self, store: &Store, plane: &MailboxPlane) -> Result<()> {
+        let project = &plane.project_id;
+        if blocked(store, project) {
+            return Ok(());
+        }
         let up = boot::boot(self, plane).await;
         let step = match &up {
             Ok(()) => PlaneStep::On,
-            Err(e) => PlaneStep::Failed(&format!("{e:#}")),
+            // Blocked meanwhile, which is what ended the boot.
+            Err(e) if blocked(store, project) => {
+                info!(%project, why = %format!("{e:#}"), "mail VM waits for the bandwidth cap");
+                return Ok(());
+            }
+            Err(e) => {
+                self.pace(|p| p.tried(&plane.mbx_id, Try::Boot));
+                PlaneStep::Failed(&format!("{e:#}"))
+            }
         };
         // `None`: it was ended meanwhile, and the next round sees to that.
         store.step_mailbox_plane(plane, step)?;
         up
     }
 
-    /// The projects that may need a step. A plane's row that can't be read is no reason to act.
+    /// The projects that may need a step. A row that can't be read is no reason to act, and holds up
+    /// no other project's.
     fn projects(store: &Store) -> Result<BTreeSet<String>> {
         let left = store.mail_vms_to_remove()?;
         let planes = store.list_mailbox_planes()?;
@@ -285,7 +358,7 @@ impl Keeper {
             .collect())
     }
 
-    /// One round: a step begun for every project that isn't at one or waiting.
+    /// One round: a step begun for every project that isn't at one.
     async fn round(self: &Arc<Self>, available: bool) -> tokio::task::JoinSet<()> {
         let mut steps = tokio::task::JoinSet::new();
         if !available {
@@ -299,28 +372,28 @@ impl Keeper {
                 return steps;
             }
         };
+        if let Err(e) = store.mail_vm_records_readable() {
+            error!(error = %format!("{e:#}"), "a deleted mail plane can't be read; none starts");
+        }
         for project in projects {
-            if self.waits(&project) {
+            if !self.notes.lock().unwrap().busy.insert(project.clone()) {
                 continue;
             }
-            self.notes.lock().unwrap().busy.insert(project.clone());
             let busy = Busy(self.clone(), project);
             steps.spawn(async move {
                 let Busy(k, project) = &busy;
-                let _slot = k.slots.acquire().await;
-                match k.step(project).await {
-                    Ok(()) => {
-                        k.notes.lock().unwrap().failures.remove(project);
-                    }
-                    Err(e) => {
-                        error!(%project, error = %format!("{e:#}"), "mail VM: trying again later");
-                        k.failed(project);
-                    }
+                if let Err(e) = k.step(project).await {
+                    error!(%project, error = %format!("{e:#}"), "mail VM: trying again later");
                 }
             });
         }
         steps
     }
+}
+
+/// As a wake sees it: over the cap, none starts.
+fn blocked(store: &Store, project: &str) -> bool {
+    matches!(store.get_quota_status(project), Ok(Some(s)) if s.bandwidth_blocked)
 }
 
 /// Whatever ends a step ends its hold on the project, a panic too.
@@ -335,6 +408,11 @@ impl Drop for Busy {
 pub(crate) async fn run(keeper: Arc<Keeper>) {
     if !available() {
         return;
+    }
+    let (_, data_dir) = keeper.store_and_dir().await;
+    let image = vm_paths::metadata_image(&data_dir, &vm_id("any", VmRole::Mail));
+    if let Some(Err(e)) = image.parent().map(layer_plan::sweep_mail_temp) {
+        error!(error = %e, "what an interrupted image of a mail VM left can't be removed");
     }
     tell_unknown(&keeper).await;
     loop {

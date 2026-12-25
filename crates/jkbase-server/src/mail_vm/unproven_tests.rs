@@ -165,6 +165,49 @@ async fn the_next_start_lets_go_of_a_kept_disk_only_after_the_jail_is_clear() {
     assert_eq!(h.detached(), 2);
 }
 
+/// Whichever way its end is tried, the network goes when the proof doesn't come.
+#[tokio::test]
+async fn one_that_may_still_run_is_cut_off() {
+    let ways = ["stop", "removal", "lost lease", "next start", "no jails"];
+    for (n, way) in ways.into_iter().enumerate() {
+        let h = host();
+        // No TAP is called this.
+        let tap = |id: &str| format!("no-{n}-{}", &id[..2]);
+        for id in [UNPROVEN, GONE] {
+            let slot = |o: u8| (tap(id), format!("192.0.2.{o}"), format!("m{o}"));
+            let plat = h.platform.lock().await;
+            plat.store.allocate_vm(id, "", &slot).unwrap();
+            drop(plat);
+            let project = split_vm_id(id).0;
+            match way {
+                "stop" => drop(stop::stop(&h.platform, project).await),
+                "removal" => {
+                    let mut plat = h.platform.lock().await;
+                    drop(crate::teardown::reap_db_vm_locked(&mut plat, id).await);
+                }
+                "lost lease" => {
+                    let token = h.holds(id).await;
+                    self_fence_project(&h.platform, id, &token).await;
+                }
+                "next start" => {
+                    let launcher = Launcher::of(&*h.platform.lock().await);
+                    drop(clear_earlier(&h.platform, &launcher, id).await);
+                }
+                _ => {}
+            }
+        }
+        if way == "no jails" {
+            std::fs::create_dir_all(h._dir.path().join("mail")).unwrap();
+            std::fs::write(h._dir.path().join("mail/jail"), b"no directory").unwrap();
+            adopt::adopt_or_reap(&h.platform, &Default::default(), &Default::default()).await;
+        }
+        let cut = CUT_OFF.lock().unwrap();
+        assert!(cut.contains(&tap(UNPROVEN)), "{way}");
+        // Nobody knows which of them run.
+        assert_eq!(cut.contains(&tap(GONE)), way == "no jails", "{way}");
+    }
+}
+
 /// Whoever has a mail disk attached is no VM of ours by then: no second try.
 #[tokio::test]
 async fn a_disk_in_use_isnt_taken() {

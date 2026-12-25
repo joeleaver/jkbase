@@ -1,6 +1,6 @@
 //! Bringing a mail VM down for good or for a while, always with proof ([`Launcher::reap`]).
 
-use super::places;
+use super::{cut_off, places};
 use crate::agent_client::sync_agent;
 use crate::data_disk::release_data_disk;
 use crate::handoff;
@@ -9,7 +9,7 @@ use crate::tap::teardown_tap;
 use crate::teardown::{lock_when_db_vm_idle, teardown_sibling};
 use crate::vm_identity::{VmRole, vm_id};
 use crate::vm_launch::Launcher;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use jkbase_common::vm_paths;
 use jkbase_control::store::MailVmLeft;
 use std::sync::Arc;
@@ -45,10 +45,10 @@ pub(super) async fn stop(platform: &Arc<Mutex<PlatformState>>, project: &str) ->
     // Whatever comes of the kill, no client finds it running.
     plat.vm_states.remove(id);
     plat.store.remove_snapshot_meta(id)?;
-    Launcher::of(&plat)
-        .reap(id)
-        .await
-        .map_err(|e| anyhow!("its mail VM can't be proven dead: {e}"))?;
+    if let Err(e) = Launcher::of(&plat).reap(id).await {
+        cut_off(&plat.store, id).await;
+        bail!("its mail VM can't be proven dead: {e}");
+    }
     if let Some(token) = plat.disk_tokens.remove(id) {
         let (disk, lease) = (plat.data_disk.clone(), plat.lease.clone());
         release_data_disk(&disk, &lease, id, token).await;

@@ -34,20 +34,35 @@ Under `<data-dir>/mail/`, where no version from before mailboxes looks:
 
 Its cgroup is `/sys/fs/cgroup/jkbase-mail/<project>`: 640 MiB without swap, one CPU, 32 processes.
 
+`/run/jkbase-mail-slots/<N>` marks slot N (address `172.16.0.N`) as one that a mail VM had, until its fence is proven
+gone. While a mark is there and the host's rules can't be listed, no other VM starts in that slot.
+
+## The fence
+
+Every 30 seconds the rules of each running mail VM are read back: `JKMAILFW` and `JKMAILFWD` in `iptables`' `mangle`,
+`JKMAIL_L2` in `ebtables`' `nat`. By them its TAP passes only its own MAC and address, by ARP or by TCP to the host, and
+nothing that didn't come by the bridge. What is missing is put back, and a rule in these chains that jkbase didn't make
+is removed: add none. If that fails the VM's TAP is taken down until it succeeds. The TAP also goes when a mail VM can't be
+proven dead, or when the jails can't be listed at a server's start.
+
 ## States
 
 `GET /admin/mail/planes` shows each project's, with the reason of a failure; `GET /admin/mail/budget` the memory.
 
 | State | Its VM |
 |---|---|
-| `starting` | Being made, or started cold for a larger disk or other facts. Clients hear "try again later" |
+| `starting` | Being made, or started cold for a larger disk, for other facts or because it died. Clients hear "try again later" |
 | `on` | Runs, or sleeps and is woken by a client |
 | `failed` | Stopped. Tried again after 30 s, then twice as long each time, up to an hour; at once after a server restart. Keeps disk and memory |
-| `off`, `revoked` | Stopped. The memory is given back once it is proven dead; the disk stays |
-| deleted | VM, disk and all files go. Until they have, the project's next mailboxes wait |
+| `off`, `revoked` | Stopped. The memory is given back once it is proven dead; the disk stays. Tried every 15 s until it is |
+| deleted | VM, disk and all files go. Until they have, the project's next mailboxes wait. Tried every 15 s too |
+
+One that runs is asked every 5 seconds whether it is well. If its Firecracker is gone, or it hasn't answered 12 times in a
+row, it is started again from cold: the first time at once, then after 30 s, and twice as long each time it dies again. Ten
+minutes of good health after the pause make it a first time again.
 
 A project over its monthly bandwidth cap has its mail VM put to sleep with the rest and its client sessions cut. No
-client wakes it until the month turns or the cap is raised.
+client wakes it until the month turns or the cap is raised. One that is `starting` stays so till then.
 
 An existing VM keeps its layer. A new one in the store is for new VMs only.
 
@@ -61,8 +76,10 @@ An existing VM keeps its layer. A new one in the store is for new VMs only.
 | `no mail layer in the layer store` | Ship one |
 | `not enough room on the host` | A new disk needs its full size, beside what every other disk was promised and 10 GiB. One that can't grow goes on at its size |
 | `the mail disk of … is of …`, `files of another mail VM` | The disk is another plane's, as after a restore of the control store. **Don't delete it before you know whose mail it is.** With the right store it works again by itself |
-| `the mail disk of … is missing` | The plane was on and its disk is gone. It is not replaced by an empty one |
-| `can't be proven dead` | A process in its cgroup survives SIGKILL, usually in disk I/O. Slot and disk stay taken. Look at `cgroup.procs` and its `stack` |
+| `the mail disk of … is missing` | The plane was on once and its disk is gone. It is not replaced by an empty one, whatever its state is now |
+| `died or doesn't answer` | See `console.log`. If it comes back, the guest or its Firecracker keeps crashing |
+| `a deleted mail plane can't be read; none starts` | A damaged record may be of any project's VM. Ends go on, no mail VM starts or wakes |
+| `can't be proven dead` | A process in its cgroup survives SIGKILL, usually in disk I/O. Slot and disk stay taken, its TAP is taken down. Look at `cgroup.procs` and its `stack` |
 | `fence was incomplete; put back` | Somebody changed the host's rules. Find out who |
 | `a mail VM's file no mailboxes are known for` | At a start: left alone for you to judge |
 

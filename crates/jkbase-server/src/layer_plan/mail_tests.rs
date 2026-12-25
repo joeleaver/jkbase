@@ -109,3 +109,16 @@ fn facts_the_agent_would_refuse_make_no_image() {
     assert!(write_mail_image(&layers, &facts("nodots"), &image).is_err());
     assert!(!image.exists());
 }
+
+#[test]
+fn only_what_a_crash_left_is_swept() {
+    let dir = tempfile::tempdir().unwrap();
+    sweep_mail_temp(&dir.path().join("none yet")).unwrap();
+    let image = dir.path().join("shop.mail.ext4");
+    std::fs::write(&image, b"image").unwrap();
+    let left = beside(&image, "new").unwrap();
+    std::fs::create_dir_all(left.join("stage")).unwrap();
+    std::fs::write(left.join("stage/_mailbox.json"), b"secret").unwrap();
+    sweep_mail_temp(dir.path()).unwrap();
+    assert!(!left.exists() && image.exists());
+}

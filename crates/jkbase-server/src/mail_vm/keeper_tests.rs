@@ -1,4 +1,5 @@
 use super::*;
+use crate::platform::VmLifecycle;
 use jkbase_control::store::PlaneEnable;
 use serde_json::json;
 
@@ -44,6 +45,33 @@ impl Rig {
         let mut steps = self.keeper.round(available).await;
         while steps.join_next().await.is_some() {}
     }
+    fn disk(&self) -> std::path::PathBuf {
+        vm_paths::data_disks(self.dir.path(), VmRole::Mail).join("shop.mail.img")
+    }
+    /// As after a first boot that went well.
+    async fn on(&self) {
+        let plane = self.store.record_mail_vm(&self.plane()).unwrap().plane;
+        places::claim(self.dir.path(), &plane, true).unwrap();
+        let size = self.store.mail_disk_mib("shop").unwrap() << 20;
+        let disk = std::fs::File::create(self.disk()).unwrap();
+        disk.set_len(size).unwrap();
+        self.store
+            .step_mailbox_plane(&plane, PlaneStep::On)
+            .unwrap();
+        let mut plat = self.keeper.platform.lock().await;
+        plat.vm_states
+            .insert("shop.mail".into(), VmLifecycle::Running);
+    }
+    async fn vm(&self) -> Option<VmLifecycle> {
+        let plat = self.keeper.platform.lock().await;
+        plat.vm_states.get("shop.mail").copied()
+    }
+    fn block(&self, bandwidth_blocked: bool) {
+        let status = json!({"project_id": "shop", "bandwidth_blocked": bandwidth_blocked,
+            "blocked_reason": null, "blocked_at": 1, "blocked_month": 1});
+        let status = serde_json::from_value(status).unwrap();
+        self.store.save_quota_status(&status).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -78,7 +106,7 @@ async fn a_boot_without_a_mail_layer_fails_with_the_reason_and_waits() {
     // Not hammered: the next round leaves it.
     r.round(true).await;
     assert_eq!(r.plane(), plane);
-    r.keeper.notes.lock().unwrap().failures.clear();
+    r.keeper.pace(|p| *p = Pace::default());
     r.round(true).await;
     assert!(r.plane().state_seq > plane.state_seq, "a retry");
 }
@@ -169,26 +197,25 @@ fn what_comes_next() {
     }
     let grows = Differs {
         disk_grows: true,
-        facts: false,
+        ..same
     };
     let facts = Differs {
-        disk_grows: false,
         facts: true,
+        ..same
     };
     assert!(matches!(of("on", grows), Next::Again(_)));
     assert!(matches!(of("on", facts), Next::Again(_)));
+    let dead = Differs {
+        dead: true,
+        ..grows
+    };
+    assert_eq!(of("on", dead), Next::Revive);
+    assert_eq!(of("revoked", dead), Next::Stop);
     assert_eq!(
         next(true, Some(&plane("starting", false, 640)), same),
         Next::Remove
     );
     assert_eq!(next(false, None, same), Next::Nothing);
-}
-
-#[test]
-fn retries_get_rarer_up_to_an_hour() {
-    assert_eq!(retry_after(1), RETRY_FIRST);
-    assert_eq!(retry_after(2), 2 * RETRY_FIRST);
-    assert_eq!(retry_after(60), RETRY_MOST);
 }
 
 /// Other facts are found until the image has them, not only the first time it is looked at.
@@ -263,4 +290,118 @@ async fn deleting_a_project_leaves_a_mail_disk_of_another_plane() {
     assert_eq!(r.store.mail_vms_to_remove().unwrap().len(), 1);
     r.round(true).await;
     assert!(r.store.mail_vms_to_remove().unwrap().is_empty());
+}
+
+/// However long the pause its boots have earned, and with every boot slot taken.
+#[tokio::test]
+async fn an_end_waits_for_no_boot() {
+    let r = rig();
+    r.round(true).await;
+    assert_eq!(r.plane().state, PlaneState::Failed);
+    let mbx_id = r.plane().mbx_id;
+    r.keeper
+        .pace(|p| (0..20).for_each(|_| p.tried(&mbx_id, Try::Boot)));
+    let _slow = r.keeper.boots.acquire_many(AT_ONCE as u32).await.unwrap();
+    r.store.revoke_mail("shop", "", 2).unwrap();
+    assert!(r.plane().reserved_mem_mib > 0);
+    r.round(true).await;
+    assert_eq!(r.plane().reserved_mem_mib, 0);
+    r.store.delete_mailbox_plane("shop", 3).unwrap();
+    assert_eq!(r.store.mail_vms_to_remove().unwrap().len(), 1);
+    r.round(true).await;
+    assert!(r.store.mail_vms_to_remove().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_plane_doesnt_wait_for_an_old_ones_failures() {
+    let r = rig();
+    r.round(true).await;
+    let old = r.plane();
+    r.store.delete_mailbox_plane("shop", 2).unwrap();
+    r.round(true).await;
+    enable(&r.store);
+    assert_ne!(r.plane().mbx_id, old.mbx_id);
+    r.round(true).await;
+    assert_eq!(r.plane().state, PlaneState::Failed, "it was tried");
+}
+
+/// One with a boot slot to wait for isn't held at it: it may be revoked meanwhile.
+#[tokio::test]
+async fn a_boot_without_a_slot_is_left_to_a_later_round() {
+    let r = rig();
+    let slow = r.keeper.boots.acquire_many(AT_ONCE as u32).await.unwrap();
+    let before = r.plane();
+    r.round(true).await;
+    assert_eq!(r.plane(), before);
+    drop(slow);
+    r.round(true).await;
+    assert_eq!(r.plane().state, PlaneState::Failed);
+}
+
+#[tokio::test]
+async fn one_that_stops_answering_is_started_again() {
+    let r = rig();
+    r.on().await; // without a slot, so there is nobody to answer
+    let mut rounds = 0;
+    while r.plane().state == PlaneState::On {
+        assert_eq!(r.vm().await, Some(VmLifecycle::Running));
+        rounds += 1;
+        assert!(rounds < 100, "never noticed");
+        r.round(true).await;
+    }
+    assert!(rounds > 5, "given up after {rounds}");
+    assert_eq!(r.plane().state, PlaneState::Starting);
+    assert_eq!(r.vm().await, None);
+    r.round(true).await;
+    assert_eq!(r.plane().state, PlaneState::Failed, "it was booted at once");
+}
+
+#[tokio::test]
+async fn one_that_sleeps_owes_no_answer() {
+    let r = rig();
+    r.on().await;
+    for state in [VmLifecycle::Hibernated, VmLifecycle::Waking] {
+        let mut plat = r.keeper.platform.lock().await;
+        plat.vm_states.insert("shop.mail".into(), state);
+        drop(plat);
+        for _ in 0..50 {
+            r.round(true).await;
+        }
+        assert_eq!(r.plane().state, PlaneState::On);
+        assert_eq!(r.vm().await, Some(state));
+    }
+}
+
+/// Whatever way it comes to a boot, the lost disk is missed.
+#[tokio::test]
+async fn an_empty_disk_never_takes_a_lost_ones_place() {
+    let r = rig();
+    r.on().await;
+    std::fs::remove_file(r.disk()).unwrap();
+    r.store.revoke_mail("shop", "", 2).unwrap();
+    r.round(true).await;
+    r.store.approve_mail("shop", "", 3).unwrap();
+    enable(&r.store);
+    assert_eq!(r.plane().state, PlaneState::Starting);
+    r.round(true).await;
+    let plane = r.plane();
+    assert_eq!(plane.state, PlaneState::Failed);
+    assert!(plane.failure.unwrap().contains("is missing"));
+}
+
+#[tokio::test]
+async fn a_project_over_its_bandwidth_waits_and_hasnt_failed() {
+    let r = rig();
+    r.block(true);
+    let before = r.plane();
+    r.round(true).await;
+    assert_eq!(r.plane(), before);
+    r.block(false);
+    r.round(true).await;
+    let failed = r.plane();
+    assert_eq!(failed.state, PlaneState::Failed, "then it is tried");
+    r.block(true);
+    r.keeper.pace(|p| *p = Pace::default());
+    r.round(true).await;
+    assert_eq!(r.plane(), failed);
 }

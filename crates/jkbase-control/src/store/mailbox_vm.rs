@@ -383,7 +383,7 @@ impl Store {
                 Err(e) if all => {
                     return Err(e.context(format!("the record of mailboxes {}", key.value())));
                 }
-                Err(e) => unreadable_row("deleted mailboxes", key.value(), &e),
+                Err(_) => {} // `mail_vm_records_readable` tells
             }
         }
         Ok(out)

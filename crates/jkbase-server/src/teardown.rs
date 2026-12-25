@@ -332,6 +332,10 @@ pub(crate) async fn reap_db_vm_locked(
         errors.push(format!(
             "firecracker: {e}; disk and allocation left for the retry"
         ));
+        match vm_identity::split_vm_id(db_id).1 {
+            vm_identity::VmRole::App | vm_identity::VmRole::Db => {}
+            vm_identity::VmRole::Mail => crate::mail_vm::cut_off(&plat.store, db_id).await,
+        }
         return Err(errors);
     }
     handoff::remove(&vm_paths::run(&plat.data_dir, db_id), db_id);

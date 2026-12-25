@@ -2,7 +2,7 @@
 //! other facts. What differs from any wake is prepared here, the VM being down (whose the places
 //! are, slot, image, room); then the ordinary wake starts it, in its jail and behind its fence.
 
-use super::{HEALTH_NAME, keeper::Keeper, may_run, may_snapshot, places, stop};
+use super::{HEALTH_NAME, keeper::Keeper, may_run, may_snapshot, places, room::Reserved, stop};
 use crate::layer_plan;
 use crate::vm_identity::{VmRole, vm_id};
 use crate::wake::wake_project;
@@ -56,7 +56,7 @@ pub(super) async fn boot(k: &Keeper, plane: &MailboxPlane) -> Result<()> {
 
 async fn start(k: &Keeper, plane: &MailboxPlane) -> Result<()> {
     let id = vm_id(&plane.project_id, VmRole::Mail);
-    prepare(k, plane, &id).await?;
+    let _room = prepare(k, plane, &id).await?;
     let ip = wake_project(
         &id,
         k.platform.clone(),
@@ -84,8 +84,9 @@ async fn start(k: &Keeper, plane: &MailboxPlane) -> Result<()> {
     Ok(())
 }
 
-/// The VM is down. In this order: on record, the marker, then what the marker is about.
-pub(super) async fn prepare(k: &Keeper, plane: &MailboxPlane, id: &str) -> Result<()> {
+/// The VM is down. In this order: on record, the marker, then what the marker is about. Returns the
+/// room for a new disk, to be held until that is there.
+async fn prepare(k: &Keeper, plane: &MailboxPlane, id: &str) -> Result<Option<Reserved>> {
     let (store, data_dir) = {
         let plat = k.platform.lock().await;
         (plat.store.clone(), plat.data_dir.clone())
@@ -93,14 +94,19 @@ pub(super) async fn prepare(k: &Keeper, plane: &MailboxPlane, id: &str) -> Resul
     let facts = k.about.facts(&store, plane)?;
     let recorded = store.record_mail_vm(plane)?;
     places::claim(&data_dir, &recorded.plane, recorded.first)?;
+    places::check(&data_dir, &recorded.plane)?;
     // One that is there boots at the size it has if need be ([`super::disk_mib`]).
-    if places::disk_mib(&data_dir, &plane.project_id)?.is_none() {
-        places::room_for(&data_dir, store.mail_disk_mib(&plane.project_id)?)?;
-    }
+    let room = match places::disk_mib(&data_dir, &plane.project_id)? {
+        Some(_) => None,
+        None => {
+            let mib = store.mail_disk_mib(&plane.project_id)?;
+            Some(k.room.reserve(&data_dir, &plane.project_id, mib)?)
+        }
+    };
     let image = vm_paths::metadata_image(&data_dir, id);
     let layers = data_dir.join("baselayers");
     tokio::task::spawn_blocking(move || layer_plan::write_mail_image(&layers, &facts, &image))
         .await??;
     k.platform.lock().await.allocate_vm(id)?;
-    Ok(())
+    Ok(room)
 }

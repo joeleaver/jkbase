@@ -303,6 +303,7 @@ pub(crate) async fn self_fence_project(
         VmRole::Mail => {
             if let Err(e) = launcher.reap(project_id).await {
                 tracing::error!(project = %project_id, error = %e, "self-fence: mail VM not proven dead; disk stays attached");
+                crate::mail_vm::cut_off(&platform.lock().await.store, project_id).await;
                 return;
             }
         }
