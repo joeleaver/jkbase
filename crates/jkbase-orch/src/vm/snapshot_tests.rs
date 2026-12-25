@@ -134,3 +134,10 @@ async fn only_a_snapshot_that_stands_still_is_given_up() {
     assert!(while_it_moves(hung, || 7, quiet).await.is_err());
     assert!(began.elapsed() < Duration::from_secs(70));
 }
+
+#[test]
+fn a_drive_is_known_by_its_device() {
+    assert_eq!(loop_number(true, libc::makedev(7, 300)), Some(300));
+    assert_eq!(loop_number(true, libc::makedev(8, 0)), None);
+    assert_eq!(loop_number(false, libc::makedev(7, 3)), None);
+}

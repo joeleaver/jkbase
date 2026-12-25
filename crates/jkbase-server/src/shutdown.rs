@@ -7,6 +7,7 @@ use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::vm_lock::lock_vm;
 use crate::{build_reaper, l4_runtime, sleeps};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -188,15 +189,7 @@ async fn hibernation_pass(
         let mut plat = platform.lock().await;
         // A visitor queued behind a hibernation would wake the VM again, on the snapshot just written.
         plat.closing = true;
-        // Those a wake has at work are waited for like any that is busy, then hibernated.
-        let running = plat
-            .vm_states
-            .iter()
-            .filter(|(_, s)| matches!(s, VmLifecycle::Running | VmLifecycle::Waking));
-        let mut ids: Vec<String> = running.map(|(id, _)| id.clone()).collect();
-        // The busy ones last: each keeps a slot while it is waited for.
-        ids.sort_by_cached_key(|id| plat.vm_locks.try_lock(id).is_none());
-        ids
+        to_hibernate(&plat.vm_states, |id| plat.vm_locks.try_lock(id).is_none())
     };
     let n = running_projects.len();
     let outcome = bounded_shutdown(
@@ -229,6 +222,19 @@ async fn hibernation_pass(
 /// How long the pass waits for a VM that another operation has. It keeps one of the few slots
 /// meanwhile, and a deploy may take longer than the whole stop.
 const SHUTDOWN_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// The VMs to hibernate, in the order they are seen to. Those a wake has at work are waited for like
+/// any that is busy, then hibernated.
+fn to_hibernate(states: &HashMap<String, VmLifecycle>, busy: impl Fn(&str) -> bool) -> Vec<String> {
+    let running = states
+        .iter()
+        .filter(|(_, s)| matches!(s, VmLifecycle::Running | VmLifecycle::Waking));
+    let mut ids: Vec<String> = running.map(|(id, _)| id.clone()).collect();
+    // The busy ones last: each keeps a slot while it is waited for.
+    ids.sort_by_cached_key(|id| (crate::mail_vm::goes_last(id), busy(id)));
+    ids
+}
+
 /// Hibernations run at once during a real shutdown. Serial hibernation of a busy host overran
 /// `TimeoutStopSec` (2026-12-10: SIGKILLed mid-snapshot), and snapshot I/O, not CPU, is the cost.
 pub(crate) const SHUTDOWN_HIBERNATE_CONCURRENCY: usize = 4;
@@ -314,6 +320,25 @@ mod tests {
 
     fn ids(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("p{i}")).collect()
+    }
+
+    #[test]
+    fn a_mail_vm_that_may_hang_takes_nobodys_turn() {
+        let mut states: HashMap<_, _> = ids(9)
+            .into_iter()
+            .flat_map(|id| [format!("{id}.mail"), format!("{id}.db"), id])
+            .map(|id| (id, VmLifecycle::Running))
+            .collect();
+        states.insert("asleep".into(), VmLifecycle::Hibernated);
+        states.insert("late".into(), VmLifecycle::Waking);
+        let busy = |id: &str| id.starts_with("p1") || id == "late";
+        let order = to_hibernate(&states, busy);
+        assert_eq!(order.len(), 28);
+        assert!(order[..19].iter().all(|id| !id.ends_with(".mail")));
+        // Within each part, those that another operation has come last.
+        for part in [&order[..19], &order[19..]] {
+            assert!(part.is_sorted_by_key(|id| busy(id)), "{part:?}");
+        }
     }
 
     /// Fast hibernations all run, never more than `concurrency` at once, and settle the pass.

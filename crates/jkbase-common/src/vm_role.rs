@@ -41,6 +41,9 @@ vm_roles! {
     App = "",
     /// The sibling database VM (rhypedb only), present only for `tier = "dedicated"` projects.
     Db = ".db",
+    /// The sibling mail VM (Stalwart only), for projects with managed mailboxes. Needs neither an
+    /// app nor a database; no deploy touches it.
+    Mail = ".mail",
 }
 
 impl VmRole {
@@ -50,7 +53,7 @@ impl VmRole {
     pub fn has_own_usage_row(self) -> bool {
         match self {
             VmRole::App => false,
-            VmRole::Db => true,
+            VmRole::Db | VmRole::Mail => true,
         }
     }
 }
@@ -110,7 +113,7 @@ mod tests {
         for (i, role) in VmRole::ALL.iter().enumerate() {
             match role {
                 VmRole::App => assert_eq!(role.suffix(), ""),
-                VmRole::Db => assert!(role.suffix().starts_with('.')),
+                VmRole::Db | VmRole::Mail => assert!(role.suffix().starts_with('.')),
             }
             for other in &VmRole::ALL[i + 1..] {
                 assert_ne!(role.suffix(), other.suffix());
@@ -122,7 +125,11 @@ mod tests {
     #[test]
     fn role_names_in_records_are_fixed() {
         assert_eq!(VmRole::default(), VmRole::App);
-        for (role, name) in [(VmRole::App, "\"app\""), (VmRole::Db, "\"db\"")] {
+        for (role, name) in [
+            (VmRole::App, "\"app\""),
+            (VmRole::Db, "\"db\""),
+            (VmRole::Mail, "\"mail\""),
+        ] {
             assert_eq!(serde_json::to_string(&role).unwrap(), name);
             assert_eq!(serde_json::from_str::<VmRole>(name).unwrap(), role);
         }

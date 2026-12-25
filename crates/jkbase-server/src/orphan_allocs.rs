@@ -22,8 +22,11 @@
 
 use crate::boot_reconcile::snapshot_on_disk;
 use crate::platform::{PlatformState, VmLifecycle};
-use crate::tap::teardown_tap;
+use crate::tap::{teardown_mail_slot, teardown_tap};
 use crate::vm_identity;
+use crate::vm_launch::Launcher;
+use crate::vm_lock::VmGuard;
+use anyhow::{Context, Result};
 use jkbase_control::store::{Store, VmAllocation};
 use std::collections::HashMap;
 use std::path::Path;
@@ -72,6 +75,11 @@ pub(crate) fn classify_allocation(
         // Deleted (or never-registered) owner: nothing will wake it. Still probed, so a leaked
         // guest that answers keeps its IP out of the free pool until it is gone.
         return AllocVerdict::Probe;
+    }
+    match vm_identity::split_vm_id(&alloc.project_id).1 {
+        vm_identity::VmRole::App | vm_identity::VmRole::Db => {}
+        // No deploy would ever give it another slot.
+        vm_identity::VmRole::Mail => return AllocVerdict::Keep("a mail VM's"),
     }
     match snapshot_on_disk(data_dir, store, &alloc.project_id) {
         Ok(true) => AllocVerdict::Keep("hibernated with a restorable snapshot"),
@@ -126,7 +134,21 @@ pub(crate) async fn cleanup_orphans(platform: &Arc<Mutex<PlatformState>>) {
             // (mail attestation, `jkbase_control::mail::attest`) counts on no frame from this
             // guest arriving after the slot is handed out. A TAP that won't go keeps the slot
             // for the next start.
-            if let Err(e) = teardown_tap(&alloc.tap_device).await {
+            // A mail VM's silence says nothing either: its jail does.
+            let mut _held = None;
+            let freed = match vm_identity::split_vm_id(&alloc.project_id).1 {
+                vm_identity::VmRole::App | vm_identity::VmRole::Db => {
+                    teardown_tap(&alloc.tap_device).await
+                }
+                vm_identity::VmRole::Mail => match gone(&plat, &alloc.project_id) {
+                    Ok(vm) => {
+                        _held = Some(vm);
+                        teardown_mail_slot(&alloc.tap_device).await
+                    }
+                    Err(e) => Err(e),
+                },
+            };
+            if let Err(e) = freed {
                 warn!(project = %alloc.project_id, tap = %alloc.tap_device, error = %e,
                       "orphaned allocation's TAP won't go; keeping its slot");
                 continue;
@@ -134,6 +156,15 @@ pub(crate) async fn cleanup_orphans(platform: &Arc<Mutex<PlatformState>>) {
             let _ = plat.store.remove_vm_allocation(&alloc.project_id);
         }
     }
+}
+
+/// The lock of the mail VM `id`, if nothing of it is left. Re-adoption has begun to reap each, and has
+/// its lock till that is settled: not waited for here, under the platform's.
+fn gone(plat: &PlatformState, id: &str) -> Result<VmGuard> {
+    let vm = plat.vm_locks.try_lock(id);
+    let vm = vm.context("it is still being reaped")?;
+    Launcher::of(plat).jail_is_clear(id)?;
+    Ok(vm)
 }
 
 #[cfg(test)]
@@ -161,6 +192,40 @@ mod tests {
             data,
             store,
         }
+    }
+
+    /// Its reaper may be at it for half a minute; the lock isn't held for that, nor the slot freed.
+    #[tokio::test(start_paused = true)]
+    async fn an_orphaned_mail_vm_that_hangs_holds_up_no_start() {
+        let f = fx();
+        let mut slot = alloc("gone.mail", "");
+        slot.ip = "127.0.0.9".into(); // nobody listens there
+        f.store.save_vm_allocation(&slot).unwrap();
+        let leaf = f.data.join("cgroup/jkbase-mail/gone/held");
+        std::fs::create_dir_all(leaf).unwrap();
+        let plat = PlatformState::for_test(&f.data, f.store.clone());
+        let begun = tokio::time::Instant::now();
+        cleanup_orphans(&Arc::new(Mutex::new(plat))).await;
+        assert!(begun.elapsed() < Duration::from_secs(5));
+        assert!(f.store.get_vm_allocation("gone.mail").unwrap().is_some());
+    }
+
+    /// Its jail may be gone, but whoever ends it isn't done: the slot is theirs to use till then.
+    #[test]
+    fn a_busy_mail_vms_slot_isnt_freed_under_it() {
+        let f = fx();
+        let plat = PlatformState::for_test(&f.data, f.store.clone());
+        let ending = plat.vm_locks.try_lock("gone.mail").unwrap();
+        assert!(gone(&plat, "gone.mail").is_err());
+        drop(ending);
+        let held = gone(&plat, "gone.mail").unwrap();
+        assert!(
+            plat.vm_locks.try_lock("gone.mail").is_none(),
+            "till it is freed"
+        );
+        drop(held);
+        std::fs::create_dir_all(f.data.join("cgroup/jkbase-mail/gone/held")).unwrap();
+        assert!(gone(&plat, "gone.mail").is_err());
     }
 
     fn alloc(id: &str, host: &str) -> VmAllocation {
@@ -256,6 +321,18 @@ mod tests {
             verdict(&f, &alloc(&db, ""), &HashMap::new()),
             AllocVerdict::Keep(_)
         ));
+    }
+
+    /// A mail VM that is down keeps its slot while its project exists, with or without a snapshot;
+    /// once the project is gone it is looked at like any other.
+    #[test]
+    fn a_mail_vms_slot_is_kept_while_its_project_exists() {
+        let f = fx();
+        let none = HashMap::new();
+        let mail = alloc("shop.mail", "");
+        assert_eq!(verdict(&f, &mail, &none), AllocVerdict::Probe);
+        register(&f, "shop", ProjectState::Active);
+        assert!(matches!(verdict(&f, &mail, &none), AllocVerdict::Keep(_)));
     }
 
     /// Genuine orphans still go to the probe (and so are reaped when nothing answers): no

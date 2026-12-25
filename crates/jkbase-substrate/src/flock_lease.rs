@@ -26,7 +26,7 @@ pub struct FlockLease {
 }
 
 struct Held {
-    /// Kept open to hold the advisory lock; dropping it releases the lock.
+    /// Kept open to hold the advisory lock.
     lock: File,
     token: FenceToken,
 }
@@ -165,13 +165,14 @@ impl Lease for FlockLease {
             }
             _ => {}
         }
-        // Unlock, not just close: a child forked meanwhile has the descriptor too until it execs,
-        // and would keep the lock from the next acquire. Keep the .epoch file (monotonic across
-        // acquisitions); clear the holder record.
+        // Clear the holder record while the lock is still ours: after it, the record is the next
+        // holder's. Keep the .epoch file (monotonic across acquisitions).
+        let _ = std::fs::remove_file(self.token_path(&token.scope));
         if let Some(h) = held.remove(&token.scope) {
+            // Unlock, not just close: a child forked at this moment has the same open file, and with
+            // it the lock, until it execs.
             h.lock.unlock()?;
         }
-        let _ = std::fs::remove_file(self.token_path(&token.scope));
         Ok(())
     }
 
@@ -230,15 +231,15 @@ mod tests {
         assert!(t2.supersedes(&t1).unwrap());
     }
 
-    /// A process forked while the lease is held shares its descriptor until it execs.
     #[tokio::test]
-    async fn a_shared_descriptor_does_not_outlive_the_release() {
-        let l = FlockLease::open(tmp("shared"), "node-a").unwrap();
-        let ttl = Duration::from_secs(30);
-        let t = l.acquire("p", "h1", ttl).await.unwrap();
+    async fn a_release_frees_the_lock_while_a_forked_child_has_the_file() {
+        let l = FlockLease::open(tmp("forked"), "node-a").unwrap();
+        let t = l.acquire("p", "h", Duration::from_secs(30)).await.unwrap();
+        // What a child has between its fork and its exec: the same open file.
         let childs = l.held.lock().unwrap()["p"].lock.try_clone().unwrap();
         l.release(&t).await.unwrap();
-        l.acquire("p", "h2", ttl).await.unwrap();
+        let again = l.acquire("p", "h", Duration::from_secs(30)).await;
+        assert_eq!(again.unwrap().epoch, 2);
         drop(childs);
     }
 

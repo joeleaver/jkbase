@@ -2,7 +2,8 @@
 //!
 //! LOCK ORDER, never the other way round:
 //! 1. the app's VM lock, 2. that of ONE of the project's other VMs (`{id}.db`: a deploy boots it, a
-//!    delete reaps it), never of two at once,
+//!    delete reaps it; `{id}.mail`: a delete reaps it, else [`crate::mail_vm`] has it alone), never of
+//!    two at once,
 //! 3. the platform lock, with all it guards, the sleeps in progress ([`crate::sleeps`]) too, 4. the
 //!    routing table, then the domain map.
 //!

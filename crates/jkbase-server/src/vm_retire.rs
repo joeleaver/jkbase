@@ -5,7 +5,9 @@ use crate::data_disk::release_data_disk;
 use crate::handoff;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::teardown::force_stop_and_cleanup;
+use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_lock::VmGuard;
+use jkbase_common::vm_paths;
 use jkbase_orch::vm::VmInstance;
 use jkbase_substrate::{DataDiskProvider, FenceToken, Lease};
 use std::sync::Arc;
@@ -23,7 +25,12 @@ pub(crate) async fn clear_leftover(platform: &Mutex<PlatformState>, vm: &VmGuard
             Some(VmLifecycle::Running) => plat.vms.contains_key(id),
             Some(VmLifecycle::Waking | VmLifecycle::Hibernating) => false,
             None | Some(VmLifecycle::Hibernated) => {
-                !plat.vms.contains_key(id) && !plat.disk_tokens.contains_key(id)
+                let kept = match split_vm_id(id).1 {
+                    VmRole::App | VmRole::Db => plat.disk_tokens.contains_key(id),
+                    // Its disk is held on purpose until it is proven dead, which its next boot asks for.
+                    VmRole::Mail => false,
+                };
+                !plat.vms.contains_key(id) && !kept
             }
         };
         if whole {
@@ -63,7 +70,7 @@ pub(crate) struct Hold {
 
 /// Take the hold of a VM that is dead, and its re-adoption record, so that a crash can't bring it back.
 pub(crate) fn take_hold(plat: &mut PlatformState, vm: &VmGuard) -> Hold {
-    handoff::remove(&plat.data_dir.join("run"), vm.id());
+    handoff::remove(&vm_paths::run(&plat.data_dir, vm.id()), vm.id());
     plat.fc_stopping.remove(vm.id());
     Hold {
         id: vm.id().to_string(),
@@ -78,6 +85,15 @@ impl Hold {
         if let Some(token) = self.token {
             release_data_disk(&self.data_disk, &self.lease, &self.id, token).await;
         }
+    }
+
+    /// [`Self::release`] that also detaches a disk nobody holds a lease on.
+    pub(crate) async fn release_or_detach(self) -> anyhow::Result<()> {
+        match &self.token {
+            Some(_) => self.release().await,
+            None => self.data_disk.detach(&self.id).await?,
+        }
+        Ok(())
     }
 }
 

@@ -16,26 +16,6 @@ fn token(epoch: u64) -> FenceToken {
 }
 
 #[test]
-fn process_starttime_reads_self_and_handles_dead() {
-    assert!(process_starttime(std::process::id()).is_some_and(|st| st > 0)); // ourselves
-    assert_eq!(process_starttime(0), None); // /proc/0 never exists
-    assert_eq!(process_starttime(4_000_000_000), None); // implausible PID
-}
-
-#[test]
-fn liveness_detects_pid_reuse() {
-    let me = std::process::id();
-    let st = process_starttime(me).unwrap();
-    // Same PID + matching start time ⇒ same incarnation ⇒ alive.
-    assert!(process_alive_with_identity(me, st));
-    // Same PID, DIFFERENT start time ⇒ the PID was recycled ⇒ NOT the prior writer.
-    assert!(!process_alive_with_identity(me, st.wrapping_add(1)));
-    // Legacy holder (start time 0/UNKNOWN) ⇒ PID-only fallback.
-    assert!(process_alive_with_identity(me, 0));
-    assert!(!process_alive_with_identity(4_000_000_000, 0));
-}
-
-#[test]
 fn read_holder_accepts_legacy_4line_format() {
     let p = LocalLoop::open(dir("legacy")).unwrap();
     // A holder written before pid_starttime existed: 4 lines, no start time.
@@ -108,24 +88,6 @@ async fn set_writer_pid_refines_holder_and_honors_token() {
     ));
     assert_eq!(p.read_holder("d").unwrap().pid, 4242); // unchanged
     let _ = std::fs::remove_dir_all(&p.dir);
-}
-
-#[test]
-fn pid_holds_path_detects_open_fd() {
-    // An open file shows up as a /proc/self/fd/* symlink to its absolute path.
-    let dir = dir("fd");
-    std::fs::create_dir_all(&dir).unwrap();
-    let p = dir.join("held.bin");
-    let f = std::fs::File::create(&p).unwrap();
-    let me = std::process::id();
-    let target = p.to_string_lossy().to_string();
-    assert!(pid_holds_path(me, &target)); // we hold it open right now
-    assert!(!pid_holds_path(me, "/dev/loop-does-not-exist-99999")); // not held
-    assert!(!pid_holds_path(4_000_000_000, &target)); // dead pid ⇒ false
-    drop(f);
-    // After close, the fd is gone, so we no longer "hold" it.
-    assert!(!pid_holds_path(me, &target));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

@@ -6,11 +6,14 @@ use crate::ha_lease::{
     evaluate_renew,
 };
 use crate::handoff;
-use crate::platform::PlatformState;
+use crate::mail_vm;
+use crate::platform::{PlatformState, VmLifecycle};
 use crate::routes::drop_routes;
+use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_lock::VmGuard;
 use crate::vm_retire::{release_hold, take_handle};
 use crate::vm_runtime::reap_firecracker;
+use jkbase_common::vm_paths;
 use jkbase_orch::vm::VmInstance;
 use jkbase_substrate::{FenceToken, Lease, SubstrateError};
 use std::collections::{HashMap, HashSet};
@@ -205,7 +208,7 @@ pub(crate) async fn self_fence_project(
     plat.vm_incarnations.retire(project_id);
     // An idle VM's sleep ends at once, and lets go of the disk, rather than copy on for minutes.
     plat.sleeps.call_off(project_id);
-    handoff::remove(&plat.data_dir.join("run"), project_id);
+    handoff::remove(&vm_paths::run(&plat.data_dir, project_id), project_id);
 
     // Whoever has its lock writes it no route any more ([`crate::routes`]).
     drop_routes(routing, project_id).await;
@@ -213,10 +216,18 @@ pub(crate) async fn self_fence_project(
         return Fenced::KilledOnly;
     };
     let handle = take_handle(&mut plat, &vm);
-    // No state either: the next request goes through a wake, which queues for the VM's lock.
-    plat.vm_states.remove(project_id);
-    drop(plat);
-    tokio::spawn(clean_up_fenced(platform.clone(), vm, handle));
+    match split_vm_id(project_id).1 {
+        VmRole::App | VmRole::Db => {
+            // No state either: the next request goes through a wake, which queues for the VM's lock.
+            plat.vm_states.remove(project_id);
+            tokio::spawn(clean_up_fenced(platform.clone(), vm, handle));
+        }
+        VmRole::Mail => {
+            plat.vm_states
+                .insert(project_id.to_string(), VmLifecycle::Hibernating);
+            tokio::spawn(mail_vm::self_fence(platform.clone(), vm, handle));
+        }
+    }
     Fenced::Settled
 }
 

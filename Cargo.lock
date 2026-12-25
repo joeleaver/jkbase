@@ -3409,6 +3409,7 @@ dependencies = [
  "libc",
  "object_store",
  "redb",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
