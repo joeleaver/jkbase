@@ -52,7 +52,23 @@ impl MailAccess for Servers {
     }
 }
 
+/// The project's mail server has the mailbox.
+fn made(st: &AppState) {
+    let plane = st.store.mailbox_plane("a").unwrap().unwrap().mbx_id;
+    let jo = st.store.list_mailboxes("a").unwrap().unwrap().remove(0);
+    let done = st
+        .store
+        .mailbox_applied(&plane, &jo.id, jo.revision, "acc-jo");
+    done.unwrap();
+}
+
 async fn with_jo(tag: &str) -> (Arc<AppState>, Arc<Servers>) {
+    let (st, servers) = with_jo_not_made(tag).await;
+    made(&st);
+    (st, servers)
+}
+
+async fn with_jo_not_made(tag: &str) -> (Arc<AppState>, Arc<Servers>) {
     let st = ready(tag, true);
     call(&st, "t1", "POST", "/projects/a/mail/plane", j!({})).await;
     let new = j!({"address": "jo@a.example"});
@@ -272,6 +288,18 @@ async fn the_owner_sees_an_open_link_and_can_cancel_it() {
 }
 
 #[tokio::test]
+async fn a_link_used_before_its_mailbox_is_made_is_kept_for_later() {
+    let (st, _) = with_jo_not_made("mbx-link-early").await;
+    let link = invite(&st).await;
+    let lines = || st.store.mailbox_changes("a", 1000).unwrap().len();
+    let before = lines();
+    let (s, _) = take(&st, "192.0.2.1", &link).await;
+    assert_eq!((s, lines()), (StatusCode::SERVICE_UNAVAILABLE, before));
+    made(&st);
+    assert_eq!(take(&st, "192.0.2.1", &link).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn tries_are_limited_by_caller_and_links_by_project() {
     let (st, servers) = with_jo("mbx-link-often").await;
     let link = invite(&st).await;
@@ -331,7 +359,15 @@ async fn a_link_to_a_mailbox_with_all_its_passwords_is_not_spent() {
 async fn an_address_is_found_however_it_is_written() {
     let (st, _) = with_jo("mbx-pw-case").await;
     let shouted = OF_JO.replace("jo@", "Jo@");
-    for (m, p) in [("POST", &*shouted), ("GET", &shouted)] {
+    let (one, link) = (format!("{shouted}/pw-0"), LINK.replace("jo@", "JO@"));
+    for (m, p) in [
+        ("POST", &*shouted),
+        ("GET", &shouted),
+        ("DELETE", &one),
+        ("POST", &link),
+        ("GET", &link),
+        ("DELETE", &link),
+    ] {
         let (s, _) = call(&st, "t1", m, p, j!({"name": "phone"})).await;
         assert_eq!(s, StatusCode::OK, "{m}");
     }

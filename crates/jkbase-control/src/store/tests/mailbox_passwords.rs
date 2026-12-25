@@ -148,6 +148,16 @@ fn a_project_without_approval_can_still_revoke() {
     revoke(&s, "pw-1").unwrap();
 }
 
+/// Approved again within its week, the project would have the link again too.
+#[test]
+fn a_project_without_approval_can_still_cancel_a_link() {
+    let (_d, s, _) = with_jo();
+    offer(&s, SECRET, NOW);
+    s.revoke_mail("a", "", NOW).unwrap();
+    assert!(cancel(&s, NOW));
+    assert_eq!(jo(&s).setup, None);
+}
+
 #[test]
 fn there_are_only_so_many_and_the_ended_ones_dont_pile_up() {
     let (_d, s, _) = with_jo();
@@ -340,6 +350,18 @@ fn a_cancelled_link_gives_nothing_and_a_new_one_does() {
 }
 
 #[test]
+fn a_link_cancelled_while_it_is_being_used_doesnt_come_back() {
+    let (_d, s, a) = with_jo();
+    let id = jo(&s).id;
+    offer(&s, SECRET, NOW);
+    let spent = s.spend_mailbox_setup(&a, &id, SECRET, NOW).unwrap();
+    assert!(!cancel(&s, NOW), "the use was first");
+    let link = spent.unwrap().link;
+    assert!(!s.unspend_mailbox_setup(&a, &id, &link).unwrap());
+    assert_eq!(jo(&s).setup, None);
+}
+
+#[test]
 fn of_a_cancel_and_a_spend_at_once_one_wins() {
     let (_d, s, a) = with_jo();
     let id = jo(&s).id;
@@ -357,11 +379,6 @@ fn of_a_cancel_and_a_spend_at_once_one_wins() {
             (spend.join().unwrap(), cancelled)
         });
         assert_ne!(spent.is_some(), cancelled, "round {n}");
-        // Cancelled while its password was being made, and none was: it stays gone.
-        if let Some(spent) = spent {
-            cancel(&s, NOW);
-            assert!(!s.unspend_mailbox_setup(&a, &id, &spent.link).unwrap());
-        }
         assert_eq!(jo(&s).setup, None);
     }
 }

@@ -79,5 +79,5 @@ tools/stalwart/process-test.sh <layer-dir>
 ```
 
 It runs the real program under the agent's own first boot, in a network namespace with the bridge's
-addresses and no way out: no VM, no root, under a minute. It isn't in CI, which has no mail program.
+addresses and no way out: no VM, no root, about 8 minutes; its files are in memory and nothing of it stays. It isn't in CI, which has no mail program.
 Run it for every change to the settings, the first boot or the program, and before a layer ships.

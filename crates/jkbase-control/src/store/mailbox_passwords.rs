@@ -329,8 +329,8 @@ impl Store {
         Ok(same.then_some((m, spent)))
     }
 
-    /// Whether a setup link would be taken now, and then whether its mailbox can have a password: a
-    /// look, which writes nothing. `None` as for [`Self::spend_mailbox_setup`].
+    /// Whether a setup link would be taken now, and then whether its mailbox can have a password, as
+    /// far as is known here: a look, which writes nothing. `None` as for [`Self::spend_mailbox_setup`].
     pub fn mailbox_setup_waits(
         &self,
         mbx_id: &str,
@@ -340,7 +340,13 @@ impl Store {
     ) -> Result<Option<Refusable<()>>> {
         let txn = self.db.begin_read()?;
         let link = Self::setup_link_in(&txn, mbx_id, mailbox_id, secret, now)?;
-        Ok(link.map(|(m, _)| m.can_have_password()))
+        Ok(link.map(|(m, _)| {
+            m.can_have_password()?;
+            match m.vm_account_id {
+                Some(_) => Ok(()),
+                None => Err(MailboxRefusal::NotReady),
+            }
+        }))
     }
 
     /// Take a setup link: of any number that come at once with the right secret, one gets it.

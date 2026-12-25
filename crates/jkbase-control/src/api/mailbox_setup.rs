@@ -178,10 +178,12 @@ fn no_password_now() -> Response {
 
 async fn spend(state: &Arc<AppState>, b: TakeBody) -> Response {
     let (store, now) = (&state.store, crate::auth::timestamp());
-    // All that can say no does before anything is written: a link can be tried for as long as it
+    // All here that can say no does before anything is written: a link can be tried for as long as it
     // works, and each spending is a line in the project's record.
     match store.mailbox_setup_waits(&b.plane, &b.mailbox, &b.secret, now) {
         Ok(Some(Ok(()))) => {}
+        // Its mail server hasn't made the mailbox yet: that takes a moment.
+        Ok(Some(Err(MailboxRefusal::NotReady))) => return mail_server_away(),
         Ok(Some(Err(_))) => return no_password_now(),
         Ok(None) => return no_link(),
         Err(e) => return internal_error(e),
@@ -215,7 +217,6 @@ async fn spend(state: &Arc<AppState>, b: TakeBody) -> Response {
         tracing::warn!(error = %e, "a setup link stays spent, and gave no password");
     }
     match why {
-        // Its mail server hasn't made the mailbox yet: that takes a moment.
         PasswordError::Unavailable | PasswordError::Refused(MailboxRefusal::NotReady) => {
             mail_server_away()
         }

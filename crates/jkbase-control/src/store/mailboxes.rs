@@ -285,7 +285,7 @@ impl Store {
             return Ok(Err(MailboxRefusal::ProjectGone));
         }
         // Taking away is the one thing a project without approval can still do.
-        if !["delete", "revoke password"].contains(&what)
+        if !["delete", "revoke password", "cancel setup link"].contains(&what)
             && !Self::mail_approved_in(
                 &txn.open_table(MAIL_APPROVALS)?,
                 &txn.open_table(PROJECTS)?,
