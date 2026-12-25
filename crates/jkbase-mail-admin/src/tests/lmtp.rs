@@ -189,7 +189,6 @@ async fn an_address_gets_the_quotes_it_needs() {
     for (kept, written) in [
         ("a.b+c=d@else.example", "a.b+c=d@else.example"),
         ("jos\u{e9}@else.example", "jos\u{e9}@else.example"),
-        ("a@[192.0.2.1]", "a@[192.0.2.1]"),
         ("some one@else.example", r#""some one"@else.example"#),
         ("a@b@else.example", r#""a@b"@else.example"#),
         ("a..b@else.example", r#""a..b"@else.example"#),
@@ -221,6 +220,8 @@ fn what_cant_be_sent_is_known_before_anything_is() {
         "a@b..c",
         "a@b c",
         "a@b\"c",
+        "a@b;c",
+        "a@[192.0.2.1]",
     ] {
         assert_eq!(with(bad, bob, bob, MESSAGE), Some(Unsendable::Sender));
         assert_eq!(with(ann, bad, bob, MESSAGE), Some(Unsendable::Mailbox));
@@ -437,6 +438,38 @@ async fn what_is_said_to_half_a_letter() {
             "{said:?}"
         );
     }
+}
+
+/// It says no and hangs up with half the letter unread, so the rest of it can't be sent: the no is
+/// what counts. Over TCP, where such an end is a reset.
+#[tokio::test]
+async fn a_no_before_it_hangs_up_is_heard() {
+    use tokio::net::{TcpListener, TcpStream};
+    struct Tcp(std::net::SocketAddr);
+    impl Dial for Tcp {
+        type Stream = TcpStream;
+        async fn dial(&self) -> anyhow::Result<TcpStream> {
+            Ok(TcpStream::connect(self.0).await?)
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = Tcp(listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut line = BufReader::new(listener.accept().await.unwrap().0);
+        line.read_exact(&mut [0; 28]).await.unwrap();
+        for say in ["220 a", "250 b", "250 c", "250 d", "354 e"] {
+            line.write_all(format!("{say}\r\n").as_bytes())
+                .await
+                .unwrap();
+            line.read_line(&mut String::new()).await.unwrap();
+        }
+        line.write_all(b"452 4.3.1 full\r\n").await.unwrap();
+    });
+    let long = [MESSAGE, &b"more of it\r\n".repeat(2_000_000)].concat();
+    let said = deliver(&to, &letter(&long), WITHIN).await;
+    let at = Step::Message;
+    assert_eq!(said, Delivery::Later { at, code: 452 });
+    server.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

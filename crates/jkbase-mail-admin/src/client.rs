@@ -24,8 +24,9 @@ const HOST_ADDRESS: Ipv4Addr = Ipv4Addr::new(172, 16, 0, 1);
 /// Opens a connection to one port of one project's mail VM: [`HTTP_PORT`] for a [`Client`],
 /// [`LMTP_PORT`](jkbase_common::mailbox::LMTP_PORT) for [`deliver`](crate::deliver).
 ///
-/// **The secret, or a customer's mail, goes out on what this returns**, so an implementation returns a stream only once it
-/// has made sure, after connecting, that the other end is that project's current VM (P0-MBX-7).
+/// **The secret, or a customer's mail, goes out on what this returns**, so an implementation returns
+/// a stream only once it has made sure, after connecting, that the other end is that project's
+/// current VM (P0-MBX-7).
 pub trait Dial: Sync {
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
     fn dial(&self) -> impl Future<Output = anyhow::Result<Self::Stream>> + Send;

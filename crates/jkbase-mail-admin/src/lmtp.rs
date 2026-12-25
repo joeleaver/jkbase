@@ -9,7 +9,7 @@
 //! Who is to blame decides who has to wait (§5.4), so the answer names the step it came at.
 
 use crate::client::{Dial, proxy_header};
-use jkbase_common::mail_inbound::valid_envelope_from;
+use jkbase_common::mail_address::envelope_address;
 use jkbase_common::mailbox::LMTP_PORT;
 use std::time::Duration;
 use tokio::io::{
@@ -31,15 +31,15 @@ pub const HDR_SENT_TO: &str = "X-Original-To";
 /// VM's could make good on these.
 #[derive(Debug)]
 pub struct Letter<'a> {
-    /// All three [`written`].
+    /// All three as [`envelope_address`] writes them.
     from: String,
     mailbox: String,
     sent_to: String,
     message: &'a [u8],
 }
 
-/// Why a [`Letter`] can't be sent. The edge refuses all of these before its `250`, so one here is
-/// a fault of ours.
+/// Why a [`Letter`] can't be sent, ever. **The edge has to refuse all of these before its `250`**
+/// once it takes mail for mailboxes, or the letter could only be held; one here is a fault of ours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsendable {
     Sender,
@@ -77,10 +77,10 @@ impl<'a> Letter<'a> {
     ) -> Result<Self, Unsendable> {
         let from = match from {
             "" => String::new(),
-            from => written(from).ok_or(Unsendable::Sender)?,
+            from => envelope_address(from).ok_or(Unsendable::Sender)?,
         };
-        let mailbox = written(mailbox).ok_or(Unsendable::Mailbox)?;
-        let sent_to = written(sent_to).ok_or(Unsendable::SentTo)?;
+        let mailbox = envelope_address(mailbox).ok_or(Unsendable::Mailbox)?;
+        let sent_to = envelope_address(sent_to).ok_or(Unsendable::SentTo)?;
         if matches!(message.first(), None | Some(b' ' | b'\t')) {
             return Err(Unsendable::NoHeader);
         }
@@ -94,35 +94,6 @@ impl<'a> Letter<'a> {
             message,
         })
     }
-}
-
-/// `address` as it stands in a command or header; `None` if it is none. The edge's parser took the
-/// quotes off a local part, and without them the VM refuses `some one@` for good.
-///
-/// No control characters and no brackets, so it ends neither the command nor the header.
-fn written(address: &str) -> Option<String> {
-    if !valid_envelope_from(address) {
-        return None;
-    }
-    let (local, domain) = address.rsplit_once('@')?;
-    if local.is_empty()
-        || domain.is_empty()
-        || domain.starts_with('.')
-        || domain.contains("..")
-        || domain.contains([' ', '"', '\\', ','])
-    {
-        return None;
-    }
-    let plain =
-        |c: char| c.is_ascii_alphanumeric() || !c.is_ascii() || "!#$%&'*+-/=?^_`{|}~".contains(c);
-    if local
-        .split('.')
-        .all(|atom| !atom.is_empty() && atom.chars().all(plain))
-    {
-        return Some(address.to_string());
-    }
-    let local = local.replace('\\', "\\\\").replace('"', "\\\"");
-    Some(format!("\"{local}\"@{domain}"))
 }
 
 fn whole_newlines(message: &[u8]) -> bool {
@@ -278,16 +249,17 @@ where
         {
             let writing = write_letter(to_vm, letter);
             tokio::pin!(writing);
-            tokio::select! {
+            let sent = tokio::select! {
                 biased;
-                sent = &mut writing => return sent.map_err(broken),
+                sent = &mut writing => Some(sent),
                 // Only looked at, not taken: it may be the answer to the last line, just sent.
-                _ = from_vm.fill_buf() => {}
-            }
-            if let Ok(sent) = tokio::time::timeout(EARLY_GRACE, writing).await {
-                return sent.map_err(broken);
+                _ = from_vm.fill_buf() => tokio::time::timeout(EARLY_GRACE, writing).await.ok(),
+            };
+            if let Some(Ok(())) = sent {
+                return Ok(());
             }
         }
+        // Also when it took no more: it says why, and hangs up.
         let early = tokio::time::timeout(STEP_TIMEOUT, answer(from_vm)).await;
         Err(match early {
             Ok(Ok(code @ 400..600)) => No::Said(code),
