@@ -278,6 +278,28 @@ class Command(Case):
                 self.assertNotIn('"stop"', self.calls())
                 self.assertNotIn('"disable"', self.calls())
 
+    def test_a_switch_off_that_comes_during_the_checks_stands(self):
+        for state in ("armed 1700000000 api inv100\n", "firing 1700000000 api -\n"):
+            self.latch("disarmed 0 - -\n")
+            self.patch(ctl, "as_watcher", lambda *a, state=state, **kw: self.latch(state) and 0)
+            with self.assertRaisesRegex(ctl.Refused, "Yet the latch says"):
+                ctl.arm(self.paths)
+            self.assertEqual(self.latch(), state)
+            self.assertNotIn('"stop"', self.calls())
+            self.assertNotIn('"disable"', self.calls())
+
+    def test_a_lost_terminal_does_not_end_the_undoing(self):
+        ran, before = {}, ctl.systemctl
+
+        def systemctl(*args):
+            ran.setdefault(args[0], {signal.getsignal(s) for s in ctl.SIGNALS})
+            before(*args)
+
+        self.patch(ctl, "systemctl", systemctl)
+        self.fails = "enable"
+        self.not_armed("systemctl failed.*Nothing is armed")
+        self.assertEqual(ran["disable"], {signal.SIG_IGN})  # which the systemctl it starts inherits
+
     def test_a_person_may_disarm_while_it_arms(self):
         for step in ("stop", "wait"):
             others = []

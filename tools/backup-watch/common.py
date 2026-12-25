@@ -22,7 +22,7 @@ CODES = URGENT + ("failed", "forced", "slow", "site")
 # The latch: state, arming, code, detail. `armed` is the only state a switch-off begins in; with a code
 # it was asked for one, of the server run in its detail, and that stands. `firing` and `restarting` are
 # one that goes on. In the IDLE ones nothing can be switched off, or asked for: `arming` is an `arm` at
-# work or cut off, with the watcher running already; the others are ends. Only `arm` leaves those.
+# work or cut off, with the watcher running already; the others are ends. Only `arm` leads out of those to `armed`.
 GOING = ("firing", "restarting")
 LIVE = ("armed", *GOING)
 ENDS = ("disarmed", "already-off", "refused", "done", "failed")

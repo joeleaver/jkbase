@@ -68,6 +68,8 @@ sudo jkbase-backup-watch status
 sudo jkbase-backup-watch disarm      # when the round is over
 ```
 
+`arm` doesn't check that a ping arrives: wait until `status` shows a `last ping`, and look at the check itself. One that was never pinged may never ring.
+
 `arm` refuses whatever would make a switch-off refuse later. A deploy may change that: `status` looks again, and says `WOULD REFUSE` and
 why. The arming outlasts reboots.
 
