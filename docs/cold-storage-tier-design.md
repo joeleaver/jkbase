@@ -260,6 +260,7 @@ separate program that runs once a day. Only it can extend locks and delete, and 
 key file, and the server never loads that key. So an ordinary bug in the server can't delete backups. **A break-in can**, once the locks
 run out: jkbase-server itself runs as root, so anyone running code in it can read every file on the machine, the keeper's key included. The locks are then the only protection: about 30 days to notice. The keeper
 uses nothing else on the machine, so it can move to another one later by moving its key and notes. Running it: [keeper.md](keeper.md).
+Stopping a first round that harms the platform: [backup-watch.md](backup-watch.md).
 
 1. **Sent.** The bucket locks every new file for 30 days in **Compliance mode**: nobody can shorten that, not even
    the account's own credentials. (Governance mode can be bypassed.) The server isn't allowed to choose lock dates.
