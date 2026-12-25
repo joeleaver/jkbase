@@ -10,7 +10,7 @@
 //!   a live device that isn't known here. Nothing here writes to a disk, so no slow one leads to that.
 
 use crate::adoption::{proc_alive_at, proc_starttime, socket_peer_pid};
-use crate::disk_moves::doubt;
+use crate::disk_moves::{MARKS, doubt, forget_the_gone};
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::PlatformState;
 use crate::vm_lock::VmGuard;
@@ -51,6 +51,9 @@ impl Site {
 
 /// Before adoption: the VMs that a copy may have paused run, and the live devices are known.
 pub(crate) async fn settle(platform: &Arc<Mutex<PlatformState>>) {
+    if let Err(e) = forget_the_gone(Path::new(MARKS)) {
+        warn!(error = %e, "marks of VMs that are gone stay");
+    }
     let Some(site) = Site::of(platform).await else {
         return;
     };

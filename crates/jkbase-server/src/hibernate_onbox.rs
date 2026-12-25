@@ -260,7 +260,7 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
         tokio::task::spawn_blocking(move || {
             let stop = AtomicBool::new(false);
             reader.read_in(&stop)?;
-            reader.flush_drives(&stop)
+            reader.flush_drives(&|| false)
         })
         .await
         .unwrap()

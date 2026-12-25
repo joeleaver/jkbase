@@ -11,6 +11,7 @@
 
 pub(crate) mod records;
 
+use crate::adoption::proc_alive_at;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use jkbase_orch::pause::{self, Drive, Outcome, Resumed};
@@ -95,7 +96,28 @@ impl Moved {
 /// The mark of the Firecracker `pid`, started at `starttime`. On a tmpfs, and not in a directory that
 /// systemd empties when the server stops: it is for the next server.
 pub(crate) fn doubt(pid: u32, starttime: u64) -> Doubt {
-    Doubt::new("/run/jkbase-disk-write-lost", &format!("{pid}-{starttime}"))
+    Doubt::new(Path::new(MARKS).join(MARK), &format!("{pid}-{starttime}"))
+}
+
+pub(crate) const MARKS: &str = "/run";
+const MARK: &str = "jkbase-disk-write-lost";
+
+/// Remove the marks in `dir` of Firecrackers that are gone: they say nothing about any other. That of
+/// one that runs stays, whatever left it ([`Doubt`]).
+pub(crate) fn forget_the_gone(dir: &Path) -> std::io::Result<()> {
+    for f in std::fs::read_dir(dir)? {
+        let f = f?;
+        let name = f.file_name();
+        let run = name.to_str().and_then(|n| n.strip_prefix(MARK));
+        let run = run.and_then(|r| r.strip_prefix('-')?.split_once('-'));
+        let Some((Ok(pid), Ok(starttime))) = run.map(|(p, s)| (p.parse(), s.parse())) else {
+            continue;
+        };
+        if !proc_alive_at(pid, starttime) {
+            std::fs::remove_file(f.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn is_of(lock: &VmGuard, d: &CopyDevices) -> Result<()> {
@@ -184,13 +206,15 @@ pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
     }
 }
 
-/// Held for reading by every move, a sleep's too, its push before the pause included: that one leaves a mark if it is
-/// cut off, and then the app has no copies until it boots anew.
-static MOVING: RwLock<()> = RwLock::new(());
+/// Held for reading by every move, a sleep's too, its push before the pause included, and by the flush
+/// before a sleep: a push leaves a mark if it is cut off, and then the app has no copies until it boots
+/// anew. One in a disk's own sync can't be stopped, and is cut off if that takes longer than
+/// [`LEAVE_WAIT`].
+pub(crate) static MOVING: RwLock<()> = RwLock::new(());
 /// This server is about to exit. Ends the pushes that are outside a pause.
 pub(crate) static LEAVING: AtomicBool = AtomicBool::new(false);
 /// For a push to get to its next step, or a pause to its end.
-const LEAVE_WAIT: Duration = Duration::from_secs(3);
+pub(crate) const LEAVE_WAIT: Duration = Duration::from_secs(3);
 
 /// A planned restart waits for a move in progress, and lets none begin.
 pub(crate) fn may_move() -> Result<RwLockReadGuard<'static, ()>> {
@@ -213,3 +237,29 @@ pub(crate) async fn no_more_pauses() {
 
 #[cfg(test)]
 pub(crate) mod onbox;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_marks_of_firecrackers_that_are_gone_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let began = crate::adoption::proc_starttime(me).unwrap();
+        let mark = |rest: &str| dir.path().join(format!("{MARK}{rest}"));
+        let stay = [
+            mark(&format!("-{me}-{began}")),
+            mark("-of-another-kind"),
+            dir.path().join("1-1"),
+        ];
+        // Its pid is another's now.
+        let gone = mark(&format!("-{me}-{}", began + 1));
+        for f in stay.iter().chain([&gone]) {
+            std::fs::write(f, "").unwrap();
+        }
+        forget_the_gone(dir.path()).unwrap();
+        assert!(!gone.exists());
+        assert!(stay.iter().all(|f| f.exists()));
+    }
+}

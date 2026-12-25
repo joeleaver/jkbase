@@ -23,6 +23,9 @@ fn pushing() -> MutexGuard<'static, BTreeSet<PathBuf>> {
 ///
 /// It is named for one run of the VM, so another's says nothing about it and none can be half
 /// written. It belongs on a tmpfs: a pause then waits for no journal, and no mark outlives the host.
+///
+/// Nobody can tell a failed push's mark from that of one cut off by its server's death. Both stay as
+/// long as the VM runs, which costs a healthy one its copies until it boots anew, and no write.
 #[derive(Debug, Clone)]
 pub struct Doubt {
     path: PathBuf,
@@ -114,10 +117,14 @@ impl Doubt {
     }
 
     /// `push` says whether it got to the end; an error if it failed. For everybody who writes the VM's
-    /// pages down through a descriptor of their own. One at a time: another's end would take the mark.
+    /// pages down through a descriptor of their own. One at a time, as another's end would take the
+    /// mark: [`SubstrateError::PushGoesOn`] if one is at work here.
     pub fn marked(&self, push: impl FnOnce() -> std::io::Result<bool>) -> Result<()> {
         {
             let mut now = pushing();
+            if now.contains(&self.path) {
+                return Err(SubstrateError::PushGoesOn);
+            }
             self.check()?;
             File::create_new(&self.path)?;
             now.insert(self.path.clone());

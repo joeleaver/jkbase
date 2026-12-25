@@ -220,22 +220,24 @@ impl MemoryReader {
         Ok(())
     }
 
-    /// Writes out what the guest left in the host's cache of its loop-backed drives, which
-    /// Firecracker would otherwise do with the guest paused. Blocks. The device is let go within
+    /// Writes out what the guest left in the host's cache of its loop-backed drives, also of one under
+    /// a disk copy's live device, which would otherwise be done with the guest paused. Blocks. The
+    /// device is let go within
     /// one step of `stop` or the VM's death, as whoever attaches the disk next waits for that. One
     /// drive's error doesn't keep the others from it. [`WriteFailed`] is told before any other.
-    pub fn flush_drives(&self, stop: &AtomicBool) -> Result<()> {
+    pub fn flush_drives(&self, stop: &dyn Fn() -> bool) -> Result<()> {
         let mut failed: Option<anyhow::Error> = None;
         let lost = |e: &anyhow::Error| e.is::<WriteFailed>();
         for fd in std::fs::read_dir(format!("/proc/{}/fd", self.pid))? {
             let Ok(dev) = std::fs::read_link(fd?.path()) else {
                 continue;
             };
-            let Some(name) = dev.to_str().and_then(|d| d.strip_prefix("/dev/loop")) else {
+            let name = dev.to_str().and_then(|d| d.strip_prefix("/dev/"));
+            let Some(name) = name.filter(|n| n.starts_with("loop") || n.starts_with("dm-")) else {
                 continue;
             };
             if let Err(e) = self.flush_drive(&dev, name, stop) {
-                if stop.load(Ordering::Relaxed) || !proc_alive_at(self.pid, self.starttime) {
+                if stop() || !proc_alive_at(self.pid, self.starttime) {
                     return Err(failed.filter(lost).unwrap_or(e));
                 }
                 if failed.is_none() || (lost(&e) && !failed.as_ref().is_some_and(lost)) {
@@ -246,15 +248,14 @@ impl MemoryReader {
         failed.map_or(Ok(()), Err)
     }
 
-    fn flush_drive(&self, dev: &Path, name: &str, stop: &AtomicBool) -> Result<()> {
+    fn flush_drive(&self, dev: &Path, name: &str, stop: &dyn Fn() -> bool) -> Result<()> {
         const STEP: u64 = 8 << 20;
-        let backing = format!("/sys/block/loop{name}/loop/backing_file");
-        let backing = std::fs::read_to_string(backing)?;
+        let file = file_under(Path::new("/sys/block"), name)?;
         {
             let mut dev = File::open(dev)?;
             let len = dev.seek(SeekFrom::End(0))?;
             for at in (0..len).step_by(STEP as usize) {
-                if stop.load(Ordering::Relaxed) {
+                if stop() {
                     bail!("stopped");
                 }
                 if !proc_alive_at(self.pid, self.starttime) {
@@ -264,11 +265,21 @@ impl MemoryReader {
             }
         }
         // The loop device wrote into its file's cache. Holding that file is in nobody's way.
-        File::open(backing.trim_end_matches('\n'))?
-            .sync_all()
-            .map_err(WriteFailed)?;
+        File::open(file)?.sync_all().map_err(WriteFailed)?;
         Ok(())
     }
+}
+
+/// The file of the block device `name`: a loop, or a copy's live device, which has one loop under it.
+/// `sys` is `/sys/block`.
+fn file_under(sys: &Path, name: &str) -> Result<PathBuf> {
+    let mut dev = sys.join(name);
+    if name.starts_with("dm-") {
+        let mut under = std::fs::read_dir(dev.join("slaves"))?;
+        dev = under.next().context("nothing is under it")??.path();
+    }
+    let file = std::fs::read_to_string(dev.join("loop/backing_file"))?;
+    Ok(file.trim_end_matches('\n').into())
 }
 
 /// Write out the dirty pages in a part of `f`, and wait for them.

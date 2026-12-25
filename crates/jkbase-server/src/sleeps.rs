@@ -13,7 +13,7 @@
 //! snapshot, and one that wasn't resumes no VM.
 
 use crate::agent_client::resync_clock_agent;
-use crate::disk_moves::doubt;
+use crate::disk_moves::{LEAVING, doubt, may_move};
 use crate::disk_sleep::Sleeper;
 use crate::handoff::{self, HandoffRecord};
 use crate::platform::{PlatformState, VmLifecycle};
@@ -22,7 +22,8 @@ use crate::vm_identity;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use jkbase_orch::vm::VmInstance;
-use jkbase_orch::vm::snapshot::{Hung, MemoryReader, Room, WriteFailed};
+use jkbase_orch::vm::snapshot::{Hung, Room, WriteFailed};
+use jkbase_substrate::SubstrateError;
 use jkbase_substrate::disk_copy::Doubt;
 use std::collections::HashMap;
 use std::path::Path;
@@ -215,7 +216,8 @@ impl Drop for StopOnDrop {
 
 /// Have all of the running VM's memory in RAM and its writes on the disk, so that the pause that
 /// follows is short. Whether to go on and put it to sleep: not if the disk is so slow that this
-/// wasn't done in time.
+/// wasn't done in time, or that an earlier try still isn't. Only for an idle VM: one that must stop
+/// is stopped without asking here.
 pub(crate) async fn ready_to_sleep(platform: &Mutex<PlatformState>, id: &str) -> bool {
     let (reader, doubt) = {
         let plat = platform.lock().await;
@@ -234,7 +236,11 @@ pub(crate) async fn ready_to_sleep(platform: &Mutex<PlatformState>, id: &str) ->
     let (_guard, stop) = StopOnDrop::new();
     let done = match off_runtime(move || {
         let read = reader.read_in(&stop);
-        flush(&reader, doubt.as_ref(), &stop).and(read)
+        let stop = || stop.load(Ordering::Relaxed) || LEAVING.load(Ordering::SeqCst);
+        match flush(doubt.as_ref(), &|| reader.flush_drives(&stop))? {
+            true => read.map(|()| true),
+            false => Ok(false),
+        }
     }) {
         Ok(work) => timeout(READ_IN_LIMIT, work).await,
         Err(e) => Ok(Ok(Err(e))),
@@ -244,7 +250,11 @@ pub(crate) async fn ready_to_sleep(platform: &Mutex<PlatformState>, id: &str) ->
             warn!(project = %id, "readying the VM for its sleep takes too long; it sleeps later");
             return false;
         }
-        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Ok(true))) => {}
+        Ok(Ok(Ok(false))) => {
+            warn!(project = %id, "an earlier try still writes its disk out, or the server goes down; it sleeps later");
+            return false;
+        }
         // It only makes the pause longer.
         Ok(Ok(Err(e))) => {
             warn!(project = %id, error = format!("{e:#}"), "couldn't ready the VM for its sleep")
@@ -254,23 +264,40 @@ pub(crate) async fn ready_to_sleep(platform: &Mutex<PlatformState>, id: &str) ->
     true
 }
 
-/// [`MemoryReader::flush_drives`]. A write that failed is known to nobody but the guest's Firecracker
-/// from then on, so it bars the VM's disk from ever changing its device, as any push does.
-fn flush(reader: &MemoryReader, doubt: Option<&Doubt>, stop: &AtomicBool) -> Result<()> {
-    // One that is in doubt stays so, whatever this finds.
-    let Some(doubt) = doubt.filter(|d| !d.is_lasting()) else {
-        return reader.flush_drives(stop);
+/// Have `drives` write out the VM's pages. A write that failed is known to nobody but the guest's
+/// Firecracker from then on, so it bars the VM's disk from ever changing its device, as any push does.
+/// `false` if the VM isn't to sleep now: another push goes on, or the server is about to exit.
+fn flush(doubt: Option<&Doubt>, drives: &dyn Fn() -> Result<()>) -> Result<bool> {
+    let Some(doubt) = doubt else {
+        return drives().map(|()| true);
     };
-    let mut flushed = Ok(());
-    doubt.marked(|| {
-        flushed = reader.flush_drives(stop);
-        match &flushed {
-            Err(e) if e.is::<WriteFailed>() => Err(std::io::Error::other(format!("{e:#}"))),
-            // Whatever else went wrong: no write is known to be lost.
-            _ => Ok(true),
+    // A planned exit waits for this one's end, so that no mark is left of it.
+    let Ok(_going) = may_move() else {
+        return Ok(false);
+    };
+    let failed = |r: &Result<()>| match r {
+        Err(e) if e.is::<WriteFailed>() => Err(std::io::Error::other(format!("{e:#}"))),
+        // Whatever else went wrong: no write is known to be lost.
+        _ => Ok(true),
+    };
+    let mut flushed = None;
+    let marked = doubt.marked(|| failed(flushed.insert(drives())));
+    match (flushed, marked) {
+        (Some(flushed), marked) => flushed.and(marked.map_err(Into::into))?,
+        (None, Err(SubstrateError::PushGoesOn)) => return Ok(false),
+        // It is in doubt already and stays so, or there can be no mark now. A sleep needs the flush
+        // all the same, or its pause gets long.
+        (None, _) => {
+            let flushed = drives();
+            if failed(&flushed).is_err()
+                && let Err(e @ SubstrateError::Io(_)) = doubt.marked(|| failed(&flushed))
+            {
+                warn!(error = %e, "a lost write can't be noted, so a later copy may hide it from its guest");
+            }
+            flushed?;
         }
-    })?;
-    flushed
+    }
+    Ok(!LEAVING.load(Ordering::SeqCst))
 }
 
 /// Pause `vm` and put its snapshot into `dir`, whole and flushed. In between, `disk` leaves the live

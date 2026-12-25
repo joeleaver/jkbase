@@ -187,6 +187,7 @@ A frozen view that is dropped gets a table that fails, and its area is deleted a
 | Rolling back with no copy running | Nothing to do: VMs, records and memory snapshots are as today |
 | Firecracker killed at any point | The kernel writes a device's cache down when its last user closes it. The next boot uses the dm device if a copy is running, else a new loop. Tested at four points |
 | Firecracker killed, or a wake given up, just before a copy | No copy until its loop is gone. [Tested](#who-else-could-write-one-condition) |
+| Server gone while it writes a running app's pages down, for a move or before a sleep | A mark in `/run` stays, as if a write had failed: nobody can tell the two apart. The app runs and sleeps as ever, but has no copies until it boots anew. A planned exit waits up to 3 s for such a push to stop, and then none stays. A server's start deletes the marks of VMs that are gone |
 | Host crash or power cut | All dm and loop devices are gone. The image is the live disk, as today. The snapshot isn't persistent, so nothing can bring an old one back |
 | The way back keeps failing | The app runs on through the dm device, reported after an hour, and no new copy of it starts. We never restart it for this: its next sleep, deploy or stop ends it |
 | Snapshot area full or failing | The kernel marks the snapshot invalid, the reader gets `EIO`, the copy fails. Tested: the app ran on and its disk was intact |

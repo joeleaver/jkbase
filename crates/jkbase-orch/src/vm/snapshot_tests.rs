@@ -134,3 +134,18 @@ async fn only_a_snapshot_that_stands_still_is_given_up() {
     assert!(while_it_moves(hung, || 7, quiet).await.is_err());
     assert!(began.elapsed() < Duration::from_secs(70));
 }
+
+/// As sysfs has it: what is under a device is a link to that one's directory.
+#[test]
+fn a_loops_file_is_found_from_the_device_over_it_too() {
+    let sys = tempfile::tempdir().unwrap();
+    let (at, slaves) = (sys.path(), sys.path().join("dm-3/slaves"));
+    std::fs::create_dir_all(at.join("loop7/loop")).unwrap();
+    std::fs::write(at.join("loop7/loop/backing_file"), "/disks/a b.img\n").unwrap();
+    std::fs::create_dir_all(&slaves).unwrap();
+    assert!(file_under(at, "dm-3").is_err());
+    std::os::unix::fs::symlink(at.join("loop7"), slaves.join("loop7")).unwrap();
+    for name in ["loop7", "dm-3"] {
+        assert_eq!(file_under(at, name).unwrap(), Path::new("/disks/a b.img"));
+    }
+}

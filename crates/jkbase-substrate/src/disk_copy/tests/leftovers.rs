@@ -530,7 +530,8 @@ fn a_mark_is_one_runs_and_stays_only_after_a_failure() {
         let r = doubt.marked(|| {
             assert!(mark.exists(), "there before the push");
             // Another push would end by taking this one's mark along.
-            assert!(doubt.marked(|| unreachable!("two at once")).is_err());
+            let other = doubt.marked(|| unreachable!("two at once"));
+            assert!(matches!(other, Err(SubstrateError::PushGoesOn)));
             assert!(doubt.check().is_err() && !doubt.is_lasting());
             r
         });

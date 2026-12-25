@@ -116,6 +116,9 @@ pub enum SubstrateError {
     /// VM must stay on that device until it is booted anew.
     #[error("a write to the disk failed ({0}); the VM stays where it is until it boots anew")]
     WriteLost(String),
+    /// Somebody writes the VM's pages down already ([`disk_copy::Doubt::marked`]).
+    #[error("the VM's pages are being written down already")]
+    PushGoesOn,
     /// The lease for `scope` is currently held by a live holder (not expired).
     #[error("lease for '{scope}' is held by another holder")]
     LeaseHeld { scope: String },
