@@ -43,14 +43,37 @@ impl Store {
         files: u64,
         now: u64,
     ) -> Result<Reserve> {
+        self.reserve(owner, Usage { bytes, files }, true, now)
+    }
+
+    /// [`Self::reserve_backup`] for several files together. That they don't fit says nothing of the
+    /// first alone, so a refusal here is no refused send: nothing is written.
+    pub fn reserve_backup_together(
+        &self,
+        owner: LedgerOwner<'_>,
+        ask: Usage,
+        now: u64,
+    ) -> Result<Reserve> {
+        self.reserve(owner, ask, false, now)
+    }
+
+    fn reserve(
+        &self,
+        owner: LedgerOwner<'_>,
+        ask: Usage,
+        alone: bool,
+        now: u64,
+    ) -> Result<Reserve> {
         let key = owner.key()?;
-        let ask = Usage { bytes, files };
         let txn = self.db.begin_write()?;
         let outcome = {
             let (named, tail, reserved) = used_parts(&txn, &key, now)?;
             let limit = limit_in(&txn, &key)?;
             let used = named.plus(tail).plus(reserved);
             let refused = over(used.plus(ask), limit);
+            if refused && !alone {
+                return Ok(Reserve::Refused);
+            }
             update_level_in(&txn, owner, used, limit, refused, now)?;
             if refused {
                 Reserve::Refused
@@ -83,10 +106,10 @@ impl Store {
     }
 
     /// [`Self::set_backup_named`] to `named`, then [`Self::release_backup`] of `booked`, in one
-    /// transaction: at no instant is a send that landed counted by neither (P0-LED-1), and none
-    /// is left counted by both. Without `named` (the index's total may not be taken over yet) the old
-    /// one grows by `booked`, so what is counted stays the same until a later one is set.
-    /// `None`, and the booking stays, where the total can't be set.
+    /// transaction: at no instant is a send that landed counted by neither (P0-LED-1), and none is
+    /// left counted by both. Without `named` (the index's total may not be taken over yet) the old
+    /// one grows by `booked`, so what is counted stays the same until a later one is set. `None`,
+    /// and the booking stays, where the total can't be set.
     pub fn settle_backup_send(
         &self,
         (project_id, generation): (&str, &str),
