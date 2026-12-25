@@ -290,7 +290,8 @@ fn flush(doubt: Option<&Doubt>, drives: &dyn Fn() -> Result<()>) -> Result<bool>
         (None, _) => {
             let flushed = drives();
             if failed(&flushed).is_err()
-                && let Err(e @ SubstrateError::Io(_)) = doubt.marked(|| failed(&flushed))
+                && let Err(e @ (SubstrateError::Io(_) | SubstrateError::PushGoesOn)) =
+                    doubt.marked(|| failed(&flushed))
             {
                 warn!(error = %e, "a lost write can't be noted, so a later copy may hide it from its guest");
             }
