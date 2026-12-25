@@ -4,13 +4,14 @@
 use super::*;
 use crate::adoption::proc_starttime;
 use crate::ha_lease::DISK_LEASE_TTL;
-use crate::hibernate::{Why, hibernate_project};
+use crate::hibernate::{Why, hibernate_if_free};
 use crate::log_shipper::LogShipper;
 use crate::mail_vm::HEALTH_NAME;
 use crate::vm_runtime::write_handoff_record;
-use crate::wake_vm::wake_project_inner;
+use crate::wake::wake_project;
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::{Project, ProjectState, Store, VmAllocation};
+use jkbase_proxy::WakeError;
 use std::collections::VecDeque;
 use std::os::unix::fs::FileExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -37,6 +38,8 @@ pub(super) enum Makes {
     ResumeHangs,
     /// An ordinary one, but the agent never answers a sync.
     SyncHangs,
+    /// An ordinary one, but the agent says that the mail server isn't up.
+    NotReady,
 }
 
 pub(super) const USED: [u64; 2] = [0, (8 << 20) - 1];
@@ -186,7 +189,8 @@ async fn answer(mut conn: impl AsyncRead + AsyncWrite + Unpin, api: Arc<Api>) {
         "400 Bad Request"
     };
     // As a mail VM's agent says it; nobody asks another's.
-    let server = serde_json::json!({ "name": HEALTH_NAME, "running": true, "healthy": true });
+    let healthy = api.makes != Makes::NotReady;
+    let server = serde_json::json!({ "name": HEALTH_NAME, "running": true, "healthy": healthy });
     let body = serde_json::json!({ "servers": [server] }).to_string();
     let head = format!(
         "HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n",
@@ -307,7 +311,8 @@ impl Vm {
         }
     }
 
-    pub(super) fn sleep(&self, must: bool) -> JoinHandle<Result<()>> {
+    /// Whether the VM was free for it, or told to stop.
+    pub(super) fn sleep(&self, must: bool) -> JoinHandle<bool> {
         let (p, r, s) = (
             self.platform.clone(),
             self.routing.clone(),
@@ -317,7 +322,7 @@ impl Vm {
         tokio::spawn(async move {
             let idle = Why::Idle { held: &|_| false };
             let why = if must { Why::MustStop } else { idle };
-            hibernate_project(id, p, r, s, why).await
+            hibernate_if_free(id, &p, &r, &s, why).await
         })
     }
 
@@ -355,9 +360,21 @@ impl Vm {
         self.platform.lock().await.vms.insert(self.id.into(), vm);
     }
 
-    pub(super) async fn visit(&self) -> Result<String> {
+    pub(super) async fn visit(&self) -> std::result::Result<String, WakeError> {
+        // Only what is deployed can be woken.
+        let live = self.dir.path().join("hosting").join(self.id).join("live");
+        std::fs::create_dir_all(live).unwrap();
         let (p, r, s) = (&self.platform, &self.routing, &self.shipper);
-        wake_project_inner(self.id, p.clone(), r.clone(), Default::default(), s.clone()).await
+        wake_project(self.id, p.clone(), r.clone(), Default::default(), s.clone()).await
+    }
+
+    pub(super) fn planes(&self) -> crate::boot::Planes {
+        crate::boot::Planes {
+            platform: self.platform.clone(),
+            routing: self.routing.clone(),
+            domains: Default::default(),
+            shipper: self.shipper.clone(),
+        }
     }
 
     fn snapshots(&self) -> Vec<std::path::PathBuf> {
@@ -390,7 +407,7 @@ impl Vm {
         assert_eq!(self.routing.read().await.get(self.id), Some(&self.ip));
         let plat = self.platform.lock().await;
         assert!(plat.vms.contains_key(self.id) && plat.disk_tokens.contains_key(self.id));
-        assert!(plat.sleeps.going.is_empty());
+        assert!(plat.sleeps.going.is_empty() && !plat.fc_stopping.contains_key(self.id));
         assert!(plat.store.get_snapshot_meta(self.id).unwrap().is_none());
         let record = handoff::read_strict(&self.dir.path().join("run"), self.id);
         assert_eq!(record.expect("re-adoptable").fc_pid, self.pid);

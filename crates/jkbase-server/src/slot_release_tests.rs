@@ -1,8 +1,11 @@
 //! The release of retired slots, over a host whose links, sockets and tracked flows are made up.
 
 use super::*;
+use crate::boot::Planes;
 use crate::build_orchestrator::net_host::{CmdFuture, OutputFuture};
-use crate::teardown::handle_teardown;
+use crate::log_shipper::LogShipper;
+use crate::vm_ops::teardown;
+use jkbase_control::logstore::LogStore;
 use jkbase_control::store::{Project, ProjectState};
 use std::collections::HashSet;
 use std::sync::Mutex as StdMutex;
@@ -144,9 +147,14 @@ async fn a_deleted_projects_address_goes_on_only_when_clean() {
     let mut fx = Fx::new();
     assert_eq!(fx.next("srdeleted"), OLD);
     let plat = PlatformState::for_test(fx.dir.path(), fx.store.clone());
-    handle_teardown("srdeleted", &Arc::new(Mutex::new(plat)))
-        .await
-        .unwrap();
+    let logs = fx.dir.path().join("logs");
+    let planes = Planes {
+        platform: Arc::new(Mutex::new(plat)),
+        routing: Default::default(),
+        domains: Default::default(),
+        shipper: LogShipper::new(LogStore::new(logs.clone()), logs.join(".cursors.json")),
+    };
+    teardown(planes, "srdeleted".into()).await.unwrap();
     fx.leave_open();
     assert_ne!(fx.next("srnext"), OLD);
 

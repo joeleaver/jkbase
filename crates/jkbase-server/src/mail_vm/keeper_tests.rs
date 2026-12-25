@@ -1,4 +1,5 @@
 use super::*;
+use crate::mail_vm::unproven_tests::vm_of;
 use jkbase_control::store::PlaneEnable;
 use serde_json::json;
 
@@ -280,16 +281,15 @@ async fn deleting_a_project_leaves_a_mail_disk_of_another_plane() {
     std::fs::write(&disk, b"mail").unwrap();
     r.store.record_mail_vm(&old).unwrap();
     r.store.delete_mailbox_plane("shop", 2).unwrap();
-    crate::teardown::handle_teardown("shop", &r.keeper.platform)
-        .await
-        .unwrap();
+    let app = vm_of(&r.keeper.platform, "shop").await;
+    let planes = r.keeper.planes();
+    let torn_down = || crate::teardown::handle_teardown(&app, &planes);
+    torn_down().await.unwrap();
     assert!(disk.exists());
 
     // Its own goes at once, and the record when the keeper has cut the sessions.
     std::fs::write(disk.with_extension("mbx"), &old.mbx_id).unwrap();
-    crate::teardown::handle_teardown("shop", &r.keeper.platform)
-        .await
-        .unwrap();
+    torn_down().await.unwrap();
     assert!(!disk.exists());
     assert_eq!(r.store.mail_vms_to_remove().unwrap().len(), 1);
     r.round(true).await;
@@ -313,6 +313,38 @@ async fn an_end_waits_for_no_boot() {
     r.store.delete_mailbox_plane("shop", 3).unwrap();
     assert_eq!(r.store.mail_vms_to_remove().unwrap().len(), 1);
     r.round(true).await;
+    assert!(r.store.mail_vms_to_remove().unwrap().is_empty());
+}
+
+/// Whoever has the VM may be using what a boot prepares and a removal deletes.
+#[tokio::test(start_paused = true)]
+async fn a_busy_vm_is_neither_booted_nor_removed() {
+    let r = rig();
+    let locks = r.keeper.platform.lock().await.vm_locks.clone();
+    let busy = || locks.try_lock("shop.mail").unwrap();
+    let held = busy();
+    r.round(true).await;
+    let plane = r.plane();
+    let why = plane.failure.as_deref().unwrap();
+    assert!(why.contains("still waking"), "{plane:?}");
+    let disks = vm_paths::data_disks(r.dir.path(), VmRole::Mail);
+    assert_eq!(std::fs::read_dir(&disks).unwrap().count(), 0);
+    drop(held);
+    r.keeper.pace(|p| *p = Pace::default());
+    r.round(true).await;
+    let plane = r.plane();
+    assert!(plane.failure.unwrap().contains("layer"));
+
+    std::fs::write(r.disk(), b"mail").unwrap();
+    r.store.delete_mailbox_plane("shop", 2).unwrap();
+    let held = busy();
+    r.round(true).await;
+    assert!(r.disk().exists());
+    assert_eq!(r.store.mail_vms_to_remove().unwrap().len(), 1);
+    drop(held);
+    r.keeper.pace(|p| *p = Pace::default());
+    r.round(true).await;
+    assert!(!r.disk().exists());
     assert!(r.store.mail_vms_to_remove().unwrap().is_empty());
 }
 
@@ -457,4 +489,66 @@ async fn a_project_over_its_bandwidth_waits_and_hasnt_failed() {
     r.keeper.pace(|p| *p = Pace::default());
     r.round(true).await;
     assert_eq!(r.plane(), failed);
+}
+
+/// A project deleted while its mail VM's boot is at work: the deletion waits for the boot's end, and then
+/// removes what that made.
+#[tokio::test]
+async fn a_deletion_during_a_boot_removes_what_it_made() {
+    let r = rig();
+    layer_plan::mail_layer_store(&r.dir.path().join("baselayers"), b"b", Some(b"m"), true);
+    // Of no device: only root can make or free one.
+    let alloc = json!({"project_id": "shop.mail", "ip": "192.0.2.2", "mac": "",
+        "tap_device": crate::vm_test_host::NO_TAP});
+    let alloc = serde_json::from_value(alloc).unwrap();
+    r.store.save_vm_allocation(&alloc).unwrap();
+    let (k, plane) = (r.keeper.clone(), r.plane());
+    let boot = tokio::spawn(async move { boot::boot(&k, &plane).await });
+    // The first thing it makes, before the image.
+    while !r.disk().with_extension("mbx").exists() {
+        assert!(!boot.is_finished());
+        tokio::task::yield_now().await;
+    }
+    let locks = r.keeper.platform.lock().await.vm_locks.clone();
+    assert!(locks.try_lock("shop.mail").is_none(), "nobody holds it");
+    r.store.delete_project("shop").unwrap();
+    r.store.delete_mailbox_plane("shop", 2).unwrap();
+    // (Its slot, which has no TAP to show for it, stays for a retry.)
+    let (booted, _) = tokio::join!(boot, stop::teardown(&r.keeper.platform, "shop"));
+    let why = format!("{:#}", booted.unwrap().unwrap_err());
+    assert!(why.contains("deleted meanwhile"), "{why}");
+    assert!(!vm_paths::metadata_image(r.dir.path(), "shop.mail").exists());
+    assert_eq!(r.vm().await, None);
+}
+
+/// A boot that gets the lock only after the project's deletion makes nothing, also if somebody has the
+/// name and new mailboxes by then.
+#[tokio::test]
+async fn a_boot_after_the_deletion_makes_nothing() {
+    for reused in [false, true] {
+        let r = rig();
+        layer_plan::mail_layer_store(&r.dir.path().join("baselayers"), b"b", Some(b"m"), true);
+        let old = r.plane();
+        r.store.delete_project("shop").unwrap();
+        r.store.delete_mailbox_plane("shop", 2).unwrap();
+        stop::teardown(&r.keeper.platform, "shop").await.unwrap();
+        r.store.clear_project_tombstone("shop").unwrap();
+        if reused {
+            let project = json!({"id": "shop", "name": "shop", "tenant_id": "t1", "created_at": 3});
+            let project = serde_json::from_value(project).unwrap();
+            r.store.create_project(&project).unwrap();
+            r.store.approve_mail("shop", "", 3).unwrap();
+            assert_ne!(enable(&r.store).mbx_id, old.mbx_id);
+        }
+        boot::boot(&r.keeper, &old).await.unwrap_err();
+        let disks = vm_paths::data_disks(r.dir.path(), VmRole::Mail);
+        assert_eq!(std::fs::read_dir(disks).unwrap().count(), 0, "{reused}");
+        assert!(!vm_paths::metadata_image(r.dir.path(), "shop.mail").exists());
+        assert!(r.store.get_vm_allocation("shop.mail").unwrap().is_none());
+        assert_eq!(r.vm().await, None);
+        assert!(r.store.mail_vms_to_remove().unwrap().is_empty());
+        if reused {
+            assert!(!r.plane().vm_recorded, "the new one's isn't made either");
+        }
+    }
 }

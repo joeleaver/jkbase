@@ -5,13 +5,22 @@
 
 use crate::vm_identity;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// The deployment that `live` points to now. A boot resolves it once and builds from that tree: the link
+/// may go to another version and back meanwhile. The link itself if it leads nowhere.
+pub(crate) fn live_tree(data_dir: &Path, project_id: &str) -> PathBuf {
+    let live = data_dir.join("hosting").join(project_id).join("live");
+    live.canonicalize().unwrap_or(live)
+}
+
 pub(crate) fn check_project_has_volumes(data_dir: &Path, project_id: &str) -> bool {
-    let servers_dir = data_dir
-        .join("hosting")
-        .join(project_id)
-        .join("live")
-        .join("_servers");
+    deployment_has_volumes(&data_dir.join("hosting").join(project_id).join("live"))
+}
+
+/// [`check_project_has_volumes`] for any deployment tree.
+pub(crate) fn deployment_has_volumes(deployment_dir: &Path) -> bool {
+    let servers_dir = deployment_dir.join("_servers");
     if !servers_dir.exists() {
         return false;
     }
@@ -90,16 +99,15 @@ pub(crate) fn deployment_is_dedicated(deployment_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// True when the project opts into the P4 security-rules engine via a non-empty
+/// True when the deployment opts into the P4 security-rules engine via a non-empty
 /// `[database].rules` (baked into `_database.json`'s `rules` field). This is the opt-in that
 /// turns the managed DB from open-on-loopback into default-deny: only then does the host mint +
 /// bake the project's PUBLIC JWKS ([`DbReachFacts::jwks`]) and the agent point
 /// `RHYPEDB_RULES`/`RHYPEDB_AUTH_JWKS` at the baked files. Absent/null/empty ⇒ rules-off (the
-/// engine stays byte-for-byte unchanged). Mirrors [`project_is_dedicated`] — reads the same
+/// engine stays byte-for-byte unchanged). Mirrors [`deployment_is_dedicated`] — reads the same
 /// host-baked, tenant-unforgeable sidecar.
-pub(crate) fn project_db_rules_enabled(data_dir: &Path, project_id: &str) -> bool {
-    let live = data_dir.join("hosting").join(project_id).join("live");
-    read_tree_sidecar(&live, "_database.json")
+pub(crate) fn deployment_db_rules_enabled(deployment_dir: &Path) -> bool {
+    read_tree_sidecar(deployment_dir, "_database.json")
         .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
         .and_then(|v| {
             v.get("rules")
@@ -168,14 +176,14 @@ mod tests {
         };
 
         // No _database.json → rules-off (no managed DB, or a DB without rules).
-        assert!(!project_db_rules_enabled(&data, "none"));
+        assert!(!deployment_db_rules_enabled(&live("none")));
 
         // A non-empty `rules` path is the opt-in that makes the host mint + bake the JWKS.
         write_db(
             "on",
             r#"{"engine":"rhypedb","schema":"s.rhype","rules":"rules.rhype"}"#,
         );
-        assert!(project_db_rules_enabled(&data, "on"));
+        assert!(deployment_db_rules_enabled(&live("on")));
 
         // Absent / null / empty / whitespace `rules`, and garbage, all fail SAFE to rules-off so a
         // malformed sidecar never provisions keys nor half-enables enforcement.
@@ -195,7 +203,7 @@ mod tests {
         write_db("junk", r#"not even json"#);
         for id in ["norules", "nullrules", "emptyrules", "wsrules", "junk"] {
             assert!(
-                !project_db_rules_enabled(&data, id),
+                !deployment_db_rules_enabled(&live(id)),
                 "{id} must be rules-off"
             );
         }

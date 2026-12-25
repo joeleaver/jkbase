@@ -25,7 +25,9 @@ use crate::platform::{PlatformState, VmLifecycle};
 use crate::tap::{teardown_mail_slot, teardown_tap};
 use crate::vm_identity;
 use crate::vm_launch::Launcher;
+use crate::vm_lock::VmGuard;
 use crate::vm_runtime::reap_firecracker;
+use anyhow::{Context, Result};
 use jkbase_control::store::{Store, VmAllocation};
 use std::collections::HashMap;
 use std::path::Path;
@@ -134,29 +136,42 @@ pub(crate) async fn cleanup_orphans(platform: &Arc<Mutex<PlatformState>>) {
             // guest arriving after the slot is handed out. A Firecracker or TAP that won't go
             // keeps the slot for the next start.
             // A mail VM's silence says nothing either: its jail does.
-            let freed = match vm_identity::split_vm_id(&alloc.project_id).1 {
-                vm_identity::VmRole::App | vm_identity::VmRole::Db => {
-                    match reap_firecracker(&alloc.project_id).await {
-                        Ok(()) => teardown_tap(&alloc.tap_device).await,
-                        Err(e) => Err(anyhow::anyhow!("firecracker: {e}")),
-                    }
-                }
-                vm_identity::VmRole::Mail => {
-                    // Re-adoption has begun to reap each. Not waited for here, under the lock.
-                    match Launcher::of(&plat).jail_is_clear(&alloc.project_id) {
-                        Ok(()) => teardown_mail_slot(&alloc.tap_device).await,
-                        Err(e) => Err(e),
-                    }
-                }
-            };
-            if let Err(e) = freed {
+            if let Err(e) = free_orphan(&plat, alloc).await {
                 warn!(project = %alloc.project_id, tap = %alloc.tap_device, error = %e,
                       "orphaned allocation's VM or TAP won't go; keeping its slot");
-                continue;
             }
-            let _ = plat.store.remove_vm_allocation(&alloc.project_id);
         }
     }
+}
+
+/// End what is left of the VM of `alloc`, then give up its slot, under the VM's lock.
+async fn free_orphan(plat: &PlatformState, alloc: &VmAllocation) -> Result<()> {
+    let id = &alloc.project_id;
+    let _vm = match vm_identity::split_vm_id(id).1 {
+        vm_identity::VmRole::App | vm_identity::VmRole::Db => {
+            let vm = plat.vm_locks.try_lock(id).context("it is busy")?;
+            let reaped = reap_firecracker(id).await;
+            reaped.map_err(|e| anyhow::anyhow!("firecracker: {e}"))?;
+            teardown_tap(&alloc.tap_device).await?;
+            vm
+        }
+        vm_identity::VmRole::Mail => {
+            let vm = gone(plat, id)?;
+            teardown_mail_slot(&alloc.tap_device).await?;
+            vm
+        }
+    };
+    plat.store.remove_vm_allocation(id)?;
+    Ok(())
+}
+
+/// The lock of the mail VM `id`, if nothing of it is left. Re-adoption has begun to reap each, and has
+/// its lock till that is settled: not waited for here, under the platform's.
+fn gone(plat: &PlatformState, id: &str) -> Result<VmGuard> {
+    let vm = plat.vm_locks.try_lock(id);
+    let vm = vm.context("it is still being reaped")?;
+    Launcher::of(plat).jail_is_clear(id)?;
+    Ok(vm)
 }
 
 #[cfg(test)]
@@ -200,6 +215,44 @@ mod tests {
         cleanup_orphans(&Arc::new(Mutex::new(plat))).await;
         assert!(begun.elapsed() < Duration::from_secs(5));
         assert!(f.store.get_vm_allocation("gone.mail").unwrap().is_some());
+    }
+
+    /// Its jail may be gone, but whoever ends it isn't done: the slot is theirs to use till then.
+    #[test]
+    fn a_busy_mail_vms_slot_isnt_freed_under_it() {
+        let f = fx();
+        let plat = PlatformState::for_test(&f.data, f.store.clone());
+        let ending = plat.vm_locks.try_lock("gone.mail").unwrap();
+        assert!(gone(&plat, "gone.mail").is_err());
+        drop(ending);
+        let held = gone(&plat, "gone.mail").unwrap();
+        assert!(
+            plat.vm_locks.try_lock("gone.mail").is_none(),
+            "till it is freed"
+        );
+        drop(held);
+        std::fs::create_dir_all(f.data.join("cgroup/jkbase-mail/gone/held")).unwrap();
+        assert!(gone(&plat, "gone.mail").is_err());
+    }
+
+    /// Whoever has the VM may be using its slot.
+    #[tokio::test]
+    async fn a_busy_orphans_slot_isnt_freed_under_it() {
+        for id in ["orphan-busy", "orphan-busy.db"] {
+            let f = fx();
+            let mut slot = alloc(id, "");
+            slot.ip = "127.0.0.9".into(); // nobody listens there
+            slot.tap_device = "jkbor8".into();
+            f.store.save_vm_allocation(&slot).unwrap();
+            let plat = PlatformState::for_test(&f.data, f.store.clone());
+            let held = plat.vm_locks.try_lock(id).unwrap();
+            let plat = Arc::new(Mutex::new(plat));
+            cleanup_orphans(&plat).await;
+            assert!(f.store.get_vm_allocation(id).unwrap().is_some());
+            drop(held);
+            cleanup_orphans(&plat).await;
+            assert!(f.store.get_vm_allocation(id).unwrap().is_none());
+        }
     }
 
     /// Nothing answers for it, but its process is there: it ends before the slot is let go.

@@ -5,14 +5,19 @@
 //! server's end) calls the sleep off, and the same VM goes on where it stopped. A snapshot that
 //! fails ends the same way.
 //!
+//! The sleep holds the VM's lock to its end, so whoever wants the VM calls the sleep off BEFORE
+//! queueing for it: [`crate::vm_lock::lock_vm`] does both. [`Sleeps`] is part of the platform state,
+//! so what is said here is said under the platform lock, and never waits for a VM's.
+//!
 //! The VM and its snapshot never both go on: a sleep that was called off or failed records no
 //! snapshot, and one that wasn't resumes no VM.
 
 use crate::agent_client::resync_clock_agent;
 use crate::handoff::{self, HandoffRecord};
 use crate::platform::{PlatformState, VmLifecycle};
+use crate::routes::route_hosts;
 use crate::vm_identity;
-use crate::vm_routes::route_hosts;
+use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use jkbase_common::vm_paths;
 use jkbase_orch::vm::VmInstance;
@@ -38,7 +43,7 @@ const END_WAIT: Duration = Duration::from_secs(3);
 /// once somebody waits. Firecracker's part can't be interrupted, and the copy of a VM that must stop
 /// isn't called off, so then the VM is stopped, to boot afresh if it may. That gains nothing if
 /// Firecracker is stuck in one long flush, which a kill has to wait for too, but it ends a long row
-/// of writes. Well within what a visitor waits (`wake_vm.rs`).
+/// of writes. Well within what a visitor waits ([`crate::vm_ops`]).
 pub(crate) const GRACE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
 
 /// What a sleep in progress hears from outside.
@@ -139,12 +144,14 @@ impl Sleeps {
         }
     }
 
-    /// The VM `id`, if it is falling asleep, must not run on: over quota, say.
-    pub(crate) fn must_stop(&mut self, id: &str) {
-        if let Some(going) = self.going.get_mut(id) {
-            going.must_stop = true;
-            going.calls.hurry();
-        }
+    /// The VM `id`, if it is falling asleep, must not run on: over quota, say. Whether it is.
+    pub(crate) fn must_stop(&mut self, id: &str) -> bool {
+        let Some(going) = self.going.get_mut(id) else {
+            return false;
+        };
+        going.must_stop = true;
+        going.calls.hurry();
+        true
     }
 
     fn may_run_on(&self, id: &str) -> bool {
@@ -290,38 +297,40 @@ pub(crate) async fn take_snapshot(
 
 /// The way back from a sleep that didn't happen.
 pub(crate) struct GetUp<'a> {
-    pub(crate) project_id: &'a str,
+    /// Its lock.
+    pub(crate) vm: &'a VmGuard,
     pub(crate) platform: &'a Mutex<PlatformState>,
     pub(crate) routing: &'a jkbase_proxy::RoutingTable,
     /// The VM's, from when its sleep began.
     pub(crate) incarnation: u64,
     /// Its re-adoption record from before, if it had one.
     pub(crate) record: Option<HandoffRecord>,
-    pub(crate) agent_ip: Option<&'a str>,
+    pub(crate) agent_ip: &'a str,
+    /// The project's, from when its sleep began.
+    pub(crate) generation: Option<String>,
     pub(crate) calls: &'a Calls,
 }
 
 impl GetUp<'_> {
     /// Let `vm`, paused or not, run on. An error means that it can't run on: the caller stops it.
     pub(crate) async fn resume(&self, vm: &VmInstance) -> Result<()> {
-        let ip = self.agent_ip.context("no address")?;
-        // Superseded, its disk may be another VM's by now: it must not run on.
+        // Fenced, its disk may be another host's by now: it must not run on.
         if !self.may_run(&*self.platform.lock().await) {
-            bail!("the VM was superseded, or must stop");
+            bail!("the VM was fenced, or must stop");
         }
-        // Not under the lock, as Firecracker first does what I/O the guest left it. Nobody takes the
-        // VM's place meanwhile: they all wait for `Hibernating` to end. One that must stop by now
+        // Not under the platform lock, as Firecracker first does what I/O the guest left it. Nobody
+        // takes the VM's place meanwhile: we hold its lock. One that must stop by now, or is fenced,
         // does so in `run_on`.
         self.calls.within_grace(vm.resume()).await?;
         // Its wall clock stood still.
-        resync_clock_agent(ip).await;
+        resync_clock_agent(self.agent_ip).await;
         Ok(())
     }
 
-    /// Make the resumed `vm` the id's Running VM again. Given back if it was superseded meanwhile
+    /// Make the resumed `vm` the id's Running VM again. Given back if it was fenced meanwhile
     /// or must stop: the caller stops it.
     pub(crate) async fn run_on(&self, vm: VmInstance) -> std::result::Result<(), VmInstance> {
-        let id = self.project_id;
+        let id = self.vm.id();
         let mut plat = self.platform.lock().await;
         if !self.may_run(&plat) {
             return Err(vm);
@@ -331,24 +340,27 @@ impl GetUp<'_> {
         {
             warn!(project = %id, error = %e, "no re-adoption record; the VM cold-boots on the next restart");
         }
-        if let Some(ip) = self.agent_ip {
-            // The domain map kept its hosts. A project deleted meanwhile gets none back: its address
-            // is free as soon as the VM is stopped.
-            if vm_identity::proxy_routed(vm_identity::split_vm_id(id).1)
-                && let Err(e) = route_hosts(&plat, &mut *self.routing.write().await, id, ip)
-            {
+        plat.fc_stopping.remove(id);
+        plat.vms.insert(id.to_string(), vm);
+        plat.vm_states.insert(id.to_string(), VmLifecycle::Running);
+        // Its sleep is over in the same breath: whoever says now that it must stop is told that it is
+        // busy, not that it is falling asleep.
+        plat.sleeps.end(id);
+        // The domain map kept its hosts. A project deleted meanwhile gets no routes: its teardown is
+        // next in the queue.
+        if vm_identity::proxy_routed(vm_identity::split_vm_id(id).1) {
+            let (generation, mut table) = (self.generation.as_deref(), self.routing.write().await);
+            if let Err(e) = route_hosts(&plat, &mut table, id, generation, self.agent_ip) {
                 warn!(project = %id, error = %e, "kept awake, but not routed");
             }
         }
-        plat.vms.insert(id.to_string(), vm);
-        plat.vm_states.insert(id.to_string(), VmLifecycle::Running);
         Ok(())
     }
 
     fn may_run(&self, plat: &PlatformState) -> bool {
         plat.vm_incarnations
-            .is_current(self.project_id, self.incarnation)
-            && plat.sleeps.may_run_on(self.project_id)
+            .is_current(self.vm.id(), self.incarnation)
+            && plat.sleeps.may_run_on(self.vm.id())
     }
 }
 

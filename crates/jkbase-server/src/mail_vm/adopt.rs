@@ -2,7 +2,7 @@
 //! behind their fence; otherwise reaped. They are found by their jails, since a jailed Firecracker's
 //! command line names no host path.
 
-use super::end::{Then, begin};
+use super::end::{Then, end};
 use super::{cut_off, may_run};
 use crate::adoption::{AdoptOutcome, finish_adoption, proc_alive_at};
 use crate::agent_client::{agent_alive, agent_protocol_version};
@@ -45,6 +45,10 @@ pub(crate) async fn adopt_or_reap(
     let mut reaped = JoinSet::new();
     for project in projects {
         let id = vm_id(&project, VmRole::Mail);
+        let Some(vm) = platform.lock().await.vm_locks.try_lock(&id) else {
+            error!(vm = %id, "mail VM busy at the server's start; left to whoever has it");
+            continue;
+        };
         let why = match examine(platform, &project, &id).await {
             Ok(rec) => {
                 let (run, disk, lease, host) = {
@@ -69,10 +73,9 @@ pub(crate) async fn adopt_or_reap(
             Err(e) => format!("{e:#}"),
         };
         warn!(vm = %id, why, "mail VM not re-adopted; reaping");
-        // Nothing can be in flight for it yet.
-        let ending = begin(platform, &mut *platform.lock().await, &id, Then::Down);
+        let platform = platform.clone();
         reaped.spawn(async move {
-            if let Err(e) = ending.await.unwrap_or_else(|e| Err(e.into())) {
+            if let Err(e) = end(&platform, &vm, None, Then::Down).await {
                 error!(vm = %id, error = %format!("{e:#}"), "mail VM not reaped");
             }
         });

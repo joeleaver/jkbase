@@ -4,11 +4,8 @@
 use super::Planes;
 use super::tls::Tls;
 use crate::cli::Args;
-use crate::deploy::handle_deploy;
 use crate::deploy_gate::deploy_refusal;
-use crate::platform::settle_failed_deploy;
-use crate::teardown::{drop_dedicated_db, handle_teardown};
-use crate::vm_identity::{VmRole, booted_by_deploy, vm_id};
+use crate::vm_ops;
 use jkbase_control::api::{AppState, DeployCommit};
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::Store;
@@ -74,35 +71,10 @@ pub(crate) fn app_state(
 }
 
 pub(crate) fn wire_lifecycle_callbacks(state: &mut AppState, planes: &Planes) {
-    let platform_for_cb = planes.platform.clone();
-    let routing_for_cb = planes.routing.clone();
-    let domain_for_cb = planes.domains.clone();
-    let shipper_for_cb = planes.shipper.clone();
+    let planes_for_cb = planes.clone();
     state.deploy_callback = Some(Box::new(
         move |project_id: String, _version: u64, commit: DeployCommit| {
-            let platform = platform_for_cb.clone();
-            let routing = routing_for_cb.clone();
-            let domains = domain_for_cb.clone();
-            let shipper = shipper_for_cb.clone();
-            Box::pin(async move {
-                let done = handle_deploy(
-                    &project_id,
-                    platform.clone(),
-                    routing.clone(),
-                    domains,
-                    shipper,
-                    commit,
-                )
-                .await;
-                if done.is_err() {
-                    // The app VM last.
-                    for role in VmRole::ALL.iter().rev().filter(|r| booted_by_deploy(**r)) {
-                        let id = vm_id(&project_id, *role);
-                        settle_failed_deploy(&platform, &routing, &id).await;
-                    }
-                }
-                done
-            })
+            Box::pin(vm_ops::deploy(planes_for_cb.clone(), project_id, commit))
         },
     ));
 
@@ -117,15 +89,14 @@ pub(crate) fn wire_lifecycle_callbacks(state: &mut AppState, planes: &Planes) {
         },
     ));
 
-    let platform_for_teardown = planes.platform.clone();
+    let planes_for_teardown = planes.clone();
     state.teardown_callback = Some(Box::new(move |project_id: String| {
-        let platform = platform_for_teardown.clone();
-        Box::pin(async move { handle_teardown(&project_id, &platform).await })
+        Box::pin(vm_ops::teardown(planes_for_teardown.clone(), project_id))
     }));
 
     let platform_for_db_drop = planes.platform.clone();
     state.db_drop_callback = Some(Box::new(move |project_id: String| {
         let platform = platform_for_db_drop.clone();
-        Box::pin(async move { drop_dedicated_db(&project_id, &platform).await })
+        Box::pin(vm_ops::drop_dedicated_db(platform, project_id))
     }));
 }

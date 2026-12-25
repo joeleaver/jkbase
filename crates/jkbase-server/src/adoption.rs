@@ -5,8 +5,8 @@
 use crate::agent_client::{agent_alive, agent_protocol_version};
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::{PlatformState, VmLifecycle};
+use crate::routes::register_routes;
 use crate::vm_launch::Launcher;
-use crate::vm_routes::register_routes;
 use crate::{handoff, rootfs_cas, vm_identity};
 use jkbase_proxy::DomainMap;
 use jkbase_substrate::{DataDiskProvider, Lease, SubstrateError};
@@ -314,6 +314,7 @@ pub(crate) async fn finish_adoption(
     // have landed via the control API). If gone: kill the FC + release/detach AWAITED, reap.
     let (base_pid, vm_role) = vm_identity::split_vm_id(id);
     let over_quota;
+    let generation;
     {
         let mut plat = platform.lock().await;
         // A survivor's rendered id may be a DB VM (`{base}.db`): its BASE project is what every
@@ -352,6 +353,7 @@ pub(crate) async fn finish_adoption(
         plat.vm_rootfs_hashes
             .insert(id.to_string(), rec.base_rootfs_hash.clone());
         plat.wake_failures.remove(id);
+        generation = plat.store.project_generation(base_pid).ok().flatten();
     }
 
     // Rewrite the handoff with the refreshed lease epoch so run/<id>/handoff.json stays
@@ -368,8 +370,9 @@ pub(crate) async fn finish_adoption(
     } else if over_quota {
         warn!(project = %id, "re-adoption: adopted an OVER-QUOTA survivor; not registering routes");
     } else {
-        let plat = platform.lock().await;
-        if let Err(e) = register_routes(&plat, routing, domain_map, id, &rec2.ip).await {
+        let (plat, generation) = (platform.lock().await, generation.as_deref());
+        let routed = register_routes(&plat, routing, domain_map, id, generation, &rec2.ip).await;
+        if let Err(e) = routed {
             warn!(project = %id, error = %e, "re-adoption: not routed; the next request routes it");
         }
     }

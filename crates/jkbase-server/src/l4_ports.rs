@@ -136,12 +136,8 @@ pub(crate) struct L4PortDecl {
     pub(crate) amp_k: u8,
 }
 
-pub(crate) fn read_l4_port_decls(data_dir: &Path, project_id: &str) -> Vec<L4PortDecl> {
-    let path = data_dir
-        .join("hosting")
-        .join(project_id)
-        .join("live")
-        .join("_l4_ports.json");
+pub(crate) fn read_l4_port_decls(deployment_dir: &Path) -> Vec<L4PortDecl> {
+    let path = deployment_dir.join("_l4_ports.json");
     let Ok(content) = std::fs::read_to_string(&path) else {
         return Vec::new();
     };
@@ -211,7 +207,7 @@ mod l4_port_decl_tests {
               {"name":"hi",    "proto":"udp","guest_port":9990,"idle_timeout":60,"amp_k":250}
             ]"#,
         );
-        let decls = read_l4_port_decls(&dir, "proj");
+        let decls = read_l4_port_decls(&dir.join("hosting/proj/live"));
         let k = |name: &str| decls.iter().find(|d| d.name == name).unwrap().amp_k;
         assert_eq!(k("off"), 0, "explicit 0 stays OFF (must not re-floor to 1)");
         assert_eq!(k("absent"), 0, "omitted ⇒ clamp OFF (the W-econ default)");
@@ -235,7 +231,7 @@ mod l4_port_decl_tests {
         // clamp-OFF default, never a re-armed clamp.
         let dir = std::env::temp_dir().join("jkb-l4decl-none-xyz");
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(read_l4_port_decls(&dir, "proj").is_empty());
+        assert!(read_l4_port_decls(&dir.join("hosting/proj/live")).is_empty());
     }
 }
 

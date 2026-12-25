@@ -48,6 +48,17 @@ pub(crate) async fn agent_alive(ip: &str) -> bool {
     agent_alive_at(&agent_addr(ip)).await
 }
 
+/// Several probes, for a caller that would end a running VM: a busy guest may miss one.
+pub(crate) async fn agent_answers(ip: &str) -> bool {
+    for _ in 0..3 {
+        if agent_alive(ip).await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    false
+}
+
 async fn agent_alive_at(addr: &str) -> bool {
     let probe = async {
         let resp = agent_call(addr, hyper::Method::GET, "/_jkbase/health").await?;
@@ -96,26 +107,22 @@ async fn agent_protocol_version_at(addr: &str) -> Option<u32> {
         .flatten()
 }
 
-/// Ask the agent to flush the guest's dirty pages before its VM is stopped. Best-effort and
-/// bounded: callers hold the platform lock across it, and a wedged agent whose accept backlog is
-/// full leaves the connect's SYN unanswered — unbounded, that held every wake and deploy on the
-/// host for the kernel's ~2 min of SYN retries (2026-12-11, pimble's restart).
-pub(crate) async fn sync_agent(ip: &str) {
-    sync_agent_at(&agent_addr(ip)).await
+/// Ask the agent to flush the guest's dirty pages before its VM is stopped or put to sleep.
+/// Best-effort and bounded: callers hold the VM's lock across it, and a wedged agent whose accept
+/// backlog is full leaves the connect's SYN unanswered, for the kernel's ~2 min of SYN retries.
+pub(crate) async fn sync_agent(ip: &str, budget: Duration) {
+    sync_agent_at(&agent_addr(ip), budget).await
 }
 
-async fn sync_agent_at(addr: &str) {
+async fn sync_agent_at(addr: &str, budget: Duration) {
     let send = agent_call(addr, hyper::Method::GET, "/_jkbase/sync");
-    if tokio::time::timeout(SYNC_BUDGET, send).await.is_err() {
+    if tokio::time::timeout(budget, send).await.is_err() {
         tracing::warn!(
             addr,
-            "agent did not answer the pre-stop sync in time; stopping anyway"
+            "agent did not answer the sync in time; going on without it"
         );
     }
 }
-
-/// How long a pre-stop sync may take. A guest `sync(2)` of a busy data disk can take seconds.
-const SYNC_BUDGET: Duration = Duration::from_secs(10);
 
 /// Ask the agent to step the guest wall clock to its PTP reference now (the agent
 /// runs `chronyc makestep`). Used after wake/restore so a restored snapshot — whose
@@ -130,17 +137,37 @@ async fn resync_clock_agent_at(addr: &str) {
     let _ = tokio::time::timeout(Duration::from_secs(3), send).await;
 }
 
+/// Wait for the agent to accept connections. Bounded whatever the guest does: one that swallows the SYNs
+/// would otherwise keep each connect, and with it the VM's lock, for the kernel's ~2 min of retries.
 pub(crate) async fn wait_for_agent(ip: &str) -> Result<()> {
-    for i in 0..50 {
-        if let Ok(stream) = tokio::net::TcpStream::connect(agent_addr(ip)).await {
-            drop(stream);
-            info!(ip, attempts = i + 1, "agent is ready");
-            return Ok(());
+    match tokio::time::timeout(AGENT_WAIT, agent_accepts(&agent_addr(ip))).await {
+        Ok(Some(attempts)) => {
+            info!(ip, attempts, "agent is ready");
+            Ok(())
+        }
+        _ => anyhow::bail!("agent at {ip} did not become ready"),
+    }
+}
+
+/// How many connects it took, `None` if every one failed.
+async fn agent_accepts(addr: &str) -> Option<u32> {
+    for attempt in 1..=50 {
+        let connect = tokio::net::TcpStream::connect(addr);
+        if let Ok(Ok(_)) = tokio::time::timeout(CONNECT_WAIT, connect).await {
+            return Some(attempt);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    anyhow::bail!("agent at {ip} did not become ready within 10 seconds");
+    None
 }
+
+/// The 50 tries take 10 s at a guest that refuses, and are cut here at one that doesn't answer.
+const AGENT_WAIT: Duration = Duration::from_secs(30);
+
+/// Well over 1 s, after which the kernel repeats an unanswered ARP query or SYN. The first goes out while
+/// a cold-booting guest has no network yet, and that repeat is what finds it: a connect given up just
+/// before costs every cold boot another round.
+const CONNECT_WAIT: Duration = Duration::from_secs(3);
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -201,12 +228,49 @@ pub(crate) mod tests {
         }
     }
 
+    /// A guest that swallows the connects: its backlog is full until these are accepted.
+    fn swallowing() -> (std::net::TcpListener, String, Vec<std::net::TcpStream>) {
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let silent = sock.listen(0).unwrap().into_std().unwrap();
+        silent.set_nonblocking(false).unwrap();
+        let addr = silent.local_addr().unwrap();
+        let mut queued = Vec::new();
+        while let Ok(c) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+            queued.push(c);
+        }
+        (silent, addr.to_string(), queued)
+    }
+
+    #[tokio::test]
+    async fn waiting_for_an_agent_that_never_answers_ends() {
+        let (_silent, addr, _queued) = swallowing();
+        let began = std::time::Instant::now();
+        assert!(wait_for_agent(&addr).await.is_err());
+        assert!(began.elapsed() < AGENT_WAIT + Duration::from_secs(5));
+    }
+
+    /// As a guest whose network comes up while it is being connected to.
+    #[tokio::test]
+    async fn a_connect_outlasts_the_kernels_first_repeat() {
+        let (silent, addr, queued) = swallowing();
+        let up = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            for _ in &queued {
+                silent.accept().unwrap();
+            }
+            silent
+        });
+        assert_eq!(agent_accepts(&addr).await, Some(1));
+        up.join().unwrap();
+    }
+
     #[tokio::test]
     async fn host_agent_calls_reach_the_control_endpoints_unstamped() {
         let (addr, seen) = recording_agent().await;
         assert!(agent_alive_at(&addr).await);
         assert_eq!(agent_protocol_version_at(&addr).await, Some(1));
-        sync_agent_at(&addr).await;
+        sync_agent_at(&addr, Duration::from_secs(5)).await;
         resync_clock_agent_at(&addr).await;
         assert_host_shaped(
             &seen.lock().unwrap(),

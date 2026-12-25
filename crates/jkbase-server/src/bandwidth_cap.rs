@@ -4,7 +4,7 @@
 //! gate reads the block, and so does what deploys: [`Store::bandwidth_block`]) until the month turns
 //! or its cap is raised above what it used.
 
-use crate::hibernate::{Why, hibernate_project};
+use crate::hibernate::{Why, hibernate_if_free};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::vm_identity::{VmRole, vm_id};
@@ -38,7 +38,7 @@ pub(crate) async fn enforce_bandwidth_caps(
     let mut over = Vec::new();
     for id in projects {
         match store.update_bandwidth_block(id, now) {
-            // Every tick, not only when the block begins: a VM may have been waking then.
+            // Every tick, not only when the block begins: a VM may have been busy or waking then.
             Ok(true) => over.push(id),
             Ok(false) => {}
             // Unknown usage neither blocks a project nor lifts its block.
@@ -63,8 +63,9 @@ pub(crate) async fn enforce_bandwidth_caps(
 /// the database goes.) Then the database connections are ended, and the mail VM's client sessions, so
 /// that their clients see them close, rather than hang on a VM that no longer answers.
 ///
-/// A project being deployed is left for a later tick: its new VM is `Running` before it answers, so
-/// a hibernate would take it for a wedged one, and fail the deploy or cross its route registration.
+/// A running VM that another operation has is left for a later tick, and so are the VMs after it: it
+/// may still write to them. So is a project being deployed, all of it: a deploy holds the app's lock
+/// to its end, but its database's only while that boots.
 async fn put_to_sleep(
     project: &str,
     platform: &Arc<Mutex<PlatformState>>,
@@ -82,20 +83,19 @@ async fn put_to_sleep(
             plat.vm_states.get(&id).copied()
         };
         // One that is falling asleep because it is idle would go on running if somebody wanted it.
+        let mut busy = false;
         if matches!(state, Some(VmLifecycle::Running | VmLifecycle::Hibernating)) {
             tracing::warn!(vm = %id, "over its project's bandwidth cap; hibernating");
-            let (platform, routing) = (platform.clone(), routing.clone());
             // A live connection doesn't keep it awake.
-            let slept = hibernate_project(&id, platform, routing, shipper.clone(), Why::MustStop);
-            if let Err(e) = slept.await {
-                tracing::error!(vm = %id, error = %e, "failed to hibernate over-quota VM");
-            }
+            busy = !hibernate_if_free(&id, platform, routing, shipper, Why::MustStop).await;
         }
         match (role, clients.db_relays) {
+            (VmRole::App | VmRole::Db, _) if busy => return,
             (VmRole::App, Some(relays)) => {
                 relays.cancel_project(project);
             }
             (VmRole::App, None) | (VmRole::Db, _) => {}
+            // Busy or not: whoever has it, its clients move no more bytes.
             (VmRole::Mail, _) => {
                 clients.mail.cut_vm(&id);
             }
@@ -288,11 +288,12 @@ mod tests {
         let h = Host::new(&["bwdozing"]);
         h.moved("bwdozing", 50);
         h.cap("bwdozing", 10);
-        let calls = {
+        let (_lock, calls) = {
             let mut plat = h.platform.lock().await;
+            let lock = plat.vm_locks.try_lock("bwdozing").unwrap();
             plat.vm_states
                 .insert("bwdozing".into(), VmLifecycle::Hibernating);
-            plat.sleeps.begin("bwdozing").unwrap()
+            (lock, plat.sleeps.begin("bwdozing").unwrap())
         };
         h.tick(*NOW).await;
         h.platform.lock().await.sleeps.call_off("bwdozing");
@@ -326,6 +327,24 @@ mod tests {
         let soon = std::time::Duration::from_secs(10);
         assert_eq!(before_db.recv_timeout(soon), Ok((true, true)));
         assert!(!other.is_cancelled());
+    }
+
+    /// A busy mail VM sleeps later, but its clients move no more bytes till then.
+    #[tokio::test]
+    async fn a_busy_mail_vms_sessions_end_at_once() {
+        let h = Host::new(&["bwmailbusy"]);
+        let from: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let session = h.mail.open("bwmailbusy.mail", from.into(), 9, 9).unwrap();
+        h.run("bwmailbusy.mail").await;
+        h.moved("bwmailbusy.mail", 50);
+        h.cap("bwmailbusy", 10);
+        let locks = h.platform.lock().await.vm_locks.clone();
+        let held = locks.try_lock("bwmailbusy.mail").unwrap();
+        h.tick(*NOW).await;
+        assert!(session.cut.is_cancelled() && h.runs("bwmailbusy.mail").await);
+        drop(held);
+        h.tick(*NOW + 60).await;
+        assert!(!h.runs("bwmailbusy.mail").await);
     }
 
     /// A mail program's connection ends with its mail VM's sleep; another project's stays.
@@ -380,6 +399,32 @@ mod tests {
         drop(deploy);
         h.tick(*NOW + 60).await;
         for vm in vms_of("bwdeploy") {
+            assert!(!h.runs(&vm).await, "{vm} sleeps");
+        }
+    }
+
+    /// Nobody waits for a VM that another operation has. The database goes after the app, so it too
+    /// is left until the app is free.
+    #[tokio::test]
+    async fn a_busy_vm_sleeps_on_a_later_tick() {
+        let h = Host::new(&["bwbusy"]);
+        h.moved("bwbusy", 50);
+        h.cap("bwbusy", 10);
+        for vm in vms_of("bwbusy") {
+            h.run(&vm).await;
+        }
+        let held = h.platform.lock().await.vm_locks.try_lock("bwbusy");
+        assert!(held.is_some());
+        let soon = std::time::Duration::from_secs(5);
+        let tick = tokio::time::timeout(soon, h.tick(*NOW)).await;
+        tick.expect("no waiting");
+        assert!(h.blocked("bwbusy"));
+        for vm in vms_of("bwbusy") {
+            assert!(h.runs(&vm).await, "{vm} runs on");
+        }
+        drop(held);
+        h.tick(*NOW + 60).await;
+        for vm in vms_of("bwbusy") {
             assert!(!h.runs(&vm).await, "{vm} sleeps");
         }
     }

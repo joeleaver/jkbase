@@ -2,8 +2,14 @@
 //! nothing moves them, and a commit that fails is itself a refusal (the old VM and rules stand).
 
 use super::*;
+use crate::log_shipper::LogShipper;
+use crate::platform::PlatformState;
+use crate::vm_ops::deploy_locked;
+use crate::vm_test_host::Host;
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::Store;
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
 const RULE: &str = r#"{"inbound":{"route":"/in","recipients":["support"]}}"#;
 
@@ -26,16 +32,16 @@ async fn deploy(dir: &std::path::Path, plat: Arc<Mutex<PlatformState>>) -> anyho
     let logs = dir.join("logs");
     let shipper = LogShipper::new(LogStore::new(logs.clone()), logs.join(".cursors.json"));
     let (commit, mut committed) = jkbase_control::api::DeployCommit::channel();
-    let e = handle_deploy(
-        "p1",
-        plat,
-        Default::default(),
-        Default::default(),
+    let vm = plat.lock().await.vm_locks.try_lock("p1").unwrap();
+    let planes = Planes {
+        platform: plat,
+        routing: Default::default(),
+        domains: Default::default(),
         shipper,
-        commit,
-    )
-    .await
-    .expect_err("refused before teardown");
+    };
+    let e = deploy_locked(&vm, &planes, &dir.join("hosting/p1/live"), None, commit)
+        .await
+        .expect_err("refused before teardown");
     assert!(
         committed.try_recv().is_err(),
         "committed before a refusal ({e:#}): `commit.commit()` must follow the last refusal"
@@ -47,21 +53,28 @@ async fn deploy(dir: &std::path::Path, plat: Arc<Mutex<PlatformState>>) -> anyho
 /// is dropped midway.
 #[tokio::test]
 async fn a_deploy_is_marked_until_it_ends() {
-    let dir = tempfile::tempdir().unwrap();
-    let (plat, _live) = setup(dir.path());
-    let deploying = plat.lock().await.deploying.clone();
-    // The deploy waits this wake out.
-    let waking = VmLifecycle::Waking;
-    plat.lock().await.vm_states.insert("p1".into(), waking);
+    let h = Host::new();
+    let id = "vmops-a";
+    // The deploy waits for its old VM, which won't die.
+    let _child = h.run_vm(id).await;
+    let live = h.live(id);
+    std::fs::create_dir_all(&live).unwrap();
+    let (vm, deploying) = {
+        let plat = h.plat().await;
+        (plat.vm_locks.try_lock(id).unwrap(), plat.deploying.clone())
+    };
     {
-        let running = deploy(dir.path(), plat);
+        let commit = jkbase_control::api::DeployCommit::unobserved();
+        let running = deploy_locked(&vm, &h.planes, &live, None, commit);
         tokio::pin!(running);
-        let waited = tokio::time::timeout(Duration::from_millis(50), &mut running).await;
-        assert!(waited.is_err(), "still waiting");
-        assert!(deploying.contains("p1"));
-        assert!(!deploying.contains("p2"));
+        tokio::select! {
+            ended = &mut running => panic!("not waiting: {ended:?}"),
+            () = h.stopping(id) => {}
+        }
+        assert!(deploying.contains(id));
+        assert!(!deploying.contains("vmops-b"));
     }
-    assert!(!deploying.contains("p1"));
+    assert!(!deploying.contains(id));
 }
 
 fn accepts(dir: &std::path::Path, who: &str) -> bool {

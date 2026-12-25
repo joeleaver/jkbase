@@ -115,6 +115,16 @@ fn next(left: bool, plane: Option<&MailboxPlane>, differs: Differs) -> Next {
 }
 
 impl Keeper {
+    /// What an operation on a VM needs.
+    pub(super) fn planes(&self) -> Planes {
+        Planes {
+            platform: self.platform.clone(),
+            routing: self.routing.clone(),
+            domains: self.domains.clone(),
+            shipper: self.shipper.clone(),
+        }
+    }
+
     pub(crate) fn new(planes: &Planes, sessions: Arc<MailSessions>, args: &Args) -> Arc<Self> {
         Arc::new(Self {
             platform: planes.platform.clone(),

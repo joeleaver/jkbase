@@ -64,6 +64,16 @@ pub fn booted_by_deploy(role: VmRole) -> bool {
     }
 }
 
+/// Whether the wake of a VM of this role that has no allocation deploys its project anew. Only the
+/// project's own deploy boots a VM beside the app's: whoever holds such a VM's lock may not ask for
+/// the app's ([`crate::vm_lock`]).
+pub fn deployed_by_wake(role: VmRole) -> bool {
+    match role {
+        VmRole::App => true,
+        VmRole::Db | VmRole::Mail => false,
+    }
+}
+
 /// A VM's Firecracker machine sizing (vCPUs + RAM MiB). Threaded through deploy / wake / hibernate
 /// so a project's App and DB VMs boot — and snapshot/restore — at their own size. The **hibernate
 /// snapshot size MUST equal the restore size** or the mem file won't map; both are sourced from
@@ -124,7 +134,10 @@ mod tests {
         // App id: unchanged from the historical pattern.
         assert_eq!(fc_sock_pkill_pattern("foo"), "/foo/firecracker\\.sock");
         // DB id: the `.` is escaped so it can't wildcard-match a sibling tenant.
-        assert_eq!(fc_sock_pkill_pattern("foo.db"), "/foo\\.db/firecracker\\.sock");
+        assert_eq!(
+            fc_sock_pkill_pattern("foo.db"),
+            "/foo\\.db/firecracker\\.sock"
+        );
         // The escaped pattern must NOT be a regex that matches a different literal segment.
         // `foo\.db` matches only `foo.db`, never `fooadb`.
         assert!(!fc_sock_pkill_pattern("foo.db").contains("/foo.db/"));
@@ -134,15 +147,16 @@ mod tests {
     #[test]
     fn what_each_role_may_and_gets() {
         for role in VmRole::ALL {
-            let (routed, runs, watched, deployed, size) = match role {
-                VmRole::App => (true, true, true, true, (4, 3072)),
-                VmRole::Db => (false, true, false, true, (1, 1024)),
-                VmRole::Mail => (false, false, false, false, (1, 512)),
+            let (routed, runs, watched, deployed, by_wake, size) = match role {
+                VmRole::App => (true, true, true, true, true, (4, 3072)),
+                VmRole::Db => (false, true, false, true, false, (1, 1024)),
+                VmRole::Mail => (false, false, false, false, false, (1, 512)),
             };
             assert_eq!(proxy_routed(*role), routed, "{role:?}");
             assert_eq!(runs_deployment(*role), runs, "{role:?}");
             assert_eq!(restarted_by_watchdog(*role), watched, "{role:?}");
             assert_eq!(booted_by_deploy(*role), deployed, "{role:?}");
+            assert_eq!(deployed_by_wake(*role), by_wake, "{role:?}");
             let s = vm_size_for(*role);
             assert_eq!((s.vcpu_count, s.mem_size_mib), size, "{role:?}");
         }

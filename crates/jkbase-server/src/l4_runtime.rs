@@ -14,9 +14,11 @@
 //! (control plane) covers the reuse window that the ≤tick teardown lag opens.
 
 use crate::l4_ports::read_l4_port_decls;
+use crate::project_facts::live_tree;
+use crate::routes::route_of;
 use crate::vm_identity;
-use jkbase_common::routing::vm_key;
 use jkbase_control::store::{PortAllocation, Store};
+use jkbase_proxy::RoutingTable;
 use jkbase_proxy::l4_ingress::{L4Ingress, L4PortSpec, ResolveVmIp};
 use jkbase_proxy::l4_plane::L4Plane;
 use std::collections::HashMap;
@@ -288,7 +290,7 @@ struct LivePort {
 /// pump's cross-port coalesced-wait path.
 pub async fn serve(
     store: Store,
-    routing: jkbase_proxy::RoutingTable,
+    routing: RoutingTable,
     plane: Arc<L4Plane>,
     host_id: String,
     data_dir: PathBuf,
@@ -310,16 +312,7 @@ pub async fn serve(
                 .collect();
         (map, at)
     };
-    // The current backend IP for an already-woken project (the pump's `BootWait` path polls this
-    // while a sibling port's boot is in flight). L4 targets the tenant's APP VM, which is in the
-    // routing table once running; `None` until then.
-    let resolve_vm_ip: ResolveVmIp = {
-        let routing = routing.clone();
-        Arc::new(move |project_id: String| {
-            let routing = routing.clone();
-            Box::pin(async move { routing.read().await.get(&vm_key(&project_id)).cloned() })
-        })
-    };
+    let resolve_vm_ip = vm_ip_resolver(routing);
 
     let fw = L4Firewall::new();
     // Best-effort: create + hook the JKL4 chain once. A failure here (iptables absent on a dev box)
@@ -478,6 +471,16 @@ pub async fn serve(
     }
 }
 
+/// The current backend IP for an already-woken project (the pump's `BootWait` path polls this while a
+/// sibling port's boot is in flight). L4 targets the tenant's APP VM, which is in the routing table once
+/// running; `None` until then.
+pub(crate) fn vm_ip_resolver(routing: RoutingTable) -> ResolveVmIp {
+    Arc::new(move |project_id: String| {
+        let routing = routing.clone();
+        Box::pin(async move { route_of(&routing, &project_id).await })
+    })
+}
+
 /// The egress limits in force for `project_id`: an admin override layered over the platform
 /// defaults FIELD BY FIELD. An override that omits a field leaves the default in place rather than
 /// zeroing it — a zero-rate bucket admits nothing, and that failure would present as total packet
@@ -533,7 +536,8 @@ fn resolve_spec(
     // found (e.g. an in-flight redeploy that already removed it — the port is being torn down
     // anyway). The `0` fallback MUST match `L4PortConfig::amp_k()`'s clamp-off default: a stale `1`
     // here would re-arm the retired ratio clamp on any port whose decl momentarily can't be read.
-    let (idle_timeout_secs, amp_k) = read_l4_port_decls(data_dir, &alloc.project_id)
+    let live = live_tree(data_dir, &alloc.project_id);
+    let (idle_timeout_secs, amp_k) = read_l4_port_decls(&live)
         .into_iter()
         .find(|d| d.name == alloc.name)
         .map(|d| (d.idle_timeout_secs, d.amp_k))

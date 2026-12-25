@@ -117,7 +117,7 @@ async fn the_next_hibernation_restores_and_late_cleanup_spares_it() {
     );
 }
 
-/// A hibernate collects what earlier wakes left behind (a dropped wake's consumed directory, a
+/// A hibernate collects what earlier wakes left behind (a cut-short wake's consumed directory, a
 /// legacy in-place pair) and keeps only the snapshot it just published.
 #[tokio::test]
 async fn publishing_collects_leftovers_and_keeps_the_new_snapshot() {

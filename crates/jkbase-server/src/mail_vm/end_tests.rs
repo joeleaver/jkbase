@@ -2,13 +2,16 @@
 //! once it is dead. Its jail's cgroup is one in a directory here, that can't be removed as long as the
 //! test keeps something in it.
 
-use super::end::{Then, begin, end};
-use super::unproven_tests::{Host, host};
+use super::end::{Then, end};
+use super::unproven_tests::{Host, host, vm_of};
 use super::*;
-use crate::ha_lease::self_fence_project;
 use crate::platform::VmLifecycle;
+use crate::self_fence::self_fence_project;
 use crate::teardown::force_stop_and_cleanup;
-use crate::wake_vm::wake_project_inner;
+use crate::vm_lock::VmLocks;
+use crate::vm_retire::take_running;
+use crate::wake::wake_project;
+use jkbase_orch::vm::VmInstance;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -38,6 +41,10 @@ async fn hangs() -> Hangs {
 }
 
 impl Hangs {
+    async fn locks(&self) -> VmLocks {
+        self.h.platform.lock().await.vm_locks.clone()
+    }
+
     /// What hangs hangs no more.
     fn dies(&self) {
         self.h.disk.stuck.store(false, Ordering::SeqCst);
@@ -64,7 +71,13 @@ impl Hangs {
     async fn another_wakes(&self) {
         let mut plat = self.h.platform.lock().await;
         plat.vm_states.insert("blog".into(), VmLifecycle::Running);
+        // Never stopped, and dropping an adopted one doesn't kill it.
+        let run = self.h.dir.path().join("run");
+        let handle = VmInstance::adopt("blog", &run, std::process::id(), 0, None);
+        plat.vms.insert("blog".into(), handle);
         drop(plat);
+        let live = self.h.dir.path().join("hosting/blog/live");
+        std::fs::create_dir_all(live).unwrap();
         let routes = jkbase_proxy::RoutingTable::default();
         let mut table = routes.write().await;
         table.insert(jkbase_common::routing::vm_key("blog"), "192.0.2.99".into());
@@ -73,7 +86,7 @@ impl Hangs {
         let logs = jkbase_control::logstore::LogStore::new(dir.join("logs"));
         let shipper = crate::log_shipper::LogShipper::new(logs, dir.join("cursors"));
         let platform = self.h.platform.clone();
-        let woken = wake_project_inner("blog", platform, routes, Default::default(), shipper).await;
+        let woken = wake_project("blog", platform, routes, Default::default(), shipper).await;
         assert_eq!(woken.unwrap(), "192.0.2.99");
     }
 }
@@ -98,19 +111,27 @@ async fn while_one_hangs_the_others_go_on_and_its_disk_is_held() {
         let ending = tokio::spawn(async move {
             match way {
                 "stop" => drop(stop::stop(&platform, "shop").await),
-                "removal" => drop(end(&platform, ID, Then::Removed).await),
+                "removal" => {
+                    let vm = vm_of(&platform, ID).await;
+                    drop(end(&platform, &vm, None, Then::Removed).await)
+                }
                 "deletion" => drop(teardown(&platform, "shop").await),
-                "forced" => force_stop_and_cleanup(ID, &platform, None).await,
+                "forced" => {
+                    let vm = vm_of(&platform, ID).await;
+                    force_stop_and_cleanup(&vm, &platform, None).await
+                }
                 "hibernate" => {
+                    let vm = vm_of(&platform, ID).await;
                     let mut plat = platform.lock().await;
-                    let n = plat.vm_incarnations.capture(ID);
+                    let handle = take_running(&mut plat, &vm);
                     plat.vm_states.insert(ID.into(), VmLifecycle::Hibernating);
                     drop(plat);
-                    force_stop_and_cleanup(ID, &platform, Some(n)).await;
+                    force_stop_and_cleanup(&vm, &platform, handle).await;
                 }
                 _ => {
                     let token = platform.lock().await.disk_tokens[ID].clone();
-                    let fenced = self_fence_project(&platform, ID, &token);
+                    let routes = Default::default();
+                    let fenced = self_fence_project(&platform, &routes, ID, &token);
                     timeout(SECOND, fenced).await.expect("others wait for it");
                 }
             }
@@ -125,16 +146,18 @@ async fn while_one_hangs_the_others_go_on_and_its_disk_is_held() {
                 .await
                 .unwrap_or_else(|_| panic!("{way}: the lock is held"));
             assert_eq!(s.h.detached(), 0, "{way}");
+            assert!(s.locks().await.try_lock(ID).is_none(), "{way}: not held");
             seen += 1;
             sleep(SECOND).await;
         }
         assert!(seen > 20, "{way}: marked for {seen} s");
         ending.await.unwrap();
         // Not proven dead, or not written out, so nothing is let go and nothing starts.
-        assert_eq!(s.h.held(ID).await, way != "fence", "{way}");
+        assert!(s.h.held(ID).await, "{way}");
         assert_eq!(s.h.detached(), 0, "{way}");
         let launcher = Launcher::of(&*s.h.platform.lock().await);
-        let start = clear_earlier(&s.h.platform, &launcher, ID).await;
+        let vm = vm_of(&s.h.platform, ID).await;
+        let start = clear_earlier(&s.h.platform, &launcher, &vm).await;
         assert!(start.is_err() && s.h.detached() == 0, "{way}");
 
         s.dies();
@@ -142,18 +165,17 @@ async fn while_one_hangs_the_others_go_on_and_its_disk_is_held() {
             // Its next start will do.
             "forced" | "hibernate" => {
                 assert_eq!(s.h.state(ID).await, Some(VmLifecycle::Hibernated), "{way}");
-                clear_earlier(&s.h.platform, &launcher, ID).await.unwrap();
+                clear_earlier(&s.h.platform, &launcher, &vm).await.unwrap();
             }
             _ => {
+                drop(vm);
                 assert_eq!(s.h.state(ID).await, None, "{way}");
                 stop::stop(&s.h.platform, "shop").await.unwrap();
             }
         }
         assert_eq!(s.h.detached(), 1, "{way}");
         assert!(!s.h.held(ID).await, "{way}");
-        if way != "fence" {
-            s.h.holds(ID).await; // the lease was released too
-        }
+        s.h.holds(ID).await; // the lease was released too
     }
 }
 
@@ -162,51 +184,108 @@ async fn while_one_hangs_the_others_go_on_and_its_disk_is_held() {
 async fn an_end_nobody_waits_for_is_finished() {
     for dies in [true, false] {
         let s = hangs().await;
-        let stop = end(&s.h.platform, ID, Then::Down);
-        assert!(timeout(SECOND, stop).await.is_err(), "dropped halfway");
+        // The agent that isn't there gets its time first.
+        let stop = async {
+            let stop = stop::stop(&s.h.platform, "shop");
+            tokio::pin!(stop);
+            while s.h.state(ID).await == Some(VmLifecycle::Running) {
+                assert!(timeout(SECOND / 10, &mut stop).await.is_err());
+            }
+            assert!(timeout(SECOND, stop).await.is_err(), "dropped halfway");
+        };
+        stop.await;
         assert_eq!(s.h.state(ID).await, Some(VmLifecycle::Hibernating));
         if dies {
             s.dies();
         }
         s.h.settled(ID).await;
         assert_eq!(s.h.state(ID).await, None);
+        drop(vm_of(&s.h.platform, ID).await); // to its last step
         assert_eq!(s.h.held(ID).await, !dies);
         assert_eq!(s.h.detached(), u32::from(dies));
     }
 }
 
-/// Another VM is there by the time the old one is dead: its disk and state aren't touched.
+/// No other VM can be there by the time the old one is dead: its boot, a visitor or a second end waits
+/// for the lock, which the end has to its last step.
 #[tokio::test(start_paused = true)]
-async fn an_end_that_comes_late_leaves_the_next_vm_alone() {
+async fn nothing_begins_while_an_end_is_at_work() {
     let s = hangs().await;
-    let ending = begin(
-        &s.h.platform,
-        &mut *s.h.platform.lock().await,
-        ID,
-        Then::Removed,
-    );
-    sleep(SECOND).await;
-    let mut plat = s.h.platform.lock().await;
-    plat.vm_incarnations.commit(ID);
-    plat.vm_states.insert(ID.into(), VmLifecycle::Running);
-    drop(plat);
+    let platform = s.h.platform.clone();
+    let ending = tokio::spawn(async move {
+        let vm = vm_of(&platform, ID).await;
+        end(&platform, &vm, None, Then::Removed).await
+    });
+    while s.seen().await == Some(VmLifecycle::Running) {
+        sleep(SECOND / 100).await;
+    }
+    let locks = s.locks().await;
+    let next = stop::lock(&s.h.platform, "shop");
+    assert!(timeout(SECOND, next).await.is_err());
     s.dies();
-    assert!(ending.await.unwrap().is_err());
-    assert_eq!(s.h.state(ID).await, Some(VmLifecycle::Running));
-    assert!(s.h.held(ID).await);
-    let plat = s.h.platform.lock().await;
-    assert!(plat.store.get_vm_allocation(ID).unwrap().is_some());
+    let _next = vm_of(&s.h.platform, ID).await;
+    assert!(locks.try_lock(ID).is_none());
+    // All of it is done: nothing that comes late can meet the next one's.
+    assert_eq!(s.h.state(ID).await, None);
+    assert!(!s.h.held(ID).await);
+    let _ = ending.await.unwrap();
 }
 
-/// Its caller dropped while an earlier disk is let go: the lease must not be lost with it.
+/// An end that panicked, or a boot, leaves no mark for ever: the next holder of the lock clears it. But
+/// a disk that is held for want of a proof is no such leftover, or its next boot would wait for the
+/// proof twice.
 #[tokio::test(start_paused = true)]
-async fn a_dropped_caller_still_lets_the_old_disk_go() {
+async fn what_a_panic_leaves_is_cleared_and_a_kept_disk_is_none_of_it() {
+    use crate::vm_retire::clear_leftover;
+    let s = hangs().await;
+    let vm = vm_of(&s.h.platform, ID).await;
+    let set = async |state| {
+        s.h.platform.lock().await.vm_states.insert(ID.into(), state);
+    };
+    set(VmLifecycle::Hibernated).await;
+    let begun = Instant::now();
+    clear_leftover(&s.h.platform, &vm).await;
+    assert!(begun.elapsed() < SECOND && s.h.held(ID).await);
+
+    s.dies();
+    for state in [VmLifecycle::Hibernating, VmLifecycle::Waking] {
+        set(state).await;
+        clear_leftover(&s.h.platform, &vm).await;
+        assert_eq!(s.h.state(ID).await, Some(VmLifecycle::Hibernated));
+        assert!(!s.h.held(ID).await);
+        s.h.holds(ID).await;
+    }
+}
+
+/// While somebody else has the VM, a lost lease still stops its writes, and its end is for later.
+#[tokio::test(start_paused = true)]
+async fn a_busy_ones_fence_waits_for_nobody() {
+    use crate::self_fence::Fenced;
+    let s = hangs().await;
+    let token = s.h.platform.lock().await.disk_tokens[ID].clone();
+    let routes = Default::default();
+    let fence = async || self_fence_project(&s.h.platform, &routes, ID, &token).await;
+    let vm = vm_of(&s.h.platform, ID).await;
+    assert_eq!(timeout(SECOND, fence()).await.unwrap(), Fenced::KilledOnly);
+    assert!(s.h.held(ID).await);
+    drop(vm);
+    s.dies();
+    assert_eq!(fence().await, Fenced::Settled);
+    s.h.settled(ID).await;
+    drop(vm_of(&s.h.platform, ID).await);
+    assert!(!s.h.held(ID).await);
+    assert_eq!(fence().await, Fenced::Settled, "and again: nothing to do");
+}
+
+/// A deletion dropped while it lets the disk go: the lease must not be lost with it.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_end_still_lets_the_disk_go() {
     let s = hangs().await;
     s.dies();
+    s.h.platform.lock().await.vm_states.remove(ID);
     s.h.disk.slow.store(5, Ordering::SeqCst);
-    let launcher = Launcher::of(&*s.h.platform.lock().await);
-    let clear = clear_earlier(&s.h.platform, &launcher, ID);
-    assert!(timeout(SECOND, clear).await.is_err(), "dropped halfway");
+    let stop = stop::stop(&s.h.platform, "shop");
+    assert!(timeout(SECOND, stop).await.is_err(), "dropped halfway");
     sleep(10 * SECOND).await;
     assert_eq!(s.h.detached(), 1);
     s.h.holds(ID).await;
@@ -228,5 +307,6 @@ async fn a_start_goes_on_beside_one_that_hangs() {
     timeout(SECOND, s.another_wakes()).await.unwrap();
     s.dies();
     s.h.settled(ID).await;
+    drop(vm_of(&s.h.platform, ID).await);
     assert!(!s.h.held(ID).await);
 }

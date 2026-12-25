@@ -1,17 +1,11 @@
-//! HA lease plane: the single-leader election over the `cluster-leader` lease and the data-disk
-//! write-boundary self-fence that renews every held disk lease and stops this host's VM for any
-//! project whose lease it loses, before a survivor can attach.
+//! HA lease plane: the single-leader election over the `cluster-leader` lease, and when a failed
+//! renewal means that a lease is lost ([`crate::self_fence`] acts on that for the data disks).
 
-use crate::handoff;
-use crate::platform::{PlatformState, VmLifecycle};
-use crate::vm_identity::{VmRole, split_vm_id};
 use anyhow::Result;
 use jkbase_substrate::{FenceToken, Lease, SubstrateError};
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 // HA P2 — cluster leader election parameters.
@@ -143,162 +137,6 @@ pub(crate) async fn leader_election_loop(
     }
 }
 
-/// HA P2 — the data-disk write-boundary self-fence: the split-brain safety core.
-///
-/// Periodically re-asserts (renews) every data-disk lease this host holds. A renewal
-/// failure means the lease was lost — superseded by a survivor the leader reassigned
-/// this project to, or expired under a network partition. The host then **self-fences**:
-/// it kills its Firecracker process (stopping all writes) BEFORE the survivor attaches,
-/// then detaches the disk. Combined with the restore-path fence (the survivor's
-/// `attach_rwo` fails closed while a prior writer is provably alive), this guarantees a
-/// data disk is never written by two hosts at once.
-///
-/// Inert on a single node: the node-local FlockLease renew always succeeds while this
-/// process holds the lock, so the fence never trips. Cross-host correctness rides a
-/// distributed lease (EtcdLease) and is exercised by the split-brain test harness.
-pub(crate) async fn disk_fence_loop(platform: Arc<Mutex<PlatformState>>, lease: Arc<dyn Lease>) {
-    // Per-project time of last SUCCESSFUL renew — the clock the etcd lease TTL also runs
-    // on. A disk self-fences once its last success ages past DISK_FENCE_DEADLINE; a genuine
-    // supersession (Fenced) self-fences immediately.
-    let mut last_success: HashMap<String, Instant> = HashMap::new();
-    loop {
-        tokio::time::sleep(DISK_RENEW_INTERVAL).await;
-        // Snapshot the held tokens, then renew OFF the platform lock — a slow or
-        // unreachable lease backend must never block the whole platform.
-        let held: Vec<(String, FenceToken)> = {
-            let plat = platform.lock().await;
-            plat.disk_tokens
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        };
-        let still_held: HashSet<String> = held.iter().map(|(p, _)| p.clone()).collect();
-        // Seed last-success for freshly-acquired disks (just fenced + attached).
-        for (project, _) in &held {
-            last_success
-                .entry(project.clone())
-                .or_insert_with(Instant::now);
-        }
-        // Renew every held disk CONCURRENTLY, each bounded by RENEW_RPC_TIMEOUT, so one
-        // slow/hung disk never delays another's self-fence (the serialization the review
-        // flagged) — and a blackhole partition becomes a prompt transient error.
-        let mut set = tokio::task::JoinSet::new();
-        for (project, token) in held {
-            let lease = lease.clone();
-            set.spawn(async move {
-                let r = match tokio::time::timeout(
-                    RENEW_RPC_TIMEOUT,
-                    lease.renew(&token, DISK_LEASE_TTL),
-                )
-                .await
-                {
-                    Ok(r) => r,
-                    Err(_) => Err(SubstrateError::Backend("disk lease renew timed out".into())),
-                };
-                (project, token, r)
-            });
-        }
-        while let Some(joined) = set.join_next().await {
-            let (project, token, result) = match joined {
-                Ok(tuple) => tuple,
-                Err(_) => continue, // a renew task panicked; next tick retries
-            };
-            let since = last_success
-                .get(&project)
-                .copied()
-                .unwrap_or_else(Instant::now);
-            match evaluate_renew(&result, since, Instant::now(), DISK_FENCE_DEADLINE) {
-                FenceDecision::Hold => {
-                    last_success.insert(project, Instant::now());
-                }
-                FenceDecision::KeepWaiting => {
-                    if let Err(e) = &result {
-                        warn!(project = %project, scope = %token.scope, error = %e,
-                              "data-disk lease renew failed transiently; retrying within deadline");
-                    }
-                }
-                FenceDecision::FenceNow => {
-                    last_success.remove(&project);
-                    warn!(project = %project, scope = %token.scope,
-                          "data-disk lease lost — self-fencing");
-                    self_fence_project(&platform, &project, &token).await;
-                }
-            }
-        }
-        // Forget tracking for disks we no longer hold (torn down / fenced).
-        last_success.retain(|k, _| still_held.contains(k));
-    }
-}
-
-/// True iff `tokens` still maps `project` to EXACTLY `token`. The self-fence guard: a
-/// concurrent (re)deploy may have rotated the disk token (a fresh, higher-epoch token
-/// renewed independently) while a stale renewal was in flight; fencing then would kill
-/// the live, freshly-attached VM — a self-inflicted outage. Fence only the holder of
-/// the precise token whose renewal was lost.
-pub(crate) fn token_still_held(
-    tokens: &HashMap<String, FenceToken>,
-    project: &str,
-    token: &FenceToken,
-) -> bool {
-    tokens.get(project) == Some(token)
-}
-
-/// Self-fence one project whose data-disk lease was lost: kill its Firecracker (stop
-/// writes) and detach the disk, so a survivor can safely take over. Guarded on token
-/// identity so a redeploy that rotated the token is never killed.
-pub(crate) async fn self_fence_project(
-    platform: &Arc<Mutex<PlatformState>>,
-    project_id: &str,
-    lost_token: &FenceToken,
-) {
-    // Take the VM out under the lock, but ONLY if we still hold exactly the lost token.
-    let (vm, data_disk) = {
-        let mut plat = platform.lock().await;
-        if !token_still_held(&plat.disk_tokens, project_id, lost_token) {
-            // Token rotated (redeploy) or already released (teardown) — not ours to fence.
-            return;
-        }
-        // Don't fence a project mid-transition: an in-flight hibernate owns the VM handle
-        // (so we can neither kill it nor safely detach the loop device its FC still maps),
-        // and wake re-fences on its own. We cannot act here; during the transition a
-        // survivor is instead held off by the attach-time storage fence (LocalLoop liveness
-        // / Ceph blocklist on `attach_rwo`) until the op releases the token, after which the
-        // next tick self-fences if still lost. (A genuine loss is NOT dropped — FenceNow
-        // recurs every tick and bypasses the deadline.) NB the guest may still be writing
-        // in hibernate's brief pre-pause window, or once an idle VM's sleep is called off, so this is defense-in-depth deferral, not
-        // a "no writes" guarantee — the storage-layer fence is the actual backstop.
-        if matches!(
-            plat.vm_states.get(project_id),
-            Some(VmLifecycle::Hibernating) | Some(VmLifecycle::Waking)
-        ) {
-            return;
-        }
-        tracing::error!(project = %project_id, scope = %lost_token.scope, epoch = lost_token.epoch,
-               "DATA-DISK LEASE LOST — self-fencing: killing Firecracker before any survivor attaches");
-        // Drop our claim first so no other path still treats us as the holder. Remove the
-        // re-adoption record too: the FC is about to be killed, so a future start must NOT
-        // re-adopt it (it'll cold-boot once the lease situation clears).
-        plat.disk_tokens.remove(project_id);
-        match split_vm_id(project_id).1 {
-            VmRole::App | VmRole::Db => {}
-            VmRole::Mail => return crate::mail_vm::self_fence(platform, &mut plat, project_id),
-        }
-        handoff::remove(&plat.data_dir.join("run"), project_id);
-        plat.vm_states.remove(project_id);
-        plat.vm_incarnations.retire(project_id);
-        plat.vm_rootfs_hashes.remove(project_id);
-        (plat.vms.remove(project_id), plat.data_disk.clone())
-    };
-    // Kill the FC HARD — the safety action — before anything slow.
-    if let Some(mut vm) = vm
-        && let Err(e) = vm.stop().await
-    {
-        tracing::error!(project = %project_id, error = %e, "self-fence: failed to kill Firecracker");
-    }
-    // Best-effort detach so the survivor's attach is unblocked (the lease is already lost).
-    let _ = data_disk.detach(project_id).await;
-}
-
 /// Data-disk lease TTL — the failover horizon. With the node-local FlockLease it is moot
 /// (the lock is held for the life of the process); with a distributed lease (HA) it is
 /// the etcd grant TTL: a crashed/partitioned holder's key expires this long after its
@@ -327,7 +165,7 @@ pub(crate) const DISK_FENCE_DEADLINE: Duration = Duration::from_secs(15);
 pub(crate) const RENEW_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// HA P2 — the split-brain GATE. Deterministic tests of the COORDINATION layer of the
-/// data-disk fence the self-fence (`disk_fence_loop`/`self_fence_project`) and the
+/// data-disk fence the self-fence ([`crate::self_fence`]) and the
 /// restore-path fence rely on: that the lease + epoch + renew-or-die logic admit at most
 /// one writer per disk scope. **GATE: the coordination layer must be green before any
 /// failover automation (P3+) is wired** — the cluster BLOCK-DEVICE exclusivity gate (a
@@ -574,39 +412,5 @@ mod tests {
             evaluate_renew(&transient, t0, t0 + Duration::from_secs(12), deadline),
             FenceDecision::FenceNow
         );
-    }
-
-    #[test]
-    fn self_fence_guard_only_fences_the_exact_lost_token() {
-        // The split-brain safety guard (HA P2): fence ONLY the holder of the precise
-        // token whose renewal was lost, so a redeploy that rotated the token (a live,
-        // freshly-attached VM) is never killed.
-        let tok = |scope: &str, epoch: u64| FenceToken {
-            scope: scope.into(),
-            epoch,
-            holder: "host-a".into(),
-            source_id: "src".into(),
-        };
-        let mut tokens: HashMap<String, FenceToken> = HashMap::new();
-        tokens.insert("p".to_string(), tok("p", 1));
-
-        // Exact token still held → fence it.
-        assert!(token_still_held(&tokens, "p", &tok("p", 1)));
-        // Rotated by a redeploy (higher epoch) → do NOT fence (would kill the live VM).
-        assert!(!token_still_held(&tokens, "p", &tok("p", 2)));
-        // Same epoch but different holder/source → not the same token → do not fence.
-        assert!(!token_still_held(
-            &tokens,
-            "p",
-            &FenceToken {
-                scope: "p".into(),
-                epoch: 1,
-                holder: "host-b".into(),
-                source_id: "src".into()
-            }
-        ));
-        // Already torn down → nothing to fence.
-        tokens.remove("p");
-        assert!(!token_still_held(&tokens, "p", &tok("p", 1)));
     }
 }

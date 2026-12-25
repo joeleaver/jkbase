@@ -1,6 +1,7 @@
 //! Bringing a plane's mail VM up from cold: its first boot, a retry, one for a larger disk or for
 //! other facts. What differs from any wake is prepared here, the VM being down (whose the places
-//! are, slot, image, room); then the ordinary wake starts it, in its jail and behind its fence.
+//! are, slot, image, room); then the ordinary wake starts it, in its jail and behind its fence. The VM's
+//! lock is held from the stop to the wake's end: a deletion in between would remove what is prepared.
 
 use super::{
     HEALTH_NAME, keeper::Keeper, may_run, may_snapshot, places, room::Reserved, stop, watch,
@@ -8,7 +9,8 @@ use super::{
 use crate::layer_plan;
 use crate::platform::PlatformState;
 use crate::vm_identity::{VmRole, vm_id};
-use crate::wake::wake_project;
+use crate::vm_lock::VmGuard;
+use crate::vm_ops::wake_locked;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use jkbase_common::mailbox::MailboxFacts;
 use jkbase_common::vm_paths;
@@ -49,8 +51,9 @@ impl Platform {
 pub(super) async fn boot(k: &Keeper, plane: &MailboxPlane) -> Result<()> {
     let project = &plane.project_id;
     k.sessions.cut_vm(&vm_id(project, VmRole::Mail));
-    stop::stop(&k.platform, project).await?;
-    let up = start(k, plane).await;
+    let vm = stop::lock(&k.platform, project).await?;
+    stop::stop_locked(&k.platform, &vm).await?;
+    let up = start(k, plane, vm).await;
     let Err(why) = up else { return Ok(()) };
     match stop::stop(&k.platform, project).await {
         Ok(()) => Err(why),
@@ -58,18 +61,17 @@ pub(super) async fn boot(k: &Keeper, plane: &MailboxPlane) -> Result<()> {
     }
 }
 
-async fn start(k: &Keeper, plane: &MailboxPlane) -> Result<()> {
-    let id = vm_id(&plane.project_id, VmRole::Mail);
-    let _room = prepare(k, plane, &id).await?;
-    let ip = wake_project(
-        &id,
-        k.platform.clone(),
-        k.routing.clone(),
-        k.domains.clone(),
-        k.shipper.clone(),
-    )
-    .await
-    .map_err(|e| anyhow!("the VM didn't start: {e:?}"))?;
+/// The lock goes with the wake: a deletion needn't wait for the server's answer.
+async fn start(k: &Keeper, plane: &MailboxPlane, vm: VmGuard) -> Result<()> {
+    // Before the plane is looked at again: the project's incarnation that has it.
+    let generation = {
+        let plat = k.platform.lock().await;
+        plat.store.project_generation(&plane.project_id)?
+    };
+    let _room = prepare(k, plane, vm.id()).await?;
+    let ip = wake_locked(k.planes(), vm, generation)
+        .await
+        .map_err(|e| anyhow!("the VM didn't start: {e:?}"))?;
     server_answers(&k.platform, &plane.project_id, &ip).await
 }
 

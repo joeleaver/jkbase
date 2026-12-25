@@ -2,7 +2,7 @@ use super::*;
 use std::os::unix::fs::MetadataExt;
 
 /// A layer store whose `platform.json` names a base and, if given, a mail layer.
-fn store(dir: &Path, base: &[u8], mail: Option<&[u8]>, verity: bool) {
+pub(crate) fn store(dir: &Path, base: &[u8], mail: Option<&[u8]>, verity: bool) {
     std::fs::create_dir_all(dir).unwrap();
     let layer = |bytes: &[u8]| {
         let raw = dir.join("raw");

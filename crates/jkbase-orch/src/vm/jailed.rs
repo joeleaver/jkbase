@@ -16,7 +16,8 @@
 //! - **P0-JAIL-4** Death is the *cgroup's*: no process left in the leaf, not just the one we knew.
 //!   A jailed VMM's command line has no host path, so nothing that searches for one finds it.
 
-use super::{FcHandle, VmConfig, VmInstance, proc_alive_at};
+use super::{FcHandle, VmConfig, VmInstance};
+use crate::fc_process::proc_alive_at;
 use crate::firecracker::FirecrackerClient;
 use crate::jailer::{JailerConfig, JailerLayout, chown_to, sanitize_id, stage_ro};
 use anyhow::{Context, Result, bail, ensure};

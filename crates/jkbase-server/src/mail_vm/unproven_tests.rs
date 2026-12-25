@@ -3,12 +3,12 @@
 
 use super::*;
 use crate::data_disk::fence_data_disk;
-use crate::ha_lease::self_fence_project;
 use crate::platform::VmLifecycle;
+use crate::self_fence::self_fence_project;
 use crate::teardown::force_stop_and_cleanup;
 use crate::vm_launch::frees_disk;
 use crate::vm_runtime::reap_firecracker;
-use crate::wake_vm::wake_project_inner;
+use crate::wake::wake_project;
 use jkbase_orch::vm::VmInstance;
 use jkbase_substrate::{
     Backend, BlockDevice, Caps, DataDiskProvider, Ensured, FenceToken, SubstrateError,
@@ -101,6 +101,18 @@ pub(super) struct Host {
     pub(super) platform: Arc<Mutex<PlatformState>>,
 }
 
+/// The lock of the VM `id`. By the real clock: a paused one runs ahead of the commands an end runs.
+pub(super) async fn vm_of(platform: &Mutex<PlatformState>, id: &str) -> VmGuard {
+    let begun = std::time::Instant::now();
+    let wait = std::time::Duration::from_millis(5);
+    loop {
+        if let Some(vm) = crate::vm_lock::lock_vm(platform, id, wait).await {
+            return vm;
+        }
+        assert!(begun.elapsed().as_secs() < 45, "{id} is busy for ever");
+    }
+}
+
 pub(super) fn host() -> Host {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("s.redb")).unwrap();
@@ -150,13 +162,15 @@ impl Host {
 async fn a_forced_stop_keeps_the_disk() {
     let h = host();
     h.holds(UNPROVEN).await;
-    force_stop_and_cleanup(UNPROVEN, &h.platform, None).await;
+    let vm = vm_of(&h.platform, UNPROVEN).await;
+    force_stop_and_cleanup(&vm, &h.platform, None).await;
     assert!(h.held(UNPROVEN).await);
     assert_eq!(h.detached(), 0);
 
     for id in [GONE, APP] {
         h.holds(id).await;
-        force_stop_and_cleanup(id, &h.platform, None).await;
+        let vm = vm_of(&h.platform, id).await;
+        force_stop_and_cleanup(&vm, &h.platform, None).await;
         assert!(!h.held(id).await, "{id}");
     }
     assert_eq!(h.detached(), 2);
@@ -213,7 +227,8 @@ async fn an_aborted_wake_keeps_a_disk_that_isnt_written_out() {
 
         h.disk.stuck.store(false, Ordering::SeqCst);
         let launcher = Launcher::of(&*h.platform.lock().await);
-        clear_earlier(&h.platform, &launcher, GONE).await.unwrap();
+        let lock = vm_of(&h.platform, GONE).await;
+        clear_earlier(&h.platform, &launcher, &lock).await.unwrap();
         assert!(!h.held(GONE).await);
         h.holds(GONE).await; // its lease was released too
     }
@@ -224,8 +239,9 @@ async fn a_lost_lease_doesnt_detach_the_disk() {
     let h = host();
     for (id, detached) in [(UNPROVEN, 0), (GONE, 1), (APP, 2)] {
         let token = h.holds(id).await;
-        self_fence_project(&h.platform, id, &token).await;
+        self_fence_project(&h.platform, &Default::default(), id, &token).await;
         h.settled(id).await;
+        drop(vm_of(&h.platform, id).await); // to its last step
         assert_eq!(h.detached(), detached, "{id}");
     }
 }
@@ -235,22 +251,20 @@ async fn the_next_start_lets_go_of_a_kept_disk_only_after_the_jail_is_clear() {
     let h = host();
     let launcher = Launcher::of(&*h.platform.lock().await);
     h.holds(UNPROVEN).await;
-    assert!(
-        clear_earlier(&h.platform, &launcher, UNPROVEN)
-            .await
-            .is_err()
-    );
+    let vm = vm_of(&h.platform, UNPROVEN).await;
+    assert!(clear_earlier(&h.platform, &launcher, &vm).await.is_err());
     assert!(h.held(UNPROVEN).await);
     assert_eq!(h.detached(), 0);
 
     h.holds(GONE).await;
-    clear_earlier(&h.platform, &launcher, GONE).await.unwrap();
+    let vm = vm_of(&h.platform, GONE).await;
+    clear_earlier(&h.platform, &launcher, &vm).await.unwrap();
     assert!(!h.held(GONE).await);
     assert_eq!(h.detached(), 1);
     h.holds(GONE).await; // its lease was released too
     // One a lost lease left attached.
     h.platform.lock().await.disk_tokens.clear();
-    clear_earlier(&h.platform, &launcher, GONE).await.unwrap();
+    clear_earlier(&h.platform, &launcher, &vm).await.unwrap();
     assert_eq!(h.detached(), 2);
 }
 
@@ -277,16 +291,23 @@ async fn one_that_may_still_run_is_cut_off() {
             let project = split_vm_id(id).0;
             match way {
                 "stop" => drop(stop::stop(&h.platform, project).await),
-                "removal" => drop(end::end(&h.platform, id, end::Then::Removed).await),
-                "forced stop" => force_stop_and_cleanup(id, &h.platform, None).await,
+                "removal" => {
+                    let vm = vm_of(&h.platform, id).await;
+                    drop(end::end(&h.platform, &vm, None, end::Then::Removed).await)
+                }
+                "forced stop" => {
+                    let vm = vm_of(&h.platform, id).await;
+                    force_stop_and_cleanup(&vm, &h.platform, None).await
+                }
                 "lost lease" => {
                     let token = h.holds(id).await;
-                    self_fence_project(&h.platform, id, &token).await;
+                    self_fence_project(&h.platform, &Default::default(), id, &token).await;
                     h.settled(id).await;
                 }
                 "next start" => {
                     let launcher = Launcher::of(&*h.platform.lock().await);
-                    drop(clear_earlier(&h.platform, &launcher, id).await);
+                    let vm = vm_of(&h.platform, id).await;
+                    drop(clear_earlier(&h.platform, &launcher, &vm).await);
                 }
                 _ => {}
             }
@@ -332,14 +353,14 @@ async fn no_wake_starts_one() {
     let h = host();
     let logs = jkbase_control::logstore::LogStore::new(h.dir.path().join("logs"));
     let shipper = crate::log_shipper::LogShipper::new(logs, h.dir.path().join("cursors"));
-    let woken = wake_project_inner(
+    let woken = wake_project(
         GONE,
         h.platform.clone(),
         Default::default(),
         Default::default(),
         shipper,
     );
-    let e = woken.await.unwrap_err().to_string();
+    let e = format!("{:?}", woken.await.unwrap_err());
     assert!(e.contains("may not run"), "{e}");
     let plat = h.platform.lock().await;
     assert!(plat.store.get_vm_allocation(GONE).unwrap().is_none());

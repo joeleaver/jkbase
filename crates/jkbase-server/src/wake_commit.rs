@@ -57,12 +57,11 @@ pub(crate) fn persist_active(
 /// data disk — leaves no snapshot a later wake could resume onto it. That holds equally for the
 /// exits that never reach this function (a panic).
 ///
-/// **`Waking` is left as it is**, for the driver's [`WakingGuard`] to end once this returns, throttled
-/// like any failed wake (so traffic at a deleted project can't drive serial boots). However long the
-/// stop takes, no other wake begins before it is over: it would use the same TAP and disk. For a mail
-/// VM whose end can't be proven, "over" is that its disk is held for the next start's reap.
-///
-/// [`WakingGuard`]: crate::wake::WakingGuard
+/// **`Waking` is left as it is**, for the wake to end ([`crate::wake_vm::no_longer_waking`]) once this
+/// returns, throttled like any failed one (so traffic at a deleted project can't drive serial boots).
+/// However long the stop takes, the wake keeps the VM's lock, so that no other begins before it is over:
+/// it would use the same TAP and disk. For a mail VM whose end can't be proven, "over" is that its disk
+/// is held for the next start's reap.
 pub(crate) async fn abort_wake(
     plat: tokio::sync::MutexGuard<'_, PlatformState>,
     project_id: &str,
@@ -98,9 +97,8 @@ mod tests {
     use crate::platform::VmLifecycle;
     use crate::rootfs_cas;
     use crate::snapshot_single_use::{snapshots_root, take_restore_plan};
-    use crate::wake::WakingGuard;
+    use crate::wake_vm::no_longer_waking;
     use jkbase_control::store::{Project, SnapshotMeta, is_project_write_conflict};
-    use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::Mutex;
 
@@ -120,9 +118,9 @@ mod tests {
 
     /// A wake that RESTORED the guest and then failed to commit (the Active write or
     /// `set_writer_pid` failed, or the project was deleted) is thrown away by `abort_wake`: the
-    /// VM is stopped, the wake's state cleared and throttled, but not before: a wake beside a stop
-    /// that takes long would use the same TAP and disk. The restored guest may have written its
-    /// data disk, and no snapshot survives to resume onto it — the wake consumed it.
+    /// VM is stopped, and only then is the wake's state cleared. (That the VM's lock is held till
+    /// then, and the wake throttled: `wake_tests`.) The restored guest may have written its data
+    /// disk, and no snapshot survives to resume onto it — the wake consumed it.
     #[tokio::test]
     async fn abort_after_restore_stops_the_vm_and_leaves_no_snapshot() {
         let root = tempfile::tempdir().unwrap();
@@ -169,21 +167,20 @@ mod tests {
         let runtime_dir = data.join("run");
         let vm = VmInstance::adopt("p", &runtime_dir, pid, starttime, None);
 
-        let platform = Arc::new(Mutex::new(PlatformState::for_test(data, store)));
+        let platform = Mutex::new(PlatformState::for_test(data, store));
         let mut plat = platform.lock().await;
         plat.vm_states.insert("p".into(), VmLifecycle::Waking);
-        let guard = WakingGuard::new(platform.clone(), "p".into());
         let abort = abort_wake(plat, "p", vm, None, &runtime_dir);
         tokio::pin!(abort);
         let slow = tokio::time::timeout(Duration::from_millis(300), &mut abort);
         assert!(slow.await.is_err(), "the VM isn't dead yet");
         let waking = |plat: &PlatformState| plat.vm_states.get("p") == Some(&VmLifecycle::Waking);
-        assert!(waking(&*platform.lock().await), "another wake could begin");
+        assert!(waking(&*platform.lock().await), "it isn't over");
 
         let reaper = std::thread::spawn(move || child.wait());
         abort.await;
-        assert!(waking(&*platform.lock().await), "the driver ends it");
-        guard.failed().await;
+        assert!(waking(&*platform.lock().await), "the wake ends it");
+        no_longer_waking(&mut *platform.lock().await, "p");
         reaper.join().unwrap().unwrap();
         assert!(!proc_alive_at(pid, starttime), "the VM must be stopped");
         let plat = platform.lock().await;
@@ -195,10 +192,6 @@ mod tests {
             "the next wake must cold-boot"
         );
         assert!(!plat.vm_states.contains_key("p"));
-        assert!(
-            plat.wake_failures.contains_key("p"),
-            "an aborted wake is throttled"
-        );
     }
 
     /// The commit CAS is on the generation captured when the wake STARTED: a delete +

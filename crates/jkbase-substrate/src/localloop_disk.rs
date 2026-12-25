@@ -215,10 +215,12 @@ impl DataDiskProvider for LocalLoop {
             // Idempotent: an existing disk keeps its data; never reformat, never shrink.
             // Grow = extend the (sparse) backing file only — the host never parses the guest
             // fs; the agent grows ext4 online to the new device size at its next mount.
-            let f = tokio::fs::OpenOptions::new().write(true).open(&img).await?;
-            if f.metadata().await?.len() >= size_bytes {
+            // The size first: a disk that doesn't grow is never opened for writing, which a copy
+            // of it takes as a sign that somebody else may have written.
+            if tokio::fs::metadata(&img).await?.len() >= size_bytes {
                 return Ok(Ensured::Unchanged);
             }
+            let f = tokio::fs::OpenOptions::new().write(true).open(&img).await?;
             f.set_len(size_bytes).await?;
             f.sync_all().await?;
             return Ok(Ensured::Grown);

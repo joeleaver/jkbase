@@ -108,6 +108,16 @@ pub fn put_raw_mail_rows(store: &Store, domain: &str, dom_id: &str, bytes: &[u8]
     txn.commit().unwrap();
 }
 
+/// Store `bytes` as the raw allocation of the VM `vm_id`, for tests of one that can't be read.
+pub fn put_raw_vm_allocation(store: &Store, vm_id: &str, bytes: &[u8]) {
+    let txn = store.db.begin_write().unwrap();
+    txn.open_table(VM_ALLOCATIONS)
+        .unwrap()
+        .insert(vm_id, bytes)
+        .unwrap();
+    txn.commit().unwrap();
+}
+
 /// Put `item` in the retire-note queue whatever the catalogue says of it: a damaged entry, for
 /// tests that one can't hold up the rest.
 pub fn queue_retire_note_raw(store: &Store, item: &jkbase_backup::ItemId) {

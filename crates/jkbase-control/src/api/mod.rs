@@ -367,6 +367,8 @@ async fn finish_without_client(req: Request, next: Next) -> Response {
 #[cfg(test)]
 mod delete_race_tests;
 #[cfg(test)]
+mod domain_routing_tests;
+#[cfg(test)]
 mod hang_up_tests;
 #[cfg(test)]
 mod push_queue_tests;

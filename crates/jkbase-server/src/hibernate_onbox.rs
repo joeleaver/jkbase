@@ -1,12 +1,13 @@
 //! On-box: a real VM's sleep against a redeploy of it.
 
+use crate::data_disk::release_data_disk;
 use crate::db_vm::boot_db_vm;
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::Incarnations;
 use crate::rootfs_cas;
 use crate::tap::teardown_tap;
 use crate::vm_runtime::reap_firecracker;
-use crate::wake_vm::wake_project_inner;
+use crate::wake::wake_project;
 use jkbase_common::config::PlatformEgress;
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::{ProjectState, Store};
@@ -18,10 +19,10 @@ use std::sync::atomic::AtomicBool;
 use super::*;
 use crate::tap::run_cmd;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// On-box, real Firecracker: a dedicated-DB redeploy (`boot_db_vm`) lands while the DB VM is
-/// mid-`hibernate_project` (lock dropped, paused FC still mapping the disk). Whatever order the
-/// two settle in, the result must be ONE coherent incarnation: the new DB VM `Running`, its VM
+/// mid-`hibernate_project` (paused FC still mapping the disk), and waits for its lock. The result must be ONE coherent incarnation: the new DB VM `Running`, its VM
 /// handle + disk token present, that token still the live lease holder, the disk attached
 /// exactly once, exactly one FC for the id, its agent serving, and no snapshot meta that a
 /// later wake could restore over it. Pre-fix this broke: the supersede released the paused
@@ -129,7 +130,9 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
         vms: HashMap::new(),
         vm_states: HashMap::new(),
         vm_incarnations: Incarnations::default(),
-        db_boots: HashMap::new(),
+        vm_locks: Default::default(),
+        fc_stopping: HashMap::new(),
+        closing: false,
         sleeps: Default::default(),
         deploying: Default::default(),
         vm_rootfs_hashes: HashMap::new(),
@@ -176,9 +179,11 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
         String::from_utf8_lossy(&out.stdout).lines().count()
     };
 
+    let locks = platform.lock().await.vm_locks.clone();
+
     // Run the body, then ALWAYS clean up (FCs, loops, TAP, bridge) before reporting.
     let outcome: std::result::Result<(), String> = async {
-        boot_db_vm(pid, &platform, Some(&reach))
+        boot_db_vm(pid, &live, &platform, Some(&reach))
             .await
             .map_err(|e| format!("initial boot_db_vm: {e:#}"))?;
         for round in 1..=rounds {
@@ -188,7 +193,7 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
                     (platform.clone(), routing.clone(), shipper.clone());
                 let db_id = db_id.clone();
                 async move {
-                    hibernate_project(&db_id, platform, routing, shipper, Why::MustStop).await
+                    hibernate_if_free(&db_id, &platform, &routing, &shipper, Why::MustStop).await
                 }
             });
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -202,7 +207,7 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            let redeploy = boot_db_vm(pid, &platform, Some(&reach)).await;
+            let redeploy = boot_db_vm(pid, &live, &platform, Some(&reach)).await;
             let hib = hib.await.unwrap();
             eprintln!("[dbrace] round {round}: redeploy={redeploy:?} hibernate={hib:?}");
             redeploy.map_err(|e| format!("round {round}: redeploy failed: {e:#}"))?;
@@ -262,10 +267,12 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
         .map_err(|e| format!("readying it for its sleep: {e:#}"))?;
         let sleep_idle = || {
             let (platform, routing, shipper) = (platform.clone(), routing.clone(), shipper.clone());
-            let db_id = db_id.clone();
+            let vm = locks.try_lock(&db_id);
             tokio::spawn(async move {
+                let vm = vm.ok_or("its lock is taken")?;
                 let why = Why::Idle { held: &|_| false };
-                hibernate_project(&db_id, platform, routing, shipper, why).await
+                hibernate_project(&vm, &platform, &routing, &shipper, why).await;
+                Ok::<(), &str>(())
             })
         };
         let snapshots = data_dir.join("snapshots").join(&db_id);
@@ -288,11 +295,11 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
         }
 
         // Then the DB VM must still hibernate + WAKE normally (the reach plane's path): a
-        // settled hibernate leaves a snapshot, and `wake_project_inner` on the `.db` id brings
+        // settled hibernate leaves a snapshot, and `wake_project` on the `.db` id brings
         // it back Running — on main this aborted every DB-VM wake as "deleted".
-        hibernate_project(&db_id, platform.clone(), routing.clone(), shipper.clone(), Why::MustStop)
-            .await
-            .map_err(|e| format!("final hibernate: {e:#}"))?;
+        if !hibernate_if_free(&db_id, &platform, &routing, &shipper, Why::MustStop).await {
+            return Err("final hibernate: busy".into());
+        }
         {
             let plat = platform.lock().await;
             let st = plat.vm_states.get(&db_id).copied();
@@ -303,7 +310,7 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
             }
         }
         for wake in 1..=2 {
-            let ip = wake_project_inner(
+            let ip = wake_project(
                 &db_id,
                 platform.clone(),
                 routing.clone(),
@@ -311,7 +318,7 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
                 shipper.clone(),
             )
             .await
-            .map_err(|e| format!("DB VM wake {wake}: {e:#}"))?;
+            .map_err(|e| format!("DB VM wake {wake}: {e:?}"))?;
             let plat = platform.lock().await;
             let state = plat.vm_states.get(&db_id).copied();
             let has_vm = plat.vms.contains_key(&db_id);
@@ -343,15 +350,7 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
                 return Err(format!("wake {wake}: incoherent DB VM"));
             }
             if wake == 1 {
-                hibernate_project(
-                    &db_id,
-                    platform.clone(),
-                    routing.clone(),
-                    shipper.clone(),
-                    Why::MustStop
-                )
-                .await
-                .map_err(|e| format!("re-hibernate: {e:#}"))?;
+                hibernate_if_free(&db_id, &platform, &routing, &shipper, Why::MustStop).await;
             }
         }
 
@@ -369,7 +368,7 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
         let wake = || async {
             let (p, r, d, s) =
                 (platform.clone(), routing.clone(), domain_map.clone(), shipper.clone());
-            wake_project_inner(&db_id, p, r, d, s).await
+            wake_project(&db_id, p, r, d, s).await
         };
 
         // A vCPU that misses Firecracker's 30 s for a pause: the VM goes on all the same, but isn't
@@ -405,7 +404,7 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
         {
             return Err("a VM out of step must sleep without a snapshot".into());
         }
-        wake().await.map_err(|e| format!("wake after a stop: {e:#}"))?;
+        wake().await.map_err(|e| format!("wake after a stop: {e:?}"))?;
 
         // A Firecracker that doesn't answer while somebody waits: the VM is ended after the grace,
         // its disk let go, and they boot it afresh.
@@ -417,7 +416,7 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
         // SAFETY: a signal to our own Firecracker, which `platform` holds unreaped.
         unsafe { libc::kill(fc, libc::SIGSTOP) };
         let began = std::time::Instant::now();
-        let ip = wake().await.map_err(|e| format!("visitor at a hung Firecracker: {e:#}"))?;
+        let ip = wake().await.map_err(|e| format!("visitor at a hung Firecracker: {e:?}"))?;
         let took = began.elapsed();
         hib.await.unwrap().map_err(|e| format!("hung: {e:#}"))?;
         let seen = look().await;
@@ -484,7 +483,7 @@ fn with_memory(snapshots: &std::path::Path) -> Vec<PathBuf> {
 async fn copy_begun(
     snapshots: &std::path::Path,
     earlier: &[PathBuf],
-    sleep: &tokio::task::JoinHandle<Result<()>>,
+    sleep: &tokio::task::JoinHandle<std::result::Result<(), &str>>,
 ) -> std::result::Result<(), String> {
     let began = std::time::Instant::now();
     while with_memory(snapshots).iter().all(|d| earlier.contains(d)) {

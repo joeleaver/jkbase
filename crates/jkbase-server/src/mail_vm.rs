@@ -29,13 +29,13 @@ use crate::platform::PlatformState;
 use crate::tap::teardown_tap;
 use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_launch::Launcher;
+use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, anyhow, ensure};
 use jkbase_common::needs::{MAILBOXES, SERVER_CAPABILITIES};
 use jkbase_common::vm_paths;
 use jkbase_control::store::Store;
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::error;
 
@@ -158,17 +158,13 @@ pub(crate) async fn prove_over(
 /// Before a mail VM gets its TAP and disk: nothing of an earlier one runs, and a disk kept because
 /// that wasn't sure is let go.
 pub(crate) async fn clear_earlier(
-    platform: &Arc<Mutex<PlatformState>>,
+    platform: &Mutex<PlatformState>,
     launcher: &Launcher,
-    id: &str,
+    vm: &VmGuard,
 ) -> Result<()> {
-    let over = prove_over(platform, launcher, id).await;
-    over.map_err(|e| anyhow!("an earlier {id} {e}"))?;
-    let mut plat = platform.clone().lock_owned().await;
-    let id = id.to_string();
-    // Its own task: a caller dropped in the middle would take the token along, and the lease with it.
-    // (No wake is dropped with its client: its driver is a task too.)
-    tokio::spawn(async move { end::free_disk(&mut plat, &id).await }).await?
+    let over = prove_over(platform, launcher, vm.id()).await;
+    over.map_err(|e| anyhow!("an earlier {} {e}", vm.id()))?;
+    end::free_disk(platform, vm).await
 }
 
 /// Whether the idle loop must leave this VM alone, beyond what [`crate::keep_warm::held_awake`]

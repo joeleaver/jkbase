@@ -64,8 +64,8 @@ pub(crate) fn new_snapshot_dir(root: &Path) -> PathBuf {
 
 /// Persist a freshly written snapshot's record, then remove everything else under `root`: the
 /// leftovers of a wake cut short before removing its consumed files, a superseded
-/// hibernate's inert directory, legacy in-place files. Run under the platform lock (the caller
-/// holds it for `store`), so no other hibernate of this VM can be publishing concurrently.
+/// hibernate's inert directory, legacy in-place files. Run under the VM's lock, so no
+/// other hibernate of this VM can be publishing concurrently.
 ///
 /// If the record can't be saved the snapshot is unusable: the record is removed (fail open — the
 /// next wake cold-boots) and its directory is collected with the rest. Returns whether it saved.

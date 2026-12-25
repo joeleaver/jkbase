@@ -10,7 +10,6 @@
 
 use super::*;
 use crate::platform::{PlatformState, VmLifecycle};
-use crate::wake::WakingGuard;
 use crate::wake_commit::abort_wake;
 use jkbase_orch::vm::{VmConfig, VmInstance};
 use jkbase_substrate::{FlockLease, LocalLoop};
@@ -252,18 +251,16 @@ async fn an_aborted_wake_onbox() {
 
         let mut plat = platform.lock().await;
         plat.vm_states.insert(id.into(), VmLifecycle::Waking);
-        let waking = WakingGuard::new(platform.clone(), id.into());
         let t = Instant::now();
         abort_wake(plat, id, vm, Some(guard), &run).await;
         eprintln!("[abort] {id}: over after {:?}", t.elapsed());
         assert_eq!(crate::adoption::proc_starttime(pid), None, "{id} runs");
         let state = platform.lock().await.vm_states.get(id).copied();
         assert_eq!(state, Some(VmLifecycle::Waking), "{id}: ended too early");
-        waking.failed().await;
+        crate::wake_vm::no_longer_waking(&mut *platform.lock().await, id);
         {
             let plat = platform.lock().await;
             assert!(!plat.vm_states.contains_key(id) && !plat.disk_tokens.contains_key(id));
-            assert!(plat.wake_failures.contains_key(id), "{id}: not throttled");
         }
 
         // At once: neither lease nor loop is left.

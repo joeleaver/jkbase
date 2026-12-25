@@ -138,15 +138,13 @@ async fn server() {
                 })
             }
             "hibernate" => {
-                let (routing, logs) = (keeper.routing.clone(), keeper.shipper.clone());
-                let r = crate::hibernate::hibernate_project(
-                    ID,
-                    plat.clone(),
-                    routing,
-                    logs,
-                    crate::hibernate::Why::MustStop,
-                );
-                json!(r.await.map_err(|e| format!("{e:#}")).err())
+                let (routing, logs) = (&keeper.routing, &keeper.shipper);
+                let vm = super::unproven_tests::vm_of(&plat, ID).await;
+                let why = crate::hibernate::Why::MustStop;
+                crate::hibernate::hibernate_project(&vm, &plat, routing, logs, why).await;
+                let state = plat.lock().await.vm_states.get(ID).copied();
+                let asleep = state == Some(crate::platform::VmLifecycle::Hibernated);
+                json!((!asleep).then(|| format!("{state:?}")))
             }
             "wake" => {
                 let (routing, domains) = (keeper.routing.clone(), keeper.domains.clone());

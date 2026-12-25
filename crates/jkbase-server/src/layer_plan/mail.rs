@@ -179,4 +179,4 @@ pub(crate) fn write_mail_image(store_dir: &Path, facts: &MailboxFacts, image: &P
 
 #[cfg(test)]
 #[path = "mail_tests.rs"]
-mod tests;
+pub(super) mod tests;

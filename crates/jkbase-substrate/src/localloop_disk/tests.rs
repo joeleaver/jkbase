@@ -345,3 +345,21 @@ async fn attach_waits_for_the_last_user() {
     p.destroy("d").await.unwrap();
     let _ = std::fs::remove_dir_all(&p.dir);
 }
+
+/// Opening the image for writing is what a copy of the disk watches for: an attach that doesn't
+/// grow it must not. A read-only file shows it, except to root.
+#[tokio::test]
+async fn ensuring_a_disk_that_does_not_grow_never_opens_it_for_writing() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = LocalLoop::open(dir("size-first")).unwrap();
+    let img = p.img_path("d");
+    std::fs::write(&img, [0u8; 4096]).unwrap();
+    std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if std::fs::OpenOptions::new().write(true).open(&img).is_ok() {
+        return; // root
+    }
+    assert_eq!(p.ensure("d", 4096).await.unwrap(), Ensured::Unchanged);
+    assert_eq!(p.ensure("d", 1024).await.unwrap(), Ensured::Unchanged);
+    assert!(p.ensure("d", 8192).await.is_err(), "growing does open it");
+    let _ = std::fs::remove_dir_all(&p.dir);
+}

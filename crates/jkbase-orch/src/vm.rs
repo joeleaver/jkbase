@@ -1,5 +1,7 @@
 pub mod snapshot;
 
+pub use crate::fc_process::FcProcess;
+use crate::fc_process::{STOP_WAIT, kill_and_confirm, proc_alive_at, proc_starttime};
 use crate::firecracker::{
     BootSource, Drive, FirecrackerClient, MachineConfig, NetworkInterface, VsockConfig,
 };
@@ -68,21 +70,6 @@ enum FcHandle {
     /// We carry its verified pid + `/proc/<pid>/stat` field-22 start time and act on it via
     /// signals + `/proc` polling, pinned to that incarnation so PID reuse can't fool us.
     Adopted { fc_pid: u32, fc_starttime: u64 },
-}
-
-/// Process start time (jiffies since boot) from field 22 of `/proc/<pid>/stat`, or `None`
-/// if the process is gone / unparseable. `comm` (field 2) is parenthesised and may contain
-/// spaces and `)`, so split the tail AFTER the last `)` — field 22 is then index 19.
-/// (Mirrors the substrate's `process_starttime`; orch can't depend on that crate.)
-fn proc_starttime(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after = stat.rsplit_once(')')?.1;
-    after.split_whitespace().nth(19)?.parse().ok()
-}
-
-/// True iff `pid` is alive AND still the same incarnation as `starttime` (PID-reuse-proof).
-fn proc_alive_at(pid: u32, starttime: u64) -> bool {
-    matches!(proc_starttime(pid), Some(st) if st == starttime)
 }
 
 impl VmInstance {
@@ -373,6 +360,21 @@ impl VmInstance {
         }
     }
 
+    /// The Firecracker process, or `None` once it is known to be gone.
+    pub fn process(&self) -> Option<FcProcess> {
+        let (pid, starttime) = match &self.handle {
+            FcHandle::Owned(p) => {
+                let pid = p.id()?;
+                (pid, proc_starttime(pid)?)
+            }
+            FcHandle::Adopted {
+                fc_pid,
+                fc_starttime,
+            } => (*fc_pid, *fc_starttime),
+        };
+        Some(FcProcess { pid, starttime })
+    }
+
     /// Whether the Firecracker process still exists, as after a [`stop`](Self::stop) that failed.
     /// A jailed VM exists as long as its cgroup: a process we don't know may have the disk open.
     pub fn alive(&self) -> bool {
@@ -418,11 +420,12 @@ impl VmInstance {
         }
         match &mut self.handle {
             FcHandle::Owned(process) => {
-                process
-                    .kill()
+                // `kill` also waits for the exit. One stuck in the kernel never comes: an error then,
+                // so that the caller can let go of what it holds.
+                tokio::time::timeout(STOP_WAIT, process.kill())
                     .await
+                    .context("Firecracker did not die after SIGKILL")?
                     .context("failed to kill Firecracker process")?;
-                process.wait().await?;
             }
             FcHandle::Adopted {
                 fc_pid,
@@ -567,30 +570,6 @@ impl VmInstance {
     }
 }
 
-/// SIGKILL `pid` by number — dependency-free, matches `rootfs_cas::reap_orphan_firecrackers`.
-/// Used for the Adopted variant, whose FC is not a tokio `Child` (no `kill()`).
-fn kill_pid(pid: u32) {
-    let _ = std::process::Command::new("kill")
-        .arg("-KILL")
-        .arg(pid.to_string())
-        .status();
-}
-
-/// Kill an adopted Firecracker and wait until it has exited. Not our child (`wait` would ECHILD):
-/// SIGKILL by pid, then poll `/proc` pinned to the start time until the process is gone (or the pid
-/// is recycled to a different incarnation, also "our FC is dead"). Bounded so a stuck /proc can't
-/// hang the caller forever; `Err` = not confirmed dead.
-async fn kill_and_confirm(fc_pid: u32, fc_starttime: u64) -> Result<()> {
-    kill_pid(fc_pid);
-    for _ in 0..600 {
-        if !proc_alive_at(fc_pid, fc_starttime) {
-            return Ok(());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    anyhow::bail!("adopted FC pid {fc_pid} did not die within 30s after SIGKILL")
-}
-
 /// Best-effort migrate `fc_pid` into a `<parent>/<id>` cgroup-v2 leaf so it lives OUTSIDE
 /// `jkbase.service`'s cgroup and survives `systemctl restart` (`KillMode=mixed`). The server
 /// runs as root, so it can `mkdir` the leaf and write `cgroup.procs`; the parent is
@@ -635,17 +614,6 @@ impl Drop for VmInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn proc_helpers_track_self_and_reject_dead_or_reused() {
-        let me = std::process::id();
-        let st = proc_starttime(me).expect("self has a start time");
-        assert!(st > 0);
-        assert!(proc_alive_at(me, st)); // same incarnation
-        assert!(!proc_alive_at(me, st.wrapping_add(1))); // pid reuse ⇒ different start time
-        assert_eq!(proc_starttime(0), None); // /proc/0 never exists
-        assert!(!proc_alive_at(4_000_000_000, 1)); // implausible pid
-    }
 
     #[test]
     fn adopt_exposes_fc_pid_and_paths() {

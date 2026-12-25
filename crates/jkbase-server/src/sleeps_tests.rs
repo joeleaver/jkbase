@@ -1,7 +1,11 @@
 use super::*;
-use crate::hibernate::{Why, hibernate_project};
+use crate::hibernate::{Why, hibernate_if_free, hibernate_project};
 use crate::mail_vm::unproven_tests::Disk;
-use crate::teardown::handle_teardown;
+use crate::self_fence::{Fenced, self_fence_project};
+use crate::vm_lock::lock_vm;
+use crate::vm_ops::{deploy, drop_dedicated_db, teardown};
+use crate::vm_test_host::make_unbootable;
+use jkbase_control::api::{DbDropOutcome, DeployCommit};
 use stand_in::{Makes, USED, Vm};
 use std::sync::atomic::Ordering::SeqCst;
 
@@ -18,14 +22,14 @@ async fn a_visitor_ends_a_slow_sleep() {
     vm.copying().await;
     let ip = timeout(SOON, vm.visit()).await.expect("at once").unwrap();
     assert_eq!(ip, vm.ip);
-    sleep.await.unwrap().unwrap();
+    assert!(sleep.await.unwrap());
     vm.assert_goes_on().await;
 }
 
 #[tokio::test]
 async fn an_undisturbed_sleep_leaves_a_whole_snapshot_and_no_vm() {
     let vm = Vm::running("sleeps-whole", Makes::Small).await;
-    vm.sleep(false).await.unwrap().unwrap();
+    assert!(vm.sleep(false).await.unwrap());
     vm.assert_stopped().await;
     assert!(!vm.resumed());
     let plat = vm.platform.lock().await;
@@ -55,7 +59,7 @@ async fn a_mail_vm_sleeps_once_its_disk_is_written_out() {
         }
         let free = timeout(Duration::from_millis(1500), vm.state()).await;
         assert_eq!(free.expect("locked"), Some(VmLifecycle::Hibernating));
-        sleep.await.unwrap().unwrap();
+        assert!(sleep.await.unwrap(), "{id}: not begun");
         let plat = vm.platform.lock().await;
         let asleep = plat.store.get_snapshot_meta(id).unwrap().is_some();
         let held = plat.disk_tokens.contains_key(id);
@@ -64,11 +68,23 @@ async fn a_mail_vm_sleeps_once_its_disk_is_written_out() {
     }
 }
 
+/// A mail VM whose server isn't up is stopped without a snapshot, once its agent has written out.
+#[tokio::test]
+async fn a_mail_vm_that_isnt_ready_is_stopped_without_a_snapshot() {
+    let vm = Vm::running("sleeps-unready.mail", Makes::NotReady).await;
+    assert!(vm.sleep(false).await.unwrap());
+    vm.assert_stopped().await;
+    assert_eq!(vm.asked("GET /_jkbase/sync"), 1);
+    assert_eq!(vm.asked("PUT /snapshot/create"), 0);
+    let plat = vm.platform.lock().await;
+    assert!(plat.store.get_snapshot_meta(vm.id).unwrap().is_none());
+}
+
 /// A full disk, say. The app did nothing wrong.
 #[tokio::test]
 async fn a_failed_snapshot_leaves_an_idle_vm_running() {
     let vm = Vm::running("sleeps-fails", Makes::Fails).await;
-    vm.sleep(false).await.unwrap().unwrap();
+    assert!(vm.sleep(false).await.unwrap());
     vm.assert_goes_on().await;
 }
 
@@ -76,10 +92,9 @@ async fn a_failed_snapshot_leaves_an_idle_vm_running() {
 #[tokio::test]
 async fn a_vm_that_something_live_holds_doesnt_go_to_sleep() {
     let vm = Vm::running("sleeps-held", Makes::Small).await;
-    let (p, r, s) = (vm.platform.clone(), vm.routing.clone(), vm.shipper.clone());
     let held = |id: &str| id == vm.id;
     let why = Why::Idle { held: &held };
-    hibernate_project(vm.id, p, r, s, why).await.unwrap();
+    assert!(hibernate_if_free(vm.id, &vm.platform, &vm.routing, &vm.shipper, why).await);
     vm.assert_goes_on().await;
     assert_eq!(vm.asked("PATCH /vm "), 0);
 }
@@ -93,11 +108,11 @@ async fn a_vm_being_deployed_doesnt_go_to_sleep() {
     ] {
         let vm = Vm::running(id, Makes::Small).await;
         let deploy = vm.platform.lock().await.deploying.begin(project);
-        vm.sleep(false).await.unwrap().unwrap();
+        assert!(vm.sleep(false).await.unwrap());
         vm.assert_goes_on().await;
         assert_eq!(vm.asked("PATCH /vm "), 0);
         drop(deploy);
-        vm.sleep(false).await.unwrap().unwrap();
+        assert!(vm.sleep(false).await.unwrap());
         vm.assert_stopped().await;
     }
 }
@@ -105,7 +120,7 @@ async fn a_vm_being_deployed_doesnt_go_to_sleep() {
 #[tokio::test]
 async fn a_vm_that_must_stop_stops_without_a_snapshot_too() {
     let vm = Vm::running("sleeps-must", Makes::Fails).await;
-    vm.sleep(true).await.unwrap().unwrap();
+    assert!(vm.sleep(true).await.unwrap());
     vm.assert_stopped().await;
     assert!(!vm.resumed());
 }
@@ -129,7 +144,7 @@ async fn an_idle_vm_that_must_stop_by_now_doesnt_run_on() {
     let vm = Vm::running("sleeps-late", Makes::Endless).await;
     let sleep = vm.sleep(false);
     vm.copying().await;
-    vm.sleep(true).await.unwrap().unwrap();
+    assert!(vm.sleep(true).await.unwrap());
     vm.platform.lock().await.sleeps.call_off(vm.id);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(vm.state().await, Some(VmLifecycle::Hibernating));
@@ -138,7 +153,7 @@ async fn an_idle_vm_that_must_stop_by_now_doesnt_run_on() {
         .calls
         .off
         .cancel();
-    sleep.await.unwrap().unwrap();
+    assert!(sleep.await.unwrap());
     vm.assert_stopped().await;
     assert!(!vm.resumed());
 }
@@ -149,16 +164,39 @@ async fn an_idle_vm_that_must_stop_by_now_doesnt_copy_on() {
     let vm = Vm::running("sleeps-soon", Makes::Endless).await;
     let sleep = vm.sleep(false);
     vm.copying().await;
-    vm.sleep(true).await.unwrap().unwrap();
-    timeout(GRACE * 3, sleep)
-        .await
-        .expect("soon")
-        .unwrap()
-        .unwrap();
+    assert!(vm.sleep(true).await.unwrap());
+    assert!(timeout(GRACE * 3, sleep).await.expect("soon").unwrap());
     vm.assert_stopped().await;
     assert!(!vm.resumed());
     let plat = vm.platform.lock().await;
     assert!(plat.store.get_snapshot_meta(vm.id).unwrap().is_none());
+}
+
+/// Nobody hears any more that it must stop once it is up again, so nobody is told that it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vm_that_just_got_up_isnt_taken_for_one_that_stops() {
+    for _ in 0..20 {
+        let vm = Vm::running("sleeps-gap", Makes::Endless).await;
+        let sleep = vm.sleep(false);
+        vm.copying().await;
+        vm.platform.lock().await.sleeps.call_off(vm.id);
+        while vm.state().await != Some(VmLifecycle::Running) {
+            tokio::task::yield_now().await;
+        }
+        let mut must = vm.sleep(true);
+        let Ok(done) = timeout(SOON, &mut must).await else {
+            // Too late for the gap: the first sleep was over, so this is one of its own, which stops
+            // the VM only at the end of its time.
+            assert_eq!(vm.state().await, Some(VmLifecycle::Hibernating));
+            must.abort();
+            assert!(sleep.await.unwrap());
+            continue;
+        };
+        let done = done.unwrap();
+        assert!(sleep.await.unwrap());
+        let up = vm.state().await == Some(VmLifecycle::Running);
+        assert!(!(done && up), "said to be done, and runs on");
+    }
 }
 
 /// Its disk may already be another VM's: it must never write to it again.
@@ -172,7 +210,7 @@ async fn a_superseded_vm_is_never_resumed() {
         plat.vm_incarnations.retire(vm.id);
         plat.sleeps.call_off(vm.id);
     }
-    sleep.await.unwrap().unwrap();
+    assert!(sleep.await.unwrap());
     assert!(!vm.resumed() && !vm.alive());
     assert_eq!(vm.state().await, Some(VmLifecycle::Hibernated));
     assert!(!vm.platform.lock().await.vms.contains_key(vm.id));
@@ -186,10 +224,10 @@ async fn deleting_a_project_doesnt_wait_for_its_sleep() {
     let gone = vm.platform.lock().await.store.delete_project(vm.id);
     gone.unwrap();
     // It fails to remove the network device that there isn't.
-    let _ = timeout(SOON, handle_teardown(vm.id, &vm.platform))
+    let _ = timeout(SOON, teardown(vm.planes(), vm.id.into()))
         .await
         .expect("at once");
-    sleep.await.unwrap().unwrap();
+    assert!(sleep.await.unwrap());
     assert!(!vm.alive());
     assert_eq!(vm.state().await, None);
     let routes = vm.routing.read().await;
@@ -204,8 +242,8 @@ async fn the_servers_end_wakes_who_is_falling_asleep() {
     vm.copying().await;
     end_all(&vm.platform).await;
     vm.assert_goes_on().await;
-    sleep.await.unwrap().unwrap();
-    vm.sleep(false).await.unwrap().unwrap();
+    assert!(sleep.await.unwrap());
+    assert!(vm.sleep(false).await.unwrap());
     vm.assert_goes_on().await;
 }
 
@@ -213,9 +251,9 @@ async fn the_servers_end_wakes_who_is_falling_asleep() {
 #[tokio::test]
 async fn a_vm_sleeps_after_a_snapshot_that_failed() {
     let vm = Vm::running("sleeps-again", Makes::FailsOnce).await;
-    vm.sleep(false).await.unwrap().unwrap();
+    assert!(vm.sleep(false).await.unwrap());
     vm.assert_goes_on().await;
-    vm.sleep(false).await.unwrap().unwrap();
+    assert!(vm.sleep(false).await.unwrap());
     vm.assert_stopped().await;
     let plat = vm.platform.lock().await;
     assert!(plat.store.get_snapshot_meta(vm.id).unwrap().is_some());
@@ -243,20 +281,20 @@ async fn a_late_cpu_costs_a_vm_its_snapshots_only() {
             Makes::Small
         };
         let vm = Vm::with_late_cpu(id, makes, Some(late)).await;
-        vm.sleep(false).await.unwrap().unwrap();
+        assert!(vm.sleep(false).await.unwrap());
         vm.assert_goes_on().await;
 
         // A server that doesn't know finds out, at no more cost than that.
         vm.adopt_anew().await;
-        vm.sleep(false).await.unwrap().unwrap();
+        assert!(vm.sleep(false).await.unwrap());
         vm.assert_goes_on().await;
         assert_eq!(vm.asked("PATCH /vm HTTP/1.1 Paused"), 2);
-        assert_eq!(vm.asked("GET /_jkbase/sync"), 0);
+        assert_eq!(vm.asked("GET /_jkbase/sync"), 2);
 
-        vm.sleep(false).await.unwrap().unwrap();
+        assert!(vm.sleep(false).await.unwrap());
         vm.assert_stopped().await;
         assert_eq!(vm.asked("PATCH /vm HTTP/1.1 Paused"), 2);
-        assert_eq!(vm.asked("GET /_jkbase/sync"), 1);
+        assert_eq!(vm.asked("GET /_jkbase/sync"), 3);
         let plat = vm.platform.lock().await;
         assert!(plat.store.get_snapshot_meta(id).unwrap().is_none());
     }
@@ -265,13 +303,16 @@ async fn a_late_cpu_costs_a_vm_its_snapshots_only() {
 #[tokio::test]
 async fn a_visitor_has_a_vm_back_that_was_to_stop_without_a_snapshot() {
     let vm = Vm::with_late_cpu("sleeps-sync", Makes::SyncHangs, Some((0, 0))).await;
-    vm.sleep(false).await.unwrap().unwrap();
+    assert!(vm.sleep(false).await.unwrap());
     vm.assert_goes_on().await;
+    let before = vm.asked("GET /_jkbase/sync");
     let sleep = vm.sleep(false);
-    vm.asked_for("GET /_jkbase/sync").await;
+    while vm.asked("GET /_jkbase/sync") == before {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let ip = timeout(SOON, vm.visit()).await.expect("at once").unwrap();
     assert_eq!(ip, vm.ip);
-    sleep.await.unwrap().unwrap();
+    assert!(sleep.await.unwrap());
     vm.assert_goes_on().await;
 }
 
@@ -296,7 +337,7 @@ async fn a_visitor_during_a_slow_pause_has_the_vm_back() {
         .await
         .expect("at once");
     assert_eq!(ip.unwrap(), vm.ip);
-    sleep.await.unwrap().unwrap();
+    assert!(sleep.await.unwrap());
     assert_eq!(vm.asked("PUT /snapshot/create"), 0);
     vm.assert_goes_on().await;
 }
@@ -326,15 +367,12 @@ async fn nobody_waits_long_for_a_firecracker_that_doesnt_answer() {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(vm.alive() && !sleep.is_finished());
         if must_stop {
-            vm.sleep(true).await.unwrap().unwrap();
+            assert!(vm.sleep(true).await.unwrap());
         } else {
             vm.platform.lock().await.sleeps.call_off(id);
         }
         let ended = timeout(SOON, sleep).await;
-        ended
-            .unwrap_or_else(|_| panic!("{id}: no end"))
-            .unwrap()
-            .unwrap();
+        assert!(ended.unwrap_or_else(|_| panic!("{id}: no end")).unwrap());
         vm.assert_stopped().await;
         assert!(!vm.resumed());
     });
@@ -354,11 +392,7 @@ async fn a_resume_that_isnt_answered_holds_nobody_up() {
     let lock = timeout(GRACE / 2, vm.platform.lock()).await;
     drop(lock.expect("the platform is free"));
     assert!(!sleep.is_finished());
-    timeout(SOON, sleep)
-        .await
-        .expect("an end")
-        .unwrap()
-        .unwrap();
+    assert!(timeout(SOON, sleep).await.expect("an end").unwrap());
     vm.assert_stopped().await;
 }
 
@@ -368,4 +402,113 @@ async fn memory_is_read_in_or_done_without() {
     let vm = Vm::running("sleeps-read", Makes::Small).await;
     assert!(ready_to_sleep(&vm.platform, vm.id).await);
     assert!(ready_to_sleep(&vm.platform, "sleeps-nobody").await);
+}
+
+/// The sleep holds the VM's lock, and yet whoever needs that gets it soon, at whatever stage: with the
+/// VM up again, or stopped if its Firecracker hangs.
+#[tokio::test]
+async fn a_sleep_lets_go_of_the_lock_at_any_stage() {
+    let stages = [
+        ("sleeps-lock-sync", Makes::SyncHangs, "GET /_jkbase/sync"),
+        ("sleeps-lock-pause", Makes::PauseWaits, "PATCH /vm "),
+        ("sleeps-lock-ram", Makes::Hangs, "PUT /snapshot/create"),
+        ("sleeps-lock-copy", Makes::Endless, ""),
+        ("sleeps-lock-up", Makes::ResumeHangs, ""),
+    ];
+    let all = stages.map(|(id, makes, stage)| async move {
+        let vm = Vm::running(id, makes).await;
+        let sleep = vm.sleep(false);
+        match stage {
+            "" => vm.copying().await,
+            asked => vm.asked_for(asked).await,
+        }
+        let answered = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            vm.let_pause();
+        };
+        let (lock, ()) = tokio::join!(lock_vm(&vm.platform, id, SOON), answered);
+        lock.unwrap_or_else(|| panic!("{id}: still locked"));
+        assert!(sleep.await.unwrap());
+        if matches!(makes, Makes::Hangs | Makes::ResumeHangs) {
+            vm.assert_stopped().await;
+        } else {
+            vm.assert_goes_on().await;
+        }
+    });
+    futures_util::future::join_all(all).await;
+}
+
+/// They queue when the sleep has the lock already, but hasn't begun: there is none yet to call off.
+#[tokio::test]
+async fn a_vm_somebody_queues_for_doesnt_go_to_sleep() {
+    let vm = Vm::running("sleeps-queue", Makes::Small).await;
+    let lock = lock_vm(&vm.platform, vm.id, SOON).await.unwrap();
+    let platform = vm.platform.clone();
+    let waiting = tokio::spawn(async move { lock_vm(&platform, "sleeps-queue", SOON).await });
+    while !lock.waited_for() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (p, r, s) = (&vm.platform, &vm.routing, &vm.shipper);
+    hibernate_project(&lock, p, r, s, Why::Idle { held: &|_| false }).await;
+    vm.assert_goes_on().await;
+    assert_eq!(vm.asked("PATCH /vm "), 0);
+    // Not for one that must stop.
+    hibernate_project(&lock, p, r, s, Why::MustStop).await;
+    vm.assert_stopped().await;
+    drop(lock);
+    assert!(waiting.await.unwrap().is_some());
+}
+
+/// Both end the VM, at once and not after its copy.
+#[tokio::test]
+async fn a_deploy_and_a_database_drop_dont_wait_for_a_sleep() {
+    for id in ["sleeps-redeploy", "sleeps-drop.db"] {
+        let vm = Vm::running(id, Makes::Endless).await;
+        let sleep = vm.sleep(false);
+        vm.copying().await;
+        let planes = vm.planes();
+        if let Some(project) = id.strip_suffix(".db") {
+            let dropped = drop_dedicated_db(planes.platform, project.into());
+            // It fails to remove the network device that there isn't.
+            let dropped = timeout(SOON, dropped).await.expect("at once");
+            assert!(!matches!(dropped, Ok(DbDropOutcome::Busy)));
+        } else {
+            // No image can be built of it.
+            make_unbootable(&vm.dir.path().join("hosting").join(id).join("live"));
+            let deployed = deploy(planes, id.into(), DeployCommit::unobserved());
+            assert!(timeout(SOON, deployed).await.expect("at once").is_err());
+        }
+        assert!(sleep.await.unwrap());
+        assert!(!vm.alive(), "{id}");
+        assert!(!vm.platform.lock().await.vms.contains_key(id));
+    }
+}
+
+/// Its disk is another host's: it is dead at once, and its copy doesn't keep the disk for minutes.
+#[tokio::test]
+async fn a_lost_lease_ends_a_sleep() {
+    let vm = Vm::running("sleeps-fenced", Makes::Endless).await;
+    let sleep = vm.sleep(false);
+    vm.copying().await;
+    let token = vm.platform.lock().await.disk_tokens[vm.id].clone();
+    let fenced = self_fence_project(&vm.platform, &vm.routing, vm.id, &token).await;
+    assert_eq!(fenced, Fenced::KilledOnly);
+    assert!(timeout(SOON, sleep).await.expect("soon").unwrap());
+    assert!(!vm.resumed());
+    vm.assert_stopped().await;
+}
+
+/// A host that the project gave up during the sleep isn't its own any more.
+#[tokio::test]
+async fn a_vm_that_gets_up_gets_back_only_its_own_hosts() {
+    let vm = Vm::running("sleeps-hosts", Makes::Endless).await;
+    let host = "gone.example".to_string();
+    vm.routing.write().await.insert(host.clone(), vm.ip.clone());
+    let sleep = vm.sleep(false);
+    vm.copying().await;
+    assert!(vm.routing.read().await.is_empty());
+    vm.visit().await.unwrap();
+    assert!(sleep.await.unwrap());
+    vm.assert_goes_on().await;
+    assert!(!vm.routing.read().await.contains_key(&host));
 }
