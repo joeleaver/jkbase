@@ -4,8 +4,7 @@
 use super::super::files_send::tests::{PROJECT, Rig, rig};
 use super::super::files_send::unreadable_tests::{Damage, damage};
 use super::super::files_send::{FilesCtx, SendLimits, SendReport, send_project};
-use super::LookUps;
-use super::resolve;
+use super::{Doubts, LookUps, resolve};
 use jkbase_backup::FileRole;
 use jkbase_objectstore::{BackupJob, ReadFault, StorageClass};
 use jkbase_seal::{DataKey, Encoding, ObjectId};
@@ -273,7 +272,7 @@ async fn an_upload_is_not_given_up_for_want_of_handles() {
             &r.store,
             &r.inc(),
             &key,
-            None,
+            &mut Doubts::default(),
         )
         .await;
         assert!(resolved.is_err(), "{how:?}");

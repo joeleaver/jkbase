@@ -121,7 +121,7 @@ pub(crate) async fn files_round(
                 }
             }
             // Files that failed wait for the next round, and their owners' debts with them.
-            if pass.failed > 0 {
+            if pass.failed > 0 || pass.resolved.down {
                 failing.insert(pid.clone());
             } else {
                 failing.remove(&pid);

@@ -12,7 +12,8 @@
 //!    confirmed data key seals (P0-KEY-1, [`sealing_key`]): a missing one is minted and
 //!    the project waits for the round's control-store copy to confirm it.
 //! 2. Uploads in doubt are looked up at the provider ([`files_resolve`]), a bounded batch per
-//!    pass; those it gives no clear answer for wait, and hold up no other version. Before an
+//!    pass; those it gives no clear answer for wait, and hold up no other version, unless they are
+//!    so many in a row that it looks to be down: then nothing new is sent. Before an
 //!    incarnation's first send in this process all of them are gone through, then the engine's
 //!    sent files swept, a bounded page at a time ([`files_ledger::sweep_page`]): what a crash
 //!    left uncounted reaches the tail.
@@ -30,7 +31,8 @@
 //!    goes well does its mark end, and it is one like any other, a refusal included. Each pass
 //!    marks what it finds, so one that ends among such files leaves fewer for the next, and every
 //!    good one is reached: a pass whose time went on retries in vain still tries one version more.
-//!    Any other failure is taken for the provider's, and three in a row end the pass.
+//!    Any other failure is taken for the provider's, and three in a row end the pass, those the
+//!    look-ups ended with included.
 //! 4. The engine names the version only if it still may (`born <= change`, newer than the
 //!    named one, not remote), in the commit that records its last segment as sent. Then the
 //!    outbox goes to the ledger, then the named total, and with it the booking is given back.
@@ -63,7 +65,7 @@
 
 use super::copy_turns::Turns;
 use super::files_ledger::{SWEEP, hand_over, sweep_page};
-use super::files_resolve::{LookUps, Resolved, resolve};
+use super::files_resolve::{Doubts, LookUps, Resolved, resolve};
 use super::now_unix;
 use super::send_pass::Pass;
 use super::send_version::Retries;
@@ -221,7 +223,7 @@ impl SendReport {
         if self.refused.is_some() {
             Some(WaitingWhy::LimitReached)
         } else {
-            let failing = self.failed > 0 || self.resolved.unclear > 0;
+            let failing = self.failed + self.resolved.unclear + self.resolved.awaited > 0;
             failing.then_some(WaitingWhy::SendingFailing)
         }
     }
@@ -233,8 +235,8 @@ pub(crate) struct FilesState {
     pub(super) started: bool,
     /// Incarnations ([`Incarnation::tag`]) swept this process.
     pub(super) settled: HashSet<String>,
-    /// Where the next look-up of uploads in doubt goes on, by incarnation.
-    looks: HashMap<String, String>,
+    /// Uploads in doubt, by incarnation.
+    pub(super) doubts: HashMap<String, Doubts>,
     /// Where an unfinished sweep resumes, by incarnation.
     sweeps: HashMap<String, String>,
     /// Versions let go of while live, by incarnation: their files stay for the retry, and go
@@ -265,15 +267,11 @@ async fn prepare(
     let mut resolved = Resolved::default();
     // A sweep under way began once the whole journal had been looked up.
     if !state.sweeps.contains_key(&tag) {
-        let after = state.looks.remove(&tag);
+        let doubts = state.doubts.entry(tag.clone()).or_default();
         let from = (ctx.control, ctx.sender, ctx.limits.look);
-        let (done, next) = resolve(from, store, inc, key, after.as_deref())
+        resolved = resolve(from, store, inc, key, doubts)
             .await
             .context("resolving pending uploads")?;
-        resolved = done;
-        if let Some(next) = next {
-            state.looks.insert(tag.clone(), next);
-        }
     }
     let mut ledger = resolved.ledger;
     // What this process left in doubt it counted then: only a crash's has to be found first.
@@ -350,9 +348,11 @@ pub(crate) async fn send_project(
     let mut passed = store.pending_versions().await?;
     let retries = Retries::due(store, now_unix(), ctx.limits.wall / 4).await?;
     let in_a_row = if report.resolved.down {
-        MAX_FAILURES_IN_A_ROW - 1 // one failed upload more, and the provider is down
+        MAX_FAILURES_IN_A_ROW
     } else {
-        0
+        // Uploads that failed lately and never arrived leave one try, to see if it takes any now.
+        let lately = report.resolved.awaited.min(MAX_FAILURES_IN_A_ROW - 1);
+        report.resolved.vain.max(lately)
     };
     let mut pass = Pass {
         ctx,

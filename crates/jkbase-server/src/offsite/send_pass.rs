@@ -45,7 +45,7 @@ pub(super) struct Pass<'a> {
     pub(super) state: &'a mut FilesState,
     pub(super) report: SendReport,
     pub(super) began: Instant,
-    /// Versions that failed since one was sent.
+    /// Versions that failed since one was sent, and what the look-ups say of the provider before.
     pub(super) in_a_row: u64,
     pub(super) retries: Retries,
 }
@@ -151,7 +151,10 @@ impl Pass<'_> {
                 self.report.ledger |= hand_over_sent(ctx.control, store, inc, held)
                     .await
                     .context("handing a named version to the ledger")?;
-                self.in_a_row = 0;
+                // One named for uploads found to have arrived says nothing of the provider now.
+                if self.report.files > files_before {
+                    self.in_a_row = 0;
+                }
                 return Ok(self.pay(ctx.file_charge).await);
             }
             Some(Ok(Sent::Unread(u))) => Some(Ok(Some(u))),

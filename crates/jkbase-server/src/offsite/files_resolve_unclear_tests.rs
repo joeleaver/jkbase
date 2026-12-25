@@ -30,7 +30,7 @@ fn soon() -> LookUps {
     }
 }
 
-async fn pass(r: &mut Rig, key: &DataKey, look: LookUps) -> SendReport {
+pub(super) async fn pass(r: &mut Rig, key: &DataKey, look: LookUps) -> SendReport {
     let (gate, inc) = (r.gates.try_enter(PROJECT).unwrap(), r.inc());
     let ctx = FilesCtx {
         control: &r.control,
@@ -45,7 +45,7 @@ async fn pass(r: &mut Rig, key: &DataKey, look: LookUps) -> SendReport {
 
 /// `n` files, each with its upload journalled and `arrived` or not, as a dead sender leaves a
 /// group.
-async fn in_doubt(r: &Rig, key: &DataKey, n: usize, arrived: bool) -> Vec<String> {
+pub(super) async fn in_doubt(r: &Rig, key: &DataKey, n: usize, arrived: bool) -> Vec<String> {
     let mut objects = Vec::new();
     for i in 0..n {
         let name = format!("d{i:02}");
@@ -65,12 +65,12 @@ async fn in_doubt(r: &Rig, key: &DataKey, n: usize, arrived: bool) -> Vec<String
     objects
 }
 
-fn unclear(r: &Rig, objects: &[String], how: Unclear) {
+pub(super) fn unclear(r: &Rig, objects: &[String], how: Unclear) {
     let mut s = r.s3.state();
     s.unclear = objects.iter().map(|o| (o.clone(), how)).collect();
 }
 
-async fn pending(r: &Rig) -> usize {
+pub(super) async fn pending(r: &Rig) -> usize {
     r.store.pending_sends(None, 999).await.unwrap().len()
 }
 
@@ -161,7 +161,8 @@ async fn a_version_in_doubt_waits_whole() {
 }
 
 /// A provider that answers nothing is asked three times a pass, not once for each upload; the rest
-/// are counted all the same. Uploads go on if it takes them, and end at the first it doesn't.
+/// are counted all the same, and nothing new is sent. One that answers one of three in vain has as
+/// many failures left before the pass ends.
 #[tokio::test]
 async fn a_provider_that_answers_nothing_is_asked_little() {
     let mut r = rig().await;
@@ -177,15 +178,19 @@ async fn a_provider_that_answers_nothing_is_asked_little() {
         9,
         "all counted before anything is sent"
     );
-    assert_eq!((sent.named, sent.cut), (2, false));
+    assert_eq!((sent.tried, sent.cut), (0, false));
     assert_eq!(r.s3.state().gets, 3);
 
-    for k in ["y0", "y1", "y2"] {
-        r.put(k, b"fine", Standard).await;
-    }
+    r.s3.state().unclear.clear();
+    let journal = r.store.pending_sends(None, 9).await.unwrap();
+    let last = format!("o/{}", journal[8].file_id);
+    unclear(&r, &[last], Unclear::Refused);
+    r.state = FilesState::default();
+    r.put("x2", b"fine", Standard).await;
     r.s3.state().refuse_puts = true;
-    let sent = pass(&mut r, &key, soon()).await;
-    assert_eq!((sent.failed, sent.tried), (1, 1));
+    let sent = pass(&mut r, &key, LookUps::default()).await;
+    assert_eq!((sent.resolved.finished, sent.resolved.vain), (8, 1));
+    assert_eq!((sent.failed, sent.named), (2, 8));
 }
 
 /// A pass looks up so many files, so many bytes, or for so long, and at least one: an incarnation's
@@ -292,7 +297,7 @@ async fn a_sweep_under_way_asks_for_nothing() {
 }
 
 /// The first walk of a journal none of which gets an answer ends too: every upload counted, then
-/// the others sent, in one round.
+/// another project's files sent, in one round. This one's new file waits for the provider.
 #[tokio::test]
 async fn a_stuck_provider_does_not_stop_a_project_for_good() {
     let mut r = rig().await;
@@ -317,8 +322,8 @@ async fn a_stuck_provider_does_not_stop_a_project_for_good() {
         ..LookUps::default()
     };
     r.round_with(asking(look)).await;
-    assert_eq!(left(&r).await.len(), 7, "all but the new one");
-    assert_eq!(r.usage().tail.files, 7);
+    assert_eq!(left(&r).await.len(), 8, "the new one too");
+    assert_eq!((r.usage().tail.files, pending(&r).await), (7, 7));
     assert_eq!(other.backup_named().await.unwrap().1, 1);
 }
 
@@ -362,6 +367,6 @@ async fn a_walk_cut_off_begins_again() {
     r.s3.state().unclear.clear();
     let sent = r.pass(&key).await;
     assert_eq!((sent.resolved.abandoned, sent.named), (5, 5));
-    assert_eq!(r.usage().tail.files, 2, "as if they had arrived");
+    assert_eq!(r.usage().tail.files, 0, "none had arrived");
     r.assert_settled().await;
 }

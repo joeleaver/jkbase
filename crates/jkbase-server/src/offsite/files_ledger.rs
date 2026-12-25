@@ -11,9 +11,10 @@
 //! **Letting go** (P0-LED-2): a version's uploads are in neither the named total nor the outbox
 //! until it is named. However the sender lets go of one without naming it (a delete's drain, an
 //! error, a failed send), [`let_go`] counts each of its files, sent or in flight, in the tail by
-//! file id before its booking goes. **What that counts too much:** a file that never arrived, or
-//! that is named after all, is in the tail besides, for as long as a lock would last. After a crash
-//! that is what was under way: one version's files, or one group's, 16 files and 8 MB at most
+//! file id before its booking goes. **What that counts too much:** a file that never arrived is
+//! in the tail until the provider is sure to have none of it ([`take_back`]); one of which it never
+//! told, or that is named after all, for as long as a lock would last. After a crash that is what
+//! was under way: one version's files, or one group's, 16 files and 8 MB at most
 //! ([`super::send_group`]). After a failure or a drain it is only the uploads that failed or were
 //! cut off. Never too little. Whatever a crash left uncounted is found again from the engine: by
 //! the incarnation's first pass ([`sweep_page`], after the journal is resolved) or, for a deleted
@@ -143,6 +144,23 @@ pub(super) fn count_files(
         })
         .collect();
     match control.add_backup_tail(&inc.id, &inc.generation, &entries, now)? {
+        Some(n) => Ok(n > 0),
+        None => bail!(GONE),
+    }
+}
+
+/// Take `files` (file id, and the bytes journalled for each), which the provider never got, back out
+/// of `inc`'s tail. `true` if any was in it.
+pub(super) fn take_back(
+    control: &Store,
+    inc: &Incarnation,
+    files: &[(&str, u64)],
+    now: u64,
+) -> Result<bool> {
+    if files.is_empty() {
+        return Ok(false);
+    }
+    match control.take_back_tail(&inc.id, &inc.generation, files, now)? {
         Some(n) => Ok(n > 0),
         None => bail!(GONE),
     }

@@ -148,13 +148,16 @@ async fn a_failed_send_of_a_live_version_counts_its_uploads() {
     assert_eq!(u.tail, all);
     assert_eq!((u.named, u.reserved), (Usage::default(), Usage::default()));
 
+    let never = r.store.pending_sends(None, 9).await.unwrap()[0].sealed_size;
     r.s3.state().refuse_puts_after = false;
     let retry = r.pass(&key).await;
     assert_eq!(
         (retry.resolved.abandoned, retry.named, retry.files),
         (1, 1, 1)
     );
-    assert_eq!(r.usage().tail, all);
+    // But for the one that never arrived.
+    let u = r.usage();
+    assert_eq!((u.tail.files, u.tail.bytes), (2, all.bytes - never));
     r.assert_settled().await;
 }
 
@@ -320,6 +323,29 @@ async fn a_send_let_go_of_uncounted_keeps_its_booking() {
     assert!(sent.is_err());
     let u = r.usage();
     assert_eq!((u.reserved.files, u.tail.files), (1, 0));
+}
+
+/// One that failed is remembered, so that what was sent of it is released once its file is deleted,
+/// not only by the next start's sweep.
+#[tokio::test]
+async fn a_failed_send_is_released_once_deleted() {
+    let mut r = rig().await;
+    let key = r.confirm_key();
+    r.pass(&key).await;
+    three_segments(&r).await;
+    {
+        let mut s = r.s3.state();
+        (s.puts_allowed, s.refuse_puts_after) = (1, true);
+    }
+    let sent = r.pass(&key).await;
+    assert_eq!((sent.files, sent.failed), (1, 1));
+    let object = r.store.next_backup_batch(1).await.unwrap().remove(0).key;
+    r.store.delete_object("bkt", &object).await.unwrap();
+    r.pass(&key).await;
+    assert_eq!(r.usage().tail.files, 1, "the one that arrived");
+    // A sweep finds nothing it would have to hand out.
+    r.store.settle_uploads(None, 99).await.unwrap();
+    assert!(r.store.drain_unnamed(99).await.unwrap().is_empty());
 }
 
 /// With more replaced files waiting than one hand-over takes, a version just sent is counted all the
