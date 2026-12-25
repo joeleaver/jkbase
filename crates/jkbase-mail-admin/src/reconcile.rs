@@ -98,6 +98,12 @@ fn closed(access: Access) -> &'static [&'static str] {
     }
 }
 
+/// Whether it isn't closed as a deleted one is, whatever else that takes away.
+fn takes_mail(account: &Account) -> bool {
+    let own = account.permissions.as_ref();
+    own.and_then(|p| p.disabled.get("emailReceive")) != Some(&true)
+}
+
 fn split(address: &str) -> Result<(&str, &str), Error> {
     let parts = address.rsplit_once('@');
     parts.ok_or_else(|| Error::Refused("not an address".into()))
@@ -140,7 +146,7 @@ struct Run<'a, D> {
     accounts: Vec<Account>,
     /// Which of `accounts` belongs to which of `wanted`.
     owner: HashMap<usize, usize>,
-    /// Due for destruction by the table, but in use by the VM's account: see [`Run::close`].
+    /// Deleted by the table, but in use by the VM's account: see [`Run::close`].
     contested: HashSet<usize>,
 }
 
@@ -172,7 +178,7 @@ impl<D: Dial> Run<'_, D> {
         self.let_go().await?;
         for i in 0..self.wanted.len() {
             let w = &self.wanted[i];
-            if matches!(w.access, Access::Purge | Access::Leave) {
+            if matches!(w.access, Access::Purge | Access::Leave) || self.contested.contains(&i) {
                 continue;
             }
             match self.bring_in_line(i).await {
@@ -183,6 +189,14 @@ impl<D: Dial> Run<'_, D> {
         }
         self.drop_domains().await?;
         self.measure().await
+    }
+
+    /// The domains' names by their ids: for whoever asks about each account or alias, of which a
+    /// hostile VM can have many, and nothing cuts short what isn't a call.
+    fn domain_names(&self) -> HashMap<&str, &str> {
+        // The first of an id, as in `domain_name`.
+        let domains = self.domains.iter().rev();
+        domains.map(|d| (d.id.as_str(), d.name.as_str())).collect()
     }
 
     fn domain_name(&self, id: &str) -> Option<&str> {
@@ -203,38 +217,48 @@ impl<D: Dial> Run<'_, D> {
         Ok((local.into(), self.domain_id(domain)?))
     }
 
-    fn address(&self, account: &Account) -> Option<String> {
-        let domain = self.domain_name(&account.domain_id)?;
-        Some(format!("{}@{domain}", account.name))
-    }
-
     fn match_owners(&mut self) {
-        let mut free: BTreeSet<usize> = (0..self.accounts.len())
-            .filter(|a| self.accounts[*a].kind == "User")
-            .collect();
-        // By what proves most, for all of them, before anything weaker.
-        for how in 0..4 {
-            for (i, w) in self.wanted.iter().enumerate() {
-                if self.owner.contains_key(&i) {
-                    continue;
-                }
-                let known = |a: &Account| Some(&a.id) == w.account_id.as_ref();
-                let found = free.iter().copied().find(|a| {
-                    let a = &self.accounts[*a];
-                    match (how, tagged(a)) {
-                        (0, Some(id)) => id == w.id && known(a),
-                        (1, Some(id)) => id == w.id,
-                        (2, None) => known(a),
-                        (3, None) => self.address(a).as_ref() == Some(&w.address),
-                        _ => false,
-                    }
-                });
-                if let Some(a) = found {
-                    free.remove(&a);
-                    self.owner.insert(i, a);
-                }
+        let names = self.domain_names();
+        // By what they can be found by. Tagged ones by their tag alone.
+        let (mut by_tag, mut by_id, mut by_address) =
+            (HashMap::new(), HashMap::new(), HashMap::new());
+        let users = self.accounts.iter().enumerate();
+        for (a, account) in users.filter(|(_, a)| a.kind == "User") {
+            if let Some(tag) = tagged(account) {
+                by_tag.entry(tag).or_insert_with(Vec::new).push(a);
+                continue;
+            }
+            by_id.insert(account.id.as_str(), a);
+            if let Some(domain) = names.get(account.domain_id.as_str()) {
+                let address = format!("{}@{domain}", account.name);
+                by_address.entry(address).or_insert(a);
             }
         }
+        let (mut owner, mut taken) = (HashMap::new(), HashSet::new());
+        // By what proves most, for all of them, before anything weaker.
+        for (i, w) in self.wanted.iter().enumerate() {
+            let tagged = by_tag.get(w.id.as_str()).map_or(&[][..], Vec::as_slice);
+            let known = |a: &&usize| Some(&self.accounts[**a].id) == w.account_id.as_ref();
+            if let Some(a) = tagged.iter().find(known).or(tagged.first()) {
+                owner.insert(i, *a);
+            }
+        }
+        for (i, w) in self.wanted.iter().enumerate() {
+            let known = w.account_id.as_deref().and_then(|id| by_id.get(id));
+            if let (false, Some(a)) = (owner.contains_key(&i), known)
+                && taken.insert(*a)
+            {
+                owner.insert(i, *a);
+            }
+        }
+        for (i, w) in self.wanted.iter().enumerate() {
+            if let (false, Some(a)) = (owner.contains_key(&i), by_address.get(&w.address))
+                && taken.insert(*a)
+            {
+                owner.insert(i, *a);
+            }
+        }
+        self.owner = owner;
     }
 
     async fn set(&mut self, a: usize, fields: Fields) -> Result<(), Error> {
@@ -278,23 +302,24 @@ impl<D: Dial> Run<'_, D> {
         self.set(a, fields).await
     }
 
-    /// **One that is due, confirmed closed by the table, and open here, is left alone:** the table is
-    /// then older than the VM, put back from a copy, and the mailbox may have come back since.
+    /// **One whose deletion the VM confirmed, by the table, and that takes mail here, is contested:**
+    /// the table is then older than the VM, put back from a copy, and the mailbox may have come back
+    /// since. Nobody signs in to it, as the table says; but it isn't closed as a deleted one is, for
+    /// that it isn't is all that shows this, and once it is due it would be destroyed.
     async fn close(&mut self) -> Result<(), Error> {
         for (i, w) in self.wanted.iter().enumerate() {
-            let (without, Some(a)) = (closed(w.access), self.owner.get(&i).copied()) else {
+            let (mut without, Some(a)) = (closed(w.access), self.owner.get(&i).copied()) else {
                 continue;
             };
             if without.is_empty() {
                 continue;
             }
-            let is_closed =
-                self.accounts[a].permissions.as_ref() == Some(&Permissions::without(without));
-            if w.access == Access::Purge && w.confirmed && !is_closed {
+            let deleted = matches!(w.access, Access::Deleted | Access::Purge);
+            if deleted && w.confirmed && takes_mail(&self.accounts[a]) {
                 self.contested.insert(i);
-                let why = "due to be destroyed, but it is open".to_string();
+                let why = "deleted, but it is open".to_string();
                 self.report.refused.push((w.id.clone(), why));
-                continue;
+                without = closed(Access::Suspended);
             }
             match self.restrict(a, without).await {
                 // Said again, and reported, when it is brought in line.
@@ -513,8 +538,7 @@ impl<D: Dial> Run<'_, D> {
             && is.aliases.len() == aliases.len()
             && is.aliases.values().all(|a| a.enable);
         let same_quota = is.quotas.len() == 1 && is.quotas.get("maxDiskQuota") == Some(&quota);
-        let plain =
-            is.roles.as_ref().is_some_and(|r| r.kind == "User") && is.member_group_ids.is_empty();
+        let plain = is.roles.as_ref().is_some_and(|r| r.kind == "User") && !is.in_groups;
         let fields = Fields {
             name: ((&is.name, &is.domain_id) != (&name.0, &name.1)).then_some(name),
             description: (is.description != Some(tag(&w.id))).then(|| tag(&w.id)),
@@ -531,10 +555,13 @@ impl<D: Dial> Run<'_, D> {
     async fn drop_domains(&mut self) -> Result<(), Error> {
         let mut used = self.domains_needed();
         used.insert(INTERNAL_DOMAIN.into());
+        let names = self.domain_names();
         for account in &self.accounts {
             let aliases = account.aliases.values().map(|a| &a.domain_id);
             for id in aliases.chain([&account.domain_id]) {
-                used.extend(self.domain_name(id).map(str::to_string));
+                if let Some(name) = names.get(id.as_str()).filter(|n| !used.contains(**n)) {
+                    used.insert(name.to_string());
+                }
             }
         }
         for domain in self.domains.iter().filter(|d| !used.contains(&d.name)) {

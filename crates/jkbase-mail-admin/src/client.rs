@@ -84,6 +84,11 @@ impl<D: Dial> Client<D> {
 
     /// The arguments of the answer to `op`.
     pub(crate) async fn call(&self, op: Op<'_>) -> Result<Value, Error> {
+        Ok(self.sized(op).await?.0)
+    }
+
+    /// The same, and how many bytes the whole answer had.
+    pub(crate) async fn sized(&self, op: Op<'_>) -> Result<(Value, usize), Error> {
         let (method, arguments) = op.wire();
         let done = tokio::time::timeout(CALL_TIMEOUT, self.exchange(method, arguments)).await;
         done.unwrap_or_else(|_| Err(broken(format_args!("no answer in {CALL_TIMEOUT:?}"))))
@@ -93,7 +98,7 @@ impl<D: Dial> Client<D> {
             })
     }
 
-    async fn exchange(&self, method: &str, arguments: Value) -> Result<Value, Error> {
+    async fn exchange(&self, method: &str, arguments: Value) -> Result<(Value, usize), Error> {
         let body = json!({
             "using": [
                 "urn:ietf:params:jmap:core",
@@ -131,6 +136,7 @@ impl<D: Dial> Client<D> {
             .await
             .map_err(|_| broken("the answer broke off or is too large"))?
             .to_bytes();
+        let size = answer.len();
         // Its own error would name what it stumbled on.
         let mut answer: Value =
             serde_json::from_slice(&answer).map_err(|_| broken("the answer is not JSON"))?;
@@ -149,7 +155,7 @@ impl<D: Dial> Client<D> {
                 return Err(Error::Refused(refusal(why)));
             }
         }
-        Ok(taken(&mut result, "/1"))
+        Ok((taken(&mut result, "/1"), size))
     }
 }
 

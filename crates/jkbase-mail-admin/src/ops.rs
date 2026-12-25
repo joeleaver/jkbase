@@ -8,7 +8,10 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// More objects of a kind than any plane has (at most 200 mailboxes): the VM isn't what we made.
-const MAX_OBJECTS: usize = 5000;
+const MAX_OBJECTS: usize = 1000;
+/// All answers about the objects of a kind together, three times what the largest plane comes to:
+/// they are held for a whole run, which a VM can draw out.
+pub(crate) const MAX_LISTED: usize = 4 << 20;
 /// Asked for at once. An account with all its aliases is about 6 KiB, an answer at most 1 MiB; and
 /// beyond 500 Stalwart leaves objects out without a word.
 const BATCH: usize = 50;
@@ -120,6 +123,11 @@ impl Permissions {
     }
 }
 
+/// Whether an object has any fields: which isn't kept.
+fn any<'de, D: serde::Deserializer<'de>>(object: D) -> Result<bool, D::Error> {
+    Ok(!Map::deserialize(object)?.is_empty())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Typed {
     #[serde(rename = "@type")]
@@ -133,8 +141,8 @@ pub(crate) struct Domain {
     pub name: String,
     #[serde(default)]
     pub enable: bool,
-    #[serde(default)]
-    pub aliases: BTreeMap<String, bool>,
+    #[serde(default, rename = "aliases", deserialize_with = "any")]
+    pub has_aliases: bool,
     #[serde(default)]
     pub catch_all_address: Option<String>,
     #[serde(default)]
@@ -154,7 +162,7 @@ impl Domain {
             id,
             name,
             enable: true,
-            aliases: BTreeMap::new(),
+            has_aliases: false,
             catch_all_address: None,
             allow_relaying: false,
             dkim_management: manual(),
@@ -165,7 +173,7 @@ impl Domain {
 
     pub fn is_plain(&self) -> bool {
         self.enable
-            && self.aliases.is_empty()
+            && !self.has_aliases
             && self.catch_all_address.is_none()
             && !self.allow_relaying
             && [
@@ -203,8 +211,8 @@ pub(crate) struct Account {
     pub permissions: Option<Permissions>,
     #[serde(default)]
     pub roles: Option<Typed>,
-    #[serde(default)]
-    pub member_group_ids: BTreeMap<String, bool>,
+    #[serde(default, rename = "memberGroupIds", deserialize_with = "any")]
+    pub in_groups: bool,
     #[serde(default)]
     pub quotas: BTreeMap<String, u64>,
     #[serde(default)]
@@ -353,17 +361,24 @@ impl<D: Dial> Client<D> {
     }
 
     async fn get<T: DeserializeOwned>(&self, kind: Kind, ids: &[String]) -> Result<Vec<T>, Error> {
-        let mut out = Vec::new();
+        let (mut out, mut listed) = (Vec::new(), 0);
         for ids in ids.chunks(BATCH) {
-            let mut answer = self.call(Op::Get(kind, ids)).await?;
+            let (mut answer, size) = self.sized(Op::Get(kind, ids)).await?;
+            listed += size;
+            if listed > MAX_LISTED {
+                match kind {
+                    Kind::Queued => break,
+                    _ => return Err(broken(format_args!("too much of {}", kind.name()))),
+                }
+            }
             let Value::Array(list) = taken(&mut answer, "/list") else {
                 return Err(broken("no list"));
             };
+            // Each of them once at most.
+            let mut ids: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
             for object in list {
                 // The error could quote what it didn't like.
-                let asked = object["id"]
-                    .as_str()
-                    .is_some_and(|id| ids.iter().any(|i| i == id));
+                let asked = object["id"].as_str().is_some_and(|id| ids.remove(id));
                 if !asked {
                     return Err(broken(format_args!("{} not asked for", kind.name())));
                 }

@@ -90,7 +90,7 @@ The log names a trouble once, not at each run, after `mail accounts:`
 |---|---|
 | `had an account, and it was gone: made again, empty` | The VM lost a mailbox it had confirmed, mail and all. Look at the disk and the last crash |
 | `accounts of no known mailbox` | The VM has accounts that the store doesn't know, as after a restore of the control store. Their sign-in is taken away and **their mail stays**, for you to judge |
-| `due to be destroyed, but it is open` | The store is older than the VM. Nothing is destroyed: find out whether the mailbox was restored since |
+| `deleted, but it is open` | The store is older than the VM, as after a restore of the control store, and the mailbox may have come back since. Its sign-in is taken away, and its mail stays even when its time is up. Restore the mailbox, and delete it again if it should go |
 | `isn't as it should be` | The VM refuses this one mailbox; the others work |
 | `mail server call …` | No answer, or none that makes sense: the VM is slow, hangs or is on its way down. Whether it starts again is decided above, not here |
 

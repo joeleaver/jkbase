@@ -529,5 +529,7 @@ pub async fn a_closed_mailbox_does_as_little_as_it_should(mail: &Mail) {
     let report = once(mail, &old, None, &[]).await;
     let kept = report.gone.is_empty() && report.refused.len() == 1;
     assert!(kept, "{report:?}");
+    assert!(!signs_in(grace).await, "deleted, the table says");
+    settle(mail, &table(Access::Open), &[]).await;
     mail.brings(grace, "Subject: two").await;
 }

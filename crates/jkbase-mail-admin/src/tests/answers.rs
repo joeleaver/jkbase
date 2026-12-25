@@ -2,10 +2,11 @@
 
 use crate::client::{CALL_TIMEOUT, Client, Dial, Error, MAX_ANSWER};
 use crate::fake::{SECRET, request, response};
-use crate::ops::{Kind, Op};
-use crate::reconcile::reconcile;
+use crate::ops::{Kind, MAX_LISTED, Op};
+use crate::reconcile::{Access, Wanted, reconcile};
 use anyhow::Result;
 use base64::Engine;
+use jkbase_common::mailbox::{HOST_ACCOUNT, INTERNAL_DOMAIN};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncWriteExt, DuplexStream};
@@ -171,6 +172,94 @@ async fn an_answer_is_about_what_was_asked() {
         is_broken(client.change(op, "a").await, "not said to be done");
     }
     client.change(Op::RemoveAccount("b"), "b").await.unwrap();
+}
+
+/// What a run holds at once, a VM can't choose.
+#[tokio::test]
+async fn objects_come_once_and_not_too_much_of_them() {
+    let twice = says(|m, _| match m.ends_with("query") {
+        true => result(m, json!({"ids": ["a"]})),
+        false => {
+            let one = json!({"id": "a", "size": 1});
+            result(m, json!({"list": [one, one]}))
+        }
+    });
+    is_broken(twice.queued().await, "not asked for");
+
+    // Many, and each with a lot that nobody wants.
+    let calls = Arc::new(Mutex::new(0));
+    let large = |kind: &'static str, calls: Arc<Mutex<usize>>| {
+        says(move |m, a| {
+            if m.ends_with("query") {
+                let ids = (0..900).map(|n| format!("i{n:04}"));
+                return result(m, json!({"ids": ids.collect::<Vec<_>>()}));
+            }
+            assert!(m.starts_with(kind));
+            *calls.lock().unwrap() += 1;
+            let pad = "x".repeat(MAX_ANSWER / 60);
+            let typed = json!({"@type": "Manual"});
+            let object = |id: &Value| {
+                json!({"id": id, "@type": "User", "name": pad, "domainId": "d", "size": 1,
+                "dkimManagement": typed, "dnsManagement": typed, "certificateManagement": typed})
+            };
+            let list = a["ids"].as_array().unwrap().iter().map(object);
+            result(m, json!({"list": list.collect::<Vec<_>>()}))
+        })
+    };
+    let most = MAX_LISTED / (MAX_ANSWER / 60 * 50) + 1;
+    is_broken(
+        large("x:Account", calls.clone()).accounts().await,
+        "too much",
+    );
+    is_broken(large("x:Domain", calls.clone()).domains().await, "too much");
+    assert!(*calls.lock().unwrap() <= 2 * most);
+    // A long queue counts for less.
+    let queued = large("x:Queued", calls).queued().await.unwrap();
+    assert!((50..900).contains(&queued.len()));
+}
+
+/// The most a VM can be asked about, in the time of a blink and not of a run: nothing in between
+/// the calls gives way to anybody else.
+#[tokio::test]
+async fn many_accounts_and_domains_are_soon_looked_through() {
+    let client = says(|m, a| {
+        if m.contains("Queued") {
+            return result(m, json!({"ids": []}));
+        }
+        if m.ends_with("query") {
+            let ids = (0..1000).map(|n| format!("i{n:04}"));
+            return result(m, json!({"ids": ids.collect::<Vec<_>>()}));
+        }
+        let typed = json!({"@type": "Manual"});
+        let object = |id: &Value| {
+            let n: usize = id.as_str().unwrap()[1..].parse().unwrap();
+            let (name, domain) = match (m.contains("Domain"), n) {
+                (true, 999) => (INTERNAL_DOMAIN.to_string(), ""),
+                (false, 0) => (HOST_ACCOUNT.to_string(), "i0999"),
+                _ => (format!("n{n}"), "i0998"),
+            };
+            json!({"id": id, "@type": "User", "name": name, "domainId": domain, "enable": true,
+                "dkimManagement": typed, "dnsManagement": typed, "certificateManagement": typed})
+        };
+        let list = a["ids"].as_array().unwrap().iter().map(object);
+        result(m, json!({"list": list.collect::<Vec<_>>()}))
+    });
+    let wanted: Vec<Wanted> = (0..200)
+        .map(|n| Wanted {
+            id: format!("mb-{n:032x}"),
+            address: format!("nobody{n}@n998"),
+            aliases: Vec::new(),
+            quota_bytes: 1,
+            access: Access::Purge,
+            account_id: None,
+            confirmed: false,
+        })
+        .collect();
+    let begun = std::time::Instant::now();
+    let report = reconcile(&client, &wanted, |_| false).await;
+    // It said yes to nothing that was asked of it.
+    assert!(report.broken.is_some() && report.gone.is_empty());
+    assert!(begun.elapsed().as_secs() < 2, "{:?}", begun.elapsed());
 }
 
 /// Any shape of JSON in any place is an error of the call, never a panic.

@@ -221,13 +221,30 @@ async fn a_table_older_than_the_vm_destroys_nothing() {
     let mut table = before();
     table[0].access = Access::Purge;
     table[0].confirmed = true;
-    // Confirmed closed, the table says, but it is open.
-    let report = once(vm, &table, None, &[1]).await;
-    assert!(report.gone.is_empty() && account(vm, 1).is_some());
-    assert_eq!(report.refused[0].0, mailbox_id(1));
+    // Confirmed closed, the table says, but it is open. The same before it is due, however often
+    // it is looked at: that must not make it look closed by the time it is.
+    for access in [
+        Access::Purge,
+        Access::Deleted,
+        Access::Deleted,
+        Access::Purge,
+    ] {
+        table[0].access = access;
+        let report = once(vm, &table, None, &[1]).await;
+        assert!(report.broken.is_none() && report.gone.is_empty());
+        let why = "deleted, but it is open".to_string();
+        assert_eq!(report.refused, [(mailbox_id(1), why)]);
+        assert!(!report.applied.iter().any(|(id, _)| *id == mailbox_id(1)));
+        assert_eq!(without(&account(vm, 1).unwrap()), ["authenticate"]);
+    }
+    // Back by the table too, deleted again, closed, confirmed, and then due.
+    table[0].access = Access::Open;
+    settle(vm, &table, &[]).await;
     assert!(without(&account(vm, 1).unwrap()).is_empty());
-    // As it should be: closed, confirmed, and then due.
     table[0].access = Access::Deleted;
+    table[0].confirmed = false;
+    settle(vm, &table, &[]).await;
+    table[0].confirmed = true;
     settle(vm, &table, &[]).await;
     assert_eq!(without(&account(vm, 1).unwrap()).len(), 3);
     table[0].access = Access::Purge;

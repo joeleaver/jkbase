@@ -154,7 +154,7 @@ struct Last {
     /// Runs in a row that didn't do everything.
     failures: u32,
     next: Instant,
-    /// What the operator was told of it.
+    /// What the operator was told since all was well: a VM can't have it said again by taking turns.
     told: Vec<String>,
 }
 
@@ -179,6 +179,19 @@ struct Outcome {
     /// Nothing is left that another run could do.
     done: bool,
 }
+
+impl Outcome {
+    fn nothing(rows: &[Mailbox], why: anyhow::Error) -> Self {
+        Self {
+            revisions: revisions(rows),
+            says: vec![format!("{why:#}")],
+            done: false,
+        }
+    }
+}
+
+/// More than this isn't kept of what the operator was told of one plane.
+const TOLD_MOST: usize = 1000;
 
 impl Reconciler {
     pub(crate) fn new(platform: Arc<Mutex<PlatformState>>) -> Arc<Self> {
@@ -273,11 +286,16 @@ impl Reconciler {
             false => doubled(RETRY_FIRST, RETRY_MOST, last.failures),
         };
         last.next = Instant::now() + pause;
-        // Once, not at every run.
-        for what in outcome.says.iter().filter(|w| !last.told.contains(w)) {
-            warn!(project = %plane.project_id, "mail accounts: {what}");
+        if outcome.says.is_empty() || last.told.len() > TOLD_MOST {
+            last.told.clear();
         }
-        last.told = outcome.says;
+        // Once, not at every run.
+        for what in outcome.says {
+            if !last.told.contains(&what) {
+                warn!(project = %plane.project_id, "mail accounts: {what}");
+                last.told.push(what);
+            }
+        }
     }
 
     async fn run<C: Connect>(
@@ -289,23 +307,18 @@ impl Reconciler {
     ) -> Outcome {
         let turn = self.turns.of(&plane.mbx_id);
         let _turn = turn.lock().await;
-        // The rows only now: whoever had the turn before may have changed them.
-        let begun = (|| {
-            let rows = store.list_mailboxes(&plane.project_id)?;
-            let secret = store.mail_management_secret(&plane.project_id, &plane.mbx_id)?;
-            anyhow::Ok((rows.context("the plane is gone")?, secret))
-        })();
-        let (rows, secret) = match begun {
-            Ok(begun) => begun,
-            Err(e) => {
-                return Outcome {
-                    revisions: Vec::new(),
-                    says: vec![format!("{e:#}")],
-                    done: false,
-                };
-            }
-        };
+        // Before the rows: one that came back in its last second must not count as due.
         let now = unix_now();
+        // The rows only now: whoever had the turn before may have changed them.
+        let rows = store.list_mailboxes(&plane.project_id);
+        let rows = match rows.and_then(|rows| rows.context("the plane is gone")) {
+            Ok(rows) => rows,
+            Err(e) => return Outcome::nothing(&[], e),
+        };
+        let secret = match store.mail_management_secret(&plane.project_id, &plane.mbx_id) {
+            Ok(secret) => secret,
+            Err(e) => return Outcome::nothing(&rows, e),
+        };
         let door = Door {
             platform: &self.platform,
             store,
