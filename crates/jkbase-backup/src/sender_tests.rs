@@ -357,3 +357,87 @@ async fn the_listing_check_finds_exactly_what_is_missing() {
     assert!(provider.lists.load(SeqCst) > 1, "more than one page");
     assert!(nightly.check_listed(&[]).await.unwrap().is_empty());
 }
+
+/// Every byte the sender reads of this disk is counted against its limit, whatever it sends: the
+/// source once, the sealed file for its digests and again as it goes out, and to check an upload
+/// the source, the download as it is written, and as it is read. A reader left out fails this.
+#[tokio::test]
+async fn whatever_is_read_to_be_sent_is_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (_provider, url) = Provider::serve().await;
+    let (s, _) = sender(client(&url, "b"), StorageClass::Standard, work.path());
+    let limit = ReadLimit::bytes_per_sec(1 << 40);
+    let s = s.with_read_limit(limit.clone());
+    let key = DataKey::generate();
+    let data = sample(700_000);
+    let n = data.len() as u64;
+    let src = dir.path().join("src");
+    std::fs::write(&src, &data).unwrap();
+    let mut before = 0;
+    let mut counted = || limit.taken() - std::mem::replace(&mut before, limit.taken());
+
+    let f = s.send_file(&key, &src, Encoding::Zstd, FileRole::Main);
+    assert_eq!(f.await.unwrap().sealed_size * 2 + n, counted(), "a file");
+    let sha = hex(&Sha256::digest(&data));
+    let f = s.send_known_file(&key, &src, &sha, Encoding::Zstd, FileRole::Main);
+    assert_eq!(f.await.unwrap().sealed_size * 2 + n, counted(), "a tar");
+
+    let id = ObjectId::random();
+    let stream = || chunks(data.clone(), 4096);
+    let f = s
+        .send_stream(&key, id, stream(), n, Encoding::None, FileRole::Part)
+        .await
+        .unwrap();
+    assert_eq!(f.sealed_size * 2 + n, counted(), "a segment");
+    let (enc, role) = (Encoding::None, FileRole::Part);
+    let again = s.verify_stream(&key, id, "v3", stream(), n, enc, role);
+    assert!(again.await.unwrap().is_some());
+    assert_eq!(f.sealed_size * 2 + n, counted(), "a check of it");
+
+    let list = s.send_part_list(&key, vec![f]).await.unwrap();
+    assert_eq!(list.sealed_size * 2, counted(), "a part list");
+    let put = s.send_control_store(&src).await.unwrap();
+    assert_eq!(put.size * 2 + n, counted(), "the control store");
+}
+
+/// A send dropped while it waits its turn lets go of its source at once, not when the limit would
+/// have let it read to the end.
+#[tokio::test]
+async fn a_dropped_send_ends_its_read() {
+    struct Pinned(#[allow(dead_code)] std::sync::Arc<()>);
+    impl tokio::io::AsyncRead for Pinned {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            buf.initialize_unfilled();
+            buf.advance(buf.remaining());
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+    let work = tempfile::tempdir().unwrap();
+    let (_provider, url) = Provider::serve().await;
+    let (s, _) = sender(client(&url, "b"), StorageClass::Standard, work.path());
+    let s = s.with_read_limit(ReadLimit::bytes_per_sec(1_000_000));
+    let (key, pin) = (DataKey::generate(), std::sync::Arc::new(()));
+    let send = s.send_stream(
+        &key,
+        ObjectId::random(),
+        Pinned(pin.clone()),
+        1 << 40,
+        Encoding::None,
+        FileRole::Part,
+    );
+    let short = std::time::Duration::from_millis(300);
+    assert!(tokio::time::timeout(short, send).await.is_err());
+    let let_go = async {
+        while std::sync::Arc::strong_count(&pin) > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let soon = std::time::Duration::from_secs(10);
+    tokio::time::timeout(soon, let_go).await.expect("let go of");
+    assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
+}
