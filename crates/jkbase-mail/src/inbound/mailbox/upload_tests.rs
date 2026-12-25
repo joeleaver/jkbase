@@ -57,9 +57,13 @@ async fn head(c: &mut UnixStream) -> (String, usize) {
         got.push(c.read_u8().await.unwrap());
     }
     let text = String::from_utf8(got).unwrap();
-    let (_, n) = text.split_once("content-length: ").unwrap();
-    let n = n.lines().next().unwrap().parse().unwrap();
+    let n = promised(&text);
     (text, n)
+}
+
+fn promised(head: &str) -> usize {
+    let (_, n) = head.split_once("content-length: ").unwrap();
+    n.lines().next().unwrap().parse().unwrap()
 }
 
 fn message(len: usize) -> Vec<u8> {
@@ -92,6 +96,7 @@ async fn a_message_arrives_whole_with_its_length_said_first() {
 }
 
 /// The server never gets as many bytes as it was promised, so it can't take what it has for whole.
+/// If the file fails before the connection first writes, it gets nothing, not even the head.
 #[tokio::test]
 async fn a_file_that_changes_breaks_the_request_off() {
     let len = 5 * PIECE;
@@ -111,15 +116,18 @@ async fn a_file_that_changes_breaks_the_request_off() {
         change(&mut f);
         let server = async {
             let (mut c, _) = w.listener.accept().await.unwrap();
-            let (_, n) = head(&mut c).await;
-            let mut body = Vec::new();
-            let _ = c.read_to_end(&mut body).await;
-            (body.len(), n)
+            let mut all = Vec::new();
+            let _ = c.read_to_end(&mut all).await;
+            all
         };
         let meta = meta();
-        let (said, (got, promised)) = tokio::join!(w.policy.deliver_spooled(&meta, m), server);
+        let (said, all) = tokio::join!(w.policy.deliver_spooled(&meta, m), server);
         assert!(matches!(said, Err(PolicyError::Retryable(_))), "{what}");
-        assert!(got < promised, "{what}: {got} of {promised}");
+        if let Some(end) = all.windows(4).position(|w| w == b"\r\n\r\n") {
+            let promised = promised(std::str::from_utf8(&all[..end]).unwrap());
+            let got = all.len() - end - 4;
+            assert!(got < promised, "{what}: {got} of {promised}");
+        }
         assert!(trouble.get().is_some(), "{what}");
     }
 }
