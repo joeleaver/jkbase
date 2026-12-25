@@ -15,6 +15,7 @@ pub mod dispatch;
 pub mod headers;
 pub mod spool;
 mod store;
+pub mod upload;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
