@@ -440,6 +440,56 @@ fn update_level_in(
     backup_notices::queue_in(txn, &notice)
 }
 
+/// [`Store::set_backup_named`], in the caller's transaction. `None`: nothing was written.
+fn set_named_in(
+    txn: &redb::WriteTransaction,
+    project_id: &str,
+    generation: &str,
+    named: Usage,
+) -> Result<Option<bool>> {
+    let live = match Incarnation::find(txn, project_id, generation)? {
+        None => return Ok(None),
+        Some(Incarnation::Deleted(tomb)) => return top_up_retired_in(txn, tomb, named).map(Some),
+        Some(live @ Incarnation::Live(_)) => live,
+    };
+    let key = format!("{}\0{project_id}", live.owner_key()?);
+    let row = NamedRow {
+        bytes: named.bytes,
+        files: named.files,
+        generation: generation.to_string(),
+    };
+    let mut table = txn.open_table(BACKUP_NAMED)?;
+    let old: Option<NamedRow> = decode(table.get(key.as_str())?)?;
+    let changed = old.as_ref() != Some(&row);
+    if changed {
+        table.insert(key.as_str(), serde_json::to_vec(&row)?.as_slice())?;
+    }
+    Ok(Some(changed))
+}
+
+/// [`Store::release_backup`], in the caller's transaction, whose own writes the level counts.
+fn release_in(
+    txn: &redb::WriteTransaction,
+    owner: LedgerOwner<'_>,
+    booked: Usage,
+    now: u64,
+) -> Result<()> {
+    let key = owner.key()?;
+    {
+        let mut table = txn.open_table(BACKUP_RESERVED)?;
+        let held: Usage = decode(table.get(key.as_str())?)?.unwrap_or_default();
+        let left = held.minus(booked);
+        if left.is_zero() {
+            table.remove(key.as_str())?;
+        } else {
+            table.insert(key.as_str(), serde_json::to_vec(&left)?.as_slice())?;
+        }
+    }
+    let (named, tail, reserved) = used_parts(txn, &key, now)?;
+    let used = named.plus(tail).plus(reserved);
+    update_level_in(txn, owner, used, limit_in(txn, &key)?, false, now)
+}
+
 impl Store {
     /// Set what `project_id`'s current copies name off-host, from the index's counters.
     /// `Some(changed)`, or `None` (nothing written) unless the project is registered under
@@ -456,29 +506,12 @@ impl Store {
         files: u64,
     ) -> Result<Option<bool>> {
         let txn = self.db.begin_write()?;
-        let changed = match Incarnation::find(&txn, project_id, generation)? {
-            None => return Ok(None),
-            Some(Incarnation::Deleted(tomb)) => {
-                top_up_retired_in(&txn, tomb, Usage { bytes, files })?
-            }
-            Some(live @ Incarnation::Live(_)) => {
-                let key = format!("{}\0{project_id}", live.owner_key()?);
-                let row = NamedRow {
-                    bytes,
-                    files,
-                    generation: generation.to_string(),
-                };
-                let mut table = txn.open_table(BACKUP_NAMED)?;
-                let old: Option<NamedRow> = decode(table.get(key.as_str())?)?;
-                let changed = old.as_ref() != Some(&row);
-                if changed {
-                    table.insert(key.as_str(), serde_json::to_vec(&row)?.as_slice())?;
-                }
-                changed
-            }
-        };
-        txn.commit()?;
-        Ok(Some(changed))
+        let changed = set_named_in(&txn, project_id, generation, Usage { bytes, files })?;
+        if changed.is_none() {
+            return Ok(None);
+        }
+        self.commit(txn)?;
+        Ok(changed)
     }
 
     /// Count versions that left `project_id`'s named set into its owner's tail, one file each,
@@ -528,7 +561,7 @@ impl Store {
             }
             counted
         };
-        txn.commit()?;
+        self.commit(txn)?;
         Ok(Some(counted))
     }
 
@@ -562,7 +595,7 @@ impl Store {
                 Reserve::Granted
             }
         };
-        txn.commit()?;
+        self.commit(txn)?;
         Ok(outcome)
     }
 
@@ -576,23 +609,31 @@ impl Store {
         files: u64,
         now: u64,
     ) -> Result<()> {
-        let key = owner.key()?;
         let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(BACKUP_RESERVED)?;
-            let held: Usage = decode(table.get(key.as_str())?)?.unwrap_or_default();
-            let left = held.minus(Usage { bytes, files });
-            if left.is_zero() {
-                table.remove(key.as_str())?;
-            } else {
-                table.insert(key.as_str(), serde_json::to_vec(&left)?.as_slice())?;
-            }
-        }
-        let (named, tail, reserved) = used_parts(&txn, &key, now)?;
-        let used = named.plus(tail).plus(reserved);
-        update_level_in(&txn, owner, used, limit_in(&txn, &key)?, false, now)?;
-        txn.commit()?;
+        release_in(&txn, owner, Usage { bytes, files }, now)?;
+        self.commit(txn)?;
         Ok(())
+    }
+
+    /// [`Self::set_backup_named`] to `named`, then [`Self::release_backup`] of `booked`, in one
+    /// transaction: at no instant is a send that landed counted by neither (P0-LED-1), and none
+    /// is left counted by both. `None`, and the booking stays, where the total can't be set.
+    pub fn settle_backup_send(
+        &self,
+        (project_id, generation): (&str, &str),
+        named: Usage,
+        owner: LedgerOwner<'_>,
+        booked: Usage,
+        now: u64,
+    ) -> Result<Option<bool>> {
+        let txn = self.db.begin_write()?;
+        let changed = set_named_in(&txn, project_id, generation, named)?;
+        if changed.is_none() {
+            return Ok(None);
+        }
+        release_in(&txn, owner, booked, now)?;
+        self.commit(txn)?;
+        Ok(changed)
     }
 
     /// Drop every reservation: at start-up, before the (single) sender runs, nothing is in
@@ -605,7 +646,7 @@ impl Store {
             table.retain(|_, _| false)?;
             n
         };
-        txn.commit()?;
+        self.commit(txn)?;
         Ok(n)
     }
 
@@ -649,7 +690,7 @@ impl Store {
             })?;
             (stale, ids)
         };
-        txn.commit()?;
+        self.commit(txn)?;
         Ok(removed)
     }
 }

@@ -6,7 +6,8 @@
 //!    first byte, so a crash leaves a name to look up at the provider
 //!    ([`Index::pending_sends`]): there, it is finished or abandoned.
 //! 2. [`Index::finish_segment_send`] records the file in `segment_sent` and drops the
-//!    journal row in one transaction.
+//!    journal row in one transaction. For the last segment that is step 3's too
+//!    ([`Index::finish_version_send`]): a commit less for every file.
 //! 3. [`Index::mark_sent`] names the version iff it is still this incarnation of the key
 //!    (`born <= change`), no newer one is named, and the live one is not remote. A version
 //!    a customer overwrote meanwhile is still named: it is the newest one off-host, and
@@ -34,6 +35,114 @@ fn from(after: Option<&str>) -> (Bound<&str>, Bound<&str>) {
         after.map_or(Bound::Unbounded, Bound::Excluded),
         Bound::Unbounded,
     )
+}
+
+/// [`Index::finish_segment_send`], in the caller's transaction.
+fn finish_in(
+    w: &WriteTransaction,
+    seg: &str,
+    sent: &SentSegment,
+    md5: [u8; 16],
+    now: u64,
+) -> Result<()> {
+    let pending = w
+        .open_table(SEND_PENDING)?
+        .remove(seg)?
+        .and_then(|v| serde_json::from_slice::<SendPendingRow>(v.value()).ok());
+    let Some(pending) = pending.filter(|p| p.file_id == sent.file_id) else {
+        return Err(ObjectError::InvalidArgument(format!(
+            "segment {seg} is not pending as file {}",
+            sent.file_id
+        )));
+    };
+    let row = SegmentSentRow {
+        sent: sent.clone(),
+        sent_unix: now,
+        owner: pending.owner,
+        md5: Some(format!("{:032x}", u128::from_be_bytes(md5))),
+    };
+    w.open_table(SEGMENT_SENT)?
+        .insert(seg, json(&row).as_slice())?;
+    Ok(())
+}
+
+/// [`Index::mark_sent`], in the caller's transaction, whose own writes it sees.
+fn mark_in(w: &WriteTransaction, job: &BackupJob) -> Result<MarkOutcome> {
+    let k = obj_key(&job.bucket, &job.key);
+    let sent = sent_row(w, &k)?;
+    if sent.as_ref().is_some_and(|s| s.change == job.change) {
+        return Ok(MarkOutcome::AlreadyNamed);
+    }
+    let mut md5s = Vec::with_capacity(job.segments.len());
+    for s in &job.segments {
+        let row = segment_sent(w, &s.id)?.filter(|r| {
+            r.owner.change == job.change && r.owner.bucket == job.bucket && r.owner.key == job.key
+        });
+        md5s.push(row.as_ref().and_then(SegmentSentRow::md5));
+        if s.remote.is_some() || row.is_none() {
+            return Err(ObjectError::InvalidArgument(format!(
+                "{}/{}: segment {} was not sent for change {}",
+                job.bucket, job.key, s.id, job.change
+            )));
+        }
+    }
+    let state = key_state(w, &k)?;
+    let live_remote = w
+        .open_table(MANIFESTS)?
+        .get(k.as_slice())?
+        .and_then(|v| segments_of(v.value()))
+        .is_some_and(|m| m.iter().any(|s| s.remote.is_some()));
+    let may = state.is_some_and(|s| s.born <= job.change && job.change <= s.change)
+        && sent.as_ref().is_none_or(|s| s.change < job.change)
+        && !live_remote;
+    if !may {
+        for s in &job.segments {
+            unname_segment(w, &s.id)?;
+        }
+        return Ok(MarkOutcome::Stale);
+    }
+    // The rows', not the job's own: they are of what is off-host.
+    let read = BackupJob {
+        md5s,
+        ..job.clone()
+    };
+    let holds = read.holds();
+    if holds == Some(false) {
+        return Ok(MarkOutcome::Altered);
+    }
+    unname_sent(w, &k)?;
+    let row = SentRow {
+        change: job.change,
+        meta: job.meta.clone(),
+        manifest: job.segments.clone(),
+        checked: holds == Some(true),
+    };
+    name_sent(w, &k, &row)?;
+    if let Some(s) = state {
+        // `job.change < s.change` in the else arm, so `+ 1` can't overflow. A place
+        // taken after `job` (a slow-class gap) is kept: the wait began there. By the
+        // clock it began with the first version after `job`, whose time nothing
+        // keeps: the live one's is at most this send too late.
+        let next = if s.change == job.change {
+            KeyState::settled(s.born, s.change)
+        } else {
+            let live = w
+                .open_table(OBJECTS)?
+                .get(k.as_slice())?
+                .and_then(|v| serde_json::from_slice::<ObjectMeta>(v.value()).ok());
+            let since = live.map(|m| m.last_modified);
+            KeyState {
+                queued_at: s.queued_at.map(|at| at.max(job.change + 1)),
+                waiting_unix: waiting_from(since, now_secs()),
+                ..s
+            }
+        };
+        set_state(w, &k, state, Some(next))?;
+    }
+    Ok(match holds {
+        Some(_) => MarkOutcome::Named,
+        None => MarkOutcome::NamedUnchecked,
+    })
 }
 
 impl Index {
@@ -220,26 +329,23 @@ impl Index {
         md5: [u8; 16],
         now: u64,
     ) -> Result<()> {
+        self.write(|w| finish_in(w, seg, sent, md5, now))
+    }
+
+    /// [`finish_segment_send`](Self::finish_segment_send) of `job`'s last segment to go and
+    /// [`mark_sent`](Self::mark_sent) of `job`, in one transaction. If `job` can't be judged
+    /// neither is done: the upload stays journalled, for the next start or pass to look up.
+    pub fn finish_version_send(
+        &self,
+        job: &BackupJob,
+        seg: &str,
+        sent: &SentSegment,
+        md5: [u8; 16],
+        now: u64,
+    ) -> Result<MarkOutcome> {
         self.write(|w| {
-            let pending = w
-                .open_table(SEND_PENDING)?
-                .remove(seg)?
-                .and_then(|v| serde_json::from_slice::<SendPendingRow>(v.value()).ok());
-            let Some(pending) = pending.filter(|p| p.file_id == sent.file_id) else {
-                return Err(ObjectError::InvalidArgument(format!(
-                    "segment {seg} is not pending as file {}",
-                    sent.file_id
-                )));
-            };
-            let row = SegmentSentRow {
-                sent: sent.clone(),
-                sent_unix: now,
-                owner: pending.owner,
-                md5: Some(format!("{:032x}", u128::from_be_bytes(md5))),
-            };
-            w.open_table(SEGMENT_SENT)?
-                .insert(seg, json(&row).as_slice())?;
-            Ok(())
+            finish_in(w, seg, sent, md5, now)?;
+            mark_in(w, job)
         })
     }
 
@@ -309,85 +415,7 @@ impl Index {
     /// Dequeues the key if `job` is still its live version; else the live one waits from
     /// the change after `job`, its first unsent one as far as the queue is concerned.
     pub fn mark_sent(&self, job: &BackupJob) -> Result<MarkOutcome> {
-        let k = obj_key(&job.bucket, &job.key);
-        self.write(|w| {
-            let sent = sent_row(w, &k)?;
-            if sent.as_ref().is_some_and(|s| s.change == job.change) {
-                return Ok(MarkOutcome::AlreadyNamed);
-            }
-            let mut md5s = Vec::with_capacity(job.segments.len());
-            for s in &job.segments {
-                let row = segment_sent(w, &s.id)?.filter(|r| {
-                    r.owner.change == job.change
-                        && r.owner.bucket == job.bucket
-                        && r.owner.key == job.key
-                });
-                md5s.push(row.as_ref().and_then(SegmentSentRow::md5));
-                if s.remote.is_some() || row.is_none() {
-                    return Err(ObjectError::InvalidArgument(format!(
-                        "{}/{}: segment {} was not sent for change {}",
-                        job.bucket, job.key, s.id, job.change
-                    )));
-                }
-            }
-            let state = key_state(w, &k)?;
-            let live_remote = w
-                .open_table(MANIFESTS)?
-                .get(k.as_slice())?
-                .and_then(|v| segments_of(v.value()))
-                .is_some_and(|m| m.iter().any(|s| s.remote.is_some()));
-            let may = state.is_some_and(|s| s.born <= job.change && job.change <= s.change)
-                && sent.as_ref().is_none_or(|s| s.change < job.change)
-                && !live_remote;
-            if !may {
-                for s in &job.segments {
-                    unname_segment(w, &s.id)?;
-                }
-                return Ok(MarkOutcome::Stale);
-            }
-            // The rows', not the job's own: they are of what is off-host.
-            let read = BackupJob {
-                md5s,
-                ..job.clone()
-            };
-            let holds = read.holds();
-            if holds == Some(false) {
-                return Ok(MarkOutcome::Altered);
-            }
-            unname_sent(w, &k)?;
-            let row = SentRow {
-                change: job.change,
-                meta: job.meta.clone(),
-                manifest: job.segments.clone(),
-                checked: holds == Some(true),
-            };
-            name_sent(w, &k, &row)?;
-            if let Some(s) = state {
-                // `job.change < s.change` in the else arm, so `+ 1` can't overflow. A place
-                // taken after `job` (a slow-class gap) is kept: the wait began there. By the
-                // clock it began with the first version after `job`, whose time nothing
-                // keeps: the live one's is at most this send too late.
-                let next = if s.change == job.change {
-                    KeyState::settled(s.born, s.change)
-                } else {
-                    let live = w
-                        .open_table(OBJECTS)?
-                        .get(k.as_slice())?
-                        .and_then(|v| serde_json::from_slice::<ObjectMeta>(v.value()).ok());
-                    let since = live.map(|m| m.last_modified);
-                    KeyState {
-                        queued_at: s.queued_at.map(|at| at.max(job.change + 1)),
-                        waiting_unix: waiting_from(since, now_secs()),
-                        ..s
-                    }
-                };
-                set_state(w, &k, state, Some(next))?;
-            }
-            Ok(match holds {
-                Some(_) => MarkOutcome::Named,
-                None => MarkOutcome::NamedUnchecked,
-            })
-        })
+        self.write(|w| mark_in(w, job))
     }
 
     /// The sender gives up on `job` for now. If it is still its key's live version it stays

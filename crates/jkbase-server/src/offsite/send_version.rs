@@ -197,15 +197,29 @@ pub(super) async fn send_version(
     mut job: BackupJob,
     report: &mut SendReport,
 ) -> Result<Sent> {
-    for n in unsent(&job) {
-        match send_segment(sender, store, key, &job, n).await? {
-            Ok(md5) => job.md5s[n] = Some(md5),
+    let left = unsent(&job);
+    let mut outcome = None;
+    for &n in &left {
+        let (sent, md5) = match upload_segment(sender, store, key, &job, n).await? {
+            Ok(uploaded) => uploaded,
             Err(unread) => return Ok(Sent::Unread(unread)),
+        };
+        let seg = &job.segments[n].id;
+        if left.last() == Some(&n) {
+            // With the naming, in one commit.
+            outcome = Some(store.finish_version_send(&job, seg, &sent, md5).await?);
+        } else {
+            store.finish_segment_send(seg, &sent, md5).await?;
         }
+        job.md5s[n] = Some(md5);
         report.files += 1;
         report.bytes += jkbase_seal::sealed_len(job.segments[n].size)?;
     }
-    match store.mark_sent(&job).await? {
+    let outcome = match outcome {
+        Some(o) => o,
+        None => store.mark_sent(&job).await?, // all of it was off-host already
+    };
+    match outcome {
         MarkOutcome::Named => report.named += 1,
         MarkOutcome::NamedUnchecked => {
             report.named += 1;
@@ -219,15 +233,16 @@ pub(super) async fn send_version(
 }
 
 /// Upload segment `n` of `job` as a new file: journalled under a fresh id, with the size it seals
-/// to, before its first byte. Returns its MD5. If its bytes can't be read, or are the last to show
-/// the file altered, nothing was sent, and nothing is pending.
-async fn send_segment(
+/// to, before its first byte. Returns what the caller is to record as sent, and its MD5. If its
+/// bytes can't be read, or are the last to show the file altered, nothing was sent, and nothing is
+/// pending.
+async fn upload_segment(
     sender: &Sender,
     store: &ObjectStore,
     key: &DataKey,
     job: &BackupJob,
     n: usize,
-) -> Result<Result<[u8; 16], Unread>> {
+) -> Result<Result<(SentSegment, [u8; 16]), Unread>> {
     let seg = &job.segments[n];
     let id = ObjectId::random();
     let sealed = jkbase_seal::sealed_len(seg.size)?;
@@ -264,10 +279,7 @@ async fn send_segment(
     let md5 = md5
         .await
         .context("a segment sent but not read to its end")?;
-    store
-        .finish_segment_send(&seg.id, &sent_segment(&f), md5)
-        .await?;
-    Ok(Ok(md5))
+    Ok(Ok((sent_segment(&f), md5)))
 }
 
 /// A sent file in the engine's terms.

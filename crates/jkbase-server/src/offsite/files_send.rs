@@ -32,10 +32,11 @@
 //!    still tries one version more. Any other failure is taken for the provider's, and three in a
 //!    row end the pass.
 //! 4. The engine names the version only if it still may (`born <= change`, newer than the
-//!    named one, not remote). Then the outbox goes to the ledger, then the named total, then
-//!    the booking is given back. A version let go of unnamed (a delete's drain, an error, bytes
-//!    unreadable or reclaimed by an overwrite) has its files counted first
-//!    ([`files_ledger::let_go`], P0-LED-2); if that fails the booking is kept.
+//!    named one, not remote), in the commit that records its last segment as sent. Then the
+//!    outbox goes to the ledger, then the named total, and with it the booking is given back.
+//!    A version let go of unnamed (a delete's drain, an error, bytes unreadable or reclaimed by
+//!    an overwrite) has its files counted first ([`files_ledger::let_go`], P0-LED-2); if that
+//!    fails the booking is kept.
 //!
 //! **Who sends.** One sender, on the off-host job's own low-priority thread, one pass at a
 //! time, beside the database and index copies ([`super::lanes`]); reservations are reset at its start
@@ -44,7 +45,7 @@
 //! [`sealing_key`]: crate::slow_remote::keys::sealing_key
 
 use super::copy_turns::Turns;
-use super::files_ledger::{Held, SWEEP, hand_over, let_go, sweep_page};
+use super::files_ledger::{Held, SWEEP, hand_over, hand_over_sent, let_go, sweep_page};
 use super::files_resolve::{Resolved, resolve};
 use super::now_unix;
 pub(crate) use super::send_version::sent_segment;
@@ -377,17 +378,9 @@ pub(crate) async fn send_project(
             };
             let sent = match sent {
                 Some(Ok(Sent::Marked)) => {
-                    match hand_over(ctx.control, store, inc).await {
-                        Ok(changed) => report.ledger |= changed,
-                        Err(e) => {
-                            // The named total may not have grown: the booking stays (P0-LED-1).
-                            if let Some(h) = held {
-                                h.keep();
-                            }
-                            return Err(e.context("handing a named version to the ledger"));
-                        }
-                    }
-                    drop(held);
+                    report.ledger |= hand_over_sent(ctx.control, store, inc, held)
+                        .await
+                        .context("handing a named version to the ledger")?;
                     in_a_row = 0;
                     continue;
                 }
@@ -466,6 +459,9 @@ fn keep_loose(state: &mut FilesState, inc: &Incarnation, job: BackupJob) {
 #[cfg(test)]
 #[path = "files_send_altered_tests.rs"]
 mod altered_tests;
+#[cfg(test)]
+#[path = "files_send_crash_tests.rs"]
+mod crash_tests;
 #[cfg(test)]
 #[path = "files_send_tests.rs"]
 pub(super) mod tests;

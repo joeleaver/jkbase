@@ -136,6 +136,34 @@ fn named_totals_follow_the_index_and_refuse_a_stale_generation() {
     assert_eq!(s.backup_usage(T, NOW).unwrap().named, u(60, 3));
 }
 
+/// The named total and the booking move in one transaction or not at all: a stale generation, or a
+/// commit that fails, leaves both.
+#[test]
+fn a_settled_send_moves_its_booking_into_the_named_total_at_once() {
+    let (s, _d) = store();
+    quota_project(&s, "alpha", "t", 1_000, 100);
+    let g = generation(&s, "alpha");
+    for bytes in [30, 12] {
+        let booked = s.reserve_backup(T, bytes, 1, NOW).unwrap();
+        assert_eq!(booked, Reserve::Granted);
+    }
+    let settle = |g: &str| s.settle_backup_send(("alpha", g), u(30, 1), T, u(30, 1), NOW);
+    let now = || {
+        let usage = s.backup_usage(T, NOW).unwrap();
+        (usage.named, usage.reserved)
+    };
+
+    assert_eq!(settle("stale").unwrap(), None);
+    assert_eq!(now(), (u(0, 0), u(42, 2)));
+    s.set_commit_hook(|| false);
+    assert!(settle(&g).is_err());
+    s.set_commit_hook(|| true);
+    assert_eq!(now(), (u(0, 0), u(42, 2)));
+
+    assert_eq!(settle(&g).unwrap(), Some(true));
+    assert_eq!(now(), (u(30, 1), u(12, 1)), "the other's booking stays");
+}
+
 #[test]
 fn delete_and_recreate_never_resets_the_ledger() {
     let (s, _d) = store();

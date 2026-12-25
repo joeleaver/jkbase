@@ -3,9 +3,10 @@
 //! the reservation each send holds while its bytes are in flight.
 //!
 //! **Order** (P0-LED-1): an outbox row reaches the tail BEFORE the named total drops, and a
-//! reservation is given back only AFTER the named total grew. A crash in between counts a file
-//! twice, never not at all: the limit only ever errs toward refusing a send, and every byte
-//! the provider locks is counted until its lock runs out.
+//! reservation is given back only WITH the named total's growth, in one transaction
+//! ([`Held::settle`]), or after. A crash in between counts a file twice, never not at all: the
+//! limit only ever errs toward refusing a send, and every byte the provider locks is counted
+//! until its lock runs out.
 //!
 //! **Letting go** (P0-LED-2): a version's uploads are in neither the named total nor the
 //! outbox until it is named. However the sender lets go of one without naming it (a delete's
@@ -16,7 +17,7 @@
 
 use super::files_send::Incarnation;
 use super::now_unix;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use jkbase_control::store::{LedgerOwner, Reserve, Store, TailEntry, Usage};
 use jkbase_objectstore::{BackupCopyReader, BackupJob, ObjectStore, UnnamedSegment};
 use tracing::warn;
@@ -32,7 +33,7 @@ pub(super) const SWEEP: usize = 4_096;
 const GONE: &str = "the project was deleted or recreated during the pass";
 
 /// A send's booking against its owner's limit, given back however the send ends: dropped on
-/// error, on a delete's drain, and after [`hand_over`] on success.
+/// error and on a delete's drain, and with the named total on success ([`Held::settle`]).
 pub(super) struct Held<'a> {
     control: &'a Store,
     owner: LedgerOwner<'a>,
@@ -68,6 +69,25 @@ impl Held<'_> {
     /// resets it, when the first pass (or the delete) counts the files from the engine.
     pub(super) fn keep(self) {
         std::mem::forget(self);
+    }
+
+    /// `inc`'s named total is now `named`, this send's version in it: set it and give the booking
+    /// back at once. Returns whether the total moved. On an error neither is done, and the booking
+    /// is kept.
+    fn settle(self, inc: &Incarnation, (bytes, files): (u64, u64)) -> Result<bool> {
+        let booked = Usage {
+            bytes: self.bytes,
+            files: self.files,
+        };
+        let set = self.control.settle_backup_send(
+            (&inc.id, &inc.generation),
+            Usage { bytes, files },
+            self.owner,
+            booked,
+            now_unix(),
+        );
+        self.keep(); // given back in there, or to stay
+        set?.context(GONE)
     }
 }
 
@@ -302,6 +322,28 @@ pub(super) async fn hand_over(
         Some(named) => set_named(control, inc, named)? | counted,
         None => counted,
     })
+}
+
+/// [`hand_over`] after a version was sent, and `held`, its booking if it needed one, given back:
+/// with the named total that now counts it, in one commit. On an error the booking is kept, as the
+/// total may not have grown (P0-LED-1).
+pub(super) async fn hand_over_sent(
+    control: &Store,
+    store: &ObjectStore,
+    inc: &Incarnation,
+    held: Option<Held<'_>>,
+) -> Result<bool> {
+    let Some(held) = held else {
+        return hand_over(control, store, inc).await;
+    };
+    match drained_total(control, store, inc).await {
+        Ok((Some(named), counted)) => Ok(held.settle(inc, named)? | counted),
+        Ok((None, counted)) => Ok(counted), // dropped: given back alone
+        Err(e) => {
+            held.keep();
+            Err(e)
+        }
+    }
 }
 
 /// Move `store`'s outbox to the tail of `inc`; returns the named total that may be set now, and
