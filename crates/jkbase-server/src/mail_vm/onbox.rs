@@ -71,7 +71,10 @@ fn platform(data: &Path, store: Store) -> PlatformState {
     let mut plat = PlatformState::for_test(data, store);
     plat.firecracker_bin = data.join("fc/firecracker-v1.15.1-x86_64");
     plat.kernel_path = data.join("vmlinux");
-    plat.base_rootfs_path = data.join("rootfs.ext4");
+    // As at a start: a snapshot is restored only on the rootfs it ran on, found by its hash.
+    let cas = data.join("base-rootfs");
+    (plat.base_rootfs_path, plat.base_rootfs_hash) =
+        crate::rootfs_cas::place(&data.join("rootfs.ext4"), &cas).unwrap();
     plat
 }
 
@@ -117,7 +120,12 @@ async fn server() {
             "state" => {
                 let running = plat.lock().await.vm_states.get(ID).copied();
                 let slot = store.get_vm_allocation(ID).unwrap();
+                let ready = match &slot {
+                    Some(slot) => super::may_snapshot(ID, &slot.ip).await,
+                    None => false,
+                };
                 json!({
+                    "ready": ready, "asleep": store.get_snapshot_meta(ID).unwrap().is_some(),
                     "plane": plane().map(|p| p.state), "failure": plane().and_then(|p| p.failure),
                     "vm": format!("{running:?}"), "ip": slot.map(|s| s.ip),
                     "left": store.mail_vms_to_remove().unwrap().len(),
@@ -145,7 +153,7 @@ async fn server() {
             // From cold, as after a change.
             "again" => {
                 let step = store.step_mailbox_plane(&plane().unwrap(), PlaneStep::Starting);
-                json!(step.unwrap().is_none())
+                json!(step.unwrap().is_none().then_some("the plane has moved on"))
             }
             "grow" => {
                 let free = Default::default();
@@ -172,6 +180,8 @@ struct Server {
     child: Child,
     stdin: ChildStdin,
     answers: Receiver<Value>,
+    /// How its last wake went, in its log's word: `restored`, or why it was a cold boot.
+    outcome: Arc<std::sync::Mutex<String>>,
 }
 
 impl Drop for Server {
@@ -194,11 +204,18 @@ impl Server {
             .unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
         let (tx, answers) = channel();
+        let outcome = Arc::new(std::sync::Mutex::new(String::new()));
+        let said = outcome.clone();
         std::thread::spawn(move || {
             for line in out.lines().map_while(Result::ok) {
                 match line.strip_prefix("@@") {
                     Some(json) => drop(tx.send(serde_json::from_str(json).unwrap())),
-                    None => println!("  server: {line}"),
+                    None => {
+                        if let Some((_, how)) = line.split_once("wake_outcome=") {
+                            *said.lock().unwrap() = how.trim_matches('"').to_string();
+                        }
+                        println!("  server: {line}");
+                    }
                 }
             }
         });
@@ -207,6 +224,7 @@ impl Server {
             child,
             stdin,
             answers,
+            outcome,
         }
     }
 
@@ -241,10 +259,27 @@ impl Server {
         }
     }
 
+    /// Asleep with a snapshot, not just stopped.
+    fn sleeps(&mut self) {
+        self.until("ready to sleep", |s| s["ready"] == true);
+        self.does("hibernate");
+        assert_eq!(self.ask("state")["asleep"], true, "no snapshot");
+        assert_eq!(vmm(), None);
+    }
+
+    /// Its last wake went on from the snapshot.
+    fn restored(&self) {
+        assert_eq!(*self.outcome.lock().unwrap(), "restored");
+    }
+
     /// Up as a VM other than `than`, whose mail server answers; its address.
     fn on(&mut self, what: &str, than: Option<u32>) -> String {
         let state = self.until(what, |s| {
-            s["plane"] == "on" && s["vm"] == "Some(Running)" && vmm() != than && vmm().is_some()
+            s["plane"] == "on"
+                && s["ready"] == true
+                && s["vm"] == "Some(Running)"
+                && vmm() != than
+                && vmm().is_some()
         });
         state["ip"].as_str().unwrap().to_string()
     }
@@ -313,7 +348,15 @@ fn a_mail_vms_whole_life() {
 
     let memory = |when: &str| {
         let (now, peak) = (mib("memory.current"), mib("memory.peak"));
-        println!("memory, {when}: now {now} MiB, peak {peak} MiB");
+        // `anon` is the guest's own; `file` is cache, which the kernel takes back at the limit.
+        let part = |name: &str| {
+            let stat = figure("memory.stat");
+            let line = stat.lines().find_map(|l| l.strip_prefix(name));
+            line.unwrap().trim().parse::<u64>().unwrap() >> 20
+        };
+        let (anon, file) = (part("anon "), part("file "));
+        println!("memory, {when}: now {now} MiB (anon {anon}, file {file}), peak {peak} MiB");
+        assert!(figure("memory.events").contains("oom_kill 0"), "{when}");
     };
     memory("booted");
     for sessions in [1, 100, 300] {
@@ -325,12 +368,12 @@ fn a_mail_vms_whole_life() {
 
     // Sleep and wake, the network behind the fence again.
     for round in 1..=3 {
-        server.does("hibernate");
-        assert_eq!(vmm(), None);
+        server.sleeps();
         assert_eq!(world.loops(&disk), 0, "the disk is let go");
         let begun = Instant::now();
         server.does("wake");
         println!("wake {round}: {:.1?}", begun.elapsed());
+        server.restored();
         memory("woken");
         assert!(world.fenced(&ip));
         kept("sleep");
@@ -338,9 +381,10 @@ fn a_mail_vms_whole_life() {
     }
 
     // Asleep, and a client comes to the host's own ports.
-    server.does("hibernate");
+    server.sleeps();
     let numbers: Vec<u16> = serde_json::from_value(server.ask("ports")).unwrap();
     ports::clients(&data, &facts.hostname, &numbers, &user);
+    server.restored();
     memory("after the ports");
 
     // The server dies, the VM doesn't.
@@ -379,6 +423,7 @@ fn a_mail_vms_whole_life() {
 
     // And while it puts one to sleep.
     for after in [0, 50, 300] {
+        server.until("ready to sleep", |s| s["ready"] == true);
         server.send("hibernate");
         let next = data.join("mail/run/shop.mail/next.mem");
         wait_for("a snapshot begun", || {
