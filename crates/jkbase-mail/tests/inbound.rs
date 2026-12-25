@@ -121,6 +121,11 @@ fn spool_dir(dir: &tempfile::TempDir) -> PathBuf {
 
 impl Mx {
     async fn new(host_max: u64) -> Mx {
+        Self::with(host_max, false).await
+    }
+
+    /// `mailboxes`: they are switched on at the server.
+    async fn with(host_max: u64, mailboxes: bool) -> Mx {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("control.redb")).unwrap();
         common::sender(&store, common::PROJECT, common::TENANT, DOMAIN, false);
@@ -129,11 +134,9 @@ impl Mx {
         let host = Arc::new(StubHost::default());
         let sock = dir.path().join("edge.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        let router = inbound_router(Arc::new(InboundEdge::new(
-            store.clone(),
-            host.clone(),
-            common::SUFFIX,
-        )));
+        let mut server = InboundEdge::new(store.clone(), host.clone(), common::SUFFIX);
+        server.mailboxes = mailboxes;
+        let router = inbound_router(Arc::new(server));
         let edge = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let policy: Arc<dyn InboundPolicy> = Arc::new(UdsInboundPolicy::new(&sock));
         let budget = SpoolBudget::new(host_max);
@@ -200,6 +203,32 @@ async fn send(
 
 fn in_id(reply: &str) -> String {
     reply.rsplit(' ').next().unwrap().to_string()
+}
+
+/// This edge can't keep a mailbox's mail, so its sender does, and the app never gets it; the app's
+/// own mail comes in beside it.
+#[tokio::test]
+async fn a_mailboxs_mail_waits_at_its_sender() {
+    use jkbase_common::storage::StorageInUse;
+    let mx = Mx::with(1 << 30, true).await;
+    let (s, p, t) = (&mx.store, common::PROJECT, common::TENANT);
+    s.enable_mailboxes(p, t, 1 << 20, 1).unwrap();
+    let who = jkbase_control::store::test_support::by(t);
+    let free = StorageInUse {
+        mail_disk: 0,
+        elsewhere: 0,
+    };
+    let m = s.add_mailbox(p, who, "support@acme.example", None, free, 1);
+    let m = m.unwrap().unwrap();
+    let mbx = s.mailbox_plane(p).unwrap().unwrap().mbx_id;
+    let mut c = mx.client().await;
+    assert_eq!(c.cmd("MAIL FROM:<alice@sender.example>").await, 250);
+    // Refused by the server, then taken by it.
+    for _ in 0..2 {
+        assert_eq!(c.cmd("RCPT TO:<support@acme.example>").await, 451);
+        assert!(s.mailbox_applied(&mbx, &m.id, m.revision, "7").unwrap());
+    }
+    assert_eq!(c.cmd("RCPT TO:<reply+abc@acme.example>").await, 250);
 }
 
 #[tokio::test]

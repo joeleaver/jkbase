@@ -80,6 +80,12 @@ fn mixed() -> Reply {
     )
 }
 
+/// This edge can't keep a mailbox's mail yet: the sender does, as with an edge that doesn't know
+/// the server's answer at all.
+fn no_mailboxes() -> Reply {
+    Reply::new(451, "4.3.0", "temporary failure; try again")
+}
+
 pub struct InboundHandler {
     /// Our name: the banner, the authserv-id, `Received: by`.
     hostname: String,
@@ -116,11 +122,13 @@ impl InboundHandler {
     async fn reserve(&self, in_id: &str, recipients: &[(String, Accepted)]) -> Result<(), Reply> {
         let req = InboundReserveRequest {
             in_id: in_id.to_string(),
+            size: None,
             recipients: recipients
                 .iter()
                 .map(|(to, a)| AcceptedRecipient {
                     project_id: a.project_id.clone(),
                     recipient: to.clone(),
+                    mailbox: None,
                 })
                 .collect(),
         };
@@ -132,6 +140,9 @@ impl InboundHandler {
             Ok(InboundReserveResponse::Defer {
                 reason: RcptDefer::Unavailable,
             }) => Err(Reply::new(452, "4.3.0", "recipient unavailable; try later")),
+            Ok(InboundReserveResponse::Defer {
+                reason: RcptDefer::MailboxFull | RcptDefer::MailboxUnavailable,
+            }) => Err(no_mailboxes()),
             Err(e) => {
                 tracing::warn!(error = %e, "inbound: reserve failed");
                 // The server may have reserved and lost the answer.
@@ -230,6 +241,7 @@ impl Handler for InboundHandler {
                 }
                 Ok(InboundRcpt::Platform { action, max_size })
             }
+            RcptResponse::Mailbox { .. } => Err(no_mailboxes()),
             RcptResponse::Reject { reason } => Err(match reason {
                 RcptReject::UnknownDomain => Reply::new(550, "5.7.1", "relay not permitted"),
                 RcptReject::UnknownRecipient => Reply::new(550, "5.1.1", "no such recipient"),
@@ -240,6 +252,7 @@ impl Handler for InboundHandler {
                 RcptDefer::Unavailable => {
                     Reply::new(452, "4.3.0", "recipient unavailable; try later")
                 }
+                RcptDefer::MailboxFull | RcptDefer::MailboxUnavailable => no_mailboxes(),
             }),
         }
     }

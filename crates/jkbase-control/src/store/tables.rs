@@ -183,6 +183,8 @@ pub(super) const MAIL_PERSONAL_BOUNCES: TableDefinition<&str, &[u8]> =
 /// Applied provider notification ids → applied-at (u64 LE): the event replay cache.
 pub(super) const MAIL_SNS_SEEN: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_sns_seen");
 /// Inbound ledger (M4), `{in_id}|{project_id}|{folded rcpt}` → [`super::InboundRecord`].
+/// And a mailbox's copies, `{mbx_id}|{mailbox id}|{w or s}|{in_id}` → [`super::MailboxCopy`]
+/// ([`super::mailbox_held`]).
 pub(super) const MAIL_INBOUND: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_inbound");
 /// `{project_id}:{created:020}:{row key}` → row key: the owner's newest-first log and GC.
 pub(super) const MAIL_INBOUND_BY_PROJECT: TableDefinition<&str, &[u8]> =

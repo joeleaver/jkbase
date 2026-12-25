@@ -811,6 +811,7 @@ It depends on Phase 1 being switched on (the activation runbook), sending in par
 | Mail domains per project | 5 (Phase 1) | jkbase admin |
 | Message size | 25 MiB each way | – |
 | Mail received per project and day | 2,000 (Phase 1) | jkbase admin |
+| Mail received per mailbox and day, apart from the above | 5,000 | code (`MAILBOX_RECEIVED_PER_DAY`) |
 | Recipients per project and day, `personal`: a count and a warm-up of its own, from its first message | 200, then as Phase 1 | jkbase admin (one ceiling, applied to each count) |
 
 Metered, on the existing hourly buckets: VM memory-hours, bytes in use, copies' bytes, recipients sent to, traffic on the
