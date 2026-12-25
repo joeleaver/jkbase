@@ -285,7 +285,7 @@ pub type CertStatusFn = Arc<dyn Fn(&str) -> CertState + Send + Sync>;
 /// Drop a released host's issued cert (resolver + on-disk cache) so a removed domain
 /// stops being served and renewed. Wired by the server to the proxy's CertManager.
 pub type CertRemove = Arc<dyn Fn(String) + Send + Sync>;
-/// DNS read used by domain verification: `(fqdn, "TXT" | "CNAME" | "CAA")` → the answers' data.
+/// DNS read used by domain verification: `(fqdn, "TXT" | "CNAME" | "SRV" | "CAA")` → the answers' data.
 /// `Ok` is an AUTHORITATIVE answer (NOERROR or NXDOMAIN; possibly empty); `Err` means the
 /// lookup itself failed (network, timeout, SERVFAIL) and says nothing about the tenant's
 /// DNS — callers must never read it as "record absent" (the cert manager would count a
@@ -348,7 +348,7 @@ pub struct AppState {
     /// Per-tenant ACME order budget. The server's cert manager charges it on every
     /// order; the API only reads it (re-verify refuses to re-arm past it).
     pub acme_budget: crate::store::AcmeOrderBudget,
-    /// Per-tenant bound on domain verifies: each spends 1–3 outbound DNS lookups on the
+    /// Per-tenant bound on domain verifies: each spends 1–8 outbound DNS lookups on the
     /// platform's resolver, whose throttling would push OTHER tenants' certs into backoff, and
     /// may target another tenant's pending wildcard.
     pub verify_limiter: TenantBucket,

@@ -137,6 +137,7 @@ async fn http_wake_uses_the_app_seam_never_the_db_seam() {
         db_preauth_per_ip_max: 32,
         db_max_per_project: 64,
         static_edge: None,
+        mail_setup: false,
         mail_dav: None,
     };
     let routes = new_routing_table();
@@ -208,6 +209,7 @@ async fn only_a_visit_that_reaches_the_app_counts_as_activity() {
         db_preauth_per_ip_max: 32,
         db_max_per_project: 64,
         static_edge: None,
+        mail_setup: false,
         mail_dav: None,
     };
     tokio::spawn(async move {
