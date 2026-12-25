@@ -365,6 +365,16 @@ pub trait DataDiskProvider: Backend {
             "adopt_writer (VM re-adoption) is not supported by this backend".to_string(),
         ))
     }
+    /// Close what this host itself holds open of `id`'s device, its writer being **proven dead**. That
+    /// writes the disk's pages, which takes as long as the storage does: never under a lock others
+    /// need. Afterwards [`detach`](DataDiskProvider::detach) and
+    /// [`destroy`](DataDiskProvider::destroy) have nothing left to write. [`SubstrateError::DiskInUse`]
+    /// if it takes too long: it goes on by itself, so let go of nothing and ask again. Default:
+    /// nothing is held.
+    async fn close_pin(&self, id: &str) -> Result<()> {
+        let _ = id;
+        Ok(())
+    }
     /// Detach `id` from this host (release the exclusive hold).
     async fn detach(&self, id: &str) -> Result<()>;
     /// Destroy `id` and its data permanently.
