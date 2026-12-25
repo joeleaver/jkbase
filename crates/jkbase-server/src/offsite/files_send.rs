@@ -38,12 +38,13 @@
 //!    an overwrite) has its files counted first ([`files_ledger::let_go`], P0-LED-2); if that
 //!    fails the booking is kept.
 //! 5. A file's commits are paid for ([`FilesCtx::file_charge`]). A file of one segment costs four,
-//!    each flushed to disk, however small it is, and the read limit alone counts next to nothing
-//!    for a small one. So each version tried counts a fixed amount against that limit too, and is
-//!    waited for before the next: once it is settled, so no booking, pin or upload waits. One that
-//!    turned out gone costs nothing, nor does a marked file read again in vain (those are few a
-//!    pass). By the version, not the segment: each further segment costs two commits more, but
-//!    all but the last hold 5 MiB at least, read three times under the same limit.
+//!    six if it replaces one sent before (the old one's way to the tail), each flushed to disk,
+//!    however small it is, and the read limit alone counts next to nothing for a small one. So each
+//!    version tried counts a fixed amount against that limit too, and is waited for before the
+//!    next: once it is settled, so no booking, pin or upload waits. One that turned out gone costs
+//!    nothing, nor does a marked file read again in vain (those are few a pass). By the version,
+//!    not the segment: each further segment costs two commits more, but all but the last hold 5 MiB
+//!    at least, read three times under the same limit.
 //!
 //! **Who sends.** One sender, on the off-host job's own low-priority thread, one pass at a
 //! time, beside the database and index copies ([`super::lanes`]); reservations are reset at its start
@@ -403,15 +404,9 @@ pub(crate) async fn send_project(
                 Some(Err(e)) => Some(Err(e)),
                 None => None,
             };
-            match let_go(ctx.control, store, inc, &job).await {
-                Ok(changed) => {
-                    report.ledger |= changed;
-                    drop(held);
-                }
+            match let_go(ctx.control, store, inc, &job, held).await {
+                Ok(changed) => report.ledger |= changed,
                 Err(e) => {
-                    if let Some(h) = held {
-                        h.keep();
-                    }
                     if sent.is_none() {
                         // Draining: the delete counts what this couldn't, before the root goes.
                         report.interrupted = true;

@@ -321,7 +321,7 @@ async fn a_version_settled_after_its_project_was_deleted_is_counted_once() {
     for _ in 0..2 {
         let settled = r.control.settle_backup_send(
             (PROJECT, &inc.generation),
-            named,
+            Some(named),
             owner,
             booked,
             now_unix(),

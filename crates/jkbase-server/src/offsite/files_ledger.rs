@@ -23,10 +23,10 @@ use jkbase_objectstore::{BackupCopyReader, BackupJob, ObjectStore, UnnamedSegmen
 use tracing::warn;
 
 /// Outbox rows moved to the tail per index read.
-const DRAIN: usize = 256;
+const DRAIN: usize = if cfg!(test) { 8 } else { 256 };
 /// Most outbox reads in one hand-over. A tenant deleting faster than this drains leaves the
 /// rest for the next hand-over, and the named total waits with them (see [`hand_over`]).
-const MAX_DRAINS: usize = 64;
+const MAX_DRAINS: usize = if cfg!(test) { 2 } else { 64 };
 /// `segment_sent` rows per sweep page, and journal rows per page of [`count_all`].
 pub(super) const SWEEP: usize = 4_096;
 
@@ -72,16 +72,16 @@ impl Held<'_> {
     }
 
     /// `inc`'s named total is now `named`, this send's version in it: set it and give the booking
-    /// back at once. Returns whether the total moved. On an error neither is done, and the booking
-    /// is kept.
-    fn settle(self, inc: &Incarnation, (bytes, files): (u64, u64)) -> Result<bool> {
+    /// back at once. Without one the old total grows by the booking. Returns whether it moved. On an
+    /// error neither is done, and the booking is kept.
+    fn settle(self, inc: &Incarnation, named: Option<(u64, u64)>) -> Result<bool> {
         let booked = Usage {
             bytes: self.bytes,
             files: self.files,
         };
         let set = self.control.settle_backup_send(
             (&inc.id, &inc.generation),
-            Usage { bytes, files },
+            named.map(|(bytes, files)| Usage { bytes, files }),
             self.owner,
             booked,
             now_unix(),
@@ -129,18 +129,30 @@ pub(super) fn count_files(
 
 /// The sender lets go of `job` without naming it (module docs): its files, sent or in flight,
 /// to the tail, then what the engine can release to the outbox, then the outbox and the named
-/// total (a version named just before the cut lands there). Call while its booking is held.
-/// `Ok(changed)`; on an error the booking must be kept.
+/// total (a version named just before the cut lands there), and with it `held`, its booking if it
+/// has one, is given back. `Ok(changed)`; on an error the booking is kept.
 pub(super) async fn let_go(
     control: &Store,
     store: &ObjectStore,
     inc: &Incarnation,
     job: &BackupJob,
+    held: Option<Held<'_>>,
 ) -> Result<bool> {
     let now = now_unix();
-    let counted = count_files(control, inc, &store.job_uploads(job, now).await?, now)?;
-    store.release_job(job).await?;
-    Ok(hand_over(control, store, inc).await? | counted)
+    let count = async {
+        let counted = count_files(control, inc, &store.job_uploads(job, now).await?, now)?;
+        store.release_job(job).await?;
+        anyhow::Ok(counted)
+    };
+    match count.await {
+        Ok(counted) => Ok(hand_over_sent(control, store, inc, held).await? | counted),
+        Err(e) => {
+            if let Some(h) = held {
+                h.keep();
+            }
+            Err(e)
+        }
+    }
 }
 
 /// One page of the sweep, `rows` sent files after segment `after`: orphans to the outbox, live versions' unnamed
@@ -324,9 +336,10 @@ pub(super) async fn hand_over(
     })
 }
 
-/// [`hand_over`] after a version was sent, and `held`, its booking if it needed one, given back:
-/// with the named total that now counts it, in one commit. On an error the booking is kept, as the
-/// total may not have grown (P0-LED-1).
+/// [`hand_over`] after a version was sent or let go of, and `held`, its booking if it needed one,
+/// given back with the named total that now counts it, in one commit. With outbox rows left over the
+/// old total takes the booking over, too high until the next hand-over. On an error the booking is
+/// kept, as the total may not have grown (P0-LED-1).
 pub(super) async fn hand_over_sent(
     control: &Store,
     store: &ObjectStore,
@@ -337,8 +350,7 @@ pub(super) async fn hand_over_sent(
         return hand_over(control, store, inc).await;
     };
     match drained_total(control, store, inc).await {
-        Ok((Some(named), counted)) => Ok(held.settle(inc, named)? | counted),
-        Ok((None, counted)) => Ok(counted), // dropped: given back alone
+        Ok((named, counted)) => Ok(held.settle(inc, named)? | counted),
         Err(e) => {
             held.keep();
             Err(e)
@@ -349,8 +361,8 @@ pub(super) async fn hand_over_sent(
 /// Move `store`'s outbox to the tail of `inc`; returns the named total that may be set now, and
 /// whether the tail moved. The total is read FIRST: a version a tenant unnames meanwhile is then
 /// in both, never in neither. With rows left over (a tenant unnaming faster than [`MAX_DRAINS`]
-/// reads) there is none to set: the old one may still name what those rows hold, which errs
-/// toward counting them twice.
+/// reads) there is none to set: the old one still names what those rows hold, and may lack what was
+/// named since, which is for the caller to count ([`hand_over_sent`]).
 pub(super) async fn drained_total(
     control: &Store,
     store: &ObjectStore,

@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 mod access_keys;
 mod auth_keys;
+mod backup_booking;
 mod backup_catalogue;
 mod backup_ledger;
 mod backup_notices;

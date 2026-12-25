@@ -7,6 +7,7 @@ use super::*;
 use jkbase_control::store::Usage;
 use jkbase_seal::sealed_len;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -258,4 +259,102 @@ async fn an_upload_in_flight_counts_from_when_it_is_counted() {
             files: 1
         }
     );
+}
+
+/// Fail the commit after the next `ok` that `set`s its hook, and no other.
+fn fail_one(set: impl Fn(Box<dyn Fn() -> bool + Send>), ok: usize) {
+    let made = AtomicUsize::new(0);
+    set(Box::new(move || made.fetch_add(1, SeqCst) != ok));
+}
+
+/// What a send booked stays booked if it can't be counted instead, though every later commit goes
+/// well: what it uploaded is locked off-host, and nothing else counts it yet (P0-LED-1).
+#[tokio::test]
+async fn a_send_that_cannot_be_counted_keeps_its_booking() {
+    // The first total, the booking, then settling. Of the index: journalled, named, then the
+    // replaced file forgotten.
+    for (ledger, commit) in [(true, 2), (false, 2)] {
+        let mut r = rig().await;
+        let key = r.confirm_key();
+        r.put("a", b"alpha", jkbase_objectstore::StorageClass::Standard)
+            .await;
+        r.pass(&key).await;
+        r.put("a", b"beta", jkbase_objectstore::StorageClass::Standard)
+            .await;
+        let before = r.usage();
+        if ledger {
+            // One more: the replaced file's way to the tail.
+            fail_one(|h| r.control.set_commit_hook(h), commit + 1);
+        } else {
+            fail_one(|h| r.store.set_commit_hook(h), commit);
+        }
+        let (gate, inc) = (r.gates.try_enter(PROJECT).unwrap(), r.inc());
+        let mut state = std::mem::take(&mut r.state);
+        let sent = send_project(ctx(&r), &r.svc, &r.store, &inc, &key, &gate, &mut state).await;
+        assert!(sent.is_err(), "ledger: {ledger}");
+        let u = r.usage();
+        assert_eq!(u.named, before.named, "ledger: {ledger}");
+        let sealed = sealed_len(4).unwrap();
+        let booked = Usage {
+            bytes: sealed,
+            files: 1,
+        };
+        assert_eq!(u.reserved, booked, "ledger: {ledger}");
+    }
+}
+
+/// So does one let go of whose uploads can't be counted.
+#[tokio::test]
+async fn a_send_let_go_of_uncounted_keeps_its_booking() {
+    let mut r = rig().await;
+    let key = r.confirm_key();
+    r.pass(&key).await;
+    r.put("a", b"alpha", jkbase_objectstore::StorageClass::Standard)
+        .await;
+    r.s3.state().refuse_puts = true;
+    // The first total and the booking go well, the tail's row doesn't.
+    fail_one(|h| r.control.set_commit_hook(h), 2);
+    let (gate, inc) = (r.gates.try_enter(PROJECT).unwrap(), r.inc());
+    let mut state = std::mem::take(&mut r.state);
+    let sent = send_project(ctx(&r), &r.svc, &r.store, &inc, &key, &gate, &mut state).await;
+    assert!(sent.is_err());
+    let u = r.usage();
+    assert_eq!((u.reserved.files, u.tail.files), (1, 0));
+}
+
+/// With more replaced files waiting than one hand-over takes, a version just sent is counted all the
+/// same: the old total takes its booking over, until one that is up to date can be set.
+#[tokio::test]
+async fn a_send_behind_a_long_outbox_is_counted() {
+    let mut r = rig().await;
+    let key = r.confirm_key();
+    let many = (DRAIN * MAX_DRAINS) as u64;
+    for n in 0..many {
+        r.put(
+            &format!("k{n}"),
+            b"alpha",
+            jkbase_objectstore::StorageClass::Standard,
+        )
+        .await;
+    }
+    r.pass(&key).await;
+    let (inc, one) = (r.inc(), sealed_len(5).unwrap());
+    for n in 0..many {
+        let k = format!("k{n}");
+        r.store.delete_object("bkt", &k).await.unwrap();
+    }
+    let files = |n| Usage {
+        bytes: n * one,
+        files: n,
+    };
+    let held = Held::take(&r.control, inc.owner(), one, 1).unwrap();
+    hand_over_sent(&r.control, &r.store, &inc, held)
+        .await
+        .unwrap();
+    let u = r.usage();
+    assert_eq!((u.named, u.reserved), (files(many + 1), files(0)));
+    assert_eq!(u.tail, files(many));
+    hand_over(&r.control, &r.store, &inc).await.unwrap();
+    let u = r.usage();
+    assert_eq!((u.named, u.tail), (files(0), files(many)));
 }
