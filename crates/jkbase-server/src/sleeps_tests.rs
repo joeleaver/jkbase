@@ -1,4 +1,5 @@
 use super::*;
+use crate::disk_moves::MOVING;
 use crate::hibernate::{Why, hibernate_if_free, hibernate_project};
 use crate::mail_vm::unproven_tests::Disk;
 use crate::self_fence::{Fenced, self_fence_project};
@@ -7,10 +8,14 @@ use crate::vm_ops::{deploy, drop_dedicated_db, teardown};
 use crate::vm_test_host::make_unbootable;
 use jkbase_control::api::{DbDropOutcome, DeployCommit};
 use stand_in::{Makes, USED, Vm};
+use std::cell::Cell;
 use std::sync::atomic::Ordering::SeqCst;
 
 #[path = "sleeps_stand_in.rs"]
 mod stand_in;
+
+#[path = "disk_sleep_tests.rs"]
+mod copied_disk;
 
 const SOON: Duration = Duration::from_secs(8);
 
@@ -511,4 +516,58 @@ async fn a_vm_that_gets_up_gets_back_only_its_own_hosts() {
     assert!(sleep.await.unwrap());
     vm.assert_goes_on().await;
     assert!(!vm.routing.read().await.contains_key(&host));
+}
+
+/// Only a write known to be lost leaves the mark: no copy of the disk until the VM boots anew.
+#[test]
+fn a_flush_that_lost_a_write_leaves_the_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let doubt = Doubt::new(dir.path().join("mark"), "1-1");
+    let flush = |r: fn() -> Result<()>| {
+        flush(Some(&doubt), &|| {
+            assert!(MOVING.try_write().is_err(), "an exit doesn't wait for it");
+            r()
+        })
+    };
+    assert!(flush(|| Ok(())).unwrap());
+    assert!(flush(|| bail!("the VM is gone")).is_err());
+    doubt.check().unwrap();
+    let lost = || Err(WriteFailed(std::io::ErrorKind::Other.into()).into());
+    assert!(flush(lost).unwrap_err().is::<WriteFailed>());
+    assert!(doubt.is_lasting());
+    // Its next sleep is flushed all the same, and changes nothing about that.
+    assert!(flush(|| Ok(())).unwrap());
+    assert!(doubt.is_lasting());
+}
+
+#[test]
+fn no_sleep_while_an_earlier_flush_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let doubt = Doubt::new(dir.path().join("mark"), "1-1");
+    let ready = Cell::new(true);
+    let earlier = flush(Some(&doubt), &|| {
+        ready.set(flush(Some(&doubt), &|| unreachable!("two at once"))?);
+        Ok(())
+    });
+    assert!(earlier.unwrap() && !ready.get());
+}
+
+#[test]
+fn without_room_for_the_mark_the_flush_is_done_all_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = dir.path().join("full");
+    let doubt = Doubt::new(place.join("mark"), "1-1");
+    let times = Cell::new(0);
+    let flushed = flush(Some(&doubt), &|| {
+        times.set(times.get() + 1);
+        Ok(())
+    });
+    assert!(flushed.unwrap());
+    assert_eq!(times.get(), 1);
+    // There is room again by the time a write fails.
+    let lost = flush(Some(&doubt), &|| {
+        std::fs::create_dir(&place).unwrap();
+        Err(WriteFailed(std::io::ErrorKind::Other.into()).into())
+    });
+    assert!(lost.unwrap_err().is::<WriteFailed>() && doubt.is_lasting());
 }

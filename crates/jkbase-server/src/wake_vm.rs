@@ -504,7 +504,7 @@ async fn restore_or_boot(
                 writer_pid_err = Some(e);
             }
         }
-        let dev = guard.device().to_string_lossy().into_owned();
+        let dev = guard.loop_dev().to_string_lossy().into_owned();
         (Some(dev), Some(guard.token().epoch))
     } else {
         (None, None)

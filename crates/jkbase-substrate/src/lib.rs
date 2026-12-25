@@ -25,12 +25,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 // ---- Backend implementations (per-role cards) -------------------------------
+pub mod disk_copy;
+mod dm;
 pub mod flock_lease;
 pub mod localfs_blob;
 pub mod localloop_disk;
 mod loop_dev;
 mod loops;
 mod new_image;
+mod page_cache;
 pub mod redb_control;
 mod writer;
 pub use flock_lease::FlockLease;
@@ -111,6 +114,13 @@ pub enum SubstrateError {
     /// caller's — it has been fenced out.
     #[error("fenced out: a newer token holds '{scope}'")]
     Fenced { scope: String },
+    /// A write to a VM's disk failed, and only the VM's own descriptor can still tell its guest. The
+    /// VM must stay on that device until it is booted anew.
+    #[error("a write to the disk failed ({0}); the VM stays where it is until it boots anew")]
+    WriteLost(String),
+    /// Somebody writes the VM's pages down already ([`disk_copy::Doubt::marked`]).
+    #[error("the VM's pages are being written down already")]
+    PushGoesOn,
     /// The lease for `scope` is currently held by a live holder (not expired).
     #[error("lease for '{scope}' is held by another holder")]
     LeaseHeld { scope: String },
@@ -279,6 +289,16 @@ pub trait Lease: Backend {
     /// strictly exceeds any previously issued for `scope`. Returns
     /// [`SubstrateError::LeaseHeld`] if a live holder still owns it.
     async fn acquire(&self, scope: &str, holder: &str, ttl: Duration) -> Result<FenceToken>;
+
+    /// Whether somebody else holds `scope` now. A backend that can tell without writing anything says
+    /// so itself.
+    async fn is_held(&self, scope: &str, holder: &str, ttl: Duration) -> Result<bool> {
+        match self.acquire(scope, holder, ttl).await {
+            Ok(t) => self.release(&t).await.map(|()| false),
+            Err(SubstrateError::LeaseHeld { .. }) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
     /// Extend a held lease, returning the (same-or-newer) token. Returns
     /// [`SubstrateError::Fenced`] if a newer token has superseded `token`.
     async fn renew(&self, token: &FenceToken, ttl: Duration) -> Result<FenceToken>;
@@ -315,6 +335,11 @@ pub enum Ensured {
 /// a false "exclusive" attach is silent multi-writer corruption.
 #[async_trait]
 pub trait DataDiskProvider: Backend {
+    /// The copies being taken of these disks, where that is possible.
+    fn copies(&self) -> Option<&disk_copy::Copies> {
+        None
+    }
+
     /// Ensure a disk of at least `size_bytes` exists for `id` (idempotent; formats
     /// on first creation, never reformats existing data). An existing disk smaller than
     /// `size_bytes` has its DEVICE grown (never shrunk); the filesystem on it is the
@@ -340,6 +365,18 @@ pub trait DataDiskProvider: Backend {
     async fn set_writer_pid(&self, id: &str, token: &FenceToken, pid: u32) -> Result<()> {
         let _ = (id, token, pid);
         Ok(())
+    }
+    /// Record that `id`'s writer is about to be, or is, on the loop `dev`: a copy moves it from one to
+    /// another while it runs. Guarded by `token` like
+    /// [`set_writer_pid`](DataDiskProvider::set_writer_pid). Default: unsupported.
+    async fn set_writer_loop(
+        &self,
+        id: &str,
+        token: &FenceToken,
+        dev: &std::path::Path,
+    ) -> Result<()> {
+        let _ = (id, token, dev);
+        Err(SubstrateError::Backend("this disk isn't on a loop".into()))
     }
     /// Re-fence a disk whose loop binding + live writer SURVIVED a server restart,
     /// WITHOUT detaching it (the survivor's Firecracker still holds the device open).

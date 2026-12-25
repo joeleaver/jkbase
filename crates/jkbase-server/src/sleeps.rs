@@ -13,6 +13,8 @@
 //! snapshot, and one that wasn't resumes no VM.
 
 use crate::agent_client::resync_clock_agent;
+use crate::disk_moves::{LEAVING, doubt, may_move};
+use crate::disk_sleep::Sleeper;
 use crate::handoff::{self, HandoffRecord};
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::routes::route_hosts;
@@ -21,7 +23,9 @@ use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use jkbase_common::vm_paths;
 use jkbase_orch::vm::VmInstance;
-use jkbase_orch::vm::snapshot::{Hung, Room};
+use jkbase_orch::vm::snapshot::{Hung, Room, WriteFailed};
+use jkbase_substrate::SubstrateError;
+use jkbase_substrate::disk_copy::Doubt;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -104,6 +108,9 @@ pub(crate) struct Sleeps {
     /// Instead of the host's: whether there is room for a snapshot in RAM.
     #[cfg(test)]
     room_in_test: Option<bool>,
+    /// Instead of the disk's own: the copy every sleep finds on it.
+    #[cfg(test)]
+    pub(crate) copied_in_test: Option<Arc<dyn crate::disk_sleep::Copied>>,
 }
 
 impl Sleeps {
@@ -180,7 +187,7 @@ pub(crate) async fn end_all(platform: &Mutex<PlatformState>) {
 }
 
 /// Run `work` on a thread of its own: unlike tokio's, the server's end doesn't wait for it.
-fn off_runtime<T: Send + 'static>(
+pub(crate) fn off_runtime<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<oneshot::Receiver<T>> {
     let (tx, rx) = oneshot::channel();
@@ -193,10 +200,10 @@ fn off_runtime<T: Send + 'static>(
 }
 
 /// Tells a thread to stop once nobody waits for it.
-struct StopOnDrop(Arc<AtomicBool>);
+pub(crate) struct StopOnDrop(Arc<AtomicBool>);
 
 impl StopOnDrop {
-    fn new() -> (Self, Arc<AtomicBool>) {
+    pub(crate) fn new() -> (Self, Arc<AtomicBool>) {
         let stop = Arc::new(AtomicBool::new(false));
         (StopOnDrop(stop.clone()), stop)
     }
@@ -210,11 +217,19 @@ impl Drop for StopOnDrop {
 
 /// Have all of the running VM's memory in RAM and its writes on the disk, so that the pause that
 /// follows is short. Whether to go on and put it to sleep: not if the disk is so slow that this
-/// wasn't done in time.
+/// wasn't done in time, or that an earlier try still isn't. Only for an idle VM: one that must stop
+/// is stopped without asking here.
 pub(crate) async fn ready_to_sleep(platform: &Mutex<PlatformState>, id: &str) -> bool {
-    let reader = {
+    let (reader, doubt) = {
         let plat = platform.lock().await;
-        plat.vms.get(id).and_then(|vm| vm.memory_reader())
+        let vm = plat.vms.get(id);
+        // Only a disk that can be copied ever leaves its device.
+        let fc = vm.filter(|_| plat.data_disk.copies().is_some());
+        let fc = fc.and_then(|vm| vm.process());
+        (
+            vm.and_then(|vm| vm.memory_reader()),
+            fc.map(|fc| doubt(fc.pid, fc.starttime)),
+        )
     };
     let Some(reader) = reader else {
         return true;
@@ -222,7 +237,11 @@ pub(crate) async fn ready_to_sleep(platform: &Mutex<PlatformState>, id: &str) ->
     let (_guard, stop) = StopOnDrop::new();
     let done = match off_runtime(move || {
         let read = reader.read_in(&stop);
-        reader.flush_drives(&stop).and(read)
+        let stop = || stop.load(Ordering::Relaxed) || LEAVING.load(Ordering::SeqCst);
+        match flush(doubt.as_ref(), &|| reader.flush_drives(&stop))? {
+            true => read.map(|()| true),
+            false => Ok(false),
+        }
     }) {
         Ok(work) => timeout(READ_IN_LIMIT, work).await,
         Err(e) => Ok(Ok(Err(e))),
@@ -232,7 +251,11 @@ pub(crate) async fn ready_to_sleep(platform: &Mutex<PlatformState>, id: &str) ->
             warn!(project = %id, "readying the VM for its sleep takes too long; it sleeps later");
             return false;
         }
-        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Ok(true))) => {}
+        Ok(Ok(Ok(false))) => {
+            warn!(project = %id, "an earlier try still writes its disk out, or the server goes down; it sleeps later");
+            return false;
+        }
         // It only makes the pause longer.
         Ok(Ok(Err(e))) => {
             warn!(project = %id, error = format!("{e:#}"), "couldn't ready the VM for its sleep")
@@ -242,7 +265,45 @@ pub(crate) async fn ready_to_sleep(platform: &Mutex<PlatformState>, id: &str) ->
     true
 }
 
-/// Pause `vm` and put its snapshot into `dir`, whole and flushed. The VM stays as it is: paused, or
+/// Have `drives` write out the VM's pages. A write that failed is known to nobody but the guest's
+/// Firecracker from then on, so it bars the VM's disk from ever changing its device, as any push does.
+/// `false` if the VM isn't to sleep now: another push goes on, or the server is about to exit.
+fn flush(doubt: Option<&Doubt>, drives: &dyn Fn() -> Result<()>) -> Result<bool> {
+    let Some(doubt) = doubt else {
+        return drives().map(|()| true);
+    };
+    // A planned exit waits for this one's end, so that no mark is left of it.
+    let Ok(_going) = may_move() else {
+        return Ok(false);
+    };
+    let failed = |r: &Result<()>| match r {
+        Err(e) if e.is::<WriteFailed>() => Err(std::io::Error::other(format!("{e:#}"))),
+        // Whatever else went wrong: no write is known to be lost.
+        _ => Ok(true),
+    };
+    let mut flushed = None;
+    let marked = doubt.marked(|| failed(flushed.insert(drives())));
+    match (flushed, marked) {
+        (Some(flushed), marked) => flushed.and(marked.map_err(Into::into))?,
+        (None, Err(SubstrateError::PushGoesOn)) => return Ok(false),
+        // It is in doubt already and stays so, or there can be no mark now. A sleep needs the flush
+        // all the same, or its pause gets long.
+        (None, _) => {
+            let flushed = drives();
+            if failed(&flushed).is_err()
+                && let Err(e @ (SubstrateError::Io(_) | SubstrateError::PushGoesOn)) =
+                    doubt.marked(|| failed(&flushed))
+            {
+                warn!(error = %e, "a lost write can't be noted, so a later copy may hide it from its guest");
+            }
+            flushed?;
+        }
+    }
+    Ok(!LEAVING.load(Ordering::SeqCst))
+}
+
+/// Pause `vm` and put its snapshot into `dir`, whole and flushed. In between, `disk` leaves the live
+/// device of a copy: the snapshot names the drive's path of that moment. The VM stays as it is: paused, or
 /// after an error, also when it was called off, perhaps still running. The error [`Hung`] means that
 /// it isn't to be resumed, only stopped.
 pub(crate) async fn take_snapshot(
@@ -250,6 +311,7 @@ pub(crate) async fn take_snapshot(
     dir: &Path,
     room: Option<Room>,
     calls: &Calls,
+    disk: Option<&Sleeper>,
 ) -> Result<()> {
     calls.check()?;
     tokio::fs::create_dir_all(dir).await?;
@@ -258,6 +320,10 @@ pub(crate) async fn take_snapshot(
             vm.pause().await?;
             // That may have taken long, and so may the next step.
             calls.check()?;
+            if let Some(disk) = disk {
+                disk.switch(vm, calls).await?;
+                calls.check()?;
+            }
             // A jailed one can't open a file of ours.
             let Some(room) = room.filter(|_| !vm.is_jailed()) else {
                 if !vm.is_jailed() {
@@ -309,6 +375,8 @@ pub(crate) struct GetUp<'a> {
     /// The project's, from when its sleep began.
     pub(crate) generation: Option<String>,
     pub(crate) calls: &'a Calls,
+    /// The copy of its disk, if there is one.
+    pub(crate) disk: Option<&'a Sleeper>,
 }
 
 impl GetUp<'_> {
@@ -317,6 +385,10 @@ impl GetUp<'_> {
         // Fenced, its disk may be another host's by now: it must not run on.
         if !self.may_run(&*self.platform.lock().await) {
             bail!("the VM was fenced, or must stop");
+        }
+        // First of all: its first write would pass the copy's view by.
+        if let Some(disk) = self.disk {
+            self.calls.within_grace(disk.before_it_runs()).await?;
         }
         // Not under the platform lock, as Firecracker first does what I/O the guest left it. Nobody
         // takes the VM's place meanwhile: we hold its lock. One that must stop by now, or is fenced,
