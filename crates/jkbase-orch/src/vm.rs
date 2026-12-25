@@ -372,6 +372,28 @@ impl VmInstance {
     /// data loop once this returns — the no-two-writers-on-one-RWO-disk guarantee.
     pub async fn stop(&mut self) -> Result<()> {
         info!(self.id, "stopping VM");
+        self.kill().await?;
+        if let Some(ref vp) = self.vsock_path
+            && vp.exists()
+        {
+            let _ = tokio::fs::remove_file(vp).await;
+        }
+        // The FC is dead, so its runtime cgroup leaf is now empty — best-effort rmdir so empty
+        // per-id leaves don't accumulate under jkbase-runtime across a long uptime.
+        if let Some(leaf) = &self.cgroup_leaf {
+            let _ = std::fs::remove_dir(leaf);
+        }
+
+        info!(self.id, "VM stopped");
+        Ok(())
+    }
+
+    /// Kill the Firecracker, wait until it is dead and remove its socket. A jailed one:
+    /// [`kill_jailed`](Self::kill_jailed).
+    async fn kill(&mut self) -> Result<()> {
+        if self.jail.is_some() {
+            return self.kill_jailed().await;
+        }
         match &mut self.handle {
             FcHandle::Owned(process) => {
                 process
@@ -383,30 +405,11 @@ impl VmInstance {
             FcHandle::Adopted {
                 fc_pid,
                 fc_starttime,
-            } if self.jail.is_none() => {
-                kill_and_confirm(*fc_pid, *fc_starttime).await?;
-            }
-            FcHandle::Adopted { .. } => {} // the jail's `reap` below kills and confirms
+            } => kill_and_confirm(*fc_pid, *fc_starttime).await?,
         }
-
-        if self.jail.is_none() && self.socket_path.exists() {
+        if self.socket_path.exists() {
             let _ = tokio::fs::remove_file(&self.socket_path).await;
         }
-        if let Some(ref vp) = self.vsock_path
-            && vp.exists()
-        {
-            let _ = tokio::fs::remove_file(vp).await;
-        }
-        // The FC is dead, so its runtime cgroup leaf is now empty — best-effort rmdir so empty
-        // per-id leaves don't accumulate under jkbase-runtime across a long uptime.
-        if let Some(leaf) = &self.cgroup_leaf {
-            let _ = std::fs::remove_dir(leaf);
-        }
-        if let Some(jail) = &self.jail {
-            jail.reap().await?;
-        }
-
-        info!(self.id, "VM stopped");
         Ok(())
     }
 
@@ -433,26 +436,7 @@ impl VmInstance {
         }
 
         info!(self.id, "snapshot created, killing process");
-        match &mut self.handle {
-            FcHandle::Owned(process) => {
-                process.kill().await?;
-                process.wait().await?;
-            }
-            FcHandle::Adopted {
-                fc_pid,
-                fc_starttime,
-            } if self.jail.is_none() => {
-                kill_and_confirm(*fc_pid, *fc_starttime).await?;
-            }
-            FcHandle::Adopted { .. } => {} // the jail's `reap` below kills and confirms
-        }
-
-        if self.jail.is_none() && self.socket_path.exists() {
-            let _ = tokio::fs::remove_file(&self.socket_path).await;
-        }
-        if let Some(jail) = &self.jail {
-            jail.reap().await?;
-        }
+        self.kill().await?;
 
         Ok((snapshot_path, mem_file_path))
     }

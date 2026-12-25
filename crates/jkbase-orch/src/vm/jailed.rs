@@ -51,6 +51,8 @@ pub struct JailConfig {
 const FIRST_UID: u32 = 100_001;
 /// How long the last process of a jail may take to go after SIGKILL.
 const REAP_WAIT: Duration = Duration::from_secs(30);
+/// For the exit status of one that is dead already.
+const COLLECT_WAIT: Duration = Duration::from_secs(1);
 
 /// Chroot-relative paths.
 const KERNEL: &str = "drives/kernel";
@@ -422,6 +424,21 @@ fn remove_if_there(path: &Path) -> Result<()> {
 }
 
 impl VmInstance {
+    /// Kill a jailed VM. `Err` = not proven dead within [`REAP_WAIT`]: a process in the middle of an
+    /// I/O that hangs doesn't die before that ends, and a `wait` for the child would last as long.
+    pub(super) async fn kill_jailed(&mut self) -> Result<()> {
+        if let FcHandle::Owned(process) = &mut self.handle {
+            let _ = process.start_kill(); // the jail's own kill is what counts
+        }
+        if let Some(jail) = &self.jail {
+            jail.reap().await?;
+        }
+        if let FcHandle::Owned(process) = &mut self.handle {
+            let _ = tokio::time::timeout(COLLECT_WAIT, process.wait()).await;
+        }
+        Ok(())
+    }
+
     /// [`start`](Self::start), jailed. Dropping this future (or the restore's) kills the VM without
     /// waiting for its end: call [`reap_jail`] before the disk or the address goes to anyone else.
     pub async fn start_jailed(
