@@ -3,7 +3,7 @@
 //!
 //! **THE RULE: an account is destroyed only while it carries, itself, the very deletion of its own
 //! mailbox that the host says is over.** `Run::destroy` is the one place that destroys any, and it
-//! asks the VM for this again right before.
+//! asks the VM for this again right before. (The probe's account is no mailbox's: [`crate::probe`].)
 //!
 //! The host's store alone can't be trusted with it: put back from an older copy, it knows deletions
 //! that were undone since, and nothing in it says so. So the account remembers. Each deletion of a

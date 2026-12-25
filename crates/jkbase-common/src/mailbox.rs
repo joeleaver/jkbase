@@ -28,6 +28,8 @@ pub const INTERNAL_DOMAIN: &str = "jkbase.internal";
 pub const HOST_ACCOUNT: &str = "host";
 /// Where the host's probe messages go (never signs in: nobody knows its password).
 pub const PROBE_ACCOUNT: &str = "probe";
+/// [`PROBE_ACCOUNT`] at [`INTERNAL_DOMAIN`].
+pub const PROBE_ADDRESS: &str = "probe@jkbase.internal";
 
 /// The role every mailbox has by default, and the one of [`HOST_ACCOUNT`].
 pub const MAILBOX_ROLE: &str = "jkbase mailbox";
