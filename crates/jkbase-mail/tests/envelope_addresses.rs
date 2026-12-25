@@ -1,5 +1,6 @@
-//! What the SMTP parser makes of a sender, and what `envelope_address` makes of that: a mail VM,
-//! which has the same parser, must read the same address again, or refuse it at the edge already.
+//! What the edge's SMTP parser makes of a sender, and what `envelope_address` makes of that: it
+//! must be read as the same address again, or have no written form at all. The parser in a mail VM
+//! is a stricter fork of this one; the agent's process test covers it.
 
 use jkbase_common::mail_address::envelope_address;
 use smtp_proto::Request;
@@ -25,6 +26,8 @@ fn a_sender_the_edge_keeps_is_read_the_same_again() {
         r#""a..b"@else.example"#,
         r#""a\"b\\c"@else.example"#,
         r#""a, b; c:d"@else.example"#,
+        r#""a."@else.example"#,
+        r#""a\\"@else.example"#,
     ] {
         let kept_once = kept(path).unwrap_or_else(|| panic!("{path}"));
         let written = envelope_address(&kept_once).unwrap_or_else(|| panic!("{kept_once}"));
@@ -45,4 +48,12 @@ fn a_sender_nobody_would_take_has_no_written_form() {
         let kept = kept(path).unwrap_or_else(|| panic!("{path}: refused by the parser now"));
         assert_eq!(envelope_address(&kept), None, "{kept}");
     }
+}
+
+/// The edge's parser takes a dot at the end without quotes, a mail VM's doesn't.
+#[test]
+fn what_only_the_edge_takes_bare_gets_quotes() {
+    let kept = kept("a.@else.example").unwrap();
+    let written = envelope_address(&kept);
+    assert_eq!(written.as_deref(), Some(r#""a."@else.example"#));
 }
