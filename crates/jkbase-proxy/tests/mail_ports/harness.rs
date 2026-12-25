@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use jkbase_proxy::mail_ports::sessions::MailSessions;
 use jkbase_proxy::mail_ports::{
-    MailBackend, MailLimits, MailLookup, MailPort, MailPortsConfig, MailRoute, serve,
+    MailBackend, MailLimits, MailLookup, MailPort, MailPortsConfig, MailRoute, RunningVm, serve,
 };
 use jkbase_proxy::{ActivityTracker, WakeError};
 use rcgen::{CertificateParams, KeyPair};
@@ -34,6 +34,18 @@ pub struct Plane {
     /// Taken by the next wake, which then waits for it.
     pub hold_wake: Mutex<Option<Arc<Notify>>>,
     pub refuse_wake: Mutex<Option<WakeError>>,
+    /// The VM that runs, how often that was asked, and the asking that is never answered.
+    pub runs: Mutex<Option<RunningVm>>,
+    pub asked: AtomicUsize,
+    pub stuck_at: AtomicUsize,
+}
+
+pub fn vm_at(address: &str, incarnation: u64) -> Option<RunningVm> {
+    let address = address.into();
+    Some(RunningVm {
+        address,
+        incarnation,
+    })
 }
 
 pub fn shop() -> MailLookup {
@@ -54,6 +66,9 @@ impl Default for Plane {
             wakes: AtomicUsize::new(0),
             hold_wake: Mutex::new(None),
             refuse_wake: Mutex::new(None),
+            runs: Mutex::new(vm_at("127.0.0.1", 1)),
+            asked: AtomicUsize::new(0),
+            stuck_at: AtomicUsize::new(usize::MAX),
         }
     }
 }
@@ -63,8 +78,13 @@ impl MailBackend for Plane {
     fn find(&self, mbx_id: &str) -> MailLookup {
         (self.answers.lock().unwrap())(mbx_id)
     }
-    async fn running(&self, _: &str) -> Option<String> {
-        None // not asked by the ports
+    async fn running(&self, vm_id: &str) -> Option<RunningVm> {
+        assert_eq!(vm_id, VM);
+        let asked = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        if asked == self.stuck_at.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.runs.lock().unwrap().clone()
     }
     async fn wake(&self, vm_id: &str) -> Result<String, WakeError> {
         assert_eq!(vm_id, VM);

@@ -11,7 +11,7 @@ use hyper::client::conn::http1;
 use hyper::header::HeaderMap;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use std::io::{Error, ErrorKind};
+use std::io::Error;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,37 +20,21 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::time::{Instant, sleep, sleep_until, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout_at};
 
-/// Between attempts at a VM whose mail server isn't listening yet.
-const CONNECT_RETRY: Duration = Duration::from_millis(100);
 /// The answer's headers at most, and what is read ahead of its body.
 const READ_AHEAD: usize = 64 * 1024;
 const FRAMES_WAITING: usize = 2;
 
-pub(super) async fn connect(vm: SocketAddr, limits: &DavLimits) -> Result<TcpStream, &'static str> {
-    let until = Instant::now() + limits.connect;
-    let connected = timeout_at(until, async {
-        loop {
-            match TcpStream::connect(vm).await {
-                Err(e) if e.kind() == ErrorKind::ConnectionRefused => sleep(CONNECT_RETRY).await,
-                other => return other,
-            }
-        }
-    });
-    let stream = connected
-        .await
-        .map_err(|_| "the mail VM took too long to answer")?
-        .map_err(|_| "the mail VM can't be reached")?;
-    let socket = socket2::SockRef::from(&stream);
+/// Set up a connection to the VM on which nothing has been sent yet.
+pub(super) fn forgetful(stream: &TcpStream, limits: &DavLimits) -> std::io::Result<()> {
+    let socket = socket2::SockRef::from(stream);
     // A password may still wait in the kernel for a VM that is gone while another gets its address:
     // what isn't acknowledged is forgotten soon, and with the connection at once.
-    let forgetful = socket
+    socket
         .set_linger(Some(Duration::ZERO))
         .and_then(|()| socket.set_tcp_user_timeout(Some(limits.connect)))
-        .and_then(|()| stream.set_nodelay(true));
-    forgetful.map_err(|_| "the mail VM's connection can't be set up")?;
-    Ok(stream)
+        .and_then(|()| stream.set_nodelay(true))
 }
 
 /// The connection's task ends with the exchange, however that ends.

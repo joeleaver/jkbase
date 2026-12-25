@@ -12,6 +12,10 @@ While a project's VM hasn't yet been told of a revoked password or a suspended o
 get "try again later" ([mail-vm.md](mail-vm.md), "Its accounts"). Its open sessions are cut then too, and mail programs connect
 again by themselves.
 
+A VM's private address can go to another project's VM once it is gone. So after connecting, and before the first byte (which says
+who the client is), the host asks whether the same start of the same VM still runs there. If another start does, it closes and
+connects anew within the same 10 s; if none does, the client is told "try again later". This holds for calendars and contacts too.
+
 With the ports come **calendars and contacts** (CalDAV, CardDAV; design §4.5) at `https://<mbx_id>.mail.<domain>`, on the public 443
 that is there already: no socket of their own, but TLS and the same `*.mail` certificate. Without `--mailbox-ports` these names
 are like any that nobody has: "project not found".
@@ -97,6 +101,7 @@ Calendars and contacts, in `DavLimits` (`jkbase-proxy/src/mail_dav/mod.rs`), per
 | Limit | Value | Beyond it |
 |---|---|---|
 | Requests per address | 1,200 a minute | `429` |
+| At once per address, all projects together | 256 | `429` |
 | At once in all | 4,096 | `429` |
 | At once per address and project; per project | 32; 128 | `503` |
 | Body | 25 MiB | `413` |
@@ -105,6 +110,9 @@ Calendars and contacts, in `DavLimits` (`jkbase-proxy/src/mail_dav/mod.rs`), per
 | Request and answer in all | 10 minutes | `504`, or cut short |
 | Wrong passwords per address and project | 20 in 10 minutes | `429` for 15 minutes |
 | Wakes by addresses not let in within 7 days, per project | 4 an hour | `503` until it is awake |
+
+256 is eight projects at their limit of 32: an office behind one address meets that limit first, unless it keeps more than eight
+projects busy at once. And it is a sixteenth of the total, so one address can't fill that.
 
 The last two are kept in memory: a restart of the server forgets them, and who was let in.
 

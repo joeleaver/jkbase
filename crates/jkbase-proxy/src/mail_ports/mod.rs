@@ -5,10 +5,11 @@
 //! The peer is anyone on the internet and the VM is assumed hostile, so for each connection, in
 //! this order ([`session`]): the address and global limits ([`door`]) → TLS within a deadline, on
 //! 587 after a prologue the host speaks itself ([`prologue`]) → the server name, the ONLY thing
-//! that picks the project (P0-MBX-4) → a slot ([`sessions`]) → the wake → the VM → bytes both ways
-//! ([`relay`]). Nothing is woken for a name that isn't a mailbox plane's, and no byte of IMAP, nor
-//! of SMTP after TLS, is read for its meaning.
+//! that picks the project (P0-MBX-4) → a slot ([`sessions`]) → the wake → the VM, and that it is
+//! still the one ([`dial`]) → bytes both ways ([`relay`]). Nothing is woken for a name that isn't a
+//! mailbox plane's, and no byte of IMAP, nor of SMTP after TLS, is read for its meaning.
 
+pub(crate) mod dial;
 pub(crate) mod door;
 mod prologue;
 pub(crate) mod proxy_v2;
@@ -64,6 +65,15 @@ pub enum MailLookup {
     Unknown,
 }
 
+/// A mail VM that runs. Two answers are equal only if it is the same start of the same VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningVm {
+    /// Its private address, which another VM may have had, or get.
+    pub address: String,
+    /// Which start of the VM this is: never the same number twice.
+    pub incarnation: u64,
+}
+
 /// The control plane, as these ports see it.
 #[async_trait]
 pub trait MailBackend: Send + Sync {
@@ -72,8 +82,8 @@ pub trait MailBackend: Send + Sync {
     fn find(&self, mbx_id: &str) -> MailLookup;
     /// Bring the mail VM up and return its private address.
     async fn wake(&self, vm_id: &str) -> Result<String, WakeError>;
-    /// The private address of the mail VM if it runs now. Wakes nothing.
-    async fn running(&self, vm_id: &str) -> Option<String>;
+    /// The mail VM if it runs now. Wakes nothing.
+    async fn running(&self, vm_id: &str) -> Option<RunningVm>;
 }
 
 /// The limits at the door (§4.3) and the deadlines of a session.
@@ -215,7 +225,7 @@ async fn accept_loop(
             },
         };
         // Before anything is spent on it.
-        let Some(place) = shared.door.enter(peer.ip(), Instant::now()) else {
+        let Ok(place) = shared.door.enter(peer.ip(), Instant::now()) else {
             continue;
         };
         let (shared, alive) = (shared.clone(), alive.clone());

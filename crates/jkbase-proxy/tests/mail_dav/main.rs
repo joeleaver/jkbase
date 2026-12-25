@@ -424,9 +424,49 @@ async fn a_hostile_answer_leads_nowhere() {
 #[tokio::test]
 async fn another_vm_at_the_address_gets_nothing() {
     let host = Host::start(Some(quick())).await;
-    host.plane.moved.store(true, Ordering::SeqCst);
+    // Asked for a stranger's sake, then before connecting, then after.
+    host.plane.gone_after.store(2, Ordering::SeqCst);
     assert_eq!(host.status(1, "GET /dav/cal/", LOGIN).await, 503);
     host.all_gone().await;
     assert_eq!(host.dialled(), 1);
     assert!(host.seen.lock().unwrap().is_empty());
+}
+
+/// The same address, but between two starts of the VM it may have been anybody's.
+#[tokio::test]
+async fn a_vm_started_anew_is_connected_to_anew() {
+    let host = Host::start(Some(quick())).await;
+    host.plane.replaced_after.store(2, Ordering::SeqCst);
+    assert_eq!(host.status(1, "GET /dav/cal/", LOGIN).await, 207);
+    host.all_gone().await;
+    assert_eq!(host.dialled(), 2);
+    assert_eq!(host.seen.lock().unwrap().len(), 1);
+}
+
+/// Whatever each project would still take: one address can't have every place there is.
+#[tokio::test]
+async fn an_address_has_so_many_at_once_over_all_projects() {
+    let host = Host::start(Some(DavLimits {
+        silence: Duration::from_secs(60),
+        open_per_address_total: 2,
+        ..quick()
+    }))
+    .await;
+    host.says("");
+    let mut held = Vec::new();
+    for name in [NAME, "mbx-0c.mail.test.local"] {
+        let request =
+            format!("GET /dav/cal/ HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n{LOGIN}\r\n");
+        held.push(host.send(1, request.as_bytes()).await);
+    }
+    until(|| host.open.load(Ordering::SeqCst) == 2).await;
+    host.says(OK);
+    let answer = host.ask(1, "GET /dav/cal/", LOGIN).await;
+    assert!(status(&answer) == 429 && answer.contains("retry-after: "));
+    assert_eq!(host.dialled(), 2);
+    assert_eq!(host.status(2, "GET /dav/cal/", LOGIN).await, 207);
+    // Its place is free once the request is over.
+    drop(held.pop());
+    until(|| host.open.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(host.status(1, "GET /dav/cal/", LOGIN).await, 207);
 }

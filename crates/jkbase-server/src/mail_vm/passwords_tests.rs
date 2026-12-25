@@ -475,7 +475,7 @@ async fn a_mail_vm_runs_at_its_address_only_while_it_runs() {
         plat.vm_states.remove(ID);
         plat.vm_states.extend(state.map(|s| (ID.to_string(), s)));
         drop(plat);
-        ports.running(ID).await
+        ports.running(ID).await.map(|vm| vm.address)
     };
     assert_eq!(is(Some(VmLifecycle::Running)).await, Some(given));
     for state in [
@@ -486,8 +486,14 @@ async fn a_mail_vm_runs_at_its_address_only_while_it_runs() {
         assert_eq!(is(Some(state)).await, None, "{state:?}");
     }
     assert_eq!(is(None).await, None);
-    // One that is gone, whose address the next may get.
+    // Started anew at the same address, it is another.
     is(Some(VmLifecycle::Running)).await;
+    let before = ports.running(ID).await.unwrap();
+    assert_eq!(ports.running(ID).await.as_ref(), Some(&before));
+    r.platform.lock().await.vm_incarnations.commit(ID);
+    let after = ports.running(ID).await.unwrap();
+    assert!(after != before && after.address == before.address);
+    // One that is gone, whose address the next may get.
     r.store.remove_vm_allocation(ID).unwrap();
     assert_eq!(ports.running(ID).await, None);
 }

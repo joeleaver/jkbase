@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use jkbase_common::mailbox::HTTP_PORT;
 use jkbase_proxy::mail_dav::{DavLimits, MailDavConfig};
 use jkbase_proxy::mail_ports::sessions::MailSessions;
-use jkbase_proxy::mail_ports::{MailBackend, MailLookup, MailRoute};
+use jkbase_proxy::mail_ports::{MailBackend, MailLookup, MailRoute, RunningVm};
 use jkbase_proxy::{ProxyConfig, WakeError, new_routing_table, serve};
 use serde_json::json;
 use std::net::SocketAddr;
@@ -40,8 +40,11 @@ impl MailBackend for Awake {
     async fn wake(&self, _: &str) -> Result<String, WakeError> {
         Ok(VM.into())
     }
-    async fn running(&self, _: &str) -> Option<String> {
-        Some(VM.into())
+    async fn running(&self, _: &str) -> Option<RunningVm> {
+        Some(RunningVm {
+            address: VM.into(),
+            incarnation: 1,
+        })
     }
 }
 

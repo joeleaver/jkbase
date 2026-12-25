@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use jkbase_proxy::mail_dav::{DavLimits, MailDavConfig};
 use jkbase_proxy::mail_ports::sessions::MailSessions;
-use jkbase_proxy::mail_ports::{MailBackend, MailLookup, MailRoute};
+use jkbase_proxy::mail_ports::{MailBackend, MailLookup, MailRoute, RunningVm};
 use jkbase_proxy::{
     ActivityTracker, DomainTarget, ProxyConfig, WakeError, new_domain_map, new_routing_table, serve,
 };
@@ -22,13 +22,17 @@ pub const WRONG: &str = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
 /// Jo's app password, or anything else in its place: only the VM can tell.
 pub const LOGIN: &str = "Authorization: Basic am86eA==\r\n";
 
-/// The control plane: `mbx-0a` is `shop.mail`, unless it is shut; the rest are unknown.
+/// The control plane: `mbx-0a` is `shop.mail`, unless it is shut, and `mbx-0c` is `blog.mail`, at
+/// the same address; the rest are unknown.
 #[derive(Default)]
 pub struct Plane {
     pub shut: AtomicBool,
     pub asleep: AtomicBool,
-    /// Its address went to another VM while the client was being connected.
-    pub moved: AtomicBool,
+    /// Askings whether it runs, and after how many of them it has stopped, or is another start of
+    /// it; 0: never.
+    pub asked: AtomicUsize,
+    pub gone_after: AtomicUsize,
+    pub replaced_after: AtomicUsize,
     pub wakes: AtomicUsize,
     /// A wake never ends.
     pub stuck: AtomicBool,
@@ -53,11 +57,15 @@ impl MailBackend for Plane {
                 project_id: "shop".into(),
                 vm_id: VM.into(),
             }),
+            "mbx-0c" => MailLookup::Serve(MailRoute {
+                project_id: "blog".into(),
+                vm_id: "blog.mail".into(),
+            }),
             _ => MailLookup::Unknown,
         }
     }
     async fn wake(&self, vm_id: &str) -> Result<String, WakeError> {
-        assert_eq!(vm_id, VM);
+        assert!([VM, "blog.mail"].contains(&vm_id));
         if self.stuck.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
@@ -66,13 +74,21 @@ impl MailBackend for Plane {
         }
         Ok("127.0.0.1".into())
     }
-    async fn running(&self, vm_id: &str) -> Option<String> {
-        assert_eq!(vm_id, VM);
+    async fn running(&self, vm_id: &str) -> Option<RunningVm> {
+        assert!([VM, "blog.mail"].contains(&vm_id));
+        let asked = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        let past = |after: &AtomicUsize| {
+            let after = after.load(Ordering::SeqCst);
+            after != 0 && asked > after
+        };
         if self.busy.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
-        let runs = !self.asleep.load(Ordering::SeqCst) && !self.moved.load(Ordering::SeqCst);
-        runs.then(|| "127.0.0.1".into())
+        let runs = !self.asleep.load(Ordering::SeqCst) && !past(&self.gone_after);
+        runs.then(|| RunningVm {
+            address: "127.0.0.1".into(),
+            incarnation: if past(&self.replaced_after) { 2 } else { 1 },
+        })
     }
 }
 

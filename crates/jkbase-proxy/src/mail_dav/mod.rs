@@ -4,10 +4,10 @@
 //!
 //! The client is anyone on the internet and the VM is assumed hostile. For each request, in this
 //! order: the path, of which only calendars and contacts pass ([`target`], P0-MBX-5) → the
-//! address's rate → the host name, the ONLY thing that picks the project (P0-MBX-4) → a password
-//! at all, and not too many wrong ones from there ([`standing`]) → a slot, which a revocation cuts
-//! → the wake → one connection for this request alone, told who the client is ([`exchange`]) → an
-//! answer with only the headers DAV needs ([`headers`]).
+//! address's rate, and how many it has at once → the host name, the ONLY thing that picks the
+//! project (P0-MBX-4) → a password at all, and not too many wrong ones from there ([`standing`]) →
+//! a slot, which a revocation cuts → the wake → one connection for this request alone, told who the
+//! client is ([`exchange`]) → an answer with only the headers DAV needs ([`headers`]).
 //!
 //! The host can't check a password. So one that hasn't been let in from its address before neither
 //! holds the VM awake nor wakes it more often than a few times an hour.
@@ -20,15 +20,16 @@ mod target;
 use crate::ActivityTracker;
 use crate::body::{ProxyBody, full_body};
 use crate::headers::ClientInfo;
-use crate::mail_ports::door::Door;
+use crate::mail_ports::dial::dial;
+use crate::mail_ports::door::{Closed, Door};
 use crate::mail_ports::sessions::MailSessions;
 use crate::mail_ports::{AddressKey, MAIL_ZONE_LABEL, MailBackend, MailLookup, MailRoute};
-use exchange::{Exchange, connect};
+use exchange::{Exchange, forgetful};
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use standing::Standings;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 use target::{Target, target};
@@ -66,6 +67,9 @@ pub struct DavLimits {
     pub open_per_address: usize,
     /// Requests at once to one mail VM.
     pub open_per_vm: usize,
+    /// Requests at once from one address to all mail VMs together, or one with a few projects of its
+    /// own could have all of `open_total`.
+    pub open_per_address_total: usize,
     /// Requests at once in all.
     pub open_total: usize,
     /// Bytes in a request's body.
@@ -97,6 +101,9 @@ impl Default for DavLimits {
             per_minute: 1200,
             open_per_address: 32,
             open_per_vm: 128,
+            // An office behind one address meets `open_per_address` first unless it keeps eight
+            // projects busy at once; and it takes sixteen such addresses to fill the total.
+            open_per_address_total: 256,
             open_total: 4096,
             body: 25 * 1024 * 1024,
             wake: Duration::from_secs(60),
@@ -172,7 +179,8 @@ impl MailDav {
         Self {
             name_suffix: format!(".{MAIL_ZONE_LABEL}.{domain}"),
             activity,
-            door: Door::new(config.limits.per_minute, config.limits.open_total),
+            door: Door::new(config.limits.per_minute, config.limits.open_total)
+                .open_per_address(config.limits.open_per_address_total),
             standings: Standings::new(&config.limits),
             config,
         }
@@ -218,10 +226,14 @@ impl MailDav {
         if client.to_canonical() == HOST_ADDRESS {
             return Err(refuse(StatusCode::FORBIDDEN, "the host's own address"));
         }
-        let Some(place) = self.door.enter(client, Instant::now()) else {
-            let minute = Duration::from_secs(60);
-            return Err(later(StatusCode::TOO_MANY_REQUESTS, "rate", minute));
-        };
+        let place = self.door.enter(client, Instant::now()).map_err(|closed| {
+            let why = match closed {
+                Closed::Rate => "rate",
+                Closed::Address => "too many at once from there",
+                Closed::Full => "too many at once in all",
+            };
+            later(StatusCode::TOO_MANY_REQUESTS, why, Duration::from_secs(60))
+        })?;
 
         let id = hostname.strip_suffix(&self.name_suffix);
         let id = id.filter(|id| !id.is_empty() && !id.contains('.'));
@@ -327,19 +339,16 @@ impl MailDav {
             let status = StatusCode::SERVICE_UNAVAILABLE;
             return Err(later(status, "woken by strangers too often", after));
         }
-        let ip = tokio::time::timeout(limits.wake, backend.wake(vm_id))
+        tokio::time::timeout(limits.wake, backend.wake(vm_id))
             .await
             .map_err(|_| unavailable("the mail VM took too long to wake"))?
             .map_err(|_| unavailable("the mail VM didn't wake"))?;
-        let address: IpAddr = ip.parse().map_err(|_| unavailable("no address"))?;
-        let vm = connect(SocketAddr::new(address, self.config.vm_port), limits)
+        let vm = tokio::time::timeout(limits.connect, dial(&**backend, vm_id, self.config.vm_port))
             .await
+            .map_err(|_| unavailable("the mail VM took too long to answer"))?
             .map_err(unavailable)?;
-        // The VM may have stopped since, and its address be another project's: nothing has been
-        // sent yet, and what is connected now stays so.
-        if backend.running(vm_id).await.as_deref() != Some(ip.as_str()) {
-            return Err(unavailable("the mail VM stopped"));
-        }
+        forgetful(&vm, limits)
+            .map_err(|_| unavailable("the mail VM's connection can't be set up"))?;
         Ok(vm)
     }
 

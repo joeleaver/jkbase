@@ -17,7 +17,7 @@ use jkbase_control::store::{MailboxPlane, PlaneState, Store};
 use jkbase_proxy::mail_dav::{DavLimits, MailDavConfig};
 use jkbase_proxy::mail_ports::sessions::MailSessions;
 use jkbase_proxy::mail_ports::{
-    MailBackend, MailLimits, MailLookup, MailPort, MailPortsConfig, MailRoute, serve,
+    MailBackend, MailLimits, MailLookup, MailPort, MailPortsConfig, MailRoute, RunningVm, serve,
 };
 use jkbase_proxy::tls::CertManager;
 use jkbase_proxy::{ActivityTracker, WakeCallback, WakeError};
@@ -214,14 +214,17 @@ impl MailBackend for Backend {
         }
     }
 
-    async fn running(&self, vm_id: &str) -> Option<String> {
+    async fn running(&self, vm_id: &str) -> Option<RunningVm> {
         // Not from the routing table: a mail VM is never in it (`vm_identity::proxy_routed`).
         let plat = self.platform.lock().await;
         if plat.vm_states.get(vm_id) != Some(&VmLifecycle::Running) {
             return None;
         }
         let alloc = plat.store.get_vm_allocation(vm_id).ok().flatten();
-        alloc.map(|a| a.ip)
+        Some(RunningVm {
+            address: alloc?.ip,
+            incarnation: plat.vm_incarnations.current(vm_id)?,
+        })
     }
 }
 
