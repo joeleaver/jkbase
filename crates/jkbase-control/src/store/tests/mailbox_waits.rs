@@ -195,7 +195,10 @@ fn a_notice_that_comes_back_told_nobody() {
     assert!(lease(&s).is_empty());
     later(&s, DAY);
     assert_eq!(send(&s, "p3").news.held, 1);
-    later(&s, 6 * DAY);
+    // One may come back for 5 days, and is given 6.
+    later(&s, 6 * DAY - HOUR);
+    assert_eq!(answer(&s, &t, "in_01"), None);
+    later(&s, HOUR);
     assert_eq!(answer(&s, &t, "in_01"), Some(DeliverResponse::SetAside));
 }
 
