@@ -108,7 +108,9 @@ fn what_its_owner_wasnt_told_of_waits_for_ever() {
     let l = lease(&s);
     let id = &l[0].notice_id;
     s.mailbox_notice_failed(id, false).unwrap();
-    // The same, sent at last. It is set aside, and the next can't be sent.
+    assert!(lease(&s).is_empty());
+    later(&s, HOUR);
+    // Sent at last. It is set aside, and the next can't be sent.
     let l = lease(&s);
     s.mailbox_notice_sent(&l[0].notice_id, "p1").unwrap();
     later(&s, 40 * DAY);
@@ -179,6 +181,22 @@ fn a_notice_that_comes_back_told_nobody() {
     later(&s, 18 * DAY);
     assert_eq!(answer(&s, &t, "in_01"), None, "so nothing is set aside");
     assert_eq!(send(&s, "p2").news.held, 1);
+    // Older than 14 days, and told of just now: one that comes back must still find it waiting.
+    later(&s, 2 * DAY);
+    assert_eq!(answer(&s, &t, "in_01"), None);
+    assert_eq!(apply(bounce("n2", "p2")), EventOutcome::Applied);
+    // That it was delivered, too, doesn't make the address a good one.
+    let delivered = ProviderEventKind::Delivery {
+        recipients: vec!["owner@example.net".into()],
+    };
+    assert_eq!(apply(event("n3", "p2", delivered)), EventOutcome::Applied);
+    later(&s, 4 * DAY);
+    assert_eq!(answer(&s, &t, "in_01"), None);
+    assert!(lease(&s).is_empty());
+    later(&s, DAY);
+    assert_eq!(send(&s, "p3").news.held, 1);
+    later(&s, 3 * DAY);
+    assert_eq!(answer(&s, &t, "in_01"), Some(DeliverResponse::SetAside));
 }
 
 #[test]
@@ -278,7 +296,14 @@ fn the_owner_sees_pages_and_settles_only_their_own() {
     // One deleted, two asked for again: one of them set aside, one twice.
     s.set_mailbox_copy_aside(&t, "in_02", NOW).unwrap();
     assert_eq!(act("a", &all[..1], HeldAction::Delete).done, 1);
-    let again = [want(1), want(2), want(3), "x".into(), "mb-1|w.in_02".into()];
+    let again = [
+        want(1),
+        want(2),
+        want(3),
+        want(3),
+        "x".into(),
+        "mb-1|w.in_02".into(),
+    ];
     let done = act("a", &again, HeldAction::DeliverAgain);
     assert_eq!(done.done, 2);
     assert_eq!(done.not_found.len(), 3);

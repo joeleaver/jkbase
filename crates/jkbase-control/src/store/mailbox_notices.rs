@@ -36,8 +36,10 @@ pub const UNWANTED_NOTICE_EVERY_SECS: u64 = 7 * 24 * 3600;
 const LEASE_SECS: u64 = 900;
 /// Mailboxes a notice names.
 const NAMED: usize = 10;
-/// Sent notices that are remembered, for what the provider still says of them.
-const SENT_KEPT: usize = 8;
+/// After one that couldn't be sent for now. The provider may have taken it all the same.
+const RETRY_SECS: u64 = 3600;
+/// Sent notices that are remembered, for what the provider still says of them: two weeks' at least.
+const SENT_KEPT: usize = 64;
 
 const BOOKS: &str = "mailbox_notices:";
 
@@ -55,6 +57,9 @@ pub(super) struct Book {
     /// When the last notice went, or was refused for good. Counted time.
     #[serde(default)]
     last: Option<u64>,
+    /// The last one couldn't be sent for now, at this counted time.
+    #[serde(default)]
+    failed: Option<u64>,
     /// The last one came back for good, or was reported as spam.
     #[serde(default)]
     unwanted: bool,
@@ -92,6 +97,9 @@ struct Sent {
     told: u64,
     lost: u64,
     shut: bool,
+    /// It came back or was reported as spam: that it was delivered, too, says nothing then.
+    #[serde(default)]
+    unwanted: bool,
 }
 
 /// What a notice made at `made` says of a copy.
@@ -227,7 +235,8 @@ impl Store {
                 _ => NOTICE_EVERY_SECS,
             };
             // A reading before the last one: the sum was lost, and begins anew.
-            let due = book.last.is_none_or(|l| at < l || at - l >= every);
+            let past = |l: Option<u64>, secs| l.is_none_or(|l| at < l || at - l >= secs);
+            let due = past(book.last, every) && past(book.failed, RETRY_SECS);
             let same = |o: &Open| o.news == news && o.made == at;
             if news == NoticeNews::default() || !due {
                 book.open = None;
@@ -337,6 +346,7 @@ impl Store {
                 told,
                 lost: open.news.lost,
                 shut: open.news.shut,
+                unwanted: false,
             });
             let old = book.sent.len().saturating_sub(SENT_KEPT);
             book.sent.drain(..old);
@@ -347,19 +357,20 @@ impl Store {
         Ok(ReportOutcome::Rejected)
     }
 
-    /// The notice wasn't sent. `permanent`: the provider won't have it, so the next one is tried
-    /// when it is due, and the mail waits.
+    /// The notice wasn't sent, and the mail waits. The next is made in an hour; if the provider
+    /// won't have it (`permanent`), when it is due.
     pub fn mailbox_notice_failed(&self, id: &str, permanent: bool) -> Result<ReportOutcome> {
         let txn = self.db.begin_write()?;
         for (mbx_id, mut book) in Self::books_in(&txn)? {
-            let Some(open) = book.open.as_mut().filter(|o| o.id == id) else {
+            if book.open.take_if(|o| o.id == id).is_none() {
                 continue;
-            };
-            open.leased_until = None;
+            }
+            let at = Some(Self::mailbox_time_in(&txn)?);
             if permanent {
                 tracing::error!(%mbx_id, "a notice about held mail was refused; the mail is kept");
-                book.open = None;
-                book.last = Some(Self::mailbox_time_in(&txn)?);
+                book.last = at;
+            } else {
+                book.failed = at;
             }
             Self::put_book_in(&txn, &mbx_id, &book)?;
             txn.commit()?;
@@ -394,17 +405,26 @@ impl Store {
                     })?;
                     book.lost += lost;
                     book.told_shut &= !shut;
-                    book.unwanted = !matches!(
+                    if !matches!(
                         ev.kind,
                         ProviderEventKind::Bounce {
                             permanent: false,
                             ..
                         }
-                    );
+                    ) {
+                        book.sent[i].unwanted = true;
+                        book.unwanted = true;
+                    }
                     tracing::error!(%mbx_id, "a notice about held mail came back; the mail is kept");
                 }
-                ProviderEventKind::Complaint { .. } => book.unwanted = true,
-                ProviderEventKind::Delivery { .. } => book.unwanted = false,
+                ProviderEventKind::Complaint { .. } => {
+                    book.sent[i].unwanted = true;
+                    book.unwanted = true;
+                }
+                // The newest only: an older one's news is late.
+                ProviderEventKind::Delivery { .. } => {
+                    book.unwanted &= book.sent[i].unwanted || i + 1 < book.sent.len();
+                }
                 ProviderEventKind::DeliveryDelay { .. } | ProviderEventKind::Other { .. } => {
                     return Ok(true);
                 }
