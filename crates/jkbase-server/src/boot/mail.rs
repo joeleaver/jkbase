@@ -199,7 +199,8 @@ pub(crate) fn spawn(
                 app_port: crate::mail_inbound_host::APP_PORT,
                 cert_manager,
             };
-            let inbound = InboundEdge::new(state.store.clone(), Arc::new(host), mail.guard.suffix());
+            let mut inbound = InboundEdge::new(state.store.clone(), Arc::new(host), mail.guard.suffix());
+            inbound.mailboxes = state.mailboxes;
             let edge = Arc::new(edge);
             let router = edge_router(edge.clone()).merge(inbound_router(Arc::new(inbound)));
             tracing::info!(edge_uid = uid, "mail edge socket: serving");

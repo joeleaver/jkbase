@@ -274,6 +274,7 @@ fn an_app_never_receives_for_it() {
         let to = [AcceptedRecipient {
             project_id: "a".into(),
             recipient: to.into(),
+            mailbox: None,
         }];
         let r = s.reserve_mail_inbound("in_01", &to, NOW, &all).unwrap();
         assert!(!matches!(
@@ -286,7 +287,7 @@ fn an_app_never_receives_for_it() {
     assert!(s.mail_domain_is_apps(&own).unwrap());
 
     // The table for mailboxes, not asked yet: exact addresses, and never "ask the app".
-    let rcpt = |to: &str| s.mailbox_rcpt(to, &|_, _| 0).unwrap();
+    let rcpt = |to: &str| s.mailbox_rcpt(to).unwrap();
     assert!(matches!(
         rcpt("jo+tag@jkbase.app"),
         MailboxRcpt::Take { .. }
@@ -354,6 +355,7 @@ async fn an_app_loses_what_was_under_way() {
     );
 
     let meta = DeliverMeta {
+        mailbox: None,
         in_id: "in_01".into(),
         project_id: "a".into(),
         recipient: to.into(),

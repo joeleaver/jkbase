@@ -171,6 +171,20 @@ impl Store {
     }
 
     pub(super) fn plane_named_in(txn: &impl ReadTxn, mbx_id: &str) -> Result<Option<MailboxPlane>> {
+        let Some(plane) = Self::plane_by_id_in(txn, mbx_id)? else {
+            return Ok(None);
+        };
+        let approved = Self::mail_approved_in(
+            &txn.read_table(MAIL_APPROVALS)?,
+            &txn.read_table(PROJECTS)?,
+            &plane.project_id,
+            &plane.tenant_id,
+        )?;
+        Ok(approved.then_some(plane))
+    }
+
+    /// The plane named `mbx_id` while it is its project's, approved or not.
+    pub(super) fn plane_by_id_in(txn: &impl ReadTxn, mbx_id: &str) -> Result<Option<MailboxPlane>> {
         #[derive(Deserialize)]
         struct Named {
             mbx_id: String,
@@ -194,16 +208,7 @@ impl Store {
         let Some(project) = project else {
             return Ok(None);
         };
-        let Some(plane) = Self::plane_bound_in(txn, &project)? else {
-            return Ok(None);
-        };
-        let approved = Self::mail_approved_in(
-            &txn.read_table(MAIL_APPROVALS)?,
-            &txn.read_table(PROJECTS)?,
-            &plane.project_id,
-            &plane.tenant_id,
-        )?;
-        Ok(approved.then_some(plane))
+        Self::plane_bound_in(txn, &project)
     }
 
     /// Give `project_id` mailboxes, or start them again after they were off, revoked or failed.
@@ -310,7 +315,8 @@ impl Store {
         Ok(Some(plane))
     }
 
-    /// Project teardown: the plane, its mailboxes and its log. That it is gone is recorded.
+    /// Project teardown: the plane, its mailboxes, the record of their mail, and its log. That it is
+    /// gone is recorded.
     pub fn delete_mailbox_plane(&self, project_id: &str, now: u64) -> Result<bool> {
         let txn = self.db.begin_write()?;
         let had = Self::drop_plane_in(&txn, project_id, now)?;
@@ -337,6 +343,7 @@ impl Store {
             txn.open_table(table)?
                 .retain_in(lo.as_str()..hi.as_str(), |_, _| false)?;
         }
+        Self::drop_copies_in(txn, &plane.mbx_id, None)?;
         // Its VM may run on for a while, on its disk and in its memory.
         let reserved_mem_mib = if vm.vm_recorded {
             vm.reserved_mem_mib
@@ -376,7 +383,15 @@ impl Store {
     /// Was this mailbox, or its whole plane, purged? What lets the edge drop a copy for it; no row
     /// and no such record means something is wrong, and the copy is kept (§5.4).
     pub fn mailbox_purged(&self, mbx_id: &str, mailbox_id: &str) -> Result<bool> {
-        let t = self.db.begin_read()?.open_table(MAILBOX_PURGED)?;
+        Self::mailbox_purged_in(&self.db.begin_read()?, mbx_id, mailbox_id)
+    }
+
+    pub(super) fn mailbox_purged_in(
+        txn: &impl ReadTxn,
+        mbx_id: &str,
+        mailbox_id: &str,
+    ) -> Result<bool> {
+        let t = txn.read_table(MAILBOX_PURGED)?;
         Ok(t.get(mbx_id)?.is_some() || t.get(format!("{mbx_id}|{mailbox_id}").as_str())?.is_some())
     }
 

@@ -521,6 +521,7 @@ impl Store {
             ..Default::default()
         };
         Self::note_purged_in(&txn, &format!("{mbx_id}|{mailbox_id}"), &purged)?;
+        Self::drop_copies_in(&txn, mbx_id, Some(mailbox_id))?;
         let mut e = entry(now, "system", "purge");
         e.address = m.address;
         Self::log_mailbox_change_in(&txn, mbx_id, e)?;

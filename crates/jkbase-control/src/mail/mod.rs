@@ -10,6 +10,7 @@ pub mod dns;
 pub mod edge;
 pub mod inbound;
 pub mod edge_marketing;
+mod mailbox_inbound;
 pub mod peer;
 pub mod policy;
 pub mod provision;

@@ -15,6 +15,7 @@ fn to(p: &str, rcpts: &[&str]) -> Vec<AcceptedRecipient> {
         .map(|r| AcceptedRecipient {
             project_id: p.into(),
             recipient: r.to_string(),
+            mailbox: None,
         })
         .collect()
 }

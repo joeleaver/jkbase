@@ -88,6 +88,7 @@ impl InboundPolicy for UdsInboundPolicy {
     async fn release(&self, in_id: &str) -> Result<(), PolicyError> {
         let req = InboundReleaseRequest {
             in_id: in_id.to_string(),
+            mailboxes: Vec::new(),
         };
         self.short.report(PATH_INBOUND_RELEASE, &req).await
     }

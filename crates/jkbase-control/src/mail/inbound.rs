@@ -25,6 +25,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 use super::edge::MAX_EDGE_BODY;
+use super::mailbox_inbound;
 
 /// Deliveries the server runs at once (each may wake a VM and wait on its app).
 pub const DELIVER_CONCURRENCY: usize = 8;
@@ -68,6 +69,9 @@ pub struct InboundEdge {
     /// `m.{domain}`: recipients under `unsub.{suffix}` are jkbase's own ([`platform_rcpt`]).
     pub mail_suffix: String,
     pub deliveries: Semaphore,
+    /// Managed mailboxes are on. Off, a mailbox's address is answered as if there were none; what
+    /// was accepted before is kept.
+    pub mailboxes: bool,
     /// The clock (tests pin it).
     pub now: fn() -> u64,
 }
@@ -79,6 +83,7 @@ impl InboundEdge {
             host,
             mail_suffix: mail_suffix.to_string(),
             deliveries: Semaphore::new(DELIVER_CONCURRENCY),
+            mailboxes: false,
             now: crate::auth::timestamp,
         }
     }
@@ -108,7 +113,7 @@ fn store_error(what: &str, e: anyhow::Error) -> Response {
     StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     what: &'static str,
     f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, Response> {
@@ -165,6 +170,9 @@ async fn rcpt(State(st): State<Arc<InboundEdge>>, Json(req): Json<RcptRequest>) 
         if let Some(r) = platform_rcpt(&s.store, &s.mail_suffix, &req.recipient)? {
             return Ok(r);
         }
+        if let Some(r) = mailbox_inbound::rcpt(&s, &req.recipient)? {
+            return Ok(r);
+        }
         s.store
             .mail_inbound_rcpt(&req.recipient, (s.now)(), &|p| s.host.live_inbound(p))
     })
@@ -182,6 +190,9 @@ async fn reserve(
 ) -> Response {
     let s = st.clone();
     let res = blocking("reserve", move || {
+        if let Some(answer) = mailbox_inbound::reserve(&s, &r)? {
+            return Ok(answer);
+        }
         s.store
             .reserve_mail_inbound(&r.in_id, &r.recipients, (s.now)(), &|p| {
                 s.host.live_inbound(p)
@@ -200,7 +211,14 @@ async fn release(
     Json(r): Json<InboundReleaseRequest>,
 ) -> Response {
     let s = st.clone();
-    match blocking("release", move || s.store.release_mail_inbound(&r.in_id)).await {
+    let res = blocking("release", move || {
+        // One message is for mailboxes or for apps.
+        match r.mailboxes.as_slice() {
+            [] => s.store.release_mail_inbound(&r.in_id),
+            from => s.store.release_mailbox_inbound(&r.in_id, from),
+        }
+    });
+    match res.await {
         Ok(_) => StatusCode::OK.into_response(),
         Err(r) => r,
     }
@@ -209,6 +227,9 @@ async fn release(
 async fn accepted(State(st): State<Arc<InboundEdge>>, Json(r): Json<AcceptedReport>) -> Response {
     let s = st.clone();
     match blocking("accepted", move || {
+        if r.recipients.iter().any(|a| a.mailbox.is_some()) {
+            return s.store.record_mailbox_inbound_accepted(&r, (s.now)());
+        }
         s.store
             .record_mail_inbound_accepted(&r, (s.now)(), &|p| s.host.live_inbound(p))
     })
@@ -304,6 +325,9 @@ async fn deliver(State(st): State<Arc<InboundEdge>>, req: axum::extract::Request
         Ok(false) => return StatusCode::BAD_REQUEST.into_response(),
         Err(_) => return retry("hash task failed"),
     }
+    if let Some(mailbox) = meta.mailbox {
+        return mailbox_inbound::deliver(&st, mailbox, meta.in_id).await;
+    }
     let s = st.clone();
     let m = meta.clone();
     let prepared = match blocking("deliver", move || prepare(&s, &m)).await {
@@ -390,7 +414,7 @@ fn classify(o: &AppOutcome) -> Classified {
     }
 }
 
-fn retry(why: &str) -> Response {
+pub(super) fn retry(why: &str) -> Response {
     Json(DeliverResponse::Retry { reason: clip(why) }).into_response()
 }
 

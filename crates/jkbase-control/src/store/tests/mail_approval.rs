@@ -18,6 +18,7 @@ fn reserve(store: &Store, in_id: &str, rcpt: &str) -> InboundReserveResponse {
     let to = [AcceptedRecipient {
         project_id: "p1".into(),
         recipient: rcpt.into(),
+        mailbox: None,
     }];
     store
         .reserve_mail_inbound(in_id, &to, NOW, &all)
