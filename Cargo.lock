@@ -3183,6 +3183,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "jkbase-mail-admin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jkbase-common",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "jkbase-objectstore"
 version = "0.1.0"
 dependencies = [

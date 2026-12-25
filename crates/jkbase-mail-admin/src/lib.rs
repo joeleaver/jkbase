@@ -1,0 +1,16 @@
+//! What the host asks of a project's mail server (docs/managed-mailboxes-design.md §8.2), and how
+//! it brings that server in line with the host's own tables (§8.1).
+//!
+//! **The guest is hostile.** Every answer is bounded in size and time and parsed into fixed types;
+//! an id it gave is checked before it goes into a request; nothing it says is quoted, for it knows
+//! the secret and could say it back (P0-MBX-7). What it says decides about its own project alone.
+//!
+//! No infrastructure here: the caller opens the connections ([`Dial`]) and vouches for where they
+//! lead. So the test against the real program runs the very code the server does.
+
+mod client;
+mod ops;
+mod reconcile;
+
+pub use client::{Client, Dial, Error};
+pub use reconcile::{Access, Report, Usage, Wanted, reconcile, vm_quota};
