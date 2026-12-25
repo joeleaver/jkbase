@@ -16,6 +16,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 
 /// How long an attach waits for the disk's last user to let go. Normally there is none and it
 /// doesn't wait at all.
@@ -34,9 +35,40 @@ pub(crate) struct Loops {
 pub(crate) struct Pin(Box<dyn Held>);
 
 impl Pin {
-    /// Off the async threads: the last to close a loop writes its pages back.
-    pub(crate) async fn close(self) {
-        let _ = tokio::task::spawn_blocking(move || drop(self.0)).await;
+    /// Off the async threads: the last to close a loop writes its pages back. It goes on whether or
+    /// not anybody waits.
+    ///
+    /// `write_out`: write them first, whoever else has the loop open. udev looks into a loop whose
+    /// writer has closed it, and would otherwise leave them to the next one who closes it. Only once
+    /// the writer is dead: a live one keeps making more.
+    pub(crate) fn close(self, write_out: bool) -> Closing {
+        let (closed, closing) = watch::channel(None);
+        tokio::task::spawn_blocking(move || {
+            if write_out && let Err(e) = self.0.write_out() {
+                // An old error can end it before it began: nothing may be left for a later close.
+                let _ = self.0.write_out();
+                let _ = closed.send(Some(e.to_string()));
+            }
+            drop(self);
+            drop(closed);
+        });
+        Closing(closing)
+    }
+}
+
+/// A [`Pin`] being closed.
+#[derive(Clone)]
+pub(crate) struct Closing(watch::Receiver<Option<String>>);
+
+impl Closing {
+    /// Until it is closed. `Err`: something written since it was opened never got to the image.
+    pub(crate) async fn done(&mut self) -> std::result::Result<(), String> {
+        while self.0.changed().await.is_ok() {}
+        self.0.borrow().clone().map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
     }
 }
 
@@ -276,18 +308,23 @@ pub(crate) mod tests {
 
     /// One loop, as the kernel would run it. Its number moves on to `other` as soon as the kernel's
     /// rules allow.
-    struct Fake {
+    pub(crate) struct Fake {
         backing_file: PathBuf,
-        bound: Mutex<Option<PathBuf>>,
-        other: PathBuf,
+        pub(crate) bound: Mutex<Option<PathBuf>>,
+        pub(crate) other: PathBuf,
         users: AtomicUsize,
         /// Move on between the look and the open.
         early: bool,
         autoclear: AtomicBool,
+        /// Its pages are being written for as long as somebody holds this.
+        pub(crate) pages: Mutex<()>,
+        pub(crate) written: AtomicUsize,
+        /// No room for them.
+        pub(crate) full: AtomicBool,
     }
 
     impl Fake {
-        fn move_on(&self) {
+        pub(crate) fn move_on(&self) {
             if self.users.load(SeqCst) == 0 {
                 self.bind(Some(self.other.clone()));
             }
@@ -325,6 +362,14 @@ pub(crate) mod tests {
             self.0.autoclear.store(true, SeqCst);
             Ok(())
         }
+        fn write_out(&self) -> std::io::Result<()> {
+            let _written = self.0.pages.lock().unwrap();
+            self.0.written.fetch_add(1, SeqCst);
+            if self.0.full.load(SeqCst) {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            Ok(())
+        }
     }
 
     impl Drop for FakeHeld {
@@ -336,7 +381,7 @@ pub(crate) mod tests {
     }
 
     /// `/dev/loop-n` bound to `a.img`; `b.img` is the other disk's.
-    fn moving(d: &Path, early: bool) -> (Loops, Arc<Fake>, PathBuf) {
+    pub(crate) fn moving(d: &Path, early: bool) -> (Loops, Arc<Fake>, PathBuf) {
         let (img, other) = (d.join("a.img"), d.join("b.img"));
         std::fs::write(&img, b"").unwrap();
         std::fs::write(&other, b"").unwrap();
@@ -348,6 +393,9 @@ pub(crate) mod tests {
             users: AtomicUsize::new(0),
             early,
             autoclear: AtomicBool::new(false),
+            pages: Mutex::default(),
+            written: AtomicUsize::new(0),
+            full: AtomicBool::new(false),
         });
         l.kernel = Arc::new(FakeKernel(fake.clone()));
         // Nothing here waits for a loop to go, so a busy machine must not run into the limit.
@@ -389,7 +437,7 @@ pub(crate) mod tests {
         let pin = l.pin("/dev/loop-n", &img).await.unwrap();
         fake.move_on();
         assert_eq!(*fake.bound.lock().unwrap(), Some(img.clone()));
-        pin.close().await;
+        pin.close(false).done().await.unwrap();
         assert!(l.release("/dev/loop-n", &img).await.unwrap());
         assert_eq!(*fake.bound.lock().unwrap(), None, "still bound");
         let _ = std::fs::remove_dir_all(&d);
@@ -416,7 +464,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    fn dir(tag: &str) -> PathBuf {
+    pub(crate) fn dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("jkb-loops-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();

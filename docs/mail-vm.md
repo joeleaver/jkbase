@@ -67,6 +67,10 @@ same fence. It goes on as soon as the fence is whole.
 A stop kills the VM and waits up to 30 seconds for the proof that it is dead. Other projects' wakes and deploys go on
 meanwhile; this VM neither starts nor wakes until the proof is there.
 
+As long as a mail VM runs, the server has its disk's loop device open too, so that nothing the VM does can free the
+device's number for another disk. Once the VM is dead the server writes the disk out and closes it, before anything is let
+go. That may take as long as the storage does, and is waited for as the proof is: 30 seconds, then asked again.
+
 A project over its monthly bandwidth cap has its mail VM put to sleep with the rest and its client sessions cut. No
 client wakes it until the month turns or the cap is raised. One that is `starting` stays so till then.
 
@@ -86,6 +90,7 @@ An existing VM keeps its layer. A new one in the store is for new VMs only.
 | `died or doesn't answer` | See `console.log`. If it comes back, the guest or its Firecracker keeps crashing |
 | `a deleted mail plane can't be read; none starts` | A damaged record may be of any project's VM. Ends go on, no mail VM starts or wakes |
 | `can't be proven dead` | A process in its cgroup survives SIGKILL, usually in disk I/O. Slot and disk stay taken, its TAP is taken down. It is tried again by itself. Look at `cgroup.procs` and its `stack` |
+| `is dead, but its disk isn't written out` | The host's storage is slow or hangs: see `dmesg`. Slot and disk stay taken, and it is tried again by itself. With an I/O error in it, or no space left: the last writes are lost, and the VM starts from cold, never from its memory |
 | `fence was incomplete; put back` | Somebody changed the host's rules. Find out who |
 | `a mail VM's file no mailboxes are known for` | At a start: left alone for you to judge |
 

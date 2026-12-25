@@ -269,7 +269,7 @@ space with zeros and delete the file, which also makes the copies smaller. Givin
 
 - **A project setting in the control store**, `disk_backup`, off by default. Not in `jkbase.toml`: it costs money, and a deploy token or an old branch mustn't change it.
 - **The project's owner sets it** (`jkbase backup disk on|off`, console). An admin can too. Each change is logged with who and when.
-- It covers the project's app disk. A dedicated database VM's disk isn't copied: managed databases have their own backups, always.
+- It covers the project's app disk. A dedicated database VM's disk isn't copied: managed databases have their own backups, always. Nor is a mail VM's: it stays on its own loop for as long as it runs, so it can't be moved to a copy's device.
 - **Off, or the disk deleted:** the job stops, then a retire note goes, so every copy is gone about 30 days later. On again starts a **new item** (`data-disk:<incarnation>`, as databases do), because
   copies arriving for a retired item raise an alert.
 - **Billed on the image's allocated bytes** at each nightly copy, averaged over the month. Not on compressed size, which the tenant can't predict. Retired copies aren't billed.

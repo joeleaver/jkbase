@@ -1,12 +1,14 @@
 use super::*;
 use crate::disk_moves::MOVING;
 use crate::hibernate::{Why, hibernate_if_free, hibernate_project};
+use crate::mail_vm::unproven_tests::Disk;
 use crate::self_fence::{Fenced, self_fence_project};
 use crate::vm_lock::lock_vm;
 use crate::vm_ops::{deploy, drop_dedicated_db, teardown};
 use jkbase_control::api::{DbDropOutcome, DeployCommit};
 use stand_in::{Makes, USED, Vm};
 use std::cell::Cell;
+use std::sync::atomic::Ordering::SeqCst;
 
 #[path = "sleeps_stand_in.rs"]
 mod stand_in;
@@ -42,6 +44,32 @@ async fn an_undisturbed_sleep_leaves_a_whole_snapshot_and_no_vm() {
     assert_eq!(mem.len(), 8 << 20);
     let used = (0..).zip(mem).filter(|(_, b)| *b != 0).map(|(at, _)| at);
     assert_eq!(used.collect::<Vec<u64>>(), USED);
+}
+
+/// A mail VM's disk is written out before it is let go, with the platform free for everybody else.
+/// If that hangs there is no sleep, and the disk stays held.
+#[tokio::test]
+async fn a_mail_vm_sleeps_once_its_disk_is_written_out() {
+    for (id, stuck) in [("sleeps-pin.mail", false), ("sleeps-stuck.mail", true)] {
+        let vm = Vm::running(id, Makes::Small).await;
+        let disk = Arc::new(Disk::default());
+        disk.pinned.lock().unwrap().insert(id.into());
+        disk.pages.store(3000, SeqCst);
+        disk.stuck.store(stuck, SeqCst);
+        vm.platform.lock().await.data_disk = disk.clone();
+        let sleep = vm.sleep(true);
+        while vm.alive() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let free = timeout(Duration::from_millis(1500), vm.state()).await;
+        assert_eq!(free.expect("locked"), Some(VmLifecycle::Hibernating));
+        assert!(sleep.await.unwrap(), "{id}: not begun");
+        let plat = vm.platform.lock().await;
+        let asleep = plat.store.get_snapshot_meta(id).unwrap().is_some();
+        let held = plat.disk_tokens.contains_key(id);
+        assert_eq!((asleep, held), (!stuck, stuck), "{id}");
+        assert_eq!(disk.detached(), u32::from(!stuck), "{id}");
+    }
 }
 
 /// A full disk, say. The app did nothing wrong.

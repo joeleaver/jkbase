@@ -1,4 +1,6 @@
 use super::*;
+use crate::loops::tests::{Fake, moving};
+use std::sync::atomic::Ordering::SeqCst;
 
 fn dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("jkb-loop-{}-{tag}", std::process::id()));
@@ -87,6 +89,95 @@ async fn set_writer_pid_refines_holder_and_honors_token() {
         Err(SubstrateError::Fenced { .. })
     ));
     assert_eq!(p.read_holder("d").unwrap().pid, 4242); // unchanged
+    let _ = std::fs::remove_dir_all(&p.dir);
+}
+
+/// A provider with `d` attached to a fake loop, its number free to move on, and its image.
+fn pinned(tag: &str, keeps: bool) -> (LocalLoop, std::sync::Arc<Fake>, PathBuf) {
+    let d = crate::loops::tests::dir(tag);
+    let (loops, fake, img) = moving(&d, false);
+    let mut p = LocalLoop::open(&d).unwrap();
+    (p.loops, p.keeps_pins) = (loops, keeps);
+    p.close_wait = Duration::from_millis(50);
+    (p, fake, img)
+}
+
+/// The VM has its disk open. A trusted one's descriptor is enough from then on; the other could
+/// close it and take whatever disk has the number next.
+#[tokio::test]
+async fn a_pin_is_kept_while_the_vm_runs() {
+    for keeps in [false, true] {
+        let (p, fake, img) = pinned(&format!("kept-{keeps}"), keeps);
+        p.hold("a", p.loops.pin("/dev/loop-n", &img).await.unwrap());
+        // Stands in for the device: what counts is that this process has it open.
+        let dev = p.dir.join("dev");
+        let _open = std::fs::File::create(&dev).unwrap();
+        let holder = Holder {
+            pid: 1,
+            pid_starttime: 0,
+            epoch: 1,
+            source_id: "src".into(),
+            loop_dev: dev.to_str().unwrap().into(),
+        };
+        p.write_holder("a", &holder).unwrap();
+        let me = std::process::id();
+        p.set_writer_pid("a", &token(1), me).await.unwrap();
+        fake.move_on();
+        let now = fake.bound.lock().unwrap().clone().unwrap();
+        assert_eq!(now, if keeps { img } else { fake.other.clone() });
+        if keeps {
+            p.close_pin("a").await.unwrap();
+            fake.move_on();
+            assert_eq!(*fake.bound.lock().unwrap(), Some(fake.other.clone()));
+        }
+        // A live VM's pages aren't waited for.
+        assert_eq!(fake.written.load(SeqCst), usize::from(keeps));
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+}
+
+/// While the pages hang, whoever asks is told so in time, also the second one, and the number
+/// stays; afterwards it is closed, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_that_hangs_is_not_taken_for_closed() {
+    let (p, fake, img) = pinned("hangs", true);
+    p.hold("a", p.loops.pin("/dev/loop-n", &img).await.unwrap());
+    let (hangs, go) = std::sync::mpsc::channel();
+    let slow = std::thread::spawn({
+        let fake = fake.clone();
+        move || {
+            let _pages = fake.pages.lock().unwrap();
+            hangs.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+    });
+    go.recv().unwrap();
+    for _ in 0..2 {
+        let e = p.close_pin("a").await.unwrap_err();
+        assert!(matches!(e, SubstrateError::DiskInUse { .. }), "{e}");
+    }
+    fake.move_on();
+    assert_eq!(*fake.bound.lock().unwrap(), Some(img));
+    slow.join().unwrap();
+    p.unpin("a").await.unwrap();
+    assert!(p.pins.lock().unwrap().is_empty());
+    assert_eq!(fake.written.load(SeqCst), 1);
+    fake.move_on();
+    assert_eq!(*fake.bound.lock().unwrap(), Some(fake.other.clone()));
+    let _ = std::fs::remove_dir_all(&p.dir);
+}
+
+/// Its pages have no room on the host. Whoever closes it hears of it once, and it is closed.
+#[tokio::test]
+async fn pages_that_cant_be_written_are_reported() {
+    let (p, fake, img) = pinned("full", true);
+    p.hold("a", p.loops.pin("/dev/loop-n", &img).await.unwrap());
+    fake.full.store(true, SeqCst);
+    let e = p.close_pin("a").await.unwrap_err();
+    assert!(matches!(e, SubstrateError::Backend(_)), "{e}");
+    fake.move_on();
+    assert_eq!(*fake.bound.lock().unwrap(), Some(fake.other.clone()));
+    p.close_pin("a").await.unwrap();
     let _ = std::fs::remove_dir_all(&p.dir);
 }
 

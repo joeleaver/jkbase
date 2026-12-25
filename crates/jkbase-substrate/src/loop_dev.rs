@@ -29,6 +29,8 @@ pub(crate) trait Held: Send + Sync {
     fn backing(&self) -> io::Result<(u64, u64)>;
     /// Unbind the loop when its last user closes it, this one included.
     fn clear(&self) -> io::Result<()>;
+    /// Write the loop's pages to its image, also those that others wrote.
+    fn write_out(&self) -> io::Result<()>;
 }
 
 pub(crate) struct Linux;
@@ -169,6 +171,17 @@ impl Held for Open {
 
     fn clear(&self) -> io::Result<()> {
         clear(&self.dev, &self.file)
+    }
+
+    fn write_out(&self) -> io::Result<()> {
+        let all = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+            | libc::SYNC_FILE_RANGE_WRITE
+            | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+        // SAFETY: the descriptor is open; a length of 0 is to the end.
+        if unsafe { libc::sync_file_range(self.file.as_raw_fd(), 0, 0, all) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 

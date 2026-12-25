@@ -213,16 +213,28 @@ async fn a_failed_boot_throttles_those_behind_it() {
     h.assert_down(id).await;
 }
 
-/// A guest whose Firecracker starts but fails later is dead before the lock goes.
+/// A guest whose Firecracker starts but fails later is dead, and its disk let go, before the lock goes
+/// or the VM counts as anything but `Waking`: the next one uses the same TAP and disk.
 #[tokio::test]
 async fn a_boot_refused_at_its_commit_leaves_no_vm() {
-    let (h, id) = (Host::new(), "wake-refused");
-    let (woken, guest, _disk) = h.waking(id, START).await;
-    h.plat().await.store.delete_project(id).unwrap();
-    assert!(runs(id));
-    guest.let_go();
-    assert!(woken.await.unwrap().is_err());
-    h.assert_down(id).await;
+    for id in ["wake-refused", "wake-refused.db"] {
+        let h = Host::new();
+        let (woken, guest, disk) = h.waking(id, START).await;
+        let base = crate::vm_identity::base_project_id(id);
+        h.plat().await.store.delete_project(base).unwrap();
+        assert!(runs(id));
+        let stays = disk.stays.lock().await;
+        guest.let_go();
+        until("dead", async || !runs(id)).await;
+        tokio::time::sleep(SOON).await;
+        assert_eq!(h.state(id).await, Some(VmLifecycle::Waking), "{id}");
+        assert!(h.plat().await.vm_locks.try_lock(id).is_none(), "{id}");
+        assert!(!woken.is_finished(), "{id}");
+        drop(stays);
+        assert!(woken.await.unwrap().is_err());
+        h.assert_down(id).await;
+        assert!(h.plat().await.wake_failures.contains_key(id), "{id}");
+    }
 }
 
 #[tokio::test]
