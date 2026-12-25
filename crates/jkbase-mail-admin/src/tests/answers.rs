@@ -244,7 +244,8 @@ async fn many_accounts_and_domains_are_soon_looked_through() {
         let list = a["ids"].as_array().unwrap().iter().map(object);
         result(m, json!({"list": list.collect::<Vec<_>>()}))
     });
-    let wanted: Vec<Wanted> = (0..200)
+    // More than there can be, to tell slow from slow machine.
+    let wanted: Vec<Wanted> = (0..1000)
         .map(|n| Wanted {
             id: format!("mb-{n:032x}"),
             address: format!("nobody{n}@n998"),
@@ -259,7 +260,7 @@ async fn many_accounts_and_domains_are_soon_looked_through() {
     let report = reconcile(&client, &wanted, |_| false).await;
     // It said yes to nothing that was asked of it.
     assert!(report.broken.is_some() && report.gone.is_empty());
-    assert!(begun.elapsed().as_secs() < 2, "{:?}", begun.elapsed());
+    assert!(begun.elapsed().as_secs() < 4, "{:?}", begun.elapsed());
 }
 
 /// Any shape of JSON in any place is an error of the call, never a panic.

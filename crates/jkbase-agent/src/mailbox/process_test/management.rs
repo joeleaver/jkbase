@@ -360,7 +360,12 @@ pub async fn what_was_changed_by_hand_is_put_right(mail: &Mail) {
             "opened",
             vec![
                 (1, json!({"permissions": {"@type": "Inherit"}})),
-                (3, json!({"permissions": {"@type": "Inherit"}})),
+                // Deleted. One that took mail again would be the operator's to judge.
+                (
+                    3,
+                    json!({"permissions": {"@type": "Merge", "enabledPermissions": {},
+                        "disabledPermissions": {"emailReceive": true}}}),
+                ),
             ],
         ),
         (
