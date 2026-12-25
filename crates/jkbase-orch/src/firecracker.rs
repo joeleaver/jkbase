@@ -59,6 +59,18 @@ pub struct ApiError {
     pub fault_message: Option<String>,
 }
 
+/// Firecracker answered, and with an error: it is alive and did look at the request.
+#[derive(Debug)]
+pub struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 impl FirecrackerClient {
     pub fn new(socket_path: &Path) -> Self {
         Self {
@@ -84,7 +96,10 @@ impl FirecrackerClient {
             return self.exchange(method, path, body).await;
         }
         let limit = std::time::Duration::from_secs(match path {
-            "/snapshot/create" | "/snapshot/load" => 300,
+            "/snapshot/load" => 300,
+            // On a busy disk these wait for the guest's writes. `vm::snapshot` gives up long before,
+            // unless a snapshot keeps growing; this ends one that is made to grow for ever.
+            "/snapshot/create" | "/vm" => 3600,
             // Starting reads the kernel, from a disk that may be busy.
             "/actions" => 60,
             _ => 10,
@@ -153,7 +168,7 @@ impl FirecrackerClient {
                 .ok()
                 .and_then(|e| e.fault_message)
                 .unwrap_or(body_str.clone());
-            anyhow::bail!("Firecracker API error ({}): {}", status, detail);
+            return Err(Refused(format!("Firecracker API error ({status}): {detail}")).into());
         }
 
         Ok(body_str)

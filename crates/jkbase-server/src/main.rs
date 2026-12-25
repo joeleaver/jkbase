@@ -64,6 +64,7 @@ mod rootfs_cas;
 mod scheduler;
 mod shutdown;
 mod slow_remote;
+mod sleeps;
 mod snapshot_single_use;
 mod socket_activation;
 mod tap;
@@ -281,6 +282,7 @@ async fn async_main() -> Result<()> {
         vm_rootfs_hashes: HashMap::new(),
         wake_failures: HashMap::new(),
         db_boots: HashMap::new(),
+        sleeps: Default::default(),
         deploying: Default::default(),
         store: store.clone(),
         firecracker_bin: args

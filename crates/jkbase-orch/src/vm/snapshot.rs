@@ -1,0 +1,436 @@
+//! Putting a VM to sleep so that it can change its mind.
+//!
+//! Firecracker writes a snapshot on the thread that also answers its API: until the whole of guest
+//! memory is written and flushed, the VM is paused and nothing can resume it. On a disk that other
+//! work keeps busy that takes minutes. So Firecracker writes into host RAM ([`Staged`]), which takes
+//! seconds (plus its flush of the guest's drives, short for an idle guest), and the slow way to the
+//! disk is ours: at every moment of it the VM can be resumed, its memory being where it always was.
+//!
+//! A snapshot and its VM must never both go on. Nothing here makes a snapshot usable; the caller
+//! does, after [`VmInstance::end_paused`] confirmed the VM's death, or resumes the VM and drops it.
+
+use super::jailed::Jail;
+use super::{FcHandle, VmInstance, kill_and_confirm, proc_alive_at, proc_starttime};
+use crate::firecracker::Refused;
+use anyhow::{Context, Result, bail, ensure};
+use std::fs::File;
+use std::io::{Seek, SeekFrom};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::time::{Instant, timeout};
+use tracing::{info, warn};
+
+/// How long a pause or a resume may go unanswered, or a snapshot show no progress, before
+/// Firecracker counts as hung. It is generous because the thread that answers also does the guest's
+/// disk I/O, and flushes its drives before a snapshot, also one that goes to RAM: all that waits for
+/// everybody else's writes. Giving up means killing the VM, so a caller for whom somebody waits
+/// gives up sooner.
+const QUIET: Duration = Duration::from_secs(600);
+/// Host RAM that snapshots leave alone.
+const RAM_KEPT: u64 = 2 << 30;
+/// Memory is skipped or written in pieces of this size.
+const PIECE: usize = 64 << 10;
+/// Written out before going on, so that no flush is long and a stop never waits for much.
+const FLUSH_EVERY: u64 = 32 << 20;
+
+/// Firecracker didn't answer in time: the VM can be neither resumed nor left, only killed.
+#[derive(Debug)]
+pub struct Hung(pub String);
+
+impl std::fmt::Display for Hung {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Hung {}
+
+/// RAM promised to snapshots in progress.
+static PROMISED: AtomicU64 = AtomicU64::new(0);
+
+/// Room in host RAM for one snapshot, given back on drop.
+#[derive(Debug)]
+pub struct Room(u64);
+
+impl Room {
+    /// For a guest of `mem_mib`; `None` if the host is too short of memory.
+    pub fn reserve(mem_mib: u32) -> Option<Self> {
+        let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+        Self::within(u64::from(mem_mib) << 20, available(&info)?, &PROMISED)
+    }
+
+    /// Without asking how much there is, for tests of what follows.
+    #[doc(hidden)]
+    pub fn unchecked() -> Self {
+        Room(0)
+    }
+
+    fn within(bytes: u64, available: u64, promised: &AtomicU64) -> Option<Self> {
+        // What is promised may be in use already and then counts twice: on the safe side.
+        let before = promised.fetch_add(bytes, Ordering::SeqCst);
+        if available < before + bytes + RAM_KEPT {
+            promised.fetch_sub(bytes, Ordering::SeqCst);
+            return None;
+        }
+        Some(Room(bytes))
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        PROMISED.fetch_sub(self.0, Ordering::SeqCst);
+    }
+}
+
+fn available(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib << 10)
+}
+
+/// The files of a snapshot in `dir`: the VM's state and its memory.
+pub fn files_in(dir: &Path) -> (PathBuf, PathBuf) {
+    (dir.join("snapshot"), dir.join("mem"))
+}
+
+/// A whole snapshot in host RAM, gone with this value or with our process.
+#[derive(Debug)]
+pub struct Staged {
+    state: File,
+    mem: File,
+    _room: Room,
+}
+
+fn ram_file(name: &std::ffi::CStr) -> Result<File> {
+    // SAFETY: a valid C string, and the descriptor is ours alone.
+    unsafe {
+        let fd = libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("memfd_create");
+        }
+        Ok(File::from_raw_fd(fd))
+    }
+}
+
+/// The name under which Firecracker, another process, can open a file of ours.
+fn seen_from_outside(f: &File) -> String {
+    format!("/proc/{}/fd/{}", std::process::id(), f.as_raw_fd())
+}
+
+impl Staged {
+    fn empty(room: Room) -> Result<Self> {
+        Ok(Staged {
+            state: ram_file(c"vm-state")?,
+            mem: ram_file(c"vm-memory")?,
+            _room: room,
+        })
+    }
+
+    /// Write it into `dir` and flush it. Memory that is all zeros becomes a hole, which reads the
+    /// same: most of a small app's memory was never used. An error, also after `stop`, leaves
+    /// files that aren't a snapshot. Blocks.
+    pub fn copy_to(self, dir: &Path, stop: &AtomicBool) -> Result<()> {
+        let (state_path, mem_path) = files_in(dir);
+        for (from, to) in [(&self.state, &state_path), (&self.mem, &mem_path)] {
+            copy_sparse(from, to, stop).with_context(|| format!("write {}", to.display()))?;
+        }
+        File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+}
+
+fn copy_sparse(from: &File, to: &Path, stop: &AtomicBool) -> Result<()> {
+    let len = from.metadata()?.len();
+    let out = File::create_new(to)?;
+    out.set_len(len)?;
+    let mut buf = vec![0u8; PIECE];
+    let (mut at, mut unflushed) = (0, 0);
+    while at < len {
+        if stop.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        let n = PIECE.min((len - at) as usize);
+        let piece = &mut buf[..n];
+        from.read_exact_at(piece, at)?;
+        if piece.iter().any(|b| *b != 0) {
+            out.write_all_at(piece, at)?;
+            unflushed += n as u64;
+            if unflushed >= FLUSH_EVERY {
+                out.sync_data()?;
+                unflushed = 0;
+            }
+        }
+        at += n as u64;
+    }
+    out.sync_all()?;
+    Ok(())
+}
+
+/// Reads a running VM's memory, for what it does to the host: afterwards all of it is in RAM, also
+/// what was swapped out, or never read since it was restored from a file. Without this Firecracker
+/// would wait for the disk while the guest is paused.
+#[derive(Debug, Clone, Copy)]
+pub struct MemoryReader {
+    pid: u32,
+    starttime: u64,
+}
+
+impl MemoryReader {
+    /// Smaller mappings are Firecracker's own.
+    const GUEST_MAPPING: u64 = 64 << 20;
+
+    /// Blocks. What it reads is the guest's: it goes nowhere.
+    pub fn read_in(&self, stop: &AtomicBool) -> Result<()> {
+        let mem = File::open(format!("/proc/{}/mem", self.pid))?;
+        let maps = std::fs::read_to_string(format!("/proc/{}/maps", self.pid))?;
+        if !proc_alive_at(self.pid, self.starttime) {
+            bail!("the VM is gone");
+        }
+        let mut buf = vec![0u8; 1 << 20];
+        for (start, end) in large_mappings(&maps, Self::GUEST_MAPPING) {
+            let mut at = start;
+            while at < end {
+                if stop.load(Ordering::Relaxed) {
+                    bail!("stopped");
+                }
+                let n = buf.len().min((end - at) as usize);
+                match mem.read_at(&mut buf[..n], at)? {
+                    0 => bail!("the VM is gone"),
+                    n => at += n as u64,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes out what the guest left in the host's cache of its loop-backed drives, which
+    /// Firecracker would otherwise do with the guest paused. Blocks. The device is let go within
+    /// one step of `stop` or the VM's death, as whoever attaches the disk next waits for that. One
+    /// drive's error doesn't keep the others from it.
+    pub fn flush_drives(&self, stop: &AtomicBool) -> Result<()> {
+        let mut failed = None;
+        for fd in std::fs::read_dir(format!("/proc/{}/fd", self.pid))? {
+            let Ok(dev) = std::fs::read_link(fd?.path()) else {
+                continue;
+            };
+            let Some(name) = dev.to_str().and_then(|d| d.strip_prefix("/dev/loop")) else {
+                continue;
+            };
+            if let Err(e) = self.flush_drive(&dev, name, stop) {
+                if stop.load(Ordering::Relaxed) || !proc_alive_at(self.pid, self.starttime) {
+                    return Err(e);
+                }
+                failed.get_or_insert(e.context(format!("flush {}", dev.display())));
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    fn flush_drive(&self, dev: &Path, name: &str, stop: &AtomicBool) -> Result<()> {
+        const STEP: u64 = 8 << 20;
+        let backing = format!("/sys/block/loop{name}/loop/backing_file");
+        let backing = std::fs::read_to_string(backing)?;
+        {
+            let mut dev = File::open(dev)?;
+            let len = dev.seek(SeekFrom::End(0))?;
+            for at in (0..len).step_by(STEP as usize) {
+                if stop.load(Ordering::Relaxed) {
+                    bail!("stopped");
+                }
+                if !proc_alive_at(self.pid, self.starttime) {
+                    bail!("the VM is gone");
+                }
+                write_out(&dev, at, STEP)?;
+            }
+        }
+        // The loop device wrote into its file's cache. Holding that file is in nobody's way.
+        File::open(backing.trim_end_matches('\n'))?.sync_all()?;
+        Ok(())
+    }
+}
+
+/// Write out the dirty pages in a part of `f`, and wait for them.
+fn write_out(f: &File, at: u64, len: u64) -> Result<()> {
+    let how = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+        | libc::SYNC_FILE_RANGE_WRITE
+        | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+    // SAFETY: plain numbers, on a descriptor that `f` keeps open.
+    let r = unsafe { libc::sync_file_range(f.as_raw_fd(), at as i64, len as i64, how) };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error()).context("sync_file_range");
+    }
+    Ok(())
+}
+
+/// The writable mappings of at least `least` bytes in a `/proc/<pid>/maps`.
+fn large_mappings(maps: &str, least: u64) -> Vec<(u64, u64)> {
+    maps.lines()
+        .filter_map(|l| {
+            let mut fields = l.split(' ');
+            let (start, end) = fields.next()?.split_once('-')?;
+            let writable = fields.next()?.starts_with("rw");
+            let start = u64::from_str_radix(start, 16).ok()?;
+            let end = u64::from_str_radix(end, 16).ok()?;
+            (writable && end - start >= least).then_some((start, end))
+        })
+        .collect()
+}
+
+impl VmInstance {
+    /// `None` once the process has exited.
+    pub fn memory_reader(&self) -> Option<MemoryReader> {
+        let (pid, starttime) = match &self.handle {
+            FcHandle::Owned(p) => (p.id()?, proc_starttime(p.id()?)?),
+            FcHandle::Adopted {
+                fc_pid,
+                fc_starttime,
+            } => (*fc_pid, *fc_starttime),
+        };
+        Some(MemoryReader { pid, starttime })
+    }
+
+    /// Whether the VM can no longer be snapshotted, only run on or be stopped.
+    ///
+    /// Firecracker sends each vCPU a message for a pause, a save or a resume and reads one answer
+    /// from each. A vCPU that misses its 30 s leaves an answer behind, as does every vCPU after it,
+    /// and from then on each request reads the answer to an earlier one. Nothing reads more answers
+    /// than it causes, so the surplus stays for the life of the process. Trying until the answers
+    /// happen to fit isn't safe: what a save then reads may be the registers from an earlier one, a
+    /// snapshot that looks whole and isn't.
+    ///
+    /// A process that adopts the VM starts without this knowledge and learns it the same way: a vCPU
+    /// answers the next pause with what it said to an earlier request, or if that happens to be a
+    /// pause too, the save after it, which then fails.
+    pub fn out_of_step(&self) -> bool {
+        self.out_of_step.load(Ordering::Relaxed)
+    }
+
+    /// The answer to a pause or resume; noted if it shows the vCPUs [`out_of_step`](Self::out_of_step).
+    async fn vcpus(&self, asked: impl Future<Output = Result<()>>, what: &str) -> Result<()> {
+        let answer = timeout(QUIET, asked)
+            .await
+            .map_err(|_| Hung(format!("no answer to the {what}")))?;
+        if let Err(e) = &answer
+            && e.is::<Refused>()
+        {
+            self.out_of_step.store(true, Ordering::Relaxed);
+        }
+        answer
+    }
+
+    /// Pause the VM. After an error some of its CPUs may stand still, or do so a moment later:
+    /// [`resume`](Self::resume) or stop it. Until Firecracker gets to it, the guest runs.
+    pub async fn pause(&self) -> Result<()> {
+        info!(self.id, "pausing VM for snapshot");
+        self.vcpus(self.client.pause_vm(), "pause").await
+    }
+
+    /// Snapshot the paused VM into RAM.
+    ///
+    /// Not a jailed VM: it can't open a file of ours, only the two that its jail holds ready.
+    pub async fn snapshot_into_ram(&self, room: Room) -> Result<Staged> {
+        ensure!(self.jail.is_none(), "a jailed VM can't write into our RAM");
+        let staged = Staged::empty(room)?;
+        let (state, mem) = (
+            seen_from_outside(&staged.state),
+            seen_from_outside(&staged.mem),
+        );
+        self.snapshot(&state, &mem, Path::new(&mem)).await?;
+        Ok(staged)
+    }
+
+    /// The same straight into `dir`, for a host without the RAM. Until it is done the VM can't be
+    /// resumed.
+    pub async fn snapshot_into_dir(&self, dir: &Path) -> Result<()> {
+        if let Some(jail) = &self.jail {
+            let (state, mem) = Jail::SNAPSHOT;
+            self.snapshot(state, mem, jail.memory_file()).await?;
+            return jail.keep_snapshot(dir);
+        }
+        let (state, mem) = files_in(dir);
+        self.snapshot(&state.to_string_lossy(), &mem.to_string_lossy(), &mem)
+            .await
+    }
+
+    /// `state` and `mem` as Firecracker sees them, `seen_mem` as we do.
+    async fn snapshot(&self, state: &str, mem: &str, seen_mem: &Path) -> Result<()> {
+        info!(self.id, "creating snapshot");
+        let written = || std::fs::metadata(seen_mem).map_or(0, |m| m.blocks());
+        let work = self.client.create_snapshot(state, mem);
+        while_it_moves(work, written, QUIET).await
+    }
+
+    /// Let the VM go on where it stopped, also after a pause that failed. An error means that it
+    /// may stand still for good.
+    pub async fn resume(&self) -> Result<()> {
+        match self.vcpus(self.client.resume_vm(), "resume").await {
+            // Firecracker tells every vCPU to run before it reads the first answer, and each does
+            // as it was told last. So the VM runs; only the answers don't fit.
+            Err(e) if e.is::<Refused>() => {
+                warn!(self.id, error = format!("{e:#}"), "VM resumed out of step");
+                Ok(())
+            }
+            done => done,
+        }
+    }
+
+    /// Kill the paused VM, whose snapshot is complete. `Ok` only once it is dead: the snapshot must
+    /// not be used before.
+    pub async fn end_paused(&mut self) -> Result<()> {
+        info!(self.id, "snapshot created, killing process");
+        match &mut self.handle {
+            FcHandle::Owned(process) => {
+                process.kill().await?;
+                process.wait().await?;
+            }
+            FcHandle::Adopted {
+                fc_pid,
+                fc_starttime,
+            } if self.jail.is_none() => kill_and_confirm(*fc_pid, *fc_starttime).await?,
+            FcHandle::Adopted { .. } => {} // the jail's `reap` below kills and confirms
+        }
+        if let Some(jail) = &self.jail {
+            jail.reap().await?;
+        } else if self.socket_path.exists() {
+            let _ = tokio::fs::remove_file(&self.socket_path).await;
+        }
+        Ok(())
+    }
+
+    /// Snapshot the VM into `snapshot_dir` and end it, in one go. Returns the snapshot's files.
+    pub async fn hibernate(&mut self, snapshot_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+        tokio::fs::create_dir_all(snapshot_dir).await?;
+        self.pause().await?;
+        self.snapshot_into_dir(snapshot_dir).await?;
+        self.end_paused().await?;
+        Ok(files_in(snapshot_dir))
+    }
+}
+
+/// `work`, given up once `written` has stood still for `quiet`.
+async fn while_it_moves(
+    work: impl Future<Output = Result<()>>,
+    written: impl Fn() -> u64,
+    quiet: Duration,
+) -> Result<()> {
+    tokio::pin!(work);
+    let (mut seen, mut since) = (written(), Instant::now());
+    loop {
+        if let Ok(done) = timeout(Duration::from_secs(1), &mut work).await {
+            return done;
+        }
+        let now = written();
+        if now != seen {
+            (seen, since) = (now, Instant::now());
+        } else if since.elapsed() >= quiet {
+            return Err(Hung(format!("the snapshot made no progress for {quiet:?}")).into());
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod tests;

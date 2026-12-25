@@ -79,11 +79,11 @@ async fn deploy_vms(
     // releasing + re-fencing underneath one would (a) fail transiently with LeaseHeld,
     // or worse (b) for a still-live hibernate, detach the disk its paused-but-alive FC
     // still maps and start a second writer. Budget ~80s to actually outlast hibernate's
-    // worst case (3s log-ship + 60s snapshot timeout); on expiry FAIL CLOSED rather than
-    // charge ahead into a re-fence under a live peer — deploy is retryable. The same goes for a
-    // wake's cold boot past its commit: it still waits for its agent, or boots the DB VM. (Two
-    // deploys that both wait can't meet: the control plane's deploy lock admits one, and a wake
-    // starts none while a deploy is marked.)
+    // worst case, one that can't be called off (3s log-ship + 60s snapshot timeout); on expiry
+    // FAIL CLOSED rather than charge ahead into a re-fence under a live peer — deploy is retryable.
+    // The same goes for a wake's cold boot past its commit: it still waits for its agent, or boots
+    // the DB VM. (Two deploys that both wait can't meet: the control plane's deploy lock admits one,
+    // and a wake starts none while a deploy is marked.)
     let mut plat = {
         let mut attempt = 0;
         loop {
@@ -100,6 +100,8 @@ async fn deploy_vms(
                     ))
                     .into());
                 }
+                // A VM falling asleep comes back at once, for this deploy to replace.
+                plat.sleeps.call_off(project_id);
                 drop(plat);
                 attempt += 1;
                 tokio::time::sleep(Duration::from_millis(200)).await;

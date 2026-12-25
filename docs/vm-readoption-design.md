@@ -147,6 +147,10 @@ correctly falls back to hibernate instead of silently leaking running tenants on
 adoption completes. **§6 ordering still removes `handoff.json` first on hibernate**, so even a SIGKILL
 mid-drain can't resurrect a paused VM.
 
+An idle VM's sleep can be called off until its snapshot is on the disk (`sleeps.rs`): the VM resumes and
+its record is written again. Both kinds of restart start with that, so an upgrade doesn't lose the VMs
+that were falling asleep.
+
 ### 9. Agent protocol skew
 § keeps survivors on the **old** agent; the new server keeps talking to them over unversioned :80
 endpoints (`/_jkbase/health`, `/logs?since=`, `/sync`, `/resync-clock`). A deploy that ships a breaking
