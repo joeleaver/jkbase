@@ -13,6 +13,7 @@ mod backup;
 mod backup_altered;
 mod backup_copy;
 mod backup_empty_remote;
+mod backup_group;
 mod backup_lost;
 mod backup_send;
 mod backup_settle;

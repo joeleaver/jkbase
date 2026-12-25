@@ -40,10 +40,11 @@ pub use sigv4::{presign, sign_header, verify_header, verify_presigned};
 #[cfg(feature = "test-support")]
 pub use store::ReadFault;
 pub use store::{
-    Altered, BackupJob, BackupStanding, BackupView, ListPage, ListV2Page, MAX_NOT_BACKED_UP_LISTED,
-    MarkOutcome, MoveJob, MultipartUpload, NamedObject, NotBackedUp, ObjectBody, ObjectError,
-    ObjectMeta, ObjectStore, OpenOptions, OverdueFiles, PendingSend, PutOptions, RemoteCopy,
-    RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord, RemoteRetiredHook, RemoteState,
-    RestoreOutcome, SentSegment, SettlePage, StorageClass, SwapOutcome, TierUsage, UnnamedSegment,
-    ViewPart, WaitingFile, WaitingFiles, WaitingPage, new_segment_id,
+    Altered, BackupJob, BackupStanding, BackupView, GroupSent, GroupUpload, ListPage, ListV2Page,
+    MAX_NOT_BACKED_UP_LISTED, MarkOutcome, MoveJob, MultipartUpload, NamedObject, NotBackedUp,
+    ObjectBody, ObjectError, ObjectMeta, ObjectStore, OpenOptions, OverdueFiles, PendingSend,
+    PutOptions, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord,
+    RemoteRetiredHook, RemoteState, RestoreOutcome, SentSegment, SettlePage, StorageClass,
+    SwapOutcome, TierUsage, UnnamedSegment, ViewPart, WaitingFile, WaitingFiles, WaitingPage,
+    new_segment_id,
 };

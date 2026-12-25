@@ -34,9 +34,9 @@ mod warm;
 #[cfg(feature = "test-support")]
 pub use backup::test_support::ReadFault;
 pub use backup_types::{
-    Altered, BackupJob, BackupStanding, BackupView, MAX_NOT_BACKED_UP_LISTED, MarkOutcome,
-    NotBackedUp, OverdueFiles, PendingSend, SentSegment, SettlePage, UnnamedSegment, ViewPart,
-    WaitingFile, WaitingFiles, WaitingPage,
+    Altered, BackupJob, BackupStanding, BackupView, GroupSent, GroupUpload,
+    MAX_NOT_BACKED_UP_LISTED, MarkOutcome, NotBackedUp, OverdueFiles, PendingSend, SentSegment,
+    SettlePage, UnnamedSegment, ViewPart, WaitingFile, WaitingFiles, WaitingPage,
 };
 pub use body::ObjectBody;
 pub use error::ObjectError;
