@@ -9,6 +9,9 @@
 use crate::digest_io::{CappedWriter, ExactReader, HashingReader};
 use crate::record::{self, CopyRecord, FileRef, FileRole, RetireNote};
 use crate::{Error, Result, names};
+use jkbase_pace::ReadLimit;
+use jkbase_pace::priority::DropAtNormal;
+use jkbase_pace::scratch::{self, ScratchFile};
 use jkbase_s3::{ObjectHead, PutResult, S3Client, StorageClass};
 use jkbase_seal::{
     DataKey, Encoding, Identity, ObjectId, ObjectKey, Recipient, SealError, SealedInfo, envelope,
@@ -20,6 +23,8 @@ use std::path::{Path, PathBuf};
 /// zstd level for whole-file backups: database tars and indexes compress well at 3, and
 /// higher levels cost CPU the host's tenants need more.
 const ZSTD_LEVEL: i32 = 3;
+/// Each write of a scratch file raises the thread and lowers it again: not for every few KB.
+const WRITE_BUFFER: usize = 256 << 10;
 /// `HEAD`s in flight while checking a record's files before it is written.
 const PRESENCE_CHECKS: usize = 16;
 
@@ -45,9 +50,11 @@ pub struct Sender {
     /// store copy is readable by either.
     recipients: Vec<Recipient>,
     class: StorageClass,
-    /// Where sealed temp files go (0600, removed after upload). Needs room for the largest
-    /// single file sent.
+    /// Where sealed temp files go (0600, removed after upload). One for each send
+    /// under way, so sends side by side need room for all of theirs together.
     work_dir: PathBuf,
+    /// What every read of the server's disk waits for, the client's reads included.
+    limit: ReadLimit,
 }
 
 impl Sender {
@@ -67,7 +74,22 @@ impl Sender {
             recipients,
             class,
             work_dir,
+            limit: ReadLimit::none(),
         })
+    }
+
+    /// Read what is sent no faster than `limit`: the source as it is sealed, the sealed file each
+    /// time the client reads it, and what is read again to check an upload. Waiting for it never
+    /// outlives the call: dropping the future ends its reads.
+    pub fn with_read_limit(mut self, limit: ReadLimit) -> Self {
+        self.s3 = self.s3.with_read_limit(limit.clone());
+        self.limit = limit;
+        self
+    }
+
+    /// The limit its reads wait for, for what else is read to be sent through it.
+    pub fn read_limit(&self) -> &ReadLimit {
+        &self.limit
     }
 
     fn recipients(&self) -> Vec<&Recipient> {
@@ -120,8 +142,9 @@ impl Sender {
         let id = ObjectId::random();
         let key = data_key.object_key(&id);
         let (path, work, k) = (src.to_path_buf(), self.work_dir.clone(), key.clone());
+        let (limit, _wanted) = self.limit.while_wanted();
         let sealed = blocking(move || {
-            let input = std::fs::File::open(&path)?;
+            let input = limit.reader(std::fs::File::open(&path)?);
             seal_reader(&k, &id, encoding, input, &work)
         })
         .await?;
@@ -137,9 +160,8 @@ impl Sender {
     /// ([`Sender::verify_stream`]). Read, sealed and spooled in bounded memory, as a file is. A
     /// source that ends early or runs past `len` fails the send, so the [`FileRef`] can't name
     /// other bytes than the caller sized. The whole of it is sealed before the upload begins: an
-    /// [`Error::Source`] means nothing was sent. Dropping the future doesn't stop a seal already
-    /// running: it reads `src` to the end (keeping any pin the source holds that long), then
-    /// removes its temp file.
+    /// [`Error::Source`] means nothing was sent. Dropping the future ends a seal already running at
+    /// its next read, which lets go of any pin the source holds and removes the temp file.
     pub async fn send_stream<R>(
         &self,
         data_key: &DataKey,
@@ -164,12 +186,13 @@ impl Sender {
         src: R,
         len: u64,
         encoding: Encoding,
-    ) -> Result<(tempfile::NamedTempFile, Sealed)>
+    ) -> Result<(TempFile, Sealed)>
     where
         R: tokio::io::AsyncRead + Send + Unpin + 'static,
     {
         // The bridge must be made on the runtime; it then blocks the sealing thread, not it.
-        let input = tokio_util::io::SyncIoBridge::new(src);
+        let (limit, _wanted) = self.limit.while_wanted();
+        let input = limit.reader(tokio_util::io::SyncIoBridge::new(src));
         let (work, k) = (self.work_dir.clone(), key.clone());
         blocking(move || {
             let mut src = ExactReader::new(input, len);
@@ -216,14 +239,15 @@ impl Sender {
         if head.is_none_or(|h| h.size != sealed.info.sealed_len) {
             return Ok(None);
         }
-        let scratch = tempfile::TempDir::new_in(&self.work_dir)?;
+        let scratch = scratch::temp(|| tempfile::TempDir::new_in(&self.work_dir))?;
         let got = scratch.path().join("sealed");
         self.s3
             .get_to_file(&name, version_id, &got, sealed.info.sealed_len)
             .await?;
+        let (limit, _wanted) = self.limit.while_wanted();
         let sha = blocking(move || {
             let mut h = Sha256::new();
-            std::io::copy(&mut std::fs::File::open(&got)?, &mut h)?;
+            std::io::copy(&mut limit.reader(std::fs::File::open(&got)?), &mut h)?;
             drop(scratch);
             Ok(h.finalize())
         })
@@ -264,7 +288,7 @@ impl Sender {
         key: ObjectKey,
         encoding: Encoding,
         role: FileRole,
-        (tmp, sealed): (tempfile::NamedTempFile, Sealed),
+        (tmp, sealed): (TempFile, Sealed),
     ) -> Result<FileRef> {
         let info = &sealed.info;
         let name = names::object(&id);
@@ -336,9 +360,11 @@ impl Sender {
             self.work_dir.clone(),
             self.recipients.clone(),
         );
+        let (limit, _wanted) = self.limit.while_wanted();
         let tmp = blocking(move || {
             let refs: Vec<&Recipient> = recipients.iter().collect();
-            seal_control_store_local(&refs, &src, &work)
+            let src = limit.reader(std::fs::File::open(&src)?);
+            seal_control_store_local(&refs, src, &work)
         })
         .await?;
         Ok(self
@@ -358,7 +384,7 @@ impl Sender {
 /// `dst` may still appear, but only ever fully checked.
 pub async fn fetch_file(s3: &S3Client, f: &FileRef, work_dir: &Path, dst: &Path) -> Result<()> {
     let name = names::object(&f.id);
-    let scratch = tempfile::TempDir::new_in(work_dir)?;
+    let scratch = scratch::temp(|| tempfile::TempDir::new_in(work_dir))?;
     let sealed = scratch.path().join("sealed");
     s3.get_to_file(&name, &f.version_id, &sealed, f.sealed_size)
         .await?;
@@ -374,7 +400,7 @@ pub async fn fetch_file(s3: &S3Client, f: &FileRef, work_dir: &Path, dst: &Path)
 /// [`fetch_file`] for a file nobody needs the plaintext of (a part the keeper reads back):
 /// everything is checked, and only sealed bytes ever reach the disk.
 pub async fn verify_file(s3: &S3Client, f: &FileRef, work_dir: &Path) -> Result<()> {
-    let scratch = tempfile::TempDir::new_in(work_dir)?;
+    let scratch = scratch::temp(|| tempfile::TempDir::new_in(work_dir))?;
     let sealed = scratch.path().join("sealed");
     s3.get_to_file(&names::object(&f.id), &f.version_id, &sealed, f.sealed_size)
         .await?;
@@ -400,7 +426,7 @@ pub async fn fetch_control_store(
     work_dir: &Path,
     dst: &Path,
 ) -> Result<()> {
-    let scratch = tempfile::TempDir::new_in(work_dir)?;
+    let scratch = scratch::temp(|| tempfile::TempDir::new_in(work_dir))?;
     let sealed = scratch.path().join("sealed");
     s3.get_to_file(names::CONTROL_STORE, version_id, &sealed, size)
         .await?;
@@ -454,6 +480,16 @@ fn file_ref(
     }
 }
 
+/// A 0600 temp file in a work dir, removed when dropped, whatever the thread's priority: others'
+/// commits wait for that ([`jkbase_pace::scratch`]).
+pub(crate) type TempFile = DropAtNormal<tempfile::NamedTempFile>;
+
+/// Writes `tmp` as a scratch file, never synced.
+fn writer(tmp: &TempFile) -> Result<BufWriter<ScratchFile>> {
+    let file = ScratchFile::of(tmp.as_file().try_clone()?);
+    Ok(BufWriter::with_capacity(WRITE_BUFFER, file))
+}
+
 /// Seal (zstd first, for `Zstd`) everything `src` yields into a 0600 temp file in `work`.
 pub(crate) fn seal_reader(
     key: &ObjectKey,
@@ -461,10 +497,10 @@ pub(crate) fn seal_reader(
     encoding: Encoding,
     src: impl Read,
     work: &Path,
-) -> Result<(tempfile::NamedTempFile, Sealed)> {
-    let mut tmp = tempfile::NamedTempFile::new_in(work)?;
+) -> Result<(TempFile, Sealed)> {
+    let tmp = scratch::temp(|| tempfile::NamedTempFile::new_in(work))?;
     let mut input = HashingReader::new(BufReader::new(src));
-    let mut out = BufWriter::new(tmp.as_file_mut());
+    let mut out = writer(&tmp)?;
     let info = match encoding {
         Encoding::None => jkbase_seal::seal(key, id, encoding, &mut input, &mut out)?,
         Encoding::Zstd => {
@@ -552,13 +588,12 @@ pub(crate) fn open_into<W: Write>(f: &FileRef, sealed: &Path, w: W) -> Result<W>
 /// zstd, then an age envelope to `recipients`, into a 0600 temp file in `work`.
 pub(crate) fn seal_control_store_local(
     recipients: &[&Recipient],
-    src: &Path,
+    src: impl Read,
     work: &Path,
-) -> Result<tempfile::NamedTempFile> {
-    let mut tmp = tempfile::NamedTempFile::new_in(work)?;
-    let z =
-        zstd::stream::read::Encoder::new(BufReader::new(std::fs::File::open(src)?), ZSTD_LEVEL)?;
-    let mut out = BufWriter::new(tmp.as_file_mut());
+) -> Result<TempFile> {
+    let tmp = scratch::temp(|| tempfile::NamedTempFile::new_in(work))?;
+    let z = zstd::stream::read::Encoder::new(BufReader::new(src), ZSTD_LEVEL)?;
+    let mut out = writer(&tmp)?;
     envelope::seal_stream(recipients, z, &mut out)?;
     out.flush()?;
     drop(out);

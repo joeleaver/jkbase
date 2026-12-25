@@ -14,6 +14,13 @@ pub const SUBMISSION_PORT: u16 = 1587;
 pub const LMTP_PORT: u16 = 1024;
 pub const HTTP_PORT: u16 = 8080;
 
+/// The mail VM's memory, and what its VMM needs besides.
+pub const MAIL_VM_MEM_MIB: u32 = 512;
+pub const MAIL_VMM_MEM_MIB: u32 = 128;
+/// What one mail VM can use of the host's memory: its jail's limit, and what is reserved for it out
+/// of `--mail-vm-budget-mib` for as long as it may run.
+pub const MAIL_VM_SHARE_MIB: u32 = MAIL_VM_MEM_MIB + MAIL_VMM_MEM_MIB;
+
 /// The domain of the two accounts no customer sees. `.internal` is reserved, so no customer domain
 /// can be it.
 pub const INTERNAL_DOMAIN: &str = "jkbase.internal";
@@ -21,6 +28,8 @@ pub const INTERNAL_DOMAIN: &str = "jkbase.internal";
 pub const HOST_ACCOUNT: &str = "host";
 /// Where the host's probe messages go (never signs in: nobody knows its password).
 pub const PROBE_ACCOUNT: &str = "probe";
+/// [`PROBE_ACCOUNT`] at [`INTERNAL_DOMAIN`].
+pub const PROBE_ADDRESS: &str = "probe@jkbase.internal";
 
 /// The role every mailbox has by default, and the one of [`HOST_ACCOUNT`].
 pub const MAILBOX_ROLE: &str = "jkbase mailbox";

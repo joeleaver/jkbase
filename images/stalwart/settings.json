@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 3,
   "steps": [
     {
       "why": "Home of the host's own two accounts. Its DKIM and DNS are nobody's job.",
@@ -130,6 +130,15 @@
       }
     },
     {
+      "why": "own-address: a mailbox writes as itself, in the header people see too: one From with one address, the envelope's, and Sender the same if it is there. A control character in a name could hide a From. The first reject is for a script that breaks off, which would let the message through. unproven-sender: a letter the edge says isn't from whom it names joins no conversation, or an answer to one's own mail would be trusted whatever the score; nor does the real letter then count as its duplicate and vanish.",
+      "only": "x:SieveSystemScript",
+      "key": "name",
+      "objects": [
+        {"name": "own-address", "isActive": true, "contents": "require [\"variables\", \"envelope\", \"reject\", \"relational\", \"regex\", \"comparator-i;ascii-numeric\"];\nreject \"451 4.3.0 The message could not be checked\";\nif string :regex \"$${header.*.raw_name}\" \"[\\\\x00-\\\\x08\\\\x0b\\\\x0c\\\\x0e-\\\\x1f\\\\x7f]|\\\\r([^\\\\n]|$)\"\n{ reject \"550 5.6.0 A header's name has a control character in it\"; stop; }\nif allof(header :count \"eq\" :comparator \"i;ascii-numeric\" \"from\" \"1\",\n         address :count \"eq\" :comparator \"i;ascii-numeric\" \"from\" \"1\",\n         address :is \"from\" \"$${envelope.from}\",\n         anyof(not exists \"sender\",\n               allof(header :count \"eq\" :comparator \"i;ascii-numeric\" \"sender\" \"1\",\n                     address :count \"eq\" :comparator \"i;ascii-numeric\" \"sender\" \"1\",\n                     address :is \"sender\" \"$${envelope.from}\")))\n{ keep; stop; }\nreject \"550 5.7.1 From must be the address you send as\";\n"},
+        {"name": "unproven-sender", "isActive": true, "contents": "require [\"editheader\"];\nif header :is \"X-Jkbase-Auth\" \"fail\"\n{ deleteheader \"Message-ID\"; deleteheader \"Resent-Message-ID\"; deleteheader \"In-Reply-To\"; deleteheader \"References\"; }\n"}
+      ]
+    },
+    {
       "why": "25 MiB as sent; what comes in has passed the edge's own limit. Submissions get the headers a client may have left out.",
       "set": "x:MtaStageData",
       "value": {
@@ -143,7 +152,7 @@
         "addReceivedSpfHeader": {"match": {}, "else": "false"},
         "dkimSignDomain": {"match": {}, "else": "false"},
         "enableSpamFilter": {"match": {}, "else": "is_empty(authenticated_as)"},
-        "script": {"match": {}, "else": "false"}
+        "script": {"match": {"0": {"if": "listener == 'submission'", "then": "'own-address'"}, "1": {"if": "listener == 'lmtp'", "then": "'unproven-sender'"}}, "else": "false"}
       }
     },
     {
@@ -313,14 +322,37 @@
       ]
     },
     {
-      "why": "Rules come from the layer; links and images in a message are never fetched.",
+      "why": "Rules come from the layer; links and images in a message are never fetched. No score discards a letter, which would answer 250 and lose it, or rejects one: the most it does is Junk.",
       "set": "x:SpamSettings",
       "value": {
         "enable": true,
+        "scoreDiscard": 0,
+        "scoreReject": 0,
+        "scoreSpam": 5,
         "spamFilterRulesUrl": "file://${layer}/etc/spam-rules.json.gz",
         "maxRedirectUrls": 0,
         "qrCodeFetchRemote": false
       }
+    },
+    {
+      "why": "The edge's word on who sent a letter (X-Jkbase-Auth, which it takes out of what comes in): fail goes to Junk. The layer's rules leave this one be. Mail between colleagues isn't scored, so one of theirs changes nothing.",
+      "ensure": "x:SpamRule",
+      "key": "name",
+      "objects": [
+        {"@type": "Header", "name": "JKBASE_AUTH_FAIL", "enable": true, "priority": 2000, "condition": {"match": {"0": {"if": "name_lower == 'x-jkbase-auth' && value_lower == 'fail'", "then": "'JKBASE_AUTH_FAIL'"}}, "else": "false"}}
+      ]
+    },
+    {
+      "why": "The fail: more than all that speaks for a letter together. The rest are true of every letter here, as it comes from the host and this server checks no sender (the edge did): with the layer's scores for them, 5 together, an ordinary letter would be junk. A tag that is here already keeps its score when the layer's rules are loaded.",
+      "ensure": "x:SpamTag",
+      "key": "tag",
+      "objects": [
+        {"@type": "Score", "tag": "JKBASE_AUTH_FAIL", "score": 1000},
+        {"@type": "Score", "tag": "HELO_NOT_FQDN", "score": 0},
+        {"@type": "Score", "tag": "AUTH_NA", "score": 0},
+        {"@type": "Score", "tag": "DMARC_NA", "score": 0},
+        {"@type": "Score", "tag": "BOUNCE_NO_AUTH", "score": 0}
+      ]
     },
     {
       "why": "Block lists are DNS lookups about a customer's mail: none is listed below, and 1 is the least.",

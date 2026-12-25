@@ -3,26 +3,32 @@
 //! can write but not delete from.
 //!
 //! The job runs on its own OS thread with its own single-threaded runtime, at the lowest CPU
-//! and I/O priority ([`priority`]), one round at a time: it never competes with tenants'
-//! requests for the server's runtime, and rounds never overlap. Work reaches it through a
+//! and I/O priority ([`priority`]), in three lanes side by side ([`lanes`]) that together read this
+//! server's disk no faster than one set rate ([`config`]): it never competes with tenants' requests
+//! for the server's runtime, and leaves the disk to them. Only what they may wait for, a store's
+//! commit above all, runs at normal priority ([`priority::Normal`]). Database copies reach it through a
 //! [`queue`] with one slot per project, newest wins, so no tenant can crowd out another's copies;
 //! the local backup is never held up or failed by anything off-host.
 
 mod config;
+mod control_copy;
 mod copy_job;
 mod copy_turns;
 mod files_copy;
 pub(crate) mod files_ledger;
 mod files_resolve;
+mod files_round;
 pub(crate) mod files_send;
 pub(crate) mod keys;
+mod lanes;
 mod late_copies;
 mod part_lists;
-pub(crate) mod priority;
 mod queue;
 pub(crate) mod restore;
 pub(crate) mod restore_control;
 pub(crate) mod restore_db;
+mod send_group;
+mod send_pass;
 mod send_version;
 mod waiting_files;
 mod warm;
@@ -33,6 +39,7 @@ use crate::objectstore_service::ObjectStoreService;
 use anyhow::{Context, Result};
 use jkbase_control::api::BackupBoard;
 use jkbase_control::store::Store;
+use jkbase_pace::priority;
 use keys::BackupKeys;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -40,8 +47,8 @@ use std::time::Duration;
 use tracing::{info, warn};
 pub(crate) use worker::{DbCopy, now_unix};
 
-/// How often the job wakes with nothing queued: local files, retire notes and a due control
-/// store go then.
+/// How often each lane wakes with nothing asked of it: local files, index copies, retire notes and
+/// a due control store go then.
 const TICK: Duration = Duration::from_secs(15 * 60);
 
 /// A handle to the running job. Cloning shares it.
@@ -91,25 +98,26 @@ pub(crate) fn start(config: Option<&Path>, domain: &str, store: &Store) -> Resul
     };
     let (worker, watch, offsite) = assemble(config::load(path, domain)?, store);
     watch::start(watch)?;
-    let for_job = offsite.queue.clone();
     std::thread::Builder::new()
         .name("offsite-backup".into())
-        .spawn(move || run(worker, for_job))
+        .spawn(move || run(worker))
         .context("starting the off-host backup thread")?;
     info!(config = %path.display(), "off-host backups on");
     Ok(Some(offsite))
 }
 
-/// The worker, the watch and their handle from one loaded [`config::Setup`]: worker and handle hold the same keys, so
-/// the host key is loaded once and `AppState.backup_keys` wraps exactly as the job does.
+/// The worker, the watch and their handle from one loaded [`config::Setup`]: worker and handle hold
+/// the same keys, so the host key is loaded once and `AppState.backup_keys` wraps exactly as the
+/// job does.
 fn assemble(mut setup: config::Setup, store: &Store) -> (worker::Worker, watch::Watch, Offsite) {
     let keys = setup.keys.clone();
-    let queue = queue::Queue::new();
     let files = FilesSource::default();
     let reports = std::mem::take(&mut setup.reports);
     let board = Arc::new(BackupBoard::new(reports.watch_token_sha256));
+    let worker = worker::Worker::new(setup, store.clone(), files.clone());
+    let queue = worker.queue().clone();
     (
-        worker::Worker::new(setup, store.clone(), files.clone()),
+        worker,
         watch::Watch::new(reports, store.clone(), files.clone(), board.clone()),
         Offsite {
             queue,
@@ -120,13 +128,14 @@ fn assemble(mut setup: config::Setup, store: &Store) -> (worker::Worker, watch::
     )
 }
 
-fn run(mut worker: worker::Worker, queue: Arc<queue::Queue>) {
+fn run(worker: worker::Worker) {
     if let Err(e) = priority::lower_this_thread() {
         warn!(error = %e, "couldn't lower the off-host backup thread's priority");
     }
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .max_blocking_threads(2)
+        // Each lane may hold one a while, waiting for the read limit, and two to seal a stream.
+        .max_blocking_threads(8)
         .build()
     {
         Ok(rt) => rt,
@@ -135,10 +144,5 @@ fn run(mut worker: worker::Worker, queue: Arc<queue::Queue>) {
             return;
         }
     };
-    rt.block_on(async move {
-        loop {
-            let _ = tokio::time::timeout(TICK, queue.wait()).await;
-            worker.round(queue.drain()).await;
-        }
-    });
+    rt.block_on(worker.run());
 }

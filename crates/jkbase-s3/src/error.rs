@@ -8,6 +8,9 @@ pub enum Error {
     Config(String),
     #[error("s3 transport: {0}")]
     Http(#[source] reqwest::Error),
+    /// An upload of which nothing moved for two minutes.
+    #[error("s3 transport: the upload stalled")]
+    Stalled,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     /// The provider answered with an error status. `code` is S3's error code (`AccessDenied`,
@@ -59,6 +62,7 @@ impl Error {
     /// and that is the caller's to ride out (or to alert on), not a tight loop's.
     pub fn is_retryable(&self) -> bool {
         match self {
+            Self::Stalled => true,
             Self::Http(e) => e.is_connect() || e.is_timeout() || e.is_request() || e.is_body(),
             Self::Api { status, code, .. } => {
                 // 501 is OVH's "not implemented" (bucket policies): permanent, not transient.

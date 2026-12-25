@@ -4,7 +4,7 @@
 use super::mail::{added, key, variant};
 use super::mail_inbound::{all, report};
 use super::mail_send::{NOW, SUFFIX, authorize, code, ok, provision, req, sender};
-use super::mailboxes::mbx;
+use super::mailboxes::{FREE, ROOM, mbx};
 use super::*;
 use crate::mail::dkim::Selector;
 use crate::mail::inbound::{AppOutcome, InboundEdge, InboundHost, inbound_router};
@@ -28,7 +28,7 @@ fn two() -> (tempfile::TempDir, Store, String) {
     let app_key = sender(&s, "a", "t1", "a.example");
     sender(&s, "b", "t2", "b.example");
     for (p, t) in [("a", "t1"), ("b", "t2")] {
-        s.enable_mailboxes(p, t, NOW).unwrap();
+        s.enable_mailboxes(p, t, ROOM, NOW).unwrap();
     }
     (dir, s, app_key)
 }
@@ -207,7 +207,7 @@ fn it_dies_with_the_project_its_owner_and_its_incarnation() {
 #[test]
 fn people_send_from_it_and_apps_do_not() {
     let (_d, s, app_key, _) = working();
-    s.add_mailbox("a", by("t1"), "jo@jkbase.app", None, NOW)
+    s.add_mailbox("a", by("t1"), "jo@jkbase.app", None, FREE, NOW)
         .unwrap()
         .unwrap();
     let to = ["x@d.example".to_string()];
@@ -262,7 +262,7 @@ fn people_send_from_it_and_apps_do_not() {
 #[test]
 fn an_app_never_receives_for_it() {
     let (_d, s, _, md) = working();
-    let jo = s.add_mailbox("a", by("t1"), "jo@jkbase.app", None, NOW);
+    let jo = s.add_mailbox("a", by("t1"), "jo@jkbase.app", None, FREE, NOW);
     let jo = jo.unwrap().unwrap();
     s.mailbox_applied(&mbx(&s, "a"), &jo.id, jo.revision, "7")
         .unwrap();
@@ -274,6 +274,7 @@ fn an_app_never_receives_for_it() {
         let to = [AcceptedRecipient {
             project_id: "a".into(),
             recipient: to.into(),
+            mailbox: None,
         }];
         let r = s.reserve_mail_inbound("in_01", &to, NOW, &all).unwrap();
         assert!(!matches!(
@@ -286,7 +287,7 @@ fn an_app_never_receives_for_it() {
     assert!(s.mail_domain_is_apps(&own).unwrap());
 
     // The table for mailboxes, not asked yet: exact addresses, and never "ask the app".
-    let rcpt = |to: &str| s.mailbox_rcpt(to, &|_, _| 0).unwrap();
+    let rcpt = |to: &str| s.mailbox_rcpt(to).unwrap();
     assert!(matches!(
         rcpt("jo+tag@jkbase.app"),
         MailboxRcpt::Take { .. }
@@ -354,6 +355,7 @@ async fn an_app_loses_what_was_under_way() {
     );
 
     let meta = DeliverMeta {
+        mailbox: None,
         in_id: "in_01".into(),
         project_id: "a".into(),
         recipient: to.into(),
@@ -361,6 +363,7 @@ async fn an_app_loses_what_was_under_way() {
         auth_results: "mx; spf=none".into(),
         remote_ip: "192.0.2.1".into(),
         body_sha256: jkbase_common::mail_inbound::sha256_hex(b"hi"),
+        body_lost: false,
     };
     let body = [&serde_json::to_vec(&meta).unwrap()[..], b"\nhi"].concat();
     let edge = InboundEdge::new(s.clone(), Arc::new(TakesAll), SUFFIX);
@@ -397,7 +400,7 @@ fn official_names_are_an_operators_to_give() {
         operator: true,
         ..by("t1")
     };
-    let add = |who: By, a: &str| s.add_mailbox("a", who, a, None, NOW).unwrap();
+    let add = |who: By, a: &str| s.add_mailbox("a", who, a, None, FREE, NOW).unwrap();
     let aliases = |who: By, mailbox: &str, plus: &[&str], minus: &[&str]| {
         let own = |v: &[&str]| v.iter().map(|a| a.to_string()).collect();
         let c = MailboxChange {
@@ -405,7 +408,7 @@ fn official_names_are_an_operators_to_give() {
             remove_aliases: own(minus),
             ..Default::default()
         };
-        s.change_mailbox("a", who, mailbox, &c, NOW).unwrap()
+        s.change_mailbox("a", who, mailbox, &c, FREE, NOW).unwrap()
     };
     let holders = |a: &str| -> Vec<String> {
         let l = s.list_mailboxes("a").unwrap().unwrap();

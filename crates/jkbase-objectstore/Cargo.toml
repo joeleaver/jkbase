@@ -9,6 +9,7 @@ test-support = []
 
 [dependencies]
 jkbase-common = { workspace = true }
+jkbase-pace = { workspace = true, features = ["redb"] }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -27,5 +28,8 @@ bytes = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Its own tests use the hooks too, built alone as well.
+jkbase-objectstore = { path = ".", features = ["test-support"] }
+jkbase-pace = { workspace = true, features = ["test-support"] }
 tower = { workspace = true }
 http-body-util = { workspace = true }

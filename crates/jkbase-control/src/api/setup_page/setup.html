@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>Set up your mailbox</title>
+    <link rel="stylesheet" href="/mail/setup.css" />
+    <script src="/mail/setup.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <h1>Set up your mailbox</h1>
+      <section id="before">
+        <p>
+          You get a password for one mail program. It is shown once, and this link works once: have
+          the program ready, or a safe place to keep the password.
+        </p>
+        <button id="take" type="button">Show my password</button>
+      </section>
+      <section id="after" hidden>
+        <p>Enter these in your mail program. The password won't be shown again.</p>
+        <dl>
+          <dt>Address and user name</dt>
+          <dd id="address"></dd>
+          <dt>Password</dt>
+          <dd id="password"></dd>
+          <dt>Incoming mail (IMAP)</dt>
+          <dd id="imap"></dd>
+          <dt>Outgoing mail (SMTP)</dt>
+          <dd id="smtp"></dd>
+          <dt>Outgoing mail, if your program can't use that</dt>
+          <dd id="smtp_starttls"></dd>
+        </dl>
+      </section>
+      <p id="said" role="status"></p>
+      <noscript><p>This page needs JavaScript.</p></noscript>
+    </main>
+  </body>
+</html>

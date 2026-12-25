@@ -42,6 +42,9 @@ pub(crate) fn spawn_loops(
         planes.shipper.clone(),
     ));
 
+    // Gives the slots of VMs that are gone out again, once nothing on the host is tied to them.
+    tokio::spawn(crate::slot_release::run(planes.platform.clone()));
+
     // Nightly automatic managed-DB backups ([RB12]), and the retries of failed ones.
     tokio::spawn(db_backup_nightly_loop(db_backup_ctx.clone()));
     tokio::spawn(db_backup_retry_loop(db_backup_ctx.clone()));
@@ -58,7 +61,11 @@ pub(crate) fn spawn_loops(
             timeout_secs = args.idle_timeout_secs,
             "idle detection enabled"
         );
-        let (db, l4, mail) = (live.db_relays.clone(), live.l4_plane.clone(), live.mail);
+        let (db, l4, mail) = (
+            live.db_relays.clone(),
+            live.l4_plane.clone(),
+            live.mail.clone(),
+        );
         let held = move |vm_id: &str| held_awake(vm_id, Some(&db), Some(&l4), Some(&mail));
         tokio::spawn(idle_detection_loop(
             planes.platform.clone(),
@@ -90,6 +97,7 @@ pub(crate) fn spawn_loops(
         Some(live.db_relays),
         Some(live.l4_plane),
         static_edge,
+        live.mail,
     ));
 }
 

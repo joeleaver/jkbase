@@ -15,6 +15,7 @@ mod mail;
 mod mail_approval;
 mod mail_outbound;
 mod mailbox;
+mod mailbox_access;
 mod project;
 mod quota;
 mod release_sig;

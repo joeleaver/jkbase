@@ -24,6 +24,8 @@ mod http;
 /// sites are unchanged. The tenant client itself lives in its own crate, depending only on
 /// `jkbase-sigv4` + reqwest — never this engine crate.
 pub use jkbase_common::sigv4;
+/// What the off-host backup's reads of this store wait for; nothing else here does.
+pub use jkbase_pace::ReadLimit;
 mod index;
 mod legacy;
 pub mod segments;
@@ -38,10 +40,11 @@ pub use sigv4::{presign, sign_header, verify_header, verify_presigned};
 #[cfg(feature = "test-support")]
 pub use store::ReadFault;
 pub use store::{
-    Altered, BackupJob, BackupStanding, BackupView, ListPage, ListV2Page, MAX_NOT_BACKED_UP_LISTED,
-    MarkOutcome, MoveJob, MultipartUpload, NamedObject, NotBackedUp, ObjectBody, ObjectError,
-    ObjectMeta, ObjectStore, OpenOptions, OverdueFiles, PendingSend, PutOptions, RemoteCopy,
-    RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord, RemoteRetiredHook, RemoteState,
-    RestoreOutcome, SentSegment, SettlePage, StorageClass, SwapOutcome, TierUsage, UnnamedSegment,
-    ViewPart, WaitingFile, WaitingFiles, WaitingPage, new_segment_id,
+    Altered, BackupJob, BackupStanding, BackupView, GroupSent, GroupUpload, ListPage, ListV2Page,
+    MAX_NOT_BACKED_UP_LISTED, MarkOutcome, MoveJob, MultipartUpload, NamedObject, NotBackedUp,
+    ObjectBody, ObjectError, ObjectMeta, ObjectStore, OpenOptions, OverdueFiles, PendingSend,
+    PutOptions, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord,
+    RemoteRetiredHook, RemoteState, RestoreOutcome, SentSegment, SettlePage, StorageClass,
+    SwapOutcome, TierUsage, UnnamedSegment, ViewPart, WaitingFile, WaitingFiles, WaitingPage,
+    new_segment_id,
 };

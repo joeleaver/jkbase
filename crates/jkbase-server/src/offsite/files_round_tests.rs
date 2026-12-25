@@ -3,12 +3,14 @@
 //! several, an upload held till the round's time is up shows how far it got. The rig is
 //! `files_send_tests`'.
 
-use super::tests::{PROJECT, Rig, TENANT, rig, with_held_put};
 use super::*;
 use crate::offsite::files_ledger::tests::three_segments;
+use crate::offsite::files_send::SendLimits;
+use crate::offsite::files_send::tests::{PROJECT, Rig, TENANT, rig, with_held_put};
 use jkbase_objectstore::StorageClass;
 use jkbase_seal::ObjectId;
 use std::path::Path;
+use std::time::Duration;
 
 /// Sorts before the rig's tenant, as `a…` does before its project: it is served first, the
 /// worst case for the rest.
@@ -227,6 +229,7 @@ async fn round_held(r: &mut Rig, limits: SendLimits, pass: usize, by: Duration) 
         control: &r.control,
         sender: &r.sender,
         limits,
+        file_charge: 0,
     };
     let round = files_round(ctx, MoverKeys::of(&r.keys), &r.svc, &mut r.state);
     with_held_put(&r.s3, pass, by, round).await.unwrap()
@@ -531,4 +534,24 @@ async fn a_cut_pass_that_sent_a_segment_goes_on_in_its_round() {
     assert_eq!(left(&r, PROJECT).await, 0);
     r.assert_settled().await;
     assert_eq!(r.versions(), 4, "no segment twice");
+}
+
+/// A round names the projects whose files had their turn: not one it ended before, nor one that
+/// only had what its owner's others left of a turn, nor one whose key is pending.
+#[tokio::test]
+async fn a_round_tells_whose_files_had_their_turn() {
+    let mut r = rig().await;
+    waiting(&r, "a1", HOSTILE, 3).await;
+    waiting(&r, "a2", HOSTILE, 3).await;
+    r.confirm_key();
+    r.put("k", b"mine", StorageClass::Standard).await;
+    let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<HashSet<_>>();
+    let limits = one_turn_a_round(4);
+    assert_eq!(r.round_with(limits).await.served, ids(&["a1"]));
+    assert_eq!(r.round_with(limits).await.served, ids(&[PROJECT]));
+    assert!(r.round_with(limits).await.served.contains("a2"));
+    waiting(&r, "b", "another", 1).await;
+    let all = r.round().await;
+    assert!(all.keys_pending);
+    assert_eq!(all.served, ids(&["a1", "a2", PROJECT]));
 }

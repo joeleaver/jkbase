@@ -103,7 +103,7 @@ fn control_store_opens_with_either_key_only() {
     let (keeper, recovery) = (Identity::generate(), Identity::generate());
     let tmp = seal_control_store_local(
         &[&keeper.to_public(), &recovery.to_public()],
-        &src,
+        std::fs::File::open(&src).unwrap(),
         dir.path(),
     )
     .unwrap();
@@ -130,9 +130,8 @@ fn the_plaintext_is_written_beside_its_destination() {
     let (work, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (tmp, f) = sealed(work.path(), &sample(1000), Encoding::Zstd);
     let keeper = Identity::generate();
-    let src = work.path().join("control.redb");
-    std::fs::write(&src, sample(5000)).unwrap();
-    let cs = seal_control_store_local(&[&keeper.to_public()], &src, work.path()).unwrap();
+    let cs =
+        seal_control_store_local(&[&keeper.to_public()], &sample(5000)[..], work.path()).unwrap();
     let mode = |m| std::fs::set_permissions(work.path(), std::fs::Permissions::from_mode(m));
     mode(0o500).unwrap();
     // Root ignores directory modes; then this test would prove nothing.

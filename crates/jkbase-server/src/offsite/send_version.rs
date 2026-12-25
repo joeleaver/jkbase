@@ -8,24 +8,23 @@
 //! sealed before its upload begins, so one unreadable never leaves an upload in doubt.
 //!
 //! **What is read is checked** against the etag the file was stored under, so bytes that changed on
-//! disk are never named as its backup. Each segment is hashed as it is sealed, and its MD5 kept with
-//! its upload, so a send resumed later needs no second read:
+//! disk are never named as its backup. Each segment is hashed as it is sealed, and its MD5 kept
+//! with its upload, so a send resumed later needs no second read:
 //! - a file of one segment, or the last one of several, that shows the file altered fails its seal,
 //!   and isn't uploaded; the segments before it were, as nothing recorded tells of one alone;
-//! - the engine looks again as it names the version ([`ObjectStore::mark_sent`]), by what is recorded
-//!   of the uploads: an earlier version named stays the backup.
+//! - the engine looks again as it names the version ([`ObjectStore::mark_sent`]), by what is
+//!   recorded of the uploads: an earlier version named stays the backup.
 //!
-//! Such a file is marked and tried again as an unreadable one is, but said to be altered. Its uploads
-//! are kept, named by nothing and sent once, until its bytes read right again ([`unreadable`]) or it
-//! is replaced. Where the etag can't tell (`ObjectMeta::holds`), a version is named all the same
-//! and counted as unchecked.
+//! Such a file is marked and tried again as an unreadable one is, but said to be altered. Its
+//! uploads are kept, named by nothing and sent once, until its bytes read right again
+//! ([`unreadable`]) or it is replaced. Where the etag can't tell (`ObjectMeta::holds`), a version
+//! is named all the same and counted as unchecked.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use jkbase_backup::record::encoding_name;
 use jkbase_backup::{Error as BackupError, FileRef, FileRole, Sender};
-use jkbase_objectstore::{
-    Altered, BackupJob, MarkOutcome, ObjectError, ObjectStore, SegRef, SentSegment,
-};
+use jkbase_objectstore::{Altered, BackupJob, ObjectError, ObjectStore, SegRef, SentSegment};
+use jkbase_pace::ReadLimit;
 use jkbase_seal::{DataKey, Encoding, ObjectId};
 use std::io;
 use std::time::Duration;
@@ -48,7 +47,7 @@ pub(super) struct Unread {
 }
 
 impl Unread {
-    fn altered(job: &BackupJob) -> Self {
+    pub(super) fn altered(job: &BackupJob) -> Self {
         Self {
             segment: job.segments[0].id.clone(),
             error: Altered::error(),
@@ -121,14 +120,18 @@ pub(super) fn sealed_bytes(job: &BackupJob) -> Result<u64> {
 
 /// What of `job`'s segments not yet off-host is found unreadable before anything is booked,
 /// journalled or uploaded for it: that they open at their size, or, of a file marked, that they
-/// read to the end and the file is what was stored, where its etag tells. Only then may such a one
-/// stand at the limit like any other: one that opens and fails when read would hold up the rest
-/// there each time it was tried. It costs those files a second read. Like an upload it runs to its
-/// end, or the largest could never be found repaired; a delete cuts it.
+/// read to the end, no faster than `limit`, and the file is what was stored, where its etag tells.
+/// Only then may such a one stand at the limit like any other: one that opens and fails when read
+/// would hold up the rest there each time it was tried. It costs those files a second read. Like an
+/// upload it runs to its end, or the largest could never be found repaired; a delete cuts it.
 ///
 /// A marked file may read right again and yet have uploads that didn't: those are let go of, and
 /// `job` has them to send again.
-pub(super) async fn unreadable(store: &ObjectStore, job: &mut BackupJob) -> Result<Option<Unread>> {
+pub(super) async fn unreadable(
+    store: &ObjectStore,
+    job: &mut BackupJob,
+    limit: &ReadLimit,
+) -> Result<Option<Unread>> {
     let unsent = unsent(job);
     if job.unreadable_unix.is_none() {
         for n in unsent {
@@ -146,7 +149,7 @@ pub(super) async fn unreadable(store: &ObjectStore, job: &mut BackupJob) -> Resu
     for part in [unsent.clone(), uploaded.collect()] {
         for n in part {
             let seg = &job.segments[n];
-            match store.local_md5(seg).await {
+            match store.local_md5(seg, limit).await {
                 Ok(md5) => read.md5s[n] = Some(md5),
                 Err(e) => return unread(seg, e).map(Some),
             }
@@ -192,49 +195,85 @@ pub(super) async fn send_version(
     mut job: BackupJob,
     report: &mut SendReport,
 ) -> Result<Sent> {
-    for n in unsent(&job) {
-        match send_segment(sender, store, key, &job, n).await? {
-            Ok(md5) => job.md5s[n] = Some(md5),
+    let left = unsent(&job);
+    let mut outcome = None;
+    for &n in &left {
+        let (sent, md5) = match upload_segment(sender, store, key, &job, n).await? {
+            Ok(uploaded) => uploaded,
             Err(unread) => return Ok(Sent::Unread(unread)),
+        };
+        let seg = &job.segments[n].id;
+        if left.last() == Some(&n) {
+            // With the naming, in one commit.
+            outcome = Some(store.finish_version_send(&job, seg, &sent, md5).await?);
+        } else {
+            store.finish_segment_send(seg, &sent, md5).await?;
         }
+        job.md5s[n] = Some(md5);
         report.files += 1;
         report.bytes += jkbase_seal::sealed_len(job.segments[n].size)?;
     }
-    match store.mark_sent(&job).await? {
-        MarkOutcome::Named => report.named += 1,
-        MarkOutcome::NamedUnchecked => {
-            report.named += 1;
-            report.unchecked += 1;
-        }
-        MarkOutcome::AlreadyNamed => {}
-        MarkOutcome::Stale => report.stale += 1,
-        MarkOutcome::Altered => return Ok(Sent::Unread(Unread::altered(&job))),
-    }
-    Ok(Sent::Marked)
+    let outcome = match outcome {
+        Some(o) => o,
+        None => store.mark_sent(&job).await?, // all of it was off-host already
+    };
+    Ok(match report.marked(outcome) {
+        true => Sent::Marked,
+        false => Sent::Unread(Unread::altered(&job)),
+    })
 }
 
 /// Upload segment `n` of `job` as a new file: journalled under a fresh id, with the size it seals
-/// to, before its first byte. Returns its MD5. If its bytes can't be read, or are the last to show
-/// the file altered, nothing was sent, and nothing is pending.
-async fn send_segment(
+/// to, before its first byte. Returns what the caller is to record as sent, and its MD5. If its
+/// bytes can't be read, or are the last to show the file altered, nothing was sent, and nothing is
+/// pending.
+async fn upload_segment(
     sender: &Sender,
     store: &ObjectStore,
     key: &DataKey,
     job: &BackupJob,
     n: usize,
-) -> Result<Result<[u8; 16], Unread>> {
+) -> Result<Result<(SentSegment, [u8; 16]), Unread>> {
     let seg = &job.segments[n];
     let id = ObjectId::random();
     let sealed = jkbase_seal::sealed_len(seg.size)?;
     store
         .begin_segment_send(job, &seg.id, &id.to_hex(), sealed)
         .await?;
+    match put_segment(sender, store, key, job, n, id).await {
+        Put::Done(sent, md5) => Ok(Ok((sent, md5))),
+        Put::Local(e) => {
+            store.abandon_segment_send(&seg.id).await?;
+            unread(seg, e).map(Err)
+        }
+        // The row stays pending and the next pass asks the provider.
+        Put::Doubt(e) => Err(e),
+    }
+}
+
+/// How an upload ended.
+pub(super) enum Put {
+    /// At the provider, read with this MD5.
+    Done(SentSegment, [u8; 16]),
+    /// This server's reading failed before a byte left: nothing was sent.
+    Local(ObjectError),
+    /// It may or may not have arrived.
+    Doubt(anyhow::Error),
+}
+
+/// Upload segment `n` of `job` as `id`, journalled already.
+pub(super) async fn put_segment(
+    sender: &Sender,
+    store: &ObjectStore,
+    key: &DataKey,
+    job: &BackupJob,
+    n: usize,
+    id: ObjectId,
+) -> Put {
+    let seg = &job.segments[n];
     let (src, md5) = match store.checked_source(job, n).await {
         Ok(src) => src,
-        Err(e) => {
-            store.abandon_segment_send(&seg.id).await?;
-            return unread(seg, e).map(Err);
-        }
+        Err(e) => return Put::Local(e),
     };
     let sent = sender
         .send_stream(
@@ -246,23 +285,16 @@ async fn send_segment(
             FileRole::Part,
         )
         .await;
-    let f = match sent {
-        Ok(f) => f,
-        Err(BackupError::Source(e)) => {
-            store.abandon_segment_send(&seg.id).await?;
-            return unread(seg, ObjectError::Io(e)).map(Err);
-        }
-        // This may follow an upload that landed: the row stays pending and the next pass asks
-        // the provider.
-        Err(e) => return Err(e.into()),
-    };
-    let md5 = md5
-        .await
-        .context("a segment sent but not read to its end")?;
-    store
-        .finish_segment_send(&seg.id, &sent_segment(&f), md5)
-        .await?;
-    Ok(Ok(md5))
+    match sent {
+        Ok(f) => match md5.await {
+            Ok(md5) => Put::Done(sent_segment(&f), md5),
+            Err(e) => {
+                Put::Doubt(anyhow::Error::new(e).context("a segment sent but not read to its end"))
+            }
+        },
+        Err(BackupError::Source(e)) => Put::Local(ObjectError::Io(e)),
+        Err(e) => Put::Doubt(e.into()),
+    }
 }
 
 /// A sent file in the engine's terms.

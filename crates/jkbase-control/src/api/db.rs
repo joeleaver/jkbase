@@ -564,13 +564,7 @@ pub(super) async fn db_schema_apply(
         Ok(a) => a.version,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&staged);
-            return (
-                deploy_error_status(&e),
-                Json(ErrorResponse {
-                    error: e.to_string(),
-                }),
-            )
-                .into_response();
+            return deploy_error_response(&e);
         }
     };
 

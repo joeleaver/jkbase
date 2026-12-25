@@ -4,14 +4,24 @@
 use super::mail_outbound_tests::{admin, json, state, tenant};
 use super::mailboxes::*;
 use super::*;
+use crate::store::PlaneStep;
 use crate::store::test_support::{by, mail_sender};
+use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
+use jkbase_common::storage::StorageInUse;
 use serde_json::{Value, json as j};
 use tower::ServiceExt;
 
+const FREE: StorageInUse = StorageInUse {
+    mail_disk: 0,
+    elsewhere: 0,
+};
+const ROOM: u64 = 2 * MAIL_VM_SHARE_MIB as u64;
+
 /// `state`, with a verified mail domain each and mailboxes on or off.
-fn ready(tag: &str, on: bool) -> Arc<AppState> {
+pub(super) fn ready(tag: &str, on: bool) -> Arc<AppState> {
     let mut st = Arc::into_inner(state(tag)).unwrap();
     st.mailboxes = on;
+    st.mail_vm_budget_mib = ROOM;
     for (p, t) in [("a", "t1"), ("b", "t2")] {
         mail_sender(&st.store, p, t, &format!("{p}.example"), false, 1);
     }
@@ -19,7 +29,7 @@ fn ready(tag: &str, on: bool) -> Arc<AppState> {
 }
 
 /// A tenant's request, by the routes as they are served.
-async fn call(
+pub(super) async fn call(
     st: &Arc<AppState>,
     who: &str,
     method: &str,
@@ -88,8 +98,10 @@ async fn while_it_is_off_nothing_new_but_reading_and_deleting() {
     let off = StatusCode::SERVICE_UNAVAILABLE;
     assert_eq!(t1("POST", PLANE, j!({})).await.0, off);
     // Made while it was on, by a newer build.
-    st.store.enable_mailboxes("a", "t1", 1).unwrap();
-    let jo = st.store.add_mailbox("a", by("t1"), "jo@a.example", None, 1);
+    st.store.enable_mailboxes("a", "t1", ROOM, 1).unwrap();
+    let jo = st
+        .store
+        .add_mailbox("a", by("t1"), "jo@a.example", None, FREE, 1);
     jo.unwrap().unwrap();
     assert_eq!(
         t1("POST", ALL, j!({"address": "al@a.example"})).await.0,
@@ -112,9 +124,14 @@ async fn while_it_is_off_nothing_new_but_reading_and_deleting() {
 #[tokio::test]
 async fn another_customer_gets_the_same_404_everywhere() {
     let st = ready("mbx-iso", true);
-    st.store.enable_mailboxes("a", "t1", 1).unwrap();
-    st.store.enable_mailboxes("b", "t2", 1).unwrap();
-    let add = |p, t, a| st.store.add_mailbox(p, by(t), a, None, 1).unwrap().unwrap();
+    st.store.enable_mailboxes("a", "t1", ROOM, 1).unwrap();
+    st.store.enable_mailboxes("b", "t2", ROOM, 1).unwrap();
+    let add = |p, t, a| {
+        st.store
+            .add_mailbox(p, by(t), a, None, FREE, 1)
+            .unwrap()
+            .unwrap()
+    };
     let before = add("a", "t1", "jo@a.example");
     add("b", "t2", "jo@b.example");
     let restore = format!("{JO}/restore");
@@ -159,7 +176,7 @@ async fn without_the_operators_approval() {
 #[tokio::test]
 async fn the_operators_routes() {
     let st = ready("mbx-admin", true);
-    st.store.enable_mailboxes("a", "t1", 1).unwrap();
+    st.store.enable_mailboxes("a", "t1", ROOM, 1).unwrap();
     let limits = |h, id: &str, n| {
         let b = Json(MailboxLimitsBody { max_mailboxes: n });
         admin_set_mailbox_limits(State(st.clone()), h, Path(id.into()), b)
@@ -186,14 +203,85 @@ async fn the_operators_routes() {
         (&j!("a"), &j!(0))
     );
     assert_eq!(v.as_array().unwrap().len(), 1);
+    let budget = |h| admin_mail_budget(State(st.clone()), h);
+    assert_eq!(budget(none()).await.status(), StatusCode::NOT_FOUND);
+    let (_, v) = json(budget(admin()).await).await;
+    let want = j!({"budget_mib": ROOM, "per_project_mib": ROOM / 2, "reserved_mib": ROOM / 2, "deleted_mib": 0});
+    assert_eq!(v, want);
+}
+
+/// Over the budget the customer hears what it hears while mailboxes are off, and no number. Why a
+/// plane failed is the operator's to know too, and its secret nobody's.
+#[tokio::test]
+async fn what_only_the_operator_sees() {
+    let mut st = Arc::into_inner(ready("mbx-room", true)).unwrap();
+    st.mail_vm_budget_mib = ROOM / 2;
+    let mut st = Arc::new(st);
+    let (s, _) = call(&st, "t2", "POST", "/projects/b/mail/plane", j!({})).await;
+    assert_eq!(s, StatusCode::OK);
+    let full = call(&st, "t1", "POST", PLANE, j!({})).await;
+    Arc::get_mut(&mut st).unwrap().mailboxes = false;
+    assert_eq!(full, call(&st, "t1", "POST", PLANE, j!({})).await);
+    assert_eq!(full.0, StatusCode::SERVICE_UNAVAILABLE);
+
+    let seen = st.store.mailbox_plane("b").unwrap().unwrap();
+    let failed = PlaneStep::Failed("no slot left");
+    st.store.step_mailbox_plane(&seen, failed).unwrap().unwrap();
+    let secret = st.store.mail_management_secret("b", &seen.mbx_id).unwrap();
+    let (_, all) = json(admin_list_planes(State(st.clone()), admin()).await).await;
+    assert_eq!(all[0]["failure"], "no slot left");
+    assert_eq!(all[0]["disk_mib"], 512);
+    let mut said = all.to_string();
+    for p in ["/projects/b/mail/plane", "/projects/b/mail/changes"] {
+        let (s, v) = call(&st, "t2", "GET", p, j!({})).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(!v.to_string().contains("no slot left"), "{p}: {v}");
+        said += &v.to_string();
+    }
+    assert!(!said.contains(secret.expose()));
+}
+
+/// The project's files are measured, its mail disk once.
+#[tokio::test]
+async fn the_storage_quota_counts_the_disk_beside_the_files() {
+    let st = ready("mbx-storage", true);
+    st.store.enable_mailboxes("a", "t1", ROOM, 1).unwrap();
+    let max = 4u64 << 30;
+    let limits = crate::store::QuotaLimits {
+        storage_bytes_max: max,
+        ..crate::store::DEFAULT_QUOTA
+    };
+    st.store.set_quota("a", &limits).unwrap();
+    // The app's disk, sparse, at its full size: 4 GiB less a mail disk of 3 and a byte.
+    let dir = super::git::data_dir(&st);
+    let file = |role, len| {
+        let path = jkbase_common::storage::data_disk_image(dir, "a", role);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(path).unwrap().set_len(len).unwrap();
+    };
+    use jkbase_common::vm_role::VmRole;
+    let ask = || call(&st, "t1", "POST", ALL, j!({"address": "jo@a.example"}));
+    file(VmRole::App, (1 << 30) + 1);
+    let (s, v) = ask().await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("3072 MiB"), "{v}");
+    file(VmRole::App, 1 << 30);
+    file(VmRole::Mail, 512 << 20);
+    let (s, v) = ask().await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    file(VmRole::Mail, 3 << 30);
+    let (s, _) = call(&st, "t1", "PATCH", JO, j!({"quota_bytes": 2560u64 << 20})).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = call(&st, "t1", "PATCH", JO, j!({"quota_bytes": 1u64 << 30})).await;
+    assert_eq!(s, StatusCode::OK);
 }
 
 /// Deleting the project takes its mailboxes, says so by the plane's own id, and leaves the others'.
 #[tokio::test]
 async fn deleting_the_project_deletes_its_mailboxes() {
     let st = ready("mbx-del", true);
-    st.store.enable_mailboxes("a", "t1", 1).unwrap();
-    st.store.enable_mailboxes("b", "t2", 1).unwrap();
+    st.store.enable_mailboxes("a", "t1", ROOM, 1).unwrap();
+    st.store.enable_mailboxes("b", "t2", ROOM, 1).unwrap();
     let id = st.store.mailbox_plane("a").unwrap().unwrap().mbx_id;
     let app = Router::new()
         .route("/projects/{id}", delete(super::projects::delete_project))

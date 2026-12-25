@@ -1,6 +1,6 @@
 //! Whose turn it is to copy an index, and who may keep a copy half done
 //! ([`super::files_copy`] does the copying). Pure bookkeeping, in memory only. Sending files
-//! shares its turns the same way, without the places ([`super::files_send`]).
+//! shares its turns the same way, without the places ([`super::files_round`]).
 //!
 //! **Everything is shared by owner first** ([`Owner`]), then among that owner's projects:
 //! turns, places and the queue for a place. A tenant is untrusted and may hold any number of
@@ -58,8 +58,9 @@
 //! No other owner's number of projects appears, and an owner's own only in `own`. `A` and `G` do,
 //! and **nothing caps them**: registration is open, so one person with many accounts is many
 //! owners, each worth one share, and enough of them keep a very large project's copy from ever
-//! ending in time. `P` holds the rest of the round, whose database copies are not
-//! capped either.
+//! ending in time. `P` holds the rest of the lane's round
+//! ([`super::lanes`]): retire notes and the control store. Other lanes don't lengthen it but by the
+//! share of the read limit they take, which makes `L` and `t` up to three times as long.
 //!
 //! **Changes under way.** [`Turns::begin`] drops whatever belongs to a project that is gone or
 //! now has another owner (a delete and a new registration: ownership never moves otherwise),

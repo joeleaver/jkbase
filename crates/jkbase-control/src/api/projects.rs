@@ -280,7 +280,7 @@ pub(super) async fn get_project_status(
 
     let backend_ip = {
         let table = routing_table.read().await;
-        table.get(&id).cloned()
+        table.get(&jkbase_common::routing::vm_key(&id)).cloned()
     };
 
     let Some(ip) = backend_ip else {

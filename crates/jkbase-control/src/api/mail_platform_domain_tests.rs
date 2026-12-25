@@ -260,7 +260,7 @@ async fn official_names_need_the_token() {
         created_unix: 1,
     };
     st.store.verify_mail_domain(&md, key, 1).unwrap();
-    st.store.enable_mailboxes("a", "t1", 1).unwrap();
+    st.store.enable_mailboxes("a", "t1", 1 << 20, 1).unwrap();
     let all = "/projects/a/mail/mailboxes";
     let jo = "/projects/a/mail/mailboxes/jo@jkbase.app";
     let add = |a: &str| j!({ "address": a });

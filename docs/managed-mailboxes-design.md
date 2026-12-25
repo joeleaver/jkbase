@@ -1,7 +1,7 @@
 # Managed mailboxes (mail Phase 2): detailed design
 
 Status: **design** (2026-12-24), being built in the order of [§13](#13-order-of-work). Built: PRs 1, 2,
-3, 7 and 8a, none of them switched on. The decisions behind it (MB1–MB6) are in
+3, 4, 5a, 7 and 8a, none of them switched on. The decisions behind it (MB1–MB6) are in
 [managed-mail-design.md §12](managed-mail-design.md#12-phase-2-mailboxes-decisions-settled); this
 document says how to build them. Phase 1 (mail into apps, sending through SES) is that document's.
 
@@ -119,8 +119,9 @@ binary, the spam rules, and the first-boot settings. Built with
 binary carries an enterprise-only symbol. The layer records the fork commit and the hash of its source
 archive (§8.4).
 
-The metadata image pins the layer the VM boots, as for `.db`, so a new layer changes nothing until the
-VM is upgraded (§3.6).
+The metadata image pins the layers the VM boots, from the first try of its first boot, so a new layer changes
+nothing until the VM is upgraded (§3.6). When its facts change (host name, source address), the host makes a new image
+with the same layers and starts the VM cold. Operating it: [mail-vm.md](mail-vm.md).
 
 ### 3.3 Settings and first boot
 
@@ -137,6 +138,9 @@ Stalwart's file holds only where its store is. Everything else is objects in the
 The same runs at any cold boot where the settings version or the secret's hash differs from the store's: after
 an upgrade, a way back, or a restore, disk and host may disagree on both. Each step can be repeated:
 a crash in the middle starts again from step 1. This took 0.2 s where nothing waited on the network [M].
+
+The host gives the mail server 5 minutes to answer. If it doesn't, the VM is stopped and the plane is `failed` with
+the reason; the disk stays, and it is tried again after 30 s, then ever more rarely, up to once an hour.
 
 What the settings must say, and why:
 
@@ -171,14 +175,29 @@ What the settings must say, and why:
   storing and deleting in a loop can fill the disk in between. Before customers (§13), Stalwart must count what isn't cleaned
   up yet: a mailbox's use plus that stays under 1.25 × its quota.
 - The image is sparse. The project's storage quota counts its full size, as for other disks; billing
-  counts what is in use.
+  counts what is in use. Adding a mailbox or raising a quota is refused when the size the disk would
+  need doesn't fit beside the project's other files. Deleted mailboxes count until they are purged.
+- **A disk belongs to one plane (`mbx_id`), not to a project name.** The plane is marked
+  `vm_recorded` before anything of its VM is made on the host. Deleted, the mark goes with it to its
+  purge record, which stays until the server has removed the VM and its files; until then no newer plane
+  of that name may run.
+- **A file beside the disk names its plane**, written before the disk is made. A control store put back from
+  a backup may know less than the disk does, so a disk that names another plane, or none, is neither
+  booted nor deleted.
+- **No room on the host to grow it:** the VM goes on with the disk it has, and growing is tried again.
 - Should it fill anyway, rhypedb refuses writes, keeps reading, and recovers by itself when space
   returns [R]. Then LMTP answers `4xx` and the host keeps the message (§5.4).
 
 ### 3.5 Memory, sleep and how many fit
 
-**512 MiB and 1 vCPU.** Stalwart peaked at 153 MiB; kernel, agent and page cache need the rest [A: PR 4
-measures it, and may lower it to 384].
+**512 MiB and 1 vCPU.** Stalwart alone peaked at 153 MiB. The whole VM with its Firecracker, as its jail's
+cgroup counts it against the limit of 640 MiB [M]: 200 MiB after a first boot, 204 with 100 IMAP sessions in IDLE and
+214 with 300, over eight mailboxes. Filling the disk with messages of 8 MiB takes it to the limit: 510 are the guest's,
+which by then has used all its RAM, its own page cache included, and 123 the host's cache. Nothing was killed. Just
+woken it is a few MiB, as pages of the snapshot come in only when used and are partly counted elsewhere: no figure to
+plan with. Whether 384 MiB would do hasn't been tried.
+
+A first boot takes 8 to 9 s until clients are served, a wake from a snapshot 0.4 s [M].
 
 **The role runs jailed, with hard limits on memory, CPU and processes, from its first version.** It
 parses hostile mail all day. PR 4 doesn't merge without a test that shows each limit holding.
@@ -187,14 +206,18 @@ parses hostile mail all day. PR 4 doesn't merge without a test that shows each l
   minutes it hibernates as the others do. Any phone with push keeps it awake, so plan for mailboxes in
   use being **always on**; sleeping only pays for unused ones.
 - It isn't hibernated while its outbound queue is non-empty; after an hour of that it is allowed to
-  sleep and is woken hourly until the queue is empty.
+  sleep and is woken hourly until the queue is empty. **Until the host can ask for the queue and sees deliveries (PRs 5
+  and 6), a mail VM never sleeps by itself**, only at a stop of the server.
 - Timed jobs (expunge at midnight, body cleanup at 04:00) don't run while it sleeps. Whether they catch
-  up after a wake is [A: PR 4].
+  up after a wake is [A]: PR 4's pass didn't look.
 - **Memory is reserved when mail is enabled for a project, not when the VM wakes.** A new server
-  setting, `--mail-vm-budget-mib`, is the total. Enabling beyond it is refused with a clear message to
-  the operator; a wake is never refused for memory. Mail that can't be delivered because the host is
+  setting, `--mail-vm-budget-mib` (default 0: none), is the total. Enabling beyond it is refused with a
+  clear message to the operator, and the customer hears only that mailboxes aren't available now; a wake
+  is never refused for memory. A plane that is off, revoked or deleted gives its memory back once its VM
+  is proven gone; a `failed` one keeps it, as it is to be tried again. Mail that can't be delivered because the host is
   full is worse than a project that must wait.
-- How many fit: `budget / (512 + about 50 overhead)` [A], so a 16 GiB budget holds about 29 projects.
+- How many fit: `budget / 640`, the VM's memory limit (512 for the guest, 128 for the VMM), so a 16 GiB
+  budget holds 25 projects.
   Each also uses one of the host's 253 VM addresses.
 
 ### 3.6 Upgrade and rollback
@@ -272,7 +295,7 @@ At a server upgrade, silent sessions are cut almost at once. One with bytes movi
 | Time from accept to a finished TLS handshake | 10 s |
 | Wrong passwords per IP and project | 20 in 10 minutes, then refused for 15 |
 
-The last is not built yet; it comes with the VM's events (PRs 4 and 5). It is counted from the VM's own `auth.failed` events, which name account and address. The VM isn't
+The last is not built yet; it comes with the VM's events (PR 18). It is counted from the VM's own `auth.failed` events, which name account and address. The VM isn't
 trusted, so **what it reports can only affect its own project**: it may lock an address out of itself,
 never out of another project. Limits that cross projects use only what the host saw.
 
@@ -289,7 +312,8 @@ The console shows failures per mailbox and the refused addresses, and can clear 
   takes away exactly this is [A: PR 5 tests each forbidden call].
 - The admin needn't see it: **a setup link**, valid once and for 7 days, shows the mailbox's owner their
   app password, the server names and a profile for Apple devices. The link's secret is in the URL's
-  fragment, so it reaches no log, and a `GET` spends nothing: only a button does.
+  fragment, so it reaches no log, and a `GET` spends nothing: only a button does. The admin sees that one is open, since
+  when and until when, and can cancel it.
 - Each carries **a random tag from the host in its description**. Stalwart numbers them "highest so far plus one" [R], so the
   number of a revoked one is given out again; the host knows a password by its tag, never by its number.
 - For the same reason, revoking one **cuts all open sessions of the project**. A session is renewed by number, so the revoked
@@ -298,12 +322,13 @@ The console shows failures per mailbox and the refused addresses, and can clear 
 
 ### 4.5 Calendars and contacts
 
-`https://<mbx_id>.mail.<platform>` goes through the existing proxy with a new target role, `Mail`, which
-wakes and holds the mail VM and not the app's, on a port of its own (today one port serves all VMs). HTTP methods are passed as they are, and WebDAV's are
-just more of them [R: `forward.rs:178`].
+`https://<mbx_id>.mail.<platform>` comes to the existing proxy, which hands these names to a path of their own before
+its ordinary routing (built: `jkbase-proxy/src/mail_dav/`). It wakes and holds the mail VM and not the app's, on the VM's port 8080.
+DAV's methods pass, all others get `405`.
 
 **Only these paths pass; all others are `404` at the proxy:** `/dav/cal`, `/dav/card`, `/dav/pal`,
-`/dav/itip` and what is under them, `/.well-known/caldav`, `/.well-known/carddav`.
+`/dav/itip` and what is under them, `/.well-known/caldav`, `/.well-known/carddav`. The host answers the last two
+itself, by sending the client to `/dav/cal` or `/dav/card`.
 
 - The test is on the raw path. One with `..`, `//`, `\`, or an encoded dot, slash, backslash or percent
   is refused, so the proxy and Stalwart can't disagree about what a path means.
@@ -312,6 +337,15 @@ just more of them [R: `forward.rs:178`].
   fork that refuses management on a public listener, not a path rule.
 - Request bodies up to 25 MiB. The host tells Stalwart the client by a PROXY header, as on the mail ports: one
   connection per client, never shared. Stalwart ignores `X-Forwarded-For`, which it would believe from any peer.
+- `Destination` (of `MOVE` and `COPY`) and the places named in `If` pass the same test, and must be on the same host.
+- Headers pass by name, both ways. Of a request: what DAV needs, so nothing that claims to say who the client is. Of an answer:
+  no cookies, no policies, and a `Location` only to a path that itself passes.
+- **The host can't tell a right password from a wrong one; the VM's answer does.** Without a password nothing reaches the VM.
+  With one, an address that hasn't been let in within 7 days wakes the VM only within a small hourly budget that all such addresses
+  share, and doesn't hold it awake. The price: somebody who knows the name can use the budget up, and then a phone at a new address
+  waits until the VM is awake for another reason. Too many `401`s shut an address out of that one VM for a while.
+- It asks for a closed sign-in and is cut like the mail ports (§4.4). Each request is one connection to the VM.
+  Limits: [mailbox-client-ports.md](mailbox-client-ports.md).
 - The agent's own HTTP handling isn't in the way: in this role port 8080 is Stalwart's.
 
 ## 5. Inbound
@@ -338,7 +372,7 @@ The host's own table answers at `RCPT`, with the VM asleep:
    |---|---|
    | `active`, and **the VM has confirmed that this mailbox exists there** | `250`, if there is room |
    | Not confirmed yet; the VM refuses this mailbox; or the VM has been down for over an hour (§5.4) | `451 4.3.0`: the sender tries again |
-   | Suspended | as `active`: only signing in is stopped [A: PR 5, that it still takes deliveries] |
+   | Suspended | as `active`: only signing in is stopped [M: it still takes deliveries] |
    | Deleted | `550 5.1.1`. The address stays taken until the purge, 30 days later |
 
 3. Otherwise the project's `[mail.inbound]` rule, if it takes the address: **app**, as today. A mailbox
@@ -362,18 +396,25 @@ aliases, and an admin can move them but not remove them. Deleting their holder h
 The edge is the only verifier. For a mailbox it **removes every `Authentication-Results` header**, not
 only those with our name, then adds its own. It also removes and re-adds `X-Jkbase-Auth: pass|fail|none`,
 a single word for a rule in the VM to act on: `fail` from a domain whose policy is `quarantine` goes to
-Junk. (`reject` never got this far.) That a system-wide rule in Stalwart can file on it is [A: PR 6].
+Junk. (`reject` never got this far; a failure under policy `none` is `none`.) A header with
+a line that is neither a field nor goes on from one is refused (`550 5.6.0`): readers differ on where such a header ends, so the
+author we checked might not be the one shown. A script for the whole system files on it (`images/stalwart/settings.json`). The filter's own
+thresholds for discarding and rejecting are pinned to off: a letter it dropped would have had its `250` [M].
 
 Stalwart's filter then scores content and learns from what each user moves to or from Junk. Its rules
 that need DNS don't fire.
 
 ### 5.4 VM down, or full
 
-Woken on demand. Anything but a `250` leaves the message in the spool, retried as in Phase 1. The question is then **whose
+Woken on demand. Anything but a `250` leaves the message in the spool, retried as in Phase 1. A `250` doesn't mean there was room: the mail
+program takes a letter for a full mailbox into its own queue. So the host asks the VM what the mailbox holds before each letter, and
+offers only what fits. **At the edge, mailbox copies have a
+spool directory and a dispatcher of their own** (`inbound/mailbox/`): a VM that hangs takes no delivery slot from app mail, and an
+older edge binary, which can't read them, doesn't touch them. The host's ceiling counts both spools. The question is then **whose
 trouble it is**, and a customer's message can't answer that: one bad message or one full mailbox would speak for everybody.
 
-**The VM's: asked with a message of our own.** While anything waits after a failed try, or the project is shut, the host delivers a small probe every 5
-minutes to an internal mailbox made at first boot, and deletes it again [A: PR 6]. A `250` proves waking, LMTP and a durable write. **After an hour with no
+**The VM's: asked with a message of our own.** While anything waits after a failed try (not one that only lacks room), an earlier probe heard nothing, or the project is shut, the host delivers a small probe every 5
+minutes to an internal mailbox made at first boot, and deletes it again. A `250` proves waking and LMTP, not that the letter was filed: the program says it for an account that may take no mail, too [M]. **After an hour with no
 good probe, all the project's mailboxes get `451 4.3.0` at `RCPT`**; the sender's server then holds the mail and in the end tells the
 sender, which we never may. The first good probe opens them. A stopped VM (revoked, upgrading) isn't probed.
 A `250` for any customer's message counts as a good probe too. **A probe the VM answers but refuses (`5xx`) isn't the VM's trouble**: it
@@ -381,11 +422,17 @@ is up and the internal mailbox is broken, so the host makes that one anew and al
 mailbox together could shut a healthy project, and the `451` would then keep out the very mail that could open it again. So the hour counts only
 from probes that got no answer or a `4xx`, a refused one ends it, and a project already shut opens on a refused probe as on a good one.
 
+The hour is the time between probes that followed each other, kept in the plane's row: a restart goes on counting, and a server that was down, or a
+clock that leapt, hasn't listened meanwhile.
+
+**No VM can hold up another's mail.** At the edge and in the server each mail VM has a first slot that no other's letters take (32 of them), and up to
+two more out of a small shared pool. After a slow try (20 s) it has only its first and rests as long as the try took, then twice as long each time, up to 5 minutes.
+
 **One mailbox's: only that mailbox waits.** Its colleagues' mail goes on.
 
 | What happened, with the project open | That mailbox at `RCPT` | Its spooled mail |
 |---|---|---|
-| **Refused** (`5xx`) at the VM's `RCPT`. The host accepted it from its own list, so the two disagree | `451` at once, until a delivery succeeds or, with none left to try, the reconciler has confirmed the mailbox | Held. The reconciler repairs the mailbox, then it is tried again. Operator alert |
+| **Refused** (`5xx`) at the VM's `RCPT`. The host accepted it from its own list, so the two disagree | `451` at once, until the VM is seen to have it: it takes the mailbox at `RCPT` (whatever becomes of the letter), says what the mailbox holds, or, with no refused copy left to try, the reconciler has confirmed it | Held. The reconciler repairs the mailbox, then it is tried again. Operator alert |
 | **Won't fit** (user's own uploads, a lowered quota) | `452 4.2.2` | Held, not offered to the VM. Tried when use falls or the quota is raised |
 | Any other failure, `5xx` after `DATA` included | open: it may be this one message | Held, with backoff |
 
@@ -393,8 +440,8 @@ from probes that got no answer or a `4xx`, a refused one ends it, and a project 
 mailbox's main address, which never changes; the address the sender used goes along in a header. So:
 
 - *Alias removed or moved:* no effect. The mail goes where it was accepted for, and the VM is never asked about the alias.
-- *Mailbox deleted:* still delivered into it. The account stays in the VM until the purge, so `undelete` brings this mail back
-  too. The purge takes it with the rest, and with it whatever is still held or set aside.
+- *Mailbox deleted:* held, not offered to the VM, whose closed account takes no mail. `undelete` has it delivered. The purge takes
+  whatever is still held or set aside with the rest.
 - *Domain removed, lost or taken over:* the same, and the account keeps its address until the purge. Phase 1 drops such mail, on the edge's report
   (`409`) and at delivery; mailbox copies must not take that path.
 - *Project deleted:* its spooled mail goes with it.
@@ -406,12 +453,14 @@ mailbox's main address, which never changes; the address the sender used goes al
   (`store/mail_inbound.rs:247`), then answers `409`, on which the edge drops the copy. Rows of mailbox copies are exempt until
   settled, and then kept 30 days **from settling**, not from acceptance: if the edge missed the answer to a delivery on day 43, its next try must
   hear "delivered" and not find the row gone. PR 6 tests both.
-- **The edge drops a copy on three answers only**: delivered, deleted by the rules here, or **purged**. A `409` isn't one. Deleting a project removes
+- **The edge drops a copy on three answers only**: delivered, deleted by the rules here, or **purged**. A fourth is for a copy whose message the edge has lost
+  (its file gone for an hour, and the directory there): it says so, the server records the loss, logs an error and enters it in the project's change log, and answers **lost**. A `409` isn't one. Deleting a project removes
   its rows, so "purged" needs a record of its own, kept 60 days, longer than any copy lives: the purged mailboxes, and the `<mbx_id>` of deleted
   projects. **Never a project's name**, which the next owner can take at once: their new mail would be dropped as the old one's. A mailbox's
   id is the host's own (§8.1), as random; the host's answer at `RCPT` gives both and the spooled copy carries them. No row and no such record: hold and alert.
 - After 14 days a copy is **set aside**: out of the queue and the project's ceiling, kept 30 more days. The admin is told again, and can have it
-  delivered once the cause is gone (`mailbox held`). Then it is deleted, and recorded. Nobody loses mail without having been told twice.
+  delivered once the cause is gone (`mailbox held`). The edge asks about it every 4 hours, so that takes up to 4 hours. Set-aside mail
+  can fill at most as much again as the project's ceiling. Then it is deleted, and recorded. Nobody loses mail without having been told twice.
 - **One mailbox may use a quarter of the project's spool ceiling**, set-aside mail included; past that it alone gets `452`. Else its pile would
   fill the ceiling and stop its colleagues after all. The ceilings per project and for the host still hold: there, `452`.
 
@@ -438,8 +487,8 @@ What waits in the spool is asked again before it goes: approval, pauses, address
 mailboxes are on: switching them off, or a mail server that fails, doesn't lose a letter already accepted. The record names the mailbox, so an address that moved to a colleague
 in the meantime takes no mail along.
 
-Mail between two mailboxes of one project never leaves the VM, so there the Sieve script of §3.3 checks the header [A: PR 5; if it
-can't, a small change in the fork]. A hostile VM can skip it, but that only fools its own project.
+Mail between two mailboxes of one project never leaves the VM, so there the Sieve script of §3.3 checks the header [M, but for
+a bare CR: PR 19 of §13]. A hostile VM can skip it, but that only fools its own project.
 
 So a VM that is wholly taken over can write as its own project's mailboxes, within its caps, and nothing else.
 
@@ -588,25 +637,29 @@ reaches every copy.
 Two tables in the control store, bound to the project's owner like the approval, so a re-used project name inherits nothing.
 
 - `mailbox_plane`: `mbx_id`, state (`off`, `starting`, `on`, `upgrading`, `revoked`, `failed`), layer, settings version,
-  reserved memory, disk size.
-- `mailboxes`: a random id of the host's own, never used twice (§5.4), domain, local part, aliases, quota, last known use, state (`active`, `suspended`, `deleted` + date), its
-  id in the VM, and for each app password its **tag** (§4.4), name and state (`active`, `revoked`, `lost`: §7). Never its number, which
+  reserved memory, why it failed, whether it may have a VM on the host, and the management secret, which no
+  answer or log shows. The disk's size is computed from the mailboxes.
+- `mailboxes`: a random id of the host's own, never used twice (§5.4), domain, local part, aliases, quota, last known use, state (`active`, `suspended`, `deleted` + date), the last
+  deletion undone (the account in the VM is marked with it: `docs/mail-vm.md`), its id in the VM, and for each app password its **tag** (§4.4), name and state (`active`, `revoked`, `lost`: §7). Never its number, which
   is used again, nor a secret.
 - Beside them, the list of needs (§3.1).
 
 **The host's table is the truth and the VM follows.** A change is written there first; a reconciler brings the VM into
 line, and the API says `pending` until it has. Creating a password is the exception, since its answer is the secret: it
-needs the VM awake and fails if it isn't.
+needs the VM awake: the call wakes it, and fails if that doesn't work.
+
+**Taking a way in away doesn't wait for the VM either:** the same write shuts the project's client ports, and they open once
+the VM has it and the sessions are cut (`docs/mail-vm.md`).
 
 ### 8.2 What the host may ask Stalwart
 
-This list is a Rust enum in jkbase-server. No API, CLI or console call carries a method name, a filter or an object
+This list is a Rust enum in `jkbase-mail-admin`. No API, CLI or console call carries a method name, a filter or an object
 through to the VM.
 
 | Operation | Stalwart call |
 |---|---|
 | Add, remove a domain | `x:Domain/set` create, destroy |
-| Create a mailbox (random primary password) | `x:Account/set` create |
+| Create a mailbox (no primary password: only app passwords sign in) | `x:Account/set` create |
 | Set name, aliases, quota | `x:Account/set` update, those fields only |
 | Suspend, resume | `x:Account/set`: the `authenticate` permission |
 | Purge a mailbox, 30 days after its deletion | `x:Account/set` destroy |
@@ -634,12 +687,12 @@ All under the project's usual authorisation; "admin" is the project's.
 | `POST plane` · `GET plane` | `mailboxes enable`, `status` | admin of an approved project |
 | `GET`, `POST mailboxes` | `mailbox list`, `add <address> [--quota 2G]` | admin |
 | `PATCH`, `DELETE mailboxes/{addr}` · `POST …/restore` | `mailbox set`, `suspend`, `rm`, `undelete` | admin |
-| `GET`, `POST`, `DELETE mailboxes/{addr}/passwords` | `mailbox password add <name>`, `list`, `rm` | admin |
-| `POST mailboxes/{addr}/setup-link` | `mailbox invite <address>` | admin |
+| `GET`, `POST`, `DELETE mailboxes/{addr}/passwords` | `mailbox password add <address> --name <name>`, `list <address>`, `rm <address> <tag>` | admin |
+| `GET`, `POST`, `DELETE mailboxes/{addr}/setup-link` | `mailbox invite <address> [--cancel]`; an open one is shown by `password list` | admin |
 | `POST mailboxes/{addr}/export` | `mailbox export` | admin |
 | `GET mailboxes/{addr}/held` · `POST …/held/deliver` | `mailbox held <address> [--deliver]` | admin |
 | `GET client-settings` | `mailbox settings` | admin |
-| `/admin/mail/planes` … | `mail admin planes`, `limits`, `upgrade`, `platform-domain`, `grant-platform-domain`, `withdraw-platform-domain` | jkbase admin, by token |
+| `/admin/mail/planes` …, `/admin/mail/budget` | `mail admin planes`, `limits`, `upgrade`, `platform-domain`, `grant-platform-domain`, `withdraw-platform-domain` | jkbase admin, by token |
 
 **Every change is recorded** (who, what, when; never a secret). An admin can make a password for any mailbox in the
 project, and so read it. That is inherent in "the project's admins manage mailboxes", so the mailbox's owner gets a
@@ -783,6 +836,7 @@ It depends on Phase 1 being switched on (the activation runbook), sending in par
 | Mail domains per project | 5 (Phase 1) | jkbase admin |
 | Message size | 25 MiB each way | – |
 | Mail received per project and day | 2,000 (Phase 1) | jkbase admin |
+| Mail received per mailbox and day, apart from the above | 5,000 | code (`MAILBOX_RECEIVED_PER_DAY`) |
 | Recipients per project and day, `personal`: a count and a warm-up of its own, from its first message | 200, then as Phase 1 | jkbase admin (one ceiling, applied to each count) |
 
 Metered, on the existing hourly buckets: VM memory-hours, bytes in use, copies' bytes, recipients sent to, traffic on the
@@ -878,13 +932,14 @@ else's.
 | 1 | **Exhaustive VM roles**, then keep-warm keyed by VM id. No behaviour change | – | test |
 | 2 | **The host's tables**, mailbox and alias rules, `RCPT` decision, API and CLI for them. Nothing delivers yet. The list of needs and the check before each start (§3.1), with no name in it yet | – | test |
 | 3 | **The layer**: bake, settings file, first boot in the agent, process test of §12. Fork: source offer in IMAP, after-restore command (§7) | – | test |
-| 4 | **The `.mail` VM**: role, disk, jail and caps, fence, memory budget, wake and sleep, teardown, re-adoption | 1, 3 | test |
-| 5 | **Management client** and reconciler, app passwords, setup link, header `From` script | 2, 4 | test |
+| 4 | **The `.mail` VM**: role, disk, jail and caps, fence, memory budget, wake and sleep, teardown, re-adoption | 1, 3 | test. Built, off; passed on a real VM |
+| 5a | **The VM follows the table**: management client, reconciler, header `From` script | 2, 4 | test. Built, off |
+| 5b | **People get in**: app passwords, setup link and its page, cutting sessions | 5a | test. Built, off |
 | 6 | **Inbound**: server's LMTP relay, header removal, room, probe, held and set-aside mail (§5.4). Switches PR 2's table on; server and edge can now do `mailboxes` | 5 | test |
 | 7 | **Client ports**: sockets, TLS names and wildcard certificate, 587 prologue, PROXY, limits | 1; whole path with 4 | test. Built, off |
 | 8 | **`personal`**, in two PRs. 8a: the stream's reader, records and rules. 8b: admission by VM role, one submission, failure notices, ids both ways | 8a: 2. 8b: 4, 6, 8a | test |
 | 9 | **Platform-domain grant** and reserved labels. The server can now do `platform-mail-domain` | 2, 8a | test |
-| 10 | **DAV through the proxy**, SRV checks, autoconfig, autodiscover, Apple profile | 4 | test (DAV); customers (rest) |
+| 10 | 10a: **DAV through the proxy**. Built, off. 10b: SRV checks, autoconfig, autodiscover, Apple profile | 4, 7 | 10a: test. 10b: customers |
 | 11 | **Console** Mail section | 2, 5 | customers |
 | 12 | **Upgrade** with copy and way back | 4 | customers |
 | 13 | **Backups for `.mail`**: copy job, keeper's check, restore, rehearsal | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
@@ -892,16 +947,22 @@ else's.
 | 15 | **Source archive** and its URL | 3 | customers |
 | 16 | Holiday replies | 8b | later |
 | 17 | **Fork: deleted mail that isn't cleaned up yet counts** against its mailbox (§3.4) | 3 | customers |
+| 18 | **Wrong passwords per IP and project** (§4.3), counted from the VM's sign-in events, which nothing collects yet | 5b, 7 | customers |
+| 19 | **Fork: a message with a bare CR or LF is refused** on every listener others reach. Some mail programs end a line there, and would see a second `From` that the script of 5a can't | 3 | customers |
 
 **4 comes in parts:** first the jail for a runtime VM (`crates/jkbase-orch/src/vm/jailed.rs`; which nothing uses yet), then the role
 with its fence, disk and lifecycle. The jail passed on a real VM on 2026-12-24 (`examples/jailed_vm_smoke.rs`, kernel 7.0): the
 limits on CPU, processes and memory held when run into, and the VM was adopted, slept, and woke as another uid on another loop
 device. The file-size limit was only read back, and what the guest does with its disk and network wasn't looked at.
 
-A jailed VM can't be snapshotted into the host's RAM as other VMs are: Firecracker can't open our file from inside the jail. It
-writes to the disk itself (`snapshot_into_dir`), and until that is done the sleep can't be called off. The part with the
-lifecycle has to choose that way for this role, and `MemoryReader::flush_drives` has to learn its disk, which has another
-name in the jail.
+The role passed on a real VM the same day (`mail_vm/onbox.rs` and `tap/mail_fence_onbox.rs`, kernel and network of a test
+machine, in a namespace of their own). From inside, a mail VM reached the host's submission port and nothing else, and forged frames
+didn't get out. It slept, woke, was adopted by the next server, and was replaced when it died or hung. Its mail outlived that, a
+server killed during launches and hibernates, and a full disk that then grew. A client at PR 7's ports woke it, signed in by IMAP and
+on both submission ports, and stored a message. Not looked at: submitting a message, timed jobs, many mail VMs side by side.
+
+A jailed VM isn't snapshotted into the host's RAM as other VMs are: Firecracker can't open our file from inside the jail. It
+writes to the disk itself (`snapshot_into_dir`), and until that is done the sleep can't be called off.
 
 **1, 2 and 3 can start now**, side by side. After 2: 8a, then 9. After 1: 7, against a scripted backend. After 4: 5, 10 and 12.
 Then 6, then 8b. Until 6 is in, PR 2's table is switched off and no mailbox address is accepted. The check of §3.1 must be installed on

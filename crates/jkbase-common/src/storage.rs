@@ -26,6 +26,7 @@
 //! an object upload still streaming is only in the object store's in-memory reservation (a
 //! TTL-bounded soft cap), which a disk sized meanwhile doesn't see.
 
+use crate::vm_paths;
 use crate::vm_role::{VmRole, vm_id};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -77,6 +78,26 @@ pub fn project_reserved_bytes_for(data_dir: &Path, project_id: &str, deployment_
     footprint(data_dir, project_id, deployment_dir, DiskView::Reserved)
 }
 
+/// [`project_reserved_bytes`], with the mail disk apart: that one grows by its mailboxes' quotas,
+/// which only the control store knows, so who grants a quota puts its new size in its place.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageInUse {
+    /// As it is on disk now; 0 before there is one.
+    pub mail_disk: u64,
+    pub elsewhere: u64,
+}
+
+/// Walks the project's files, its object store too: not inside a write transaction.
+pub fn storage_in_use(data_dir: &Path, project_id: &str) -> StorageInUse {
+    // The disk first: made or grown before the walk, it counts too high and not too low.
+    let mail_disk = std::fs::metadata(data_disk_image(data_dir, project_id, VmRole::Mail))
+        .map_or(0, |md| disk_bytes(&md, DiskView::Reserved));
+    StorageInUse {
+        mail_disk,
+        elsewhere: project_reserved_bytes(data_dir, project_id).saturating_sub(mail_disk),
+    }
+}
+
 /// The deploy-time storage cap: `Some(footprint)` when deploying `deployment_dir` must be REFUSED.
 /// The footprint is the would-be-live [`project_reserved_bytes_for`]. Refused only when it exceeds
 /// `cap` AND grows the project past what is live now: a project already over its cap (quota
@@ -105,14 +126,22 @@ pub fn data_disks_reserved_bytes(data_dir: &Path, project_id: &str) -> u64 {
         })
 }
 
-/// Host-wide: what every tenant data disk under `data-disks/` may still claim from the data-dir
+/// Host-wide: what every tenant data disk (mail VMs' included) may still claim from the data-dir
 /// filesystem — each image's logical size minus its allocated blocks (the gap between the
 /// Reserved and Billed views), summed over every regular file there, whatever project it is
 /// (a disk outliving its project still grows). The host-side reserve that build-disk admission
 /// keeps free. No `data-disks/` dir is 0; any other error is returned, never guessed at: the
 /// caller fails closed.
 pub fn data_disks_unallocated_bytes(data_dir: &Path) -> std::io::Result<u64> {
-    let entries = match std::fs::read_dir(data_dir.join("data-disks")) {
+    let mut total = 0u64;
+    for root in vm_paths::roots(data_dir) {
+        total = total.saturating_add(unallocated_in(&root.join("data-disks"))?);
+    }
+    Ok(total)
+}
+
+fn unallocated_in(disks: &Path) -> std::io::Result<u64> {
+    let entries = match std::fs::read_dir(disks) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
@@ -147,9 +176,8 @@ fn footprint(data_dir: &Path, project_id: &str, deployment_dir: &Path, view: Dis
 
     // Content images: plain files; logical length is fine. A dedicated DB VM's own metadata
     // image (`{id}.db.ext4`) is the project's too — billed here, not on the `{id}.db` usage row.
-    for role in VmRole::ALL {
-        let name = format!("{}.ext4", vm_id(project_id, *role));
-        if let Ok(md) = std::fs::metadata(data_dir.join("content-images").join(name)) {
+    for image in vm_paths::metadata_images(data_dir, project_id) {
+        if let Ok(md) = std::fs::metadata(image) {
             total = total.saturating_add(md.len());
         }
     }
@@ -228,13 +256,13 @@ pub fn data_disk_images(data_dir: &Path, project_id: &str) -> Vec<PathBuf> {
 
 /// Where the data disk of the project's VM of `role` is, whether or not there is one.
 pub fn data_disk_image(data_dir: &Path, project_id: &str, role: VmRole) -> PathBuf {
-    let disks = data_dir.join("data-disks");
+    let disks = vm_paths::data_disks(data_dir, role);
     let img = disks.join(format!("{}.img", vm_id(project_id, role)));
     match role {
         // Or the pre-substrate `{id}.ext4` it was renamed from, so billing keeps counting the
         // disk across the rename.
         VmRole::App if !img.exists() => disks.join(format!("{project_id}.ext4")),
-        VmRole::App | VmRole::Db => img,
+        VmRole::App | VmRole::Db | VmRole::Mail => img,
     }
 }
 
@@ -372,6 +400,14 @@ mod tests {
             .map(|n| fs::metadata(disks.join(n)).unwrap().blocks() * 512)
             .sum();
         assert_eq!(got, (96u64 << 20) - allocated);
+        // A mail VM's disk is in another directory and claims as much.
+        let mail = dd.join("mail/data-disks");
+        fs::create_dir_all(&mail).unwrap();
+        fs::File::create(mail.join("a.mail.img"))
+            .unwrap()
+            .set_len(8 << 20)
+            .unwrap();
+        assert_eq!(data_disks_unallocated_bytes(&dd).unwrap(), got + (8 << 20));
         // An unreadable listing is an error, not zero (a file where the dir should be).
         let bad = tmp("unallocated-bad");
         write(&bad.join("data-disks"), b"not a dir");

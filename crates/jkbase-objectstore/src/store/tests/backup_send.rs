@@ -172,6 +172,53 @@ async fn settle_moves_a_dead_senders_orphans_to_the_outbox() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The last segment is recorded and its version named together, or neither: one that can't be named
+/// yet leaves the upload journalled. A delete meanwhile still records it, for the outbox.
+#[tokio::test]
+async fn the_last_segment_is_recorded_with_the_naming_or_not_at_all() {
+    let (dir, s) = one_object("bk-finish-version").await;
+    let j = job(&s, "bkt", "k").await;
+    let seg = &j.segments[0];
+    let sent = sent_for(seg);
+    s.begin_segment_send(&j, &seg.id, &sent.file_id, sent.sealed_size)
+        .await
+        .unwrap();
+    let read = md5(&s, seg).await;
+    s.set_commit_hook(|| false);
+    assert!(
+        s.finish_version_send(&j, &seg.id, &sent, read)
+            .await
+            .is_err()
+    );
+    s.set_commit_hook(|| true);
+    assert!(job(&s, "bkt", "k").await.uploaded.is_empty());
+    let named = s.finish_version_send(&j, &seg.id, &sent, read).await;
+    assert_eq!(named.unwrap(), MarkOutcome::Named);
+    assert!(queued(&s).await.is_empty());
+    assert_backup_exact(&s);
+
+    s.put_object("bkt", "k", &b"newer"[..], "text/plain", None)
+        .await
+        .unwrap();
+    let j = job(&s, "bkt", "k").await;
+    let seg = &j.segments[0];
+    let sent = SentSegment {
+        file_id: "f2".into(),
+        ..sent_for(seg)
+    };
+    s.begin_segment_send(&j, &seg.id, "f2", sent.sealed_size)
+        .await
+        .unwrap();
+    let read = md5(&s, seg).await;
+    s.delete_object("bkt", "k").await.unwrap();
+    let late = s.finish_version_send(&j, &seg.id, &sent, read).await;
+    assert_eq!(late.unwrap(), MarkOutcome::Stale);
+    s.release_job(&j).await.unwrap();
+    assert_eq!(outbox(&s).await.len(), 2, "the first and the late one");
+    assert_backup_exact(&s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A customer's overwrite during a send: the version that finished is still named (the
 /// newest off-host), the overwrite stays queued, and naming it later unnames the first.
 /// A job the sender gives up on keeps its uploads only while it is live.

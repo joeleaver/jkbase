@@ -20,7 +20,9 @@ jkbase-objectstore = { workspace = true }
 # (`slow_remote`): sealing, the S3 client, the copy format.
 jkbase-seal = { workspace = true }
 jkbase-s3 = { workspace = true }
+jkbase-pace = { workspace = true }
 jkbase-backup = { workspace = true }
+jkbase-mail-admin = { workspace = true }
 bytes = { workspace = true }
 jkbuild-types = { workspace = true }
 tokio = { workspace = true }
@@ -30,7 +32,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 hickory-proto = { workspace = true }
 axum = { workspace = true }
 clap = { workspace = true }
@@ -52,8 +54,9 @@ tower = { workspace = true, features = ["util"] }
 tower-http = { version = "0.6", features = ["cors"] }
 # `io-util`: the mover seals an engine byte stream on a blocking thread (SyncIoBridge).
 tokio-util = { workspace = true, features = ["io-util"] }
-# TCP keepalive on the host→agent DB socket (a dead VM must not pin a long admin pass).
-socket2 = "0.6"
+# TCP keepalive on the host→agent DB socket (a dead VM must not pin a long admin pass). `all`: the
+# user timeout on the mail VMs' management connections.
+socket2 = { version = "0.6", features = ["all"] }
 futures-util = { workspace = true }
 # SO_PEERCRED on the Firecracker api-sock at VM re-adoption time (binds the socket probe to fc_pid).
 libc = "0.2"
@@ -70,9 +73,11 @@ zeroize = "1"
 toml = { workspace = true }
 
 [dev-dependencies]
+jkbase-pace = { workspace = true, features = ["test-support"] }
 # Unlock these crates' test-only helpers for this crate's tests (never for its binary).
 jkbase-control = { workspace = true, features = ["test-support"] }
 jkbase-objectstore = { workspace = true, features = ["test-support"] }
+jkbase-mail-admin = { workspace = true, features = ["test-support"] }
 rustls-pemfile = { workspace = true }
 tempfile = "3"
 # The hand-run live SES proof (`mail_live_tests.rs`) drives the real edge against SES.

@@ -3,6 +3,7 @@
 //! one random page after another; the file from start to end is one long read.
 
 use super::*;
+use jkbase_pace::{ReadLimit, priority::Normal};
 use std::fs::File;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -23,13 +24,16 @@ impl Drop for StopOnDrop {
 impl ObjectStore {
     /// Read the index file once from start to end, so that a snapshot right after finds it in
     /// the page cache. Returns the bytes read, or `None`, with nothing read, if it is larger
-    /// than `max_bytes`. Dropping the future ends the read within a [`CHUNK`].
+    /// than `max_bytes`. It reads no faster than `limit`. Dropping the future ends the read within
+    /// a [`CHUNK`].
     ///
     /// It takes no lock and no transaction, only a second handle on the file: what a write
     /// changes meanwhile is in the cache by that write. Nothing read is looked at. Plain reads,
     /// not `posix_fadvise(WILLNEED)` or `readahead`: those can't be stopped, nor say when they are
-    /// done, so the walk would compete with them.
-    pub async fn warm_index(&self, max_bytes: u64) -> Result<Option<u64>> {
+    /// done, so the walk would compete with them. In the normal I/O class: a commit that writes a
+    /// page being read waits for the read, and `limit` is what keeps it out of tenants' way.
+    pub async fn warm_index(&self, max_bytes: u64, limit: &ReadLimit) -> Result<Option<u64>> {
+        let limit = limit.clone();
         // The path alone: a read given up doesn't keep the store open.
         let path = self.inner.index_path.clone();
         #[cfg(feature = "test-support")]
@@ -46,9 +50,14 @@ impl ObjectStore {
             let file = File::open(path)?;
             let len = file.metadata()?.len();
             // No further than it was: it may grow meanwhile.
-            Ok((len <= max_bytes).then(|| file.take(len)))
+            Ok((len <= max_bytes).then(|| limit.reader(file.take(len))))
         })
         .await
+    }
+
+    /// The index file's size now: about what a snapshot reads.
+    pub async fn index_len(&self) -> Result<u64> {
+        Ok(tokio::fs::metadata(&self.inner.index_path).await?.len())
     }
 }
 
@@ -80,6 +89,7 @@ async fn read_through<R: Read>(
     let stop = StopOnDrop(Arc::default());
     let stopped = stop.0.clone();
     let read = tokio::task::spawn_blocking(move || {
+        let _live = Normal::io();
         let Some(mut from) = open()? else {
             return Ok(None);
         };
@@ -110,12 +120,16 @@ mod tests {
         let s = ObjectStore::open(&dir).unwrap();
         let len = std::fs::metadata(dir.join(INDEX_FILE)).unwrap().len();
         assert!(len > 0);
-        for _again in 0..2 {
-            assert_eq!(s.warm_index(len).await.unwrap(), Some(len));
+        assert_eq!(s.index_len().await.unwrap(), len);
+        let limit = ReadLimit::bytes_per_sec(1 << 40);
+        for again in 1..=2 {
+            assert_eq!(s.warm_index(len, &limit).await.unwrap(), Some(len));
+            assert_eq!(limit.taken(), again * len);
         }
-        assert_eq!(s.warm_index(len - 1).await.unwrap(), None);
+        assert_eq!(s.warm_index(len - 1, &limit).await.unwrap(), None);
+        assert_eq!(limit.taken(), 2 * len);
         std::fs::remove_file(dir.join(INDEX_FILE)).unwrap();
-        assert!(s.warm_index(len).await.is_err());
+        assert!(s.warm_index(len, &limit).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -133,6 +147,29 @@ mod tests {
         fn drop(&mut self) {
             let _ = self.0.send(());
         }
+    }
+
+    /// Says whether it is read in the idle class.
+    struct Class(mpsc::Sender<bool>);
+
+    impl Read for Class {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.0.send(jkbase_pace::priority::io_is_idle()).unwrap();
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn a_lowered_thread_reads_it_in_the_normal_class() {
+        let lane = || {
+            jkbase_pace::priority::lower_this_thread().unwrap();
+            let (tx, idle) = mpsc::channel();
+            let rt = tokio::runtime::Builder::new_current_thread().build();
+            let read = read_through(move || Ok(Some(Class(tx))));
+            assert_eq!(rt.unwrap().block_on(read).unwrap(), Some(0));
+            assert!(!idle.recv().unwrap());
+        };
+        std::thread::spawn(lane).join().unwrap();
     }
 
     #[test]

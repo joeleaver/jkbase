@@ -4,15 +4,24 @@
 //! room for it, the snapshot is taken all the same, only slower. Not in the same turn, though, if
 //! that ended first and the copy has no place to wait in ([`super::files_copy`]).
 //!
-//! **What it costs the others.** The read holds no lock, but it does take disk time from them. At
-//! the job's idle priority ([`super::priority`]) mq-deadline lets their requests go first, for up
-//! to 10 s, only among those it still has queued: not before what the disk was already given.
-//! For builds that made no measurable difference (docs/build-io-priority-design.md, 3.1). What
-//! it leaves in the cache is clean, so the kernel takes it back at need without writing anything;
+//! **It is also where the snapshot waits for the read limit.** The snapshot itself can't: its walk
+//! holds a read transaction, and while one is open the tenant's writes grow the index by every
+//! page they free. So the limit is waited for here, before the transaction, holding nothing but
+//! the project's gate, which a delete cuts short. An index that isn't read ahead is waited for as
+//! long, then read by the snapshot as fast as its walk goes: that burst, and the copy the
+//! snapshot writes, are the job's only disk use at full speed beside the control store's snapshot
+//! ([`super::control_copy`]).
+//!
+//! **What it costs the others.** The read holds no lock, but it does take disk time from them,
+//! up to the limit, which alone keeps it out of their way. It isn't at the job's idle priority, as
+//! a commit that writes a page waits for whoever reads it ([`jkbase_pace::priority`]); that would
+//! let their requests go first only among those still queued, not before what the disk was already
+//! given (docs/build-io-priority-design.md, 3.1). What it leaves in the cache is clean, so the kernel takes it back at need without writing anything;
 //! but it may push out pages other tenants' machines read from this disk. So it is kept to a
 //! share of the memory available ([`SHARE`]), and one copy runs at a time.
 
 use jkbase_objectstore::ObjectStore;
+use jkbase_pace::ReadLimit;
 use tokio::time::{Instant, timeout_at};
 use tracing::{info, warn};
 
@@ -20,30 +29,52 @@ use tracing::{info, warn};
 /// writes a copy that may be as large, also through the cache: half is left for everyone else.
 const SHARE: u64 = 4;
 
-/// Read `store`'s index into the page cache if there is room, until `deadline` at the latest or
-/// until the future is dropped. Returns the bytes read if that was all of it.
-pub(super) async fn warm_index(store: &ObjectStore, pid: &str, deadline: Instant) -> Option<u64> {
+/// Read `store`'s index into the page cache if there is room, no faster than `limit`, until
+/// `until` at the latest, if given, or until the future is dropped. Returns the bytes read if that
+/// was all of it. If it can't be read ahead, the limit is waited for all the same (module docs).
+pub(super) async fn warm_index(
+    store: &ObjectStore,
+    pid: &str,
+    limit: &ReadLimit,
+    until: Option<Instant>,
+) -> Option<u64> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let Some(room) = room(&meminfo) else {
-        warn!(
-            "off-host index copies: can't tell how much memory is available; snapshots are slower"
-        );
-        return None;
+    let read = read_ahead(store, pid, limit, room(&meminfo));
+    let Some(until) = until else {
+        return read.await;
     };
     // `timeout_at` alone polls the read first, however late it is.
-    let read = if Instant::now() < deadline {
-        timeout_at(deadline, store.warm_index(room)).await.ok()
-    } else {
-        None
-    };
-    match read {
-        Some(Ok(Some(read))) => return Some(read),
-        Some(Ok(None)) => info!(project = %pid, room,
-            "off-host index copy: the index is too large for the memory available; its snapshot is slower"),
-        Some(Err(e)) => warn!(project = %pid, error = %e,
-            "off-host index copy: reading the index ahead failed; its snapshot is slower"),
-        None => info!(project = %pid,
-            "off-host index copy: the turn ended before the index was all read ahead"),
+    if Instant::now() < until
+        && let Ok(read) = timeout_at(until, read).await
+    {
+        return read;
+    }
+    info!(project = %pid, "off-host index copy: the turn ended before the index was all read ahead");
+    None
+}
+
+async fn read_ahead(
+    store: &ObjectStore,
+    pid: &str,
+    limit: &ReadLimit,
+    room: Option<u64>,
+) -> Option<u64> {
+    match room {
+        None => warn!(
+            "off-host index copies: can't tell how much memory is available; snapshots are slower"
+        ),
+        Some(room) => match store.warm_index(room, limit).await {
+            Ok(Some(read)) => return Some(read),
+            Ok(None) => info!(project = %pid, room,
+                "off-host index copy: the index is too large for the memory available; its snapshot is slower"),
+            Err(e) => warn!(project = %pid, error = %e,
+                "off-host index copy: reading the index ahead failed; its snapshot is slower"),
+        },
+    }
+    match store.index_len().await {
+        Ok(len) => limit.take(len).await,
+        Err(e) => warn!(project = %pid, error = %e,
+            "off-host index copy: can't tell the index's size; its snapshot isn't counted"),
     }
     None
 }
@@ -62,6 +93,23 @@ fn room(meminfo: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read ahead or not, the limit is waited for by the index's size before its snapshot.
+    #[tokio::test]
+    async fn an_index_not_read_ahead_is_counted_all_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = ObjectStore::open(dir.path()).unwrap();
+        let len = s.index_len().await.unwrap();
+        let limit = ReadLimit::bytes_per_sec(1 << 40);
+        for (n, room) in [(1, None), (2, Some(len - 1)), (3, Some(len))] {
+            let read = read_ahead(&s, "p", &limit, room).await;
+            assert_eq!(read, (room == Some(len)).then_some(len));
+            assert_eq!(limit.taken(), n * len, "{room:?}");
+        }
+        let past = Some(Instant::now());
+        assert_eq!(warm_index(&s, "p", &limit, past).await, None);
+        assert_eq!(limit.taken(), 3 * len, "no snapshot follows");
+    }
 
     #[test]
     fn an_index_may_take_a_quarter_of_the_memory_available() {

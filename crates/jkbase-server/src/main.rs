@@ -27,6 +27,7 @@ mod db_retention;
 mod db_vm;
 mod deploy;
 mod deploy_gate;
+mod deploy_slots;
 mod disk_io_priority;
 mod dns_forwarder;
 mod egress;
@@ -42,6 +43,7 @@ mod key_pair_file;
 mod l4_ports;
 mod l4_runtime;
 mod layer_plan;
+mod log_lines;
 mod log_shipper;
 mod mail_dns_cloudflare;
 mod mail_edge;
@@ -52,6 +54,7 @@ mod mail_live_marketing;
 #[cfg(test)]
 mod mail_live_tests;
 mod mail_ses;
+mod mail_vm;
 mod metering;
 mod metering_loop;
 mod mirror;
@@ -63,14 +66,20 @@ mod project_facts;
 mod rootfs_cas;
 mod scheduler;
 mod shutdown;
-mod slow_remote;
 mod sleeps;
+mod slot_release;
+mod slow_remote;
 mod snapshot_single_use;
 mod socket_activation;
 mod tap;
 mod teardown;
 mod vm_identity;
+mod vm_launch;
+mod vm_repair;
+mod vm_routes;
 mod vm_runtime;
+#[cfg(test)]
+mod vm_test_host;
 mod wake;
 mod wake_commit;
 mod wake_vm;
@@ -92,7 +101,7 @@ use jkbase_control::api;
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::Store;
 use jkbase_proxy::{self, ActivityTracker, DomainMap, new_domain_map, new_routing_table};
-use jkbase_substrate::{DataDiskProvider, FlockLease, Lease, LocalLoop};
+use jkbase_substrate::{DataDiskProvider, FlockLease, Lease};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -147,7 +156,8 @@ async fn async_main() -> Result<()> {
         return boot::needs::write_needs();
     }
 
-    tracing_subscriber::fmt::init();
+    log_lines::init();
+    tokio::spawn(log_lines::sign_of_life());
 
     let args = Args::parse();
 
@@ -259,7 +269,7 @@ async fn async_main() -> Result<()> {
     // from --host-id / the hostname at startup, above.)
     let data_disks_dir = data_dir.join("data-disks");
     migrate_legacy_data_disks(&data_disks_dir).await?;
-    let data_disk: Arc<dyn DataDiskProvider> = Arc::new(LocalLoop::open(&data_disks_dir)?);
+    let data_disk: Arc<dyn DataDiskProvider> = Arc::new(data_disk::DisksByRole::open(&data_dir)?);
     let lease: Arc<dyn Lease> =
         Arc::new(FlockLease::open(data_dir.join("leases"), host_id.clone())?);
 
@@ -380,7 +390,7 @@ async fn async_main() -> Result<()> {
     let state = Arc::new(state);
     let router = api::router(state.clone(), args.domain.clone());
 
-    let proxy_config = boot::proxy::proxy_config(
+    let mut proxy_config = boot::proxy::proxy_config(
         &args,
         &store,
         &planes,
@@ -389,6 +399,15 @@ async fn async_main() -> Result<()> {
         &db_relay_registry,
         static_edge.clone(),
     )?;
+    // The managed mailboxes' clients, on all their ports.
+    let mail_sessions = jkbase_proxy::mail_ports::sessions::MailSessions::new();
+    proxy_config.mail_dav = boot::mailbox_ports::dav(
+        &args,
+        &planes,
+        &store,
+        cert_manager.as_ref(),
+        &mail_sessions,
+    );
     let proxy_port = proxy_config.http_port;
     let proxy_routes = routing_table.clone();
 
@@ -398,6 +417,8 @@ async fn async_main() -> Result<()> {
     // Replaces the old blunt `pkill -9 firecracker` that would have SIGKILLed every survivor. Must
     // precede the reconcilers below so they see the adopted Running state (they are survivor-aware).
     adopt_or_reap_runtime_vms(&platform, &routing_table, &domain_map).await;
+    mail_vm::adopt::adopt_or_reap(&platform, &routing_table, &domain_map).await;
+    tokio::spawn(mail_vm::fence_loop::run(platform.clone()));
     // Adoption is complete — clear the upgrade flag so a later operator `stop`/`restart` without a
     // fresh flag drains/hibernates normally (and a crashed deploy's stale flag never lingers).
     let _ = std::fs::remove_file(upgrade_flag_path(&data_dir));
@@ -428,8 +449,25 @@ async fn async_main() -> Result<()> {
         &store,
         &activity_tracker,
         cert_manager.as_ref(),
+        mail_sessions,
         &proxy_shutdown,
     );
+
+    // Makes, changes and removes the mail VMs; nothing while mailboxes are off in this build.
+    tokio::spawn(mail_vm::keeper::run(mail_vm::keeper::Keeper::new(
+        &planes,
+        mailbox_ports.sessions.clone(),
+        &args,
+    )));
+    // And what is in them: the accounts follow the store's mailboxes.
+    let mail_accounts =
+        mail_vm::reconcile::Reconciler::new(&planes, store.clone(), mailbox_ports.sessions.clone());
+    let _ = state.mail_access.set(mail_accounts.clone()); // set nowhere else
+    let mail_deliveries =
+        mail_vm::deliver::Deliverer::new(mail_accounts.clone(), activity_tracker.clone());
+    tokio::spawn(mail_vm::reconcile::run(mail_accounts));
+    // Whether each of them takes mail at all.
+    tokio::spawn(mail_vm::probe::run(mail_vm::probe::Prober::new(mail_deliveries.clone())));
 
     let (l4_registry, l4_plane) =
         boot::data_plane::spawn_data_plane(&store, &planes, &db_relay_registry).await;
@@ -447,6 +485,7 @@ async fn async_main() -> Result<()> {
         &data_dir,
         cert_manager.clone(),
         &host_id,
+        mail_deliveries,
     );
 
     // Retry the cleanup of every project whose delete didn't finish (failed step or crash): the

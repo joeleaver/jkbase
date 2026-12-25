@@ -132,6 +132,53 @@ fn anything_off_fails_the_boot() {
     }
 }
 
+/// One limit for both buckets' senders, 5 MB/s unless the config says otherwise; nothing that
+/// can't be meant is taken for one.
+#[test]
+fn the_read_limit_is_one_and_within_bounds() {
+    let f = fixture();
+    let creds = hourly_creds(&f, "h.env", "AK-H");
+    let hourly = format!("[hourly]\nbucket = \"hourly\"\n{creds}");
+    let with = |line: &str| f.load(&f.toml("https://s3.example.com", &format!("{line}\n{hourly}")));
+    let setup = with("").unwrap();
+    assert_eq!(setup.sender.read_limit().rate(), Some(5_000_000));
+    for mb in [1, 1000] {
+        let setup = with(&format!("read_limit_mb_per_s = {mb}")).unwrap();
+        assert_eq!(setup.sender.read_limit().rate(), Some(mb * 1_000_000));
+    }
+    let hourly = setup.hourly.expect("configured");
+    futures_util::FutureExt::now_or_never(hourly.read_limit().take(7)).expect("at once");
+    assert_eq!(setup.sender.read_limit().taken(), 7, "one limit, shared");
+    for bad in ["0", "1001", "5000000", "-1", "2.5", "\"5\"", "\"none\""] {
+        let err = with(&format!("read_limit_mb_per_s = {bad}"))
+            .err()
+            .expect(bad);
+        assert!(
+            format!("{err:#}").contains("read_limit_mb_per_s"),
+            "{bad}: {err:#}"
+        );
+    }
+}
+
+/// What a file's commits count: 4 MB unless the config says otherwise, 0 being off.
+#[test]
+fn the_file_charge_is_within_bounds() {
+    let f = fixture();
+    let with = |line: &str| f.load(&f.toml("https://s3.example.com", line));
+    assert_eq!(with("").unwrap().file_charge, 4_000_000);
+    for mb in [0, 1, 100] {
+        let setup = with(&format!("file_charge_mb = {mb}")).unwrap();
+        assert_eq!(setup.file_charge, mb * 1_000_000);
+    }
+    for bad in ["101", "4000000", "-1", "2.5", "\"4\"", "\"none\""] {
+        let err = with(&format!("file_charge_mb = {bad}")).err().expect(bad);
+        assert!(
+            format!("{err:#}").contains("file_charge_mb"),
+            "{bad}: {err:#}"
+        );
+    }
+}
+
 #[test]
 fn a_config_or_secret_others_could_touch_is_refused() {
     let f = fixture();
@@ -168,8 +215,53 @@ fn the_work_dir_sweep_removes_our_leftovers() {
     ] {
         std::fs::write(work.join(name), b"x").unwrap();
     }
+    // Where a download was being checked, made as `verify_stream` makes it; one cut off sooner.
+    let check = tempfile::TempDir::new_in(&work).unwrap().keep();
+    std::fs::write(check.join("sealed"), b"x").unwrap();
+    let _ = tempfile::TempDir::new_in(&work).unwrap().keep();
     f.load(&f.toml("https://s3.example.com", "")).unwrap();
     assert!(std::fs::read_dir(&work).unwrap().next().is_none());
+}
+
+/// Any other directory, or a link to one, is refused, and nothing is removed.
+#[test]
+fn the_work_dir_sweep_removes_no_other_directory() {
+    type Make = fn(&Path, &Path);
+    let cases: [(&str, Make); 6] = [
+        ("no tempfile's name", |w, _| {
+            std::fs::create_dir(w.join(".tmpAbC-12")).unwrap()
+        }),
+        ("deep", |w, _| {
+            std::fs::create_dir_all(w.join(".tmpAbC123/deeper")).unwrap()
+        }),
+        ("a link in it", |w, away| {
+            std::fs::create_dir(w.join(".tmpAbC123")).unwrap();
+            std::os::unix::fs::symlink(away, w.join(".tmpAbC123/sealed")).unwrap();
+        }),
+        ("a link", |w, away| {
+            std::os::unix::fs::symlink(away, w.join(".tmpAbC123")).unwrap()
+        }),
+        ("an index's name", |w, _| {
+            std::fs::create_dir(w.join("index-a")).unwrap()
+        }),
+        ("another name", |w, _| {
+            std::fs::create_dir(w.join("data")).unwrap()
+        }),
+    ];
+    for (what, make) in cases {
+        let f = fixture();
+        let (work, away) = (f.dir.path().join("work"), f.dir.path().join("away"));
+        for d in [&work, &away] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::write(d.join(".tmpKept"), b"x").unwrap();
+        }
+        make(&work, &away);
+        let e = f.load(&f.toml("https://s3.example.com", ""));
+        assert!(e.is_err(), "{what}");
+        assert!(work.join(".tmpKept").exists(), "{what}");
+        assert!(away.join(".tmpKept").exists(), "{what}");
+        assert_eq!(std::fs::read_dir(&work).unwrap().count(), 2, "{what}");
+    }
 }
 
 /// Writes `name` as a second key pair, 0600, and returns the `[hourly]` section using it.

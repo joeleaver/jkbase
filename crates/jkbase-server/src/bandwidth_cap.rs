@@ -11,18 +11,26 @@ use crate::vm_identity::{VmRole, vm_id};
 use futures_util::StreamExt;
 use jkbase_control::store::Store;
 use jkbase_proxy::db_relay::DbRelayRegistry;
+use jkbase_proxy::mail_ports::sessions::MailSessions;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
 /// How many projects are put to sleep at a time: each writes its VMs' memory to disk.
 const ASLEEP_AT_ONCE: usize = 4;
 
+/// The connections a blocked project's clients hold, which end with its VMs' sleep.
+#[derive(Clone, Copy)]
+pub(crate) struct Clients<'a> {
+    pub(crate) db_relays: Option<&'a Arc<DbRelayRegistry>>,
+    pub(crate) mail: &'a MailSessions,
+}
+
 /// Set or clear the block of every project, and put to sleep whatever a blocked one still runs.
 pub(crate) async fn enforce_bandwidth_caps(
     platform: &Arc<Mutex<PlatformState>>,
     routing: &jkbase_proxy::RoutingTable,
     shipper: &Arc<LogShipper>,
-    db_relays: Option<&Arc<DbRelayRegistry>>,
+    clients: Clients<'_>,
     store: &Store,
     projects: &[String],
     now: u64,
@@ -42,7 +50,7 @@ pub(crate) async fn enforce_bandwidth_caps(
     // Every block is written by now, and a few sleep at a time: a slow one holds up nobody's block.
     futures_util::stream::iter(over)
         .for_each_concurrent(ASLEEP_AT_ONCE, |id| {
-            put_to_sleep(id, platform, routing, shipper, db_relays)
+            put_to_sleep(id, platform, routing, shipper, clients)
         })
         .await;
 }
@@ -52,8 +60,8 @@ pub(crate) async fn enforce_bandwidth_caps(
 ///
 /// The app goes first ([`VmRole::ALL`]'s order), while what it writes to still runs: whatever it
 /// was told is written, is. (Only one that was falling asleep already, idle, may still be at it when
-/// the database goes.) Then the database connections are ended, so that their clients see them
-/// close, rather than hang on a VM that no longer answers.
+/// the database goes.) Then the database connections are ended, and the mail VM's client sessions, so
+/// that their clients see them close, rather than hang on a VM that no longer answers.
 ///
 /// A project being deployed is left for a later tick: its new VM is `Running` before it answers, so
 /// a hibernate would take it for a wedged one, and fail the deploy or cross its route registration.
@@ -62,7 +70,7 @@ async fn put_to_sleep(
     platform: &Arc<Mutex<PlatformState>>,
     routing: &jkbase_proxy::RoutingTable,
     shipper: &Arc<LogShipper>,
-    db_relays: Option<&Arc<DbRelayRegistry>>,
+    clients: Clients<'_>,
 ) {
     for role in VmRole::ALL {
         let id = vm_id(project, *role);
@@ -83,11 +91,14 @@ async fn put_to_sleep(
                 tracing::error!(vm = %id, error = %e, "failed to hibernate over-quota VM");
             }
         }
-        match (role, db_relays) {
+        match (role, clients.db_relays) {
             (VmRole::App, Some(relays)) => {
                 relays.cancel_project(project);
             }
             (VmRole::App, None) | (VmRole::Db, _) => {}
+            (VmRole::Mail, _) => {
+                clients.mail.cut_vm(&id);
+            }
         }
     }
 }
@@ -114,6 +125,7 @@ mod tests {
         routing: jkbase_proxy::RoutingTable,
         shipper: Arc<LogShipper>,
         relays: Arc<DbRelayRegistry>,
+        mail: Arc<MailSessions>,
         store: Store,
         projects: Vec<String>,
     }
@@ -146,6 +158,7 @@ mod tests {
                 routing: Default::default(),
                 shipper: LogShipper::new(LogStore::new(logs.clone()), logs.join(".cursors.json")),
                 relays: DbRelayRegistry::new(),
+                mail: MailSessions::new(),
                 projects: projects.iter().map(|p| p.to_string()).collect(),
                 store,
                 dir,
@@ -197,7 +210,10 @@ mod tests {
                 &self.platform,
                 &self.routing,
                 &self.shipper,
-                Some(&self.relays),
+                Clients {
+                    db_relays: Some(&self.relays),
+                    mail: &self.mail,
+                },
                 &self.store,
                 &self.projects,
                 now,
@@ -310,6 +326,23 @@ mod tests {
         let soon = std::time::Duration::from_secs(10);
         assert_eq!(before_db.recv_timeout(soon), Ok((true, true)));
         assert!(!other.is_cancelled());
+    }
+
+    /// A mail program's connection ends with its mail VM's sleep; another project's stays.
+    #[tokio::test]
+    async fn an_open_mail_session_is_ended() {
+        let h = Host::new(&["bwmail", "bwother"]);
+        let from: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let open = |vm| h.mail.open(vm, from.into(), 9, 9).unwrap();
+        let (session, other) = (open("bwmail.mail"), open("bwother.mail"));
+        h.run("bwmail.mail").await;
+        h.moved("bwmail.mail", 50);
+        h.cap("bwmail", 99);
+
+        h.tick(*NOW).await;
+        assert!(!h.runs("bwmail.mail").await);
+        assert!(session.cut.is_cancelled());
+        assert!(!other.cut.is_cancelled());
     }
 
     /// One that came up as the block began, or was deployed since, is put to sleep on a later tick.

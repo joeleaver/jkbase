@@ -44,6 +44,7 @@ pub use jkbase_sigv4 as sigv4;
 /// server uses it; gated so the CLI still builds for Windows.
 #[cfg(unix)]
 pub mod storage;
+pub mod vm_paths;
 pub mod vm_role;
 
 /// In-VM agent ⇄ host control-plane protocol version, echoed by the agent on

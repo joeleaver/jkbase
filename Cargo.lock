@@ -2955,6 +2955,7 @@ name = "jkbase-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
  "bytes",
  "flate2",
@@ -2965,6 +2966,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jkbase-common",
+ "jkbase-mail-admin",
+ "jkbase-proxy",
  "jkbase-routing",
  "jkbase-wsproxy",
  "libc",
@@ -2976,6 +2979,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls 0.26.4",
+ "tokio-util",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -2994,6 +2998,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "futures-util",
  "jkbase-common",
+ "jkbase-pace",
  "jkbase-s3",
  "jkbase-seal",
  "rand_core 0.6.4",
@@ -3072,6 +3077,7 @@ dependencies = [
  "jkbase-backup",
  "jkbase-common",
  "jkbase-control",
+ "jkbase-pace",
  "jkbase-routing",
  "jkbase-seal",
  "libc",
@@ -3182,6 +3188,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "jkbase-mail-admin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jkbase-common",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "jkbase-objectstore"
 version = "0.1.0"
 dependencies = [
@@ -3193,6 +3214,8 @@ dependencies = [
  "hmac 0.12.1",
  "http-body-util",
  "jkbase-common",
+ "jkbase-objectstore",
+ "jkbase-pace",
  "md-5",
  "redb",
  "reqwest",
@@ -3240,6 +3263,16 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "jkbase-pace"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "redb",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -3292,6 +3325,7 @@ dependencies = [
  "bytes",
  "chrono",
  "futures-util",
+ "jkbase-pace",
  "jkbase-sigv4",
  "md-5",
  "quick-xml",
@@ -3345,8 +3379,10 @@ dependencies = [
  "jkbase-common",
  "jkbase-control",
  "jkbase-mail",
+ "jkbase-mail-admin",
  "jkbase-objectstore",
  "jkbase-orch",
+ "jkbase-pace",
  "jkbase-proxy",
  "jkbase-routing",
  "jkbase-s3",
@@ -3398,6 +3434,7 @@ dependencies = [
  "libc",
  "object_store",
  "redb",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",

@@ -1,0 +1,153 @@
+# Mail VMs: running them
+
+For the operator. The design is [managed-mailboxes-design.md](managed-mailboxes-design.md) §3, the mail layer
+[mail-layer.md](mail-layer.md), the ports clients use [mailbox-client-ports.md](mailbox-client-ports.md).
+
+**No build runs one yet.** The switch is the name `mailboxes` in `SERVER_CAPABILITIES`
+(`jkbase-common/src/needs.rs`); the PR that makes mailboxes work adds it.
+
+## What must be there before the first one
+
+| What | How |
+|---|---|
+| The jailer of the same Firecracker release, beside its binary | `<fc-dir>/release-v1.15.1-x86_64/jailer-v1.15.1-x86_64`, by `tools/fetch-firecracker.sh`; builds use it too |
+| cgroup v2 with `cpu`, `memory` and `pids` handed down from the root | `cat /sys/fs/cgroup/cgroup.subtree_control`. The jailer makes `/sys/fs/cgroup/jkbase-mail` itself |
+| uids and gids 200002 to 200254 used by nobody | Slot address `172.16.0.N` runs as 200000 + N. Look in `/etc/passwd`, `/etc/subuid`, `/etc/subgid` |
+| `iptables` with the `mangle` table and conntrack, `ebtables` with `nat`, `ebtables-save` | The fence is made with them, and no VM starts without it |
+| Kernel, rootfs and layers that every user can read and only root can write, on the filesystem of `<data-dir>` | They are hard-linked into the jail. A start names the file that isn't |
+| The mail layer in the store | `tools/ship-stalwart-layer.sh <host>`; `runtimes.stalwart` in `<data-dir>/baselayers/platform.json` |
+| `JKBASE_MAIL_SOURCE_URL` | Where users get the source of the mail server that runs (design §8.4). Plain `https`. Without it no VM starts |
+| `JKBASE_MAIL_VM_BUDGET_MIB` | Memory for all of them together, 640 for each. 0, the default, lets no project have mailboxes |
+
+## Where things are
+
+Under `<data-dir>/mail/`, where no version from before mailboxes looks:
+
+| Path | What |
+|---|---|
+| `data-disks/<project>.mail.img` | The mail. Never mounted or read by the host |
+| `data-disks/<project>.mail.mbx` | Whose it is: the `mbx_id`. A disk without one, or with another's, is neither booted nor deleted |
+| `content-images/<project>.mail.ext4` | The VM's facts, the management secret among them, and its layers. root only |
+| `snapshots/<project>.mail/` | Its memory while it sleeps |
+| `run/<project>.mail/` | `console.log`, and what the next server needs to take the VM over |
+| `jail/<firecracker>/<project>/` | Its chroot, only while it runs |
+
+Its cgroup is `/sys/fs/cgroup/jkbase-mail/<project>`: 640 MiB without swap, one CPU, 32 processes.
+
+`/run/jkbase-mail-slots/<N>` marks slot N (address `172.16.0.N`) as one that a mail VM had, until its fence is proven
+gone. While a mark is there and the host's rules can't be listed, no other VM starts in that slot.
+
+## The fence
+
+Every 30 seconds the rules of each running mail VM are read back: `JKMAILFW` and `JKMAILFWD` in `iptables`' `mangle`,
+`JKMAIL_L2` in `ebtables`' `nat`. By them its TAP passes only its own MAC and address, by ARP or by TCP to the host, and
+nothing that didn't come by the bridge. What is missing is put back, and a rule in these chains that jkbase didn't make
+is removed: add none. If that fails the VM's TAP is taken down until it succeeds. The TAP also goes when a mail VM can't be
+proven dead, or when the jails can't be listed at a server's start.
+
+## States
+
+`GET /admin/mail/planes` shows each project's, with the reason of a failure; `GET /admin/mail/budget` the memory.
+
+| State | Its VM |
+|---|---|
+| `starting` | Being made, or started cold for a larger disk, for other facts or because it died. Clients hear "try again later" |
+| `on` | Runs, or sleeps and is woken by a client |
+| `failed` | Stopped. Tried again after 30 s, then twice as long each time, up to an hour; at once after a server restart. Keeps disk and memory |
+| `off`, `revoked` | Stopped. The memory is given back once it is proven dead; the disk stays. Tried until it is: after 15 s, then twice as long each time, up to 4 minutes |
+| deleted | VM, disk and all files go. Until they have, the project's next mailboxes wait. Tried as often |
+
+One that runs is asked every 5 seconds whether it is well. If its Firecracker is gone, or it hasn't answered 12 times in a
+row, it is started again from cold: the first time at once, then after 30 s, and twice as long each time it dies again. Ten
+minutes of good health after the pause make it a first time again.
+
+One whose TAP is down, because its fence couldn't be proven, can't answer and is left running: a new one would need the
+same fence. It goes on as soon as the fence is whole.
+
+A stop kills the VM and waits up to 30 seconds for the proof that it is dead. Other projects' wakes and deploys go on
+meanwhile; this VM neither starts nor wakes until the proof is there.
+
+As long as a mail VM runs, the server has its disk's loop device open too, so that nothing the VM does can free the
+device's number for another disk. Once the VM is dead the server writes the disk out and closes it, before anything is let
+go. That may take as long as the storage does, and is waited for as the proof is: 30 seconds, then asked again.
+
+A project over its monthly bandwidth cap has its mail VM put to sleep with the rest and its client sessions cut. No
+client wakes it until the month turns or the cap is raised. One that is `starting` stays so till then.
+
+An existing VM keeps its layer. A new one in the store is for new VMs only.
+
+## Its accounts
+
+The mailboxes in the control store are the truth. A loop of its own (`mail_vm/reconcile.rs`, with the calls in
+`jkbase-mail-admin`) brings the accounts of each VM that is `on` and runs into line: within seconds of a change or a start,
+and every 5 minutes for whatever changed inside. Until then the API says `pending`. It wakes a VM only for a
+way in that was taken away (below); any other that sleeps is looked at when it runs again. If a run doesn't get everything done, the next is after 30 s, then twice as long each time, up
+to 10 minutes, and at once after another change.
+
+**Who loses a way in** (an app password revoked, a mailbox suspended or deleted) is out at once, whatever the VM does: the change
+shuts the project's client ports in the same write, and they say "try again later" to everybody until the VM is known to have it.
+The order is always the store, the VM, the sessions cut, the ports open. Usually that is a few seconds. It is as long as the VM
+can't be told, so a project whose mail programs all fail while its plane is `on` has a VM that hangs or doesn't start: see the
+log. While the ports are shut, a VM that runs is told again 30 s after each run that failed, without longer pauses, so one that hung
+and is well again opens within about a minute. A VM that sleeps is woken for it, at first at once, then after 30 s, and twice as long each time, up to 10 minutes. After a
+start from cold the same holds for everything that was ever taken away, since the VM's disk may have lost the last of it.
+
+**A setup link** is shown to the project's owner while it is open, with its two times and never its secret, and can be
+cancelled. If somebody uses it at that moment, one of the two wins; if they did and got no password after all, it stays
+cancelled.
+
+**An app password** is made by the VM, listed in the store, and only then shown, once. The host has its tag, name and state, never
+the password or a hash of it. If anything fails in between, whoever asked gets nothing, and the VM's is destroyed at once or by the
+next run: a VM keeps none that the store doesn't list. The store says `lost` of one that the VM no longer has: make a new one.
+
+**An account is destroyed only while it carries, itself, the very deletion of its own mailbox that the host says is over.** Each
+deletion has a number (its time, always higher than the last). The VM's account keeps the highest it heard of in its description
+(`jkbase mb-… deleted <n>`), and an undelete makes that `undeleted <n>`, never nothing: so a control store put back from an older
+copy can't delete again what came back since. The host asks the account right before it destroys it. The rule and its reasons:
+`jkbase-mail-admin/src/mark.rs`. What it can't cover: an undelete that the lost store had and the VM never heard of.
+
+The log names a trouble of a run once, not at each run, after `mail accounts:`
+
+| It says | Then |
+|---|---|
+| `had an account, and it was gone: made again, empty` | The VM lost a mailbox it had confirmed, mail and all. Look at the disk and the last crash |
+| `accounts of no known mailbox` | The VM has accounts that the store doesn't know, as after a restore of the control store. Their sign-in is taken away and **their mail stays**, for you to judge. One that was purged goes only if it carries that deletion: not from a VM disk older than it |
+| `deleted, but its account knows better` | The account knows that this deletion was undone, or of a later one: the store is older than the VM, as after a restore of the control store. Or its description was changed. Its sign-in is taken away, and its mail stays even when its time is up. Undelete the mailbox before that, and delete it again if it should go. After that it can't be undeleted, and its address stays taken: there is no command for it yet |
+| `its account doesn't carry this deletion` | Its time is up, but the VM didn't take the mark, so nothing was destroyed. It is tried again |
+| `isn't as it should be` | The VM refuses this one mailbox; the others work |
+| `no app password made` | The VM didn't wake within 60 s or didn't answer, or a run held its accounts for over 20 s. Nothing was made that works |
+| `mail VM not woken; its client ports stay shut` | Someone lost a way in and the VM can't be told. The reason is beside it |
+| `mail server call …` | No answer, or none that makes sense: the VM is slow, hangs or is on its way down. Whether it starts again is decided above, not here |
+
+## Mail on its way in
+
+Not connected yet: no mailbox address is accepted. `jkbase-mail-admin/src/lmtp.rs` is how the server will hand one letter to one
+mailbox. Only a `250` to the whole letter counts as stored; every other end says at which step it came, as that decides who has to
+wait (design §5.4). The program says `250` for a full mailbox too and keeps the letter in its queue, so the host has to know the room itself.
+
+## When one fails
+
+1. The reason in `/admin/mail/planes`, then the log: `journalctl -u jkbase | grep -i 'mail'`.
+2. `run/<project>.mail/console.log`: the guest's own words.
+
+| It says | Then |
+|---|---|
+| `no mail layer in the layer store` | Ship one |
+| `not enough room on the host` | A new disk needs its full size, beside what every other disk was promised and 10 GiB. One that can't grow goes on at its size |
+| `the mail disk of … is of …`, `files of another mail VM` | The disk is another plane's, as after a restore of the control store. **Don't delete it before you know whose mail it is.** With the right store it works again by itself |
+| `the mail disk of … is missing` | The plane was on once and its disk is gone. It is not replaced by an empty one, whatever its state is now. One that sleeps fails at once; one that runs is left running, as the deleted file it has open is the last of that mail: save it before you stop it |
+| `died or doesn't answer` | See `console.log`. If it comes back, the guest or its Firecracker keeps crashing |
+| `a deleted mail plane can't be read; none starts` | A damaged record may be of any project's VM. Ends go on, no mail VM starts or wakes |
+| `can't be proven dead` | A process in its cgroup survives SIGKILL, usually in disk I/O. Slot and disk stay taken, its TAP is taken down. It is tried again by itself. Look at `cgroup.procs` and its `stack` |
+| `is dead, but its disk isn't written out` | The host's storage is slow or hangs: see `dmesg`. Slot and disk stay taken, and it is tried again by itself. With an I/O error in it, or no space left: the last writes are lost, and the VM starts from cold, never from its memory |
+| `fence was incomplete; put back` | Somebody changed the host's rules. Find out who |
+| `a mail VM's file no mailboxes are known for` | At a start: left alone for you to judge |
+
+**Never** remove a disk or its `.mbx` file by hand while its project has mailboxes.
+
+## Test on a machine of its own
+
+`crates/jkbase-server/src/mail_vm/onbox.rs`: the whole life of a mail VM. Its header has the commands. It
+refuses a machine with a jkbase on it. `mail_vm/onbox/access.rs` beside it: app passwords revoked while the VM runs, while
+it sleeps, and right before it is killed. `crates/jkbase-server/src/tap/mail_fence_onbox.rs`: the fence alone. Run both through
+`tools/onbox-ns.sh`, which gives them a network and mounts of their own, so that the machine's rules stay as they are.

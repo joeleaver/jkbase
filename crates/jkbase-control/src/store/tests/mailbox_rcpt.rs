@@ -1,27 +1,22 @@
-//! Who gets a message: every answer, and that the live gate gives none of them yet.
+//! Who gets a message: every answer, and that the app's gate gives none of them.
 
-use super::mailboxes::{NOW, mbx, spoil, two};
+use super::mailbox_held::{one, to};
+use super::mailboxes::{FREE, NOW, ROOM, mbx, spoil, two};
 use super::*;
 use crate::store::test_support::by;
-use jkbase_common::mail_inbound::RcptReject;
+use jkbase_common::mail_inbound::{InboundReserveResponse, RcptReject};
 
-/// [`two`], with a mailbox the VM of `a` has confirmed.
-fn one() -> (tempfile::TempDir, Store, Mailbox) {
-    let (d, s) = two();
-    let jo = s.add_mailbox("a", by("t1"), "jo@a.example", None, NOW);
-    let jo = jo.unwrap().unwrap();
-    assert_eq!(
-        ask(&s, "jo@a.example"),
-        MailboxRcpt::TryLater,
-        "not confirmed"
-    );
-    s.mailbox_applied(&mbx(&s, "a"), &jo.id, jo.revision, "7")
-        .unwrap();
-    (d, s, jo)
+/// Until its VM has confirmed it.
+#[test]
+fn a_new_mailbox_waits() {
+    let (_d, s) = two();
+    let jo = s.add_mailbox("a", by("t1"), "jo@a.example", None, FREE, NOW);
+    jo.unwrap().unwrap();
+    assert_eq!(ask(&s, "jo@a.example"), MailboxRcpt::TryLater);
 }
 
 fn ask(s: &Store, to: &str) -> MailboxRcpt {
-    s.mailbox_rcpt(to, &|_, _| 0).unwrap()
+    s.mailbox_rcpt(to).unwrap()
 }
 
 fn plane(s: &Store, change: impl FnOnce(&mut MailboxPlane)) {
@@ -93,6 +88,9 @@ fn a_domain_that_is_lost_or_a_project_not_approved() {
     s.revoke_mail("a", "", NOW).unwrap();
     assert_eq!(ask(&s, "jo@a.example"), UNKNOWN_DOMAIN);
     s.approve_mail("a", "", NOW).unwrap();
+    // Approved again isn't running again: that is for the project to ask.
+    assert_eq!(ask(&s, "jo@a.example"), MailboxRcpt::TryLater);
+    s.enable_mailboxes("a", "t1", ROOM, NOW).unwrap();
     assert!(matches!(ask(&s, "jo@a.example"), MailboxRcpt::Take { .. }));
     s.remove_domain("a.example").unwrap();
     assert_eq!(ask(&s, "jo@a.example"), UNKNOWN_DOMAIN);
@@ -105,22 +103,28 @@ fn room() {
         m.used_bytes = 100;
         m.queued_bytes = 20;
     });
-    let id = mbx(&s, "a");
-    let with = |waiting: u64| {
-        let undelivered = |x: &str, m: &str| {
-            assert_eq!((x, m), (id.as_str(), jo.id.as_str()));
-            waiting
-        };
-        s.mailbox_rcpt("jo@a.example", &undelivered).unwrap()
-    };
     let left = jo.quota_bytes - 120;
-    for waiting in [0, 7, left - 1] {
-        let r = with(waiting);
-        let ok = matches!(&r, MailboxRcpt::Take { room, .. } if *room == left - waiting);
-        assert!(ok, "{r:?}");
+    let free = || match ask(&s, "jo@a.example") {
+        MailboxRcpt::Take { room, .. } => room,
+        MailboxRcpt::Full => 0,
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(free(), left);
+    // What is accepted and not delivered counts from its reservation on.
+    let to = to(&s, &jo, &["jo@a.example"]);
+    for (id, size, then) in [("in_01", 7, left - 7), ("in_02", 100, left - 107)] {
+        let r = s.reserve_mailbox_inbound(id, &to, Some(size), NOW).unwrap();
+        assert_eq!(r, Some(InboundReserveResponse::Reserved));
+        assert_eq!(free(), then);
     }
-    for waiting in [left, left + 1, u64::MAX] {
-        assert_eq!(with(waiting), MailboxRcpt::Full);
+    for (used, room) in [
+        (left - 107, 100),
+        (left - 8, 1),
+        (left - 7, 0),
+        (u64::MAX, 0),
+    ] {
+        row(&s, |m| m.used_bytes = used);
+        assert_eq!(free(), room, "{used}");
     }
 }
 
@@ -175,8 +179,8 @@ fn what_cannot_be_read_waits() {
     assert!(matches!(ask(&s, "jo@a.example"), MailboxRcpt::Take { .. }));
 }
 
-/// Until deliveries work the gate that answers the edge doesn't ask: a `250` for a mailbox would
-/// lose the mail. It goes by the app's own rule, a mailbox or not.
+/// The app's gate, which alone answers while mailboxes are off, goes by the app's own rule, a mailbox
+/// or not.
 #[test]
 fn the_live_gate_is_unchanged() {
     use super::mail_inbound::{all, inbound};

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use jkbase_common::mail_inbound::{
-    InboundReserveRequest, InboundReserveResponse, MxTlsResponse, RcptResponse,
+    InboundReserveRequest, InboundReserveResponse, MailboxTarget, MxTlsResponse, RcptResponse,
 };
 
 use super::super::schedule::FAULT_REST;
@@ -53,7 +53,7 @@ impl InboundPolicy for Script {
     ) -> Result<InboundReserveResponse, PolicyError> {
         unreachable!()
     }
-    async fn release(&self, _: &str) -> Result<(), PolicyError> {
+    async fn release(&self, _: &str, _: &[MailboxTarget]) -> Result<(), PolicyError> {
         unreachable!()
     }
     async fn accepted(&self, _: &AcceptedReport) -> Result<(), PolicyError> {

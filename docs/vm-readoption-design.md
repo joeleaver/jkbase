@@ -107,7 +107,7 @@ For a verified survivor:
    own `lease.acquire` hits `LeaseHeld` against the lease this very process just took (flock conflicts
    across fds within one process — there's a repo test for it) and the project bricks.
 4. Only after the lease is held + `adopt_writer` succeeded: insert `vms` (adopted), `vm_states=Running`,
-   `vm_rootfs_hashes`, `disk_tokens`; `register_active_routes`. Make the commit-time `set_writer_pid`
+   `vm_rootfs_hashes`, `disk_tokens`; `register_routes`. Make the commit-time `set_writer_pid`
    on the *normal* boot paths **fatal** (drop the `let _ =` at main.rs:2534/3199) so the holder is
    always FC-accurate before any handoff is written.
 

@@ -120,6 +120,25 @@ impl SentSegment {
     }
 }
 
+/// One upload of a group's, about to begin ([`ObjectStore::begin_group_send`](super::ObjectStore)).
+#[derive(Clone, Debug)]
+pub struct GroupUpload {
+    pub job: BackupJob,
+    /// The segment of `job` it holds.
+    pub segment: String,
+    pub file_id: String,
+    pub sealed_size: u64,
+}
+
+/// One upload of a group's at the provider: `job`'s last segment to go, read with MD5 `md5`.
+#[derive(Clone, Debug)]
+pub struct GroupSent {
+    pub job: BackupJob,
+    pub segment: String,
+    pub sent: SentSegment,
+    pub md5: [u8; 16],
+}
+
 /// An upload begun and not finished: after a restart the server asks the provider whether
 /// `file_id` arrived, then finishes or abandons it.
 #[derive(Clone, Debug, PartialEq, Eq)]

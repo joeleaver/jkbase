@@ -30,7 +30,9 @@ pub mod localfs_blob;
 pub mod localloop_disk;
 mod loop_dev;
 mod loops;
+mod new_image;
 pub mod redb_control;
+mod writer;
 pub use flock_lease::FlockLease;
 pub use localfs_blob::LocalFsBlobStore;
 pub use localloop_disk::LocalLoop;
@@ -362,6 +364,17 @@ pub trait DataDiskProvider: Backend {
         Err(SubstrateError::Backend(
             "adopt_writer (VM re-adoption) is not supported by this backend".to_string(),
         ))
+    }
+    /// Close what this host itself holds open of `id`'s device, its writer being **proven dead**. That
+    /// writes the disk's pages, which takes as long as the storage does: never under a lock others
+    /// need. Afterwards [`detach`](DataDiskProvider::detach) and
+    /// [`destroy`](DataDiskProvider::destroy) have nothing left to write. [`SubstrateError::DiskInUse`]
+    /// if it takes too long: it goes on by itself, so let go of nothing and ask again. Any other error,
+    /// said once: it is closed, but the image lacks some of what was written, so nothing may go on
+    /// from the writer's memory. Default: nothing is held.
+    async fn close_pin(&self, id: &str) -> Result<()> {
+        let _ = id;
+        Ok(())
     }
     /// Detach `id` from this host (release the exclusive hold).
     async fn detach(&self, id: &str) -> Result<()>;

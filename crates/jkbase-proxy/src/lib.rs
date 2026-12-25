@@ -5,6 +5,7 @@ pub mod edge;
 pub mod l4_egress;
 pub mod l4_ingress;
 pub mod l4_plane;
+pub mod mail_dav;
 pub mod mail_ports;
 pub mod tls;
 
@@ -182,6 +183,9 @@ pub struct ProxyConfig {
     pub db_max_per_project: usize,
     /// The static edge (static-edge design, Part A). `None`: every request takes the VM path.
     pub static_edge: Option<edge::StaticEdge>,
+    /// Calendars and contacts of the managed mailboxes, at `<mbx_id>.mail.{domain}`. `None`: these
+    /// are names nobody has.
+    pub mail_dav: Option<mail_dav::MailDavConfig>,
 }
 
 struct SharedState {
@@ -201,6 +205,19 @@ struct SharedState {
     /// The managed-DB reach-plane edge, or `None` when the ingress is not configured.
     db_ingress: Option<Arc<db_ingress::DbIngress>>,
     static_edge: Option<edge::StaticEdge>,
+    mail_dav: Option<mail_dav::MailDav>,
+}
+
+impl SharedState {
+    /// A visit reached the app of `project_id`: its idle clock starts over. Only for one that did. A
+    /// visit that is refused or whose wake fails used nothing, and if it counted, visitors would keep
+    /// a VM that can't serve them from ever being put to sleep and started afresh.
+    async fn record_activity(&self, project_id: &str) {
+        if let Some(tracker) = &self.activity {
+            let mut t = tracker.write().await;
+            t.insert(project_id.to_string(), Instant::now());
+        }
+    }
 }
 
 /// Serve the data-plane proxy until `shutdown` is cancelled, then GRACEFULLY DRAIN in-flight
@@ -240,6 +257,9 @@ pub async fn serve(
         })),
         _ => None,
     };
+    let mail_dav = config
+        .mail_dav
+        .map(|dav| mail_dav::MailDav::new(dav, &domain, activity.clone()));
     let shared = Arc::new(SharedState {
         routes,
         domain,
@@ -255,6 +275,7 @@ pub async fn serve(
         relay_permits: Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_upgrades)),
         db_ingress,
         static_edge: config.static_edge,
+        mail_dav,
     });
 
     // [R-drain] A raw DB relay never EOFs on its own, so on shutdown force-close every live
@@ -402,6 +423,14 @@ async fn proxy_request(
         };
     }
 
+    // `<mbx_id>.mail.{domain}`: a mailbox plane's calendars and contacts, on the mail VM. Never a
+    // tenant's site, so nothing below sees it.
+    if let Some(dav) = &shared.mail_dav
+        && dav.owns(hostname)
+    {
+        return Ok(dav.answer(hostname, client, req).await);
+    }
+
     // The platform's `/_jkbase/` control namespace is host→VM only: refuse it on EVERY tenant
     // host (project, custom, wildcard, and unknown alike) before resolving, stamping activity
     // or waking anything. 404, not 403, so a prober learns nothing. See `control_path`.
@@ -429,16 +458,16 @@ async fn proxy_request(
     let project_id = target.project_id;
     let site = target.site.as_deref();
 
-    // Record activity per project (the VM), not per host.
-    if let Some(ref tracker) = shared.activity {
-        let mut t = tracker.write().await;
-        t.insert(project_id.clone(), Instant::now());
-    }
-
-    // Fast path: VM running. Routes are keyed by host-key too.
+    // Fast path: VM running. Routes are keyed by host-key too. Activity is recorded per project (the
+    // VM), not per host, and before the table is unlocked: a hibernation has to lock it to take the
+    // route away, so whoever finds a route has stamped it before the VM goes to sleep.
     let backend_ip = {
         let table = shared.routes.read().await;
-        table.get(&host_key).cloned()
+        let ip = table.get(&host_key).cloned();
+        if ip.is_some() {
+            shared.record_activity(&project_id).await;
+        }
+        ip
     };
 
     if let Some(ip) = backend_ip {
@@ -452,13 +481,16 @@ async fn proxy_request(
 
     info!(project = %project_id, host = %host_key, "waking hibernated project");
     match (cb)(project_id.clone()).await {
-        Ok(ip) => match forward_request(&shared, &ip, &project_id, site, client, req).await {
-            Ok(resp) => Ok(resp),
-            Err(e) => {
-                error!(project = %project_id, error = %e, "backend failed after wake");
-                Ok(bad_gateway())
+        Ok(ip) => {
+            shared.record_activity(&project_id).await;
+            match forward_request(&shared, &ip, &project_id, site, client, req).await {
+                Ok(resp) => Ok(resp),
+                Err(e) => {
+                    error!(project = %project_id, error = %e, "backend failed after wake");
+                    Ok(bad_gateway())
+                }
             }
-        },
+        }
         Err(WakeError::OverQuota(reason)) => {
             info!(project = %project_id, %reason, "refusing wake: over quota");
             Ok(payment_required(&reason))

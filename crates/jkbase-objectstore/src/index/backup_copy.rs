@@ -22,6 +22,7 @@
 use super::backup::{COPY_SEQ, SegmentSentRow};
 use super::*;
 use crate::store::{SentSegment, ViewPart};
+use jkbase_pace::{ReadLimit, scratch};
 
 /// `meta` key: the [`COPY_SEQ`] of the last copy that reached the provider. Never copied: a
 /// restored root's first copy always goes.
@@ -129,15 +130,16 @@ const BY_FILE: TableDefinition<&str, &[u8]> = TableDefinition::new("parts_by_fil
 /// A copy's parts in file-id order ([`BackupCopyReader::order_by_file`]), in a scratch file
 /// the caller removes.
 pub struct PartsByFile {
-    db: Database,
+    db: DropAtNormal<Database>,
 }
 
 impl PartsByFile {
     /// Open the scratch file at `path` again; never creates one. A copy that waits for its next
     /// turn keeps only the file, not an open database and its cache.
     pub fn open(path: &Path) -> Result<Self> {
+        let db = db_builder().create_with_backend(ScratchDb::open(path)?)?;
         Ok(Self {
-            db: db_builder().open(path)?,
+            db: DropAtNormal::new(db),
         })
     }
 
@@ -181,20 +183,28 @@ impl PartsByFile {
 ///
 /// A hand restore reads a copy it fetched the same way (once [`super::check_backup_copy`] passed
 /// it), and a closed root's index: every sent file it knows of, named by its versions or not.
+/// So what opening and closing write is synced, unless it was opened as [scratch](Self::open_scratch).
 pub struct BackupCopyReader {
-    db: Database,
+    db: DropAtNormal<Database>,
 }
 
 impl BackupCopyReader {
     /// Open the copy at `path`; never creates one.
     pub fn open(path: &Path) -> Result<Self> {
-        Ok(Self {
-            db: once_closed(|| db_builder().open(path))?,
-        })
+        let _normal = Normal::enter();
+        Ok(Self::of(once_closed(|| db_builder().open(path))?))
+    }
+
+    /// [`open`](Self::open) for the copy's maker, whose file a crash throws away: nothing is synced.
+    pub fn open_scratch(path: &Path) -> Result<Self> {
+        let db = db_builder().create_with_backend(ScratchDb::open(path)?)?;
+        Ok(Self::of(db))
     }
 
     pub(super) fn of(db: Database) -> Self {
-        Self { db }
+        Self {
+            db: DropAtNormal::new(db),
+        }
     }
 
     /// The swap sequence the index holds ([`Index::index_seq`]). Unlike opening the store,
@@ -207,13 +217,16 @@ impl BackupCopyReader {
 
     /// Write the copy's parts into a new scratch file at `dst`, by file id, leaving out those
     /// whose list is in `skip`; and count, per list any part points at, the parts that do. One
-    /// pass, one transaction. A file id named twice is refused: a copy names each file once.
+    /// pass, one transaction, reading no faster than `limit`: both files are the caller's own, so
+    /// nobody waits for that transaction. A file id named twice is refused: a copy names each file
+    /// once.
     pub fn order_by_file(
         &self,
         dst: &Path,
         skip: &std::collections::HashSet<String>,
+        limit: &ReadLimit,
     ) -> Result<(PartsByFile, std::collections::HashMap<String, u64>)> {
-        let db = db_builder().create(dst)?;
+        let db = new_scratch(scratch::create(dst)?)?;
         let mut live = std::collections::HashMap::new();
         let w = db.begin_write()?;
         {
@@ -223,7 +236,10 @@ impl BackupCopyReader {
                 let page = self.parts(after.as_deref(), 4096)?;
                 let Some(last) = page.last() else { break };
                 after = Some(last.segment.clone());
+                let mut read = 0;
                 for p in page {
+                    let row = json(&p);
+                    read += row.len() as u64;
                     if let Some(l) = &p.sent.list {
                         *live.entry(l.clone()).or_insert(0u64) += 1;
                         if skip.contains(l) {
@@ -231,15 +247,17 @@ impl BackupCopyReader {
                         }
                     }
                     let id = p.sent.file_id.clone();
-                    if by_file.insert(id.as_str(), json(&p).as_slice())?.is_some() {
+                    if by_file.insert(id.as_str(), row.as_slice())?.is_some() {
                         return Err(ObjectError::CorruptMeta(format!(
                             "copy names file {id} twice"
                         )));
                     }
                 }
+                limit.take_blocking(read)?;
             }
         }
         w.commit()?;
+        let db = DropAtNormal::new(db);
         Ok((PartsByFile { db }, live))
     }
 

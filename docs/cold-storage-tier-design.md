@@ -260,6 +260,7 @@ separate program that runs once a day. Only it can extend locks and delete, and 
 key file, and the server never loads that key. So an ordinary bug in the server can't delete backups. **A break-in can**, once the locks
 run out: jkbase-server itself runs as root, so anyone running code in it can read every file on the machine, the keeper's key included. The locks are then the only protection: about 30 days to notice. The keeper
 uses nothing else on the machine, so it can move to another one later by moving its key and notes. Running it: [keeper.md](keeper.md).
+Stopping a first round that harms the platform: [backup-watch.md](backup-watch.md).
 
 1. **Sent.** The bucket locks every new file for 30 days in **Compliance mode**: nobody can shorten that, not even
    the account's own credentials. (Governance mode can be bypassed.) The server isn't allowed to choose lock dates.
@@ -303,7 +304,46 @@ Then `restore-db` brings managed databases' copies back as local backups, which 
 without the objects it held; a slow-tier copy that is gone is only reported, because the backup never held it. With the project's data key each
 part's own key derives from its id, so the part lists are read only for a project that was deleted, whose data key went with it.
 
-**No tenant's copies hold up another's.** One worker makes every copy, so its time and the half-done copies it keeps on disk are shared **by owner first** (the
+<a id="read-limit"></a>**The job reads this server's disk no faster than a set rate:** `read_limit_mb_per_s` in the backup config, 5 MB/s unless it says otherwise (1 to 1000; 0 is refused, and there is no "none").
+Tenants' VMs snapshot to the same disks, and an idle priority alone doesn't keep a steady read out of their way: a hard disk is busy with what it was already given.
+Mq-deadline can leave an idle request waiting for 10 seconds, so what others may have to wait for runs at normal priority, whoever does it (`jkbase_pace::priority`):
+
+- Every commit to the control store or an object index, and opening or closing an index: they hold that store's one writer lock.
+- Reading a live control store or index: a commit that writes a page waits for whoever is reading it. The I/O class only; the CPU priority stays low.
+- Making, writing and removing the job's own scratch files: others' commits can wait for any write or journal entry on the same file system. These files are never synced, as a crash throws them away,
+  and a large one goes to the disk 4 MiB at a time (`jkbase_pace::scratch`).
+
+Reading files nobody writes stays at the lowest: database copies, object files, scratch files. One thing can still wait for that: a customer's read of the very part of an object file the job is reading at that moment.
+
+- **One limit for all of it**, in the first round and every later one: databases, object files, indexes, the control store, part lists, every hash and check, and each time a file is read again to upload
+  it or to retry. A read counts whether or not memory answered it. So a file counts about three times (read to seal it, the sealed file hashed, then uploaded): a GB that doesn't compress takes 10 minutes at 5 MB/s.
+- **Small files are sent in groups,** up to 16 files and 8 MB together, oldest first; a larger file, or one in several parts, goes alone. However small a file is, sending it alone takes four commits, two in the
+  project's index and two in the control store, each flushed to disk, and together they write some 26 pages. A group takes the same four between them, and two or three pages more for each further file whose name follows the last one's, more as the index grows, and about two or three times that for scattered or long names. A file that replaces one
+  sent before takes two more, or two more for all of those in a group. In a group every file still has its own name, its own upload and its own check, one after the other; what they share is the booking, the journal's commit before the first upload, and the commit that
+  records them and names each version by what its own key is by then. If they don't fit under the limit together, they go one by one.
+- <a id="file-charge"></a>**Those commits count against the limit too:** 4 MB for a file sent alone, `file_charge_mb` in the backup config (0 to 100; 0 turns it off, for stores on an SSD), and for a group that much for the first file and an
+  eighth of it for each other. A hard disk, or a mirrored pair, does 100 to 150 such writes a second for everyone together, and the bytes of small files would hardly slow the job down. At 4 MB and 5 MB/s at most 1.25 files a
+  second go alone, or 7 in groups: some 30 to 40 writes a second either way, a quarter to a third of what such a disk can do (half or more, if the names are scattered). Raising the read limit raises that too.
+  It is counted once the version or the group is recorded as sent, and waited for before the next: nothing is locked, booked or being uploaded meanwhile, and a project's delete ends the wait. A version that failed
+  counts too, one found deleted or overwritten before anything of it was sent doesn't, if it was to go alone. 10,000 small files take 24 minutes for that, besides their bytes and uploads.
+- **An upload in doubt is asked for, never assumed.** A crash, or a failure whose answer was lost, leaves uploads that may or may not have arrived: up to a group's. The next pass asks the provider for each by its name (it reads no
+  listing). Not there: it may still land, so it is counted as locked until the provider has none of it an hour later either; then it no longer counts, and the file is sent again. There, and byte for byte what the file seals to: it is recorded. There, but anything else: it is counted as locked, and the file is sent again. No clear answer (an error, no reply in time, a
+  download cut short): nothing is recorded, it is counted as locked, and asked for again in the next pass; after a day of that it is given up and the file sent again. A pass asks for at most 64 files, 32 MB and a minute, and no more after three such answers in a row.
+  Only the file in doubt waits: the project's others, and other projects, go on. But after three unclear answers in a row the provider is taken for down, and nothing new of that project is sent: an outage costs a project three failed uploads, and three more each day it lasts. What can be counted twice that way, until its lock would end, is one group or one file sent alone per crash, and the uploads the provider wouldn't tell of for a day.
+- **Writes aren't counted apart** otherwise. What the job writes to its work directory it makes from what it reads, at the same pace, and it is counted twice when read back, though that mostly comes from memory.
+- **Two things run at full speed, and are waited for before or after:** the engine's snapshot of an index, and the control store's. Each holds a read transaction, and while one is open the tenant's (or the
+  server's) writes make that store grow. The index is read ahead under the limit, so its snapshot mostly reads memory; one too large to read ahead is read at full speed. Both write their copy without waiting for the limit, but no more than 4 MiB of it at a time.
+- **Three things go on side by side**, each with an equal share of the limit while they read: databases, object files, and the index copies with the control store. So hourly copies don't wait for a
+  database of 20 GB, which takes 3.3 hours alone and up to 10 beside the others, nor for the first round of files. An hour's index copies stay within the hour while the changed indexes and the
+  control store come to about half a GB.
+- **The smallest database goes first, but none waits for ever.** One that has waited 12 hours, counted from when its project first had a copy waiting, goes before all smaller ones, the longest wait first. A newer copy
+  takes the older one's place in the queue and keeps its wait; one sent ends it. A copy already on its way isn't stopped for another. If there is more to send than the limit allows, every database's copies come late, in turn, and none is left out.
+- **Room in the work directory** is needed for all three at once: the largest database and the largest object (or part of one), each sealed, then up to five index copies with their sorted part lists, and one sealed index.
+  Nothing checks for that room beforehand: a send that runs out of it fails and is tried again later.
+- **An object file being read is kept** until it was, even if deleted meanwhile, so its space is freed later: for a GB, up to 10 minutes.
+- **Not under it:** restores, tenants' own requests, and the check of local database backups, which runs with or without off-host backups and has its own rate, 8 MiB/s.
+
+**No tenant's copies hold up another's.** One worker makes every index copy, one at a time, so its time and the half-done copies it keeps on disk are shared **by owner first** (the
 tenant, or the project itself if it has none), then among that owner's projects:
 
 - Turns go round the owners. A turn is 5 minutes, spent on as many of the owner's projects as fit. A round makes turns for up to 30 minutes, or until there is no work left.
@@ -322,9 +362,10 @@ tenant, or the project itself if it has none), then among that owner's projects:
 
 - Just before the snapshot the live index is read once from start to end, so that the snapshot's walk in key order finds it in memory: on a hard disk those random reads are nearly all
   of a copy's time. Only if the index is at most a quarter of `MemAvailable`, as the snapshot's own copy may take as much again and other tenants' files are cached in the same memory; without
-  a lock, and no longer than the turn lasts. Without it the snapshot is only slower. If the turn ends first and the copy has no place to wait in, it queues for one without a snapshot, which
-  would only be dropped. The job's idle disk priority is little protection from the read: it lets others' queued requests go first, but not before those the disk already has, and
+  a lock, and under [the read limit](#read-limit), which is waited for here even if the index isn't read. If the turn ends first, a copy with a place to wait in reads on to the end; one without queues for a place, without a
+  snapshot, which would only be dropped. This read isn't at idle disk priority (above), and that would be little protection from it: it lets others' queued requests go first, but not before those the disk already has, and
   [made no measurable difference for builds](build-io-priority-design.md).
+- A project's first copy waits until a round of sending files has ended that began after the project was noted, an hour at most: made before, it would name nothing for a day.
 
 <a id="index-copy-times"></a>Measured on a development machine with an NVMe disk, and no network between it and the provider's stand-in:
 
@@ -333,7 +374,8 @@ tenant, or the project itself if it has none), then among that owner's projects:
 | 100,000 | 270 to 540 MB | 8 s | | 1,603, 16 at a time |
 | 1,000,000 | 4.3 GB | 7 to 8 min the first, 4 to 5.5 min a repeat | snapshot 150 to 240 s, sort 24 to 56 s | 16,021, 16 at a time |
 
-**Not measured:** production's hard disks, which are likely slower, and the index's upload over the real network.
+**Not measured:** production's hard disks, which are likely slower, and the index's upload over the real network. **Measured without the read limit**, which at 5 MB/s sets the time of most steps: up to 6 GB
+is counted for each GB of index, so 20 minutes, or an hour beside the other two. The 4.3 GB index then takes 1.5 to 4 hours, its longest step (reading it ahead) 15 to 45 minutes.
 
 The worst delays, with `A` owners that have a copy due or under way (or so many projects that looking through them takes a turn), `G` of them with one that outlasts a turn, `L` the longest single step, and `P` the time from one round to the next:
 
@@ -344,18 +386,19 @@ The worst delays, with `A` owners that have a copy due or under way (or so many 
 | A bigger one, needing `t` of work: the wait to start in a place, once found to be bigger (the row above) | `2 × R + ceil(max(0, G − 4) / 4) × (24 h + P + R)`. An owner's several go one at a time, each waiting anew |
 | ... and then the copy itself | `2 × ceil(t / 5 min) × R`, however many projects its owner has. It must end within 24 h, so `t` up to about `5 min × 24 h / (2 × R)` can finish |
 
-With the measured 4 minutes for `L`, one turn in the worst case is 9 minutes, so three owners fit in a round. A million-object copy needs 8 minutes, the network aside.
-At an 85-minute `P` it is then sure to finish while at most 13 owners have copies to make. On production's disks `L` and `t` are unknown, so that number is too.
+With the 4 minutes for `L` measured without the read limit, one turn in the worst case is 9 minutes, so three owners fit in a round. A million-object copy needs 8 minutes, the network aside.
+At a 50-minute `P` it is then sure to finish while at most 23 owners have copies to make. **Under the read limit both are many times longer** for an index that large
+(above), and far fewer owners fit: next to others' copies its nightly one may be dropped after its day, and begun again. Indexes of up to about 100 MB still fit in a turn, or two.
 
 So another tenant's number of projects doesn't matter, and up to four owners with big copies wait only for their own turn. **Two things in these bounds have no cap:**
 
 - **Accounts.** Registration is open, so one person with many accounts counts as many owners. With 17 accounts, each keeping a copy going for a whole day, they could
-  make another tenant's big project wait up to about six and a half days for a place (from the table, at `L` of 4 minutes). A place is then no use without enough turns in its 24 hours:
+  make another tenant's big project wait up to about five and a half days for a place (from the table, at `L` of 4 minutes, so longer under the read limit). A place is then no use without enough turns in its 24 hours:
   with enough accounts keeping the turns full, **a very large project's copy may never finish**, only be dropped and started again. Simulated at 85-minute rounds,
   that takes about 60 owners for a copy of 15 minutes' work, 20 for one of 30 minutes, and 9 for one of an hour. Nor is the number of projects per account capped, but that only slows their own owner.
-- **The rest of the round**, which is part of `P`. Sending files takes up to about 35 minutes, copies about the same, and the pause between rounds up to 15, so `P` is
-  about 85 minutes plus the database copies and the retire notes. The database copies go first and all of them go, so a tenant with many databases makes every round longer.
-  The notes all go too, one small upload for each deleted project, or dropped database, that a copy was ever started for. One deleted before that needs none, so making
+- **The rest of the round**, which is part of `P`. Copies take up to about 35 minutes and the pause between rounds up to 15, so `P` is
+  about 50 minutes plus the retire notes and the control store. Databases and object files go beside the copies, and lengthen them only by their share of the read limit.
+  The notes all go, one small upload for each deleted project, or dropped database, that a copy was ever started for. One deleted before that needs none, so making
   and deleting empty projects adds nothing.
 
 **Sending files is shared by owner too**, in the same way, as a copy names only files already sent. An owner's turn is 5 minutes, 4 GB or 1,000 versions, whichever is used up
@@ -555,7 +598,7 @@ This is Step 2 of the scale-out design, plus a notion of tier:
 - The slow tier's own copies are not backups: the mover can delete them, and they aren't locked. An ordinary file that moves to slow leaves
   the backups like a deleted one, over 30 days.
 - Reads go to Virginia, and, once a second copy is configured, to it if that fails. Every byte passes through our server, so its network
-  link and disks are shared with everything else. The mover and cache run at idle disk priority.
+  link and disks are shared with everything else. The mover reads at idle disk priority for the first hour of a move, then at normal, so that a large object gets there on a disk that is never idle.
 - Any other S3 provider is a config change. **Replacing** one is a re-copy from the other: about
   $4/TB to read it out of OVH.
 
@@ -587,6 +630,7 @@ need the backup keys, so the tier also needs `--backup-config`: without it the p
 keys don't start, and that is logged once. Draining and the provider check run either way. A boot
 missing either config while objects were already moved is not refused, but those objects answer
 500 until both are back (their copies are intact); the boot logs at `error` how many there are.
+So the watcher that can switch the backups off ([backup-watch.md](backup-watch.md)) can't be armed with the tier on.
 
 The passes (`slow_remote::runner`), each holding the project's write gate per step and stopping
 at shutdown or when a delete drains the project:

@@ -409,6 +409,7 @@ impl Dispatcher {
                 .map(|c| AcceptedRecipient {
                     project_id: c.project_id.clone(),
                     recipient: c.recipient.clone(),
+                    mailbox: None,
                 })
                 .collect(),
             received_unix: env.received_unix,
@@ -447,6 +448,8 @@ impl Dispatcher {
             auth_results: env.auth_results.clone(),
             remote_ip: env.remote_ip.clone(),
             body_sha256: env.sha256.clone(),
+            mailbox: None,
+            body_lost: false,
         };
         let reason = match self.inner.policy.deliver(&meta, body).await {
             Ok(DeliverResponse::Delivered) => {
@@ -464,6 +467,17 @@ impl Dispatcher {
                 return (Done::Finish, Server::Answered);
             }
             Ok(DeliverResponse::Retry { reason }) => reason,
+            // Said of mailboxes' copies, and there are none here. Nothing to drop an app's on.
+            Ok(
+                other @ (DeliverResponse::Deleted
+                | DeliverResponse::Purged
+                | DeliverResponse::SetAside
+                | DeliverResponse::Lost
+                | DeliverResponse::Hold { .. }),
+            ) => {
+                tracing::error!(in_id = %env.in_id, answer = ?other, "inbound: not an app copy's answer");
+                return (Done::Unchanged, Server::Answered);
+            }
             Err(PolicyError::Retryable(e)) => {
                 // Not the app's fault: no attempt counted, and the window only closes on an
                 // answer from the server (the failed report needs it anyway).

@@ -9,8 +9,10 @@
 //! a certificate authority that one owns the domain: there [`OFFICIAL_NAMES`] are an operator's to
 //! give, and nothing here gives or moves one by itself.
 
+use super::mailbox_vm::disk_mib_for;
 use super::*;
 use jkbase_common::mail_address::canonical_address;
+use jkbase_common::storage::StorageInUse;
 use std::collections::{BTreeSet, HashSet};
 
 /// Aliases that every domain with a mailbox must have.
@@ -71,15 +73,24 @@ pub enum MailboxRefusal {
     TooManyDeleted,
     TooManyAliases,
     QuotaRange,
-    /// Together the quotas would be over the project's storage quota, `max`.
+    /// With a mail disk of `mail_disk` beside what else it has, `elsewhere`, the project would be
+    /// over its storage quota, `max`.
     OverStorage {
-        others: u64,
+        mail_disk: u64,
+        elsewhere: u64,
         max: u64,
     },
     /// A name on the platform's own domain that only an operator gives.
     OperatorOnly(String),
     /// The address must reach somebody while the domain has other addresses: move it first.
     RoleNeeded(String),
+    /// Nobody can get into a suspended one.
+    Suspended,
+    /// The mail server hasn't made it yet.
+    NotReady,
+    BadPasswordName,
+    TooManyPasswords,
+    NoSuchPassword,
     /// Written by a newer binary.
     Unknown,
 }
@@ -106,7 +117,7 @@ impl Mailbox {
     }
 
     /// Every state in it can be written back as it was; a newer binary's would be lost.
-    pub(super) fn known(&self) -> bool {
+    pub fn known(&self) -> bool {
         let password = |p: &AppPassword| p.state != AppPasswordState::Unknown;
         self.state != MailboxState::Unknown && self.passwords.iter().all(password)
     }
@@ -125,6 +136,7 @@ pub(super) struct Book<'a> {
     pub(super) by: By<'a>,
     pub(super) max: usize,
     pub(super) storage_max: u64,
+    pub(super) storage: StorageInUse,
     /// The project's verified mail domains.
     pub(super) ready: HashSet<String>,
     pub(super) rows: Vec<Mailbox>,
@@ -153,7 +165,7 @@ impl Book<'_> {
         Ok(())
     }
 
-    fn find(&self, address: &str) -> Refusable<usize> {
+    pub(super) fn find(&self, address: &str) -> Refusable<usize> {
         let address = mailbox_address(address)?;
         self.rows
             .iter()
@@ -162,7 +174,7 @@ impl Book<'_> {
     }
 
     /// As [`Self::find`], for a mailbox that is there to be changed.
-    fn find_live(&self, address: &str) -> Refusable<usize> {
+    pub(super) fn find_live(&self, address: &str) -> Refusable<usize> {
         let i = self.find(address)?;
         match self.rows[i].state {
             MailboxState::Active | MailboxState::Suspended => Ok(i),
@@ -187,17 +199,31 @@ impl Book<'_> {
         Ok(())
     }
 
-    /// `quota` for the mailbox at `i`, or a new one. Deleted mailboxes count: they are still on
-    /// the disk and may come back.
+    /// `quota` for the mailbox at `i`, or a new one. What counts is the mail disk at the size it
+    /// must have for all of them ([`disk_mib_for`]), or has already, whichever is more. Deleted
+    /// mailboxes count: they are still on it and may come back. What needs no larger disk than was
+    /// granted passes in a project over its quota too, or it could never get back under it.
     fn check_quota(&self, i: Option<usize>, quota: u64) -> Refusable<()> {
         if !(Store::MIN_MAILBOX_QUOTA..=Store::MAX_MAILBOX_QUOTA).contains(&quota) {
             return Err(MailboxRefusal::QuotaRange);
         }
-        let others = self.rows.iter().enumerate().filter(|(j, _)| Some(*j) != i);
-        let others = others.fold(0u64, |sum, (_, m)| sum.saturating_add(m.quota_bytes));
-        if others.saturating_add(quota) > self.storage_max {
-            let max = self.storage_max;
-            return Err(MailboxRefusal::OverStorage { others, max });
+        let quotas = |new: Option<u64>| {
+            let others = self.rows.iter().enumerate();
+            let others = others.filter(move |(j, _)| new.is_none() || Some(*j) != i);
+            others.map(|(_, m)| m.quota_bytes).chain(new)
+        };
+        let disk = |new| {
+            let bytes = disk_mib_for(quotas(new)).and_then(|mib| mib.checked_mul(1 << 20));
+            bytes.unwrap_or(u64::MAX).max(self.storage.mail_disk)
+        };
+        let (mail_disk, elsewhere) = (disk(Some(quota)), self.storage.elsewhere);
+        let max = self.storage_max;
+        if mail_disk > disk(None) && elsewhere.saturating_add(mail_disk) > max {
+            return Err(MailboxRefusal::OverStorage {
+                mail_disk,
+                elsewhere,
+                max,
+            });
         }
         Ok(())
     }
@@ -279,10 +305,14 @@ impl Book<'_> {
             used_unix: None,
             state: MailboxState::Active,
             deleted_unix: None,
+            undeleted: None,
             was_suspended: false,
             vm_account_id: None,
             refused: false,
             passwords: Vec::new(),
+            closing: None,
+            setup: None,
+            setups: 0,
             revision: 0,
             applied: 0,
             created_unix: now,
@@ -295,11 +325,7 @@ impl Book<'_> {
     pub(super) fn change(&mut self, address: &str, c: &MailboxChange) -> Refusable<usize> {
         let i = self.find_live(address)?;
         if let Some(q) = c.quota_bytes.filter(|q| *q != self.rows[i].quota_bytes) {
-            // Asking for less is always fine, or a project over its storage could never get back.
-            match self.check_quota(Some(i), q) {
-                Err(MailboxRefusal::OverStorage { .. }) if q < self.rows[i].quota_bytes => {}
-                r => r?,
-            }
+            self.check_quota(Some(i), q)?;
             self.rows[i].quota_bytes = q;
         }
         if let Some(s) = c.suspended {
@@ -373,7 +399,9 @@ impl Book<'_> {
         let m = &mut self.rows[i];
         m.was_suspended = m.state == MailboxState::Suspended;
         m.state = MailboxState::Deleted;
-        m.deleted_unix = Some(now);
+        // Later than the last, whatever the clock says.
+        let after = m.undeleted.map_or(0, |n| n.saturating_add(1));
+        m.deleted_unix = Some(now.max(after));
         Ok(i)
     }
 
@@ -394,7 +422,7 @@ impl Book<'_> {
             MailboxState::Active
         };
         m.was_suspended = false;
-        m.deleted_unix = None;
+        m.undeleted = m.deleted_unix.take();
         self.give_roles(i);
         Ok(i)
     }

@@ -5,15 +5,16 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
 use futures_util::StreamExt;
+use jkbase_pace::ReadLimit;
+use jkbase_pace::scratch::{self, ScratchFile};
 use md5::Md5;
 use reqwest::Method;
 use reqwest::header::HeaderMap;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
-use tokio::io::AsyncWriteExt;
 
 /// Files up to this size go up in one PUT; larger ones as a multipart upload (S3 caps a
 /// single PUT at 5 GiB; a smaller cap also bounds what a retry re-sends).
@@ -53,12 +54,18 @@ pub(crate) fn digest_bytes(b: &[u8]) -> Digests {
 
 /// MD5 + SHA-256 of `len` bytes of `path` from `offset`, off the async runtime. Both are
 /// sent and signed, so the provider stores exactly what we read (or refuses).
-pub(crate) async fn digest_file(path: &Path, offset: u64, len: u64) -> Result<Digests> {
+pub(crate) async fn digest_file(
+    path: &Path,
+    offset: u64,
+    len: u64,
+    limit: &ReadLimit,
+) -> Result<Digests> {
     let path = path.to_path_buf();
+    let (limit, _wanted) = limit.while_wanted();
     tokio::task::spawn_blocking(move || -> Result<Digests> {
         let mut f = std::fs::File::open(&path)?;
         f.seek(std::io::SeekFrom::Start(offset))?;
-        let mut r = f.take(len);
+        let mut r = limit.reader(f.take(len));
         let (mut md5, mut sha) = (Md5::new(), Sha256::new());
         let mut buf = vec![0u8; 1 << 20];
         let mut seen = 0u64;
@@ -126,12 +133,20 @@ impl Stamp {
     }
 }
 
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 /// Removes a download's temp file however the download ends, cancellation included.
 struct TempFile(std::path::PathBuf);
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = scratch::remove(&self.0);
     }
 }
 
@@ -188,7 +203,7 @@ impl S3Client {
             // The same stamp: a file that changes from here on is caught before completion.
             return self.put_file_multipart(key, path, stamp, class).await;
         }
-        let d = digest_file(path, 0, size).await?;
+        let d = digest_file(path, 0, size, &self.limit).await?;
         let resp = self
             .send(Req {
                 method: Method::PUT,
@@ -256,8 +271,10 @@ impl S3Client {
 
     /// Download one version, which must be exactly `size` bytes (from its record or a
     /// listing), to a new file at `dst`: written to a temp sibling, linked into place when
-    /// complete and durable (an existing `dst` is an `AlreadyExists` error), removed on any
-    /// failure or cancellation. Contents are the caller's to verify (they are sealed).
+    /// complete (an existing `dst` is an `AlreadyExists` error), removed on any failure or
+    /// cancellation. Contents are the caller's to verify (they are sealed). Never synced
+    /// ([`jkbase_pace::scratch`]): it is what the caller checks and opens now, and makes anything
+    /// kept from; after a crash it is downloaded anew.
     pub async fn get_to_file(
         &self,
         key: &str,
@@ -282,11 +299,8 @@ impl S3Client {
             return Err(wrong(&n));
         }
         let tmp = TempFile(temp_beside(dst));
-        let mut f = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp.0)
-            .await?;
+        let at = tmp.0.clone();
+        let mut f = blocking(move || Ok(ScratchFile::of(scratch::create(&at)?))).await?;
         let mut got = 0u64;
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
@@ -295,17 +309,19 @@ impl S3Client {
             if got > size {
                 return Err(wrong(&format!("more than {got}")));
             }
-            f.write_all(&chunk).await?;
+            self.limit.take(chunk.len() as u64).await;
+            f = blocking(move || {
+                f.write_all(&chunk)?;
+                Ok(f)
+            })
+            .await?;
         }
         if got != size {
             return Err(wrong(&got));
         }
-        f.sync_all().await?;
         // link(2), not rename: never replaces an existing file at `dst`.
-        tokio::fs::hard_link(&tmp.0, dst).await?;
-        if let Some(dir) = dst.parent().filter(|d| !d.as_os_str().is_empty()) {
-            tokio::fs::File::open(dir).await?.sync_all().await?;
-        }
+        let dst = dst.to_path_buf();
+        blocking(move || scratch::link(&tmp.0, &dst)).await?;
         Ok(())
     }
 

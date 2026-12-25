@@ -38,6 +38,7 @@ use jkbase_control::store::CopySchedule;
 use jkbase_objectstore::{
     BackupCopyReader, ObjectStore, PartListRow, PartsByFile, SentSegment, ViewPart,
 };
+use jkbase_pace::ReadLimit;
 use jkbase_seal::{DataKey, ObjectId};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -131,13 +132,15 @@ impl Plan {
     /// decide which recorded lists are named as they are (module docs). Nightly: those at
     /// least half live; the rest are forgotten first, so a crash after leaves their parts
     /// unlisted, never misnamed. Hourly: every recorded list a part points at, its members
-    /// left out of the walk. Local work only; the copy is closed again before returning.
+    /// left out of the walk. Local work only, no faster than `limit`, which is also waited for here
+    /// for the walk to come; the copy is closed again before returning.
     pub(crate) async fn new(
         store: &ObjectStore,
         staged: &Path,
         order_path: PathBuf,
         key: &DataKey,
         schedule: CopySchedule,
+        limit: &ReadLimit,
     ) -> Result<Self> {
         let rows: HashMap<String, PartListRow> = store.part_lists().await?.into_iter().collect();
         let skip: HashSet<String> = match schedule {
@@ -146,12 +149,18 @@ impl Plan {
         };
         let scratch = Scratch(order_path.clone());
         let staged = staged.to_path_buf();
+        let (paced, _wanted) = limit.while_wanted();
         let live = tokio::task::spawn_blocking(move || {
-            let (_, live) = BackupCopyReader::open(&staged)?.order_by_file(&order_path, &skip)?;
+            let copy = BackupCopyReader::open_scratch(&staged)?;
+            let (_, live) = copy.order_by_file(&order_path, &skip, &paced)?;
             Ok::<_, jkbase_objectstore::ObjectError>(live)
         })
         .await
         .context("copy reader task")??;
+        // The walk reads it once, a page a step: too little each to wait for apart.
+        limit
+            .take(tokio::fs::metadata(&scratch.0).await?.len())
+            .await;
         let named = |id: &String, row: &PartListRow| {
             let n = live.get(id).copied().unwrap_or(0);
             n > 0 && (schedule == CopySchedule::Hourly || n.saturating_mul(2) >= row.entries)

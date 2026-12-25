@@ -12,7 +12,9 @@ use crate::agent_client::resync_clock_agent;
 use crate::handoff::{self, HandoffRecord};
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::vm_identity;
+use crate::vm_routes::route_hosts;
 use anyhow::{Context, Result, bail};
+use jkbase_common::vm_paths;
 use jkbase_orch::vm::VmInstance;
 use jkbase_orch::vm::snapshot::{Hung, Room};
 use std::collections::HashMap;
@@ -249,8 +251,11 @@ pub(crate) async fn take_snapshot(
             vm.pause().await?;
             // That may have taken long, and so may the next step.
             calls.check()?;
-            let Some(room) = room else {
-                warn!(project = %vm.id, "too little free memory to snapshot into; writing to the disk");
+            // A jailed one can't open a file of ours.
+            let Some(room) = room.filter(|_| !vm.is_jailed()) else {
+                if !vm.is_jailed() {
+                    warn!(project = %vm.id, "too little free memory to snapshot into; writing to the disk");
+                }
                 vm.snapshot_into_dir(dir).await?;
                 return Ok(None);
             };
@@ -280,44 +285,6 @@ pub(crate) async fn take_snapshot(
         biased;
         () = calls.off.cancelled() => bail!("wanted again"),
         r = calls.within_grace(copied) => r,
-    }
-}
-
-/// Take the VM's routes away, so that requests ask for a wake. The domain map stays: a sleeping
-/// host still resolves.
-pub(crate) async fn drop_routes(
-    plat: &PlatformState,
-    routing: &jkbase_proxy::RoutingTable,
-    id: &str,
-) {
-    let mut table = routing.write().await;
-    table.remove(id);
-    for d in plat
-        .store
-        .list_active_domains_for_project(id)
-        .unwrap_or_default()
-    {
-        table.remove(&d.host);
-    }
-}
-
-async fn restore_routes(
-    plat: &PlatformState,
-    routing: &jkbase_proxy::RoutingTable,
-    id: &str,
-    ip: &str,
-) {
-    if !vm_identity::proxy_routed(vm_identity::split_vm_id(id).1) {
-        return;
-    }
-    let mut table = routing.write().await;
-    table.insert(id.to_string(), ip.to_string());
-    for d in plat
-        .store
-        .list_active_domains_for_project(id)
-        .unwrap_or_default()
-    {
-        table.insert(d.host, ip.to_string());
     }
 }
 
@@ -360,12 +327,18 @@ impl GetUp<'_> {
             return Err(vm);
         }
         if let Some(record) = &self.record
-            && let Err(e) = handoff::write(&plat.data_dir.join("run"), id, record)
+            && let Err(e) = handoff::write(&vm_paths::run(&plat.data_dir, id), id, record)
         {
             warn!(project = %id, error = %e, "no re-adoption record; the VM cold-boots on the next restart");
         }
         if let Some(ip) = self.agent_ip {
-            restore_routes(&plat, self.routing, id, ip).await;
+            // The domain map kept its hosts. A project deleted meanwhile gets none back: its address
+            // is free as soon as the VM is stopped.
+            if vm_identity::proxy_routed(vm_identity::split_vm_id(id).1)
+                && let Err(e) = route_hosts(&plat, &mut *self.routing.write().await, id, ip)
+            {
+                warn!(project = %id, error = %e, "kept awake, but not routed");
+            }
         }
         plat.vms.insert(id.to_string(), vm);
         plat.vm_states.insert(id.to_string(), VmLifecycle::Running);

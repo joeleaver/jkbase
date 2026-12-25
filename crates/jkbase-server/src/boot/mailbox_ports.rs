@@ -1,24 +1,29 @@
 //! The managed mailboxes' client ports (993, 465, 587; docs/mailbox-client-ports.md): their
-//! sockets, their certificate, and what a mail name leads to. Off unless `--mailbox-ports`.
+//! sockets, their certificate, and what a mail name leads to, there and for calendars and contacts
+//! on the public HTTPS port. Off unless `--mailbox-ports`.
 //!
 //! Nothing here stops the server from booting: a port that can't be had is logged and stays
 //! closed, since web hosting must not go down for mail.
 
 use super::Planes;
 use crate::cli::Args;
+use crate::platform::{PlatformState, VmLifecycle};
 use crate::socket_activation;
+use crate::vm_identity::{VmRole, split_vm_id, vm_id};
 use crate::wake::app_wake_callback;
 use async_trait::async_trait;
-use jkbase_common::mailbox::{IMAP_PORT, SUBMISSION_PORT};
+use jkbase_common::mailbox::{HTTP_PORT, IMAP_PORT, SUBMISSION_PORT};
 use jkbase_control::store::{MailboxPlane, PlaneState, Store};
+use jkbase_proxy::mail_dav::{DavLimits, MailDavConfig};
 use jkbase_proxy::mail_ports::sessions::MailSessions;
 use jkbase_proxy::mail_ports::{
-    MailBackend, MailLimits, MailLookup, MailPort, MailPortsConfig, MailRoute, serve,
+    MailBackend, MailLimits, MailLookup, MailPort, MailPortsConfig, MailRoute, RunningVm, serve,
 };
 use jkbase_proxy::tls::CertManager;
 use jkbase_proxy::{ActivityTracker, WakeCallback, WakeError};
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Arc;
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -44,9 +49,9 @@ pub(crate) fn start(
     store: &Store,
     activity: &ActivityTracker,
     certs: Option<&Arc<CertManager>>,
+    sessions: Arc<MailSessions>,
     shutdown: &CancellationToken,
 ) -> MailboxPorts {
-    let sessions = MailSessions::new();
     let closed = |sessions| MailboxPorts {
         sessions,
         serving: tokio::spawn(async {}),
@@ -66,6 +71,8 @@ pub(crate) fn start(
         error!("--mailbox-ports needs --tls: the mail client ports stay closed");
         return closed(sessions);
     };
+    // Calendars and contacts need it too, whatever becomes of the ports.
+    certs.enable_mail_cert();
     let listeners = listeners(
         &args.mailbox_port_numbers,
         socket_activation::activated(),
@@ -74,24 +81,12 @@ pub(crate) fn start(
     if listeners.is_empty() {
         return closed(sessions);
     }
-    certs.enable_mail_cert();
-    info!(
-        "mail client ports on; no project has a mail VM in this version, so every name is refused"
-    );
+    info!("mail client ports on");
     let config = MailPortsConfig {
         domain: args.domain.clone(),
         imap_tls: certs.mail_server_config(b"imap"),
         smtp_tls: certs.mail_server_config(b"smtp"),
-        backend: Arc::new(Backend {
-            store: store.clone(),
-            // Wakes by VM id, whatever its role.
-            wake: app_wake_callback(
-                planes.platform.clone(),
-                planes.routing.clone(),
-                planes.domains.clone(),
-                planes.shipper.clone(),
-            ),
-        }),
+        backend: planes_backend(planes, store),
         sessions: sessions.clone(),
         activity: Some(activity.clone()),
         limits: MailLimits::default(),
@@ -102,6 +97,34 @@ pub(crate) fn start(
         sessions,
         serving: tokio::spawn(serve(config, listeners, shutdown.clone())),
     }
+}
+
+/// Calendars and contacts, for the public proxy: with the ports, or not at all.
+pub(crate) fn dav(
+    args: &Args,
+    planes: &Planes,
+    store: &Store,
+    certs: Option<&Arc<CertManager>>,
+    sessions: &Arc<MailSessions>,
+) -> Option<MailDavConfig> {
+    // Without TLS the passwords would cross the internet as they are.
+    (args.mailbox_ports && certs.is_some()).then(|| MailDavConfig {
+        backend: planes_backend(planes, store),
+        sessions: sessions.clone(),
+        limits: DavLimits::default(),
+        vm_port: HTTP_PORT,
+    })
+}
+
+fn planes_backend(planes: &Planes, store: &Store) -> Arc<dyn MailBackend> {
+    // Wakes by VM id, whatever its role.
+    let wake = app_wake_callback(
+        planes.platform.clone(),
+        planes.routing.clone(),
+        planes.domains.clone(),
+        planes.shipper.clone(),
+    );
+    backend(store.clone(), planes.platform.clone(), wake)
 }
 
 /// The ports that can be had: from systemd if it started us with sockets, else bound here.
@@ -137,8 +160,22 @@ fn bind(port: u16) -> anyhow::Result<TcpListener> {
     Ok(l)
 }
 
+/// What the ports ask: the store for a name, `platform` and `wake` for its VM.
+pub(crate) fn backend(
+    store: Store,
+    platform: Arc<Mutex<PlatformState>>,
+    wake: WakeCallback,
+) -> Arc<dyn MailBackend> {
+    Arc::new(Backend {
+        store,
+        platform,
+        wake,
+    })
+}
+
 struct Backend {
     store: Store,
+    platform: Arc<Mutex<PlatformState>>,
     wake: WakeCallback,
 }
 
@@ -146,7 +183,15 @@ struct Backend {
 impl MailBackend for Backend {
     fn find(&self, mbx_id: &str) -> MailLookup {
         match self.store.mailbox_plane_named(mbx_id) {
-            Ok(plane) => lookup(plane, mail_vm_of),
+            // Somebody lost a way in, and the VM may still let them: nobody gets to it before it
+            // has done so. Unreadable counts as that.
+            Ok(Some(plane)) if self.store.mail_sign_in_shut(&plane.mbx_id).unwrap_or(true) => {
+                match lookup(Some(plane)) {
+                    MailLookup::Serve(_) => MailLookup::TryAgain,
+                    other => other,
+                }
+            }
+            Ok(plane) => lookup(plane),
             Err(e) => {
                 warn!(error = %e, "mail name not looked up");
                 MailLookup::TryAgain
@@ -155,29 +200,44 @@ impl MailBackend for Backend {
     }
 
     async fn wake(&self, vm_id: &str) -> Result<String, WakeError> {
-        (self.wake)(vm_id.to_string()).await
+        let ip = (self.wake)(vm_id.to_string()).await?;
+        // A cold start may have brought back what was taken away, and shut the ports for it
+        // (`Store::mail_vm_starts_cold`), after this session was let through.
+        let plane = self.store.mailbox_plane(split_vm_id(vm_id).0);
+        let shut = plane.and_then(|p| match p {
+            Some(p) => self.store.mail_sign_in_shut(&p.mbx_id),
+            None => Ok(true),
+        });
+        match shut {
+            Ok(false) => Ok(ip),
+            Ok(true) | Err(_) => Err(WakeError::Unavailable("mail is closed for now".into())),
+        }
+    }
+
+    async fn running(&self, vm_id: &str) -> Option<RunningVm> {
+        // Not from the routing table: a mail VM is never in it (`vm_identity::proxy_routed`).
+        let plat = self.platform.lock().await;
+        if plat.vm_states.get(vm_id) != Some(&VmLifecycle::Running) {
+            return None;
+        }
+        let alloc = plat.store.get_vm_allocation(vm_id).ok().flatten();
+        Some(RunningVm {
+            address: alloc?.ip,
+            incarnation: plat.vm_incarnations.current(vm_id)?,
+        })
     }
 }
 
-/// The id of the project's mail VM. `None`: VMs have no mail role in this version
-/// ([`jkbase_common::vm_role::VmRole`]), so there is none to connect to.
-fn mail_vm_of(_project_id: &str) -> Option<String> {
-    None
-}
-
-fn lookup(plane: Option<MailboxPlane>, vm_of: impl Fn(&str) -> Option<String>) -> MailLookup {
+fn lookup(plane: Option<MailboxPlane>) -> MailLookup {
     let Some(plane) = plane else {
         return MailLookup::Unknown;
     };
     match plane.state {
         // `shut` is about mail arriving, not about reading it.
-        PlaneState::On => match vm_of(&plane.project_id) {
-            Some(vm_id) => MailLookup::Serve(MailRoute {
-                project_id: plane.project_id,
-                vm_id,
-            }),
-            None => MailLookup::TryAgain,
-        },
+        PlaneState::On => MailLookup::Serve(MailRoute {
+            vm_id: vm_id(&plane.project_id, VmRole::Mail),
+            project_id: plane.project_id,
+        }),
         PlaneState::Starting | PlaneState::Upgrading | PlaneState::Failed | PlaneState::Unknown => {
             MailLookup::TryAgain
         }
@@ -197,29 +257,28 @@ mod tests {
             tenant_id: "t".into(),
             generation: "g".into(),
             state,
+            state_seq: 0,
+            failure: None,
+            vm_recorded: true,
+            disk_made: true,
             layer: None,
             settings_version: 0,
             reserved_mem_mib: 0,
-            disk_bytes: 0,
             shut: true,
+            silent: None,
             max_mailboxes: 1,
             created_unix: 0,
         }
     }
 
     #[test]
-    fn only_mail_that_is_on_is_served_and_only_where_there_is_a_vm() {
-        let vm = |p: &str| Some(format!("{p}.mail"));
-        let of = |state| lookup(Some(plane(state)), vm);
+    fn only_mail_that_is_on_is_served_by_the_projects_mail_vm() {
+        let of = |state| lookup(Some(plane(state)));
         let route = MailRoute {
             project_id: "shop".into(),
             vm_id: "shop.mail".into(),
         };
         assert_eq!(of(PlaneState::On), MailLookup::Serve(route));
-        assert_eq!(
-            lookup(Some(plane(PlaneState::On)), |_| None),
-            MailLookup::TryAgain
-        );
         for later in [
             PlaneState::Starting,
             PlaneState::Upgrading,
@@ -231,7 +290,7 @@ mod tests {
         for never in [PlaneState::Off, PlaneState::Revoked] {
             assert_eq!(of(never), MailLookup::Unknown, "{never:?}");
         }
-        assert_eq!(lookup(None, vm), MailLookup::Unknown);
+        assert_eq!(lookup(None), MailLookup::Unknown);
     }
 
     #[test]

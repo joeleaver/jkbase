@@ -163,6 +163,7 @@ async fn a_wrong_hourly_lock_stops_only_hourly_copies() {
     } = c;
     let setup = Setup {
         sender: r.sender,
+        file_charge: 0,
         hourly,
         keys: r.keys.clone(),
         work_dir: work,
@@ -170,7 +171,7 @@ async fn a_wrong_hourly_lock_stops_only_hourly_copies() {
     };
     let files = Arc::new(OnceLock::new());
     assert!(files.set(r.svc.clone()).is_ok());
-    let mut w = Worker::new(setup, r.control.clone(), files);
+    let w = Worker::new(setup, r.control.clone(), files);
     w.round(vec![]).await;
     assert_eq!(CopyRig::bucket_names(&r.s3, "control-store").len(), 1);
     assert!(CopyRig::bucket_names(&hourly_s3, "").is_empty());

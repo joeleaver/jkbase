@@ -3,6 +3,7 @@
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
+use super::mailbox_access::{PasswordCommand, run_invite, run_password, run_settings};
 use super::mail_outbound::{admin_post, project_segment};
 use super::usage::fmt_bytes;
 use super::{api_json, auth_client, resolve_project_id};
@@ -17,7 +18,7 @@ pub struct At {
 }
 
 impl At {
-    fn url(self, path: &str) -> anyhow::Result<String> {
+    pub(super) fn url(self, path: &str) -> anyhow::Result<String> {
         let id = resolve_project_id(self.project)?;
         Ok(format!("{}/projects/{id}/mail/{path}", self.api))
     }
@@ -114,6 +115,23 @@ pub enum MailboxCommand {
         #[command(flatten)]
         at: At,
     },
+    /// App passwords: one for each mail program that signs in to a mailbox
+    #[command(subcommand)]
+    Password(PasswordCommand),
+    /// Make a link for whoever is to have the mailbox: it shows them one app password, once
+    Invite {
+        address: String,
+        /// End the open link instead: nobody gets a password with it any more
+        #[arg(long)]
+        cancel: bool,
+        #[command(flatten)]
+        at: At,
+    },
+    /// The server names and ports to enter in a mail program
+    Settings {
+        #[command(flatten)]
+        at: At,
+    },
     /// Who changed which mailbox, newest first
     Log {
         #[arg(long, default_value_t = 50)]
@@ -186,7 +204,7 @@ fn parse_size(s: &str) -> Result<u64, String> {
 }
 
 /// An address as a URL path segment. Checked, not escaped: a mailbox's has nothing to escape.
-fn address_segment(address: &str) -> anyhow::Result<String> {
+pub(super) fn address_segment(address: &str) -> anyhow::Result<String> {
     let a = address.trim().to_ascii_lowercase();
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
     match a.split_once('@') {
@@ -197,11 +215,11 @@ fn address_segment(address: &str) -> anyhow::Result<String> {
     }
 }
 
-fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+pub(super) fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("")
 }
 
-fn date(v: &Value) -> Option<String> {
+pub(super) fn date(v: &Value) -> Option<String> {
     v.as_u64().map(|s| super::db::fmt_ms(s.saturating_mul(1000)))
 }
 
@@ -254,6 +272,9 @@ pub(super) async fn run_mailbox(cmd: MailboxCommand) -> anyhow::Result<()> {
             }
             return Ok(());
         }
+        MailboxCommand::Password(c) => return run_password(c).await,
+        MailboxCommand::Invite { address, cancel, at } => return run_invite(&address, cancel, at).await,
+        MailboxCommand::Settings { at } => return run_settings(at).await,
         MailboxCommand::Log { limit, at } => {
             let req = client.get(at.url("changes")?).query(&[("limit", limit)]);
             let l: Vec<Value> = api_json(req.send().await?).await?;
@@ -314,6 +335,20 @@ fn print_admin(p: &Value) {
         text(p, "tenant_id"),
         text(p, "mbx_id")
     );
+    if let Some(why) = p["failure"].as_str() {
+        println!("    failed: {why}");
+    }
+}
+
+fn budget_line(b: &Value) -> String {
+    let mut line = format!(
+        "Memory for mail VMs: {} of {} MiB reserved, {} MiB each",
+        b["reserved_mib"], b["budget_mib"], b["per_project_mib"]
+    );
+    if b["deleted_mib"].as_u64().is_some_and(|n| n > 0) {
+        line += &format!(" ({} MiB by deleted ones, until their VMs are gone)", b["deleted_mib"]);
+    }
+    line
 }
 
 const PLATFORM_DOMAIN: &str = "/admin/mail/platform-domain";
@@ -327,12 +362,19 @@ pub(super) async fn run_mail_admin(cmd: MailAdminCommand) -> anyhow::Result<()> 
     match cmd {
         MailAdminCommand::Planes { admin_token, api } => {
             let req = auth_client()?.get(format!("{api}/admin/mail/planes"));
-            let resp = req.header("X-Admin-Token", admin_token).send().await?;
+            let token = admin_token.as_str();
+            let resp = req.header("X-Admin-Token", token).send().await?;
             let l: Vec<Value> = api_json(resp).await?;
             if l.is_empty() {
                 println!("No project has mailboxes.");
             }
             l.iter().for_each(print_admin);
+            let req = auth_client()?.get(format!("{api}/admin/mail/budget"));
+            let resp = req.header("X-Admin-Token", token).send().await?;
+            // A server from before the budget has none to show.
+            if resp.status() != reqwest::StatusCode::NOT_FOUND {
+                println!("{}", budget_line(&api_json(resp).await?));
+            }
         }
         MailAdminCommand::Limits {
             project,
@@ -397,6 +439,17 @@ mod tests {
         for a in ["", "jo", "@x.example", "jo@", "a/b@x", "a@x/../y", "a?b@x", "a@b@c", "a%2f@x"] {
             assert!(address_segment(a).is_err(), "{a}");
         }
+    }
+
+    #[test]
+    fn the_budget_as_printed() {
+        let b = |deleted| json!({"budget_mib": 6400, "reserved_mib": 1280, "deleted_mib": deleted, "per_project_mib": 640});
+        let line = "Memory for mail VMs: 1280 of 6400 MiB reserved, 640 MiB each";
+        assert_eq!(budget_line(&b(0)), line);
+        assert_eq!(
+            budget_line(&b(640)),
+            format!("{line} (640 MiB by deleted ones, until their VMs are gone)")
+        );
     }
 
     #[test]

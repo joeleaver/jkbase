@@ -5,6 +5,9 @@ use super::*;
 
 pub(super) const PROJECTS: TableDefinition<&str, &[u8]> = TableDefinition::new("projects");
 pub(super) const VM_ALLOCATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("vm_allocations");
+/// `{host_id}|{ip}` → [`super::RetiredSlot`]: a slot not free yet ([`super::vm_slots`]).
+pub(super) const RETIRED_SLOTS: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("retired_slots");
 pub(super) const TENANTS: TableDefinition<&str, &[u8]> = TableDefinition::new("tenants");
 pub(super) const API_TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("api_tokens");
 pub(super) const SECRETS: TableDefinition<&str, &[u8]> = TableDefinition::new("secrets");
@@ -183,6 +186,8 @@ pub(super) const MAIL_PERSONAL_BOUNCES: TableDefinition<&str, &[u8]> =
 /// Applied provider notification ids → applied-at (u64 LE): the event replay cache.
 pub(super) const MAIL_SNS_SEEN: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_sns_seen");
 /// Inbound ledger (M4), `{in_id}|{project_id}|{folded rcpt}` → [`super::InboundRecord`].
+/// And a mailbox's copies, `{mbx_id}|{mailbox id}|{w or s}|{in_id}` → [`super::MailboxCopy`]
+/// ([`super::mailbox_held`]).
 pub(super) const MAIL_INBOUND: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_inbound");
 /// `{project_id}:{created:020}:{row key}` → row key: the owner's newest-first log and GC.
 pub(super) const MAIL_INBOUND_BY_PROJECT: TableDefinition<&str, &[u8]> =
@@ -319,7 +324,8 @@ pub(super) const BACKUP_NAMED: TableDefinition<&str, &[u8]> = TableDefinition::n
 /// Versions no longer named but still locked off-host, `{owner}\0{expiry_day:010}` →
 /// [`super::Usage`]: each version in the row of the first UTC day boundary at or after its
 /// upload + 30 days, so a row counts until `expiry_day` and never stops before a real lock.
-/// Rows leave only by expiry.
+/// Rows leave by expiry; an upload that never arrived is taken back out of its row
+/// ([`super::Store::take_back_tail`]).
 pub(super) const BACKUP_TAIL: TableDefinition<&str, &[u8]> = TableDefinition::new("backup_tail");
 /// Off-host files already counted in [`BACKUP_TAIL`], `{project}\0{generation}\0{file_id}` →
 /// the expiry of the tail row it went into (unix secs): what makes a replayed outbox a no-op.
@@ -382,7 +388,8 @@ pub(super) const MAILBOX_PLANE: TableDefinition<&str, &[u8]> =
 pub(super) const MAILBOXES: TableDefinition<&str, &[u8]> = TableDefinition::new("mailboxes");
 /// `{mbx_id}|{seq, 16 hex}` → [`super::MailboxChangeEntry`].
 pub(super) const MAILBOX_LOG: TableDefinition<&str, &[u8]> = TableDefinition::new("mailbox_log");
-/// `{mbx_id}` or `{mbx_id}|{mailbox id}` → when it was purged. Outlives the project.
+/// `{mbx_id}` or `{mbx_id}|{mailbox id}` → when it was purged, and for a plane what its VM may have
+/// left on the host. Outlives the project.
 pub(super) const MAILBOX_PURGED: TableDefinition<&str, &[u8]> =
     TableDefinition::new("mailbox_purged");
 
@@ -392,6 +399,7 @@ pub(super) const MAILBOX_PURGED: TableDefinition<&str, &[u8]> =
 pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     PROJECTS,
     VM_ALLOCATIONS,
+    RETIRED_SLOTS,
     TENANTS,
     API_TOKENS,
     SECRETS,

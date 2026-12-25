@@ -243,7 +243,7 @@ impl Store {
     }
 
     /// Retention: rows past [`INBOUND_RETENTION_SECS`], day counters past a week, and stale cap
-    /// reservations.
+    /// reservations. A mailbox's copies have rules of their own ([`super::mailbox_held`]).
     pub fn gc_mail_inbound(&self, now: u64) -> Result<usize> {
         let txn = self.db.begin_write()?;
         let mut removed = 0;
@@ -293,6 +293,7 @@ impl Store {
             }
             removed += Self::gc_mail_inbound_reserved_in(&txn, now)?;
         }
+        removed += Self::gc_mailbox_copies_in(&txn, now)?;
         txn.commit()?;
         Ok(removed)
     }
