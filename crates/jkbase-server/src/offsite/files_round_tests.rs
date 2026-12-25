@@ -3,12 +3,14 @@
 //! several, an upload held till the round's time is up shows how far it got. The rig is
 //! `files_send_tests`'.
 
-use super::tests::{PROJECT, Rig, TENANT, rig, with_held_put};
 use super::*;
 use crate::offsite::files_ledger::tests::three_segments;
+use crate::offsite::files_send::SendLimits;
+use crate::offsite::files_send::tests::{PROJECT, Rig, TENANT, rig, with_held_put};
 use jkbase_objectstore::StorageClass;
 use jkbase_seal::ObjectId;
 use std::path::Path;
+use std::time::Duration;
 
 /// Sorts before the rig's tenant, as `a…` does before its project: it is served first, the
 /// worst case for the rest.
@@ -227,6 +229,7 @@ async fn round_held(r: &mut Rig, limits: SendLimits, pass: usize, by: Duration) 
         control: &r.control,
         sender: &r.sender,
         limits,
+        file_charge: 0,
     };
     let round = files_round(ctx, MoverKeys::of(&r.keys), &r.svc, &mut r.state);
     with_held_put(&r.s3, pass, by, round).await.unwrap()

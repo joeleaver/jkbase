@@ -182,30 +182,50 @@ pub(crate) async fn log_shipper_loop(
     loop {
         tokio::time::sleep(POLL_INTERVAL).await;
 
-        let targets: Vec<(String, String)> = {
+        let running: Vec<String> = {
             let plat = platform.lock().await;
-            plat.vm_states
-                .iter()
-                .filter(|(_, s)| **s == VmLifecycle::Running)
-                .filter_map(|(id, _)| {
-                    plat.store
-                        .get_vm_allocation(id)
-                        .ok()
-                        .flatten()
-                        .map(|a| (id.clone(), a.ip))
-                })
-                .collect()
+            let running = plat.vm_states.iter();
+            let running = running.filter(|(_, s)| **s == VmLifecycle::Running);
+            running.map(|(id, _)| id.clone()).collect()
         };
 
-        for (project_id, ip) in targets {
-            shipper.ship(&project_id, &ip).await;
+        for id in running {
+            // Asked for at its turn: agents that don't answer make a round long, and by then the
+            // address may be another VM's.
+            let ip = running_ip(&*platform.lock().await, &id);
+            if let Some(ip) = ip {
+                shipper.ship(&id, &ip).await;
+            }
         }
     }
+}
+
+/// Where `id`'s VM is, if it runs.
+fn running_ip(plat: &PlatformState, id: &str) -> Option<String> {
+    if plat.vm_states.get(id) != Some(&VmLifecycle::Running) {
+        return None;
+    }
+    Some(plat.store.get_vm_allocation(id).ok()??.ip)
 }
 
 #[cfg(test)]
 mod tests {
     use crate::agent_client::tests::{assert_host_shaped, recording_agent};
+    use crate::platform::{PlatformState, VmLifecycle};
+
+    #[test]
+    fn a_vm_that_is_gone_or_doesnt_run_has_no_address_to_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = jkbase_control::store::Store::open(&dir.path().join("s.redb")).unwrap();
+        let slot = |n: u8| (format!("tap{n}"), format!("172.16.0.{n}"), String::new());
+        let ip = store.allocate_vm("p", "", &slot).unwrap().0.ip;
+        let mut plat = PlatformState::for_test(dir.path(), store.clone());
+        assert_eq!(super::running_ip(&plat, "p"), None);
+        plat.vm_states.insert("p".into(), VmLifecycle::Running);
+        assert_eq!(super::running_ip(&plat, "p"), Some(ip));
+        store.remove_vm_allocation("p").unwrap();
+        assert_eq!(super::running_ip(&plat, "p"), None);
+    }
 
     #[tokio::test]
     async fn the_shipper_pulls_logs_from_the_agent_directly_unstamped() {

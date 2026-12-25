@@ -26,6 +26,7 @@ const CACHE_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const OF_THE_OLD_HOST: &[TableDefinition<&str, &[u8]>] = &[
     // An allocation of another host is never reaped, and its address is given to nobody.
     VM_ALLOCATIONS,
+    RETIRED_SLOTS,
     HOSTS,
     SNAPSHOTS,
     SERVED_DEPLOYMENTS,

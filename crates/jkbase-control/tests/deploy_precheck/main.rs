@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use jkbase_control::api::{AppState, DeployCommit, DeployRefused, router};
+use jkbase_control::api::{AppState, DeployCommit, DeployRefused, HostFull, router};
 use jkbase_control::auth::{self, ApiToken};
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::{Project, ProjectState, Store};
@@ -24,6 +24,8 @@ use jkbase_control::store::{Project, ProjectState, Store};
 const REFUSE: &str = "REFUSE";
 /// Marker making the fake deploy callback REFUSE (bail before teardown) once the tree is live.
 const CB_REFUSE: &str = "CB_REFUSE";
+/// Marker making it refuse for a host without a free slot.
+const CB_FULL: &str = "CB_FULL";
 /// Marker making the fake deploy callback FAIL past teardown (a boot failure).
 const CB_FAIL: &str = "CB_FAIL";
 
@@ -107,6 +109,9 @@ async fn spawn(tag: &str) -> Harness {
                 // Like `handle_deploy`, the callback reads the tree through `live`.
                 if live.join(CB_REFUSE).exists() {
                     return Err(DeployRefused("owner host changed (test)".to_string()).into());
+                }
+                if live.join(CB_FULL).exists() {
+                    return Err(HostFull("no room, try again (test)".to_string()).into());
                 }
                 // Past the last refusal: the commit point, then teardown + boot.
                 commit.commit();

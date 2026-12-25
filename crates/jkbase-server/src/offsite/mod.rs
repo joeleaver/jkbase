@@ -17,6 +17,7 @@ mod copy_turns;
 mod files_copy;
 pub(crate) mod files_ledger;
 mod files_resolve;
+mod files_round;
 pub(crate) mod files_send;
 pub(crate) mod keys;
 mod lanes;
@@ -26,6 +27,8 @@ mod queue;
 pub(crate) mod restore;
 pub(crate) mod restore_control;
 pub(crate) mod restore_db;
+mod send_group;
+mod send_pass;
 mod send_version;
 mod waiting_files;
 mod warm;
@@ -103,8 +106,9 @@ pub(crate) fn start(config: Option<&Path>, domain: &str, store: &Store) -> Resul
     Ok(Some(offsite))
 }
 
-/// The worker, the watch and their handle from one loaded [`config::Setup`]: worker and handle hold the same keys, so
-/// the host key is loaded once and `AppState.backup_keys` wraps exactly as the job does.
+/// The worker, the watch and their handle from one loaded [`config::Setup`]: worker and handle hold
+/// the same keys, so the host key is loaded once and `AppState.backup_keys` wraps exactly as the
+/// job does.
 fn assemble(mut setup: config::Setup, store: &Store) -> (worker::Worker, watch::Watch, Offsite) {
     let keys = setup.keys.clone();
     let files = FilesSource::default();

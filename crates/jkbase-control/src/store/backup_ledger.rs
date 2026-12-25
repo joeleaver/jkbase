@@ -19,9 +19,10 @@
 //! - **Idempotent outbox.** The engine hands over each off-host file that left the named set,
 //!   keyed by file id (a segment resent after a crash is two files, both locked);
 //!   [`BACKUP_TAIL_SEEN`] remembers it (per project generation) until its tail runs out, after
-//!   which a replay is skipped as expired anyway.
+//!   which a replay is skipped as expired anyway. Only an upload that never arrived leaves the
+//!   tail sooner (`backup_take_back`).
 //! - **Reserve before sending.** [`Store::reserve_backup`] checks and books in one transaction,
-//!   so two sends can't both fit in the last room.
+//!   so two sends can't both fit in the last room (`backup_booking`).
 //! - **The level** (ok / 80% / 100%) queues a notice per transition: each fires once, with
 //!   hysteresis so a usage hovering at a threshold doesn't mail the tenant every pass
 //!   (`backup_notices`). It follows what is used with no booking of its own in it: as a send
@@ -35,11 +36,10 @@
 use super::slow_ledger::{MAX_ID, ensure_plain, prefix_range};
 use super::txn::ReadTxn;
 use super::*;
-use redb::ReadableTableMetadata;
 
 /// How long a sent version stays locked off-host (Compliance mode).
 pub const BACKUP_LOCK_DAYS: u64 = 30;
-const DAY: u64 = 86_400;
+pub(super) const DAY: u64 = 86_400;
 
 /// Bytes and files, counted together.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,7 +56,7 @@ impl Usage {
         }
     }
 
-    fn minus(self, o: Usage) -> Usage {
+    pub(super) fn minus(self, o: Usage) -> Usage {
         Usage {
             bytes: self.bytes.saturating_sub(o.bytes),
             files: self.files.saturating_sub(o.files),
@@ -212,7 +212,7 @@ fn current_project(
 }
 
 /// Who the incarnation `generation` of `project_id` counts against, if it still may count.
-enum Incarnation {
+pub(super) enum Incarnation {
     Live(Project),
     /// Deleted, cleanup pending: the tombstone names the generation (P0-LED-2). A tombstone
     /// blocks registering the id, so no other incarnation can share it meanwhile.
@@ -220,7 +220,11 @@ enum Incarnation {
 }
 
 impl Incarnation {
-    fn find(txn: &impl ReadTxn, project_id: &str, generation: &str) -> Result<Option<Self>> {
+    pub(super) fn find(
+        txn: &impl ReadTxn,
+        project_id: &str,
+        generation: &str,
+    ) -> Result<Option<Self>> {
         if let Some(p) = current_project(txn, project_id, generation)? {
             return Ok(Some(Self::Live(p)));
         }
@@ -231,15 +235,19 @@ impl Incarnation {
             .map(Self::Deleted))
     }
 
-    fn owner_key(&self) -> Result<String> {
+    pub(super) fn owner(&self) -> LedgerOwner<'_> {
         match self {
-            Self::Live(p) => owner_of(p).key(),
-            Self::Deleted(t) => LedgerOwner::of(t.tenant_id.as_deref(), &t.project_id).key(),
+            Self::Live(p) => owner_of(p),
+            Self::Deleted(t) => LedgerOwner::of(t.tenant_id.as_deref(), &t.project_id),
         }
+    }
+
+    fn owner_key(&self) -> Result<String> {
+        self.owner().key()
     }
 }
 
-fn tail_key(owner: &str, day: u64) -> String {
+pub(super) fn tail_key(owner: &str, day: u64) -> String {
     format!("{owner}\0{day:010}")
 }
 
@@ -316,7 +324,11 @@ fn top_up_retired_in(
 }
 
 /// The owner's named, unexpired tail and reserved totals at `now`.
-fn used_parts(txn: &impl ReadTxn, owner: &str, now: u64) -> Result<(Usage, Usage, Usage)> {
+pub(super) fn used_parts(
+    txn: &impl ReadTxn,
+    owner: &str,
+    now: u64,
+) -> Result<(Usage, Usage, Usage)> {
     let (lo, hi) = prefix_range(owner);
     let mut named = Usage::default();
     for e in txn
@@ -347,7 +359,7 @@ fn used_parts(txn: &impl ReadTxn, owner: &str, now: u64) -> Result<(Usage, Usage
 /// Twice the quotas of the live projects of the owner keyed `owner`, found through
 /// [`PROJECTS_BY_OWNER`]. Deleted projects add nothing; their tail still counts against what's
 /// left.
-fn limit_in(txn: &impl ReadTxn, owner: &str) -> Result<Usage> {
+pub(super) fn limit_in(txn: &impl ReadTxn, owner: &str) -> Result<Usage> {
     let quotas = txn.read_table(QUOTAS)?;
     let mut limit = Usage::default();
     for p in project_owners::projects_in(txn, owner)? {
@@ -360,7 +372,7 @@ fn limit_in(txn: &impl ReadTxn, owner: &str) -> Result<Usage> {
     Ok(limit)
 }
 
-fn over(want: Usage, limit: Usage) -> bool {
+pub(super) fn over(want: Usage, limit: Usage) -> bool {
     want.bytes > limit.bytes || want.files > limit.files
 }
 
@@ -401,7 +413,7 @@ fn next_level(current: LimitLevel, pm: u64) -> LimitLevel {
 
 /// Move `owner`'s level for `used` against `limit`, queueing a notice if it changed. A
 /// `refused` send only stamps [`LimitState::last_refused`].
-fn update_level_in(
+pub(super) fn update_level_in(
     txn: &redb::WriteTransaction,
     owner: LedgerOwner<'_>,
     used: Usage,
@@ -440,6 +452,53 @@ fn update_level_in(
     backup_notices::queue_in(txn, &notice)
 }
 
+/// What counts as named of `project_id`'s incarnation `generation` now; of a deleted one, what its
+/// tail got for that. `None` if it is neither.
+pub(super) fn named_in(
+    txn: &redb::WriteTransaction,
+    project_id: &str,
+    generation: &str,
+) -> Result<Option<Usage>> {
+    let live = match Incarnation::find(txn, project_id, generation)? {
+        None => return Ok(None),
+        Some(Incarnation::Deleted(tomb)) => return Ok(Some(tomb.backup_retired)),
+        Some(live @ Incarnation::Live(_)) => live,
+    };
+    let key = format!("{}\0{project_id}", live.owner_key()?);
+    let row: Option<NamedRow> = decode(txn.open_table(BACKUP_NAMED)?.get(key.as_str())?)?;
+    Ok(Some(row.map_or_else(Usage::default, |r| Usage {
+        bytes: r.bytes,
+        files: r.files,
+    })))
+}
+
+/// [`Store::set_backup_named`], in the caller's transaction. `None`: nothing was written.
+pub(super) fn set_named_in(
+    txn: &redb::WriteTransaction,
+    project_id: &str,
+    generation: &str,
+    named: Usage,
+) -> Result<Option<bool>> {
+    let live = match Incarnation::find(txn, project_id, generation)? {
+        None => return Ok(None),
+        Some(Incarnation::Deleted(tomb)) => return top_up_retired_in(txn, tomb, named).map(Some),
+        Some(live @ Incarnation::Live(_)) => live,
+    };
+    let key = format!("{}\0{project_id}", live.owner_key()?);
+    let row = NamedRow {
+        bytes: named.bytes,
+        files: named.files,
+        generation: generation.to_string(),
+    };
+    let mut table = txn.open_table(BACKUP_NAMED)?;
+    let old: Option<NamedRow> = decode(table.get(key.as_str())?)?;
+    let changed = old.as_ref() != Some(&row);
+    if changed {
+        table.insert(key.as_str(), serde_json::to_vec(&row)?.as_slice())?;
+    }
+    Ok(Some(changed))
+}
+
 impl Store {
     /// Set what `project_id`'s current copies name off-host, from the index's counters.
     /// `Some(changed)`, or `None` (nothing written) unless the project is registered under
@@ -456,29 +515,12 @@ impl Store {
         files: u64,
     ) -> Result<Option<bool>> {
         let txn = self.db.begin_write()?;
-        let changed = match Incarnation::find(&txn, project_id, generation)? {
-            None => return Ok(None),
-            Some(Incarnation::Deleted(tomb)) => {
-                top_up_retired_in(&txn, tomb, Usage { bytes, files })?
-            }
-            Some(live @ Incarnation::Live(_)) => {
-                let key = format!("{}\0{project_id}", live.owner_key()?);
-                let row = NamedRow {
-                    bytes,
-                    files,
-                    generation: generation.to_string(),
-                };
-                let mut table = txn.open_table(BACKUP_NAMED)?;
-                let old: Option<NamedRow> = decode(table.get(key.as_str())?)?;
-                let changed = old.as_ref() != Some(&row);
-                if changed {
-                    table.insert(key.as_str(), serde_json::to_vec(&row)?.as_slice())?;
-                }
-                changed
-            }
-        };
-        txn.commit()?;
-        Ok(Some(changed))
+        let changed = set_named_in(&txn, project_id, generation, Usage { bytes, files })?;
+        if changed.is_none() {
+            return Ok(None);
+        }
+        self.commit(txn)?;
+        Ok(changed)
     }
 
     /// Count versions that left `project_id`'s named set into its owner's tail, one file each,
@@ -528,85 +570,8 @@ impl Store {
             }
             counted
         };
-        txn.commit()?;
+        self.commit(txn)?;
         Ok(Some(counted))
-    }
-
-    /// Book `bytes` and `files` for a send by `owner`, if used + this fits its limit; else
-    /// [`Reserve::Refused`] and nothing booked, so the caller waits. Either way the owner's
-    /// level follows its usage before this in the same transaction (module docs), queueing a
-    /// notice on a transition; a refusal also stamps [`LimitState::last_refused`].
-    pub fn reserve_backup(
-        &self,
-        owner: LedgerOwner<'_>,
-        bytes: u64,
-        files: u64,
-        now: u64,
-    ) -> Result<Reserve> {
-        let key = owner.key()?;
-        let ask = Usage { bytes, files };
-        let txn = self.db.begin_write()?;
-        let outcome = {
-            let (named, tail, reserved) = used_parts(&txn, &key, now)?;
-            let limit = limit_in(&txn, &key)?;
-            let used = named.plus(tail).plus(reserved);
-            let refused = over(used.plus(ask), limit);
-            update_level_in(&txn, owner, used, limit, refused, now)?;
-            if refused {
-                Reserve::Refused
-            } else {
-                txn.open_table(BACKUP_RESERVED)?.insert(
-                    key.as_str(),
-                    serde_json::to_vec(&reserved.plus(ask))?.as_slice(),
-                )?;
-                Reserve::Granted
-            }
-        };
-        txn.commit()?;
-        Ok(outcome)
-    }
-
-    /// Give back a reservation once its send is done (or abandoned). Set the named totals
-    /// first, so used never dips below what is off-host. What the send landed counts by itself
-    /// now, so the owner's level follows (module docs).
-    pub fn release_backup(
-        &self,
-        owner: LedgerOwner<'_>,
-        bytes: u64,
-        files: u64,
-        now: u64,
-    ) -> Result<()> {
-        let key = owner.key()?;
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(BACKUP_RESERVED)?;
-            let held: Usage = decode(table.get(key.as_str())?)?.unwrap_or_default();
-            let left = held.minus(Usage { bytes, files });
-            if left.is_zero() {
-                table.remove(key.as_str())?;
-            } else {
-                table.insert(key.as_str(), serde_json::to_vec(&left)?.as_slice())?;
-            }
-        }
-        let (named, tail, reserved) = used_parts(&txn, &key, now)?;
-        let used = named.plus(tail).plus(reserved);
-        update_level_in(&txn, owner, used, limit_in(&txn, &key)?, false, now)?;
-        txn.commit()?;
-        Ok(())
-    }
-
-    /// Drop every reservation: at start-up, before the (single) sender runs, nothing is in
-    /// flight. Returns how many owners held one.
-    pub fn reset_backup_reservations(&self) -> Result<usize> {
-        let txn = self.db.begin_write()?;
-        let n = {
-            let mut table = txn.open_table(BACKUP_RESERVED)?;
-            let n = table.len()? as usize;
-            table.retain(|_, _| false)?;
-            n
-        };
-        txn.commit()?;
-        Ok(n)
     }
 
     /// `owner`'s usage and limit at `now`, deleted projects' tails included.
@@ -649,7 +614,7 @@ impl Store {
             })?;
             (stale, ids)
         };
-        txn.commit()?;
+        self.commit(txn)?;
         Ok(removed)
     }
 }

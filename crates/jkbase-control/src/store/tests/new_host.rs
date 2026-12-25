@@ -187,6 +187,7 @@ const FATES: &[(&str, Fate)] = {
     &[
         // About the lost machine, or files that were only there.
         ("vm_allocations", Cleared),
+        ("retired_slots", Cleared),
         ("hosts", Cleared),
         ("snapshots", Cleared),
         ("served_deployments", Cleared),

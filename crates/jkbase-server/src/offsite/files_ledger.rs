@@ -3,36 +3,42 @@
 //! the reservation each send holds while its bytes are in flight.
 //!
 //! **Order** (P0-LED-1): an outbox row reaches the tail BEFORE the named total drops, and a
-//! reservation is given back only AFTER the named total grew. A crash in between counts a file
-//! twice, never not at all: the limit only ever errs toward refusing a send, and every byte
-//! the provider locks is counted until its lock runs out.
+//! reservation is given back only WITH the named total's growth, in one transaction
+//! ([`Held::settle`]), or after. A crash in between counts a file twice, never not at all: the
+//! limit only ever errs toward refusing a send, and every byte the provider locks is counted
+//! until its lock runs out.
 //!
-//! **Letting go** (P0-LED-2): a version's uploads are in neither the named total nor the
-//! outbox until it is named. However the sender lets go of one without naming it (a delete's
-//! drain, an error, a failed send), [`let_go`] counts each of its files, sent or in flight,
-//! in the tail by file id before its booking goes. Whatever a crash left uncounted is found
-//! again from the engine: by the incarnation's first pass ([`sweep_page`], after the journal is
-//! resolved) or, for a deleted one, by [`count_all`] before its root is removed.
+//! **Letting go** (P0-LED-2): a version's uploads are in neither the named total nor the outbox
+//! until it is named. However the sender lets go of one without naming it (a delete's drain, an
+//! error, a failed send), [`let_go`] counts each of its files, sent or in flight, in the tail by
+//! file id before its booking goes. **What that counts too much:** a file that never arrived is
+//! in the tail until the provider is sure to have none of it ([`take_back`]); one of which it never
+//! told, or that is named after all, for as long as a lock would last. After a crash that is what
+//! was under way: one version's files, or one group's, 16 files and 8 MB at most
+//! ([`super::send_group`]). After a failure or a drain it is only the uploads that failed or were
+//! cut off. Never too little. Whatever a crash left uncounted is found again from the engine: by
+//! the incarnation's first pass ([`sweep_page`], after the journal is resolved) or, for a deleted
+//! one, by [`count_all`] before its root is removed.
 
 use super::files_send::Incarnation;
 use super::now_unix;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use jkbase_control::store::{LedgerOwner, Reserve, Store, TailEntry, Usage};
 use jkbase_objectstore::{BackupCopyReader, BackupJob, ObjectStore, UnnamedSegment};
 use tracing::warn;
 
 /// Outbox rows moved to the tail per index read.
-const DRAIN: usize = 256;
+const DRAIN: usize = if cfg!(test) { 8 } else { 256 };
 /// Most outbox reads in one hand-over. A tenant deleting faster than this drains leaves the
 /// rest for the next hand-over, and the named total waits with them (see [`hand_over`]).
-const MAX_DRAINS: usize = 64;
+const MAX_DRAINS: usize = if cfg!(test) { 2 } else { 64 };
 /// `segment_sent` rows per sweep page, and journal rows per page of [`count_all`].
 pub(super) const SWEEP: usize = 4_096;
 
 const GONE: &str = "the project was deleted or recreated during the pass";
 
 /// A send's booking against its owner's limit, given back however the send ends: dropped on
-/// error, on a delete's drain, and after [`hand_over`] on success.
+/// error and on a delete's drain, and with the named total on success ([`Held::settle`]).
 pub(super) struct Held<'a> {
     control: &'a Store,
     owner: LedgerOwner<'a>,
@@ -61,6 +67,23 @@ impl<'a> Held<'a> {
             },
         )
     }
+
+    /// [`Self::take`] for a group: all of `ask`, or `None` and nothing recorded, as its oldest file
+    /// may fit alone.
+    pub(super) fn take_together(
+        control: &'a Store,
+        owner: LedgerOwner<'a>,
+        ask: Usage,
+    ) -> Result<Option<Self>> {
+        let booked = control.reserve_backup_together(owner, ask, now_unix())?;
+        // Not made for a refusal: dropped, it would give back what it never had.
+        Ok((booked == Reserve::Granted).then(|| Self {
+            control,
+            owner,
+            bytes: ask.bytes,
+            files: ask.files,
+        }))
+    }
 }
 
 impl Held<'_> {
@@ -68,6 +91,25 @@ impl Held<'_> {
     /// resets it, when the first pass (or the delete) counts the files from the engine.
     pub(super) fn keep(self) {
         std::mem::forget(self);
+    }
+
+    /// `inc`'s named total is now `named`, this send's version in it: set it and give the booking
+    /// back at once. Without one the old total grows by the booking. Returns whether it moved. On
+    /// an error neither is done, and the booking is kept.
+    fn settle(self, inc: &Incarnation, named: Option<(u64, u64)>) -> Result<bool> {
+        let booked = Usage {
+            bytes: self.bytes,
+            files: self.files,
+        };
+        let set = self.control.settle_backup_send(
+            (&inc.id, &inc.generation),
+            named.map(|(bytes, files)| Usage { bytes, files }),
+            self.owner,
+            booked,
+            now_unix(),
+        );
+        self.keep(); // given back in there, or to stay
+        set?.context(GONE)
     }
 }
 
@@ -107,25 +149,62 @@ pub(super) fn count_files(
     }
 }
 
-/// The sender lets go of `job` without naming it (module docs): its files, sent or in flight,
+/// Take `files` (file id, and the bytes journalled for each), which the provider never got, back out
+/// of `inc`'s tail. `true` if any was in it.
+pub(super) fn take_back(
+    control: &Store,
+    inc: &Incarnation,
+    files: &[(&str, u64)],
+    now: u64,
+) -> Result<bool> {
+    if files.is_empty() {
+        return Ok(false);
+    }
+    match control.take_back_tail(&inc.id, &inc.generation, files, now)? {
+        Some(n) => Ok(n > 0),
+        None => bail!(GONE),
+    }
+}
+
+/// The sender lets go of `jobs` without naming them (module docs): their files, sent or in flight,
 /// to the tail, then what the engine can release to the outbox, then the outbox and the named
-/// total (a version named just before the cut lands there). Call while its booking is held.
-/// `Ok(changed)`; on an error the booking must be kept.
+/// total (a version named just before the cut, or sent with them, lands there), and with it `held`,
+/// their booking if they have one, is given back. Each step is one commit for all of them.
+/// `Ok(changed)`; on an error the booking is kept.
 pub(super) async fn let_go(
     control: &Store,
     store: &ObjectStore,
     inc: &Incarnation,
-    job: &BackupJob,
+    jobs: &[BackupJob],
+    held: Option<Held<'_>>,
 ) -> Result<bool> {
     let now = now_unix();
-    let counted = count_files(control, inc, &store.job_uploads(job, now).await?, now)?;
-    store.release_job(job).await?;
-    Ok(hand_over(control, store, inc).await? | counted)
+    let count = async {
+        if jobs.is_empty() {
+            return Ok(false);
+        }
+        let mut uploads = Vec::new();
+        for job in jobs {
+            uploads.extend(store.job_uploads(job, now).await?);
+        }
+        let counted = count_files(control, inc, &uploads, now)?;
+        store.release_jobs(jobs).await?;
+        anyhow::Ok(counted)
+    };
+    match count.await {
+        Ok(counted) => Ok(hand_over_sent(control, store, inc, held).await? | counted),
+        Err(e) => {
+            if let Some(h) = held {
+                h.keep();
+            }
+            Err(e)
+        }
+    }
 }
 
-/// One page of the sweep, `rows` sent files after segment `after`: orphans to the outbox, live versions' unnamed
-/// files to the tail. Returns where the next page starts (`None`: done) and whether the
-/// ledger changed. Only with no send in flight.
+/// One page of the sweep, `rows` sent files after segment `after`: orphans to the outbox, live
+/// versions' unnamed files to the tail. Returns where the next page starts (`None`: done) and
+/// whether the ledger changed. Only with no send in flight.
 pub(super) async fn sweep_page(
     control: &Store,
     store: &ObjectStore,
@@ -271,8 +350,9 @@ pub(super) async fn count_replaced(
 /// **Never less than is locked (P0-LED), but for one case:** a crash cuts off a send, the next
 /// start drops its booking, and its object is deleted or overwritten (the segment files go too)
 /// before that start's passes have resolved and swept the project. Only the index knew of those
-/// uploads then: if it breaks before they are swept, they are counted nowhere until their lock
-/// runs out. At most what one version's send had uploaded, per such crash.
+/// uploads then: if it breaks before they are swept, they are counted nowhere until their lock runs
+/// out. At most what one send had uploaded, per such crash: one version's files, or those of one
+/// group of small ones ([`super::send_group`]: 16 files, 8 MB).
 pub(super) fn unread_bound(
     old_root: &std::path::Path,
     kept: &std::collections::HashSet<String>,
@@ -304,11 +384,36 @@ pub(super) async fn hand_over(
     })
 }
 
+/// [`hand_over`] after a version was sent or let go of, and `held`, its booking if it needed one,
+/// given back with the named total that now counts it, in one commit. With outbox rows left over
+/// the old total takes the booking over, too high until a later hand-over empties the outbox (a
+/// deleted project's: until the lock ends). On an error the booking is kept, as the total may not
+/// have grown (P0-LED-1). A crash between naming and this drops the booking at the next start; the
+/// total set there counts the version, unless the outbox was that long: then the first one that
+/// empties it.
+pub(super) async fn hand_over_sent(
+    control: &Store,
+    store: &ObjectStore,
+    inc: &Incarnation,
+    held: Option<Held<'_>>,
+) -> Result<bool> {
+    let Some(held) = held else {
+        return hand_over(control, store, inc).await;
+    };
+    match drained_total(control, store, inc).await {
+        Ok((named, counted)) => Ok(held.settle(inc, named)? | counted),
+        Err(e) => {
+            held.keep();
+            Err(e)
+        }
+    }
+}
+
 /// Move `store`'s outbox to the tail of `inc`; returns the named total that may be set now, and
 /// whether the tail moved. The total is read FIRST: a version a tenant unnames meanwhile is then
 /// in both, never in neither. With rows left over (a tenant unnaming faster than [`MAX_DRAINS`]
-/// reads) there is none to set: the old one may still name what those rows hold, which errs
-/// toward counting them twice.
+/// reads) there is none to set: the old one still names what those rows hold, and may lack what was
+/// named since, which is for the caller to count ([`hand_over_sent`]).
 pub(super) async fn drained_total(
     control: &Store,
     store: &ObjectStore,
