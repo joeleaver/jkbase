@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use jkbase_common::logs::LogLine;
+use jkbase_common::vm_role::{VmRole, vm_id};
 use jkbase_control::api::{
     AppState, HookFuture, ObjectStoreHooks, SlowUsage, retry_pending_project_deletes, router,
 };
@@ -219,6 +221,59 @@ async fn successful_delete_frees_the_id_with_nothing_inherited() {
     assert_eq!(create(&h, &h.other, "app").await, 201);
     assert!(h.store.list_secrets("app").unwrap().is_empty());
     assert!(!obj.exists());
+}
+
+/// Usage rows and logs are keyed by VM id, and a project has a VM id per role. A delete takes
+/// all of them, a repeat of a failed one included, and none of another project's.
+#[tokio::test]
+async fn delete_takes_every_vm_roles_usage_and_logs() {
+    let h = spawn("vm-roles").await;
+    assert_eq!(create(&h, &h.owner, "app").await, 201);
+    // Another project, which the delete must not touch.
+    assert_eq!(create(&h, &h.other, "app-db").await, 201);
+
+    let logs = &h.state.log_store;
+    let line = LogLine {
+        server: "s".into(),
+        stream: "stdout".into(),
+        line: "tenant-1 output".into(),
+        timestamp: 0,
+        seq: 0,
+    };
+    let vms: Vec<String> = VmRole::ALL.iter().map(|r| vm_id("app", *r)).collect();
+    for id in vms.iter().map(String::as_str).chain(["app-db"]) {
+        logs.append(id, std::slice::from_ref(&line)).unwrap();
+        h.store.add_usage(id, 3600, 7, 7, 7, 0, 60).unwrap();
+    }
+    let kept = |id: &str| {
+        (
+            logs.read(id, 10, None, None).unwrap().len(),
+            h.store.sum_month_to_date(id, 0).unwrap().cpu_jiffies,
+        )
+    };
+    for id in &vms {
+        assert_eq!(kept(id), (1, 7), "{id} has its own logs and usage");
+    }
+
+    h.teardown_fails.store(true, Ordering::SeqCst);
+    assert_eq!(delete(&h, &h.owner, "app").await, 202);
+    // What a VM still up writes after the failed pass is the retry's to remove.
+    for id in &vms {
+        assert_eq!(kept(id), (0, 0), "{id} after the failed delete");
+        logs.append(id, std::slice::from_ref(&line)).unwrap();
+        h.store.add_usage(id, 3600, 7, 7, 7, 0, 60).unwrap();
+    }
+    h.teardown_fails.store(false, Ordering::SeqCst);
+    assert_eq!(retry_pending_project_deletes(&h.state).await, 0);
+    for id in &vms {
+        assert_eq!(kept(id), (0, 0), "{id} after delete");
+    }
+
+    assert_eq!(create(&h, &h.other, "app").await, 201);
+    for id in &vms {
+        assert_eq!(kept(id), (0, 0), "{id} under its next owner");
+    }
+    assert_eq!(kept("app-db"), (1, 7));
 }
 
 #[tokio::test]
