@@ -303,12 +303,17 @@ impl PlatformState {
     /// ([`Store::allocate_vm`]), so no concurrent deploy can take the same address. Returns it and
     /// whether it was created now.
     pub(crate) fn allocate_vm(&self, vm_id: &str) -> Result<(VmAllocation, bool)> {
+        Ok(self.allocate_vms(&[vm_id])?.remove(0))
+    }
+
+    /// [`Self::allocate_vm`] of several: all, or on an error none.
+    pub(crate) fn allocate_vms(&self, vm_ids: &[&str]) -> Result<Vec<(VmAllocation, bool)>> {
         #[cfg(test)]
-        if let Some(slot) = crate::vm_test_host::take_slot(vm_id) {
-            self.store.save_vm_allocation(&slot)?;
-            return Ok((slot, true));
+        if let Some(slots) = crate::vm_test_host::slots_of(vm_ids) {
+            return self.store.allocate_vms(vm_ids, &self.host_id, &slots);
         }
-        self.store.allocate_vm(vm_id, &self.host_id, &slot_identity)
+        self.store
+            .allocate_vms(vm_ids, &self.host_id, &slot_identity)
     }
 
     /// Allocate (or reuse) the public `external_port` + in-VM `agent_udp_port` for a

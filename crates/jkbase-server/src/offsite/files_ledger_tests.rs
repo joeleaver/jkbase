@@ -7,6 +7,7 @@ use super::*;
 use jkbase_control::store::Usage;
 use jkbase_seal::sealed_len;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -40,6 +41,7 @@ fn ctx(r: &Rig) -> FilesCtx<'_> {
         control: &r.control,
         sender: &r.sender,
         limits: SendLimits::default(),
+        file_charge: 0,
     }
 }
 
@@ -146,13 +148,16 @@ async fn a_failed_send_of_a_live_version_counts_its_uploads() {
     assert_eq!(u.tail, all);
     assert_eq!((u.named, u.reserved), (Usage::default(), Usage::default()));
 
+    let never = r.store.pending_sends(None, 9).await.unwrap()[0].sealed_size;
     r.s3.state().refuse_puts_after = false;
     let retry = r.pass(&key).await;
     assert_eq!(
         (retry.resolved.abandoned, retry.named, retry.files),
         (1, 1, 1)
     );
-    assert_eq!(r.usage().tail, all);
+    // But for the one that never arrived.
+    let u = r.usage();
+    assert_eq!((u.tail.files, u.tail.bytes), (2, all.bytes - never));
     r.assert_settled().await;
 }
 
@@ -257,4 +262,125 @@ async fn an_upload_in_flight_counts_from_when_it_is_counted() {
             files: 1
         }
     );
+}
+
+/// Fail the commit after the next `ok` that `set`s its hook, and no other.
+fn fail_one(set: impl Fn(Box<dyn Fn() -> bool + Send>), ok: usize) {
+    let made = AtomicUsize::new(0);
+    set(Box::new(move || made.fetch_add(1, SeqCst) != ok));
+}
+
+/// What a send booked stays booked if it can't be counted instead, though every later commit goes
+/// well: what it uploaded is locked off-host, and nothing else counts it yet (P0-LED-1).
+#[tokio::test]
+async fn a_send_that_cannot_be_counted_keeps_its_booking() {
+    // The first total, the booking, then settling. Of the index: journalled, named, then the
+    // replaced file forgotten.
+    for (ledger, commit) in [(true, 2), (false, 2)] {
+        let mut r = rig().await;
+        let key = r.confirm_key();
+        r.put("a", b"alpha", jkbase_objectstore::StorageClass::Standard)
+            .await;
+        r.pass(&key).await;
+        r.put("a", b"beta", jkbase_objectstore::StorageClass::Standard)
+            .await;
+        let before = r.usage();
+        if ledger {
+            // One more: the replaced file's way to the tail.
+            fail_one(|h| r.control.set_commit_hook(h), commit + 1);
+        } else {
+            fail_one(|h| r.store.set_commit_hook(h), commit);
+        }
+        let (gate, inc) = (r.gates.try_enter(PROJECT).unwrap(), r.inc());
+        let mut state = std::mem::take(&mut r.state);
+        let sent = send_project(ctx(&r), &r.svc, &r.store, &inc, &key, &gate, &mut state).await;
+        assert!(sent.is_err(), "ledger: {ledger}");
+        let u = r.usage();
+        assert_eq!(u.named, before.named, "ledger: {ledger}");
+        let sealed = sealed_len(4).unwrap();
+        let booked = Usage {
+            bytes: sealed,
+            files: 1,
+        };
+        assert_eq!(u.reserved, booked, "ledger: {ledger}");
+    }
+}
+
+/// So does one let go of whose uploads can't be counted.
+#[tokio::test]
+async fn a_send_let_go_of_uncounted_keeps_its_booking() {
+    let mut r = rig().await;
+    let key = r.confirm_key();
+    r.pass(&key).await;
+    r.put("a", b"alpha", jkbase_objectstore::StorageClass::Standard)
+        .await;
+    r.s3.state().refuse_puts = true;
+    // The first total and the booking go well, the tail's row doesn't.
+    fail_one(|h| r.control.set_commit_hook(h), 2);
+    let (gate, inc) = (r.gates.try_enter(PROJECT).unwrap(), r.inc());
+    let mut state = std::mem::take(&mut r.state);
+    let sent = send_project(ctx(&r), &r.svc, &r.store, &inc, &key, &gate, &mut state).await;
+    assert!(sent.is_err());
+    let u = r.usage();
+    assert_eq!((u.reserved.files, u.tail.files), (1, 0));
+}
+
+/// One that failed is remembered, so that what was sent of it is released once its file is deleted,
+/// not only by the next start's sweep.
+#[tokio::test]
+async fn a_failed_send_is_released_once_deleted() {
+    let mut r = rig().await;
+    let key = r.confirm_key();
+    r.pass(&key).await;
+    three_segments(&r).await;
+    {
+        let mut s = r.s3.state();
+        (s.puts_allowed, s.refuse_puts_after) = (1, true);
+    }
+    let sent = r.pass(&key).await;
+    assert_eq!((sent.files, sent.failed), (1, 1));
+    let object = r.store.next_backup_batch(1).await.unwrap().remove(0).key;
+    r.store.delete_object("bkt", &object).await.unwrap();
+    r.pass(&key).await;
+    assert_eq!(r.usage().tail.files, 1, "the one that arrived");
+    // A sweep finds nothing it would have to hand out.
+    r.store.settle_uploads(None, 99).await.unwrap();
+    assert!(r.store.drain_unnamed(99).await.unwrap().is_empty());
+}
+
+/// With more replaced files waiting than one hand-over takes, a version just sent is counted all the
+/// same: the old total takes its booking over, until one that is up to date can be set.
+#[tokio::test]
+async fn a_send_behind_a_long_outbox_is_counted() {
+    let mut r = rig().await;
+    let key = r.confirm_key();
+    let many = (DRAIN * MAX_DRAINS) as u64;
+    for n in 0..many {
+        r.put(
+            &format!("k{n}"),
+            b"alpha",
+            jkbase_objectstore::StorageClass::Standard,
+        )
+        .await;
+    }
+    r.pass(&key).await;
+    let (inc, one) = (r.inc(), sealed_len(5).unwrap());
+    for n in 0..many {
+        let k = format!("k{n}");
+        r.store.delete_object("bkt", &k).await.unwrap();
+    }
+    let files = |n| Usage {
+        bytes: n * one,
+        files: n,
+    };
+    let held = Held::take(&r.control, inc.owner(), one, 1).unwrap();
+    hand_over_sent(&r.control, &r.store, &inc, held)
+        .await
+        .unwrap();
+    let u = r.usage();
+    assert_eq!((u.named, u.reserved), (files(many + 1), files(0)));
+    assert_eq!(u.tail, files(many));
+    hand_over(&r.control, &r.store, &inc).await.unwrap();
+    let u = r.usage();
+    assert_eq!((u.named, u.tail), (files(0), files(many)));
 }

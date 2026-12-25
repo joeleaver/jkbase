@@ -32,6 +32,8 @@ setpriv --pdeathsig KILL \
     unshare --user --map-root-user --net --pid --mount-proc --kill-child sh -euc '
     ip link set lo up
     for n in 1 2 3; do ip addr add 172.16.0.$n/32 dev lo; done
+    # What the host dials the VM from, as over the bridge.
+    ip route replace local 172.16.0.2 dev lo table local src 172.16.0.1
     mount -t tmpfs -o size=2g,mode=700 process-test "$3"
     export TMPDIR="$3"
     exec "$1" --ignored --nocapture --test-threads=1 "mailbox::process_test::$2"

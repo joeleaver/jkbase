@@ -8,6 +8,7 @@ use crate::segments::ByteStream;
 use futures_util::StreamExt;
 use jkbase_pace::ReadLimit;
 use md5::{Digest, Md5};
+use std::collections::HashSet;
 use tokio::sync::oneshot;
 
 impl ObjectStore {
@@ -145,6 +146,40 @@ impl ObjectStore {
             .await
     }
 
+    /// [`Self::finish_segment_send`] of the last of `job`'s segments to go and [`Self::mark_sent`]
+    /// of `job`, both or neither.
+    pub async fn finish_version_send(
+        &self,
+        job: &BackupJob,
+        seg: &str,
+        sent: &SentSegment,
+        md5: [u8; 16],
+    ) -> Result<MarkOutcome> {
+        let (job, seg, sent) = (job.clone(), seg.to_string(), sent.clone());
+        self.inner
+            .ixw(move |ix| ix.finish_version_send(&job, &seg, &sent, md5, now_secs()))
+            .await
+    }
+
+    /// [`Self::begin_segment_send`] of all of `files` in one commit, or of none.
+    pub async fn begin_group_send(&self, files: Vec<GroupUpload>) -> Result<()> {
+        self.inner
+            .ixw(move |ix| ix.begin_group_send(&files, now_secs()))
+            .await
+    }
+
+    /// [`Self::finish_version_send`] of all of `sent`, and [`Self::abandon_segment_send`] of the
+    /// segments `never`, in one commit, or none of it. Each version's outcome is its own, in order.
+    pub async fn finish_group_send(
+        &self,
+        sent: Vec<GroupSent>,
+        never: Vec<String>,
+    ) -> Result<Vec<MarkOutcome>> {
+        self.inner
+            .ixw(move |ix| ix.finish_group_send(&sent, &never, now_secs()))
+            .await
+    }
+
     /// `seg`'s file is known not to be at the provider: drop its journal row. Returns
     /// whether it was pending.
     pub async fn abandon_segment_send(&self, seg: &str) -> Result<bool> {
@@ -167,6 +202,12 @@ impl ObjectStore {
             .await
     }
 
+    /// The versions with an upload begun and not finished (bucket, key, change): none can be sent
+    /// until it is known what became of it.
+    pub async fn pending_versions(&self) -> Result<HashSet<(String, String, u64)>> {
+        self.inner.ix(|ix| ix.pending_versions()).await
+    }
+
     /// The uploads of `job`'s segments `segs` hold bytes other than were stored: nothing will name
     /// them, and the segments may be sent again.
     pub async fn discard_uploads(&self, job: &BackupJob, segs: &[String]) -> Result<()> {
@@ -186,6 +227,12 @@ impl ObjectStore {
     pub async fn release_job(&self, job: &BackupJob) -> Result<usize> {
         let job = job.clone();
         self.inner.ixw(move |ix| ix.release_job(&job)).await
+    }
+
+    /// [`Self::release_job`] of all of `jobs` in one commit.
+    pub async fn release_jobs(&self, jobs: &[BackupJob]) -> Result<usize> {
+        let jobs = jobs.to_vec();
+        self.inner.ixw(move |ix| ix.release_jobs(&jobs)).await
     }
 
     /// With no send in flight, one page of sent files after segment `after`: those of
@@ -215,8 +262,11 @@ impl ObjectStore {
         self.inner.ix(move |ix| ix.drain_unnamed(n)).await
     }
 
-    /// The ledger has recorded the outbox rows of file ids `ids`.
+    /// The ledger has recorded the outbox rows of file ids `ids`. None commits nothing.
     pub async fn forget_unnamed(&self, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         let ids = ids.to_vec();
         self.inner.ixw(move |ix| ix.forget_unnamed(&ids)).await
     }
@@ -360,6 +410,12 @@ pub(super) mod test_support {
     }
 
     impl ObjectStore {
+        /// `hook` is asked before each index commit from now on. False fails that one, as if the
+        /// server had died just before it.
+        pub fn set_commit_hook(&self, hook: impl Fn() -> bool + Send + 'static) {
+            *self.inner.index.commit_hook.lock().unwrap() = Some(Box::new(hook));
+        }
+
         /// From now on [`Self::local_source`] of `segment` fails so (`None`: no longer).
         pub fn set_read_fault(&self, segment: &str, fault: Option<ReadFault>) {
             let mut faults = self.inner.faults.lock().unwrap();

@@ -1,10 +1,9 @@
 //! One client connection, from accept to its end.
 
 use super::sessions::MailSession;
-use super::{MailLookup, MailPort, MailRoute, Shared, prologue, proxy_v2, relay};
+use super::{MailLookup, MailPort, MailRoute, Shared, dial, prologue, proxy_v2, relay};
 use jkbase_common::routing::normalize_host;
 use jkbase_wsproxy::set_relay_keepalive;
-use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -13,8 +12,6 @@ use tokio_rustls::rustls::ProtocolVersion;
 use tokio_rustls::server::TlsStream;
 use tracing::debug;
 
-/// Between attempts at a VM whose mail server isn't listening yet.
-const CONNECT_RETRY: Duration = Duration::from_millis(100);
 /// For telling a client to come back later.
 const GOODBYE: Duration = Duration::from_secs(2);
 
@@ -133,7 +130,7 @@ async fn reach(
     route: &MailRoute,
     header: Vec<u8>,
 ) -> Result<TcpStream, &'static str> {
-    let ip = tokio::time::timeout(shared.limits.wake, shared.backend.wake(&route.vm_id))
+    tokio::time::timeout(shared.limits.wake, shared.backend.wake(&route.vm_id))
         .await
         .map_err(|_| "the mail VM took too long to wake")?
         .map_err(|e| {
@@ -146,15 +143,7 @@ async fn reach(
         MailPort::Submissions | MailPort::Submission => shared.vm_submission_port,
     };
     tokio::time::timeout(shared.limits.connect, async {
-        let mut vm = loop {
-            match TcpStream::connect((ip.as_str(), vm_port)).await {
-                Ok(vm) => break vm,
-                Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
-                    tokio::time::sleep(CONNECT_RETRY).await;
-                }
-                Err(_) => return Err("the mail VM can't be reached"),
-            }
-        };
+        let mut vm = dial::dial(&*shared.backend, &route.vm_id, vm_port).await?;
         let _ = vm.set_nodelay(true);
         let _ = set_relay_keepalive(&vm);
         vm.write_all(&header)

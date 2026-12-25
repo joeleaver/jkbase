@@ -30,6 +30,7 @@ fn worker(c: &mut CopyRig, limit: &ReadLimit) -> Worker {
     );
     let setup = Setup {
         sender: nightly.unwrap().with_read_limit(limit.clone()),
+        file_charge: 0,
         hourly: Some(hourly.with_read_limit(limit.clone())),
         keys: c.r.keys.clone(),
         work_dir: c.work.clone(),
@@ -102,6 +103,22 @@ async fn a_large_database_holds_up_nothing_else() {
     tokio::time::timeout(soon, gone)
         .await
         .expect("still reading");
+}
+
+/// The config's charge reaches the round: once, as the files go together.
+#[tokio::test]
+async fn a_round_of_files_counts_the_configs_charge() {
+    const CHARGE: u64 = 1 << 40;
+    let mut c = copy_rig(true).await;
+    c.r.confirm_key();
+    for k in ["a", "b"] {
+        c.r.put(k, b"new", StorageClass::Standard).await;
+    }
+    let limit = ReadLimit::bytes_per_sec(u64::MAX);
+    let mut w = worker(&mut c, &limit);
+    w.setup.file_charge = CHARGE;
+    w.send_files().await;
+    assert_eq!(limit.taken() / CHARGE, 1);
 }
 
 /// A new project's first index copy waits until its files could be sent. The round that only finds

@@ -322,12 +322,13 @@ The console shows failures per mailbox and the refused addresses, and can clear 
 
 ### 4.5 Calendars and contacts
 
-`https://<mbx_id>.mail.<platform>` goes through the existing proxy with a new target role, `Mail`, which
-wakes and holds the mail VM and not the app's, on a port of its own (today one port serves all VMs). HTTP methods are passed as they are, and WebDAV's are
-just more of them [R: `forward.rs:178`].
+`https://<mbx_id>.mail.<platform>` comes to the existing proxy, which hands these names to a path of their own before
+its ordinary routing (built: `jkbase-proxy/src/mail_dav/`). It wakes and holds the mail VM and not the app's, on the VM's port 8080.
+DAV's methods pass, all others get `405`.
 
 **Only these paths pass; all others are `404` at the proxy:** `/dav/cal`, `/dav/card`, `/dav/pal`,
-`/dav/itip` and what is under them, `/.well-known/caldav`, `/.well-known/carddav`.
+`/dav/itip` and what is under them, `/.well-known/caldav`, `/.well-known/carddav`. The host answers the last two
+itself, by sending the client to `/dav/cal` or `/dav/card`.
 
 - The test is on the raw path. One with `..`, `//`, `\`, or an encoded dot, slash, backslash or percent
   is refused, so the proxy and Stalwart can't disagree about what a path means.
@@ -336,6 +337,15 @@ just more of them [R: `forward.rs:178`].
   fork that refuses management on a public listener, not a path rule.
 - Request bodies up to 25 MiB. The host tells Stalwart the client by a PROXY header, as on the mail ports: one
   connection per client, never shared. Stalwart ignores `X-Forwarded-For`, which it would believe from any peer.
+- `Destination` (of `MOVE` and `COPY`) and the places named in `If` pass the same test, and must be on the same host.
+- Headers pass by name, both ways. Of a request: what DAV needs, so nothing that claims to say who the client is. Of an answer:
+  no cookies, no policies, and a `Location` only to a path that itself passes.
+- **The host can't tell a right password from a wrong one; the VM's answer does.** Without a password nothing reaches the VM.
+  With one, an address that hasn't been let in within 7 days wakes the VM only within a small hourly budget that all such addresses
+  share, and doesn't hold it awake. The price: somebody who knows the name can use the budget up, and then a phone at a new address
+  waits until the VM is awake for another reason. Too many `401`s shut an address out of that one VM for a while.
+- It asks for a closed sign-in and is cut like the mail ports (§4.4). Each request is one connection to the VM.
+  Limits: [mailbox-client-ports.md](mailbox-client-ports.md).
 - The agent's own HTTP handling isn't in the way: in this role port 8080 is Stalwart's.
 
 ## 5. Inbound
@@ -913,7 +923,7 @@ else's.
 | 7 | **Client ports**: sockets, TLS names and wildcard certificate, 587 prologue, PROXY, limits | 1; whole path with 4 | test. Built, off |
 | 8 | **`personal`**, in two PRs. 8a: the stream's reader, records and rules. 8b: admission by VM role, one submission, failure notices, ids both ways | 8a: 2. 8b: 4, 6, 8a | test |
 | 9 | **Platform-domain grant** and reserved labels. The server can now do `platform-mail-domain` | 2, 8a | test |
-| 10 | **DAV through the proxy**, SRV checks, autoconfig, autodiscover, Apple profile | 4 | test (DAV); customers (rest) |
+| 10 | 10a: **DAV through the proxy**. Built, off. 10b: SRV checks, autoconfig, autodiscover, Apple profile | 4, 7 | 10a: test. 10b: customers |
 | 11 | **Console** Mail section | 2, 5 | customers |
 | 12 | **Upgrade** with copy and way back | 4 | customers |
 | 13 | **Backups for `.mail`**: copy job, keeper's check, restore, rehearsal | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |

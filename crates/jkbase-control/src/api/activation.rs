@@ -200,7 +200,7 @@ pub(super) async fn activate_deployment(
         // the old VM still runs the old tree, so put `live` and the store back on it rather than
         // let the next wake boot the refused one. Any other error is past teardown: the new tree
         // stays live (its metadata image may already be rebuilt — see the precheck comment).
-        if !outcome.committed && e.downcast_ref::<DeployRefused>().is_some() {
+        if !outcome.committed && is_refusal(&e) {
             undo_refused(state, project, before, version, &deploy_path).await;
         } else {
             // Committed (past teardown): bounded like a success, or a tenant could pile up

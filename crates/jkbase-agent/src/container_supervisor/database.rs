@@ -6,6 +6,8 @@ use super::{ContainerSupervisor, ManagedServer, ServerManifest, VolumeMount};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tokio::process::Child;
 use tracing::info;
 
 /// Reserved supervised-server name of the managed database. It is loopback-only and must
@@ -31,6 +33,13 @@ pub(crate) const RHYPEDB_RESTORE_DIR: &str = "/mnt/data/volumes/rhypedb-restore"
 /// `RHYPEDB_RESTORE_FROM=/restore/snapshot` when its `MANIFEST.json` is present. A complete
 /// untar renames into place atomically, so a partial/interrupted restore is never visible.
 const RHYPEDB_RESTORE_STAGING: &str = "/mnt/data/volumes/rhypedb-restore/snapshot";
+
+/// How long a killed DB may take to be gone before a restore gives up on it. Normally milliseconds;
+/// far longer means that its disk hangs.
+const KILLED_WITHIN: Duration = Duration::from_secs(120);
+
+/// How often a restore looks whether the killed DB is gone.
+const KILLED_POLL: Duration = Duration::from_millis(20);
 
 /// True if `dir` holds a COMPLETE rhypedb snapshot: a parseable `MANIFEST.json` plus every
 /// load-bearing file it vouches for (each listed SST under `sst/`, `wal.log`, `schema.rhype`).
@@ -137,6 +146,13 @@ fn db_manifest(admin_token: Option<&str>, meta_dir: &Path) -> ServerManifest {
     }
 }
 
+/// The managed DB among `servers`.
+fn supervised(servers: &mut [ManagedServer]) -> Result<&mut ManagedServer> {
+    (servers.iter_mut())
+        .find(|s| s.name == DB_SERVER_NAME)
+        .context("managed DB is not supervised")
+}
+
 impl ContainerSupervisor {
     /// Start the managed database (RhypeDB) as a dedicated, loopback-only supervised
     /// server composed from the rhypedb runtime layer (`lowerdir=rhypedb:base`). This is
@@ -213,31 +229,77 @@ impl ContainerSupervisor {
     /// Respawn the managed DB so it restore-on-boots from the freshly-staged snapshot
     /// ([RB9]). The caller has already untarred a complete snapshot to [`RHYPEDB_RESTORE_STAGING`]
     /// (its `MANIFEST.json` present), so [`db_manifest`] now adds the `/restore` volume +
-    /// `RHYPEDB_RESTORE_FROM`. Held under the servers write lock across kill→reap→respawn so
-    /// the health loop can't race-respawn a plain (non-restoring) DB onto the same data dir,
-    /// and rhypedb (single-writer) has released its data-dir lock before the restoring process
-    /// starts.
+    /// `RHYPEDB_RESTORE_FROM`.
     pub async fn restore_database(&self, admin_token: Option<&str>) -> Result<()> {
-        let mut servers = self.servers.write().await;
-        let srv = servers
-            .iter_mut()
-            .find(|s| s.name == DB_SERVER_NAME)
-            .ok_or_else(|| anyhow::anyhow!("managed DB is not supervised"))?;
-        let lowerdirs = srv
-            .layers
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("managed DB has no layers"))?;
-        if let Some(mut child) = srv.process.take() {
-            let _ = child.start_kill();
-            let _ = child.wait().await; // reap → release the single-writer data-dir lock
-        }
         let manifest = db_manifest(admin_token, Path::new(RHYPEDB_META_DIR)); // sees the staged snapshot → restore env
-        let process = spawn_server_layered(&srv.name, &manifest, &lowerdirs, &self.logs)?;
-        srv.manifest = manifest;
-        srv.set_process(process);
-        srv.restart_count = 0;
-        srv.next_restart_at = None;
-        Ok(())
+        let kill = |old: &mut Child| {
+            let _ = old.start_kill();
+        };
+        let spawn = |manifest: &ServerManifest, layers: &[PathBuf]| {
+            spawn_server_layered(DB_SERVER_NAME, manifest, layers, &self.logs)
+        };
+        self.replace_database(manifest, KILLED_WITHIN, kill, spawn)
+            .await
+    }
+
+    /// `kill` the managed DB and, once it is gone, `spawn` it with `manifest`.
+    ///
+    /// - **Never two on the same data**: rhypedb is single-writer, so the next one starts only once
+    ///   the old one is reaped, which is when its data-dir lock is released.
+    /// - **The `servers` lock is not held while it dies.** Every routed request reads it, and a
+    ///   killed process stuck in disk I/O stays for as long as that takes.
+    /// - **The health loop may see it gone first**, and then starts the next one itself. So
+    ///   `manifest` is in place before the kill: nothing starts the DB without it.
+    /// - **Not gone `within` that**: an error, and the health loop starts it whenever it is.
+    async fn replace_database(
+        &self,
+        manifest: ServerManifest,
+        within: Duration,
+        kill: impl FnOnce(&mut Child),
+        spawn: impl FnOnce(&ServerManifest, &[PathBuf]) -> Result<Child>,
+    ) -> Result<()> {
+        let layers = {
+            let mut servers = self.servers.write().await;
+            let srv = supervised(&mut servers)?;
+            let layers = (srv.layers.clone()).context("managed DB has no layers")?;
+            srv.manifest = manifest;
+            srv.restart_count = 0;
+            srv.next_restart_at = None;
+            srv.replacing = true;
+            srv.healthy = false;
+            if let Some(old) = &mut srv.process {
+                kill(old);
+            }
+            layers
+        };
+        let deadline = Instant::now() + within;
+        loop {
+            {
+                let mut servers = self.servers.write().await;
+                let srv = supervised(&mut servers)?;
+                if !srv.replacing {
+                    return Ok(()); // the health loop started it
+                }
+                let gone = match &mut srv.process {
+                    Some(old) => (old.try_wait())
+                        .context("check whether the old database has stopped")?
+                        .is_some(),
+                    None => true,
+                };
+                if gone {
+                    srv.process = None;
+                    let process = spawn(&srv.manifest, &layers)?;
+                    srv.set_process(process);
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!(
+                    "the old database process has not stopped yet; the database starts from the backup once it has"
+                );
+            }
+            tokio::time::sleep(KILLED_POLL).await;
+        }
     }
 
     /// Called once a restore has completed (the DB is serving again): remove the staged
@@ -258,6 +320,106 @@ impl ContainerSupervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::container_supervisor::test_support::{alive_child, supervising};
+    use std::cell::Cell;
+
+    /// What shows that a DB was started for a restore.
+    const RESTORING: u16 = 4299;
+
+    /// A supervisor of a managed DB and one tenant server, the DB's pid, and the manifest to
+    /// restore with.
+    async fn with_database() -> (ContainerSupervisor, i32, ServerManifest) {
+        let containers = supervising(&[(DB_SERVER_NAME, 4200), ("web", 3000)]);
+        let (pid, manifest) = {
+            let mut servers = containers.servers.write().await;
+            let db = supervised(&mut servers).unwrap();
+            db.layers = Some(vec![PathBuf::from("/layer")]);
+            let pid = db.process.as_ref().unwrap().id().unwrap();
+            let mut manifest = db.manifest.clone();
+            manifest.port = RESTORING;
+            (pid as i32, manifest)
+        };
+        (containers, pid, manifest)
+    }
+
+    /// Whether `pid` still exists, unreaped included.
+    fn exists(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    fn kill_now(pid: i32) {
+        // SAFETY: a child of this test, not reaped yet.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    }
+
+    #[tokio::test]
+    async fn a_database_slow_to_die_holds_up_no_request_and_is_never_doubled() {
+        let (containers, old, manifest) = with_database().await;
+        let started = Cell::new(false);
+        let spawn = |manifest: &ServerManifest, _: &[PathBuf]| {
+            assert!(!exists(old), "started beside the old one");
+            assert_eq!(manifest.port, RESTORING);
+            started.set(true);
+            Ok(alive_child())
+        };
+        // The signal is sent, and takes effect only when the test says so.
+        let restore = containers.replace_database(manifest, KILLED_WITHIN, |_| (), spawn);
+        let meanwhile = async {
+            for _ in 0..5 {
+                tokio::time::sleep(KILLED_POLL).await;
+                let routed = containers.get_server_for_route("web");
+                let routed = tokio::time::timeout(Duration::from_secs(5), routed).await;
+                assert!(routed.expect("routing waits for the database").is_some());
+                containers.run_health_checks().await;
+                assert!(exists(old) && !started.get());
+            }
+            kill_now(old);
+        };
+        let (restored, ()) = tokio::join!(restore, meanwhile);
+        restored.unwrap();
+        assert!(started.get());
+        let mut servers = containers.servers.write().await;
+        let db = supervised(&mut servers).unwrap();
+        assert!(db.process.is_some() && !db.replacing);
+    }
+
+    #[tokio::test]
+    async fn a_database_the_health_loop_started_first_is_left_alone() {
+        let (containers, old, manifest) = with_database().await;
+        let spawn = |_: &ServerManifest, _: &[PathBuf]| panic!("started a second one");
+        let restore = containers.replace_database(manifest, KILLED_POLL * 10, |_| (), spawn);
+        let health_loop = async {
+            tokio::time::sleep(KILLED_POLL).await;
+            let mut servers = containers.servers.write().await;
+            let db = supervised(&mut servers).unwrap();
+            kill_now(old);
+            db.process.take().unwrap().wait().await.unwrap();
+            db.set_process(alive_child());
+        };
+        let (restored, ()) = tokio::join!(restore, health_loop);
+        restored.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_database_that_doesnt_die_is_given_up_on_but_not_replaced() {
+        let (containers, old, manifest) = with_database().await;
+        let spawn = |_: &ServerManifest, _: &[PathBuf]| panic!("started beside the old one");
+        let gave_up = containers
+            .replace_database(manifest, KILLED_POLL * 3, |_| (), spawn)
+            .await;
+        assert!(gave_up.unwrap_err().to_string().contains("not stopped"));
+        containers.run_health_checks().await;
+        {
+            let mut servers = containers.servers.write().await;
+            let db = supervised(&mut servers).unwrap();
+            assert_eq!(db.process.as_ref().and_then(Child::id), Some(old as u32));
+            // What the health loop starts once it is gone: never the database as it was, over
+            // whose new writes the staged backup would go at some later start.
+            assert_eq!(db.manifest.port, RESTORING);
+        }
+        assert!(exists(old));
+    }
 
     #[test]
     fn db_manifest_p4_env_reflects_meta_volume() {

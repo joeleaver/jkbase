@@ -160,6 +160,25 @@ fn the_read_limit_is_one_and_within_bounds() {
     }
 }
 
+/// What a file's commits count: 4 MB unless the config says otherwise, 0 being off.
+#[test]
+fn the_file_charge_is_within_bounds() {
+    let f = fixture();
+    let with = |line: &str| f.load(&f.toml("https://s3.example.com", line));
+    assert_eq!(with("").unwrap().file_charge, 4_000_000);
+    for mb in [0, 1, 100] {
+        let setup = with(&format!("file_charge_mb = {mb}")).unwrap();
+        assert_eq!(setup.file_charge, mb * 1_000_000);
+    }
+    for bad in ["101", "4000000", "-1", "2.5", "\"4\"", "\"none\""] {
+        let err = with(&format!("file_charge_mb = {bad}")).err().expect(bad);
+        assert!(
+            format!("{err:#}").contains("file_charge_mb"),
+            "{bad}: {err:#}"
+        );
+    }
+}
+
 #[test]
 fn a_config_or_secret_others_could_touch_is_refused() {
     let f = fixture();
