@@ -28,5 +28,7 @@ bytes = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Its own tests use the hooks too, built alone as well.
+jkbase-objectstore = { path = ".", features = ["test-support"] }
 tower = { workspace = true }
 http-body-util = { workspace = true }
