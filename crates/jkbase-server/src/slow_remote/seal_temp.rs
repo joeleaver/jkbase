@@ -1,6 +1,6 @@
 //! Seal a local segment into a temp file for upload. The engine hands the segment over as a
 //! pinned byte stream (`ObjectStore::move_source`), so an overwrite can't delete it mid-copy.
-//! It is sealed on a blocking thread at idle disk priority ([`IdleIo`]).
+//! It is read and sealed at idle disk priority ([`on_idle_thread`]).
 //!
 //! The temp file is created new (`O_EXCL`) with mode 0600, under a name no other call uses, and
 //! removed however the move ends ([`SealedTemp`]'s drop). One left by a crash is swept when the
@@ -15,7 +15,7 @@
 //! through [`TaskSide`], which removes the file: the caller only sees the task fail.
 
 use super::config::TEMP_PREFIX;
-use super::idle_io::IdleIo;
+use super::idle_io::on_idle_thread;
 use anyhow::{Context, Result, bail};
 use jkbase_objectstore::segments::ByteStream;
 use jkbase_seal::{Encoding, ObjectId, ObjectKey, SealedInfo};
@@ -127,8 +127,7 @@ pub(crate) async fn seal_stream(
         path: Some(path.clone()),
     };
     let p = path.clone();
-    let info = tokio::task::spawn_blocking(move || -> Result<SealedInfo> {
-        let _idle = IdleIo::enter();
+    let info = on_idle_thread(move || -> Result<SealedInfo> {
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -202,6 +201,40 @@ mod tests {
             .expect("the panic is an error");
         assert!(format!("{err:#}").contains("seal task"), "{err:#}");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// The source is read in the idle class, and no pool thread its reads had spawned stays in it to
+    /// serve tenants.
+    #[tokio::test]
+    async fn a_seal_reads_idle_and_leaves_the_servers_pool_alone() {
+        use jkbase_pace::priority::io_is_idle;
+        use tokio::task::spawn_blocking;
+        let dir = tempfile::tempdir().unwrap();
+        let idle = Arc::new(Mutex::new(Vec::new()));
+        let seen = idle.clone();
+        let src: ByteStream = Box::pin(futures_util::stream::unfold(0u8, move |n| {
+            let seen = seen.clone();
+            async move {
+                // As `tokio::fs` reads.
+                let read = spawn_blocking(io_is_idle).await.unwrap();
+                seen.lock().unwrap().push(read);
+                (n < 3).then(|| (Ok::<_, std::io::Error>(Bytes::from_static(b"abcd")), n + 1))
+            }
+        }));
+        let id = ObjectId::random();
+        let key = jkbase_seal::DataKey::generate().object_key(&id);
+        seal_stream(src, key, id, 12, dir.path()).await.unwrap();
+        assert_eq!(*idle.lock().unwrap(), [true; 4]);
+        // Two at once, so more than the last thread used is asked.
+        let both = Arc::new(std::sync::Barrier::new(2));
+        let ask = |b: Arc<std::sync::Barrier>| {
+            spawn_blocking(move || {
+                b.wait();
+                io_is_idle()
+            })
+        };
+        let (a, b) = tokio::join!(ask(both.clone()), ask(both));
+        assert_eq!((a.unwrap(), b.unwrap()), (false, false));
     }
 
     /// A seal cut off mid-stream (its caller timed out) stops reading its source, and its
