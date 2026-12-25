@@ -466,7 +466,7 @@ impl Dispatcher {
                     "inbound: server refused the copy; dropped");
                 return (Done::Finish, Server::Answered);
             }
-            Ok(DeliverResponse::Retry { reason }) => reason,
+            Ok(DeliverResponse::Retry { reason, .. }) => reason,
             // Said of mailboxes' copies, and there are none here. Nothing to drop an app's on.
             Ok(
                 other @ (DeliverResponse::Deleted

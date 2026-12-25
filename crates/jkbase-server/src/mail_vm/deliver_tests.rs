@@ -7,7 +7,7 @@ use jkbase_common::mail_inbound::{
     AcceptedRecipient, AcceptedReport, DeliverResponse, InboundReserveResponse, MailboxTarget,
 };
 use jkbase_common::mailbox::LMTP_PORT;
-use jkbase_control::mail::mailbox_deliver::{MailboxHost, Times, Tried};
+use jkbase_control::mail::mailbox_deliver::{MailboxHost, Message, Times, Tried};
 use jkbase_control::store::{HeldWhy, MailboxDelivery, ReadyCopy};
 use jkbase_mail_admin::HDR_SENT_TO;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -194,6 +194,10 @@ impl Mail {
     }
 }
 
+fn whole() -> Message {
+    Message::whole(MESSAGE)
+}
+
 fn times() -> Times {
     let now = Instant::now();
     Times {
@@ -210,6 +214,15 @@ fn is_held(tried: &Tried, why: HeldWhy, says: &str) {
     }
 }
 
+/// Nothing was said of the letter.
+#[track_caller]
+fn is_no_vm(tried: &Tried, says: &str) {
+    match tried {
+        Tried::NoVm(reason) if reason.contains(says) => {}
+        other => panic!("{other:?}, not {says}"),
+    }
+}
+
 #[tokio::test]
 async fn a_letter_wakes_the_vm_and_arrives() {
     let m = mail().await;
@@ -217,7 +230,7 @@ async fn a_letter_wakes_the_vm_and_arrives() {
     (m.r.platform.lock().await.vm_states).insert(ID.into(), VmLifecycle::Hibernated);
     m.edit(|a| a["usedDiskQuota"] = 700.into());
     let by = m.by(WELL, plain);
-    let tried = by.deliver(&copy, MESSAGE, times()).await;
+    let tried = by.deliver(&copy, &mut whole(), times()).await;
     assert!(matches!(tried, Tried::Stored), "{tried:?}");
     assert_eq!(*m.r.woken.lock().unwrap(), [ID]);
     assert!(by.activity.read().await.contains_key(ID));
@@ -233,34 +246,39 @@ async fn a_letter_wakes_the_vm_and_arrives() {
     assert!(heard.ends_with(&should), "{heard}");
 
     // The same bytes if it has to come again.
-    by.deliver(&copy, MESSAGE, times()).await;
+    by.deliver(&copy, &mut whole(), times()).await;
     let letters = m.letters();
     assert!(letters.len() == 2 && letters[0] == letters[1]);
     assert_eq!(m.r.woken.lock().unwrap().len(), 1);
 }
 
-/// What the edge names goes into a header only as an address; and what can't be sent wakes nobody.
+/// What the edge names goes into a header only as an address. A letter that can't be sent never comes
+/// to its last line, which alone would make it one.
 #[tokio::test]
 async fn what_the_edge_names_is_checked() {
     let m = mail().await;
     let mut copy = m.copy("shop", "jo", "in_01");
     copy.copy.recipients = vec!["x@y\r\nBcc: z".into(), "jo+b@shop.example".into()];
     let by = m.by(WELL, plain);
-    by.deliver(&copy, MESSAGE, times()).await;
+    by.deliver(&copy, &mut whole(), times()).await;
     copy.copy.recipients.pop();
-    by.deliver(&copy, MESSAGE, times()).await;
+    by.deliver(&copy, &mut whole(), times()).await;
     for (letter, address) in m.letters().iter().zip(["jo+b", "jo"]) {
         let header = format!("{HDR_SENT_TO}: {address}@shop.example\r\n");
         assert!(letter.contains(&header) && !letter.contains("Bcc"));
     }
     m.r.platform.lock().await.vm_states.remove(ID);
     copy.copy.envelope_from = "a@b c".into();
-    let tried = by.deliver(&copy, MESSAGE, times()).await;
+    let tried = by.deliver(&copy, &mut whole(), times()).await;
     is_held(&tried, HeldWhy::Failed, "sender");
+    assert!(m.r.woken.lock().unwrap().is_empty() && m.letters().len() == 2);
+    started(&m.r.platform, "shop").await;
     let copy = m.copy("shop", "jo", "in_02");
-    let tried = by.deliver(&copy, b"a\nb", times()).await;
-    is_held(&tried, HeldWhy::Failed, "alone");
-    assert!(m.r.woken.lock().unwrap().is_empty());
+    let tried = by
+        .deliver(&copy, &mut Message::whole(b"a\nb"), times())
+        .await;
+    assert!(matches!(&tried, Tried::NotThisOne(why) if why.contains("alone")));
+    assert!(!m.letters()[2].contains("\r\n.\r\n"));
 }
 
 /// The program would say `250`: so it isn't asked. By what the VM says now, not when it last did.
@@ -283,7 +301,7 @@ async fn a_full_mailbox_isnt_offered_the_letter() {
         (quota / 2, quota / 2),
     ] {
         full(used, queued);
-        let tried = by.deliver(&copy, MESSAGE, times()).await;
+        let tried = by.deliver(&copy, &mut whole(), times()).await;
         is_held(&tried, HeldWhy::NoRoom, "room");
         let jo = m.r.row("shop", "jo");
         assert_eq!((jo.used_bytes, jo.queued_bytes), (used, queued));
@@ -291,7 +309,7 @@ async fn a_full_mailbox_isnt_offered_the_letter() {
     assert!(m.letters().is_empty() && !m.asked());
     // The store still has the last number, and it isn't gone by.
     full(quota - (64 << 10), 0);
-    let tried = by.deliver(&copy, MESSAGE, times()).await;
+    let tried = by.deliver(&copy, &mut whole(), times()).await;
     assert!(matches!(tried, Tried::Stored), "{tried:?}");
 }
 
@@ -301,11 +319,21 @@ async fn a_mailbox_the_vm_doesnt_have() {
     let m = mail().await;
     let copy = m.copy("shop", "jo", "in_01");
     const NO: Says = &["220 hi\r\n", "250 hi\r\n", "250 ok\r\n", "550 who\r\n"];
-    let tried = m.by(NO, plain).deliver(&copy, MESSAGE, times()).await;
+    let tried = m.by(NO, plain).deliver(&copy, &mut whole(), times()).await;
     is_held(&tried, HeldWhy::Refused, "550");
     assert!(m.asked());
 
-    // No at any other step is about this letter, or about nothing at all.
+    // A no to everybody is the VM's own trouble.
+    const NOBODY: Says = &["554 no\r\n"];
+    const HELLO: Says = &["220 hi\r\n", "550 no\r\n"];
+    for says in [NOBODY, HELLO] {
+        let tried = m
+            .by(says, plain)
+            .deliver(&copy, &mut whole(), times())
+            .await;
+        is_no_vm(&tried, "answered 55");
+    }
+    // Any other is about this letter, or about nothing at all.
     const LATER: Says = &["220 hi\r\n", "250 hi\r\n", "250 ok\r\n", "451 no\r\n"];
     const SENDER: Says = &["220 hi\r\n", "250 hi\r\n", "550 no\r\n"];
     const LETTER: Says = &[
@@ -317,11 +345,17 @@ async fn a_mailbox_the_vm_doesnt_have() {
         "554 no\r\n",
     ];
     for says in [LATER, SENDER] {
-        let tried = m.by(says, plain).deliver(&copy, MESSAGE, times()).await;
+        let tried = m
+            .by(says, plain)
+            .deliver(&copy, &mut whole(), times())
+            .await;
         is_held(&tried, HeldWhy::Failed, "answered");
     }
     // Here it has taken the mailbox.
-    let tried = m.by(LETTER, plain).deliver(&copy, MESSAGE, times()).await;
+    let tried = m
+        .by(LETTER, plain)
+        .deliver(&copy, &mut whole(), times())
+        .await;
     assert!(matches!(&tried, Tried::NotThisOne(why) if why.contains("554")));
 
     // Seen before the letter is offered. A closed account may throw away what it is given.
@@ -329,11 +363,11 @@ async fn a_mailbox_the_vm_doesnt_have() {
     let by = m.by(WELL, plain);
     let off = serde_json::json!({"@type": "Merge", "disabledPermissions": {"emailReceive": true}});
     m.edit(|a| a["permissions"] = off);
-    let tried = by.deliver(&copy, MESSAGE, times()).await;
+    let tried = by.deliver(&copy, &mut whole(), times()).await;
     is_held(&tried, HeldWhy::Failed, "open");
     m.r.shop.state.lock().unwrap().accounts.clear();
     m.r.reconciler.notes.lock().unwrap().asked.clear();
-    let tried = by.deliver(&copy, MESSAGE, times()).await;
+    let tried = by.deliver(&copy, &mut whole(), times()).await;
     is_held(&tried, HeldWhy::Refused, "no account");
     assert!(m.asked() && m.letters().is_empty());
 }
@@ -352,14 +386,16 @@ async fn a_vm_that_hangs_anywhere_holds_up_nobody() {
             sleep(Duration::from_secs(1)).await;
             let before = Instant::now();
             drop(m.r.platform.lock().await);
-            let tried = by.deliver(&other, MESSAGE, times()).await;
+            let tried = by.deliver(&other, &mut whole(), times()).await;
             assert!(matches!(tried, Tried::Stored), "{tried:?}");
             assert!(before.elapsed() < Duration::from_millis(100));
         };
-        let (tried, ()) = tokio::join!(by.deliver(&copy, MESSAGE, times()), beside);
+        let mut message = whole();
+        let (tried, ()) = tokio::join!(by.deliver(&copy, &mut message, times()), beside);
         // From the answer to `RCPT` on, it is known to have the mailbox.
         match step {
             4.. => assert!(matches!(tried, Tried::NotThisOne(_)), "{tried:?}"),
+            0 | 1 => is_no_vm(&tried, ""),
             _ => is_held(&tried, HeldWhy::Failed, ""),
         }
         assert!(begun.elapsed() <= Duration::from_secs(76), "at {step}");
@@ -375,8 +411,11 @@ async fn nothing_is_sent_too_late() {
         Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into())
     };
     let begun = Instant::now();
-    let tried = m.by(WELL, refused).deliver(&copy, MESSAGE, times()).await;
-    is_held(&tried, HeldWhy::Failed, "");
+    let tried = m
+        .by(WELL, refused)
+        .deliver(&copy, &mut whole(), times())
+        .await;
+    is_no_vm(&tried, "");
     assert!(begun.elapsed() <= Duration::from_secs(41));
 
     // Listens after a while, as from a cold start: longer than one call may take.
@@ -387,7 +426,7 @@ async fn nothing_is_sent_too_late() {
             false => Ok(()),
         }
     };
-    let tried = m.by(WELL, slow).deliver(&copy, MESSAGE, times()).await;
+    let tried = m.by(WELL, slow).deliver(&copy, &mut whole(), times()).await;
     assert!(matches!(tried, Tried::Stored), "{tried:?}");
     m.heard.lock().unwrap().clear();
 
@@ -402,8 +441,11 @@ async fn nothing_is_sent_too_late() {
     };
     m.r.platform.lock().await.vm_states.remove(ID);
     let begun = Instant::now();
-    let tried = m.by(WELL, plain).deliver(&copy, MESSAGE, times()).await;
-    is_held(&tried, HeldWhy::Failed, "in time");
+    let tried = m
+        .by(WELL, plain)
+        .deliver(&copy, &mut whole(), times())
+        .await;
+    is_no_vm(&tried, "in time");
     assert!(begun.elapsed() <= Duration::from_secs(41));
     assert!(m.letters().is_empty());
 }
@@ -425,8 +467,8 @@ async fn the_wrong_vm_hears_nothing() {
                 Ok(())
             }
         });
-        let tried = by.deliver(&copy, MESSAGE, times()).await;
-        is_held(&tried, HeldWhy::Failed, "down or another");
+        let tried = by.deliver(&copy, &mut whole(), times()).await;
+        is_no_vm(&tried, "down or another");
         tokio::task::yield_now().await;
         assert!(m.letters().iter().all(|heard| heard.is_empty()));
         if wrong == HTTP_PORT {
@@ -449,7 +491,8 @@ async fn the_line_is_cut_when_the_vm_goes() {
         m.r.platform.lock().await.vm_states.remove(ID);
     };
     let begun = Instant::now();
-    let (tried, ()) = tokio::join!(by.deliver(&copy, MESSAGE, times()), stops);
+    let mut message = whole();
+    let (tried, ()) = tokio::join!(by.deliver(&copy, &mut message, times()), stops);
     is_held(&tried, HeldWhy::Failed, "went away");
     assert!(begun.elapsed() < Duration::from_secs(7));
 }
@@ -463,16 +506,16 @@ async fn what_changed_while_the_vm_woke_counts() {
     let t = m.target("shop", "jo");
     let store = &m.r.store;
     store.set_mailbox_copy_aside(&t, "in_01", 1).unwrap();
-    let tried = by.deliver(&copy, MESSAGE, times()).await;
+    let tried = by.deliver(&copy, &mut whole(), times()).await;
     assert!(matches!(tried, Tried::Answer(DeliverResponse::SetAside)));
     store.retry_mailbox_copy(&t, "in_01").unwrap();
     let deleted = store.delete_mailbox("shop", by_t1(), "jo@shop.example", 1);
     deleted.unwrap().unwrap();
-    let tried = by.deliver(&copy, MESSAGE, times()).await;
+    let tried = by.deliver(&copy, &mut whole(), times()).await;
     is_held(&tried, HeldWhy::Failed, "deleted");
     store.delete_mailbox_plane("shop", 1).unwrap();
-    let tried = by.deliver(&copy, MESSAGE, times()).await;
-    is_held(&tried, HeldWhy::Failed, "");
+    let tried = by.deliver(&copy, &mut whole(), times()).await;
+    is_no_vm(&tried, "no mailboxes");
     assert!(m.letters().is_empty());
 }
 

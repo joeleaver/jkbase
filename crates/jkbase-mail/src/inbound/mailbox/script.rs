@@ -39,6 +39,8 @@ pub struct Script {
     pub accepted: Mutex<Option<PolicyError>>,
     pub reserve: Mutex<Option<Answer<InboundReserveResponse>>>,
     pub release_fails: Mutex<u32>,
+    /// A file that is cut to nothing once its upload has begun.
+    pub cuts: Mutex<Option<std::path::PathBuf>>,
 
     pub offered: Mutex<Vec<(DeliverMeta, Vec<u8>, Instant)>>,
     pub reported: Mutex<Vec<AcceptedReport>>,
@@ -108,7 +110,11 @@ impl InboundPolicy for Script {
         }
     }
     async fn deliver_spooled(&self, m: &DeliverMeta, body: Spooled) -> Answer<DeliverResponse> {
-        match body.upload(Vec::new()).collect().await {
+        let body = body.upload(Vec::new());
+        if let Some(file) = self.cuts.lock().unwrap().take() {
+            std::fs::write(file, b"").unwrap();
+        }
+        match body.collect().await {
             Ok(b) => self.deliver(m, &b.to_bytes()).await,
             Err(e) => Err(PolicyError::Retryable(e.to_string())),
         }
@@ -160,6 +166,7 @@ pub async fn spool(
         cost: 0,
         reported: false,
         body_missing_since: None,
+        body_damage: None,
         copies: to
             .iter()
             .map(|t| MailboxCopy {

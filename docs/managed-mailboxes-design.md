@@ -417,16 +417,38 @@ trouble it is**, and a customer's message can't answer that: one bad message or 
 minutes to an internal mailbox made at first boot, and deletes it again. A `250` proves waking and LMTP, not that the letter was filed: the program says it for an account that may take no mail, too [M]. **After an hour with no
 good probe, all the project's mailboxes get `451 4.3.0` at `RCPT`**; the sender's server then holds the mail and in the end tells the
 sender, which we never may. The first good probe opens them. A stopped VM (revoked, upgrading) isn't probed.
-A `250` for any customer's message counts as a good probe too. **A probe the VM answers but refuses (`5xx`) isn't the VM's trouble**: it
+A `250` for any customer's message counts as a good probe too. **A probe refused (`5xx`) at its `RCPT` or later isn't the VM's trouble**: it
 is up and the internal mailbox is broken, so the host makes that one anew and alerts if it can't. Otherwise one bad message and a broken probe
-mailbox together could shut a healthy project, and the `451` would then keep out the very mail that could open it again. So the hour counts only
-from probes that got no answer or a `4xx`, a refused one ends it, and a project already shut opens on a refused probe as on a good one.
+mailbox together could shut a healthy project, and the `451` would then keep out the very mail that could open it again. A `5xx` before that, to the greeting, `LHLO` or `MAIL`, turns everybody away
+and is no better than silence. So the hour counts from those and from probes that got no answer or a `4xx`, a refused one ends it, and a project already shut opens on a refused probe as on a good one.
 
 The hour is the time between probes that followed each other, kept in the plane's row: a restart goes on counting, and a server that was down, or a
-clock that leapt, hasn't listened meanwhile.
+clock that leapt, hasn't listened meanwhile. **At most 8 probes run at once**, one a project, whoever waited longest first, and at most 4 of them
+to VMs that were silent or slow last time: after a restart, when all are due, they are spread, and those that hang don't keep the others from theirs.
 
 **No VM can hold up another's mail.** At the edge and in the server each mail VM has a first slot that no other's letters take (32 of them), and up to
 two more out of a small shared pool. After a slow try (20 s) it has only its first and rests as long as the try took, then twice as long each time, up to 5 minutes.
+
+Tries that were slow but got the letter in don't add up: the rest stays as long as the try.
+
+**A VM that takes nothing now is no word against a letter.** Asleep, waking, down, busy, or a `5xx` before `MAIL`: the server says `retry` with `soon`,
+the letter's wait doesn't grow, and the edge asks that VM again a minute later, for a letter or two, not for all. So mail goes within
+minutes of its being back. What happens from `MAIL` on, a VM that then falls silent included, may be the letter's doing and doubles its wait, up to an hour.
+
+**The server doesn't hold a message**: it passes each piece on to the VM as it comes from the edge, and sends LMTP's closing line only once length and
+hash are right. A message that breaks off or turns out wrong is never complete, so the VM files nothing.
+
+**A spooled message that is damaged** (another length, other bytes) would be refused by the server for ever. The server checks the bytes whatever ended the try. After 6 looks a minute or more apart, and an hour, that all found it so, it is
+settled like one whose file is gone: a `mail_lost` on record, and the copy goes. A file that can't be read counts for neither. If
+the whole `bodies/` directory is gone while messages are on record, the edge doesn't open the mailbox spool (mailboxes get `451`, app mail runs):
+that is a disk or a path to put right, not thousands of losses.
+
+**Edge and server of different ages** lose nothing, and app mail is byte for byte the same with either:
+
+| | Old server | New server |
+|---|---|---|
+| **Old edge** | as it was | `soon` is a field it skips: waits grow to an hour. One from before mailboxes is never told of any |
+| **New edge** | No `soon`: waits grow to an hour. A server that doesn't know a lost message answers `400`: the copy stays, asked every 4 hours | as above |
 
 **One mailbox's: only that mailbox waits.** Its colleagues' mail goes on.
 

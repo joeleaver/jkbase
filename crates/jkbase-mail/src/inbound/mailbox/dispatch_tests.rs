@@ -1,5 +1,5 @@
 use super::super::Taken;
-use super::super::offer::LOST_AFTER;
+use super::super::body::LOST_AFTER;
 use super::super::script::{Meets, Script, open, spool, taken};
 use super::super::slots::PER_VM;
 use super::super::spool::mailbox_key;
@@ -11,7 +11,7 @@ use jkbase_common::mail_inbound::{DeliverResponse, MailboxTarget};
 const DAY: u64 = 86_400;
 
 fn no() -> DeliverResponse {
-    DeliverResponse::Retry { reason: "r".into() }
+    DeliverResponse::retry("r")
 }
 
 fn dispatcher(s: &Arc<MailboxSpool>, p: &Arc<Script>) -> MailboxDispatcher {
@@ -47,6 +47,14 @@ async fn only_three_answers_drop_a_copy() {
         ),
         ("409", Meets::Status(409), Some(3600)),
         ("400", Meets::Status(400), Some(3600)),
+        (
+            "soon",
+            Meets::Says(DeliverResponse::Retry {
+                reason: r(),
+                soon: true,
+            }),
+            Some(60),
+        ),
         ("422", Meets::Status(422), Some(3600)),
         ("none", Meets::NoAnswer, Some(300)),
     ];
@@ -79,6 +87,12 @@ async fn only_three_answers_drop_a_copy() {
             let ahead = e.copies[0].next_attempt_unix - now_unix();
             assert!(wait - 5 <= ahead && ahead <= wait, "{name}: {ahead}");
             assert_eq!(e.copies[0].set_aside, name == "aside");
+            let tries = match name {
+                "aside" => 0,
+                "soon" => 9,
+                _ => 10,
+            };
+            assert_eq!(e.copies[0].attempts, tries, "{name}");
         }
     }
     let first = &p.offered.lock().unwrap()[0];
@@ -598,4 +612,30 @@ async fn held_mail_goes_on_after_a_failed_read() {
     }
     stop.send(true).unwrap();
     run.await.unwrap();
+}
+
+/// The VM is asked once a minute, however many letters wait for it, and all go once it is back.
+#[tokio::test(start_paused = true)]
+async fn a_vm_that_is_down_is_asked_for_all_its_mail_at_once() {
+    let r = running().await;
+    let (down, other) = (taken("p", "a"), taken("q", "b"));
+    let reason = "it wakes".into();
+    r.p.meets(
+        "a",
+        Meets::Says(DeliverResponse::Retry { reason, soon: true }),
+    );
+    for _ in 0..5 {
+        r.letter(&down).await;
+    }
+    // Due times go by the wall clock, which stands still here: so each is asked for once.
+    tokio::time::sleep(Duration::from_secs(5 * 60 - 1)).await;
+    let asked: Vec<Instant> = {
+        let offered = r.p.offered.lock().unwrap();
+        offered.iter().map(|(.., at)| *at).collect()
+    };
+    assert_eq!(asked.len(), 5);
+    let apart = asked.windows(2).map(|w| w[1] - w[0]);
+    assert!(apart.min().unwrap() >= Duration::from_secs(60));
+    r.goes(&other).await;
+    r.end().await;
 }

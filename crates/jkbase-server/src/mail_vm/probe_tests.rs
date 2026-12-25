@@ -92,7 +92,11 @@ async fn it_is_asked_only_while_something_waits_and_cleaned_up_after() {
 #[tokio::test(start_paused = true)]
 async fn an_hour_without_an_answer_shuts_that_project_and_a_good_probe_opens_it() {
     let silent: Says = &["220 hi\r\n"];
-    for says in [silent, LATER] {
+    // One that turns everybody away takes no mail either, whatever it says to the probe's address.
+    let nobody: Says = &["554 no\r\n"];
+    let hello: Says = &["220 hi\r\n", "550 no\r\n"];
+    let sender: Says = &["220 hi\r\n", "250 hi\r\n", "550 no\r\n"];
+    for says in [silent, LATER, nobody, hello, sender] {
         let m = mail().await;
         m.waits();
         let p = m.prober(says, plain);
@@ -164,4 +168,50 @@ async fn a_vm_that_hangs_holds_up_no_other_probe_and_no_lock_for_long() {
         let turn = m.r.reconciler.turns.of(&m.r.plane("shop").mbx_id);
         assert!(turn.try_lock().is_ok());
     }
+}
+
+/// The errors the operator reads, as text.
+#[derive(Clone, Default)]
+struct Alerts(Arc<SyncMutex<Vec<u8>>>);
+
+impl std::io::Write for Alerts {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Alerts {
+    fn of_the_mailbox(&self) -> usize {
+        let all = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        all.matches("can't be put in order").count()
+    }
+}
+
+/// A VM that refuses for ever would write a line every five minutes.
+#[tokio::test(start_paused = true)]
+async fn a_probe_mailbox_that_cant_be_mended_is_said_once() {
+    let alerts = Alerts::default();
+    let to = alerts.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::ERROR)
+        .with_writer(move || to.clone())
+        .finish();
+    let _on = tracing::subscriber::set_default(sub);
+    let m = mail().await;
+    m.waits();
+    let p = m.prober(REFUSED, plain);
+    let refuses = |what| m.r.shop.state.lock().unwrap().refuses = what;
+    refuses(Some("probe"));
+    rounds(&m, &p, 4 * PROBE_EVERY_SECS).await;
+    assert_eq!(alerts.of_the_mailbox(), 1);
+    // Mended, and broken once more: that is news.
+    refuses(None);
+    rounds(&m, &p, PROBE_EVERY_SECS).await;
+    refuses(Some("probe"));
+    rounds(&m, &p, 2 * PROBE_EVERY_SECS).await;
+    assert_eq!(alerts.of_the_mailbox(), 2);
 }

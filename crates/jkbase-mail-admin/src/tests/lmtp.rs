@@ -7,6 +7,9 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::time::Instant;
 
+#[path = "lmtp_pieces.rs"]
+mod pieces;
+
 const WITHIN: Duration = Duration::from_secs(60);
 const MESSAGE: &[u8] = b"Received: from x\r\nSubject: hi\r\n\r\nHello\r\n";
 

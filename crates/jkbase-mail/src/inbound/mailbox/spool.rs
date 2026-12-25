@@ -6,8 +6,10 @@
 //! directory alone, where it would drop such a copy at the server's first refusal. The writing is
 //! the same: body, then envelope, then `250`; envelope gone, then body.
 //!
-//! **A body that is gone** is noted in its envelope, with when it was first missed: only one still
-//! missing long after ([`super::offer`]) counts as lost, across restarts too.
+//! **A body that is gone or damaged** is noted in its envelope, with when that was first seen: only one
+//! that still is so long after ([`super::body`]) counts as lost, across restarts too. If all of them
+//! are gone at once, with their directory, the spool isn't opened: that is no loss but a disk or a
+//! path, for somebody to put right.
 //!
 //! **Ceilings.** A message costs what it takes on disk, its row included, once in the host's total
 //! and once for each of:
@@ -21,7 +23,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use anyhow::Context as _;
+use anyhow::{Context as _, ensure};
 use bytes::Bytes;
 use jkbase_common::mail_inbound::MailboxTarget;
 use jkbase_substrate::{Guard, Write};
@@ -29,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use super::Taken;
+use super::body::{Damage, Found, has_bytes};
 use super::store::{ENVELOPES, EnvelopeStore};
 use super::upload::Spooled;
 use crate::inbound::bodies::{Bodies, valid_in_id};
@@ -78,6 +81,9 @@ pub struct MailboxEnvelope {
     /// Since when its body has been missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_missing_since: Option<u64>,
+    /// Its body isn't what was spooled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_damage: Option<Damage>,
     pub copies: Vec<MailboxCopy>,
 }
 
@@ -163,11 +169,19 @@ impl MailboxSpool {
     /// into `budget`.
     pub async fn open(dir: impl AsRef<Path>, budget: Arc<SpoolBudget>) -> anyhow::Result<Self> {
         let dir = dir.as_ref();
-        let bodies = Bodies::open(dir)?;
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let store = EnvelopeStore::open(dir.join(STORE))
             .context("opening the mailbox spool's envelope store")?;
         // By key: the body of a row this build can't read stays too.
         let rows = store.rows().await?;
+        ensure!(
+            rows.is_empty() || dir.join(BODIES).try_exists()?,
+            "{} is gone, with {} messages on record: put it back, or make it anew, empty, to have \
+             them recorded as lost",
+            dir.join(BODIES).display(),
+            rows.len(),
+        );
+        let bodies = Bodies::open(dir)?;
         let live = rows
             .iter()
             .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
@@ -330,17 +344,36 @@ impl MailboxSpool {
         self.bodies.read(in_id).await
     }
 
-    /// The message of `size` bytes, to be sent. `None`: its file is gone, and the spool around it is
-    /// there. With that gone too, as on a disk that isn't mounted, it's an error like any other.
+    /// The message of `size` bytes, to be sent; with `sha256`, its bytes are compared too.
+    /// [`Found::Gone`]: its file is, and the spool around it is there. With that gone too, as on a disk
+    /// that isn't mounted, it's an error like any other.
     pub(super) async fn open_body(
         &self,
         in_id: &str,
         size: u64,
-    ) -> std::io::Result<Option<Spooled>> {
+        sha256: Option<&str>,
+    ) -> std::io::Result<Found> {
         let path = self.dir.join(BODIES).join(in_id);
-        match Spooled::open(&path, size).await {
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            opened => return opened.map(Some),
+        let found = async || {
+            let opened = match Spooled::open(&path, size).await {
+                Ok(opened) => opened,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Found::Gone),
+                // Ours: no file system says that of an `open`.
+                Err(e) if e.kind() == ErrorKind::InvalidData => {
+                    return Ok(Found::Damaged(e.to_string()));
+                }
+                Err(e) => return Err(e),
+            };
+            match sha256 {
+                Some(sha256) if !has_bytes(&path, sha256).await? => Ok(Found::Damaged(
+                    "it has other bytes than were spooled".into(),
+                )),
+                _ => Ok(Found::Whole(opened)),
+            }
+        };
+        match found().await? {
+            Found::Gone => {}
+            there => return Ok(there),
         }
         let dir = self.dir.clone();
         tokio::task::spawn_blocking(move || {
@@ -350,10 +383,7 @@ impl MailboxSpool {
         .await?
         .map_err(|e| std::io::Error::other(format!("the spool isn't there: {e}")))?;
         // Again: the spool may have come back in between.
-        match Spooled::open(&path, size).await {
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            opened => opened.map(Some),
-        }
+        found().await
     }
 
     /// Note since when the message's body is missing; `None`, that it is there.
@@ -363,6 +393,15 @@ impl MailboxSpool {
         since: Option<u64>,
     ) -> Result<(), InboundSpoolError> {
         self.change(in_id, |e| e.body_missing_since = since).await
+    }
+
+    /// Note that the message's body isn't what was spooled; `None`, that it is.
+    pub(super) async fn body_damaged(
+        &self,
+        in_id: &str,
+        damage: Option<Damage>,
+    ) -> Result<(), InboundSpoolError> {
+        self.change(in_id, |e| e.body_damage = damage).await
     }
 
     /// The envelope as stored now.
@@ -448,6 +487,23 @@ impl MailboxSpool {
                     c.next_attempt_unix = at;
                     c.set_aside = set_aside.unwrap_or(c.set_aside);
                 }
+            }
+        })
+        .await
+    }
+
+    /// The copy stays, and wasn't to blame: due again at `at`, with as many tries behind it as before.
+    pub(super) async fn keep_copy_soon(
+        &self,
+        in_id: &str,
+        mailbox: &str,
+        at: u64,
+    ) -> Result<(), InboundSpoolError> {
+        self.change(in_id, |e| {
+            let mut of = e.copies.iter_mut();
+            if let Some(c) = of.find(|c| mailbox_key(&c.mailbox) == mailbox) {
+                c.next_attempt_unix = at;
+                c.set_aside = false;
             }
         })
         .await
