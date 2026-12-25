@@ -43,7 +43,8 @@ pub fn elapse(q: &MemoryQueue, p: &Poller, d: Duration) {
 
 pub type EventHook = Box<dyn Fn(usize) + Send + Sync>;
 
-/// The real server, but `event` fails retryably while `down` (and `health` too), or always for
+/// The real server, but `event` fails retryably while `down` (and `health` and
+/// `submitted_letter` too), or always for
 /// provider ids starting with `fails_for` (the server up, those events failing): our side
 /// failing, not the message.
 pub struct Flaky {
@@ -94,6 +95,17 @@ impl PolicyClient for Flaky {
     }
     async fn check(&self, id: &str) -> Result<CheckResponse, PolicyError> {
         self.inner.check(id).await
+    }
+    async fn submitted_letter(
+        &self,
+        id: &str,
+        to: &[String],
+        pid: &str,
+    ) -> Result<(), PolicyError> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(PolicyError::Retryable("HTTP 503".into()));
+        }
+        self.inner.submitted_letter(id, to, pid).await
     }
     async fn submitted(&self, id: &str, to: &str, pid: &str) -> Result<(), PolicyError> {
         self.inner.submitted(id, to, pid).await

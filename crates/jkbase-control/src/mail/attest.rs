@@ -65,6 +65,7 @@ use std::time::Duration;
 
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use jkbase_common::mail_attest::{ATTEST_GATEWAY, ATTEST_TICKET, AttestResponse, TICKET_TTL_SECS};
+use jkbase_common::vm_role::VmRole;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -202,13 +203,15 @@ fn handle_attest(
 
 fn answer_for(st: &EdgeState, peer: Peer, ticket: bool, here: &Here) -> AttestResponse {
     let ip = IpAddr::V4(peer.ip);
-    // Admission asks whether the project can send now; a message's ticket only who it is, so the
+    // Admission asks whether an app's project can send now; a message's ticket only who it is, so the
     // gate can say why it can't (paused: try later; not approved: don't).
     let found = match ticket {
         false => st.store.mail_gateway_sender(ip, &st.host_id),
         true => st.store.mail_gateway_owner(ip, &st.host_id),
     };
     let owner: GatewayOwner = match found {
+        // While mailboxes are switched off a mail VM is nobody, at admission and for a ticket.
+        Ok(Some(o)) if o.role == VmRole::Mail && !st.mailboxes => return AttestResponse::Unknown,
         Ok(Some(o)) => o,
         Ok(None) => return AttestResponse::Unknown,
         Err(e) => {
@@ -250,6 +253,7 @@ fn answer_for(st: &EdgeState, peer: Peer, ticket: bool, here: &Here) -> AttestRe
         tenant_id: owner.tenant_id,
         project_id: owner.project_id,
         ticket,
+        role: owner.role,
     }
 }
 

@@ -193,7 +193,8 @@ pub(crate) fn spawn(
                 .with_web_host(&boot.web_host)
                 .with_mailto(boot.settings_mailto)
                 // Gateway submissions (M3) resolve their source address among this host's VMs.
-                .with_host_id(host_id);
+                .with_host_id(host_id)
+                .with_mailboxes(state.mailboxes);
             if let Some(cm) = &cert_manager {
                 cm.enable_mx_cert();
             }

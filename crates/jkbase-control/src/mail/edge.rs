@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use jkbase_common::mail_edge::*;
+use jkbase_common::vm_role::VmRole;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -69,6 +70,8 @@ pub struct EdgeState {
     /// Wakes the provisioner when the reputation gate pauses a stream.
     pub provision_kick: Arc<tokio::sync::Notify>,
     pub burst: Mutex<BurstLimiter>,
+    /// Whether this build's mailboxes are switched on. Off, no mail VM is named to the edge.
+    pub mailboxes: bool,
     /// Gateway submission tickets (`super::attest`): what a keyless send presents at `authorize`.
     pub tickets: Mutex<super::attest::TicketBook>,
     /// The clock (tests pin it).
@@ -83,6 +86,7 @@ impl EdgeState {
             web_host: default_web_host(mail_suffix),
             mailto: false,
             host_id: String::new(),
+            mailboxes: false,
             provision_kick,
             burst: Mutex::new(BurstLimiter::default()),
             tickets: Mutex::new(Default::default()),
@@ -93,7 +97,10 @@ impl EdgeState {
 
 /// `m.{domain}` → `mail.{domain}`, the host the proxy forwards to the edge.
 fn default_web_host(mail_suffix: &str) -> String {
-    format!("mail.{}", mail_suffix.strip_prefix("m.").unwrap_or(mail_suffix))
+    format!(
+        "mail.{}",
+        mail_suffix.strip_prefix("m.").unwrap_or(mail_suffix)
+    )
 }
 
 impl EdgeState {
@@ -104,6 +111,11 @@ impl EdgeState {
 
     pub fn with_mailto(mut self, mailto: bool) -> Self {
         self.mailto = mailto;
+        self
+    }
+
+    pub fn with_mailboxes(mut self, on: bool) -> Self {
+        self.mailboxes = on;
         self
     }
 
@@ -202,18 +214,21 @@ async fn authorize(
                 .unwrap_or_else(|e| e.into_inner())
                 .admit(mail_id, now)
         };
-        s.store.authorize_mail_send(
-            &req,
-            AuthorizeCtx {
-                now,
-                mail_suffix: &s.mail_suffix,
-                web_host: &s.web_host,
-                mailto: s.mailto,
-                host_id: &s.host_id,
-                gateway,
-                burst: &mut burst,
-            },
-        )
+        // Which gate: the attested VM's role, never the request. Each refuses the other's VM.
+        let role = gateway.as_ref().map(|p| p.owner.role);
+        let ctx = AuthorizeCtx {
+            now,
+            mail_suffix: &s.mail_suffix,
+            web_host: &s.web_host,
+            mailto: s.mailto,
+            host_id: &s.host_id,
+            gateway,
+            burst: &mut burst,
+        };
+        match role {
+            Some(VmRole::Mail) => s.store.authorize_letter(&req, ctx),
+            None | Some(VmRole::App | VmRole::Db) => s.store.authorize_mail_send(&req, ctx),
+        }
     })
     .await;
     match res {
@@ -250,12 +265,14 @@ async fn check(State(st): State<Arc<EdgeState>>, Json(req): Json<CheckRequest>) 
 async fn submitted(State(st): State<Arc<EdgeState>>, Json(req): Json<SubmittedReport>) -> Response {
     let s = st.clone();
     let res = blocking("submitted", move || {
-        s.store.submitted_mail_send(
-            &req.send_id,
-            &req.recipient,
-            &req.provider_message_id,
-            (s.now)(),
-        )
+        let (id, now) = (&req.provider_message_id, (s.now)());
+        if req.recipients.is_empty() {
+            return s
+                .store
+                .submitted_mail_send(&req.send_id, &req.recipient, id, now);
+        }
+        let to: Vec<&str> = req.recipients.iter().map(String::as_str).collect();
+        s.store.submitted_personal_send(&req.send_id, &to, id, now)
     })
     .await;
     match res {

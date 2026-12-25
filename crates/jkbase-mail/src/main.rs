@@ -28,8 +28,8 @@ use jkbase_mail::inbound::mx::{self, MxOptions};
 use jkbase_mail::inbound::policy::UdsInboundPolicy;
 use jkbase_mail::marketing::MarketingClient;
 use jkbase_mail::marketing::confirm::ConfirmWorker;
-use jkbase_mail::notices::NoticeWorker;
 use jkbase_mail::marketing::pages::{self, PagesState, forward_resubscribes};
+use jkbase_mail::notices::NoticeWorker;
 use jkbase_mail::policy::{PolicyClient, UdsPolicyClient};
 use jkbase_mail::sns::{HttpsCertFetcher, SnsConfig, SnsVerifier};
 use jkbase_mail::spool::Spool;
@@ -252,8 +252,11 @@ async fn run() -> anyhow::Result<()> {
     let (pages, resubs) = PagesState::new(marketing.clone());
     let confirms = ConfirmWorker::new(marketing.clone(), backend.clone());
     let notices = NoticeWorker::new(policy.clone(), backend.clone());
-    let worker = Worker::new(spool.clone(), policy.clone(), backend);
-    let state = Arc::new(ApiState::new(policy, spool, worker.wake_handle()));
+    let worker = Worker::new(spool.clone(), policy.clone(), backend.clone());
+    let letters = Worker::letters(spool.clone(), policy.clone(), backend);
+    let state = Arc::new(
+        ApiState::new(policy, spool, worker.wake_handle()).with_letters(letters.wake_handle()),
+    );
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("binding {}", args.listen))?;
@@ -297,7 +300,11 @@ async fn run() -> anyhow::Result<()> {
         _ => None,
     };
     let mut events = poller.map(|p| tokio::spawn(p.run(stop)));
-    let mut delivering = tokio::spawn(worker.clone().run());
+    // Either stops only when told to.
+    let mut delivering = {
+        let (worker, letters) = (worker.clone(), letters.clone());
+        tokio::spawn(async move { tokio::join!(worker.run(), letters.run()) })
+    };
     // Both end only with the process; neither holds anything a restart loses (the server keeps
     // the queue and the leases).
     tokio::spawn(forward_resubscribes(marketing, resubs));
@@ -348,6 +355,7 @@ async fn run() -> anyhow::Result<()> {
     // envelope records it, one would be sent twice.
     let _ = stop_tx.send(true);
     worker.stop();
+    letters.stop();
     let worker_deadline = tokio::time::Instant::now() + WORKER_STOP_GRACE;
     if let Some(h) = mx {
         match h.await {
@@ -367,7 +375,7 @@ async fn run() -> anyhow::Result<()> {
         tracing::warn!("SES event poller didn't stop in time");
     }
     match tokio::time::timeout_at(worker_deadline, delivering).await {
-        Ok(Ok(())) => {}
+        Ok(Ok(_)) => {}
         Ok(Err(e)) => tracing::warn!(error = %e, "mail worker failed while stopping"),
         Err(_) => {
             tracing::warn!("mail worker didn't stop in time; a copy in hand may be sent twice")

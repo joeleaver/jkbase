@@ -529,11 +529,22 @@ a bare CR: PR 19 of §13]. A hostile VM can skip it, but that only fools its own
 
 So a VM that is wholly taken over can write as its own project's mailboxes, within its caps, and nothing else.
 
+As built (8b, first part): the attestation names the VM's role with its project (`mail_attest.rs`), and
+`Store::authorize_letter` is the mail VM's gate, `authorize_mail_send` the app VM's; each refuses the other's. A mail VM is
+let in even while its project can't send, so a pause is a `451` its server waits out, not a `554` it would bounce waiting
+letters on. "Not on yet" and "not provisioned yet" are `451` too. Its mail key is of no use there, and an empty
+`MAIL FROM` is refused. A letter may be 25 MiB. Letters share no room with app mail: they have their own read
+and parse pool (`api::LETTER_POOL`, per project), a quarter of the spool at most (an eighth of that a project), and their own
+worker (`worker/letters.rs`), one letter a project in each round. The server names no mail VM while mailboxes are switched off.
+
 ### 6.2 One message, one submission
 
 Phase 1 sends one copy per recipient. For a person writing to six colleagues that shows each of them a
 message that arrived alone, and costs six times the upload. `personal` calls SES once with all envelope
 recipients (SES allows 50).
+
+Stalwart hands a letter over once for each recipient *domain*, so a letter to people at three domains is three
+submissions with three provider ids, each for everybody at its domain. `To` and `Cc` name everybody in all of them.
 
 The send record therefore has one provider id and many recipients. Bounce and complaint events name the
 recipients they are about; those are matched to the record's, and one that isn't in it is ignored

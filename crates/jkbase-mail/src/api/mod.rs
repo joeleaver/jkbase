@@ -51,6 +51,7 @@ pub mod keygate;
 mod send;
 mod serve;
 
+use jkbase_common::mail_edge::MAX_PERSONAL_MESSAGE_BYTES;
 use std::sync::Arc;
 
 use axum::Router;
@@ -100,6 +101,20 @@ pub const SEND_POOL: PoolLimits = PoolLimits {
     process_bytes: PROCESS_BYTES,
     client_process_bytes: TENANT_PROCESS_BYTES,
 };
+/// One project's share of [`LETTER_POOL`]: one largest letter, held twice as it is read.
+pub const LETTER_BYTES: usize = 2 * MAX_PERSONAL_MESSAGE_BYTES as usize;
+/// Letters from mail VMs being read ([`ClientId::Mailboxes`]): a pool of their own, so that people
+/// attaching photos never take the room of the apps' mail. Per project, unlike the apps' pools: a
+/// mail VM takes the operator's approval and part of the host's mail memory, so they aren't cheap to
+/// make. It takes eight at their cap to fill it.
+pub const LETTER_POOL: PoolLimits = PoolLimits {
+    total_bytes: 8 * LETTER_BYTES,
+    total_requests: 128,
+    client_bytes: LETTER_BYTES,
+    client_requests: 4,
+    process_bytes: 2 * admission::PROCESS_COPIES * MAX_PERSONAL_MESSAGE_BYTES as usize,
+    client_process_bytes: admission::PROCESS_COPIES * MAX_PERSONAL_MESSAGE_BYTES as usize,
+};
 /// Sends in progress from one source address, key known or not.
 pub const SOURCE_REQUESTS: usize = 32;
 /// Counts requests per source address; holds no bytes.
@@ -127,13 +142,16 @@ pub struct ApiState {
     pub spool: Arc<Spool>,
     /// Sends and their bodies, per tenant ([`SEND_POOL`]).
     pub sends: Arc<Pool>,
+    /// Letters and their bodies, per project ([`LETTER_POOL`]).
+    pub letters: Arc<Pool>,
     /// Sends in progress, per source address ([`SOURCE_POOL`]).
     pub sources: Arc<Pool>,
     /// Key lookups before a body is read ([`keygate`]).
     pub keys: Arc<KeyGate>,
     pub known_keys: KeyCache,
-    /// Kicks the delivery worker after an accept.
+    /// Kicks the delivery worker after an accept, and the letters' after a letter.
     pub wake: Arc<Notify>,
+    pub letter_wake: Arc<Notify>,
 }
 
 impl ApiState {
@@ -142,11 +160,19 @@ impl ApiState {
             policy,
             spool,
             sends: Pool::new(SEND_POOL),
+            letters: Pool::new(LETTER_POOL),
             sources: Pool::new(SOURCE_POOL),
             keys: KeyGate::new(GATE_LIMITS),
             known_keys: KeyCache::default(),
             wake,
+            letter_wake: Arc::default(),
         }
+    }
+
+    /// The handle of the worker that sends letters.
+    pub fn with_letters(mut self, wake: Arc<Notify>) -> Self {
+        self.letter_wake = wake;
+        self
     }
 }
 

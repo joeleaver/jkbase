@@ -11,6 +11,7 @@ use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
 use jkbase_common::mail_edge::{AuthorizeRequest, AuthorizeResponse, RefusalCode, Stream};
+use jkbase_common::vm_role::VmRole;
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
@@ -70,17 +71,24 @@ fn fixture() -> Fixture {
 
 /// A fixture whose sockets must have heard from their peer within `fresh`, served by `workers`.
 fn fixture_with(fresh: Duration, workers: usize) -> Fixture {
+    fixture_of(fresh, workers, false)
+}
+
+fn fixture_of(fresh: Duration, workers: usize, mailboxes: bool) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("control.redb")).unwrap();
     let now = crate::auth::timestamp();
     mail_sender(&store, "a", "t1", "a.example.com", true, now);
     mail_sender(&store, "b", "t2", "b.example.com", true, now);
     alloc(&store, "a", VM);
-    let st = Arc::new(EdgeState::new(
-        store.clone(),
-        "m.jkbase.test",
-        Arc::new(tokio::sync::Notify::new()),
-    ));
+    let st = Arc::new(
+        EdgeState::new(
+            store.clone(),
+            "m.jkbase.test",
+            Arc::new(tokio::sync::Notify::new()),
+        )
+        .with_mailboxes(mailboxes),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let SocketAddr::V4(listen) = listener.local_addr().unwrap() else {
         panic!("v4")
@@ -143,6 +151,7 @@ fn send(ticket: Option<&str>) -> serde_json::Value {
         size: 1000,
         list: None,
         body_hash: None,
+        mail_from: None,
     };
     serde_json::to_value(req).unwrap()
 }
@@ -178,6 +187,7 @@ async fn an_attested_connection_names_its_project_and_its_ticket_sends_once() {
             tenant_id: "t1".into(),
             project_id: "a".into(),
             ticket: None,
+            role: VmRole::App,
         }
     );
     let t = ticket_of(ask(&f.attest, ATTEST_TICKET, accepted.as_raw_fd()).await);
@@ -376,6 +386,7 @@ fn tickets_are_single_use_and_expire() {
         owner: GatewayOwner {
             tenant_id: "t1".into(),
             project_id: "a".into(),
+            role: VmRole::App,
             held_since: None,
         },
     };
@@ -414,6 +425,7 @@ fn one_address_holds_only_its_share_of_tickets() {
         owner: GatewayOwner {
             tenant_id: "t1".into(),
             project_id: "a".into(),
+            role: VmRole::App,
             held_since: None,
         },
     };
@@ -430,4 +442,48 @@ fn one_address_holds_only_its_share_of_tickets() {
         book.issue(peer(VM), 100 + TICKET_TTL_SECS).is_some(),
         "so do expired ones"
     );
+}
+
+/// A mail VM is nobody while mailboxes are switched off, at admission and for a ticket; switched
+/// on, it is named as what it is, and its ticket admits a letter and nothing else.
+#[tokio::test]
+async fn a_mail_vm_is_named_only_once_mailboxes_are_on() {
+    const MAIL: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 77);
+    for on in [false, true] {
+        let f = fixture_of(crate::mail::peer::FRESH, ATTEST_WORKERS, on);
+        crate::store::test_support::mailbox(
+            &f.store,
+            "a",
+            "t1",
+            "jo@a.example.com",
+            crate::auth::timestamp(),
+        );
+        alloc(&f.store, "a.mail", MAIL);
+        let (accepted, _client) = dial(&f.listener, MAIL);
+        for op in [ATTEST_GATEWAY, ATTEST_TICKET] {
+            match ask(&f.attest, op, accepted.as_raw_fd()).await {
+                AttestResponse::Known {
+                    project_id, role, ..
+                } => {
+                    assert!(on);
+                    assert_eq!((project_id.as_str(), role), ("a", VmRole::Mail));
+                }
+                other => assert!(!on && other == AttestResponse::Unknown, "{other:?}"),
+            }
+        }
+        if !on {
+            continue;
+        }
+        let ticket =
+            || async { ticket_of(ask(&f.attest, ATTEST_TICKET, accepted.as_raw_fd()).await) };
+        // As an edge that took it for an app's would ask.
+        let r = authorize(&f.st, send(Some(&ticket().await))).await;
+        assert_eq!(refused(r), RefusalCode::StreamUnavailable);
+        let mut letter = send(Some(&ticket().await));
+        letter["stream"] = "personal".into();
+        letter["from"] = "jo@a.example.com".into();
+        letter["mail_from"] = "jo@a.example.com".into();
+        let r = authorize(&f.st, letter).await;
+        assert!(matches!(r, AuthorizeResponse::Authorized(_)), "{r:?}");
+    }
 }

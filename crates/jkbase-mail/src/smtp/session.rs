@@ -229,7 +229,7 @@ impl<H: Handler> Session<H> {
                 if from.flags & MAIL_BODY_BINARYMIME != 0 {
                     return Step::Reply(Reply::new(555, "5.5.4", "BODY=BINARYMIME not supported"));
                 }
-                if from.size as u64 > self.cfg.max_message {
+                if from.size as u64 > self.max_message() {
                     return Step::Reply(Reply::new(552, "5.3.4", "message too big"));
                 }
                 let smtputf8 = from.flags & MAIL_SMTPUTF8 != 0;
@@ -296,7 +296,7 @@ impl<H: Handler> Session<H> {
         }
         let mut caps = vec![
             "PIPELINING".to_string(),
-            format!("SIZE {}", self.cfg.max_message),
+            format!("SIZE {}", self.max_message()),
             "8BITMIME".into(),
             "SMTPUTF8".into(),
             "ENHANCEDSTATUSCODES".into(),
@@ -313,6 +313,10 @@ impl<H: Handler> Session<H> {
             out.push_str(&format!("250{sep}{c}\r\n"));
         }
         Step::Raw(out.into_bytes())
+    }
+
+    fn max_message(&self) -> u64 {
+        self.handler.message_limit(&self.conn, self.cfg.max_message)
     }
 
     async fn starttls(&mut self) -> Step {
@@ -388,10 +392,8 @@ impl<H: Handler> Session<H> {
         if txn.recipients.is_empty() {
             return Step::Reply(Reply::new(554, "5.5.1", "no valid recipients"));
         }
-        let max = self
-            .handler
-            .max_size(&self.conn, txn, self.cfg.max_message)
-            .min(self.cfg.max_message);
+        let limit = self.max_message();
+        let max = self.handler.max_size(&self.conn, txn, limit).min(limit);
         if !self
             .reply(&Reply::new(354, "", "end data with <CR><LF>.<CR><LF>").without_status())
             .await

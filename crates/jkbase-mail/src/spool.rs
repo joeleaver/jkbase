@@ -60,6 +60,36 @@ pub struct Envelope {
     /// the report is retried, and nothing else is sent before it lands.
     #[serde(default)]
     pub pending: Option<Report>,
+    /// A letter (`personal`): one submission for all its recipients, by the worker's own lane, and
+    /// charged apart from the project's app mail.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub letter: bool,
+}
+
+/// An authorized message to spool.
+pub struct Outgoing<'a> {
+    /// See [`Envelope::letter`].
+    pub letter: bool,
+    pub msg_id: &'a str,
+    pub from: &'a str,
+    pub recipients: &'a [String],
+    pub body: Vec<u8>,
+}
+
+/// What every project's letters are charged to together. No project's name has a `|`.
+const ALL_LETTERS: &str = "|letters";
+/// Letters may fill this part of the host's spool, so that they never crowd out app mail...
+const LETTERS_PART: u64 = 4;
+/// ...and one project this part of that.
+const LETTERS_SHARE: u64 = 8;
+
+/// Whom `project_id`'s message counts against in the budget: the project, or for a letter the
+/// project's letters and everybody's.
+fn charged(project_id: &str, letter: bool) -> Vec<String> {
+    match letter {
+        false => vec![project_id.to_string()],
+        true => vec![format!("{project_id}|letters"), ALL_LETTERS.into()],
+    }
 }
 
 /// An outcome to report to the server.
@@ -69,6 +99,11 @@ pub enum Report {
     /// The provider accepted this recipient's copy.
     Submitted {
         recipient: String,
+        provider_message_id: String,
+    },
+    /// The provider accepted a letter, for all of these at once.
+    SubmittedLetter {
+        recipients: Vec<String>,
         provider_message_id: String,
     },
     /// The provider refused this recipient's copy for good, for this content-free reason.
@@ -138,7 +173,9 @@ impl Spool {
             budget,
         };
         for e in spool.all().await? {
-            spool.budget.restore(e.size, e.size, &[&e.project_id]);
+            let names = charged(&e.project_id, e.letter);
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            spool.budget.restore(e.size, e.size, &names);
         }
         spool.sweep().await?;
         Ok(spool)
@@ -181,21 +218,32 @@ impl Spool {
     pub async fn accept(
         &self,
         auth: &Authorization,
-        msg_id: &str,
-        from: &str,
-        recipients: &[String],
-        body: Vec<u8>,
+        msg: Outgoing<'_>,
         now: u64,
     ) -> Result<(), SpoolError> {
+        let Outgoing {
+            letter,
+            msg_id,
+            from,
+            recipients,
+            body,
+        } = msg;
         if !valid_send_id(&auth.send_id) {
             return Err(SpoolError::Io("server minted an unusable send id".into()));
         }
         let size = body.len() as u64;
-        match self
-            .budget
-            .reserve(size, size, &[(&auth.project_id, auth.queued_bytes_max)])
-        {
+        let names = charged(&auth.project_id, letter);
+        let wanted: Vec<(&str, u64)> = match names.as_slice() {
+            [mine, all] => {
+                let most = self.budget.host_max() / LETTERS_PART;
+                let share = auth.queued_bytes_max.min(most / LETTERS_SHARE);
+                vec![(mine, share), (all, most)]
+            }
+            _ => vec![(&auth.project_id, auth.queued_bytes_max)],
+        };
+        match self.budget.reserve(size, size, &wanted) {
             Ok(()) => {}
+            Err(Over::Project(name)) if name == ALL_LETTERS => return Err(SpoolError::HostFull),
             Err(Over::Host) => return Err(SpoolError::HostFull),
             Err(Over::Project(_)) => return Err(SpoolError::OverCap),
         }
@@ -212,10 +260,11 @@ impl Spool {
             attempts: 0,
             next_attempt_unix: now,
             pending: None,
+            letter,
         };
         let res = self.write_new(&env, body).await;
         if res.is_err() {
-            self.unreserve(&env.project_id, size);
+            self.unreserve(&env);
         }
         res
     }
@@ -265,8 +314,10 @@ impl Spool {
         Ok(())
     }
 
-    fn unreserve(&self, project_id: &str, size: u64) {
-        self.budget.release(size, size, &[project_id]);
+    fn unreserve(&self, env: &Envelope) {
+        let names = charged(&env.project_id, env.letter);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        self.budget.release(env.size, env.size, &names);
     }
 
     /// Bytes spooled for `project_id` (outbound and inbound: the ledger is shared).
@@ -331,7 +382,7 @@ impl Spool {
             )
             .await
             .map_err(sub)?;
-        self.unreserve(&env.project_id, env.size);
+        self.unreserve(env);
         self.remove_body(&env.send_id).await
     }
 
@@ -397,13 +448,30 @@ mod tests {
     }
 
     async fn put(s: &Spool, id: &str, max: u64, body: &[u8]) -> Result<(), SpoolError> {
+        put_as(s, "p1", false, id, max, body).await
+    }
+
+    async fn put_as(
+        s: &Spool,
+        project: &str,
+        letter: bool,
+        id: &str,
+        max: u64,
+        body: &[u8],
+    ) -> Result<(), SpoolError> {
         let to = vec!["a@b.example".to_string()];
         s.accept(
-            &auth(id, max),
-            "msg_1",
-            "x@y.example",
-            &to,
-            body.to_vec(),
+            &Authorization {
+                project_id: project.into(),
+                ..auth(id, max)
+            },
+            Outgoing {
+                letter,
+                msg_id: "msg_1",
+                from: "x@y.example",
+                recipients: &to,
+                body: body.to_vec(),
+            },
             100,
         )
         .await
@@ -442,6 +510,61 @@ mod tests {
         assert!(s.read_body("snd_b").await.is_err());
         assert_eq!(s.queued_bytes("p1"), 6);
         put(&s, "snd_c", 10, b"1234").await.unwrap();
+    }
+
+    /// Neither a project's own app mail nor anybody else's loses room to letters, and one project's
+    /// letters leave room for another's; the same after a restart.
+    #[tokio::test]
+    async fn letters_have_a_room_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        // Letters: 100 in all, 12 for one project.
+        let open = || Spool::open_with_budget(dir.path(), SpoolBudget::new(400));
+        let over = |r| matches!(r, Err(SpoolError::OverCap));
+        let mut s = open().await.unwrap();
+        put_as(&s, "p1", true, "snd_a", 50, &[0; 12]).await.unwrap();
+        for _ in 0..2 {
+            assert!(over(put_as(&s, "p1", true, "snd_b", 50, b"x").await));
+            assert_eq!(s.queued_bytes("p1"), 0, "the app's own is untouched");
+            put_as(&s, "p1", false, "snd_c", 50, &[0; 50])
+                .await
+                .unwrap();
+            assert!(over(put_as(&s, "p1", false, "snd_d", 50, b"x").await));
+            for e in s.all().await.unwrap().iter().filter(|e| !e.letter) {
+                s.remove(e).await.unwrap();
+            }
+            // Its own ceiling still counts where that is lower.
+            assert!(over(put_as(&s, "p2", true, "snd_e", 5, &[0; 6]).await));
+            drop(s);
+            s = open().await.unwrap();
+        }
+        for i in 2..=8 {
+            let (p, id) = (format!("p{i}"), format!("snd_{i}"));
+            put_as(&s, &p, true, &id, 50, &[0; 12]).await.unwrap();
+        }
+        let full = put_as(&s, "p9", true, "snd_9", 50, &[0; 12]).await;
+        assert!(matches!(full, Err(SpoolError::HostFull)), "{full:?}");
+        put_as(&s, "p9", false, "snd_9", 300, &[0; 300])
+            .await
+            .unwrap();
+        for e in s.all().await.unwrap() {
+            s.remove(&e).await.unwrap();
+        }
+        put_as(&s, "p1", true, "snd_a", 50, &[0; 12]).await.unwrap();
+    }
+
+    /// An app's envelope is on disk what it was before letters, and one from then is read as an
+    /// app's.
+    #[tokio::test]
+    async fn an_apps_envelope_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Spool::open(dir.path()).await.unwrap();
+        put(&s, "snd_a", 10, b"x").await.unwrap();
+        put_as(&s, "p1", true, "snd_b", 10, b"x").await.unwrap();
+        let all = s.all().await.unwrap();
+        let app = serde_json::to_string(&all[0]).unwrap();
+        assert!(!app.contains("letter"), "{app}");
+        assert!(!serde_json::from_str::<Envelope>(&app).unwrap().letter);
+        assert!(all[1].letter);
     }
 
     #[tokio::test]

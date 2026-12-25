@@ -52,6 +52,14 @@ impl PolicyClient for SlowGateway {
     async fn check(&self, s: &str) -> Result<CheckResponse, PolicyError> {
         self.inner.check(s).await
     }
+    async fn submitted_letter(
+        &self,
+        id: &str,
+        to: &[String],
+        pid: &str,
+    ) -> Result<(), PolicyError> {
+        self.inner.submitted_letter(id, to, pid).await
+    }
     async fn submitted(&self, s: &str, to: &str, p: &str) -> Result<(), PolicyError> {
         self.inner.submitted(s, to, p).await
     }

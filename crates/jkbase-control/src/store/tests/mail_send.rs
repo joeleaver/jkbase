@@ -86,6 +86,7 @@ pub(super) fn req(secret: &str, from: &str, to: &[&str]) -> AuthorizeRequest {
         size: 1000,
         list: None,
         body_hash: None,
+        mail_from: None,
     }
 }
 
