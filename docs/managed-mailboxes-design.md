@@ -814,10 +814,20 @@ As in Phase 1, checked by the console, plus the last four rows. `D` is the domai
 No SPF at the apex: the envelope sender is `bounce.D`. **The MX is the last record to change**, and the console says so:
 until the mailboxes exist, moving it bounces the customer's mail.
 
-- **Thunderbird** also asks the domain of the MX host for settings, so `autoconfig.<platform>` can answer for every
-  customer with no record of theirs [A: PR 10, with the real client]. It answers per domain and never says whether a
-  mailbox exists.
-- **Apple Mail** uses none of this for mail. The setup page's profile covers mail, calendars and contacts at once.
+- **Thunderbird** also asks the domain of the MX host for settings, sending the address along [R], so `autoconfig.<platform>`
+  can answer for every customer with no record of theirs [A: with the real client].
+- **Outlook** posts its question to `autodiscover.<platform>`, where the SRV record sends it. The body is at most 8 KiB, and one
+  with a document type is refused, so there is no entity to expand or fetch.
+- **Apple Mail** uses none of this for mail. The setup page's profile covers mail, calendars and contacts at once. It isn't signed
+  and holds no password: the device asks.
+- **All three answers are the domain's:** the same whether or not the address is a mailbox, which isn't looked up. Only a verified
+  domain gets one, as its public DNS says already that jkbase has its mail. The answer names the project's one server name, so
+  domains of one project can be told to belong together, as by their SRV records. No VM is asked or woken.
+- **Of the two hosts one path each is there** (`mail_setup.rs` in jkbase-proxy), answered by the control API
+  (`api/mail_client_setup.rs`): 60 questions a minute per address, all three kinds together. Customers' own `autoconfig.D` and
+  `/.well-known/autoconfig` stay theirs.
+- **The SRV records are checked** by `mail domain verify`, through the same resolver as the others and under its limit per customer.
+  They never decide whether a domain is verified, and nothing an answer names is looked up or connected to.
 - **Reserved labels** (`RESERVED_LABELS`, `store/domains.rs`), so that no new project or site gets the host name: what mail needs
   (`autoconfig`, `autodiscover`, `imap`, `smtp`, `pop`, `pop3`, `bounce`, `source`, `webmail`, `mta-sts`, `openpgpkey`) and what looks official
   (`postmaster`, `abuse`, `admin`, `administrator`, `hostmaster`, `webmaster`, `security`, `root`, `support`, `billing`, `noreply`, `no-reply`,
@@ -1005,7 +1015,7 @@ else's.
 | 7 | **Client ports**: sockets, TLS names and wildcard certificate, 587 prologue, PROXY, limits | 1; whole path with 4 | test. Built, off |
 | 8 | **`personal`**, in two PRs. 8a: the stream's reader, records and rules. 8b: admission by VM role, one submission, failure notices, ids both ways | 8a: 2. 8b: 4, 6, 8a | test |
 | 9 | **Platform-domain grant** and reserved labels. The server can now do `platform-mail-domain` | 2, 8a | test |
-| 10 | 10a: **DAV through the proxy**. Built, off. 10b: SRV checks, autoconfig, autodiscover, Apple profile | 4, 7 | 10a: test. 10b: customers |
+| 10 | 10a: **DAV through the proxy**. Built, off. 10b: SRV checks, autoconfig, autodiscover, Apple profile. Built, off; not tried with real programs | 4, 7 | 10a: test. 10b: customers |
 | 11 | **Console** Mail section | 2, 5 | customers |
 | 12 | **Upgrade** with copy and way back | 4 | customers |
 | 13 | **Backups for `.mail`**: copy job, keeper's check, restore, rehearsal | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |

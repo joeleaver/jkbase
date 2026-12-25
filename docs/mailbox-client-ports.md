@@ -20,6 +20,10 @@ With the ports come **calendars and contacts** (CalDAV, CardDAV; design §4.5) a
 that is there already: no socket of their own, but TLS and the same `*.mail` certificate. Without `--mailbox-ports` these names
 are like any that nobody has: "project not found".
 
+With the ports, TLS and mailboxes all on, `autoconfig.<domain>` and `autodiscover.<domain>` tell Thunderbird and Outlook the servers
+of a customer's domain (design §8.6). **They then belong to the platform, whoever had a project or site of that name before:** look
+for one first. They need no certificate of their own (`*.<platform>` covers them), but must resolve to the server.
+
 ## Before
 
 | What | Why |

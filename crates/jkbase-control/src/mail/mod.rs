@@ -5,6 +5,7 @@
 //! DNS credential and no DKIM private key (P0-MAIL-8).
 
 pub mod attest;
+pub mod client_setup;
 pub mod dkim;
 pub mod dns;
 pub mod edge;

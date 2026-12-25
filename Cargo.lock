@@ -3081,6 +3081,7 @@ dependencies = [
  "jkbase-routing",
  "jkbase-seal",
  "libc",
+ "quick-xml",
  "redb",
  "reqwest",
  "rsa",
