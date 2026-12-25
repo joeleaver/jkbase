@@ -186,7 +186,9 @@ pub(super) fn what_the_guest_reaches(world: &World) {
         ("probe", VmRole::App),
         ("probe.mail", VmRole::Mail),
     ] {
-        let console = jkbase_common::vm_paths::run(data, id).join("console.log");
+        let console = jkbase_common::vm_paths::run(data, id)
+            .join(id)
+            .join("console.log");
         let _ = std::fs::remove_file(&console);
         let said = rt.block_on(async {
             setup_tap(&tap, role).await.unwrap();

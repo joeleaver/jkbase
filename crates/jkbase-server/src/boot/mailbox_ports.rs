@@ -81,16 +81,16 @@ pub(crate) fn start(
         domain: args.domain.clone(),
         imap_tls: certs.mail_server_config(b"imap"),
         smtp_tls: certs.mail_server_config(b"smtp"),
-        backend: Arc::new(Backend {
-            store: store.clone(),
-            // Wakes by VM id, whatever its role.
-            wake: app_wake_callback(
+        // Wakes by VM id, whatever its role.
+        backend: backend(
+            store.clone(),
+            app_wake_callback(
                 planes.platform.clone(),
                 planes.routing.clone(),
                 planes.domains.clone(),
                 planes.shipper.clone(),
             ),
-        }),
+        ),
         sessions: sessions.clone(),
         activity: Some(activity.clone()),
         limits: MailLimits::default(),
@@ -134,6 +134,11 @@ fn bind(port: u16) -> anyhow::Result<TcpListener> {
     let l = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))?;
     l.set_nonblocking(true)?;
     Ok(l)
+}
+
+/// What the ports ask: the store for a name, `wake` for its VM.
+pub(crate) fn backend(store: Store, wake: WakeCallback) -> Arc<dyn MailBackend> {
+    Arc::new(Backend { store, wake })
 }
 
 struct Backend {

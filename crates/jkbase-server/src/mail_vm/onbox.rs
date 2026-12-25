@@ -28,8 +28,8 @@
 //! `onbox-ns.sh` keeps it away from the machine's own rules, links and `/var/jkbase`. Its cgroup is
 //! directly under the root all the same, so it can't sit inside a slice.
 //!
-//! Not covered: client sessions through the host's ports and TLS (docs/mailbox-client-ports.md),
-//! space that comes back by Stalwart's own hourly cleanup, a power cut, a Firecracker upgrade.
+//! Not covered: a message a client submits, a client on another machine, space that comes back by
+//! Stalwart's own hourly cleanup, a power cut, a Firecracker upgrade.
 
 use super::boot::Platform;
 use super::keeper::Keeper;
@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 mod client;
+mod ports;
 mod probe;
 pub(crate) mod world;
 
@@ -81,6 +82,11 @@ async fn server() {
     if !is_server() {
         return;
     }
+    // Why a VM was reaped, or a plane failed, is said nowhere else.
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .init();
     let data = input("JKB_DATA");
     let store = Store::open(&data.join("control.redb")).unwrap();
     let plat = Arc::new(Mutex::new(platform(&data, store.clone())));
@@ -135,6 +141,7 @@ async fn server() {
                 let r = crate::wake::wake_project(ID, plat.clone(), routing, domains, logs);
                 json!(r.await.map_err(|e| format!("{e:?}")).err())
             }
+            "ports" => json!(ports::open(&keeper, store.clone(), &data).await),
             // From cold, as after a change.
             "again" => {
                 let step = store.step_mailbox_plane(&plane().unwrap(), PlaneStep::Starting);
@@ -296,18 +303,23 @@ fn a_mail_vms_whole_life() {
         format!("{}.mail.onbox.example", plane.mbx_id)
     );
     let mail = Mail::new(&ip, &facts.admin_secret);
+    // A mailbox has 64 IMAP sessions at most (images/stalwart/settings.json).
+    let users: Vec<_> = (1..8)
+        .map(|n| mail.make_mailbox(&format!("u{n}")))
+        .collect();
     let user = mail.make_mailbox("jo");
     mail.append(&user, 1, 1 << 10).unwrap();
     let kept = |what: &str| assert!(mail.count(&user) >= 1, "mail is gone: {what}");
 
-    println!("asleep: 0 MiB; awake: peak {} MiB", mib("memory.peak"));
-    for sessions in [1, 100] {
-        let open: Vec<_> = (0..sessions).map(|_| mail.idle(&user)).collect();
-        println!(
-            "{sessions} IMAP sessions: now {} MiB, peak {} MiB",
-            mib("memory.current"),
-            mib("memory.peak")
-        );
+    let memory = |when: &str| {
+        let (now, peak) = (mib("memory.current"), mib("memory.peak"));
+        println!("memory, {when}: now {now} MiB, peak {peak} MiB");
+    };
+    memory("booted");
+    for sessions in [1, 100, 300] {
+        let to = users.iter().chain([&user]).cycle();
+        let open: Vec<_> = to.take(sessions).map(|u| mail.idle(u)).collect();
+        memory(&format!("{sessions} IMAP sessions"));
         drop(open);
     }
 
@@ -319,10 +331,17 @@ fn a_mail_vms_whole_life() {
         let begun = Instant::now();
         server.does("wake");
         println!("wake {round}: {:.1?}", begun.elapsed());
+        memory("woken");
         assert!(world.fenced(&ip));
         kept("sleep");
         mail.append(&user, 10 + round, 1 << 10).unwrap();
     }
+
+    // Asleep, and a client comes to the host's own ports.
+    server.does("hibernate");
+    let numbers: Vec<u16> = serde_json::from_value(server.ask("ports")).unwrap();
+    ports::clients(&data, &facts.hostname, &numbers, &user);
+    memory("after the ports");
 
     // The server dies, the VM doesn't.
     let before = vmm();
@@ -378,6 +397,7 @@ fn a_mail_vms_whole_life() {
     let small = disk.metadata().unwrap().len();
     let filled = (0..100).find(|n| mail.append(&user, 1000 + n, 8 << 20).is_err());
     println!("full after {filled:?} messages of 8 MiB");
+    memory("full disk");
     assert!(filled.is_some(), "a disk of 512 MiB took 800");
     kept("a full disk");
     let old = vmm();

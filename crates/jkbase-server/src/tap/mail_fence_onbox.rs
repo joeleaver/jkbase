@@ -4,9 +4,10 @@
 //!   cargo test -p jkbase-server --no-run
 //!   sudo tools/onbox-ns.sh <test-bin> --ignored --nocapture mail_fence_onbox
 //!
-//! Flushes `INPUT` of the `mangle` table and `PREROUTING` of ebtables' `nat`, by `onbox-ns.sh` those
-//! of a network namespace of its own. Without it: only on a machine for tests, and it **refuses** one with anything of a jkbase on it. Needs root. The bridge
-//! `jkbr0` and all rules are its own, and are removed at the end.
+//! Flushes `INPUT` of the `mangle` table and `PREROUTING` of ebtables' `nat`, by `onbox-ns.sh`
+//! those of a network namespace of its own; without it, only on a machine for tests. **Refuses** one
+//! with anything of a jkbase on it. Needs root. The bridge `jkbr0` and all rules are its own, and
+//! are removed at the end.
 
 use super::*;
 use crate::mail_vm::onbox::world::{clean_rules, in_the_way, run};

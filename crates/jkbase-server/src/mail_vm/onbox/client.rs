@@ -5,6 +5,7 @@ use jkbase_common::mailbox::{
     APP_PASSWORD_PERMISSIONS, HOST_ACCOUNT, HTTP_PORT, IMAP_PORT, INTERNAL_DOMAIN,
 };
 use serde_json::{Map, Value, json};
+use std::cell::OnceCell;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -12,11 +13,12 @@ use std::time::Duration;
 pub(super) struct Mail {
     ip: String,
     secret: String,
+    domain: OnceCell<String>,
 }
 
 pub(super) struct User {
-    address: String,
-    password: String,
+    pub(super) address: String,
+    pub(super) password: String,
 }
 
 /// A connection to `port` that names its client, as each must (PROXY v2).
@@ -39,6 +41,7 @@ impl Mail {
         Self {
             ip: ip.into(),
             secret: secret.into(),
+            domain: OnceCell::new(),
         }
     }
 
@@ -68,9 +71,14 @@ impl Mail {
 
     /// A mailbox without a quota of its own, and an app password for it.
     pub(super) fn make_mailbox(&self, name: &str) -> User {
-        let domain = json!({"name": "shop.example", "dkimManagement": {"@type": "Manual"}});
-        let made = self.manage("x:Domain/set", json!({"create": {"d": domain}}));
-        let domain = made["created"]["d"]["id"].as_str().expect("a domain");
+        let domain = self.domain.get_or_init(|| {
+            let domain = json!({"name": "shop.example", "dkimManagement": {"@type": "Manual"}});
+            let made = self.manage("x:Domain/set", json!({"create": {"d": domain}}));
+            made["created"]["d"]["id"]
+                .as_str()
+                .expect("a domain")
+                .into()
+        });
         let account = json!({"@type": "User", "name": name, "domainId": domain, "credentials": {}});
         let made = self.manage("x:Account/set", json!({"create": {"a": account}}));
         let account = made["created"]["a"]["id"].as_str().expect("an account");
@@ -94,12 +102,7 @@ impl Mail {
     }
 
     fn imap(&self, user: &User) -> Imap {
-        let stream = dial(&self.ip, IMAP_PORT, [198, 51, 100, 7]).unwrap();
-        let mut imap = Imap(BufReader::new(stream));
-        imap.line().unwrap();
-        imap.say(&format!("LOGIN {} {}", user.address, user.password))
-            .unwrap();
-        imap
+        Imap::login(dial(&self.ip, IMAP_PORT, [198, 51, 100, 7]).unwrap(), user)
     }
 
     /// A session with the inbox open, waiting for news.
@@ -112,13 +115,35 @@ impl Mail {
     }
 
     pub(super) fn count(&self, user: &User) -> usize {
-        let said = self.imap(user).say("STATUS INBOX (MESSAGES)").unwrap();
+        self.imap(user).count()
+    }
+
+    pub(super) fn append(&self, user: &User, n: u64, size: usize) -> Result<(), String> {
+        self.imap(user).append(n, size)
+    }
+}
+
+pub(super) struct Imap<S: Read + Write = TcpStream>(BufReader<S>);
+
+impl<S: Read + Write> Imap<S> {
+    /// On a connection that hasn't said anything yet.
+    pub(super) fn login(stream: S, user: &User) -> Self {
+        let mut imap = Self(BufReader::new(stream));
+        let greeting = imap.line().unwrap();
+        assert!(greeting.starts_with("* OK"), "{greeting}");
+        imap.say(&format!("LOGIN {} {}", user.address, user.password))
+            .unwrap();
+        imap
+    }
+
+    pub(super) fn count(&mut self) -> usize {
+        let said = self.say("STATUS INBOX (MESSAGES)").unwrap();
         let (_, n) = said.split_once("MESSAGES ").expect("a count");
         n.split(')').next().unwrap().trim().parse().unwrap()
     }
 
     /// Message `n`, of `size` bytes nothing can compress or share with another's.
-    pub(super) fn append(&self, user: &User, n: u64, size: usize) -> Result<(), String> {
+    pub(super) fn append(&mut self, n: u64, size: usize) -> Result<(), String> {
         let mut x = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut text = format!("From: a@shop.example\r\nSubject: {n}\r\n\r\n");
         while text.len() < size {
@@ -130,15 +155,10 @@ impl Mail {
             }
             text += "\r\n";
         }
-        self.imap(user)
-            .say(&format!("APPEND INBOX {{{}+}}\r\n{text}", text.len()))
+        self.say(&format!("APPEND INBOX {{{}+}}\r\n{text}", text.len()))
             .map(drop)
     }
-}
 
-pub(super) struct Imap(BufReader<TcpStream>);
-
-impl Imap {
     fn line(&mut self) -> Result<String, String> {
         let mut line = String::new();
         match self.0.read_line(&mut line) {
