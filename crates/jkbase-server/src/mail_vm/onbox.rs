@@ -18,12 +18,15 @@
 //! OUT=$PWD/.firecracker/onbox-rootfs.ext4 \
 //!     AGENT_BIN=$PWD/target/x86_64-unknown-linux-musl/release/jkbase-agent tools/build-runtime-rootfs.sh
 //! cargo test -p jkbase-server --bin jkbase-server --no-run     # prints <test-bin>
-//! F=$PWD/.firecracker; sudo env JKB_DATA=/var/tmp/mail-onbox \
+//! F=$PWD/.firecracker; sudo tools/onbox-ns.sh env JKB_DATA=/var/tmp/mail-onbox \
 //!     JKB_FC=$F/release-v1.15.1-x86_64/firecracker-v1.15.1-x86_64 JKB_KERNEL=<vmlinux> \
 //!     JKB_ROOTFS=$F/onbox-rootfs.ext4 JKB_BASELAYERS=$F/baselayers \
 //!     JKB_PROBE_ROOTFS=$F/bionic.rootfs.ext4 \
 //!     <test-bin> --ignored --exact --nocapture mail_vm::onbox::a_mail_vms_whole_life
 //! ```
+//!
+//! `onbox-ns.sh` keeps it away from the machine's own rules, links and `/var/jkbase`. Its cgroup is
+//! directly under the root all the same, so it can't sit inside a slice.
 //!
 //! Not covered: client sessions through the host's ports and TLS (docs/mailbox-client-ports.md),
 //! space that comes back by Stalwart's own hourly cleanup, a power cut, a Firecracker upgrade.

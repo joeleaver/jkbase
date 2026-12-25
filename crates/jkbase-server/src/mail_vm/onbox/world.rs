@@ -59,8 +59,12 @@ fn rules() -> String {
 /// Everything that says somebody's jkbase, or its VMs, are on this machine.
 pub(crate) fn in_the_way() -> Vec<String> {
     let mut found = Vec::new();
+    // Empty is free: so a run in a mount namespace of its own can hide an old one it can't reach.
+    let data = Path::new("/var/jkbase");
+    if data.exists() && !std::fs::read_dir(data).is_ok_and(|mut d| d.next().is_none()) {
+        found.push(data.display().to_string());
+    }
     for path in [
-        "/var/jkbase",
         "/etc/systemd/system/jkbase.service",
         "/sys/fs/cgroup/jkbase-mail",
         "/sys/fs/cgroup/jkbase-runtime",
