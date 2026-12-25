@@ -38,6 +38,7 @@ mod mail_platform_domain;
 mod mail_queued;
 mod mail_send;
 mod mailbox_deletion;
+mod mailbox_deliver;
 mod mailbox_held;
 mod mailbox_beside_app;
 mod mailbox_edge;
