@@ -46,8 +46,8 @@ pub struct Sender {
     /// store copy is readable by either.
     recipients: Vec<Recipient>,
     class: StorageClass,
-    /// Where sealed temp files go (0600, removed after upload). Needs room for the largest
-    /// single file sent.
+    /// Where sealed temp files go (0600, removed after upload). One for each send
+    /// under way, so sends side by side need room for all of theirs together.
     work_dir: PathBuf,
     /// What every read of the server's disk waits for, the client's reads included.
     limit: ReadLimit,

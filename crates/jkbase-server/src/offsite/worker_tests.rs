@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 /// Every PUT in order, as (key, version, body); `fail` makes every request a 500, and
 /// `miss_heads` makes that many HEADs of data files (`o/`) answer 404 as if never stored;
 /// `lock_days` is the bucket's Compliance default retention (0: no Object Lock), and
-/// `deny_lock` refuses to say (403).
+/// `deny_lock` refuses to say (403). `hold_file` holds the next data file's PUT: it tells the first
+/// that it arrived and waits for the second.
 #[derive(Default)]
 struct Provider {
     puts: Mutex<Vec<(String, String, Vec<u8>)>>,
@@ -24,6 +25,7 @@ struct Provider {
     miss_heads: AtomicUsize,
     lock_days: AtomicU64,
     deny_lock: AtomicBool,
+    hold_file: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 impl Provider {
@@ -88,6 +90,13 @@ async fn serve(p: Arc<Provider>) -> String {
                     .query()
                     .and_then(|q| q.strip_prefix("versionId="))
                     .map(str::to_string);
+                if method == Method::PUT && key.starts_with("o/") {
+                    let hold = p.hold_file.lock().unwrap().take();
+                    if let Some((arrived, release)) = hold {
+                        arrived.notify_one();
+                        release.notified().await;
+                    }
+                }
                 let mut headers = HeaderMap::new();
                 let mut puts = p.puts.lock().unwrap();
                 if method == Method::PUT {
@@ -496,19 +505,50 @@ async fn a_bad_retire_queue_entry_does_not_hold_up_the_rest() {
     assert_eq!(note.item, item);
 }
 
-/// A database dropped while its copy is on its way: its note waits until that has ended.
+/// A database dropped while its copy is on its way: its note waits until that has ended, or the
+/// copy's record would follow it.
 #[tokio::test]
 async fn a_retire_note_waits_for_a_copy_on_its_way() {
     let h = harness().await;
     h.project_with_tar("p1");
     h.worker.round(vec![h.copy_of("p1")]).await;
-    let item = h.live_db_items("p1")[0];
-    h.store.record_db_dropped("p1").unwrap();
-    h.worker.in_flight.set(Some(item));
-    let on_its_way = InFlight(&h.worker.in_flight);
-    assert_eq!(h.worker.send_retire_notes().await.unwrap(), 0);
-    drop(on_its_way);
+    let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *h.provider.hold_file.lock().unwrap() = Some((arrived.clone(), release.clone()));
+    let job = h.copy_of("p1");
+    let meanwhile = async {
+        arrived.notified().await;
+        h.store.record_db_dropped("p1").unwrap();
+        let sent = h.worker.send_retire_notes().await;
+        release.notify_one();
+        sent.unwrap()
+    };
+    let both = async { tokio::join!(h.worker.send_db_copy(&job), meanwhile) };
+    let (copy, notes) = tokio::time::timeout(Duration::from_secs(60), both)
+        .await
+        .expect("the copy never reached the provider");
+    assert_eq!(notes, 0, "a copy is on its way");
+    assert!(copy.unwrap());
     assert_eq!(h.worker.send_retire_notes().await.unwrap(), 1);
+    assert_eq!(h.provider.keys().last().unwrap(), "t/");
+}
+
+/// A copy that fails keeps its project's wait in the queue; one sent, or skipped as today's were
+/// already, ends it.
+#[tokio::test]
+async fn only_a_failed_copy_keeps_its_wait() {
+    let h = harness().await;
+    h.project_with_tar("p1");
+    h.provider.fail.store(true, Ordering::SeqCst);
+    h.worker.queue().offer(h.copy_of("p1"));
+    h.worker.send_databases().await;
+    assert!(h.worker.queue().remembers("p1"), "failed");
+    h.provider.fail.store(false, Ordering::SeqCst);
+    for n in 0..=DB_COPIES_PER_DAY {
+        h.worker.queue().offer(h.copy_of("p1"));
+        h.worker.send_databases().await;
+        assert!(!h.worker.queue().remembers("p1"), "copy {n}");
+    }
+    assert_eq!(h.provider.bodies("r/").len(), DB_COPIES_PER_DAY);
 }
 
 /// A bucket whose Object Lock isn't on, or keeps copies the wrong number of days, gets

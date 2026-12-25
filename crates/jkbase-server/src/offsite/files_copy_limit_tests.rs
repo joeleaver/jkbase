@@ -1,6 +1,7 @@
 //! What the copies and the files under them read of this server's disk is counted against the
 //! read limit, each read by its size: one left out fails these. And when a first copy may go.
 
+use super::super::files_send::tests::PROJECT;
 use super::super::files_send::unreadable_tests::job;
 use super::super::worker::now_unix;
 use super::tests::{CopyRig, copy_rig};
@@ -102,8 +103,9 @@ async fn a_first_copy_waits_for_the_files() {
     let made = c.r.control.get_backup_item(&c.item()).unwrap().unwrap();
     let made = made.created_unix;
     let due = async |files_through, now| {
+        let through = HashMap::from([(PROJECT.to_string(), files_through)]);
         let ctx = CopyCtx {
-            files_through,
+            files_through: Some(&through),
             ..c.ctx()
         };
         first_waits(ctx, &c.item(), now).unwrap()
@@ -118,8 +120,9 @@ async fn a_first_copy_waits_for_the_files() {
     assert!(!due(made + 1, made).await, "the files had their turn");
     assert!(!due(0, made - 1).await, "a clock set back");
 
+    let none = HashMap::from([("another".to_string(), u64::MAX)]);
     let ctx = CopyCtx {
-        files_through: 0,
+        files_through: Some(&none),
         ..c.ctx()
     };
     let store = &c.r.store;

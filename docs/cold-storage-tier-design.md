@@ -311,9 +311,13 @@ Tenants' VMs snapshot to the same disks, and an idle priority alone doesn't keep
 - **Writes aren't counted apart.** What the job writes to its work directory it makes from what it reads, at the same pace, and it is counted twice when read back, though that mostly comes from memory.
 - **Two things run at full speed, and are waited for before or after:** the engine's snapshot of an index, and the control store's. Each holds a read transaction, and while one is open the tenant's (or the
   server's) writes make that store grow. The index is read ahead under the limit, so its snapshot mostly reads memory; one too large to read ahead is read at full speed. Both write their copy at full speed.
-- **Three things go on side by side**, each with an equal share of the limit while they read: databases (smallest first), object files, and the index copies with the control store. So hourly copies don't wait for a
+- **Three things go on side by side**, each with an equal share of the limit while they read: databases, object files, and the index copies with the control store. So hourly copies don't wait for a
   database of 20 GB, which takes 3.3 hours alone and up to 10 beside the others, nor for the first round of files. An hour's index copies stay within the hour while the changed indexes and the
   control store come to about half a GB.
+- **The smallest database goes first, but none waits for ever.** One that has waited 12 hours, counted from when its project first had a copy waiting, goes before all smaller ones, the longest wait first. A newer copy
+  takes the older one's place in the queue and keeps its wait; one sent ends it. A copy already on its way isn't stopped for another. If there is more to send than the limit allows, every database's copies come late, in turn, and none is left out.
+- **Room in the work directory** is needed for all three at once: the largest database and the largest object (or part of one), each sealed, then up to five index copies with their sorted part lists, and one sealed index.
+  Nothing checks for that room beforehand: a send that runs out of it fails and is tried again later.
 - **An object file being read is kept** until it was, even if deleted meanwhile, so its space is freed later: for a GB, up to 10 minutes.
 - **Not under it:** restores, tenants' own requests, and the check of local database backups, which runs with or without off-host backups and has its own rate, 8 MiB/s.
 

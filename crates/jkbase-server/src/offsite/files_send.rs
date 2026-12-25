@@ -236,14 +236,17 @@ pub(crate) struct FilesState {
     turns: Turns<()>,
 }
 
-/// Why a round left a project for later.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// What a round did, and why it left a project for later.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct RoundReport {
     pub(crate) passes: u64,
     /// A project's data key is pending: the round's control-store copy must confirm it.
     pub(crate) keys_pending: bool,
     /// A pass moved the ledger: the control-store copy should carry it promptly.
     pub(crate) ledger_changed: bool,
+    /// Projects whose files had their turn, however it went. Not one whose key is pending, that
+    /// the round's end came before, or that only had what its owner's others left of a turn.
+    pub(crate) served: HashSet<String>,
 }
 
 /// One round of turns, going on after the owner the previous round served last, until no pass
@@ -282,6 +285,7 @@ pub(crate) async fn files_round(
         let mut whole = true;
         while let Some(pid) = todo.pop_front() {
             let mut pass = SendReport::default();
+            let mut pending = false;
             match project_pass(FilesCtx { limits, ..ctx }, keys, svc, state, &pid).await {
                 Ok(Some(done)) => {
                     report.passes += 1;
@@ -289,7 +293,7 @@ pub(crate) async fn files_round(
                     log_pass(&pid, &done);
                     pass = done;
                 }
-                Ok(None) => report.keys_pending = true,
+                Ok(None) => pending = true,
                 Err(e) => {
                     warn!(project = %pid, error = %format!("{e:#}"),
                         "off-host files: pass failed; retried next round");
@@ -307,6 +311,10 @@ pub(crate) async fn files_round(
                 // Cut off by its owner's other projects: first in the next turn, a whole one.
                 todo.push_front(pid);
                 break;
+            }
+            report.keys_pending |= pending;
+            if !pending {
+                report.served.insert(pid.clone());
             }
             if !state.turns.is_owed_whole(&owner, &pid) {
                 state.turns.reach(&owner, &pid);

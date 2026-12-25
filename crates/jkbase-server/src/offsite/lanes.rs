@@ -1,7 +1,8 @@
 //! The job's three lanes, side by side on its one thread, sharing its one read limit
 //! ([`jkbase_pace::ReadLimit`], `read_limit_mb_per_s`).
 //!
-//! 1. **Databases**: whatever is queued, as it is offered, the smallest first.
+//! 1. **Databases**: whatever is queued, as it is offered, the smallest first, but for what waited
+//!    too long ([`super::queue`]).
 //! 2. **Files**: a round of [`super::files_send`], then a pause of [`TICK`].
 //! 3. **Copies**: what is late or waiting is said, then a round of [`super::files_copy`], retire
 //!    notes, and the control store ([`super::control_copy`]). It comes every [`TICK`], and when
@@ -22,8 +23,14 @@
 //! ([`super::files_copy`]): a large database takes as long as it takes.
 //!
 //! **Within a lane things still wait.** The smallest database first, so the many don't wait for
-//! the one; it isn't put off for good, as each project has only a few copies a day
-//! ([`super::worker::DB_COPIES_PER_DAY`]). A round of files, and one of copies, is shared by owner.
+//! the one; one that has waited 12 hours goes before them all, longest first, or smaller ones could
+//! put it off for good ([`super::queue`]). With more to send than the lane can, everyone's is late.
+//! One on its way isn't stopped for another. A round of files, and one of copies, is shared by owner.
+//!
+//! **Room in the work dir** is for all three at once: the largest database and the largest object
+//! segment, each sealed; and of the copies, a staged index with its sorted parts for each half done
+//! ([`super::files_copy::MAX_PAUSED`]) and one more, and one sealed file. Nothing checks for it: a lane
+//! that runs out fails its send and tries again later.
 //!
 //! **Stopping.** Nothing waits for the job when the server stops, so a wait for the limit holds up
 //! nothing; what it left in the work dir goes at the next start.

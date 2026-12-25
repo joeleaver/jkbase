@@ -59,9 +59,10 @@
 //! ([`FILES_COPIES_PER_DAY`]), so no tenant's churn buys more copies. A copy dated in the future
 //! (the clock was ahead, then set right) puts off neither: the next is taken now, and counts.
 //! **A project's first copy waits for its files**: until a round of sending files that began after
-//! the project was noted has ended, an hour at most ([`FIRST_WAITS_SECS`]). Files are sent beside
-//! the copies ([`super::lanes`]), and a copy made before them names nothing for a day.
-//! A round is bounded in time and resumes at the owner after the last it served.
+//! the project was noted, and got to them, has ended, an hour at most ([`FIRST_WAITS_SECS`]). Files
+//! are sent beside the copies ([`super::lanes`]), and a copy made before them names nothing for a
+//! day. A round is bounded in time and resumes at the owner after the last it served, so one may
+//! end before a project's turn; another project's wait is no reason for this one's.
 //!
 //! **Hostile tenants.** The index's bytes are the tenant's: it is sealed, never opened here
 //! beyond the engine's own reader of a copy it just wrote. Remote names are random
@@ -94,7 +95,7 @@ const NIGHTLY_EVERY_SECS: u64 = 24 * 60 * 60 - 30 * 60;
 /// An hourly copy is due this long after the last copy of either kind.
 const HOURLY_EVERY_SECS: u64 = 60 * 60 - 5 * 60;
 /// Longest a first copy waits for the project's files to have had their turn.
-const FIRST_WAITS_SECS: u64 = 60 * 60;
+pub(crate) const FIRST_WAITS_SECS: u64 = 60 * 60;
 /// Copies a day per Files item, and per tenant that many per live item: one nightly, about
 /// 24 hourly, and slack.
 pub(crate) const FILES_COPIES_PER_DAY: usize = 27;
@@ -142,9 +143,9 @@ pub(crate) struct CopyCtx<'a> {
     /// [`MAX_PAUSED`] and [`CONFIRMS`], smaller in tests.
     pub(crate) max_paused: usize,
     pub(crate) confirms: usize,
-    /// When the last ended round of sending files that found no key pending began: a first copy
-    /// waits for one begun after its item was made. The end of time if there is none to wait for.
-    pub(crate) files_through: u64,
+    /// When the last ended round that sent a project's files began, by project: a first copy waits
+    /// for one begun after its item was made. `None` if there is none to wait for.
+    pub(crate) files_through: Option<&'a HashMap<String, u64>>,
 }
 
 impl<'a> CopyCtx<'a> {
@@ -165,7 +166,7 @@ impl<'a> CopyCtx<'a> {
             round_wall: ROUND_WALL,
             max_paused: MAX_PAUSED,
             confirms: CONFIRMS,
-            files_through: u64::MAX,
+            files_through: None,
         }
     }
 
@@ -574,10 +575,15 @@ async fn due(ctx: CopyCtx<'_>, store: &ObjectStore, item: &ItemId) -> Result<Opt
 /// Whether `item`'s first copy still waits for its files to be sent (module docs, "When"). One
 /// made in the future, by a clock since set right, waits for nothing.
 fn first_waits(ctx: CopyCtx<'_>, item: &ItemId, now: u64) -> Result<bool> {
-    let made = ctx.control.get_backup_item(item)?.map(|i| i.created_unix);
-    Ok(made.is_some_and(|t| {
-        t >= ctx.files_through && now.checked_sub(t).is_some_and(|age| age < FIRST_WAITS_SECS)
-    }))
+    let (Some(through), Some(row)) = (ctx.files_through, ctx.control.get_backup_item(item)?) else {
+        return Ok(false);
+    };
+    let made = row.created_unix;
+    let served = through.get(&row.project_id).is_some_and(|t| *t > made);
+    Ok(!served
+        && now
+            .checked_sub(made)
+            .is_some_and(|age| age < FIRST_WAITS_SECS))
 }
 
 /// One whole copy of `store` for `item`, however many steps it takes (module docs, steps

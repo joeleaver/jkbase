@@ -37,7 +37,7 @@
 
 use super::config::{HOURLY_LOCK_DAYS, NIGHTLY_LOCK_DAYS, Setup, check_lock};
 use super::copy_job::catalogue_file;
-use super::files_copy::{CopyCtx, CopyState, copy_round};
+use super::files_copy::{CopyCtx, CopyState, FIRST_WAITS_SECS, copy_round};
 use super::files_send::{FilesCtx, FilesState, SendLimits, files_round};
 use super::late_copies::{LateCopy, LateReports, REPORT_EVERY_SECS, late_copies, note_due};
 use super::queue::Queue;
@@ -49,6 +49,7 @@ use jkbase_backup::{CopyRecord, FileRole, ItemId, ItemKind, RetireNote};
 use jkbase_control::store::{DataKeyState, LimitLevel, LimitNotice, SentObject, Store};
 use jkbase_seal::Encoding;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -58,6 +59,7 @@ use tracing::{error, info, warn};
 /// Copies a day per database (one nightly, one on demand), and per tenant that many per live
 /// database: sent copies are locked for 30 days and nobody can undo that.
 pub(crate) const DB_COPIES_PER_DAY: usize = 2;
+
 /// A completed local database backup to copy off-host.
 #[derive(Debug, Clone)]
 pub(crate) struct DbCopy {
@@ -81,8 +83,9 @@ pub(crate) struct Worker {
     pub(super) dirty: Cell<bool>,
     files: FilesSource,
     files_state: Mutex<FilesState>,
-    /// When the last round of files that found no key pending began, for the first index copies ([`CopyCtx`]).
-    files_through: Cell<u64>,
+    /// When the last round that sent a project's files began, for its first index copy
+    /// ([`CopyCtx`]).
+    files_through: RefCell<HashMap<String, u64>>,
     copy_state: Mutex<CopyState>,
     late: RefCell<LateReports>,
     waiting: Mutex<WaitingReports>,
@@ -164,7 +167,7 @@ impl Worker {
             dirty: Cell::default(),
             files,
             files_state: Mutex::default(),
-            files_through: Cell::default(),
+            files_through: RefCell::default(),
             copy_state: Mutex::default(),
             late: RefCell::default(),
             waiting: Mutex::default(),
@@ -216,19 +219,19 @@ impl Worker {
             waiting.report(&self.store, svc, now).await;
         }
         self.tend_ledger(now);
-        let open = self.check_locks().await;
-        if let Some(svc) = self.files.get() {
-            svc.backups_stopped(!open);
-        }
-        open
+        self.check_locks().await
     }
 
-    /// The database copies waiting, those offered meanwhile included, the smallest tar first.
+    /// The database copies waiting, those offered meanwhile included, in [`Queue`]'s order.
     pub(super) async fn send_databases(&self) {
-        while let Some(job) = self.queue.take_smallest() {
+        while let Some(job) = self.queue.take_next() {
             match self.send_db_copy(&job).await {
-                Ok(true) => self.dirty.set(true),
-                Ok(false) => {}
+                Ok(sent) => {
+                    self.queue.settled(&job);
+                    if sent {
+                        self.dirty.set(true);
+                    }
+                }
                 Err(e) => {
                     warn!(project = %job.project_id, error = %format!("{e:#}"),
                         "off-host database copy failed; the next local backup is offered again");
@@ -298,7 +301,7 @@ impl Worker {
     }
 
     /// Check each bucket not yet found locked as it must be (module docs). Whether the nightly one
-    /// is, without which nothing is sent.
+    /// is, without which nothing is sent; owners are shown it as whichever lane found it.
     pub(super) async fn check_locks(&self) -> bool {
         let _one_lane = self.checking_locks.lock().await;
         if !self.nightly_locked.get() {
@@ -317,7 +320,11 @@ impl Worker {
                     "off-host backups: the hourly bucket's lock check failed; no hourly copies until it passes"),
             }
         }
-        self.nightly_locked.get()
+        let open = self.nightly_locked.get();
+        if let Some(svc) = self.files.get() {
+            svc.backups_stopped(!open);
+        }
+        open
     }
 
     /// One round of index copies, if boot has handed over the object-store service.
@@ -326,8 +333,10 @@ impl Worker {
             return;
         };
         let hourly = self.setup.hourly.as_ref();
+        // As of now: the files lane may end a round meanwhile.
+        let files_through = self.files_through.borrow().clone();
         let ctx = CopyCtx {
-            files_through: self.files_through.get(),
+            files_through: Some(&files_through),
             ..CopyCtx::new(
                 &self.store,
                 &self.setup.sender,
@@ -364,10 +373,10 @@ impl Worker {
                 if r.keys_pending || r.ledger_changed {
                     self.dirty.set(true);
                 }
-                // One whose key was pending had nothing sent yet: its first copy waits on.
-                if !r.keys_pending {
-                    self.files_through.set(began);
-                }
+                // Older ones say nothing: a first copy waits no longer than that anyway.
+                let mut through = self.files_through.borrow_mut();
+                through.retain(|_, t| began.abs_diff(*t) < FIRST_WAITS_SECS);
+                through.extend(r.served.into_iter().map(|pid| (pid, began)));
             }
             Err(e) => {
                 warn!(error = %format!("{e:#}"), "off-host files: round failed; retried next round")

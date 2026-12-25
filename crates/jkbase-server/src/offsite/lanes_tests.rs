@@ -7,6 +7,8 @@ use crate::offsite::files_send::tests::PROJECT;
 use crate::offsite::worker::{DbCopy, Worker, now_unix};
 use crate::slow_remote::tests::fake_s3::FakeS3;
 use jkbase_backup::{ItemKind, Sender};
+use jkbase_common::backup::WaitingWhy;
+use jkbase_control::api::ObjectStoreHooks;
 use jkbase_control::store::CopySchedule;
 use jkbase_objectstore::StorageClass;
 use jkbase_pace::ReadLimit;
@@ -121,6 +123,43 @@ async fn a_first_copy_waits_out_a_round_that_found_the_key_pending() {
     w.copies_and_control().await;
     assert_eq!(c.copies().len(), 1);
     assert_eq!(c.live_part_ids().await.len(), 1);
+}
+
+/// One project's pending key holds back no other's first copy.
+#[tokio::test]
+async fn a_first_copy_waits_for_no_other_projects_key() {
+    let mut c = copy_rig(true).await;
+    c.r.confirm_key();
+    c.r.put("a", b"new", StorageClass::Standard).await;
+    drop(c.r.project("other", "another tenant").await);
+    let w = worker(&mut c, &ReadLimit::none());
+    c.item();
+    // As above: whole seconds.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    w.send_files().await;
+    let pending = c.r.control.pending_project_data_keys().unwrap();
+    assert_eq!(pending.len(), 1, "the other's");
+    w.copies_and_control().await;
+    assert_eq!(c.copies().len(), 1);
+}
+
+/// Whichever lane checks the locks, owners are shown what it found.
+#[tokio::test]
+async fn a_lock_check_shows_owners_whether_anything_is_sent() {
+    let mut c = copy_rig(true).await;
+    c.r.svc.backups_on();
+    c.r.put("a", b"new", StorageClass::Standard).await;
+    let w = worker(&mut c, &ReadLimit::none());
+    let why = async || {
+        let told = c.r.svc.backup_files(PROJECT).await.unwrap();
+        told.unwrap().files.why
+    };
+    c.r.s3.state().lock_days = 1;
+    assert!(!w.check_locks().await);
+    assert_eq!(why().await, Some(WaitingWhy::SendingFailing));
+    c.r.s3.state().lock_days = 30;
+    assert!(w.check_locks().await);
+    assert_eq!(why().await, Some(WaitingWhy::Queued));
 }
 
 /// The control store's copies: the snapshot, the hourly one's hash, then what is sealed and each
