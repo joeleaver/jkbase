@@ -155,6 +155,7 @@ async fn async_main() -> Result<()> {
     }
 
     log_lines::init();
+    tokio::spawn(log_lines::sign_of_life());
 
     let args = Args::parse();
 

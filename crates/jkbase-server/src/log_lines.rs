@@ -3,6 +3,7 @@
 //! journal (tools/backup-watch) acts on those.
 
 use std::io::{self, Write};
+use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::MakeWriter;
@@ -16,6 +17,18 @@ pub(crate) fn init() {
         .with_env_filter(filter)
         .with_writer(OneLine(io::stdout))
         .init();
+}
+
+/// A quiet server logs nothing for hours, and so does one whose log no longer gets anywhere.
+/// tools/backup-watch tells the two apart by this line, and counts on this interval.
+const SIGN_OF_LIFE: Duration = Duration::from_secs(300);
+
+pub(crate) async fn sign_of_life() {
+    let mut tick = tokio::time::interval(SIGN_OF_LIFE);
+    loop {
+        tick.tick().await;
+        tracing::info!("still logging");
+    }
 }
 
 /// Hands out writers that take one whole event at a time, as the `fmt` layer writes them.
@@ -105,5 +118,23 @@ mod tests {
                     VM awake \u{1b}[3mproject\u{1b}[0m\u{1b}[2m=\u{1b}[0mp";
         assert!(lines[1].ends_with(form), "{:?}", lines[1]);
         assert!(lines[2].is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_server_still_logs() {
+        let kept = Kept::default();
+        let k = kept.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(OneLine(move || k.clone()))
+            .finish();
+        let _on = tracing::subscriber::set_default(sub);
+        let two_more = SIGN_OF_LIFE * 2 + Duration::from_secs(1);
+        assert!(
+            tokio::time::timeout(two_more, sign_of_life())
+                .await
+                .is_err()
+        );
+        let out = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(out.matches("still logging").count(), 3, "{out:?}");
     }
 }
