@@ -128,7 +128,7 @@ fn a_lost_answer_on_day_43_still_hears_delivered() {
     let t = target(&s, &jo);
     accept(&s, "in_01", &to(&s, &jo, &[JO]));
     let day = |n: u64| NOW + n * DAY;
-    s.hold_mailbox_copy(&t, "in_01", HeldWhy::Refused, day(1))
+    s.hold_mailbox_copy(&t, "in_01", HeldWhy::Refused, false, day(1))
         .unwrap();
     s.set_mailbox_copy_aside(&t, "in_01", day(14)).unwrap();
     s.gc_mail_inbound(day(42)).unwrap();
@@ -166,7 +166,7 @@ fn a_lost_answer_on_day_43_still_hears_delivered() {
 fn holding_a_copy() {
     let (_d, s, jo) = one();
     let t = target(&s, &jo);
-    let hold = |why, now| s.hold_mailbox_copy(&t, "in_01", why, now).unwrap();
+    let hold = |why, now| s.hold_mailbox_copy(&t, "in_01", why, false, now).unwrap();
     let held = |why, since| Some(Held { why, since });
     assert!(!hold(HeldWhy::Failed, NOW), "no such copy");
     let all_to = to(&s, &jo, &[JO]);
@@ -487,7 +487,7 @@ fn leaps_of_the_clock() {
     let to = to(&s, &jo, &[JO]);
     const YEAR: u64 = 365 * DAY;
     accept(&s, "in_01", &to);
-    s.hold_mailbox_copy(&t, "in_01", HeldWhy::Failed, NOW + YEAR)
+    s.hold_mailbox_copy(&t, "in_01", HeldWhy::Failed, false, NOW + YEAR)
         .unwrap();
     reserve(&s, "in_02", &to);
     assert_eq!(s.gc_mail_inbound(NOW + 3 * DAY).unwrap(), 0);
@@ -570,7 +570,7 @@ fn what_is_not_known_is_kept() {
     ));
     let end = || MailboxCopyEnd::Delivered;
     assert!(
-        s.hold_mailbox_copy(&t, "in_01", HeldWhy::Failed, NOW)
+        s.hold_mailbox_copy(&t, "in_01", HeldWhy::Failed, false, NOW)
             .is_err()
     );
     assert!(s.retry_mailbox_copy(&t, "in_01").is_err());

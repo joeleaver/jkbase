@@ -16,6 +16,7 @@ pub(crate) mod keeper;
 mod pace;
 mod passwords;
 mod places;
+pub(crate) mod probe;
 pub(crate) mod reconcile;
 mod room;
 mod stop;

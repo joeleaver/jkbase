@@ -454,6 +454,8 @@ async fn async_main() -> Result<()> {
     let mail_deliveries =
         mail_vm::deliver::Deliverer::new(mail_accounts.clone(), activity_tracker.clone());
     tokio::spawn(mail_vm::reconcile::run(mail_accounts));
+    // Whether each of them takes mail at all.
+    tokio::spawn(mail_vm::probe::run(mail_vm::probe::Prober::new(mail_deliveries.clone())));
 
     let (l4_registry, l4_plane) =
         boot::data_plane::spawn_data_plane(&store, &planes, &db_relay_registry).await;

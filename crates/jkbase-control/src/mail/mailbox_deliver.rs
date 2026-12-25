@@ -1,26 +1,26 @@
 //! A mailbox's copy, from the edge into its mail VM (docs/managed-mailboxes-design.md §5.4): the
 //! store decides, [`MailboxHost`] tries, and how that went is written down before the edge hears it.
 //!
-//! **The edge drops the copy on `Delivered`, `Deleted` and `Purged` alone**, and those are only said
+//! **The edge drops the copy on `Delivered`, `Deleted`, `Purged` and, if it lost the message, `Lost`
+//! alone**, and those are only said
 //! by the store. If the server stops between the VM's `250` and the record of it, the edge hands the
 //! same bytes over again: the letter arrives twice, never not at all (P0-MAIL-3).
 //!
-//! **A VM may use all the time it is given**, so what is held meanwhile is its own: one place of its
-//! mailbox, one of the few of its VM, and one of [`ALL_AT_ONCE`], none of them an app's.
+//! **A VM may use all the time it is given**, so what is held meanwhile is its own: see [`super::mailbox_places`]. None
+//! of them is an app's.
 
 use super::deliver_body::{BODY_READ, Rest};
 use super::inbound::{InboundEdge, blocking, retry};
 use crate::store::{
-    HeldWhy, InboundSettle, MailboxCopyEnd, MailboxDelivery, MailboxState, ReadyCopy,
+    HeldWhy, InboundSettle, MailboxCopyEnd, MailboxCopyState, MailboxDelivery, MailboxState,
+    ReadyCopy,
 };
 use axum::Json;
 use axum::body::Bytes;
 use axum::response::{IntoResponse, Response};
 use jkbase_common::mail_inbound::{DeliverMeta, DeliverResponse, MailboxTarget};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout};
 
 /// The edge waits 90 s from before it connects (`DELIVER_TIMEOUT` in jkbase-mail) and then tries
@@ -30,11 +30,6 @@ pub(crate) const OVER_AFTER: Duration = Duration::from_secs(75);
 pub(crate) const SEND_WITHIN: Duration = Duration::from_secs(40);
 /// For a place. Without one the edge tries again later, and no try has failed.
 const PLACE_WAIT: Duration = Duration::from_secs(5);
-/// Each has a message of up to 25 MiB in memory.
-pub(crate) const ALL_AT_ONCE: usize = 12;
-/// Of one VM: it can keep these busy as long as it likes, and the others are everybody else's.
-pub(crate) const PER_VM: usize = 3;
-
 /// How far a try may go. The host keeps to it whatever the VM does.
 #[derive(Debug, Clone, Copy)]
 pub struct Times {
@@ -51,6 +46,8 @@ pub enum Tried {
     /// It hasn't, or it isn't known. The reason is for the log and the edge: nothing of the VM's own
     /// words.
     Held(HeldWhy, String),
+    /// It hasn't, but took the mailbox at `RCPT`: so it knows it, whatever is wrong with this letter.
+    NotThisOne(String),
     /// The store has changed its mind: this is what it says now.
     Answer(DeliverResponse),
 }
@@ -60,45 +57,6 @@ pub enum Tried {
 pub trait MailboxHost: Send + Sync {
     /// Offer the letter to the VM, once, if it fits. Called for one letter at a time of a mailbox.
     async fn deliver(&self, copy: &ReadyCopy, message: &[u8], times: Times) -> Tried;
-}
-
-/// Who may have a letter on its way now.
-pub(super) struct Places {
-    all: Arc<Semaphore>,
-    /// By `mbx_id`, and by that and the mailbox's id.
-    of: Mutex<HashMap<String, Arc<Semaphore>>>,
-}
-
-/// One's places, until it is dropped.
-struct Place(#[allow(dead_code)] [OwnedSemaphorePermit; 3]);
-
-impl Default for Places {
-    fn default() -> Self {
-        Self {
-            all: Arc::new(Semaphore::new(ALL_AT_ONCE)),
-            of: Mutex::default(),
-        }
-    }
-}
-
-impl Places {
-    fn of(&self, whose: String, most: usize) -> Arc<Semaphore> {
-        let mut of = self.of.lock().unwrap();
-        // One that nobody holds or waits for is no different from a new one.
-        of.retain(|_, s| Arc::strong_count(s) > 1);
-        let new = || Arc::new(Semaphore::new(most));
-        of.entry(whose).or_insert_with(new).clone()
-    }
-
-    /// The mailbox's own first, the shared one last: who waits holds up nobody but those behind it.
-    async fn take(&self, t: &MailboxTarget) -> Option<Place> {
-        let mailbox = self.of(format!("{}|{}", t.mbx_id, t.mailbox_id), 1);
-        let mailbox = mailbox.acquire_owned().await.ok()?;
-        let vm = self.of(t.mbx_id.clone(), PER_VM);
-        let vm = vm.acquire_owned().await.ok()?;
-        let any = self.all.clone().acquire_owned().await.ok()?;
-        Some(Place([mailbox, vm, any]))
-    }
 }
 
 /// What the store says of the copy now: it to be delivered, or the answer.
@@ -119,6 +77,43 @@ async fn decide(
     }
 }
 
+/// As [`decide`], for an edge that has the message: a copy on record as lost is found again.
+async fn decide_with_message(
+    st: &Arc<InboundEdge>,
+    to: &MailboxTarget,
+    in_id: &str,
+) -> Result<Box<ReadyCopy>, Response> {
+    let (store, t, id) = (st.store.clone(), to.clone(), in_id.to_string());
+    let found = blocking("mailbox found", move || {
+        let lost = store
+            .mailbox_copy(&t, &id)?
+            .is_some_and(|c| matches!(c.state, MailboxCopyState::Lost { .. }));
+        Ok(lost && store.found_mailbox_copy(&t, &id)?)
+    });
+    if found.await? {
+        tracing::warn!(%in_id, mailbox = %to.mailbox_id, "the message of a lost copy is back");
+    }
+    decide(st, to, in_id).await
+}
+
+/// The edge has no message to hand over any more.
+async fn lost(st: &Arc<InboundEdge>, to: MailboxTarget, in_id: String) -> Response {
+    let (store, id, t, now) = (st.store.clone(), in_id.clone(), to.clone(), (st.now)());
+    let answer = blocking("mailbox lost", move || {
+        store.lose_mailbox_copy(&t, &id, now)
+    });
+    match answer.await {
+        Ok(answer) => {
+            if answer == DeliverResponse::Lost {
+                tracing::error!(%in_id, mbx = %to.mbx_id, mailbox = %to.mailbox_id,
+                    "accepted mail was lost: the edge doesn't have it any more");
+            }
+            Json(answer).into_response()
+        }
+        Err(answer) => answer,
+    }
+}
+
 /// Never an answer that drops a copy the store doesn't call settled or purged.
 pub(super) async fn deliver(
     st: &Arc<InboundEdge>,
@@ -128,14 +123,24 @@ pub(super) async fn deliver(
     begun: Instant,
 ) -> Response {
     // Before it takes a place: from here on the ids are the store's own.
-    if let Err(answer) = decide(st, &to, &meta.in_id).await {
+    if !meta.body_lost
+        && let Err(answer) = decide_with_message(st, &to, &meta.in_id).await
+    {
         return message.unread(answer).await;
+    }
+    if meta.body_lost {
+        return message.unread(lost(st, to, meta.in_id).await).await;
     }
     let Some(host) = st.mailbox_host.clone().filter(|_| st.mailboxes) else {
         let answer = retry("mail servers take no deliveries yet");
         return message.unread(answer).await;
     };
-    let Ok(Some(place)) = timeout(PLACE_WAIT, st.places.take(&to)).await else {
+    // At once, before and after the wait: it was slow just now, and the edge has others to serve.
+    let place = match st.places.rests(&to.mbx_id) {
+        true => None,
+        false => timeout(PLACE_WAIT, st.places.take(&to)).await.ok(),
+    };
+    let Some(place) = place.flatten().filter(|_| !st.places.rests(&to.mbx_id)) else {
         return message.unread(retry("busy")).await;
     };
     let times = Times {
@@ -173,11 +178,18 @@ async fn attempt(
         Ok(copy) => copy,
         Err(answer) => return answer,
     };
+    let began = Instant::now();
     let tried = host.deliver(&copy, &message, times).await;
+    st.places.took(&to.mbx_id, began.elapsed());
     drop(message);
     let project = &copy.plane.project_id;
     let (store, t, id, now) = (st.store.clone(), to.clone(), in_id.to_string(), (st.now)());
+    let (tried, knows) = match tried {
+        Tried::NotThisOne(reason) => (Tried::Held(HeldWhy::Failed, reason), true),
+        tried => (tried, false),
+    };
     let (known, answer) = match tried {
+        Tried::NotThisOne(_) => unreachable!("made a `Held` above"),
         Tried::Answer(a) => return Json(a).into_response(),
         Tried::Stored => {
             let settled = blocking("mailbox settle", move || {
@@ -199,7 +211,7 @@ async fn attempt(
                     "mail for a mailbox waits"),
             }
             let held = blocking("mailbox hold", move || {
-                store.hold_mailbox_copy(&t, &id, why, now)
+                store.hold_mailbox_copy(&t, &id, why, knows, now)
             });
             match held.await {
                 Ok(known) => (known, retry(&reason)),

@@ -219,6 +219,7 @@ mod tests {
             settings_version: 0,
             reserved_mem_mib: 0,
             shut: true,
+            silent: None,
             max_mailboxes: 1,
             created_unix: 0,
         }

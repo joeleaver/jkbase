@@ -1,8 +1,8 @@
 //! Managed mailboxes: the record of every copy accepted for a mailbox, from before the `250` until
 //! 30 days after it was settled (docs/managed-mailboxes-design.md §5.4).
 //!
-//! The edge drops a copy only when this says that it was delivered, deleted by its owner, or purged
-//! with its mailbox. So a record lives as long as its copy may:
+//! The edge drops a copy only when this says that it was delivered, deleted by its owner, purged
+//! with its mailbox, or lost. So a record lives as long as its copy may:
 //!
 //! - Nothing removes an unsettled one but the purge of its mailbox or project, which leaves a
 //!   record of its own ([`Store::mailbox_purged`]), in the same transaction.
@@ -22,7 +22,7 @@ use super::mail_domains::unreadable_row;
 use super::mail_inbound::{INBOUND_RETENTION_SECS, InboundSettle, daily_key, valid_in_id};
 use super::mail_inbound_gate::RESERVATION_TTL_SECS;
 use super::mail_sends::decode;
-use super::mailbox_plane::under;
+use super::mailbox_plane::{entry, under};
 use super::*;
 use jkbase_common::mail_inbound::{DeliverResponse, MailboxTarget};
 
@@ -81,6 +81,10 @@ pub enum MailboxCopyState {
         at: u64,
         who: String,
     },
+    /// Its message was lost on the host before it could be delivered.
+    Lost {
+        at: u64,
+    },
     /// A newer build's: never written over.
     #[serde(other)]
     Unknown,
@@ -110,6 +114,7 @@ pub struct MailboxCopy {
 pub enum MailboxCopyEnd {
     Delivered,
     Deleted { who: String },
+    Lost,
 }
 
 /// What to do with a copy the edge hands over.
@@ -253,6 +258,7 @@ impl Store {
             MailboxCopyState::SetAside { .. } => return answer(DeliverResponse::SetAside),
             MailboxCopyState::Delivered { .. } => return answer(DeliverResponse::Delivered),
             MailboxCopyState::Deleted { .. } => return answer(DeliverResponse::Deleted),
+            MailboxCopyState::Lost { .. } => return answer(DeliverResponse::Lost),
             MailboxCopyState::Reserved { .. } => return later("not reported as accepted yet"),
             MailboxCopyState::Unknown => return later("last changed by a newer version"),
         }
@@ -297,31 +303,35 @@ impl Store {
         Self::put_mailbox(&mut rows, &t.mbx_id, &m)
     }
 
-    /// Whether a copy for the mailbox is still being tried. One that can't be read may be.
-    pub(super) fn trying_in(txn: &redb::WriteTransaction, t: &MailboxTarget) -> Result<bool> {
+    /// Whether the VM refused the mailbox at the last try of a copy that is still to be tried: the
+    /// next one tells. A copy that fails otherwise says nothing of the mailbox, and may do so for
+    /// good. One that can't be read may be such a one.
+    pub(super) fn refused_copy_in(txn: &redb::WriteTransaction, t: &MailboxTarget) -> Result<bool> {
         let (lo, hi) = under(&format!("{}|w", of_mailbox(t)));
         for e in txn
             .open_table(MAIL_INBOUND)?
             .range(lo.as_str()..hi.as_str())?
         {
-            let rests = decode::<MailboxCopy>(e?.1.value()).is_ok_and(|c| {
-                use MailboxCopyState::*;
-                matches!(c.state, Reserved { .. } | SetAside { .. })
+            let refused = decode::<MailboxCopy>(e?.1.value()).map_or(true, |c| match c.state {
+                MailboxCopyState::Waiting { held } => {
+                    held.is_some_and(|h| h.why == HeldWhy::Refused)
+                }
+                state => state == MailboxCopyState::Unknown,
             });
-            if !rests {
+            if refused {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Change an accepted copy that isn't settled. `false`: there is none. `refused`: the VM said
-    /// it doesn't know the mailbox, which is noted with it.
+    /// Change an accepted copy that isn't settled. `false`: there is none. `refused`: whether
+    /// the VM said it doesn't know the mailbox, or showed that it does, which is noted with it.
     fn change_copy(
         &self,
         t: &MailboxTarget,
         in_id: &str,
-        refused: bool,
+        refused: Option<bool>,
         change: impl FnOnce(MailboxCopyState) -> MailboxCopyState,
     ) -> Result<bool> {
         let key = waiting_key(t, in_id);
@@ -338,30 +348,38 @@ impl Store {
             let mut new = row.clone();
             if row.state != MailboxCopyState::Unknown {
                 new.state = change(row.state.clone());
-                if new == row && !refused {
+                if new == row && refused.is_none() {
                     return Ok(true);
                 }
             }
             put_copy(&mut rows, &key, &new)?;
         }
-        if refused {
-            Self::set_refused_in(&txn, t, true)?;
+        if let Some(refused) = refused {
+            Self::set_refused_in(&txn, t, refused)?;
         }
         txn.commit()?;
         Ok(true)
     }
 
     /// A try failed. One set aside meanwhile stays so. `false`: no such copy, or it is settled.
-    /// After [`HeldWhy::Refused`] the mailbox takes no more at `RCPT`, until a copy is delivered or,
-    /// with none left to try, the reconciler has confirmed it ([`Store::mailbox_applied`]).
+    /// After [`HeldWhy::Refused`] the mailbox takes no more at `RCPT` until the VM is seen to have it:
+    /// `known`, as when it takes the mailbox and not the letter; or it had to say what the mailbox
+    /// holds; or it took a letter; or, with no refused copy left to try, the reconciler has confirmed
+    /// it ([`Store::mailbox_applied`]).
     pub fn hold_mailbox_copy(
         &self,
         t: &MailboxTarget,
         in_id: &str,
         why: HeldWhy,
+        known: bool,
         now: u64,
     ) -> Result<bool> {
-        self.change_copy(t, in_id, why == HeldWhy::Refused, |state| match state {
+        let refused = match why {
+            HeldWhy::Refused => Some(true),
+            HeldWhy::NoRoom => Some(false),
+            HeldWhy::Failed | HeldWhy::Unknown => known.then_some(false),
+        };
+        self.change_copy(t, in_id, refused, |state| match state {
             MailboxCopyState::Waiting { held } => {
                 // Never ahead of the clock: one that was wrong would keep it from ever being old.
                 let since = held.map_or(now, |h| h.since.min(now));
@@ -375,7 +393,7 @@ impl Store {
 
     /// Take a copy out of the queue: the edge hears it at its next try. `false` as above.
     pub fn set_mailbox_copy_aside(&self, t: &MailboxTarget, in_id: &str, now: u64) -> Result<bool> {
-        self.change_copy(t, in_id, false, |state| match state {
+        self.change_copy(t, in_id, None, |state| match state {
             MailboxCopyState::Waiting { held } => MailboxCopyState::SetAside { since: now, held },
             other => other,
         })
@@ -383,9 +401,7 @@ impl Store {
 
     /// Have a copy tried again as if for the first time. `false` as above.
     pub fn retry_mailbox_copy(&self, t: &MailboxTarget, in_id: &str) -> Result<bool> {
-        self.change_copy(t, in_id, false, |_| MailboxCopyState::Waiting {
-            held: None,
-        })
+        self.change_copy(t, in_id, None, |_| MailboxCopyState::Waiting { held: None })
     }
 
     /// The end of a copy, once: a second one changes nothing and is `AlreadyDone`. `Unknown` if its
@@ -398,7 +414,11 @@ impl Store {
         now: u64,
     ) -> Result<InboundSettle> {
         let (from, to) = (waiting_key(t, in_id), settled_key(t, in_id));
-        let delivered = end == MailboxCopyEnd::Delivered;
+        let (delivered, lost) = (
+            end == MailboxCopyEnd::Delivered,
+            end == MailboxCopyEnd::Lost,
+        );
+        let from_whom;
         let txn = self.db.begin_write()?;
         {
             let mut rows = txn.open_table(MAIL_INBOUND)?;
@@ -418,15 +438,74 @@ impl Store {
             copy.state = match end {
                 MailboxCopyEnd::Delivered => MailboxCopyState::Delivered { at: now },
                 MailboxCopyEnd::Deleted { who } => MailboxCopyState::Deleted { at: now, who },
+                MailboxCopyEnd::Lost => MailboxCopyState::Lost { at: now },
             };
+            from_whom = copy.envelope_from.clone();
             rows.remove(from.as_str())?;
             put_copy(&mut rows, &to, &copy)?;
         }
         if delivered {
             Self::set_refused_in(&txn, t, false)?;
+            Self::letter_taken_in(&txn, &t.mbx_id, now)?;
+        }
+        if lost {
+            // Where the project's people look: nobody loses mail without being told.
+            let (mailbox, _) = Self::find_mailbox_in(&*txn, &t.mbx_id, |m| m.id == t.mailbox_id)?;
+            let mut e = entry(now, "system", "mail_lost");
+            e.address = mailbox.map(|m| m.address).unwrap_or_default();
+            e.detail = format!("{in_id} from <{from_whom}>");
+            Self::log_mailbox_change_in(&txn, &t.mbx_id, e)?;
         }
         txn.commit()?;
         Ok(InboundSettle::Applied)
+    }
+
+    /// The edge has lost the copy's message. If it was still to be delivered, one set aside too, that
+    /// is its end, on record. Returns what the edge is told.
+    pub fn lose_mailbox_copy(
+        &self,
+        t: &MailboxTarget,
+        in_id: &str,
+        now: u64,
+    ) -> Result<DeliverResponse> {
+        match self.mailbox_delivery(t, in_id)? {
+            MailboxDelivery::Ready(_) | MailboxDelivery::Answer(DeliverResponse::SetAside) => {
+                self.settle_mailbox_copy(t, in_id, MailboxCopyEnd::Lost, now)?;
+                // Purged or settled meanwhile: the store knows which.
+                Ok(match self.mailbox_delivery(t, in_id)? {
+                    MailboxDelivery::Answer(answer) => answer,
+                    MailboxDelivery::Ready(_) => DeliverResponse::Retry {
+                        reason: "the copy has changed".into(),
+                    },
+                })
+            }
+            MailboxDelivery::Answer(answer) => Ok(answer),
+        }
+    }
+
+    /// The message of a copy on record as lost is there after all: it is to be delivered again.
+    /// `false`: it isn't on record as lost.
+    pub fn found_mailbox_copy(&self, t: &MailboxTarget, in_id: &str) -> Result<bool> {
+        let (to, from) = (waiting_key(t, in_id), settled_key(t, in_id));
+        let txn = self.db.begin_write()?;
+        {
+            let mut rows = txn.open_table(MAIL_INBOUND)?;
+            let row = rows
+                .get(from.as_str())?
+                .map(|v| decode::<MailboxCopy>(v.value()));
+            let Some(mut copy) = row.transpose()? else {
+                return Ok(false);
+            };
+            if !matches!(copy.state, MailboxCopyState::Lost { .. }) {
+                return Ok(false);
+            }
+            copy.state = MailboxCopyState::Waiting { held: None };
+            copy.past_since = None;
+            rows.remove(from.as_str())?;
+            put_copy(&mut rows, &to, &copy)?;
+        }
+        txn.commit()?;
+        Ok(true)
     }
 
     /// With the record of a purge, in its transaction: every copy and count of a plane, or of one
@@ -488,7 +567,9 @@ impl Store {
                         stale.push(key.to_string());
                     }
                 }
-                MailboxCopyState::Delivered { at } | MailboxCopyState::Deleted { at, .. } => {
+                MailboxCopyState::Delivered { at }
+                | MailboxCopyState::Deleted { at, .. }
+                | MailboxCopyState::Lost { at } => {
                     let over = now.saturating_sub(*at) > INBOUND_RETENTION_SECS;
                     let early = *at > now.saturating_add(CLOCK_SLACK_SECS);
                     if early {

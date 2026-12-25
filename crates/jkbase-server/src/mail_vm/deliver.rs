@@ -51,7 +51,7 @@ fn failed(why: impl std::fmt::Display) -> Tried {
 }
 
 /// Also when the mail server isn't listening yet, as after a cold start.
-struct Patient<'a, C>(Door<'a, C>);
+pub(super) struct Patient<'a, C>(Door<'a, C>);
 
 impl<C: Connect> Dial for Patient<'_, C> {
     type Stream = C::Stream;
@@ -122,13 +122,13 @@ fn letter<'a>(copy: &ReadyCopy, message: &'a [u8]) -> Result<Letter<'a>, String>
 
 impl<C: Connect> Deliverer<C> {
     /// So that the VM isn't put to sleep over it.
-    async fn stamp(&self, plane: &MailboxPlane) {
+    pub(super) async fn stamp(&self, plane: &MailboxPlane) {
         let id = vm_id(&plane.project_id, VmRole::Mail);
         let now = std::time::Instant::now();
         self.activity.write().await.insert(id, now);
     }
 
-    fn door<'a>(
+    pub(super) fn door<'a>(
         &'a self,
         plane: &'a MailboxPlane,
         incarnation: u64,
@@ -146,6 +146,18 @@ impl<C: Connect> Deliverer<C> {
         })
     }
 
+    /// The VM's start, once it runs; or why it doesn't.
+    pub(super) async fn awake(&self, plane: &MailboxPlane) -> Result<u64, String> {
+        let project = &plane.project_id;
+        if self.reconciler.marker(project).await.is_none() {
+            let wake = (self.reconciler.wake)(vm_id(project, VmRole::Mail));
+            wake.await
+                .map_err(|e| format!("its VM didn't wake: {e:?}"))?;
+        }
+        let up = self.reconciler.marker(project).await;
+        up.ok_or_else(|| "its VM is down".into())
+    }
+
     /// Wake the VM, and see that the mailbox is there and has room for `size`: then it is the VM of
     /// this start that the letter is for. May wait for the VM
     /// for as long as it likes: the caller sets the limit.
@@ -156,13 +168,7 @@ impl<C: Connect> Deliverer<C> {
             return Err(failed("its mail server isn't on"));
         }
         self.stamp(plane).await;
-        if self.reconciler.marker(project).await.is_none() {
-            let wake = (self.reconciler.wake)(vm_id(project, VmRole::Mail));
-            wake.await
-                .map_err(|e| failed(format_args!("its VM didn't wake: {e:?}")))?;
-        }
-        let incarnation = self.reconciler.marker(project).await;
-        let incarnation = incarnation.ok_or_else(|| failed("its VM is down"))?;
+        let incarnation = self.awake(plane).await.map_err(failed)?;
         let Some(account) = &mailbox.vm_account_id else {
             self.reconciler.ask(&plane.mbx_id);
             return Err(failed("it has no account yet"));
@@ -221,6 +227,25 @@ impl<C: Connect> Deliverer<C> {
         }
     }
 
+    /// The VM's answer to a letter; `None` if that VM went away over it.
+    pub(super) async fn offer(
+        &self,
+        plane: &MailboxPlane,
+        letter: &Letter<'_>,
+        incarnation: u64,
+        by: Instant,
+    ) -> Option<Delivery> {
+        let door = self.door(plane, incarnation, LMTP_PORT, by);
+        let within = by.saturating_duration_since(Instant::now());
+        let id = vm_id(&plane.project_id, VmRole::Mail);
+        tokio::select! {
+            // An answer that came counts, whatever became of the VM since.
+            biased;
+            said = deliver(&door, letter, within) => Some(said),
+            () = gone(&self.reconciler.platform, &id, incarnation) => None,
+        }
+    }
+
     async fn send(
         &self,
         copy: &ReadyCopy,
@@ -229,16 +254,8 @@ impl<C: Connect> Deliverer<C> {
         by: Instant,
     ) -> Tried {
         let plane = &copy.plane;
-        let door = self.door(plane, incarnation, LMTP_PORT, by);
-        let within = by.saturating_duration_since(Instant::now());
-        let id = vm_id(&plane.project_id, VmRole::Mail);
-        let said = tokio::select! {
-            // An answer that came counts, whatever became of the VM since.
-            biased;
-            said = deliver(&door, letter, within) => said,
-            () = gone(&self.reconciler.platform, &id, incarnation) => {
-                return failed("its VM went away");
-            }
+        let Some(said) = self.offer(plane, letter, incarnation, by).await else {
+            return failed("its VM went away");
         };
         match said {
             Delivery::Stored => Tried::Stored,
@@ -251,10 +268,18 @@ impl<C: Connect> Deliverer<C> {
                 Tried::Held(HeldWhy::Refused, why)
             }
             Delivery::Refused { at, code } | Delivery::Later { at, code } => {
-                failed(format_args!("answered {code} at {at:?}"))
+                not_stored(at, format!("answered {code} at {at:?}"))
             }
-            Delivery::Silent { at, why } => failed(format_args!("at {at:?}: {why}")),
+            Delivery::Silent { at, why } => not_stored(at, format!("at {at:?}: {why}")),
         }
+    }
+}
+
+fn not_stored(at: Step, why: String) -> Tried {
+    match at {
+        // It only gets there once it has taken the mailbox.
+        Step::Message | Step::Answer => Tried::NotThisOne(why),
+        _ => failed(why),
     }
 }
 

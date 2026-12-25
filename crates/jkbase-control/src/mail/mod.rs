@@ -12,6 +12,7 @@ pub mod inbound;
 pub mod edge_marketing;
 mod deliver_body;
 pub mod mailbox_deliver;
+mod mailbox_places;
 mod mailbox_inbound;
 pub mod peer;
 pub mod policy;

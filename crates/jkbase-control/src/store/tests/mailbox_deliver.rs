@@ -6,7 +6,7 @@ use super::mailbox_held::{accept, one, target, to};
 use super::mailboxes::{FREE, NOW, mbx};
 use super::*;
 use crate::mail::inbound::{AppOutcome, InboundEdge, InboundHost, inbound_router};
-use crate::mail::mailbox_deliver::{ALL_AT_ONCE, MailboxHost, OVER_AFTER, PER_VM, Times, Tried};
+use crate::mail::mailbox_deliver::{MailboxHost, OVER_AFTER, Times, Tried};
 use crate::store::test_support::by;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{Request, StatusCode};
@@ -20,6 +20,11 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 use tower::ServiceExt;
 
+#[path = "mailbox_probe.rs"]
+mod probe;
+
+/// Of one VM.
+const PER_VM: usize = 3;
 const JO: &str = "jo@a.example";
 const LETTER: &[u8] = b"Message-ID: <1@else>\r\n\r\nhi\r\n";
 
@@ -239,13 +244,13 @@ async fn what_isnt_stored_waits() {
     }
 }
 
-/// The reconciler's word opens a refused mailbox only where no letter is left that would tell.
+/// The reconciler's word opens a refused mailbox only where no refused letter is left that would tell.
 #[tokio::test]
 async fn the_reconciler_opens_it_with_none_left_to_try() {
     let (_d, s, jo) = one();
     let t = target(&s, &jo);
     accept(&s, "in_01", &to(&s, &jo, &[JO]));
-    s.hold_mailbox_copy(&t, "in_01", HeldWhy::Refused, NOW)
+    s.hold_mailbox_copy(&t, "in_01", HeldWhy::Refused, false, NOW)
         .unwrap();
     let confirm = || {
         s.mailbox_applied(&t.mbx_id, &jo.id, jo.revision, "7")
@@ -335,7 +340,6 @@ async fn who_hangs_holds_up_nobody_else() {
     }
     let last = with_letter(&s, "a", "last", "in_04");
     is_later(&edge.deliver("in_04", &last).await, "busy");
-    const { assert!(PER_VM < ALL_AT_ONCE) };
     // Another project's, and the app of the very project, at once.
     let before = Instant::now();
     let bo = with_letter(&s, "b", "bo", "in_05");
@@ -354,8 +358,10 @@ async fn who_hangs_holds_up_nobody_else() {
     // The edge waits 90 s.
     assert!(begun.elapsed() < OVER_AFTER + Duration::from_secs(15));
     assert_eq!(vms.most.load(Ordering::SeqCst), PER_VM + 1);
-    // And the places are free again.
+    // And the places are free again, once it has rested.
     vms.hang.lock().unwrap().clear();
+    is_later(&edge.deliver("in_02", &t).await, "busy");
+    sleep(OVER_AFTER).await;
     assert_eq!(edge.deliver("in_02", &t).await, DeliverResponse::Delivered);
     assert_eq!(
         edge.deliver("in_04", &last).await,

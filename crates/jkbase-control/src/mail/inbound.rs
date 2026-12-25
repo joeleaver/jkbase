@@ -26,7 +26,8 @@ use tokio::sync::Semaphore;
 
 use super::deliver_body::{self, BODY_READ};
 use super::edge::MAX_EDGE_BODY;
-use super::mailbox_deliver::{self, MailboxHost, Places};
+use super::mailbox_deliver::{self, MailboxHost};
+use super::mailbox_places::Places;
 use super::mailbox_inbound;
 
 /// Deliveries the server runs at once (each may wake a VM and wait on its app).
