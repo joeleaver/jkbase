@@ -5,6 +5,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
 
 use async_trait::async_trait;
 use common::events::Flaky;
@@ -362,18 +363,44 @@ async fn a_recipient_refused_since_is_left_off() {
     assert_eq!(rec.sent.keys().collect::<Vec<_>>(), ["bob@example.org"]);
 }
 
-/// The id is on disk before the server hears of it: a letter whose report failed is reported
-/// again, never sent again.
+/// The id is on disk before the server hears of it: a letter whose report failed, or that a crash
+/// cut off there, is reported again and never sent again.
 #[tokio::test]
 async fn a_submitted_letter_is_never_sent_twice() {
     let s = mailboxes().await;
     let to = ["ann@example.org", "bob@example.org"];
-    let id = letter(&s, &to).await;
-    let deaf = Flaky::new(s.h.policy.clone(), true, None);
-    let w = Worker::letters(s.edge.spool.clone(), deaf, s.edge.capture.clone());
-    assert_eq!(w.tick(now()).await.unwrap().deferred, 1);
-    assert!(send_record(&s.h.store, &id).sent.is_empty());
-    assert_eq!(s.edge.letters.tick(now() + 60).await.unwrap().settled, 1);
-    assert_eq!(s.edge.capture.captured().len(), 1);
-    assert_eq!(send_record(&s.h.store, &id).sent.len(), 2);
+    for crash in [false, true] {
+        let id = letter(&s, &to).await;
+        let before = s.edge.capture.captured().len();
+        let deaf = Flaky::new(s.h.policy.clone(), !crash, None);
+        deaf.hangs.store(crash, SeqCst);
+        let w = Worker::letters(s.edge.spool.clone(), deaf.clone(), s.edge.capture.clone());
+        let tick = tokio::spawn(async move { w.tick(now()).await.unwrap() });
+        if crash {
+            deaf.reporting.notified().await;
+            tick.abort();
+            assert!(tick.await.unwrap_err().is_cancelled());
+        } else {
+            assert_eq!(tick.await.unwrap().deferred, 1);
+        }
+        assert!(send_record(&s.h.store, &id).sent.is_empty());
+        assert_eq!(s.edge.letters.tick(now() + 60).await.unwrap().settled, 1);
+        assert_eq!(s.edge.capture.captured().len(), before + 1);
+        assert_eq!(send_record(&s.h.store, &id).sent.len(), 2);
+    }
+}
+
+/// The server restarted between a letter's ticket and its question, so it knows no such ticket:
+/// the letter waits.
+#[tokio::test]
+async fn a_lost_ticket_keeps_the_letter_waiting() {
+    let s = mailboxes_with(|st| {
+        let restarted = Flaky::new(st.policy.clone(), false, None);
+        restarted.loses_tickets.store(true, SeqCst);
+        st.policy = restarted;
+    })
+    .await;
+    let mut c = connect(&s, MAIL).await;
+    let r = write(&mut c, JO, &["x@example.org"], &message(JO, "")).await;
+    assert_eq!(r.0, 451, "{}", r.1);
 }

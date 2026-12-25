@@ -101,7 +101,8 @@ pub enum NotAPeer {
     Listener,
     NotEstablished,
     /// Nothing received within [`PeerRules::fresh`]: possibly a previous holder's socket.
-    Idle,
+    /// Its address, though in every other way it is a submission connection from there.
+    Idle(Ipv4Addr),
     OtherNamespace,
     WrongLocalAddress,
     WrongPeer,
@@ -194,9 +195,6 @@ pub fn verify_peer(fd: BorrowedFd<'_>, rules: &PeerRules) -> Result<Peer, NotAPe
         return Err(NotAPeer::NotEstablished);
     }
     let idle_ms = info.tcpi_last_data_recv;
-    if u128::from(idle_ms) > rules.fresh.as_millis() {
-        return Err(NotAPeer::Idle);
-    }
     let theirs = getsockopt::<u64>(raw, libc::SOL_SOCKET, libc::SO_NETNS_COOKIE)?;
     if theirs != own_netns_cookie()? {
         return Err(NotAPeer::OtherNamespace);
@@ -207,6 +205,9 @@ pub fn verify_peer(fd: BorrowedFd<'_>, rules: &PeerRules) -> Result<Peer, NotAPe
     let peer = *v4_name(raw, libc::getpeername)?.ip();
     if !rules.peer_ok(peer) {
         return Err(NotAPeer::WrongPeer);
+    }
+    if u128::from(idle_ms) > rules.fresh.as_millis() {
+        return Err(NotAPeer::Idle(peer));
     }
     Ok(Peer {
         ip: peer,

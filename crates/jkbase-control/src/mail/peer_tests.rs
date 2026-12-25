@@ -69,9 +69,13 @@ fn a_silent_connection_is_refused_until_its_peer_speaks() {
         fresh: Duration::from_millis(300),
         ..rules_for(&l)
     };
-    let (accepted, mut client) = connect_from(&l, Ipv4Addr::new(127, 0, 0, 7));
+    let vm = Ipv4Addr::new(127, 0, 0, 7);
+    let (accepted, mut client) = connect_from(&l, vm);
     std::thread::sleep(Duration::from_millis(700));
-    assert_eq!(verify_peer(accepted.as_fd(), &rules), Err(NotAPeer::Idle));
+    assert_eq!(
+        verify_peer(accepted.as_fd(), &rules),
+        Err(NotAPeer::Idle(vm))
+    );
     std::io::Write::write_all(&mut client, b"EHLO vm\r\n").unwrap();
     std::thread::sleep(Duration::from_millis(20));
     let peer = verify_peer(accepted.as_fd(), &rules).unwrap();

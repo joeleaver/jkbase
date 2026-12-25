@@ -190,9 +190,7 @@ pub(super) fn refuse(code: RefusalCode, message: impl Into<String>) -> Authorize
 }
 
 /// Envelope recipients: 1..=50, canonical, sorted and each once; or why not.
-pub(super) fn canonical_recipients(
-    asked: &[String],
-) -> std::result::Result<Vec<String>, String> {
+pub(super) fn canonical_recipients(asked: &[String]) -> std::result::Result<Vec<String>, String> {
     let mut recipients = Vec::with_capacity(asked.len());
     for r in asked {
         let Some(c) = policy::outbound_address(r) else {
@@ -253,7 +251,8 @@ impl Store {
             &txn.open_table(MAIL_APPROVALS)?,
             project_id,
         )?;
-        let Some(outbound) = outbound.filter(|o| o.approved() && o.tenant_id == principal.tenant_id)
+        let Some(outbound) =
+            outbound.filter(|o| o.approved() && o.tenant_id == principal.tenant_id)
         else {
             return Ok(refuse(
                 RefusalCode::NotApproved,
@@ -548,6 +547,21 @@ impl Store {
         stream: Stream,
         provisioned: &MailProvisioned,
     ) -> Result<Vec<String>> {
+        let registered = |md: &MailDomain| {
+            let at_provider = provisioned.identities.get(&md.domain);
+            at_provider.is_some_and(|i| i.dom_id == md.dom_id)
+        };
+        let mut own = Self::own_domains_in(txn, project_id, stream)?;
+        own.retain(registered);
+        Ok(own.into_iter().map(|md| md.domain).collect())
+    }
+
+    /// [`Self::sendable_domains_in`], whether the provider has them yet or not.
+    pub(super) fn own_domains_in(
+        txn: &redb::WriteTransaction,
+        project_id: &str,
+        stream: Stream,
+    ) -> Result<Vec<MailDomain>> {
         let index = txn.open_table(MAIL_DOMAINS_BY_PROJECT)?;
         let mail = txn.open_table(MAIL_DOMAINS)?;
         let domains = txn.open_table(DOMAINS)?;
@@ -568,12 +582,8 @@ impl Store {
                     Stream::Personal => binding_valid_in(&domains, &projects, &md)?,
                     _ => app_bound_in(&domains, &projects, &md)?,
                 }
-                && provisioned
-                    .identities
-                    .get(&md.domain)
-                    .is_some_and(|i| i.dom_id == md.dom_id)
             {
-                out.push(md.domain);
+                out.push(md);
             }
         }
         Ok(out)

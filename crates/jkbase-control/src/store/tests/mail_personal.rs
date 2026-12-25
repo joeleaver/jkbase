@@ -164,7 +164,11 @@ fn an_address_counts_only_while_its_domain_is_verified_and_bound() {
     let two = "jo@two.example";
     crate::store::test_support::mail_sender(&s, "a", "t1", "two.example", false, NOW);
     change(&s, JO, alias(&[two], &[]));
-    assert_eq!(code(write(&s, two, &[X], NOW)), DENIED, "no identity yet");
+    assert_eq!(
+        code(write(&s, two, &[X], NOW)),
+        RefusalCode::StreamUnavailable,
+        "no identity yet"
+    );
     let md = s.get_mail_domain("two.example").unwrap().unwrap();
     provision(&s, "a", "two.example", &md.dom_id);
     streams(&s, &Stream::ALL);

@@ -56,7 +56,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -71,7 +71,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::edge::EdgeState;
-use super::peer::{Peer, PeerRules, recv_with_fds, verify_peer};
+use super::peer::{NotAPeer, Peer, PeerRules, recv_with_fds, verify_peer};
 use super::release::{Released, release};
 use crate::host_clock::{Here, holder_since};
 use crate::store::{GatewayOwner, GatewayPeer};
@@ -191,7 +191,10 @@ fn handle_attest(
             // A client gone since accept is routine; anything else is an edge passing what it
             // shouldn't.
             tracing::warn!(?why, "mail attest: not a live submission connection");
-            AttestResponse::Unknown
+            match why {
+                NotAPeer::Idle(ip) if held_by_mail_vm(st, ip) => AttestResponse::Unavailable,
+                _ => AttestResponse::Unknown,
+            }
         }
         Ok(peer) => answer_for(st, peer, op == ATTEST_TICKET, here),
     };
@@ -201,10 +204,18 @@ fn handle_attest(
         .and_then(|()| stream.shutdown(std::net::Shutdown::Write));
 }
 
+/// Whether an address whose socket proves nothing is a mail VM's now. It is still told no name, but
+/// to come back rather than `Unknown`: that is a `554`, on which a mail server returns its letters
+/// to their writers, and a question that waited out a restart of this server is stale too.
+fn held_by_mail_vm(st: &EdgeState, ip: Ipv4Addr) -> bool {
+    let holder = st.store.mail_gateway_owner(IpAddr::V4(ip), &st.host_id);
+    st.mailboxes && matches!(holder, Ok(Some(o)) if o.role == VmRole::Mail)
+}
+
 fn answer_for(st: &EdgeState, peer: Peer, ticket: bool, here: &Here) -> AttestResponse {
     let ip = IpAddr::V4(peer.ip);
-    // Admission asks whether an app's project can send now; a message's ticket only who it is, so the
-    // gate can say why it can't (paused: try later; not approved: don't).
+    // Admission asks whether an app's project can send now; a message's ticket only who it is, so
+    // the gate can say why it can't (paused: try later; not approved: don't).
     let found = match ticket {
         false => st.store.mail_gateway_sender(ip, &st.host_id),
         true => st.store.mail_gateway_owner(ip, &st.host_id),
@@ -219,12 +230,17 @@ fn answer_for(st: &EdgeState, peer: Peer, ticket: bool, here: &Here) -> AttestRe
             return AttestResponse::Unavailable;
         }
     };
+    // As [`held_by_mail_vm`].
+    let unproven = match owner.role {
+        VmRole::Mail => AttestResponse::Unavailable,
+        VmRole::App | VmRole::Db => AttestResponse::Unknown,
+    };
     let Some(since) = holder_since(owner.held_since.as_ref(), here) else {
         tracing::warn!(
             %ip,
             "mail attest: the address's allocation was stamped on another host's clock"
         );
-        return AttestResponse::Unknown;
+        return unproven;
     };
     if !heard_since(since, peer.heard_ms) {
         tracing::warn!(
@@ -232,7 +248,7 @@ fn answer_for(st: &EdgeState, peer: Peer, ticket: bool, here: &Here) -> AttestRe
             idle_ms = peer.idle_ms,
             "mail attest: the socket last heard from its address before the current holder took it"
         );
-        return AttestResponse::Unknown;
+        return unproven;
     }
     let ticket = if ticket {
         let issued = st.tickets.lock().unwrap_or_else(|e| e.into_inner()).issue(

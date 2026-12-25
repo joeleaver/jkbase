@@ -391,6 +391,12 @@ impl Handler for SubmissionHandler {
                 "2.0.0",
                 format!("queued as {} <{}>", a.send_id, a.message_id),
             ),
+            // The server can't tell any more whose connection this is: it restarted since the
+            // ticket, or the address changed hands. No fault of the letter's, which a `550` would
+            // return to its writer.
+            Ok(Err(SubmitError::Refused(r))) if letter && r.code == RefusalCode::Unauthorized => {
+                Reply::new(451, "4.7.0", r.message)
+            }
             Ok(Err(e)) => refusal_reply(e),
             Err(_) => unavailable(),
         }

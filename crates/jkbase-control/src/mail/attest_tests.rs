@@ -14,7 +14,7 @@ use jkbase_common::mail_edge::{AuthorizeRequest, AuthorizeResponse, RefusalCode,
 use jkbase_common::vm_role::VmRole;
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tower::ServiceExt;
@@ -56,6 +56,7 @@ struct Fixture {
     st: Arc<EdgeState>,
     attest: PathBuf,
     listener: TcpListener,
+    rules: PeerRules,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -107,6 +108,7 @@ fn fixture_of(fresh: Duration, workers: usize, mailboxes: bool) -> Fixture {
         st,
         attest,
         listener,
+        rules,
         server,
     }
 }
@@ -485,5 +487,28 @@ async fn a_mail_vm_is_named_only_once_mailboxes_are_on() {
         letter["mail_from"] = "jo@a.example.com".into();
         let r = authorize(&f.st, letter).await;
         assert!(matches!(r, AuthorizeResponse::Authorized(_)), "{r:?}");
+    }
+}
+
+/// A socket that proves nothing names nobody. From an address a mail VM holds the answer is to
+/// try again, not a refusal its server would return letters over.
+#[tokio::test]
+async fn a_stale_socket_from_a_mail_vm_is_told_to_come_back() {
+    const MAIL: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 77);
+    for (on, told) in [
+        (true, AttestResponse::Unavailable),
+        (false, AttestResponse::Unknown),
+    ] {
+        let f = fixture_of(Duration::ZERO, ATTEST_WORKERS, on);
+        alloc(&f.store, "a.mail", MAIL);
+        for (ip, want) in [(MAIL, &told), (VM, &AttestResponse::Unknown)] {
+            let (accepted, _client) = dial(&f.listener, ip);
+            // Older than "now" by the kernel's own clock.
+            while crate::mail::peer::verify_peer(accepted.as_fd(), &f.rules).is_ok() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let got = ask(&f.attest, ATTEST_GATEWAY, accepted.as_raw_fd()).await;
+            assert_eq!(&got, want, "{ip} {on}");
+        }
     }
 }

@@ -209,7 +209,10 @@ impl Store {
                 "From, Sender and the envelope sender must be the same address",
             ));
         };
-        let verified = Self::sendable_domains_in(&txn, project_id, Stream::Personal, &provisioned)?;
+        let verified: Vec<String> = Self::own_domains_in(&txn, project_id, STREAM)?
+            .into_iter()
+            .map(|md| md.domain)
+            .collect();
         let mailbox = match policy::sending_domain(&from, &verified, mail_suffix) {
             Some(_) => Self::mailbox_sender_in(&txn, project_id, &from, &verified)?,
             None => None,
@@ -220,6 +223,13 @@ impl Store {
                 format!("'{from}' is not an address of a mailbox that can send"),
             ));
         };
+        let sendable = Self::sendable_domains_in(&txn, project_id, STREAM, &provisioned)?;
+        if policy::sending_domain(&from, &sendable, mail_suffix).is_none() {
+            return Ok(refuse(
+                RefusalCode::StreamUnavailable,
+                format!("the domain of '{from}' is not ready to send yet; try again shortly"),
+            ));
+        }
         let recipients = match canonical_recipients(send.recipients) {
             Ok(r) => r,
             Err(why) => return Ok(refuse(RefusalCode::BadRecipients, why)),

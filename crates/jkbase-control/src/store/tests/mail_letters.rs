@@ -95,9 +95,17 @@ fn an_address_that_changed_hands_writes_nothing() {
     alloc(&s, "b.mail", "172.16.0.5", "");
     let was_a = peer("172.16.0.5", "a", VmRole::Mail);
     assert_eq!(code(write(&s, &letter(), Some(was_a))), DENIED);
-    // And b's own mail VM isn't a's mailbox.
-    let b = peer("172.16.0.5", "b", VmRole::Mail);
-    code(write(&s, &letter(), Some(b)));
+    // And b's own mail VM writes as b's mailboxes, not as a's.
+    crate::store::test_support::mailbox(&s, "b", "t1", "mia@b.example", NOW);
+    let b = || Some(peer("172.16.0.5", "b", VmRole::Mail));
+    let as_jo = code(write(&s, &letter(), b()));
+    assert_eq!(as_jo, RefusalCode::FromNotAllowed);
+    let mia = AuthorizeRequest {
+        from: "mia@b.example".into(),
+        mail_from: Some("mia@b.example".into()),
+        ..letter()
+    };
+    ok(write(&s, &mia, b()));
 }
 
 #[test]
@@ -175,4 +183,24 @@ fn a_paused_projects_mail_vm_is_still_named() {
     assert_eq!((named(APP), named(MAIL), named(DB)), (None, mail, None));
     let r = write(&s, &letter(), Some(peer(MAIL, "a", VmRole::Mail)));
     assert_eq!(code(r), RefusalCode::Paused);
+}
+
+/// A mailbox on a domain the provider doesn't have yet: its letters wait.
+#[test]
+fn a_new_domain_keeps_letters_waiting() {
+    let (_d, s) = vms();
+    let id = s.get_mail_outbound("a").unwrap().unwrap().mail_id;
+    let mut p = s.get_mail_provisioned(&id).unwrap().unwrap();
+    p.identities.clear();
+    s.put_mail_provisioned(&p).unwrap();
+    let from = |from: &str| {
+        let r = AuthorizeRequest {
+            from: from.into(),
+            mail_from: Some(from.into()),
+            ..letter()
+        };
+        code(write(&s, &r, Some(peer(MAIL, "a", VmRole::Mail))))
+    };
+    assert_eq!(from(JO), RefusalCode::StreamUnavailable);
+    assert_eq!(from("no@a.example"), RefusalCode::FromNotAllowed);
 }

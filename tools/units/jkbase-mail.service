@@ -87,13 +87,14 @@ RestartSec=2
 TimeoutStopSec=40
 
 # --- Resources ---
-# Bodies in flight are capped in the edge (byte pools reserved as data arrives, under 1 GiB in all;
-# src/api/mod.rs); this is the backstop, so a bug OOMs the edge, never a tenant VM or
+# Bodies in flight are capped in the edge (byte pools reserved as data arrives, under 1.5 GiB in
+# all; src/api/mod.rs); this is the backstop, so a bug OOMs the edge, never a tenant VM or
 # jkbase-server. The edge also keeps its trusted SNS signing certs in the spool dir
 # (sns-certs.json), so a restart doesn't start with a cold cert cache.
 # SMTP sessions hold at most --smtp-memory-mib of message data between them (each reserves twice
 # what it reads, for the rewritten copy; src/smtp/session.rs). Submission sessions hold none of
-# their own: their DATA is charged to the sending tenant in the API's send pool, inside its bound.
+# their own: their DATA is charged to the sending tenant in the API's send pool, or for a mail VM to
+# its project in the letters' pool, inside their bounds.
 MemoryMax=3G
 TasksMax=512
 # Every connection slot (4096 HTTP + 500 SMTP + 512 submission) is a socket, plus spool files, the

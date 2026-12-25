@@ -80,7 +80,8 @@ pub struct Outgoing<'a> {
 const ALL_LETTERS: &str = "|letters";
 /// Letters may fill this part of the host's spool, so that they never crowd out app mail...
 const LETTERS_PART: u64 = 4;
-/// ...and one project this part of that.
+/// ...and one project this part of that. Under a spool of 800 MiB, that is less than the largest
+/// letter.
 const LETTERS_SHARE: u64 = 8;
 
 /// Whom `project_id`'s message counts against in the budget: the project, or for a letter the
