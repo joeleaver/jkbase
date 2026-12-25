@@ -133,7 +133,8 @@ pub(crate) async fn shutdown_signal(
 
     // Normal shutdown: the VMs hibernate, so no agent survives to resume against. Drop any
     // hand-off rather than leaving the client 5-tuples of every live session on disk. (A VM the
-    // pass runs out of time for is re-adopted without its L4 flow identities: it keeps serving, at the cost of tuple continuity.)
+    // pass runs out of time for is re-adopted without its L4 flow identities: it keeps serving, at
+    // the cost of tuple continuity.)
     l4_runtime::handover::discard(&data_dir);
     // Kill the build VMs running at the SIGTERM first: their memory + I/O go to the snapshots, and
     // the out-of-time exit below skips the jailer's kill_on_drop, which otherwise ends them on a

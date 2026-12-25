@@ -11,7 +11,7 @@
 //! taken out of the tables later. Order: the routing table, then the domain map.
 
 use crate::boot::Planes;
-use crate::platform::{PlatformState, VmLifecycle};
+use crate::platform::PlatformState;
 use crate::wake_commit::still_this_incarnation;
 use anyhow::{Result, ensure};
 use jkbase_common::routing::{drop_vm_routes, vm_key};
@@ -54,9 +54,8 @@ pub(crate) fn route_hosts(
         "project {id} was deleted or replaced meanwhile"
     );
     ensure!(
-        plat.vm_incarnations.current(id).is_some()
-            && plat.vms.contains_key(id)
-            && plat.vm_states.get(id) == Some(&VmLifecycle::Running),
+        // `vms` has a VM only while it is `Running`.
+        plat.vm_incarnations.current(id).is_some() && plat.vms.contains_key(id),
         "the VM of {id} was stopped before it was routed"
     );
     let mut hosts = vec![];

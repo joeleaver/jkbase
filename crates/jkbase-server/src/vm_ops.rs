@@ -74,7 +74,8 @@ pub(crate) async fn deploy(planes: Planes, project_id: String, commit: DeployCom
     .await
 }
 
-/// Deploy the project's incarnation `generation` from `tree`, its [`live_tree`]. What a panic before left of the VM is cleared already.
+/// Deploy the project's incarnation `generation` from `tree`, its [`live_tree`]. What a panic before
+/// left of the VM is cleared already.
 pub(crate) async fn deploy_locked(
     vm: &VmGuard,
     planes: &Planes,
