@@ -385,6 +385,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_database_the_health_loop_started_first_is_left_alone() {
+        let (containers, old, manifest) = with_database().await;
+        let spawn = |_: &ServerManifest, _: &[PathBuf]| panic!("started a second one");
+        let restore = containers.replace_database(manifest, KILLED_POLL * 10, |_| (), spawn);
+        let health_loop = async {
+            tokio::time::sleep(KILLED_POLL).await;
+            let mut servers = containers.servers.write().await;
+            let db = supervised(&mut servers).unwrap();
+            kill_now(old);
+            db.process.take().unwrap().wait().await.unwrap();
+            db.set_process(alive_child());
+        };
+        let (restored, ()) = tokio::join!(restore, health_loop);
+        restored.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_database_that_doesnt_die_is_given_up_on_but_not_replaced() {
         let (containers, old, manifest) = with_database().await;
         let spawn = |_: &ServerManifest, _: &[PathBuf]| panic!("started beside the old one");
