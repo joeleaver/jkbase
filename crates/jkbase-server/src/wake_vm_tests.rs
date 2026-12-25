@@ -99,6 +99,46 @@ async fn a_cold_boot_that_fails_without_its_visitor_leaves_nothing() {
     assert_up(&h, 2).await;
 }
 
+/// However often it fails, it has the one slot: they'd run out for everybody else.
+#[tokio::test]
+async fn a_cold_boot_that_keeps_failing_keeps_to_one_slot() {
+    let h = Host::new("wvt-fails-on", "");
+    h.guest.broken.store(true, SeqCst);
+    for n in 1..=4 {
+        assert!(h.wake().await.is_err());
+        assert_cleaned_up(&h).await;
+        assert_eq!(h.starts(), n);
+        let plat = h.plat().await;
+        let resting = plat.store.retired_slots(&plat.host_id).unwrap();
+        assert_eq!(resting.len(), 1, "after {n}");
+        assert_eq!(resting[0].alloc.ip, h.ip);
+    }
+}
+
+/// The database's slot is taken with the app's. While the app comes up nobody wakes a database that
+/// isn't there yet, and if it doesn't, the slot is given up.
+#[tokio::test]
+async fn a_new_databases_slot_waits_for_its_boot_or_goes() {
+    let h = Host::new("wvt-db-slot", START);
+    let live = h.plat().await.data_dir.join("hosting/wvt-db-slot/live");
+    std::fs::write(live.join("_database.json"), r#"{"tier":"dedicated"}"#).unwrap();
+    h.guest.broken.store(true, SeqCst);
+    h.visitor_leaves("start", async || h.guest.was_asked(START))
+        .await;
+    let store = h.plat().await.store.clone();
+    assert!(store.get_vm_allocation("wvt-db-slot.db").unwrap().is_some());
+    let (p, r, d) = (h.platform.clone(), h.routing.clone(), h.domains.clone());
+    let reach = crate::wake::wake_db_reach(h.id, p, r, d, h.shipper.clone()).await;
+    let Err(WakeError::Unavailable(why)) = reach else {
+        panic!("woken");
+    };
+    assert!(why.contains("isn't provisioned"), "{why}");
+
+    h.guest.go.add_permits(100);
+    assert_cleaned_up(&h).await;
+    assert!(store.get_vm_allocation("wvt-db-slot.db").unwrap().is_none());
+}
+
 /// It fails after the VM is committed: the agent never answers.
 #[tokio::test]
 async fn a_committed_vm_whose_agent_never_answers_is_stopped() {

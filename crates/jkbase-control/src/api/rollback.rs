@@ -78,13 +78,7 @@ pub(super) async fn rollback(
             }),
         )
             .into_response(),
-        Err(e) => (
-            deploy_error_status(&e),
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )
-            .into_response(),
+        Err(e) => deploy_error_response(&e),
     }
 }
 
@@ -122,7 +116,7 @@ pub(super) async fn do_rollback(
     // Recording the served deployment at the commit point, as a deploy does.
     let outcome = run_deploy_callback(state, project, target).await;
     if let Err(e) = outcome.result {
-        if !outcome.committed && e.downcast_ref::<DeployRefused>().is_some() {
+        if !outcome.committed && is_refusal(&e) {
             before.restore(state, project).await;
         }
         return Err(e);

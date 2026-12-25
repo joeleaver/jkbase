@@ -5,7 +5,7 @@ use super::tests::{PROJECT, Rig, rig};
 use super::unreadable_tests::{job, left, marked, segment_file};
 use super::*;
 use crate::offsite::files_ledger::tests::three_segments;
-use crate::offsite::send_version::RETRY_SECS;
+use crate::offsite::send_version::{RETRY_SECS, Sent, send_version};
 use crate::offsite::waiting_files::WaitingReports;
 use jkbase_backup::FileRole;
 use jkbase_control::api::ObjectStoreHooks;

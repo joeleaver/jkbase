@@ -15,9 +15,9 @@ use super::*;
 
 /// The deploy callback's handle on the commit point. The server calls [`commit`](Self::commit)
 /// once past its last refusal, before it touches the old VM; from then on it never returns
-/// [`DeployRefused`]. A callback that returns without committing has committed if it returns
-/// `Ok` or any error but [`DeployRefused`] (the server's contract: a refusal is only ever
-/// returned before teardown), so a callback that ignores the handle stays correct, only later.
+/// [`DeployRefused`] or [`HostFull`]. A callback that returns without committing has committed if
+/// it returns `Ok` or any error but those (the server's contract: a refusal is only ever returned
+/// before teardown), so a callback that ignores the handle stays correct, only later.
 pub struct DeployCommit(Option<tokio::sync::oneshot::Sender<()>>);
 
 impl DeployCommit {
@@ -82,9 +82,7 @@ pub(super) async fn run_deploy_callback(
             }
         }
     };
-    let refused = result
-        .as_ref()
-        .is_err_and(|e| e.downcast_ref::<DeployRefused>().is_some());
+    let refused = result.as_ref().is_err_and(is_refusal);
     if committed && refused {
         tracing::error!(project_id = %project.id, version,
             "deploy callback refused AFTER its commit point; the activation stands");

@@ -25,6 +25,38 @@ impl std::fmt::Display for DeployRefused {
 
 impl std::error::Error for DeployRefused {}
 
+/// A [`DeployRefused`] for the lack of something that the host will have again by itself, soon.
+/// The project is left just the same; HTTP 503 with a `Retry-After`.
+#[derive(Debug)]
+pub struct HostFull(pub String);
+
+impl std::fmt::Display for HostFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for HostFull {}
+
+/// A slot rests for a minute or so before it is free again.
+const HOST_FULL_RETRY_SECS: &str = "60";
+
+/// Whether `e` says that the runtime wasn't touched.
+pub(super) fn is_refusal(e: &anyhow::Error) -> bool {
+    e.is::<DeployRefused>() || e.is::<HostFull>()
+}
+
+/// The answer to a deploy, rollback or restart that failed with `e`.
+pub(super) fn deploy_error_response(e: &anyhow::Error) -> Response {
+    let error = e.to_string();
+    let mut r = (deploy_error_status(e), Json(ErrorResponse { error })).into_response();
+    if e.is::<HostFull>() {
+        let secs = axum::http::HeaderValue::from_static(HOST_FULL_RETRY_SECS);
+        r.headers_mut().insert(axum::http::header::RETRY_AFTER, secs);
+    }
+    r
+}
+
 /// HTTP status for a deploy/rollback error: the typed refusals keep their meaning, everything
 /// else is a 500.
 pub(super) fn deploy_error_status(e: &anyhow::Error) -> StatusCode {
@@ -32,6 +64,8 @@ pub(super) fn deploy_error_status(e: &anyhow::Error) -> StatusCode {
         StatusCode::PAYMENT_REQUIRED
     } else if e.downcast_ref::<DeployRefused>().is_some() {
         StatusCode::CONFLICT
+    } else if e.is::<HostFull>() {
+        StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     }
@@ -253,13 +287,7 @@ pub(super) async fn deploy(
             }),
         )
             .into_response(),
-        Err(e) => (
-            deploy_error_status(&e),
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )
-            .into_response(),
+        Err(e) => deploy_error_response(&e),
     }
 }
 

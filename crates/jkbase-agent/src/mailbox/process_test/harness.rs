@@ -416,8 +416,30 @@ pub async fn http(
     headers: &[(&str, &str)],
     body: &str,
 ) -> Answer {
+    let stream = dial(who, HTTP_PORT).await.unwrap();
+    http_on(
+        stream,
+        "dav.example.test",
+        login,
+        method,
+        path,
+        headers,
+        body,
+    )
+    .await
+}
+
+/// One request over a connection there is, as whoever it is for.
+pub async fn http_on(
+    stream: TcpStream,
+    host: &str,
+    login: Option<(&str, &str)>,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Answer {
     let exchange = async {
-        let stream = dial(who, HTTP_PORT).await.unwrap();
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .unwrap();
@@ -425,7 +447,7 @@ pub async fn http(
         let mut req = Request::builder()
             .method(method)
             .uri(path)
-            .header("host", "dav.example.test");
+            .header("host", host);
         if let Some((user, password)) = login {
             let basic = base64::engine::general_purpose::STANDARD;
             let basic = basic.encode(format!("{user}:{password}"));
