@@ -108,7 +108,8 @@ fn what_its_owner_wasnt_told_of_waits_for_ever() {
     let l = lease(&s);
     let id = &l[0].notice_id;
     s.mailbox_notice_failed(id, false).unwrap();
-    assert!(lease(&s).is_empty());
+    pass(&s, 600, NOW).unwrap();
+    assert!(lease(&s).is_empty(), "not at every round");
     later(&s, HOUR);
     // Sent at last. It is set aside, and the next can't be sent.
     let l = lease(&s);
@@ -195,7 +196,7 @@ fn a_notice_that_comes_back_told_nobody() {
     assert!(lease(&s).is_empty());
     later(&s, DAY);
     assert_eq!(send(&s, "p3").news.held, 1);
-    later(&s, 3 * DAY);
+    later(&s, 6 * DAY);
     assert_eq!(answer(&s, &t, "in_01"), Some(DeliverResponse::SetAside));
 }
 

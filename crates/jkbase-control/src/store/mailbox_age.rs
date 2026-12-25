@@ -2,7 +2,7 @@
 //! (docs/managed-mailboxes-design.md §5.4). After 14 days it is set aside, and 30 days after its
 //! owner was told of *that* it is deleted, on record. Never without two notices: a letter is set
 //! aside only once its owner was told that it is held, too, and that notice didn't come back within
-//! 3 days. While no notice can be sent, all wait.
+//! 6 days. While no notice can be sent, all wait.
 //!
 //! **No clock that can be wrong decides it.** Time is counted: the seconds this server has run, by
 //! the machine's monotonic clock, summed up in the store ([`Store::mailbox_time_passed`]). A date
@@ -25,9 +25,10 @@ const DAY: u64 = 86_400;
 /// Owners hear of mail that has waited this long.
 pub const HELD_TOLD_AFTER_SECS: u64 = 3600;
 pub const SET_ASIDE_AFTER_SECS: u64 = 14 * DAY;
-/// How long the first notice must have stood before that: one that comes back does so sooner, and
+/// How long the first notice must have stood before that: one that comes back does so sooner
+/// (mail servers try for 5 days at most, as a rule), and
 /// then the letter wasn't told of. Once it is set aside, only the second notice counts.
-pub const TOLD_STANDS_SECS: u64 = 3 * DAY;
+pub const TOLD_STANDS_SECS: u64 = 6 * DAY;
 /// From when the owner was told that it is set aside.
 pub const DELETED_AFTER_SECS: u64 = 30 * DAY;
 /// The most one call of [`Store::mailbox_time_passed`] adds.
