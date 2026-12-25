@@ -182,25 +182,30 @@ pub(crate) async fn log_shipper_loop(
     loop {
         tokio::time::sleep(POLL_INTERVAL).await;
 
-        let targets: Vec<(String, String)> = {
+        let running: Vec<String> = {
             let plat = platform.lock().await;
-            plat.vm_states
-                .iter()
-                .filter(|(_, s)| **s == VmLifecycle::Running)
-                .filter_map(|(id, _)| {
-                    plat.store
-                        .get_vm_allocation(id)
-                        .ok()
-                        .flatten()
-                        .map(|a| (id.clone(), a.ip))
-                })
-                .collect()
+            let running = plat.vm_states.iter();
+            let running = running.filter(|(_, s)| **s == VmLifecycle::Running);
+            running.map(|(id, _)| id.clone()).collect()
         };
 
-        for (project_id, ip) in targets {
-            shipper.ship(&project_id, &ip).await;
+        for id in running {
+            // Asked for at its turn: agents that don't answer make a round long, and by then the
+            // address may be another VM's.
+            let ip = running_ip(&*platform.lock().await, &id);
+            if let Some(ip) = ip {
+                shipper.ship(&id, &ip).await;
+            }
         }
     }
+}
+
+/// Where `id`'s VM is, if it runs.
+fn running_ip(plat: &PlatformState, id: &str) -> Option<String> {
+    if plat.vm_states.get(id) != Some(&VmLifecycle::Running) {
+        return None;
+    }
+    Some(plat.store.get_vm_allocation(id).ok()??.ip)
 }
 
 #[cfg(test)]

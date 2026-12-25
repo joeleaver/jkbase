@@ -5,7 +5,7 @@
 //! slot again (it may already be another build's).
 
 use super::*;
-use crate::build_orchestrator::net_host::{CmdFuture, NetHost};
+use crate::build_orchestrator::net_host::{CmdFuture, NetHost, OutputFuture};
 use std::collections::HashSet;
 use crate::egress_peers::PeerRegistry;
 use std::net::IpAddr;
@@ -102,6 +102,9 @@ impl NetHost for FakeHost {
     fn run(&self, program: &'static str, args: Vec<String>) -> CmdFuture<'_> {
         let ok = self.exec(program, &args);
         Box::pin(async move { ok })
+    }
+    fn output(&self, program: &'static str, _: Vec<String>) -> OutputFuture<'_> {
+        panic!("a lease reads nothing, but ran {program}")
     }
     fn run_blocking(&self, program: &'static str, args: Vec<String>) -> bool {
         self.exec(program, &args)

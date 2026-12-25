@@ -15,6 +15,9 @@
 //! * **Lookup refuses a shared address.** [`project_for_ip_in`] names an owner only when exactly one
 //!   allocation on this host claims the address, so a duplicate that slips in anyway (old data, a
 //!   stale row beside a live one) names nobody instead of whichever row sorts first.
+//! * **A slot rests between two VMs.** What the host still had open to the last one would go on to
+//!   the next. So a removed allocation's slot is retired ([`Store::remove_vm_allocation`]), and
+//!   counts as taken until the host has dropped all that and says so ([`Store::release_slot`]).
 //!
 //! [R3] Every check is per host island: an allocation with an empty `host_id` (single-node / pre-HA)
 //! is on every host's island, any other only on its own. Each host runs the same `/24` on its own
@@ -77,12 +80,28 @@ fn free_slot(
     })
 }
 
-/// Every allocation row except `skip`'s.
+fn retired_key(a: &VmAllocation) -> String {
+    format!("{}|{}", a.host_id, a.ip)
+}
+
+/// Retire the slot `alloc` held.
+pub(super) fn retire_in(txn: &redb::WriteTransaction, alloc: &VmAllocation) -> Result<()> {
+    let row = serde_json::to_vec(alloc)?;
+    let mut table = txn.open_table(RETIRED_SLOTS)?;
+    table.insert(retired_key(alloc).as_str(), row.as_slice())?;
+    Ok(())
+}
+
+/// Every row that takes a slot: the allocations except `skip`'s, and the retired.
 fn rows_except(
+    txn: &redb::WriteTransaction,
     table: &impl ReadableTable<&'static str, &'static [u8]>,
     skip: &str,
 ) -> Result<Vec<VmAllocation>> {
     let mut rows = Vec::new();
+    for entry in txn.open_table(RETIRED_SLOTS)?.iter()? {
+        rows.push(serde_json::from_slice(entry?.1.value())?);
+    }
     for entry in table.iter()? {
         let (k, v) = entry?;
         if k.value() != skip {
@@ -114,7 +133,7 @@ impl Store {
             if let Some(v) = table.get(vm_id)? {
                 return Ok((serde_json::from_slice(v.value())?, false));
             }
-            let others = rows_except(&table, vm_id)?;
+            let others = rows_except(&txn, &table, vm_id)?;
             let (tap_device, ip, mac) =
                 free_slot(&others, host_id, slot).ok_or_else(|| island_full(host_id))?;
             let alloc = VmAllocation {
@@ -156,7 +175,11 @@ impl Store {
                 Some(v) => serde_json::from_slice(v.value())?,
                 None => return Ok(None),
             };
-            let others = rows_except(&table, vm_id)?;
+            // A row of no host is on every island, the new one too: its slot stays its own.
+            if !alloc.host_id.is_empty() && alloc.host_id != new_host {
+                retire_in(&txn, &alloc)?;
+            }
+            let others = rows_except(&txn, &table, vm_id)?;
             alloc.host_id = new_host.to_string();
             alloc.placement_epoch = alloc.placement_epoch.saturating_add(1);
             // On `new_host`'s island the address is new to this row (another VM may have held it
@@ -176,5 +199,25 @@ impl Store {
         };
         txn.commit()?;
         Ok(Some(alloc))
+    }
+
+    /// The retired slots on `host_id`'s island, each as the allocation that last held it.
+    pub fn retired_slots(&self, host_id: &str) -> Result<Vec<VmAllocation>> {
+        let table = self.db.begin_read()?.open_table(RETIRED_SLOTS)?;
+        let mut rows: Vec<VmAllocation> = Vec::new();
+        for entry in table.iter()? {
+            rows.push(serde_json::from_slice(entry?.1.value())?);
+        }
+        rows.retain(|a| on_island(a, host_id));
+        Ok(rows)
+    }
+
+    /// The host has nothing left that is tied to the `retired` slot: the next VM may have it.
+    pub fn release_slot(&self, retired: &VmAllocation) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        txn.open_table(RETIRED_SLOTS)?
+            .remove(retired_key(retired).as_str())?;
+        txn.commit()?;
+        Ok(())
     }
 }

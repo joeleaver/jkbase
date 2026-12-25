@@ -220,3 +220,54 @@ fn an_address_two_allocations_claim_names_nobody() {
     assert_eq!(project_for_ip_in(&allocs, ip("172.16.0.3"), "other"), None);
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn a_removed_allocations_slot_is_nobodys_until_released() {
+    let (store, path) = tmp_db();
+    let (old, _) = store.allocate_vm("old", "h", &slot).unwrap();
+    assert!(store.remove_vm_allocation("old").unwrap());
+    assert!(!store.remove_vm_allocation("old").unwrap());
+
+    // Not even the same project's.
+    for id in ["next", "old"] {
+        assert_ne!(store.allocate_vm(id, "h", &slot).unwrap().0.ip, old.ip);
+    }
+    // Another host has its own.
+    let far = store.allocate_vm("far", "other", &slot).unwrap().0;
+    assert_eq!(far.ip, old.ip);
+    assert!(store.retired_slots("other").unwrap().is_empty());
+
+    // It outlives the server.
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    let retired = store.retired_slots("h").unwrap();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(
+        (&retired[0].ip, &retired[0].tap_device),
+        (&old.ip, &old.tap_device)
+    );
+    store.release_slot(&retired[0]).unwrap();
+    assert!(store.retired_slots("h").unwrap().is_empty());
+    assert_eq!(store.allocate_vm("late", "h", &slot).unwrap().0.ip, old.ip);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_move_retires_the_slot_it_leaves_and_takes_no_retired_one() {
+    let (store, path) = tmp_db();
+    row(&store, "gone", 7, "alive");
+    store.remove_vm_allocation("gone").unwrap();
+    row(&store, "moved", 7, "dead");
+    row(&store, "legacy", 9, "");
+
+    let moved = store.reassign_vm("moved", "alive", "leader", &slot);
+    assert_eq!(moved.unwrap().unwrap().ip, "172.16.0.2");
+    let left = store.retired_slots("dead").unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].ip, "172.16.0.7");
+    // A row of no host was on the new island already.
+    let kept = store.reassign_vm("legacy", "alive", "leader", &slot);
+    assert_eq!(kept.unwrap().unwrap().ip, "172.16.0.9");
+    assert_eq!(store.retired_slots("alive").unwrap().len(), 1);
+    let _ = std::fs::remove_file(path);
+}

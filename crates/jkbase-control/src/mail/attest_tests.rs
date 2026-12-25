@@ -350,6 +350,9 @@ async fn data_from_before_a_real_allocation_names_nobody() {
     client.write_all(b"EHLO vm\r\n").unwrap();
     std::thread::sleep(Duration::from_millis(20));
     f.store.remove_vm_allocation("a").unwrap();
+    for retired in f.store.retired_slots("").unwrap() {
+        f.store.release_slot(&retired).unwrap();
+    }
     let slot = |o: u8| {
         (
             format!("tap{o}"),

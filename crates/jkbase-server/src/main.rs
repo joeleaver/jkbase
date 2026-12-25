@@ -65,6 +65,7 @@ mod project_facts;
 mod rootfs_cas;
 mod scheduler;
 mod shutdown;
+mod slot_release;
 mod slow_remote;
 mod sleeps;
 mod snapshot_single_use;

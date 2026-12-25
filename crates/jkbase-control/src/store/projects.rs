@@ -444,14 +444,20 @@ impl Store {
         Ok(allocs)
     }
 
+    /// Take `project_id`'s address from it, for a VM that is proven dead. Nobody gets the slot
+    /// until [`Store::release_slot`]: it is retired in the same transaction.
     pub fn remove_vm_allocation(&self, project_id: &str) -> Result<bool> {
         let txn = self.db.begin_write()?;
-        let existed = {
+        let removed: Option<VmAllocation> = {
             let mut table = txn.open_table(VM_ALLOCATIONS)?;
-            table.remove(project_id)?.is_some()
+            let row = table.remove(project_id)?;
+            row.map(|v| serde_json::from_slice(v.value())).transpose()?
         };
+        if let Some(alloc) = &removed {
+            vm_slots::retire_in(&txn, alloc)?;
+        }
         txn.commit()?;
-        Ok(existed)
+        Ok(removed.is_some())
     }
 
     // -- Snapshots --

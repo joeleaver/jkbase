@@ -25,6 +25,7 @@ use crate::platform::{PlatformState, VmLifecycle};
 use crate::tap::{teardown_mail_slot, teardown_tap};
 use crate::vm_identity;
 use crate::vm_launch::Launcher;
+use crate::vm_runtime::reap_firecracker;
 use jkbase_control::store::{Store, VmAllocation};
 use std::collections::HashMap;
 use std::path::Path;
@@ -127,15 +128,18 @@ pub(crate) async fn cleanup_orphans(platform: &Arc<Mutex<PlatformState>>) {
                 ip = %alloc.ip,
                 "cleaning up orphaned allocation"
             );
-            // Free the address only once its guest is cut off the bridge: nothing proved its
-            // Firecracker gone (it just doesn't answer :80), and the next holder's identity
+            // Free the address only once its guest is dead and cut off the bridge: that it doesn't
+            // answer :80 proves neither, and the next holder's identity
             // (mail attestation, `jkbase_control::mail::attest`) counts on no frame from this
-            // guest arriving after the slot is handed out. A TAP that won't go keeps the slot
-            // for the next start.
+            // guest arriving after the slot is handed out. A Firecracker or TAP that won't go
+            // keeps the slot for the next start.
             // A mail VM's silence says nothing either: its jail does.
             let freed = match vm_identity::split_vm_id(&alloc.project_id).1 {
                 vm_identity::VmRole::App | vm_identity::VmRole::Db => {
-                    teardown_tap(&alloc.tap_device).await
+                    match reap_firecracker(&alloc.project_id).await {
+                        Ok(()) => teardown_tap(&alloc.tap_device).await,
+                        Err(e) => Err(anyhow::anyhow!("firecracker: {e}")),
+                    }
                 }
                 vm_identity::VmRole::Mail => {
                     // Re-adoption has begun to reap each. Not waited for here, under the lock.
@@ -147,7 +151,7 @@ pub(crate) async fn cleanup_orphans(platform: &Arc<Mutex<PlatformState>>) {
             };
             if let Err(e) = freed {
                 warn!(project = %alloc.project_id, tap = %alloc.tap_device, error = %e,
-                      "orphaned allocation's TAP won't go; keeping its slot");
+                      "orphaned allocation's VM or TAP won't go; keeping its slot");
                 continue;
             }
             let _ = plat.store.remove_vm_allocation(&alloc.project_id);
