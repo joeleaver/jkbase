@@ -5,6 +5,7 @@ pub mod edge;
 pub mod l4_egress;
 pub mod l4_ingress;
 pub mod l4_plane;
+pub mod mail_dav;
 pub mod mail_ports;
 pub mod tls;
 
@@ -182,6 +183,9 @@ pub struct ProxyConfig {
     pub db_max_per_project: usize,
     /// The static edge (static-edge design, Part A). `None`: every request takes the VM path.
     pub static_edge: Option<edge::StaticEdge>,
+    /// Calendars and contacts of the managed mailboxes, at `<mbx_id>.mail.{domain}`. `None`: these
+    /// are names nobody has.
+    pub mail_dav: Option<mail_dav::MailDavConfig>,
 }
 
 struct SharedState {
@@ -201,6 +205,7 @@ struct SharedState {
     /// The managed-DB reach-plane edge, or `None` when the ingress is not configured.
     db_ingress: Option<Arc<db_ingress::DbIngress>>,
     static_edge: Option<edge::StaticEdge>,
+    mail_dav: Option<mail_dav::MailDav>,
 }
 
 impl SharedState {
@@ -252,6 +257,9 @@ pub async fn serve(
         })),
         _ => None,
     };
+    let mail_dav = config
+        .mail_dav
+        .map(|dav| mail_dav::MailDav::new(dav, &domain, activity.clone()));
     let shared = Arc::new(SharedState {
         routes,
         domain,
@@ -267,6 +275,7 @@ pub async fn serve(
         relay_permits: Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_upgrades)),
         db_ingress,
         static_edge: config.static_edge,
+        mail_dav,
     });
 
     // [R-drain] A raw DB relay never EOFs on its own, so on shutdown force-close every live
@@ -412,6 +421,14 @@ async fn proxy_request(
                 Ok(bad_gateway())
             }
         };
+    }
+
+    // `<mbx_id>.mail.{domain}`: a mailbox plane's calendars and contacts, on the mail VM. Never a
+    // tenant's site, so nothing below sees it.
+    if let Some(dav) = &shared.mail_dav
+        && dav.owns(hostname)
+    {
+        return Ok(dav.answer(hostname, client, req).await);
     }
 
     // The platform's `/_jkbase/` control namespace is host→VM only: refuse it on EVERY tenant

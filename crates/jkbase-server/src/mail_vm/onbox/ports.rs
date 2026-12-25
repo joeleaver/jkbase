@@ -45,7 +45,7 @@ pub(super) async fn open(keeper: &Keeper, store: Store, data: &Path) -> Vec<u16>
         domain: keeper.about.domain.clone(),
         imap_tls: tls("imap"),
         smtp_tls: tls("smtp"),
-        backend: backend(store, wake),
+        backend: backend(store, keeper.platform.clone(), wake),
         sessions: keeper.sessions.clone(),
         activity: None,
         limits: MailLimits::default(),

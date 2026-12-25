@@ -1,4 +1,4 @@
-//! The live mail sessions, by **mail VM id**.
+//! The live mail sessions and calendar requests, by **mail VM id**.
 //!
 //! Its own registry, beside the database relays' and the L4 flows', which count per project: a
 //! mail client must hold the mail VM awake and nothing else, and nothing else must hold it.
@@ -21,7 +21,19 @@ struct Inner {
 
 struct Entry {
     from: AddressKey,
+    kind: Kind,
+    /// It keeps the VM awake.
+    holds: bool,
     cut: CancellationToken,
+}
+
+/// Counted apart: each kind has caps of its own, and neither takes the other's place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A connection to one of the mail ports.
+    Session,
+    /// A calendar or contacts request.
+    Request,
 }
 
 /// Why there is no slot.
@@ -47,12 +59,37 @@ impl MailSessions {
         per_address: usize,
         per_vm: usize,
     ) -> Result<MailSession, NoSlot> {
+        self.take(vm_id, from, Kind::Session, (per_address, per_vm), true)
+    }
+
+    /// The same for one calendar or contacts request. It keeps the VM awake only if it `holds`, or
+    /// once [`MailSession::hold`] says so.
+    pub fn open_request(
+        self: &Arc<Self>,
+        vm_id: &str,
+        from: AddressKey,
+        per_address: usize,
+        per_vm: usize,
+        holds: bool,
+    ) -> Result<MailSession, NoSlot> {
+        self.take(vm_id, from, Kind::Request, (per_address, per_vm), holds)
+    }
+
+    fn take(
+        self: &Arc<Self>,
+        vm_id: &str,
+        from: AddressKey,
+        kind: Kind,
+        (per_address, per_vm): (usize, usize),
+        holds: bool,
+    ) -> Result<MailSession, NoSlot> {
         let mut inner = self.inner.lock().unwrap();
         if let Some(live) = inner.by_vm.get(vm_id) {
-            if live.values().filter(|e| e.from == from).count() >= per_address {
+            let same = || live.values().filter(|e| e.kind == kind);
+            if same().filter(|e| e.from == from).count() >= per_address {
                 return Err(NoSlot::Address);
             }
-            if live.len() >= per_vm {
+            if same().count() >= per_vm {
                 return Err(NoSlot::Vm);
             }
         }
@@ -63,6 +100,8 @@ impl MailSessions {
             id,
             Entry {
                 from,
+                kind,
+                holds,
                 cut: cut.clone(),
             },
         );
@@ -74,10 +113,11 @@ impl MailSessions {
         })
     }
 
-    /// Live sessions of the VM: above 0 it stays awake.
+    /// What keeps the VM awake: above 0 it isn't put to sleep.
     pub fn conn_count(&self, vm_id: &str) -> usize {
         let inner = self.inner.lock().unwrap();
-        inner.by_vm.get(vm_id).map_or(0, HashMap::len)
+        let live = inner.by_vm.get(vm_id);
+        live.map_or(0, |live| live.values().filter(|e| e.holds).count())
     }
 
     /// End every session of the VM now: an app password was revoked, mail was closed or deleted.
@@ -100,6 +140,17 @@ pub struct MailSession {
     id: u64,
     /// Cancelled when the session must end.
     pub cut: CancellationToken,
+}
+
+impl MailSession {
+    /// From now on it keeps the VM awake.
+    pub fn hold(&self) {
+        let mut inner = self.registry.inner.lock().unwrap();
+        let live = inner.by_vm.get_mut(&self.vm_id);
+        if let Some(entry) = live.and_then(|live| live.get_mut(&self.id)) {
+            entry.holds = true;
+        }
+    }
 }
 
 impl Drop for MailSession {
@@ -140,6 +191,24 @@ mod tests {
         assert_eq!((r.conn_count("shop"), r.conn_count("shop.db")), (0, 0));
         drop(first);
         assert!(r.open("shop.mail", c, 2, 3).is_ok());
+    }
+
+    #[test]
+    fn requests_have_caps_of_their_own_and_hold_the_vm_once_let_in() {
+        let r = MailSessions::new();
+        let a = from("192.0.2.1");
+        let _session = r.open("shop.mail", a, 1, 1).unwrap();
+        let stranger = r.open_request("shop.mail", a, 2, 9, false).unwrap();
+        let _known = r.open_request("shop.mail", a, 2, 9, true).unwrap();
+        let third = r.open_request("shop.mail", a, 2, 9, true);
+        assert_eq!(third.err(), Some(NoSlot::Address));
+        assert_eq!(r.conn_count("shop.mail"), 2);
+        stranger.hold();
+        assert_eq!(r.conn_count("shop.mail"), 3);
+        // Held or not, a cut reaches it.
+        let other = r.open_request("blog.mail", a, 2, 9, false).unwrap();
+        assert_eq!((r.conn_count("blog.mail"), r.cut_vm("blog.mail")), (0, 1));
+        assert!(other.cut.is_cancelled());
     }
 
     #[test]
