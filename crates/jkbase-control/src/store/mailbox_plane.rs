@@ -30,6 +30,16 @@ pub enum PlaneState {
     Unknown,
 }
 
+impl PlaneState {
+    /// Whether mail programs are told its servers' names: also while it is down for a while.
+    pub fn keeps_names(self) -> bool {
+        match self {
+            Self::On | Self::Starting | Self::Upgrading | Self::Failed => true,
+            Self::Off | Self::Revoked | Self::Unknown => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailboxPlane {
     /// Names the VM's data, copies and host names. Random, never re-used, safe as a DNS label.
@@ -195,13 +205,7 @@ impl Store {
             return Ok(None);
         }
         let plane = Self::plane_bound_in(&txn, &md.project_id)?;
-        Ok(plane.and_then(|p| match p.state {
-            // Down for a while: the names stay.
-            PlaneState::On | PlaneState::Starting | PlaneState::Upgrading | PlaneState::Failed => {
-                Some(p.mbx_id)
-            }
-            PlaneState::Off | PlaneState::Revoked | PlaneState::Unknown => None,
-        }))
+        Ok(plane.filter(|p| p.state.keeps_names()).map(|p| p.mbx_id))
     }
 
     pub(super) fn plane_named_in(txn: &impl ReadTxn, mbx_id: &str) -> Result<Option<MailboxPlane>> {

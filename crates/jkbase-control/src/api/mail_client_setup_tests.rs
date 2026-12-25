@@ -114,8 +114,17 @@ async fn every_address_of_the_domain_is_told_the_same() {
         assert_eq!(body, jo.body);
     }
     // The profile's ids are the address's own; all else is the same.
-    assert_eq!(nobody[2].status, StatusCode::OK);
-    assert_eq!(nobody[2].body.lines().count(), jo[2].body.lines().count());
+    let but_ids = |said: &Said| -> Vec<String> {
+        let lines = said.body.lines().filter(|l| {
+            !l.starts_with("<key>PayloadUUID<") && !l.starts_with("<key>PayloadIdentifier<")
+        });
+        lines
+            .map(|l| l.replace("al@a.example", "jo@a.example"))
+            .collect()
+    };
+    assert_eq!(nobody[2].status, jo[2].status);
+    assert_eq!(but_ids(&nobody[2]), but_ids(&jo[2]));
+    assert_eq!(but_ids(&jo[2]).len() + 8, jo[2].body.lines().count());
 }
 
 #[tokio::test]
@@ -161,10 +170,18 @@ async fn an_unverified_domain_or_a_revoked_project_isnt_named() {
     for said in all_three(&st, "jo@new.example").await {
         assert_eq!(said.status, StatusCode::NOT_FOUND);
     }
+    let listed = |st: &Arc<AppState>| {
+        let who = super::mail_outbound_tests::tenant("t1");
+        super::mail::list_mail_domains(State(st.clone()), who, Path("a".to_string()))
+    };
+    let (_, v) = json(listed(&st).await).await;
+    assert!(v.to_string().contains("SRV"), "{v}");
     st.store.revoke_mail("a", "", 2).unwrap();
     for said in all_three(&st, "jo@a.example").await {
         assert_eq!(said.status, StatusCode::NOT_FOUND);
     }
+    let (_, v) = json(listed(&st).await).await;
+    assert!(!v.to_string().contains("SRV"), "{v}");
 }
 
 #[tokio::test]
@@ -226,9 +243,10 @@ async fn the_setup_page_may_send_its_form_home_alone() {
     let page = ask(&st, "GET", "/mail/setup", "", String::new()).await;
     let policy = page.headers["content-security-policy"].to_str().unwrap();
     assert!(policy.starts_with("default-src 'none'") && policy.contains("form-action 'self'"));
+    assert!(page.body.contains(r#"action="/mail/profile""#));
     assert!(
-        page.body
-            .contains(r#"method="post" action="/mail/profile""#)
+        page.body.contains(r#"target="_blank""#),
+        "the password stays"
     );
     assert!(page.body.contains(r#"src="/mail/profile.js""#));
     let script = ask(&st, "GET", "/mail/profile.js", "", String::new()).await;

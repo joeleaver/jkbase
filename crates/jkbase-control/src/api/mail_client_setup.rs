@@ -146,7 +146,8 @@ pub(super) fn srv_records(
     if !state.mailboxes {
         return Ok(Vec::new());
     }
-    let Some(plane) = state.store.mailbox_plane(&md.project_id)? else {
+    let plane = state.store.mailbox_plane(&md.project_id)?;
+    let Some(plane) = plane.filter(|p| p.state.keeps_names()) else {
         return Ok(Vec::new());
     };
     let host = mail_host(state, &plane.mbx_id);

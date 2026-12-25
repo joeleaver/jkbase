@@ -208,8 +208,10 @@ async fn run_domain(cmd: MailDomainCommand) -> anyhow::Result<()> {
                 .await?;
             let v: Value = api_json(resp).await?;
             for c in v["checks"].as_array().into_iter().flatten() {
+                // For mail programs only: the domain is verified without them.
+                let opt = if c["type"] == "SRV" { " (optional)" } else { "" };
                 println!(
-                    "  {:<13} {} {}  →  {}",
+                    "  {:<13} {} {}  →  {}{opt}",
                     c["result"].as_str().unwrap_or(""),
                     c["type"].as_str().unwrap_or(""),
                     c["name"].as_str().unwrap_or(""),
