@@ -151,12 +151,12 @@ pub(super) fn report_limits(store: &Store) -> Result<Vec<LimitNotice>> {
     Ok(notices)
 }
 
-/// Removes a snapshot however its send ends.
+/// Removes a snapshot however its send ends, at normal priority ([`jkbase_pace::scratch`]).
 pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = jkbase_pace::scratch::remove(&self.0);
     }
 }
 

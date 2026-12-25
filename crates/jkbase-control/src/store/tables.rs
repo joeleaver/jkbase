@@ -382,7 +382,8 @@ pub(super) const MAILBOX_PLANE: TableDefinition<&str, &[u8]> =
 pub(super) const MAILBOXES: TableDefinition<&str, &[u8]> = TableDefinition::new("mailboxes");
 /// `{mbx_id}|{seq, 16 hex}` → [`super::MailboxChangeEntry`].
 pub(super) const MAILBOX_LOG: TableDefinition<&str, &[u8]> = TableDefinition::new("mailbox_log");
-/// `{mbx_id}` or `{mbx_id}|{mailbox id}` → when it was purged. Outlives the project.
+/// `{mbx_id}` or `{mbx_id}|{mailbox id}` → when it was purged, and for a plane what its VM may have
+/// left on the host. Outlives the project.
 pub(super) const MAILBOX_PURGED: TableDefinition<&str, &[u8]> =
     TableDefinition::new("mailbox_purged");
 

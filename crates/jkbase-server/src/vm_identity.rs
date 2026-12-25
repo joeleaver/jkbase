@@ -17,6 +17,9 @@
 //! byte-identical (zero migration for the whole GA fleet); the DB VM is a purely additive `…​.db`
 //! keyspace that never existed before.
 //!
+//! The **mail VM** (`{id}.mail`) is a third, for projects with managed mailboxes: no deployment, no
+//! routes, jailed, and its files under `mail/` ([`jkbase_common::vm_paths`]).
+//!
 //! ## Roles
 //! Everything that differs between a project's VMs is an exhaustive `match` on [`VmRole`], here or
 //! where it is decided, so that a new role stops the build at each of them. Don't compare roles
@@ -30,7 +33,7 @@ pub use jkbase_common::vm_role::{VmRole, base_project_id, split_vm_id, vm_id};
 pub fn proxy_routed(role: VmRole) -> bool {
     match role {
         VmRole::App => true,
-        VmRole::Db => false,
+        VmRole::Db | VmRole::Mail => false,
     }
 }
 
@@ -39,6 +42,7 @@ pub fn proxy_routed(role: VmRole) -> bool {
 pub fn runs_deployment(role: VmRole) -> bool {
     match role {
         VmRole::App | VmRole::Db => true,
+        VmRole::Mail => false,
     }
 }
 
@@ -47,7 +51,7 @@ pub fn runs_deployment(role: VmRole) -> bool {
 pub fn restarted_by_watchdog(role: VmRole) -> bool {
     match role {
         VmRole::App => true,
-        VmRole::Db => false,
+        VmRole::Db | VmRole::Mail => false,
     }
 }
 
@@ -56,6 +60,7 @@ pub fn restarted_by_watchdog(role: VmRole) -> bool {
 pub fn booted_by_deploy(role: VmRole) -> bool {
     match role {
         VmRole::App | VmRole::Db => true,
+        VmRole::Mail => false,
     }
 }
 
@@ -84,11 +89,19 @@ pub const DB_VM_SIZE: VmSize = VmSize {
     mem_size_mib: 1024,
 };
 
+/// The mail VM (512 MiB / 1 vCPU). Its jail's memory limit is this plus the VMM's own
+/// ([`crate::vm_launch`]).
+pub const MAIL_VM_SIZE: VmSize = VmSize {
+    vcpu_count: 1,
+    mem_size_mib: jkbase_common::mailbox::MAIL_VM_MEM_MIB,
+};
+
 /// The [`VmSize`] for `role`: App keeps its historical fixed size; Db gets the lean floor.
 pub fn vm_size_for(role: VmRole) -> VmSize {
     match role {
         VmRole::App => APP_VM_SIZE,
         VmRole::Db => DB_VM_SIZE,
+        VmRole::Mail => MAIL_VM_SIZE,
     }
 }
 
@@ -124,6 +137,7 @@ mod tests {
             let (routed, runs, watched, deployed, size) = match role {
                 VmRole::App => (true, true, true, true, (4, 3072)),
                 VmRole::Db => (false, true, false, true, (1, 1024)),
+                VmRole::Mail => (false, false, false, false, (1, 512)),
             };
             assert_eq!(proxy_routed(*role), routed, "{role:?}");
             assert_eq!(runs_deployment(*role), runs, "{role:?}");

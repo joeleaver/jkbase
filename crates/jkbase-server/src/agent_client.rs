@@ -59,6 +59,21 @@ async fn agent_alive_at(addr: &str) -> bool {
     )
 }
 
+/// The agent's whole health answer. `None` if there is none in time, or it isn't JSON of a sane
+/// size: it is the guest's.
+pub(crate) async fn agent_health(ip: &str) -> Option<serde_json::Value> {
+    use http_body_util::BodyExt;
+    let addr = agent_addr(ip);
+    let probe = async {
+        let resp = agent_call(&addr, hyper::Method::GET, "/_jkbase/health").await?;
+        let body = http_body_util::Limited::new(resp.into_body(), 64 * 1024);
+        serde_json::from_slice(&body.collect().await.ok()?.to_bytes()).ok()
+    };
+    tokio::time::timeout(Duration::from_secs(2), probe)
+        .await
+        .ok()?
+}
+
 /// The agent's reported protocol version from the `X-Jkbase-Agent-Proto` header on
 /// `/_jkbase/health`. `None` if unreachable OR the header is absent/unparseable — a
 /// pre-versioning agent (every survivor during this rollout), which the caller treats as

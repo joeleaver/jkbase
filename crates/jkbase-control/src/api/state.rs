@@ -350,6 +350,9 @@ pub struct AppState {
     /// Managed mailboxes are on: this build can take mail for them (its `mailboxes` capability,
     /// docs/start-check.md). `false` ⇒ nobody can enable or add any.
     pub mailboxes: bool,
+    /// The host's memory for mail VMs, in MiB (jkbase-server `--mail-vm-budget-mib`): each plane
+    /// reserves its VM's share when it is enabled. `0` ⇒ none can be.
+    pub mail_vm_budget_mib: u64,
     /// The plain file with the store's list of needs (docs/start-check.md), for a request that adds
     /// one. `None` (tests) ⇒ nothing that needs it can be granted.
     pub needs_file: Option<PathBuf>,
@@ -411,6 +414,7 @@ impl AppState {
             backup_keys: None,
             backup_board: None,
             mailboxes: false,
+            mail_vm_budget_mib: 0,
             needs_file: None,
             platform_domain: "jkbase.app".to_string(),
             admin_token: None,

@@ -62,6 +62,7 @@ mod mail_sends;
 mod mailbox_plane;
 mod mailbox_rcpt;
 mod mailbox_rules;
+mod mailbox_vm;
 mod mailboxes;
 mod needs;
 mod new_host;
@@ -122,6 +123,7 @@ pub use copy_check::{CopyFault, judge_control_copy};
 pub use mailbox_plane::*;
 pub use mailbox_rcpt::*;
 pub use mailbox_rules::{By, MailboxRefusal, OFFICIAL_NAMES};
+pub use mailbox_vm::*;
 pub use mailboxes::*;
 pub use needs::*;
 pub use new_host::*;
@@ -138,11 +140,11 @@ pub use slow_set::SlowSetRow;
 pub use usage::*;
 pub use vm_slots::*;
 use tables::*;
-use txn::ReadTxn;
+use txn::{Db, ReadTxn, WriteTxn};
 
 #[derive(Clone)]
 pub struct Store {
-    db: Arc<Database>,
+    db: Arc<Db>,
     /// Test-only: makes the next slow-set writes fail, to prove the deploy's commit point
     /// undoes itself when the store refuses the write ([`Store::fail_slow_set_writes`]).
     #[cfg(any(test, feature = "test-support"))]
@@ -161,6 +163,7 @@ impl Store {
     }
 
     fn start(db: Database) -> Result<Self> {
+        let db = Db::new(db);
         let txn = db.begin_write()?;
         // Every table, so a read never meets a missing one and a snapshot copies them all.
         for def in BYTES_TABLES {
@@ -211,14 +214,14 @@ impl Store {
     }
 
     /// Commit a backup-ledger transaction.
-    fn commit(&self, txn: redb::WriteTransaction) -> Result<()> {
+    fn commit(&self, txn: WriteTxn) -> Result<()> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(go_on) = &*self.commit_hook.lock().unwrap()
             && !go_on()
         {
             anyhow::bail!("injected commit failure");
         }
-        Ok(txn.commit()?)
+        txn.commit()
     }
 
     /// Test-only: `hook` is asked before each commit of the backup ledger from now on. False fails

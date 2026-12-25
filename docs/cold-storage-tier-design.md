@@ -260,6 +260,7 @@ separate program that runs once a day. Only it can extend locks and delete, and 
 key file, and the server never loads that key. So an ordinary bug in the server can't delete backups. **A break-in can**, once the locks
 run out: jkbase-server itself runs as root, so anyone running code in it can read every file on the machine, the keeper's key included. The locks are then the only protection: about 30 days to notice. The keeper
 uses nothing else on the machine, so it can move to another one later by moving its key and notes. Running it: [keeper.md](keeper.md).
+Stopping a first round that harms the platform: [backup-watch.md](backup-watch.md).
 
 1. **Sent.** The bucket locks every new file for 30 days in **Compliance mode**: nobody can shorten that, not even
    the account's own credentials. (Governance mode can be bypassed.) The server isn't allowed to choose lock dates.
@@ -305,6 +306,14 @@ part's own key derives from its id, so the part lists are read only for a projec
 
 <a id="read-limit"></a>**The job reads this server's disk no faster than a set rate:** `read_limit_mb_per_s` in the backup config, 5 MB/s unless it says otherwise (1 to 1000; 0 is refused, and there is no "none").
 Tenants' VMs snapshot to the same disks, and an idle priority alone doesn't keep a steady read out of their way: a hard disk is busy with what it was already given.
+Mq-deadline can leave an idle request waiting for 10 seconds, so what others may have to wait for runs at normal priority, whoever does it (`jkbase_pace::priority`):
+
+- Every commit to the control store or an object index, and opening or closing an index: they hold that store's one writer lock.
+- Reading a live control store or index: a commit that writes a page waits for whoever is reading it. The I/O class only; the CPU priority stays low.
+- Making, writing and removing the job's own scratch files: others' commits can wait for any write or journal entry on the same file system. These files are never synced, as a crash throws them away,
+  and a large one goes to the disk 4 MiB at a time (`jkbase_pace::scratch`).
+
+Reading files nobody writes stays at the lowest: database copies, object files, scratch files. One thing can still wait for that: a customer's read of the very part of an object file the job is reading at that moment.
 
 - **One limit for all of it**, in the first round and every later one: databases, object files, indexes, the control store, part lists, every hash and check, and each time a file is read again to upload
   it or to retry. A read counts whether or not memory answered it. So a file counts about three times (read to seal it, the sealed file hashed, then uploaded): a GB that doesn't compress takes 10 minutes at 5 MB/s.
@@ -313,10 +322,10 @@ Tenants' VMs snapshot to the same disks, and an idle priority alone doesn't keep
   would hardly slow the job down. At 4 MB and 5 MB/s at most 1.25 files a second go, about a third of what such a disk can do. Raising the read limit raises that too.
   It is counted by the version, once it is recorded as sent, and waited for before the next: nothing is locked, booked or being uploaded meanwhile, and a project's delete ends the wait. A version that failed
   counts too, one found deleted or overwritten before anything of it was sent doesn't. Many small files therefore take long the first time: 10,000 of them 2.2 hours of sending
-  alone, about 3.3 hours with the 15 minutes' pause after each round of 30.
+  alone, about 3.2 hours with the 15 minutes' pause after each round of 30.
 - **Writes aren't counted apart** otherwise. What the job writes to its work directory it makes from what it reads, at the same pace, and it is counted twice when read back, though that mostly comes from memory.
 - **Two things run at full speed, and are waited for before or after:** the engine's snapshot of an index, and the control store's. Each holds a read transaction, and while one is open the tenant's (or the
-  server's) writes make that store grow. The index is read ahead under the limit, so its snapshot mostly reads memory; one too large to read ahead is read at full speed. Both write their copy at full speed.
+  server's) writes make that store grow. The index is read ahead under the limit, so its snapshot mostly reads memory; one too large to read ahead is read at full speed. Both write their copy without waiting for the limit, but no more than 4 MiB of it at a time.
 - **Three things go on side by side**, each with an equal share of the limit while they read: databases, object files, and the index copies with the control store. So hourly copies don't wait for a
   database of 20 GB, which takes 3.3 hours alone and up to 10 beside the others, nor for the first round of files. An hour's index copies stay within the hour while the changed indexes and the
   control store come to about half a GB.
@@ -347,7 +356,7 @@ tenant, or the project itself if it has none), then among that owner's projects:
 - Just before the snapshot the live index is read once from start to end, so that the snapshot's walk in key order finds it in memory: on a hard disk those random reads are nearly all
   of a copy's time. Only if the index is at most a quarter of `MemAvailable`, as the snapshot's own copy may take as much again and other tenants' files are cached in the same memory; without
   a lock, and under [the read limit](#read-limit), which is waited for here even if the index isn't read. If the turn ends first, a copy with a place to wait in reads on to the end; one without queues for a place, without a
-  snapshot, which would only be dropped. The job's idle disk priority is little protection from the read: it lets others' queued requests go first, but not before those the disk already has, and
+  snapshot, which would only be dropped. This read isn't at idle disk priority (above), and that would be little protection from it: it lets others' queued requests go first, but not before those the disk already has, and
   [made no measurable difference for builds](build-io-priority-design.md).
 - A project's first copy waits until a round of sending files has ended that began after the project was noted, an hour at most: made before, it would name nothing for a day.
 
@@ -582,7 +591,7 @@ This is Step 2 of the scale-out design, plus a notion of tier:
 - The slow tier's own copies are not backups: the mover can delete them, and they aren't locked. An ordinary file that moves to slow leaves
   the backups like a deleted one, over 30 days.
 - Reads go to Virginia, and, once a second copy is configured, to it if that fails. Every byte passes through our server, so its network
-  link and disks are shared with everything else. The mover and cache run at idle disk priority.
+  link and disks are shared with everything else. The mover reads at idle disk priority for the first hour of a move, then at normal, so that a large object gets there on a disk that is never idle.
 - Any other S3 provider is a config change. **Replacing** one is a re-copy from the other: about
   $4/TB to read it out of OVH.
 
@@ -614,6 +623,7 @@ need the backup keys, so the tier also needs `--backup-config`: without it the p
 keys don't start, and that is logged once. Draining and the provider check run either way. A boot
 missing either config while objects were already moved is not refused, but those objects answer
 500 until both are back (their copies are intact); the boot logs at `error` how many there are.
+So the watcher that can switch the backups off ([backup-watch.md](backup-watch.md)) can't be armed with the tier on.
 
 The passes (`slow_remote::runner`), each holding the project's write gate per step and stopping
 at shutdown or when a delete drains the project:

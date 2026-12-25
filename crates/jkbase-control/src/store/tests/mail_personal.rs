@@ -3,6 +3,7 @@
 
 use super::mail_send::{NOW, SUFFIX, authorize, code, ok, provision, req, sender};
 use super::mailboxes::mbx;
+use super::mailboxes::{FREE, ROOM};
 use super::*;
 use crate::store::test_support::by;
 use jkbase_common::mail_edge::{
@@ -21,11 +22,13 @@ pub(super) fn ready() -> (tempfile::TempDir, Store, String) {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(&dir.path().join("c.redb")).unwrap();
     let key = sender(&s, "a", "t1", "a.example");
-    let PlaneEnable::Enabled(_) = s.enable_mailboxes("a", "t1", NOW).unwrap() else {
+    let PlaneEnable::Enabled(_) = s.enable_mailboxes("a", "t1", ROOM, NOW).unwrap() else {
         panic!("not enabled");
     };
     for m in [JO, "al@a.example"] {
-        s.add_mailbox("a", by("t1"), m, None, NOW).unwrap().unwrap();
+        s.add_mailbox("a", by("t1"), m, None, FREE, NOW)
+            .unwrap()
+            .unwrap();
     }
     streams(&s, &Stream::ALL);
     (dir, s, key)
@@ -64,7 +67,7 @@ pub(super) fn write(s: &Store, from: &str, to: &[&str], now: u64) -> AuthorizeRe
 }
 
 fn change(s: &Store, address: &str, c: MailboxChange) {
-    let r = s.change_mailbox("a", by("t1"), address, &c, NOW);
+    let r = s.change_mailbox("a", by("t1"), address, &c, FREE, NOW);
     r.unwrap().unwrap();
 }
 

@@ -441,3 +441,47 @@ async fn a_dropped_send_ends_its_read() {
     tokio::time::timeout(soon, let_go).await.expect("let go of");
     assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
 }
+
+/// Sent, checked and fetched by a lowest-priority thread: its files are made, written and removed
+/// at normal priority.
+#[test]
+fn a_lowered_threads_scratch_files_are_not_idle() {
+    use jkbase_pace::scratch::{Op, noted};
+    let lane = || {
+        jkbase_pace::priority::lower_this_thread().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1) // so that the thread asked is the one that wrote
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (_provider, url) = Provider::serve().await;
+            let (s, _) = sender(client(&url, "b"), StorageClass::Standard, dir.path());
+            let key = DataKey::generate();
+            let src = dir.path().join("src");
+            std::fs::write(&src, sample(100_000)).unwrap();
+            let seen = async |what: &str| {
+                let mut ops = tokio::task::spawn_blocking(noted).await.unwrap();
+                ops.extend(noted());
+                assert!(ops.iter().all(|(_, idle)| !idle), "{what}: {ops:?}");
+                for op in [Op::Create, Op::Write] {
+                    assert!(ops.iter().any(|(o, _)| *o == op), "{what}: {op:?}");
+                }
+            };
+            let f = s.send_file(&key, &src, Encoding::Zstd, FileRole::Part);
+            let f = f.await.unwrap();
+            seen("a file").await;
+            s.send_control_store(&src).await.unwrap();
+            seen("the control store").await;
+            let list = s.send_part_list(&key, vec![f]).await.unwrap();
+            seen("a part list").await;
+            fetch_part_list(&client(&url, "b"), &list, dir.path())
+                .await
+                .unwrap();
+            seen("a part list fetched").await;
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        });
+    };
+    std::thread::spawn(lane).join().unwrap();
+}

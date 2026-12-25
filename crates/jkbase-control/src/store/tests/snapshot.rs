@@ -86,7 +86,7 @@ fn a_snapshot_holds_every_row_of_every_table() {
     let copy = Database::open(&dst).unwrap();
     for def in BYTES_TABLES {
         assert_eq!(
-            bytes_rows(&store.db, *def),
+            bytes_rows(store.db.raw(), *def),
             bytes_rows(&copy, *def),
             "{}",
             def.name()
@@ -94,7 +94,7 @@ fn a_snapshot_holds_every_row_of_every_table() {
     }
     for def in U64_TABLES {
         assert_eq!(
-            u64_rows(&store.db, *def),
+            u64_rows(store.db.raw(), *def),
             u64_rows(&copy, *def),
             "{}",
             def.name()
@@ -132,7 +132,7 @@ fn the_copy_has_exactly_the_source_tables() {
     let store = populated(dir.path());
     let dst = dir.path().join("snap.redb");
     store.snapshot_to(&dst).unwrap();
-    let (src_plain, src_multi) = table_names(&store.db);
+    let (src_plain, src_multi) = table_names(store.db.raw());
     let (dst_plain, dst_multi) = table_names(&Database::open(&dst).unwrap());
     assert_eq!(src_plain, dst_plain);
     assert_eq!(src_multi, dst_multi);

@@ -37,6 +37,11 @@ const PER_PROJECT: &[(&str, &[&str])] = &[
     ("git", &[".git"]),
     ("content-images", &[".ext4"]),
     ("data-disks", &[".img", ".holder", ".ext4"]),
+    // The mail VMs' (`jkbase_common::vm_paths`).
+    ("mail/run", &[""]),
+    ("mail/snapshots", &[""]),
+    ("mail/content-images", &[".ext4"]),
+    ("mail/data-disks", &[".img", ".holder", ".mbx"]),
 ];
 /// A directory of things set aside, in the data dir: this and when.
 pub(super) const ASIDE: &str = "set-aside-";
@@ -248,8 +253,10 @@ impl Placing {
         for s in all {
             let to = aside.join(&s.path);
             let dir = to.parent().context("no directory")?;
-            if !dir.exists() {
-                self.make_dir(dir.to_path_buf())?;
+            // Outermost first, each noted to be taken back.
+            let missing: Vec<_> = dir.ancestors().take_while(|d| !d.exists()).collect();
+            for d in missing.into_iter().rev() {
+                self.make_dir(d.to_path_buf())?;
             }
             self.rename(data.join(&s.path), to)
                 .context("setting another project's files aside")?;

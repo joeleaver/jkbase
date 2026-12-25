@@ -1,0 +1,76 @@
+[Unit]
+Description=jkbase backup watcher: asks for the backups to be switched off when they do harm (docs/backup-watch.md)
+# Runs while armed and ends by itself when not. It can read the journal and ask systemd how the
+# server is; all it can do is write one word into its own directory (jkbase-backup-off.path).
+After=network-online.target
+Wants=network-online.target
+# Never given up on: while it is down the alarm hears nothing, which is right, but only as long as need be.
+StartLimitIntervalSec=0
+
+# Install: tools/install-backup-watch.sh. `jkbase-backup-watch arm` starts it, nothing else.
+
+[Service]
+Type=exec
+User=jkbase-backup-watch
+Group=jkbase-backup-watch
+SupplementaryGroups=systemd-journal
+StateDirectory=jkbase-backup-watch
+StateDirectoryMode=0700
+# Root's files, handed over: the alarm's address is in no argument, environment or log.
+LoadCredential=alarm-url:/etc/jkbase-backup-watch/alarm-url
+LoadCredential=sites:/etc/jkbase-backup-watch/sites
+ExecStart=/usr/bin/python3 -I /usr/local/lib/jkbase-backup-watch/watch.py run
+Restart=on-failure
+RestartSec=30
+
+# --- Behind tenants, but not `idle`: on a full disk that would starve it just when it counts ---
+Nice=10
+CPUWeight=20
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+IOWeight=20
+MemoryMax=256M
+MemorySwapMax=0
+TasksMax=32
+LimitNOFILE=1024
+LimitCORE=0
+
+# --- Network: this machine and, from the drop-in `arm` writes (10-alarm.conf), the alarm's addresses ---
+IPAddressDeny=any
+IPAddressAllow=localhost
+SocketBindDeny=any
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+# --- Sandbox ---
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+# The tenants' files and the server's: it needs none, so it sees none.
+InaccessiblePaths=-/var/jkbase -/etc/jkbase -/etc/jkbase-backup-watch -/etc/jkbase-keeper -/var/lib/jkbase-keeper -/root -/var/backups
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# Not ProtectProc=invisible: whether a thread that says it panicked is the server's is read there.
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+RemoveIPC=yes
+KeyringMode=private
+
+[Install]
+WantedBy=multi-user.target

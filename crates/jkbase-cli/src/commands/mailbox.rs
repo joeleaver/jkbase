@@ -314,6 +314,20 @@ fn print_admin(p: &Value) {
         text(p, "tenant_id"),
         text(p, "mbx_id")
     );
+    if let Some(why) = p["failure"].as_str() {
+        println!("    failed: {why}");
+    }
+}
+
+fn budget_line(b: &Value) -> String {
+    let mut line = format!(
+        "Memory for mail VMs: {} of {} MiB reserved, {} MiB each",
+        b["reserved_mib"], b["budget_mib"], b["per_project_mib"]
+    );
+    if b["deleted_mib"].as_u64().is_some_and(|n| n > 0) {
+        line += &format!(" ({} MiB by deleted ones, until their VMs are gone)", b["deleted_mib"]);
+    }
+    line
 }
 
 const PLATFORM_DOMAIN: &str = "/admin/mail/platform-domain";
@@ -327,12 +341,19 @@ pub(super) async fn run_mail_admin(cmd: MailAdminCommand) -> anyhow::Result<()> 
     match cmd {
         MailAdminCommand::Planes { admin_token, api } => {
             let req = auth_client()?.get(format!("{api}/admin/mail/planes"));
-            let resp = req.header("X-Admin-Token", admin_token).send().await?;
+            let token = admin_token.as_str();
+            let resp = req.header("X-Admin-Token", token).send().await?;
             let l: Vec<Value> = api_json(resp).await?;
             if l.is_empty() {
                 println!("No project has mailboxes.");
             }
             l.iter().for_each(print_admin);
+            let req = auth_client()?.get(format!("{api}/admin/mail/budget"));
+            let resp = req.header("X-Admin-Token", token).send().await?;
+            // A server from before the budget has none to show.
+            if resp.status() != reqwest::StatusCode::NOT_FOUND {
+                println!("{}", budget_line(&api_json(resp).await?));
+            }
         }
         MailAdminCommand::Limits {
             project,
@@ -397,6 +418,17 @@ mod tests {
         for a in ["", "jo", "@x.example", "jo@", "a/b@x", "a@x/../y", "a?b@x", "a@b@c", "a%2f@x"] {
             assert!(address_segment(a).is_err(), "{a}");
         }
+    }
+
+    #[test]
+    fn the_budget_as_printed() {
+        let b = |deleted| json!({"budget_mib": 6400, "reserved_mib": 1280, "deleted_mib": deleted, "per_project_mib": 640});
+        let line = "Memory for mail VMs: 1280 of 6400 MiB reserved, 640 MiB each";
+        assert_eq!(budget_line(&b(0)), line);
+        assert_eq!(
+            budget_line(&b(640)),
+            format!("{line} (640 MiB by deleted ones, until their VMs are gone)")
+        );
     }
 
     #[test]

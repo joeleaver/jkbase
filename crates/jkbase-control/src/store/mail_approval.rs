@@ -10,9 +10,10 @@
 //! caches it: every gate re-reads it in the transaction it decides in.
 //!
 //! **Revoking is a stop, not a teardown** (§4(f)): the row stays, `Revoked`, and nothing the
-//! project set up is deleted (mail domains, DKIM keys, outbound state, suppressions). Everything
-//! that reads approval just stops treating it as approved, so approving again restores it all
-//! without the tenant re-verifying DNS.
+//! project set up is deleted (mail domains, DKIM keys, outbound state, suppressions, mailboxes).
+//! Everything that reads approval just stops treating it as approved, so approving again restores
+//! it all without the tenant re-verifying DNS. Only managed mailboxes are also marked `revoked`:
+//! their VM's memory goes to others, so the project enables them again.
 
 use super::*;
 
@@ -221,7 +222,7 @@ impl Store {
         Ok(ApprovalWrite::Done)
     }
 
-    /// Admin: revoke `project_id`'s mail approval. Only the state changes; see the module doc.
+    /// Admin: revoke `project_id`'s mail approval. Only states change; see the module doc.
     pub fn revoke_mail(&self, project_id: &str, note: &str, now: u64) -> Result<ApprovalWrite> {
         let note = clip_note(note);
         let txn = self.db.begin_write()?;
@@ -247,6 +248,7 @@ impl Store {
         a.admin_note = note;
         txn.open_table(MAIL_APPROVALS)?
             .insert(project_id, serde_json::to_vec(&a)?.as_slice())?;
+        Self::revoke_plane_in(&txn, project_id, now)?;
         txn.commit()?;
         Ok(ApprovalWrite::Done)
     }

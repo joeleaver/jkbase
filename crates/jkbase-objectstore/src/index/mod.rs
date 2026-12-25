@@ -61,6 +61,8 @@ use crate::store::{
     ListV2Page, MoveJob, MultipartUpload, ObjectError, ObjectMeta, RemoteCopy, RemoteGarbage,
     RemotePlacement, StorageClass, TierUsage, UploadInfo,
 };
+use jkbase_pace::priority::{AtNormal, DropAtNormal, Normal};
+use jkbase_pace::scratch::ScratchDb;
 use md5::{Digest, Md5};
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
@@ -329,6 +331,11 @@ via_redb_error!(
     redb::CommitError
 );
 
+/// A new scratch database in `file`, which is never synced ([`jkbase_pace::scratch`]).
+fn new_scratch(file: std::fs::File) -> Result<Database> {
+    Ok(db_builder().create_with_backend(ScratchDb::new(file)?)?)
+}
+
 /// Run `open` until the file's last user is done with it. The redb file lock outlives the last
 /// handle by the moment its `Drop` takes to flush, so a reopen racing a close can briefly see
 /// "already open": wait it out, up to 2 s.
@@ -383,8 +390,12 @@ impl Index {
         })
     }
 
+    /// The one way to write to an open index. At normal priority, whoever calls: the tenant's own
+    /// writes wait for the writer lock ([`jkbase_pace::priority`]).
     fn write<T>(&self, f: impl FnOnce(&WriteTransaction) -> Result<T>) -> Result<T> {
-        let w = self.db.begin_write()?;
+        let w = AtNormal::make(Normal::enter(), || {
+            Ok::<_, ObjectError>(self.db.begin_write()?)
+        })?;
         // An Err drops `w`, which aborts the transaction: nothing partial is committed.
         let v = f(&w)?;
         #[cfg(feature = "test-support")]
@@ -395,8 +406,14 @@ impl Index {
                 "injected commit failure",
             )));
         }
-        w.commit()?;
+        w.end(WriteTransaction::commit)?;
         Ok(v)
+    }
+
+    /// Run `f` inside a write transaction.
+    #[cfg(test)]
+    pub fn write_probe<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.write(|_| f())
     }
 
     pub fn layout(&self) -> Result<u64> {

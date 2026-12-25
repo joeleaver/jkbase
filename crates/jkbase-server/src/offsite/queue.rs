@@ -19,6 +19,7 @@
 //! with the queue.
 
 use super::worker::DbCopy;
+use jkbase_pace::priority::Normal;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -108,6 +109,9 @@ impl Queue {
     /// it failed.
     pub(crate) fn take_next(&self) -> Option<DbCopy> {
         let now = Instant::now();
+        // The sizes are asked of the disk under the lock, which `offer` waits for on a runtime that
+        // serves tenants.
+        let _normal = Normal::enter();
         let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
         slots.retain(|_, s| {
             s.copy.is_some() || s.unsent.is_some_and(|u| now - u.taken < REMEMBERED)
@@ -207,6 +211,15 @@ mod tests {
             .map(|c| c.project_id)
             .collect();
         assert_eq!(got, ["small", "mid", "big"]);
+    }
+
+    #[test]
+    fn a_lane_waits_for_the_slots_at_normal_priority() {
+        let q = Queue::new();
+        let theirs = q.clone();
+        let held = q.slots.lock().unwrap();
+        let take = move || assert!(theirs.take_next().is_none());
+        assert!(jkbase_pace::priority::watch::waits_at_normal(held, take));
     }
 
     /// Offers `project`'s copy of `size` bytes, taken at `taken_unix`.

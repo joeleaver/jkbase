@@ -17,6 +17,7 @@ mod probe;
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::vm_identity;
 use decide::{Tracker, Verdict};
+use jkbase_common::vm_paths;
 use jkbase_control::api::{AppState, restart_unresponsive};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -129,7 +130,7 @@ async fn running_targets(platform: &Arc<Mutex<PlatformState>>, data_dir: &std::p
                 ip,
                 incarnation,
                 fc_pid: plat.vms.get(id).and_then(|vm| vm.pid()),
-                console_log: data_dir.join("run").join(id).join("console.log"),
+                console_log: vm_paths::run(data_dir, id).join(id).join("console.log"),
             })
         })
         .collect()
