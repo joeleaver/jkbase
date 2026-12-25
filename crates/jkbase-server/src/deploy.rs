@@ -15,12 +15,13 @@ use crate::project_facts::{
 };
 use crate::routes::register_routes;
 use crate::tap::setup_tap;
+use crate::vm_launch::Launcher;
 use crate::vm_lock::VmGuard;
 use crate::vm_retire::{release_hold, take_handle};
 use crate::vm_runtime::{started, write_handoff_record};
 use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
-use jkbase_orch::vm::{VmConfig, VmInstance};
+use jkbase_orch::vm::VmConfig;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -137,6 +138,7 @@ pub(crate) async fn handle_deploy(
     let ls = plat.lease.clone();
     let hid = plat.host_id.clone();
     let firecracker_bin = plat.firecracker_bin.clone();
+    let launcher = Launcher::of(&plat);
     let kernel_path = plat.kernel_path.clone();
     let rootfs_path = plat.base_rootfs_path.clone();
     let runtime_dir = data_dir.join("run");
@@ -402,12 +404,7 @@ pub(crate) async fn handle_deploy(
     // If start fails, release the fenced disk + lease AWAITED (not via the Drop
     // backstop) so an immediate re-deploy/re-wake can't race a fire-and-forget cleanup
     // and fail transiently with LeaseHeld/RwoUnsafe.
-    let mut vm = match started(
-        project_id,
-        VmInstance::start(project_id, &config, &runtime_dir),
-    )
-    .await
-    {
+    let mut vm = match started(&launcher, project_id, launcher.start(project_id, &config)).await {
         Ok(vm) => vm,
         Err(e) => {
             if let Some(g) = disk_guard {

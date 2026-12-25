@@ -2,6 +2,8 @@
 //! the re-adoption handoff record, the bounded start, and the per-project FC reaper.
 
 use crate::adoption::proc_starttime;
+use crate::vm_identity::VmRole;
+use crate::vm_launch::Launcher;
 use crate::{handoff, vm_identity};
 use jkbase_control::store::VmAllocation;
 use jkbase_orch::vm::VmInstance;
@@ -62,6 +64,7 @@ const START_WAIT: Duration = Duration::from_secs(60);
 /// Bound `start`, the start or restore of `id`'s Firecracker. One that failed is dead on return, as far
 /// as it can be confirmed: dropping it kills it without waiting, and the caller lets go of its disk.
 pub(crate) async fn started(
+    launcher: &Launcher,
     id: &str,
     start: impl Future<Output = anyhow::Result<VmInstance>>,
 ) -> anyhow::Result<VmInstance> {
@@ -70,7 +73,7 @@ pub(crate) async fn started(
         Ok(Err(e)) => e,
         Err(_) => anyhow::anyhow!("Firecracker didn't start within {START_WAIT:?}"),
     };
-    if let Err(alive) = reap_firecracker(id).await {
+    if let Err(alive) = launcher.reap(id).await {
         return Err(e.context(alive));
     }
     Err(e)
@@ -80,6 +83,11 @@ pub(crate) async fn started(
 /// if `pkill` itself failed (bad pattern, no permission) or a matching process survived the
 /// wait — a caller about to free the VM's disk or IP must not treat the VM as dead then.
 pub(crate) async fn reap_firecracker(project_id: &str) -> Result<(), String> {
+    // A jailed one's command line has no such path, so it would be called gone while it runs.
+    match vm_identity::split_vm_id(project_id).1 {
+        VmRole::App | VmRole::Db => {}
+        VmRole::Mail => return Err(format!("{project_id} is jailed; reap its jail")),
+    }
     // Anchor to the EXACT api-sock path segment (/<id>/firecracker.sock), not an unanchored
     // `firecracker.*<id>` substring of the whole cmdline: project ids are user-chosen slugs
     // ([a-z0-9-]), and every FC cmdline carries `--api-sock .../run/<id>/firecracker.sock`, so

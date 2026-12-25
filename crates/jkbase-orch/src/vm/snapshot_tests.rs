@@ -149,3 +149,29 @@ fn a_loops_file_is_found_from_the_device_over_it_too() {
         assert_eq!(file_under(at, name).unwrap(), Path::new("/disks/a b.img"));
     }
 }
+
+#[test]
+fn a_drive_is_known_by_its_device() {
+    assert_eq!(loop_number(true, libc::makedev(7, 300)), Some(300));
+    assert_eq!(loop_number(true, libc::makedev(8, 0)), None);
+    assert_eq!(loop_number(false, libc::makedev(7, 3)), None);
+}
+
+/// A copy's live device, whose major number is only known from sysfs. Any other device is no drive.
+#[test]
+fn a_drive_over_a_loop_is_known_by_its_device_too() {
+    let sys = tempfile::tempdir().unwrap();
+    let block = sys.path().join("dev/block");
+    std::fs::create_dir_all(&block).unwrap();
+    for (n, dev) in [("252:3", "dm-3"), ("8:0", "sda")] {
+        let at = Path::new("../../devices/virtual/block").join(dev);
+        std::os::unix::fs::symlink(at, block.join(n)).unwrap();
+    }
+    let name =
+        |is_block, major, minor| drive_name(sys.path(), is_block, libc::makedev(major, minor));
+    assert_eq!(name(true, 252, 3).as_deref(), Some("dm-3"));
+    assert_eq!(name(true, 7, 300).as_deref(), Some("loop300"));
+    assert_eq!(name(true, 8, 0), None);
+    assert_eq!(name(true, 252, 4), None);
+    assert_eq!(name(false, 252, 3), None);
+}

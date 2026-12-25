@@ -44,7 +44,7 @@ const _: () = assert!(GRACE.as_secs() * 2 <= VISITOR_WAIT.as_secs());
 type Platform = Arc<Mutex<PlatformState>>;
 
 /// Run `work` to its end even if the caller is dropped.
-async fn to_the_end<T: Send + 'static>(
+pub(crate) async fn to_the_end<T: Send + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
     tokio::spawn(work).await.context("the VM operation ended")?
@@ -100,6 +100,7 @@ pub(crate) async fn deploy_locked(
                     // Held by another (a delete, a drop): then what is left of that VM is theirs.
                     None => continue,
                 },
+                VmRole::Mail => continue, // no deploy boots it
             };
             settle_failed_deploy(platform, routing, &id).await;
         }
@@ -114,39 +115,57 @@ pub(crate) async fn deploy_locked(
 /// A visitor in the queue is no task and holds nothing, and there is one boot per VM at most: a flood
 /// of visitors costs no more than their connections.
 pub(crate) async fn wake(planes: Planes, id: &str) -> Result<String, WakeError> {
-    let unavailable = |why: String| WakeError::Unavailable(format!("{id}: {why}"));
-    let role = split_vm_id(id).1;
-    let generation = |plat: &PlatformState| {
-        let g = plat.store.project_generation(base_project_id(id));
-        g.map_err(|e| unavailable(format!("reading its project failed ({e:#})")))
-    };
     let asked_for = {
         let plat = planes.platform.lock().await;
         may_wake(&plat, id)?;
         if let Some(ip) = address(&plat, &planes, id).await {
             return Ok(ip);
         }
-        generation(&plat)?
+        generation(&plat, id)?
     };
     let Some(vm) = lock_vm(&planes.platform, id, VISITOR_WAIT).await else {
-        return Err(unavailable("busy; retry shortly".into()));
+        return Err(unavailable(id, "busy; retry shortly".into()));
     };
+    wake_locked(planes, vm, asked_for).await
+}
+
+fn unavailable(id: &str, why: String) -> WakeError {
+    WakeError::Unavailable(format!("{id}: {why}"))
+}
+
+fn generation(plat: &PlatformState, id: &str) -> Result<Option<String>, WakeError> {
+    let g = plat.store.project_generation(base_project_id(id));
+    g.map_err(|e| unavailable(id, format!("reading its project failed ({e:#})")))
+}
+
+/// [`wake`], for whoever has the VM's lock. It is let go when the boot ends. `asked_for`: the project's
+/// incarnation that the VM is wanted of.
+pub(crate) async fn wake_locked(
+    planes: Planes,
+    vm: VmGuard,
+    asked_for: Option<String>,
+) -> Result<String, WakeError> {
+    let id = &vm.id().to_string();
     {
         let plat = planes.platform.lock().await;
         // The visitor of a database was let in by the project of before.
-        if asked_for.is_none() || generation(&plat)? != asked_for {
-            return Err(unavailable("deleted meanwhile".into()));
+        if asked_for.is_none() || generation(&plat, id)? != asked_for {
+            return Err(unavailable(id, "deleted meanwhile".into()));
         }
         may_wake(&plat, id)?;
         if let Some(ip) = address(&plat, &planes, id).await {
             return Ok(ip);
         }
-        if !deployed_by_wake(role) && !matches!(plat.store.get_vm_allocation(id), Ok(Some(_))) {
-            return Err(unavailable("not on this host; redeploy it".into()));
+        if !deployed_by_wake(split_vm_id(id).1)
+            && !matches!(plat.store.get_vm_allocation(id), Ok(Some(_)))
+        {
+            return Err(unavailable(id, "not on this host; redeploy it".into()));
         }
     }
     let ended = boot(planes, vm, asked_for).await.context("the wake ended");
-    ended.flatten().map_err(|e| unavailable(format!("{e:#}")))
+    ended
+        .flatten()
+        .map_err(|e| unavailable(id, format!("{e:#}")))
 }
 
 /// Where a visitor finds the VM, if it runs. An app's is its route, there only once it can answer. One

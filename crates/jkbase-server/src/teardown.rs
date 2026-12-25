@@ -7,13 +7,14 @@ use crate::ha_lease::DISK_LEASE_TTL;
 use crate::handoff;
 use crate::platform::{PlatformState, VmLifecycle, unix_now};
 use crate::routes::forget_project;
-use crate::tap::teardown_tap;
-use crate::vm_identity::{VmRole, vm_id};
+use crate::tap::{teardown_mail_slot, teardown_tap};
+use crate::vm_identity::{VmRole, split_vm_id, vm_id};
 use crate::vm_lock::{VmGuard, lock_vm};
 use crate::vm_ops::TEARDOWN_WAIT;
 use crate::vm_retire::{release_hold, take_handle};
 use crate::vm_runtime::reap_firecracker;
 use anyhow::Result;
+use jkbase_common::vm_paths;
 use jkbase_control::api::DbDropOutcome;
 use jkbase_control::store::ProjectState;
 use jkbase_orch::vm::VmInstance;
@@ -45,6 +46,11 @@ pub(crate) async fn handle_teardown(vm: &VmGuard, planes: &Planes) -> Result<()>
                 "db vm",
                 teardown_db_vm_sibling(project_id, platform).await,
             ),
+            VmRole::Mail => note(
+                &mut errors,
+                "mail vm",
+                crate::mail_vm::teardown(platform, project_id).await,
+            ),
         }
     }
     if !errors.is_empty() {
@@ -54,18 +60,18 @@ pub(crate) async fn handle_teardown(vm: &VmGuard, planes: &Planes) -> Result<()>
     Ok(())
 }
 
-/// Reap the VM `vm` is the lock of: stop it, destroy its disk, free its lease, TAP and allocation,
-/// drop its rows and artifacts. Returns the steps that failed. `Err`: its Firecracker survived, and
-/// nothing past that was touched: the disk must not be destroyed under a live VM, as another project
-/// could be handed its loop device.
+/// Reap the app or DB VM `vm` is the lock of ([`crate::mail_vm::teardown`] is a mail VM's): stop it,
+/// destroy its disk, free its lease, TAP and allocation, drop its rows and artifacts. Returns the
+/// steps that failed. `Err`: its Firecracker survived, and nothing past that was touched: the disk
+/// must not be destroyed under a live VM, as another project could be handed its loop device.
 async fn reap_vm(vm: &VmGuard, platform: &Arc<Mutex<PlatformState>>) -> Result<Vec<String>> {
     let id = vm.id();
     let mut errors: Vec<String> = Vec::new();
-    let (handle, dd, data_dir) = {
+    let (handle, data_dir) = {
         let mut plat = platform.lock().await;
         let handle = take_handle(&mut plat, vm);
         lease_from_copy(&mut plat, id);
-        (handle, plat.data_disk.clone(), plat.data_dir.clone())
+        (handle, plat.data_dir.clone())
     };
     if let Some(mut handle) = handle {
         note(&mut errors, "vm stop", handle.stop().await);
@@ -78,32 +84,64 @@ async fn reap_vm(vm: &VmGuard, platform: &Arc<Mutex<PlatformState>>) -> Result<V
         anyhow::bail!("{}", errors.join("; "));
     }
     // A Firecracker that somehow survived must not be re-adopted on a later start.
-    handoff::remove(&data_dir.join("run"), id);
+    handoff::remove(&vm_paths::run(&data_dir, id), id);
+    Ok(free_vm(vm, platform, errors).await)
+}
+
+/// Free all that the VM `vm` is the lock of had, once it is proven dead: its disk, lease, TAP or slot,
+/// rows and artifacts. Adds the steps that failed to `errors`.
+pub(crate) async fn free_vm(
+    vm: &VmGuard,
+    platform: &Mutex<PlatformState>,
+    mut errors: Vec<String>,
+) -> Vec<String> {
+    let id = vm.id();
+    let (dd, data_dir) = {
+        let plat = platform.lock().await;
+        (plat.data_disk.clone(), plat.data_dir.clone())
+    };
     // The lease goes last, so that nobody can attach a disk that is being destroyed.
     note(&mut errors, "data disk", dd.destroy(id).await);
     release_lease_or_keep(platform, id, &mut errors).await;
     // The TAP goes before the allocation: its name is the slot's, which the next VM may get.
     let alloc = platform.lock().await.store.get_vm_allocation(id);
-    match alloc {
-        Ok(Some(a)) => note(&mut errors, "tap", teardown_tap(&a.tap_device).await),
-        Ok(None) => {}
-        Err(e) => note::<(), _>(&mut errors, "vm allocation read", Err(e)),
-    }
+    let slot_free = match (alloc, split_vm_id(id).1) {
+        (Ok(None), _) => true,
+        (Ok(Some(a)), VmRole::App | VmRole::Db) => {
+            note(&mut errors, "tap", teardown_tap(&a.tap_device).await);
+            true
+        }
+        // P0-MBX-1: a fence only ever changes with its slot, and one that won't go keeps the slot.
+        (Ok(Some(a)), VmRole::Mail) => match teardown_mail_slot(&a.tap_device).await {
+            Ok(()) => true,
+            Err(e) => {
+                errors.push(format!("slot: {e:#}"));
+                false
+            }
+        },
+        (Err(e), role) => {
+            errors.push(format!("vm allocation read: {e}"));
+            matches!(role, VmRole::App | VmRole::Db)
+        }
+    };
     {
         let mut plat = platform.lock().await;
         plat.vm_states.remove(id);
+        plat.vm_rootfs_hashes.remove(id);
         plat.fc_stopping.remove(id);
         // A wake-failure backoff must not carry over to the next owner of the id.
         plat.wake_failures.remove(id);
         let r = plat.store.remove_snapshot_meta(id);
         note(&mut errors, "snapshot meta", r);
-        let r = plat.store.remove_vm_allocation(id);
-        note(&mut errors, "vm allocation", r);
+        if slot_free {
+            let r = plat.store.remove_vm_allocation(id);
+            note(&mut errors, "vm allocation", r);
+        }
     }
-    // For a `.db` id the base-only trees (hosting, builds, git, buildcache) don't exist: no-ops.
+    // For a `.db` or `.mail` id the base-only trees (hosting, builds, git, buildcache) don't exist: no-ops.
     let r = remove_project_artifacts(&data_dir, id).await;
     note(&mut errors, "artifacts", r);
-    Ok(errors)
+    errors
 }
 
 /// Free the project's L4 public ports, quarantining each so a stale client of the torn-down tenant
@@ -267,13 +305,10 @@ pub(crate) async fn remove_project_artifacts(
     project_id: &str,
 ) -> std::result::Result<(), String> {
     let mut errors = Vec::new();
-    let mut files = vec![
-        data_dir
-            .join("content-images")
-            .join(format!("{project_id}.ext4")),
-    ];
+    let role = split_vm_id(project_id).1;
+    let mut files = vec![vm_paths::metadata_image(data_dir, project_id)];
     // Data disk: legacy `.ext4` plus the loop-managed `.img` + its holder record.
-    let disks = data_dir.join("data-disks");
+    let disks = vm_paths::data_disks(data_dir, role);
     for f in [
         format!("{project_id}.ext4"),
         format!("{project_id}.img"),
@@ -292,17 +327,12 @@ pub(crate) async fn remove_project_artifacts(
     // recreated same-name project can't inherit the prior tenant's cache (the project id IS
     // the slug). `git/{id}.git` is the push-to-deploy bare repo. `diagnostics/{id}/` holds the
     // agent watchdog's reports, which quote the tenant's console output.
-    let mut dirs: Vec<PathBuf> = [
-        "snapshots",
-        "run",
-        "hosting",
-        "builds",
-        "buildcache",
-        "diagnostics",
-    ]
-    .iter()
-    .map(|d| data_dir.join(d).join(project_id))
-    .collect();
+    let mut dirs: Vec<PathBuf> = ["hosting", "builds", "buildcache", "diagnostics"]
+        .iter()
+        .map(|d| data_dir.join(d).join(project_id))
+        .collect();
+    dirs.push(vm_paths::snapshots(data_dir, project_id));
+    dirs.push(vm_paths::run(data_dir, project_id).join(project_id));
     dirs.push(data_dir.join("git").join(format!("{project_id}.git")));
     for path in dirs {
         match tokio::fs::remove_dir_all(&path).await {
@@ -328,6 +358,10 @@ pub(crate) async fn force_stop_and_cleanup(
     handle: Option<VmInstance>,
 ) {
     let id = vm.id();
+    match split_vm_id(id).1 {
+        VmRole::App | VmRole::Db => {}
+        VmRole::Mail => return crate::mail_vm::force_stop(platform, vm, handle).await,
+    }
     take_handle(&mut *platform.lock().await, vm);
     if let Some(mut handle) = handle
         && let Err(e) = handle.stop().await
@@ -374,12 +408,19 @@ mod tests {
         let dir = &h.dir;
         let mut plat = h.plat().await;
         let store = plat.store.clone();
-        store.create_project(&project("tdshop")).unwrap();
+        let owner = Some("t1".into());
+        let ours_is = jkbase_control::store::Project {
+            tenant_id: owner,
+            ..project("tdshop")
+        };
+        store.create_project(&ours_is).unwrap();
         let ours: Vec<_> = VmRole::ALL.iter().map(|r| vm_id("tdshop", *r)).collect();
         let other = "tdshop-db".to_string();
-        let images = dir.path().join("content-images");
-        std::fs::create_dir_all(&images).unwrap();
-        let disks = dir.path().join("data-disks");
+        let image = |id: &str| vm_paths::metadata_image(dir.path(), id);
+        let disk = |id: &str| {
+            let disks = vm_paths::data_disks(dir.path(), split_vm_id(id).1);
+            disks.join(format!("{id}.img"))
+        };
         for (n, id) in ours.iter().chain([&other]).enumerate() {
             let alloc = VmAllocation {
                 project_id: id.clone(),
@@ -390,11 +431,25 @@ mod tests {
                 placement_epoch: 0,
                 held_since: None,
             };
-            store.save_vm_allocation(&alloc).unwrap();
-            std::fs::write(images.join(format!("{id}.ext4")), b"x").unwrap();
-            std::fs::write(disks.join(format!("{id}.img")), b"x").unwrap();
+            // Only root can free a mail VM's slot: `a_mail_vms_slot_goes_with_its_fence_or_stays`.
+            match split_vm_id(id).1 {
+                VmRole::App | VmRole::Db => store.save_vm_allocation(&alloc).unwrap(),
+                VmRole::Mail => {}
+            }
+            for f in [image(id), disk(id)] {
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, b"x").unwrap();
+            }
             plat.vm_states.insert(id.clone(), VmLifecycle::Hibernated);
         }
+        // The mail disk goes only as a deleted plane's.
+        let mail = jkbase_control::store::test_support::mail_sender;
+        mail(&store, "tdshop", "t1", "shop.example", false, 1);
+        store.enable_mailboxes("tdshop", "t1", 640, 1).unwrap();
+        let plane = store.mailbox_plane("tdshop").unwrap().unwrap();
+        store.record_mail_vm(&plane).unwrap();
+        std::fs::write(disk("tdshop.mail").with_extension("mbx"), &plane.mbx_id).unwrap();
+        store.delete_mailbox_plane("tdshop", 2).unwrap();
         drop(plat);
 
         h.teardown("tdshop").await.unwrap();
@@ -403,12 +458,35 @@ mod tests {
         for (id, left) in ours.iter().map(|id| (id, false)).chain([(&other, true)]) {
             let alloc = store.get_vm_allocation(id).unwrap();
             assert_eq!(alloc.is_some(), left, "{id}: allocation");
-            let image = images.join(format!("{id}.ext4"));
-            assert_eq!(image.exists(), left, "{id}: metadata image");
-            let disk = disks.join(format!("{id}.img"));
-            assert_eq!(disk.exists(), left, "{id}: data disk");
+            assert_eq!(image(id).exists(), left, "{id}: metadata image");
+            assert_eq!(disk(id).exists(), left, "{id}: data disk");
             assert_eq!(plat.vm_states.contains_key(id), left, "{id}: state");
         }
+    }
+
+    /// A slot whose fence can't be shown gone stays taken: its next VM would inherit it. Here the
+    /// TAP is no slot's, so it can't be shown, root or not.
+    #[tokio::test]
+    async fn a_mail_vms_slot_goes_with_its_fence_or_stays() {
+        let h = Host::new();
+        let store = h.plat().await.store.clone();
+        let id = "tdslot.mail";
+        let alloc = VmAllocation {
+            project_id: id.into(),
+            ip: "172.16.0.200".into(),
+            tap_device: "jkbtdx".into(),
+            mac: String::new(),
+            host_id: String::new(),
+            placement_epoch: 0,
+            held_since: None,
+        };
+        store.save_vm_allocation(&alloc).unwrap();
+        let vm = lock_vm(&h.planes.platform, id, TEARDOWN_WAIT)
+            .await
+            .unwrap();
+        let errors = free_vm(&vm, &h.planes.platform, Vec::new()).await;
+        assert!(errors.iter().any(|e| e.starts_with("slot: ")), "{errors:?}");
+        assert!(store.get_vm_allocation(id).unwrap().is_some());
     }
 
     /// Absent artifacts count as removed (teardown is retried, so it must be idempotent), but a

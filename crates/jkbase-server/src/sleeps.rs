@@ -21,6 +21,7 @@ use crate::routes::route_hosts;
 use crate::vm_identity;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
+use jkbase_common::vm_paths;
 use jkbase_orch::vm::VmInstance;
 use jkbase_orch::vm::snapshot::{Hung, Room, WriteFailed};
 use jkbase_substrate::SubstrateError;
@@ -323,8 +324,11 @@ pub(crate) async fn take_snapshot(
                 disk.switch(vm, calls).await?;
                 calls.check()?;
             }
-            let Some(room) = room else {
-                warn!(project = %vm.id, "too little free memory to snapshot into; writing to the disk");
+            // A jailed one can't open a file of ours.
+            let Some(room) = room.filter(|_| !vm.is_jailed()) else {
+                if !vm.is_jailed() {
+                    warn!(project = %vm.id, "too little free memory to snapshot into; writing to the disk");
+                }
                 vm.snapshot_into_dir(dir).await?;
                 return Ok(None);
             };
@@ -404,7 +408,7 @@ impl GetUp<'_> {
             return Err(vm);
         }
         if let Some(record) = &self.record
-            && let Err(e) = handoff::write(&plat.data_dir.join("run"), id, record)
+            && let Err(e) = handoff::write(&vm_paths::run(&plat.data_dir, id), id, record)
         {
             warn!(project = %id, error = %e, "no re-adoption record; the VM cold-boots on the next restart");
         }

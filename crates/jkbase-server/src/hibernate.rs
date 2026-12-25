@@ -20,6 +20,7 @@ use crate::teardown::force_stop_and_cleanup;
 use crate::vm_lock::VmGuard;
 use crate::vm_retire::{take_hold, take_running};
 use crate::{handoff, vm_identity};
+use jkbase_common::vm_paths;
 use jkbase_control::store::{ProjectState, SnapshotMeta};
 use jkbase_orch::vm::VmInstance;
 use jkbase_orch::vm::snapshot::{Hung, files_in};
@@ -49,10 +50,13 @@ const MUST_STOP_WITHIN: Duration = Duration::from_secs(60);
 /// Kill `vm` and wait until it is dead, however long that takes: a Firecracker that waits for the disk
 /// dies only when the disk answers, and its data disk must not be another VM's before. Whoever wants
 /// the VM can't have it sooner either way.
+///
+/// A mail VM is tried once: [`crate::mail_vm::force_stop`], next, wants its own proof of the death, cuts
+/// off one without it and keeps its disk.
 async fn stop_for_good(vm: &mut VmInstance) {
     while let Err(e) = vm.stop().await {
         tracing::error!(project = %vm.id, error = format!("{e:#}"), "stopping the VM failed");
-        if !vm.alive() {
+        if !vm.alive() || vm_identity::split_vm_id(&vm.id).1 == vm_identity::VmRole::Mail {
             return;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -165,7 +169,7 @@ async fn fall_asleep(
     // VM re-adoption §6/R4: remove the handoff record FIRST — before the pause below — so even a
     // SIGKILL of this server mid-snapshot can't leave a PAUSED FC that the next start would
     // re-adopt as "running" (the paused-FC-resurrection hole).
-    let run_dir = plat.data_dir.join("run");
+    let run_dir = vm_paths::run(&plat.data_dir, project_id);
     let record = handoff::read_strict(&run_dir, project_id);
     handoff::remove(&run_dir, project_id);
 
@@ -199,6 +203,13 @@ async fn fall_asleep(
             return;
         }
     };
+    // One that must not be snapshotted yet is stopped too, once its agent has written out.
+    if !crate::mail_vm::may_snapshot(project_id, &agent_ip).await {
+        tracing::warn!(project = %project_id, "not ready to be snapshotted, stopping instead of hibernating");
+        sync_agent(&agent_ip, LAST_SYNC).await;
+        end(vm, platform, fc, disk.as_ref()).await;
+        return;
+    }
 
     // Never again a snapshot of this one, so it sleeps without: the next visitor boots it afresh.
     // Stopping a healthy VM is right here because the alternative is to keep an idle one in memory
@@ -314,7 +325,7 @@ async fn fall_asleep(
     // the next wake ⇒ non-viable ⇒ fail open to a clean cold boot. Drop the per-VM hash now: the
     // VM is down.
     let base_rootfs_hash = plat.vm_rootfs_hashes.remove(project_id);
-    let store = plat.store.clone();
+    let (store, data_dir) = (plat.store.clone(), plat.data_dir.clone());
     drop(plat);
 
     // Before the snapshot's record, so that a failure there can't leak the lease (which would fail
@@ -322,7 +333,7 @@ async fn fall_asleep(
     // patches the drive.
     hold.release().await;
 
-    let deployment_version = deployment_version(&store, project_id);
+    let deployment_version = deployment_version(&store, &data_dir, project_id);
 
     let meta = SnapshotMeta {
         project_id: project_id.to_string(),

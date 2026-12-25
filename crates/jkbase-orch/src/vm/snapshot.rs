@@ -10,13 +10,13 @@
 //! does, after [`VmInstance::end_paused`] confirmed the VM's death, or resumes the VM and drops it.
 
 use super::jailed::Jail;
-use super::{FcHandle, VmInstance, kill_and_confirm, proc_alive_at, proc_starttime};
+use super::{FcHandle, VmInstance, proc_alive_at, proc_starttime};
 use crate::firecracker::Refused;
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -228,15 +228,18 @@ impl MemoryReader {
     pub fn flush_drives(&self, stop: &dyn Fn() -> bool) -> Result<()> {
         let mut failed: Option<anyhow::Error> = None;
         let lost = |e: &anyhow::Error| e.is::<WriteFailed>();
+        let sys = Path::new("/sys");
         for fd in std::fs::read_dir(format!("/proc/{}/fd", self.pid))? {
-            let Ok(dev) = std::fs::read_link(fd?.path()) else {
+            // By the device, not by its name: in a jail that is another.
+            let Ok(open) = std::fs::metadata(fd?.path()) else {
                 continue;
             };
-            let name = dev.to_str().and_then(|d| d.strip_prefix("/dev/"));
-            let Some(name) = name.filter(|n| n.starts_with("loop") || n.starts_with("dm-")) else {
+            let name = drive_name(sys, open.file_type().is_block_device(), open.rdev());
+            let Some(name) = name else {
                 continue;
             };
-            if let Err(e) = self.flush_drive(&dev, name, stop) {
+            let dev = Path::new("/dev").join(&name);
+            if let Err(e) = self.flush_drive(&dev, &name, stop) {
                 if stop() || !proc_alive_at(self.pid, self.starttime) {
                     return Err(failed.filter(lost).unwrap_or(e));
                 }
@@ -268,6 +271,26 @@ impl MemoryReader {
         File::open(file)?.sync_all().map_err(WriteFailed)?;
         Ok(())
     }
+}
+
+/// The block device a file is, if it is a loop or a device-mapper one. `sys` is `/sys`.
+fn drive_name(sys: &Path, block_device: bool, rdev: u64) -> Option<String> {
+    if let Some(n) = loop_number(block_device, rdev) {
+        return Some(format!("loop{n}"));
+    }
+    // Their major number is given out anew at each start of the host.
+    let of = format!("dev/block/{}:{}", libc::major(rdev), libc::minor(rdev));
+    let at = std::fs::read_link(sys.join(of))
+        .ok()
+        .filter(|_| block_device)?;
+    let name = at.file_name()?.to_str()?;
+    name.starts_with("dm-").then(|| name.to_string())
+}
+
+/// Which loop device a file is, if it is one.
+fn loop_number(block_device: bool, rdev: u64) -> Option<u32> {
+    const LOOP_MAJOR: u32 = 7;
+    (block_device && libc::major(rdev) == LOOP_MAJOR).then(|| libc::minor(rdev))
 }
 
 /// The file of the block device `name`: a loop, or a copy's live device, which has one loop under it.
@@ -320,6 +343,12 @@ impl VmInstance {
             } => (*fc_pid, *fc_starttime),
         };
         Some(MemoryReader { pid, starttime })
+    }
+
+    /// Whether it runs in a jail, where it opens no file of ours: see
+    /// [`snapshot_into_ram`](Self::snapshot_into_ram).
+    pub fn is_jailed(&self) -> bool {
+        self.jail.is_some()
     }
 
     /// Whether the VM can no longer be snapshotted, only run on or be stopped.
@@ -426,23 +455,7 @@ impl VmInstance {
     /// not be used before.
     pub async fn end_paused(&mut self) -> Result<()> {
         info!(self.id, "snapshot created, killing process");
-        match &mut self.handle {
-            FcHandle::Owned(process) => {
-                process.kill().await?;
-                process.wait().await?;
-            }
-            FcHandle::Adopted {
-                fc_pid,
-                fc_starttime,
-            } if self.jail.is_none() => kill_and_confirm(*fc_pid, *fc_starttime).await?,
-            FcHandle::Adopted { .. } => {} // the jail's `reap` below kills and confirms
-        }
-        if let Some(jail) = &self.jail {
-            jail.reap().await?;
-        } else if self.socket_path.exists() {
-            let _ = tokio::fs::remove_file(&self.socket_path).await;
-        }
-        Ok(())
+        self.kill().await
     }
 
     /// Snapshot the VM into `snapshot_dir` and end it, in one go. Returns the snapshot's files.

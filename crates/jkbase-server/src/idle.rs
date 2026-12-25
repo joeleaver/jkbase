@@ -75,6 +75,7 @@ pub(crate) async fn idle_detection_loop(
                     && !plat.deploying.contains(split_vm_id(&project_id).0)
             }
             // Nor while something live but silent holds it.
+            && !crate::mail_vm::never_idle(&project_id)
             && !held(&project_id);
 
             if should_hibernate {

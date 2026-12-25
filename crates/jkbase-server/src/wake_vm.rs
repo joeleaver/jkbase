@@ -13,6 +13,8 @@ use crate::routes::{drop_routes, register_routes, route_of};
 use crate::snapshot_single_use::{deployment_version, snapshots_root, take_restore_plan};
 use crate::tap::{setup_tap, teardown_tap};
 use crate::teardown::force_stop_and_cleanup;
+use crate::vm_identity::VmRole;
+use crate::vm_launch::Launcher;
 use crate::vm_lock::VmGuard;
 use crate::vm_ops::deploy_locked;
 use crate::vm_retire::{clear_leftover, take_handle};
@@ -20,10 +22,11 @@ use crate::vm_runtime::{reap_firecracker, started, write_handoff_record};
 use crate::wake_commit::{abort_wake, persist_active, still_this_incarnation};
 use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
+use jkbase_common::vm_paths;
 use jkbase_control::api::DeployCommit;
 use jkbase_control::store::VmAllocation;
 use jkbase_orch::vm::{VmConfig, VmInstance};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tracing::info;
 
 /// Boot the VM `vm` is the lock of, which its caller saw asleep. The lock is held to the end, by when the
@@ -165,16 +168,13 @@ async fn restore_or_boot(
 
     // The metadata image already exists from deploy (with `_layers.json` baked in);
     // wake reuses it as-is — no rebuild.
-    let metadata_image_path = plat
-        .data_dir
-        .join("content-images")
-        .join(format!("{project_id}.ext4"));
+    let metadata_image_path = vm_paths::metadata_image(&plat.data_dir, project_id);
 
     // Per-role/-tier identity: a dedicated DB VM (`{id}.db`) reuses its BASE project's deployment
     // for every store/content read (it has no `hosting/<id>.db/`), so the snapshot version gate
     // (and thus fast-restore) works. A co-located app VM is unchanged (base == project_id).
     let dedicated = project_is_dedicated(&plat.data_dir, base_pid);
-    let current_version = deployment_version(&plat.store, project_id);
+    let current_version = deployment_version(&plat.store, &plat.data_dir, project_id);
     let current_rootfs_hash = plat.base_rootfs_hash.clone();
     let cas_dir = plat.data_dir.join("base-rootfs");
     let snapshot_root = snapshots_root(&plat.data_dir, project_id);
@@ -184,8 +184,8 @@ async fn restore_or_boot(
     // must NOT fence a disk on account of the DB (it runs in the sibling VM) — only for its own
     // volumes or a disk it already owns (e.g. a colocated→dedicated migration keeps `{id}.img`).
     let has_disk = match vm_role {
-        vm_identity::VmRole::Db => true,
-        vm_identity::VmRole::App => {
+        VmRole::Db | VmRole::Mail => true,
+        VmRole::App => {
             check_project_has_volumes(&plat.data_dir, base_pid)
                 || (!dedicated && check_project_has_database(&plat.data_dir, base_pid))
                 || plat.data_disk.exists(project_id).await.unwrap_or(false)
@@ -224,9 +224,28 @@ async fn restore_or_boot(
         vsock_cid: None,
         runtime_cgroup_parent: Some(PathBuf::from(RUNTIME_CGROUP_PARENT)),
     };
-    let runtime_dir = plat.data_dir.join("run");
+    let runtime_dir = vm_paths::run(&plat.data_dir, project_id);
+    let launcher = Launcher::of(&plat);
+    let mail_disk_mib = match vm_role {
+        VmRole::App | VmRole::Db => None,
+        VmRole::Mail => {
+            anyhow::ensure!(
+                current_version.is_some(),
+                "{project_id} has no image to boot"
+            );
+            Some(crate::mail_vm::disk_mib(
+                &plat.store,
+                &plat.data_dir,
+                base_pid,
+            )?)
+        }
+    };
     drop(plat);
 
+    match vm_role {
+        VmRole::App | VmRole::Db => {}
+        VmRole::Mail => crate::mail_vm::clear_earlier(platform, &launcher, vm).await?,
+    }
     setup_tap(&alloc.tap_device, vm_role).await?;
 
     // Fence the data disk read-write-once BEFORE restore/boot, so the restored guest
@@ -238,11 +257,19 @@ async fn restore_or_boot(
         // Sized from the BASE project's `_database.json` ([database].size) — the DB VM has no
         // `hosting/<id>.db/` — within the project-wide budget; fenced under the RENDERED id.
         let holds_db = match vm_role {
-            vm_identity::VmRole::App => !dedicated,
-            vm_identity::VmRole::Db => true,
+            VmRole::App => !dedicated,
+            VmRole::Db => true,
+            VmRole::Mail => false,
         };
-        let disk_mib = data_disk_mib(&data_dir, project_id, holds_db, &disk_budget).await;
-        let g = fence_data_disk(&dd, &ls, &hid, project_id, disk_mib).await?;
+        let disk_mib = match mail_disk_mib {
+            Some(mib) => mib,
+            None => data_disk_mib(&data_dir, project_id, holds_db, &disk_budget).await,
+        };
+        let mut g = fence_data_disk(&dd, &ls, &hid, project_id, disk_mib).await?;
+        match vm_role {
+            VmRole::App | VmRole::Db => {}
+            VmRole::Mail => g.reap_first(launcher.clone()),
+        }
         config.data_disk_path = Some(g.device());
         Some(g)
     } else {
@@ -296,13 +323,12 @@ async fn restore_or_boot(
         async fn cold_boot(
             project_id: &str,
             config: &VmConfig,
-            runtime_dir: &Path,
+            launcher: &Launcher,
             agent_ip: &str,
             current_hash: &str,
             outcome: &'static str,
         ) -> Result<(VmInstance, String, &'static str)> {
-            let start = VmInstance::start(project_id, config, runtime_dir);
-            let mut vm = started(project_id, start).await?;
+            let mut vm = started(launcher, project_id, launcher.start(project_id, config)).await?;
             // Synchronous-to-death on agent-wait failure, mirroring the restore arm's
             // `restored.stop().await`: a bare `?` here would drop `vm` (SIGKILL via Drop, NOT
             // awaited), so the caller's `disk_guard.release()` could `losetup -d` the data disk
@@ -320,14 +346,8 @@ async fn restore_or_boot(
             let snap_path = PathBuf::from(&consumed.meta().snapshot_path);
             let mem_path = PathBuf::from(&consumed.meta().mem_file_path);
             info!(project = %project_id, "restoring from snapshot");
-            let restore = VmInstance::restore_from_snapshot(
-                project_id,
-                &config,
-                &runtime_dir,
-                &snap_path,
-                &mem_path,
-            );
-            let restored = started(project_id, restore).await;
+            let restore = launcher.restore(project_id, &config, &snap_path, &mem_path);
+            let restored = started(&launcher, project_id, restore).await;
             // Loaded (Firecracker maps the mem file; unlinking it under the mapping is safe) or
             // failed: either way the consumed files are inert now.
             consumed.remove_files().await;
@@ -349,7 +369,7 @@ async fn restore_or_boot(
                         cold_boot(
                             project_id,
                             &config,
-                            &runtime_dir,
+                            &launcher,
                             &alloc.ip,
                             &current_rootfs_hash,
                             "restore_ok_agent_fail_coldboot",
@@ -363,7 +383,7 @@ async fn restore_or_boot(
                     // reopens the fenced disk, or the wake fails. Clean up its socket by EXACT path — never a
                     // `pkill -f firecracker.*{id}` substring (which could reap a project whose id
                     // contains this one).
-                    let dead = reap_firecracker(project_id).await;
+                    let dead = launcher.reap(project_id).await;
                     dead.map_err(|e| anyhow::anyhow!("before a cold boot: {e}"))?;
                     let failed_sock = runtime_dir.join(project_id).join("firecracker.sock");
                     if failed_sock.exists() {
@@ -372,7 +392,7 @@ async fn restore_or_boot(
                     cold_boot(
                         project_id,
                         &config,
-                        &runtime_dir,
+                        &launcher,
                         &alloc.ip,
                         &current_rootfs_hash,
                         "restore_failed_coldboot",
@@ -388,7 +408,7 @@ async fn restore_or_boot(
             cold_boot(
                 project_id,
                 &config,
-                &runtime_dir,
+                &launcher,
                 &alloc.ip,
                 &current_rootfs_hash,
                 plan.outcome,
@@ -408,13 +428,26 @@ async fn restore_or_boot(
     let (fc, ran_hash, outcome) = match boot {
         Ok(t) => t,
         Err(e) => {
-            // A `stop` that failed left it alive. Its disk is let go of all the same: attaching
-            // refuses one that is still in use.
-            if let Err(alive) = reap_firecracker(project_id).await {
+            // A `stop` that failed left it alive.
+            let dead = match vm_role {
+                VmRole::App | VmRole::Db => reap_firecracker(project_id).await,
+                VmRole::Mail => crate::mail_vm::prove_dead(platform, &launcher, project_id).await,
+            };
+            if let Err(alive) = &dead {
                 tracing::error!(project = %project_id, error = %alive, "wake failed, and its VM won't die");
             }
             if let Some(g) = disk_guard {
-                g.release().await;
+                let let_go = match vm_role {
+                    // All the same: attaching refuses one that is still in use.
+                    VmRole::App | VmRole::Db => true,
+                    VmRole::Mail => dead.is_ok(),
+                };
+                if let_go {
+                    g.release().await;
+                } else {
+                    let mut p = platform.lock().await;
+                    p.disk_tokens.insert(project_id.to_string(), g.hold());
+                }
             }
             return Err(e);
         }

@@ -7,7 +7,8 @@ use crate::boot_reconcile::project_can_wake;
 use crate::log_shipper::LogShipper;
 use crate::platform::PlatformState;
 use crate::project_facts::db_reach_target_vm;
-use crate::{rootfs_cas, vm_identity, vm_ops};
+use crate::vm_identity::VmRole;
+use crate::{mail_vm, rootfs_cas, vm_identity, vm_ops};
 use jkbase_control::store::{ProjectState, SnapshotMeta};
 use jkbase_proxy::{DomainMap, WakeError};
 use std::path::Path;
@@ -67,7 +68,11 @@ pub(crate) fn may_wake(plat: &PlatformState, id: &str) -> std::result::Result<()
             "project {id} recently failed to wake; retry shortly"
         )));
     }
-    Ok(())
+    match role {
+        VmRole::App | VmRole::Db => Ok(()),
+        VmRole::Mail => mail_vm::may_run(&plat.store, &plat.data_dir, base)
+            .map_err(|e| WakeError::Unavailable(format!("{e:#}"))),
+    }
 }
 
 /// The address of VM `project_id`, woken if it sleeps ([`crate::vm_ops::wake`]).

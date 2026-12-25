@@ -1,0 +1,157 @@
+//! Bringing a plane's mail VM up from cold: its first boot, a retry, one for a larger disk or for
+//! other facts. What differs from any wake is prepared here, the VM being down (whose the places
+//! are, slot, image, room); then the ordinary wake starts it, in its jail and behind its fence. The VM's
+//! lock is held from the stop to the wake's end: a deletion in between would remove what is prepared.
+
+use super::{
+    HEALTH_NAME, keeper::Keeper, may_run, may_snapshot, places, room::Reserved, stop, watch,
+};
+use crate::layer_plan;
+use crate::platform::PlatformState;
+use crate::vm_identity::{VmRole, vm_id};
+use crate::vm_lock::VmGuard;
+use crate::vm_ops::wake_locked;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use jkbase_common::mailbox::MailboxFacts;
+use jkbase_common::vm_paths;
+use jkbase_control::store::{MailboxPlane, Store};
+use std::time::Duration;
+use tokio::sync::Mutex;
+use tokio::time::Instant;
+
+/// From the agent's first answer to the mail server's. The first boot sets the server up.
+const SERVER_WAIT: Duration = Duration::from_secs(300);
+const SERVER_POLL: Duration = Duration::from_secs(1);
+
+/// What the platform tells every mail VM.
+#[derive(Clone)]
+pub(crate) struct Platform {
+    pub(crate) domain: String,
+    pub(crate) source_url: Option<String>,
+}
+
+impl Platform {
+    pub(super) fn facts(&self, store: &Store, plane: &MailboxPlane) -> Result<MailboxFacts> {
+        let source_url = self
+            .source_url
+            .clone()
+            .context("the server has no --mail-source-url")?;
+        let secret = store.mail_management_secret(&plane.project_id, &plane.mbx_id)?;
+        Ok(MailboxFacts {
+            // The name its clients connect to.
+            hostname: format!("{}.mail.{}", plane.mbx_id, self.domain),
+            source_url,
+            admin_secret: secret.expose().to_string(),
+            restored_at: None, // a restore's to say
+        })
+    }
+}
+
+/// `Ok` once the mail server answers. After an `Err` nothing runs, or the disk is still held.
+pub(super) async fn boot(k: &Keeper, plane: &MailboxPlane) -> Result<()> {
+    let project = &plane.project_id;
+    k.sessions.cut_vm(&vm_id(project, VmRole::Mail));
+    let vm = stop::lock(&k.platform, project).await?;
+    stop::stop_locked(&k.platform, &vm).await?;
+    let up = start(k, plane, vm).await;
+    let Err(why) = up else { return Ok(()) };
+    match stop::stop(&k.platform, project).await {
+        Ok(()) => Err(why),
+        Err(e) => Err(why.context(format!("{e:#}; before that"))),
+    }
+}
+
+/// The lock goes with the wake: a deletion needn't wait for the server's answer.
+async fn start(k: &Keeper, plane: &MailboxPlane, vm: VmGuard) -> Result<()> {
+    // Before the plane is looked at again: the project's incarnation that has it.
+    let generation = {
+        let plat = k.platform.lock().await;
+        plat.store.project_generation(&plane.project_id)?
+    };
+    let _room = prepare(k, plane, vm.id()).await?;
+    let ip = wake_locked(k.planes(), vm, generation)
+        .await
+        .map_err(|e| anyhow!("the VM didn't start: {e:?}"))?;
+    server_answers(&k.platform, &plane.project_id, &ip).await
+}
+
+/// Wait for the mail server of a VM that was just started. This holds one of the few places for a
+/// boot, so it ends with the VM.
+async fn server_answers(platform: &Mutex<PlatformState>, project: &str, ip: &str) -> Result<()> {
+    let id = vm_id(project, VmRole::Mail);
+    let asked = Instant::now();
+    while !may_snapshot(&id, ip).await {
+        if asked.elapsed() > SERVER_WAIT {
+            bail!(
+                "{HEALTH_NAME} didn't answer within {} s",
+                SERVER_WAIT.as_secs()
+            );
+        }
+        {
+            let plat = platform.lock().await;
+            ensure!(
+                watch::is_up(&plat, &id),
+                "the VM went down before {HEALTH_NAME} answered"
+            );
+            // Its plane was ended meanwhile.
+            may_run(&plat.store, &plat.data_dir, project)?;
+        }
+        tokio::time::sleep(SERVER_POLL).await;
+    }
+    Ok(())
+}
+
+/// The VM is down. In this order: on record, the marker, then what the marker is about. Returns the
+/// room for a new disk, to be held until that is there.
+async fn prepare(k: &Keeper, plane: &MailboxPlane, id: &str) -> Result<Option<Reserved>> {
+    let (store, data_dir) = {
+        let plat = k.platform.lock().await;
+        (plat.store.clone(), plat.data_dir.clone())
+    };
+    let facts = k.about.facts(&store, plane)?;
+    let recorded = store.record_mail_vm(plane)?;
+    places::claim(&data_dir, &recorded.plane, recorded.first)?;
+    places::check(&data_dir, &recorded.plane)?;
+    // One that is there boots at the size it has if need be ([`super::disk_mib`]).
+    let room = match places::disk_mib(&data_dir, &plane.project_id)? {
+        Some(_) => None,
+        None => {
+            let mib = store.mail_disk_mib(&plane.project_id)?;
+            Some(k.room.reserve(&data_dir, &plane.project_id, mib)?)
+        }
+    };
+    let image = vm_paths::metadata_image(&data_dir, id);
+    let layers = data_dir.join("baselayers");
+    tokio::task::spawn_blocking(move || layer_plan::write_mail_image(&layers, &facts, &image))
+        .await??;
+    k.platform.lock().await.allocate_vm(id)?;
+    Ok(room)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::VmLifecycle;
+
+    /// Put to sleep by the bandwidth cap, or stopped: five minutes for its server help nobody.
+    #[tokio::test]
+    async fn the_wait_for_the_server_ends_with_the_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("s.redb")).unwrap();
+        let platform = Mutex::new(PlatformState::for_test(dir.path(), store));
+        for (state, up) in [
+            (VmLifecycle::Running, true),
+            (VmLifecycle::Hibernating, false),
+            (VmLifecycle::Hibernated, false),
+        ] {
+            let mut plat = platform.lock().await;
+            plat.vm_states.insert("shop.mail".into(), state);
+            drop(plat);
+            // Nobody listens there.
+            let e = server_answers(&platform, "shop", "127.0.0.9").await;
+            let e = e.unwrap_err().to_string();
+            // One that is up may not run either, in a build without mailboxes.
+            assert_eq!(e.contains("went down"), !up, "{state:?}: {e}");
+        }
+    }
+}

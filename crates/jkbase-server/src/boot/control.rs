@@ -30,10 +30,8 @@ pub(crate) fn app_state(
         cert_manager,
     } = tls;
     let mut state = AppState::new(store.clone(), log_store.clone(), deploy_dir);
-    {
-        use jkbase_common::needs::{MAILBOXES, SERVER_CAPABILITIES};
-        state.mailboxes = SERVER_CAPABILITIES.contains(&MAILBOXES);
-    }
+    state.mailboxes = crate::mail_vm::available();
+    state.mail_vm_budget_mib = args.mail_vm_budget_mib;
     state.needs_file = Some(args.data_dir.join(jkbase_control::store::NEEDS_FILE));
     state.routing_table = Some(routing_table.clone());
     state.domain_map = Some(domain_map.clone());

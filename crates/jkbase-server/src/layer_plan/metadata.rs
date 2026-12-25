@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 /// sidecar could desync (image present, paths missing → silent device mismatch).
 /// The agent never reads it (it's a host concern); a static-serve guard keeps it,
 /// and the other `_`-prefixed control files, off the public surface.
-const LAYER_PATHS_FILE: &str = "_layerpaths.json";
+pub(super) const LAYER_PATHS_FILE: &str = "_layerpaths.json";
 
 /// Read the `layer_paths` embedded in a metadata image via debugfs (no mount —
 /// P0-3), or an empty vec when absent (legacy flat image / static-only project).
@@ -74,10 +74,10 @@ pub(crate) fn try_read_layer_paths(metadata_image: &Path) -> Result<Vec<PathBuf>
 const LAYER_PATHS_MAX: u64 = 16 << 20;
 
 /// Monotonic suffix so concurrent / orphaned builds use distinct temp paths.
-static BUILD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static BUILD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Best-effort cleanup of temp build artifacts on every return path.
-struct TempCleanup(Vec<PathBuf>);
+pub(super) struct TempCleanup(pub(super) Vec<PathBuf>);
 impl Drop for TempCleanup {
     fn drop(&mut self) {
         for p in &self.0 {
@@ -233,7 +233,7 @@ pub fn build_metadata_image_with(
 
 /// Write `bytes` as a NEW file at `path`, replacing whatever is staged there without following
 /// it (`O_CREAT|O_EXCL` never follows a symlink, so a racing re-plant fails instead).
-fn write_fresh(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_fresh(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_dir() => std::fs::remove_dir_all(path)?,

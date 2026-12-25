@@ -5,13 +5,14 @@ use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk};
 use crate::deploy::LAST_SYNC;
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::tap::setup_tap;
+use crate::vm_launch::Launcher;
 use crate::vm_lock::lock_vm;
 use crate::vm_ops::DEPLOY_WAIT;
 use crate::vm_retire::{clear_leftover, release_hold, take_handle};
 use crate::vm_runtime::{started, write_handoff_record};
 use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
-use jkbase_orch::vm::{VmConfig, VmInstance};
+use jkbase_orch::vm::VmConfig;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -69,6 +70,7 @@ pub(crate) async fn boot_db_vm(
         kernel_path,
         rootfs_path,
         platform_egress,
+        launcher,
         alloc,
     ) = {
         let plat = platform.lock().await;
@@ -88,6 +90,7 @@ pub(crate) async fn boot_db_vm(
             plat.kernel_path.clone(),
             plat.base_rootfs_path.clone(),
             plat.platform_egress.clone(),
+            Launcher::of(&plat),
             alloc,
         )
     };
@@ -155,7 +158,7 @@ pub(crate) async fn boot_db_vm(
     };
     // On start failure, release the fenced disk AWAITED (not via the Drop backstop) so an immediate
     // redeploy/re-wake can't race a fire-and-forget cleanup into a transient LeaseHeld/RwoUnsafe.
-    let mut vm = match started(&db_id, VmInstance::start(&db_id, &config, &runtime_dir)).await {
+    let mut vm = match started(&launcher, &db_id, launcher.start(&db_id, &config)).await {
         Ok(vm) => vm,
         Err(e) => {
             disk_guard.release().await;
