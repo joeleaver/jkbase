@@ -147,8 +147,8 @@ fn read_limit(cfg: &ConfigFile) -> Result<ReadLimit> {
 /// Where the keeper leaves its reports unless its config says otherwise.
 const KEEPER_REPORT_DIR: &str = "/var/lib/jkbase-keeper/reports";
 
-/// Names of the files the job leaves in `work_dir` (snapshots, and the temp files
-/// `jkbase-backup` seals into): the only ones it may hold at start-up, which removes them.
+/// Names of what the job leaves in `work_dir` (snapshots, and the temp files and directories
+/// `jkbase-backup` seals and checks in): the only ones it may hold at start-up, which removes them.
 pub(crate) const SNAPSHOT_PREFIX: &str = "control-store-";
 /// Index copies staged for sending; the engine builds each in `.<name>.tmp-…` beside it.
 pub(crate) const INDEX_PREFIX: &str = "index-";
