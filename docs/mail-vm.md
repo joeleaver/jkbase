@@ -80,9 +80,20 @@ An existing VM keeps its layer. A new one in the store is for new VMs only.
 
 The mailboxes in the control store are the truth. A loop of its own (`mail_vm/reconcile.rs`, with the calls in
 `jkbase-mail-admin`) brings the accounts of each VM that is `on` and runs into line: within seconds of a change or a start,
-and every 5 minutes for whatever changed inside. Until then the API says `pending`. It wakes no VM; one that sleeps is
-looked at when it runs again. If a run doesn't get everything done, the next is after 30 s, then twice as long each time, up
+and every 5 minutes for whatever changed inside. Until then the API says `pending`. It wakes a VM only for a
+way in that was taken away (below); any other that sleeps is looked at when it runs again. If a run doesn't get everything done, the next is after 30 s, then twice as long each time, up
 to 10 minutes, and at once after another change.
+
+**Who loses a way in** (an app password revoked, a mailbox suspended or deleted) is out at once, whatever the VM does: the change
+shuts the project's client ports in the same write, and they say "try again later" to everybody until the VM is known to have it.
+The order is always the store, the VM, the sessions cut, the ports open. Usually that is a few seconds. It is as long as the VM
+can't be told, so a project whose mail programs all fail while its plane is `on` has a VM that hangs or doesn't start: see the
+log. A VM that sleeps is woken for it, at first at once, then after 30 s, and twice as long each time, up to 10 minutes. After a
+start from cold the same holds for everything that was ever taken away, since the VM's disk may have lost the last of it.
+
+**An app password** is made by the VM, listed in the store, and only then shown, once. The host has its tag, name and state, never
+the password or a hash of it. If anything fails in between, whoever asked gets nothing, and the VM's is destroyed at once or by the
+next run: a VM keeps none that the store doesn't list. The store says `lost` of one that the VM no longer has: make a new one.
 
 **An account is destroyed only while it carries, itself, the very deletion of its own mailbox that the host says is over.** Each
 deletion has a number (its time, always higher than the last). The VM's account keeps the highest it heard of in its description
@@ -90,7 +101,7 @@ deletion has a number (its time, always higher than the last). The VM's account 
 copy can't delete again what came back since. The host asks the account right before it destroys it. The rule and its reasons:
 `jkbase-mail-admin/src/mark.rs`. What it can't cover: an undelete that the lost store had and the VM never heard of.
 
-The log names a trouble once, not at each run, after `mail accounts:`
+The log names a trouble of a run once, not at each run, after `mail accounts:`
 
 | It says | Then |
 |---|---|
@@ -99,6 +110,8 @@ The log names a trouble once, not at each run, after `mail accounts:`
 | `deleted, but its account knows better` | The account knows that this deletion was undone, or of a later one: the store is older than the VM, as after a restore of the control store. Or its description was changed. Its sign-in is taken away, and its mail stays even when its time is up. Undelete the mailbox before that, and delete it again if it should go. After that it can't be undeleted, and its address stays taken: there is no command for it yet |
 | `its account doesn't carry this deletion` | Its time is up, but the VM didn't take the mark, so nothing was destroyed. It is tried again |
 | `isn't as it should be` | The VM refuses this one mailbox; the others work |
+| `no app password made` | The VM didn't wake within 60 s or didn't answer, or a run held its accounts for over 20 s. Nothing was made that works |
+| `mail VM not woken; its client ports stay shut` | Someone lost a way in and the VM can't be told. The reason is beside it |
 | `mail server call …` | No answer, or none that makes sense: the VM is slow, hangs or is on its way down. Whether it starts again is decided above, not here |
 
 ## When one fails
