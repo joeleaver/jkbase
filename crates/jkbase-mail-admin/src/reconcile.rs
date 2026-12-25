@@ -11,6 +11,7 @@
 //! doesn't know, only signing in is taken away.
 
 use crate::client::{Client, Dial, Error};
+use crate::in_use::Waiting;
 use crate::mark::{Mark, describe, read};
 use crate::ops::{Account, Domain, Fields, Op, Permissions};
 use jkbase_common::mailbox::{HOST_ACCOUNT, INTERNAL_DOMAIN, PROBE_ACCOUNT};
@@ -491,29 +492,14 @@ impl<D: Dial> Run<'_, D> {
     }
 
     async fn measure(&mut self) -> Result<(), Error> {
-        let mut queued: HashMap<String, u64> = HashMap::new();
-        for letter in self.client.queued().await? {
-            for address in letter.recipients.keys() {
-                let address = address.to_ascii_lowercase();
-                let plain = match address.rsplit_once('@') {
-                    Some((local, domain)) => {
-                        let local = local.split('+').next().unwrap_or(local);
-                        format!("{local}@{domain}")
-                    }
-                    None => continue,
-                };
-                let sum = queued.entry(plain).or_default();
-                *sum = sum.saturating_add(letter.size);
-            }
-        }
+        let waiting = Waiting::new(self.client.queued().await?);
         for (i, a) in &self.owner {
             let w = &self.wanted[*i];
             let addresses = std::iter::once(&w.address).chain(&w.aliases);
-            let waiting = addresses.filter_map(|a| queued.get(a));
             self.report.usage.push(Usage {
                 id: w.id.clone(),
                 used_bytes: self.accounts[*a].used_disk_quota,
-                queued_bytes: waiting.fold(0, |sum, n| sum.saturating_add(*n)),
+                queued_bytes: waiting.bytes(addresses),
             });
         }
         Ok(())

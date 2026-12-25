@@ -2,6 +2,7 @@
 
 use crate::client::Client;
 use crate::fake::{Cut, SECRET, Vm};
+use crate::in_use::{InUse, in_use};
 use crate::reconcile::{Access, Report, Usage, Wanted, reconcile, vm_quota};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
@@ -355,4 +356,52 @@ async fn use_is_counted_by_whose_the_address_is() {
         })
         .collect();
     assert_eq!(usage, should);
+}
+
+/// Before a letter: how much the mailbox holds, only if its address leads to its own open account.
+#[tokio::test]
+async fn one_mailbox_is_asked_for_by_its_own_account() {
+    let vm = vm();
+    settle(vm, &before(), &[]).await;
+    edit(vm, 1, json!({"usedDiskQuota": 700}));
+    vm.state.lock().unwrap().queued = vec![
+        json!({"id": "a", "size": 10, "recipients": {"alice+x@a.example": {}}}),
+        json!({"id": "b", "size": 200, "recipients": {"al@b.example": {}, "bob@a.example": {}}}),
+    ];
+    let id = |n| account(vm, n).unwrap()["id"].as_str().unwrap().to_string();
+    let ask = async |n: u32, account: &str, address: &str, aliases: &[&str]| {
+        let aliases: Vec<String> = aliases.iter().map(|a| a.to_string()).collect();
+        let client = Client::new(vm, SECRET);
+        in_use(&client, &mailbox_id(n), account, address, &aliases).await
+    };
+    let bytes = |used, queued| InUse::Bytes { used, queued };
+    let (alice, bob) = (id(1), id(2));
+    let al = ["al@a.example", "al@b.example"];
+    let said = ask(1, &alice, "alice@a.example", &al).await.unwrap();
+    assert_eq!(said, bytes(700, 210));
+    // Nobody signs in to a suspended one, and it takes mail.
+    let said = ask(2, &bob, "bob@a.example", &[]).await.unwrap();
+    assert_eq!(said, bytes(0, 200));
+
+    // Another's account, none, or its own at another address: the letter would go elsewhere.
+    for (account, address) in [
+        (&*bob, "alice@a.example"),
+        ("i9999", "alice@a.example"),
+        (&*alice, "al@a.example"),
+        (&*alice, "alice@b.example"),
+    ] {
+        let said = ask(1, account, address, &[]).await.unwrap();
+        assert_eq!(said, InUse::Missing, "{account} {address}");
+    }
+
+    let mut table = before();
+    table[0].access = Access::Deleted;
+    table[0].deletion = DELETION;
+    settle(vm, &table, &[]).await;
+    let said = ask(1, &alice, "alice@a.example", &al).await.unwrap();
+    assert_eq!(said, InUse::Closed);
+    // An answer that is lost isn't taken for one.
+    let next = vm.calls.load(Ordering::Relaxed) + 2;
+    *vm.cut.lock().unwrap() = Some((next, Cut::Unheard));
+    assert!(ask(2, &bob, "bob@a.example", &[]).await.is_err());
 }
