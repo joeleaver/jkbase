@@ -286,7 +286,9 @@ impl Vm {
         plat.sleeps.room_in_test = Some(true);
         let logs = dir.path().join("logs");
         let routing: jkbase_proxy::RoutingTable = Default::default();
-        routing.write().await.insert(id.into(), ip.clone());
+        for key in [id.to_string(), jkbase_common::routing::vm_key(id)] {
+            routing.write().await.insert(key, ip.clone());
+        }
         Vm {
             id,
             platform: Arc::new(Mutex::new(plat)),

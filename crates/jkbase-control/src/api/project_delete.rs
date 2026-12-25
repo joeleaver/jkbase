@@ -249,6 +249,10 @@ async fn run_cleanup(state: &AppState, id: &str) -> std::result::Result<(), Stri
         }
         Err(e) => f.note::<(), _>("domains", Err(e)),
     }
+    // And whatever else still leads to its VM, whose address is about to be freed.
+    if let Some(rt) = &state.routing_table {
+        jkbase_common::routing::drop_vm_routes(&mut *rt.write().await, id);
+    }
     // Stop the VM(s), free IP/TAP + L4 ports, destroy the data disk(s), drop snapshots, and
     // remove the on-disk artifacts (content image, hosting tree, build dirs, caches).
     if let Some(cb) = &state.teardown_callback {

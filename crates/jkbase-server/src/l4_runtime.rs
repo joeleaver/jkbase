@@ -15,6 +15,7 @@
 
 use crate::l4_ports::read_l4_port_decls;
 use crate::vm_identity;
+use jkbase_common::routing::vm_key;
 use jkbase_control::store::{PortAllocation, Store};
 use jkbase_proxy::l4_ingress::{L4Ingress, L4PortSpec, ResolveVmIp};
 use jkbase_proxy::l4_plane::L4Plane;
@@ -316,7 +317,7 @@ pub async fn serve(
         let routing = routing.clone();
         Arc::new(move |project_id: String| {
             let routing = routing.clone();
-            Box::pin(async move { routing.read().await.get(&project_id).cloned() })
+            Box::pin(async move { routing.read().await.get(&vm_key(&project_id)).cloned() })
         })
     };
 

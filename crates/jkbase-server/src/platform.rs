@@ -9,6 +9,7 @@ use crate::sleeps::Sleeps;
 use crate::tap::slot_identity;
 use anyhow::{Context, Result};
 use jkbase_common::config::{L4Proto, PlatformEgress};
+use jkbase_common::routing::drop_vm_routes;
 use jkbase_common::served_deployment::ServedDeployments;
 use jkbase_control::store::{PortAllocation, Project, ProjectState, Store, VmAllocation};
 use jkbase_orch::vm::VmInstance;
@@ -113,17 +114,7 @@ pub(crate) async fn settle_failed_deploy(
     {
         return;
     }
-    {
-        let mut table = routing.write().await;
-        table.remove(id);
-        for d in plat
-            .store
-            .list_active_domains_for_project(id)
-            .unwrap_or_default()
-        {
-            table.remove(&d.host);
-        }
-    }
+    drop_vm_routes(&mut *routing.write().await, id);
     plat.vm_states
         .insert(id.to_string(), VmLifecycle::Hibernated);
     tracing::warn!(project = %id, "no VM after a failed deploy; the next request boots it");
@@ -148,6 +139,11 @@ impl Deploying {
 
     pub(crate) fn contains(&self, project: &str) -> bool {
         self.map().contains_key(project)
+    }
+
+    /// Whether a second deploy of `project` is at work besides the caller's own.
+    pub(crate) fn others(&self, project: &str) -> bool {
+        self.map().get(project).is_some_and(|n| *n > 1)
     }
 
     fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, u32>> {
@@ -309,6 +305,11 @@ impl PlatformState {
     /// ([`Store::allocate_vm`]), so no concurrent deploy can take the same address. Returns it and
     /// whether it was created now.
     pub(crate) fn allocate_vm(&self, vm_id: &str) -> Result<(VmAllocation, bool)> {
+        #[cfg(test)]
+        if let Some(slot) = crate::vm_test_host::take_slot(vm_id) {
+            self.store.save_vm_allocation(&slot)?;
+            return Ok((slot, true));
+        }
         self.store.allocate_vm(vm_id, &self.host_id, &slot_identity)
     }
 
@@ -464,7 +465,12 @@ mod tests {
         let routing: jkbase_proxy::RoutingTable = Default::default();
         for id in ["gone", "up"] {
             plat.vm_states.insert(id.into(), VmLifecycle::Running);
-            routing.write().await.insert(id.into(), "192.0.2.1".into());
+        }
+        for (id, ip) in [("gone", "192.0.2.1"), ("up", "192.0.2.2")] {
+            let mut table = routing.write().await;
+            for key in [jkbase_common::routing::vm_key(id), id.into(), format!("{id}.example.com")] {
+                table.insert(key, ip.into());
+            }
         }
         plat.vm_incarnations.commit("up");
         let plat = tokio::sync::Mutex::new(plat);
@@ -475,7 +481,8 @@ mod tests {
         assert_eq!(plat.vm_states.get("gone"), Some(&VmLifecycle::Hibernated));
         assert_eq!(plat.vm_states.get("up"), Some(&VmLifecycle::Running));
         assert!(!plat.vm_states.contains_key("unknown"));
-        assert!(routes.contains_key("up") && !routes.contains_key("gone"));
+        assert_eq!(routes.len(), 3);
+        assert!(routes.values().all(|ip| ip == "192.0.2.2"));
     }
 
     /// The hibernate-vs-supersede race: a hibernate captures its VM's marker, drops the lock, and
