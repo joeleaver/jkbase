@@ -32,6 +32,7 @@ mod loop_dev;
 mod loops;
 mod new_image;
 pub mod redb_control;
+mod writer;
 pub use flock_lease::FlockLease;
 pub use localfs_blob::LocalFsBlobStore;
 pub use localloop_disk::LocalLoop;
