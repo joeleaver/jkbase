@@ -11,11 +11,13 @@ mod handover;
 mod lab;
 
 use super::real_vm::sh;
+use crate::ha_lease::DISK_LEASE_TTL;
 use crate::hibernate::{Why, hibernate_project};
 use crate::platform::VmLifecycle;
 use crate::self_fence::self_fence_project;
-use crate::teardown::force_stop_and_cleanup;
+use crate::teardown::{force_stop_and_cleanup, reap_dedicated_db};
 use crate::vm_retire::take_running;
+use jkbase_control::api::DbDropOutcome;
 use jkbase_substrate::disk_copy::has_open;
 use lab::{LOST, Lab, PHASES, Phase};
 use std::fs::File;
@@ -110,6 +112,9 @@ fn a_hibernation_and_its_wake() {
     for phase in PHASES {
         let copy = lab.copy_at(phase);
         let (boot, heard) = (lab.get("boot"), lab.confirmed());
+        // As before an idle sleep, also from a copy's live device.
+        let reader = lab.plat(|p| p.vms[&lab.id].memory_reader()).unwrap();
+        reader.flush_drives(&|| false).unwrap();
         let slept = timed(|| lab.returning(phase, &copy, || hibernate(&lab)));
         assert!(has_snapshot(&lab), "{phase:?}: no memory snapshot");
         let judged = lab.judge(&copy);
@@ -155,6 +160,10 @@ fn a_sleep_called_off_after_its_switch() {
     assert!(!lab.on_live());
     let d = lab.copies().devices(&lab.id).unwrap();
     assert!(d.open_frozen().is_err() && d.still_exact().is_err());
+    // Not only refused: nothing keeps what the app overwrites any more.
+    let table = sh(&format!("dmsetup table '{}'", lab.place.frozen(&lab.id)));
+    assert!(!table.contains("snapshot"), "{table}");
+    assert!(!lab.place.area(&lab.id).exists());
     drop(d);
     assert!(lab.assert_up(&boot, heard), "a cold boot");
     drop(copy);
@@ -270,6 +279,38 @@ fn a_delete() {
         let judged = lab.judge(&copy);
         assert_ne!(judged, "exact", "{phase:?}");
         eprintln!("[ops] delete {phase:?}: {took} ms, copy {judged}");
+        lab.finish();
+        lab.plat(|p| p.store.delete_project(&lab.id)).unwrap();
+        lab.create();
+    }
+}
+
+/// A copy of a sleeping disk has its lease. A delete or a database's drop takes it over, and nobody has
+/// it afterwards.
+#[test]
+#[ignore = "on-box: needs KVM + root + a static busybox + a netns"]
+fn the_lease_of_a_sleeping_disk_is_given_back_with_the_disk() {
+    let Some(lab) = Lab::new("lease") else { return };
+    for database in [false, true] {
+        hibernate(&lab);
+        let copy = lab.copy_at(Phase::Moved);
+        assert_eq!(lab.copies().leases().len(), 1);
+        if database {
+            // It looks only at the VM that it has the lock of.
+            let lock = lab.lock();
+            let done = reap_dedicated_db(&lab.id, &lock, &lab.planes.platform);
+            let done = lab.rt.block_on(done).unwrap();
+            assert!(matches!(done, DbDropOutcome::Dropped));
+        } else {
+            let gone = crate::vm_ops::teardown(lab.planes.clone(), lab.id.clone());
+            lab.rt.block_on(gone).unwrap();
+        }
+        assert!(!lab.img().exists());
+        assert_ne!(lab.judge(&copy), "exact");
+        let (lease, tokens) = lab.plat(|p| (p.lease.clone(), p.disk_tokens.len()));
+        let held = lease.is_held(&lab.id, "another", DISK_LEASE_TTL);
+        assert!(!lab.rt.block_on(held).unwrap(), "database: {database}");
+        assert_eq!(tokens, 0);
         lab.finish();
         lab.plat(|p| p.store.delete_project(&lab.id)).unwrap();
         lab.create();
