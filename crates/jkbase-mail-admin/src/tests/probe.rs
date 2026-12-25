@@ -141,10 +141,11 @@ async fn a_customers_mailbox_of_that_name_is_another() {
     remake_probe(&client).await.unwrap();
     assert_eq!(holds(vm, theirs), Some(1));
     // Not even with none of our own.
-    let mut state = vm.state.lock().unwrap();
-    let ours = state.account_at(PROBE_ADDRESS).unwrap();
-    state.accounts.remove(&ours);
-    drop(state);
+    {
+        let mut state = vm.state.lock().unwrap();
+        let ours = state.account_at(PROBE_ADDRESS).unwrap();
+        state.accounts.remove(&ours);
+    }
     refused(clear_probe(&client).await, "no account");
     remake_probe(&client).await.unwrap();
     assert_eq!(holds(vm, theirs), Some(1));
