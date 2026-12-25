@@ -94,6 +94,13 @@ pub struct MailboxChangeEntry {
     pub address: String,
     #[serde(default)]
     pub detail: String,
+    /// How many letters it is about; 0 if about none. More than one: `detail` tells of the last.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub count: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Something purged, for the edge's copies that are still on their way ([`Store::mailbox_purged`]).
@@ -348,6 +355,7 @@ impl Store {
                 .retain_in(lo.as_str()..hi.as_str(), |_, _| false)?;
         }
         Self::drop_copies_in(txn, &plane.mbx_id, None)?;
+        Self::drop_book_in(txn, &plane.mbx_id)?;
         // Its VM may run on for a while, on its disk and in its memory.
         let reserved_mem_mib = if vm.vm_recorded {
             vm.reserved_mem_mib
@@ -406,45 +414,6 @@ impl Store {
         let record = record.map(|r| decode::<Purged>(r.value())).transpose()?;
         Ok(record.and_then(|p| p.deletion))
     }
-
-    pub(super) fn log_mailbox_change_in(
-        txn: &redb::WriteTransaction,
-        mbx_id: &str,
-        e: MailboxChangeEntry,
-    ) -> Result<()> {
-        let mut t = txn.open_table(MAILBOX_LOG)?;
-        let (lo, hi) = under(mbx_id);
-        let seq = match t.range(lo.as_str()..hi.as_str())?.next_back() {
-            Some(last) => u64::from_str_radix(&last?.0.value()[lo.len()..], 16)? + 1,
-            None => 0,
-        };
-        t.insert(
-            format!("{lo}{seq:016x}").as_str(),
-            serde_json::to_vec(&e)?.as_slice(),
-        )?;
-        let oldest = format!(
-            "{lo}{:016x}",
-            (seq + 1).saturating_sub(Self::MAILBOX_LOG_KEPT)
-        );
-        t.retain_in(lo.as_str()..oldest.as_str(), |_, _| false)?;
-        Ok(())
-    }
-
-    /// The project's last `limit` changes, newest first.
-    pub fn mailbox_changes(
-        &self,
-        project_id: &str,
-        limit: usize,
-    ) -> Result<Vec<MailboxChangeEntry>> {
-        let txn = self.db.begin_read()?;
-        let Some(plane) = Self::plane_bound_in(&txn, project_id)? else {
-            return Ok(Vec::new());
-        };
-        let (lo, hi) = under(&plane.mbx_id);
-        let t = txn.open_table(MAILBOX_LOG)?;
-        let newest = t.range(lo.as_str()..hi.as_str())?.rev().take(limit);
-        newest.map(|e| decode(e?.1.value())).collect()
-    }
 }
 
 pub(super) fn entry(now: u64, who: &str, what: &str) -> MailboxChangeEntry {
@@ -454,5 +423,6 @@ pub(super) fn entry(now: u64, who: &str, what: &str) -> MailboxChangeEntry {
         what: what.into(),
         address: String::new(),
         detail: String::new(),
+        count: 0,
     }
 }

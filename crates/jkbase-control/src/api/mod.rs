@@ -56,6 +56,7 @@ mod mail_marketing;
 mod mail_outbound;
 mod mail_platform_domain;
 mod mailbox_access;
+mod mailbox_held;
 mod mailbox_setup;
 mod mailboxes;
 mod objectstore_hooks;
@@ -371,6 +372,8 @@ async fn finish_without_client(req: Request, next: Next) -> Response {
 #[cfg(test)]
 mod delete_race_tests;
 #[cfg(test)]
+mod domain_routing_tests;
+#[cfg(test)]
 mod hang_up_tests;
 #[cfg(test)]
 mod push_queue_tests;
@@ -382,6 +385,8 @@ mod mail_outbound_tests;
 mod mail_tests;
 #[cfg(test)]
 mod mailbox_access_tests;
+#[cfg(test)]
+mod mailbox_held_tests;
 #[cfg(test)]
 mod mailboxes_tests;
 #[cfg(test)]

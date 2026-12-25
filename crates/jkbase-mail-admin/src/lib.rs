@@ -24,7 +24,10 @@ mod tests;
 
 pub use client::{Client, Dial, Error};
 pub use in_use::{InUse, in_use};
-pub use lmtp::{Delivery, HDR_SENT_TO, Letter, Step, Unsendable, deliver};
+pub use lmtp::{
+    AtOnce, BrokenOff, Delivery, Envelope, HDR_SENT_TO, Letter, Pieces, Step, Unsendable, deliver,
+    deliver_pieces,
+};
 pub use passwords::{NewPassword, add_password, remove_password};
 pub use probe::{clear_probe, remake_probe};
 pub use reconcile::{Access, Report, Usage, Wanted, reconcile, vm_quota};

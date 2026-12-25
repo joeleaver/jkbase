@@ -64,7 +64,9 @@ mod orphan_allocs;
 mod platform;
 mod project_facts;
 mod rootfs_cas;
+mod routes;
 mod scheduler;
+mod self_fence;
 mod shutdown;
 mod sleeps;
 mod slot_release;
@@ -75,8 +77,9 @@ mod tap;
 mod teardown;
 mod vm_identity;
 mod vm_launch;
-mod vm_repair;
-mod vm_routes;
+mod vm_lock;
+mod vm_ops;
+mod vm_retire;
 mod vm_runtime;
 #[cfg(test)]
 mod vm_test_host;
@@ -287,7 +290,9 @@ async fn async_main() -> Result<()> {
         vm_incarnations: Incarnations::default(),
         vm_rootfs_hashes: HashMap::new(),
         wake_failures: HashMap::new(),
-        db_boots: HashMap::new(),
+        vm_locks: Default::default(),
+        fc_stopping: HashMap::new(),
+        closing: false,
         sleeps: Default::default(),
         deploying: Default::default(),
         store: store.clone(),
@@ -310,6 +315,7 @@ async fn async_main() -> Result<()> {
 
     boot::ha::spawn_cluster_loops(
         &platform,
+        &routing_table,
         lease_for_ha,
         host_id_for_ha,
         is_leader,

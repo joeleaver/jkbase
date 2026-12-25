@@ -2,9 +2,10 @@
 //! the cluster reconciler. All inert on a single node.
 
 use crate::cli::Args;
-use crate::ha_lease::{disk_fence_loop, leader_election_loop};
+use crate::ha_lease::leader_election_loop;
 use crate::ha_placement::{host_heartbeat_loop, reconcile_loop};
 use crate::platform::PlatformState;
+use crate::self_fence::disk_fence_loop;
 use jkbase_control::store::{HostCapacity, HostRecord, Store};
 use jkbase_substrate::Lease;
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use tokio::sync::Mutex;
 
 pub(crate) fn spawn_cluster_loops(
     platform: &Arc<Mutex<PlatformState>>,
+    routing: &jkbase_proxy::RoutingTable,
     lease: Arc<dyn Lease>,
     host_id: String,
     is_leader: Arc<AtomicBool>,
@@ -32,7 +34,7 @@ pub(crate) fn spawn_cluster_loops(
     // self-terminates this host's Firecracker for any project whose lease it loses,
     // before a survivor attaches. Inert on a single node (FlockLease renew always
     // succeeds while we hold the lock).
-    tokio::spawn(disk_fence_loop(platform.clone(), lease));
+    tokio::spawn(disk_fence_loop(platform.clone(), routing.clone(), lease));
 
     // HA P3: register THIS host in the fleet (HOSTS) and heartbeat it so peers/the leader
     // know it is alive without a cross-host TCP probe; when leader, it detects stale peers.

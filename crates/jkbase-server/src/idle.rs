@@ -1,7 +1,7 @@
 //! Idle hibernation: the loop that hibernates a project once neither HTTP activity, a live
 //! managed-DB relay, an established L4 flow nor a mail session has touched it for the idle timeout.
 
-use crate::hibernate::{Why, hibernate_project};
+use crate::hibernate::{Why, hibernate_if_free};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::sleeps::ready_to_sleep;
@@ -91,16 +91,11 @@ pub(crate) async fn idle_detection_loop(
                     continue;
                 }
                 info!(project = %project_id, "idle timeout, hibernating");
-                if let Err(e) = hibernate_project(
-                    &project_id,
-                    platform.clone(),
-                    routing.clone(),
-                    shipper.clone(),
-                    Why::Idle { held: &held },
-                )
-                .await
-                {
-                    tracing::error!(project = %project_id, error = %e, "failed to hibernate");
+                let why = Why::Idle { held: &held };
+                let free = hibernate_if_free(&project_id, &platform, &routing, &shipper, why).await;
+                if !free {
+                    // Its idle clock stands: a candidate again next time.
+                    continue;
                 }
 
                 let mut tracker = activity.write().await;

@@ -5,6 +5,7 @@
 
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::vm_identity::{VmRole, split_vm_id, vm_id};
+use crate::vm_lock::VmGuard;
 use crate::vm_runtime::reap_firecracker;
 use anyhow::Result;
 use jkbase_control::api::{DeployRefused, HostFull};
@@ -61,30 +62,46 @@ impl NewSlots {
         self.db = None;
     }
 
-    /// The deploy failed: give up what it took and didn't use. A DB VM with a slot but no disk or
-    /// image would be woken for nothing.
-    pub(crate) async fn give_back(self, platform: &Mutex<PlatformState>) {
-        for id in [self.app, self.db].into_iter().flatten() {
-            let plat = platform.lock().await;
-            // A visitor to a database that was there before may have woken it.
-            // The app can't have been: nothing wakes it during its deploy, and a wake that deploys
-            // it (`Waking`) cleans up itself.
-            let state = plat.vm_states.get(&id);
-            let woken = match split_vm_id(&id).1 {
-                VmRole::App => state == Some(&VmLifecycle::Waking),
-                VmRole::Db | VmRole::Mail => state.is_some(),
-            };
-            if woken || plat.vms.contains_key(&id) {
-                continue;
-            }
-            let freed = match reap_firecracker(&id).await {
-                Ok(()) => plat.store.remove_vm_allocation(&id).map(drop),
-                Err(e) => Err(anyhow::anyhow!("firecracker: {e}")),
-            };
-            if let Err(e) = freed {
-                warn!(vm = %id, error = %e, "the unused slot of a failed deploy is kept");
+    /// The deploy of the app VM `app` is the lock of failed: give up what it took and didn't use. A DB
+    /// VM with a slot but no disk or image would be woken for nothing.
+    pub(crate) async fn give_back(self, app: &VmGuard, platform: &Mutex<PlatformState>) {
+        if self.app.is_some() {
+            give_up_unused(app, platform).await;
+        }
+        if let Some(id) = self.db {
+            // Held by another: a visitor to a database that was there before wakes it, on this slot, or
+            // a drop frees it.
+            let held = platform.lock().await.vm_locks.try_lock(&id);
+            if let Some(db) = held {
+                give_up_unused(&db, platform).await;
             }
         }
+    }
+}
+
+/// Give up the slot of the VM `vm` is the lock of, unless there is a VM on it after all.
+async fn give_up_unused(vm: &VmGuard, platform: &Mutex<PlatformState>) {
+    let id = vm.id();
+    {
+        let plat = platform.lock().await;
+        // A visitor to a database that was there before may have woken it.
+        // The app can't have been: its deploy has the lock, and a wake that deploys it (`Waking`)
+        // cleans up itself.
+        let state = plat.vm_states.get(id);
+        let woken = match split_vm_id(id).1 {
+            VmRole::App => state == Some(&VmLifecycle::Waking),
+            VmRole::Db | VmRole::Mail => state.is_some(),
+        };
+        if woken || plat.vms.contains_key(id) {
+            return;
+        }
+    }
+    let freed = match reap_firecracker(id).await {
+        Ok(()) => platform.lock().await.store.remove_vm_allocation(id),
+        Err(e) => Err(anyhow::anyhow!("firecracker: {e}")),
+    };
+    if let Err(e) = freed {
+        warn!(vm = %id, error = %e, "the unused slot of a failed deploy is kept");
     }
 }
 
@@ -94,25 +111,33 @@ mod tests {
     use jkbase_control::store::Store;
 
     /// A database that was there before, without a slot since a restart, may be woken while the app
-    /// comes up. Then the slot is its own, though the deploy fails.
+    /// comes up. Then the slot is its own, though the deploy fails, from when the wake has its lock.
     #[tokio::test]
     async fn a_slot_whose_vm_was_woken_meanwhile_is_kept() {
-        for (woken, kept) in [(None, false), (Some(VmLifecycle::Running), true)] {
+        let running = Some(VmLifecycle::Running);
+        for (woken, busy, kept) in [
+            (None, false, false),
+            (running, false, true),
+            (None, true, true),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let store = Store::open(&dir.path().join("s.redb")).unwrap();
             let platform = Mutex::new(PlatformState::for_test(dir.path(), store.clone()));
             let mut slots = NewSlots::default();
-            {
+            let (app, waking) = {
                 let mut plat = platform.lock().await;
                 slots.take(&plat, "dslwoken", true).unwrap();
                 slots.app_used();
                 if let Some(state) = woken {
                     plat.vm_states.insert("dslwoken.db".into(), state);
                 }
-            }
-            slots.give_back(&platform).await;
+                let lock = |id| plat.vm_locks.try_lock(id).unwrap();
+                (lock("dslwoken"), busy.then(|| lock("dslwoken.db")))
+            };
+            slots.give_back(&app, &platform).await;
+            drop(waking);
             let db = store.get_vm_allocation("dslwoken.db").unwrap();
-            assert_eq!(db.is_some(), kept, "{woken:?}");
+            assert_eq!(db.is_some(), kept, "{woken:?}, busy: {busy}");
             assert!(store.get_vm_allocation("dslwoken").unwrap().is_some());
         }
     }

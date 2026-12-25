@@ -394,6 +394,7 @@ async fn the_confirm_identity_is_registered_once_and_joins_only_marketing_tenant
             domain: "unsub.m.jkbase.app".into(),
             key: key(Selector::Jk1, "unsub"),
             provider_ready: false,
+            notices_ready: false,
         })
         .unwrap();
     approved(&store, "a", "t1", "a.example.com");
@@ -568,4 +569,65 @@ async fn the_platforms_own_domain_joins_no_app_stream() {
     assert_eq!(joined(calls), Vec::<String>::new());
     std::fs::remove_file(&needs).unwrap();
     std::fs::remove_file(&path).unwrap();
+}
+
+#[tokio::test]
+async fn notices_get_their_own_tenant_once_the_identity_is_there() {
+    let (store, path) = tmp();
+    let rec = Recorder::default();
+    let put = |provider_ready| PlatformMailIdentity {
+        domain: "unsub.m.jkbase.app".into(),
+        key: key(Selector::Jk1, "unsub"),
+        provider_ready,
+        notices_ready: false,
+    };
+    let prepare = || super::mailbox_notices::prepare_tenant(&store, &rec);
+    prepare().await.unwrap();
+    store
+        .put_platform_mail_identity_if_absent(put(false))
+        .unwrap();
+    prepare().await.unwrap();
+    assert!(rec.take().is_empty(), "nothing to join yet");
+    let ready = |s: &Store| s.get_platform_mail_identity().unwrap().unwrap();
+    let spki = ready(&store).key.public_spki_b64;
+    store.mark_platform_mail_identity_ready(&spki).unwrap();
+    prepare().await.unwrap();
+    let calls = rec.take();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls.iter().all(|c| c.contains("prj-platform")));
+    assert!(ready(&store).notices_ready);
+    prepare().await.unwrap();
+    assert!(rec.take().is_empty(), "once");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The edge's three calls, as it makes them; there is nothing for it here.
+#[tokio::test]
+async fn the_edge_can_ask_for_notices() {
+    use tower::ServiceExt;
+    let (store, path) = tmp();
+    let kick = std::sync::Arc::new(tokio::sync::Notify::new());
+    let st = std::sync::Arc::new(super::edge::EdgeState::new(store, "m.jkbase.app", kick));
+    for (path, body, want) in [
+        ("/v1/notice/lease", r#"{"max":20}"#, 200),
+        (
+            "/v1/notice/submitted",
+            r#"{"notice_id":"ntc-x","provider_message_id":"p"}"#,
+            409,
+        ),
+        (
+            "/v1/notice/failed",
+            r#"{"notice_id":"ntc-x","permanent":false}"#,
+            409,
+        ),
+    ] {
+        let req = axum::http::Request::post(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let app = super::edge::edge_router(st.clone());
+        let got = app.oneshot(req).await.unwrap().status();
+        assert_eq!(got.as_u16(), want, "{path}");
+    }
+    let _ = std::fs::remove_file(&path);
 }

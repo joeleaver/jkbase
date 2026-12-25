@@ -5,7 +5,7 @@
 use crate::hibernate::{Why, hibernate_project};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
-use crate::teardown::force_stop_and_cleanup;
+use crate::vm_lock::lock_vm;
 use crate::{build_reaper, l4_runtime, sleeps};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -134,8 +134,8 @@ pub(crate) async fn shutdown_signal(
 
     // Normal shutdown: the VMs hibernate, so no agent survives to resume against. Drop any
     // hand-off rather than leaving the client 5-tuples of every live session on disk. (A VM the
-    // pass runs out of time for, or one a request wakes during it, is re-adopted without its L4
-    // flow identities: it keeps serving, at the cost of tuple continuity.)
+    // pass runs out of time for is re-adopted without its L4 flow identities: it keeps serving, at
+    // the cost of tuple continuity.)
     l4_runtime::handover::discard(&data_dir);
     // Kill the build VMs running at the SIGTERM first: their memory + I/O go to the snapshots, and
     // the out-of-time exit below skips the jailer's kill_on_drop, which otherwise ends them on a
@@ -154,8 +154,43 @@ pub(crate) async fn shutdown_signal(
         "shutdown signal received, build VMs killed; hibernating running VMs..."
     );
 
-    let running_projects = to_hibernate(&platform.lock().await.vm_states);
+    let (n, outcome) = hibernation_pass(platform, routing, shipper, sigterm_at).await;
 
+    if outcome.left_running.is_empty() && outcome.unsettled == 0 {
+        // Return: axum drains the api and `main` returns, running the destructors (build VMs die
+        // with their tasks).
+        info!(vms = n, "all VMs hibernated, shutdown complete");
+        return;
+    }
+    // Out of time, or a VM was busy. The VMs never started keep their hand-off records and run on in
+    // the jkbase-runtime cgroup (KillMode=mixed spares it), so the next start re-adopts them as after
+    // an upgrade; a host going down takes them with it, as systemd's SIGKILL would have. A hibernation
+    // still in flight has already dropped its hand-off record (hibernate.rs R4), so the next start
+    // reaps its paused FC and it cold-boots: no snapshot meta was published, so nothing
+    // half-written is ever restored. A wake, deploy or delete that has a VM ends as in a crash
+    // ([`crate::vm_ops`]). Exit WITHOUT destructors: returning would drop PlatformState, and
+    // VmInstance's kill_on_drop would SIGKILL the very VMs left for re-adoption.
+    tracing::warn!(
+        left_running = ?outcome.left_running,
+        unsettled = outcome.unsettled,
+        "shutdown hibernation out of time or a VM busy; leaving the rest running for re-adoption"
+    );
+    std::process::exit(0);
+}
+
+/// Hibernate every running VM, within the stop's budget from `sigterm_at`. Returns how many there were.
+async fn hibernation_pass(
+    platform: Arc<Mutex<PlatformState>>,
+    routing: jkbase_proxy::RoutingTable,
+    shipper: Arc<LogShipper>,
+    sigterm_at: tokio::time::Instant,
+) -> (usize, ShutdownOutcome) {
+    let running_projects: Vec<String> = {
+        let mut plat = platform.lock().await;
+        // A visitor queued behind a hibernation would wake the VM again, on the snapshot just written.
+        plat.closing = true;
+        to_hibernate(&plat.vm_states, |id| plat.vm_locks.try_lock(id).is_none())
+    };
     let n = running_projects.len();
     let outcome = bounded_shutdown(
         sigterm_at,
@@ -163,51 +198,40 @@ pub(crate) async fn shutdown_signal(
         SHUTDOWN_HIBERNATE_CONCURRENCY,
         SHUTDOWN_LAUNCH_WINDOW,
         SHUTDOWN_HARD_DEADLINE,
-        move |project_id| {
+        move |id| {
             let (platform, routing, shipper) = (platform.clone(), routing.clone(), shipper.clone());
             async move {
-                info!(project = %project_id, "hibernating for shutdown");
-                if let Err(e) =
-                    hibernate_project(&project_id, platform.clone(), routing, shipper, Why::MustStop)
-                        .await
-                {
-                    // hibernate_project self-cleans its own wedge/timeout paths; this is a
-                    // last-resort catch for an unexpected Err, routed through the same helper.
-                    tracing::error!(project = %project_id, error = %e, "hibernate errored, force stopping");
-                    force_stop_and_cleanup(&project_id, &platform, None).await;
-                }
+                // The wait ends with the launch window: a hibernation begun later may not settle.
+                let window = sigterm_at + SHUTDOWN_LAUNCH_WINDOW;
+                let left = window.saturating_duration_since(tokio::time::Instant::now());
+                let wait = SHUTDOWN_LOCK_WAIT.min(left);
+                let Some(vm) = lock_vm(&platform, &id, wait).await else {
+                    tracing::warn!(project = %id, "busy at shutdown, not hibernated");
+                    return false;
+                };
+                info!(project = %id, "hibernating for shutdown");
+                hibernate_project(&vm, &platform, &routing, &shipper, Why::MustStop).await;
+                true
             }
         },
     )
     .await;
-
-    if outcome.left_running.is_empty() && outcome.unsettled == 0 {
-        // Return: axum drains the api and `main` returns, running the destructors (build VMs die
-        // with their tasks). A VM a request woke during the pass dies with them, unsnapshotted, as
-        // before this pass was bounded.
-        info!(vms = n, "all VMs hibernated, shutdown complete");
-        return;
-    }
-    // Out of time. The VMs never started keep their hand-off records and run on in the
-    // jkbase-runtime cgroup (KillMode=mixed spares it), so the next start re-adopts them as after an
-    // upgrade; a host going down takes them with it, as systemd's SIGKILL would have. A hibernation
-    // still in flight has already dropped its hand-off record (hibernate.rs R4), so the next start
-    // reaps its paused FC and it cold-boots: no snapshot meta was published, so nothing
-    // half-written is ever restored. Exit WITHOUT destructors: returning would drop PlatformState,
-    // and VmInstance's kill_on_drop would SIGKILL the very VMs left for re-adoption.
-    tracing::warn!(
-        left_running = ?outcome.left_running,
-        unsettled = outcome.unsettled,
-        "shutdown hibernation out of time; leaving the rest running for re-adoption"
-    );
-    std::process::exit(0);
+    (n, outcome)
 }
 
-/// The VMs that run, in the order they are seen to.
-fn to_hibernate(states: &HashMap<String, VmLifecycle>) -> Vec<String> {
-    let running = states.iter().filter(|(_, s)| **s == VmLifecycle::Running);
+/// How long the pass waits for a VM that another operation has. It keeps one of the few slots
+/// meanwhile, and a deploy may take longer than the whole stop.
+const SHUTDOWN_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// The VMs to hibernate, in the order they are seen to. Those a wake has at work are waited for like
+/// any that is busy, then hibernated.
+fn to_hibernate(states: &HashMap<String, VmLifecycle>, busy: impl Fn(&str) -> bool) -> Vec<String> {
+    let running = states
+        .iter()
+        .filter(|(_, s)| matches!(s, VmLifecycle::Running | VmLifecycle::Waking));
     let mut ids: Vec<String> = running.map(|(id, _)| id.clone()).collect();
-    ids.sort_by_key(|id| crate::mail_vm::goes_last(id));
+    // The busy ones last: each keeps a slot while it is waited for.
+    ids.sort_by_cached_key(|id| (crate::mail_vm::goes_last(id), busy(id)));
     ids
 }
 
@@ -229,7 +253,8 @@ pub(crate) const SHUTDOWN_HARD_DEADLINE: Duration = Duration::from_secs(110);
 /// What a bounded shutdown pass left behind.
 #[derive(Debug, Default)]
 pub(crate) struct ShutdownOutcome {
-    /// Never started before the launch window closed: still running, hand-off intact.
+    /// Never started: the launch window had closed (still running, hand-off intact), or another
+    /// operation had the VM.
     pub(crate) left_running: Vec<String>,
     /// Started but not finished by the hard deadline.
     pub(crate) unsettled: usize,
@@ -237,6 +262,7 @@ pub(crate) struct ShutdownOutcome {
 
 /// Run `hibernate` over `ids`, at most `concurrency` at a time, starting none after
 /// `launch_window` and waiting for none past `hard_deadline` (both from `start`, the SIGTERM).
+/// `hibernate` returns false for a VM it had to leave running.
 pub(crate) async fn bounded_shutdown<F, Fut>(
     start: tokio::time::Instant,
     ids: Vec<String>,
@@ -247,7 +273,7 @@ pub(crate) async fn bounded_shutdown<F, Fut>(
 ) -> ShutdownOutcome
 where
     F: Fn(String) -> Fut,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
+    Fut: std::future::Future<Output = bool> + Send + 'static,
 {
     let slots = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
     let mut running = tokio::task::JoinSet::new();
@@ -266,14 +292,17 @@ where
             out.left_running.push(id);
             continue;
         };
-        let fut = hibernate(id);
+        let fut = hibernate(id.clone());
         running.spawn(async move {
-            fut.await;
+            let settled = fut.await;
             drop(slot);
+            (!settled).then_some(id)
         });
     }
     let drained = tokio::time::timeout_at(start + hard_deadline, async {
-        while running.join_next().await.is_some() {}
+        while let Some(ended) = running.join_next().await {
+            out.left_running.extend(ended.ok().flatten());
+        }
     })
     .await;
     if drained.is_err() {
@@ -303,9 +332,15 @@ mod tests {
             .map(|id| (id, VmLifecycle::Running))
             .collect();
         states.insert("asleep".into(), VmLifecycle::Hibernated);
-        let order = to_hibernate(&states);
-        assert_eq!(order.len(), 27);
-        assert!(order[..18].iter().all(|id| !id.ends_with(".mail")));
+        states.insert("late".into(), VmLifecycle::Waking);
+        let busy = |id: &str| id.starts_with("p1") || id == "late";
+        let order = to_hibernate(&states, busy);
+        assert_eq!(order.len(), 28);
+        assert!(order[..19].iter().all(|id| !id.ends_with(".mail")));
+        // Within each part, those that another operation has come last.
+        for part in [&order[..19], &order[19..]] {
+            assert!(part.is_sorted_by_key(|id| busy(id)), "{part:?}");
+        }
     }
 
     /// Fast hibernations all run, never more than `concurrency` at once, and settle the pass.
@@ -329,6 +364,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     l.fetch_sub(1, Ordering::SeqCst);
                     d.lock().unwrap().push(id);
+                    true
                 }
             },
         )
@@ -359,6 +395,7 @@ mod tests {
                 async move {
                     let secs = if id == "p4" { 10_000 } else { 30 };
                     tokio::time::sleep(Duration::from_secs(secs)).await;
+                    true
                 }
             },
         )
@@ -382,6 +419,7 @@ mod tests {
             Duration::from_secs(110),
             |_| async {
                 tokio::time::sleep(Duration::from_secs(10_000)).await;
+                true
             },
         )
         .await;
@@ -406,7 +444,7 @@ mod tests {
             SHUTDOWN_HARD_DEADLINE,
             move |_| {
                 s.fetch_add(1, Ordering::SeqCst);
-                async {}
+                async { true }
             },
         )
         .await;
@@ -423,3 +461,7 @@ mod tests {
         assert!(SHUTDOWN_HARD_DEADLINE < Duration::from_secs(120));
     }
 }
+
+#[cfg(test)]
+#[path = "shutdown_vm_tests.rs"]
+mod vm_tests;

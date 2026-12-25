@@ -3,11 +3,13 @@
 //! [`crate::bandwidth_cap`] block and put to sleep the projects over their monthly cap.
 
 use crate::bandwidth_cap::{Clients, enforce_bandwidth_caps};
-use crate::hibernate::{Why, hibernate_project};
+use crate::hibernate::{Why, hibernate_if_free, hibernate_project};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::project_facts::db_reach_target_vm;
+use crate::vm_lock::lock_vm;
 use crate::{metering, vm_identity};
+use jkbase_proxy::l4_plane::L4Plane;
 use jkbase_proxy::mail_ports::sessions::MailSessions;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -18,16 +20,37 @@ use tracing::info;
 /// Sample interval. Coarse — usage is billed over hours, not seconds.
 pub(crate) const METERING_TICK: Duration = Duration::from_secs(60);
 
+/// How long the kill switch queues for a busy VM: past the next tick, which queues anew.
+const SUSPECT_WAIT: Duration = Duration::from_secs(2 * METERING_TICK.as_secs());
+
 /// Keep ~3 months of hourly buckets; prune older so month-to-date is never lost.
 pub(crate) const USAGE_RETENTION_SECS: u64 = 90 * 86400;
 
-/// Whether the VM would go on running if nobody stopped it: an idle one that is falling asleep may.
-async fn up_or_falling_asleep(platform: &Mutex<PlatformState>, id: &str) -> bool {
-    let plat = platform.lock().await;
-    matches!(
-        plat.vm_states.get(id),
-        Some(VmLifecycle::Running | VmLifecycle::Hibernating)
-    )
+/// The L4 kill switch: stop the VM of `base`, whose traffic looks like a reflection, as the bandwidth
+/// cap stops one, at once if it is free or falling asleep.
+///
+/// The cap leaves a busy one for a later tick, since its block refuses the next wake and deploy. There
+/// is no block here, and a VM restarted in a loop is busy at every tick. So a task of its own queues
+/// for it, and has it before the next restart does, unless it isn't `suspected` any more by then.
+async fn stop_suspected(
+    base: String,
+    suspected: impl Fn(&str) -> bool + Send + 'static,
+    platform: &Arc<Mutex<PlatformState>>,
+    routing: &jkbase_proxy::RoutingTable,
+    shipper: &Arc<LogShipper>,
+) {
+    tracing::warn!(project = %base, "l4 reflection kill-switch: high-ratio/high-entropy flows; its VM must stop");
+    if hibernate_if_free(&base, platform, routing, shipper, Why::MustStop).await {
+        return;
+    }
+    let (platform, routing, shipper) = (platform.clone(), routing.clone(), shipper.clone());
+    tokio::spawn(async move {
+        if let Some(vm) = lock_vm(&platform, &base, SUSPECT_WAIT).await
+            && suspected(&base)
+        {
+            hibernate_project(&vm, &platform, &routing, &shipper, Why::MustStop).await;
+        }
+    });
 }
 
 /// Add what the static edge served (per project: request bytes in, response bytes out) to the
@@ -54,7 +77,7 @@ pub(crate) async fn metering_loop(
     // The L4 plane's drop/event counters are drained + logged here (observability §8), and its
     // reflection kill-switch is enforced: a flow flagged reflection-suspected (sustained
     // egress:ingress above `amp_k`, or a destination-entropy spike) force-hibernates its VM.
-    l4_plane: Option<Arc<jkbase_proxy::l4_plane::L4Plane>>,
+    l4_plane: Option<Arc<L4Plane>>,
     // The static edge: bytes it served never cross a TAP, so its meter is drained into the same
     // rollups here; its compare-mode outcomes are logged per tick.
     static_edge: Option<jkbase_proxy::edge::StaticEdge>,
@@ -120,26 +143,11 @@ pub(crate) async fn metering_loop(
                     "l4 plane counters (tick)"
                 );
             }
-            // Iterate the SUSPECTED set directly: warm_projects() is the billing view and
-            // deliberately EXCLUDES reflection-suspected bases (§6 unbilled-suspected-hours), so
-            // iterating it here would never see a suspected project (the kill-switch would be dead
-            // code). reflection_suspected_projects() returns exactly the set to force-hibernate.
+            // Not from `warm_projects()`: that is the billing view, which leaves the suspected out.
             for base in plane.reflection_suspected_projects() {
-                let may_run = up_or_falling_asleep(&platform, &base).await;
-                if may_run {
-                    tracing::warn!(project = %base, "l4 reflection kill-switch: force-hibernating high-ratio/high-entropy flows");
-                    if let Err(e) = hibernate_project(
-                        &base,
-                        platform.clone(),
-                        routing.clone(),
-                        shipper.clone(),
-                        Why::MustStop,
-                    )
-                    .await
-                    {
-                        tracing::error!(project = %base, error = %e, "l4 kill-switch hibernate failed");
-                    }
-                }
+                let plane = plane.clone();
+                let suspected = move |id: &str| plane.is_reflection_suspected(id);
+                stop_suspected(base, suspected, &platform, &routing, &shipper).await;
             }
         }
         let now = jkbase_control::auth::timestamp();
@@ -301,6 +309,36 @@ pub(crate) async fn metering_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vm_test_host::{Host, SOON, until};
+
+    /// A tenant that restarts in a loop has the VM's lock at every tick.
+    #[tokio::test]
+    async fn a_suspected_vm_that_is_busy_stops_once_it_is_free() {
+        const A: &str = "vmops-a";
+        for suspected in [true, false] {
+            let h = Host::new();
+            let _reaper = h.run_vm(A).await.dies_when_killed();
+            let busy = h.plat().await.vm_locks.try_lock(A).unwrap();
+            let p = &h.planes;
+            let still = move |_: &str| suspected;
+            let tick = stop_suspected(A.into(), still, &p.platform, &p.routing, &p.shipper);
+            tokio::time::timeout(SOON, tick).await.expect("no waiting");
+            assert_eq!(h.state(A).await, Some(VmLifecycle::Running));
+            until("the kill switch queues", async || busy.waited_for()).await;
+            // The next restart comes after it.
+            let platform = p.platform.clone();
+            let next = async move { lock_vm(&platform, A, METERING_TICK).await };
+            let next = tokio::spawn(next);
+            drop(busy);
+            let _next = next.await.unwrap().unwrap();
+            let left = if suspected {
+                VmLifecycle::Hibernated
+            } else {
+                VmLifecycle::Running
+            };
+            assert_eq!(h.state(A).await, Some(left));
+        }
+    }
 
     #[test]
     fn edge_bytes_join_the_tap_deltas() {

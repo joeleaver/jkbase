@@ -58,7 +58,7 @@ struct Moody {
 
 #[async_trait::async_trait]
 impl MailboxHost for Moody {
-    async fn deliver(&self, copy: &ReadyCopy, message: &[u8], times: Times) -> Tried {
+    async fn deliver(&self, copy: &ReadyCopy, message: &mut Message, times: Times) -> Tried {
         let ill = self.ill.load(Ordering::SeqCst);
         let host = if ill { &self.when_ill } else { &self.when_well };
         host.deliver(copy, message, times).await
@@ -217,4 +217,64 @@ async fn a_letter_from_outside_arrives_once_and_waits_while_its_vm_is_ill() {
     let letters = m.letters();
     let body = |n: usize| letters[n].split_once("DATA\r\n").unwrap().1;
     assert!(letters.len() == 4 && body(1) == body(3), "the same letter");
+}
+
+/// Its VM is down for longer than any wait grows. The letter goes within a minute of its being back,
+/// whereas one that the VM had something against waits its hour.
+#[tokio::test]
+async fn a_letter_goes_soon_after_its_vm_is_back() {
+    const NOBODY: Says = &["421 not now\r\n"];
+    let m = mail().await;
+    let mut e = edge(&m, NOBODY).await;
+    e.ill.store(true, Ordering::SeqCst);
+    assert_eq!(e.receives("jo@shop.example").await.code, 250);
+    for tries in 1..=8 {
+        let before = unix_now();
+        e.dispatcher.settle().await;
+        assert_eq!(m.letters().len(), tries, "asked each time");
+        let copies = e.copies().await;
+        // `all_due` counts one each time; the tries themselves don't.
+        assert_eq!(copies[0].1.attempts as usize, tries - 1);
+        assert!(copies[0].1.next_attempt_unix <= before + 65);
+        for (id, c) in e.copies().await {
+            let row = m.r.store.mailbox_copy(&c.mailbox, &id).unwrap().unwrap();
+            assert!(
+                format!("{:?}", row.state).contains("Failed"),
+                "a probe is due"
+            );
+        }
+        e.all_due().await;
+    }
+    e.ill.store(false, Ordering::SeqCst);
+    e.dispatcher.settle().await;
+    assert!(e.copies().await.is_empty());
+}
+
+/// Its bytes are wrong in a way that no VM gets to see: a line that can't be sent, or a VM that says no
+/// before it has them. The edge hears that they are wrong all the same.
+#[tokio::test]
+async fn a_damaged_letter_is_found_out_whatever_ends_the_try() {
+    const LATER: Says = &["220 hi\r\n", "250 hi\r\n", "250 ok\r\n", "451 no\r\n"];
+    const NOBODY: Says = &["421 not now\r\n"];
+    for (says, with) in [(WELL, b'\n'), (LATER, b'x'), (NOBODY, b'x')] {
+        let m = mail().await;
+        let e = edge(&m, says).await;
+        e.ill.store(true, Ordering::SeqCst);
+        assert_eq!(e.receives("jo@shop.example").await.code, 250);
+        let copies = e.copies().await;
+        let id = &copies[0].0;
+        let file = m.r.dir.path().join("in/mailbox/bodies").join(id);
+        let mut bytes = std::fs::read(&file).unwrap();
+        let end = bytes.len() - 3;
+        bytes[end] = with;
+        std::fs::write(&file, bytes).unwrap();
+        e.dispatcher.settle().await;
+        let env = e.spool.get(id).await.unwrap().unwrap();
+        assert!(env.body_damage.is_some(), "{says:?}");
+        assert!(
+            m.letters()
+                .iter()
+                .all(|heard| !heard.ends_with("\r\n.\r\n"))
+        );
+    }
 }

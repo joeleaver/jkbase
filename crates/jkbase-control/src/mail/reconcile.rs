@@ -307,6 +307,7 @@ async fn ensure_platform_identity(
             domain,
             key,
             provider_ready: false,
+            notices_ready: false,
         })
     })
     .await?

@@ -44,13 +44,13 @@ async fn one_vm_has_three_and_one_after_it_was_slow() {
     assert_eq!(held.len(), 1 + MORE_PER_VM);
     held.clear();
 
-    p.took("mbx-1", SLOW);
+    p.took("mbx-1", SLOW, false);
     assert!(p.rests("mbx-1") && !p.rests("mbx-2"));
     advance(SLOW).await;
     assert!(!p.rests("mbx-1"));
     held.extend(take(&p, 1, 0).await);
     assert!(held.len() == 1 && take(&p, 1, 1).await.is_none());
-    p.took("mbx-1", Duration::from_secs(1));
+    p.took("mbx-1", Duration::from_secs(1), true);
     assert!(take(&p, 1, 1).await.is_some(), "a quick one makes it good");
 }
 
@@ -60,9 +60,9 @@ async fn it_rests_longer_each_time_and_never_for_long() {
     let mut last = Duration::ZERO;
     for _ in 0..70 {
         // Slow together: that is once. A quick one beside them ends no rest.
-        p.took("mbx-1", SLOW);
-        p.took("mbx-1", SLOW);
-        p.took("mbx-1", Duration::ZERO);
+        p.took("mbx-1", SLOW, false);
+        p.took("mbx-1", SLOW, false);
+        p.took("mbx-1", Duration::ZERO, true);
         let begun = Instant::now();
         while p.rests("mbx-1") {
             advance(Duration::from_secs(1)).await;
@@ -76,6 +76,30 @@ async fn it_rests_longer_each_time_and_never_for_long() {
     }
     assert_eq!(last, REST_MOST);
     advance(FORGET).await;
-    p.took("mbx-2", Duration::ZERO);
+    p.took("mbx-2", Duration::ZERO, true);
     assert!(!p.is_slow("mbx-1"));
+}
+
+/// One that is slow and honest: its queue goes on at half its speed, however long that is.
+#[tokio::test(start_paused = true)]
+async fn letters_that_arrive_slowly_earn_no_longer_rests() {
+    let p = Places::default();
+    let rest = async || {
+        let begun = Instant::now();
+        while p.rests("mbx-1") {
+            advance(Duration::from_secs(1)).await;
+        }
+        begun.elapsed()
+    };
+    for _ in 0..20 {
+        p.took("mbx-1", SLOW, true);
+        assert_eq!(rest().await, SLOW);
+        assert!(p.is_slow("mbx-1"));
+    }
+    for want in [SLOW, 2 * SLOW] {
+        p.took("mbx-1", SLOW, false);
+        assert_eq!(rest().await, want);
+    }
+    p.took("mbx-1", SLOW, true);
+    assert_eq!(rest().await, SLOW);
 }

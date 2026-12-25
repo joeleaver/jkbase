@@ -3,156 +3,65 @@
 //! typed, before anything is torn down, so the control plane can undo the `live` swap.
 
 use crate::agent_client::{sync_agent, wait_for_agent};
-use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk, release_data_disk};
+use crate::boot::Planes;
+use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk};
 use crate::db_vm::boot_db_vm;
 use crate::deploy_gate::{deploy_refusal, record_deployed_tier};
 use crate::deploy_slots::NewSlots;
 use crate::l4_ports::read_l4_port_decls;
-use crate::log_shipper::LogShipper;
-use crate::platform::{
-    PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle, lifecycle_in_flight, unix_now,
-};
+use crate::platform::{RUNTIME_CGROUP_PARENT, VmLifecycle, unix_now};
 use crate::project_facts::{
-    check_project_has_database, check_project_has_volumes, project_db_rules_enabled,
-    project_is_dedicated,
+    deployment_db_rules_enabled, deployment_has_database, deployment_has_volumes,
+    deployment_is_dedicated,
 };
+use crate::routes::register_routes;
 use crate::tap::setup_tap;
-use crate::vm_routes::route_if_current;
-use crate::vm_runtime::write_handoff_record;
-use crate::{handoff, layer_plan, vm_identity};
+use crate::vm_launch::Launcher;
+use crate::vm_lock::VmGuard;
+use crate::vm_retire::{release_hold, take_handle};
+use crate::vm_runtime::{started, write_handoff_record};
+use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
-use jkbase_orch::vm::{VmConfig, VmInstance};
-use jkbase_proxy::DomainMap;
+use jkbase_orch::vm::VmConfig;
 use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+/// How long the old VM's last sync may take. A guest `sync(2)` of a busy data disk can take seconds.
+pub(crate) const LAST_SYNC: Duration = Duration::from_secs(10);
+/// How long the last log fetch may hold up the end of the old VM (a hibernation's bound).
+const LAST_LOGS: Duration = Duration::from_secs(3);
+
+/// Boot the project's VM(s) from `tree`, never from `live`, which may be another version by now (only a
+/// disk's size is read there, as at every wake). The caller holds the VM's lock and runs this to its end
+/// ([`crate::vm_ops`]), marks it, and sees to the `slots` that a failure leaves unused.
 pub(crate) async fn handle_deploy(
-    project_id: &str,
-    platform: Arc<Mutex<PlatformState>>,
-    routing: jkbase_proxy::RoutingTable,
-    domain_map: DomainMap,
-    shipper: Arc<LogShipper>,
+    vm_guard: &VmGuard,
+    planes: &Planes,
+    tree: &Path,
+    generation: Option<&str>,
     commit: jkbase_control::api::DeployCommit,
-) -> Result<()> {
-    deploy_vms(
-        project_id, platform, routing, domain_map, shipper, commit, false,
-    )
-    .await
-}
-
-/// The cold boot of a VM without an allocation, for the wake that drives it: the wake's own `Waking`
-/// stays up until the VM is committed, so other wakes, deploys and a teardown wait for this one.
-pub(crate) async fn deploy_for_wake(
-    project_id: &str,
-    platform: Arc<Mutex<PlatformState>>,
-    routing: jkbase_proxy::RoutingTable,
-    domain_map: DomainMap,
-    shipper: Arc<LogShipper>,
-) -> Result<()> {
-    // Boots the version already served: not an activation, so no commit to observe.
-    let commit = jkbase_control::api::DeployCommit::unobserved();
-    deploy_vms(
-        project_id, platform, routing, domain_map, shipper, commit, true,
-    )
-    .await
-}
-
-async fn deploy_vms(
-    project_id: &str,
-    platform: Arc<Mutex<PlatformState>>,
-    routing: jkbase_proxy::RoutingTable,
-    domain_map: DomainMap,
-    shipper: Arc<LogShipper>,
-    commit: jkbase_control::api::DeployCommit,
-    // The `Waking` on the project is the caller's.
-    in_wake: bool,
-) -> Result<()> {
-    let deploying = platform.lock().await.deploying.clone();
-    // Until every VM is up and routed, or the deploy has failed.
-    let _deploying = deploying.begin(project_id);
-    let mut slots = NewSlots::default();
-    let done = replace_vms(
-        project_id, &platform, routing, domain_map, shipper, commit, in_wake, &mut slots,
-    )
-    .await;
-    if done.is_err() {
-        slots.give_back(&platform).await;
-    }
-    done
-}
-
-/// The work of [`deploy_vms`], which marks it and sees to the `slots` that a failure leaves unused.
-#[allow(clippy::too_many_arguments)]
-async fn replace_vms(
-    project_id: &str,
-    platform: &Arc<Mutex<PlatformState>>,
-    routing: jkbase_proxy::RoutingTable,
-    domain_map: DomainMap,
-    shipper: Arc<LogShipper>,
-    commit: jkbase_control::api::DeployCommit,
-    in_wake: bool,
     slots: &mut NewSlots,
 ) -> Result<()> {
-    let deploying = platform.lock().await.deploying.clone();
-
-    // Wait out any in-flight wake/hibernate before touching the disk: those drop the
-    // platform lock during the slow VM op while still holding the data-disk lease, so
-    // releasing + re-fencing underneath one would (a) fail transiently with LeaseHeld,
-    // or worse (b) for a still-live hibernate, detach the disk its paused-but-alive FC
-    // still maps and start a second writer. Budget ~80s to actually outlast hibernate's
-    // worst case, one that can't be called off (3s log-ship + 60s snapshot timeout); on expiry
-    // FAIL CLOSED rather than charge ahead into a re-fence under a live peer — deploy is retryable.
-    // The same goes for a wake's cold boot past its commit: it still waits for its agent, or boots
-    // the DB VM. (Two deploys that both wait can't meet: the control plane's deploy lock admits one,
-    // and a wake starts none while a deploy is marked.)
-    let mut plat = {
-        let mut attempt = 0;
-        loop {
-            let plat = platform.lock().await;
-            if !in_wake
-                && (lifecycle_in_flight(plat.vm_states.get(project_id))
-                    || deploying.others(project_id))
-            {
-                if attempt >= 400 {
-                    // Nothing touched yet: typed as a refusal so the control plane puts `live`
-                    // back on the version the (still-running) old VM serves.
-                    return Err(jkbase_control::api::DeployRefused(format!(
-                        "project {project_id} busy (wake/hibernate still in flight after ~80s); retry deploy"
-                    ))
-                    .into());
-                }
-                // A VM falling asleep comes back at once, for this deploy to replace.
-                plat.sleeps.call_off(project_id);
-                drop(plat);
-                attempt += 1;
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                continue;
-            }
-            break plat;
-        }
-    };
-
+    let (project_id, platform) = (vm_guard.id(), &planes.platform);
+    let mut plat = platform.lock().await;
     // The refusals the control plane already ran against this tree before swapping `live` to it
     // (`deploy_precheck_callback`), re-checked here under the platform lock as the last line
     // before teardown: a refused deploy must leave the running VM untouched. Typed as a refusal
     // (only ever returned from before teardown) so the control plane undoes the `live` swap —
     // e.g. the owner-host gate can flip between the precheck and here.
-    let live_dir = plat.data_dir.join("hosting").join(project_id).join("live");
-    deploy_refusal(&plat, project_id, &live_dir)
+    deploy_refusal(&plat, project_id, tree)
         .await
         .map_err(|e| jkbase_control::api::DeployRefused(format!("{e:#}")))?;
     // As with a DB VM's id, which has no tree of its own: it needs no slot either.
-    if !live_dir.exists() {
+    if !tree.exists() {
         let why = format!("no deployed content for project {project_id}");
         return Err(jkbase_control::api::DeployRefused(why).into());
     }
     // Every VM's slot, before anything is touched: with none free, what is live stays so. A VM that
     // has one keeps it.
-    let dedicated = project_is_dedicated(&plat.data_dir, project_id);
+    let dedicated = deployment_is_dedicated(tree);
     let alloc = slots.take(&plat, project_id, dedicated)?;
     // Past the last policy refusal: this tree's inbound mail rules apply from now on (RCPT and
     // delivery read the committed copy, never `live` itself, which swaps before here). The copy
@@ -160,11 +69,13 @@ async fn replace_vms(
     // (the old rules still answer), the old VM is untouched, and the control plane puts `live`
     // back, so code, rules and the signing secret (decided below from the copy) stay on one
     // version. Going ahead would run the new code under the old rules until the next deploy.
-    crate::mail_inbound_host::commit_inbound_rules(&plat.data_dir, project_id).map_err(|e| {
-        jkbase_control::api::DeployRefused(format!(
-            "project {project_id}: committing its inbound mail rules failed ({e}); retry deploy"
-        ))
-    })?;
+    crate::mail_inbound_host::commit_inbound_rules_of(tree, &plat.data_dir, project_id).map_err(
+        |e| {
+            jkbase_control::api::DeployRefused(format!(
+                "project {project_id}: committing its inbound mail rules failed ({e}); retry deploy"
+            ))
+        },
+    )?;
     // THE COMMIT POINT: past the last refusal, and the old VM is torn down next. The control
     // plane records the deployment the project now serves (the proxy's version table); from
     // here on nothing returns `DeployRefused`, and a failure below (e.g. the new VM not
@@ -186,39 +97,31 @@ async fn replace_vms(
         let _ = plat.store.remove_snapshot_meta(project_id);
     }
 
-    if let Some(mut old_vm) = plat.vms.remove(project_id) {
-        plat.vm_rootfs_hashes.remove(project_id);
+    let old_vm = take_handle(&mut plat, vm_guard);
+    let old_ip = plat.store.get_vm_allocation(project_id).ok().flatten();
+    drop(plat);
+    if let Some(mut old_vm) = old_vm {
         info!(project = %project_id, "syncing and stopping old VM for redeploy");
-        if let Ok(Some(alloc)) = plat.store.get_vm_allocation(project_id) {
-            sync_agent(&alloc.ip).await;
+        if let Some(alloc) = old_ip {
+            sync_agent(&alloc.ip, LAST_SYNC).await;
             // Capture any final log lines before the old agent goes away.
-            shipper.ship(project_id, &alloc.ip).await;
+            let last_logs = planes.shipper.ship(project_id, &alloc.ip);
+            let _ = tokio::time::timeout(LAST_LOGS, last_logs).await;
         }
         let _ = old_vm.stop().await;
     }
-    plat.vm_incarnations.retire(project_id);
-    // The old VM is gone (or being replaced); drop its re-adoption record so a crash between
-    // here and the new commit can't leave a handoff pointing at the now-dead old FC. The new
-    // VM writes a fresh record at its commit-to-Running below.
-    handoff::remove(&plat.data_dir.join("run"), project_id);
-    // Release the old VM's data-disk hold (if any) before re-fencing for the new VM —
-    // UNCONDITIONALLY: a stop() error or a missing VM handle must not leak the lease
-    // (which would then fail the re-fence below with LeaseHeld and brick the redeploy).
-    if let Some(token) = plat.disk_tokens.remove(project_id) {
-        let dd = plat.data_disk.clone();
-        let ls = plat.lease.clone();
-        release_data_disk(&dd, &ls, project_id, token).await;
-    }
+    release_hold(platform, vm_guard).await;
 
+    let plat = platform.lock().await;
     // Read what the slow build + fence + boot need, then DROP the platform lock: the
     // metadata-image build (mkfs + sha256 layer verify), the RWO attach (first-deploy
     // mkfs / reap+300ms / losetup), and the VM boot must NOT head-of-line block every
     // other project on the single platform lock. Re-acquire only to commit.
     // Dedicated projects run their managed DB in a SIBLING VM, so the app VM must NOT be forced a
-    // data disk on account of the DB (`check_project_has_database`) — it only fences a disk for its
+    // data disk on account of the DB (`deployment_has_database`) — it only fences a disk for its
     // OWN volumes. A co-located project (the default) keeps forcing the disk for the loopback DB.
-    let has_disk = check_project_has_volumes(&plat.data_dir, project_id)
-        || (!dedicated && check_project_has_database(&plat.data_dir, project_id))
+    let has_disk = deployment_has_volumes(tree)
+        || (!dedicated && deployment_has_database(tree))
         || plat.data_disk.exists(project_id).await.unwrap_or(false);
     let data_dir = plat.data_dir.clone();
     let dd = plat.data_disk.clone();
@@ -226,6 +129,7 @@ async fn replace_vms(
     let ls = plat.lease.clone();
     let hid = plat.host_id.clone();
     let firecracker_bin = plat.firecracker_bin.clone();
+    let launcher = Launcher::of(&plat);
     let kernel_path = plat.kernel_path.clone();
     let rootfs_path = plat.base_rootfs_path.clone();
     let runtime_dir = data_dir.join("run");
@@ -283,51 +187,50 @@ async fn replace_vms(
     // ([RB1]). Best-effort: a mint failure just means the reach plane / backups can't run until
     // the next deploy (fail-closed), never a failed deploy. The admin token rides the reserved
     // channel ONLY — never `_database.json`.
-    let db_reach: Option<jkbase_common::config::DbReachFacts> =
-        if check_project_has_database(&data_dir, project_id) {
-            plat.store
-                .mint_db_splice_secret(project_id)
-                .ok()
-                .map(|splice_secret| {
-                    let admin_token = plat
-                        .store
-                        .mint_db_admin_token(project_id)
-                        .unwrap_or_default();
-                    // P4: when the project opts into security rules (`[database].rules`), provision
-                    // (if needed) + read its PUBLIC JWKS from the jkbase-Auth signing store and bake
-                    // it over this reserved channel so the DB VM's engine verifies end-user JWTs
-                    // offline (P0-DBA-2/3) — no network on the query path. `ensure_signing_key`
-                    // guarantees a NON-EMPTY key set (the engine refuses to start on an empty JWKS),
-                    // so a rules-on DB never boots without a verifier. Best-effort like the rest of
-                    // this block: a store error leaves `jwks=None`, and the agent then starts the
-                    // engine with RHYPEDB_RULES but no JWKS ⇒ the engine fails CLOSED (refuses to
-                    // serve an open DB), never silently rules-off. PUBLIC keys only (P0-AUTH-2).
-                    let jwks = if project_db_rules_enabled(&data_dir, project_id) {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        let _ = plat.store.ensure_signing_key(project_id, now);
-                        plat.store
-                            .get_jwks(project_id, now)
-                            .ok()
-                            .filter(|j| !j.keys.is_empty())
-                            .and_then(|j| serde_json::to_string(&j).ok())
-                    } else {
-                        None
-                    };
-                    jkbase_common::config::DbReachFacts {
-                        splice_secret,
-                        admin_token,
-                        // Base value (the DB VM's own image keeps this); the app VM's copy is
-                        // flipped to `dedicated` below so its agent starts the app→DB loopback proxy.
-                        dedicated: false,
-                        jwks,
-                    }
-                })
-        } else {
-            None
-        };
+    let db_reach: Option<jkbase_common::config::DbReachFacts> = if deployment_has_database(tree) {
+        plat.store
+            .mint_db_splice_secret(project_id)
+            .ok()
+            .map(|splice_secret| {
+                let admin_token = plat
+                    .store
+                    .mint_db_admin_token(project_id)
+                    .unwrap_or_default();
+                // P4: when the project opts into security rules (`[database].rules`), provision
+                // (if needed) + read its PUBLIC JWKS from the jkbase-Auth signing store and bake
+                // it over this reserved channel so the DB VM's engine verifies end-user JWTs
+                // offline (P0-DBA-2/3) — no network on the query path. `ensure_signing_key`
+                // guarantees a NON-EMPTY key set (the engine refuses to start on an empty JWKS),
+                // so a rules-on DB never boots without a verifier. Best-effort like the rest of
+                // this block: a store error leaves `jwks=None`, and the agent then starts the
+                // engine with RHYPEDB_RULES but no JWKS ⇒ the engine fails CLOSED (refuses to
+                // serve an open DB), never silently rules-off. PUBLIC keys only (P0-AUTH-2).
+                let jwks = if deployment_db_rules_enabled(tree) {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let _ = plat.store.ensure_signing_key(project_id, now);
+                    plat.store
+                        .get_jwks(project_id, now)
+                        .ok()
+                        .filter(|j| !j.keys.is_empty())
+                        .and_then(|j| serde_json::to_string(&j).ok())
+                } else {
+                    None
+                };
+                jkbase_common::config::DbReachFacts {
+                    splice_secret,
+                    admin_token,
+                    // Base value (the DB VM's own image keeps this); the app VM's copy is
+                    // flipped to `dedicated` below so its agent starts the app→DB loopback proxy.
+                    dedicated: false,
+                    jwks,
+                }
+            })
+    } else {
+        None
+    };
 
     // Raw L4 (UDP/TCP) ingress: for each `[l4.*]` the tenant declared (baked into the new
     // deploy's `_l4_ports.json`), allocate — or sticky-reuse — the PUBLIC `external_port` +
@@ -337,7 +240,7 @@ async fn replace_vms(
     // best-effort: an allocation failure skips that port (fail-closed — no public port) and
     // never fails the deploy. The public edge socket + firewall open land with the runtime
     // relay (design §3(a)); this slice only reserves the port and delivers the facts.
-    let l4_decls = read_l4_port_decls(&data_dir, project_id);
+    let l4_decls = read_l4_port_decls(tree);
     let l4_facts: Option<jkbase_common::config::L4Facts> = {
         let mut facts = Vec::new();
         for decl in &l4_decls {
@@ -428,7 +331,7 @@ async fn replace_vms(
         }
     }
     let plan = {
-        let content_dir = live_dir.clone();
+        let content_dir = tree.to_path_buf();
         let store_dir = data_dir.join("baselayers");
         let out = metadata_image_path.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<layer_plan::LayerPlan> {
@@ -492,7 +395,7 @@ async fn replace_vms(
     // If start fails, release the fenced disk + lease AWAITED (not via the Drop
     // backstop) so an immediate re-deploy/re-wake can't race a fire-and-forget cleanup
     // and fail transiently with LeaseHeld/RwoUnsafe.
-    let mut vm = match VmInstance::start(project_id, &config, &runtime_dir).await {
+    let mut vm = match started(&launcher, project_id, launcher.start(project_id, &config)).await {
         Ok(vm) => vm,
         Err(e) => {
             if let Some(g) = disk_guard {
@@ -533,7 +436,7 @@ async fn replace_vms(
     plat.vms.insert(project_id.to_string(), vm);
     plat.vm_states
         .insert(project_id.to_string(), VmLifecycle::Running);
-    let incarnation = plat.vm_incarnations.commit(project_id);
+    plat.vm_incarnations.commit(project_id);
     // [R4] Stamp the tier this deploy committed so the NEXT deploy can detect an in-place flip.
     // Stamped HERE, at commit-to-Running — not after `wait_for_agent`/`boot_db_vm` — because the
     // VM can already be writing its DB from this point: a later failure leaves this tree live (a
@@ -544,11 +447,7 @@ async fn replace_vms(
     // (neither disk is reaped by a config edit), so re-adding the DB at the OTHER tier is the
     // same stranding flip. Deleting it here let colocated → no DB → dedicated launder past R4.
     // Only project deletion clears it.
-    record_deployed_tier(
-        &plat.store,
-        project_id,
-        &plat.data_dir.join("hosting").join(project_id).join("live"),
-    );
+    record_deployed_tier(&plat.store, project_id, tree);
     // Cold boot always runs the CURRENT rootfs; track it so a later hibernate stamps the truthful
     // hash (and keeps the GC reference set honest). Clear any wake-failure throttle: this project
     // is now freshly booted, so a stale entry mustn't fast-fail a routing-miss request.
@@ -580,12 +479,13 @@ async fn replace_vms(
 
     wait_for_agent(&alloc.ip).await?;
 
-    route_if_current(
-        platform,
-        &routing,
-        &domain_map,
+    // Refused: its teardown is queued for the lock, and ends the VM, or a fence has killed it.
+    register_routes(
+        &*platform.lock().await,
+        &planes.routing,
+        &planes.domains,
         project_id,
-        incarnation,
+        generation,
         &alloc.ip,
     )
     .await?;
@@ -598,7 +498,7 @@ async fn replace_vms(
     // this entirely (their DB is the loopback process inside the app VM booted above).
     if dedicated {
         slots.db_used();
-        boot_db_vm(project_id, platform, db_reach_for_db_vm.as_ref()).await?;
+        boot_db_vm(project_id, tree, platform, db_reach_for_db_vm.as_ref()).await?;
     }
     Ok(())
 }

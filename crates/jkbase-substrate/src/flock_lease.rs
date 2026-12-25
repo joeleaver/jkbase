@@ -169,8 +169,8 @@ impl Lease for FlockLease {
         // holder's. Keep the .epoch file (monotonic across acquisitions).
         let _ = std::fs::remove_file(self.token_path(&token.scope));
         if let Some(h) = held.remove(&token.scope) {
-            // Closing alone isn't enough: a child forked at this moment has the same open file, and
-            // with it the lock, until it execs.
+            // Unlock, not just close: a child forked at this moment has the same open file, and with
+            // it the lock, until it execs.
             h.lock.unlock()?;
         }
         Ok(())

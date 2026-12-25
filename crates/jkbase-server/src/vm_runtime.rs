@@ -1,11 +1,14 @@
 //! Steps shared by every path that commits a VM to Running (deploy, wake, adoption) or reaps one:
-//! the re-adoption handoff record and the per-project FC reaper.
+//! the re-adoption handoff record, the bounded start, and the per-project FC reaper.
 
 use crate::adoption::proc_starttime;
 use crate::vm_identity::VmRole;
+use crate::vm_launch::Launcher;
 use crate::{handoff, vm_identity};
 use jkbase_control::store::VmAllocation;
+use jkbase_orch::vm::VmInstance;
 use std::path::Path;
+use std::time::Duration;
 use tracing::warn;
 
 /// Write the per-VM re-adoption record at commit-to-Running (deploy + wake). `fc_pid` +
@@ -52,6 +55,28 @@ pub(crate) fn write_handoff_record(
         warn!(project = %project_id, error = %e,
             "failed to write re-adoption handoff (VM will cold-boot on next restart)");
     }
+}
+
+/// How long a Firecracker may take to be set up and started, or to load a snapshot. Its API has no bound
+/// of its own, and the caller holds the VM's lock.
+const START_WAIT: Duration = Duration::from_secs(60);
+
+/// Bound `start`, the start or restore of `id`'s Firecracker. One that failed is dead on return, as far
+/// as it can be confirmed: dropping it kills it without waiting, and the caller lets go of its disk.
+pub(crate) async fn started(
+    launcher: &Launcher,
+    id: &str,
+    start: impl Future<Output = anyhow::Result<VmInstance>>,
+) -> anyhow::Result<VmInstance> {
+    let e = match tokio::time::timeout(START_WAIT, start).await {
+        Ok(Ok(vm)) => return Ok(vm),
+        Ok(Err(e)) => e,
+        Err(_) => anyhow::anyhow!("Firecracker didn't start within {START_WAIT:?}"),
+    };
+    if let Err(alive) = launcher.reap(id).await {
+        return Err(e.context(alive));
+    }
+    Err(e)
 }
 
 /// Kill any Firecracker process still running for `project_id` and confirm it is gone. `Err`

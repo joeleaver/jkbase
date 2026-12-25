@@ -102,7 +102,7 @@ pub enum UnsubRcpt {
     /// `u-{token}@unsub.{suffix}`: accept, then [`PATH_UNSUB_MAILTO`] with the token. Never
     /// replied to or bounced (P0-MAIL-3).
     Token(String),
-    /// `confirm@unsub.{suffix}`: auto-replies and bounces to jkbase's confirmations. Accept and
+    /// `confirm@` and `notices@unsub.{suffix}`: auto-replies and bounces to jkbase's own mail. Accept and
     /// discard, unread.
     Discard,
     /// Any other local part there: refuse at RCPT.
@@ -121,7 +121,7 @@ pub fn classify_unsub_rcpt(rcpt: &str, mail_suffix: &str) -> UnsubRcpt {
         return UnsubRcpt::NotOurs;
     }
     let local = local.to_ascii_lowercase();
-    if local == CONFIRM_LOCAL {
+    if local == CONFIRM_LOCAL || local == crate::mail_notice::NOTICE_LOCAL {
         return UnsubRcpt::Discard;
     }
     match local.strip_prefix(MAILTO_PREFIX) {

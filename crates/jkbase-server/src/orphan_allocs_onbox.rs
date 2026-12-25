@@ -16,7 +16,7 @@
 use crate::boot_reconcile::backfill_domains;
 use crate::data_disk::release_data_disk;
 use crate::db_vm::boot_db_vm;
-use crate::hibernate::{Why, hibernate_project};
+use crate::hibernate::{Why, hibernate_if_free};
 use crate::log_shipper::LogShipper;
 use crate::orphan_allocs::cleanup_orphans;
 use crate::platform::{Incarnations, PlatformState, VmLifecycle};
@@ -24,7 +24,7 @@ use crate::rootfs_cas;
 use crate::tap::{run_cmd, teardown_tap};
 use crate::vm_identity;
 use crate::vm_runtime::reap_firecracker;
-use crate::wake_vm::wake_project_inner;
+use crate::wake::wake_project;
 use jkbase_common::config::PlatformEgress;
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::{Project, ProjectState, Store, VmAllocation};
@@ -65,7 +65,9 @@ fn platform(env: &Env, store: Store) -> Arc<Mutex<PlatformState>> {
         vms: HashMap::new(),
         vm_states: HashMap::new(),
         vm_incarnations: Incarnations::default(),
-        db_boots: HashMap::new(),
+        vm_locks: Default::default(),
+        fc_stopping: HashMap::new(),
+        closing: false,
         sleeps: Default::default(),
         deploying: Default::default(),
         vm_rootfs_hashes: HashMap::new(),
@@ -205,10 +207,10 @@ async fn hibernated_vm_restores_after_restart_onbox() {
     let outcome: Result<(), String> = async {
         let plat_now = slot.clone().unwrap();
         // 1. Boot + hibernate (the shutdown pass's per-VM step).
-        boot_db_vm(pid, &plat_now, Some(&reach)).await.map_err(|e| format!("boot: {e:#}"))?;
-        hibernate_project(&vm, plat_now.clone(), routing.clone(), shipper.clone(), Why::MustStop)
-            .await
-            .map_err(|e| format!("hibernate: {e:#}"))?;
+        boot_db_vm(pid, &live, &plat_now, Some(&reach)).await.map_err(|e| format!("boot: {e:#}"))?;
+        if !hibernate_if_free(&vm, &plat_now, &routing, &shipper, Why::MustStop).await {
+            return Err("hibernate: busy".into());
+        }
         let alloc = {
             let p = plat_now.lock().await;
             if p.vm_states.get(&vm) != Some(&VmLifecycle::Hibernated) {
@@ -276,7 +278,7 @@ async fn hibernated_vm_restores_after_restart_onbox() {
 
         // 4. Wake: restore, not "no allocation, cold booting".
         logs.lock().unwrap().clear();
-        let ip = wake_project_inner(
+        let ip = wake_project(
             &vm,
             plat_now.clone(),
             routing.clone(),
@@ -284,7 +286,7 @@ async fn hibernated_vm_restores_after_restart_onbox() {
             shipper.clone(),
         )
         .await
-        .map_err(|e| format!("wake: {e:#}"))?;
+        .map_err(|e| format!("wake: {e:?}"))?;
         let log = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
         let restored = log.contains("restoring from snapshot")
             && (log.contains("wake_outcome=\"restored\"") || log.contains("wake_outcome=restored"));

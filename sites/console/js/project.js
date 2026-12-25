@@ -3,6 +3,7 @@ import { loadDbBackups, loadDbKeys, loadDbSchema } from "./db-api.js";
 import { loadDeployments, loadUsage } from "./deployments-api.js";
 import { loadDiskBackup } from "./disk-backup-api.js";
 import { loadDomains } from "./domains-api.js";
+import { loadHeldMail, loadMailboxesOn, resetHeldMail } from "./held-mail-api.js";
 import { loadLogs } from "./logs.js";
 import { loadBuckets } from "./objects-api.js";
 import { loadSlowTier } from "./slow-tier-api.js";
@@ -61,6 +62,7 @@ export function openProject(project) {
   state.diskBackupConfirm = null;
   state.diskBackupBusy = false;
   state.diskBackupError = null;
+  resetHeldMail();
   render();
   // Fetch all data in parallel
   loadStatus(project.id);
@@ -71,6 +73,7 @@ export function openProject(project) {
   loadBuckets(project.id);
   loadSlowTier(project.id);
   loadDiskBackup(project.id);
+  loadMailboxesOn(project.id);
   loadDbKeys(project.id);
   loadDbBackups(project.id);
   loadUsage(project.id);
@@ -96,6 +99,9 @@ export function setProjectTab(tab) {
   state.dbNote = null;
   state.diskBackupConfirm = null;
   state.diskBackupError = null;
+  state.heldNote = null;
+  state.heldError = null;
+  state.heldDeleteConfirm = null;
   // Reset the object browser to a fresh bucket list on every tab change so a stale
   // folder view (or a since-deleted bucket) can't linger when returning to Storage.
   state.showCreateBucket = false;
@@ -113,6 +119,11 @@ export function setProjectTab(tab) {
     loadBuckets(state.currentProject.id);
     loadSlowTier(state.currentProject.id);
     loadDiskBackup(state.currentProject.id);
+  }
+  if (tab === "mail" && state.currentProject) {
+    // They may have been switched off since the project was opened.
+    loadMailboxesOn(state.currentProject.id);
+    loadHeldMail(state.currentProject.id, false);
   }
   // Re-fetch DB keys + backups + schema when entering the Database tab.
   if (tab === "database" && state.currentProject) {

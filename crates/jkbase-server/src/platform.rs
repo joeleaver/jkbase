@@ -5,14 +5,15 @@
 use crate::l4_ports::{
     L4_PORT_RANGE, l4_bind_probe, l4_port_candidates, next_agent_udp_port, validate_l4_port_range,
 };
+use crate::routes::drop_routes;
 use crate::sleeps::Sleeps;
 use crate::tap::slot_identity;
+use crate::vm_lock::VmLocks;
 use anyhow::{Context, Result};
 use jkbase_common::config::{L4Proto, PlatformEgress};
-use jkbase_common::routing::drop_vm_routes;
 use jkbase_common::served_deployment::ServedDeployments;
 use jkbase_control::store::{PortAllocation, Project, ProjectState, Store, VmAllocation};
-use jkbase_orch::vm::VmInstance;
+use jkbase_orch::vm::{FcProcess, VmInstance};
 use jkbase_substrate::{DataDiskProvider, FenceToken, Lease};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -27,24 +28,12 @@ pub(crate) enum VmLifecycle {
     Hibernating,
 }
 
-/// True while a wake or hibernate is mid-flight for a VM id. Both drop the platform lock across
-/// their slow VM op while still holding the id's data-disk lease (+ for hibernate, a paused-but-
-/// alive FC mapping the disk), so anything that would supersede/re-fence that id must wait it out.
-pub(crate) fn lifecycle_in_flight(state: Option<&VmLifecycle>) -> bool {
-    matches!(
-        state,
-        Some(VmLifecycle::Waking) | Some(VmLifecycle::Hibernating)
-    )
-}
-
 /// Per-VM-id incarnation markers. A fresh marker is minted at every commit-to-Running (deploy,
 /// wake, DB-VM boot, re-adoption) and dropped whenever the VM is retired — superseded, torn down,
-/// self-fenced, force-stopped or hibernated. `hibernate_project` drops the lock across its
-/// pause+snapshot: it captures the marker up front and, on relocking, acts only if it is STILL
-/// current. Otherwise the VM it paused was retired under it and the id's `disk_tokens` / `vms` /
-/// `vm_states` / snapshot meta now belong to a newer incarnation (or to nobody) — releasing that
-/// token would detach a LIVE FC's loop device (RWO broken), and stamping `Hibernated` + a snapshot
-/// over a `Running` VM would later restore stale guest RAM against a newer disk.
+/// self-fenced, force-stopped or hibernated. All but the self-fence hold the VM's lock; it can't
+/// wait for one, so whoever works on the VM without the platform lock captures the marker first. No
+/// longer current: the VM was killed for its lost disk lease, and a snapshot of it must not be kept,
+/// as another host may write the disk since.
 #[derive(Default)]
 pub(crate) struct Incarnations {
     current: HashMap<String, u64>,
@@ -64,15 +53,7 @@ impl Incarnations {
     pub(crate) fn retire(&mut self, id: &str) {
         self.current.remove(id);
     }
-    /// The marker of the VM a lock-dropping op is about to act on. A `Running` VM always has one;
-    /// mint defensively if not, so the op still detects a later supersede.
-    pub(crate) fn capture(&mut self, id: &str) -> u64 {
-        match self.current.get(id) {
-            Some(n) => *n,
-            None => self.commit(id),
-        }
-    }
-    /// The live VM's marker, if one is committed (read-only, unlike [`Self::capture`]).
+    /// The live VM's marker, if one is committed.
     pub(crate) fn current(&self, id: &str) -> Option<u64> {
         self.current.get(id).copied()
     }
@@ -85,23 +66,9 @@ impl Incarnations {
     }
 }
 
-/// A superseded hibernate's ONLY write: if its VM was retired and nothing has recommitted (the
-/// superseder failed or is still booting), the `Hibernating` it set is still its own — a newer
-/// incarnation's hibernate needs a commit first — so settle it to `Hibernated` (no snapshot meta ⇒
-/// the next wake cold-boots), as `force_stop_and_cleanup` would. Left alone it would wedge the id:
-/// wakes time out waiting on it and deploys wait it out then fail. Anything else is not ours.
-pub(crate) fn settle_superseded_hibernate(plat: &mut PlatformState, id: &str) {
-    if plat.vm_incarnations.is_vacant(id)
-        && plat.vm_states.get(id) == Some(&VmLifecycle::Hibernating)
-    {
-        plat.vm_states
-            .insert(id.to_string(), VmLifecycle::Hibernated);
-    }
-}
-
 /// After a failed deploy or restart that left `id` without a VM: settle it to `Hibernated` and drop
 /// its route, so the next request boots it. A failure that left a VM (a refusal, a new VM whose agent
-/// is slow) isn't touched. The caller holds the project's deploy lock.
+/// is slow) isn't touched. The caller holds the VM's lock.
 pub(crate) async fn settle_failed_deploy(
     platform: &tokio::sync::Mutex<PlatformState>,
     routing: &jkbase_proxy::RoutingTable,
@@ -110,25 +77,29 @@ pub(crate) async fn settle_failed_deploy(
     let mut plat = platform.lock().await;
     if plat.vms.contains_key(id)
         || !plat.vm_incarnations.is_vacant(id)
-        || plat.vm_states.get(id) != Some(&VmLifecycle::Running)
+        || !matches!(
+            plat.vm_states.get(id),
+            // `Hibernating` under the VM's lock: a hibernation that panicked.
+            Some(VmLifecycle::Running | VmLifecycle::Hibernating)
+        )
     {
         return;
     }
-    drop_vm_routes(&mut *routing.write().await, id);
+    drop_routes(routing, id).await;
     plat.vm_states
         .insert(id.to_string(), VmLifecycle::Hibernated);
     tracing::warn!(project = %id, "no VM after a failed deploy; the next request boots it");
 }
 
-/// The projects a [`crate::deploy::handle_deploy`] is at work on. It commits a VM to `Running` before
-/// that VM's agent answers and its routes are registered, so the bandwidth cap and the idle loop
-/// leave such a project alone until the deploy is done.
+/// The projects a [`crate::vm_ops::deploy_locked`] is at work on. The app's VM lock says so of the app
+/// alone: the bandwidth cap and the idle loop leave the project's other VMs alone too until the deploy
+/// is done.
 #[derive(Clone, Default)]
 pub(crate) struct Deploying(Arc<std::sync::Mutex<HashMap<String, u32>>>);
 
 impl Deploying {
     /// `project` is being deployed until the returned guard is dropped (on any exit of the deploy,
-    /// a cancelled one included). Counted: a wake's cold boot can overlap a deploy.
+    /// a cancelled one included). Counted, so that none ends the mark of another.
     pub(crate) fn begin(&self, project: &str) -> DeployingGuard {
         *self.map().entry(project.to_string()).or_default() += 1;
         DeployingGuard {
@@ -139,11 +110,6 @@ impl Deploying {
 
     pub(crate) fn contains(&self, project: &str) -> bool {
         self.map().contains_key(project)
-    }
-
-    /// Whether a second deploy of `project` is at work besides the caller's own.
-    pub(crate) fn others(&self, project: &str) -> bool {
-        self.map().get(project).is_some_and(|n| *n > 1)
     }
 
     fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, u32>> {
@@ -185,11 +151,14 @@ pub(crate) struct PlatformState {
     /// [`WAKE_BACKOFF`] of it so a doomed project can't be spun into unbounded boot attempts by
     /// continuous traffic. Cleared on a successful wake.
     pub(crate) wake_failures: HashMap<String, std::time::Instant>,
-    /// `boot_db_vm` calls in flight per DB VM id (a count: a deploy's and a wake-path cold boot's
-    /// can overlap). Such a boot holds the DB VM's allocation from before its fence until it
-    /// commits, so `drop_dedicated_db` refuses while this is non-zero. Each boot owns its own
-    /// increment ([`DbBootGuard`]), unlike the shared `vm_states` entry.
-    pub(crate) db_boots: HashMap<String, u32>,
+    /// One lock per VM id. Cloned out under a short platform lock, never waited for under it.
+    pub(crate) vm_locks: VmLocks,
+    /// The Firecrackers whose handle the holder of the VM's lock has taken out of `vms`, until it
+    /// lets go of the disk: a self-fence kills them without the handle ([`crate::vm_retire`]).
+    pub(crate) fc_stopping: HashMap<String, FcProcess>,
+    /// The server is stopping: no VM is woken any more, as it would only die with the server, and its
+    /// snapshot with it.
+    pub(crate) closing: bool,
     /// See [`Deploying`].
     pub(crate) deploying: Deploying,
     pub(crate) store: Store,
@@ -249,7 +218,9 @@ impl PlatformState {
             vms: HashMap::new(),
             vm_states: HashMap::new(),
             vm_incarnations: Incarnations::default(),
-            db_boots: HashMap::new(),
+            vm_locks: VmLocks::default(),
+            fc_stopping: HashMap::new(),
+            closing: false,
             sleeps: Sleeps::default(),
             deploying: Deploying::default(),
             vm_rootfs_hashes: HashMap::new(),
@@ -436,6 +407,7 @@ pub(crate) fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jkbase_common::routing::vm_key;
 
     #[test]
     fn a_project_is_deploying_until_its_last_deploy_ends() {
@@ -448,16 +420,6 @@ mod tests {
         assert!(!deploying.contains("p"));
     }
 
-    /// Exactly the two lock-dropping transitions gate a supersede; settled states don't.
-    #[test]
-    fn lifecycle_in_flight_is_waking_or_hibernating_only() {
-        assert!(lifecycle_in_flight(Some(&VmLifecycle::Waking)));
-        assert!(lifecycle_in_flight(Some(&VmLifecycle::Hibernating)));
-        assert!(!lifecycle_in_flight(Some(&VmLifecycle::Running)));
-        assert!(!lifecycle_in_flight(Some(&VmLifecycle::Hibernated)));
-        assert!(!lifecycle_in_flight(None));
-    }
-
     /// With no VM left the next request must find it asleep, not routed to nobody; one that has a
     /// VM (its incarnation is committed) is left as it is.
     #[tokio::test]
@@ -466,12 +428,10 @@ mod tests {
         let store = Store::open(&dir.path().join("db.redb")).unwrap();
         let mut plat = PlatformState::for_test(dir.path(), store);
         let routing: jkbase_proxy::RoutingTable = Default::default();
-        for id in ["gone", "up"] {
-            plat.vm_states.insert(id.into(), VmLifecycle::Running);
-        }
         for (id, ip) in [("gone", "192.0.2.1"), ("up", "192.0.2.2")] {
+            plat.vm_states.insert(id.into(), VmLifecycle::Running);
             let mut table = routing.write().await;
-            for key in [jkbase_common::routing::vm_key(id), id.into(), format!("{id}.example.com")] {
+            for key in [vm_key(id), id.into(), format!("{id}.example.com")] {
                 table.insert(key, ip.into());
             }
         }
@@ -488,52 +448,24 @@ mod tests {
         assert!(routes.values().all(|ip| ip == "192.0.2.2"));
     }
 
-    /// The hibernate-vs-supersede race: a hibernate captures its VM's marker, drops the lock, and
-    /// meanwhile a redeploy retires that VM and commits a new one. On relock the capture must read
-    /// stale — both in the supersede-only window (nothing recommitted yet) and after the new commit
-    /// — while an undisturbed hibernate still reads current. Markers never repeat across ids or
-    /// retire/recommit cycles (no ABA).
+    /// A hibernation captures its VM's marker and works without the platform lock; a self-fence
+    /// meanwhile retires it. The capture then reads stale, before and after the next VM's commit.
+    /// Markers never repeat across ids or retire/recommit cycles (no ABA).
     #[test]
-    fn hibernate_capture_goes_stale_on_supersede_and_never_aliases() {
+    fn a_captured_marker_goes_stale_and_never_aliases() {
         let mut inc = Incarnations::default();
-        let old = inc.commit("p.db");
-        let captured = inc.capture("p.db");
-        assert_eq!(captured, old, "capture of a committed VM is its marker");
-        assert!(inc.is_current("p.db", captured));
+        assert_eq!(inc.current("p.db"), None);
+        let captured = inc.commit("p.db");
+        assert_eq!(inc.current("p.db"), Some(captured));
+        assert!(inc.is_current("p.db", captured) && !inc.is_vacant("p.db"));
 
-        // boot_db_vm's supersede retires the paused VM's incarnation…
-        assert!(!inc.is_vacant("p.db"));
         inc.retire("p.db");
-        assert!(
-            !inc.is_current("p.db", captured),
-            "superseded, not yet recommitted"
-        );
-        assert!(
-            inc.is_vacant("p.db"),
-            "the stale hibernate may settle its own Hibernating"
-        );
-        // …then commits the new boot.
+        assert!(!inc.is_current("p.db", captured) && inc.is_vacant("p.db"));
         let new = inc.commit("p.db");
-        assert!(
-            !inc.is_vacant("p.db"),
-            "a newer incarnation's state is off-limits"
-        );
         assert_ne!(new, captured);
-        assert!(
-            !inc.is_current("p.db", captured),
-            "a newer incarnation owns the id"
-        );
-        assert!(inc.is_current("p.db", new));
+        assert!(!inc.is_current("p.db", captured) && inc.is_current("p.db", new));
 
-        // A marker is unique across ids too: another VM's marker never reads current here.
         let other = inc.commit("q");
-        assert!(!inc.is_current("p.db", other));
-        assert!(inc.is_current("q", other));
-
-        // A Running VM with no marker (defensive) is minted one, which then guards like any other.
-        let minted = inc.capture("r");
-        assert!(inc.is_current("r", minted));
-        inc.commit("r");
-        assert!(!inc.is_current("r", minted));
+        assert!(!inc.is_current("p.db", other) && inc.is_current("q", other));
     }
 }
