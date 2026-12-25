@@ -43,6 +43,11 @@ git pull --ff-only
 # helper is the version being deployed.
 source tools/join-ops-cgroup.sh
 
+# From before the build until the API answers: the backups' switch-off mustn't restart the server in
+# between (tools/restart-lock.sh).
+source tools/restart-lock.sh
+jkbase_restart_lock
+
 source tools/judge-server-build.sh
 echo "Building jkbase-server + CLI..."
 cargo build --release -p jkbase-server -p jkbase-cli 2>&1 | tail -3
@@ -177,6 +182,12 @@ if ! command -v bridge >/dev/null 2>&1; then
     sudo apt-get install -y -qq iproute2
 fi
 
+# Without it no address of a removed VM is ever given out again.
+if ! command -v conntrack >/dev/null 2>&1; then
+    echo "Installing conntrack (runtime VM slot dependency)..."
+    sudo apt-get install -y -qq conntrack
+fi
+
 # udev leaves jkbase's own disks alone. Checked on the spot: a failure stops the deploy here,
 # before the restart.
 echo "Installing the udev rule for jkbase's disks..."
@@ -244,6 +255,10 @@ while :; do
     echo "  ...waiting ($(( now - start ))s): ${last_line:0:120}"
     sleep 5
 done
+# Before the lock goes: from then on a `.upgrading` may be the switch-off's own.
+sudo rm -f /var/jkbase/.upgrading
+trap - EXIT
+jkbase_restart_unlock
 
 # The backup keeper's check VM knows the index layouts and tables of the version it was built from
 # (docs/keeper.md). Not essential to the deploy: an old one answers "could not tell". While the

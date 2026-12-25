@@ -62,7 +62,7 @@ async fn a_deploy_waits_for_the_hibernation() {
     assert!(committed.try_recv().is_err(), "both at once");
     guest.let_go();
     assert!(asleep.await.unwrap());
-    // It ends at the missing `live`, past its commit point.
+    // It ends at a tree no image can be built of, past its commit point.
     assert!(deploy.await.unwrap().is_err());
     assert!(committed.try_recv().is_ok());
     h.assert_settled(A).await;

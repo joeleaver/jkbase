@@ -27,6 +27,7 @@ mod db_retention;
 mod db_vm;
 mod deploy;
 mod deploy_gate;
+mod deploy_slots;
 mod disk_io_priority;
 mod dns_forwarder;
 mod egress;
@@ -42,6 +43,7 @@ mod key_pair_file;
 mod l4_ports;
 mod l4_runtime;
 mod layer_plan;
+mod log_lines;
 mod log_shipper;
 mod mail_dns_cloudflare;
 mod mail_edge;
@@ -66,6 +68,7 @@ mod routes;
 mod scheduler;
 mod self_fence;
 mod shutdown;
+mod slot_release;
 mod slow_remote;
 mod sleeps;
 mod snapshot_single_use;
@@ -156,7 +159,8 @@ async fn async_main() -> Result<()> {
         return boot::needs::write_needs();
     }
 
-    tracing_subscriber::fmt::init();
+    log_lines::init();
+    tokio::spawn(log_lines::sign_of_life());
 
     let args = Args::parse();
 

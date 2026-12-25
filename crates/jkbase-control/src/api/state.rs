@@ -6,7 +6,8 @@ use super::*;
 /// Boot the project's runtime on the tree just swapped live: called with
 /// `(project_id, version, commit)` by deploy, build, rollback and restart. The callback calls
 /// [`DeployCommit::commit`] at the deploy's commit point (past its last refusal, as it starts
-/// tearing down the old VM), and may return [`DeployRefused`] only before that. See
+/// tearing down the old VM), and may return [`DeployRefused`] or
+/// [`HostFull`] only before that. See
 /// [`DeployCommit`] for what each outcome means.
 pub type DeployCallback = Box<
     dyn Fn(String, u64, DeployCommit) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>

@@ -13,6 +13,7 @@
 //! - **All of it or none**: one transaction, data keys included.
 
 use super::*;
+use jkbase_pace::scratch::ScratchDb;
 use redb::{ReadableTableMetadata, TableHandle};
 use std::collections::HashMap;
 
@@ -25,6 +26,7 @@ const CACHE_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const OF_THE_OLD_HOST: &[TableDefinition<&str, &[u8]>] = &[
     // An allocation of another host is never reaped, and its address is given to nobody.
     VM_ALLOCATIONS,
+    RETIRED_SLOTS,
     HOSTS,
     SNAPSHOTS,
     SERVED_DEPLOYMENTS,
@@ -61,9 +63,12 @@ pub struct SnapshotFacts {
 
 /// Write into the snapshot at `path` when it was taken. A copy's upload date is the provider's
 /// and says nothing of an old copy uploaded again. Not part of [`Store::snapshot_to`]: two
-/// snapshots of an unchanged store are the same bytes, by which an hourly copy is skipped.
+/// snapshots of an unchanged store are the same bytes, by which an hourly copy is skipped. Not
+/// synced, as the snapshot isn't.
 pub fn stamp_snapshot(path: &Path, taken_unix: u64) -> Result<()> {
-    let db = Database::builder().set_cache_size(CACHE_BYTES).open(path)?;
+    let db = Database::builder()
+        .set_cache_size(CACHE_BYTES)
+        .create_with_backend(ScratchDb::open(path)?)?;
     let txn = db.begin_write()?;
     txn.open_table(BACKUP_STATE)?
         .insert(SNAPSHOT_TAKEN, taken_unix)?;

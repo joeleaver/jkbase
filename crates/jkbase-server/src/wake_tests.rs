@@ -128,8 +128,8 @@ async fn a_deploy_waits_for_the_wake() {
     let deploy = tokio::spawn(deploy(h.planes.clone(), id.into(), commit));
     tokio::time::sleep(SOON).await;
     assert!(committed.try_recv().is_err(), "both at once");
-    // Without content the deploy ends once it has stopped the woken VM.
-    std::fs::remove_dir(h.live(id)).unwrap();
+    // No image can be built there: the deploy ends once it has stopped the woken VM.
+    std::fs::write(h.dir.path().join("content-images"), "").unwrap();
     guest.let_go();
     woken.await.unwrap().unwrap();
     assert!(deploy.await.unwrap().is_err());

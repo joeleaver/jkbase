@@ -1,6 +1,6 @@
 //! Races of deploy, delete, database drop and visitors for one VM, and callers that hang up. A
 //! process stands in for the Firecracker: killed, but not reaped by the test, it is one that won't
-//! die. The deploys end at their missing `live` tree, past the old VM's end and before any TAP.
+//! die. The deploys end at a tree no image can be built of, past the old VM's end.
 
 use super::*;
 use crate::self_fence::{Fenced, self_fence_project};
@@ -198,6 +198,7 @@ async fn every_vm_of_a_project_is_taken_down_under_its_own_lock() {
         }
         let held = h.plat().await.vm_locks.try_lock(&id);
         assert!(h.teardown("vmops-a").await.is_err(), "{id}");
+        h.unbootable("vmops-a").await;
         assert!(h.deploy("vmops-a").await.is_err(), "{id}");
         assert_eq!(h.state(&id).await, Some(VmLifecycle::Running), "{id}");
         assert!(h.plat().await.disk_tokens.contains_key(&id), "{id}");
@@ -213,7 +214,7 @@ async fn a_failed_deploy_leaves_a_db_drop_alone() {
     let child = h.run_vm("vmops-a.db").await;
     let dropped = tokio::spawn(h.drop_db("vmops-a"));
     h.stopping("vmops-a.db").await;
-    h.make_tree("vmops-a");
+    h.unbootable("vmops-a").await;
     assert!(h.deploy("vmops-a").await.is_err());
     assert_eq!(h.state("vmops-a.db").await, Some(VmLifecycle::Running));
     drop(child);
@@ -263,8 +264,8 @@ async fn a_visitor_does_not_deploy_what_is_gone() {
 async fn a_wake_that_must_deploy_outlives_its_visitor() {
     let h = Host::new();
     let child = h.run_vm("vmops-a").await;
-    // A snapshot lets the project wake; without an allocation it is a deploy, which fails for want
-    // of a `live`.
+    // Without an allocation the wake is a deploy, whatever snapshot there is.
+    h.unallocate("vmops-a").await;
     let files = ["snapshot", "mem"].map(|f| h.dir.path().join(f));
     let image = h.dir.path().join("content-images/vmops-a.ext4");
     std::fs::create_dir_all(image.parent().unwrap()).unwrap();

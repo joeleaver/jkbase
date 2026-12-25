@@ -4,6 +4,7 @@ use crate::mail_vm::unproven_tests::Disk;
 use crate::self_fence::{Fenced, self_fence_project};
 use crate::vm_lock::lock_vm;
 use crate::vm_ops::{deploy, drop_dedicated_db, teardown};
+use crate::vm_test_host::make_unbootable;
 use jkbase_control::api::{DbDropOutcome, DeployCommit};
 use stand_in::{Makes, USED, Vm};
 use std::sync::atomic::Ordering::SeqCst;
@@ -451,9 +452,9 @@ async fn a_deploy_and_a_database_drop_dont_wait_for_a_sleep() {
             let dropped = timeout(SOON, dropped).await.expect("at once");
             assert!(!matches!(dropped, Ok(DbDropOutcome::Busy)));
         } else {
-            std::fs::create_dir_all(vm.dir.path().join("hosting").join(id)).unwrap();
+            // No image can be built of it.
+            make_unbootable(&vm.dir.path().join("hosting").join(id).join("live"));
             let deployed = deploy(planes, id.into(), DeployCommit::unobserved());
-            // There is nothing to deploy.
             assert!(timeout(SOON, deployed).await.expect("at once").is_err());
         }
         assert!(sleep.await.unwrap());

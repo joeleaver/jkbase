@@ -26,6 +26,7 @@ use crate::tap::{teardown_mail_slot, teardown_tap};
 use crate::vm_identity;
 use crate::vm_launch::Launcher;
 use crate::vm_lock::VmGuard;
+use crate::vm_runtime::reap_firecracker;
 use anyhow::{Context, Result};
 use jkbase_control::store::{Store, VmAllocation};
 use std::collections::HashMap;
@@ -129,16 +130,19 @@ pub(crate) async fn cleanup_orphans(platform: &Arc<Mutex<PlatformState>>) {
                 ip = %alloc.ip,
                 "cleaning up orphaned allocation"
             );
-            // Free the address only once its guest is cut off the bridge: nothing proved its
-            // Firecracker gone (it just doesn't answer :80), and the next holder's identity
+            // Free the address only once its guest is dead and cut off the bridge: that it doesn't
+            // answer :80 proves neither, and the next holder's identity
             // (mail attestation, `jkbase_control::mail::attest`) counts on no frame from this
-            // guest arriving after the slot is handed out. A TAP that won't go keeps the slot
-            // for the next start.
+            // guest arriving after the slot is handed out. A Firecracker or TAP that won't go
+            // keeps the slot for the next start.
             // A mail VM's silence says nothing either: its jail does.
             let mut _held = None;
             let freed = match vm_identity::split_vm_id(&alloc.project_id).1 {
                 vm_identity::VmRole::App | vm_identity::VmRole::Db => {
-                    teardown_tap(&alloc.tap_device).await
+                    match reap_firecracker(&alloc.project_id).await {
+                        Ok(()) => teardown_tap(&alloc.tap_device).await,
+                        Err(e) => Err(anyhow::anyhow!("firecracker: {e}")),
+                    }
                 }
                 vm_identity::VmRole::Mail => match gone(&plat, &alloc.project_id) {
                     Ok(vm) => {
@@ -150,7 +154,7 @@ pub(crate) async fn cleanup_orphans(platform: &Arc<Mutex<PlatformState>>) {
             };
             if let Err(e) = freed {
                 warn!(project = %alloc.project_id, tap = %alloc.tap_device, error = %e,
-                      "orphaned allocation's TAP won't go; keeping its slot");
+                      "orphaned allocation's VM or TAP won't go; keeping its slot");
                 continue;
             }
             let _ = plat.store.remove_vm_allocation(&alloc.project_id);
@@ -226,6 +230,28 @@ mod tests {
         drop(held);
         std::fs::create_dir_all(f.data.join("cgroup/jkbase-mail/gone/held")).unwrap();
         assert!(gone(&plat, "gone.mail").is_err());
+    }
+
+    /// Nothing answers for it, but its process is there: it ends before the slot is let go.
+    #[tokio::test]
+    async fn an_orphans_silent_firecracker_dies_before_its_slot_goes() {
+        let f = fx();
+        let mut slot = alloc("orphan-reap-test", "");
+        slot.ip = "127.0.0.9".into(); // nobody listens there
+        slot.tap_device = "jkbor9".into();
+        f.store.save_vm_allocation(&slot).unwrap();
+        let sock = f.data.join("run/orphan-reap-test/firecracker.sock");
+        let name = format!("vmm --api-sock {}", sock.display());
+        let mut vmm = tokio::process::Command::new("bash")
+            .args(["-c", "exec -a \"$0\" sleep 60", &name])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let plat = PlatformState::for_test(&f.data, f.store.clone());
+        cleanup_orphans(&Arc::new(Mutex::new(plat))).await;
+        assert!(f.store.list_vm_allocations().unwrap().is_empty());
+        let ended = tokio::time::timeout(Duration::from_secs(1), vmm.wait()).await;
+        assert!(ended.is_ok(), "it still runs");
     }
 
     fn alloc(id: &str, host: &str) -> VmAllocation {

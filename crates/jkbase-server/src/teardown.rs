@@ -101,7 +101,9 @@ pub(crate) async fn free_vm(
     // The lease goes last, so that nobody can attach a disk that is being destroyed.
     note(&mut errors, "data disk", dd.destroy(id).await);
     release_lease_or_keep(platform, id, &mut errors).await;
-    // The TAP goes before the allocation: its name is the slot's, which the next VM may get.
+    // The TAP goes before the allocation: the VM may take its slot back at once, and mustn't lose its
+    // TAP. An app's or database's that won't go keeps the slot from everybody else, until the release
+    // deletes it ([`crate::slot_release`]).
     let alloc = platform.lock().await.store.get_vm_allocation(id);
     let slot_free = match (alloc, split_vm_id(id).1) {
         (Ok(None), _) => true,
@@ -471,6 +473,22 @@ mod tests {
         let errors = free_vm(&vm, &h.planes.platform, Vec::new()).await;
         assert!(errors.iter().any(|e| e.starts_with("slot: ")), "{errors:?}");
         assert!(store.get_vm_allocation(id).unwrap().is_some());
+    }
+
+    /// Its VM may take the slot back at once, so no TAP is left to delete after the slot goes.
+    #[tokio::test]
+    async fn a_db_vms_tap_isnt_left_for_after_its_slot() {
+        let h = Host::new();
+        let id = "tdtap.db";
+        let (platform, wait) = (&h.planes.platform, TEARDOWN_WAIT);
+        h.plat().await.allocate_vm(id).unwrap();
+        let vm = lock_vm(platform, id, wait).await.unwrap();
+        let errors = free_vm(&vm, platform, Vec::new()).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let plat = h.plat().await;
+        assert!(plat.store.get_vm_allocation(id).unwrap().is_none());
+        let resting = plat.store.retired_slots(&plat.host_id).unwrap();
+        assert_eq!(resting.len(), 1);
     }
 
     /// Absent artifacts count as removed (teardown is retried, so it must be idempotent), but a

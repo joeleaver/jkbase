@@ -10,10 +10,10 @@
 
 use super::mover::SWAP_SEQ;
 use super::*;
+use jkbase_pace::scratch;
 use redb::{Key, MultimapTableHandle, ReadTransaction, TableHandle, Value};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -35,16 +35,14 @@ macro_rules! copy_tables {
 impl Index {
     /// Write a consistent copy of the index to `dst` and return the
     /// [`index_seq`](Self::index_seq) it contains (module docs for why it is consistent).
-    /// `dst` is never replaced: an existing path is refused. The copy is built in a 0600
-    /// temp file beside `dst`, fsynced, hard-linked into place (which fails rather than
-    /// overwrite) and the directory fsynced, so `dst` either is absent or a whole,
-    /// durable index.
+    /// `dst` is never replaced: an existing path is refused. See [`publish`]: `dst` is a scratch
+    /// file, not synced.
     pub fn snapshot_to(&self, dst: &Path) -> Result<u64> {
         publish(dst, |file| self.copy_into(file))
     }
 
     fn copy_into(&self, file: File) -> Result<u64> {
-        let copy = db_builder().create_file(file)?;
+        let copy = new_scratch(file)?;
         let r = self.db.begin_read()?;
         check_tables(&r)?;
         let seq = r.open_table(META)?.get(SWAP_SEQ)?.map_or(0, |v| v.value());
@@ -98,11 +96,12 @@ impl Index {
     }
 }
 
-/// Build a fresh index at `dst` with `build` and make it durable, never replacing `dst`:
-/// an existing path is refused. The file is built as a 0600 temp beside `dst`, fsynced,
-/// hard-linked into place (which fails rather than overwrite) and the directory fsynced,
-/// so `dst` either is absent or a whole, durable index. `build` gets the open temp file
-/// and must have dropped every handle on it when it returns.
+/// Build a fresh index at `dst` with `build`, never replacing `dst`: an existing path is
+/// refused. The file is built as a 0600 temp beside `dst` and hard-linked into place (which
+/// fails rather than overwrite), so while the server runs `dst` either is absent or a whole
+/// index. Nothing is synced: the copy is sent from here and thrown away, by a crash too
+/// ([`jkbase_pace::scratch`]). `build` gets the open temp file and must have dropped every
+/// handle on it when it returns.
 pub(super) fn publish<T>(dst: &Path, build: impl FnOnce(File) -> Result<T>) -> Result<T> {
     if dst.symlink_metadata().is_ok() {
         return Err(exists(dst));
@@ -122,18 +121,10 @@ pub(super) fn publish<T>(dst: &Path, build: impl FnOnce(File) -> Result<T>) -> R
     ));
     // Created here, never truncating: a path someone else holds is refused and left
     // alone, so everything below may remove `tmp` as ours.
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let file = scratch::create(&tmp)?;
     let linked = (|| {
-        // `mode` is masked by the umask; make it exactly 0600 whatever the umask.
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         let v = build(file)?;
-        File::open(&tmp)?.sync_all()?;
-        std::fs::hard_link(&tmp, dst).map_err(|e| match e.kind() {
+        scratch::link(&tmp, dst).map_err(|e| match e.kind() {
             io::ErrorKind::AlreadyExists => exists(dst),
             _ => e.into(),
         })?;
@@ -142,16 +133,14 @@ pub(super) fn publish<T>(dst: &Path, build: impl FnOnce(File) -> Result<T>) -> R
     let v = match linked {
         Ok(v) => v,
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = scratch::remove(&tmp);
             return Err(e);
         }
     };
-    // `dst` is linked: a failed unlink of the temp name only leaves a stray file, and
-    // the snapshot itself is still made durable and returned.
-    if let Err(e) = std::fs::remove_file(&tmp) {
+    // `dst` is linked: a failed unlink of the temp name only leaves a stray file.
+    if let Err(e) = scratch::remove(&tmp) {
         tracing::warn!(tmp = %tmp.display(), error = %e, "index snapshot: temp file left behind");
     }
-    File::open(&dir)?.sync_all()?;
     Ok(v)
 }
 

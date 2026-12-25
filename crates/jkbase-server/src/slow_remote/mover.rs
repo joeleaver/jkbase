@@ -19,6 +19,8 @@
 //! **Bounds.** A whole object must move within [`MAX_MOVE`], far under the engine's
 //! `PENDING_ORPHAN_AGE` (12 h). Past that age the sweep takes a pending row for a dead mover's
 //! and deletes its copies. A swap after that is refused, never pointed at copies being deleted.
+//! One that runs out of time starts over at a later pass, from its first byte, so on a disk that is
+//! never idle a large one would never be moved: after [`IDLE_FOR`] it is read at normal priority.
 //!
 //! **Fair passes.** A pass is bounded by [`PassLimits`] (objects, plaintext bytes, wall time,
 //! checked between objects), so a tenant writing new keys faster than they move can't keep one
@@ -53,13 +55,16 @@ use jkbase_objectstore::{
 };
 use jkbase_s3::StorageClass;
 use jkbase_seal::{DataKey, ObjectId};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 /// Longest a single object's move may take, all its segments and copies included. Well under
 /// the engine's 12 h `PENDING_ORPHAN_AGE`. At 50 MB/s to two copies this is ~350 GB.
 pub(crate) const MAX_MOVE: Duration = Duration::from_secs(4 * 3600);
+/// How much of it the reads are at idle disk priority: enough for any object on a disk with time to
+/// spare. The rest is for one without, so that a large object still gets there.
+const IDLE_FOR: Duration = Duration::from_secs(3600);
 /// Objects read from the move queue per index read.
 const BATCH: usize = 64;
 
@@ -202,7 +207,7 @@ pub(crate) async fn move_project(
     let Some(data_key) = keys::sealing_key(ctx.control, project_id, &generation, keys)? else {
         return skipped(Skipped::KeyNotConfirmed);
     };
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let (mut tried, mut tried_bytes) = (0u64, 0u64);
     let mut report = MoveReport::default();
     let mut cursor: Option<Cursor> = from.cloned();
@@ -303,10 +308,11 @@ async fn move_object(
     job: &MoveJob,
 ) -> Result<SwapOutcome> {
     let mut pending: Vec<String> = Vec::with_capacity(job.segments.len());
+    let idle_until = Instant::now() + IDLE_FOR;
     let attempt = async {
         let mut refs = Vec::with_capacity(job.segments.len());
         for seg in &job.segments {
-            refs.push(copy_segment(ctx, store, data_key, seg, &mut pending).await?);
+            refs.push(copy_segment(ctx, store, data_key, seg, idle_until, &mut pending).await?);
         }
         let expected: Vec<String> = job.segments.iter().map(|s| s.id.clone()).collect();
         Ok::<_, anyhow::Error>(
@@ -341,6 +347,7 @@ async fn copy_segment(
     store: &ObjectStore,
     data_key: &DataKey,
     seg: &SegRef,
+    idle_until: Instant,
     pending: &mut Vec<String>,
 ) -> Result<SegRef> {
     let sealed_len = jkbase_seal::sealed_len(seg.size)?;
@@ -374,6 +381,7 @@ async fn copy_segment(
             *oid,
             seg.size,
             ctx.targets.work_dir(),
+            idle_until,
         )
         .await?;
         if sealed.info.sealed_len != sealed_len {

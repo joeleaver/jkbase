@@ -171,6 +171,7 @@ async fn harness() -> Harness {
     .unwrap();
     let setup = Setup {
         sender,
+        file_charge: 0,
         hourly: None,
         keys: Arc::new(BackupKeys {
             host_key: HostKey::create_file(&dir.path().join("host.key")).unwrap(),
@@ -666,3 +667,18 @@ async fn a_round_that_sends_nothing_still_tells_of_a_limit_reached() {
 
 #[path = "worker_control_tests.rs"]
 mod control;
+
+#[test]
+fn a_lane_removes_its_snapshot_at_normal_priority() {
+    use jkbase_pace::scratch::{Op, noted};
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("snapshot");
+    std::fs::write(&at, b"x").unwrap();
+    let lane = move || {
+        jkbase_pace::priority::lower_this_thread().unwrap();
+        drop(Scratch(at.clone()));
+        assert!(!at.exists());
+        assert_eq!(noted(), [(Op::Remove, false)]);
+    };
+    std::thread::spawn(lane).join().unwrap();
+}
