@@ -134,6 +134,24 @@ async fn an_idle_vm_that_must_stop_by_now_doesnt_copy_on() {
     assert!(plat.store.get_snapshot_meta(vm.id).unwrap().is_none());
 }
 
+/// Nobody hears any more that it must stop once it is up again, so nobody is told that it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vm_that_just_got_up_isnt_taken_for_one_that_stops() {
+    for _ in 0..20 {
+        let vm = Vm::running("sleeps-gap", Makes::Endless).await;
+        let sleep = vm.sleep(false);
+        vm.copying().await;
+        vm.platform.lock().await.sleeps.call_off(vm.id);
+        while vm.state().await != Some(VmLifecycle::Running) {
+            tokio::task::yield_now().await;
+        }
+        let done = vm.sleep(true).await.unwrap();
+        assert!(sleep.await.unwrap());
+        let up = vm.state().await == Some(VmLifecycle::Running);
+        assert!(!(done && up), "said to be done, and runs on");
+    }
+}
+
 /// Its disk may already be another VM's: it must never write to it again.
 #[tokio::test]
 async fn a_superseded_vm_is_never_resumed() {
