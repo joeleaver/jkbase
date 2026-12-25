@@ -21,6 +21,7 @@ pub mod events;
 pub mod inbound;
 pub mod marketing;
 pub mod message;
+pub mod notices;
 pub mod policy;
 pub mod smtp;
 pub mod sns;

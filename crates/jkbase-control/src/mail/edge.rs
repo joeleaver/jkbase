@@ -124,6 +124,7 @@ pub fn edge_router(state: Arc<EdgeState>) -> Router {
         .route(PATH_EVENT, post(event))
         .route(PATH_HEALTH, post(health))
         .merge(super::edge_marketing::marketing_routes())
+        .merge(super::mailbox_notices::notice_routes())
         .layer(axum::extract::DefaultBodyLimit::max(MAX_EDGE_BODY))
         .with_state(state)
 }

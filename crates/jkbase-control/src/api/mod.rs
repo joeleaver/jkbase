@@ -55,6 +55,7 @@ mod mail_marketing;
 mod mail_outbound;
 mod mail_platform_domain;
 mod mailbox_access;
+mod mailbox_held;
 mod mailbox_setup;
 mod mailboxes;
 mod objectstore_hooks;
@@ -377,6 +378,8 @@ mod mail_outbound_tests;
 mod mail_tests;
 #[cfg(test)]
 mod mailbox_access_tests;
+#[cfg(test)]
+mod mailbox_held_tests;
 #[cfg(test)]
 mod mailboxes_tests;
 #[cfg(test)]

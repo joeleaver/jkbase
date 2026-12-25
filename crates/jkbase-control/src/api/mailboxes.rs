@@ -239,6 +239,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             post(restore_mailbox),
         )
         .merge(super::mailbox_access::routes())
+        .merge(super::mailbox_held::routes())
         .route("/projects/{id}/mail/changes", get(list_mailbox_changes))
         .route("/admin/mail/planes", get(admin_list_planes))
         .route("/admin/mail/budget", get(admin_mail_budget))

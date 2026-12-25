@@ -22,6 +22,7 @@ use super::mail_domains::unreadable_row;
 use super::mail_inbound::{INBOUND_RETENTION_SECS, InboundSettle, daily_key, valid_in_id};
 use super::mail_inbound_gate::RESERVATION_TTL_SECS;
 use super::mail_sends::decode;
+use super::mailbox_age::Count;
 use super::mailbox_plane::{entry, under};
 use super::*;
 use jkbase_common::mail_inbound::{DeliverResponse, MailboxTarget};
@@ -105,6 +106,10 @@ pub struct MailboxCopy {
     /// Since when each cleanup has found it past its time ([`PAST_FOR_SECS`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub past_since: Option<u64>,
+    /// How long it has waited as it does now ([`super::mailbox_age`]). Whatever changes `state` to
+    /// another kind takes it away, so that the time begins anew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<Count>,
     #[serde(flatten)]
     pub state: MailboxCopyState,
 }
@@ -155,11 +160,23 @@ pub(super) fn waiting_key(t: &MailboxTarget, in_id: &str) -> String {
     format!("{}|w|{in_id}", of_mailbox(t))
 }
 
-fn settled_key(t: &MailboxTarget, in_id: &str) -> String {
+pub(super) fn settled_key(t: &MailboxTarget, in_id: &str) -> String {
     format!("{}|s|{in_id}", of_mailbox(t))
 }
 
-type Rows<'a> = redb::Table<'a, &'static str, &'static [u8]>;
+/// Set aside, or asked for again: the time it has waited begins anew.
+fn restarts(was: &MailboxCopyState, is: &MailboxCopyState) -> bool {
+    use MailboxCopyState::{SetAside, Waiting};
+    matches!(
+        (was, is),
+        (
+            Waiting { held: Some(_) } | SetAside { .. },
+            Waiting { held: None }
+        ) | (Waiting { .. }, SetAside { .. })
+    )
+}
+
+pub(super) type Rows<'a> = redb::Table<'a, &'static str, &'static [u8]>;
 
 pub(super) fn put_copy(rows: &mut Rows, key: &str, c: &MailboxCopy) -> Result<()> {
     anyhow::ensure!(
@@ -344,6 +361,9 @@ impl Store {
             let mut new = row.clone();
             if row.state != MailboxCopyState::Unknown {
                 new.state = change(row.state.clone());
+                if restarts(&row.state, &new.state) {
+                    new.count = None;
+                }
                 if new == row && refused.is_none() {
                     return Ok(true);
                 }
@@ -431,6 +451,7 @@ impl Store {
                 copy.state != MailboxCopyState::Unknown,
                 "copy {in_id} is a newer version's"
             );
+            copy.count = None;
             copy.state = match end {
                 MailboxCopyEnd::Delivered => MailboxCopyState::Delivered { at: now },
                 MailboxCopyEnd::Deleted { who } => MailboxCopyState::Deleted { at: now, who },
@@ -450,7 +471,9 @@ impl Store {
             let mut e = entry(now, "system", "mail_lost");
             e.address = mailbox.map(|m| m.address).unwrap_or_default();
             e.detail = format!("{in_id} from <{from_whom}>");
+            e.count = 1;
             Self::log_mailbox_change_in(&txn, &t.mbx_id, e)?;
+            Self::note_lost_in(&txn, &t.mbx_id)?;
         }
         txn.commit()?;
         Ok(InboundSettle::Applied)
@@ -495,6 +518,7 @@ impl Store {
             }
             copy.state = MailboxCopyState::Waiting { held: None };
             copy.past_since = None;
+            copy.count = None;
             rows.remove(from.as_str())?;
             put_copy(&mut rows, &to, &copy)?;
         }
