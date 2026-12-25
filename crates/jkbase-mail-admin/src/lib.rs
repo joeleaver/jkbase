@@ -11,6 +11,8 @@
 mod client;
 mod ops;
 mod reconcile;
+#[cfg(test)]
+mod tests;
 
 pub use client::{Client, Dial, Error};
 pub use reconcile::{Access, Report, Usage, Wanted, reconcile, vm_quota};

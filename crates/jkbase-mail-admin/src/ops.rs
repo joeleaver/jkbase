@@ -1,7 +1,7 @@
 //! Everything the host can ask, and nothing else: no caller names a method, a filter or an object
 //! (§8.2). What comes back is parsed into the types here.
 
-use crate::client::{Client, Dial, Error, broken};
+use crate::client::{Client, Dial, Error, broken, taken};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -356,7 +356,7 @@ impl<D: Dial> Client<D> {
         let mut out = Vec::new();
         for ids in ids.chunks(BATCH) {
             let mut answer = self.call(Op::Get(kind, ids)).await?;
-            let Value::Array(list) = answer["list"].take() else {
+            let Value::Array(list) = taken(&mut answer, "/list") else {
                 return Err(broken("no list"));
             };
             for object in list {

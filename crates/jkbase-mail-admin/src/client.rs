@@ -134,7 +134,7 @@ impl<D: Dial> Client<D> {
         // Its own error would name what it stumbled on.
         let mut answer: Value =
             serde_json::from_slice(&answer).map_err(|_| broken("the answer is not JSON"))?;
-        let mut result = answer["methodResponses"][0].take();
+        let mut result = taken(&mut answer, "/methodResponses/0");
         if result[0] == "error" {
             return Err(Error::Refused(refusal(&result[1])));
         }
@@ -149,8 +149,14 @@ impl<D: Dial> Client<D> {
                 return Err(Error::Refused(refusal(why)));
             }
         }
-        Ok(result[1].take())
+        Ok(taken(&mut result, "/1"))
     }
+}
+
+/// The part of an answer at `at`, `Null` if there is none. Indexing with `[]` to change something
+/// panics where the VM left it out.
+pub(crate) fn taken(answer: &mut Value, at: &str) -> Value {
+    answer.pointer_mut(at).map(Value::take).unwrap_or_default()
 }
 
 /// PROXY v2: a TCP over IPv4 connection from the host itself.
