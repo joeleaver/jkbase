@@ -30,6 +30,10 @@ if tool == "systemctl":
     if s.get("dead"):
         sys.exit(1)
     if args[0] == "daemon-reload":
+        if s.get("reload_fails", 0) > 0:
+            s["reload_fails"] -= 1
+            save()
+            sys.exit(1)
         s["conf"] = os.path.exists(conf)
         save()
     elif args[:2] == ["restart", "jkbase.service"]:
@@ -49,7 +53,8 @@ if tool == "systemctl":
     elif args[0] == "show":
         props = dict(s["props"], ExecStart="{ path=%%s/jkbase-server ; argv[]=x ; }" %% root + s.get("args", ""),
                      Environment="A=1 " + s.get("env", "") + (" JKBASE_BACKUP_CONFIG=/x" if s["conf"] else ""),
-                     EnvironmentFiles=root + "/env (ignore_errors=no)", Job="")
+                     EnvironmentFiles=root + "/env (ignore_errors=no)", Job=s.get("job", ""),
+                     FragmentPath=root + "/jkbase.service", DropInPaths=" ".join([root + "/service.d/all.conf"] + [conf] * s["conf"]))
         if args[1] == "jkbase-backup-off.path":
             props = {"ActiveState": s["path"]}
         for a in args[2:]:
@@ -87,6 +92,9 @@ class Case(unittest.TestCase):
         self.put(p.backup_conf, CONF)
         self.put(self.root + "/jkbase-server", "the program")
         self.put(self.root + "/env", "A=1\n")
+        self.put(self.root + "/jkbase.service", "[Service]\nExecStart=x\n")
+        os.mkdir(self.root + "/service.d")
+        self.put(self.root + "/service.d/all.conf", "# no JKBASE_BACKUP_CONFIG=/y here\n[Service]\n")
         self.put(self.root + "/journal", "")
         self.put(p.build_cgroup + "/cgroup.events", "populated 0\nfrozen 0\n")
         self.put(p.proc + "/100/environ", "A=1\0JKBASE_BACKUP_CONFIG=/x\0")

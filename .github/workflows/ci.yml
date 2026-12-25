@@ -219,6 +219,7 @@ jobs:
         run: |
           python3 tools/backup-watch/watch.test.py
           python3 tools/backup-watch/off.test.py
+          python3 tools/backup-watch/ctl.test.py
           tools/install-backup-watch.test.sh
       # Installs the rule on the runner and checks it against that Ubuntu release's own udev rules,
       # plus bcache-tools' (part of a server install): its rule probes disks by itself. `data-disks` is a

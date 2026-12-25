@@ -27,7 +27,9 @@ from common import (ENDS, GOING, PATH_UNIT, SERVER, USER, WATCH_UNIT, Latch, Pat
 
 UNREADY = {3: "there is no baseline: run `jkbase-backup-watch baseline` first",
            4: "the API doesn't answer",
-           5: "the watcher can't read the server's journal"}
+           5: "the watcher can't read the server's journal",
+           6: "the server's journal has no sign of life of the last minutes: a server from before it "
+              "gave one, or RUST_LOG hides it"}
 
 
 class Refused(Exception):
@@ -143,8 +145,15 @@ def status(paths):
         print("latch      can't be read: nothing is armed")
     else:
         since = f", armed {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(int(latch.arming)))}" if latch.arming != "0" else ""
+        why = {**off.OBSTACLES, **off.FAULTS}.get(latch.detail, latch.detail)
         print(f"latch      {latch.name}{since}" + (f", reason: {latch.code}" if latch.code != "-" else "")
-              + (f", {off.OBSTACLES.get(latch.detail, latch.detail)}" if latch.name in ENDS and latch.detail != "-" else ""))
+              + (f", {why}" if latch.name in ENDS and latch.detail != "-" else ""))
+        if latch.name == "armed":
+            if latch.code != "-":
+                print("asked      a switch-off is asked for: it begins when no deploy or restart is at work")
+            # A deploy since the arming may have changed the answer `arm` got.
+            why = off.obstacle(paths)
+            print("switch-off " + (f"WOULD REFUSE: {off.OBSTACLES[why]}" if why else "could be made now"))
         kept = off.aside(paths, latch)
         if os.path.exists(kept):
             print(f"moved to   {kept}")
@@ -162,6 +171,8 @@ def status(paths):
             elif latch and d.get("arming") == latch.arming:
                 print("last hour  " + numbers(d["hour"]))
                 print("last ping  " + (ago(float(d["last_ping"])) if float(d["last_ping"]) > 0 else "none yet"))
+                print("sites      " + (f"{len(d['answered'])} answered at the start: rule D watches those"
+                                       if d["answered"] else "none answered yet: rule D is off"))
                 if d.get("doubt") is True:
                     print("DOUBT      a line like a panic's that can't be shown to be the server's: look, then arm again")
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):

@@ -8,8 +8,9 @@ person's command puts it back. Killed halfway, it goes on where it was; the serv
 once at most even so.
 
 A deploy and this keep apart by one lock, held by a deploy from before its build until the API
-answers, and here from the last look until the API answers. Whoever comes second waits. What was
-asked before a deploy ended is put aside: the watcher judges the new server.
+answers, and here from the last look until the API answers. Whoever comes second waits. A request
+that had to wait stands, unless somebody restarted the server meanwhile: then the watcher judges the
+new one. A deploy that dies, or fails before its restart, changes nothing about the harm.
 """
 import contextlib
 import fcntl
@@ -21,14 +22,16 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from common import (CODES, ENDS, GOING, KEY, SERVER, URGENT, Latch, Paths, healthy,  # noqa: E402
-                    read_latch, run, say, show)
+from common import (CODES, ENDS, FLAG, GOING, KEY, SERVER, TIER_FLAG, TIER_KEY, URGENT, Latch,  # noqa: E402
+                    Paths, healthy, read_latch, run, say, show)
 
 FRESH = 300  # as UPGRADE_FLAG_FRESHNESS_SECS in the server's shutdown.rs
 DEPLOY_WAIT = 2 * 3600
 BUILD_WAIT = 300
-API_WAIT = 600  # with BUILD_WAIT and the stop, less than a deploy waits for the lock
+RESTART_WAIT = 400
+API_WAIT = 600
 STEP = 5
+RELOADS, RELOAD_WAIT, RELOAD_PAUSE = 3, 60, 10
 # Only this may be in the drop-in: moving it aside must take away nothing else.
 SETTING = re.compile(rf"Environment={KEY}=[^\s\\\"'%]+|Environment=\"{KEY}=[^\s\\\"'%]+\"")
 HARMLESS = re.compile(r"\s*|\[Service\]|[#;].*[^\\]|[#;]")
@@ -109,8 +112,8 @@ def clear(paths):
 
 # --- the server ---
 
-def process(paths):
-    """The running server's (pid, are backups on in it?), or (0, None) if none runs. Asked of the
+def process(paths, key=KEY, flag=FLAG):
+    """The running server's (pid, has it the setting?), or (0, None) if none runs. Asked of the
     process: a setting that is gone from the files is still on in a server started before."""
     s = show(SERVER, "MainPID")
     pid = s["MainPID"] if s else "0"
@@ -123,17 +126,41 @@ def process(paths):
             args = f.read().split(b"\0")
     except OSError:
         return 0, None
-    return int(pid), (any(v.startswith(KEY.encode() + b"=") for v in env)
-                      or any(a.split(b"=")[0] == b"--backup-config" for a in args))
+    return int(pid), (any(v.startswith(key.encode() + b"=") for v in env)
+                      or any(a.split(b"=")[0] == flag.encode() for a in args))
 
 
-def set_elsewhere(paths, dropins):
-    """Is the setting made outside the drop-in? `dropins`: look at what systemd loaded too, which
-    only says so once the drop-in is gone. Can't tell counts as yes."""
-    s = show(SERVER, "Environment", "ExecStart")
-    if s is None or "--backup-config" in s["ExecStart"]:
+def invocation():
+    """Which run of the server this is, or `none`."""
+    s = show(SERVER, "InvocationID") or {}
+    return s["InvocationID"] if re.fullmatch(r"[0-9a-z]{1,64}", s.get("InvocationID", "")) else "none"
+
+
+def replaced(before):
+    """Did somebody restart the server since the run `before`, or stop it? A start by systemctl sets
+    the count to 0; systemd's own, after a crash, adds to it, and is no reason to forget the harm."""
+    s = show(SERVER, "InvocationID", "NRestarts", "ActiveState")
+    return s is not None and (s["ActiveState"] == "inactive"
+                              or (s["InvocationID"] not in ("", before) and s["NRestarts"] == "0"))
+
+
+def set_in_files(paths, key, flag, loaded=True):
+    """Is the setting made anywhere but in the backup drop-in? `loaded`: count what systemd has loaded
+    too, which holds the drop-in's as long as that is there. Can't tell counts as yes."""
+    s = show(SERVER, "Environment", "ExecStart", "FragmentPath", "DropInPaths")
+    if s is None or flag in s["ExecStart"]:
         return True
-    if dropins and re.search(rf"(^|[\s\"']){KEY}=", s["Environment"]):
+    if loaded and re.search(rf"(^|[\s\"']){key}=", s["Environment"]):
+        return True
+    # The unit's own files, and drop-ins systemd wasn't told of yet: a restart would read them all.
+    units = {s["FragmentPath"], *s["DropInPaths"].split()}
+    try:
+        units |= {f"{paths.dropins}/{n}" for n in os.listdir(paths.dropins) if n.endswith(".conf")}
+        for name in units - {"", paths.backup_conf}:
+            with open(name, encoding="utf-8", errors="replace") as f:
+                if any(key in x and not re.match(r"\s*[#;]", x) for x in f):
+                    return True
+    except OSError:
         return True
     rc, files = run(["systemctl", "show", SERVER, "--property=EnvironmentFiles", "--value"], 30)
     if rc != 0:
@@ -144,7 +171,7 @@ def set_elsewhere(paths, dropins):
             continue
         try:
             with open(name, encoding="utf-8", errors="replace") as f:
-                if any(re.match(rf"\s*{KEY}\s*=", x) for x in f):
+                if any(re.match(rf"\s*{key}\s*=", x) for x in f):
                     return True
         except FileNotFoundError:
             continue
@@ -178,11 +205,14 @@ def dropin_is_plain(path):
             and all(SETTING.fullmatch(x) or HARMLESS.fullmatch(x) for x in lines))
 
 
-def obstacle(paths):
-    """Why the backups can't be switched off by moving the drop-in and restarting, or None."""
-    if not dropin_is_plain(paths.backup_conf):
+def obstacle(paths, moved=False):
+    """Why the backups can't be switched off by moving the drop-in and restarting, or None. `moved`:
+    it is gone already, and systemd knows."""
+    if not moved and not dropin_is_plain(paths.backup_conf):
         return "dropin"
-    if set_elsewhere(paths, dropins=False):
+    if process(paths, TIER_KEY, TIER_FLAG)[1] or set_in_files(paths, TIER_KEY, TIER_FLAG):
+        return "tier"
+    if set_in_files(paths, KEY, FLAG, loaded=moved):
         return "elsewhere"
     pid, _ = process(paths)
     if pid and not same_program(paths, pid):
@@ -192,29 +222,40 @@ def obstacle(paths):
 
 OBSTACLES = {
     "dropin": "the backup drop-in isn't there, or holds more than the backup setting",
+    "tier": "the slow tier is configured, and reads its keys from the backup setting: without it every "
+            "object moved there would be unreadable",
     "elsewhere": "the backup setting is made somewhere else too",
     "program": "the server program on disk isn't the one that runs",
+}
+# How a switch-off that began can end badly.
+FAULTS = {
+    "reload": "systemd didn't reload its units: the drop-in is back, and backups are still on",
+    "api": "the API didn't answer after the restart",
+    "still-on": "backups are still on after the restart",
 }
 
 
 # --- keeping apart from deploys and builds ---
 
-def take_restart_lock(paths):
-    """(the lock's fd or None, had it to wait?)"""
+def take_restart_lock(paths, during_restart=False):
+    """The lock's fd, once no deploy has it and, but for a switch-off that has begun its own restart,
+    none restarts without it. None: not within DEPLOY_WAIT."""
     fd = os.open(paths.restart_lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    end, waited = time.monotonic() + DEPLOY_WAIT, False
+    end, held, said = time.monotonic() + DEPLOY_WAIT, False, False
     while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return fd, waited
-        except BlockingIOError:
-            if not waited:
-                say("a deploy is at work: waiting for it")
-            waited = True
-            if time.monotonic() > end:
-                os.close(fd)
-                return None, True
-            time.sleep(STEP)
+        if not held:
+            with contextlib.suppress(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = True
+        if held and (during_restart or not deploy_flag(paths)):
+            return fd
+        if not said:
+            say("a deploy or a restart is at work: waiting for it")
+        said = True
+        if time.monotonic() > end:
+            os.close(fd)
+            return None
+        time.sleep(STEP)
 
 
 def deploy_flag(paths):
@@ -256,8 +297,8 @@ def building(paths):
 
 # --- the switch-off ---
 
-def end(paths, latch, name, detail="-", code=None):
-    move_latch(paths, latch, Latch(name, latch.arming, code or latch.code, detail))
+def end(paths, latch, name, detail="-"):
+    move_latch(paths, latch, Latch(name, latch.arming, latch.code, detail))
     clear(paths)
     say(f"switch-off: {name}" + (f" ({detail})" if detail != "-" else ""))
 
@@ -279,14 +320,22 @@ def put_aside(paths, latch):
 
 
 def put_back(paths, latch):
+    if not os.path.exists(aside(paths, latch)):
+        return
     with open(aside(paths, latch), encoding="utf-8") as f:
         write(paths.backup_conf, f.read())
     os.unlink(aside(paths, latch))
 
 
 def reload_units():
-    if run(["systemctl", "daemon-reload"], 120)[0] != 0:
-        raise RuntimeError("daemon-reload")
+    """False if systemd wouldn't. Not left to the path unit's next start: that comes at once, and a few
+    of those are all it makes."""
+    for n in range(RELOADS):
+        if n:
+            time.sleep(RELOAD_PAUSE)
+        if run(["systemctl", "daemon-reload"], RELOAD_WAIT)[0] == 0:
+            return True
+    return False
 
 
 def restart(paths):
@@ -294,7 +343,7 @@ def restart(paths):
     with contextlib.suppress(FileNotFoundError):
         os.unlink(paths.upgrading)
     write(paths.upgrading, f"{int(time.time())}\nbackup-off\n")
-    run(["systemctl", "restart", SERVER], 400)
+    run(["systemctl", "restart", SERVER], RESTART_WAIT)
 
 
 def drop_own_flag(paths):
@@ -318,20 +367,20 @@ def go(paths, latch):
             while building(paths) and time.monotonic() < until:
                 time.sleep(STEP)
         put_aside(paths, latch)
-        reload_units()
-        # Again, now that systemd has forgotten the drop-in, and a deploy may have been in between.
-        pid, on = process(paths)
-        why = ("elsewhere" if set_elsewhere(paths, dropins=True)
-               else "program" if pid and not same_program(paths, pid) else None)
+        if not reload_units():
+            put_back(paths, latch)
+            say(FAULTS["reload"])
+            return end(paths, latch, "failed", "reload")
+        # Again, now that systemd has forgotten the drop-in, and builds may have taken minutes.
+        why = obstacle(paths, moved=True)
         if why:
             say(OBSTACLES[why])
-            if os.path.exists(aside(paths, latch)):
-                put_back(paths, latch)
-            reload_units()
+            put_back(paths, latch)
+            if not reload_units():
+                say("systemd didn't reload its units: do it before the next restart")
             return end(paths, latch, "refused", why)
-        s = show(SERVER, "InvocationID") or {}
-        if on is not False:  # False after a reboot in between: off already
-            now = Latch("restarting", latch.arming, latch.code, s.get("InvocationID") or "none")
+        if process(paths)[1] is not False:  # False after a reboot in between: off already
+            now = Latch("restarting", latch.arming, latch.code, invocation())
             if not move_latch(paths, latch, now):
                 raise RuntimeError("the latch changed underneath")
             latch = now
@@ -360,44 +409,57 @@ def switch_off(paths):
         clear(paths)
         say("not armed: nothing done")
         return 0
-    code = read_request(paths)
-    if latch.name == "armed" and code is None:
-        clear(paths)
-        say("nothing asked that is known here: nothing done")
-        return 0
-    lock, waited = take_restart_lock(paths)
+    if latch.name == "armed" and latch.code == "-":
+        code = read_request(paths)
+        if code is None:
+            clear(paths)
+            say("nothing asked that is known here: nothing done")
+            return 0
+        # Kept before any wait, which may be cut off or come more than once: of which run it was asked.
+        asked = Latch("armed", latch.arming, code, invocation())
+        if not move_latch(paths, latch, asked):
+            say("the latch changed at the last moment: looking again")
+            return 0
+        latch = asked
+    lock = take_restart_lock(paths, during_restart=latch.name == "restarting")
     try:
-        while lock is not None and latch.name != "restarting" and deploy_flag(paths):
-            if not waited:
-                say("a restart is going on: waiting for it")
-            waited = True
-            time.sleep(STEP)
-        # Again: it may have been disarmed meanwhile.
-        latch = read_latch(paths)
-        if latch is None or latch.name in ENDS or lock is None or (latch.name == "armed" and waited):
-            if latch is None or latch.name not in GOING:
-                clear(paths)
-            say("put aside, nothing done: " + ("not armed any more" if latch and latch.name in ENDS
-                                               else "the watcher judges anew"))
+        if lock is None:
+            # Mostly a deploy that hangs. What it left half done is no server to restart; and the
+            # alarm has been ringing since the request.
+            say("still not free: the request stands, and the wait begins again")
+            return 0
+        # Again: it may have been disarmed meanwhile, or armed anew.
+        now = read_latch(paths)
+        if now is None or now.name in ENDS:
+            clear(paths)
+            say("not armed any more: nothing done")
+            return 0
+        if str(now) != str(latch):
+            say("armed anew meanwhile: looking again")
+            return 0
+        if latch.name == "armed" and replaced(latch.detail):
+            clear(paths)
+            move_latch(paths, latch, Latch("armed", latch.arming))
+            say("put aside: somebody restarted or stopped the server meanwhile, and the watcher judges anew")
             return 0
         if latch.name == "armed":
             if process(paths)[1] is False:
-                end(paths, latch, "already-off", code=code)
+                end(paths, latch, "already-off")
                 return 0
             why = obstacle(paths)
             if why:
                 say(OBSTACLES[why])
-                end(paths, latch, "refused", why, code)
+                end(paths, latch, "refused", why)
                 return 1
             # First, so that there is no moment in which this is cut off and never started again.
             write(paths.unfinished, "")
-            firing = Latch("firing", latch.arming, code)
+            firing = Latch("firing", latch.arming, latch.code)
             if not move_latch(paths, latch, firing):
                 clear(paths)
                 say("disarmed at the last moment: nothing done")
                 return 0
             latch = firing
-            say(f"switching the backups off ({code})")
+            say(f"switching the backups off ({latch.code})")
         go(paths, latch)
         return 0 if read_latch(paths).name == "done" else 1
     finally:

@@ -249,6 +249,9 @@ while :; do
     echo "  ...waiting ($(( now - start ))s): ${last_line:0:120}"
     sleep 5
 done
+# Before the lock goes: from then on a `.upgrading` may be the switch-off's own.
+sudo rm -f /var/jkbase/.upgrading
+trap - EXIT
 jkbase_restart_unlock
 
 # The backup keeper's check VM knows the index layouts and tables of the version it was built from

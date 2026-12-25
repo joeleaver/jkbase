@@ -18,6 +18,7 @@ from fakes import HERE, URL, Case
 import watch
 
 E = "\x1b"
+OFF = E + "[0m"
 
 
 def framed(level, message, target="jkbase_server::wake_vm", **fields):
@@ -44,9 +45,17 @@ def awake(p, t):
 
 
 FAILED = framed("ERROR", "failed to wake project", "jkbase_proxy", project="p", error="no room")
+
+
+def failures(t, n):
+    """Of as many projects."""
+    return [entry(FAILED.replace(f"{OFF}p ", f"{OFF}p{i} "), t) for i in range(n)]
+
+
 FORCED = framed("ERROR", "hibernate failed, force-stopping", "jkbase_server::hibernate", project="p", error='"x"')
-WEDGED = framed("WARN", "agent unreachable/wedged, force-stopping instead of hibernating", project="p")
+WEDGED = framed("WARN", "agent unreachable/wedged (or a mail VM not ready), force-stopping instead of hibernating", project="p")
 LOOP = framed("ERROR", "background loop PANICKED; restarting", "jkbase_server::boot::supervise", task='"idle"', panic="x")
+BEAT = framed("INFO", "still logging", "jkbase_server::log_lines")
 PANIC = "thread 'tokio-runtime-worker' (77) panicked at crates/x.rs:1:2:"
 USUAL = {"wakes": 100, "wake": 1.0, "slow": 0.01, "failed": 2, "forced": 1, "hours": 4.0}
 
@@ -56,7 +65,8 @@ class Reading(Case):
         return watch.Lines(self.paths.proc).read(json.loads(entry(line, **more)))[1]
 
     def test_the_servers_own_lines(self):
-        for line, kind in ((FAILED, "failed"), (FORCED, "forced"), (WEDGED, "forced"), (LOOP, "panic"), (PANIC, "panic")):
+        for line, kind in ((FAILED, "failed"), (FORCED, "forced"), (WEDGED, "forced"), (LOOP, "panic"), (PANIC, "panic"),
+                           (BEAT, "beat")):
             self.assertEqual(self.kind(line), kind, line)
         lines = watch.Lines(self.paths.proc)
         self.assertEqual(lines.read(json.loads(waking("a-b.c_1", 5.5))), (5.5, "waking", "a-b.c_1"))
@@ -89,9 +99,8 @@ class Reading(Case):
         # A NUL, or 48 KiB of padding, would let a tenant's text begin a line.
         for how in ("nul", "line-max"):
             lines = watch.Lines(self.paths.proc)
-            lines.read(json.loads(entry(framed("INFO", "x"), _LINE_BREAK=how)))
             for forged in (FAILED, PANIC):
-                lines.cut = True
+                lines.read(json.loads(entry(framed("INFO", "x"), _LINE_BREAK=how)))
                 self.assertIsNone(lines.read(json.loads(entry(forged)))[1])
             self.assertEqual(lines.read(json.loads(entry(FAILED)))[1], "failed")
 
@@ -109,7 +118,13 @@ class Reading(Case):
             with open(f, encoding="utf-8") as r:
                 source += r.read()
         for message in watch.MESSAGES:
-            self.assertIn(f'"{message}"', source)
+            self.assertIn(f'"{message}"', source.replace('%reason, "', '"'))
+        every = re.search(r"SIGN_OF_LIFE: Duration = Duration::from_secs\((\d+)\)", source)
+        self.assertGreaterEqual(watch.BEAT_MAX, 3 * int(every[1]))
+
+    def test_only_the_servers_own_process_is_read(self):
+        # Root's, too: a tenant's program can take the server's name.
+        self.assertLessEqual({"_SYSTEMD_UNIT=jkbase.service", "_COMM=jkbase-server", "_UID=0"}, set(watch.MATCH))
 
 
 class Rule(unittest.TestCase):
@@ -136,14 +151,59 @@ class Rule(unittest.TestCase):
         now = {"wakes": 9, "wake": 7.9, "slow": 0.39, "failed": 0, "forced": 0}
         self.assertEqual(watch.judge(now, slow_always, True), (None, False))
 
-    def test_the_last_attempt_counts_and_an_hour_is_an_hour(self):
+    def window(self, *events):
         w = watch.Window()
-        for t, kind, p in ((0, "waking", "a"), (10, "waking", "a"), (12, "awake", "a"), (90, "awake", "a"), (13, "awake", "b"),
+        for e in events:
+            w.add(*e)
+        return w
+
+    def test_a_visit_is_measured_from_its_first_attempt(self):
+        # A client that gives up and asks again every so many seconds, while the wake takes a minute.
+        for every in (5, 15, 30):
+            w = self.window(*((t, "waking", "a") for t in range(0, 60, every)), (61, "awake", "a"))
+            self.assertEqual((w.sums()["wake"], w.sums()["slow"]), (61, 1), every)
+
+    def test_an_abandoned_wake_is_not_the_next_visitors(self):
+        for later in (100, 3000):
+            w = self.window((0, "waking", "a"), (later, "waking", "a"), (later + 2, "awake", "a"))
+            self.assertEqual(w.sums()["wake"], 2, later)
+        # Nor what woke the app without a visit of its own (a UDP packet, say).
+        self.assertEqual(self.window((0, "waking", "a"), (900, "awake", "a")).sums()["wakes"], 0)
+        self.assertEqual(self.window((0, "waking", "a"), (200, "awake", "a")).sums()["wake"], 200)
+
+    def test_a_refusal_ends_the_visit(self):
+        for kind in ("failed", "refused"):
+            w = self.window((0, "waking", "a"), (30, kind, "a"), (35, "waking", "a"), (36, "awake", "a"))
+            self.assertEqual(w.sums()["wake"], 1, kind)
+
+    def test_one_broken_app_is_not_the_platform(self):
+        for kind in ("failed", "forced"):
+            one = [(t, kind, "a") for t in range(50)] + [(t, kind, "a.db") for t in range(50)]
+            self.assertEqual(self.judge(**self.window(*one).sums())[0], None)
+            two = self.window(*one, (60, kind, "b"), (61, kind, "b"))
+            self.assertEqual(self.judge(**two.sums())[0], kind)
+            # Four apps once each are as good a reason.
+            self.assertEqual(self.judge(**self.window(*((t, kind, f"p{t}") for t in range(4))).sums())[0], kind)
+            # In a baseline of three hours the same app counts in each.
+            w = self.window(*((h * 3600 + t, kind, "a") for h in range(3) for t in range(9)))
+            self.assertEqual((w.sums(0)[kind], w.sums()[kind]), (6, 2))
+
+    def test_an_hour_is_an_hour(self):
+        w = watch.Window()
+        for t, kind, p in ((10, "waking", "a"), (12, "awake", "a"), (90, "awake", "a"), (13, "awake", "b"),
                            (14, "failed", "a"), (15, "forced", "a"), (16, "waking", "c")):
             w.add(t, kind, p)
         self.assertEqual(w.sums(), {"wakes": 1, "wake": 2, "slow": 0, "failed": 1, "forced": 1})
         w.trim(17)
         self.assertEqual((w.sums()["wakes"], w.sums()["failed"], w.waking), (0, 0, {}))
+
+
+class Reader:
+    """A journalctl that runs, or ended."""
+    ended = None
+
+    def poll(self):
+        return self.ended
 
 
 class Watching(Case):
@@ -159,13 +219,16 @@ class Watching(Case):
 
     def watcher(self):
         w = watch.Watcher(self.paths, "1700000000", self.credentials)
-        w.following = lambda: True
+        w.follower = (Reader(), time.monotonic() - 60)
         return w
 
-    def tick(self, minutes=1):
-        """That many looks, a minute apart; the request there is after them, if any."""
+    def tick(self, minutes=1, quiet=False):
+        """That many looks, a minute apart; the request there is after them, if any. `quiet`: with no
+        sign of life in the journal."""
         for _ in range(minutes):
             self.clock += 60
+            if not quiet:
+                self.feed(entry(BEAT, self.clock))
             self.assertTrue(self.w.tick())
         try:
             with open(self.paths.request, encoding="ascii") as f:
@@ -226,7 +289,7 @@ class Watching(Case):
 
     def test_a_planned_restart(self):
         self.tick()
-        self.feed(*[entry(FAILED, self.clock)] * 9)
+        self.feed(*failures(self.clock, 9))
         self.set(props={"ActiveState": "deactivating"}, health=7)
         self.assertIsNone(self.tick(4))
         self.set(props={"ActiveState": "active"})
@@ -275,12 +338,12 @@ class Watching(Case):
 
     def test_failed_wakes(self):
         self.tick()
-        self.feed(*[entry(FAILED, self.clock)] * 4)
+        self.feed(*failures(self.clock, 4))
         self.assertEqual(self.tick(10), "failed")
 
     def test_old_ones_do_not_count(self):
         self.tick()
-        self.feed(*[entry(FAILED, self.clock - 3600)] * 9, *[entry(FAILED, self.clock)] * 3)
+        self.feed(*failures(self.clock - 3600, 9), *failures(self.clock, 3))
         self.assertIsNone(self.tick(11))
 
     def slow_hour(self):
@@ -362,14 +425,37 @@ class Watching(Case):
         self.latch("done 1700000000 restart -\n")
         self.assertFalse(self.w.tick())
 
-    def test_put_aside_for_a_deploy_it_judges_anew(self):
+    def test_put_aside_for_a_restart_it_judges_the_new_server(self):
+        for harm, code in ((lambda: self.feed(entry(PANIC, self.clock)), "panic"), (lambda: self.restarted(1), "restart")):
+            self.tick()
+            harm()
+            self.assertEqual(self.tick(), code)
+            os.unlink(self.paths.request)  # what off.py does then
+            self.restarted()
+            self.assertIsNone(self.tick(15))
+            # That one does harm as well: said again.
+            harm()
+            self.assertEqual(self.tick(), code)
+            os.unlink(self.paths.request)
+            self.restarted()
+
+    def test_a_request_that_went_without_a_restart_is_made_again(self):
+        for harm, code in ((lambda: self.feed(entry(PANIC, self.clock)), "panic"), (lambda: self.restarted(1), "restart"),
+                           (lambda: self.feed(*failures(self.clock, 9)), "failed")):
+            self.tick()
+            harm()
+            self.assertEqual(self.tick(11), code)
+            os.unlink(self.paths.request)
+            self.assertEqual(self.tick(), code)
+            os.unlink(self.paths.request)
+            self.restarted()
+            self.tick()
+
+    def test_a_server_somebody_stopped_after_the_harm(self):
         self.tick()
-        self.restarted(1)
-        self.assertEqual(self.tick(), "restart")
-        os.unlink(self.paths.request)  # what off.py does after a deploy
+        self.set(props={"ActiveState": "inactive"}, health=7)
+        self.feed(entry(PANIC, self.clock))
         self.assertIsNone(self.tick(5))
-        self.restarted(2)
-        self.assertEqual(self.tick(), "restart")
 
     def test_it_ends_when_not_armed(self):
         for text in ("disarmed 1700000000 - -\n", "armed 1700000001 - -\n", "refused 1700000000 api program\n"):
@@ -391,13 +477,73 @@ class Watching(Case):
                 setattr(self.w, k, v)
 
         for how in (lambda: self.set(dead=True), lambda: self.set(path="failed"), lambda: self.latch("x"),
-                    lambda: blind(following=lambda: False), lambda: blind(sites_ok=False), lambda: blind(base=None)):
+                    lambda: setattr(self.w.follower[0], "ended", 1), lambda: blind(follower=None),
+                    lambda: blind(follower=(Reader(), time.monotonic())),
+                    lambda: blind(sites_ok=False), lambda: blind(base=None)):
             how()
             self.assertIsNone(self.tick(15))
             self.assertEqual(self.pings(), 0)
             self.set(dead=False, path="active")
             self.latch("armed 1700000000 - -\n")
             self.w = self.watcher()
+
+    def test_no_ping_when_the_journal_falls_silent(self):
+        self.tick(11)
+        pings = self.pings()
+        self.assertGreater(pings, 0)
+        self.assertIsNone(self.tick(14, quiet=True))
+        pings = self.pings()
+        self.feed(entry(framed("INFO", "something else"), self.clock))
+        self.assertIsNone(self.tick(20, quiet=True))
+        self.assertEqual(self.pings(), pings)
+        self.w = self.watcher()  # nor does a new start make up for it
+        self.assertIsNone(self.tick(15, quiet=True))
+        self.assertEqual(self.pings(), pings)
+        self.tick()
+        self.assertEqual(self.pings(), pings + 1)
+
+    def test_no_ping_until_a_site_answers(self):
+        self.sites(a="503")
+        rounds = []
+
+        class Done(Exception):
+            pass
+
+        def sleep(seconds):
+            rounds.append((seconds, self.w.sites_ok))
+            if len(rounds) == 2:
+                raise Done
+            self.sites(a="200")
+
+        self.patch(watch.time, "sleep", sleep)
+        with self.assertRaises(Done):
+            self.w.visits(["a.example"])
+        self.assertEqual(rounds, [(watch.TICK, False), (watch.SITES, True)])
+
+    def test_probes_are_a_minute_apart_even_when_poked(self):
+        class Quiet:
+            def __init__(self, **kw):
+                pass
+
+            def start(self):
+                pass
+
+        for panic, waits in ((False, 1), (True, 0)):
+            slept, looks = [], []
+            self.w = self.watcher()
+            self.w.panic = panic
+
+            def tick(looks=looks):
+                looks.append(1)
+                self.w.poke.set()
+                return len(looks) < 2
+
+            self.w.tick = tick
+            self.patch(watch.threading, "Thread", Quiet)
+            self.patch(watch.time, "sleep", slept.append)
+            self.w.run([])
+            self.assertEqual(len(slept), waits)
+            self.assertTrue(all(watch.TICK - 5 < s <= watch.TICK for s in slept))
 
     def test_pings_that_fail_stop_nothing(self):
         self.set(ping=7)
@@ -484,14 +630,15 @@ class Watching(Case):
     def test_baseline(self):
         t = int(self.clock) - 7200
         self.put(self.root + "/journal", "\n".join([
-            waking("p", t + 5), awake("p", t + 7), entry("tenant\u2028text", t + 8), entry(FAILED, t + 9)]) + "\n")
+            waking("p", t + 5), awake("p", t + 7), entry("tenant\u2028text", t + 8), entry(FAILED, t + 9),
+            *[entry(FAILED, t + 3600 + i) for i in range(5)]]) + "\n")
         self.patch(watch, "CHUNK", 7200)
         watch.print = lambda _: None
         self.addCleanup(delattr, watch, "print")
         self.assertEqual(watch.baseline(self.paths, t, t + 7200, 0), 0)
         with open(self.paths.watch + "/base.json", encoding="ascii") as f:
             base = json.load(f)
-        self.assertEqual((base["wakes"], base["wake"], base["failed"], base["hours"]), (1, 2, 1, 2))
+        self.assertEqual((base["wakes"], base["wake"], base["failed"], base["hours"]), (1, 2, 3, 2))
         self.assertEqual(watch.baseline(self.paths, t, t + 60, 0), 2)
         self.assertEqual(watch.baseline(self.paths, t, t + 72000, 0), 2)
         self.put(self.root + "/journal", entry("no frame") + "\n")
@@ -499,8 +646,11 @@ class Watching(Case):
 
     def test_ready(self):
         self.assertEqual(watch.ready(self.paths), 5)
-        self.put(self.root + "/journal", entry("x") + "\n")
+        self.put(self.root + "/journal", entry("x") + "\n" + entry(FAILED) + "\n")
+        self.assertEqual(watch.ready(self.paths), 6)
+        self.put(self.root + "/journal", entry(BEAT) + "\n" + entry("x") + "\n")
         self.assertEqual(watch.ready(self.paths), 0)
+        self.assertIn(f"--since=@{int(self.clock) - watch.BEAT_MAX}", self.calls())
         self.set(health=7)
         self.assertEqual(watch.ready(self.paths), 4)
         os.unlink(self.paths.watch + "/base.json")

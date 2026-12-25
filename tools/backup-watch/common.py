@@ -10,13 +10,18 @@ PATH_UNIT = "jkbase-backup-off.path"
 WATCH_UNIT = "jkbase-backup-watch.service"
 USER = "jkbase-backup-watch"
 KEY = "JKBASE_BACKUP_CONFIG"
+FLAG = "--backup-config"
+# The slow tier opens its copies with the keys the backup setting brings.
+TIER_KEY = "JKBASE_SLOW_TIER_CONFIG"
+TIER_FLAG = "--slow-tier-config"
 
 # All that is ever said about why. Rule A's codes don't wait for builds.
 URGENT = ("api", "restart", "panic")
 CODES = URGENT + ("failed", "forced", "slow", "site")
 
-# The latch. `armed` is the only state a switch-off begins in; `firing` and `restarting` are one that
-# goes on; the others are ends, left only by a person's `arm`.
+# The latch: state, arming, code, detail. `armed` is the only state a switch-off begins in; with a code
+# it was asked for one, of the server run in its detail, and that stands. `firing` and `restarting` are
+# one that goes on; the others are ends, left only by a person's `arm`.
 GOING = ("firing", "restarting")
 ENDS = ("disarmed", "already-off", "refused", "done", "failed")
 STATE = re.compile(r"(armed|%s) (\d{1,12}) ([a-z]+|-) ([0-9a-z-]{1,64})\n" % "|".join(GOING + ENDS))

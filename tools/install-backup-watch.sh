@@ -4,6 +4,7 @@
 #
 #   sudo tools/install-backup-watch.sh           install or update
 #   sudo tools/install-backup-watch.sh --check   is what is here installed? Changes nothing; 1 if not
+#   sudo tools/install-backup-watch.sh --uninstall   take it all away; refuses while armed too
 #
 # BACKUP_WATCH_ROOT is for tools/install-backup-watch.test.sh: everything goes below it.
 set -euo pipefail
@@ -24,11 +25,11 @@ PROGRAMS=(common.py watch.py off.py ctl.py)
 UNITS=("$NAME.service" jkbase-backup-off.path jkbase-backup-off.service)
 
 usage() {
-    echo "usage: sudo $0 [--check]" >&2
+    echo "usage: sudo $0 [--check | --uninstall]" >&2
     exit 2
 }
 [ $# -le 1 ] || usage
-case "${1:-}" in "" | --check) ;; *) usage ;; esac
+case "${1:-}" in "" | --check | --uninstall) ;; *) usage ;; esac
 [ -n "$ROOT" ] || [ "$(id -u)" = 0 ] || {
     echo "run it with sudo" >&2
     exit 1
@@ -73,10 +74,26 @@ fi
 
 case "$(cut -d' ' -f1 "$OFF/latch" 2>/dev/null || true)" in
 armed | firing | restarting)
-    echo "it is armed: run \`$NAME disarm\` first. Nothing was changed" >&2
+    echo "it is armed, or a switch-off is at work: run \`$NAME disarm\` first. Nothing was changed" >&2
     exit 1
     ;;
 esac
+
+if [ "${1:-}" = --uninstall ]; then
+    # After a switch-off nobody disarmed, both still wait. Units that aren't there are no fault.
+    systemctl disable --now jkbase-backup-off.path "$NAME.service" 2>/dev/null || true
+    systemctl stop jkbase-backup-off.service 2>/dev/null || true
+    for f in "${UNITS[@]}"; do rm -f "$UNIT_DIR/$f"; done
+    rm -rf "$UNIT_DIR/$NAME.service.d" "$LIB" "$WATCH"
+    rm -f "$COMMAND" "$OFF/latch" "$OFF/latch.lock" "$OFF/unfinished"
+    systemctl daemon-reload
+    ! id "$NAME" >/dev/null 2>&1 || userdel "$NAME"
+    # What a switch-off moved is the only copy of the backup setting; the rest is a person's too.
+    rmdir "$OFF" 2>/dev/null || true
+    for f in "$OFF" "$ETC"; do [ ! -e "$f" ] || echo "kept: $f"; done
+    echo "uninstalled"
+    exit 0
+fi
 
 umask 022
 id "$NAME" >/dev/null 2>&1 ||

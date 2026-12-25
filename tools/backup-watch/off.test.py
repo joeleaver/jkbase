@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of the switch-off (off.py), the command (ctl.py) and the lock it shares with a deploy
-(tools/restart-lock.sh), on a made-up server. As an ordinary user.
+"""Tests of the switch-off (off.py) and the lock it shares with a deploy (tools/restart-lock.sh), on a made-up server. As an ordinary user.
 
   python3 tools/backup-watch/off.test.py
 """
@@ -12,10 +11,8 @@ import threading
 import time
 import unittest
 
-from fakes import CONF, HERE, URL, Case
-import ctl
+from fakes import CONF, HERE, Case
 import off
-import watch
 from common import CODES
 
 
@@ -25,6 +22,7 @@ class SwitchOff(Case):
         self.patch(off, "STEP", 0.02)
         self.patch(off, "BUILD_WAIT", 0.3)
         self.patch(off, "API_WAIT", 1)
+        self.patch(off, "RELOAD_PAUSE", 0)
 
     def ask(self, code="failed"):
         self.put(self.paths.request, code + "\n")
@@ -126,18 +124,78 @@ class SwitchOff(Case):
         def argument():
             self.set(args=" --backup-config /y")
 
-        def dropin():  # which only shows once ours is gone
+        def unit():
+            self.put(self.root + "/jkbase.service", "[Service]\nEnvironment=JKBASE_BACKUP_CONFIG=/y\n")
+
+        def dropin():
+            self.put(self.root + "/service.d/all.conf", '[Service]\nEnvironment="B=1" "JKBASE_BACKUP_CONFIG=/y z"\n')
+
+        def dropin_not_loaded():
+            self.put(self.paths.dropins + "/50-x.conf", "[Service]\nEnvironment=JKBASE_BACKUP_CONFIG=/y\n")
+
+        def manager():  # which only shows once ours is gone
             self.set(env='"JKBASE_BACKUP_CONFIG=/y z"')
 
-        for elsewhere in (env_file, argument, dropin):
+        for elsewhere in (env_file, argument, unit, dropin, dropin_not_loaded, manager):
             self.latch("armed 1700000000 - -\n")
             elsewhere()
             self.assertEqual(self.go(), 1)
             # What shows beforehand is refused before anything was moved.
-            self.assertEqual("daemon-reload" in self.calls(), elsewhere is dropin)
+            self.assertEqual("daemon-reload" in self.calls(), elsewhere is manager, elsewhere)
             self.untouched("refused 1700000000 failed elsewhere\n")
             self.put(self.root + "/env", "A=1\n")
+            for f in ("jkbase.service", "service.d/all.conf"):
+                self.put(f"{self.root}/{f}", "[Service]\n")
+            if elsewhere is dropin_not_loaded:
+                os.unlink(self.paths.dropins + "/50-x.conf")
             self.set(args="", env="")
+
+    def tier(self, how):
+        if how == "process":
+            self.put(self.paths.proc + "/100/environ", "JKBASE_BACKUP_CONFIG=/x\0JKBASE_SLOW_TIER_CONFIG=/t\0")
+        elif how == "argument":
+            self.put(self.paths.proc + "/100/cmdline", "jkbase-server\0--slow-tier-config=/t\0")
+        elif how == "unit's argument":
+            self.set(args=" --slow-tier-config /t")
+        elif how == "environment":
+            self.set(env="JKBASE_SLOW_TIER_CONFIG=/t")
+        elif how == "file":
+            self.put(self.root + "/env", "JKBASE_SLOW_TIER_CONFIG=/t\n")
+        elif how == "drop-in":
+            self.put(self.paths.dropins + "/50-x.conf", "[Service]\nEnvironment=JKBASE_SLOW_TIER_CONFIG=/t\n")
+
+    TIERS = ("process", "argument", "unit's argument", "environment", "file", "drop-in")
+
+    def test_the_slow_tier_keeps_its_keys(self):
+        for how in self.TIERS:
+            with self.subTest(how):
+                self.tier(how)
+                self.assertEqual(self.go("api"), 1)
+                self.assertNotIn("daemon-reload", self.calls())
+                self.untouched("refused 1700000000 api tier\n")
+                self.again()
+
+    def test_the_slow_tier_configured_while_it_waits_for_builds(self):
+        self.patch(off, "building", lambda _: self.tier("file"))
+        self.assertEqual(self.go(), 1)
+        self.assertEqual(self.calls().count('"daemon-reload"'), 2)
+        self.untouched("refused 1700000000 failed tier\n")
+        self.assertTrue(self.sys()["conf"], "systemd knows that the drop-in is back")
+
+    def again(self):
+        self.tearDown()
+        self.doCleanups()
+        self.setUp()
+
+    def test_a_reload_that_fails(self):
+        self.set(reload_fails=2)
+        self.assertEqual(self.go(), 0)
+        self.is_off()
+        self.again()
+        self.set(reload_fails=9)
+        self.assertEqual(self.go(), 1)
+        self.untouched("failed 1700000000 failed reload\n")
+        self.assertFalse(os.path.exists(self.paths.off + "/95-backups.conf.1700000000"))
 
     def test_a_build_nobody_judged_is_not_started(self):
         os.unlink(self.paths.proc + "/100/exe")
@@ -202,13 +260,88 @@ class SwitchOff(Case):
 
     # --- deploys ---
 
-    def test_a_fresh_flag_means_wait_and_judge_anew(self):
-        self.flag()
-        threading.Timer(0.2, os.unlink, (self.paths.upgrading,)).start()
+    def restarted(self, count="0", state="active"):
+        self.set(props={"InvocationID": "inv101", "NRestarts": count, "ActiveState": state})
+
+    def meanwhile(self, by_flag, then=lambda: None):
+        """A deploy is at work when the request comes; `then` is what it did by the time it lets go."""
+        fd = None if by_flag else self.hold()
+        if by_flag:
+            self.flag()
+
+        def over():
+            then()
+            if by_flag:
+                os.unlink(self.paths.upgrading)
+            else:
+                os.close(fd)
+
+        t = threading.Timer(0.2, over)
+        t.start()
+        self.addCleanup(t.join)
         start = time.monotonic()
-        self.go("api")
+        rc = self.go("api")
         self.assertGreater(time.monotonic() - start, 0.15)
+        return rc
+
+    def test_after_a_deploy_that_restarted_the_server_it_is_judged_anew(self):
+        for by_flag in (False, True):
+            self.assertEqual(self.meanwhile(by_flag, self.restarted), 0)
+            self.untouched()
+            # What it asks of the new server is a new request, and goes.
+            self.set(props={"InvocationID": "inv100"})
+            self.go("slow")
+            self.is_off("slow")
+            self.again()
+
+    def test_after_a_deploy_that_restarted_nothing_the_request_stands(self):
+        # It died, or its build failed, or only its flag was left.
+        for by_flag in (False, True):
+            self.assertEqual(self.meanwhile(by_flag), 0)
+            self.is_off("api")
+            self.again()
+
+    def test_a_deploy_that_failed_and_left_its_build(self):
+        def built():
+            os.unlink(self.paths.proc + "/100/exe")
+            self.put(self.paths.proc + "/100/exe", "the old program")
+
+        self.assertEqual(self.meanwhile(False, built), 1)
+        self.untouched("refused 1700000000 api program\n")
+
+    def test_a_crash_meanwhile_is_no_restart_by_somebody(self):
+        self.assertEqual(self.meanwhile(False, lambda: self.restarted("1")), 0)
+        self.is_off("api")
+
+    def test_a_server_somebody_stopped_is_not_started(self):
+        self.assertEqual(self.meanwhile(False, lambda: self.set(props={"ActiveState": "inactive"})), 0)
         self.untouched()
+
+    def test_the_server_it_was_asked_of_outlasts_this_process(self):
+        # Asked of inv99; cut off while it waited, and inv100 is a deploy's.
+        self.latch("armed 1700000000 api inv99\n")
+        self.ask("slow")
+        self.assertEqual(off.switch_off(self.paths), 0)
+        self.untouched()
+        # The same server still: the first request stands, whatever the second one says.
+        for second in ("slow\n", "junk\n"):
+            self.latch("armed 1700000000 api inv100\n")
+            self.put(self.paths.request, second)
+            self.assertEqual(off.switch_off(self.paths), 0)
+            self.is_off("api")
+            self.again()
+
+    def test_armed_anew_while_it_waits(self):
+        self.meanwhile(False, lambda: self.latch("armed 1700009999 - -\n"))
+        self.assertEqual((self.latch(), self.sys()["restarts"]), ("armed 1700009999 - -\n", 0))
+        self.assertTrue(os.path.exists(self.paths.request), "it may be the new watcher's")
+
+    def test_an_answer_of_systemds_that_is_no_id(self):
+        self.set(props={"InvocationID": ""})
+        self.assertEqual(off.invocation(), "none")
+        self.set(dead=True)
+        self.assertEqual(off.invocation(), "none")
+        self.assertFalse(off.replaced("inv100"))
 
     def test_a_stale_flag_is_nothing(self):
         for age in (400, -400):
@@ -224,16 +357,32 @@ class SwitchOff(Case):
 
     def test_a_deploy_that_has_the_lock_is_waited_for(self):
         fd = self.hold()
-        threading.Timer(0.2, os.close, (fd,)).start()
+        seen, was = [], off.obstacle
+        self.patch(off, "obstacle", lambda *a, **kw: (seen.append(closed), was(*a, **kw))[1])
+        closed = []
+        threading.Timer(0.2, lambda: (closed.append(1), os.close(fd))).start()
         self.go("api")
-        self.untouched()
+        self.assertEqual(seen[0], [1])
 
     def test_a_deploy_that_never_ends(self):
-        fd = self.hold()
         self.patch(off, "DEPLOY_WAIT", 0.1)
-        self.go("api")
-        self.untouched()
-        os.close(fd)
+        for by_flag in (False, True):
+            fd = None if by_flag else self.hold()
+            if by_flag:
+                self.flag()
+            self.assertEqual(self.go("api"), 0)
+            # Nothing done, nothing forgotten: the path unit starts the next wait.
+            self.assertEqual(self.latch(), "armed 1700000000 api inv100\n")
+            self.assertEqual(self.sys()["restarts"], 0)
+            self.assertTrue(os.path.exists(self.paths.request))
+            if fd is not None:
+                os.close(fd)
+            else:
+                os.unlink(self.paths.upgrading)
+            off.switch_off(self.paths)
+            self.is_off("api")
+            self.again()
+            self.patch(off, "DEPLOY_WAIT", 0.1)
 
     def test_disarmed_while_it_waits(self):
         fd = self.hold()
@@ -260,10 +409,10 @@ class SwitchOff(Case):
         seen = []
         for name in ("obstacle", "put_aside", "restart", "healthy", "drop_own_flag"):
             was = getattr(off, name)
-            self.patch(off, name, lambda *a, was=was, name=name: (seen.append((name, free())), was(*a))[1])
+            self.patch(off, name, lambda *a, was=was, name=name, **kw: (seen.append((name, free())), was(*a, **kw))[1])
         self.go()
         self.is_off()
-        self.assertEqual(seen, [(n, False) for n in ("obstacle", "put_aside", "restart", "healthy", "drop_own_flag")])
+        self.assertEqual(seen, [(n, False) for n in ("obstacle", "put_aside", "obstacle", "restart", "healthy", "drop_own_flag")])
         self.assertTrue(free())
         self.assertEqual(os.stat(self.paths.restart_lock).st_mode & 0o777, 0o600)
 
@@ -331,6 +480,27 @@ class SwitchOff(Case):
         self.set(props={"ActiveState": "deactivating"})
         off.switch_off(self.paths)
         self.assertEqual(self.sys()["restarts"], 0)
+        # Nor if it only waits its turn at systemd's.
+        self.again()
+        self.latch("restarting 1700000000 api inv100\n")
+        self.set(job="1234")
+        off.switch_off(self.paths)
+        self.assertEqual(self.sys()["restarts"], 0)
+        self.set(job="")
+        self.latch("restarting 1700000000 api inv100\n")
+        off.switch_off(self.paths)
+        self.assertEqual(self.sys()["restarts"], 1)
+
+    def test_the_latch_is_changed_by_one_at_a_time(self):
+        fd = os.open(self.paths.latch_lock, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        t = threading.Thread(target=off.move_latch, args=(self.paths, ("armed",), off.Latch("disarmed", "1")))
+        t.start()
+        t.join(0.3)
+        self.assertEqual((t.is_alive(), self.latch()), (True, "armed 1700000000 - -\n"))
+        os.close(fd)
+        t.join(10)
+        self.assertEqual(self.latch(), "disarmed 1 - -\n")
 
 
 class Lock(Case):
@@ -346,7 +516,7 @@ class Lock(Case):
     def lock_is_free(self, within=0.0):
         self.patch(off, "DEPLOY_WAIT", within)
         self.patch(off, "STEP", 0.02)
-        fd, _ = off.take_restart_lock(self.paths)
+        fd = off.take_restart_lock(self.paths)
         if fd is not None:
             os.close(fd)
         return fd is not None
@@ -374,8 +544,7 @@ class Lock(Case):
         p.communicate()
 
     def test_a_deploy_stops_while_the_switch_off_is_at_work(self):
-        fd, waited = off.take_restart_lock(self.paths)
-        self.assertFalse(waited)
+        fd = off.take_restart_lock(self.paths)
         out, err = self.deploy("true").communicate()
         os.close(fd)
         self.assertEqual(out, "")
@@ -387,100 +556,21 @@ class Lock(Case):
         order = [lines.index(x) for x in (
             "git pull --ff-only", "jkbase_restart_lock", 'echo "Building jkbase-server + CLI..."',
             "{ date +%s; echo \"$$\"; } | sudo tee /var/jkbase/.upgrading >/dev/null", "sudo systemctl restart jkbase",
-            'echo "API ready after $(( $(date +%s) - start ))s."', "jkbase_restart_unlock")]
+            'echo "API ready after $(( $(date +%s) - start ))s."',
+            # A trap left behind would take the flag from under a switch-off that comes next.
+            "sudo rm -f /var/jkbase/.upgrading", "trap - EXIT", "jkbase_restart_unlock")]
         self.assertEqual(order, sorted(order))
 
     def test_a_deploy_waits_longer_than_a_switch_off_takes(self):
         with open(HERE + "/../restart-lock.sh", encoding="utf-8") as f:
-            self.assertIn("JKBASE_RESTART_LOCK_WAIT:-1500}", f.read())
-        self.assertGreater(1500, off.BUILD_WAIT + 400 + off.API_WAIT)
+            self.assertIn("JKBASE_RESTART_LOCK_WAIT:-2100}", f.read())
+        reloads = off.RELOADS * (off.RELOAD_WAIT + off.RELOAD_PAUSE)
+        most = off.FRESH + off.BUILD_WAIT + reloads + off.RESTART_WAIT + off.API_WAIT
+        self.assertGreater(2100, most)
+        with open(HERE + "/../units/jkbase-backup-off.service", encoding="utf-8") as f:
+            self.assertIn("\nTimeoutStartSec=3h\n", f.read())
+        self.assertGreater(3 * 3600, off.DEPLOY_WAIT + most)
 
 
-class Command(Case):
-    def setUp(self):
-        super().setUp()
-        self.latch("disarmed 0 - -\n")
-        self.put(self.paths.etc + "/alarm-url", URL + "\n", 0o600)
-        self.put(self.paths.etc + "/sites", "# ours\na.example\n", 0o600)
-        self.put(self.paths.resolv, "nameserver 127.0.0.53\nnameserver 192.0.2.53\n")
-        self.ready = 0
-        self.patch(ctl, "as_watcher", lambda *a, **kw: self.ready)
-        self.patch(ctl.socket, "getaddrinfo", lambda *a, **kw: [(0, 0, 0, "", ("203.0.113.9", 443))])
-        self.printed = []
-        ctl.print = self.printed.append
-        self.addCleanup(delattr, ctl, "print")
-
-    def test_arm_and_disarm(self):
-        self.put(self.paths.request, "api\n")  # an old wish isn't this arming's
-        ctl.arm(self.paths)
-        self.assertRegex(self.latch(), r"^armed \d{10} - -\n$")
-        self.assertFalse(os.path.exists(self.paths.request))
-        with open(self.paths.watch_dropin, encoding="ascii") as f:
-            text = f.read()
-        self.assertIn("IPAddressAllow=192.0.2.53\nIPAddressAllow=203.0.113.9\n", text)
-        self.assertNotIn("alarm.example", text)
-        ctl.status(self.paths)
-        ctl.disarm(self.paths)
-        self.assertRegex(self.latch(), r"^disarmed \d{10} - -\n$")
-        self.assertFalse(os.path.exists(self.paths.watch_dropin))
-        self.assertNotIn("5ecret", self.calls() + "".join(self.printed + self.said))
-
-    def refused(self, why):
-        latch = self.latch()
-        with self.assertRaisesRegex(ctl.Refused, why) as e:
-            ctl.arm(self.paths)
-        self.assertNotIn("5ecret", str(e.exception))
-        self.assertEqual(self.latch(), latch)
-        self.assertNotIn("enable", self.calls())
-
-    def test_arm_refuses_what_could_not_work(self):
-        self.ready = 3
-        self.refused("no baseline")
-        self.ready = 4
-        self.refused("API")
-        self.ready = 0
-        self.put(self.paths.backup_conf, CONF + "LimitNOFILE=1\n")
-        self.refused("holds more")
-        self.put(self.paths.backup_conf, CONF)
-        self.put(self.paths.etc + "/sites", "a.example\n-K /etc/passwd\n")
-        self.refused("host names")
-        self.put(self.paths.etc + "/sites", "")
-        self.put(self.paths.proc + "/100/environ", "A=1\0")
-        self.refused("aren't on")
-
-    def test_arm_wants_the_address_kept_secret(self):
-        os.chmod(self.paths.etc + "/alarm-url", 0o640)
-        self.refused("0600")
-        self.put(self.paths.etc + "/alarm-url", "http://x/5ecret", 0o600)
-        self.refused("no https address")
-        self.put(self.paths.etc + "/alarm-url", 'https://x/5ecret"\noutput = "/etc/x', 0o600)
-        self.refused("no https address")
-        os.unlink(self.paths.etc + "/alarm-url")
-        self.refused("can't be read")
-
-    def test_neither_touches_a_switch_off_at_work(self):
-        for state in ("firing 1700000000 api -\n", "restarting 1700000000 api inv100\n"):
-            self.latch(state)
-            self.refused("at work")
-            with self.assertRaisesRegex(ctl.Refused, "at work"):
-                ctl.disarm(self.paths)
-            self.assertEqual(self.latch(), state)
-
-    def test_status_prints_no_text_of_the_watchers(self):
-        self.latch("armed 1700000000 - -\n")
-        evil = '{"arming": "1700000000", "hour": {"wakes": "\\u001b[2Jx"}, "last_ping": "\\u001b[2J", "hours": 1}'
-        for name in ("state", "base"):
-            self.put(f"{self.paths.watch}/{name}.json", evil)
-        ctl.status(self.paths)
-        self.assertNotIn("\x1b", "".join(self.printed))
-        self.assertEqual(sum("nothing readable" in x for x in self.printed), 2)
-
-    def test_times(self):
-        self.assertEqual(ctl.utc("2026-01-01 00:00"), 1767225600)
-        with self.assertRaises(ctl.Refused):
-            ctl.utc("yesterday")
-
-
-assert watch  # its `say` is caught too: fakes.py looks for the module
 if __name__ == "__main__":
     unittest.main()

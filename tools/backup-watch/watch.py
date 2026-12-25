@@ -4,11 +4,13 @@ off when the round harms it (docs/backup-watch.md). Runs as its own user; it can
 
   watch.py run                          the service, while armed
   watch.py baseline <from> <until>      the usual hours, before backups were on (epoch seconds)
-  watch.py ready                        can it judge at all? 0 yes, 3 no baseline, 4 no API, 5 no journal
+  watch.py ready                        can it judge at all? 0 yes, 3 no baseline, 4 no API, 5 no journal,
+                                        6 no sign of life in it
 
 STOP:
   A at once   the API misses 3 probes a minute apart | the server restarted by itself | a panic
-  B 60 min    failed wakes >= 4 and > 3x the usual hour | forced stops at sleep >= 3 and > 3x the usual
+  B 60 min    failed wakes >= 4 and > 3x the usual hour | forced stops at sleep >= 3 and > 3x the usual;
+              a project counts twice an hour at most, so one broken app is never enough
   C twice in a row (20 min apart at least), with 8 wakes or more in the hour:
               median wake > 5 s and > 2x usual | more than a quarter over 20 s, and > 2x usual
   D           a site that answered at the start doesn't within 120 s, twice
@@ -40,6 +42,10 @@ AGAIN = 300  # until a site that didn't answer is asked once more
 GRACE = 600  # for the API to come back after a planned restart: what a deploy waits at most
 SITE_WAIT = 120
 BASELINE_MAX = 48 * HOUR
+BEAT_MAX = 900  # without the server's sign of life; it logs one every 5 minutes (log_lines.rs)
+RETRY = 45  # a visitor whose client gave up tries again within this long: still the same visit
+WAKE_MAX = 300  # an "awake" longer after the last attempt isn't that attempt's: it was abandoned
+PER_PROJECT = 2  # of what one project adds to rule B in an hour
 CHUNK = 600  # a baseline is read in windows this long, with a pause between
 
 DIM, OFF, ITALIC = r"\x1b\[2m", r"\x1b\[0m", r"\x1b\[3m"
@@ -55,9 +61,13 @@ MESSAGES = {
     "waking hibernated project": ("INFO", "waking"),
     "VM awake": ("INFO", "awake"),
     "failed to wake project": ("ERROR", "failed"),
-    "agent unreachable/wedged, force-stopping instead of hibernating": ("WARN", "forced"),
+    "refusing wake: over quota": ("INFO", "refused"),
+    "refusing wake: rate limited": ("INFO", "refused"),
+    "refusing wake: project has no deployment": ("INFO", "refused"),
+    "agent unreachable/wedged (or a mail VM not ready), force-stopping instead of hibernating": ("WARN", "forced"),
     "hibernate failed, force-stopping": ("ERROR", "forced"),
     "background loop PANICKED; restarting": ("ERROR", "panic"),
+    "still logging": ("INFO", "beat"),
 }
 MATCH = [f"_SYSTEMD_UNIT={SERVER}", "_COMM=jkbase-server", "_UID=0"]
 JOURNAL = ["journalctl", "--quiet", "--no-pager", "--all", "--output=json",
@@ -113,32 +123,45 @@ class Window:
     """What happened, by kind; of the last hour once trimmed."""
 
     def __init__(self):
-        self.waking = {}
+        self.waking = {}  # project: (first attempt of this visit, last one)
         self.wakes = collections.deque(maxlen=50000)
         self.failed = collections.deque(maxlen=50000)
         self.forced = collections.deque(maxlen=50000)
 
     def add(self, t, kind, project):
         if kind == "waking":
-            self.waking[project] = t  # the last attempt counts
+            # What a visitor waited, however often their client asked. But a wake nobody waited for
+            # to the end has no "awake", and isn't the next visitor's.
+            first, last = self.waking.get(project, (t, t))
+            self.waking[project] = (first if t - last <= RETRY else t, t)
         elif kind == "awake" and project in self.waking:
-            self.wakes.append((t, t - self.waking.pop(project)))
-        elif kind == "failed":
-            self.failed.append((t, 0))
+            first, last = self.waking.pop(project)
+            if t - last <= WAKE_MAX:
+                self.wakes.append((t, t - first))
+        elif kind in ("failed", "refused"):
+            self.waking.pop(project, None)
+            if kind == "failed":
+                self.failed.append((t, project))
         elif kind == "forced":
-            self.forced.append((t, 0))
+            self.forced.append((t, project))
 
     def trim(self, since):
         for q in (self.wakes, self.failed, self.forced):
             while q and q[0][0] < since:
                 q.popleft()
-        self.waking = {p: t for p, t in self.waking.items() if t >= since}
+        self.waking = {p: (first, last) for p, (first, last) in self.waking.items() if last >= since}
 
-    def sums(self):
+    def sums(self, since=None):
+        """Of one hour; or of all the hours from `since`, a project's share limited in each."""
+        def many(events):
+            n = collections.Counter((re.sub(r"\.(db|mail)$", "", p or ""), since is not None and (t - since) // HOUR)
+                                    for t, p in events)
+            return sum(min(x, PER_PROJECT) for x in n.values())
+
         took = [s for _, s in self.wakes]
         return {"wakes": len(took), "wake": round(statistics.median(took), 2) if took else 0,
                 "slow": round(sum(s > 20 for s in took) / len(took), 3) if took else 0,
-                "failed": len(self.failed), "forced": len(self.forced)}
+                "failed": many(self.failed), "forced": many(self.forced)}
 
 
 def judge(now, usual, slow_before):
@@ -208,6 +231,7 @@ class Watcher:
         self.answered = old.get("answered")  # the sites that did at the start
         self.cursor = old.get("cursor")
         self.read_to = old.get("read_to", time.time())
+        self.beat = old.get("beat", 0.0)  # the server's last sign of life in the journal
         for q in ("wakes", "failed", "forced"):
             getattr(self.window, q).extend(map(tuple, old.get(q, [])))
         self.window.waking = old.get("waking", {})
@@ -217,7 +241,7 @@ class Watcher:
             w = self.window
             s = {"arming": self.arming, "server": self.server, "grace": self.grace, "panic": self.panic,
                  "doubt": self.doubt, "slow_at": self.slow_at, "asked": self.asked,
-                 "answered": self.answered, "cursor": self.cursor, "read_to": self.read_to,
+                 "answered": self.answered, "cursor": self.cursor, "read_to": self.read_to, "beat": self.beat,
                  "wakes": list(w.wakes), "failed": list(w.failed), "forced": list(w.forced),
                  "waking": w.waking, "last_ping": self.next_ping - PING, "hour": w.sums()}
         write(self.paths.watch + "/state.json", json.dumps(s))
@@ -248,6 +272,8 @@ class Watcher:
                 self.doubt = True
                 say("a line like a panic's that can't be shown to be the server's: no more pings, "
                     "a person must look")
+            elif kind == "beat":
+                self.beat = t
             elif kind:
                 self.window.add(t, kind, project)
 
@@ -266,22 +292,26 @@ class Watcher:
             time.sleep(10)
 
     def following(self):
+        """Does the journal get here? A reader that runs isn't enough: it may be stuck, journald may be
+        dropping lines, or the log may have another form or level."""
         f = self.follower
-        return bool(f) and f[0].poll() is None and time.monotonic() - f[1] > 5
+        return (bool(f) and f[0].poll() is None and time.monotonic() - f[1] > 5
+                and time.time() - self.beat < BEAT_MAX)
 
     # --- the sites, visited one after another in a thread of their own: each may take minutes ---
 
     def visit(self, hosts, wait):
-        """One round. True if it came to something."""
+        """One round. True if it came to something: not if no site answers at the start, for then
+        nothing would tell when they stop."""
         epoch = self.epoch
-        if self.answered is None:
+        if not self.answered:
             up = [h for h in hosts if answers(h)]
             if epoch != self.epoch:
                 return False
             with self.lock:
                 self.answered = up
-            say(f"{len(up)} of {len(hosts)} sites answer at the start")
-            return True
+            say(f"{len(up)} of {len(hosts)} sites answer at the start" + ("" if up else ": no pings until one does"))
+            return bool(up)
         down = [h for h in self.answered if h in hosts and not answers(h)]
         if down:
             wait(AGAIN)
@@ -293,7 +323,7 @@ class Watcher:
     def visits(self, hosts):
         while True:
             try:
-                done, self.sites_ok = self.visit(hosts, time.sleep), True
+                done = self.sites_ok = self.visit(hosts, time.sleep)
             except Exception as e:  # noqa: BLE001 - whatever it is, the watcher can't judge
                 done, self.sites_ok = False, False
                 say(f"the sites couldn't be visited ({type(e).__name__})")
@@ -317,7 +347,9 @@ class Watcher:
         well = bool(s and off and off["ActiveState"] == "active" and self.following() and self.sites_ok
                     and not self.doubt and self.base)
         state = s["ActiveState"] if s else ""
-        if s and state != "inactive" and s["InvocationID"] and s["NRestarts"].isdigit():
+        if state == "inactive":
+            return None, False  # somebody stopped it: nothing to judge, and nothing to start again
+        if s and s["InvocationID"] and s["NRestarts"].isdigit():
             seen = [s["InvocationID"], int(s["NRestarts"])]
             if self.server is None:
                 self.server = seen
@@ -333,7 +365,7 @@ class Watcher:
         else:
             well = False
             # Being stopped, or stopped, is somebody's doing: a crash is `failed` or `activating`.
-            if up is False and now >= self.grace and state not in ("inactive", "deactivating"):
+            if up is False and now >= self.grace and state != "deactivating":
                 self.misses += 1
             if self.misses >= 3:
                 return "api", False
@@ -388,10 +420,10 @@ class Watcher:
         if self.asked:
             if latch is None or latch.name in GOING or os.path.lexists(self.paths.request):
                 return True
-            # Put aside unanswered: a deploy had the server. Judge what it left.
-            say("the switch-off stood back for a deploy: judging anew")
+            # Put aside: somebody restarted the server. look() sees that for itself and forgets what
+            # was before; if it isn't so, what was judged still stands, and is asked again.
+            say("the request was put aside: looking again")
             self.asked = None
-            self.take_anew(None)
         now = time.time()
         code, well = self.look(now)
         if code:
@@ -449,7 +481,7 @@ def baseline(paths, since, until, pause=1.0):
     if not lines.framed:
         say("not one line in the server's own form in those hours: nothing to compare with")
         return 3
-    base = {**window.sums(), "hours": (until - since) / HOUR, "since": since, "until": until}
+    base = {**window.sums(since), "hours": (until - since) / HOUR, "since": since, "until": until}
     write(paths.watch + "/base.json", json.dumps(base))
     print(json.dumps(base))
     return 0
@@ -461,8 +493,11 @@ def ready(paths):
         return 3
     if not healthy():
         return 4
-    rc, out = run([*JOURNAL, "--lines=1", *MATCH], 60)
-    return 0 if rc == 0 and out.strip() else 5
+    rc, out = run([*JOURNAL, f"--since=@{int(time.time()) - BEAT_MAX}", *MATCH], 60)
+    if rc != 0 or not out.strip():
+        return 5
+    lines = Lines(paths.proc)
+    return 0 if any([lines.read(json.loads(x))[1] == "beat" for x in out.split("\n") if x]) else 6
 
 
 def main(argv):

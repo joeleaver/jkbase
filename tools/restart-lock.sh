@@ -8,8 +8,9 @@
 # However the shell ends, the pipe closes and the lock is free.
 
 jkbase_restart_lock() {
-    # Longer than a switch-off takes at most: 5 min for builds, the restart, 10 min for the API.
-    local file="${JKBASE_RESTART_LOCK:-/run/jkbase-restart.lock}" wait="${JKBASE_RESTART_LOCK_WAIT:-1500}" held=
+    # Longer than a switch-off takes at most: 5 min for a restart without the lock, 5 for builds, 3
+    # for systemd to reload, 7 for the restart, 10 for the API.
+    local file="${JKBASE_RESTART_LOCK:-/run/jkbase-restart.lock}" wait="${JKBASE_RESTART_LOCK_WAIT:-2100}" held=
     coproc JKBASE_LOCK {
         # shellcheck disable=SC2016 # for the inner shell
         exec sudo sh -c 'umask 077; exec flock -w "$1" "$2" sh -c "echo held; exec cat"' _ "$wait" "$file"
