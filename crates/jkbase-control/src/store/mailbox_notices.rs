@@ -19,6 +19,7 @@ use super::mail_sends::decode;
 use super::mailbox_age::HELD_TOLD_AFTER_SECS;
 use super::mailbox_held::{put_copy, waiting_key};
 use super::mailbox_log::Gone;
+use super::mailbox_lost::{self, Run, Untold};
 use super::*;
 use jkbase_common::mail_edge::{ProviderEvent, ProviderEventKind};
 use jkbase_common::mail_inbound::MailboxTarget;
@@ -51,7 +52,7 @@ pub(super) struct Book {
     pub(super) gone: BTreeMap<String, Gone>,
     /// Letters lost, and not told of.
     #[serde(default)]
-    lost: u64,
+    lost: Untold,
     #[serde(default)]
     told_shut: bool,
     /// When the last notice went, or was refused for good. Counted time.
@@ -95,7 +96,9 @@ struct Sent {
     provider_id: String,
     /// What the letters it told of are marked with.
     told: u64,
-    lost: u64,
+    /// The lost letters it told of, but for those found since.
+    #[serde(default)]
+    lost: Vec<Run>,
     shut: bool,
     /// It came back or was reported as spam: that it was delivered, too, says nothing then.
     #[serde(default)]
@@ -164,11 +167,26 @@ impl Store {
         Ok(out)
     }
 
-    /// A letter was lost.
-    pub(super) fn note_lost_in(txn: &redb::WriteTransaction, mbx_id: &str) -> Result<()> {
+    /// A letter was lost: the number to record with it, for [`Store::note_found_in`].
+    pub(super) fn note_lost_in(txn: &redb::WriteTransaction, mbx_id: &str) -> Result<u64> {
         let mut book = Self::book_in(txn, mbx_id)?;
-        book.lost += 1;
-        Self::put_book_in(txn, mbx_id, &book)
+        let nth = book.lost.add();
+        Self::put_book_in(txn, mbx_id, &book)?;
+        Ok(nth)
+    }
+
+    /// The lost letter `nth` is there after all: no notice is to tell of it, nor one that comes back.
+    pub(super) fn note_found_in(
+        txn: &redb::WriteTransaction,
+        mbx_id: &str,
+        nth: u64,
+    ) -> Result<()> {
+        let mut book = Self::book_in(txn, mbx_id)?;
+        let told = |s: &mut Sent| mailbox_lost::found(&mut s.lost, nth);
+        if book.lost.found(nth) || book.sent.iter_mut().any(told) {
+            Self::put_book_in(txn, mbx_id, &book)?;
+        }
+        Ok(())
     }
 
     fn news_in(
@@ -195,7 +213,7 @@ impl Store {
         Ok(NoticeNews {
             held: mailboxes.iter().map(|m| m.held).sum(),
             set_aside: mailboxes.iter().map(|m| m.set_aside).sum(),
-            lost: book.lost,
+            lost: book.lost.count(),
             shut: plane.shut && plane.state == PlaneState::On && !book.told_shut,
             more_mailboxes: mailboxes.len().saturating_sub(NAMED) as u64,
             mailboxes: mailboxes.into_iter().take(NAMED).collect(),
@@ -241,6 +259,7 @@ impl Store {
             if news == NoticeNews::default() || !due {
                 book.open = None;
             } else if !book.open.as_ref().is_some_and(same) {
+                book.lost.notice();
                 book.open = Some(Open {
                     id: auth::generate_mailbox_id("ntc"),
                     made: at,
@@ -281,6 +300,12 @@ impl Store {
             let Some(open) = book.open.as_mut().filter(|o| !o.leased(now)) else {
                 continue;
             };
+            if open.news.lost != book.lost.noticed() {
+                // A letter it calls lost was found since. The next round makes another.
+                book.open = None;
+                Self::put_book_in(&txn, &mbx_id, &book)?;
+                continue;
+            }
             let Some(plane) = Self::plane_by_id_in(&txn, &mbx_id)? else {
                 continue;
             };
@@ -337,14 +362,13 @@ impl Store {
                 }
                 tells
             })?;
-            book.lost = book.lost.saturating_sub(open.news.lost);
             book.told_shut |= open.news.shut;
             book.last = Some(told);
             book.sent.push(Sent {
                 id: open.id,
                 provider_id: provider_id.into(),
                 told,
-                lost: open.news.lost,
+                lost: book.lost.told(),
                 shut: open.news.shut,
                 unwanted: false,
             });
@@ -403,7 +427,7 @@ impl Store {
                         }
                         its.is_some()
                     })?;
-                    book.lost += lost;
+                    book.lost.untell(lost);
                     book.told_shut &= !shut;
                     if !matches!(
                         ev.kind,

@@ -339,6 +339,12 @@ fn it_stays_the_mailboxs_it_was_accepted_for() {
     for id in ["in_01", "in_02", "in_03", "in_09"] {
         assert_eq!(answer(&s, &t, id), DeliverResponse::Purged, "{id}");
     }
+    let log = s.mailbox_changes("a", 2).unwrap();
+    let said: Vec<_> = log
+        .iter()
+        .map(|e| (e.what.as_str(), e.address.as_str(), e.count))
+        .collect();
+    assert_eq!(said, [("purge", JO, 0), ("mail_deleted", JO, 3)]);
     assert!(report("in_01"), "a late report brings nothing back");
     let gone = || !rows(&s).iter().any(|(k, _)| k.contains(&jo.id));
     assert!(gone());
