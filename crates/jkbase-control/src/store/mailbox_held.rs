@@ -6,7 +6,8 @@
 //!
 //! - Nothing removes an unsettled one but the purge of its mailbox or project, which leaves a
 //!   record of its own ([`Store::mailbox_purged`]), in the same transaction.
-//! - A settled one is kept 30 days **from settling**: an edge that missed the answer on day 43 must
+//! - A settled one is kept 30 days **from settling**, and a day more in which every cleanup agrees
+//!   that they are over: an edge that missed the answer on day 43 must
 //!   hear "delivered" on its next try.
 //! - It goes by the host's own ids, never by the address or the project's name: an alias that moved,
 //!   a domain that was lost or the project's next owner change nothing.
@@ -29,6 +30,9 @@ use jkbase_common::mail_inbound::{DeliverResponse, MailboxTarget};
 const ALL: (&str, &str) = ("mbx-", "mbx.");
 /// A settled time further ahead than this is from a clock that was wrong.
 const CLOCK_SLACK_SECS: u64 = 86_400;
+/// How long every cleanup must have found a settled record past its time before it goes: one that ran
+/// while the clock was wrong doesn't end it.
+const PAST_FOR_SECS: u64 = 86_400;
 
 /// Why a copy waits after a try.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +98,9 @@ pub struct MailboxCopy {
     pub size: u64,
     /// When it was accepted; while reserved, when that was.
     pub created_unix: u64,
+    /// Since when each cleanup has found it past its time ([`PAST_FOR_SECS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub past_since: Option<u64>,
     #[serde(flatten)]
     pub state: MailboxCopyState,
 }
@@ -121,7 +128,7 @@ pub struct ReadyCopy {
     pub mailbox: Mailbox,
     pub plane: MailboxPlane,
     /// What is free by the VM's last report. Other copies that wait aren't taken off: they would
-    /// hold up each other.
+    /// hold up each other. Nor are copies delivered since that report, so it has to be a fresh one.
     pub room: u64,
 }
 
@@ -393,34 +400,60 @@ impl Store {
         Ok(())
     }
 
-    /// Part of [`Store::gc_mail_inbound`]: settled copies 30 days from then, and reservations that
-    /// were neither used nor given back. If such a one's message was accepted after all, its report
-    /// is recorded without it.
+    /// Part of [`Store::gc_mail_inbound`]: settled copies 30 days from then, reservations that were
+    /// neither used nor given back, and what a build without these rows left behind of a purged
+    /// mailbox. If the message of such a reservation was accepted after all, its report is recorded
+    /// without it.
     pub(super) fn gc_mailbox_copies_in(txn: &redb::WriteTransaction, now: u64) -> Result<usize> {
         let mut rows = txn.open_table(MAIL_INBOUND)?;
         let mut stale = Vec::new();
-        let mut early = Vec::new();
+        let mut changed = Vec::new();
+        // The rows of one mailbox lie together.
+        let mut last = (String::new(), false);
         for e in rows.range(ALL.0..ALL.1)? {
             let (k, v) = e?;
-            let copy = match decode::<MailboxCopy>(v.value()) {
+            let key = k.value();
+            let mut ids = key.split('|');
+            if let (Some(mbx), Some(mailbox)) = (ids.next(), ids.next()) {
+                let whose = format!("{mbx}|{mailbox}");
+                if last.0 != whose {
+                    last = (whose, Self::mailbox_purged_in(txn, mbx, mailbox)?);
+                }
+                if last.1 {
+                    stale.push(key.to_string());
+                    continue;
+                }
+            }
+            let mut copy = match decode::<MailboxCopy>(v.value()) {
                 Ok(c) => c,
                 Err(e) => {
-                    unreadable_row("mailbox copy", k.value(), &e);
+                    unreadable_row("mailbox copy", key, &e);
                     continue;
                 }
             };
-            match copy.state {
+            let past = copy.past_since;
+            match &mut copy.state {
                 MailboxCopyState::Reserved { .. } => {
                     // Either way: one from a clock that was ahead would take up room for as long.
                     if now.abs_diff(copy.created_unix) > RESERVATION_TTL_SECS {
-                        stale.push(k.value().to_string());
+                        stale.push(key.to_string());
                     }
                 }
                 MailboxCopyState::Delivered { at } | MailboxCopyState::Deleted { at, .. } => {
-                    if now.saturating_sub(at) > INBOUND_RETENTION_SECS {
-                        stale.push(k.value().to_string());
-                    } else if at > now.saturating_add(CLOCK_SLACK_SECS) {
-                        early.push((k.value().to_string(), copy));
+                    let over = now.saturating_sub(*at) > INBOUND_RETENTION_SECS;
+                    let early = *at > now.saturating_add(CLOCK_SLACK_SECS);
+                    if early {
+                        // Settled by a clock that was ahead: the 30 days are from now.
+                        *at = now;
+                    }
+                    copy.past_since = match past {
+                        Some(p) if over && p <= now => Some(p),
+                        _ => over.then_some(now),
+                    };
+                    if copy.past_since.is_some_and(|p| now - p >= PAST_FOR_SECS) {
+                        stale.push(key.to_string());
+                    } else if early || copy.past_since != past {
+                        changed.push((key.to_string(), copy));
                     }
                 }
                 MailboxCopyState::Waiting { .. }
@@ -431,13 +464,7 @@ impl Store {
         for k in &stale {
             rows.remove(k.as_str())?;
         }
-        // Settled by a clock that was ahead: the 30 days are from now.
-        for (k, mut copy) in early {
-            if let MailboxCopyState::Delivered { at } | MailboxCopyState::Deleted { at, .. } =
-                &mut copy.state
-            {
-                *at = now;
-            }
+        for (k, copy) in changed {
             put_copy(&mut rows, &k, &copy)?;
         }
         Ok(stale.len())

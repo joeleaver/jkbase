@@ -82,6 +82,14 @@ fn count(txn: &redb::WriteTransaction, t: &MailboxTarget, day: u64, n: i64) -> R
     Ok(())
 }
 
+/// A mailbox that takes mail, room aside.
+struct Taker {
+    project_id: String,
+    tenant_id: String,
+    target: MailboxTarget,
+    mailbox: Mailbox,
+}
+
 impl Store {
     /// A mailbox wins over the app's rule in any state, so a deleted one's mail never reaches the
     /// app. Whatever can't be told is [`MailboxRcpt::TryLater`], never a rejection.
@@ -90,15 +98,55 @@ impl Store {
     }
 
     fn mailbox_rcpt_in(txn: &impl ReadTxn, recipient: &str) -> Result<MailboxRcpt> {
+        let who = match Self::mailbox_of_in(txn, recipient)? {
+            Ok(who) => who,
+            Err(answer) => return Ok(answer),
+        };
+        Ok(match Self::room_in(txn, &who)? {
+            None => MailboxRcpt::TryLater,
+            Some(0) => MailboxRcpt::Full,
+            Some(room) => MailboxRcpt::Take {
+                project_id: who.project_id,
+                tenant_id: who.tenant_id,
+                mbx_id: who.target.mbx_id,
+                mailbox_id: who.target.mailbox_id,
+                address: who.mailbox.address,
+                room,
+            },
+        })
+    }
+
+    /// What the mailbox can still take, by the VM's last report and the copies it has yet to get.
+    /// `None`: those can't be read. Goes through all of them, so once a mailbox, not once an address.
+    fn room_in(txn: &impl ReadTxn, who: &Taker) -> Result<Option<u64>> {
+        let (t, m) = (&who.target, &who.mailbox);
+        let undelivered = match Self::undelivered_in(txn, t) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::error!(mbx = %t.mbx_id, mailbox = %t.mailbox_id, error = %e,
+                    "a mailbox's undelivered mail can't be read; it takes no more");
+                return Ok(None);
+            }
+        };
+        let left = m.quota_bytes.saturating_sub(m.used_bytes);
+        let left = left.saturating_sub(m.queued_bytes);
+        Ok(Some(left.saturating_sub(undelivered)))
+    }
+
+    /// The mailbox that takes the recipient's mail if it has room; `Err`: the answer without one.
+    fn mailbox_of_in(
+        txn: &impl ReadTxn,
+        recipient: &str,
+    ) -> Result<std::result::Result<Taker, MailboxRcpt>> {
         let Some((local, _)) = split_recipient(recipient) else {
-            return Ok(MailboxRcpt::Reject(RcptReject::BadAddress));
+            return Ok(Err(MailboxRcpt::Reject(RcptReject::BadAddress)));
         };
         // Closed again before the plane is read: a write transaction opens a table once.
         let (md, nobody) = {
             // The domain's owner, approved and still bound: the same reading as the app's rule.
             let gate = GateTables::open(|d| txn.read_table(d))?;
             let Some((_, md)) = gate.bound(recipient)? else {
-                return Ok(MailboxRcpt::Reject(RcptReject::UnknownDomain));
+                return Ok(Err(MailboxRcpt::Reject(RcptReject::UnknownDomain)));
             };
             // Nobody's address on the platform's own domain is ever the app's to answer for.
             let nobody = if gate.apps(&md)? {
@@ -109,25 +157,25 @@ impl Store {
             (md, nobody)
         };
         let Some(plane) = Self::plane_bound_in(txn, &md.project_id)? else {
-            return Ok(nobody);
+            return Ok(Err(nobody));
         };
         let base = local.split_once('+').map_or(local.as_str(), |(b, _)| b);
         let wanted = format!("{base}@{}", md.domain);
         let (found, unreadable) = Self::find_mailbox_in(txn, &plane.mbx_id, |m| m.has(&wanted))?;
         let Some(m) = found else {
             // The row that can't be read may be the one.
-            return Ok(if unreadable {
+            return Ok(Err(if unreadable {
                 MailboxRcpt::TryLater
             } else {
                 nobody
-            });
+            }));
         };
         match m.state {
             MailboxState::Active | MailboxState::Suspended => {}
             MailboxState::Deleted => {
-                return Ok(MailboxRcpt::Reject(RcptReject::UnknownRecipient));
+                return Ok(Err(MailboxRcpt::Reject(RcptReject::UnknownRecipient)));
             }
-            MailboxState::Unknown => return Ok(MailboxRcpt::TryLater),
+            MailboxState::Unknown => return Ok(Err(MailboxRcpt::TryLater)),
         }
         let up = match plane.state {
             // Down for a while is fine: the spool holds what is accepted meanwhile.
@@ -137,36 +185,18 @@ impl Store {
             }
         };
         if !up || m.refused || m.vm_account_id.is_none() {
-            return Ok(MailboxRcpt::TryLater);
+            return Ok(Err(MailboxRcpt::TryLater));
         }
         let target = MailboxTarget {
             mbx_id: plane.mbx_id,
-            mailbox_id: m.id,
+            mailbox_id: m.id.clone(),
         };
-        let undelivered = match Self::undelivered_in(txn, &target) {
-            Ok(n) => n,
-            Err(e) => {
-                tracing::error!(mbx = %target.mbx_id, mailbox = %target.mailbox_id, error = %e,
-                    "a mailbox's undelivered mail can't be read; it takes no more");
-                return Ok(MailboxRcpt::TryLater);
-            }
-        };
-        let room = m
-            .quota_bytes
-            .saturating_sub(m.used_bytes)
-            .saturating_sub(m.queued_bytes)
-            .saturating_sub(undelivered);
-        if room == 0 {
-            return Ok(MailboxRcpt::Full);
-        }
-        Ok(MailboxRcpt::Take {
+        Ok(Ok(Taker {
             project_id: md.project_id,
             tenant_id: md.tenant_id,
-            mbx_id: target.mbx_id,
-            mailbox_id: target.mailbox_id,
-            address: m.address,
-            room,
-        })
+            target,
+            mailbox: m,
+        }))
     }
 
     /// The plane's mailbox that `is` it, and whether a row couldn't be read, which may be the one.
@@ -255,25 +285,21 @@ impl Store {
             if copy_in(&txn.open_table(MAIL_INBOUND)?, t, in_id)?.is_some() {
                 continue; // a retried reserve
             }
+            let mut who = None;
             for a in &to {
-                match Self::mailbox_rcpt_in(&*txn, &a.recipient)? {
-                    MailboxRcpt::Take {
-                        project_id,
-                        mbx_id,
-                        mailbox_id,
-                        room,
-                        ..
-                    } if project_id == a.project_id
-                        && (&mbx_id, &mailbox_id) == (&t.mbx_id, &t.mailbox_id) =>
-                    {
-                        if size > room {
-                            return Ok(Some(defer(RcptDefer::MailboxFull)));
-                        }
-                    }
-                    MailboxRcpt::Full => return Ok(Some(defer(RcptDefer::MailboxFull))),
+                match Self::mailbox_of_in(&*txn, &a.recipient)? {
+                    Ok(w) if w.project_id == a.project_id && w.target == *t => who = Some(w),
                     // Another's by now, or nobody's: the sender retries and `RCPT` says which.
                     _ => return Ok(Some(defer(RcptDefer::MailboxUnavailable))),
                 }
+            }
+            let Some(who) = who else {
+                return Ok(None);
+            };
+            match Self::room_in(&*txn, &who)? {
+                None => return Ok(Some(defer(RcptDefer::MailboxUnavailable))),
+                Some(room) if size > room => return Ok(Some(defer(RcptDefer::MailboxFull))),
+                Some(_) => {}
             }
             let taken = count_in(
                 &txn.open_table(MAIL_INBOUND_DAILY)?,
@@ -291,6 +317,7 @@ impl Store {
                 remote_ip: String::new(),
                 size,
                 created_unix: now,
+                past_since: None,
                 state: MailboxCopyState::Reserved { day },
             };
             let mut rows = txn.open_table(MAIL_INBOUND)?;
@@ -373,6 +400,7 @@ impl Store {
                 remote_ip: remote_ip.to_string(),
                 size: r.size,
                 created_unix: now,
+                past_since: None,
                 state: MailboxCopyState::Waiting { held: None },
             };
             {

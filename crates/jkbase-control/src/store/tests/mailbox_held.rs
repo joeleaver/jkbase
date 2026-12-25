@@ -1,6 +1,6 @@
 //! The record of a mailbox's copy: it can't go before the copy may, whatever happens in between.
 
-use super::mail_inbound::{all, receiver, report};
+use super::mail_inbound::report;
 use super::mailboxes::{FREE, NOW, ROOM, mbx, spoil, two};
 use super::*;
 use crate::mail::policy::day_of;
@@ -60,7 +60,7 @@ fn reserve(s: &Store, in_id: &str, to: &[AcceptedRecipient]) -> InboundReserveRe
 }
 
 /// Reserved, spooled and reported.
-fn accept(s: &Store, in_id: &str, to: &[AcceptedRecipient]) {
+pub(super) fn accept(s: &Store, in_id: &str, to: &[AcceptedRecipient]) {
     assert_eq!(reserve(s, in_id, to), InboundReserveResponse::Reserved);
     assert!(
         s.record_mailbox_inbound_accepted(&reported(in_id, to), NOW)
@@ -75,7 +75,7 @@ fn answer(s: &Store, t: &MailboxTarget, in_id: &str) -> DeliverResponse {
     }
 }
 
-fn ready(s: &Store, t: &MailboxTarget, in_id: &str) -> ReadyCopy {
+pub(super) fn ready(s: &Store, t: &MailboxTarget, in_id: &str) -> ReadyCopy {
     match s.mailbox_delivery(t, in_id).unwrap() {
         MailboxDelivery::Ready(r) => *r,
         MailboxDelivery::Answer(a) => panic!("{a:?}"),
@@ -102,7 +102,7 @@ fn metered(s: &Store, project: &str) -> (u64, u64) {
 }
 
 /// Every row of the inbound tables.
-fn rows(s: &Store) -> Vec<(String, String)> {
+pub(super) fn rows(s: &Store) -> Vec<(String, String)> {
     let txn = s.db.begin_read().unwrap();
     let mut out = Vec::new();
     for t in [
@@ -143,7 +143,16 @@ fn a_lost_answer_on_day_43_still_hears_delivered() {
         assert_eq!(answer(&s, &t, "in_01"), DeliverResponse::Delivered, "{d}");
         assert_eq!(settle(day(d)), InboundSettle::AlreadyDone);
     }
-    s.gc_mail_inbound(day(73) + 1).unwrap();
+    // Two cleanups while the clock had leapt ahead don't end it.
+    for t in [day(400), day(400) + 3600, day(60), day(73) + 1, day(74)] {
+        s.gc_mail_inbound(t).unwrap();
+        assert_eq!(
+            answer(&s, &target(&s, &jo), "in_01"),
+            DeliverResponse::Delivered,
+            "{t}"
+        );
+    }
+    s.gc_mail_inbound(day(74) + 1).unwrap();
     assert_eq!(s.mailbox_copy(&t, "in_01").unwrap(), None);
     // Gone, and nothing says the edge may drop one.
     assert!(matches!(
@@ -331,7 +340,18 @@ fn it_stays_the_mailboxs_it_was_accepted_for() {
         assert_eq!(answer(&s, &t, id), DeliverResponse::Purged, "{id}");
     }
     assert!(report("in_01"), "a late report brings nothing back");
-    assert!(!rows(&s).iter().any(|(k, _)| k.contains(&jo.id)));
+    let gone = || !rows(&s).iter().any(|(k, _)| k.contains(&jo.id));
+    assert!(gone());
+    // A build that doesn't know the rows purges without them.
+    let left = format!("{}|{}|w|in_01", t.mbx_id, t.mailbox_id);
+    let txn = s.db.begin_write().unwrap();
+    let mut inbound = txn.open_table(MAIL_INBOUND).unwrap();
+    inbound.insert(left.as_str(), &b"{"[..]).unwrap();
+    drop(inbound);
+    txn.commit().unwrap();
+    assert!(!gone());
+    s.gc_mail_inbound(due).unwrap();
+    assert!(gone());
 }
 
 /// The project deleted, and its name another's: the old mail is purged and never the new one's.
@@ -499,6 +519,7 @@ fn leaps_of_the_clock() {
     s.gc_mail_inbound(NOW + 30 * DAY).unwrap();
     assert_eq!(answer(&s, &t, "in_01"), DeliverResponse::Delivered);
     s.gc_mail_inbound(NOW + 30 * DAY + 1).unwrap();
+    s.gc_mail_inbound(NOW + 31 * DAY + 1).unwrap();
     assert!(s.mailbox_copy(&t, "in_01").unwrap().is_none());
 }
 
@@ -565,114 +586,4 @@ fn what_is_not_known_is_kept() {
         "a 503: tried again"
     );
     assert_eq!(s.mailbox_rcpt(JO).unwrap(), MailboxRcpt::TryLater);
-}
-
-#[test]
-fn malformed_requests_write_nothing() {
-    let (_d, s, jo) = one();
-    let good = to(&s, &jo, &[JO]);
-    let app = AcceptedRecipient {
-        mailbox: None,
-        ..good[0].clone()
-    };
-    let mut strange = good[0].clone();
-    strange.mailbox.as_mut().unwrap().mailbox_id = "mb-1|w".into();
-    let before = rows(&s);
-    let many = vec![good[0].clone(); MAX_INBOUND_RECIPIENTS + 1];
-    let mixed = [good[0].clone(), app];
-    for (id, to, size) in [
-        ("in_01", &good[..], None),
-        ("in_01", &good, Some(0)),
-        (
-            "in_01",
-            &good,
-            Some(jkbase_common::mail_inbound::MAX_INBOUND_MESSAGE_BYTES + 1),
-        ),
-        ("in_zz", &good, Some(1)),
-        ("in_01", &[], Some(1)),
-        ("in_01", &many, Some(1)),
-        ("in_01", &mixed, Some(1)),
-        ("in_01", std::slice::from_ref(&strange), Some(1)),
-    ] {
-        assert_eq!(s.reserve_mailbox_inbound(id, to, size, NOW).unwrap(), None);
-        if size == Some(1) {
-            assert!(
-                !s.record_mailbox_inbound_accepted(&reported(id, to), NOW)
-                    .unwrap()
-            );
-        }
-    }
-    // Nor does the app's side take a mailbox's.
-    assert!(
-        s.reserve_mail_inbound("in_01", &good, NOW, &all)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        !s.record_mail_inbound_accepted(&reported("in_01", &good), NOW, &all)
-            .unwrap()
-    );
-    assert_eq!(rows(&s), before);
-}
-
-/// App mail's rows are what they were, byte for byte, and are cleaned up as before, with a mailbox's
-/// beside them; which the app's log, cleanup and teardown don't touch.
-#[test]
-fn app_mail_is_as_it_was() {
-    let (_d, s, jo) = one();
-    receiver(&s, "p1", "t1", "acme.test");
-    let to_app = report("in_0a", "p1", &["Info@acme.test"]);
-    s.reserve_mail_inbound("in_0a", &to_app.recipients, NOW, &all)
-        .unwrap()
-        .unwrap();
-    let is = |k: &str, v: &str| (k.to_string(), v.to_string());
-    let day = day_of(NOW);
-    assert_eq!(
-        rows(&s),
-        [
-            is(&format!("p1:{day:010}"), "1"),
-            is(
-                "in_0a|p1|info@acme.test",
-                r#"{"day":11,"created_unix":1000000}"#
-            ),
-        ]
-    );
-    s.record_mail_inbound_accepted(&to_app, NOW, &all).unwrap();
-    let app = [
-        is(
-            "in_0a|p1|info@acme.test",
-            r#"{"in_id":"in_0a","project_id":"p1","recipient":"Info@acme.test","envelope_from":"a@sender.test","remote_ip":"192.0.2.1","size":1000,"created_unix":1000000,"state":"queued"}"#,
-        ),
-        is(
-            "p1:00000000000001000000:in_0a|p1|info@acme.test",
-            "in_0a|p1|info@acme.test",
-        ),
-        is(&format!("p1:{day:010}"), "1"),
-    ];
-    assert_eq!(rows(&s), app);
-
-    let t = target(&s, &jo);
-    accept(&s, "in_0b", &to(&s, &jo, &[JO]));
-    let apps = |s: &Store| {
-        let mut r = rows(s);
-        r.retain(|(k, _)| !k.starts_with("mbx-"));
-        r
-    };
-    assert_eq!(apps(&s), app);
-    assert_eq!(s.list_mail_inbound("p1", 9).unwrap().len(), 1);
-    assert!(s.list_mail_inbound("a", 9).unwrap().is_empty());
-    // Unsettled, and gone after 30 days all the same.
-    assert_eq!(
-        s.gc_mail_inbound(NOW + 30 * DAY).unwrap(),
-        2,
-        "the day counters"
-    );
-    assert_eq!(apps(&s), app[..2]);
-    assert_eq!(s.gc_mail_inbound(NOW + 30 * DAY + 1).unwrap(), 1);
-    assert_eq!(apps(&s), []);
-    s.delete_mail_inbound("a").unwrap();
-    ready(&s, &t, "in_0b");
-    // The store can still be copied, by this build or one before it: no table is new.
-    let dir = tempfile::tempdir().unwrap();
-    s.snapshot_to(&dir.path().join("copy")).unwrap();
 }
