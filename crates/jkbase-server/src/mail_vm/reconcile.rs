@@ -8,19 +8,24 @@
 //!
 //! **The secret goes to that VM alone** (P0-MBX-7): see [`Door`].
 //!
-//! It starts and wakes nothing, and how a VM behaves here is no reason to end it: that is
+//! It wakes a VM only where someone lost a way in ([`super::passwords`]), for until the VM has that
+//! nobody else may wake it. How a VM behaves here is no reason to end it: that is
 //! [`super::keeper`]'s to judge, which this never waits for or holds up.
 
 use super::pace::doubled;
 use super::{available, watch};
-use crate::platform::{PlatformState, unix_now};
+use crate::boot::Planes;
+use crate::platform::{PlatformState, VmLifecycle, unix_now};
 use crate::vm_identity::{VmRole, vm_id};
+use crate::wake::app_wake_callback;
 use anyhow::{Context, Result, ensure};
 use jkbase_common::mailbox::HTTP_PORT;
 use jkbase_control::store::{
     Mailbox, MailboxPlane, MailboxPurge, MailboxState, MailboxUse, PlaneState, Store,
 };
 use jkbase_mail_admin::{Access, Client, Dial, Report, Wanted, reconcile};
+use jkbase_proxy::WakeCallback;
+use jkbase_proxy::mail_ports::sessions::MailSessions;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
@@ -52,7 +57,7 @@ pub(crate) trait Connect: Clone + Send + Sync + 'static {
 }
 
 #[derive(Clone)]
-struct Tcp;
+pub(super) struct Tcp;
 
 impl Connect for Tcp {
     type Stream = TcpStream;
@@ -75,13 +80,13 @@ fn forgetful(stream: &TcpStream) -> std::io::Result<()> {
 /// The way into one plane's VM, for one run. Before a connection is handed on, and the secret sent
 /// over it, the VM that had the address when it was opened must still be there, and be this plane's:
 /// its marker is of one start and never used again.
-struct Door<'a, C> {
-    platform: &'a Mutex<PlatformState>,
-    store: &'a Store,
-    plane: &'a MailboxPlane,
-    incarnation: u64,
-    until: Instant,
-    connect: &'a C,
+pub(super) struct Door<'a, C> {
+    pub(super) platform: &'a Mutex<PlatformState>,
+    pub(super) store: &'a Store,
+    pub(super) plane: &'a MailboxPlane,
+    pub(super) incarnation: u64,
+    pub(super) until: Instant,
+    pub(super) connect: &'a C,
 }
 
 impl<C: Connect> Door<'_, C> {
@@ -111,7 +116,7 @@ impl<C: Connect> Dial for Door<'_, C> {
     }
 }
 
-fn is_on(plane: &MailboxPlane) -> bool {
+pub(super) fn is_on(plane: &MailboxPlane) -> bool {
     plane.state == PlaneState::On
 }
 
@@ -120,7 +125,7 @@ fn same(a: &MailboxPlane, b: &MailboxPlane) -> bool {
 }
 
 /// The marker of the VM that runs as `id`, if one does.
-fn incarnation(plat: &PlatformState, id: &str) -> Option<u64> {
+pub(super) fn incarnation(plat: &PlatformState, id: &str) -> Option<u64> {
     let marker = plat.vm_incarnations.current(id);
     marker.filter(|_| watch::is_up(plat, id))
 }
@@ -175,17 +180,27 @@ impl Last {
     }
 }
 
+/// All by `mbx_id`.
 #[derive(Default)]
-struct Notes {
-    /// Planes with a run, by `mbx_id`.
-    busy: HashSet<String>,
+pub(super) struct Notes {
+    /// Planes with a run, or being woken for one.
+    pub(super) busy: HashSet<String>,
     last: HashMap<String, Last>,
+    /// Planes to be looked at at the next round, whatever the last run said.
+    pub(super) asked: HashSet<String>,
+    /// How often a plane was woken since its last good run, and when it may be again.
+    pub(super) wakes: HashMap<String, (u32, Instant)>,
 }
 
 pub(crate) struct Reconciler {
-    platform: Arc<Mutex<PlatformState>>,
-    turns: Turns,
-    notes: SyncMutex<Notes>,
+    pub(super) platform: Arc<Mutex<PlatformState>>,
+    pub(super) store: Store,
+    /// Of the client ports.
+    pub(super) sessions: Arc<MailSessions>,
+    /// By VM id.
+    pub(super) wake: WakeCallback,
+    pub(super) turns: Turns,
+    pub(super) notes: SyncMutex<Notes>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -212,26 +227,39 @@ impl Outcome {
 const TOLD_MOST: usize = 1000;
 
 impl Reconciler {
-    pub(crate) fn new(platform: Arc<Mutex<PlatformState>>) -> Arc<Self> {
-        Self::with_clock(platform, unix_now)
+    pub(crate) fn new(planes: &Planes, store: Store, sessions: Arc<MailSessions>) -> Arc<Self> {
+        let wake = app_wake_callback(
+            planes.platform.clone(),
+            planes.routing.clone(),
+            planes.domains.clone(),
+            planes.shipper.clone(),
+        );
+        Self::with_clock(planes.platform.clone(), store, sessions, wake, unix_now)
     }
 
     fn with_clock(
         platform: Arc<Mutex<PlatformState>>,
+        store: Store,
+        sessions: Arc<MailSessions>,
+        wake: WakeCallback,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             clock: Box::new(clock),
             platform,
+            store,
+            sessions,
+            wake,
             turns: Turns::default(),
             notes: SyncMutex::default(),
         })
     }
 
-    /// One round: a run begun for every plane that is due one and isn't at it.
+    /// One round: a run begun for every plane that is due one and isn't at it, and a wake for one
+    /// that is shut and sleeps.
     async fn round<C: Connect>(self: &Arc<Self>, connect: &C) -> JoinSet<()> {
         let mut runs = JoinSet::new();
-        let store = self.platform.lock().await.store.clone();
+        let store = self.store.clone();
         let Ok(planes) = store.list_mailbox_planes() else {
             return runs; // the keeper says so
         };
@@ -239,15 +267,28 @@ impl Reconciler {
             let known: HashSet<&str> = planes.iter().map(|p| p.mbx_id.as_str()).collect();
             let mut notes = self.notes.lock().unwrap();
             notes.last.retain(|id, _| known.contains(id.as_str()));
+            notes.asked.retain(|id| known.contains(id.as_str()));
+            notes.wakes.retain(|id, _| known.contains(id.as_str()));
         }
-        let up: Vec<(MailboxPlane, u64)> = {
+        let (mut up, mut asleep) = (Vec::new(), Vec::new());
+        {
             let plat = self.platform.lock().await;
-            let up = |p: MailboxPlane| {
-                let marker = incarnation(&plat, &vm_id(&p.project_id, VmRole::Mail))?;
-                Some((p, marker))
-            };
-            planes.into_iter().filter(is_on).filter_map(up).collect()
-        };
+            for p in planes.into_iter().filter(is_on) {
+                let id = vm_id(&p.project_id, VmRole::Mail);
+                match (incarnation(&plat, &id), plat.vm_states.get(&id)) {
+                    (Some(marker), _) => up.push((p, marker)),
+                    (None, None | Some(VmLifecycle::Hibernated)) => asleep.push(p),
+                    (None, Some(_)) => {} // on its way, or the keeper's to judge
+                }
+            }
+        }
+        for plane in asleep {
+            if !self.begin_wake(&plane) {
+                continue;
+            }
+            let busy = Busy(self.clone(), plane);
+            runs.spawn(async move { busy.0.wake_shut(&busy.1).await });
+        }
         for (plane, incarnation) in up {
             // Rows that can't be read are told of by the run.
             let rows = store.list_mailboxes(&plane.project_id).ok().flatten();
@@ -272,12 +313,14 @@ impl Reconciler {
         if notes.busy.contains(&plane.mbx_id) {
             return false;
         }
+        let asked = notes.asked.remove(&plane.mbx_id);
         let last = notes.last.remove(&plane.mbx_id);
-        let due = last.as_ref().is_none_or(|l| {
-            (l.state_seq, l.incarnation) != (plane.state_seq, incarnation)
-                || l.revisions != revisions
-                || Instant::now() >= l.next
-        });
+        let due = asked
+            || last.as_ref().is_none_or(|l| {
+                (l.state_seq, l.incarnation) != (plane.state_seq, incarnation)
+                    || l.revisions != revisions
+                    || Instant::now() >= l.next
+            });
         let last = match (due, last) {
             (false, Some(last)) => last,
             (_, last) => {
@@ -300,6 +343,9 @@ impl Reconciler {
 
     fn end(&self, plane: &MailboxPlane, outcome: Outcome) {
         let mut notes = self.notes.lock().unwrap();
+        if outcome.done {
+            notes.wakes.remove(&plane.mbx_id);
+        }
         let Some(last) = notes.last.get_mut(&plane.mbx_id) else {
             return; // deleted meanwhile
         };
@@ -352,7 +398,10 @@ impl Reconciler {
         let purged = |id: &str| store.purged_deletion(&plane.mbx_id, id).ok().flatten();
         let report = reconcile(&client, &wanted, purged).await;
         debug!(project = %plane.project_id, changes = report.changes, "mail accounts looked at");
-        enter(store, &plane.mbx_id, rows, report, now)
+        // Before the ports open again: whoever is connected may have come in by what is gone now.
+        // Nobody new can have, since the row says so.
+        let cut = || self.cut(&plane.project_id);
+        enter(store, &plane.mbx_id, rows, report, now, cut)
     }
 }
 
@@ -379,8 +428,15 @@ fn wanted(m: &Mailbox, now: u64) -> Wanted {
 }
 
 /// Write down what the VM has, as far as the run got. `rows` is what it went by: a mailbox changed
-/// since then stays pending.
-fn enter(store: &Store, mbx_id: &str, mut rows: Vec<Mailbox>, report: Report, now: u64) -> Outcome {
+/// since then stays pending. `cut` ends the plane's client sessions.
+fn enter(
+    store: &Store,
+    mbx_id: &str,
+    mut rows: Vec<Mailbox>,
+    report: Report,
+    now: u64,
+    cut: impl Fn(),
+) -> Outcome {
     let mut says = Vec::new();
     let mut done = report.broken.is_none() && report.refused.is_empty();
     let mut failed = |e: anyhow::Error| {
@@ -407,11 +463,11 @@ fn enter(store: &Store, mbx_id: &str, mut rows: Vec<Mailbox>, report: Report, no
             failed(e);
         }
         // Only what the rows it went by had taken away.
-        if m.closing.is_some()
-            && report.shut.contains(&m.id)
-            && let Err(e) = store.mailbox_shut(mbx_id, &m.id, m.revision)
-        {
-            failed(e);
+        if m.closing.is_some() && report.shut.contains(&m.id) {
+            cut();
+            if let Err(e) = store.mailbox_shut(mbx_id, &m.id, m.revision) {
+                failed(e);
+            }
         }
     }
     for id in &report.gone {

@@ -7,7 +7,7 @@
 use super::Planes;
 use crate::cli::Args;
 use crate::socket_activation;
-use crate::vm_identity::{VmRole, vm_id};
+use crate::vm_identity::{VmRole, split_vm_id, vm_id};
 use crate::wake::app_wake_callback;
 use async_trait::async_trait;
 use jkbase_common::mailbox::{IMAP_PORT, SUBMISSION_PORT};
@@ -167,7 +167,18 @@ impl MailBackend for Backend {
     }
 
     async fn wake(&self, vm_id: &str) -> Result<String, WakeError> {
-        (self.wake)(vm_id.to_string()).await
+        let ip = (self.wake)(vm_id.to_string()).await?;
+        // A cold start may have brought back what was taken away, and shut the ports for it
+        // (`Store::mail_vm_starts_cold`), after this session was let through.
+        let plane = self.store.mailbox_plane(split_vm_id(vm_id).0);
+        let shut = plane.and_then(|p| match p {
+            Some(p) => self.store.mail_sign_in_shut(&p.mbx_id),
+            None => Ok(true),
+        });
+        match shut {
+            Ok(false) => Ok(ip),
+            Ok(true) | Err(_) => Err(WakeError::Unavailable("mail is closed for now".into())),
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 //! a server start ask about one.
 //!
 //! [`keeper`] is the loop that makes, changes and removes them; [`reconcile`] the one that gives those
-//! that run the accounts the store has.
+//! that run the accounts the store has, and [`passwords`] what is done at one for app passwords.
 //!
 //! **None can run yet**: the build's switch is off ([`available`]). Every path that would start or
 //! keep one asks [`may_run`].
@@ -13,6 +13,7 @@ mod end;
 pub(crate) mod fence_loop;
 pub(crate) mod keeper;
 mod pace;
+mod passwords;
 mod places;
 pub(crate) mod reconcile;
 mod room;

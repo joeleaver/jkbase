@@ -101,6 +101,26 @@ fn undoing_it_doesnt_open_the_ports_before_the_vm_had_it() {
 }
 
 #[test]
+fn a_cold_start_shuts_the_ports_only_where_something_was_taken_away() {
+    let (_d, s, a) = with_jo();
+    give(&s, "pw-1", "phone").unwrap();
+    let before = jo(&s);
+    s.mail_vm_starts_cold("a").unwrap();
+    assert_eq!(jo(&s), before);
+    let revoked = revoke(&s, "pw-1").unwrap();
+    s.mailbox_shut(&a, &revoked.id, revoked.revision).unwrap();
+    assert!(!s.mail_sign_in_shut(&a).unwrap());
+    s.mail_vm_starts_cold("b").unwrap();
+    assert!(!s.mail_sign_in_shut(&a).unwrap(), "another's VM");
+    s.mail_vm_starts_cold("a").unwrap();
+    // A run over the VM from before doesn't count.
+    s.mailbox_shut(&a, &revoked.id, revoked.revision).unwrap();
+    assert!(s.mail_sign_in_shut(&a).unwrap());
+    s.mailbox_shut(&a, &revoked.id, jo(&s).revision).unwrap();
+    assert!(!s.mail_sign_in_shut(&a).unwrap());
+}
+
+#[test]
 fn a_revoked_one_stays_revoked() {
     let (_d, s, _) = with_jo();
     give(&s, "pw-1", "phone").unwrap();

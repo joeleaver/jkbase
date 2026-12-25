@@ -157,7 +157,9 @@ async fn one_that_comes_back_in_its_last_second_stays() {
     let due = r.row("shop", "jo").purge_unix().unwrap();
     let store = r.store.clone();
     // Between the two reads.
-    let reconciler = Reconciler::with_clock(r.platform.clone(), move || {
+    let platform = r.platform.clone();
+    let (sessions, wake) = (r.reconciler.sessions.clone(), r.reconciler.wake.clone());
+    let reconciler = Reconciler::with_clock(platform, r.store.clone(), sessions, wake, move || {
         let back = store.restore_mailbox("shop", by("t1"), JO, due - 1);
         back.unwrap().unwrap();
         due

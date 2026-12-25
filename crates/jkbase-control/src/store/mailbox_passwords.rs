@@ -187,6 +187,37 @@ impl Store {
         Ok(())
     }
 
+    /// The project's mail VM is about to boot from its disk, which may have lost the last of what the
+    /// VM confirmed: the guest's page cache died with it. Whatever was ever taken away counts as not
+    /// yet done, until a run over this boot says so. The revision goes up with it, so that a run
+    /// that began before doesn't open the ports.
+    pub fn mail_vm_starts_cold(&self, project_id: &str) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        let Some(plane) = Self::plane_bound_in(&txn, project_id)? else {
+            return Ok(());
+        };
+        let mut any = false;
+        {
+            let mut t = txn.open_table(MAILBOXES)?;
+            for mut m in Self::mailbox_rows(&t, &plane.mbx_id)? {
+                let ended = |p: &AppPassword| p.state != AppPasswordState::Active;
+                let took = m.state != MailboxState::Active || m.passwords.iter().any(ended);
+                // A newer version's rows are left as they are, in the VM too.
+                if !took || !m.known() {
+                    continue;
+                }
+                m.revision += 1;
+                m.closing = Some(m.revision);
+                Self::put_mailbox(&mut t, &plane.mbx_id, &m)?;
+                any = true;
+            }
+        }
+        if any {
+            txn.commit()?;
+        }
+        Ok(())
+    }
+
     /// The VM hasn't these app passwords (§7). None becomes active again: made anew instead.
     pub fn app_passwords_lost(&self, mbx_id: &str, mailbox_id: &str, tags: &[&str]) -> Result<()> {
         self.edit_mailbox(mbx_id, mailbox_id, |m| {
