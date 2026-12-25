@@ -47,11 +47,13 @@ ephemeral) are deliberately not activated.
 On SIGTERM with a fresh `.upgrading` flag, `shutdown_signal`:
 1. `proxy_shutdown.cancel()` + `storage_shutdown.cancel()` — stop accepting; begin per-connection
    graceful drain. systemd-owned `:80`/`:443` stay open, so new connections queue for the SUCCESSOR.
-2. set `upgrade_kind` and **spawn a watchdog**: `sleep(DRAIN_GRACE) → process::exit(0)` — a HARD
+2. set `upgrade_kind` and **spawn a watchdog**: `DRAIN_GRACE` after the SIGTERM → `process::exit(0)`,
+   after at most 3 s more if a VM's disk is being moved for a copy just then — a HARD
    ceiling so the process exits within the grace window no matter what any drain is doing
    (adversarial **BLOCKER-1**: axum's graceful shutdown has no internal timeout, and a hostile tenant
    could otherwise hold an authenticated `api.` request open for up to `TimeoutStopSec`).
-3. `return` (NOT `process::exit` inline) so axum's own graceful shutdown drains the control API.
+3. end the disk copies (`disk_leave.rs`), which takes no time without one.
+4. `return` (NOT `process::exit` inline) so axum's own graceful shutdown drains the control API.
 
 After `axum::serve(...).await` returns, on the upgrade branch: await the proxy/storage join handles
 under `timeout(DRAIN_GRACE)` (fast path) then `process::exit(0)` **regardless of Ok/Err** — never let

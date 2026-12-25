@@ -19,8 +19,9 @@ use tracing::info;
 /// falls back to draining — so a later operator `stop` never silently leaks running tenants.
 pub(crate) const UPGRADE_FLAG_FRESHNESS_SECS: u64 = 300;
 
-/// Hard ceiling (seconds) on the upgrade-restart HTTP drain (zero-bounce Phase 2). The process is
-/// GUARANTEED to `process::exit(0)` within this window of the SIGTERM — event-driven (it exits the
+/// Hard ceiling (seconds) on the upgrade-restart HTTP drain (zero-bounce Phase 2) and on the end of the
+/// disk copies. The process is GUARANTEED to `process::exit(0)` within this window of the SIGTERM, plus
+/// `LEAVE_WAIT` (3 s) if a VM's disk is being moved just then — event-driven (it exits the
 /// instant the proxy + storage in-flight work empties), so an idle box pays ~0. Well under
 /// `TimeoutStopSec=120`, and small so a slow/hostile in-flight request can't widen the successor's
 /// start delay. Bulk transfers exceeding it are cut at exit (no worse than today). See
@@ -117,20 +118,20 @@ pub(crate) async fn shutdown_signal(
         proxy_shutdown.cancel();
         storage_shutdown.cancel();
         auth_shutdown.cancel();
-        crate::disk_leave::end_copies(&platform).await;
-        crate::disk_moves::no_more_pauses().await;
         upgrade_kind.store(true, std::sync::atomic::Ordering::SeqCst);
         // Watchdog (adversarial BLOCKER-1): GUARANTEE the process exits within DRAIN_GRACE of the
         // SIGTERM no matter what any drain is doing — axum's graceful shutdown has NO internal
         // timeout, so a hostile tenant holding an authenticated `api.` request open could otherwise
         // stall to TimeoutStopSec (a LONGER gap than Phase 1). exit(0) skips destructors, sparing
         // the jkbase-runtime FCs.
-        tokio::spawn(async {
-            tokio::time::sleep(DRAIN_GRACE).await;
+        tokio::spawn(async move {
+            tokio::time::sleep_until(sigterm_at + DRAIN_GRACE).await;
             tracing::warn!("upgrade drain grace elapsed — exiting (cutting any remaining streams)");
             crate::disk_moves::no_more_pauses().await;
             std::process::exit(0);
         });
+        crate::disk_leave::end_copies(&platform).await;
+        crate::disk_moves::no_more_pauses().await;
         return;
     }
 
@@ -316,6 +317,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk_moves::LEAVE_WAIT;
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -434,11 +436,13 @@ mod tests {
     }
 
     /// The constants keep their reason: a hibernation started at the edge of the window
-    /// (~65 s worst case) settles by the deadline, and the deadline beats systemd's SIGKILL.
+    /// (~65 s worst case) settles by the deadline, and the deadline beats systemd's SIGKILL, with the
+    /// wait for the last move of a disk after it.
     #[test]
     fn shutdown_budget_fits_the_stop_timeout() {
         assert!(SHUTDOWN_LAUNCH_WINDOW + Duration::from_secs(65) <= SHUTDOWN_HARD_DEADLINE);
-        assert!(SHUTDOWN_HARD_DEADLINE < Duration::from_secs(120));
+        const { assert!(DRAIN_GRACE.as_secs() < SHUTDOWN_HARD_DEADLINE.as_secs()) };
+        assert!(SHUTDOWN_HARD_DEADLINE + LEAVE_WAIT < Duration::from_secs(120));
     }
 }
 
