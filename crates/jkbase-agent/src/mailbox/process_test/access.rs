@@ -249,17 +249,7 @@ pub async fn mail_arrives_from_the_host_and_leaves_as_its_owner(
     let said = c.smtp(message).await;
     assert!(said.starts_with("250"), "{said}");
 
-    let mut inbox = Line::imap_as(user).await;
-    let mut said = String::new();
-    for _ in 0..40 {
-        inbox.imap("SELECT INBOX").await;
-        said = inbox.imap("FETCH 1 BODY[]").await;
-        if said.contains("At noon?") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    assert!(said.contains("At noon?"), "{said}\n{}", mail.log());
+    mail.brings(user, "At noon?").await;
 
     // Submission needs a password, and then sends as that mailbox only.
     let mut c = Line::open(CLIENT, SUBMISSION_PORT).await;
@@ -347,17 +337,7 @@ pub async fn only_the_host_writes_to_the_probe(mail: &Mail, user: &Mailbox, othe
     let headers = [("content-type", "text/calendar; charset=utf-8")];
     let a = http(CLIENT, Some(user.login()), "PUT", &path, &headers, &event).await;
     assert!(a.status.is_success(), "{}: {}", a.status, a.body);
-    let mut inbox = Line::imap_as(other).await;
-    let mut said = String::new();
-    for _ in 0..40 {
-        inbox.imap("SELECT INBOX").await;
-        said = inbox.imap("FETCH 1:* BODY[HEADER.FIELDS (SUBJECT)]").await;
-        if said.contains("invited") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    assert!(said.contains("invited"), "{said}\n{}", mail.log());
+    mail.brings(other, "invited").await;
 
     // The host's own arrives, by LMTP and with no sender.
     let mut c = Line::open(HOST, LMTP_PORT).await;
@@ -382,13 +362,6 @@ pub async fn only_the_host_writes_to_the_probe(mail: &Mail, user: &Mailbox, othe
     }
     let list = got.as_array().unwrap();
     assert!(list.len() == 1 && list[0]["subject"] == "probe", "{got}");
-}
-
-/// What `AUTH PLAIN` sends for a mailbox.
-fn plain(user: &Mailbox) -> String {
-    use base64::Engine;
-    let text = format!("\0{}\0{}", user.address, user.password);
-    base64::engine::general_purpose::STANDARD.encode(text)
 }
 
 /// AGPL section 13: everyone who uses it over a network is told where the source is.

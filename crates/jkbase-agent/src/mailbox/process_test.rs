@@ -6,10 +6,12 @@
 mod access;
 mod harness;
 mod lifecycle;
+mod management;
+mod own_address;
 
 use harness::Mail;
 
-/// One test, as every part needs the ports and the first boot is most of its time.
+/// The tests share the ports, so the script runs them one after another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
 async fn the_layers_settings_on_the_real_program() {
@@ -23,6 +25,7 @@ async fn the_layers_settings_on_the_real_program() {
     access::only_the_host_reaches_management(&mail, &user).await;
     access::an_app_password_is_for_mail_calendars_and_contacts(&mail, &user).await;
     access::mail_arrives_from_the_host_and_leaves_as_its_owner(&mail, &user, &other).await;
+    own_address::the_header_from_is_the_senders_own(&mail, &user).await;
     access::only_the_host_writes_to_the_probe(&mail, &user, &other).await;
     access::the_source_is_offered(&mail, &user).await;
     access::failures_are_logged_and_secrets_are_not(&mail, &user).await;
@@ -31,4 +34,24 @@ async fn the_layers_settings_on_the_real_program() {
     lifecycle::no_default_is_back(&mut mail, &fresh).await;
     lifecycle::a_new_secret_replaces_the_old(&mut mail, &user).await;
     lifecycle::a_restore_makes_clients_start_over_once(&mut mail, &user).await;
+}
+
+/// The host's own client and reconcile logic (`jkbase-mail-admin`) against the real program.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn the_host_brings_the_real_program_in_line() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    management::a_run_cut_anywhere_is_made_good_by_the_next(&mail).await;
+    management::what_was_changed_by_hand_is_put_right(&mail).await;
+    management::a_closed_mailbox_does_as_little_as_it_should(&mail).await;
+    mail.stop().await;
+}
+
+/// Apart, as it changes the settings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn a_check_of_a_message_that_breaks_off_refuses_it() {
+    own_address::a_check_that_breaks_off_refuses().await;
 }

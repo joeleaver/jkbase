@@ -97,6 +97,9 @@ pub struct MailboxChangeEntry {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct Purged {
     pub(super) at_unix: u64,
+    /// A mailbox's only: the deletion that was over.
+    #[serde(default)]
+    pub(super) deletion: Option<u64>,
     /// A plane's only: whose VM it was, whether something of it may still be on the host, and the
     /// memory it holds until that is known ([`super::mailbox_vm`]).
     #[serde(default)]
@@ -332,6 +335,7 @@ impl Store {
         let purged = Purged {
             at_unix: now,
             project_id: Some(project_id.into()),
+            deletion: None,
             vm_recorded: vm.vm_recorded,
             reserved_mem_mib,
         };
@@ -363,6 +367,14 @@ impl Store {
     pub fn mailbox_purged(&self, mbx_id: &str, mailbox_id: &str) -> Result<bool> {
         let t = self.db.begin_read()?.open_table(MAILBOX_PURGED)?;
         Ok(t.get(mbx_id)?.is_some() || t.get(format!("{mbx_id}|{mailbox_id}").as_str())?.is_some())
+    }
+
+    /// The deletion this mailbox was purged for, if it was.
+    pub fn purged_deletion(&self, mbx_id: &str, mailbox_id: &str) -> Result<Option<u64>> {
+        let t = self.db.begin_read()?.open_table(MAILBOX_PURGED)?;
+        let record = t.get(format!("{mbx_id}|{mailbox_id}").as_str())?;
+        let record = record.map(|r| decode::<Purged>(r.value())).transpose()?;
+        Ok(record.and_then(|p| p.deletion))
     }
 
     pub(super) fn log_mailbox_change_in(

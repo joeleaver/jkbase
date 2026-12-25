@@ -306,6 +306,28 @@ impl Mail {
             .manage("x:Account/set", json!({"create": {"a": account}}))
             .await;
         let account_id = made["created"]["a"]["id"].as_str().unwrap().to_string();
+        Mailbox {
+            address: format!("{name}@{domain}"),
+            password: self.app_password(&account_id).await,
+            account_id,
+        }
+    }
+
+    /// Waits until `user` has a letter with this text in it.
+    pub async fn brings(&self, user: &Mailbox, text: &str) {
+        let mut has = Vec::new();
+        for _ in 0..120 {
+            has = letters(user).await;
+            if has.iter().any(|l| l.contains(text)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        panic!("no {text:?}: {has:?}");
+    }
+
+    /// An app password for an account, made as the host's API will.
+    pub async fn app_password(&self, account_id: &str) -> String {
         let permissions: serde_json::Map<String, Value> = APP_PASSWORD_PERMISSIONS
             .iter()
             .map(|p| (p.to_string(), true.into()))
@@ -320,12 +342,27 @@ impl Mail {
                 json!({"accountId": account_id, "create": {"p": password}}),
             )
             .await;
-        Mailbox {
-            address: format!("{name}@{domain}"),
-            account_id,
-            password: made["created"]["p"]["secret"].as_str().unwrap().into(),
+        made["created"]["p"]["secret"].as_str().unwrap().into()
+    }
+}
+
+/// All letters of `user`, each as the program tells it. The spam rules are loaded in the
+/// background, so in which of the two folders one is depends on when it came.
+pub async fn letters(user: &Mailbox) -> Vec<String> {
+    let mut c = Line::imap_as(user).await;
+    let mut out = Vec::new();
+    for folder in ["INBOX", "\"Junk Mail\""] {
+        let said = c.imap(&format!("SELECT {folder}")).await;
+        assert!(said.contains("a1 OK"), "{said}");
+        for n in 1.. {
+            let said = c.imap(&format!("FETCH {n} BODY[]")).await;
+            if !said.contains("BODY[]") {
+                break;
+            }
+            out.push(said);
         }
     }
+    out
 }
 
 /// A connection from an address on the bridge, and nothing said yet.
@@ -503,6 +540,16 @@ impl Line {
         }
     }
 
+    /// A submission connection signed in as `user`.
+    pub async fn submission_as(user: &Mailbox) -> Self {
+        let mut c = Self::open(CLIENT, SUBMISSION_PORT).await;
+        c.smtp_answer().await;
+        c.smtp("EHLO laptop").await;
+        let said = c.smtp(&format!("AUTH PLAIN {}", plain(user))).await;
+        assert!(said.starts_with("235"), "{said}");
+        c
+    }
+
     /// An IMAP connection signed in as `user`.
     pub async fn imap_as(user: &Mailbox) -> Self {
         let mut c = Self::open(CLIENT, IMAP_PORT).await;
@@ -512,4 +559,10 @@ impl Line {
         assert!(said.contains("a1 OK"), "{said}");
         c
     }
+}
+
+/// What `AUTH PLAIN` sends for a mailbox.
+pub fn plain(user: &Mailbox) -> String {
+    let text = format!("\0{}\0{}", user.address, user.password);
+    base64::engine::general_purpose::STANDARD.encode(text)
 }

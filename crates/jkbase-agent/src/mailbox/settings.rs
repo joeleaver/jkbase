@@ -10,6 +10,7 @@
 //!
 //! In any string, `${hostname}`, `${source_url}`, `${layer}`, `${data}` and `${internal_domain}`
 //! are filled in, and `${id:<kind>:<key>}` is the id of an object an earlier step named.
+//! `$${` stands for `${` itself, which Sieve scripts use too.
 
 use super::Paths;
 use super::jmap::Client;
@@ -199,6 +200,11 @@ impl Fill<'_> {
     }
 
     fn text(&self, text: &str) -> Result<String> {
+        let parts = text.split("$${").map(|part| self.names(part));
+        Ok(parts.collect::<Result<Vec<_>>>()?.join("${"))
+    }
+
+    fn names(&self, text: &str) -> Result<String> {
         if !text.contains("${") {
             return Ok(text.to_string());
         }
@@ -262,6 +268,9 @@ mod tests {
             fill.value(&value).unwrap(),
             json!({"id7": true, "l": ["/data/blobs", 3], "p": "$1 {x}"})
         );
+        let script = "$${envelope.from} at ${hostname}, $${1}";
+        let filled = format!("${{envelope.from}} at {}, ${{1}}", facts.hostname);
+        assert_eq!(fill.text(script).unwrap(), filled);
         for bad in ["${nothing}", "${id:x:Role:other}", "${id:x:Role", "${id:}"] {
             assert!(fill.text(bad).is_err(), "{bad}");
         }

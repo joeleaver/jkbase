@@ -449,6 +449,9 @@ async fn async_main() -> Result<()> {
         mailbox_ports.sessions.clone(),
         &args,
     )));
+    // And what is in them: the accounts follow the store's mailboxes.
+    let mail_accounts = mail_vm::reconcile::Reconciler::new(planes.platform.clone());
+    tokio::spawn(mail_vm::reconcile::run(mail_accounts));
 
     let (l4_registry, l4_plane) =
         boot::data_plane::spawn_data_plane(&store, &planes, &db_relay_registry).await;

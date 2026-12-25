@@ -1,7 +1,7 @@
 # Managed mailboxes (mail Phase 2): detailed design
 
 Status: **design** (2026-12-24), being built in the order of [§13](#13-order-of-work). Built: PRs 1, 2,
-3, 7 and 8a, none of them switched on. The decisions behind it (MB1–MB6) are in
+3, 4, 5a, 7 and 8a, none of them switched on. The decisions behind it (MB1–MB6) are in
 [managed-mail-design.md §12](managed-mail-design.md#12-phase-2-mailboxes-decisions-settled); this
 document says how to build them. Phase 1 (mail into apps, sending through SES) is that document's.
 
@@ -295,7 +295,7 @@ At a server upgrade, silent sessions are cut almost at once. One with bytes movi
 | Time from accept to a finished TLS handshake | 10 s |
 | Wrong passwords per IP and project | 20 in 10 minutes, then refused for 15 |
 
-The last is not built yet; it comes with the VM's events (PRs 4 and 5). It is counted from the VM's own `auth.failed` events, which name account and address. The VM isn't
+The last is not built yet; it comes with the VM's events (PR 18). It is counted from the VM's own `auth.failed` events, which name account and address. The VM isn't
 trusted, so **what it reports can only affect its own project**: it may lock an address out of itself,
 never out of another project. Limits that cross projects use only what the host saw.
 
@@ -361,7 +361,7 @@ The host's own table answers at `RCPT`, with the VM asleep:
    |---|---|
    | `active`, and **the VM has confirmed that this mailbox exists there** | `250`, if there is room |
    | Not confirmed yet; the VM refuses this mailbox; or the VM has been down for over an hour (§5.4) | `451 4.3.0`: the sender tries again |
-   | Suspended | as `active`: only signing in is stopped [A: PR 5, that it still takes deliveries] |
+   | Suspended | as `active`: only signing in is stopped [M: it still takes deliveries] |
    | Deleted | `550 5.1.1`. The address stays taken until the purge, 30 days later |
 
 3. Otherwise the project's `[mail.inbound]` rule, if it takes the address: **app**, as today. A mailbox
@@ -461,8 +461,8 @@ What waits in the spool is asked again before it goes: approval, pauses, address
 mailboxes are on: switching them off, or a mail server that fails, doesn't lose a letter already accepted. The record names the mailbox, so an address that moved to a colleague
 in the meantime takes no mail along.
 
-Mail between two mailboxes of one project never leaves the VM, so there the Sieve script of §3.3 checks the header [A: PR 5; if it
-can't, a small change in the fork]. A hostile VM can skip it, but that only fools its own project.
+Mail between two mailboxes of one project never leaves the VM, so there the Sieve script of §3.3 checks the header [M, but for
+a bare CR: PR 19 of §13]. A hostile VM can skip it, but that only fools its own project.
 
 So a VM that is wholly taken over can write as its own project's mailboxes, within its caps, and nothing else.
 
@@ -613,8 +613,8 @@ Two tables in the control store, bound to the project's owner like the approval,
 - `mailbox_plane`: `mbx_id`, state (`off`, `starting`, `on`, `upgrading`, `revoked`, `failed`), layer, settings version,
   reserved memory, why it failed, whether it may have a VM on the host, and the management secret, which no
   answer or log shows. The disk's size is computed from the mailboxes.
-- `mailboxes`: a random id of the host's own, never used twice (§5.4), domain, local part, aliases, quota, last known use, state (`active`, `suspended`, `deleted` + date), its
-  id in the VM, and for each app password its **tag** (§4.4), name and state (`active`, `revoked`, `lost`: §7). Never its number, which
+- `mailboxes`: a random id of the host's own, never used twice (§5.4), domain, local part, aliases, quota, last known use, state (`active`, `suspended`, `deleted` + date), the last
+  deletion undone (the account in the VM is marked with it: `docs/mail-vm.md`), its id in the VM, and for each app password its **tag** (§4.4), name and state (`active`, `revoked`, `lost`: §7). Never its number, which
   is used again, nor a secret.
 - Beside them, the list of needs (§3.1).
 
@@ -624,13 +624,13 @@ needs the VM awake and fails if it isn't.
 
 ### 8.2 What the host may ask Stalwart
 
-This list is a Rust enum in jkbase-server. No API, CLI or console call carries a method name, a filter or an object
+This list is a Rust enum in `jkbase-mail-admin`. No API, CLI or console call carries a method name, a filter or an object
 through to the VM.
 
 | Operation | Stalwart call |
 |---|---|
 | Add, remove a domain | `x:Domain/set` create, destroy |
-| Create a mailbox (random primary password) | `x:Account/set` create |
+| Create a mailbox (no primary password: only app passwords sign in) | `x:Account/set` create |
 | Set name, aliases, quota | `x:Account/set` update, those fields only |
 | Suspend, resume | `x:Account/set`: the `authenticate` permission |
 | Purge a mailbox, 30 days after its deletion | `x:Account/set` destroy |
@@ -903,7 +903,8 @@ else's.
 | 2 | **The host's tables**, mailbox and alias rules, `RCPT` decision, API and CLI for them. Nothing delivers yet. The list of needs and the check before each start (§3.1), with no name in it yet | – | test |
 | 3 | **The layer**: bake, settings file, first boot in the agent, process test of §12. Fork: source offer in IMAP, after-restore command (§7) | – | test |
 | 4 | **The `.mail` VM**: role, disk, jail and caps, fence, memory budget, wake and sleep, teardown, re-adoption | 1, 3 | test. Built, off; passed on a real VM |
-| 5 | **Management client** and reconciler, app passwords, setup link, header `From` script | 2, 4 | test |
+| 5a | **The VM follows the table**: management client, reconciler, header `From` script | 2, 4 | test. Built, off |
+| 5b | **People get in**: app passwords, setup link and its page, cutting sessions | 5a | test |
 | 6 | **Inbound**: server's LMTP relay, header removal, room, probe, held and set-aside mail (§5.4). Switches PR 2's table on; server and edge can now do `mailboxes` | 5 | test |
 | 7 | **Client ports**: sockets, TLS names and wildcard certificate, 587 prologue, PROXY, limits | 1; whole path with 4 | test. Built, off |
 | 8 | **`personal`**, in two PRs. 8a: the stream's reader, records and rules. 8b: admission by VM role, one submission, failure notices, ids both ways | 8a: 2. 8b: 4, 6, 8a | test |
@@ -916,6 +917,8 @@ else's.
 | 15 | **Source archive** and its URL | 3 | customers |
 | 16 | Holiday replies | 8b | later |
 | 17 | **Fork: deleted mail that isn't cleaned up yet counts** against its mailbox (§3.4) | 3 | customers |
+| 18 | **Wrong passwords per IP and project** (§4.3), counted from the VM's sign-in events, which nothing collects yet | 5b, 7 | customers |
+| 19 | **Fork: a message with a bare CR or LF is refused** on every listener others reach. Some mail programs end a line there, and would see a second `From` that the script of 5a can't | 3 | customers |
 
 **4 comes in parts:** first the jail for a runtime VM (`crates/jkbase-orch/src/vm/jailed.rs`; which nothing uses yet), then the role
 with its fence, disk and lifecycle. The jail passed on a real VM on 2026-12-24 (`examples/jailed_vm_smoke.rs`, kernel 7.0): the

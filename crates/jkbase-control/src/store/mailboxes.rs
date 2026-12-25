@@ -65,8 +65,13 @@ pub struct Mailbox {
     #[serde(default)]
     pub used_unix: Option<u64>,
     pub state: MailboxState,
+    /// Also the number of this deletion, which the VM's account is marked with: higher than that of
+    /// any before it, so a second or two late if they come that fast.
     #[serde(default)]
     pub deleted_unix: Option<u64>,
+    /// The last deletion it came back from, by its `deleted_unix`.
+    #[serde(default)]
+    pub undeleted: Option<u64>,
     /// It was suspended when it was deleted, and is again when it comes back.
     #[serde(default)]
     pub was_suspended: bool,
@@ -96,6 +101,11 @@ impl Mailbox {
             .map(|t| t.saturating_add(Store::MAILBOX_KEPT_SECS))
     }
 
+    /// The number of the deletion that stands, or else of the last one undone; 0 without any.
+    pub fn deletion(&self) -> u64 {
+        self.deleted_unix.or(self.undeleted).unwrap_or(0)
+    }
+
     pub(super) fn has(&self, address: &str) -> bool {
         self.address == address || self.aliases.iter().any(|a| a == address)
     }
@@ -109,6 +119,15 @@ pub struct MailboxChange {
     /// Taken off first, then `add_aliases` are put on.
     pub remove_aliases: Vec<String>,
     pub add_aliases: Vec<String>,
+}
+
+/// What the VM says of one mailbox, for [`Store::note_mailbox_use`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxUse {
+    pub mailbox_id: String,
+    pub used_bytes: u64,
+    /// Held in the VM's own queue.
+    pub queued_bytes: u64,
 }
 
 /// Outcome of [`Store::purge_mailbox`].
@@ -413,6 +432,31 @@ impl Store {
         Ok(true)
     }
 
+    /// What the plane's VM reports as in use. The guest's word, so it is cut to what an honest one
+    /// could come near, and is no change of the mailbox: nothing becomes pending by it. One that
+    /// isn't this plane's, or is a newer version's, is passed over.
+    pub fn note_mailbox_use(&self, mbx_id: &str, uses: &[MailboxUse], now: u64) -> Result<()> {
+        const MOST: u64 = 2 * Store::MAX_MAILBOX_QUOTA;
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(MAILBOXES)?;
+            for mut m in Self::mailbox_rows(&t, mbx_id)? {
+                let Some(said) = uses.iter().find(|u| u.mailbox_id == m.id) else {
+                    continue;
+                };
+                if !m.known() {
+                    continue;
+                }
+                m.used_bytes = said.used_bytes.min(MOST);
+                m.queued_bytes = said.queued_bytes.min(MOST);
+                m.used_unix = Some(now);
+                Self::put_mailbox(&mut t, mbx_id, &m)?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
     /// Forget a deleted mailbox whose time is up, and free its addresses. Call it once the VM has
     /// destroyed the account: until then a new mailbox at the address could find the old mail.
     pub fn purge_mailbox(&self, mbx_id: &str, mailbox_id: &str, now: u64) -> Result<MailboxPurge> {
@@ -430,6 +474,7 @@ impl Store {
         };
         let purged = Purged {
             at_unix: now,
+            deletion: m.deleted_unix,
             ..Default::default()
         };
         Self::note_purged_in(&txn, &format!("{mbx_id}|{mailbox_id}"), &purged)?;
