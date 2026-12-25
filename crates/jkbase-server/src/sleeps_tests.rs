@@ -153,6 +153,8 @@ async fn deleting_a_project_doesnt_wait_for_its_sleep() {
     let vm = Vm::running("sleeps-gone", Makes::Endless).await;
     let sleep = vm.sleep(false);
     vm.copying().await;
+    let gone = vm.platform.lock().await.store.delete_project(vm.id);
+    gone.unwrap();
     // It fails to remove the network device that there isn't.
     let _ = timeout(SOON, teardown(vm.planes(), vm.id.into()))
         .await
@@ -160,6 +162,8 @@ async fn deleting_a_project_doesnt_wait_for_its_sleep() {
     assert!(sleep.await.unwrap());
     assert!(!vm.alive());
     assert_eq!(vm.state().await, None);
+    let routes = vm.routing.read().await;
+    assert!(routes.is_empty(), "its address is free again: {routes:?}");
 }
 
 /// Up again and re-adoptable before the server exits, and nobody goes to sleep after that.

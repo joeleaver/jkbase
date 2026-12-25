@@ -5,7 +5,7 @@
 use crate::agent_client::{agent_alive, agent_protocol_version};
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
-use crate::routes::register_active_routes;
+use crate::routes::register_routes;
 use crate::{handoff, rootfs_cas, vm_identity};
 use jkbase_orch::vm::VmInstance;
 use jkbase_proxy::DomainMap;
@@ -302,7 +302,7 @@ pub(crate) async fn finish_adoption(
     );
     let (base_pid, vm_role) = vm_identity::split_vm_id(id);
     let over_quota;
-    let (store, generation);
+    let generation;
     {
         let mut plat = platform.lock().await;
         // A survivor's rendered id may be a DB VM (`{base}.db`): its BASE project is what every
@@ -333,8 +333,7 @@ pub(crate) async fn finish_adoption(
         plat.vm_rootfs_hashes
             .insert(id.to_string(), rec.base_rootfs_hash.clone());
         plat.wake_failures.remove(id);
-        store = plat.store.clone();
-        generation = store.project_generation(base_pid).ok().flatten();
+        generation = plat.store.project_generation(base_pid).ok().flatten();
     }
 
     // Rewrite the handoff with the refreshed lease epoch so run/<id>/handoff.json stays
@@ -351,11 +350,10 @@ pub(crate) async fn finish_adoption(
     } else if over_quota {
         warn!(project = %id, "re-adoption: adopted an OVER-QUOTA survivor; not registering routes");
     } else {
-        let generation = generation.as_deref();
-        let routed =
-            register_active_routes(&store, routing, domain_map, id, generation, &rec2.ip).await;
+        let (plat, generation) = (platform.lock().await, generation.as_deref());
+        let routed = register_routes(&plat, routing, domain_map, id, generation, &rec2.ip).await;
         if let Err(e) = routed {
-            warn!(project = %id, error = %e, "re-adoption: not registering routes");
+            warn!(project = %id, error = %e, "re-adoption: not routed; the next request routes it");
         }
     }
     info!(project = %id, %fc_pid, ip = %rec2.ip, "VM re-adopted (no bounce)");

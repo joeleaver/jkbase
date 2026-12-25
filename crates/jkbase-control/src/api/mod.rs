@@ -353,8 +353,8 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
 }
 
 /// Run a request that moves a project's `live` or its VMs to its end even if the client hangs up.
-/// Dropped halfway, a refused deploy would stay live, and the deploy lock would be free while the
-/// server still works on the VM.
+/// Dropped halfway, a refused deploy would stay live, a VM would run without its route, and the
+/// deploy lock would be free while the server still works on the VM.
 async fn finish_without_client(req: Request, next: Next) -> Response {
     let done = tokio::spawn(next.run(req)).await;
     done.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())

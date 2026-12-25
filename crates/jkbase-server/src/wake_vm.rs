@@ -9,7 +9,7 @@ use crate::platform::{RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::project_facts::{
     check_project_has_database, check_project_has_volumes, live_tree, project_is_dedicated,
 };
-use crate::routes::{drop_routes, register_active_routes};
+use crate::routes::{drop_routes, register_routes, route_of};
 use crate::snapshot_single_use::{deployment_version, snapshots_root, take_restore_plan};
 use crate::tap::{setup_tap, teardown_tap};
 use crate::teardown::force_stop_and_cleanup;
@@ -77,22 +77,31 @@ async fn deploy_anew(vm: &VmGuard, planes: &Planes, generation: Option<&str>) ->
     let booted = deploy_locked(vm, planes, &tree, generation, DeployCommit::unobserved()).await;
     // It may have been one whose own deploy then gave up waiting for the lock, and was undone.
     if live_tree(&data_dir, id) != tree {
-        end_replaced(vm, planes).await;
+        undo_cold_boot(vm, planes).await;
         anyhow::bail!("another version of {id} went live meanwhile");
     }
-    booted?;
+    if let Err(e) = booted {
+        // One that is routed stays: its app is up, and what failed came after it (its database VM).
+        let up = planes.platform.lock().await.vms.contains_key(id)
+            && route_of(&planes.routing, id).await.is_some();
+        if !up {
+            undo_cold_boot(vm, planes).await;
+        }
+        return Err(e);
+    }
     let plat = planes.platform.lock().await;
     let alloc = plat.store.get_vm_allocation(id)?;
     Ok(alloc.context("cold boot completed but no allocation")?.ip)
 }
 
-/// End a VM whose version isn't live any more. Its allocation goes too, where that is safe: with one, the
-/// next wake would boot the same image again.
-async fn end_replaced(vm: &VmGuard, planes: &Planes) {
+/// End what [`deploy_anew`] booted, or began to, if it failed or its version isn't live any more. Its
+/// allocation goes too, where that is safe: with one, the next wake would boot from the metadata image,
+/// which is that version's or may never have been built.
+async fn undo_cold_boot(vm: &VmGuard, planes: &Planes) {
     let id = vm.id();
     let (handle, alloc) = {
         let mut plat = planes.platform.lock().await;
-        drop_routes(&plat, &planes.routing, id).await;
+        drop_routes(&planes.routing, id).await;
         let alloc = plat.store.get_vm_allocation(id).ok().flatten();
         (take_handle(&mut plat, vm), alloc)
     };
@@ -108,29 +117,34 @@ async fn end_replaced(vm: &VmGuard, planes: &Planes) {
     }
 }
 
-/// A VM that runs without a route: its deploy gave up waiting for its agent. Routed if the agent answers
-/// by now, ended if not. `Err`: its project is gone, and the teardown that queues for the lock ends it.
+/// A VM that runs without a route: its deploy gave up waiting for its agent, or a self-fence killed it.
+/// Routed if it is the project's committed one and its agent answers by now, ended if not. `Err`: its
+/// project is gone, and the teardown that queues for the lock ends it.
 async fn already_up(
     vm: &VmGuard,
     planes: &Planes,
     generation: Option<&str>,
 ) -> Result<Option<String>> {
     let id = vm.id();
-    let (alloc, store) = {
+    let (committed, alloc) = {
         let plat = planes.platform.lock().await;
         if plat.vm_states.get(id) != Some(&VmLifecycle::Running) || !plat.vms.contains_key(id) {
             return Ok(None);
         }
-        (plat.store.get_vm_allocation(id), plat.store.clone())
+        let committed = plat.vm_incarnations.current(id).is_some();
+        (committed, plat.store.get_vm_allocation(id).ok().flatten())
     };
-    if let Ok(Some(alloc)) = alloc
-        && agent_answers(&alloc.ip).await
-    {
-        if vm_identity::proxy_routed(vm_identity::split_vm_id(id).1) {
-            let (routing, map) = (&planes.routing, &planes.domains);
-            register_active_routes(&store, routing, map, id, generation, &alloc.ip).await?;
+    if let Some(alloc) = alloc.filter(|_| committed) {
+        // As long as the deploy did: a guest that is slow to boot isn't started over.
+        if wait_for_agent(&alloc.ip).await.is_ok() && agent_answers(&alloc.ip).await {
+            if vm_identity::proxy_routed(vm_identity::split_vm_id(id).1) {
+                let (plat, map) = (planes.platform.lock().await, &planes.domains);
+                register_routes(&plat, &planes.routing, map, id, generation, &alloc.ip).await?;
+                info!(project = %id, ip = %alloc.ip, "VM ran without a route; routed");
+            }
+            return Ok(Some(alloc.ip));
         }
-        return Ok(Some(alloc.ip));
+        sync_agent(&alloc.ip, LAST_SYNC).await;
     }
     tracing::warn!(project = %id, "running, but its agent never answered; booting it anew");
     let handle = take_handle(&mut *planes.platform.lock().await, vm);
@@ -211,7 +225,6 @@ async fn restore_or_boot(
         runtime_cgroup_parent: Some(PathBuf::from(RUNTIME_CGROUP_PARENT)),
     };
     let runtime_dir = plat.data_dir.join("run");
-    let store = plat.store.clone();
     drop(plat);
 
     setup_tap(&alloc.tap_device, vm_role).await?;
@@ -470,9 +483,25 @@ async fn restore_or_boot(
     plat.vm_rootfs_hashes
         .insert(project_id.to_string(), ran_hash.clone());
     plat.wake_failures.remove(project_id);
+    // App VMs register their fast-path route + domains in the same critical section, so that no visitor
+    // finds this one `Running` without a route. One the proxy may not route to must NOT enter the
+    // table; its address is the allocation IP, returned below.
+    let routed = if vm_identity::proxy_routed(vm_role) {
+        let (generation, map) = (wake_generation.as_deref(), &planes.domains);
+        register_routes(
+            &plat,
+            &planes.routing,
+            map,
+            project_id,
+            generation,
+            &alloc.ip,
+        )
+        .await
+    } else {
+        Ok(())
+    };
     drop(plat);
 
-    // Both before the lock goes: a hibernation right after it takes them away again.
     // Persist the re-adoption record (mirrors the deploy commit; removed on every teardown).
     write_handoff_record(
         &runtime_dir,
@@ -485,21 +514,12 @@ async fn restore_or_boot(
         current_version,
     );
 
-    // App VMs register their fast-path route + domains. One the proxy may not route to must NOT
-    // enter the table; its address is the allocation IP, returned below.
-    if vm_identity::proxy_routed(vm_role) {
-        // Refused: its teardown is queued for the lock, and ends the VM.
-        register_active_routes(
-            &store,
-            &planes.routing,
-            &planes.domains,
-            project_id,
-            wake_generation.as_deref(),
-            &alloc.ip,
-        )
-        .await?;
-    }
-
+    // Refused: the next request routes it, or its teardown, queued for the lock, ends it.
+    routed?;
     info!(project = %project_id, ip = %alloc.ip, wake_outcome = outcome, "VM awake");
     Ok(alloc.ip)
 }
+
+#[cfg(test)]
+#[path = "wake_vm_tests.rs"]
+mod tests;

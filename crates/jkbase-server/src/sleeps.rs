@@ -15,10 +15,9 @@
 use crate::agent_client::resync_clock_agent;
 use crate::handoff::{self, HandoffRecord};
 use crate::platform::{PlatformState, VmLifecycle};
-use crate::routes::restore_routes;
+use crate::routes::route_hosts;
 use crate::vm_identity;
 use crate::vm_lock::VmGuard;
-use crate::wake_commit::still_this_incarnation;
 use anyhow::{Context, Result, bail};
 use jkbase_orch::vm::VmInstance;
 use jkbase_orch::vm::snapshot::{Hung, Room};
@@ -303,8 +302,6 @@ pub(crate) struct GetUp<'a> {
     /// Its re-adoption record from before, if it had one.
     pub(crate) record: Option<HandoffRecord>,
     pub(crate) agent_ip: &'a str,
-    /// What its sleep took from the routing table.
-    pub(crate) hosts: Vec<String>,
     /// The project's, from when its sleep began.
     pub(crate) generation: Option<String>,
     pub(crate) calls: &'a Calls,
@@ -339,14 +336,17 @@ impl GetUp<'_> {
         {
             warn!(project = %id, error = %e, "no re-adoption record; the VM cold-boots on the next restart");
         }
-        let base = vm_identity::base_project_id(id);
-        // One deleted meanwhile gets no routes: its teardown is next in the queue.
-        if still_this_incarnation(&plat.store, base, self.generation.as_deref()) {
-            restore_routes(&plat.store, self.routing, id, &self.hosts, self.agent_ip).await;
-        }
         plat.fc_stopping.remove(id);
         plat.vms.insert(id.to_string(), vm);
         plat.vm_states.insert(id.to_string(), VmLifecycle::Running);
+        // The domain map kept its hosts. A project deleted meanwhile gets no routes: its teardown is
+        // next in the queue.
+        if vm_identity::proxy_routed(vm_identity::split_vm_id(id).1) {
+            let (generation, mut table) = (self.generation.as_deref(), self.routing.write().await);
+            if let Err(e) = route_hosts(&plat, &mut table, id, generation, self.agent_ip) {
+                warn!(project = %id, error = %e, "kept awake, but not routed");
+            }
+        }
         Ok(())
     }
 

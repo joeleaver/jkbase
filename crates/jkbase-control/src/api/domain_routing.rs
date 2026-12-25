@@ -2,13 +2,14 @@
 //! the deploy-time domain reconciliation.
 
 use super::*;
+use jkbase_common::routing::vm_key;
 
 /// Bring `host`'s entries in the in-memory maps in line with its row, which the caller has just changed.
 /// The row is read with both maps held (the routing table first, as everywhere), not taken from the
 /// caller: it may be gone or another project's since. Whether the host is Active.
 ///
-/// It gets a route only while its project runs (the primary key is present), so we never point traffic
-/// at a hibernated VM's stale IP.
+/// It gets a route only while its project runs (its VM's key is present), so we never point traffic at
+/// a hibernated VM's stale IP, nor leave the host with a VM of whoever had it before.
 async fn sync_host(state: &AppState, host: &str) -> bool {
     let mut routes = match &state.routing_table {
         Some(rt) => Some(rt.write().await),
@@ -23,16 +24,11 @@ async fn sync_host(state: &AppState, host: &str) -> bool {
         None
     });
     let active = row.filter(|r| r.status == DomainStatus::Active);
-    let mut ip = None;
-    if let Some(r) = &active {
-        // The primary key of a project that gave up its primary host may be another project's.
-        let own_key = map
-            .as_ref()
-            .and_then(|m| m.get(&r.project_id))
-            .is_none_or(|t| t.project_id == r.project_id);
-        let table = routes.as_ref().filter(|_| own_key);
-        ip = table.and_then(|t| t.get(&r.project_id)).cloned();
-    }
+    let owner = active.as_ref().map(|r| vm_key(&r.project_id));
+    let ip = match (&routes, owner) {
+        (Some(table), Some(key)) => table.get(&key).cloned(),
+        _ => None,
+    };
     if let Some(map) = &mut map {
         match &active {
             Some(r) => map.insert(host.to_string(), r.target()),

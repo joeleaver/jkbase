@@ -6,10 +6,12 @@ use crate::boot::Planes;
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
+use crate::routes::{drop_routes, route_of};
 use crate::vm_lock::lock_vm;
 use crate::vm_ops::{deploy, drop_dedicated_db, teardown};
 use crate::wake::wake_project;
 use anyhow::Result;
+use jkbase_common::routing::vm_key;
 use jkbase_control::api::{DbDropOutcome, DeployCommit};
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::{Project, ProjectState, Store, VmAllocation};
@@ -22,19 +24,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::{TcpListener, TcpSocket, UnixListener};
 use tokio::sync::{Mutex, MutexGuard, Semaphore};
 
 pub(crate) const SOON: Duration = Duration::from_millis(300);
 pub(crate) const NO_TAP: &str = "vmops-none";
 
-/// The slots that the next allocation of a VM gets, see [`Host::unallocate`].
+/// The slots that VMs get at their next allocations, see [`Host::unallocate`].
 static SLOTS: std::sync::Mutex<Vec<VmAllocation>> = std::sync::Mutex::new(vec![]);
 
 pub(crate) fn take_slot(vm_id: &str) -> Option<VmAllocation> {
-    let mut slots = SLOTS.lock().unwrap();
-    let at = slots.iter().position(|s| s.project_id == vm_id)?;
-    Some(slots.swap_remove(at))
+    let slots = SLOTS.lock().unwrap();
+    slots.iter().find(|s| s.project_id == vm_id).cloned()
 }
 
 /// Stands in for a Firecracker, dead only once this is dropped.
@@ -72,8 +73,15 @@ pub(crate) struct Guest {
     /// Requests whose path contains one of these wait for [`Guest::let_go`].
     held: Vec<&'static str>,
     pub(crate) go: Semaphore,
+    /// Firecracker refuses to start the guest.
+    pub(crate) broken: AtomicBool,
     asked: std::sync::Mutex<Vec<String>>,
+    /// An agent that isn't up yet: its address refuses connections.
+    agent: std::sync::Mutex<Option<TcpSocket>>,
 }
+
+/// In `held`: the agent isn't up before [`Guest::agent_up`].
+pub(crate) const AGENT: &str = "agent";
 
 impl Guest {
     /// Whether a request whose line contains `path` came.
@@ -85,6 +93,18 @@ impl Guest {
         self.go.add_permits(1000);
     }
 
+    pub(crate) fn agent_up(self: &Arc<Self>) {
+        let socket = self.agent.lock().unwrap().take().expect("not up yet");
+        let agent: TcpListener = socket.listen(1024).unwrap();
+        let g = self.clone();
+        tokio::spawn(async move {
+            while let Ok((conn, _)) = agent.accept().await {
+                let g = g.clone();
+                tokio::spawn(async move { g.answer(conn).await });
+            }
+        });
+    }
+
     async fn answer(&self, mut conn: impl AsyncRead + AsyncWrite + Unpin) {
         let mut buf = vec![0; 4096];
         let n = conn.read(&mut buf).await.unwrap_or(0);
@@ -94,9 +114,12 @@ impl Guest {
         if self.held.iter().any(|h| line.contains(h)) {
             self.go.acquire().await.unwrap().forget();
         }
-        let _ = conn
-            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
-            .await;
+        let status = match line.contains("/actions") && self.broken.load(SeqCst) {
+            true => "400 Bad Request",
+            false => "200 OK",
+        };
+        let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
+        let _ = conn.write_all(answer.as_bytes()).await;
         while conn.read(&mut buf).await.is_ok_and(|n| n > 0) {}
     }
 }
@@ -199,7 +222,9 @@ impl Host {
         if !id.ends_with(".db") {
             let mut routes = self.planes.routing.write().await;
             let ip = if id == "vmops-b" { 2 } else { 1 };
-            routes.insert(id.into(), format!("192.0.2.{ip}"));
+            for key in [id.to_string(), vm_key(id)] {
+                routes.insert(key, format!("192.0.2.{ip}"));
+            }
         }
         std::fs::write(self.image(id), b"disk").unwrap();
         self.make_tree(id);
@@ -208,13 +233,19 @@ impl Host {
 
     /// Give the VM `id` an agent and a Firecracker API.
     pub(crate) async fn guest(&self, id: &str, held: &[&'static str]) -> Arc<Guest> {
+        let agent = TcpSocket::new_v4().unwrap();
+        agent.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let ip = agent.local_addr().unwrap().to_string();
         let guest = Arc::new(Guest {
             held: held.to_vec(),
             go: Semaphore::new(0),
+            broken: AtomicBool::new(false),
             asked: Default::default(),
+            agent: std::sync::Mutex::new(Some(agent)),
         });
-        let agent = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ip = agent.local_addr().unwrap().to_string();
+        if !held.contains(&AGENT) {
+            guest.agent_up();
+        }
         let run = self.dir.path().join("run").join(id);
         std::fs::create_dir_all(&run).unwrap();
         let sock = run.join("firecracker.sock");
@@ -228,10 +259,6 @@ impl Host {
                 }
                 let g = g.clone();
                 tokio::select! {
-                    c = agent.accept() => {
-                        let (c, _) = c.unwrap();
-                        tokio::spawn(async move { g.answer(c).await });
-                    }
                     () = tokio::time::sleep(Duration::from_millis(10)) => {}
                     c = api.accept() => {
                         let (c, _) = c.unwrap();
@@ -249,15 +276,29 @@ impl Host {
             placement_epoch: 0,
             held_since: None,
         };
-        if let Some(to) = self.planes.routing.write().await.get_mut(id) {
-            to.clone_from(&alloc.ip);
+        for key in [id.to_string(), vm_key(id)] {
+            if let Some(to) = self.planes.routing.write().await.get_mut(&key) {
+                to.clone_from(&alloc.ip);
+            }
         }
         self.plat().await.store.save_vm_allocation(&alloc).unwrap();
         guest
     }
 
     pub(crate) async fn routed(&self, id: &str) -> bool {
-        self.planes.routing.read().await.contains_key(id)
+        route_of(&self.planes.routing, id).await.is_some()
+    }
+
+    pub(crate) async fn unroute(&self, id: &str) {
+        drop_routes(&self.planes.routing, id).await;
+    }
+
+    /// A visitor whose request starts a wake, and who leaves as soon as `at` holds.
+    pub(crate) async fn visitor_leaves(&self, id: &str, what: &str, at: impl AsyncFnMut() -> bool) {
+        tokio::select! {
+            r = self.wake(id) => panic!("woken before {what}: {r:?}"),
+            () = until(what, at) => {}
+        }
     }
 
     pub(crate) async fn has_snapshot(&self, id: &str) -> bool {
@@ -303,7 +344,9 @@ impl Host {
         let store = &self.plat().await.store;
         let slot = store.get_vm_allocation(id).unwrap().unwrap();
         store.remove_vm_allocation(id).unwrap();
-        SLOTS.lock().unwrap().push(slot);
+        let mut slots = SLOTS.lock().unwrap();
+        slots.retain(|s| s.project_id != id);
+        slots.push(slot);
     }
 
     /// How many Firecrackers were started.
@@ -411,5 +454,23 @@ impl Host {
         assert!(!plat.vm_states.contains_key(id) && !plat.vms.contains_key(id));
         assert!(!plat.disk_tokens.contains_key(id));
         assert!(!self.image(id).exists(), "the disk is destroyed");
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if let Ok(plat) = self.planes.platform.try_lock() {
+            for fc in plat.vms.values().filter_map(VmInstance::process) {
+                fc.kill();
+            }
+        }
+    }
+}
+
+pub(crate) async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let asked = Instant::now();
+    while !done().await {
+        assert!(asked.elapsed() < Duration::from_secs(20), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }

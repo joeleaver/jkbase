@@ -18,9 +18,9 @@ use crate::project_facts::live_tree;
 use crate::routes::route_of;
 use crate::vm_identity;
 use jkbase_control::store::{PortAllocation, Store};
+use jkbase_proxy::RoutingTable;
 use jkbase_proxy::l4_ingress::{L4Ingress, L4PortSpec, ResolveVmIp};
 use jkbase_proxy::l4_plane::L4Plane;
-use jkbase_proxy::{DomainMap, RoutingTable};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -291,7 +291,6 @@ struct LivePort {
 pub async fn serve(
     store: Store,
     routing: RoutingTable,
-    domains: DomainMap,
     plane: Arc<L4Plane>,
     host_id: String,
     data_dir: PathBuf,
@@ -313,7 +312,7 @@ pub async fn serve(
                 .collect();
         (map, at)
     };
-    let resolve_vm_ip = vm_ip_resolver(routing, domains);
+    let resolve_vm_ip = vm_ip_resolver(routing);
 
     let fw = L4Firewall::new();
     // Best-effort: create + hook the JKL4 chain once. A failure here (iptables absent on a dev box)
@@ -474,11 +473,11 @@ pub async fn serve(
 
 /// The current backend IP for an already-woken project (the pump's `BootWait` path polls this while a
 /// sibling port's boot is in flight). L4 targets the tenant's APP VM, which is in the routing table once
-/// running; `None` until then, and if its key is another project's: the pump's wake then finds the VM.
-pub(crate) fn vm_ip_resolver(routing: RoutingTable, domains: DomainMap) -> ResolveVmIp {
+/// running; `None` until then.
+pub(crate) fn vm_ip_resolver(routing: RoutingTable) -> ResolveVmIp {
     Arc::new(move |project_id: String| {
-        let (routing, domains) = (routing.clone(), domains.clone());
-        Box::pin(async move { route_of(&routing, &domains, &project_id).await })
+        let routing = routing.clone();
+        Box::pin(async move { route_of(&routing, &project_id).await })
     })
 }
 

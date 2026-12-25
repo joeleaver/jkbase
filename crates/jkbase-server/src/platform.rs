@@ -85,7 +85,7 @@ pub(crate) async fn settle_failed_deploy(
     {
         return;
     }
-    drop_routes(&plat, routing, id).await;
+    drop_routes(routing, id).await;
     plat.vm_states
         .insert(id.to_string(), VmLifecycle::Hibernated);
     tracing::warn!(project = %id, "no VM after a failed deploy; the next request boots it");
@@ -404,6 +404,7 @@ pub(crate) fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jkbase_common::routing::vm_key;
 
     #[test]
     fn a_project_is_deploying_until_its_last_deploy_ends() {
@@ -426,7 +427,10 @@ mod tests {
         let routing: jkbase_proxy::RoutingTable = Default::default();
         for (id, ip) in [("gone", "192.0.2.1"), ("up", "192.0.2.2")] {
             plat.vm_states.insert(id.into(), VmLifecycle::Running);
-            routing.write().await.insert(id.into(), ip.into());
+            let mut table = routing.write().await;
+            for key in [vm_key(id), id.into(), format!("{id}.example.com")] {
+                table.insert(key, ip.into());
+            }
         }
         plat.vm_incarnations.commit("up");
         let plat = tokio::sync::Mutex::new(plat);
@@ -437,7 +441,8 @@ mod tests {
         assert_eq!(plat.vm_states.get("gone"), Some(&VmLifecycle::Hibernated));
         assert_eq!(plat.vm_states.get("up"), Some(&VmLifecycle::Running));
         assert!(!plat.vm_states.contains_key("unknown"));
-        assert!(routes.contains_key("up") && !routes.contains_key("gone"));
+        assert_eq!(routes.len(), 3);
+        assert!(routes.values().all(|ip| ip == "192.0.2.2"));
     }
 
     /// A hibernation captures its VM's marker and works without the platform lock; a self-fence

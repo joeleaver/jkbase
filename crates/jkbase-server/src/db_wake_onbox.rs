@@ -27,7 +27,7 @@ const PROJECT: &str = "dbwake";
 
 /// End the VM and forget it, its allocation included: the next wake is a deploy.
 async fn forget_vm(platform: &Arc<Mutex<PlatformState>>, routing: &jkbase_proxy::RoutingTable) {
-    routing.write().await.remove(PROJECT);
+    jkbase_common::routing::drop_vm_routes(&mut *routing.write().await, PROJECT);
     let mut plat = platform.lock().await;
     if let Some(mut vm) = plat.vms.remove(PROJECT) {
         vm.stop().await.unwrap();

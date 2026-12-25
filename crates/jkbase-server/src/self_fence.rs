@@ -207,13 +207,14 @@ pub(crate) async fn self_fence_project(
     plat.sleeps.call_off(project_id);
     handoff::remove(&plat.data_dir.join("run"), project_id);
 
+    // Whoever has its lock writes it no route any more ([`crate::routes`]).
+    drop_routes(routing, project_id).await;
     let Some(vm) = plat.vm_locks.try_lock(project_id) else {
         return Fenced::KilledOnly;
     };
     let handle = take_handle(&mut plat, &vm);
-    // No state, no routes: the next request goes through a wake, which queues for the VM's lock.
+    // No state either: the next request goes through a wake, which queues for the VM's lock.
     plat.vm_states.remove(project_id);
-    drop_routes(&plat, routing, project_id).await;
     drop(plat);
     tokio::spawn(clean_up_fenced(platform.clone(), vm, handle));
     Fenced::Settled

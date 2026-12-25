@@ -146,7 +146,7 @@ async fn fall_asleep(
     plat.vm_states
         .insert(project_id.to_string(), VmLifecycle::Hibernating);
     // The routes first: new requests trigger a wake.
-    let hosts = drop_routes(&plat, routing, project_id).await;
+    drop_routes(routing, project_id).await;
 
     // A self-fence doesn't wait for the VM's lock: no marker any more says that it killed the VM.
     let incarnation = plat.vm_incarnations.current(project_id);
@@ -241,7 +241,6 @@ async fn fall_asleep(
                 incarnation,
                 record,
                 agent_ip: &agent_ip,
-                hosts,
                 generation,
                 calls,
             };

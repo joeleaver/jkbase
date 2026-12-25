@@ -160,7 +160,7 @@ async fn address(plat: &PlatformState, planes: &Planes, id: &str) -> Option<Stri
     if !proxy_routed(split_vm_id(id).1) {
         return Some(plat.store.get_vm_allocation(id).ok()??.ip);
     }
-    route_of(&planes.routing, &planes.domains, id).await
+    route_of(&planes.routing, id).await
 }
 
 /// Boot the VM in a task of its own that keeps its lock to the end. Any failure throttles the visitors
