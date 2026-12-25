@@ -60,6 +60,19 @@ async fn an_undone_deletion_is_never_over() {
     assert!(account(vm, 1).is_none());
 }
 
+/// It stays, and if the VM won't take its sign-in away either, that is said too.
+#[tokio::test]
+async fn one_that_stays_and_can_still_sign_in_is_reported() {
+    let vm = vm();
+    settle(vm, &table(Access::Open, 5), &[]).await;
+    vm.state.lock().unwrap().refuses = Some("authenticate");
+    let report = settle(vm, &table(Access::Deleted, 5), &[]).await;
+    let refused = "x:Account/set: forbidden".to_string();
+    let should = [WHY.to_string(), refused].map(|why| (mailbox_id(1), why));
+    assert_eq!(report.refused, should);
+    assert!(without(&account(vm, 1).unwrap()).is_empty());
+}
+
 /// Both while the VM was away: the first it hears of the deletion is that it was undone.
 #[tokio::test]
 async fn one_undone_before_the_vm_heard_of_it() {

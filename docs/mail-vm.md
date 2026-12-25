@@ -96,7 +96,7 @@ The log names a trouble once, not at each run, after `mail accounts:`
 |---|---|
 | `had an account, and it was gone: made again, empty` | The VM lost a mailbox it had confirmed, mail and all. Look at the disk and the last crash |
 | `accounts of no known mailbox` | The VM has accounts that the store doesn't know, as after a restore of the control store. Their sign-in is taken away and **their mail stays**, for you to judge. One that was purged goes only if it carries that deletion: not from a VM disk older than it |
-| `deleted, but its account knows better` | The account knows that this deletion was undone, or of a later one: the store is older than the VM, as after a restore of the control store. Or its description was changed. Its sign-in is taken away, and its mail stays even when its time is up. Undelete the mailbox before that, and delete it again if it should go |
+| `deleted, but its account knows better` | The account knows that this deletion was undone, or of a later one: the store is older than the VM, as after a restore of the control store. Or its description was changed. Its sign-in is taken away, and its mail stays even when its time is up. Undelete the mailbox before that, and delete it again if it should go. After that it can't be undeleted, and its address stays taken: there is no command for it yet |
 | `its account doesn't carry this deletion` | Its time is up, but the VM didn't take the mark, so nothing was destroyed. It is tried again |
 | `isn't as it should be` | The VM refuses this one mailbox; the others work |
 | `mail server call …` | No answer, or none that makes sense: the VM is slow, hangs or is on its way down. Whether it starts again is decided above, not here |
