@@ -5,9 +5,7 @@
 use crate::handoff;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::vm_identity::{VmRole, split_vm_id};
-use crate::vm_launch::Launcher;
 use anyhow::Result;
-use jkbase_common::vm_paths;
 use jkbase_substrate::{FenceToken, Lease, SubstrateError};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -254,7 +252,7 @@ pub(crate) async fn self_fence_project(
     lost_token: &FenceToken,
 ) {
     // Take the VM out under the lock, but ONLY if we still hold exactly the lost token.
-    let (vm, data_disk, launcher) = {
+    let (vm, data_disk) = {
         let mut plat = platform.lock().await;
         if !token_still_held(&plat.disk_tokens, project_id, lost_token) {
             // Token rotated (redeploy) or already released (teardown) — not ours to fence.
@@ -281,32 +279,21 @@ pub(crate) async fn self_fence_project(
         // re-adoption record too: the FC is about to be killed, so a future start must NOT
         // re-adopt it (it'll cold-boot once the lease situation clears).
         plat.disk_tokens.remove(project_id);
-        handoff::remove(&vm_paths::run(&plat.data_dir, project_id), project_id);
+        match split_vm_id(project_id).1 {
+            VmRole::App | VmRole::Db => {}
+            VmRole::Mail => return crate::mail_vm::self_fence(platform, &mut plat, project_id),
+        }
+        handoff::remove(&plat.data_dir.join("run"), project_id);
         plat.vm_states.remove(project_id);
         plat.vm_incarnations.retire(project_id);
         plat.vm_rootfs_hashes.remove(project_id);
-        (
-            plat.vms.remove(project_id),
-            plat.data_disk.clone(),
-            Launcher::of(&plat),
-        )
+        (plat.vms.remove(project_id), plat.data_disk.clone())
     };
     // Kill the FC HARD — the safety action — before anything slow.
     if let Some(mut vm) = vm
         && let Err(e) = vm.stop().await
     {
         tracing::error!(project = %project_id, error = %e, "self-fence: failed to kill Firecracker");
-    }
-    // A mail VM is dead when its jail is; until then its disk stays attached.
-    match split_vm_id(project_id).1 {
-        VmRole::App | VmRole::Db => {}
-        VmRole::Mail => {
-            if let Err(e) = launcher.reap(project_id).await {
-                tracing::error!(project = %project_id, error = %e, "self-fence: mail VM not proven dead; disk stays attached");
-                crate::mail_vm::cut_off(&platform.lock().await.store, project_id).await;
-                return;
-            }
-        }
     }
     // Best-effort detach so the survivor's attach is unblocked (the lease is already lost).
     let _ = data_disk.detach(project_id).await;

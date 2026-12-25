@@ -2,6 +2,7 @@
 //! behind their fence; otherwise reaped. They are found by their jails, since a jailed Firecracker's
 //! command line names no host path.
 
+use super::end::{Then, begin};
 use super::{cut_off, may_run};
 use crate::adoption::{AdoptOutcome, finish_adoption, proc_alive_at};
 use crate::agent_client::{agent_alive, agent_protocol_version};
@@ -15,8 +16,14 @@ use jkbase_common::vm_paths;
 use jkbase_control::store::Store;
 use jkbase_proxy::DomainMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
+
+/// What a server's start gives those it reaps, together. Only one that hangs takes longer, and is
+/// seen to beside everything else.
+const REAP_PATIENCE: Duration = Duration::from_secs(5);
 
 /// At a server's start, before anything can wake a VM or free a slot.
 pub(crate) async fn adopt_or_reap(
@@ -31,9 +38,11 @@ pub(crate) async fn adopt_or_reap(
         // Till then one that survived must reach nothing: no record says it may run.
         Err(e) => {
             error!(error = %e, "mail jails can't be listed; none is re-adopted, all are cut off");
-            return cut_off_all(&platform.lock().await.store).await;
+            let store = platform.lock().await.store.clone();
+            return cut_off_all(&store).await;
         }
     };
+    let mut reaped = JoinSet::new();
     for project in projects {
         let id = vm_id(&project, VmRole::Mail);
         let why = match examine(platform, &project, &id).await {
@@ -59,17 +68,19 @@ pub(crate) async fn adopt_or_reap(
             }
             Err(e) => format!("{e:#}"),
         };
-        reap(platform, &launcher, &id, &why).await;
+        warn!(vm = %id, why, "mail VM not re-adopted; reaping");
+        // Nothing can be in flight for it yet.
+        let ending = begin(platform, &mut *platform.lock().await, &id, Then::Down);
+        reaped.spawn(async move {
+            if let Err(e) = ending.await.unwrap_or_else(|e| Err(e.into())) {
+                error!(vm = %id, error = %format!("{e:#}"), "mail VM not reaped");
+            }
+        });
     }
-}
-
-async fn reap(platform: &Mutex<PlatformState>, launcher: &Launcher, id: &str, why: &str) {
-    warn!(vm = %id, why, "mail VM not re-adopted; reaping");
-    let plat = platform.lock().await;
-    handoff::remove(&vm_paths::run(&plat.data_dir, id), id);
-    if let Err(e) = launcher.reap(id).await {
-        error!(vm = %id, error = %e, "mail VM can't be killed; its slot and disk stay taken");
-        cut_off(&plat.store, id).await;
+    let all = async { while reaped.join_next().await.is_some() {} };
+    if tokio::time::timeout(REAP_PATIENCE, all).await.is_err() {
+        warn!("a mail VM of the last server doesn't die; the start goes on");
+        reaped.detach_all();
     }
 }
 

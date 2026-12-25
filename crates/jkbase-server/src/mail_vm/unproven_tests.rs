@@ -4,6 +4,7 @@
 use super::*;
 use crate::data_disk::fence_data_disk;
 use crate::ha_lease::self_fence_project;
+use crate::platform::VmLifecycle;
 use crate::teardown::force_stop_and_cleanup;
 use crate::vm_launch::frees_disk;
 use crate::vm_runtime::reap_firecracker;
@@ -20,9 +21,11 @@ const APP: &str = "mbx-unproven-app";
 
 /// Counts what is asked of it; every disk is another's.
 #[derive(Default)]
-struct Disk {
+pub(super) struct Disk {
     attached: AtomicU32,
     detached: AtomicU32,
+    /// How long a detach takes, in seconds.
+    pub(super) slow: AtomicU32,
 }
 
 impl Backend for Disk {
@@ -51,6 +54,8 @@ impl DataDiskProvider for Disk {
         })
     }
     async fn detach(&self, _: &str) -> jkbase_substrate::Result<()> {
+        let slow = self.slow.load(Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_secs(slow.into())).await;
         self.detached.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -59,20 +64,20 @@ impl DataDiskProvider for Disk {
     }
 }
 
-struct Host {
-    _dir: tempfile::TempDir,
-    disk: Arc<Disk>,
-    platform: Arc<Mutex<PlatformState>>,
+pub(super) struct Host {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) disk: Arc<Disk>,
+    pub(super) platform: Arc<Mutex<PlatformState>>,
 }
 
-fn host() -> Host {
+pub(super) fn host() -> Host {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("s.redb")).unwrap();
     let mut plat = PlatformState::for_test(dir.path(), store);
     let disk = Arc::new(Disk::default());
     plat.data_disk = disk.clone();
     Host {
-        _dir: dir,
+        dir,
         disk,
         platform: Arc::new(Mutex::new(plat)),
     }
@@ -80,7 +85,7 @@ fn host() -> Host {
 
 impl Host {
     /// As if `id` ran: its lease is taken and its token on record.
-    async fn holds(&self, id: &str) -> FenceToken {
+    pub(super) async fn holds(&self, id: &str) -> FenceToken {
         let mut plat = self.platform.lock().await;
         let host = plat.host_id.clone();
         let ttl = crate::ha_lease::DISK_LEASE_TTL;
@@ -88,11 +93,20 @@ impl Host {
         plat.disk_tokens.insert(id.into(), token.clone());
         token
     }
-    async fn held(&self, id: &str) -> bool {
+    pub(super) async fn held(&self, id: &str) -> bool {
         self.platform.lock().await.disk_tokens.contains_key(id)
     }
-    fn detached(&self) -> u32 {
+    pub(super) fn detached(&self) -> u32 {
         self.disk.detached.load(Ordering::SeqCst)
+    }
+    pub(super) async fn state(&self, id: &str) -> Option<VmLifecycle> {
+        self.platform.lock().await.vm_states.get(id).copied()
+    }
+    /// Until nothing is in flight for `id`.
+    pub(super) async fn settled(&self, id: &str) {
+        while self.state(id).await == Some(VmLifecycle::Hibernating) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 }
 
@@ -137,6 +151,7 @@ async fn a_lost_lease_doesnt_detach_the_disk() {
     for (id, detached) in [(UNPROVEN, 0), (GONE, 1), (APP, 2)] {
         let token = h.holds(id).await;
         self_fence_project(&h.platform, id, &token).await;
+        h.settled(id).await;
         assert_eq!(h.detached(), detached, "{id}");
     }
 }
@@ -168,7 +183,14 @@ async fn the_next_start_lets_go_of_a_kept_disk_only_after_the_jail_is_clear() {
 /// Whichever way its end is tried, the network goes when the proof doesn't come.
 #[tokio::test]
 async fn one_that_may_still_run_is_cut_off() {
-    let ways = ["stop", "removal", "lost lease", "next start", "no jails"];
+    let ways = [
+        "stop",
+        "removal",
+        "forced stop",
+        "lost lease",
+        "next start",
+        "no jails",
+    ];
     for (n, way) in ways.into_iter().enumerate() {
         let h = host();
         // No TAP is called this.
@@ -181,13 +203,12 @@ async fn one_that_may_still_run_is_cut_off() {
             let project = split_vm_id(id).0;
             match way {
                 "stop" => drop(stop::stop(&h.platform, project).await),
-                "removal" => {
-                    let mut plat = h.platform.lock().await;
-                    drop(crate::teardown::reap_db_vm_locked(&mut plat, id).await);
-                }
+                "removal" => drop(end::end(&h.platform, id, end::Then::Removed).await),
+                "forced stop" => force_stop_and_cleanup(id, &h.platform, None).await,
                 "lost lease" => {
                     let token = h.holds(id).await;
                     self_fence_project(&h.platform, id, &token).await;
+                    h.settled(id).await;
                 }
                 "next start" => {
                     let launcher = Launcher::of(&*h.platform.lock().await);
@@ -197,8 +218,8 @@ async fn one_that_may_still_run_is_cut_off() {
             }
         }
         if way == "no jails" {
-            std::fs::create_dir_all(h._dir.path().join("mail")).unwrap();
-            std::fs::write(h._dir.path().join("mail/jail"), b"no directory").unwrap();
+            std::fs::create_dir_all(h.dir.path().join("mail")).unwrap();
+            std::fs::write(h.dir.path().join("mail/jail"), b"no directory").unwrap();
             adopt::adopt_or_reap(&h.platform, &Default::default(), &Default::default()).await;
         }
         let cut = CUT_OFF.lock().unwrap();
@@ -235,8 +256,8 @@ async fn a_search_by_command_line_is_no_proof() {
 #[tokio::test]
 async fn no_wake_starts_one() {
     let h = host();
-    let logs = jkbase_control::logstore::LogStore::new(h._dir.path().join("logs"));
-    let shipper = crate::log_shipper::LogShipper::new(logs, h._dir.path().join("cursors"));
+    let logs = jkbase_control::logstore::LogStore::new(h.dir.path().join("logs"));
+    let shipper = crate::log_shipper::LogShipper::new(logs, h.dir.path().join("cursors"));
     let woken = wake_project_inner(
         GONE,
         h.platform.clone(),

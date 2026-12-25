@@ -138,9 +138,10 @@ pub(crate) async fn cleanup_orphans(platform: &Arc<Mutex<PlatformState>>) {
                     teardown_tap(&alloc.tap_device).await
                 }
                 vm_identity::VmRole::Mail => {
-                    match Launcher::of(&plat).reap(&alloc.project_id).await {
+                    // Re-adoption has begun to reap each. Not waited for here, under the lock.
+                    match Launcher::of(&plat).jail_is_clear(&alloc.project_id) {
                         Ok(()) => teardown_mail_slot(&alloc.tap_device).await,
-                        Err(e) => Err(anyhow::anyhow!(e)),
+                        Err(e) => Err(e),
                     }
                 }
             };
@@ -179,6 +180,22 @@ mod tests {
             data,
             store,
         }
+    }
+
+    /// Its reaper may be at it for half a minute; the lock isn't held for that, nor the slot freed.
+    #[tokio::test(start_paused = true)]
+    async fn an_orphaned_mail_vm_that_hangs_holds_up_no_start() {
+        let f = fx();
+        let mut slot = alloc("gone.mail", "");
+        slot.ip = "127.0.0.9".into(); // nobody listens there
+        f.store.save_vm_allocation(&slot).unwrap();
+        let leaf = f.data.join("cgroup/jkbase-mail/gone/held");
+        std::fs::create_dir_all(leaf).unwrap();
+        let plat = PlatformState::for_test(&f.data, f.store.clone());
+        let begun = tokio::time::Instant::now();
+        cleanup_orphans(&Arc::new(Mutex::new(plat))).await;
+        assert!(begun.elapsed() < Duration::from_secs(5));
+        assert!(f.store.get_vm_allocation("gone.mail").unwrap().is_some());
     }
 
     fn alloc(id: &str, host: &str) -> VmAllocation {

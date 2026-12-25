@@ -421,7 +421,10 @@ pub(crate) async fn wake_project_inner(
             if let Some(g) = disk_guard {
                 let gone = match vm_role {
                     VmRole::App | VmRole::Db => true, // each arm above saw to it
-                    VmRole::Mail => launcher.reap(project_id).await.is_ok(),
+                    VmRole::Mail => {
+                        let dead = crate::mail_vm::prove_dead(&platform, &launcher, project_id);
+                        dead.await.is_ok()
+                    }
                 };
                 if gone {
                     g.release().await;

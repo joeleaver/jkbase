@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
 /// Beside the Firecracker of the same release, as the builds find it (`boot/builds.rs`).
 const JAILER: &str = "jailer-v1.15.1-x86_64";
 /// The mail jails' own parent, never below the tenants' one: a leaf is the bare project id. Never
@@ -56,7 +57,22 @@ impl Launcher {
         Self {
             data_dir: plat.data_dir.clone(),
             firecracker_bin: plat.firecracker_bin.clone(),
-            cgroup_mount: "/sys/fs/cgroup".into(),
+            cgroup_mount: Self::cgroup_mount(&plat.data_dir),
+        }
+    }
+
+    #[cfg(not(test))]
+    fn cgroup_mount(_: &Path) -> PathBuf {
+        CGROUP_MOUNT.into()
+    }
+
+    /// A test's own, if it has made one: a jail there is as stuck as the test wants.
+    #[cfg(test)]
+    fn cgroup_mount(data_dir: &Path) -> PathBuf {
+        let own = data_dir.join("cgroup");
+        match own.exists() {
+            true => own,
+            false => CGROUP_MOUNT.into(),
         }
     }
 
@@ -173,6 +189,14 @@ impl Launcher {
         }
     }
 
+    /// `Ok` if no process can be in the jail of the mail VM `id`, as [`reap`](Self::reap) tells it,
+    /// but without a kill or a wait.
+    pub(crate) fn jail_is_clear(&self, id: &str) -> Result<()> {
+        let leaf = self.cgroup_mount.join(MAIL_CGROUP).join(split_vm_id(id).0);
+        ensure!(!leaf.try_exists()?, "its jail is still there");
+        Ok(())
+    }
+
     /// The chroots of a jail that is proven empty, under every Firecracker release that ever ran:
     /// `reap_jail` knows only the present one's.
     fn remove_old_chroots(&self, project: &str) -> Result<()> {
@@ -274,6 +298,7 @@ mod tests {
         let leaf = dir.path().join("cg").join(MAIL_CGROUP).join("shop");
         std::fs::create_dir_all(leaf.join("held")).unwrap();
         assert!(l.reap("shop.mail").await.is_err());
+        assert!(l.jail_is_clear("shop.mail").is_err() && l.jail_is_clear("blog.mail").is_ok());
         assert_eq!(l.mail_jails().unwrap(), ["shop"]);
     }
 

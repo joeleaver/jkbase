@@ -6,7 +6,6 @@ use crate::data_disk::release_data_disk;
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::{PlatformState, VmLifecycle, settle_superseded_hibernate, unix_now};
 use crate::tap::{teardown_mail_slot, teardown_tap};
-use crate::vm_launch::Launcher;
 use crate::vm_runtime::reap_firecracker;
 use crate::{handoff, vm_identity};
 use anyhow::Result;
@@ -131,7 +130,7 @@ pub(crate) async fn handle_teardown(
             vm_identity::VmRole::Db => note(
                 &mut errors,
                 "db vm",
-                teardown_sibling(project_id, *role, platform).await,
+                teardown_db_vm_sibling(project_id, platform).await,
             ),
             vm_identity::VmRole::Mail => note(
                 &mut errors,
@@ -257,19 +256,18 @@ pub(crate) async fn drop_dedicated_db(
     Ok(DbDropOutcome::Dropped)
 }
 
-/// Teardown of a project's sibling VM of `role` (its **DB VM** `{project_id}.db`, or its mail VM),
-/// which may not exist. Mirrors [`handle_teardown`]'s reap keyed by the rendered id: stop the VM,
-/// hard-kill any surviving Firecracker (BEFORE destroying its disk, so a live FC can't corrupt a reused loop device),
+/// Best-effort teardown of a project's **sibling DB VM** (`{project_id}.db`). Mirrors
+/// [`handle_teardown`]'s reap keyed by the rendered DB id: stop the VM, hard-kill any surviving
+/// Firecracker (BEFORE destroying its disk, so a live FC can't corrupt a reused loop device),
 /// destroy the DB data disk + release its lease, drop lifecycle/snapshot state, free the IP/TAP,
 /// and remove the on-disk artifacts. Idempotent and safe for a project with no DB VM (every step
 /// no-ops). The rendered id's `.` is dot-escaped by [`vm_identity::fc_sock_pkill_pattern`], so the
 /// pkill can never match a sibling tenant's Firecracker. `Err` lists every step that failed.
-pub(crate) async fn teardown_sibling(
+pub(crate) async fn teardown_db_vm_sibling(
     project_id: &str,
-    role: vm_identity::VmRole,
     platform: &Arc<Mutex<PlatformState>>,
 ) -> std::result::Result<(), String> {
-    let db_id = vm_identity::vm_id(project_id, role);
+    let db_id = vm_identity::vm_id(project_id, vm_identity::VmRole::Db);
     let (alloc, data_dir, mut errors) = {
         let Some(mut plat) = lock_when_db_vm_idle(platform, &db_id).await else {
             return Err(format!(
@@ -310,7 +308,7 @@ pub(crate) async fn lock_when_db_vm_idle<'a>(
     None
 }
 
-/// The locked half of [`teardown_sibling`]: stop + hard-kill the DB VM, release its lease,
+/// The locked half of [`teardown_db_vm_sibling`]: stop + hard-kill the DB VM, release its lease,
 /// destroy its disk, drop its lifecycle/snapshot/allocation rows. Runs in ONE locked section so no
 /// wake can interleave (a wake needs the lock to set `Waking`). Returns what the unlocked
 /// [`finish_db_vm_teardown`] needs, plus the steps that failed. `Err` = its Firecracker survived:
@@ -323,22 +321,26 @@ pub(crate) async fn reap_db_vm_locked(
     if let Some(mut vm) = plat.vms.remove(db_id)
         && let Err(e) = vm.stop().await
     {
-        errors.push(format!("vm stop: {e}"));
+        errors.push(format!("db vm stop: {e}"));
     }
     plat.vm_incarnations.retire(db_id);
     // Kill any DB Firecracker not tracked in `vms` BEFORE destroying its disk. One that
     // survives must not have its disk or allocation freed under it: leave both for a retry.
-    if let Err(e) = Launcher::of(plat).reap(db_id).await {
-        errors.push(format!(
-            "firecracker: {e}; disk and allocation left for the retry"
-        ));
-        match vm_identity::split_vm_id(db_id).1 {
-            vm_identity::VmRole::App | vm_identity::VmRole::Db => {}
-            vm_identity::VmRole::Mail => crate::mail_vm::cut_off(&plat.store, db_id).await,
-        }
+    if let Err(e) = reap_firecracker(db_id).await {
+        errors.push(format!("db firecracker: {e}; disk and allocation left for the retry"));
         return Err(errors);
     }
-    handoff::remove(&vm_paths::run(&plat.data_dir, db_id), db_id);
+    handoff::remove(&plat.data_dir.join("run"), db_id);
+    Ok(free_vm_locked(plat, db_id, errors).await)
+}
+
+/// What a DB or mail VM that is proven dead held: its lease, disk, rows and, for a mail VM, slot.
+/// The same results as [`reap_db_vm_locked`]'s.
+pub(crate) async fn free_vm_locked(
+    plat: &mut PlatformState,
+    db_id: &str,
+    mut errors: Vec<String>,
+) -> (Option<VmAllocation>, PathBuf, Vec<String>) {
     release_lease_or_keep(plat, db_id, &mut errors, "data disk lease").await;
     let dd = plat.data_disk.clone();
     if let Err(e) = dd.destroy(db_id).await {
@@ -366,17 +368,17 @@ pub(crate) async fn reap_db_vm_locked(
                 && let Err(e) = teardown_mail_slot(&a.tap_device).await
             {
                 errors.push(format!("slot: {e:#}"));
-                return Ok((None, plat.data_dir.clone(), errors));
+                return (None, plat.data_dir.clone(), errors);
             }
         }
     }
     if let Err(e) = plat.store.remove_vm_allocation(db_id) {
         errors.push(format!("vm allocation: {e}"));
     }
-    Ok((alloc, plat.data_dir.clone(), errors))
+    (alloc, plat.data_dir.clone(), errors)
 }
 
-/// The unlocked half of [`teardown_sibling`]: free the TAP + remove on-disk artifacts.
+/// The unlocked half of [`teardown_db_vm_sibling`], and of a mail VM's removal: free the TAP + remove on-disk artifacts.
 /// Returns the steps that failed.
 pub(crate) async fn finish_db_vm_teardown(
     db_id: &str,
@@ -466,6 +468,12 @@ pub(crate) async fn force_stop_and_cleanup(
     platform: &Arc<Mutex<PlatformState>>,
     incarnation: Option<u64>,
 ) {
+    match vm_identity::split_vm_id(project_id).1 {
+        vm_identity::VmRole::App | vm_identity::VmRole::Db => {}
+        vm_identity::VmRole::Mail => {
+            return crate::mail_vm::force_stop(platform, project_id, incarnation).await;
+        }
+    }
     let mut plat = platform.lock().await;
     if let Some(n) = incarnation
         && !plat.vm_incarnations.is_current(project_id, n)
@@ -485,19 +493,13 @@ pub(crate) async fn force_stop_and_cleanup(
     plat.vm_rootfs_hashes.remove(project_id);
     // The FC is being reaped below — drop its re-adoption record so a later start can't adopt it.
     // (hibernate_project already removed it before its pause; idempotent if so.)
-    handoff::remove(&vm_paths::run(&plat.data_dir, project_id), project_id);
+    handoff::remove(&plat.data_dir.join("run"), project_id);
 
     // Everything id-keyed — the FC kill, the disk release, the TAP teardown — runs UNDER the lock
     // and BEFORE `Hibernated` is published below: deploy / boot_db_vm / wake treat `Hibernated` as
     // settled and proceed, so a kill or TAP teardown still pending after it could land on the NEXT
     // incarnation's FC/TAP (same socket path, same TAP name). Kill first, then release the disk.
     //
-    // A mail VM that isn't proven dead keeps its disk and slot. The next wake clears its jail first,
-    // and lets the disk go then.
-    let gone = match vm_identity::split_vm_id(project_id).1 {
-        vm_identity::VmRole::App | vm_identity::VmRole::Db => true, // by the pkill below
-        vm_identity::VmRole::Mail => Launcher::of(&plat).reap(project_id).await.is_ok(),
-    };
     // Guarantee the leaked Firecracker process dies even when `vms` had no handle.
     let _ = tokio::process::Command::new("pkill")
         // Anchor to the EXACT api-sock path segment (/<id>/firecracker.sock), not an unanchored
@@ -513,7 +515,7 @@ pub(crate) async fn force_stop_and_cleanup(
         .await;
 
     // Release the data-disk hold so the next wake re-fences.
-    if gone && let Some(token) = plat.disk_tokens.remove(project_id) {
+    if let Some(token) = plat.disk_tokens.remove(project_id) {
         let dd = plat.data_disk.clone();
         let ls = plat.lease.clone();
         release_data_disk(&dd, &ls, project_id, token).await;
@@ -627,7 +629,7 @@ mod tests {
             held_since: None,
         };
         store.save_vm_allocation(&alloc).unwrap();
-        let (alloc, _, errors) = reap_db_vm_locked(&mut plat, id).await.unwrap();
+        let (alloc, _, errors) = free_vm_locked(&mut plat, id, Vec::new()).await;
         assert!(alloc.is_none(), "nothing for the unlocked half to free");
         assert!(errors.iter().any(|e| e.starts_with("slot: ")), "{errors:?}");
         assert!(store.get_vm_allocation(id).unwrap().is_some());

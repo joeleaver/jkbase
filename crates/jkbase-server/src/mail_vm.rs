@@ -8,6 +8,7 @@
 
 pub(crate) mod adopt;
 mod boot;
+mod end;
 pub(crate) mod fence_loop;
 pub(crate) mod keeper;
 mod pace;
@@ -15,19 +16,20 @@ mod places;
 mod room;
 mod stop;
 mod watch;
+pub(crate) use end::{force_stop, self_fence};
 pub(crate) use stop::teardown;
 
-use crate::data_disk::release_data_disk;
 use crate::platform::PlatformState;
 use crate::tap::teardown_tap;
 use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_launch::Launcher;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use jkbase_common::needs::{MAILBOXES, SERVER_CAPABILITIES};
 use jkbase_common::vm_paths;
 use jkbase_control::store::Store;
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::error;
 
@@ -117,25 +119,34 @@ pub(crate) async fn cut_off(store: &Store, id: &str) {
 #[cfg(test)]
 static CUT_OFF: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// Before a mail VM gets its TAP and disk: nothing of an earlier one runs, and a disk kept because
-/// that wasn't sure is let go, with or without a lease still on it.
-pub(crate) async fn clear_earlier(
+/// Kill what runs as `id` and prove it gone, or else cut it off. May take [`Launcher::reap`]'s whole
+/// limit: never called with the platform lock held.
+pub(crate) async fn prove_dead(
     platform: &Mutex<PlatformState>,
     launcher: &Launcher,
     id: &str,
+) -> Result<(), String> {
+    let dead = launcher.reap(id).await;
+    if dead.is_err() {
+        let store = platform.lock().await.store.clone();
+        cut_off(&store, id).await;
+    }
+    dead
+}
+
+/// Before a mail VM gets its TAP and disk: nothing of an earlier one runs, and a disk kept because
+/// that wasn't sure is let go.
+pub(crate) async fn clear_earlier(
+    platform: &Arc<Mutex<PlatformState>>,
+    launcher: &Launcher,
+    id: &str,
 ) -> Result<()> {
-    if let Err(e) = launcher.reap(id).await {
-        cut_off(&platform.lock().await.store, id).await;
-        anyhow::bail!("an earlier {id} may still run: {e}");
-    }
-    let mut plat = platform.lock().await;
-    if let Some(token) = plat.disk_tokens.remove(id) {
-        let (disk, lease) = (plat.data_disk.clone(), plat.lease.clone());
-        release_data_disk(&disk, &lease, id, token).await;
-    } else {
-        plat.data_disk.detach(id).await?;
-    }
-    Ok(())
+    let dead = prove_dead(platform, launcher, id).await;
+    dead.map_err(|e| anyhow!("an earlier {id} may still run: {e}"))?;
+    let mut plat = platform.clone().lock_owned().await;
+    let id = id.to_string();
+    // Its own task: a wake dropped in the middle would take the token along, and the lease with it.
+    tokio::spawn(async move { end::free_disk(&mut plat, &id).await }).await?
 }
 
 /// Whether the idle loop must leave this VM alone, beyond what [`crate::keep_warm::held_awake`]
@@ -146,6 +157,15 @@ pub(crate) async fn clear_earlier(
 /// late or loses its body. So a mail VM is always taken to have one. When both can be asked, this
 /// becomes that question; that the first boot is done, [`may_snapshot`] asks already.
 pub(crate) fn never_idle(vm_id: &str) -> bool {
+    match split_vm_id(vm_id).1 {
+        VmRole::App | VmRole::Db => false,
+        VmRole::Mail => true,
+    }
+}
+
+/// Whether a server's stop sees to this VM after the others. A mail VM's end waits for a proof that
+/// may not come; one whose turn never comes runs on, and is adopted.
+pub(crate) fn goes_last(vm_id: &str) -> bool {
     match split_vm_id(vm_id).1 {
         VmRole::App | VmRole::Db => false,
         VmRole::Mail => true,
@@ -171,6 +191,8 @@ fn mail_server_up(health: &serde_json::Value) -> bool {
     })
 }
 
+#[cfg(test)]
+mod end_tests;
 #[cfg(test)]
 pub(crate) mod onbox;
 #[cfg(test)]

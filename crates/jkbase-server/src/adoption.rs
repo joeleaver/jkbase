@@ -5,7 +5,7 @@
 use crate::agent_client::{agent_alive, agent_protocol_version};
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::{PlatformState, VmLifecycle};
-use crate::vm_launch::{Launcher, frees_disk};
+use crate::vm_launch::Launcher;
 use crate::vm_runtime::register_active_routes;
 use crate::{handoff, rootfs_cas, vm_identity};
 use jkbase_proxy::DomainMap;
@@ -96,16 +96,12 @@ pub(crate) async fn reap_runtime_fc(fc_pid: u32, expected_sock: &Path) {
     warn!(%fc_pid, "reaped runtime FC did not exit within 3s");
 }
 
-/// Reap a survivor the way its role is run. A mail VM that won't die keeps its disk and slot: the
-/// next wake must clear the jail before it touches either.
-async fn reap_survivor(launcher: &Launcher, id: &str, fc_pid: u32, sock: &Path) {
+/// Reap a survivor. A mail VM is reaped by whoever asked for its adoption, once this has said
+/// [`AdoptOutcome::Reaped`]: it may take long, and a server's start doesn't wait for it.
+async fn reap_survivor(id: &str, fc_pid: u32, sock: &Path) {
     match vm_identity::split_vm_id(id).1 {
         vm_identity::VmRole::App | vm_identity::VmRole::Db => reap_runtime_fc(fc_pid, sock).await,
-        vm_identity::VmRole::Mail => {
-            if let Err(e) = launcher.reap(id).await {
-                tracing::error!(project = %id, error = %e, "re-adoption: mail VM can't be killed");
-            }
-        }
+        vm_identity::VmRole::Mail => {}
     }
 }
 
@@ -268,7 +264,7 @@ pub(crate) async fn finish_adoption(
         Ok(vm) => vm,
         Err(e) => {
             tracing::warn!(project = %id, error = %format!("{e:#}"), "re-adoption: refused; reaping");
-            reap_survivor(&launcher, id, fc_pid, &sock).await;
+            reap_survivor(id, fc_pid, &sock).await;
             handoff::remove(runtime_dir, id);
             return AdoptOutcome::Reaped;
         }
@@ -289,7 +285,7 @@ pub(crate) async fn finish_adoption(
             }
             Err(e) => {
                 tracing::warn!(project = %id, error = %e, "re-adoption: lease acquire failed; reaping");
-                reap_survivor(&launcher, id, fc_pid, &sock).await;
+                reap_survivor(id, fc_pid, &sock).await;
                 handoff::remove(runtime_dir, id);
                 return AdoptOutcome::Reaped;
             }
@@ -305,7 +301,7 @@ pub(crate) async fn finish_adoption(
             tracing::warn!(project = %id, error = %e,
                 "re-adoption: adopt_writer failed; releasing lease + reaping for cold boot");
             let _ = lease.release(&token).await;
-            reap_survivor(&launcher, id, fc_pid, &sock).await;
+            reap_survivor(id, fc_pid, &sock).await;
             handoff::remove(runtime_dir, id);
             return AdoptOutcome::Reaped;
         }
@@ -325,10 +321,18 @@ pub(crate) async fn finish_adoption(
         // store/quota/domain read is about (the DB VM has no project row of its own). Per-VM state
         // (maps, lease, disk) stays keyed by the rendered `id`.
         if plat.store.get_project(base_pid).ok().flatten().is_none() {
+            match vm_role {
+                vm_identity::VmRole::App | vm_identity::VmRole::Db => {}
+                vm_identity::VmRole::Mail => {
+                    // For whoever reaps it: [`reap_survivor`].
+                    plat.disk_tokens.extend(token.map(|t| (id.to_string(), t)));
+                    return AdoptOutcome::Reaped;
+                }
+            }
             drop(plat);
             let mut vm = vm;
-            let stopped = vm.stop().await; // synchronous-to-death before detaching the disk
-            if let Some(token) = token.filter(|_| frees_disk(id, &stopped)) {
+            let _ = vm.stop().await; // synchronous-to-death before detaching the disk
+            if let Some(token) = token {
                 let _ = data_disk.detach(id).await;
                 let _ = lease.release(&token).await;
             }

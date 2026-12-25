@@ -78,6 +78,9 @@ pub(crate) async fn abort_wake(
         } else {
             let mut plat = platform.lock().await;
             plat.disk_tokens.insert(project_id.to_string(), g.hold());
+            let store = plat.store.clone();
+            drop(plat);
+            crate::mail_vm::cut_off(&store, project_id).await;
         }
     }
     handoff::remove(runtime_dir, project_id);

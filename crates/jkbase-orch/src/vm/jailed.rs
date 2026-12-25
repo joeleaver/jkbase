@@ -287,7 +287,7 @@ impl Jail {
         match ready {
             Ok(client) => Ok((process, client)),
             Err(e) => {
-                let _ = process.kill().await;
+                let _ = tokio::time::timeout(REAP_WAIT, process.kill()).await;
                 Err(e)
             }
         }
