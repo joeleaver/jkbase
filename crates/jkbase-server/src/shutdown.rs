@@ -7,6 +7,7 @@ use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::teardown::force_stop_and_cleanup;
 use crate::{build_reaper, l4_runtime, sleeps};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -153,14 +154,7 @@ pub(crate) async fn shutdown_signal(
         "shutdown signal received, build VMs killed; hibernating running VMs..."
     );
 
-    let running_projects: Vec<String> = {
-        let plat = platform.lock().await;
-        plat.vm_states
-            .iter()
-            .filter(|(_, state)| **state == VmLifecycle::Running)
-            .map(|(id, _)| id.clone())
-            .collect()
-    };
+    let running_projects = to_hibernate(&platform.lock().await.vm_states);
 
     let n = running_projects.len();
     let outcome = bounded_shutdown(
@@ -209,6 +203,14 @@ pub(crate) async fn shutdown_signal(
     std::process::exit(0);
 }
 
+/// The VMs that run, in the order they are seen to.
+fn to_hibernate(states: &HashMap<String, VmLifecycle>) -> Vec<String> {
+    let running = states.iter().filter(|(_, s)| **s == VmLifecycle::Running);
+    let mut ids: Vec<String> = running.map(|(id, _)| id.clone()).collect();
+    ids.sort_by_key(|id| crate::mail_vm::goes_last(id));
+    ids
+}
+
 /// Hibernations run at once during a real shutdown. Serial hibernation of a busy host overran
 /// `TimeoutStopSec` (2026-12-10: SIGKILLed mid-snapshot), and snapshot I/O, not CPU, is the cost.
 pub(crate) const SHUTDOWN_HIBERNATE_CONCURRENCY: usize = 4;
@@ -216,6 +218,8 @@ pub(crate) const SHUTDOWN_HIBERNATE_CONCURRENCY: usize = 4;
 /// (2 s health probe + 3 s log flush + the 60 s snapshot bound in `hibernate_project`), plus any
 /// wait for the platform lock and the force-stop arm's cleanup; the ~5 s left before
 /// [`SHUTDOWN_HARD_DEADLINE`] absorbs that, and the deadline bounds it whatever happens.
+/// A mail VM, the last to go, may need minutes more if its disk hangs (its death and its pages are
+/// each waited for): then the deadline ends the pass, and it starts from cold.
 pub(crate) const SHUTDOWN_LAUNCH_WINDOW: Duration = Duration::from_secs(40);
 /// The whole shutdown hibernation pass ends by here — under the units' `TimeoutStopSec=120`
 /// (tools/provision.sh, tools/deploy-server.sh), so this process exits on its own terms rather
@@ -289,6 +293,19 @@ mod tests {
 
     fn ids(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("p{i}")).collect()
+    }
+
+    #[test]
+    fn a_mail_vm_that_may_hang_takes_nobodys_turn() {
+        let mut states: HashMap<_, _> = ids(9)
+            .into_iter()
+            .flat_map(|id| [format!("{id}.mail"), format!("{id}.db"), id])
+            .map(|id| (id, VmLifecycle::Running))
+            .collect();
+        states.insert("asleep".into(), VmLifecycle::Hibernated);
+        let order = to_hibernate(&states);
+        assert_eq!(order.len(), 27);
+        assert!(order[..18].iter().all(|id| !id.ends_with(".mail")));
     }
 
     /// Fast hibernations all run, never more than `concurrency` at once, and settle the pass.

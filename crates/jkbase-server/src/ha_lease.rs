@@ -4,6 +4,7 @@
 
 use crate::handoff;
 use crate::platform::{PlatformState, VmLifecycle};
+use crate::vm_identity::{VmRole, split_vm_id};
 use anyhow::Result;
 use jkbase_substrate::{FenceToken, Lease, SubstrateError};
 use std::collections::{HashMap, HashSet};
@@ -278,6 +279,10 @@ pub(crate) async fn self_fence_project(
         // re-adoption record too: the FC is about to be killed, so a future start must NOT
         // re-adopt it (it'll cold-boot once the lease situation clears).
         plat.disk_tokens.remove(project_id);
+        match split_vm_id(project_id).1 {
+            VmRole::App | VmRole::Db => {}
+            VmRole::Mail => return crate::mail_vm::self_fence(platform, &mut plat, project_id),
+        }
         handoff::remove(&plat.data_dir.join("run"), project_id);
         plat.vm_states.remove(project_id);
         plat.vm_incarnations.retire(project_id);

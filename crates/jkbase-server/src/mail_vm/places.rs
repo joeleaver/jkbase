@@ -1,0 +1,206 @@
+//! Whose the files in a mail VM's places are.
+//!
+//! Everything of a mail VM goes by its project's name, which can get another plane and another
+//! owner. So a file beside each disk names the plane it was made for (P0-MBX-HOST), written before
+//! the disk is: **a disk that names nobody, or somebody else, is never booted and never deleted**,
+//! whatever the store says. The store may have been put back from a backup and know less.
+
+use crate::vm_identity::{VmRole, vm_id};
+use anyhow::{Context, Result, ensure};
+use jkbase_common::vm_paths;
+use jkbase_control::store::{MailVmLeft, MailboxPlane};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+fn marker(data_dir: &Path, project: &str) -> PathBuf {
+    let id = vm_id(project, VmRole::Mail);
+    vm_paths::data_disks(data_dir, VmRole::Mail).join(format!("{id}.mbx"))
+}
+
+fn disk(data_dir: &Path, project: &str) -> PathBuf {
+    let id = vm_id(project, VmRole::Mail);
+    vm_paths::data_disks(data_dir, VmRole::Mail).join(format!("{id}.img"))
+}
+
+/// The plane the disk of `project` was made for.
+fn owner(data_dir: &Path, project: &str) -> Result<Option<String>> {
+    let path = marker(data_dir, project);
+    match std::fs::read_to_string(&path) {
+        Ok(id) => Ok(Some(id)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// `Ok` if what is there is `plane`'s. One that was ever `on` has a disk: without it, its mail
+/// is gone, and an empty one must not take its place in silence, whatever its state is by now.
+pub(super) fn check(data_dir: &Path, plane: &MailboxPlane) -> Result<()> {
+    let project = &plane.project_id;
+    let owner = owner(data_dir, project)?;
+    ensure!(
+        owner.as_deref() == Some(&plane.mbx_id),
+        "the mail disk of {project} is of {owner:?}, not of {}",
+        plane.mbx_id
+    );
+    ensure!(
+        !plane.had_disk() || disk(data_dir, project).try_exists()?,
+        "the mail disk of {project} is missing"
+    );
+    Ok(())
+}
+
+/// Make the places of `plane` its own, before anything is put there. `first`: nothing of this
+/// plane was ever made, so nothing may be there.
+pub(super) fn claim(data_dir: &Path, plane: &MailboxPlane, first: bool) -> Result<()> {
+    let project = &plane.project_id;
+    let owner = owner(data_dir, project)?;
+    if !first && owner.as_deref() == Some(&plane.mbx_id) {
+        return Ok(());
+    }
+    let image = vm_paths::metadata_image(data_dir, &vm_id(project, VmRole::Mail));
+    ensure!(
+        owner.is_none() && !disk(data_dir, project).try_exists()? && !image.try_exists()?,
+        "files of another mail VM ({owner:?}) are in the places of {project}'s"
+    );
+    let path = marker(data_dir, project);
+    std::fs::create_dir_all(path.parent().context("a marker is in a directory")?)?;
+    let tmp = path.with_extension("mbx.tmp");
+    let mut file = std::fs::File::create(&tmp)?;
+    std::io::Write::write_all(&mut file, plane.mbx_id.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, &path)?;
+    std::fs::File::open(path.parent().context("a marker is in a directory")?)?.sync_all()?;
+    Ok(())
+}
+
+/// Whether the files in `project`'s places may be deleted for `left`, all the planes of that
+/// project that the store says are deleted.
+pub(super) fn may_delete(data_dir: &Path, project: &str, left: &[MailVmLeft]) -> Result<()> {
+    match owner(data_dir, project)? {
+        Some(id) => ensure!(
+            left.iter()
+                .any(|l| l.project_id == project && l.mbx_id == id),
+            "the mail disk of {project} is of {id}, which the store doesn't call deleted"
+        ),
+        None => ensure!(
+            !disk(data_dir, project).try_exists()?,
+            "the mail disk of {project} doesn't say whose it is"
+        ),
+    }
+    Ok(())
+}
+
+/// The last of a removal.
+pub(super) fn unclaim(data_dir: &Path, project: &str) -> Result<()> {
+    match std::fs::remove_file(marker(data_dir, project)) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e).context("remove the disk's marker"),
+        _ => Ok(()),
+    }
+}
+
+/// How large the disk is, in MiB; `None` if there is none.
+pub(super) fn disk_mib(data_dir: &Path, project: &str) -> Result<Option<u64>> {
+    match std::fs::metadata(disk(data_dir, project)) {
+        Ok(m) => Ok(Some(m.len() >> 20)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The projects with something in `mail/` that isn't in `known`: left alone, and told.
+pub(super) fn unknown(data_dir: &Path, known: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    let root = vm_paths::root(data_dir, VmRole::Mail);
+    let mut found = Vec::new();
+    for dir in ["data-disks", "snapshots", "content-images", "run"] {
+        for entry in std::fs::read_dir(root.join(dir))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let ours = name
+                .split_once(".mail")
+                .is_some_and(|(project, _)| known(project));
+            if !ours {
+                found.push(entry.path());
+            }
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plane(mbx_id: &str, state: &str) -> MailboxPlane {
+        serde_json::from_value(serde_json::json!({
+            "mbx_id": mbx_id, "project_id": "shop", "tenant_id": "t", "generation": "g",
+            "state": state, "max_mailboxes": 1, "created_unix": 0,
+        }))
+        .unwrap()
+    }
+
+    fn left(mbx_id: &str) -> MailVmLeft {
+        MailVmLeft {
+            mbx_id: mbx_id.into(),
+            project_id: "shop".into(),
+            deleted_unix: 0,
+        }
+    }
+
+    #[test]
+    fn a_disk_serves_only_the_plane_it_was_made_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let (old, new) = (plane("old", "starting"), plane("new", "starting"));
+        assert!(check(d, &old).is_err());
+        claim(d, &old, true).unwrap();
+        check(d, &old).unwrap();
+        claim(d, &old, false).expect("a second try");
+        assert!(
+            claim(d, &old, true).is_err(),
+            "first, yet something is there"
+        );
+        assert!(check(d, &new).is_err());
+        assert!(claim(d, &new, true).is_err() && claim(d, &new, false).is_err());
+
+        assert!(check(d, &plane("old", "on")).is_err(), "on, but no disk");
+        for state in ["starting", "failed", "revoked"] {
+            let mut was_on = plane("old", state);
+            was_on.disk_made = true;
+            assert!(check(d, &was_on).is_err(), "{state}, and was on");
+        }
+        std::fs::write(disk(d, "shop"), b"mail").unwrap();
+        check(d, &plane("old", "on")).unwrap();
+    }
+
+    #[test]
+    fn a_disk_of_nobody_is_neither_taken_nor_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::create_dir_all(vm_paths::data_disks(d, VmRole::Mail)).unwrap();
+        may_delete(d, "shop", &[left("old")]).expect("nothing there");
+        std::fs::write(disk(d, "shop"), b"mail").unwrap();
+        assert!(claim(d, &plane("new", "starting"), false).is_err());
+        assert!(may_delete(d, "shop", &[left("old")]).is_err());
+    }
+
+    #[test]
+    fn only_what_the_store_calls_deleted_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        claim(dir.path(), &plane("new", "starting"), true).unwrap();
+        assert!(may_delete(dir.path(), "shop", &[left("old")]).is_err());
+        may_delete(dir.path(), "shop", &[left("old"), left("new")]).unwrap();
+        unclaim(dir.path(), "shop").unwrap();
+        may_delete(dir.path(), "shop", &[left("old")]).unwrap();
+    }
+
+    #[test]
+    fn what_nobody_knows_is_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        claim(dir.path(), &plane("m", "starting"), true).unwrap();
+        assert!(unknown(dir.path(), |p| p == "shop").is_empty());
+        assert_eq!(unknown(dir.path(), |_| false), [marker(dir.path(), "shop")]);
+    }
+}

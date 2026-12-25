@@ -4,10 +4,9 @@
 //!
 //! So the record is CONSUMED — removed from the store in one write transaction — under the
 //! platform lock BEFORE a wake restores or cold-boots anything ([`take_restore_plan`]). Every exit
-//! after that point (success, an aborted commit, a panic, the wake future being dropped when a
-//! client disconnects or an L4 timeout fires, a host crash) then leaves no record to restore; the
-//! next restorable snapshot is the one the next hibernate writes. Correctness no longer depends on
-//! each exit path of the wake remembering to invalidate.
+//! after that point (success, an aborted commit, a panic, a crash of the server or the host) then
+//! leaves no record to restore; the next restorable snapshot is the one the next hibernate writes.
+//! Correctness no longer depends on each exit path of the wake remembering to invalidate.
 //!
 //! The FILES go after the restore attempt ([`ConsumedSnapshot::remove_files`]), best-effort: once
 //! the record is gone they are inert. Each hibernation writes into its own fresh directory
@@ -17,7 +16,7 @@
 //! - a hibernate never writes into the mem file a restored guest may still have mapped (Firecracker
 //!   maps it MAP_PRIVATE; unlinking it under the mapping is safe, rewriting it in place is not).
 //!
-//! Files a dropped wake never got to remove are collected by the next successful hibernate
+//! Files a wake cut short never got to remove are collected by the next successful hibernate
 //! ([`publish_snapshot`]), which removes everything under `snapshots/<id>` except its own new
 //! directory. Snapshots written by older binaries in the legacy in-place layout are retired once
 //! at boot ([`drop_legacy_snapshot_records`]): those binaries kept the record while the restored
@@ -31,16 +30,18 @@ use std::path::{Path, PathBuf};
 
 /// `snapshots/<vm id>`: the directory holding every snapshot (current or leftover) of one VM.
 pub(crate) fn snapshots_root(data_dir: &Path, vm_id: &str) -> PathBuf {
-    data_dir.join("snapshots").join(vm_id)
+    jkbase_common::vm_paths::snapshots(data_dir, vm_id)
 }
 
 /// The deployment version a VM's snapshot is stamped with at hibernate and compared against on
 /// wake: the BASE project's (a DB VM has no project row of its own), which is the version its
 /// metadata image was built at, so fast-restore stays viable within a deploy version.
-pub(crate) fn deployment_version(store: &Store, vm_id: &str) -> Option<u64> {
+pub(crate) fn deployment_version(store: &Store, data_dir: &Path, vm_id: &str) -> Option<u64> {
     let (base, role) = split_vm_id(vm_id);
     match role {
         VmRole::App | VmRole::Db => store.get_project(base).ok().flatten()?.current_version,
+        // No deployment: what it runs is its image.
+        VmRole::Mail => crate::mail_vm::image_version(data_dir, vm_id),
     }
 }
 
@@ -62,7 +63,7 @@ pub(crate) fn new_snapshot_dir(root: &Path) -> PathBuf {
 }
 
 /// Persist a freshly written snapshot's record, then remove everything else under `root`: the
-/// leftovers of a wake that was dropped before removing its consumed files, a superseded
+/// leftovers of a wake cut short before removing its consumed files, a superseded
 /// hibernate's inert directory, legacy in-place files. Run under the platform lock (the caller
 /// holds it for `store`), so no other hibernate of this VM can be publishing concurrently.
 ///

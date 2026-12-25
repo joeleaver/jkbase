@@ -5,10 +5,11 @@
 use crate::data_disk::release_data_disk;
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::{PlatformState, VmLifecycle, settle_superseded_hibernate, unix_now};
-use crate::tap::teardown_tap;
+use crate::tap::{teardown_mail_slot, teardown_tap};
 use crate::vm_runtime::reap_firecracker;
 use crate::{handoff, vm_identity};
 use anyhow::Result;
+use jkbase_common::vm_paths;
 use jkbase_control::store::{ProjectState, VmAllocation};
 use jkbase_substrate::SubstrateError;
 use std::path::{Path, PathBuf};
@@ -132,6 +133,11 @@ pub(crate) async fn handle_teardown(
                 &mut errors,
                 "db vm",
                 teardown_db_vm_sibling(project_id, platform).await,
+            ),
+            vm_identity::VmRole::Mail => note(
+                &mut errors,
+                "mail vm",
+                crate::mail_vm::teardown(platform, project_id).await,
             ),
         }
     }
@@ -285,7 +291,7 @@ pub(crate) async fn teardown_db_vm_sibling(
 /// Take the platform lock once no wake/hibernate of the DB VM `db_id` and no `boot_db_vm` for it
 /// is in flight (those drop the lock during the slow VM op; reaping under one would free a disk
 /// or allocation a booting VM is about to use). Waits up to ~30s; `None` if still busy then.
-async fn lock_when_db_vm_idle<'a>(
+pub(crate) async fn lock_when_db_vm_idle<'a>(
     platform: &'a Arc<Mutex<PlatformState>>,
     db_id: &str,
 ) -> Option<tokio::sync::MutexGuard<'a, PlatformState>> {
@@ -328,31 +334,54 @@ pub(crate) async fn reap_db_vm_locked(
         return Err(errors);
     }
     handoff::remove(&plat.data_dir.join("run"), db_id);
-    release_lease_or_keep(plat, db_id, &mut errors, "db data disk lease").await;
+    Ok(free_vm_locked(plat, db_id, errors).await)
+}
+
+/// What a DB or mail VM that is proven dead held: its lease, disk, rows and, for a mail VM, slot.
+/// The same results as [`reap_db_vm_locked`]'s.
+pub(crate) async fn free_vm_locked(
+    plat: &mut PlatformState,
+    db_id: &str,
+    mut errors: Vec<String>,
+) -> (Option<VmAllocation>, PathBuf, Vec<String>) {
+    release_lease_or_keep(plat, db_id, &mut errors, "data disk lease").await;
     let dd = plat.data_disk.clone();
     if let Err(e) = dd.destroy(db_id).await {
-        errors.push(format!("db data disk: {e}"));
+        errors.push(format!("data disk: {e}"));
     }
     plat.vm_states.remove(db_id);
     plat.vm_rootfs_hashes.remove(db_id);
     plat.wake_failures.remove(db_id);
-    let alloc = match plat.store.get_vm_allocation(db_id) {
+    let mut alloc = match plat.store.get_vm_allocation(db_id) {
         Ok(a) => a,
         Err(e) => {
-            errors.push(format!("db vm allocation read: {e}"));
+            errors.push(format!("vm allocation read: {e}"));
             None
         }
     };
     if let Err(e) = plat.store.remove_snapshot_meta(db_id) {
-        errors.push(format!("db snapshot meta: {e}"));
+        errors.push(format!("snapshot meta: {e}"));
+    }
+    match vm_identity::split_vm_id(db_id).1 {
+        vm_identity::VmRole::App | vm_identity::VmRole::Db => {}
+        // P0-MBX-1: under the lock and before the row goes, so that a fence only ever changes with
+        // its slot. A fence that won't go keeps the slot.
+        vm_identity::VmRole::Mail => {
+            if let Some(a) = alloc.take()
+                && let Err(e) = teardown_mail_slot(&a.tap_device).await
+            {
+                errors.push(format!("slot: {e:#}"));
+                return (None, plat.data_dir.clone(), errors);
+            }
+        }
     }
     if let Err(e) = plat.store.remove_vm_allocation(db_id) {
-        errors.push(format!("db vm allocation: {e}"));
+        errors.push(format!("vm allocation: {e}"));
     }
-    Ok((alloc, plat.data_dir.clone(), errors))
+    (alloc, plat.data_dir.clone(), errors)
 }
 
-/// The unlocked half of [`teardown_db_vm_sibling`]: free the TAP + remove on-disk artifacts.
+/// The unlocked half of [`teardown_db_vm_sibling`], and of a mail VM's removal: free the TAP + remove on-disk artifacts.
 /// Returns the steps that failed.
 pub(crate) async fn finish_db_vm_teardown(
     db_id: &str,
@@ -363,13 +392,13 @@ pub(crate) async fn finish_db_vm_teardown(
     if let Some(a) = alloc
         && let Err(e) = teardown_tap(&a.tap_device).await
     {
-        errors.push(format!("db tap: {e}"));
+        errors.push(format!("tap: {e}"));
     }
     // `remove_project_artifacts` for a `.db` id clears content-images/`{id}.db.ext4`,
     // data-disks/`{id}.db.{img,holder}`, snapshots/`{id}.db`, run/`{id}.db`; the base-only trees
     // (hosting/builds/git/buildcache/`{id}.db`) simply don't exist → no-ops.
     if let Err(e) = remove_project_artifacts(data_dir, db_id).await {
-        errors.push(format!("db artifacts: {e}"));
+        errors.push(format!("artifacts: {e}"));
     }
     errors
 }
@@ -383,13 +412,10 @@ pub(crate) async fn remove_project_artifacts(
     project_id: &str,
 ) -> std::result::Result<(), String> {
     let mut errors = Vec::new();
-    let mut files = vec![
-        data_dir
-            .join("content-images")
-            .join(format!("{project_id}.ext4")),
-    ];
+    let role = vm_identity::split_vm_id(project_id).1;
+    let mut files = vec![vm_paths::metadata_image(data_dir, project_id)];
     // Data disk: legacy `.ext4` plus the loop-managed `.img` + its holder record.
-    let disks = data_dir.join("data-disks");
+    let disks = vm_paths::data_disks(data_dir, role);
     for f in [
         format!("{project_id}.ext4"),
         format!("{project_id}.img"),
@@ -408,10 +434,12 @@ pub(crate) async fn remove_project_artifacts(
     // recreated same-name project can't inherit the prior tenant's cache (the project id IS
     // the slug). `git/{id}.git` is the push-to-deploy bare repo. `diagnostics/{id}/` holds the
     // agent watchdog's reports, which quote the tenant's console output.
-    let mut dirs: Vec<PathBuf> = ["snapshots", "run", "hosting", "builds", "buildcache", "diagnostics"]
+    let mut dirs: Vec<PathBuf> = ["hosting", "builds", "buildcache", "diagnostics"]
         .iter()
         .map(|d| data_dir.join(d).join(project_id))
         .collect();
+    dirs.push(vm_paths::snapshots(data_dir, project_id));
+    dirs.push(vm_paths::run(data_dir, project_id).join(project_id));
     dirs.push(data_dir.join("git").join(format!("{project_id}.git")));
     for path in dirs {
         match tokio::fs::remove_dir_all(&path).await {
@@ -443,6 +471,12 @@ pub(crate) async fn force_stop_and_cleanup(
     platform: &Arc<Mutex<PlatformState>>,
     incarnation: Option<u64>,
 ) {
+    match vm_identity::split_vm_id(project_id).1 {
+        vm_identity::VmRole::App | vm_identity::VmRole::Db => {}
+        vm_identity::VmRole::Mail => {
+            return crate::mail_vm::force_stop(platform, project_id, incarnation).await;
+        }
+    }
     let mut plat = platform.lock().await;
     if let Some(n) = incarnation
         && !plat.vm_incarnations.is_current(project_id, n)
@@ -535,9 +569,11 @@ mod tests {
         let ours = vm_identity::VmRole::ALL.iter();
         let ours: Vec<_> = ours.map(|r| vm_identity::vm_id("tdshop", *r)).collect();
         let other = "tdshop-db".to_string();
-        let images = dir.path().join("content-images");
-        std::fs::create_dir_all(&images).unwrap();
-        let disks = dir.path().join("data-disks");
+        let image = |id: &str| vm_paths::metadata_image(dir.path(), id);
+        let disk = |id: &str| {
+            let disks = vm_paths::data_disks(dir.path(), vm_identity::split_vm_id(id).1);
+            disks.join(format!("{id}.img"))
+        };
         for (n, id) in ours.iter().chain([&other]).enumerate() {
             let alloc = VmAllocation {
                 project_id: id.clone(),
@@ -548,11 +584,27 @@ mod tests {
                 placement_epoch: 0,
                 held_since: None,
             };
-            store.save_vm_allocation(&alloc).unwrap();
-            std::fs::write(images.join(format!("{id}.ext4")), b"x").unwrap();
-            std::fs::write(disks.join(format!("{id}.img")), b"x").unwrap();
+            // Only root can free a mail VM's slot: `a_mail_vms_slot_goes_with_its_fence_or_stays`.
+            match vm_identity::split_vm_id(id).1 {
+                vm_identity::VmRole::App | vm_identity::VmRole::Db => {
+                    store.save_vm_allocation(&alloc).unwrap()
+                }
+                vm_identity::VmRole::Mail => {}
+            }
+            for f in [image(id), disk(id)] {
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, b"x").unwrap();
+            }
             plat.vm_states.insert(id.clone(), VmLifecycle::Hibernated);
         }
+        // The mail disk goes only as a deleted plane's.
+        let mail = jkbase_control::store::test_support::mail_sender;
+        mail(&store, "tdshop", "t1", "shop.example", false, 1);
+        store.enable_mailboxes("tdshop", "t1", 640, 1).unwrap();
+        let plane = store.mailbox_plane("tdshop").unwrap().unwrap();
+        store.record_mail_vm(&plane).unwrap();
+        std::fs::write(disk("tdshop.mail").with_extension("mbx"), &plane.mbx_id).unwrap();
+        store.delete_mailbox_plane("tdshop", 2).unwrap();
         let platform = Arc::new(Mutex::new(plat));
 
         handle_teardown("tdshop", &platform).await.unwrap();
@@ -561,12 +613,34 @@ mod tests {
         for (id, left) in ours.iter().map(|id| (id, false)).chain([(&other, true)]) {
             let alloc = store.get_vm_allocation(id).unwrap();
             assert_eq!(alloc.is_some(), left, "{id}: allocation");
-            let image = images.join(format!("{id}.ext4"));
-            assert_eq!(image.exists(), left, "{id}: metadata image");
-            let disk = disks.join(format!("{id}.img"));
-            assert_eq!(disk.exists(), left, "{id}: data disk");
+            assert_eq!(image(id).exists(), left, "{id}: metadata image");
+            assert_eq!(disk(id).exists(), left, "{id}: data disk");
             assert_eq!(plat.vm_states.contains_key(id), left, "{id}: state");
         }
+    }
+
+    /// A slot whose fence can't be shown gone stays taken: its next VM would inherit it. Here the
+    /// TAP is no slot's, so it can't be shown, root or not.
+    #[tokio::test]
+    async fn a_mail_vms_slot_goes_with_its_fence_or_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("control.redb")).unwrap();
+        let mut plat = PlatformState::for_test(dir.path(), store.clone());
+        let id = "tdslot.mail";
+        let alloc = VmAllocation {
+            project_id: id.into(),
+            ip: "172.16.0.200".into(),
+            tap_device: "jkbtdx".into(),
+            mac: String::new(),
+            host_id: String::new(),
+            placement_epoch: 0,
+            held_since: None,
+        };
+        store.save_vm_allocation(&alloc).unwrap();
+        let (alloc, _, errors) = free_vm_locked(&mut plat, id, Vec::new()).await;
+        assert!(alloc.is_none(), "nothing for the unlocked half to free");
+        assert!(errors.iter().any(|e| e.starts_with("slot: ")), "{errors:?}");
+        assert!(store.get_vm_allocation(id).unwrap().is_some());
     }
 
     /// Absent artifacts count as removed (teardown is retried, so it must be idempotent), but a

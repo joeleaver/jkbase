@@ -6,7 +6,7 @@
 //! marker.
 
 use crate::agent_client::{agent_alive, sync_agent};
-use crate::data_disk::release_data_disk;
+use crate::data_disk::{close_pin, release_data_disk};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle, settle_superseded_hibernate};
 use crate::sleeps::{Calls, GetUp, take_snapshot};
@@ -17,6 +17,7 @@ use crate::teardown::force_stop_and_cleanup;
 use crate::{handoff, vm_identity};
 use anyhow::Result;
 use jkbase_common::routing::drop_vm_routes;
+use jkbase_common::vm_paths;
 use jkbase_control::store::{ProjectState, SnapshotMeta};
 use jkbase_orch::vm::VmInstance;
 use jkbase_orch::vm::snapshot::{Hung, files_in};
@@ -44,10 +45,13 @@ const MUST_STOP_WITHIN: Duration = Duration::from_secs(60);
 /// Kill `vm` and wait until it is dead, however long that takes: a Firecracker that waits for the disk
 /// dies only when the disk answers, and its data disk must not be another VM's before. Whoever wants
 /// the VM can't have it sooner either way.
+///
+/// A mail VM is tried once: [`crate::mail_vm::force_stop`], next, wants its own proof of the death, cuts
+/// off one without it and keeps its disk.
 async fn stop_for_good(vm: &mut VmInstance) {
     while let Err(e) = vm.stop().await {
         tracing::error!(project = %vm.id, error = format!("{e:#}"), "stopping the VM failed");
-        if !vm.alive() {
+        if !vm.alive() || vm_identity::split_vm_id(&vm.id).1 == vm_identity::VmRole::Mail {
             return;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -135,7 +139,7 @@ async fn fall_asleep(
     // re-adopt as "running" (the paused-FC-resurrection hole). Decoupled from the disk_tokens
     // clear, which is in the SECOND lock after the pause. The teardown paths that have no pause
     // (force-stop / self-fence / teardown) remove it beside their disk_tokens clear instead.
-    let run_dir = plat.data_dir.join("run");
+    let run_dir = vm_paths::run(&plat.data_dir, project_id);
     let record = handoff::read_strict(&run_dir, project_id);
     handoff::remove(&run_dir, project_id);
 
@@ -159,8 +163,17 @@ async fn fall_asleep(
         Some(ip) => !agent_alive(ip).await,
         None => true, // no allocation/ip -> nothing to pause cleanly
     };
+    // One that must not be snapshotted yet is stopped too, once its agent has written out.
+    let wedged = wedged || {
+        let ip = agent_ip.as_deref().unwrap_or_default();
+        let unready = !crate::mail_vm::may_snapshot(project_id, ip).await;
+        if unready {
+            sync_agent(ip).await;
+        }
+        unready
+    };
     if wedged {
-        tracing::warn!(project = %project_id, "agent unreachable/wedged, force-stopping instead of hibernating");
+        tracing::warn!(project = %project_id, "agent unreachable/wedged (or a mail VM not ready), force-stopping instead of hibernating");
         // Kill OUR FC synchronously-to-death first (as the snapshot-failure arms do): the cleanup
         // below finds no `vms` handle (we took it) and stands down entirely if we've been
         // superseded, so it can't be relied on to reap this FC — and a bare drop() of an Adopted
@@ -252,7 +265,12 @@ async fn fall_asleep(
     }
     // From here on it sleeps: nothing calls this off any more. The snapshot is whole, on the disk
     // and nowhere recorded, so it can't be restored before the VM is dead.
-    if let Err(e) = vm.end_paused().await {
+    let disk = platform.lock().await.data_disk.clone();
+    let ended = async {
+        vm.end_paused().await?;
+        close_pin(&disk, project_id).await
+    };
+    if let Err(e) = ended.await {
         tracing::error!(project = %project_id, error = %e, "hibernate failed, force-stopping");
         stop_for_good(&mut vm).await;
         force_stop_and_cleanup(project_id, platform, Some(incarnation)).await;
@@ -292,7 +310,7 @@ async fn fall_asleep(
     // the next wake ⇒ non-viable ⇒ fail open to a clean cold boot. Drop the per-VM hash now: the
     // VM is down.
     let base_rootfs_hash = plat.vm_rootfs_hashes.remove(project_id);
-    let deployment_version = deployment_version(&plat.store, project_id);
+    let deployment_version = deployment_version(&plat.store, &plat.data_dir, project_id);
 
     // Stamp the snapshot with THIS VM's role-derived size so the restore (which reads these
     // fields back) maps the mem file at the identical geometry — an app VM at App sizing, a

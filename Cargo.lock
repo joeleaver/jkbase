@@ -3073,6 +3073,7 @@ dependencies = [
  "jkbase-backup",
  "jkbase-common",
  "jkbase-control",
+ "jkbase-pace",
  "jkbase-routing",
  "jkbase-seal",
  "libc",
@@ -3249,6 +3250,9 @@ dependencies = [
 name = "jkbase-pace"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "redb",
+ "tempfile",
  "tokio",
 ]
 
@@ -3410,6 +3414,7 @@ dependencies = [
  "libc",
  "object_store",
  "redb",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",

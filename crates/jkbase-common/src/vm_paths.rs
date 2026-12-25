@@ -1,0 +1,86 @@
+//! Where a VM's files are, by its role. **Everything that names one of these directories for a VM
+//! asks here.**
+//!
+//! A mail VM's are all under `<data-dir>/mail/`, where no server from before the role looks: such a
+//! server takes `shop.mail` for a project it doesn't know, and at its start it deletes the disk,
+//! snapshots, image and `run/` directory (with it the record of a VM still running) of those.
+
+use crate::vm_role::{VmRole, split_vm_id, vm_id};
+use std::path::{Path, PathBuf};
+
+/// The directory the others are in, for VMs of `role`.
+pub fn root(data_dir: &Path, role: VmRole) -> PathBuf {
+    match role {
+        VmRole::App | VmRole::Db => data_dir.to_path_buf(),
+        VmRole::Mail => data_dir.join("mail"),
+    }
+}
+
+/// Each [`root`] once.
+pub fn roots(data_dir: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<_> = VmRole::ALL.iter().map(|r| root(data_dir, *r)).collect();
+    roots.dedup();
+    roots
+}
+
+fn root_of(data_dir: &Path, vm_id: &str) -> PathBuf {
+    root(data_dir, split_vm_id(vm_id).1)
+}
+
+/// The data disks of VMs of `role`.
+pub fn data_disks(data_dir: &Path, role: VmRole) -> PathBuf {
+    root(data_dir, role).join("data-disks")
+}
+
+/// The runtime directory `<run>/<vm id>/` is in: console log, re-adoption record.
+pub fn run(data_dir: &Path, vm_id: &str) -> PathBuf {
+    root_of(data_dir, vm_id).join("run")
+}
+
+/// Every snapshot of one VM.
+pub fn snapshots(data_dir: &Path, vm_id: &str) -> PathBuf {
+    root_of(data_dir, vm_id).join("snapshots").join(vm_id)
+}
+
+/// The metadata image one VM boots.
+pub fn metadata_image(data_dir: &Path, vm_id: &str) -> PathBuf {
+    root_of(data_dir, vm_id)
+        .join("content-images")
+        .join(format!("{vm_id}.ext4"))
+}
+
+/// The metadata image of each VM a project may have, whether or not there is one.
+pub fn metadata_images(data_dir: &Path, project_id: &str) -> impl Iterator<Item = PathBuf> {
+    VmRole::ALL
+        .iter()
+        .map(move |role| metadata_image(data_dir, &vm_id(project_id, *role)))
+}
+
+/// The chroots of the mail VMs, and of nothing else.
+pub fn mail_jails(data_dir: &Path) -> PathBuf {
+    root(data_dir, VmRole::Mail).join("jail")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_app_and_its_database_stay_where_they_were_and_mail_is_apart() {
+        let d = Path::new("/d");
+        for (id, root) in [("shop", "/d"), ("shop.db", "/d"), ("shop.mail", "/d/mail")] {
+            let at = |rest: String| PathBuf::from(format!("{root}/{rest}"));
+            assert_eq!(run(d, id), at("run".into()));
+            assert_eq!(snapshots(d, id), at(format!("snapshots/{id}")));
+            assert_eq!(
+                metadata_image(d, id),
+                at(format!("content-images/{id}.ext4"))
+            );
+            assert_eq!(data_disks(d, split_vm_id(id).1), at("data-disks".into()));
+        }
+        // A project may be called `mail`.
+        assert_eq!(run(d, "mail"), Path::new("/d/run"));
+        assert_eq!(roots(d), [PathBuf::from("/d"), "/d/mail".into()]);
+        assert_eq!(metadata_images(d, "shop").count(), VmRole::ALL.len());
+    }
+}

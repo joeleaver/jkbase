@@ -4,7 +4,7 @@
 use super::backup::*;
 use super::*;
 
-async fn objects(tag: &str, keys: &[&str]) -> (PathBuf, ObjectStore) {
+pub(super) async fn objects(tag: &str, keys: &[&str]) -> (PathBuf, ObjectStore) {
     let dir = root(tag);
     let s = ObjectStore::open(&dir).unwrap();
     s.create_bucket("bkt").await.unwrap();
@@ -20,7 +20,7 @@ async fn put(s: &ObjectStore, key: &str, body: &'static [u8]) {
         .unwrap();
 }
 
-fn upload_of(job: &BackupJob) -> GroupUpload {
+pub(super) fn upload_of(job: &BackupJob) -> GroupUpload {
     let sent = sent_for(&job.segments[0]);
     GroupUpload {
         job: job.clone(),
@@ -30,7 +30,7 @@ fn upload_of(job: &BackupJob) -> GroupUpload {
     }
 }
 
-fn sent_of(job: &BackupJob, body: &[u8]) -> GroupSent {
+pub(super) fn sent_of(job: &BackupJob, body: &[u8]) -> GroupSent {
     GroupSent {
         job: job.clone(),
         segment: job.segments[0].id.clone(),

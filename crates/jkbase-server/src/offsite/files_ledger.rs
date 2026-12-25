@@ -368,8 +368,11 @@ pub(super) async fn hand_over(
 
 /// [`hand_over`] after a version was sent or let go of, and `held`, its booking if it needed one,
 /// given back with the named total that now counts it, in one commit. With outbox rows left over
-/// the old total takes the booking over, too high until the next hand-over. On an error the booking
-/// is kept, as the total may not have grown (P0-LED-1).
+/// the old total takes the booking over, too high until a later hand-over empties the outbox (a
+/// deleted project's: until the lock ends). On an error the booking is kept, as the total may not
+/// have grown (P0-LED-1). A crash between naming and this drops the booking at the next start; the
+/// total set there counts the version, unless the outbox was that long: then the first one that
+/// empties it.
 pub(super) async fn hand_over_sent(
     control: &Store,
     store: &ObjectStore,

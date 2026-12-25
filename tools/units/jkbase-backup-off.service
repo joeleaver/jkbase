@@ -1,0 +1,42 @@
+[Unit]
+Description=Switch jkbase's off-server backups off, once per arming (docs/backup-watch.md)
+# No After=jkbase.service: it restarts that unit itself, and mustn't be ordered against it.
+
+# Install: tools/install-backup-watch.sh. Started by jkbase-backup-off.path only.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/jkbase-backup-watch/off.py
+# It may have to wait for a deploy (2 h at most), then 5 min for builds and 10 for the API.
+TimeoutStartSec=3h
+LimitCORE=0
+
+# Root, for three things: the drop-in, the restart, and what the running server was started with. The
+# capabilities stay: systemd asks for them before it restarts a unit for anyone.
+UMask=0022
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/systemd/system/jkbase.service.d /var/lib/jkbase-backup-off /var/lib/jkbase-backup-watch /var/jkbase /run
+# Read-only: the server's program may be in a home directory, and is compared.
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+SocketBindDeny=any
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+KeyringMode=private

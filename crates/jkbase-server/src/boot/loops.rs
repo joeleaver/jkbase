@@ -58,7 +58,11 @@ pub(crate) fn spawn_loops(
             timeout_secs = args.idle_timeout_secs,
             "idle detection enabled"
         );
-        let (db, l4, mail) = (live.db_relays.clone(), live.l4_plane.clone(), live.mail);
+        let (db, l4, mail) = (
+            live.db_relays.clone(),
+            live.l4_plane.clone(),
+            live.mail.clone(),
+        );
         let held = move |vm_id: &str| held_awake(vm_id, Some(&db), Some(&l4), Some(&mail));
         tokio::spawn(idle_detection_loop(
             planes.platform.clone(),
@@ -90,6 +94,7 @@ pub(crate) fn spawn_loops(
         Some(live.db_relays),
         Some(live.l4_plane),
         static_edge,
+        live.mail,
     ));
 }
 

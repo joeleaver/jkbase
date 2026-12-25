@@ -260,9 +260,7 @@ impl PlatformState {
             base_rootfs_path: PathBuf::from("/nonexistent/rootfs"),
             base_rootfs_hash: "c".repeat(64),
             data_dir: data_dir.to_path_buf(),
-            data_disk: Arc::new(
-                jkbase_substrate::LocalLoop::open(data_dir.join("data-disks")).unwrap(),
-            ),
+            data_disk: Arc::new(crate::data_disk::DisksByRole::open(data_dir).unwrap()),
             lease: Arc::new(
                 jkbase_substrate::FlockLease::open(data_dir.join("leases"), host_id.clone())
                     .unwrap(),
