@@ -5,6 +5,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
 use futures_util::StreamExt;
+use jkbase_pace::ReadLimit;
 use md5::Md5;
 use reqwest::Method;
 use reqwest::header::HeaderMap;
@@ -53,12 +54,18 @@ pub(crate) fn digest_bytes(b: &[u8]) -> Digests {
 
 /// MD5 + SHA-256 of `len` bytes of `path` from `offset`, off the async runtime. Both are
 /// sent and signed, so the provider stores exactly what we read (or refuses).
-pub(crate) async fn digest_file(path: &Path, offset: u64, len: u64) -> Result<Digests> {
+pub(crate) async fn digest_file(
+    path: &Path,
+    offset: u64,
+    len: u64,
+    limit: &ReadLimit,
+) -> Result<Digests> {
     let path = path.to_path_buf();
+    let (limit, _wanted) = limit.while_wanted();
     tokio::task::spawn_blocking(move || -> Result<Digests> {
         let mut f = std::fs::File::open(&path)?;
         f.seek(std::io::SeekFrom::Start(offset))?;
-        let mut r = f.take(len);
+        let mut r = limit.reader(f.take(len));
         let (mut md5, mut sha) = (Md5::new(), Sha256::new());
         let mut buf = vec![0u8; 1 << 20];
         let mut seen = 0u64;
@@ -188,7 +195,7 @@ impl S3Client {
             // The same stamp: a file that changes from here on is caught before completion.
             return self.put_file_multipart(key, path, stamp, class).await;
         }
-        let d = digest_file(path, 0, size).await?;
+        let d = digest_file(path, 0, size, &self.limit).await?;
         let resp = self
             .send(Req {
                 method: Method::PUT,
@@ -295,6 +302,7 @@ impl S3Client {
             if got > size {
                 return Err(wrong(&format!("more than {got}")));
             }
+            self.limit.take(chunk.len() as u64).await;
             f.write_all(&chunk).await?;
         }
         if got != size {

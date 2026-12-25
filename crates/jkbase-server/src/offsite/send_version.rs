@@ -26,6 +26,7 @@ use jkbase_backup::{Error as BackupError, FileRef, FileRole, Sender};
 use jkbase_objectstore::{
     Altered, BackupJob, MarkOutcome, ObjectError, ObjectStore, SegRef, SentSegment,
 };
+use jkbase_pace::ReadLimit;
 use jkbase_seal::{DataKey, Encoding, ObjectId};
 use std::io;
 use std::time::Duration;
@@ -121,14 +122,18 @@ pub(super) fn sealed_bytes(job: &BackupJob) -> Result<u64> {
 
 /// What of `job`'s segments not yet off-host is found unreadable before anything is booked,
 /// journalled or uploaded for it: that they open at their size, or, of a file marked, that they
-/// read to the end and the file is what was stored, where its etag tells. Only then may such a one
+/// read to the end, no faster than `limit`, and the file is what was stored, where its etag tells. Only then may such a one
 /// stand at the limit like any other: one that opens and fails when read would hold up the rest
 /// there each time it was tried. It costs those files a second read. Like an upload it runs to its
 /// end, or the largest could never be found repaired; a delete cuts it.
 ///
 /// A marked file may read right again and yet have uploads that didn't: those are let go of, and
 /// `job` has them to send again.
-pub(super) async fn unreadable(store: &ObjectStore, job: &mut BackupJob) -> Result<Option<Unread>> {
+pub(super) async fn unreadable(
+    store: &ObjectStore,
+    job: &mut BackupJob,
+    limit: &ReadLimit,
+) -> Result<Option<Unread>> {
     let unsent = unsent(job);
     if job.unreadable_unix.is_none() {
         for n in unsent {
@@ -146,7 +151,7 @@ pub(super) async fn unreadable(store: &ObjectStore, job: &mut BackupJob) -> Resu
     for part in [unsent.clone(), uploaded.collect()] {
         for n in part {
             let seg = &job.segments[n];
-            match store.local_md5(seg).await {
+            match store.local_md5(seg, limit).await {
                 Ok(md5) => read.md5s[n] = Some(md5),
                 Err(e) => return unread(seg, e).map(Some),
             }

@@ -1,0 +1,14 @@
+[package]
+name = "jkbase-pace"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+# One rate that everything the backup job reads from this server's disk shares. A crate of its
+# own because the readers are in several (jkbase-s3, jkbase-backup, jkbase-objectstore, the
+# server), which otherwise need nothing of each other.
+[dependencies]
+tokio = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

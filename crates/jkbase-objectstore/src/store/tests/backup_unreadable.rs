@@ -192,11 +192,12 @@ async fn an_etag_tells_whose_bytes_a_segment_holds() {
     s.complete_multipart("bkt", "two", &up, &[1, 2])
         .await
         .unwrap();
+    let limit = ReadLimit::bytes_per_sec(1 << 40);
     for (key, n) in [("one", 1), ("two", 2)] {
         let j = job(&s, "bkt", key).await;
         let mut md5s = Vec::new();
         for seg in &j.segments {
-            md5s.push(s.local_md5(seg).await.unwrap());
+            md5s.push(s.local_md5(seg, &limit).await.unwrap());
         }
         assert_eq!(md5s.len(), n);
         assert_eq!(j.meta.holds(&md5s), Some(true), "{key}");
@@ -205,7 +206,9 @@ async fn an_etag_tells_whose_bytes_a_segment_holds() {
         md5s.push([0; 16]);
         assert_eq!(j.meta.holds(&md5s), None, "{key}");
     }
+    let all = 2 * b"body".len() + part.len();
+    assert_eq!(limit.taken(), all as u64, "counted as it is read");
     let mut longer = job(&s, "bkt", "one").await.segments.remove(0);
     longer.size += 1;
-    assert!(s.local_md5(&longer).await.is_err());
+    assert!(s.local_md5(&longer, &limit).await.is_err());
 }

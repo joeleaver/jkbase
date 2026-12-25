@@ -37,7 +37,7 @@ pub(super) fn segment_file(r: &Rig, id: &str, segment: &str) -> PathBuf {
     find(&r.data_dir().join("objectstore").join(id), segment).unwrap()
 }
 
-pub(super) async fn job(store: &ObjectStore, key: &str) -> BackupJob {
+pub(in crate::offsite) async fn job(store: &ObjectStore, key: &str) -> BackupJob {
     let jobs = store.next_backup_batch(1_000).await.unwrap();
     jobs.into_iter().find(|j| j.key == key).unwrap()
 }

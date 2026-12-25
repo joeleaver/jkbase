@@ -20,6 +20,7 @@ jkbase-objectstore = { workspace = true }
 # (`slow_remote`): sealing, the S3 client, the copy format.
 jkbase-seal = { workspace = true }
 jkbase-s3 = { workspace = true }
+jkbase-pace = { workspace = true }
 jkbase-backup = { workspace = true }
 bytes = { workspace = true }
 jkbuild-types = { workspace = true }

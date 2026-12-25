@@ -4,6 +4,7 @@
 use super::*;
 use crate::segments::LocalSegments;
 use futures_util::TryStreamExt;
+use jkbase_pace::ReadLimit;
 use md5::{Digest, Md5};
 use std::path::PathBuf;
 use upload::{MAX_UPLOAD_DEADLINE, MIN_UPLOAD_DEADLINE, MIN_UPLOAD_RATE, upload_deadline};

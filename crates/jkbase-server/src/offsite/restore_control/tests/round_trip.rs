@@ -90,7 +90,7 @@ async fn the_backup_jobs_own_copies_restore() {
     };
     u.r.s3.state().lock_days = 30;
     u.hourly_s3.state().lock_days = 2;
-    let mut w = Worker::new(setup, u.r.control.clone(), Default::default());
+    let w = Worker::new(setup, u.r.control.clone(), Default::default());
     w.round(vec![]).await;
     let l = lose(u, want, files);
     let copies = l.copies().await;
