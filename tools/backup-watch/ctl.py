@@ -3,16 +3,19 @@
 
   jkbase-backup-watch baseline "<from>" "<until>"   record the usual hours, from before backups were on
                                                     (UTC, YYYY-MM-DD HH:MM; 1 to 48 hours)
-  jkbase-backup-watch arm                           watch from now on; one switch-off may follow
+  jkbase-backup-watch arm                           watch from now on; one switch-off may follow.
+                                                    Not while armed: disarm first
   jkbase-backup-watch disarm                        stop watching; nothing will be switched off
   jkbase-backup-watch status                        how it stands
 """
 import calendar
 import contextlib
+import fcntl
 import ipaddress
 import json
 import os
 import re
+import signal
 import socket
 import stat
 import subprocess
@@ -22,7 +25,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import off  # noqa: E402
 import watch  # noqa: E402
-from common import (ENDS, GOING, PATH_UNIT, SERVER, USER, WATCH_UNIT, Latch, Paths,  # noqa: E402
+from common import (ENDS, GOING, IDLE, LIVE, PATH_UNIT, SERVER, USER, WATCH_UNIT, Latch, Paths,  # noqa: E402
                     read_latch, run, say, show)
 
 UNREADY = {3: "there is no baseline: run `jkbase-backup-watch baseline` first",
@@ -30,6 +33,10 @@ UNREADY = {3: "there is no baseline: run `jkbase-backup-watch baseline` first",
            5: "the watcher can't read the server's journal",
            6: "the server's journal has no sign of life of the last minutes: a server from before it "
               "gave one, or RUST_LOG hides it"}
+
+
+SIGNALS = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
+FOLLOW_WAIT = 180  # for the running watcher to say it gets the journal: it looks once a minute
 
 
 class Refused(Exception):
@@ -86,10 +93,69 @@ def systemctl(*args):
         raise Refused(f"`systemctl {' '.join(args)}` failed")
 
 
+def own_word(paths, name):
+    """A file of the watcher's, which it can make anything at all: for numbers and booleans, never text."""
+    fd = os.open(f"{paths.watch}/{name}.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with open(fd, encoding="ascii") as f:
+        return json.loads(f.read(64 << 20))
+
+
+UNREADABLE = (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError)
+
+
+@contextlib.contextmanager
+def alone(paths, wait=False):
+    """One `arm` at a time, and no units stopped by a `disarm` that another `arm` has just started. Let
+    go by the kernel, however this ends."""
+    fd = os.open(paths.arm_lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not wait:
+                raise Refused("another `arm` or `disarm` is at work") from None
+            print("waiting for the `arm` or `disarm` at work to end")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def go_on(paths, mine, cut):
+    """Asked between any two steps of `arm`. A signal only leaves its mark in `cut`: raised from the
+    handler, a second one would break off the undoing of the first."""
+    if cut:
+        raise Refused("interrupted")
+    if str(read_latch(paths)) != str(mine):
+        raise Refused("disarmed meanwhile")
+
+
+def await_journal(paths, mine, cut):
+    """Until the journal gets to the watcher that runs now. Asked of itself: `ready` runs outside its sandbox."""
+    end = time.monotonic() + FOLLOW_WAIT
+    while time.monotonic() < end:
+        go_on(paths, mine, cut)
+        with contextlib.suppress(*UNREADABLE):
+            state = own_word(paths, "state")
+            if state["arming"] == mine.arming and state["follows"] is True:
+                return
+        time.sleep(1)
+    raise Refused(f"the server's journal doesn't get to the running watcher: see `journalctl -u {WATCH_UNIT}`")
+
+
 def arm(paths):
+    with alone(paths):
+        start(paths)
+
+
+def start(paths):
+    """Nothing is armed when it begins, nor until its last step: up to there it can end anywhere, killed
+    too, and only units that do nothing are left. So the undoing never meets a switch-off."""
     now = read_latch(paths)
     if now and now.name in GOING:
         raise Refused("a switch-off is at work")
+    if now and now.name == "armed":
+        raise Refused("it is armed already: `jkbase-backup-watch disarm` first")
     host = alarm_host(paths)
     try:
         sites = watch.read_hosts(paths.etc + "/sites")
@@ -109,29 +175,76 @@ def arm(paths):
         raise Refused(UNREADY.get(rc, "the watcher can't start"))
     allowed = way_out(paths, host)
 
-    run(["systemctl", "stop", WATCH_UNIT, PATH_UNIT], 60)
-    os.makedirs(os.path.dirname(paths.watch_dropin), mode=0o755, exist_ok=True)
-    off.write(paths.watch_dropin, "# From `jkbase-backup-watch arm`: the alarm's addresses, and the resolver's.\n"
-              "[Service]\n" + "".join(f"IPAddressAllow={a}\n" for a in allowed))
-    # What an earlier arming's watcher still asked for is not asked of this one.
-    if not off.move_latch(paths, (None, "armed", *ENDS), Latch("armed", str(int(time.time())))):
-        raise Refused("a switch-off is at work")
-    off.clear(paths)
-    systemctl("daemon-reload")
-    systemctl("enable", "--now", PATH_UNIT)
-    systemctl("enable", "--now", WATCH_UNIT)
-    print("armed: watching the server" + (f" and {len(sites)} sites" if sites else "; no sites are listed, so rule D is off"))
+    mine, cut = Latch("arming", str(int(time.time()))), []
+    for s in SIGNALS:
+        if signal.getsignal(s) != signal.SIG_IGN:  # told to outlive a lost connection (nohup)
+            signal.signal(s, lambda *_: cut.append(1))
+    try:
+        off.move_latch(paths, (None, *IDLE), mine)
+        go_on(paths, mine, cut)
+        # An ended arming's may still run: they would keep its number and its settings.
+        systemctl("stop", WATCH_UNIT, PATH_UNIT)
+        off.clear(paths)  # nor is what it asked for asked of this one
+        os.makedirs(os.path.dirname(paths.watch_dropin), mode=0o755, exist_ok=True)
+        off.write(paths.watch_dropin, "# From `jkbase-backup-watch arm`: the alarm's addresses, and the resolver's.\n"
+                  "[Service]\n" + "".join(f"IPAddressAllow={a}\n" for a in allowed))
+        systemctl("daemon-reload")
+        go_on(paths, mine, cut)
+        systemctl("enable", "--now", PATH_UNIT, WATCH_UNIT)
+        print("started: waiting up to 3 minutes for the watcher to get the server's journal")
+        await_journal(paths, mine, cut)
+        go_on(paths, mine, cut)
+        if not off.move_latch(paths, mine, Latch("armed", mine.arming)):
+            raise Refused("disarmed meanwhile")
+    except Exception as e:  # noqa: BLE001 - whatever it is, it isn't left half done
+        raise Refused(f"{e}. {undo(paths, mine)}") from None
+    with contextlib.suppress(OSError):  # armed, also if the terminal is gone by now
+        print("armed: watching the server" + (f" and {len(sites)} sites" if sites else "; no sites are listed, so rule D is off"))
+
+
+def undo(paths, mine):
+    """Takes back what `arm` began; says how it stands then."""
+    for s in SIGNALS:  # for the systemctl it starts: a lost terminal ends those as well
+        signal.signal(s, signal.SIG_IGN)
+    with contextlib.suppress(OSError):  # on a full disk it stays `arming`, which arms nothing either
+        off.move_latch(paths, mine, Latch("disarmed", mine.arming))
+    now = read_latch(paths)
+    if now and now.name in LIVE:  # its last step was done, and failed only to say so
+        return f"Yet the latch says {now.name}, and the units run: see `status`"
+    try:
+        units_off(paths)
+    except Refused as e:
+        return str(e)
+    return "Nothing is armed"
+
+
+def units_off(paths):
+    """Once nothing is armed: until then they are what a switch-off needs."""
+    try:
+        systemctl("disable", "--now", PATH_UNIT, WATCH_UNIT)
+        off.clear(paths)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(paths.watch_dropin)
+        systemctl("daemon-reload")
+    except (Refused, OSError) as e:
+        raise Refused(f"Nothing is armed, but not all was cleared away: {e}") from None
+
+
+def unlatch(paths):
+    now, states = read_latch(paths), (None, "armed", *IDLE)
+    try:
+        moved = off.move_latch(paths, states, Latch("disarmed", now.arming if now else "0"))
+    except OSError:  # a full disk, say: no latch arms nothing either
+        moved = off.move_latch(paths, states, None)
+    if not moved:
+        raise Refused("a switch-off is at work: see `status`")
 
 
 def disarm(paths):
-    now = read_latch(paths)
-    if not off.move_latch(paths, (None, "armed", *ENDS), Latch("disarmed", now.arming if now else "0")):
-        raise Refused("a switch-off is at work: see `status`")
-    systemctl("disable", "--now", PATH_UNIT, WATCH_UNIT)
-    off.clear(paths)
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(paths.watch_dropin)
-    systemctl("daemon-reload")
+    unlatch(paths)  # an `arm` at work sees it, and gives up
+    with alone(paths, wait=True):
+        unlatch(paths)  # one that was still at its checks didn't
+        units_off(paths)
     print("disarmed")
 
 
@@ -142,12 +255,14 @@ def ago(t):
 def status(paths):
     latch = read_latch(paths)
     if latch is None:
-        print("latch      can't be read: nothing is armed")
+        print("latch      none that can be read: nothing is armed")
     else:
-        since = f", armed {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(int(latch.arming)))}" if latch.arming != "0" else ""
+        since = f", {'begun' if latch.name == 'arming' else 'armed'} {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(int(latch.arming)))}" if latch.arming != "0" else ""
         why = {**off.OBSTACLES, **off.FAULTS}.get(latch.detail, latch.detail)
         print(f"latch      {latch.name}{since}" + (f", reason: {latch.code}" if latch.code != "-" else "")
               + (f", {why}" if latch.name in ENDS and latch.detail != "-" else ""))
+        if latch.name == "arming":
+            print("not armed  `arm` is at work, or was cut off: then run it again, or `disarm`")
         if latch.name == "armed":
             if latch.code != "-":
                 print("asked      a switch-off is asked for: it begins when no deploy or restart is at work")
@@ -164,8 +279,7 @@ def status(paths):
     # The watcher's own word, from files it can write as it likes: numbers only, never text.
     for name in ("base", "state"):
         try:
-            with open(os.open(f"{paths.watch}/{name}.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding="ascii") as f:
-                d = json.loads(f.read(64 << 20))
+            d = own_word(paths, name)
             if name == "base":
                 print("usual      " + numbers(d) + f", over {float(d['hours']):.1f} h")
             elif latch and d.get("arming") == latch.arming:
@@ -174,8 +288,8 @@ def status(paths):
                 print("sites      " + (f"{len(d['answered'])} answered at the start: rule D watches those"
                                        if d["answered"] else "none answered yet: rule D is off"))
                 if d.get("doubt") is True:
-                    print("DOUBT      a line like a panic's that can't be shown to be the server's: look, then arm again")
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
+                    print("DOUBT      a line like a panic's that can't be shown to be the server's: look, then disarm and arm")
+        except UNREADABLE:
             print(f"{name:11}nothing readable")
 
 
@@ -194,7 +308,7 @@ def main(argv, paths):
             return 0
         say(__doc__.strip())
         return 2
-    except Refused as e:
+    except (Refused, OSError) as e:
         say(f"{argv[0] if argv else 'jkbase-backup-watch'}: {e}")
         return 1
 
