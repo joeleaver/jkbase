@@ -2,6 +2,8 @@
 //! object-store service and control store, with made-up data.
 
 use super::*;
+use crate::offsite::files_round::{RoundReport, files_round};
+use crate::slow_remote::keys::MoverKeys;
 use crate::slow_remote::tests::fake_s3::FakeS3;
 use jkbase_backup::FileRole;
 use jkbase_control::backup_keys::BackupKeys;
@@ -209,6 +211,7 @@ impl Rig {
             control: &self.control,
             sender: &self.sender,
             limits,
+            file_charge: 0,
         };
         files_round(ctx, keys, &self.svc, &mut self.state)
             .await
@@ -223,6 +226,7 @@ impl Rig {
             control: &self.control,
             sender: &self.sender,
             limits: SendLimits::default(),
+            file_charge: 0,
         };
         send_project(
             ctx,
@@ -253,8 +257,8 @@ impl Rig {
             .unwrap()
     }
 
-    /// Every named segment, as the copy view reports it: `(segment, file id)`.
-    pub(crate) async fn parts(&self) -> Vec<(String, String)> {
+    /// Every named segment, as the copy view reports it.
+    pub(crate) async fn view(&self) -> Vec<jkbase_objectstore::ViewPart> {
         let dst = self
             ._dir
             .path()
@@ -266,6 +270,12 @@ impl Rig {
             .unwrap();
         let parts = copy_parts(&dst.join("ix.redb"));
         std::fs::remove_dir_all(&dst).unwrap();
+        parts
+    }
+
+    /// Each one's `(segment, file id)`.
+    pub(crate) async fn parts(&self) -> Vec<(String, String)> {
+        let parts = self.view().await;
         parts
             .into_iter()
             .map(|p| (p.segment, p.sent.file_id))

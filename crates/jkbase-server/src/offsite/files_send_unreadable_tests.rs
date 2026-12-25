@@ -584,6 +584,7 @@ async fn a_delete_cuts_a_read_again() {
         control: &r.control,
         sender: &r.sender,
         limits: SendLimits::default(),
+        file_charge: 0,
     };
     let (inc, mut state) = (r.inc(), FilesState::default());
     let send = async {

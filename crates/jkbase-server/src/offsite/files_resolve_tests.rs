@@ -51,6 +51,7 @@ async fn pass_meddled<F: std::future::Future<Output = ()>>(
         control: &r.control,
         sender: &r.sender,
         limits: SendLimits::default(),
+        file_charge: 0,
     };
     let store = r.store.clone();
     let meddler = async {

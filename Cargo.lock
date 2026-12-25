@@ -3195,6 +3195,7 @@ dependencies = [
  "hmac 0.12.1",
  "http-body-util",
  "jkbase-common",
+ "jkbase-objectstore",
  "jkbase-pace",
  "md-5",
  "redb",

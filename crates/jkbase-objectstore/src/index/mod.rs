@@ -298,8 +298,14 @@ impl Retired {
     }
 }
 
+/// Asked before each commit whether it may go on.
+#[cfg(feature = "test-support")]
+pub(crate) type CommitHook = Box<dyn Fn() -> bool + Send>;
+
 pub(crate) struct Index {
     db: Database,
+    #[cfg(feature = "test-support")]
+    pub(crate) commit_hook: std::sync::Mutex<Option<CommitHook>>,
 }
 
 impl From<redb::Error> for ObjectError {
@@ -377,7 +383,11 @@ impl Index {
             w.open_table(META)?.insert("layout", LAYOUT)?;
         }
         w.commit()?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            #[cfg(feature = "test-support")]
+            commit_hook: Default::default(),
+        })
     }
 
     /// The one way to write to an open index. At normal priority, whoever calls: the tenant's own
@@ -388,6 +398,14 @@ impl Index {
         })?;
         // An Err drops `w`, which aborts the transaction: nothing partial is committed.
         let v = f(&w)?;
+        #[cfg(feature = "test-support")]
+        if let Some(go_on) = &*self.commit_hook.lock().unwrap()
+            && !go_on()
+        {
+            return Err(ObjectError::Io(std::io::Error::other(
+                "injected commit failure",
+            )));
+        }
         w.end(WriteTransaction::commit)?;
         Ok(v)
     }

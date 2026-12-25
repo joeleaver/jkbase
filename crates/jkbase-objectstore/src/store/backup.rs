@@ -145,6 +145,21 @@ impl ObjectStore {
             .await
     }
 
+    /// [`Self::finish_segment_send`] of the last of `job`'s segments to go and [`Self::mark_sent`]
+    /// of `job`, both or neither.
+    pub async fn finish_version_send(
+        &self,
+        job: &BackupJob,
+        seg: &str,
+        sent: &SentSegment,
+        md5: [u8; 16],
+    ) -> Result<MarkOutcome> {
+        let (job, seg, sent) = (job.clone(), seg.to_string(), sent.clone());
+        self.inner
+            .ixw(move |ix| ix.finish_version_send(&job, &seg, &sent, md5, now_secs()))
+            .await
+    }
+
     /// `seg`'s file is known not to be at the provider: drop its journal row. Returns
     /// whether it was pending.
     pub async fn abandon_segment_send(&self, seg: &str) -> Result<bool> {
@@ -215,8 +230,11 @@ impl ObjectStore {
         self.inner.ix(move |ix| ix.drain_unnamed(n)).await
     }
 
-    /// The ledger has recorded the outbox rows of file ids `ids`.
+    /// The ledger has recorded the outbox rows of file ids `ids`. None commits nothing.
     pub async fn forget_unnamed(&self, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         let ids = ids.to_vec();
         self.inner.ixw(move |ix| ix.forget_unnamed(&ids)).await
     }
@@ -360,6 +378,12 @@ pub(super) mod test_support {
     }
 
     impl ObjectStore {
+        /// `hook` is asked before each index commit from now on. False fails that one, as if the
+        /// server had died just before it.
+        pub fn set_commit_hook(&self, hook: impl Fn() -> bool + Send + 'static) {
+            *self.inner.index.commit_hook.lock().unwrap() = Some(Box::new(hook));
+        }
+
         /// From now on [`Self::local_source`] of `segment` fails so (`None`: no longer).
         pub fn set_read_fault(&self, segment: &str, fault: Option<ReadFault>) {
             let mut faults = self.inner.faults.lock().unwrap();
