@@ -1,4 +1,5 @@
-//! The host commands a build-network lease runs (`ip`, `iptables`, `sysctl`, `conntrack`, `ss`)
+//! The host commands a build-network lease runs (`ip`, `iptables`, `sysctl`, `conntrack`, `ss`),
+//! and the release of a runtime VM's slot (`crate::slot_release`),
 //! and the TAP existence check the seal relies on, behind one seam. Production runs the real
 //! tools (stdout discarded: `ss -K` lists what it killed); tests substitute a fake that keeps
 //! the JKBUILD rule set and the link table, so the lease lifecycle — above all, that the
@@ -9,11 +10,16 @@ use std::path::Path;
 use std::pin::Pin;
 
 /// A command's outcome: `true` iff it ran and exited 0 (a spawn failure is `false`).
-pub(super) type CmdFuture<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+pub(crate) type CmdFuture<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 
-pub(super) trait NetHost: Send + Sync {
+/// What a command printed.
+pub(crate) type OutputFuture<'a> = Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>>;
+
+pub(crate) trait NetHost: Send + Sync {
     /// Run `program args` to completion.
     fn run(&self, program: &'static str, args: Vec<String>) -> CmdFuture<'_>;
+    /// What `program args` prints, or `None` if it didn't run or exit 0.
+    fn output(&self, program: &'static str, args: Vec<String>) -> OutputFuture<'_>;
     /// [`NetHost::run`], blocking — for `NetLease`'s `Drop`, which can't await.
     fn run_blocking(&self, program: &'static str, args: Vec<String>) -> bool;
     /// Whether network device `dev` exists. The seal's proof that a TAP is really gone.
@@ -21,7 +27,7 @@ pub(super) trait NetHost: Send + Sync {
 }
 
 /// The real host.
-pub(super) struct SystemNetHost;
+pub(crate) struct SystemNetHost;
 
 impl NetHost for SystemNetHost {
     fn run(&self, program: &'static str, args: Vec<String>) -> CmdFuture<'_> {
@@ -33,6 +39,17 @@ impl NetHost for SystemNetHost {
                 .await
                 .map(|s| s.success())
                 .unwrap_or(false)
+        })
+    }
+
+    fn output(&self, program: &'static str, args: Vec<String>) -> OutputFuture<'_> {
+        Box::pin(async move {
+            let ran = tokio::process::Command::new(program)
+                .args(&args)
+                .output()
+                .await
+                .ok()?;
+            ran.status.success().then_some(ran.stdout)
         })
     }
 
@@ -51,6 +68,6 @@ impl NetHost for SystemNetHost {
 }
 
 /// `&["a", "b"]` → the owned argv [`NetHost::run`] takes.
-pub(super) fn argv(args: &[&str]) -> Vec<String> {
+pub(crate) fn argv(args: &[&str]) -> Vec<String> {
     args.iter().map(|a| a.to_string()).collect()
 }

@@ -64,6 +64,7 @@ sudo apt-get install -y -qq \
     jq \
     iptables \
     ebtables \
+    conntrack \
     busybox-static \
     e2fsprogs \
     flex bison libelf-dev bc libncurses-dev \

@@ -5,6 +5,9 @@ use super::*;
 
 pub(super) const PROJECTS: TableDefinition<&str, &[u8]> = TableDefinition::new("projects");
 pub(super) const VM_ALLOCATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("vm_allocations");
+/// `{host_id}|{ip}` → [`super::RetiredSlot`]: a slot not free yet ([`super::vm_slots`]).
+pub(super) const RETIRED_SLOTS: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("retired_slots");
 pub(super) const TENANTS: TableDefinition<&str, &[u8]> = TableDefinition::new("tenants");
 pub(super) const API_TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("api_tokens");
 pub(super) const SECRETS: TableDefinition<&str, &[u8]> = TableDefinition::new("secrets");
@@ -394,6 +397,7 @@ pub(super) const MAILBOX_PURGED: TableDefinition<&str, &[u8]> =
 pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     PROJECTS,
     VM_ALLOCATIONS,
+    RETIRED_SLOTS,
     TENANTS,
     API_TOKENS,
     SECRETS,
