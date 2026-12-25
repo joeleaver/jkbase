@@ -1,4 +1,5 @@
 use super::super::script::{open, spool, taken};
+use super::super::store::Fault;
 use super::*;
 use crate::inbound::spool::InboundSpool;
 
@@ -162,28 +163,57 @@ async fn a_failed_write_leaves_nothing() {
     spool(&s, "in_01", &to, vec![1], 5).await.unwrap();
 }
 
-/// A commit that failed beyond undoing: no more mail, and the body stays, until it is undone.
+/// redb takes nothing after a failed write. Whether that write is on disk or not, once the store is
+/// opened again a message that got no `250` is gone, any other is as its row says, and so is the
+/// ledger.
 #[tokio::test]
-async fn an_unsure_write_stops_the_mail_until_it_is_undone() {
-    let dir = tempfile::tempdir().unwrap();
-    let budget = SpoolBudget::new(1 << 30);
-    let s = MailboxSpool::open(dir.path(), budget.clone())
-        .await
-        .unwrap();
-    let to = [taken("p", "a")];
-    spool(&s, "in_01", &to, vec![1], 5).await.unwrap();
-    let e = s.get("in_01").await.unwrap().unwrap();
-    lock(&s.unsure).push(Unsure {
-        in_id: "in_01".into(),
-        cost: e.cost,
-        charged: e.charged(),
-    });
-    assert!(!s.takes_mail());
-    assert!(spool(&s, "in_02", &to, vec![1], 5).await.is_err());
-    s.recover().await;
-    assert!(s.takes_mail());
-    assert!(s.read_body("in_01").await.is_err() && s.all().await.unwrap().is_empty());
-    assert_eq!(held(&budget, "p", "a"), (0, 0, 0, 0));
+async fn a_failed_write_is_settled_once_the_store_is_open_again() {
+    for (fault, landed) in [(Fault::NextIsLost, false), (Fault::NextLands, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = SpoolBudget::new(1 << 30);
+        let s = MailboxSpool::open(dir.path(), budget.clone())
+            .await
+            .unwrap();
+        let to = [taken("p", "a")];
+        let a = mailbox_key(&to[0].mailbox);
+        let fail = || *s.store.fault.lock().unwrap() = fault;
+        let stopped = async || {
+            assert!(!s.takes_mail());
+            assert!(spool(&s, "in_0f", &to, vec![1], 5).await.is_err());
+            assert!(s.finish_copy("in_01", &a).await.is_err());
+            *s.store.fault.lock().unwrap() = Fault::DiskFull;
+            s.recover().await;
+            assert!(!s.takes_mail());
+            *s.store.fault.lock().unwrap() = Fault::Latched;
+            s.recover().await;
+            assert!(s.takes_mail());
+        };
+        spool(&s, "in_01", &to, vec![1], 5).await.unwrap();
+
+        fail();
+        assert!(spool(&s, "in_02", &to, vec![2], 5).await.is_err());
+        stopped().await;
+        assert!(s.read_body("in_02").await.is_err());
+        assert_eq!(s.all().await.unwrap().len(), 1);
+        assert_eq!(held(&budget, "p", "a"), (SMALL, SMALL, SMALL, SMALL));
+
+        fail();
+        assert!(s.keep_copy("in_01", &a, 9, Some(true)).await.is_err());
+        stopped().await;
+        let aside = s.get("in_01").await.unwrap().unwrap().copies[0].set_aside;
+        assert_eq!(aside, landed);
+        let project = if landed { 0 } else { SMALL };
+        assert_eq!(held(&budget, "p", "a"), (SMALL, SMALL, SMALL, project));
+
+        fail();
+        assert!(s.finish_copy("in_01", &a).await.is_err());
+        assert!(s.read_body("in_01").await.is_ok(), "until it's sure");
+        stopped().await;
+        assert_eq!(s.read_body("in_01").await.is_err(), landed);
+        s.finish_copy("in_01", &a).await.unwrap();
+        assert_eq!(held(&budget, "p", "a"), (0, 0, 0, 0));
+        assert!(s.all().await.unwrap().is_empty() && s.read_body("in_01").await.is_err());
+    }
 }
 
 #[tokio::test]
@@ -195,7 +225,7 @@ async fn a_restart_removes_only_bodies_without_a_row() {
         key: Bytes::from("in_0b"),
         value: Bytes::from("a newer build's"),
     };
-    s.store.transact(vec![], vec![bad]).await.unwrap();
+    s.store.transact(vec![], bad).await.unwrap();
     spool(&s, "in_0a", &[taken("p", "a")], vec![1], 5)
         .await
         .unwrap();

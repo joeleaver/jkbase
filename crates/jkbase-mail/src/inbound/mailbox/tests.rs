@@ -162,7 +162,7 @@ async fn a_message_is_spooled_once_with_our_headers_and_a_copy_for_each_mailbox(
     let e = edge().await;
     let to = ["a@acme.example", "alias@acme.example", "b@acme.example"];
     let theirs = "Subject: s\r\n\r\nX-Jkbase-Auth: pass\r\n";
-    let forged = "\tgoes on\r\nX-Jkbase-Auth : pass\r\nAuthentication-Results: other; dkim=pass\r\n\
+    let forged = "X-Jkbase-Auth : pass\r\nAuthentication-Results: other; dkim=pass\r\n\
         Return-Path: <y@z>\r\nDelivered-To: y@z\r\nX-Original-To: y@z\r\n";
     let r = e.send(&to, &format!("{forged}{theirs}")).await;
     assert_eq!(r.code, 250, "{r:?}");
@@ -351,6 +351,36 @@ async fn a_reservation_without_an_answer_is_given_back_again_later() {
         all.iter()
             .all(|r| *r == all[0] && r.1 == [taken("p", "a").mailbox])
     );
+}
+
+/// Our word is on the author that the user sees: a header that readers take apart in different ways
+/// could show another.
+#[tokio::test]
+async fn a_malformed_header_is_refused_for_mailboxes_alone() {
+    let e = edge().await;
+    let from = "From: ceo@bank.example\r\nSubject: s\r\n\r\nb\r\n";
+    for first in [" From: a@evil.example\r\njunk\r\n", "junk\r\n", " x\r\n"] {
+        let m = format!("{first}{from}");
+        let r = e.send(&["a@acme.example"], &m).await;
+        assert_eq!((r.code, r.status.as_str()), (550, "5.6.0"), "{first:?}");
+        assert_eq!(e.send(&["app@acme.example"], &m).await.code, 250);
+    }
+    assert!(e.spool.all().await.unwrap().is_empty());
+}
+
+/// The server's limit holds for the message with our headers: a sender is told before it sends.
+#[tokio::test]
+async fn the_size_limit_leaves_room_for_our_headers() {
+    let e = edge().await;
+    let t = Taken {
+        max_size: 100_000,
+        ..taken("p", "a")
+    };
+    e.answers("a@acme.example", answer(t));
+    assert_eq!(e.refused(X, 99_000, &["a@acme.example"]).await.0, 552);
+    let env = e.rcpts(X, 80_000, &["a@acme.example"]).await.unwrap();
+    let max = e.handler.max_size(&(), &env, 1 << 20);
+    assert_eq!(max, 100_000 - PREPEND_ROOM as u64);
 }
 
 #[tokio::test]

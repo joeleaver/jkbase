@@ -20,17 +20,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use anyhow::Context as _;
 use bytes::Bytes;
 use jkbase_common::mail_inbound::MailboxTarget;
-use jkbase_substrate::redb_control::RedbControlStore;
-use jkbase_substrate::{ControlStore, Guard, Write};
+use jkbase_substrate::{Guard, Write};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use super::Taken;
+use super::store::{ENVELOPES, EnvelopeStore};
 use crate::inbound::bodies::{Bodies, valid_in_id};
 use crate::inbound::spool::InboundSpoolError;
 use crate::spool_budget::{Over, SpoolBudget};
 
-const ENVELOPES: &str = "in";
 /// Files take whole blocks.
 const BLOCK: u64 = 4096;
 /// A project's mailboxes may have this many times its ceiling, copies set aside included.
@@ -112,15 +111,18 @@ impl MailboxEnvelope {
     }
 }
 
-/// A message whose write failed, and whose undoing did too: it may be in the store or not.
+/// A message whose last write failed. What is on disk of it, only the store can say, once opened
+/// again; until then it stays charged as it was.
 struct Unsure {
     in_id: String,
+    /// It was never answered `250`: whatever is there goes.
+    new: bool,
     cost: u64,
     charged: BTreeSet<String>,
 }
 
 pub struct MailboxSpool {
-    store: RedbControlStore,
+    store: EnvelopeStore,
     bodies: Bodies,
     budget: Arc<SpoolBudget>,
     /// Envelope changes are read-modify-write under this lock.
@@ -128,7 +130,7 @@ pub struct MailboxSpool {
     /// Accepted since the dispatcher last looked.
     fresh: Mutex<Vec<String>>,
     pub(super) arrived: Notify,
-    /// Not empty: the store takes no writes, so no mail either, until [`MailboxSpool::recover`].
+    /// To be settled by [`MailboxSpool::recover`].
     unsure: Mutex<Vec<Unsure>>,
 }
 
@@ -150,10 +152,10 @@ impl MailboxSpool {
     pub async fn open(dir: impl AsRef<Path>, budget: Arc<SpoolBudget>) -> anyhow::Result<Self> {
         let dir = dir.as_ref();
         let bodies = Bodies::open(dir)?;
-        let store = RedbControlStore::open(dir.join("mailbox.redb"))
+        let store = EnvelopeStore::open(dir.join("mailbox.redb"))
             .context("opening the mailbox spool's envelope store")?;
         // By key: the body of a row this build can't read stays too.
-        let rows = store.scan_prefix(ENVELOPES, b"").await?;
+        let rows = store.rows().await?;
         let live = rows
             .iter()
             .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
@@ -208,51 +210,86 @@ impl MailboxSpool {
             table: ENVELOPES.into(),
             key: Bytes::from(id.clone()),
         };
-        if let Err(e) = self.store.transact(vec![absent], vec![put(&env)]).await {
+        if let Err(e) = self.store.transact(vec![absent], put(&env)).await {
             // A commit that failed may still be on disk: its body goes only once the row surely
             // has.
-            let unsure = Unsure {
+            self.unsure(Unsure {
                 in_id: id,
+                new: true,
                 cost,
                 charged,
-            };
-            if let Err(unsure) = self.undo(unsure).await {
-                tracing::error!(in_id = %unsure.in_id, error = %e,
-                    "inbound: the mailbox spool can't be written; mailboxes take no mail");
-                lock(&self.unsure).push(unsure);
-            }
-            return Err(io(e));
+            });
+            return Err(e);
         }
         lock(&self.fresh).push(id);
         self.arrived.notify_one();
         Ok(())
     }
 
-    async fn undo(&self, u: Unsure) -> Result<(), Unsure> {
-        if self.delete_row(&u.in_id).await.is_err() {
-            return Err(u);
-        }
-        self.remove_body(&u.in_id).await;
-        self.budget.release(u.cost, u.cost, &names(&u.charged));
-        Ok(())
+    fn unsure(&self, u: Unsure) {
+        tracing::error!(in_id = %u.in_id,
+            "inbound: a write to the mailbox spool failed; mailboxes take no mail until it's reopened");
+        lock(&self.unsure).push(u);
+        self.arrived.notify_one();
     }
 
-    /// `false` after a write that failed beyond undoing.
+    /// `false` from a failed write until [`MailboxSpool::recover`].
     pub fn takes_mail(&self) -> bool {
-        lock(&self.unsure).is_empty()
+        !self.store.failed() && lock(&self.unsure).is_empty()
     }
 
-    /// Try to undo what couldn't be; once all is, mail is taken again.
+    /// After a failed write: open the store again and settle what it left unsure. Then mail is
+    /// taken again. To be repeated while [`MailboxSpool::takes_mail`] says no.
     pub(super) async fn recover(&self) {
+        if self.takes_mail() {
+            return;
+        }
+        let _w = self.writes.lock().await;
+        if self.store.failed()
+            && let Err(e) = self.store.reopen().await
+        {
+            tracing::error!(error = %e, "inbound: the mailbox spool can't be opened again yet");
+            return;
+        }
         loop {
             let Some(u) = lock(&self.unsure).pop() else {
+                tracing::info!("inbound: the mailbox spool is written again");
                 return;
             };
-            if let Err(u) = self.undo(u).await {
+            if let Err(e) = self.settle(&u).await {
+                tracing::error!(in_id = %u.in_id, error = %e, "inbound: mailbox spool");
                 lock(&self.unsure).push(u);
                 return;
             }
         }
+    }
+
+    /// Bring the ledger and the body in line with the row on disk.
+    async fn settle(&self, u: &Unsure) -> Result<(), InboundSpoolError> {
+        if u.new {
+            self.store.transact(vec![], delete(&u.in_id)).await?;
+        }
+        let row = self.get(&u.in_id).await?;
+        self.recharge(&u.charged, u.cost, row.as_ref());
+        if row.is_none() {
+            self.remove_body(&u.in_id).await;
+        }
+        Ok(())
+    }
+
+    /// Charge a message for what it is `now`, `None` being gone, instead of `was`.
+    fn recharge(&self, was: &BTreeSet<String>, cost: u64, now: Option<&MailboxEnvelope>) {
+        let is = now.map(MailboxEnvelope::charged).unwrap_or_default();
+        let gone: Vec<&str> = was.difference(&is).map(String::as_str).collect();
+        let back: Vec<&str> = is.difference(was).map(String::as_str).collect();
+        let host = if now.is_none() { cost } else { 0 };
+        self.budget.release(host, cost, &gone);
+        self.budget.restore(0, cost, &back);
+    }
+
+    #[cfg(test)]
+    pub(super) fn store(&self) -> &EnvelopeStore {
+        &self.store
     }
 
     /// The ids accepted since the last call.
@@ -262,7 +299,7 @@ impl MailboxSpool {
 
     /// Every envelope, in id order. An unreadable row is left in place and logged, never dropped.
     pub async fn all(&self) -> Result<Vec<MailboxEnvelope>, InboundSpoolError> {
-        let rows = self.store.scan_prefix(ENVELOPES, b"").await.map_err(io)?;
+        let rows = self.store.rows().await?;
         let mut out = Vec::with_capacity(rows.len());
         for (k, v) in rows {
             match serde_json::from_slice(&v) {
@@ -280,9 +317,8 @@ impl MailboxSpool {
 
     /// The envelope as stored now.
     pub async fn get(&self, in_id: &str) -> Result<Option<MailboxEnvelope>, InboundSpoolError> {
-        let v = self.store.get(ENVELOPES, in_id.as_bytes()).await;
-        v.map_err(io)?
-            .map(|v| serde_json::from_slice(&v))
+        let v = self.store.get(in_id).await?;
+        v.map(|v| serde_json::from_slice(&v))
             .transpose()
             .map_err(|e| io(format!("unreadable envelope: {e}")))
     }
@@ -294,6 +330,9 @@ impl MailboxSpool {
         change: impl FnOnce(&mut MailboxEnvelope),
     ) -> Result<(), InboundSpoolError> {
         let _w = self.writes.lock().await;
+        if !self.takes_mail() {
+            return Err(io("the mailbox spool takes no writes"));
+        }
         let Some(old) = self.get(in_id).await? else {
             return Ok(());
         };
@@ -302,24 +341,23 @@ impl MailboxSpool {
         if new == old {
             return Ok(());
         }
-        let done = new.copies.is_empty();
-        if done {
-            self.delete_row(in_id).await?;
-        } else {
-            let present = Guard::Present {
-                table: ENVELOPES.into(),
-                key: Bytes::from(in_id.to_string()),
-            };
-            let written = self.store.transact(vec![present], vec![put(&new)]).await;
-            written.map_err(io)?;
+        let new = (!new.copies.is_empty()).then_some(new);
+        let present = Guard::Present {
+            table: ENVELOPES.into(),
+            key: Bytes::from(in_id.to_string()),
+        };
+        let write = new.as_ref().map_or_else(|| delete(in_id), put);
+        if let Err(e) = self.store.transact(vec![present], write).await {
+            self.unsure(Unsure {
+                in_id: in_id.to_string(),
+                new: false,
+                cost: old.cost,
+                charged: old.charged(),
+            });
+            return Err(e);
         }
-        let (was, is) = (old.charged(), new.charged());
-        let host = if done { old.cost } else { 0 };
-        let gone: Vec<&str> = was.difference(&is).map(String::as_str).collect();
-        let back: Vec<&str> = is.difference(&was).map(String::as_str).collect();
-        self.budget.release(host, old.cost, &gone);
-        self.budget.restore(0, old.cost, &back);
-        if done {
+        self.recharge(&old.charged(), old.cost, new.as_ref());
+        if new.is_none() {
             self.remove_body(in_id).await;
         }
         Ok(())
@@ -363,14 +401,6 @@ impl MailboxSpool {
         .await
     }
 
-    async fn delete_row(&self, in_id: &str) -> Result<(), InboundSpoolError> {
-        let gone = Write::Delete {
-            table: ENVELOPES.into(),
-            key: Bytes::from(in_id.to_string()),
-        };
-        self.store.transact(vec![], vec![gone]).await.map_err(io)
-    }
-
     /// Of a message whose row is gone: one that can't be removed now is at the next open.
     async fn remove_body(&self, in_id: &str) {
         if let Err(e) = self.bodies.remove(in_id).await {
@@ -381,6 +411,13 @@ impl MailboxSpool {
 
 fn row(env: &MailboxEnvelope) -> Vec<u8> {
     serde_json::to_vec(env).expect("envelope serializes")
+}
+
+fn delete(in_id: &str) -> Write {
+    Write::Delete {
+        table: ENVELOPES.into(),
+        key: Bytes::from(in_id.to_string()),
+    }
 }
 
 fn put(env: &MailboxEnvelope) -> Write {

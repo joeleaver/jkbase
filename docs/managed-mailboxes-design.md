@@ -386,7 +386,9 @@ aliases, and an admin can move them but not remove them. Deleting their holder h
 The edge is the only verifier. For a mailbox it **removes every `Authentication-Results` header**, not
 only those with our name, then adds its own. It also removes and re-adds `X-Jkbase-Auth: pass|fail|none`,
 a single word for a rule in the VM to act on: `fail` from a domain whose policy is `quarantine` goes to
-Junk. (`reject` never got this far; a failure under policy `none` is `none`.) That a system-wide rule in Stalwart can file on it is [A: PR 6].
+Junk. (`reject` never got this far; a failure under policy `none` is `none`.) A header with
+a line that is neither a field nor goes on from one is refused (`550 5.6.0`): readers differ on where such a header ends, so the
+author we checked might not be the one shown. That a system-wide rule in Stalwart can file on it is [A: PR 6].
 
 Stalwart's filter then scores content and learns from what each user moves to or from Junk. Its rules
 that need DNS don't fire.

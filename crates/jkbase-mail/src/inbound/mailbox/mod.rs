@@ -13,6 +13,7 @@
 pub mod dispatch;
 pub mod headers;
 pub mod spool;
+mod store;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -133,7 +134,7 @@ pub(super) fn rcpt(
     };
     let cost = cost_of(size, 1);
     let ceilings = ceilings(&t);
-    if env.size > 0 && ceilings.iter().any(|(_, max)| cost > *max) {
+    if size > t.max_size || env.size > 0 && ceilings.iter().any(|(_, max)| cost > *max) {
         return Err(too_big());
     }
     let over = |(k, max): &(String, u64)| h.budget.project(k).saturating_add(cost) > *max;
@@ -199,6 +200,9 @@ pub(super) async fn data(
     };
     if let Err(why) = check_headers(&message) {
         return Reply::new(552, "5.3.4", why);
+    }
+    if !headers::well_formed(&message) {
+        return Reply::new(550, "5.6.0", "malformed header");
     }
     if !valid_envelope_from(&from) {
         return Reply::new(553, "5.1.7", "bad sender address");

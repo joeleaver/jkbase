@@ -16,31 +16,37 @@ const OURS: [&str; 4] = [
 ];
 const OUR_PREFIX: &str = "x-jkbase-";
 
-/// The name of a field, as the most lenient reader would have it: no case, and nothing that isn't
-/// printable ASCII (a space before the colon, a fold, a control character). `None`: its first line
-/// has no colon, so it is no field, though a reader may take one of its next lines for one.
-fn name(field: &[u8]) -> Option<String> {
-    let line = field.split(|&b| b == b'\n').next()?;
-    let colon = line.iter().position(|&b| b == b':')?;
-    Some(
-        line[..colon]
-            .iter()
-            .filter(|b| b.is_ascii_graphic())
-            .map(|b| b.to_ascii_lowercase() as char)
-            .collect(),
-    )
+/// A field's name as RFC 5322 has it: printable ASCII, then perhaps blanks, then the colon.
+fn name(field: &[u8]) -> Option<&[u8]> {
+    let colon = field.iter().position(|&b| b == b':')?;
+    let name = field[..colon].trim_ascii_end();
+    let blanks = &field[name.len()..colon];
+    let plain = !name.is_empty() && name.iter().all(u8::is_ascii_graphic);
+    (plain && blanks.iter().all(|b| matches!(b, b' ' | b'\t'))).then_some(name)
 }
 
-/// The message as a mailbox gets it: `head` (whole fields of ours) in front, and the sender's own
-/// fields without any that claims to be such a one. Lines before the first field that would go on
-/// from the last of ours are dropped, as is what is no field. The body stays byte for byte.
+/// Every line of the header block is a field or goes on from one. Readers differ on the rest: one
+/// ends the header there, the next skips the line. So the author we authenticate might not be the
+/// one that the user is shown, under our `pass`.
+pub fn well_formed(message: &[u8]) -> bool {
+    split_fields(message)
+        .0
+        .into_iter()
+        .all(|f| name(f).is_some())
+}
+
+/// The message as a mailbox gets it, if it is [`well_formed`]: `head` (whole fields of ours) in
+/// front, and the sender's own fields without any that claims to be such a one. The rest stays byte
+/// for byte.
 pub fn rewrite(message: &[u8], head: &str) -> Vec<u8> {
     let (fields, rest) = split_fields(message);
     let mut out = Vec::with_capacity(message.len() + PREPEND_ROOM);
     out.extend_from_slice(head.as_bytes());
     for f in fields {
-        let theirs = !matches!(f.first(), Some(b' ' | b'\t'))
-            && name(f).is_some_and(|n| !OURS.contains(&n.as_str()) && !n.starts_with(OUR_PREFIX));
+        let theirs = name(f).is_some_and(|n| {
+            let n = n.to_ascii_lowercase();
+            !OURS.iter().any(|o| o.as_bytes() == n) && !n.starts_with(OUR_PREFIX.as_bytes())
+        });
         if theirs {
             out.extend_from_slice(f);
         }
@@ -89,9 +95,6 @@ mod tests {
             "X-Jkbase-Auth\t \t: pass\r\n",
             "X-Jkbase-Auth:\r\n pass\r\n",
             "X-Jkbase-Auth:\r\n\tpa\r\n ss\r\n",
-            "X-Jkbase-Auth\r\n : pass\r\n",
-            "X-Jkbase-\x0bAuth: pass\r\n",
-            "X-Jkbase-Auth\u{a0}: pass\r\n",
             "X-Jkbase-Anything-New: 1\r\n",
             "Authentication-Results: mx.example; dkim=pass\r\n",
             "AUTHENTICATION-RESULTS : (x) other.example;\r\n\tspf=pass\r\n",
@@ -99,8 +102,6 @@ mod tests {
             "Return-Path: <a@b.example>\r\n",
             "return-path:\r\n <a@b.example>\r\n",
             "Delivered-To: a@b.example\r\n",
-            // No field, and what a lenient reader might find after it.
-            "nonsense\r\n X-Jkbase-Auth: pass\r\n",
         ] {
             let m = format!("Subject: s\r\n{forged}To: t\r\n\r\n{forged}");
             assert_eq!(
@@ -119,15 +120,37 @@ mod tests {
         }
     }
 
-    /// Else it would go on from our last field: `X-Jkbase-Auth: fail` and then ` pass`.
     #[test]
-    fn a_first_line_that_continues_nothing_is_removed() {
-        for first in [" pass\r\n", "\t: pass\r\n X-Jkbase-Auth: pass\r\n", " \r\n"] {
-            assert_eq!(
-                kept(&format!("{first}Subject: s\r\n\r\nb\r\n")),
-                "Subject: s\r\n\r\nb\r\n"
-            );
+    fn what_readers_differ_on_is_no_header() {
+        for bad in [
+            "nonsense\r\n",
+            "nonsense\r\n X-Jkbase-Auth: pass\r\n",
+            "X-Jkbase-Auth\r\n : pass\r\n",
+            "X-Jkbase-\x0bAuth: pass\r\n",
+            "X-Jkbase-Auth\u{a0}: pass\r\n",
+            "X-Jkbase-Auth\x0c: pass\r\n",
+            ": pass\r\n",
+            "From a@b.example Fri Dec 25 10:00:00\r\n",
+        ] {
+            for m in [
+                format!("{bad}Subject: s\r\n\r\nb"),
+                format!("Subject: s\r\n{bad}\r\nb"),
+                format!("Subject: s\r\n{bad}To: t\r\n"),
+            ] {
+                assert!(!well_formed(m.as_bytes()), "{m:?}");
+            }
+            assert!(well_formed(format!("A: b\r\n\r\n{bad}").as_bytes()));
         }
+        // Would go on from our last field.
+        for first in [
+            " pass\r\n",
+            "\t: pass\r\n",
+            " From: a@b.example\r\n",
+            " \r\n",
+        ] {
+            assert!(!well_formed(format!("{first}A: b\r\n\r\n").as_bytes()));
+        }
+        assert!(well_formed(b"") && well_formed(b"\r\nbody"));
     }
 
     #[test]
@@ -138,6 +161,7 @@ mod tests {
             "\r\nDelivered-To: in the body\r\n",
             "Subject: s\r\n",
         ] {
+            assert!(well_formed(m.as_bytes()));
             assert_eq!(kept(m), m);
         }
         let binary = b"A: \xff\r\n\r\n\x00\xfe\r\n";

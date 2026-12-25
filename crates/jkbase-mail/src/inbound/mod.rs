@@ -72,7 +72,8 @@ impl InboundRcpt {
     fn max_size(&self) -> u64 {
         match self {
             InboundRcpt::Project(a) => a.max_size,
-            InboundRcpt::Mailbox(t) => t.max_size,
+            // The server's limit is on the message with our headers.
+            InboundRcpt::Mailbox(t) => t.max_size.saturating_sub(auth::PREPEND_ROOM as u64),
             InboundRcpt::Platform { max_size, .. } => *max_size,
         }
     }

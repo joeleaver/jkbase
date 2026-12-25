@@ -8,7 +8,8 @@
 //! [`CONCURRENCY`] and rests after a try that hung, and a mailbox gets one message at a time.
 //!
 //! What is spooled is known in memory: read whole at the start, then told by each accept. A rescan
-//! every [`RESCAN`] only adds what is missing, and nothing should be.
+//! every [`RESCAN`] adds what is missing, and nothing should be, and mends due times that a wrong
+//! clock left.
 //!
 //! Reports don't wait for slots, as a message the server has no record of can't be shown to
 //! anybody as held. A message's copies are queued once it is reported.
@@ -46,6 +47,8 @@ pub const SELDOM: u64 = 4 * 3600;
 /// server's.
 const UNANSWERED_MAX: u64 = 300;
 pub const RESCAN: Duration = Duration::from_secs(600);
+/// After a failed write the spool is opened again after this, and as often as it takes.
+const REOPEN: Duration = Duration::from_secs(30);
 /// A report that got no answer is tried again after this, doubling to five minutes; a refused one,
 /// which no answer explains, to an hour.
 const REPORT_RETRY: Duration = Duration::from_secs(30);
@@ -179,6 +182,10 @@ impl MailboxDispatcher {
             let next = Instant::now() + RESCAN;
             loop {
                 self.take_fresh();
+                if !self.inner.spool.takes_mail() {
+                    tokio::time::sleep(REOPEN).await;
+                    break;
+                }
                 tokio::select! {
                     _ = self.inner.spool.arrived.notified() => {}
                     _ = tokio::time::sleep_until(next) => break,

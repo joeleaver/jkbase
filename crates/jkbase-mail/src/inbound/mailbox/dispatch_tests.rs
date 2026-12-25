@@ -1,4 +1,5 @@
 use super::super::script::{Meets, Script, open, spool, taken};
+use super::super::store::Fault;
 use super::*;
 use jkbase_common::mail_inbound::MailboxTarget;
 
@@ -263,4 +264,90 @@ fn a_due_time_from_a_wrong_clock_is_now() {
     assert_eq!(due(5, 100), 5);
     assert_eq!(due(100 + SELDOM, 100), 100 + SELDOM);
     assert_eq!(due(100 + 365 * DAY, 100), 100);
+}
+
+/// The clock ran a year ahead while a try failed, and was then put right.
+#[tokio::test]
+async fn a_queued_copys_due_time_is_mended_without_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path()).await;
+    let p = Arc::new(Script::default());
+    let t = taken("p", "a");
+    spool(&s, "in_01", std::slice::from_ref(&t), vec![1], 5)
+        .await
+        .unwrap();
+    s.mark_reported("in_01").await.unwrap();
+    let far = now_unix() + 365 * DAY;
+    s.keep_copy("in_01", &mailbox_key(&t.mailbox), far, None)
+        .await
+        .unwrap();
+    let d = dispatcher(&s, &p);
+    let key = CopyKey {
+        in_id: "in_01".into(),
+        project: mailbox_key(&t.mailbox),
+        recipient: String::new(),
+    };
+    lock(&d.inner.sched).add_missing(key, "u".into(), far);
+    assert!(d.fill().0 == 0, "queued for next year");
+    d.settle().await;
+    assert_eq!(p.offered(), ["a"]);
+}
+
+/// A running dispatcher gets the spool going again by itself, and then delivers what was held.
+#[tokio::test(start_paused = true)]
+async fn a_failed_write_stops_the_mail_only_for_a_while() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path()).await;
+    let p = Arc::new(Script::default());
+    let (stop, rx) = watch::channel(false);
+    let run = tokio::spawn(dispatcher(&s, &p).run(rx));
+    let to = [taken("p", "a")];
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    *s.store().fault.lock().unwrap() = Fault::NextIsLost;
+    assert!(spool(&s, "in_01", &to, vec![1], 5).await.is_err());
+    assert!(!s.takes_mail());
+    let t0 = Instant::now();
+    while !s.takes_mail() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(t0.elapsed() < 2 * REOPEN, "still stopped");
+    }
+    // Now the write after the report fails.
+    spool(&s, "in_02", &to, vec![1], 5).await.unwrap();
+    *s.store().fault.lock().unwrap() = Fault::NextIsLost;
+    while !s.all().await.is_ok_and(|a| a.is_empty()) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(t0.elapsed() < Duration::from_secs(600), "never delivered");
+    }
+    assert_eq!(p.offered(), ["a"]);
+    stop.send(true).unwrap();
+    run.await.unwrap();
+}
+
+/// Its next mail waits as long as the try that hung, though slots are free.
+#[tokio::test(start_paused = true)]
+async fn a_tenant_rests_after_a_hang() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path()).await;
+    let p = Arc::new(Script::default());
+    let hang = Duration::from_secs(80);
+    for (i, m) in ["h1", "h2", "h3"].into_iter().enumerate() {
+        p.meets(m, Meets::Hangs(hang));
+        spool(&s, &format!("in_{i}"), &[taken("hung", m)], vec![1], 5)
+            .await
+            .unwrap();
+    }
+    let (stop, rx) = watch::channel(false);
+    let run = tokio::spawn(dispatcher(&s, &p).run(rx));
+    let starts = || -> Vec<Instant> { p.offered.lock().unwrap().iter().map(|o| o.2).collect() };
+    while starts().len() < 3 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let (first, third) = (starts()[0], starts()[2]);
+    assert!(
+        third - first >= hang + rest_for(hang),
+        "{:?}",
+        third - first
+    );
+    stop.send(true).unwrap();
+    run.await.unwrap();
 }

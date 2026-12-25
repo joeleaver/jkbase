@@ -507,4 +507,14 @@ mod tests {
         );
         assert_eq!(unfold("mx;\r\n\tdkim=pass"), "mx; dkim=pass");
     }
+
+    /// A line of blanks goes on from the field before it, here and at mail-auth: it hides no author.
+    #[test]
+    fn a_blank_continuation_hides_no_second_author() {
+        for blank in [" \r\n", "\t\r\n", " \r\n \r\n"] {
+            let m = format!("From: a@evil.example\r\n{blank}From: b@bank.example\r\n\r\nx");
+            let parsed = AuthenticatedMessage::parse(m.as_bytes()).unwrap();
+            assert_eq!(author_domain(&parsed), None, "{blank:?}");
+        }
+    }
 }

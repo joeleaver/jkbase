@@ -77,7 +77,9 @@ impl Bodies {
                 f.write_all(&message)?;
                 f.sync_all()?;
                 std::fs::rename(&tmp, &path)?;
-                fsync_dir(&dir)
+                fsync_dir(&dir).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&path);
+                })
             })();
             if r.is_err() {
                 let _ = std::fs::remove_file(&tmp);
