@@ -7,10 +7,12 @@ mod access;
 mod dav;
 mod delivery;
 mod harness;
+mod junk;
 mod lifecycle;
 mod management;
 mod own_address;
 mod passwords;
+mod probe;
 
 use harness::Mail;
 
@@ -50,6 +52,36 @@ async fn the_hosts_letters_reach_the_real_program() {
     delivery::a_letter_arrives_whole_or_the_host_hears_why(&mail, &user).await;
     let other = mail.make_mailbox("bob", "customer.example").await;
     delivery::the_largest_letter_fits(&mail, &other).await;
+    mail.stop().await;
+}
+
+/// Where a letter goes by the edge's word and the spam filter's, once the filter has its rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn what_the_edge_says_failed_is_junk_and_nothing_is_lost() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.wait_for_rules(lifecycle::RULES).await;
+    mail.serve().await;
+    let user = mail.make_mailbox("alice", "customer.example").await;
+    let other = mail.make_mailbox("bob", "customer.example").await;
+    junk::only_a_fail_goes_to_junk(&user).await;
+    junk::no_score_loses_a_letter(&user).await;
+    junk::a_failed_letter_joins_no_conversation(&user).await;
+    junk::a_colleagues_forged_word_loses_nothing(&user, &other).await;
+    mail.stop().await;
+}
+
+/// The host's own probes (design §5.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn the_probes_account_is_emptied_and_made_anew() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    let user = mail.make_mailbox("alice", "customer.example").await;
+    probe::emptied_and_nobody_elses_is(&mail, &user).await;
+    probe::made_anew_it_takes_letters_again(&mut mail, &user).await;
     mail.stop().await;
 }
 

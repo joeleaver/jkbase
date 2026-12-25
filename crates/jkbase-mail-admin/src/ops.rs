@@ -2,7 +2,7 @@
 //! (§8.2). What comes back is parsed into the types here.
 
 use crate::client::{Client, Dial, Error, broken, taken};
-use jkbase_common::mailbox::APP_PASSWORD_PERMISSIONS;
+use jkbase_common::mailbox::{APP_PASSWORD_PERMISSIONS, INTERNAL_DOMAIN, PROBE_ACCOUNT};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -28,13 +28,22 @@ pub(crate) enum Op<'a> {
     RemoveDomain(&'a str),
     AddAccount(&'a Fields),
     SetAccount(&'a str, &'a Fields),
-    /// Its mail with it: only `Run::destroy` may, by the rule in [`crate::mark`].
+    /// Its mail with it: only `Run::destroy` may, by the rule in [`crate::mark`], and
+    /// [`crate::remake_probe`], for the one account that is nobody's.
     RemoveAccount(&'a str),
     /// The app passwords of an account, by id and description: never the secret.
     Passwords(&'a str),
     /// For an account, with this tag. The answer holds the secret, once.
     AddPassword(&'a str, &'a str),
     RemovePassword(&'a str, &'a str),
+    /// The ids of the domain the host's own accounts are in.
+    InternalDomain,
+    /// The ids of the accounts named as the probe's is, in this domain.
+    ProbeAccounts(&'a str),
+    /// The ids of up to so many letters, whichever folder they are in. **For the probe's account
+    /// only**, as is the next one: customers' mail is never the host's to list or destroy.
+    ProbeLetters(&'a str, usize),
+    RemoveProbeLetters(&'a str, &'a [String]),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,6 +370,21 @@ impl Op<'_> {
             }
             Op::RemovePassword(account, id) => {
                 (PASSWORD, json!({"accountId": account, "destroy": [id]}))
+            }
+            Op::InternalDomain => {
+                let named = json!({"name": INTERNAL_DOMAIN});
+                ("x:Domain/query", json!({"filter": named, "position": 0}))
+            }
+            Op::ProbeAccounts(domain) => {
+                let named = json!({"name": PROBE_ACCOUNT, "domainId": domain});
+                ("x:Account/query", json!({"filter": named, "position": 0}))
+            }
+            Op::ProbeLetters(account, most) => {
+                let some = json!({"accountId": account, "position": 0, "limit": most});
+                ("Email/query", some)
+            }
+            Op::RemoveProbeLetters(account, ids) => {
+                ("Email/set", json!({"accountId": account, "destroy": ids}))
             }
         }
     }

@@ -461,7 +461,7 @@ impl Store {
             mailbox_id: mailbox_id.into(),
         };
         let txn = self.db.begin_write()?;
-        let trying = Self::trying_in(&txn, &target)?;
+        let refusing = Self::refused_copy_in(&txn, &target)?;
         {
             let mut t = txn.open_table(MAILBOXES)?;
             let Some(mut m) = Self::mailbox_by_id_in(&t, mbx_id, mailbox_id)? else {
@@ -475,7 +475,7 @@ impl Store {
             }
             m.applied = revision;
             m.vm_account_id = Some(vm_account_id.into());
-            m.refused &= trying;
+            m.refused &= refusing;
             Self::put_mailbox(&mut t, mbx_id, &m)?;
         }
         txn.commit()?;

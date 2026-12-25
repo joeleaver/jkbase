@@ -61,6 +61,9 @@ pub struct MailboxPlane {
     /// The VM has been down so long that new mail waits at its sender (§5.4).
     #[serde(default)]
     pub shut: bool,
+    /// The host's probes hear nothing of it ([`super::mailbox_probe`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent: Option<Silent>,
     pub max_mailboxes: usize,
     pub created_unix: u64,
 }
@@ -265,6 +268,7 @@ impl Store {
                     settings_version: 0,
                     reserved_mem_mib: 0,
                     shut: false,
+                    silent: None,
                     max_mailboxes: Self::DEFAULT_MAX_MAILBOXES,
                     created_unix: now,
                 }

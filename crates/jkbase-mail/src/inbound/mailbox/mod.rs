@@ -4,16 +4,20 @@
 //! - **RCPT** ([`rcpt`]): never in one transaction with an app's recipients, whose message stays byte
 //!   for byte as it came (`452 4.5.3`, and the sender sends it twice). A sender the mail server would
 //!   never take is refused here, and so is a message that is known not to fit now, for that mailbox
-//!   alone: at DATA it could only be refused for all.
+//!   alone: at DATA it could only be refused for all. If the sender doesn't say the size, a mailbox
+//!   that might not have room for it gets a transaction of its own.
 //! - **DATA** ([`data`]): authenticated as received, then [`headers::rewrite`]; room and a place in the
 //!   daily cap reserved at the server; spooled ([`spool`]); `250`.
-//! - **After** ([`dispatch`]): the copy goes when the server says delivered, deleted or purged, and on
-//!   nothing else.
+//! - **After** ([`dispatch`], [`slots`], [`offer`]): the copy goes when the server says delivered,
+//!   deleted or purged, or has the loss of its message on record, and on nothing else.
 
 pub mod dispatch;
 pub mod headers;
+mod offer;
+pub mod slots;
 pub mod spool;
 mod store;
+pub mod upload;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -28,7 +32,7 @@ use tokio::sync::Semaphore;
 use self::spool::{MailboxCopy, MailboxEnvelope, MailboxSpool, ceilings, cost_of};
 use super::auth::{PREPEND_ROOM, Verdict, check_headers, unfold};
 use super::spool::{InboundSpoolError, new_in_id};
-use super::{InboundHandler, InboundRcpt, received};
+use super::{InboundHandler, InboundRcpt, mixed, received};
 use crate::inbound::policy::InboundPolicy;
 use crate::smtp::{Envelope, Reply, SessionInfo};
 
@@ -141,7 +145,22 @@ pub(super) fn rcpt(
     if t.room == 0 || size > t.room || ceilings.iter().any(over) {
         return Err(full());
     }
+    let mut others = env.recipients.iter().filter_map(|(_, r)| match r {
+        InboundRcpt::Mailbox(o) if o.mailbox != t.mailbox => Some(o),
+        _ => None,
+    });
+    let alone = tight(h, &t);
+    if env.size == 0 && others.any(|o| alone || tight(h, o)) {
+        return Err(mixed());
+    }
     Ok(InboundRcpt::Mailbox(t))
+}
+
+/// Whether a message it takes might not fit now.
+fn tight(h: &InboundHandler, t: &Taken) -> bool {
+    let cost = cost_of(t.max_size, 1);
+    let over = |(k, max): &(String, u64)| h.budget.project(k).saturating_add(cost) > *max;
+    t.room < t.max_size || ceilings(t).iter().any(over)
 }
 
 fn deferred(reason: RcptDefer) -> Reply {
@@ -272,6 +291,7 @@ pub(super) async fn data(
         sha256: sha256_hex(&full_message),
         cost: 0,
         reported: false,
+        body_missing_since: None,
         copies,
     };
     let Err(e) = m.spool.accept(envelope, &limits, full_message).await else {

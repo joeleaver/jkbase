@@ -449,6 +449,7 @@ impl Dispatcher {
             remote_ip: env.remote_ip.clone(),
             body_sha256: env.sha256.clone(),
             mailbox: None,
+            body_lost: false,
         };
         let reason = match self.inner.policy.deliver(&meta, body).await {
             Ok(DeliverResponse::Delivered) => {
@@ -471,6 +472,7 @@ impl Dispatcher {
                 other @ (DeliverResponse::Deleted
                 | DeliverResponse::Purged
                 | DeliverResponse::SetAside
+                | DeliverResponse::Lost
                 | DeliverResponse::Hold { .. }),
             ) => {
                 tracing::error!(in_id = %env.in_id, answer = ?other, "inbound: not an app copy's answer");

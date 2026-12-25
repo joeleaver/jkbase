@@ -16,7 +16,7 @@ type Answer = dyn Fn(&str, &Value) -> String + Send + Sync;
 
 /// Gives this answer, whatever it is, and then holds the line.
 #[derive(Clone)]
-struct Says {
+pub(super) struct Says {
     answer: Arc<Answer>,
     /// The last request.
     heard: Arc<Mutex<(Vec<u8>, String, Value)>>,
@@ -39,7 +39,9 @@ impl Dial for Says {
     }
 }
 
-fn says(answer: impl Fn(&str, &Value) -> String + Send + Sync + 'static) -> Client<Says> {
+pub(super) fn says(
+    answer: impl Fn(&str, &Value) -> String + Send + Sync + 'static,
+) -> Client<Says> {
     Client::new(dial(answer), SECRET)
 }
 
@@ -51,11 +53,11 @@ fn dial(answer: impl Fn(&str, &Value) -> String + Send + Sync + 'static) -> Says
 }
 
 /// An orderly answer to the call, with this result.
-fn result(method: &str, result: Value) -> String {
+pub(super) fn result(method: &str, result: Value) -> String {
     response(&json!({"methodResponses": [[method, result, "0"]]}).to_string())
 }
 
-fn is_broken<T: std::fmt::Debug>(said: Result<T, Error>, why: &str) {
+pub(super) fn is_broken<T: std::fmt::Debug>(said: Result<T, Error>, why: &str) {
     match said {
         Err(Error::Broken(e)) if format!("{e:#}").contains(why) => {}
         other => panic!("not broken by {why:?}: {other:?}"),

@@ -13,6 +13,11 @@ use jkbase_mail_admin::HDR_SENT_TO;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::time::sleep;
 
+#[path = "edge_tests.rs"]
+mod edge;
+#[path = "probe_tests.rs"]
+mod probe;
+
 const ID: &str = "shop.mail";
 const MESSAGE: &[u8] = b"Message-ID: <1@else>\r\n\r\nhi\r\n";
 
@@ -311,10 +316,13 @@ async fn a_mailbox_the_vm_doesnt_have() {
         "354 go\r\n",
         "554 no\r\n",
     ];
-    for says in [LATER, SENDER, LETTER] {
+    for says in [LATER, SENDER] {
         let tried = m.by(says, plain).deliver(&copy, MESSAGE, times()).await;
         is_held(&tried, HeldWhy::Failed, "answered");
     }
+    // Here it has taken the mailbox.
+    let tried = m.by(LETTER, plain).deliver(&copy, MESSAGE, times()).await;
+    assert!(matches!(&tried, Tried::NotThisOne(why) if why.contains("554")));
 
     // Seen before the letter is offered. A closed account may throw away what it is given.
     m.heard.lock().unwrap().clear();
@@ -349,7 +357,11 @@ async fn a_vm_that_hangs_anywhere_holds_up_nobody() {
             assert!(before.elapsed() < Duration::from_millis(100));
         };
         let (tried, ()) = tokio::join!(by.deliver(&copy, MESSAGE, times()), beside);
-        is_held(&tried, HeldWhy::Failed, "");
+        // From the answer to `RCPT` on, it is known to have the mailbox.
+        match step {
+            4.. => assert!(matches!(tried, Tried::NotThisOne(_)), "{tried:?}"),
+            _ => is_held(&tried, HeldWhy::Failed, ""),
+        }
         assert!(begun.elapsed() <= Duration::from_secs(76), "at {step}");
     }
 }

@@ -113,7 +113,7 @@ impl<D: Dial> Run<'_, D> {
         Ok(())
     }
 
-    /// **The one way to destroy mail.** Account `id` goes only if it says now, asked again, that it is
+    /// **The one way to destroy a mailbox's mail.** Account `id` goes only if it says now, asked again, that it is
     /// `mailbox`'s and carries `deletion`, whose time the caller knows to be up. `Ok` when it is gone.
     async fn destroy(&mut self, id: &str, mailbox: &str, deletion: u64) -> Result<(), Error> {
         let Some(is) = self.client.account(id).await? else {

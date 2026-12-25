@@ -1,5 +1,5 @@
-//! A mail server as far as the host's calls go: its rules on addresses and domains, no mail. For
-//! tests, those of the server too.
+//! A mail server as far as the host's calls go: its rules on addresses and domains, and
+//! the letters a test puts in. For tests, those of the server too.
 
 use crate::client::Dial;
 use anyhow::{Result, bail};
@@ -48,12 +48,15 @@ pub struct State {
     pub queued: Vec<Value>,
     /// By account, then by number: what one app password's `/get` tells, and its secret.
     pub passwords: BTreeMap<String, BTreeMap<u32, Value>>,
+    /// The letters of each account, by id; [`State::letter`] puts one in.
+    pub letters: BTreeMap<String, BTreeMap<String, String>>,
     made: u32,
     /// Every change that was asked for, in order.
     pub asked: Vec<(String, Value)>,
-    /// It says no to whatever is about this.
+    /// It says no to whatever is about this: a word in what is made or changed, or a call by name
+    /// (`Email/query`, `Email/set`).
     pub refuses: Option<&'static str>,
-    /// It says it destroyed an account, and didn't.
+    /// It says it destroyed an account or a letter, and didn't.
     pub lies: bool,
 }
 
@@ -90,6 +93,7 @@ impl State {
             accounts: BTreeMap::new(),
             queued: Vec::new(),
             passwords: BTreeMap::new(),
+            letters: BTreeMap::new(),
             made: 0,
             asked: Vec::new(),
             refuses: None,
@@ -169,6 +173,7 @@ impl State {
             if !self.lies {
                 self.accounts.remove(id);
                 self.passwords.remove(id);
+                self.letters.remove(id);
             }
             return found.then_some(()).ok_or(no("notFound"));
         }
@@ -177,6 +182,54 @@ impl State {
             return Err(no("objectIsLinked"));
         }
         self.domains.remove(id).map(drop).ok_or(no("notFound"))
+    }
+
+    /// The account with this address, an alias's too.
+    pub fn account_at(&self, address: &str) -> Option<String> {
+        let at = |(name, domain): (String, String)| {
+            let domain = self.domains[&domain]["name"].as_str().unwrap();
+            format!("{name}@{domain}") == address
+        };
+        let mut all = self.accounts.iter();
+        let found = all.find(|(_, a)| places(a).into_iter().any(at));
+        found.map(|(id, _)| id.clone())
+    }
+
+    /// What LMTP does with a letter for `address`: its id, or `None` if nobody has that.
+    pub fn letter(&mut self, address: &str, text: &str) -> Option<String> {
+        let account = self.account_at(address)?;
+        let id = self.id();
+        let own = self.letters.entry(account).or_default();
+        own.insert(id.clone(), text.into());
+        Some(id)
+    }
+
+    fn email(&mut self, verb: &str, arguments: &Value) -> Value {
+        let account = arguments["accountId"].as_str().unwrap();
+        if !self.accounts.contains_key(account) {
+            return json!({"error": no("accountNotFound")});
+        }
+        if verb == "query" {
+            let most = arguments["limit"].as_u64().unwrap() as usize;
+            let own = self.letters.get(account).into_iter();
+            let ids = own.flat_map(BTreeMap::keys).take(most);
+            return json!({"ids": ids.collect::<Vec<_>>()});
+        }
+        self.asked.push(("Email/set".into(), arguments.clone()));
+        let (mut gone, mut kept) = (Vec::new(), Map::new());
+        let own = self.letters.entry(account.into()).or_default();
+        for id in arguments["destroy"].as_array().unwrap() {
+            let name = id.as_str().unwrap();
+            let there = match self.lies {
+                true => own.contains_key(name),
+                false => own.remove(name).is_some(),
+            };
+            match there {
+                true => gone.push(id.clone()),
+                false => drop(kept.insert(name.into(), no("notFound"))),
+            }
+        }
+        json!({"destroyed": gone, "notDestroyed": kept})
     }
 
     /// Numbered as the real one does: the highest there is plus one, so a number comes again.
@@ -278,6 +331,12 @@ impl State {
 
     fn answer(&mut self, method: &str, arguments: &Value) -> Value {
         let (kind, verb) = method.split_once('/').unwrap();
+        if kind == "Email" {
+            if self.refuses.is_some_and(|word| method.contains(word)) {
+                return json!({"error": no("forbidden")});
+            }
+            return self.email(verb, arguments);
+        }
         if kind == "x:AppPassword" {
             return self.password(verb, arguments);
         }
@@ -291,7 +350,10 @@ impl State {
         };
         if verb == "query" {
             let from = arguments["position"].as_u64().unwrap() as usize;
-            let ids = objects.iter().skip(from).map(|o| o["id"].clone());
+            let filter = arguments["filter"].as_object();
+            let meant = |o: &&Value| filter.is_none_or(|f| f.iter().all(|(k, v)| o[k] == *v));
+            let found = objects.iter().filter(meant).skip(from);
+            let ids = found.map(|o| o["id"].clone());
             // Pages, and not many on one.
             return json!({"ids": ids.take(60).collect::<Vec<_>>()});
         }
@@ -366,8 +428,13 @@ impl Dial for &'static Vm {
             };
             let call = &body["methodCalls"][0];
             let method = call[0].as_str().unwrap();
-            let answer = vm.state.lock().unwrap().answer(method, &call[1]);
+            let mut answer = vm.state.lock().unwrap().answer(method, &call[1]);
             if cut.is_none() {
+                // A call refused as a whole is answered by another name.
+                let (method, answer) = match answer.get_mut("error") {
+                    Some(why) => ("error", why.take()),
+                    None => (method, answer),
+                };
                 let answer = json!({"methodResponses": [[method, answer, "0"]]});
                 let _ = theirs
                     .write_all(response(&answer.to_string()).as_bytes())

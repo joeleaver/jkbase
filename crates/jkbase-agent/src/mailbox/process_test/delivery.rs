@@ -7,7 +7,7 @@ use serde_json::json;
 use std::time::Duration;
 use tokio::net::TcpStream;
 
-struct ToLmtp;
+pub struct ToLmtp;
 
 impl Dial for ToLmtp {
     type Stream = TcpStream;
@@ -16,7 +16,7 @@ impl Dial for ToLmtp {
     }
 }
 
-async fn send(from: &str, to: &str, message: &str) -> Delivery {
+pub async fn send(from: &str, to: &str, message: &str) -> Delivery {
     let letter = Letter::new(from, to, "sales+x@customer.example", message.as_bytes()).unwrap();
     deliver(&ToLmtp, &letter, Duration::from_secs(60)).await
 }

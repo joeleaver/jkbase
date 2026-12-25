@@ -314,6 +314,46 @@ async fn a_full_mailbox_is_refused_alone() {
     assert_eq!(e.send(&["b@acme.example"], &huge).await.code, 552);
 }
 
+/// The sender doesn't say how much it sends, so one mailbox that might not have room for it would
+/// have it refused for all.
+#[tokio::test]
+async fn a_mailbox_short_of_room_is_alone_unless_the_size_is_known() {
+    let e = edge().await;
+    let small = |mailbox| Taken {
+        room: 90_000,
+        ..taken("p", mailbox)
+    };
+    let (a, alias, b, c) = (
+        "a@acme.example",
+        "alias@acme.example",
+        "b@acme.example",
+        "c@acme.example",
+    );
+    e.answers(c, answer(taken("q", "c")));
+    assert!(e.rcpts(X, 0, &[a, b, c]).await.is_ok(), "room in all");
+    e.answers(a, answer(small("a")));
+    e.answers(alias, answer(small("a")));
+    let apart = (452, "4.5.3".to_string());
+    // Short at the server; then `b` in the spool, by its own ceiling.
+    let big = format!("Subject: s\r\n\r\n{}\r\n", "x".repeat(40_000));
+    for short in [a, b] {
+        assert!(e.rcpts(X, 0, &[short]).await.is_ok(), "{short} alone");
+        for to in [[short, c], [c, short]] {
+            assert_eq!(e.refused(X, 0, &to).await, apart, "{to:?}");
+            assert!(e.rcpts(X, 10_000, &to).await.is_ok(), "{to:?} with SIZE");
+        }
+        for _ in 0..if short == a { 4 } else { 0 } {
+            assert_eq!(e.send(&[b], &big).await.code, 250);
+        }
+    }
+    assert!(e.rcpts(X, 0, &[a, alias]).await.is_ok(), "one mailbox");
+    assert_eq!(e.refused(X, 0, &[a, alias, c]).await, apart);
+    // The refused one doesn't count: the transaction goes on without it.
+    let first = e.rcpts(X, 0, &[c]).await.unwrap();
+    assert!(e.handler.rcpt(&(), &info(), &first, a).await.is_err());
+    assert!(e.handler.rcpt(&(), &info(), &first, c).await.is_ok());
+}
+
 #[tokio::test]
 async fn what_the_server_says_at_the_reservation() {
     let e = edge().await;

@@ -5,12 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use http_body_util::BodyExt;
 use jkbase_common::mail_inbound::*;
 use jkbase_common::mail_marketing::UnsubResponse;
 use tokio::time::Instant;
 
 use super::Taken;
 use super::spool::{MailboxCopy, MailboxEnvelope, MailboxSpool, ceilings};
+use super::upload::Spooled;
 use crate::inbound::policy::InboundPolicy;
 use crate::now_unix;
 use crate::policy::PolicyError;
@@ -105,6 +107,12 @@ impl InboundPolicy for Script {
             }
         }
     }
+    async fn deliver_spooled(&self, m: &DeliverMeta, body: Spooled) -> Answer<DeliverResponse> {
+        match body.upload(Vec::new()).collect().await {
+            Ok(b) => self.deliver(m, &b.to_bytes()).await,
+            Err(e) => Err(PolicyError::Retryable(e.to_string())),
+        }
+    }
     async fn failed(&self, _: &InboundFailedReport) -> Answer<()> {
         panic!("a mailbox's copy never fails for good")
     }
@@ -116,7 +124,8 @@ impl InboundPolicy for Script {
     }
 }
 
-/// Mailbox `mailbox` of project `p`, whose spool ceiling is 1 MiB.
+/// Mailbox `mailbox` of project `project`, whose spool ceiling is 1 MiB. It has room for any message
+/// it takes.
 pub fn taken(project: &str, mailbox: &str) -> Taken {
     Taken {
         project_id: project.into(),
@@ -125,7 +134,7 @@ pub fn taken(project: &str, mailbox: &str) -> Taken {
             mbx_id: format!("mbx-{project}"),
             mailbox_id: mailbox.into(),
         },
-        max_size: MAX_INBOUND_MESSAGE_BYTES,
+        max_size: 100_000,
         room: 1 << 30,
         queued_bytes_max: 1 << 20,
         mailbox_queued_bytes_max: 1 << 18,
@@ -150,6 +159,7 @@ pub async fn spool(
         sha256: sha256_hex(&body),
         cost: 0,
         reported: false,
+        body_missing_since: None,
         copies: to
             .iter()
             .map(|t| MailboxCopy {

@@ -356,18 +356,26 @@ impl Mail {
 /// All letters of `user`, each as the program tells it. The spam rules are loaded in the
 /// background, so in which of the two folders one is depends on when it came.
 pub async fn letters(user: &Mailbox) -> Vec<String> {
+    let mut out = letters_in(user, INBOX).await;
+    out.extend(letters_in(user, JUNK).await);
+    out
+}
+
+pub const INBOX: &str = "INBOX";
+pub const JUNK: &str = "\"Junk Mail\"";
+
+/// The letters in one folder.
+pub async fn letters_in(user: &Mailbox, folder: &str) -> Vec<String> {
     let mut c = Line::imap_as(user).await;
+    let said = c.imap(&format!("SELECT {folder}")).await;
+    assert!(said.contains("a1 OK"), "{said}");
     let mut out = Vec::new();
-    for folder in ["INBOX", "\"Junk Mail\""] {
-        let said = c.imap(&format!("SELECT {folder}")).await;
-        assert!(said.contains("a1 OK"), "{said}");
-        for n in 1.. {
-            let said = c.imap(&format!("FETCH {n} BODY[]")).await;
-            if !said.contains("BODY[]") {
-                break;
-            }
-            out.push(said);
+    for n in 1.. {
+        let said = c.imap(&format!("FETCH {n} BODY[]")).await;
+        if !said.contains("BODY[]") {
+            break;
         }
+        out.push(said);
     }
     out
 }
