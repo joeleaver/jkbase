@@ -67,13 +67,19 @@ AGENT_BIN="$HOME/jkbase/target/x86_64-unknown-linux-musl/release/jkbase-agent" \
 
 # Clean stale loop mounts from any previous failed content image builds
 echo "Cleaning stale mounts..."
+# The server attaches tenants' disks meanwhile, so a listed number may be one of theirs by now. Held
+# open, a loop keeps its file until we close it: look again then, and only then unmount and unbind.
 for dev in $(losetup -l -n -O NAME,BACK-FILE 2>/dev/null | grep /var/jkbase/content-images | awk '{print $1}'); do
-    mp=$(findmnt -rn -S "$dev" -o TARGET 2>/dev/null || true)
-    if [ -n "$mp" ]; then
-        sudo umount "$mp" 2>/dev/null || true
-        sudo rmdir "$mp" 2>/dev/null || true
-    fi
-    sudo losetup -d "$dev" 2>/dev/null || true
+    sudo bash -c '
+        exec 9<"$1" || exit 0
+        case "$(losetup -n -O BACK-FILE "$1")" in /var/jkbase/content-images/*) ;; *) exit 0 ;; esac
+        mp=$(findmnt -rn -S "$1" -o TARGET || true)
+        if [ -n "$mp" ]; then
+            umount "$mp" || true
+            rmdir "$mp" || true
+        fi
+        losetup -d "$1"
+    ' _ "$dev" 2>/dev/null || true
 done
 
 # Ensure the live unit drains VMs cleanly on restart. Firecracker processes are
