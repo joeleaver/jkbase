@@ -45,7 +45,7 @@ impl Rig {
 
     fn ports(&self) -> Arc<dyn MailBackend> {
         let wake = self.reconciler.wake.clone();
-        backend(self.store.clone(), Default::default(), wake)
+        backend(self.store.clone(), self.platform.clone(), wake)
     }
 
     fn open(&self) -> bool {
@@ -461,4 +461,33 @@ async fn a_cold_start_lets_nobody_in_until_a_run_is_through() {
     assert!(!r.open());
     r.round(&r.vms()).await;
     assert!(r.open() && ports.wake(ID).await.is_ok());
+}
+
+/// Calendar requests ask whether the address they reached is still the VM's. It is in the
+/// allocation alone: a mail VM has no route.
+#[tokio::test]
+async fn a_mail_vm_runs_at_its_address_only_while_it_runs() {
+    let r = rig().await;
+    let ports = r.ports();
+    let given = r.store.get_vm_allocation(ID).unwrap().unwrap().ip;
+    let is = async |state: Option<VmLifecycle>| {
+        let mut plat = r.platform.lock().await;
+        plat.vm_states.remove(ID);
+        plat.vm_states.extend(state.map(|s| (ID.to_string(), s)));
+        drop(plat);
+        ports.running(ID).await
+    };
+    assert_eq!(is(Some(VmLifecycle::Running)).await, Some(given));
+    for state in [
+        VmLifecycle::Hibernated,
+        VmLifecycle::Waking,
+        VmLifecycle::Hibernating,
+    ] {
+        assert_eq!(is(Some(state)).await, None, "{state:?}");
+    }
+    assert_eq!(is(None).await, None);
+    // One that is gone, whose address the next may get.
+    is(Some(VmLifecycle::Running)).await;
+    r.store.remove_vm_allocation(ID).unwrap();
+    assert_eq!(ports.running(ID).await, None);
 }

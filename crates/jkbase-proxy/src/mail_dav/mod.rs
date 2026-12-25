@@ -86,7 +86,8 @@ pub struct DavLimits {
     pub wrong_shut: Duration,
     /// How often an hour those who haven't signed in may wake a VM.
     pub stranger_wakes_per_hour: u32,
-    /// How long an address counts as one that has.
+    /// How long an address counts as one that has, a password revoked since or not: its wakes are
+    /// then bounded by `wrong_passwords`.
     pub known_for: Duration,
 }
 
@@ -238,6 +239,8 @@ impl MailDav {
         if req.body().size_hint().lower() > limits.body {
             return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "too large"));
         }
+        let head = headers::to_vm(req.headers(), hostname)
+            .map_err(|status| refuse(status, "names another place"))?;
 
         let who = AddressKey::from(client);
         let known = self.standings.known(&route.vm_id, who, Instant::now());
@@ -287,7 +290,7 @@ impl MailDav {
         };
         let held = (place, slot.clone());
         exchange
-            .run(vm, req, answered, held)
+            .run(vm, req, head, answered, held)
             .await
             .map_err(|(status, why)| match status {
                 StatusCode::SERVICE_UNAVAILABLE => unavailable(why),

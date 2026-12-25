@@ -8,6 +8,7 @@ use harness::*;
 use jkbase_proxy::mail_dav::DavLimits;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
 async fn sites_are_routed_as_before_with_and_without_it() {
@@ -93,6 +94,7 @@ async fn only_calendars_and_contacts_reach_the_vm() {
         assert!([400, 405].contains(&status), "{method}: {status}");
     }
     assert!(host.seen.lock().unwrap().is_empty());
+    assert_eq!(host.wakes(), 0, "refused before the wake");
 }
 
 #[tokio::test]
@@ -237,6 +239,77 @@ async fn a_cut_ends_what_is_under_way() {
     // And nobody gets on after it, on an old connection either.
     assert_eq!(host.status(1, "GET /dav/cal/", LOGIN).await, 503);
     assert_eq!(host.dialled(), 2);
+}
+
+/// The revocation came between the first look at the name and the slot, so no cut reached it.
+#[tokio::test]
+async fn the_name_is_asked_again_once_a_cut_reaches_us() {
+    let host = Host::start(Some(quick())).await;
+    host.plane.shut_after.store(1, Ordering::SeqCst);
+    assert_eq!(host.status(1, "GET /dav/cal/", LOGIN).await, 503);
+    assert_eq!(host.plane.finds.load(Ordering::SeqCst), 2);
+    assert_eq!(host.dialled(), 0);
+}
+
+#[tokio::test]
+async fn who_was_let_in_holds_it_from_the_start() {
+    let host = Host::start(Some(DavLimits {
+        silence: Duration::from_secs(60),
+        ..quick()
+    }))
+    .await;
+    assert_eq!(host.status(1, "GET /dav/cal/", LOGIN).await, 207);
+    until(|| host.sessions.conn_count(VM) == 0).await;
+    host.says("");
+    let request = format!("GET /dav/cal/ HTTP/1.1\r\nHost: {NAME}\r\n{LOGIN}\r\n");
+    let _waiting = host.send(1, request.as_bytes()).await;
+    until(|| host.sessions.conn_count(VM) == 1).await;
+}
+
+#[tokio::test]
+async fn an_address_has_so_many_requests_a_minute() {
+    let host = Host::start(Some(DavLimits {
+        per_minute: 3,
+        ..quick()
+    }))
+    .await;
+    for _ in 0..3 {
+        assert_eq!(host.status(1, "GET /dav/cal/", LOGIN).await, 207);
+    }
+    let answer = host.ask(1, "GET /dav/cal/", LOGIN).await;
+    assert!(status(&answer) == 429 && answer.contains("retry-after: 60"));
+    assert_eq!(host.status(2, "GET /dav/cal/", LOGIN).await, 207);
+}
+
+#[tokio::test]
+async fn neither_a_wake_nor_a_trickle_goes_on_for_ever() {
+    let host = Host::start(Some(DavLimits {
+        wake: Duration::from_millis(200),
+        whole: Duration::from_millis(600),
+        ..quick()
+    }))
+    .await;
+    // Never silent for long, and never done either.
+    let promise =
+        format!("PUT /dav/cal/x HTTP/1.1\r\nHost: {NAME}\r\n{LOGIN}Content-Length: 99\r\n\r\n");
+    let stream = host.send(1, promise.as_bytes()).await;
+    let (read, mut write) = stream.into_split();
+    let trickle = async {
+        while write.write_all(b"x").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let mut first = [0; 12];
+    let mut read = read;
+    tokio::select! {
+        _ = trickle => panic!("closed without an answer"),
+        r = read.read_exact(&mut first) => { r.unwrap(); }
+        _ = tokio::time::sleep(Duration::from_secs(4)) => panic!("still going"),
+    }
+    assert_eq!(&first, b"HTTP/1.1 504");
+    host.all_gone().await;
+    host.plane.stuck.store(true, Ordering::SeqCst);
+    assert_eq!(host.status(1, "GET /dav/cal/", LOGIN).await, 503);
 }
 
 #[tokio::test]

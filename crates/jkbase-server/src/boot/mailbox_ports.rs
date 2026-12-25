@@ -7,12 +7,12 @@
 
 use super::Planes;
 use crate::cli::Args;
+use crate::platform::{PlatformState, VmLifecycle};
 use crate::socket_activation;
 use crate::vm_identity::{VmRole, split_vm_id, vm_id};
 use crate::wake::app_wake_callback;
 use async_trait::async_trait;
 use jkbase_common::mailbox::{HTTP_PORT, IMAP_PORT, SUBMISSION_PORT};
-use jkbase_common::routing::vm_key;
 use jkbase_control::store::{MailboxPlane, PlaneState, Store};
 use jkbase_proxy::mail_dav::{DavLimits, MailDavConfig};
 use jkbase_proxy::mail_ports::sessions::MailSessions;
@@ -20,9 +20,10 @@ use jkbase_proxy::mail_ports::{
     MailBackend, MailLimits, MailLookup, MailPort, MailPortsConfig, MailRoute, serve,
 };
 use jkbase_proxy::tls::CertManager;
-use jkbase_proxy::{ActivityTracker, RoutingTable, WakeCallback, WakeError};
+use jkbase_proxy::{ActivityTracker, WakeCallback, WakeError};
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Arc;
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -123,7 +124,7 @@ fn planes_backend(planes: &Planes, store: &Store) -> Arc<dyn MailBackend> {
         planes.domains.clone(),
         planes.shipper.clone(),
     );
-    backend(store.clone(), planes.routing.clone(), wake)
+    backend(store.clone(), planes.platform.clone(), wake)
 }
 
 /// The ports that can be had: from systemd if it started us with sockets, else bound here.
@@ -159,22 +160,22 @@ fn bind(port: u16) -> anyhow::Result<TcpListener> {
     Ok(l)
 }
 
-/// What the ports ask: the store for a name, `routing` and `wake` for its VM.
+/// What the ports ask: the store for a name, `platform` and `wake` for its VM.
 pub(crate) fn backend(
     store: Store,
-    routing: RoutingTable,
+    platform: Arc<Mutex<PlatformState>>,
     wake: WakeCallback,
 ) -> Arc<dyn MailBackend> {
     Arc::new(Backend {
         store,
-        routing,
+        platform,
         wake,
     })
 }
 
 struct Backend {
     store: Store,
-    routing: RoutingTable,
+    platform: Arc<Mutex<PlatformState>>,
     wake: WakeCallback,
 }
 
@@ -214,7 +215,13 @@ impl MailBackend for Backend {
     }
 
     async fn running(&self, vm_id: &str) -> Option<String> {
-        self.routing.read().await.get(&vm_key(vm_id)).cloned()
+        // Not from the routing table: a mail VM is never in it (`vm_identity::proxy_routed`).
+        let plat = self.platform.lock().await;
+        if plat.vm_states.get(vm_id) != Some(&VmLifecycle::Running) {
+            return None;
+        }
+        let alloc = plat.store.get_vm_allocation(vm_id).ok().flatten();
+        alloc.map(|a| a.ip)
     }
 }
 

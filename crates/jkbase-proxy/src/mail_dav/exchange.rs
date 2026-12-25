@@ -8,6 +8,7 @@ use crate::mail_ports::sessions::MailSession;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::client::conn::http1;
+use hyper::header::HeaderMap;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use std::io::{Error, ErrorKind};
@@ -70,19 +71,18 @@ pub(super) struct Exchange {
 }
 
 impl Exchange {
-    /// Ask the VM. `answered` learns the status before the client does; `held` is kept until the
+    /// Ask the VM, with `head` for the request's own headers. `answered` learns the status before the client does; `held` is kept until the
     /// last byte is out.
     pub(super) async fn run<H: Send + 'static>(
         self,
         mut vm: TcpStream,
         req: Request<Incoming>,
+        head: HeaderMap,
         answered: impl AsyncFnOnce(StatusCode),
         held: H,
     ) -> Result<Response<ProxyBody>, (StatusCode, &'static str)> {
         let whole = Instant::now() + self.limits.whole;
         let bad = |why| (StatusCode::BAD_GATEWAY, why);
-        let head = headers::to_vm(req.headers(), &self.host)
-            .map_err(|status| (status, "names another place"))?;
         let pulse = Arc::new(Pulse(Mutex::new(Instant::now())));
         let too_big = Arc::new(AtomicBool::new(false));
         let (parts, body) = req.into_parts();

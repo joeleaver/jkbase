@@ -30,11 +30,21 @@ pub struct Plane {
     /// Its address went to another VM while the client was being connected.
     pub moved: AtomicBool,
     pub wakes: AtomicUsize,
+    /// A wake never ends.
+    pub stuck: AtomicBool,
+    /// Names asked, and after how many of them it is shut; 0: never.
+    pub finds: AtomicUsize,
+    pub shut_after: AtomicUsize,
 }
 
 #[async_trait]
 impl MailBackend for Plane {
     fn find(&self, mbx_id: &str) -> MailLookup {
+        let finds = self.finds.fetch_add(1, Ordering::SeqCst) + 1;
+        let shut_after = self.shut_after.load(Ordering::SeqCst);
+        if shut_after != 0 && finds > shut_after {
+            return MailLookup::TryAgain;
+        }
         match mbx_id {
             "mbx-0a" if self.shut.load(Ordering::SeqCst) => MailLookup::TryAgain,
             "mbx-0a" => MailLookup::Serve(MailRoute {
@@ -46,6 +56,9 @@ impl MailBackend for Plane {
     }
     async fn wake(&self, vm_id: &str) -> Result<String, WakeError> {
         assert_eq!(vm_id, VM);
+        if self.stuck.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if self.asleep.swap(false, Ordering::SeqCst) {
             self.wakes.fetch_add(1, Ordering::SeqCst);
         }
