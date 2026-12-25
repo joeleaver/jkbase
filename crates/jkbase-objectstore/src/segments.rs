@@ -11,6 +11,7 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::Stream;
+use jkbase_pace::priority::Normal;
 use sha2::{Digest, Sha256};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -161,11 +162,20 @@ impl SegmentStore for LocalSegments {
     /// unlink a crash undid would leave a file nothing references (billed, never reclaimed).
     async fn delete(&self, id: &str) -> io::Result<()> {
         let path = self.path(id)?;
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => sync_dir(path.parent().expect("segment paths have a fan directory")).await,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        }
+        let unlink = move || {
+            // Others' commits wait for it, whoever deletes (`jkbase_pace::scratch`).
+            let _normal = Normal::enter();
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    sync_dir_blocking(path.parent().expect("segment paths have a fan directory"))
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        };
+        tokio::task::spawn_blocking(unlink)
+            .await
+            .map_err(io::Error::other)?
     }
 
     async fn contains(&self, id: &str) -> io::Result<bool> {
@@ -254,6 +264,7 @@ pub(crate) fn file_ident(p: &Path) -> io::Result<FileIdent> {
 
 /// fsync a directory so the entries just created in it survive a power loss.
 pub(crate) fn sync_dir_blocking(dir: &Path) -> io::Result<()> {
+    debug_assert!(!jkbase_pace::priority::io_is_idle(), "others wait for it");
     std::fs::File::open(dir)?.sync_all()
 }
 

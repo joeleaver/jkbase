@@ -71,6 +71,7 @@ zeroize = "1"
 toml = { workspace = true }
 
 [dev-dependencies]
+jkbase-pace = { workspace = true, features = ["test-support"] }
 # Unlock these crates' test-only helpers for this crate's tests (never for its binary).
 jkbase-control = { workspace = true, features = ["test-support"] }
 jkbase-objectstore = { workspace = true, features = ["test-support"] }

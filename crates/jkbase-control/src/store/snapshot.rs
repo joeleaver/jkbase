@@ -11,9 +11,9 @@
 //! than a failed one: the failure is logged and retried, the gap is found only at restore.
 
 use super::*;
+use jkbase_pace::scratch::{self, ScratchDb};
 use redb::{MultimapTableHandle, ReadableTableMetadata, TableError, TableHandle};
 use std::collections::HashSet;
-use std::os::unix::fs::OpenOptionsExt;
 
 /// The copy's page cache: redb's default is 1 GiB, and a copy is written once, front to back.
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -30,7 +30,7 @@ impl Partial<'_> {
 impl Drop for Partial<'_> {
     fn drop(&mut self) {
         if let Some(p) = self.0 {
-            let _ = std::fs::remove_file(p);
+            let _ = scratch::remove(p);
         }
     }
 }
@@ -49,7 +49,8 @@ pub(super) fn same_rows(table: &str, copied: u64, source: u64) -> Result<()> {
 impl Store {
     /// Copy the whole store, as of one read transaction, into a new redb file at `dst` (mode
     /// 0600: it holds every secret the store does). Never overwrites: an existing `dst` is an
-    /// error. On any failure the partial file is removed.
+    /// error. On any failure the partial file is removed. Not synced: a scratch file, which a crash
+    /// throws away ([`jkbase_pace::scratch`]).
     pub fn snapshot_to(&self, dst: &Path) -> Result<()> {
         let src = self.db.begin_read()?;
         let known: HashSet<&str> = BYTES_TABLES
@@ -72,17 +73,12 @@ impl Store {
             );
         }
 
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(dst)
-            .with_context(|| format!("creating snapshot {}", dst.display()))?;
+        let file =
+            scratch::create(dst).with_context(|| format!("creating snapshot {}", dst.display()))?;
         let partial = Partial(Some(dst));
         let out = Database::builder()
             .set_cache_size(CACHE_BYTES)
-            .create_file(file)
+            .create_with_backend(ScratchDb::new(file)?)
             .context("initializing snapshot database")?;
         let txn = out.begin_write()?;
         for def in BYTES_TABLES {

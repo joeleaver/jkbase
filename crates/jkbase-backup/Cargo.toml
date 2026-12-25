@@ -28,5 +28,6 @@ tempfile = "3"
 
 
 [dev-dependencies]
+jkbase-pace = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true }
 axum = { workspace = true }

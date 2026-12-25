@@ -36,7 +36,7 @@
 //! - **`read_limit_mb_per_s` holds for the whole job**: whatever it reads of this server's disk to
 //!   back it up, all of it together, in the first round and every later one, at that many million
 //!   bytes a second. Tenants' VMs snapshot to the same disks, and the idle priority alone
-//!   ([`super::priority`]) doesn't keep a steady read out of their way. A read counts whether or
+//!   ([`jkbase_pace::priority`]) doesn't keep a steady read out of their way. A read counts whether or
 //!   not memory served it, so a file sent counts about three times (read, hashed, uploaded). What
 //!   the limit costs is time: see [`super::lanes`]. There is no "none": 0 is refused, and where the
 //!   disks can take more, say how much. Restores aren't limited.
@@ -147,8 +147,8 @@ fn read_limit(cfg: &ConfigFile) -> Result<ReadLimit> {
 /// Where the keeper leaves its reports unless its config says otherwise.
 const KEEPER_REPORT_DIR: &str = "/var/lib/jkbase-keeper/reports";
 
-/// Names of the files the job leaves in `work_dir` (snapshots, and the temp files
-/// `jkbase-backup` seals into): the only ones it may hold at start-up, which removes them.
+/// Names of what the job leaves in `work_dir` (snapshots, and the temp files and directories
+/// `jkbase-backup` seals and checks in): the only ones it may hold at start-up, which removes them.
 pub(crate) const SNAPSHOT_PREFIX: &str = "control-store-";
 /// Index copies staged for sending; the engine builds each in `.<name>.tmp-…` beside it.
 pub(crate) const INDEX_PREFIX: &str = "index-";
@@ -435,7 +435,9 @@ fn prepare_work_dir(dir: &Path) -> Result<()> {
             .iter()
             .any(|p| n.starts_with(p))
         });
-        if !named_ours || !entry.file_type()?.is_file() {
+        let kind = entry.file_type()?;
+        let is_dir = kind.is_dir();
+        if !named_ours || !(kind.is_file() || is_dir && is_check_dir(&entry)?) {
             bail!(
                 "work_dir {} holds {:?}, which the backup job didn't make; give it a directory \
                  of its own",
@@ -443,15 +445,40 @@ fn prepare_work_dir(dir: &Path) -> Result<()> {
                 name
             );
         }
-        ours.push(entry.path());
+        ours.push((entry.path(), is_dir));
     }
     // Snapshots hold every secret in the control store: nobody else may even list them.
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    for path in ours {
-        std::fs::remove_file(&path)
-            .with_context(|| format!("removing stale {}", path.display()))?;
+    for (path, is_dir) in ours {
+        // Neither follows a link.
+        let removed = if is_dir {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        removed.with_context(|| format!("removing stale {}", path.display()))?;
     }
     Ok(())
+}
+
+/// Is `entry`, a directory, one that a download is checked in (`Sender::verify_stream`): a
+/// tempfile's name, ours, nothing in it but regular files? A restart in mid-check leaves it, and
+/// it mustn't fail the next start.
+fn is_check_dir(entry: &std::fs::DirEntry) -> Result<bool> {
+    let name = entry.file_name();
+    let random = name.to_str().and_then(|n| n.strip_prefix(TEMPFILE_PREFIX));
+    // As tempfile names them.
+    let named =
+        random.is_some_and(|r| r.len() == 6 && r.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if !named || entry.metadata()?.uid() != euid() {
+        return Ok(false);
+    }
+    for inner in std::fs::read_dir(entry.path())? {
+        if !inner?.file_type()?.is_file() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

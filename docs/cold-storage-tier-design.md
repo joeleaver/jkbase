@@ -306,12 +306,20 @@ part's own key derives from its id, so the part lists are read only for a projec
 
 <a id="read-limit"></a>**The job reads this server's disk no faster than a set rate:** `read_limit_mb_per_s` in the backup config, 5 MB/s unless it says otherwise (1 to 1000; 0 is refused, and there is no "none").
 Tenants' VMs snapshot to the same disks, and an idle priority alone doesn't keep a steady read out of their way: a hard disk is busy with what it was already given.
+Mq-deadline can leave an idle request waiting for 10 seconds, so what others may have to wait for runs at normal priority, whoever does it (`jkbase_pace::priority`):
+
+- Every commit to the control store or an object index, and opening or closing an index: they hold that store's one writer lock.
+- Reading a live control store or index: a commit that writes a page waits for whoever is reading it. The I/O class only; the CPU priority stays low.
+- Making, writing and removing the job's own scratch files: others' commits can wait for any write or journal entry on the same file system. These files are never synced, as a crash throws them away,
+  and a large one goes to the disk 4 MiB at a time (`jkbase_pace::scratch`).
+
+Reading files nobody writes stays at the lowest: database copies, object files, scratch files. One thing can still wait for that: a customer's read of the very part of an object file the job is reading at that moment.
 
 - **One limit for all of it**, in the first round and every later one: databases, object files, indexes, the control store, part lists, every hash and check, and each time a file is read again to upload
   it or to retry. A read counts whether or not memory answered it. So a file counts about three times (read to seal it, the sealed file hashed, then uploaded): a GB that doesn't compress takes 10 minutes at 5 MB/s.
 - **Writes aren't counted apart.** What the job writes to its work directory it makes from what it reads, at the same pace, and it is counted twice when read back, though that mostly comes from memory.
 - **Two things run at full speed, and are waited for before or after:** the engine's snapshot of an index, and the control store's. Each holds a read transaction, and while one is open the tenant's (or the
-  server's) writes make that store grow. The index is read ahead under the limit, so its snapshot mostly reads memory; one too large to read ahead is read at full speed. Both write their copy at full speed.
+  server's) writes make that store grow. The index is read ahead under the limit, so its snapshot mostly reads memory; one too large to read ahead is read at full speed. Both write their copy without waiting for the limit, but no more than 4 MiB of it at a time.
 - **Three things go on side by side**, each with an equal share of the limit while they read: databases, object files, and the index copies with the control store. So hourly copies don't wait for a
   database of 20 GB, which takes 3.3 hours alone and up to 10 beside the others, nor for the first round of files. An hour's index copies stay within the hour while the changed indexes and the
   control store come to about half a GB.
@@ -342,7 +350,7 @@ tenant, or the project itself if it has none), then among that owner's projects:
 - Just before the snapshot the live index is read once from start to end, so that the snapshot's walk in key order finds it in memory: on a hard disk those random reads are nearly all
   of a copy's time. Only if the index is at most a quarter of `MemAvailable`, as the snapshot's own copy may take as much again and other tenants' files are cached in the same memory; without
   a lock, and under [the read limit](#read-limit), which is waited for here even if the index isn't read. If the turn ends first, a copy with a place to wait in reads on to the end; one without queues for a place, without a
-  snapshot, which would only be dropped. The job's idle disk priority is little protection from the read: it lets others' queued requests go first, but not before those the disk already has, and
+  snapshot, which would only be dropped. This read isn't at idle disk priority (above), and that would be little protection from it: it lets others' queued requests go first, but not before those the disk already has, and
   [made no measurable difference for builds](build-io-priority-design.md).
 - A project's first copy waits until a round of sending files has ended that began after the project was noted, an hour at most: made before, it would name nothing for a day.
 
@@ -577,7 +585,7 @@ This is Step 2 of the scale-out design, plus a notion of tier:
 - The slow tier's own copies are not backups: the mover can delete them, and they aren't locked. An ordinary file that moves to slow leaves
   the backups like a deleted one, over 30 days.
 - Reads go to Virginia, and, once a second copy is configured, to it if that fails. Every byte passes through our server, so its network
-  link and disks are shared with everything else. The mover and cache run at idle disk priority.
+  link and disks are shared with everything else. The mover reads at idle disk priority for the first hour of a move, then at normal, so that a large object gets there on a disk that is never idle.
 - Any other S3 provider is a config change. **Replacing** one is a re-copy from the other: about
   $4/TB to read it out of OVH.
 

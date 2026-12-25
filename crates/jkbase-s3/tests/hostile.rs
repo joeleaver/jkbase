@@ -342,3 +342,34 @@ async fn deletes_need_a_real_version() {
         assert!(c.delete_version(k, "v").await.is_err());
     }
 }
+
+/// A download by one of the server's lowest-priority threads: whatever others' commits could wait
+/// for is done at normal priority, whether it works out or not.
+#[test]
+fn a_lowered_threads_download_is_not_written_in_the_idle_class() {
+    use jkbase_pace::scratch::{Op, noted};
+    let lane = || {
+        jkbase_pace::priority::lower_this_thread().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1) // so that the thread asked is the one that wrote
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let good = || reply("200 OK", &[], b"abcd");
+            let c = client(provider(vec![good(), good()]).await);
+            let dst = dir.path().join("f");
+            c.get_to_file("k", "v", &dst, 4).await.unwrap();
+            c.get_to_file("k", "v", &dst, 4).await.unwrap_err();
+            let mut ops = tokio::task::spawn_blocking(noted).await.unwrap();
+            ops.extend(noted());
+            for op in [Op::Create, Op::Write, Op::Link, Op::Remove] {
+                let n = ops.iter().filter(|(o, _)| *o == op).count();
+                assert!(n >= 2, "{op:?}: {ops:?}");
+            }
+            assert!(ops.iter().all(|(_, idle)| !idle), "{ops:?}");
+        });
+    };
+    std::thread::spawn(lane).join().unwrap();
+}
