@@ -2,9 +2,11 @@ use super::error::{ObjectError, Result};
 use super::tier_types::OpenOptions;
 use crate::index::{Index, Retired, SegRef};
 use crate::segments::{FileIdent, SegmentStore, file_ident};
+use jkbase_pace::priority::{self, Normal};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
+use tokio::runtime::Handle;
 
 /// In-process read pins: segment id → number of live [`ObjectBody`]s reading it. Reclaim
 /// skips a pinned segment (it stays garbage; the next sweep retries). The pin is taken
@@ -108,10 +110,32 @@ impl Shared {
 
     /// [`ix`](Self::ix) for a write transaction: queued behind this project's
     /// `write_permit`.
+    ///
+    /// A caller on a lowered thread ([`jkbase_pace::priority`]) queues on its blocking thread, at
+    /// normal priority: the permit is handed to whoever is next in the queue, and this project's
+    /// own writes would wait until that one's runtime, at the lowest, got to poll it, and again to
+    /// give it back. Its pool is its own, so the wait takes no thread from tenants.
     pub(super) async fn ixw<T: Send + 'static>(
         self: &Arc<Self>,
         f: impl FnOnce(&Index) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        if priority::is_lowered() {
+            let wanted = Arc::new(());
+            let caller = Arc::downgrade(&wanted);
+            let inner = self.clone();
+            let write = tokio::task::spawn_blocking(move || {
+                let _normal = Normal::enter();
+                let _permit = Handle::current().block_on(inner.write_permit.acquire());
+                // As a caller that goes away while it queues below: nothing is written.
+                if caller.strong_count() == 0 {
+                    return Err(std::io::Error::other("given up while queued").into());
+                }
+                f(&inner.index)
+            });
+            let done = write.await;
+            drop(wanted);
+            return done.map_err(|e| ObjectError::Io(std::io::Error::other(e)))?;
+        }
         // Never closed, so this only ever waits.
         let _permit = self.write_permit.acquire().await;
         self.ix(f).await

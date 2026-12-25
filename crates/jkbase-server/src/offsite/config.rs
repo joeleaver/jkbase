@@ -36,7 +36,7 @@
 //! - **`read_limit_mb_per_s` holds for the whole job**: whatever it reads of this server's disk to
 //!   back it up, all of it together, in the first round and every later one, at that many million
 //!   bytes a second. Tenants' VMs snapshot to the same disks, and the idle priority alone
-//!   ([`super::priority`]) doesn't keep a steady read out of their way. A read counts whether or
+//!   ([`jkbase_pace::priority`]) doesn't keep a steady read out of their way. A read counts whether or
 //!   not memory served it, so a file sent counts about three times (read, hashed, uploaded). What
 //!   the limit costs is time: see [`super::lanes`]. There is no "none": 0 is refused, and where the
 //!   disks can take more, say how much. Restores aren't limited.

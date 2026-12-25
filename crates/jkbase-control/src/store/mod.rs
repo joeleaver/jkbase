@@ -137,11 +137,11 @@ pub use slow_set::SlowSetRow;
 pub use usage::*;
 pub use vm_slots::*;
 use tables::*;
-use txn::ReadTxn;
+use txn::{Db, ReadTxn, WriteTxn};
 
 #[derive(Clone)]
 pub struct Store {
-    db: Arc<Database>,
+    db: Arc<Db>,
     /// Test-only: makes the next slow-set writes fail, to prove the deploy's commit point
     /// undoes itself when the store refuses the write ([`Store::fail_slow_set_writes`]).
     #[cfg(any(test, feature = "test-support"))]
@@ -154,6 +154,7 @@ impl Store {
     }
 
     fn start(db: Database) -> Result<Self> {
+        let db = Db::new(db);
         let txn = db.begin_write()?;
         // Every table, so a read never meets a missing one and a snapshot copies them all.
         for def in BYTES_TABLES {

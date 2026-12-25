@@ -305,6 +305,8 @@ part's own key derives from its id, so the part lists are read only for a projec
 
 <a id="read-limit"></a>**The job reads this server's disk no faster than a set rate:** `read_limit_mb_per_s` in the backup config, 5 MB/s unless it says otherwise (1 to 1000; 0 is refused, and there is no "none").
 Tenants' VMs snapshot to the same disks, and an idle priority alone doesn't keep a steady read out of their way: a hard disk is busy with what it was already given.
+What others may wait for is never at that priority: a commit holds its store's one writer lock, and mq-deadline can leave an idle request waiting for 10 seconds. So every commit to the control store or an
+object index, and opening or closing an index, runs at normal priority, whoever makes it (`jkbase_pace::priority`). The job's own scratch copies stay at the lowest.
 
 - **One limit for all of it**, in the first round and every later one: databases, object files, indexes, the control store, part lists, every hash and check, and each time a file is read again to upload
   it or to retry. A read counts whether or not memory answered it. So a file counts about three times (read to seal it, the sealed file hashed, then uploaded): a GB that doesn't compress takes 10 minutes at 5 MB/s.

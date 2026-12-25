@@ -13,7 +13,7 @@
 //! ([`super::control_copy`]).
 //!
 //! **What it costs the others.** The read holds no lock, but it does take disk time from them,
-//! up to the limit: at the job's idle priority ([`super::priority`]) mq-deadline lets their
+//! up to the limit: at the job's idle priority ([`jkbase_pace::priority`]) mq-deadline lets their
 //! requests go first only among those it still has queued, not before what the disk was already
 //! given (docs/build-io-priority-design.md, 3.1). What it leaves in the cache is clean, so the kernel takes it back at need without writing anything;
 //! but it may push out pages other tenants' machines read from this disk. So it is kept to a

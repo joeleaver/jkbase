@@ -1,4 +1,5 @@
-//! `jkbase-pace` — a rate limit on reading, shared by all who hold a clone of it.
+//! `jkbase-pace` — a rate limit on reading, shared by all who hold a clone of it; and the priority
+//! background threads run at ([`priority`]).
 //!
 //! The off-host backup job reads whole databases, indexes and object files from the disk that
 //! tenants' VMs snapshot to. The idle I/O class alone doesn't keep it out of their way: a hard
@@ -13,6 +14,8 @@
 //!   late.
 //! - **What is counted is bytes read, not disk blocks:** a read the page cache answers counts
 //!   too. The disk then does less than the rate, never more.
+
+pub mod priority;
 
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
