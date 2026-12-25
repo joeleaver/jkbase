@@ -3,6 +3,7 @@
 //! not a worker, and must not shift the arrival time attestation reads.
 
 use super::*;
+use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
 const LINGER: Duration = Duration::from_secs(3);
@@ -74,10 +75,24 @@ async fn longest_stall<F: std::future::Future>(f: F) -> (F::Output, Duration) {
     }
 }
 
-/// The edge's move: pass `fd`, close its own copy at once, then read the answer.
-fn pass_and_close(s: &std::os::unix::net::UnixStream, op: u8, fd: TcpStream) {
+/// The edge's move: connect, pass `fd`, close its own copy. The returned stream has the answer.
+///
+/// Call it before the test's first `await`, on a `current_thread` runtime: the server's task can't
+/// have run yet, so the ask waits in the backlog and the server's copy is certain to be the last.
+/// Against a running server, a test thread preempted between the pass and its own close can find
+/// the server done with the socket already; the test's close is then the final one, and waits out
+/// [`LINGER`] itself.
+fn pass_and_close(path: &Path, op: u8, fd: TcpStream) -> UnixStream {
+    let s = UnixStream::connect(path).unwrap();
     send_with_fds(s.as_raw_fd(), op, &[fd.as_raw_fd()]);
     drop(fd);
+    s
+}
+
+fn answer(mut s: UnixStream) -> AttestResponse {
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).unwrap();
+    serde_json::from_slice(&out).unwrap()
 }
 
 /// One runtime thread and one worker, as the worst case: before, the server closed each passed
@@ -87,30 +102,25 @@ fn pass_and_close(s: &std::os::unix::net::UnixStream, op: u8, fd: TcpStream) {
 #[tokio::test(flavor = "current_thread")]
 async fn hostile_pending_closes_do_not_stop_an_honest_attestation() {
     let f = fixture_with(crate::mail::peer::FRESH, 1);
-    let hostile: Vec<_> = (0..4).map(|_| lingering(&f.listener)).collect();
+    let (evil, _peers): (Vec<_>, Vec<_>) = (0..4)
+        .map(|_| {
+            let (sock, peer) = lingering(&f.listener);
+            (pass_and_close(&f.attest, ATTEST_TICKET, sock), peer)
+        })
+        .unzip();
+    // Last in the backlog: the one worker reaches it only once done with all four.
     let (honest, _c) = dial(&f.listener, VM);
-    let (path, honest_fd) = (f.attest.clone(), honest.as_raw_fd());
+    let good = UnixStream::connect(&f.attest).unwrap();
+    send_with_fds(good.as_raw_fd(), ATTEST_TICKET, &[honest.as_raw_fd()]);
+    let start = Instant::now();
     let run = tokio::task::spawn_blocking(move || {
-        let connect = || std::os::unix::net::UnixStream::connect(&path).unwrap();
-        let read = |mut s: std::os::unix::net::UnixStream| {
-            let mut out = Vec::new();
-            s.read_to_end(&mut out).unwrap();
-            serde_json::from_slice::<AttestResponse>(&out).unwrap()
-        };
-        let start = Instant::now();
-        let mut peers = Vec::new();
-        for (sock, peer) in hostile {
-            let evil = connect();
-            pass_and_close(&evil, ATTEST_TICKET, sock);
-            assert!(matches!(read(evil), AttestResponse::Known { .. }));
-            peers.push(peer);
+        for s in evil {
+            assert!(matches!(answer(s), AttestResponse::Known { .. }));
         }
-        let good = connect();
-        send_with_fds(good.as_raw_fd(), ATTEST_TICKET, &[honest_fd]);
-        (read(good), start.elapsed(), peers)
+        (answer(good), start.elapsed())
     });
     let (answers, stall) = longest_stall(run).await;
-    let (good, took, _peers) = answers.unwrap();
+    let (good, took) = answers.unwrap();
     ticket_of(good);
     assert!(
         took < LINGER / 3,
@@ -127,7 +137,7 @@ async fn hostile_pending_closes_do_not_stop_an_honest_attestation() {
 /// is read with `TCP_INFO`, before anything the edge can delay: the new holder is not named.
 /// (Before, the clock was read after our copy's close, so the linger moved the arrival past the
 /// allocation and the new holder got a ticket.)
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn a_lingering_close_cannot_move_old_data_past_a_fresh_allocation() {
     let f = fixture();
     let (sock, mut peer) = lingering_with(&f.listener, |c: &mut TcpStream| {
@@ -135,20 +145,11 @@ async fn a_lingering_close_cannot_move_old_data_past_a_fresh_allocation() {
     });
     f.store.remove_vm_allocation("a").unwrap();
     alloc_at(&f.store, "b", VM, stamp(0));
-    let path = f.attest.clone();
-    let (answer, took) = tokio::task::spawn_blocking(move || {
-        let s = std::os::unix::net::UnixStream::connect(&path).unwrap();
-        let start = Instant::now();
-        pass_and_close(&s, ATTEST_TICKET, sock);
-        let mut out = Vec::new();
-        (&s).read_to_end(&mut out).unwrap();
-        (
-            serde_json::from_slice::<AttestResponse>(&out).unwrap(),
-            start.elapsed(),
-        )
-    })
-    .await
-    .unwrap();
+    let asked = pass_and_close(&f.attest, ATTEST_TICKET, sock);
+    let start = Instant::now();
+    let (answer, took) = tokio::task::spawn_blocking(move || (answer(asked), start.elapsed()))
+        .await
+        .unwrap();
     assert_eq!(answer, AttestResponse::Unknown);
     assert!(took < LINGER / 3, "{took:?}");
     let _ = peer.flush();

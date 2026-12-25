@@ -22,7 +22,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from common import (CODES, ENDS, FLAG, GOING, KEY, SERVER, TIER_FLAG, TIER_KEY, URGENT, Latch,  # noqa: E402
+from common import (CODES, FLAG, KEY, LIVE, SERVER, TIER_FLAG, TIER_KEY, URGENT, Latch,  # noqa: E402
                     Paths, healthy, read_latch, run, say, show)
 
 FRESH = 300  # as UPGRADE_FLAG_FRESHNESS_SECS in the server's shutdown.rs
@@ -61,8 +61,9 @@ def sync_dir(path):
 
 
 def move_latch(paths, allowed, new):
-    """Set the latch if it is in one of the states `allowed` (names, or a whole Latch). The one way
-    it ever changes, so a `disarm` and a switch-off that begins can't both have it."""
+    """Set the latch if it is in one of the states `allowed` (names, or a whole Latch); None takes it
+    away, which needs no room on the disk. The one way it ever changes, so a `disarm` and a switch-off
+    that begins can't both have it."""
     fd = os.open(paths.latch_lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -71,8 +72,11 @@ def move_latch(paths, allowed, new):
             ok = now is not None and str(now) == str(allowed)
         else:
             ok = (now.name if now else None) in allowed
-        if ok:
+        if ok and new:
             write(paths.latch, str(new))
+        elif ok and now:
+            os.unlink(paths.latch)
+            sync_dir(paths.off)
         return ok
     finally:
         os.close(fd)
@@ -408,7 +412,7 @@ def go(paths, latch):
 
 def switch_off(paths):
     latch = read_latch(paths)
-    if latch is None or latch.name in ENDS:
+    if latch is None or latch.name not in LIVE:
         clear(paths)
         say("not armed: nothing done")
         return 0
@@ -433,7 +437,7 @@ def switch_off(paths):
             return 0
         # Again: it may have been disarmed meanwhile, or armed anew.
         now = read_latch(paths)
-        if now is None or now.name in ENDS:
+        if now is None or now.name not in LIVE:
             clear(paths)
             say("not armed any more: nothing done")
             return 0

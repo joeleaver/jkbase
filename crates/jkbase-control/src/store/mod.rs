@@ -14,11 +14,13 @@ use std::sync::Arc;
 
 mod access_keys;
 mod auth_keys;
+mod backup_booking;
 mod backup_catalogue;
 mod backup_ledger;
 mod backup_notices;
 mod backup_out_of_time;
 mod backup_replaced;
+mod backup_take_back;
 mod backup_verdict;
 mod bandwidth_block;
 mod builds;
@@ -146,11 +148,19 @@ use txn::{Db, ReadTxn, WriteTxn};
 #[derive(Clone)]
 pub struct Store {
     db: Arc<Db>,
+    /// See [`Store::claim_retired`].
+    claimed_slot: vm_slots::Claimed,
     /// Test-only: makes the next slow-set writes fail, to prove the deploy's commit point
     /// undoes itself when the store refuses the write ([`Store::fail_slow_set_writes`]).
     #[cfg(any(test, feature = "test-support"))]
     slow_set_write_fault: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only: asked before each commit of the backup ledger ([`Store::set_commit_hook`]).
+    #[cfg(any(test, feature = "test-support"))]
+    commit_hook: Arc<std::sync::Mutex<Option<CommitHook>>>,
 }
+
+#[cfg(any(test, feature = "test-support"))]
+type CommitHook = Box<dyn Fn() -> bool + Send>;
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -201,9 +211,30 @@ impl Store {
 
         Ok(Store {
             db: Arc::new(db),
+            claimed_slot: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             slow_set_write_fault: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            commit_hook: Default::default(),
         })
+    }
+
+    /// Commit a backup-ledger transaction.
+    fn commit(&self, txn: WriteTxn) -> Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(go_on) = &*self.commit_hook.lock().unwrap()
+            && !go_on()
+        {
+            anyhow::bail!("injected commit failure");
+        }
+        txn.commit()
+    }
+
+    /// Test-only: `hook` is asked before each commit of the backup ledger from now on. False fails
+    /// that one, as if the server had died just before it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_commit_hook(&self, hook: impl Fn() -> bool + Send + 'static) {
+        *self.commit_hook.lock().unwrap() = Some(Box::new(hook));
     }
 }
 

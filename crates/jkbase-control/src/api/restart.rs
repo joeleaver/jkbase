@@ -100,7 +100,7 @@ pub(super) async fn restart(
             "a deploy or rollback is already in progress".to_string(),
         ),
         RestartRefused::Store(e) => (StatusCode::INTERNAL_SERVER_ERROR, e),
-        RestartRefused::Failed(e) => (deploy_error_status(&e), e.to_string()),
+        RestartRefused::Failed(e) => return deploy_error_response(&e),
     };
     (code, Json(ErrorResponse { error })).into_response()
 }
