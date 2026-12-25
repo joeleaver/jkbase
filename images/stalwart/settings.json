@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "steps": [
     {
       "why": "Home of the host's own two accounts. Its DKIM and DNS are nobody's job.",
@@ -130,6 +130,14 @@
       }
     },
     {
+      "why": "A mailbox writes as itself, in the header people see too: one From with one address, the envelope's, and Sender the same if it is there. A control character in a name could hide a From. The first reject is for a script that breaks off, which would let the message through.",
+      "only": "x:SieveSystemScript",
+      "key": "name",
+      "objects": [
+        {"name": "own-address", "isActive": true, "contents": "require [\"variables\", \"envelope\", \"reject\", \"relational\", \"regex\", \"comparator-i;ascii-numeric\"];\nreject \"451 4.3.0 The message could not be checked\";\nif string :regex \"$${header.*.raw_name}\" \"[\\\\x00-\\\\x08\\\\x0b\\\\x0c\\\\x0e-\\\\x1f\\\\x7f]|\\\\r([^\\\\n]|$)\"\n{ reject \"550 5.6.0 A header's name has a control character in it\"; stop; }\nif allof(header :count \"eq\" :comparator \"i;ascii-numeric\" \"from\" \"1\",\n         address :count \"eq\" :comparator \"i;ascii-numeric\" \"from\" \"1\",\n         address :is \"from\" \"$${envelope.from}\",\n         anyof(not exists \"sender\",\n               allof(header :count \"eq\" :comparator \"i;ascii-numeric\" \"sender\" \"1\",\n                     address :count \"eq\" :comparator \"i;ascii-numeric\" \"sender\" \"1\",\n                     address :is \"sender\" \"$${envelope.from}\")))\n{ keep; stop; }\nreject \"550 5.7.1 From must be the address you send as\";\n"}
+      ]
+    },
+    {
       "why": "25 MiB as sent; what comes in has passed the edge's own limit. Submissions get the headers a client may have left out.",
       "set": "x:MtaStageData",
       "value": {
@@ -143,7 +151,7 @@
         "addReceivedSpfHeader": {"match": {}, "else": "false"},
         "dkimSignDomain": {"match": {}, "else": "false"},
         "enableSpamFilter": {"match": {}, "else": "is_empty(authenticated_as)"},
-        "script": {"match": {}, "else": "false"}
+        "script": {"match": {"0": {"if": "listener == 'submission'", "then": "'own-address'"}}, "else": "false"}
       }
     },
     {
