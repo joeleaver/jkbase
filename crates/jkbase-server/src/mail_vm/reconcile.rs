@@ -45,6 +45,10 @@ const AGAIN: Duration = Duration::from_secs(300);
 /// After the first run that didn't do everything; twice as long after each more.
 const RETRY_FIRST: Duration = Duration::from_secs(30);
 const RETRY_MOST: Duration = Duration::from_secs(600);
+/// The longest pause while someone lost a way in and the VM isn't known to have it: the client ports
+/// of the whole project stay shut until a run is through, also once a VM that hung is well again.
+/// Each run still holds one task and no slot of another plane's.
+const RETRY_SHUT: Duration = RETRY_FIRST;
 /// No call begins later than this into a run. What was done until then counts.
 const RUN_MOST: Duration = Duration::from_secs(300);
 /// How long the kernel says something again that the VM doesn't acknowledge.
@@ -159,6 +163,8 @@ struct Last {
     /// Runs in a row that didn't do everything.
     failures: u32,
     next: Instant,
+    /// When it ended; until then, when it began.
+    at: Instant,
     /// What the operator was told since all was well: a VM can't have it said again by taking turns.
     told: Vec<String>,
 }
@@ -292,8 +298,9 @@ impl Reconciler {
         for (plane, incarnation) in up {
             // Rows that can't be read are told of by the run.
             let rows = store.list_mailboxes(&plane.project_id).ok().flatten();
-            let rows = revisions(&rows.unwrap_or_default());
-            if !self.begin(&plane, incarnation, rows) {
+            let rows = rows.unwrap_or_default();
+            let shut = rows.iter().any(|m| m.closing.is_some());
+            if !self.begin(&plane, incarnation, revisions(&rows), shut) {
                 continue;
             }
             let busy = Busy(self.clone(), plane);
@@ -307,19 +314,28 @@ impl Reconciler {
         runs
     }
 
-    /// Whether a run is due; then it is entered as one that failed, until it ends otherwise.
-    fn begin(&self, plane: &MailboxPlane, incarnation: u64, revisions: Revisions) -> bool {
+    /// Whether a run is due; then it is entered as one that failed, until it ends otherwise. `shut`:
+    /// the client ports wait for one.
+    fn begin(
+        &self,
+        plane: &MailboxPlane,
+        incarnation: u64,
+        revisions: Revisions,
+        shut: bool,
+    ) -> bool {
         let mut notes = self.notes.lock().unwrap();
         if notes.busy.contains(&plane.mbx_id) {
             return false;
         }
         let asked = notes.asked.remove(&plane.mbx_id);
         let last = notes.last.remove(&plane.mbx_id);
+        let now = Instant::now();
         let due = asked
             || last.as_ref().is_none_or(|l| {
                 (l.state_seq, l.incarnation) != (plane.state_seq, incarnation)
                     || l.revisions != revisions
-                    || Instant::now() >= l.next
+                    || now >= l.next
+                    || (shut && now >= l.at + RETRY_SHUT)
             });
         let last = match (due, last) {
             (false, Some(last)) => last,
@@ -332,7 +348,8 @@ impl Reconciler {
                     incarnation,
                     revisions,
                     failures,
-                    next: Instant::now() + doubled(RETRY_FIRST, RETRY_MOST, failures),
+                    next: now + doubled(RETRY_FIRST, RETRY_MOST, failures),
+                    at: now,
                     told,
                 }
             }
@@ -357,7 +374,8 @@ impl Reconciler {
             }
             false => doubled(RETRY_FIRST, RETRY_MOST, last.failures),
         };
-        last.next = Instant::now() + pause;
+        last.at = Instant::now();
+        last.next = last.at + pause;
         for what in last.news(outcome.says) {
             warn!(project = %plane.project_id, "mail accounts: {what}");
         }

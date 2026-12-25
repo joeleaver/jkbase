@@ -287,6 +287,40 @@ async fn a_revoked_one_is_out_before_the_ports_open_again() {
     );
 }
 
+/// It hangs for long, and is well again: the project's ports aren't shut much longer for that. What
+/// isn't about a way in goes on being tried less and less.
+#[tokio::test(start_paused = true)]
+async fn while_the_ports_are_shut_the_pauses_stay_short() {
+    let r = with_jo().await;
+    let made = r.make().await;
+    r.round(&r.vms()).await;
+    r.revoke(&made.tag);
+    let hung = hangs();
+    let until_next = async |connect: &_| {
+        let ended = Instant::now();
+        while r.round(connect).await == 0 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        // The call takes ten.
+        ended.elapsed().as_secs() - 10
+    };
+    assert_eq!(until_next(&hung).await, 0);
+    for _ in 0..8 {
+        assert_eq!(until_next(&hung).await, 30);
+        assert!(!r.open());
+    }
+    tokio::time::advance(RETRY_SHUT).await;
+    assert_eq!(r.round(&r.vms()).await, 1);
+    assert!(r.open() && !r.lets_in(&made));
+
+    r.add("shop", "al");
+    assert_eq!(until_next(&hung).await, 0);
+    for pause in [30, 60, 120] {
+        assert_eq!(until_next(&hung).await, pause);
+        assert!(r.open());
+    }
+}
+
 /// Nobody told the server, as after a crash between the row and the cut.
 #[tokio::test(start_paused = true)]
 async fn the_cut_comes_before_the_ports_open() {

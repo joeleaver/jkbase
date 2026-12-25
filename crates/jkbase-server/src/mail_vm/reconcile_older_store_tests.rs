@@ -205,6 +205,7 @@ fn the_operator_is_told_once_whatever_turns_a_vm_takes() {
         revisions: Vec::new(),
         failures: 0,
         next: Instant::now(),
+        at: Instant::now(),
         told: Vec::new(),
     };
     let mut news = |says: &[&str]| last.news(says.iter().map(|s| s.to_string()).collect());

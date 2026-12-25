@@ -88,7 +88,8 @@ to 10 minutes, and at once after another change.
 shuts the project's client ports in the same write, and they say "try again later" to everybody until the VM is known to have it.
 The order is always the store, the VM, the sessions cut, the ports open. Usually that is a few seconds. It is as long as the VM
 can't be told, so a project whose mail programs all fail while its plane is `on` has a VM that hangs or doesn't start: see the
-log. A VM that sleeps is woken for it, at first at once, then after 30 s, and twice as long each time, up to 10 minutes. After a
+log. While the ports are shut, a VM that runs is told again 30 s after each run that failed, without longer pauses, so one that hung
+and is well again opens within about a minute. A VM that sleeps is woken for it, at first at once, then after 30 s, and twice as long each time, up to 10 minutes. After a
 start from cold the same holds for everything that was ever taken away, since the VM's disk may have lost the last of it.
 
 **An app password** is made by the VM, listed in the store, and only then shown, once. The host has its tag, name and state, never
