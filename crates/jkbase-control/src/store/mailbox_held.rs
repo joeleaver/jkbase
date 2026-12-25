@@ -279,11 +279,49 @@ impl Store {
         })))
     }
 
-    /// Change an accepted copy that isn't settled. `false`: there is none.
+    /// Whether the VM refuses the mailbox (§5.4): no change of it, so nothing becomes pending. A
+    /// deleted one is refused by design, and isn't marked.
+    fn set_refused_in(
+        txn: &redb::WriteTransaction,
+        t: &MailboxTarget,
+        refused: bool,
+    ) -> Result<()> {
+        let mut rows = txn.open_table(MAILBOXES)?;
+        let Some(mut m) = Self::mailbox_by_id_in(&rows, &t.mbx_id, &t.mailbox_id)? else {
+            return Ok(());
+        };
+        if !m.known() || m.refused == refused || (refused && m.state == MailboxState::Deleted) {
+            return Ok(());
+        }
+        m.refused = refused;
+        Self::put_mailbox(&mut rows, &t.mbx_id, &m)
+    }
+
+    /// Whether a copy for the mailbox is still being tried. One that can't be read may be.
+    pub(super) fn trying_in(txn: &redb::WriteTransaction, t: &MailboxTarget) -> Result<bool> {
+        let (lo, hi) = under(&format!("{}|w", of_mailbox(t)));
+        for e in txn
+            .open_table(MAIL_INBOUND)?
+            .range(lo.as_str()..hi.as_str())?
+        {
+            let rests = decode::<MailboxCopy>(e?.1.value()).is_ok_and(|c| {
+                use MailboxCopyState::*;
+                matches!(c.state, Reserved { .. } | SetAside { .. })
+            });
+            if !rests {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Change an accepted copy that isn't settled. `false`: there is none. `refused`: the VM said
+    /// it doesn't know the mailbox, which is noted with it.
     fn change_copy(
         &self,
         t: &MailboxTarget,
         in_id: &str,
+        refused: bool,
         change: impl FnOnce(MailboxCopyState) -> MailboxCopyState,
     ) -> Result<bool> {
         let key = waiting_key(t, in_id);
@@ -300,17 +338,22 @@ impl Store {
             let mut new = row.clone();
             if row.state != MailboxCopyState::Unknown {
                 new.state = change(row.state.clone());
-                if new == row {
+                if new == row && !refused {
                     return Ok(true);
                 }
             }
             put_copy(&mut rows, &key, &new)?;
+        }
+        if refused {
+            Self::set_refused_in(&txn, t, true)?;
         }
         txn.commit()?;
         Ok(true)
     }
 
     /// A try failed. One set aside meanwhile stays so. `false`: no such copy, or it is settled.
+    /// After [`HeldWhy::Refused`] the mailbox takes no more at `RCPT`, until a copy is delivered or,
+    /// with none left to try, the reconciler has confirmed it ([`Store::mailbox_applied`]).
     pub fn hold_mailbox_copy(
         &self,
         t: &MailboxTarget,
@@ -318,7 +361,7 @@ impl Store {
         why: HeldWhy,
         now: u64,
     ) -> Result<bool> {
-        self.change_copy(t, in_id, |state| match state {
+        self.change_copy(t, in_id, why == HeldWhy::Refused, |state| match state {
             MailboxCopyState::Waiting { held } => {
                 // Never ahead of the clock: one that was wrong would keep it from ever being old.
                 let since = held.map_or(now, |h| h.since.min(now));
@@ -332,7 +375,7 @@ impl Store {
 
     /// Take a copy out of the queue: the edge hears it at its next try. `false` as above.
     pub fn set_mailbox_copy_aside(&self, t: &MailboxTarget, in_id: &str, now: u64) -> Result<bool> {
-        self.change_copy(t, in_id, |state| match state {
+        self.change_copy(t, in_id, false, |state| match state {
             MailboxCopyState::Waiting { held } => MailboxCopyState::SetAside { since: now, held },
             other => other,
         })
@@ -340,7 +383,9 @@ impl Store {
 
     /// Have a copy tried again as if for the first time. `false` as above.
     pub fn retry_mailbox_copy(&self, t: &MailboxTarget, in_id: &str) -> Result<bool> {
-        self.change_copy(t, in_id, |_| MailboxCopyState::Waiting { held: None })
+        self.change_copy(t, in_id, false, |_| MailboxCopyState::Waiting {
+            held: None,
+        })
     }
 
     /// The end of a copy, once: a second one changes nothing and is `AlreadyDone`. `Unknown` if its
@@ -353,6 +398,7 @@ impl Store {
         now: u64,
     ) -> Result<InboundSettle> {
         let (from, to) = (waiting_key(t, in_id), settled_key(t, in_id));
+        let delivered = end == MailboxCopyEnd::Delivered;
         let txn = self.db.begin_write()?;
         {
             let mut rows = txn.open_table(MAIL_INBOUND)?;
@@ -375,6 +421,9 @@ impl Store {
             };
             rows.remove(from.as_str())?;
             put_copy(&mut rows, &to, &copy)?;
+        }
+        if delivered {
+            Self::set_refused_in(&txn, t, false)?;
         }
         txn.commit()?;
         Ok(InboundSettle::Applied)

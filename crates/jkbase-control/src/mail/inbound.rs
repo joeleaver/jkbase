@@ -24,16 +24,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+use super::deliver_body::{self, BODY_READ};
 use super::edge::MAX_EDGE_BODY;
+use super::mailbox_deliver::{self, MailboxHost, Places};
 use super::mailbox_inbound;
 
 /// Deliveries the server runs at once (each may wake a VM and wait on its app).
 pub const DELIVER_CONCURRENCY: usize = 8;
 /// How long a delivery waits for a slot before telling the edge to retry.
 const DELIVER_SLOT_WAIT: Duration = Duration::from_secs(5);
-/// How long a deliver's body may take to arrive: 25 MiB over a local socket takes well under
-/// a second, so this only ever cuts a stalled (or hostile) edge.
-const DELIVER_BODY_READ: Duration = Duration::from_secs(30);
 /// Longest stored failure reason.
 const MAX_REASON: usize = 200;
 
@@ -68,10 +67,14 @@ pub struct InboundEdge {
     pub host: Arc<dyn InboundHost>,
     /// `m.{domain}`: recipients under `unsub.{suffix}` are jkbase's own ([`platform_rcpt`]).
     pub mail_suffix: String,
+    /// The app's; a mailbox's delivery has a place of its own.
     pub deliveries: Semaphore,
     /// Managed mailboxes are on. Off, a mailbox's address is answered as if there were none; what
     /// was accepted before is kept.
     pub mailboxes: bool,
+    /// Without it mail for mailboxes stays with the edge.
+    pub mailbox_host: Option<Arc<dyn MailboxHost>>,
+    pub(super) places: Places,
     /// The clock (tests pin it).
     pub now: fn() -> u64,
 }
@@ -84,6 +87,8 @@ impl InboundEdge {
             mail_suffix: mail_suffix.to_string(),
             deliveries: Semaphore::new(DELIVER_CONCURRENCY),
             mailboxes: false,
+            mailbox_host: None,
+            places: Places::default(),
             now: crate::auth::timestamp,
         }
     }
@@ -289,45 +294,26 @@ enum Prepared {
     Done(DeliverResponse),
 }
 
-fn split_body(body: &Bytes) -> Option<(DeliverMeta, Bytes)> {
-    let nl = body.iter().take(MAX_EDGE_BODY).position(|&b| b == b'\n')?;
-    let meta: DeliverMeta = serde_json::from_slice(&body[..nl]).ok()?;
-    Some((meta, body.slice(nl + 1..)))
-}
-
 async fn deliver(State(st): State<Arc<InboundEdge>>, req: axum::extract::Request) -> Response {
-    // The slot comes before the body: a body is up to 25 MiB, and only the slots' holders may
-    // have one in memory, however many connections the edge opens.
+    let begun = tokio::time::Instant::now();
+    let (meta, message) = match deliver_body::head(req.into_body()).await {
+        Ok(read) => read,
+        Err(answer) => return answer,
+    };
+    if let Some(mailbox) = meta.mailbox.clone() {
+        return mailbox_deliver::deliver(&st, mailbox, meta, message, begun).await;
+    }
+    // The slot comes before the message: that is up to 25 MiB, and only the slots' holders may have
+    // one in memory, however many connections the edge opens.
     let Ok(Ok(_permit)) = tokio::time::timeout(DELIVER_SLOT_WAIT, st.deliveries.acquire()).await
     else {
         return retry("busy");
     };
     // Bounded in time too, so a slow upload can't sit on a slot.
-    let body = match tokio::time::timeout(
-        DELIVER_BODY_READ,
-        axum::body::to_bytes(req.into_body(), MAX_DELIVER_BODY),
-    )
-    .await
-    {
-        Ok(Ok(body)) => body,
-        Ok(Err(_)) => return StatusCode::BAD_REQUEST.into_response(),
-        Err(_) => return retry("body read timed out"),
+    let message = match message.read(&meta.body_sha256, BODY_READ).await {
+        Ok(message) => message,
+        Err(answer) => return answer,
     };
-    let Some((meta, message)) = split_body(&body) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    if message.len() as u64 > MAX_INBOUND_MESSAGE_BYTES {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    let (m, sha) = (message.clone(), meta.body_sha256.clone());
-    match tokio::task::spawn_blocking(move || sha256_hex(&m) == sha).await {
-        Ok(true) => {}
-        Ok(false) => return StatusCode::BAD_REQUEST.into_response(),
-        Err(_) => return retry("hash task failed"),
-    }
-    if let Some(mailbox) = meta.mailbox {
-        return mailbox_inbound::deliver(&st, mailbox, meta.in_id).await;
-    }
     let s = st.clone();
     let m = meta.clone();
     let prepared = match blocking("deliver", move || prepare(&s, &m)).await {

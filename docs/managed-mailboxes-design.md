@@ -405,7 +405,9 @@ that need DNS don't fire.
 
 ### 5.4 VM down, or full
 
-Woken on demand. Anything but a `250` leaves the message in the spool, retried as in Phase 1. **At the edge, mailbox copies have a
+Woken on demand. Anything but a `250` leaves the message in the spool, retried as in Phase 1. A `250` doesn't mean there was room: the mail
+program takes a letter for a full mailbox into its own queue. So the host asks the VM what the mailbox holds before each letter, and
+offers only what fits. **At the edge, mailbox copies have a
 spool directory and a dispatcher of their own** (`inbound/mailbox/`): a VM that hangs takes no delivery slot from app mail, and an
 older edge binary, which can't read them, doesn't touch them. The host's ceiling counts both spools. The question is then **whose
 trouble it is**, and a customer's message can't answer that: one bad message or one full mailbox would speak for everybody.
@@ -431,8 +433,8 @@ from probes that got no answer or a `4xx`, a refused one ends it, and a project 
 mailbox's main address, which never changes; the address the sender used goes along in a header. So:
 
 - *Alias removed or moved:* no effect. The mail goes where it was accepted for, and the VM is never asked about the alias.
-- *Mailbox deleted:* still delivered into it. The account stays in the VM until the purge, so `undelete` brings this mail back
-  too. The purge takes it with the rest, and with it whatever is still held or set aside.
+- *Mailbox deleted:* held, not offered to the VM, whose closed account takes no mail. `undelete` has it delivered. The purge takes
+  whatever is still held or set aside with the rest.
 - *Domain removed, lost or taken over:* the same, and the account keeps its address until the purge. Phase 1 drops such mail, on the edge's report
   (`409`) and at delivery; mailbox copies must not take that path.
 - *Project deleted:* its spooled mail goes with it.

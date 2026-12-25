@@ -7,6 +7,8 @@ use jkbase_mail_admin::fake::{Cut, Vm};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, DuplexStream};
 
+#[path = "deliver_tests.rs"]
+mod deliver;
 #[path = "reconcile_older_store_tests.rs"]
 mod older_store;
 #[path = "passwords_tests.rs"]
@@ -29,7 +31,7 @@ where
     R: Future<Output = Result<DuplexStream>> + Send,
 {
     type Stream = DuplexStream;
-    fn connect(&self, ip: IpAddr) -> impl Future<Output = Result<DuplexStream>> + Send {
+    fn connect(&self, ip: IpAddr, _: u16) -> impl Future<Output = Result<DuplexStream>> + Send {
         (self.0)(ip)
     }
 }
@@ -556,6 +558,7 @@ async fn a_run_that_took_too_long_opens_nothing_more() {
             .current("shop.mail")
             .unwrap(),
         until: Instant::now(),
+        port: HTTP_PORT,
         connect: &At(|ip| async move { panic!("asked {ip}") }),
     };
     let ended = door.dial().await.unwrap_err();
@@ -571,8 +574,10 @@ async fn a_connection_forgets_soon_what_isnt_heard() {
     let stream = TcpStream::connect(server.local_addr().unwrap())
         .await
         .unwrap();
-    forgetful(&stream).unwrap();
-    let socket = socket2::SockRef::from(&stream);
-    assert_eq!(socket.linger().unwrap(), Some(Duration::ZERO));
-    assert_eq!(socket.tcp_user_timeout().unwrap(), Some(UNHEARD_MOST));
+    for unheard in [UNHEARD_MOST, LETTER_UNHEARD_MOST] {
+        forgetful(&stream, unheard).unwrap();
+        let socket = socket2::SockRef::from(&stream);
+        assert_eq!(socket.linger().unwrap(), Some(Duration::ZERO));
+        assert_eq!(socket.tcp_user_timeout().unwrap(), Some(unheard));
+    }
 }

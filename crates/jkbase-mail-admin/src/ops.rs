@@ -398,7 +398,11 @@ impl<D: Dial> Client<D> {
         }
     }
 
-    async fn get<T: DeserializeOwned>(&self, kind: Kind, ids: &[String]) -> Result<Vec<T>, Error> {
+    pub(crate) async fn get<T: DeserializeOwned>(
+        &self,
+        kind: Kind,
+        ids: &[String],
+    ) -> Result<Vec<T>, Error> {
         let (mut out, mut listed) = (Vec::new(), 0);
         for ids in ids.chunks(BATCH) {
             let (mut answer, size) = self.sized(Op::Get(kind, ids)).await?;

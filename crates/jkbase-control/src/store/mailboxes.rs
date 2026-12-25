@@ -443,7 +443,8 @@ impl Store {
     }
 
     /// The VM has `revision` of this mailbox, as `vm_account_id`. `false` if there is no such
-    /// mailbox or revision; an older one than was already applied changes nothing.
+    /// mailbox or revision; an older one than was already applied changes nothing. One the VM had
+    /// refused takes mail again, unless a copy is still being tried: that then tells.
     pub fn mailbox_applied(
         &self,
         mbx_id: &str,
@@ -455,7 +456,12 @@ impl Store {
         let sound = (1..=64).contains(&vm_account_id.len())
             && vm_account_id.bytes().all(|b| b.is_ascii_graphic());
         anyhow::ensure!(sound, "not an account id");
+        let target = jkbase_common::mail_inbound::MailboxTarget {
+            mbx_id: mbx_id.into(),
+            mailbox_id: mailbox_id.into(),
+        };
         let txn = self.db.begin_write()?;
+        let trying = Self::trying_in(&txn, &target)?;
         {
             let mut t = txn.open_table(MAILBOXES)?;
             let Some(mut m) = Self::mailbox_by_id_in(&t, mbx_id, mailbox_id)? else {
@@ -469,6 +475,7 @@ impl Store {
             }
             m.applied = revision;
             m.vm_account_id = Some(vm_account_id.into());
+            m.refused &= trying;
             Self::put_mailbox(&mut t, mbx_id, &m)?;
         }
         txn.commit()?;

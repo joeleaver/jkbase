@@ -19,7 +19,7 @@ use crate::platform::{PlatformState, VmLifecycle, unix_now};
 use crate::vm_identity::{VmRole, vm_id};
 use crate::wake::app_wake_callback;
 use anyhow::{Context, Result, ensure};
-use jkbase_common::mailbox::HTTP_PORT;
+use jkbase_common::mailbox::{HTTP_PORT, LMTP_PORT};
 use jkbase_control::store::{
     Mailbox, MailboxPlane, MailboxPurge, MailboxState, MailboxUse, PlaneState, Store,
 };
@@ -53,35 +53,42 @@ const RETRY_SHUT: Duration = RETRY_FIRST;
 const RUN_MOST: Duration = Duration::from_secs(300);
 /// How long the kernel says something again that the VM doesn't acknowledge.
 const UNHEARD_MOST: Duration = Duration::from_secs(2);
+/// The same for a letter, which may have to wait for the VM's disk. Its line is cut when the VM goes
+/// ([`super::deliver`]).
+const LETTER_UNHEARD_MOST: Duration = Duration::from_secs(20);
 
-/// Opens a connection to the management port at an address, whoever has it.
+/// Opens a connection to a port at an address, whoever has it.
 pub(crate) trait Connect: Clone + Send + Sync + 'static {
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
-    fn connect(&self, ip: IpAddr) -> impl Future<Output = Result<Self::Stream>> + Send;
+    fn connect(&self, ip: IpAddr, port: u16) -> impl Future<Output = Result<Self::Stream>> + Send;
 }
 
 #[derive(Clone)]
-pub(super) struct Tcp;
+pub(crate) struct Tcp;
 
 impl Connect for Tcp {
     type Stream = TcpStream;
-    async fn connect(&self, ip: IpAddr) -> Result<TcpStream> {
-        let stream = TcpStream::connect((ip, HTTP_PORT)).await?;
-        forgetful(&stream)?;
+    async fn connect(&self, ip: IpAddr, port: u16) -> Result<TcpStream> {
+        let stream = TcpStream::connect((ip, port)).await?;
+        let unheard = match port {
+            LMTP_PORT => LETTER_UNHEARD_MOST,
+            _ => UNHEARD_MOST,
+        };
+        forgetful(&stream, unheard)?;
         stream.set_nodelay(true)?;
         Ok(stream)
     }
 }
 
-/// The secret may still wait in the kernel for a VM that is gone while another gets its address:
+/// The secret, or a letter, may still wait in the kernel for a VM that is gone while another gets its address:
 /// what isn't acknowledged is soon forgotten, and at the end of the call at once.
-fn forgetful(stream: &TcpStream) -> std::io::Result<()> {
+fn forgetful(stream: &TcpStream, unheard: Duration) -> std::io::Result<()> {
     let socket = socket2::SockRef::from(stream);
     socket.set_linger(Some(Duration::ZERO))?;
-    socket.set_tcp_user_timeout(Some(UNHEARD_MOST))
+    socket.set_tcp_user_timeout(Some(unheard))
 }
 
-/// The way into one plane's VM, for one run. Before a connection is handed on, and the secret sent
+/// The way into one plane's VM. Before a connection is handed on, and the secret or a letter sent
 /// over it, the VM that had the address when it was opened must still be there, and be this plane's:
 /// its marker is of one start and never used again.
 pub(super) struct Door<'a, C> {
@@ -89,7 +96,9 @@ pub(super) struct Door<'a, C> {
     pub(super) store: &'a Store,
     pub(super) plane: &'a MailboxPlane,
     pub(super) incarnation: u64,
+    /// No connection is begun later than this.
     pub(super) until: Instant,
+    pub(super) port: u16,
     pub(super) connect: &'a C,
 }
 
@@ -112,9 +121,9 @@ impl<C: Connect> Door<'_, C> {
 impl<C: Connect> Dial for Door<'_, C> {
     type Stream = C::Stream;
     async fn dial(&self) -> Result<C::Stream> {
-        ensure!(Instant::now() < self.until, "the run takes too long");
+        ensure!(Instant::now() < self.until, "it takes too long");
         let ip = self.address().await?;
-        let stream = self.connect.connect(ip).await?;
+        let stream = self.connect.connect(ip, self.port).await?;
         ensure!(self.address().await? == ip, "its address changed");
         Ok(stream)
     }
@@ -209,7 +218,7 @@ pub(crate) struct Reconciler {
     pub(super) wake: WakeCallback,
     pub(super) turns: Turns,
     pub(super) notes: SyncMutex<Notes>,
-    clock: Box<dyn Fn() -> u64 + Send + Sync>,
+    pub(super) clock: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
 /// How a run ended.
@@ -410,6 +419,7 @@ impl Reconciler {
             plane,
             incarnation,
             until: Instant::now() + RUN_MOST,
+            port: HTTP_PORT,
             connect,
         };
         let client = Client::new(door, secret.expose());
@@ -467,7 +477,7 @@ fn enter(
         let Some(m) = rows.iter().find(|m| m.id == *id) else {
             continue;
         };
-        if !m.pending() && m.vm_account_id.as_ref() == Some(account) {
+        if !m.pending() && !m.refused && m.vm_account_id.as_ref() == Some(account) {
             continue;
         }
         if let Err(e) = store.mailbox_applied(mbx_id, id, m.revision, account) {
