@@ -2,10 +2,14 @@
 //! `mail_personal.rs`'s; here the sender is a VM's address, attested as somebody's.
 
 use super::mail_gateway::alloc;
-use super::mail_personal::{JO, X, ready};
-use super::mail_send::{NOW, SUFFIX, WEB_HOST, authorize, code, ok, req, sender};
+use super::mail_personal::{JO, X, Y, mail_id, ready};
+use super::mail_send::{NOW, SUFFIX, WEB_HOST, authorize, code, ok, provision, req, sender};
+use super::mailboxes::{FREE, mbx};
 use super::*;
-use jkbase_common::mail_edge::{AuthorizeRequest, AuthorizeResponse, RefusalCode, Stream};
+use crate::store::test_support::{by, mail_sender};
+use jkbase_common::mail_edge::{
+    AuthorizeRequest, AuthorizeResponse, CheckResponse, RefusalCode, Stream,
+};
 use jkbase_common::vm_role::VmRole;
 
 const APP: &str = "172.16.0.2";
@@ -203,4 +207,216 @@ fn a_new_domain_keeps_letters_waiting() {
     };
     assert_eq!(from(JO), RefusalCode::StreamUnavailable);
     assert_eq!(from("no@a.example"), RefusalCode::FromNotAllowed);
+}
+
+/// jo's second address. The domain above its own is verified and at the provider all along, and
+/// must never answer for it.
+const SUB: &str = "jo@sub.a.example";
+
+fn with_subdomain() -> (tempfile::TempDir, Store) {
+    let (d, s) = vms();
+    mail_sender(&s, "a", "t1", "sub.a.example", false, NOW);
+    let md = s.get_mail_domain("sub.a.example").unwrap().unwrap();
+    provision(&s, "a", "sub.a.example", &md.dom_id);
+    provisioned(&s, |p| p.streams = Stream::ALL.to_vec());
+    let c = MailboxChange {
+        add_aliases: vec![SUB.into()],
+        ..Default::default()
+    };
+    jo(&s, c);
+    (d, s)
+}
+
+fn jo(s: &Store, c: MailboxChange) {
+    let r = s.change_mailbox("a", by("t1"), JO, &c, FREE, NOW);
+    r.unwrap().unwrap();
+}
+
+fn provisioned(s: &Store, f: impl FnOnce(&mut MailProvisioned)) {
+    let mut p = s.get_mail_provisioned(&mail_id(s)).unwrap().unwrap();
+    f(&mut p);
+    s.put_mail_provisioned(&p).unwrap();
+}
+
+/// `field` of a row as a newer build may write it.
+fn newer(
+    s: &Store,
+    table: redb::TableDefinition<&'static str, &'static [u8]>,
+    key: &str,
+    field: &str,
+) {
+    let txn = s.db.begin_write().unwrap();
+    {
+        let mut t = txn.open_table(table).unwrap();
+        let mut row: serde_json::Value =
+            serde_json::from_slice(t.get(key).unwrap().unwrap().value()).unwrap();
+        assert!(row[field].is_string(), "{row}");
+        row[field] = "from_a_newer_build".into();
+        let row = serde_json::to_vec(&row).unwrap();
+        t.insert(key, row.as_slice()).unwrap();
+    }
+    txn.commit().unwrap();
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Says {
+    Go,
+    Wait,
+    Never,
+}
+use Says::*;
+
+fn from_sub() -> AuthorizeRequest {
+    AuthorizeRequest {
+        from: SUB.into(),
+        mail_from: Some(SUB.into()),
+        ..letter()
+    }
+}
+
+/// What the mail server is told: `250`, `451` or `550` (the edge's `transient_refusals_are_4xx`).
+fn gate_says(s: &Store) -> Says {
+    match write(s, &from_sub(), Some(peer(MAIL, "a", VmRole::Mail))) {
+        AuthorizeResponse::Authorized(_) => Go,
+        AuthorizeResponse::Refused(r) => match r.code {
+            RefusalCode::Paused | RefusalCode::StreamUnavailable | RefusalCode::RateLimited => Wait,
+            _ => Never,
+        },
+    }
+}
+
+fn worker_says(s: &Store, id: &str) -> Says {
+    match s.check_mail_send(id, SUFFIX, NOW).unwrap() {
+        CheckResponse::Proceed { .. } => Go,
+        CheckResponse::Hold { .. } => Wait,
+        CheckResponse::Drop { reason } => {
+            assert!(!reason.is_empty() && !reason.contains('@'), "{reason}");
+            Never
+        }
+    }
+}
+
+/// Whatever changes, a new letter and one accepted before get the same answer: what the gate would
+/// take goes, what it would have the mail server keep is kept, and only what it would return to its
+/// writer for good fails.
+#[test]
+fn the_gate_and_the_worker_judge_a_letter_alike() {
+    type Change = fn(&Store);
+    let suspend = |s: &Store| {
+        let suspended = Some(true);
+        jo(
+            s,
+            MailboxChange {
+                suspended,
+                ..Default::default()
+            },
+        )
+    };
+    let changes: &[(&str, Says, Change)] = &[
+        ("nothing", Go, |_| {}),
+        ("the project is paused", Wait, |s| {
+            s.pause_mail_outbound("a", None, "", NOW).unwrap();
+        }),
+        ("the stream is paused", Wait, |s| {
+            let personal = Some(Stream::Personal);
+            s.pause_mail_outbound("a", personal, "", NOW).unwrap();
+        }),
+        ("everything is paused", Wait, |s| {
+            s.set_global_mail_pause(true, "", NOW).unwrap();
+        }),
+        ("the provider lost the tenant", Wait, |s| {
+            provisioned(s, |p| p.streams.retain(|s| *s != Stream::Personal));
+        }),
+        ("the provider lost the identity", Wait, |s| {
+            provisioned(s, |p| {
+                p.identities.remove("sub.a.example").unwrap();
+                assert!(p.identities.contains_key("a.example"));
+            });
+        }),
+        ("the identity is of an earlier domain row", Wait, |s| {
+            provisioned(s, |p| {
+                p.identities.get_mut("sub.a.example").unwrap().dom_id = "old".into();
+            });
+        }),
+        ("a newer build's mail domain", Wait, |s| {
+            newer(s, MAIL_DOMAINS, "sub.a.example", "status");
+        }),
+        ("a newer build's domain", Wait, |s| {
+            newer(s, DOMAINS, "sub.a.example", "status");
+        }),
+        ("a newer build's mailbox", Wait, |s| {
+            newer(s, MAILBOXES, &format!("{}|{JO}", mbx(s, "a")), "state");
+        }),
+        ("the mailbox is suspended", Never, suspend),
+        ("the mailbox is deleted", Never, |s| {
+            s.delete_mailbox("a", by("t1"), JO, NOW).unwrap().unwrap();
+        }),
+        ("the alias is gone", Never, |s| {
+            let c = MailboxChange {
+                remove_aliases: vec![SUB.into()],
+                ..Default::default()
+            };
+            jo(s, c);
+        }),
+        ("the mail domain is gone", Never, |s| {
+            s.remove_mail_domain("a", "sub.a.example").unwrap();
+        }),
+        ("the domain is gone", Never, |s| {
+            s.remove_domain("sub.a.example").unwrap();
+        }),
+        ("mail is no longer approved", Never, |s| {
+            s.revoke_mail("a", "", NOW).unwrap();
+        }),
+        ("outbound mail is gone", Never, |s| {
+            s.delete_mail_outbound("a").unwrap();
+        }),
+    ];
+    for (what, says, change) in changes {
+        let (_d, s) = with_subdomain();
+        let mail_vm = Some(peer(MAIL, "a", VmRole::Mail));
+        let accepted = ok(write(&s, &from_sub(), mail_vm)).send_id;
+        change(&s);
+        assert_eq!(gate_says(&s), *says, "{what}: at the gate");
+        assert_eq!(worker_says(&s, &accepted), *says, "{what}: once accepted");
+    }
+}
+
+/// The caps are the gate's alone: an accepted letter was counted, and goes.
+#[test]
+fn an_accepted_letter_goes_whatever_room_is_left() {
+    let (_d, s) = with_subdomain();
+    let mail_vm = Some(peer(MAIL, "a", VmRole::Mail));
+    let accepted = ok(write(&s, &from_sub(), mail_vm)).send_id;
+    let mut q = s.get_quota("a").unwrap();
+    q.mail_sent_per_day = 1;
+    s.set_quota("a", &q).unwrap();
+    assert_eq!((gate_says(&s), worker_says(&s, &accepted)), (Wait, Go));
+}
+
+/// Until writers get failure notices, the log is where a letter that didn't reach somebody shows.
+#[test]
+fn a_recipient_taken_off_a_letter_shows_as_a_failure() {
+    let (_d, s) = vms();
+    let to = [X, Y].map(String::from).to_vec();
+    let r = AuthorizeRequest {
+        recipients: to,
+        ..letter()
+    };
+    let id = ok(write(&s, &r, Some(peer(MAIL, "a", VmRole::Mail)))).send_id;
+    let mail_id = mail_id(&s);
+    let txn = s.db.begin_write().unwrap();
+    for _ in 0..PERSONAL_BOUNCES_REFUSED {
+        Store::add_personal_bounce_in(&txn, &mail_id, X, NOW).unwrap();
+    }
+    txn.commit().unwrap();
+    assert_eq!(
+        s.check_mail_send(&id, SUFFIX, NOW).unwrap(),
+        CheckResponse::Proceed {
+            recipients: vec![Y.into()]
+        }
+    );
+    s.submitted_personal_send(&id, &[Y], "ses-1", NOW).unwrap();
+    let failed = s.list_mail_sends("a", 9, true).unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].suppressed, [X]);
 }

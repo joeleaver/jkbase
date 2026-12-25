@@ -520,9 +520,27 @@ For each message the edge requires:
 - the project is approved for outbound. Without that, mailboxes receive and write to each other only, and
   the console says so. `mail approval approve --with-outbound` grants both at once.
 
-What waits in the spool is asked again before it goes: approval, pauses, address, mailbox and domain. Not whether the
-mailboxes are on: switching them off, or a mail server that fails, doesn't lose a letter already accepted. The record names the mailbox, so an address that moved to a colleague
-in the meantime takes no mail along.
+What waits in the spool is asked again before it goes, by **the same rule** (`store/mail_letter_sender.rs`), so that the gate
+takes nothing the edge would then throw away. It has three answers:
+
+| Whether this address may send now | New letter | Letter already accepted |
+|---|---|---|
+| Yes | `250` | goes |
+| Not now: paused; the stream or exactly this domain isn't at the provider (yet, or lost and being made again); a row only a newer server understands | `451`, the VM keeps it | held, asked again every 5 minutes; after 24 hours failed, `expired` |
+| No: approval, domain, mailbox or alias gone, or the mailbox suspended | `550`, the VM tells the writer | failed, with that reason |
+
+What only one side asks, on purpose:
+
+- **Only the gate:** whether mailboxes are on, caps, burst and size. An accepted letter was counted then, and goes: switching
+  mailboxes off, or a mail server that fails, doesn't lose it.
+- **Only before it goes:** whether the address is still the same mailbox's (one that moved to a colleague takes no mail along)
+  and the approval the same one.
+- **A recipient refused for bounces** refuses a new letter; from an accepted one it is taken off, and the rest go (§6.3).
+
+An accepted letter can also fail at the provider (refused for good) or with the edge's disk (its body lost). Until §6.3's failure notices
+exist, each of these ends is in the project's send log, among the failures, with its reason and mailbox; nothing tells the writer yet,
+so **mailboxes aren't switched on before the notices**. If the record itself is gone (the project was deleted, or the control
+store restored to before the letter), only the edge's log has it.
 
 Mail between two mailboxes of one project never leaves the VM, so there the Sieve script of §3.3 checks the header [M, but for
 a bare CR: PR 19 of §13]. A hostile VM can skip it, but that only fools its own project.

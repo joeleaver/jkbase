@@ -354,8 +354,16 @@ impl Inner {
                 HOLD_SECS
             }
             Ok(CheckResponse::Drop { reason }) => {
-                tracing::info!(send_id = %env.send_id, %reason, "mail dropped by the server");
-                return Err(match self.fail_rest(env, "dropped", now).await {
+                // A person wrote a letter, and its record is what can tell them why it failed. If
+                // the server has no record of it any more, this line is all there is.
+                let why = if env.letter {
+                    tracing::warn!(send_id = %env.send_id, %reason, "letter dropped by the server");
+                    reason.as_str()
+                } else {
+                    tracing::info!(send_id = %env.send_id, %reason, "mail dropped by the server");
+                    "dropped"
+                };
+                return Err(match self.fail_rest(env, why, now).await {
                     Ok(o) | Err(o) => o,
                 });
             }

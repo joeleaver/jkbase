@@ -206,10 +206,17 @@ fn handle_attest(
 
 /// Whether an address whose socket proves nothing is a mail VM's now. It is still told no name, but
 /// to come back rather than `Unknown`: that is a `554`, on which a mail server returns its letters
-/// to their writers, and a question that waited out a restart of this server is stale too.
+/// to their writers, and a question that waited out a restart of this server is stale too. If the
+/// holder can't be read it may be one.
 fn held_by_mail_vm(st: &EdgeState, ip: Ipv4Addr) -> bool {
     let holder = st.store.mail_gateway_owner(IpAddr::V4(ip), &st.host_id);
-    st.mailboxes && matches!(holder, Ok(Some(o)) if o.role == VmRole::Mail)
+    match holder {
+        Ok(o) => o.is_some_and(|o| o.role == VmRole::Mail) && st.mailboxes,
+        Err(e) => {
+            tracing::error!(error = %e, "mail attest: gateway lookup failed");
+            st.mailboxes
+        }
+    }
 }
 
 fn answer_for(st: &EdgeState, peer: Peer, ticket: bool, here: &Here) -> AttestResponse {

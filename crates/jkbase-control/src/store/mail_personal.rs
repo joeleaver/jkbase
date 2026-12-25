@@ -9,13 +9,14 @@
 //! **Assume the mail VM is hostile** (P0-MBX-2). Its project comes from the server's own reading of
 //! its address, and it can write only as an address in the host's list of that project's mailboxes,
 //! within the host's caps. Aliases stay in that list when their domain is removed, so an address
-//! counts only while its domain is verified and bound, asked in the same transaction.
+//! counts only while its domain is verified and bound, asked in the same transaction
+//! (`mail_letter_sender.rs`).
 
 use super::mail_domains::unreadable_row;
 use super::mail_gateway::unauthorized;
+use super::mail_letter_sender::LetterSender;
 use super::mail_marketing::keys_with_prefix;
 use super::mail_sends::{canonical_recipients, decode, refuse, suppression_key};
-use super::mailbox_plane::under;
 use super::txn::ReadTxn;
 use super::*;
 use crate::mail::policy;
@@ -159,43 +160,6 @@ impl Store {
     ) -> Result<AuthorizeResponse> {
         const STREAM: Stream = Stream::Personal;
         let project_id = send.project_id;
-        let outbound = Self::outbound_bound_in(
-            &txn.open_table(MAIL_OUTBOUND)?,
-            &txn.open_table(PROJECTS)?,
-            &txn.open_table(MAIL_APPROVALS)?,
-            project_id,
-        )?;
-        let Some(mut outbound) = outbound.filter(|o| o.approved() && o.tenant_id == send.tenant_id)
-        else {
-            return Ok(refuse(
-                RefusalCode::NotApproved,
-                "outbound mail is not approved for this project",
-            ));
-        };
-        let on = Self::plane_bound_in(&txn, project_id)?.is_some_and(|p| {
-            matches!(
-                p.state,
-                PlaneState::Starting | PlaneState::On | PlaneState::Upgrading
-            )
-        });
-        if !on {
-            return Ok(refuse(
-                RefusalCode::StreamUnavailable,
-                "this project's mailboxes are not on",
-            ));
-        }
-        if let Some(refusal) = Self::paused_in(&txn, &outbound, STREAM)? {
-            return Ok(refusal);
-        }
-        let provisioned = match Self::provisioned_in(&txn, &outbound, STREAM)? {
-            Ok(p) => p,
-            Err(_) => {
-                return Ok(refuse(
-                    RefusalCode::StreamUnavailable,
-                    "outbound mail is approved but not ready yet; try again shortly",
-                ));
-            }
-        };
         // Who: one address in every place that names a sender, and a mailbox's.
         let from = policy::outbound_address(send.from);
         let others = std::iter::once(send.mail_from).chain(send.sender);
@@ -209,25 +173,26 @@ impl Store {
                 "From, Sender and the envelope sender must be the same address",
             ));
         };
-        let verified: Vec<String> = Self::own_domains_in(&txn, project_id, STREAM)?
-            .into_iter()
-            .map(|md| md.domain)
-            .collect();
-        let mailbox = match policy::sending_domain(&from, &verified, mail_suffix) {
-            Some(_) => Self::mailbox_sender_in(&txn, project_id, &from, &verified)?,
-            None => None,
+        // Asked again before the letter goes, by the same rule.
+        let sender = Self::letter_sender_in(&txn, project_id, send.tenant_id, &from, mail_suffix)?;
+        let LetterSender {
+            mut outbound,
+            mailbox,
+        } = match sender {
+            Ok(s) => s,
+            Err(stop) => return Ok(stop.at_gate()),
         };
-        let Some(mailbox) = mailbox else {
-            return Ok(refuse(
-                RefusalCode::FromNotAllowed,
-                format!("'{from}' is not an address of a mailbox that can send"),
-            ));
-        };
-        let sendable = Self::sendable_domains_in(&txn, project_id, STREAM, &provisioned)?;
-        if policy::sending_domain(&from, &sendable, mail_suffix).is_none() {
+        // Not asked again: switching mailboxes off loses no letter already accepted.
+        let on = Self::plane_bound_in(&txn, project_id)?.is_some_and(|p| {
+            matches!(
+                p.state,
+                PlaneState::Starting | PlaneState::On | PlaneState::Upgrading
+            )
+        });
+        if !on {
             return Ok(refuse(
                 RefusalCode::StreamUnavailable,
-                format!("the domain of '{from}' is not ready to send yet; try again shortly"),
+                "this project's mailboxes are not on",
             ));
         }
         let recipients = match canonical_recipients(send.recipients) {
@@ -292,50 +257,6 @@ impl Store {
             queued_bytes_max: quota.mail_queued_bytes_max,
             unsubscribe: None,
         }))
-    }
-
-    /// The id of the project's mailbox that may write as `address` (canonical) now: an active one
-    /// that has exactly this address, no `+tag`, on one of `verified`, the domains that are
-    /// verified and bound in this transaction. A suspended one can't sign in, so it can't write.
-    ///
-    /// `Err` if it isn't found and a row can't be read: that one may be it.
-    pub(super) fn mailbox_sender_in(
-        txn: &impl ReadTxn,
-        project_id: &str,
-        address: &str,
-        verified: &[String],
-    ) -> Result<Option<String>> {
-        // The domain itself: a mailbox is never on a name below it.
-        let ours = address
-            .rsplit_once('@')
-            .is_some_and(|(_, d)| verified.iter().any(|v| v == d));
-        let plane = match ours {
-            true => Self::plane_bound_in(txn, project_id)?,
-            false => None,
-        };
-        let Some(plane) = plane else {
-            return Ok(None);
-        };
-        let (lo, hi) = under(&plane.mbx_id);
-        let mut unreadable = false;
-        for e in txn.read_table(MAILBOXES)?.range(lo.as_str()..hi.as_str())? {
-            let (k, v) = e?;
-            match decode::<Mailbox>(v.value()) {
-                Ok(m) if m.has(address) => {
-                    return Ok((m.state == MailboxState::Active).then_some(m.id));
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    unreadable_row("mailbox", k.value(), &e);
-                    unreadable = true;
-                }
-            }
-        }
-        anyhow::ensure!(
-            !unreadable,
-            "a mailbox of the sender's project can't be read"
-        );
-        Ok(None)
     }
 
     /// Until when `project_id`'s mailboxes can't write to `address`, for the answer at `RCPT`:

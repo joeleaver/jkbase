@@ -260,8 +260,8 @@ impl Store {
             ));
         };
         // 3. Pauses: global, project, stream.
-        if let Some(refusal) = Self::paused_in(&txn, &outbound, req.stream)? {
-            return Ok(refusal);
+        if let Some(paused) = Self::paused_in(&txn, &outbound, req.stream)? {
+            return Ok(AuthorizeResponse::Refused(paused));
         }
         // 4. The stream's shape (§4(l)): a marketing message names its list and goes to exactly
         //    one recipient (its unsubscribe link is that recipient's); a transactional one has no
@@ -297,7 +297,7 @@ impl Store {
             Ok(p) => p,
             Err(refusal) => return Ok(refusal),
         };
-        let verified = Self::sendable_domains_in(&txn, project_id, req.stream, &provisioned)?;
+        let verified = Self::sendable_domains_in(&txn, project_id, &provisioned)?;
         let aligned = |addr: &str| {
             policy::outbound_address(addr)
                 .filter(|a| policy::sending_domain(a, &verified, ctx.mail_suffix).is_some())
@@ -434,20 +434,21 @@ impl Store {
         txn: &redb::WriteTransaction,
         outbound: &MailOutbound,
         stream: Stream,
-    ) -> Result<Option<AuthorizeResponse>> {
+    ) -> Result<Option<Refusal>> {
+        let paused = |message: String| Refusal {
+            code: RefusalCode::Paused,
+            message,
+        };
         let global: GlobalOutbound = match txn.open_table(MAIL_GLOBAL)?.get("outbound")? {
             Some(v) => decode(v.value())?,
             None => GlobalOutbound::default(),
         };
         if global.paused.is_some() {
-            return Ok(Some(refuse(
-                RefusalCode::Paused,
-                "outbound mail is paused platform-wide",
-            )));
+            return Ok(Some(paused("outbound mail is paused platform-wide".into())));
         }
         Ok(outbound
             .pause_for(stream)
-            .map(|p| refuse(RefusalCode::Paused, pause_message(stream, p))))
+            .map(|p| paused(pause_message(stream, p))))
     }
 
     /// What the provider has for the project, `stream`'s tenant included.
@@ -537,31 +538,15 @@ impl Store {
         Ok(Ok(quota))
     }
 
-    /// The mail domains `project_id` may send from on `stream` now: verified, still bound, and
-    /// registered with the provider (in `provisioned`). The platform's own only as a person
-    /// ([`Stream::Personal`]): an app that could use it could write as any customer's
+    /// The mail domains an app of `project_id` may send from now: verified, still bound, and
+    /// registered with the provider (in `provisioned`). Never the platform's own, which is for
+    /// people ([`Self::letter_sender_in`]): an app that could use it could write as any customer's
     /// `<name>.<platform>` too, since an app's sender may be below its mail domain.
     pub(super) fn sendable_domains_in(
         txn: &redb::WriteTransaction,
         project_id: &str,
-        stream: Stream,
         provisioned: &MailProvisioned,
     ) -> Result<Vec<String>> {
-        let registered = |md: &MailDomain| {
-            let at_provider = provisioned.identities.get(&md.domain);
-            at_provider.is_some_and(|i| i.dom_id == md.dom_id)
-        };
-        let mut own = Self::own_domains_in(txn, project_id, stream)?;
-        own.retain(registered);
-        Ok(own.into_iter().map(|md| md.domain).collect())
-    }
-
-    /// [`Self::sendable_domains_in`], whether the provider has them yet or not.
-    pub(super) fn own_domains_in(
-        txn: &redb::WriteTransaction,
-        project_id: &str,
-        stream: Stream,
-    ) -> Result<Vec<MailDomain>> {
         let index = txn.open_table(MAIL_DOMAINS_BY_PROJECT)?;
         let mail = txn.open_table(MAIL_DOMAINS)?;
         let domains = txn.open_table(DOMAINS)?;
@@ -578,12 +563,13 @@ impl Store {
             let md: MailDomain = decode(row.value())?;
             if md.project_id == project_id
                 && md.status == MailDomainStatus::Verified
-                && match stream {
-                    Stream::Personal => binding_valid_in(&domains, &projects, &md)?,
-                    _ => app_bound_in(&domains, &projects, &md)?,
-                }
+                && app_bound_in(&domains, &projects, &md)?
+                && provisioned
+                    .identities
+                    .get(&md.domain)
+                    .is_some_and(|i| i.dom_id == md.dom_id)
             {
-                out.push(md);
+                out.push(md.domain);
             }
         }
         Ok(out)

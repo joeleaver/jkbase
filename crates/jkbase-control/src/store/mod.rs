@@ -57,6 +57,7 @@ mod mail_resub;
 mod mail_tenant_events;
 mod mail_unsub;
 mod mail_outbound;
+mod mail_letter_sender;
 mod mail_personal;
 mod mail_personal_events;
 mod mail_sends;

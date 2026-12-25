@@ -512,3 +512,36 @@ async fn a_stale_socket_from_a_mail_vm_is_told_to_come_back() {
         }
     }
 }
+
+/// So is one that is fresh but whose data can't be shown to be the mail VM's, and any, while who
+/// holds the address can't be read.
+#[tokio::test]
+async fn a_mail_vm_that_proves_nothing_is_told_to_come_back() {
+    const MAIL: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 77);
+    let f = fixture_of(crate::mail::peer::FRESH, ATTEST_WORKERS, true);
+    let (accepted, _client) = dial(&f.listener, MAIL);
+    let ops = [ATTEST_GATEWAY, ATTEST_TICKET];
+    // Stamped after the data came, and by another host's clock.
+    for held in [stamp(0), Some(HeldSince::now("leader"))] {
+        alloc_at(&f.store, "a.mail", MAIL, held);
+        for op in ops {
+            let got = ask(&f.attest, op, accepted.as_raw_fd()).await;
+            assert_eq!(got, AttestResponse::Unavailable, "op {op}");
+        }
+        f.store.remove_vm_allocation("a.mail").unwrap();
+    }
+    for on in [true, false] {
+        let f = fixture_of(Duration::ZERO, ATTEST_WORKERS, on);
+        crate::store::test_support::put_raw_vm_allocation(&f.store, "a.mail", b"{");
+        let (accepted, _client) = dial(&f.listener, MAIL);
+        while crate::mail::peer::verify_peer(accepted.as_fd(), &f.rules).is_ok() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let got = ask(&f.attest, ATTEST_GATEWAY, accepted.as_raw_fd()).await;
+        let want = match on {
+            true => AttestResponse::Unavailable,
+            false => AttestResponse::Unknown,
+        };
+        assert_eq!(got, want, "{on}");
+    }
+}

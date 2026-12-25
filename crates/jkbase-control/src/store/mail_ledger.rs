@@ -36,88 +36,14 @@ impl Store {
                 reason: "send already settled".into(),
             });
         }
-        let o = Self::outbound_bound_in(
-            &txn.open_table(MAIL_OUTBOUND)?,
-            &txn.open_table(PROJECTS)?,
-            &txn.open_table(MAIL_APPROVALS)?,
-            &rec.project_id,
-        )?;
-        let Some(o) =
-            o.filter(|o| o.approved() && o.mail_id == rec.mail_id && o.tenant_id == rec.tenant_id)
-        else {
-            return Ok(CheckResponse::Drop {
-                reason: "outbound no longer approved".into(),
-            });
-        };
-        let global: GlobalOutbound = match txn.open_table(MAIL_GLOBAL)?.get("outbound")? {
-            Some(v) => decode(v.value())?,
-            None => GlobalOutbound::default(),
-        };
-        if global.paused.is_some() {
-            return Ok(CheckResponse::Hold {
-                reason: "paused platform-wide".into(),
-            });
-        }
-        if let Some(p) = o.pause_for(rec.stream) {
-            return Ok(CheckResponse::Hold {
-                reason: pause_message(rec.stream, p),
-            });
-        }
-        // A send can wait up to a day: re-ask what the gate asked about the sender. A From domain
-        // the project lost (and someone else may now hold), or a revoked key, stops it here
-        // (P0-MAIL-2), instead of trusting that the provider was already re-pointed. A gateway
-        // submission without `AUTH` (M3) was authorised on its VM's address and has no key to
-        // revoke; real key ids (`JKMK…`) never equal its marker. Nor has a mailbox's: the mailbox
-        // itself is asked below.
-        let key_live = rec.key_id == super::GATEWAY_KEY_ID
-            || rec.stream == Stream::Personal
-            || txn
-                .open_table(MAIL_KEYS_BY_PROJECT)?
-                .get(format!("{}:{}", rec.project_id, rec.key_id).as_str())?
-                .is_some();
-        if !key_live {
-            return Ok(CheckResponse::Drop {
-                reason: "the mail key was revoked".into(),
-            });
-        }
-        let provisioned: Option<MailProvisioned> = match txn
-            .open_table(MAIL_PROVISIONED)?
-            .get(rec.mail_id.as_str())?
-        {
-            Some(v) => Some(decode(v.value())?),
-            None => None,
-        };
-        let verified = match provisioned
-            .filter(|p| p.project_id == rec.project_id && p.streams.contains(&rec.stream))
-        {
-            Some(p) => Self::sendable_domains_in(&txn, &rec.project_id, rec.stream, &p)?,
-            None => Vec::new(),
-        };
-        if rec.stream == Stream::Personal
-            && (rec.mailbox.is_none()
-                || Self::mailbox_sender_in(&txn, &rec.project_id, &rec.from, &verified)?
-                    != rec.mailbox)
-        {
-            return Ok(CheckResponse::Drop {
-                reason: "the sender's mailbox no longer sends from this address".into(),
-            });
-        }
-        let senders = std::iter::once(rec.from.as_str()).chain(rec.sender.as_deref());
-        for addr in senders {
-            if policy::sending_domain(addr, &verified, mail_suffix).is_none() {
-                return Ok(CheckResponse::Drop {
-                    reason: "the From domain is no longer this project's".into(),
-                });
+        let stop = match rec.stream {
+            Stream::Personal => Self::letter_stopped_in(&txn, &rec, mail_suffix)?,
+            Stream::Transactional | Stream::Marketing => {
+                Self::app_send_stopped_in(&txn, &rec, mail_suffix)?
             }
-        }
-        // A marketing send has one recipient, who may have left since the gate: an unsubscribe must
-        // stop mail already waiting in the spool too (P0-MAIL-11).
-        if let (Some(list), [rcpt]) = (rec.list.as_deref(), &rec.recipients[..])
-            && let Some(what) = Self::unsub_blocks_in(&txn, &rec.mail_id, rcpt, list)?
-        {
-            return Ok(CheckResponse::Drop {
-                reason: format!("the recipient unsubscribed from {what}"),
-            });
+        };
+        if let Some(verdict) = stop {
+            return Ok(verdict);
         }
         // Every stream: a recipient who bounced or complained since the gate is not mailed, and
         // the rest still are (decided 2026-12-17). `personal` heeds only its own refusals.
@@ -158,8 +84,113 @@ impl Store {
         Ok(CheckResponse::Proceed { recipients })
     }
 
+    /// What stops a letter that was accepted: the gate's own rule asked again
+    /// ([`Self::letter_sender_in`]), and that it is still the letter of the same mailbox: an
+    /// address that moved to a colleague takes no mail along.
+    fn letter_stopped_in(
+        txn: &redb::WriteTransaction,
+        rec: &SendRecord,
+        mail_suffix: &str,
+    ) -> Result<Option<CheckResponse>> {
+        let (project, tenant) = (&rec.project_id, &rec.tenant_id);
+        Ok(
+            match Self::letter_sender_in(txn, project, tenant, &rec.from, mail_suffix)? {
+                Err(stop) => Some(stop.after_accept()),
+                Ok(s) if s.outbound.mail_id != rec.mail_id => Some(CheckResponse::Drop {
+                    reason: "outbound no longer approved".into(),
+                }),
+                Ok(s) if rec.mailbox.as_ref() != Some(&s.mailbox) => Some(CheckResponse::Drop {
+                    reason: "the sender's address is another mailbox's now".into(),
+                }),
+                Ok(_) => None,
+            },
+        )
+    }
+
+    /// What stops an app's send that waited: a pause holds it, anything else is for good.
+    fn app_send_stopped_in(
+        txn: &redb::WriteTransaction,
+        rec: &SendRecord,
+        mail_suffix: &str,
+    ) -> Result<Option<CheckResponse>> {
+        let o = Self::outbound_bound_in(
+            &txn.open_table(MAIL_OUTBOUND)?,
+            &txn.open_table(PROJECTS)?,
+            &txn.open_table(MAIL_APPROVALS)?,
+            &rec.project_id,
+        )?;
+        let Some(o) =
+            o.filter(|o| o.approved() && o.mail_id == rec.mail_id && o.tenant_id == rec.tenant_id)
+        else {
+            return Ok(Some(CheckResponse::Drop {
+                reason: "outbound no longer approved".into(),
+            }));
+        };
+        let global: GlobalOutbound = match txn.open_table(MAIL_GLOBAL)?.get("outbound")? {
+            Some(v) => decode(v.value())?,
+            None => GlobalOutbound::default(),
+        };
+        if global.paused.is_some() {
+            return Ok(Some(CheckResponse::Hold {
+                reason: "paused platform-wide".into(),
+            }));
+        }
+        if let Some(p) = o.pause_for(rec.stream) {
+            return Ok(Some(CheckResponse::Hold {
+                reason: pause_message(rec.stream, p),
+            }));
+        }
+        // A send can wait up to a day: re-ask what the gate asked about the sender. A From domain
+        // the project lost (and someone else may now hold), or a revoked key, stops it here
+        // (P0-MAIL-2), instead of trusting that the provider was already re-pointed. A gateway
+        // submission without `AUTH` (M3) was authorised on its VM's address and has no key to
+        // revoke; real key ids (`JKMK…`) never equal its marker.
+        let key_live = rec.key_id == super::GATEWAY_KEY_ID
+            || txn
+                .open_table(MAIL_KEYS_BY_PROJECT)?
+                .get(format!("{}:{}", rec.project_id, rec.key_id).as_str())?
+                .is_some();
+        if !key_live {
+            return Ok(Some(CheckResponse::Drop {
+                reason: "the mail key was revoked".into(),
+            }));
+        }
+        let provisioned: Option<MailProvisioned> = match txn
+            .open_table(MAIL_PROVISIONED)?
+            .get(rec.mail_id.as_str())?
+        {
+            Some(v) => Some(decode(v.value())?),
+            None => None,
+        };
+        let verified = match provisioned
+            .filter(|p| p.project_id == rec.project_id && p.streams.contains(&rec.stream))
+        {
+            Some(p) => Self::sendable_domains_in(txn, &rec.project_id, &p)?,
+            None => Vec::new(),
+        };
+        let senders = std::iter::once(rec.from.as_str()).chain(rec.sender.as_deref());
+        for addr in senders {
+            if policy::sending_domain(addr, &verified, mail_suffix).is_none() {
+                return Ok(Some(CheckResponse::Drop {
+                    reason: "the From domain is no longer this project's".into(),
+                }));
+            }
+        }
+        // A marketing send has one recipient, who may have left since the gate: an unsubscribe must
+        // stop mail already waiting in the spool too (P0-MAIL-11).
+        if let (Some(list), [rcpt]) = (rec.list.as_deref(), &rec.recipients[..])
+            && let Some(what) = Self::unsub_blocks_in(txn, &rec.mail_id, rcpt, list)?
+        {
+            return Ok(Some(CheckResponse::Drop {
+                reason: format!("the recipient unsubscribed from {what}"),
+            }));
+        }
+        Ok(None)
+    }
+
     /// The owner's delivery log, newest first (envelope metadata only). `failed_only` keeps the
-    /// sends where any recipient's copy failed.
+    /// sends where any recipient's copy failed; of letters, also where a recipient was taken off,
+    /// as nothing else tells the writer.
     pub fn list_mail_sends(
         &self,
         project_id: &str,
@@ -179,11 +210,10 @@ impl Store {
                 continue;
             };
             let rec: SendRecord = decode(row.value())?;
-            if rec.project_id != project_id
-                || (failed_only
-                    && rec.unsent.is_empty()
-                    && !matches!(rec.state, SendState::Failed { .. }))
-            {
+            let failed = !rec.unsent.is_empty()
+                || matches!(rec.state, SendState::Failed { .. })
+                || (rec.stream == Stream::Personal && !rec.suppressed.is_empty());
+            if rec.project_id != project_id || (failed_only && !failed) {
                 continue;
             }
             out.push(rec);

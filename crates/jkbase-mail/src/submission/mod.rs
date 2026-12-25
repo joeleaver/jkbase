@@ -45,7 +45,9 @@
 //! **The sender is fixed for the session.** Each message is authorized against the address
 //! again, and a message whose address now resolves to another project or tenant (the VM was torn
 //! down and its address reused mid-session) is refused with `421` and the session closed: its
-//! bytes were charged to the old tenant, and the new owner must open its own session.
+//! bytes were charged to the old tenant, and the new owner must open its own session. If the
+//! address changes hands between that question and the gate's, a letter gets `451` and an app's
+//! message `550`; the session's next message is the one that gets the `421`.
 
 pub mod listener;
 mod refused;

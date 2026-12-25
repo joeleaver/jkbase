@@ -167,6 +167,50 @@ async fn a_pause_keeps_letters_waiting() {
     assert!(matches!(rec.state, SendState::Submitted { .. }));
 }
 
+/// The provider loses an address's domain for a while, though it has the one above it: new letters
+/// wait at the mail server and accepted ones here, and all of them go in the end.
+#[tokio::test]
+async fn a_domain_the_provider_lost_keeps_letters_waiting() {
+    let s = mailboxes().await;
+    let store = &s.h.store;
+    let (domain, mia) = ("sub.acme.example", "mia@sub.acme.example");
+    test_support::mail_sender(store, PROJECT, TENANT, domain, true, now());
+    test_support::mailbox(store, PROJECT, TENANT, mia, now());
+    let mail_id = store.get_mail_outbound(PROJECT).unwrap().unwrap().mail_id;
+    let had = store.get_mail_provisioned(&mail_id).unwrap().unwrap();
+    let mut c = connect(&s, MAIL).await;
+    let to = ["x@example.org"];
+    let id = queued(write(&mut c, mia, &to, &message(mia, "")).await);
+
+    let mut lost = had.clone();
+    lost.identities.remove(domain).unwrap();
+    assert!(lost.identities.contains_key("acme.example"));
+    store.put_mail_provisioned(&lost).unwrap();
+    let r = write(&mut c, mia, &to, &message(mia, "")).await;
+    assert_eq!(r.0, 451, "{}", r.1);
+    assert_eq!(s.edge.letters.tick(now()).await.unwrap().deferred, 1);
+    assert_eq!(send_record(store, &id).state, SendState::Authorized);
+
+    store.put_mail_provisioned(&had).unwrap();
+    let later = now() + 600;
+    assert_eq!(s.edge.letters.tick(later).await.unwrap().settled, 1);
+    assert_eq!(s.edge.capture.captured().len(), 1);
+}
+
+/// A letter that can never go once accepted leaves its writer's record with the reason.
+#[tokio::test]
+async fn a_letter_stopped_for_good_says_why() {
+    let s = mailboxes().await;
+    let id = letter(&s, &["x@example.org"]).await;
+    s.h.store.revoke_mail(PROJECT, "", now()).unwrap();
+    assert_eq!(s.edge.letters.tick(now()).await.unwrap().settled, 1);
+    assert!(s.edge.capture.captured().is_empty());
+    match send_record(&s.h.store, &id).state {
+        SendState::Failed { reason, .. } => assert!(reason.contains("not approved"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A letter may be 25 MiB; an app's message is told what it always was.
 #[tokio::test]
 async fn a_letter_may_be_larger_than_an_apps_message() {
