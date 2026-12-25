@@ -10,6 +10,9 @@
 //! 3. After that, every host socket to the address is destroyed, whichever process has or had it, and
 //!    every flow tracked from or to it is dropped, with the builds' own [`purge_ip`].
 //!
+//! The VM that last had the slot may take it back until then, but not in the middle of this work: the
+//! slot is claimed for it, and let go again after each pass.
+//!
 //! Whatever fails keeps the slot retired, and is tried again every [`EVERY`]. The slots are in the
 //! store, so a restart changes nothing but that the rest begins anew.
 
@@ -45,6 +48,8 @@ pub(crate) async fn run(platform: Arc<Mutex<PlatformState>>) {
 
 /// A retired slot, as this server has seen it.
 struct Resting {
+    /// Which retirement of the slot this is.
+    id: String,
     since: Instant,
     /// That it can't be released has been said.
     told: bool,
@@ -78,22 +83,32 @@ impl Releaser {
         };
         // One that isn't listed now begins its rest anew if it is again.
         self.resting
-            .retain(|ip, _| retired.iter().any(|slot| slot.ip == *ip));
+            .retain(|ip, r| retired.iter().any(|s| s.alloc.ip == *ip && s.id == r.id));
         if !retired.is_empty() && !self.destroys_sockets {
             self.destroys_sockets = destroys_sockets(&*self.host).await;
         }
-        for slot in retired {
+        for retired in retired {
+            let slot = &retired.alloc;
+            let claimed = match self.store.claim_retired(&retired, &self.host_id) {
+                Ok(Some(claimed)) => claimed,
+                Ok(None) => continue, // its VM is back
+                Err(e) => {
+                    error!(ip = %slot.ip, error = %e, "retired VM slot can't be claimed; kept");
+                    continue;
+                }
+            };
             let resting = self.resting.entry(slot.ip.clone()).or_insert(Resting {
+                id: retired.id.clone(),
                 since: now,
                 told: false,
             });
             let rested = now.duration_since(resting.since) >= REST;
             // Before it has rested too: nothing is to be sent there any longer than need be.
-            let clean = self.clean(&slot, rested).await;
+            let clean = self.clean(slot, rested).await;
             if !rested {
                 continue;
             }
-            match clean.and_then(|()| self.store.release_slot(&slot).map_err(|e| e.to_string())) {
+            match clean.and_then(|()| self.store.release_slot(claimed).map_err(|e| e.to_string())) {
                 Ok(()) => info!(vm = %slot.project_id, ip = %slot.ip, "VM slot released"),
                 Err(e) => {
                     let resting = self.resting.get_mut(&slot.ip);

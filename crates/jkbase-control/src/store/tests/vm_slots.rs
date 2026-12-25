@@ -228,7 +228,7 @@ fn a_removed_allocations_slot_is_nobodys_until_released() {
     assert!(store.remove_vm_allocation("old").unwrap());
     assert!(!store.remove_vm_allocation("old").unwrap());
 
-    // Not even the same project's.
+    // Not even that of the next project of the name, when nobody knows whose the last was.
     for id in ["next", "old"] {
         assert_ne!(store.allocate_vm(id, "h", &slot).unwrap().0.ip, old.ip);
     }
@@ -243,10 +243,11 @@ fn a_removed_allocations_slot_is_nobodys_until_released() {
     let retired = store.retired_slots("h").unwrap();
     assert_eq!(retired.len(), 1);
     assert_eq!(
-        (&retired[0].ip, &retired[0].tap_device),
+        (&retired[0].alloc.ip, &retired[0].alloc.tap_device),
         (&old.ip, &old.tap_device)
     );
-    store.release_slot(&retired[0]).unwrap();
+    let claimed = store.claim_retired(&retired[0], "h").unwrap();
+    store.release_slot(claimed.unwrap()).unwrap();
     assert!(store.retired_slots("h").unwrap().is_empty());
     assert_eq!(store.allocate_vm("late", "h", &slot).unwrap().0.ip, old.ip);
     let _ = std::fs::remove_file(path);
@@ -264,7 +265,7 @@ fn a_move_retires_the_slot_it_leaves_and_takes_no_retired_one() {
     assert_eq!(moved.unwrap().unwrap().ip, "172.16.0.2");
     let left = store.retired_slots("dead").unwrap();
     assert_eq!(left.len(), 1);
-    assert_eq!(left[0].ip, "172.16.0.7");
+    assert_eq!(left[0].alloc.ip, "172.16.0.7");
     // A row of no host was on the new island already.
     let kept = store.reassign_vm("legacy", "alive", "leader", &slot);
     assert_eq!(kept.unwrap().unwrap().ip, "172.16.0.9");
@@ -281,5 +282,117 @@ fn a_duplicates_slot_is_not_offered_for_release_while_the_other_has_it() {
     assert!(store.retired_slots("h").unwrap().is_empty());
     store.remove_vm_allocation("live").unwrap();
     assert_eq!(store.retired_slots("h").unwrap().len(), 1);
+    let _ = std::fs::remove_file(path);
+}
+
+fn project(store: &Store, id: &str, tenant: &str) {
+    store
+        .create_project(&Project {
+            id: id.into(),
+            name: id.into(),
+            tenant_id: Some(tenant.into()),
+            current_version: None,
+            state: ProjectState::Active,
+            vm_ip: None,
+            domains: vec![],
+            generation: None,
+            offsite_backup: false,
+        })
+        .unwrap();
+}
+
+/// A first boot that keeps failing, or a database dropped over and over: one slot each, not one for
+/// every time.
+#[test]
+fn a_vm_takes_its_own_resting_slot_back() {
+    let (store, path) = tmp_db();
+    project(&store, "p", "t1");
+    let mut stamps = std::collections::HashSet::new();
+    for _ in 0..20 {
+        for (vm, ip) in [("p", "172.16.0.2"), ("p.db", "172.16.0.3")] {
+            let (a, created) = store.allocate_vm(vm, "h", &slot).unwrap();
+            assert!(created && a.ip == ip, "{vm}: {}", a.ip);
+            assert!(a.held_since.is_some());
+        }
+        assert!(store.retired_slots("h").unwrap().is_empty());
+        for vm in ["p", "p.db"] {
+            store.remove_vm_allocation(vm).unwrap();
+        }
+        let retired = store.retired_slots("h").unwrap();
+        assert_eq!(retired.len(), 2);
+        stamps.extend(retired.into_iter().map(|r| r.id));
+    }
+    assert_eq!(stamps.len(), 40, "every rest is one of its own");
+    // Nobody else's, not of the same customer either.
+    project(&store, "q", "t1");
+    let q = store.allocate_vm("q", "h", &slot).unwrap().0;
+    assert_eq!(q.ip, "172.16.0.4");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_deleted_projects_slot_goes_back_to_its_customer_only() {
+    for (next, same) in [("t1", true), ("t2", false)] {
+        let (store, path) = tmp_db();
+        project(&store, "p", "t1");
+        let old = store.allocate_vm("p", "h", &slot).unwrap().0;
+        store.tombstone_project("p").unwrap();
+        store.remove_vm_allocation("p").unwrap();
+        store.clear_project_tombstone("p").unwrap();
+        project(&store, "p", next);
+        let new = store.allocate_vm("p", "h", &slot).unwrap().0;
+        assert_eq!(new.ip == old.ip, same, "{next}");
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The host's work on a slot (it deletes the TAP, for one) and its VM's return exclude each other.
+#[test]
+fn a_claimed_slot_isnt_taken_back_nor_a_taken_one_claimed() {
+    let (store, path) = tmp_db();
+    project(&store, "p", "t1");
+    let first = store.allocate_vm("p", "h", &slot).unwrap().0;
+    store.remove_vm_allocation("p").unwrap();
+    let rest = store.retired_slots("h").unwrap().remove(0);
+
+    let claimed = store.claim_retired(&rest, "h").unwrap().unwrap();
+    assert!(store.claim_retired(&rest, "h").unwrap().is_none());
+    let second = store.allocate_vm("p", "h", &slot).unwrap().0;
+    assert_ne!(second.ip, first.ip);
+    store.remove_vm_allocation("p").unwrap();
+    // One at a time is claimed, so it goes no further than two.
+    assert_eq!(store.allocate_vm("p", "h", &slot).unwrap().0.ip, second.ip);
+    store.remove_vm_allocation("p").unwrap();
+    drop(claimed);
+
+    assert_eq!(store.allocate_vm("p", "h", &slot).unwrap().0.ip, first.ip);
+    assert!(store.claim_retired(&rest, "h").unwrap().is_none(), "in use");
+    store.remove_vm_allocation("p").unwrap();
+    assert!(
+        store.claim_retired(&rest, "h").unwrap().is_none(),
+        "retired anew: it rests from now"
+    );
+    assert_eq!(store.retired_slots("h").unwrap().len(), 2);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn several_vms_get_their_slots_together_or_none() {
+    let (store, path) = tmp_db();
+    for octet in 3..=254 {
+        row(&store, &format!("v{octet}"), octet, "h");
+    }
+    let e = store.allocate_vms(&["p", "p.db"], "h", &slot).unwrap_err();
+    assert!(e.is::<NoFreeSlot>(), "{e:#}");
+    assert!(store.get_vm_allocation("p").unwrap().is_none());
+    assert!(store.retired_slots("h").unwrap().is_empty());
+    // The one that was free still is.
+    assert_eq!(
+        store.allocate_vm("q", "h", &slot).unwrap().0.ip,
+        "172.16.0.2"
+    );
+    // Whoever has one needs none.
+    let kept = store.allocate_vms(&["q", "v9"], "h", &slot).unwrap();
+    assert!(kept.iter().all(|(_, created)| !created));
     let _ = std::fs::remove_file(path);
 }

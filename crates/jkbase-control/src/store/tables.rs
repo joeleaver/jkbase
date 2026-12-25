@@ -5,8 +5,7 @@ use super::*;
 
 pub(super) const PROJECTS: TableDefinition<&str, &[u8]> = TableDefinition::new("projects");
 pub(super) const VM_ALLOCATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("vm_allocations");
-/// `{host_id}|{ip}` → the [`super::VmAllocation`] that last held it: a slot not free yet
-/// ([`super::vm_slots`]).
+/// `{host_id}|{ip}` → [`super::RetiredSlot`]: a slot not free yet ([`super::vm_slots`]).
 pub(super) const RETIRED_SLOTS: TableDefinition<&str, &[u8]> =
     TableDefinition::new("retired_slots");
 pub(super) const TENANTS: TableDefinition<&str, &[u8]> = TableDefinition::new("tenants");

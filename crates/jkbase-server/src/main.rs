@@ -27,6 +27,7 @@ mod db_retention;
 mod db_vm;
 mod deploy;
 mod deploy_gate;
+mod deploy_slots;
 mod disk_io_priority;
 mod dns_forwarder;
 mod egress;

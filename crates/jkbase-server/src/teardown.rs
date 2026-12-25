@@ -363,7 +363,15 @@ pub(crate) async fn free_vm_locked(
         errors.push(format!("snapshot meta: {e}"));
     }
     match vm_identity::split_vm_id(db_id).1 {
-        vm_identity::VmRole::App | vm_identity::VmRole::Db => {}
+        // Before the row goes too: the VM may take its slot back at once, and mustn't lose its TAP.
+        // One that won't go keeps the slot from everybody else, until the release deletes it.
+        vm_identity::VmRole::App | vm_identity::VmRole::Db => {
+            if let Some(a) = alloc.take()
+                && let Err(e) = teardown_tap(&a.tap_device).await
+            {
+                errors.push(format!("tap: {e}"));
+            }
+        }
         // P0-MBX-1: under the lock and before the row goes, so that a fence only ever changes with
         // its slot. A fence that won't go keeps the slot.
         vm_identity::VmRole::Mail => {

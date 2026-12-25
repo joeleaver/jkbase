@@ -444,8 +444,9 @@ impl Store {
         Ok(allocs)
     }
 
-    /// Take `project_id`'s address from it, for a VM that is proven dead. Nobody gets the slot
-    /// until [`Store::release_slot`]: it is retired in the same transaction.
+    /// Take `project_id`'s address from it, for a VM that is proven dead. Nobody but
+    /// the same customer's same VM gets the slot until [`Store::release_slot`]: it is retired in the
+    /// same transaction.
     pub fn remove_vm_allocation(&self, project_id: &str) -> Result<bool> {
         let txn = self.db.begin_write()?;
         let removed: Option<VmAllocation> = {

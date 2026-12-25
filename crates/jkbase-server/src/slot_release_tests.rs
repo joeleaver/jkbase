@@ -3,6 +3,7 @@
 use super::*;
 use crate::build_orchestrator::net_host::{CmdFuture, OutputFuture};
 use crate::teardown::handle_teardown;
+use jkbase_control::store::{Project, ProjectState};
 use std::collections::HashSet;
 use std::sync::Mutex as StdMutex;
 
@@ -229,4 +230,31 @@ async fn a_restart_forgets_no_slot() {
     assert!(fx.held());
     fx.pass_at(REST * 2).await;
     assert_eq!(fx.next("srnext"), OLD);
+}
+
+/// Its VM comes back and goes again between two passes: the rest begins anew.
+#[tokio::test]
+async fn a_slot_taken_back_rests_from_its_last_end() {
+    let mut fx = Fx::new();
+    let project = Project {
+        id: "srback".into(),
+        name: "srback".into(),
+        tenant_id: Some("t".into()),
+        current_version: None,
+        state: ProjectState::Active,
+        vm_ip: None,
+        domains: vec![],
+        generation: None,
+        offsite_backup: false,
+    };
+    fx.store.create_project(&project).unwrap();
+    assert_eq!(fx.next("srback"), OLD);
+    fx.store.remove_vm_allocation("srback").unwrap();
+    fx.pass_at(Duration::ZERO).await;
+    assert_eq!(fx.next("srback"), OLD);
+    fx.store.remove_vm_allocation("srback").unwrap();
+    fx.pass_at(REST).await;
+    assert!(fx.held());
+    fx.pass_at(REST * 2).await;
+    assert!(!fx.held());
 }

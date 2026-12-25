@@ -211,13 +211,14 @@ pub(crate) async fn wake_db_reach(
         let plat = platform.lock().await;
         let target = db_reach_target_vm(&plat.data_dir, project_id);
         // A dedicated DB with no lifecycle state, allocation or disk isn't provisioned: dropped
-        // (`jkbase db drop`), or a first deploy hasn't reached `boot_db_vm` yet. Only a deploy
-        // provisions it, so don't let every connect re-drive a doomed no-allocation cold boot
+        // (`jkbase db drop`), or a first deploy hasn't reached `boot_db_vm` yet (its slot is
+        // taken as the deploy starts). Only a deploy provisions it, so don't let every connect re-drive a doomed no-allocation cold boot
         // (`handle_deploy` of the `.db` id) under the platform lock. Transient-shaped (503 +
         // retry), as the first-deploy case resolves on its own.
         if target != project_id
             && !plat.vm_states.contains_key(&target)
-            && matches!(plat.store.get_vm_allocation(&target), Ok(None))
+            && (matches!(plat.store.get_vm_allocation(&target), Ok(None))
+                || plat.deploying.contains(project_id))
             && !plat.data_disk.exists(&target).await.unwrap_or(true)
         {
             return Err(jkbase_proxy::WakeError::Unavailable(format!(
