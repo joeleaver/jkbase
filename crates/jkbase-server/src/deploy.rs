@@ -43,8 +43,8 @@ pub(crate) async fn handle_deploy(
     // releasing + re-fencing underneath one would (a) fail transiently with LeaseHeld,
     // or worse (b) for a still-live hibernate, detach the disk its paused-but-alive FC
     // still maps and start a second writer. Budget ~80s to actually outlast hibernate's
-    // worst case (3s log-ship + 60s snapshot timeout); on expiry FAIL CLOSED rather than
-    // charge ahead into a re-fence under a live peer — deploy is retryable.
+    // worst case, one that can't be called off (3s log-ship + 60s snapshot timeout); on expiry
+    // FAIL CLOSED rather than charge ahead into a re-fence under a live peer — deploy is retryable.
     let mut plat = {
         let mut attempt = 0;
         loop {
@@ -61,6 +61,8 @@ pub(crate) async fn handle_deploy(
                     ))
                     .into());
                 }
+                // A VM falling asleep comes back at once, for this deploy to replace.
+                plat.sleeps.call_off(project_id);
                 drop(plat);
                 attempt += 1;
                 tokio::time::sleep(Duration::from_millis(200)).await;

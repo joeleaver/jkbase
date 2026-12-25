@@ -20,6 +20,7 @@ mod backup_notices;
 mod backup_out_of_time;
 mod backup_replaced;
 mod backup_verdict;
+mod bandwidth_block;
 mod builds;
 mod copy_check;
 mod control_copy;

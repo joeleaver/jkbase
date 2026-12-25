@@ -1,9 +1,11 @@
 //! Idle hibernation: the loop that hibernates a project once neither HTTP activity, a live
 //! managed-DB relay, an established L4 flow nor a mail session has touched it for the idle timeout.
 
-use crate::hibernate::hibernate_unless;
+use crate::hibernate::{Why, hibernate_project};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
+use crate::sleeps::ready_to_sleep;
+use crate::vm_identity::split_vm_id;
 use jkbase_proxy::ActivityTracker;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -62,18 +64,31 @@ pub(crate) async fn idle_detection_loop(
             let should_hibernate = {
                 let plat = platform.lock().await;
                 plat.vm_states.get(&project_id) == Some(&VmLifecycle::Running)
+                    // Its VMs may not answer yet. Next time.
+                    && !plat.deploying.contains(split_vm_id(&project_id).0)
             }
             // Nor while something live but silent holds it.
             && !held(&project_id);
 
             if should_hibernate {
+                // While it still runs and serves, so nobody waits for this.
+                if !ready_to_sleep(&platform, &project_id).await {
+                    // Not again right away, on a disk that has enough to do.
+                    activity.write().await.remove(&project_id);
+                    continue;
+                }
+                // That may have taken a while, as may the VMs before this one.
+                let used = activity.read().await.get(&project_id).copied();
+                if used.is_some_and(|at| at.elapsed() <= idle_timeout) {
+                    continue;
+                }
                 info!(project = %project_id, "idle timeout, hibernating");
-                if let Err(e) = hibernate_unless(
-                    &held,
+                if let Err(e) = hibernate_project(
                     &project_id,
                     platform.clone(),
                     routing.clone(),
                     shipper.clone(),
+                    Why::Idle { held: &held },
                 )
                 .await
                 {

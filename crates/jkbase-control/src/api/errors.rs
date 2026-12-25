@@ -21,6 +21,22 @@ impl std::fmt::Display for QuotaExceeded {
 
 impl std::error::Error for QuotaExceeded {}
 
+/// Refuse what would start one of project `id`'s VMs while it is over its monthly bandwidth cap
+/// ([`QuotaExceeded`]). Wakes have a gate of their own, on the same block.
+pub(super) fn may_start(state: &AppState, id: &str) -> anyhow::Result<()> {
+    match state.store.bandwidth_block(id, auth::timestamp())? {
+        Some(why) => Err(QuotaExceeded(why).into()),
+        None => Ok(()),
+    }
+}
+
+/// [`may_start`]'s refusal as the answer to a request: 402, or 500 when the store can't tell.
+pub(super) fn start_refusal(state: &AppState, id: &str) -> Option<Response> {
+    let e = may_start(state, id).err()?;
+    let error = e.to_string();
+    Some((deploy_error_status(&e), Json(ErrorResponse { error })).into_response())
+}
+
 /// Authorize that `tenant` owns project `id`, returning the project or a ready
 /// HTTP error response (404 if missing/foreign, 500 on store error).
 type ApiError = (StatusCode, Json<ErrorResponse>);
