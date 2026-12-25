@@ -45,6 +45,8 @@ impl Pin {
         let (closed, closing) = watch::channel(None);
         tokio::task::spawn_blocking(move || {
             if write_out && let Err(e) = self.0.write_out() {
+                // An old error can end it before it began: nothing may be left for a later close.
+                let _ = self.0.write_out();
                 let _ = closed.send(Some(e.to_string()));
             }
             drop(self);

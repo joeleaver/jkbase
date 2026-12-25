@@ -275,12 +275,17 @@ pub(crate) async fn fence_attach(
 }
 
 /// The VM of `id` is proven dead: write out and close what a mail disk is still held by, which
-/// [`release_data_disk`] would otherwise do under its caller's lock. `Err` = not done yet, and the disk
-/// must be kept.
+/// [`release_data_disk`] would otherwise do under its caller's lock. `Err` = not done yet, or not all of
+/// it could be written: no snapshot of this VM is good, and the disk is kept until asked again.
 pub(crate) async fn close_pin(data_disk: &Arc<dyn DataDiskProvider>, id: &str) -> Result<()> {
     match split_vm_id(id).1 {
         VmRole::App | VmRole::Db => Ok(()), // held no longer than until their VM has it
-        VmRole::Mail => Ok(data_disk.close_pin(id).await?),
+        VmRole::Mail => {
+            let closed = data_disk.close_pin(id).await;
+            // Logged here: that writes were lost is said once, and not every caller passes it on.
+            closed.inspect_err(|e| error!(vm = %id, error = %e, "mail disk not written out"))?;
+            Ok(())
+        }
     }
 }
 
