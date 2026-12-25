@@ -374,6 +374,7 @@ fn wanted(m: &Mailbox, now: u64) -> Wanted {
         access,
         account_id: m.vm_account_id.clone(),
         deletion: m.deletion(),
+        passwords: m.active_passwords().map(|p| p.tag.clone()).collect(),
     }
 }
 
@@ -394,6 +395,22 @@ fn enter(store: &Store, mbx_id: &str, mut rows: Vec<Mailbox>, report: Report, no
             continue;
         }
         if let Err(e) = store.mailbox_applied(mbx_id, id, m.revision, account) {
+            failed(e);
+        }
+    }
+    for m in &rows {
+        let lost = report.lost.iter().filter(|(id, _)| *id == m.id);
+        let lost: Vec<&str> = lost.map(|(_, tag)| tag.as_str()).collect();
+        if !lost.is_empty()
+            && let Err(e) = store.app_passwords_lost(mbx_id, &m.id, &lost)
+        {
+            failed(e);
+        }
+        // Only what the rows it went by had taken away.
+        if m.closing.is_some()
+            && report.shut.contains(&m.id)
+            && let Err(e) = store.mailbox_shut(mbx_id, &m.id, m.revision)
+        {
             failed(e);
         }
     }

@@ -111,7 +111,7 @@ fn plane_status(p: &MailboxPlane) -> PlaneStatus {
     }
 }
 
-fn status_of(m: &Mailbox) -> MailboxStatus {
+pub(super) fn status_of(m: &Mailbox) -> MailboxStatus {
     MailboxStatus {
         address: m.address.clone(),
         aliases: m.aliases.clone(),
@@ -125,19 +125,19 @@ fn status_of(m: &Mailbox) -> MailboxStatus {
     }
 }
 
-fn answer(status: StatusCode, error: impl Into<String>) -> Response {
+pub(super) fn answer(status: StatusCode, error: impl Into<String>) -> Response {
     let error = error.into();
     (status, Json(ErrorResponse { error })).into_response()
 }
 
-fn not_available() -> Response {
+pub(super) fn not_available() -> Response {
     answer(
         StatusCode::SERVICE_UNAVAILABLE,
         "managed mailboxes aren't available now",
     )
 }
 
-fn not_enabled(id: &str) -> Response {
+pub(super) fn not_enabled(id: &str) -> Response {
     answer(
         StatusCode::NOT_FOUND,
         format!("project '{id}' has no mailboxes (jkbase mail mailboxes enable)"),
@@ -148,7 +148,7 @@ fn mib(b: u64) -> u64 {
     b >> 20
 }
 
-fn refusal(id: &str, r: MailboxRefusal) -> Response {
+pub(super) fn refusal(id: &str, r: MailboxRefusal) -> Response {
     use MailboxRefusal::*;
     let conflict = |e: String| answer(StatusCode::CONFLICT, e);
     match r {
@@ -202,6 +202,19 @@ fn refusal(id: &str, r: MailboxRefusal) -> Response {
         RoleNeeded(a) => conflict(format!(
             "mail to '{a}' must reach somebody: add it to another mailbox first"
         )),
+        Suspended => conflict("the mailbox is suspended".into()),
+        NotReady => answer(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the mail server is still making this mailbox; try again in a minute",
+        ),
+        BadPasswordName => {
+            bad_request("a password's name is 1 to 64 letters, digits, spaces and plain signs")
+        }
+        TooManyPasswords => conflict(format!(
+            "a mailbox can have {} app passwords; revoke one first",
+            Store::MAX_APP_PASSWORDS
+        )),
+        NoSuchPassword => answer(StatusCode::NOT_FOUND, "no such app password"),
         Unknown => conflict("the mailbox was last changed by a newer version of jkbase".into()),
     }
 }
@@ -225,6 +238,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             "/projects/{id}/mail/mailboxes/{address}/restore",
             post(restore_mailbox),
         )
+        .merge(super::mailbox_access::routes())
         .route("/projects/{id}/mail/changes", get(list_mailbox_changes))
         .route("/admin/mail/planes", get(admin_list_planes))
         .route("/admin/mail/budget", get(admin_mail_budget))
@@ -305,7 +319,7 @@ pub(super) async fn list_mailboxes(
 
 /// What a change may do to the project.
 #[derive(Clone, Copy, PartialEq)]
-enum Gives {
+pub(super) enum Gives {
     Nothing,
     Something,
     /// A larger mail disk, which its storage quota must have room for.
@@ -313,7 +327,7 @@ enum Gives {
 }
 
 /// What every change does around its rule.
-async fn change(
+pub(super) async fn change(
     state: &AppState,
     tenant: &Tenant,
     headers: &HeaderMap,
@@ -341,7 +355,15 @@ async fn change(
         operator: state.is_admin_request(headers),
     };
     match rule(by, storage, crate::auth::timestamp()) {
-        Ok(Ok(m)) => Json(status_of(&m)).into_response(),
+        Ok(Ok(m)) => {
+            // Written already; from here on it is only about how soon.
+            if m.closing.is_some()
+                && let Some(access) = state.mail_access.get()
+            {
+                access.close(id);
+            }
+            Json(status_of(&m)).into_response()
+        }
         Ok(Err(r)) => refusal(id, r),
         Err(e) => internal_error(e),
     }

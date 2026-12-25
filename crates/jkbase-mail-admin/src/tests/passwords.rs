@@ -151,11 +151,9 @@ async fn one_whose_answer_was_lost_can_be_taken_back() {
 async fn one_without_a_tag_is_destroyed() {
     let (vm, ..) = with_two().await;
     let id = id_of(vm, 1);
-    let mut state = vm.state.lock().unwrap();
-    state
-        .add_password(&id, &json!({"description": ""}))
-        .unwrap();
-    drop(state);
+    let bare = json!({"description": ""});
+    let made = vm.state.lock().unwrap().add_password(&id, &bare);
+    made.unwrap();
     settle(vm, &table(Access::Open, &["pw-1", "pw-2"]), &[]).await;
     assert_eq!(vm.state.lock().unwrap().tags(), ["pw-1", "pw-2"]);
 }

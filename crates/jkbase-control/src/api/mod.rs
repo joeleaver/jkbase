@@ -54,6 +54,8 @@ mod mail_keys;
 mod mail_marketing;
 mod mail_outbound;
 mod mail_platform_domain;
+mod mailbox_access;
+mod mailbox_setup;
 mod mailboxes;
 mod objectstore_hooks;
 mod offsite_backup;
@@ -348,6 +350,7 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         .merge(authenticated)
         .merge(public)
         .merge(triggers)
+        .merge(mailbox_setup::routes())
         .layer(cors)
         .with_state(state)
 }
@@ -372,6 +375,8 @@ mod mail_approval_tests;
 mod mail_outbound_tests;
 #[cfg(test)]
 mod mail_tests;
+#[cfg(test)]
+mod mailbox_access_tests;
 #[cfg(test)]
 mod mailboxes_tests;
 #[cfg(test)]

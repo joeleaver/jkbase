@@ -150,6 +150,14 @@ struct Backend {
 impl MailBackend for Backend {
     fn find(&self, mbx_id: &str) -> MailLookup {
         match self.store.mailbox_plane_named(mbx_id) {
+            // Somebody lost a way in, and the VM may still let them: nobody gets to it before it
+            // has done so. Unreadable counts as that.
+            Ok(Some(plane)) if self.store.mail_sign_in_shut(&plane.mbx_id).unwrap_or(true) => {
+                match lookup(Some(plane)) {
+                    MailLookup::Serve(_) => MailLookup::TryAgain,
+                    other => other,
+                }
+            }
             Ok(plane) => lookup(plane),
             Err(e) => {
                 warn!(error = %e, "mail name not looked up");

@@ -167,6 +167,10 @@ impl Store {
     /// mail program's TLS name leads to. Asked with any label a stranger sends, so one that can't
     /// be an id reads nothing.
     pub fn mailbox_plane_named(&self, mbx_id: &str) -> Result<Option<MailboxPlane>> {
+        Self::plane_named_in(&self.db.begin_read()?, mbx_id)
+    }
+
+    pub(super) fn plane_named_in(txn: &impl ReadTxn, mbx_id: &str) -> Result<Option<MailboxPlane>> {
         #[derive(Deserialize)]
         struct Named {
             mbx_id: String,
@@ -174,25 +178,32 @@ impl Store {
         if !auth::is_mailbox_id("mbx", mbx_id) {
             return Ok(None);
         }
-        let txn = self.db.begin_read()?;
-        for e in txn.open_table(MAILBOX_PLANE)?.iter()? {
-            let (project, row) = e?;
-            // One that can't be read is somebody else's trouble.
-            if !decode::<Named>(row.value()).is_ok_and(|n| n.mbx_id == mbx_id) {
-                continue;
+        // Closed again before it is read as its project's: a write transaction opens a table once.
+        let project = {
+            let mut found = None;
+            for e in txn.read_table(MAILBOX_PLANE)?.iter()? {
+                let (project, row) = e?;
+                // One that can't be read is somebody else's trouble.
+                if decode::<Named>(row.value()).is_ok_and(|n| n.mbx_id == mbx_id) {
+                    found = Some(project.value().to_string());
+                    break;
+                }
             }
-            let Some(plane) = Self::plane_bound_in(&txn, project.value())? else {
-                return Ok(None);
-            };
-            let approved = Self::mail_approved_in(
-                &txn.open_table(MAIL_APPROVALS)?,
-                &txn.open_table(PROJECTS)?,
-                &plane.project_id,
-                &plane.tenant_id,
-            )?;
-            return Ok(approved.then_some(plane));
-        }
-        Ok(None)
+            found
+        };
+        let Some(project) = project else {
+            return Ok(None);
+        };
+        let Some(plane) = Self::plane_bound_in(txn, &project)? else {
+            return Ok(None);
+        };
+        let approved = Self::mail_approved_in(
+            &txn.read_table(MAIL_APPROVALS)?,
+            &txn.read_table(PROJECTS)?,
+            &plane.project_id,
+            &plane.tenant_id,
+        )?;
+        Ok(approved.then_some(plane))
     }
 
     /// Give `project_id` mailboxes, or start them again after they were off, revoked or failed.

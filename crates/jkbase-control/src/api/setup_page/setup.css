@@ -1,0 +1,26 @@
+:root {
+  color-scheme: light dark;
+  font: 1rem/1.5 system-ui, sans-serif;
+}
+main {
+  max-width: 36rem;
+  margin: 10vh auto;
+  padding: 0 1.25rem;
+}
+h1 {
+  font-size: 1.5rem;
+}
+button {
+  font: inherit;
+  padding: 0.6rem 1.1rem;
+}
+dt {
+  margin-top: 1rem;
+  opacity: 0.75;
+}
+dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  user-select: all;
+  font-family: ui-monospace, monospace;
+}
