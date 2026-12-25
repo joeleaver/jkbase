@@ -103,6 +103,7 @@ async fn a_refused_deploy_leaves_the_committed_rules() {
 async fn a_failed_rules_commit_refuses_before_teardown() {
     let dir = tempfile::tempdir().unwrap();
     let (plat, live) = setup(dir.path());
+    let store = plat.lock().await.store.clone();
     // Unreadable: a directory where the sidecar should be (EISDIR on read).
     std::fs::remove_file(live.join("_mail.json")).unwrap();
     std::fs::create_dir(live.join("_mail.json")).unwrap();
@@ -116,6 +117,8 @@ async fn a_failed_rules_commit_refuses_before_teardown() {
     );
     assert!(snapshot.exists(), "refused before teardown");
     assert!(accepts(dir.path(), "support"), "the previous rules stand");
+    let slot = store.get_vm_allocation("p1").unwrap();
+    assert!(slot.is_none(), "it took a slot, and doesn't need it");
 }
 
 /// The block began after the control plane's check: the VM and rules of the old version stand, and
@@ -143,4 +146,30 @@ async fn a_project_over_its_bandwidth_cap_is_refused_before_teardown() {
     assert_eq!(refused.map(|r| r.0.clone()), told, "{e:#}");
     assert!(snapshot.exists(), "refused before teardown");
     assert!(accepts(dir.path(), "support") && !accepts(dir.path(), "sales"));
+}
+
+/// With one slot free a dedicated project, which needs two, is refused before anything moves, and
+/// leaves the one to others. It used to fail past the commit point.
+#[tokio::test]
+async fn a_deploy_without_a_slot_for_each_vm_is_refused_before_teardown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plat, live) = setup(dir.path());
+    std::fs::write(live.join("_mail.json"), RULE.replace("support", "sales")).unwrap();
+    std::fs::write(live.join("_database.json"), r#"{"tier":"dedicated"}"#).unwrap();
+    let store = plat.lock().await.store.clone();
+    for n in 0..252 {
+        plat.lock().await.allocate_vm(&format!("other{n}")).unwrap();
+    }
+    let snapshot = dir.path().join("snapshots/p1");
+    std::fs::create_dir_all(&snapshot).unwrap();
+
+    let e = deploy(dir.path(), plat.clone()).await;
+    let full = e.downcast_ref::<jkbase_control::api::HostFull>();
+    assert!(full.is_some_and(|f| f.0.contains("try again")), "{e:#}");
+    assert!(snapshot.exists(), "refused before teardown");
+    assert!(accepts(dir.path(), "support") && !accepts(dir.path(), "sales"));
+    for id in ["p1", "p1.db"] {
+        assert!(store.get_vm_allocation(id).unwrap().is_none(), "{id}");
+    }
+    assert!(plat.lock().await.allocate_vm("last").is_ok());
 }

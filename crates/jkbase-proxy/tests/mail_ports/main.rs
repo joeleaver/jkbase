@@ -6,9 +6,10 @@ use harness::*;
 use jkbase_proxy::WakeError;
 use jkbase_proxy::mail_ports::{MailLimits, MailLookup};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Notify;
 
 const IMAP_HELLO: &str = "* OK ready\r\n";
@@ -367,4 +368,93 @@ async fn an_upgrade_loses_no_new_connection_and_ends_the_old_in_time() {
     h.serve_on(quick(), handed(&held));
     let mut c = h.secure(waiting, NAME).await.unwrap();
     expect(&mut c, IMAP_HELLO).await;
+}
+
+/// Where the VM ran when it was woken: an address of its own, on which nobody listens yet.
+const FIRST: &str = "127.0.0.3";
+
+/// A client whose VM is at [`FIRST`] and still refuses connections. The socket is that address's,
+/// to listen on when the test says so.
+async fn retrying() -> (Host, tokio_rustls::client::TlsStream<TcpStream>, TcpSocket) {
+    let limits = MailLimits {
+        connect: Duration::from_secs(10),
+        ..quick()
+    };
+    let h = Host::start(limits, IMAP_HELLO).await;
+    let port = TcpSocket::new_v4().unwrap();
+    let at = format!("{FIRST}:{}", h.vm_port);
+    port.bind(at.parse().unwrap()).unwrap();
+    *h.plane.runs.lock().unwrap() = vm_at(FIRST, 1);
+    let client = h.imaps(NAME).await;
+    until(|| h.plane.asked.load(Ordering::SeqCst) == 1).await;
+    // It has been refused, more than once.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(h.plane.asked.load(Ordering::SeqCst), 1);
+    (h, client, port)
+}
+
+async fn next(listener: &TcpListener) -> TcpStream {
+    soon(listener.accept()).await.unwrap().0
+}
+
+/// The VM came up again elsewhere, and another project's has its address: that one learns nothing,
+/// not even who the client is.
+#[tokio::test]
+async fn another_vm_at_the_address_gets_no_byte() {
+    let (mut h, mut c, port) = retrying().await;
+    *h.plane.runs.lock().unwrap() = vm_at("127.0.0.1", 2);
+    let stranger = port.listen(8).unwrap();
+    assert_eq!(rest(&mut next(&stranger).await).await, "");
+    // The client gets to its own all the same, by another wake.
+    expect(&mut c, IMAP_HELLO).await;
+    let (_, _, mut vm) = soon(h.vm.recv()).await.unwrap();
+    c.write_all(b"a1 LOGIN joe pw\r\n").await.unwrap();
+    expect(&mut vm, "a1 LOGIN joe pw\r\n").await;
+    assert_eq!(h.wakes(), 2);
+}
+
+/// The address alone doesn't tell: between two starts of the VM it may have been anybody's.
+#[tokio::test]
+async fn a_vm_started_anew_at_its_address_is_connected_to_anew() {
+    let (h, mut c, port) = retrying().await;
+    *h.plane.runs.lock().unwrap() = vm_at(FIRST, 2);
+    let listener = port.listen(8).unwrap();
+    assert_eq!(rest(&mut next(&listener).await).await, "");
+    let mut vm = next(&listener).await;
+    expect(&mut vm, "\r\n\r\n\0\r\nQUIT\n").await;
+    vm.write_all(IMAP_HELLO.as_bytes()).await.unwrap();
+    expect(&mut c, IMAP_HELLO).await;
+    assert_eq!(h.wakes(), 2);
+}
+
+#[tokio::test]
+async fn a_vm_that_stopped_meanwhile_means_try_again() {
+    let (h, mut c, port) = retrying().await;
+    *h.plane.runs.lock().unwrap() = None;
+    let stranger = port.listen(8).unwrap();
+    assert_eq!(rest(&mut next(&stranger).await).await, "");
+    assert_eq!(rest(&mut c).await, BYE);
+    assert_eq!(h.wakes(), 1);
+    h.no_sessions().await;
+}
+
+/// Asking has no time of its own, and a cut meanwhile ends the session before a byte is out.
+#[tokio::test]
+async fn while_the_vm_is_asked_for_a_cut_still_counts_and_so_does_the_clock() {
+    for cut in [true, false] {
+        let limits = MailLimits {
+            connect: Duration::from_millis(if cut { 10_000 } else { 500 }),
+            ..quick()
+        };
+        let mut h = Host::start(limits, IMAP_HELLO).await;
+        h.plane.stuck_at.store(2, Ordering::SeqCst);
+        let mut c = h.imaps(NAME).await;
+        until(|| h.plane.asked.load(Ordering::SeqCst) == 2).await;
+        if cut {
+            assert_eq!(h.sessions.cut_vm(VM), 1);
+        }
+        assert_eq!(rest(&mut c).await, if cut { "" } else { BYE });
+        h.no_sessions().await;
+        assert!(h.vm.try_recv().is_err());
+    }
 }

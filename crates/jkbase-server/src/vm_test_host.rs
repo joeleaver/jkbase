@@ -21,12 +21,22 @@ use tokio::sync::{Mutex, MutexGuard, Semaphore};
 
 pub(crate) const NO_TAP: &str = "vmtest-none";
 
-/// The slots that the next allocation of a VM gets, see [`Host::new`].
+/// The first slot of each test's host, see [`Host::new`].
 static SLOTS: std::sync::Mutex<Vec<VmAllocation>> = std::sync::Mutex::new(vec![]);
 
 pub(crate) fn take_slot(vm_id: &str) -> Option<VmAllocation> {
     let slots = SLOTS.lock().unwrap();
     slots.iter().find(|s| s.project_id == vm_id).cloned()
+}
+
+/// The slots of the host of the test whose app is the first of `vm_ids`. In all but the first, where
+/// the guest is, nobody answers.
+pub(crate) fn slots_of(vm_ids: &[&str]) -> Option<impl Fn(u8) -> (String, String, String)> {
+    let first = take_slot(crate::vm_identity::base_project_id(vm_ids[0]))?;
+    Some(move |octet| match octet {
+        2 => (first.tap_device.clone(), first.ip.clone(), first.mac.clone()),
+        n => (format!("{NO_TAP}{n}"), format!("127.0.0.{n}"), String::new()),
+    })
 }
 
 /// A guest agent and a Firecracker API that answer, but for what is held back.
