@@ -527,6 +527,19 @@ class Watching(Case):
             self.w.visits(["a.example"])
         self.assertEqual(rounds, [(watch.TICK, False), (watch.SITES, True)])
 
+    def test_without_sites_there_is_none_to_wait_for(self):
+        for hosts, ok in ([], True), (["a.example"], False):
+            w = watch.Watcher(self.paths, "1700000000", self.credentials)
+            seen = []
+
+            def tick(w=w, seen=seen):
+                seen.append(w.sites_ok)
+                return False
+
+            w.tick, w.follow, w.visits = tick, lambda: None, lambda hosts: None
+            w.run(hosts)
+            self.assertEqual(seen, [ok])
+
     def test_probes_are_a_minute_apart_even_when_poked(self):
         class Quiet:
             def __init__(self, **kw):

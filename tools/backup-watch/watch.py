@@ -438,6 +438,8 @@ class Watcher:
         threading.Thread(target=self.follow, daemon=True).start()
         if hosts:
             threading.Thread(target=self.visits, args=(hosts,), daemon=True).start()
+        else:  # rule D is off: no visit to wait for
+            self.sites_ok = True
         while True:
             start = time.monotonic()
             self.poke.clear()
