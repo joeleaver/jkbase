@@ -94,4 +94,5 @@ An existing VM keeps its layer. A new one in the store is for new VMs only.
 ## Test on a machine of its own
 
 `crates/jkbase-server/src/mail_vm/onbox.rs`: the whole life of a mail VM. Its header has the commands. It
-refuses a machine with a jkbase on it.
+refuses a machine with a jkbase on it. `crates/jkbase-server/src/tap/mail_fence_onbox.rs`: the fence alone. Run both through
+`tools/onbox-ns.sh`, which gives them a network and mounts of their own, so that the machine's rules stay as they are.

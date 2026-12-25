@@ -190,8 +190,13 @@ What the settings must say, and why:
 
 ### 3.5 Memory, sleep and how many fit
 
-**512 MiB and 1 vCPU.** Stalwart peaked at 153 MiB; kernel, agent and page cache need the rest [A: PR 4
-measures it, and may lower it to 384].
+**512 MiB and 1 vCPU.** Stalwart alone peaked at 153 MiB. The whole VM with its Firecracker, as its jail's
+cgroup counts it against the limit of 640 MiB [M]: 200 MiB after a first boot, 204 with 100 IMAP sessions in IDLE and
+214 with 300, over eight mailboxes. Filling the disk with messages of 8 MiB takes it to the limit, page cache
+included, and it goes on. Just woken it is a few MiB, as pages of the snapshot come in only when used and are
+partly counted elsewhere: no figure to plan with. Whether 384 MiB would do hasn't been tried.
+
+A first boot takes 8 to 9 s until clients are served, a wake from a snapshot 0.4 s [M].
 
 **The role runs jailed, with hard limits on memory, CPU and processes, from its first version.** It
 parses hostile mail all day. PR 4 doesn't merge without a test that shows each limit holding.
@@ -203,7 +208,7 @@ parses hostile mail all day. PR 4 doesn't merge without a test that shows each l
   sleep and is woken hourly until the queue is empty. **Until the host can ask for the queue and sees deliveries (PRs 5
   and 6), a mail VM never sleeps by itself**, only at a stop of the server.
 - Timed jobs (expunge at midnight, body cleanup at 04:00) don't run while it sleeps. Whether they catch
-  up after a wake is [A: PR 4].
+  up after a wake is [A]: PR 4's pass didn't look.
 - **Memory is reserved when mail is enabled for a project, not when the VM wakes.** A new server
   setting, `--mail-vm-budget-mib` (default 0: none), is the total. Enabling beyond it is refused with a
   clear message to the operator, and the customer hears only that mailboxes aren't available now; a wake
@@ -896,7 +901,7 @@ else's.
 | 1 | **Exhaustive VM roles**, then keep-warm keyed by VM id. No behaviour change | – | test |
 | 2 | **The host's tables**, mailbox and alias rules, `RCPT` decision, API and CLI for them. Nothing delivers yet. The list of needs and the check before each start (§3.1), with no name in it yet | – | test |
 | 3 | **The layer**: bake, settings file, first boot in the agent, process test of §12. Fork: source offer in IMAP, after-restore command (§7) | – | test |
-| 4 | **The `.mail` VM**: role, disk, jail and caps, fence, memory budget, wake and sleep, teardown, re-adoption | 1, 3 | test. Built, off; its on-box pass is still to be run |
+| 4 | **The `.mail` VM**: role, disk, jail and caps, fence, memory budget, wake and sleep, teardown, re-adoption | 1, 3 | test. Built, off; passed on a real VM |
 | 5 | **Management client** and reconciler, app passwords, setup link, header `From` script | 2, 4 | test |
 | 6 | **Inbound**: server's LMTP relay, header removal, room, probe, held and set-aside mail (§5.4). Switches PR 2's table on; server and edge can now do `mailboxes` | 5 | test |
 | 7 | **Client ports**: sockets, TLS names and wildcard certificate, 587 prologue, PROXY, limits | 1; whole path with 4 | test. Built, off |
@@ -915,6 +920,12 @@ else's.
 with its fence, disk and lifecycle. The jail passed on a real VM on 2026-12-24 (`examples/jailed_vm_smoke.rs`, kernel 7.0): the
 limits on CPU, processes and memory held when run into, and the VM was adopted, slept, and woke as another uid on another loop
 device. The file-size limit was only read back, and what the guest does with its disk and network wasn't looked at.
+
+The role passed on a real VM the same day (`mail_vm/onbox.rs` and `tap/mail_fence_onbox.rs`, kernel and network of a test
+machine, in a namespace of their own). From inside, a mail VM reached the host's submission port and nothing else, and forged frames
+didn't get out. It slept, woke, was adopted by the next server, and was replaced when it died or hung. Its mail outlived that, a
+server killed during launches and hibernates, and a full disk that then grew. A client at PR 7's ports woke it, signed in by IMAP and
+on both submission ports, and stored a message. Not looked at: submitting a message, timed jobs, many mail VMs side by side.
 
 **1, 2 and 3 can start now**, side by side. After 2: 8a, then 9. After 1: 7, against a scripted backend. After 4: 5, 10 and 12.
 Then 6, then 8b. Until 6 is in, PR 2's table is switched off and no mailbox address is accepted. The check of §3.1 must be installed on
