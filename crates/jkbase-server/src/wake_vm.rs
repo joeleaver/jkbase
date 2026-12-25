@@ -5,7 +5,7 @@ use crate::agent_client::{agent_answers, resync_clock_agent, sync_agent, wait_fo
 use crate::boot::Planes;
 use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk};
 use crate::deploy::LAST_SYNC;
-use crate::platform::{RUNTIME_CGROUP_PARENT, VmLifecycle};
+use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::project_facts::{
     check_project_has_database, check_project_has_volumes, live_tree, project_is_dedicated,
 };
@@ -62,12 +62,19 @@ pub(crate) async fn boot_vm(
         None => deploy_anew(vm, planes, generation.as_deref()).await,
     };
     let mut plat = planes.platform.lock().await;
-    // A deploy whose agent is late fails with its VM `Running`.
-    if booted.is_err() && plat.vm_states.get(project_id) == Some(&VmLifecycle::Waking) {
-        plat.vm_states.remove(project_id);
-        plat.vm_rootfs_hashes.remove(project_id);
+    if booted.is_err() {
+        no_longer_waking(&mut plat, project_id);
     }
     booted
+}
+
+/// A wake has failed, and what it booted is over. (A deploy whose agent is late fails with its VM
+/// `Running`: that stays.)
+pub(crate) fn no_longer_waking(plat: &mut PlatformState, id: &str) {
+    if plat.vm_states.get(id) == Some(&VmLifecycle::Waking) {
+        plat.vm_states.remove(id);
+        plat.vm_rootfs_hashes.remove(id);
+    }
 }
 
 /// Boot a VM that has no allocation, from `live`.
@@ -281,9 +288,10 @@ async fn restore_or_boot(
 
     // CONSUME the snapshot record — the last step before anything boots over the data disk,
     // restore and cold boot alike (see [`crate::snapshot_single_use`]). From here on no record
-    // exists, so no later exit of this wake — an abort, a panic, a host crash — can leave a snapshot that a later
-    // wake would resume onto the disk this guest is about to write. Consuming it this late (after
-    // the TAP and fence, which can fail before any guest runs) keeps it for the retry on those.
+    // exists, so no later exit of this wake — an abort, a panic, a crash of the server or the host —
+    // can leave a snapshot that a later wake would resume onto the disk this guest is about to
+    // write. Consuming it this late (after the TAP and fence, which can fail before any guest
+    // runs) keeps it for the retry on those.
     //
     // The decision is made on what was consumed. A restore is byte-correct ONLY if the snapshot
     // stamps the rootfs it ACTUALLY ran (valid hex, its immutable CAS blob still present) AND its
@@ -429,18 +437,18 @@ async fn restore_or_boot(
         Ok(t) => t,
         Err(e) => {
             // A `stop` that failed left it alive.
-            let dead = match vm_role {
+            let over = match vm_role {
                 VmRole::App | VmRole::Db => reap_firecracker(project_id).await,
-                VmRole::Mail => crate::mail_vm::prove_dead(platform, &launcher, project_id).await,
+                VmRole::Mail => crate::mail_vm::prove_over(platform, &launcher, project_id).await,
             };
-            if let Err(alive) = &dead {
-                tracing::error!(project = %project_id, error = %alive, "wake failed, and its VM won't die");
+            if let Err(why) = &over {
+                tracing::error!(project = %project_id, error = %why, "wake failed, and its VM isn't over");
             }
             if let Some(g) = disk_guard {
                 let let_go = match vm_role {
                     // All the same: attaching refuses one that is still in use.
                     VmRole::App | VmRole::Db => true,
-                    VmRole::Mail => dead.is_ok(),
+                    VmRole::Mail => over.is_ok(),
                 };
                 if let_go {
                     g.release().await;

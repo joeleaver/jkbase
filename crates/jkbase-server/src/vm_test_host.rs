@@ -133,6 +133,8 @@ pub(crate) struct Disk {
     pub(crate) attaching: AtomicBool,
     /// The next boot panics at it.
     pub(crate) panics: AtomicBool,
+    /// Nobody gets it detached while the test holds this.
+    pub(crate) stays: Mutex<()>,
 }
 
 impl Backend for Disk {
@@ -161,6 +163,7 @@ impl DataDiskProvider for Disk {
         })
     }
     async fn detach(&self, _: &str) -> jkbase_substrate::Result<()> {
+        let _gone = self.stays.lock().await;
         Ok(())
     }
     async fn destroy(&self, _: &str) -> jkbase_substrate::Result<()> {
@@ -320,6 +323,7 @@ impl Host {
             go: Semaphore::new(0),
             attaching: AtomicBool::new(false),
             panics: AtomicBool::new(false),
+            stays: Mutex::default(),
         });
         if !held.contains(&ATTACH) {
             disk.go.add_permits(1000);

@@ -1,7 +1,7 @@
 //! The end of a wake: the checks that decide whether a booted VM may be committed to Running, and
 //! [`abort_wake`], which throws one away when it may not.
 
-use crate::data_disk::DiskLeaseGuard;
+use crate::data_disk::{DiskLeaseGuard, close_pin};
 use crate::handoff;
 use crate::platform::PlatformState;
 use crate::vm_launch::frees_disk;
@@ -45,42 +45,46 @@ pub(crate) fn persist_active(
 }
 
 /// Abandon a booted-but-uncommitted wake: the project was deleted (or replaced) under it, its
-/// data-disk writer couldn't be recorded, or its state couldn't be persisted. Clear the wake's
-/// lifecycle state and throttle like any failed wake (so traffic at a deleted project can't drive
-/// serial boots), then SIGKILL the FC FIRST and release the guard AWAITED — not via the
-/// fire-and-forget Drop backstop, whose deferred detach could later `losetup -d` a recreated
-/// same-slug VM's live device. The platform lock is dropped first so the release's losetup I/O
-/// isn't held under the mutex. No handoff was written this wake (that happens at commit), but a
-/// stale one from a prior incarnation must not survive a delete-during-wake, so it is removed
-/// defensively.
+/// data-disk writer couldn't be recorded, or its state couldn't be persisted. SIGKILL the FC FIRST
+/// and release the guard AWAITED — not via the fire-and-forget Drop backstop, whose deferred
+/// detach could later `losetup -d` a recreated same-slug VM's live device. The platform lock is
+/// dropped first so the release's losetup I/O isn't held under the mutex. No handoff was written
+/// this wake (that happens at commit), but a stale one from a prior incarnation must not survive a
+/// delete-during-wake, so it is removed defensively.
 ///
 /// The hibernation snapshot needs nothing here: the wake consumed its record before booting
 /// (see [`crate::snapshot_single_use`]), so the guest being thrown away — which has run on the
 /// data disk — leaves no snapshot a later wake could resume onto it. That holds equally for the
-/// exits that never reach this function (the wake future dropped, a panic).
+/// exits that never reach this function (a panic).
+///
+/// **`Waking` is left as it is**, for the wake to end ([`crate::wake_vm::no_longer_waking`]) once this
+/// returns, throttled like any failed one (so traffic at a deleted project can't drive serial boots).
+/// However long the stop takes, the wake keeps the VM's lock, so that no other begins before it is over:
+/// it would use the same TAP and disk. For a mail VM whose end can't be proven, "over" is that its disk
+/// is held for the next start's reap.
 pub(crate) async fn abort_wake(
-    mut plat: tokio::sync::MutexGuard<'_, PlatformState>,
+    plat: tokio::sync::MutexGuard<'_, PlatformState>,
     project_id: &str,
     mut vm: VmInstance,
     disk_guard: Option<DiskLeaseGuard>,
     runtime_dir: &Path,
 ) {
-    plat.vm_states.remove(project_id);
-    plat.vm_rootfs_hashes.remove(project_id);
-    plat.wake_failures
-        .insert(project_id.to_string(), std::time::Instant::now());
+    let disk = plat.data_disk.clone();
     let platform = tokio::sync::MutexGuard::mutex(&plat);
     drop(plat);
     let stopped = vm.stop().await; // synchronous-to-death before detaching the disk it maps
     if let Some(g) = disk_guard {
-        if frees_disk(project_id, &stopped) {
+        let dead = frees_disk(project_id, &stopped);
+        if dead && close_pin(&disk, project_id).await.is_ok() {
             g.release().await; // detach + lease release inline; disarms so Drop no-ops
         } else {
             let mut plat = platform.lock().await;
             plat.disk_tokens.insert(project_id.to_string(), g.hold());
             let store = plat.store.clone();
             drop(plat);
-            crate::mail_vm::cut_off(&store, project_id).await;
+            if !dead {
+                crate::mail_vm::cut_off(&store, project_id).await;
+            }
         }
     }
     handoff::remove(runtime_dir, project_id);
@@ -93,7 +97,9 @@ mod tests {
     use crate::platform::VmLifecycle;
     use crate::rootfs_cas;
     use crate::snapshot_single_use::{snapshots_root, take_restore_plan};
+    use crate::wake_vm::no_longer_waking;
     use jkbase_control::store::{Project, SnapshotMeta, is_project_write_conflict};
+    use std::time::Duration;
     use tokio::sync::Mutex;
 
     fn project(id: &str) -> Project {
@@ -112,8 +118,9 @@ mod tests {
 
     /// A wake that RESTORED the guest and then failed to commit (the Active write or
     /// `set_writer_pid` failed, or the project was deleted) is thrown away by `abort_wake`: the
-    /// VM is stopped, the wake's state cleared and throttled. The restored guest may have written
-    /// its data disk, and no snapshot survives to resume onto it — the wake consumed it.
+    /// VM is stopped, and only then is the wake's state cleared. (That the VM's
+    /// lock is held till then, and the wake throttled: `wake_tests`.) The restored guest may have written its data disk, and no snapshot
+    /// survives to resume onto it — the wake consumed it.
     #[tokio::test]
     async fn abort_after_restore_stops_the_vm_and_leaves_no_snapshot() {
         let root = tempfile::tempdir().unwrap();
@@ -149,23 +156,31 @@ mod tests {
         );
 
         // The "restored VM": a real process standing in for its Firecracker, adopted by pid so
-        // `stop()` SIGKILLs it and confirms its death. A waiter thread reaps it, so the pid
-        // doesn't linger as a zombie that `proc_alive_at` would still count as alive.
+        // `stop()` SIGKILLs it and confirms its death. Until a thread reaps it, it is a zombie that
+        // `proc_alive_at` still counts as alive: a stop that takes long.
         let mut child = std::process::Command::new("sleep")
             .arg("60")
             .spawn()
             .unwrap();
         let pid = child.id();
         let starttime = proc_starttime(pid).unwrap();
-        let reaper = std::thread::spawn(move || child.wait());
         let runtime_dir = data.join("run");
         let vm = VmInstance::adopt("p", &runtime_dir, pid, starttime, None);
 
         let platform = Mutex::new(PlatformState::for_test(data, store));
         let mut plat = platform.lock().await;
         plat.vm_states.insert("p".into(), VmLifecycle::Waking);
-        abort_wake(plat, "p", vm, None, &runtime_dir).await;
+        let abort = abort_wake(plat, "p", vm, None, &runtime_dir);
+        tokio::pin!(abort);
+        let slow = tokio::time::timeout(Duration::from_millis(300), &mut abort);
+        assert!(slow.await.is_err(), "the VM isn't dead yet");
+        let waking = |plat: &PlatformState| plat.vm_states.get("p") == Some(&VmLifecycle::Waking);
+        assert!(waking(&*platform.lock().await), "it isn't over");
 
+        let reaper = std::thread::spawn(move || child.wait());
+        abort.await;
+        assert!(waking(&*platform.lock().await), "the wake ends it");
+        no_longer_waking(&mut *platform.lock().await, "p");
         reaper.join().unwrap().unwrap();
         assert!(!proc_alive_at(pid, starttime), "the VM must be stopped");
         let plat = platform.lock().await;
@@ -177,10 +192,6 @@ mod tests {
             "the next wake must cold-boot"
         );
         assert!(!plat.vm_states.contains_key("p"));
-        assert!(
-            plat.wake_failures.contains_key("p"),
-            "an aborted wake is throttled"
-        );
     }
 
     /// The commit CAS is on the generation captured when the wake STARTED: a delete +

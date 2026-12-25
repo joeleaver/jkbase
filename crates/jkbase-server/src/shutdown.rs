@@ -242,6 +242,8 @@ pub(crate) const SHUTDOWN_HIBERNATE_CONCURRENCY: usize = 4;
 /// (2 s health probe + 3 s log flush + the 60 s snapshot bound in `hibernate_project`), plus any
 /// wait for the platform lock and the force-stop arm's cleanup; the ~5 s left before
 /// [`SHUTDOWN_HARD_DEADLINE`] absorbs that, and the deadline bounds it whatever happens.
+/// A mail VM, the last to go, may need minutes more if its disk hangs (its death and its pages are
+/// each waited for): then the deadline ends the pass, and it starts from cold.
 pub(crate) const SHUTDOWN_LAUNCH_WINDOW: Duration = Duration::from_secs(40);
 /// The whole shutdown hibernation pass ends by here — under the units' `TimeoutStopSec=120`
 /// (tools/provision.sh, tools/deploy-server.sh), so this process exits on its own terms rather

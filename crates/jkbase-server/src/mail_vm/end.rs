@@ -3,15 +3,16 @@
 //! **nobody waits for it under the platform lock**, which every wake and deploy of the host needs:
 //! only under the VM's own ([`crate::vm_lock`]), which keeps every other operation on it out.
 //!
-//! It is killed and reaped, [`Launcher::reap`]'s limit at most, and cut off if that gives no proof.
-//! Disk and slot are let go only with the proof; without it the next start asks for it first
-//! ([`super::clear_earlier`]), and the disk's token stays, so that its lease is renewed meanwhile.
+//! It is killed and reaped, [`Launcher::reap`]'s limit at most, and cut off if that gives no proof. Then
+//! its disk is written out ([`super::prove_over`]), which can hang too. Disk and slot are let go only
+//! after both; else the next start asks for them first ([`super::clear_earlier`]), and the disk's token
+//! stays, so that its lease is renewed meanwhile.
 //!
 //! Whoever ends one does it in a task that isn't dropped. A server that crashes anywhere here leaves
 //! a jail without a hand-off record, which the next one reaps ([`super::adopt`]); after a panic the
 //! next holder of the lock begins anew.
 
-use super::prove_dead;
+use super::prove_over;
 use crate::handoff;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::tap::teardown_tap;
@@ -39,7 +40,7 @@ pub(super) enum Then {
 }
 
 /// End the VM `vm` is the lock of. `handle`: its, if the caller has taken it already. `Ok` = proven
-/// dead, and `then` is done.
+/// over, and `then` is done.
 pub(super) async fn end(
     platform: &Mutex<PlatformState>,
     vm: &VmGuard,
@@ -56,7 +57,7 @@ pub(super) async fn end(
         plat.vm_states.insert(id.into(), VmLifecycle::Hibernating);
         Launcher::of(&plat)
     };
-    let dead = prove_dead(platform, &launcher, id).await;
+    let over = prove_over(platform, &launcher, id).await;
     let (no_snapshot, slot, snapshots) = {
         let mut plat = platform.lock().await;
         match then {
@@ -72,7 +73,7 @@ pub(super) async fn end(
             vm_paths::snapshots(&plat.data_dir, id),
         )
     };
-    dead.map_err(|e| anyhow!("its mail VM can't be proven dead: {e}"))?;
+    over.map_err(|e| anyhow!("its mail VM {e}"))?;
     if then == Then::Removed {
         let errors = free_vm(vm, platform, Vec::new()).await;
         return match errors.is_empty() {
@@ -92,7 +93,7 @@ pub(super) async fn end(
     }
 }
 
-/// The VM is proven dead: its disk is let go, with or without a lease still on it.
+/// The VM is proven over: its disk is let go, with or without a lease still on it.
 pub(super) async fn free_disk(platform: &Mutex<PlatformState>, vm: &VmGuard) -> Result<()> {
     let hold = take_hold(&mut *platform.lock().await, vm);
     hold.release_or_detach().await

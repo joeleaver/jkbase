@@ -46,8 +46,8 @@ fn plan(store: &Store, root: &Path, cas: &Path) -> RestorePlan {
     take_restore_plan(store, "p", root, Some(3), cas, false).unwrap()
 }
 
-/// The wake future is dropped right after the snapshot was consumed — mid-restore, as when a
-/// client disconnects or the L4 wake timeout fires, so no exit path of the wake runs. The next
+/// The wake future is dropped right after the snapshot was consumed — mid-restore, as when the
+/// server crashes, so no exit path of the wake runs. The next
 /// wake still cold-boots: the record went with the consume, not with any cleanup after it.
 #[tokio::test]
 async fn a_wake_dropped_after_consuming_never_lets_the_snapshot_restore_again() {

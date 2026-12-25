@@ -6,6 +6,7 @@ use crate::adoption::proc_starttime;
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::hibernate::{Why, hibernate_if_free};
 use crate::log_shipper::LogShipper;
+use crate::mail_vm::HEALTH_NAME;
 use crate::vm_runtime::write_handoff_record;
 use crate::wake::wake_project;
 use jkbase_control::logstore::LogStore;
@@ -185,9 +186,14 @@ async fn answer(mut conn: impl AsyncRead + AsyncWrite + Unpin, api: Arc<Api>) {
     } else {
         "400 Bad Request"
     };
-    let _ = conn
-        .write_all(format!("HTTP/1.1 {status}\r\ncontent-length: 2\r\n\r\n{{}}").as_bytes())
-        .await;
+    // As a mail VM's agent says it; nobody asks another's.
+    let server = serde_json::json!({ "name": HEALTH_NAME, "running": true, "healthy": true });
+    let body = serde_json::json!({ "servers": [server] }).to_string();
+    let head = format!(
+        "HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    let _ = conn.write_all((head + &body).as_bytes()).await;
     while conn.read(&mut buf).await.is_ok_and(|n| n > 0) {}
 }
 
@@ -231,7 +237,7 @@ impl Vm {
             .unwrap();
         let agent = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ip = agent.local_addr().unwrap().to_string();
-        let run = dir.path().join("run");
+        let run = vm_paths::run(dir.path(), id);
         std::fs::create_dir_all(run.join(id)).unwrap();
         let socket = UnixListener::bind(run.join(id).join("firecracker.sock")).unwrap();
         let api = Arc::new(Api {

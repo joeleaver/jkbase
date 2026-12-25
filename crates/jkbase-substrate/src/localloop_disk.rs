@@ -14,7 +14,7 @@
 //! jkbase-server by the systemd cgroup, so "owner dead ⇒ writer dead" holds; the
 //! restore-path-fence card refines this to track the Firecracker PID directly.
 
-use crate::loops::{Loops, Pin};
+use crate::loops::{Closing, Loops, Pin};
 use crate::new_image;
 use crate::writer::{pid_holds, process_alive_with_identity, process_starttime};
 use crate::{
@@ -24,12 +24,24 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
+
+/// How long [`DataDiskProvider::close_pin`] waits for the disk's pages.
+const CLOSE_WAIT: Duration = Duration::from_secs(30);
 
 pub struct LocalLoop {
     dir: PathBuf,
     loops: Loops,
-    /// The attached loops, held open by disk id until the VM has the disk open.
-    pins: Mutex<HashMap<String, Pin>>,
+    /// The attached loops, held open by disk id: until the VM has the disk open, or, with
+    /// `keeps_pins`, until it is dead.
+    pins: Mutex<HashMap<String, PinState>>,
+    keeps_pins: bool,
+    close_wait: Duration,
+}
+
+enum PinState {
+    Held(Pin),
+    Closing(Closing),
 }
 
 /// The current read-write-once holder of a disk, persisted beside its image.
@@ -92,14 +104,49 @@ impl LocalLoop {
             dir,
             loops: Loops::new(),
             pins: Mutex::default(),
+            keeps_pins: false,
+            close_wait: CLOSE_WAIT,
         })
     }
 
-    async fn unpin(&self, id: &str) {
-        let pin = self.pins.lock().unwrap().remove(id);
-        if let Some(pin) = pin {
-            pin.close().await;
+    /// Keep each loop pinned for as long as its VM runs, against a VMM that turns on its host: alone
+    /// on its loop it could unbind it, wait until the number is another disk's, and open that. With
+    /// the pin the kernel puts the unbinding off (`loop_dev.rs`).
+    ///
+    /// Closing the pin is then what writes the disk's pages: see [`DataDiskProvider::close_pin`].
+    pub fn keeping_pins(mut self) -> Self {
+        self.keeps_pins = true;
+        self
+    }
+
+    pub fn keeps_pins(&self) -> bool {
+        self.keeps_pins
+    }
+
+    fn hold(&self, id: &str, pin: Pin) {
+        let mut pins = self.pins.lock().unwrap();
+        pins.insert(id.to_string(), PinState::Held(pin));
+    }
+
+    /// Close the pin of `id`, or wait for the one who does. Dropped, it closes all the same. `Err`: it
+    /// is closed, but not all of the disk's pages are on the image. Said once.
+    async fn unpin(&self, id: &str) -> std::result::Result<(), String> {
+        let mut closing = {
+            let mut pins = self.pins.lock().unwrap();
+            let closing = match pins.remove(id) {
+                None => return Ok(()),
+                Some(PinState::Held(pin)) => pin.close(self.keeps_pins),
+                Some(PinState::Closing(closing)) => closing,
+            };
+            pins.insert(id.to_string(), PinState::Closing(closing.clone()));
+            closing
+        };
+        let written = closing.done().await;
+        let mut pins = self.pins.lock().unwrap();
+        if matches!(pins.get(id), Some(PinState::Closing(c)) if c.is(&closing)) {
+            pins.remove(id);
         }
+        written
     }
 
     fn img_path(&self, id: &str) -> PathBuf {
@@ -209,7 +256,7 @@ impl DataDiskProvider for LocalLoop {
         }
         // Whatever the record says, a boot waits until the disk's last user has let go. That goes by
         // what the kernel has bound to the image.
-        self.unpin(id).await;
+        let _ = self.unpin(id).await;
         self.loops.let_go(id, &img).await?;
         // Bind a fresh loop device read-write.
         let dev = run("losetup", &["--find", "--show", img.to_str().unwrap()])
@@ -218,7 +265,7 @@ impl DataDiskProvider for LocalLoop {
             .to_string();
         // Held open from here, and seen to be this image's, before anybody is told of it.
         let pin = self.loops.pin(&dev, &img).await?;
-        self.pins.lock().unwrap().insert(id.to_string(), pin);
+        self.hold(id, pin);
         let pid = std::process::id();
         self.write_holder(
             id,
@@ -253,9 +300,9 @@ impl DataDiskProvider for LocalLoop {
                         ..h
                     },
                 )?;
-                // From here the writer's own descriptor keeps the number.
-                if opened {
-                    self.unpin(id).await;
+                // From here the writer's own descriptor keeps the number, if the writer is to be trusted.
+                if opened && !self.keeps_pins {
+                    let _ = self.unpin(id).await;
                 }
                 Ok(())
             }
@@ -299,6 +346,12 @@ impl DataDiskProvider for LocalLoop {
                 scope: id.to_string(),
             });
         }
+        // From here the loop stays this image's, whatever its writer does. If the adoption is refused
+        // below, the pin is closed as any other: once the writer is dead.
+        if self.keeps_pins {
+            let pin = self.loops.pin(loop_dev, &img).await?;
+            self.hold(id, pin);
+        }
         // (b) `fc_pid` must actually hold `loop_dev` open — proves it is the real writer,
         // not merely a live process that happens to carry the right pid+starttime.
         if !pid_holds(fc_pid, loop_dev) {
@@ -320,9 +373,20 @@ impl DataDiskProvider for LocalLoop {
         )
     }
 
+    async fn close_pin(&self, id: &str) -> Result<()> {
+        validate_id(id)?;
+        let closed = tokio::time::timeout(self.close_wait, self.unpin(id)).await;
+        let written = closed.map_err(|_| SubstrateError::DiskInUse {
+            scope: id.to_string(),
+            by: "its own pages, still being written".into(),
+            waited: self.close_wait,
+        })?;
+        written.map_err(|e| SubstrateError::Backend(format!("write out the disk of '{id}': {e}")))
+    }
+
     async fn detach(&self, id: &str) -> Result<()> {
         validate_id(id)?;
-        self.unpin(id).await;
+        let _ = self.unpin(id).await;
         if let Some(h) = self.read_holder(id) {
             // The record is a hint: the loop is unbound only if it is this disk's.
             let _ = self.loops.release(&h.loop_dev, &self.img_path(id)).await;
