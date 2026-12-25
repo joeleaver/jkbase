@@ -1,5 +1,6 @@
 //! What the host asks of a project's mail server (docs/managed-mailboxes-design.md §8.2), and how
-//! it brings that server in line with the host's own tables (§8.1).
+//! it brings that server in line with the host's own tables (§8.1); and how a letter gets into a
+//! mailbox (§5.1).
 //!
 //! **The guest is hostile.** Every answer is bounded in size and time and parsed into fixed types;
 //! an id it gave is checked before it goes into a request; nothing it says is quoted, for it knows
@@ -11,6 +12,7 @@
 mod client;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
+mod lmtp;
 mod mark;
 mod ops;
 mod passwords;
@@ -19,5 +21,6 @@ mod reconcile;
 mod tests;
 
 pub use client::{Client, Dial, Error};
+pub use lmtp::{Delivery, HDR_SENT_TO, Letter, Step, Unsendable, deliver};
 pub use passwords::{NewPassword, add_password, remove_password};
 pub use reconcile::{Access, Report, Usage, Wanted, reconcile, vm_quota};

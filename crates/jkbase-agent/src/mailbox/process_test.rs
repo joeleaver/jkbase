@@ -4,6 +4,7 @@
 //! no way out.
 
 mod access;
+mod delivery;
 mod harness;
 mod lifecycle;
 mod management;
@@ -35,6 +36,20 @@ async fn the_layers_settings_on_the_real_program() {
     lifecycle::no_default_is_back(&mut mail, &fresh).await;
     lifecycle::a_new_secret_replaces_the_old(&mut mail, &user).await;
     lifecycle::a_restore_makes_clients_start_over_once(&mut mail, &user).await;
+}
+
+/// Mail on its way in, by the host's own LMTP client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn the_hosts_letters_reach_the_real_program() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    let user = mail.make_mailbox("alice", "customer.example").await;
+    delivery::a_letter_arrives_whole_or_the_host_hears_why(&mail, &user).await;
+    let other = mail.make_mailbox("bob", "customer.example").await;
+    delivery::the_largest_letter_fits(&mail, &other).await;
+    mail.stop().await;
 }
 
 /// The host's own client and reconcile logic (`jkbase-mail-admin`) against the real program.

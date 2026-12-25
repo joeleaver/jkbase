@@ -119,6 +119,12 @@ The log names a trouble of a run once, not at each run, after `mail accounts:`
 | `mail VM not woken; its client ports stay shut` | Someone lost a way in and the VM can't be told. The reason is beside it |
 | `mail server call …` | No answer, or none that makes sense: the VM is slow, hangs or is on its way down. Whether it starts again is decided above, not here |
 
+## Mail on its way in
+
+Not connected yet: no mailbox address is accepted. `jkbase-mail-admin/src/lmtp.rs` is how the server will hand one letter to one
+mailbox. Only a `250` to the whole letter counts as stored; every other end says at which step it came, as that decides who has to
+wait (design §5.4). The program says `250` for a full mailbox too and keeps the letter in its queue, so the host has to know the room itself.
+
 ## When one fails
 
 1. The reason in `/admin/mail/planes`, then the log: `journalctl -u jkbase | grep -i 'mail'`.
