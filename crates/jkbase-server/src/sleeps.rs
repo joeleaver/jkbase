@@ -339,6 +339,9 @@ impl GetUp<'_> {
         plat.fc_stopping.remove(id);
         plat.vms.insert(id.to_string(), vm);
         plat.vm_states.insert(id.to_string(), VmLifecycle::Running);
+        // Its sleep is over in the same breath: whoever says now that it must stop is told that it is
+        // busy, not that it is falling asleep.
+        plat.sleeps.end(id);
         // The domain map kept its hosts. A project deleted meanwhile gets no routes: its teardown is
         // next in the queue.
         if vm_identity::proxy_routed(vm_identity::split_vm_id(id).1) {
