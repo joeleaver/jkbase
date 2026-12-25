@@ -203,6 +203,18 @@ struct SharedState {
     static_edge: Option<edge::StaticEdge>,
 }
 
+impl SharedState {
+    /// A visit reached the app of `project_id`: its idle clock starts over. Only for one that did. A
+    /// visit that is refused or whose wake fails used nothing, and if it counted, visitors would keep
+    /// a VM that can't serve them from ever being put to sleep and started afresh.
+    async fn record_activity(&self, project_id: &str) {
+        if let Some(tracker) = &self.activity {
+            let mut t = tracker.write().await;
+            t.insert(project_id.to_string(), Instant::now());
+        }
+    }
+}
+
 /// Serve the data-plane proxy until `shutdown` is cancelled, then GRACEFULLY DRAIN in-flight
 /// connections before returning (zero-bounce Phase 2). On cancel each accept loop stops accepting
 /// (the systemd-owned listening socket stays open for the successor) and every live connection is
@@ -429,16 +441,16 @@ async fn proxy_request(
     let project_id = target.project_id;
     let site = target.site.as_deref();
 
-    // Record activity per project (the VM), not per host.
-    if let Some(ref tracker) = shared.activity {
-        let mut t = tracker.write().await;
-        t.insert(project_id.clone(), Instant::now());
-    }
-
-    // Fast path: VM running. Routes are keyed by host-key too.
+    // Fast path: VM running. Routes are keyed by host-key too. Activity is recorded per project (the
+    // VM), not per host, and before the table is unlocked: a hibernation has to lock it to take the
+    // route away, so no VM goes to sleep between a visitor finding it and its stamp.
     let backend_ip = {
         let table = shared.routes.read().await;
-        table.get(&host_key).cloned()
+        let ip = table.get(&host_key).cloned();
+        if ip.is_some() {
+            shared.record_activity(&project_id).await;
+        }
+        ip
     };
 
     if let Some(ip) = backend_ip {
@@ -452,13 +464,16 @@ async fn proxy_request(
 
     info!(project = %project_id, host = %host_key, "waking hibernated project");
     match (cb)(project_id.clone()).await {
-        Ok(ip) => match forward_request(&shared, &ip, &project_id, site, client, req).await {
-            Ok(resp) => Ok(resp),
-            Err(e) => {
-                error!(project = %project_id, error = %e, "backend failed after wake");
-                Ok(bad_gateway())
+        Ok(ip) => {
+            shared.record_activity(&project_id).await;
+            match forward_request(&shared, &ip, &project_id, site, client, req).await {
+                Ok(resp) => Ok(resp),
+                Err(e) => {
+                    error!(project = %project_id, error = %e, "backend failed after wake");
+                    Ok(bad_gateway())
+                }
             }
-        },
+        }
         Err(WakeError::OverQuota(reason)) => {
             info!(project = %project_id, %reason, "refusing wake: over quota");
             Ok(payment_required(&reason))

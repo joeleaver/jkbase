@@ -8,13 +8,16 @@ use crate::db_vm::boot_db_vm;
 use crate::deploy_gate::{deploy_refusal, record_deployed_tier};
 use crate::l4_ports::read_l4_port_decls;
 use crate::log_shipper::LogShipper;
-use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle, unix_now};
+use crate::platform::{
+    PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle, lifecycle_in_flight, unix_now,
+};
 use crate::project_facts::{
     check_project_has_database, check_project_has_volumes, project_db_rules_enabled,
     project_is_dedicated,
 };
 use crate::tap::setup_tap;
-use crate::vm_runtime::{register_active_routes, write_handoff_record};
+use crate::vm_routes::route_if_current;
+use crate::vm_runtime::write_handoff_record;
 use crate::{handoff, layer_plan, vm_identity};
 use anyhow::{Context, Result};
 use jkbase_orch::vm::{VmConfig, VmInstance};
@@ -34,6 +37,39 @@ pub(crate) async fn handle_deploy(
     shipper: Arc<LogShipper>,
     commit: jkbase_control::api::DeployCommit,
 ) -> Result<()> {
+    deploy_vms(
+        project_id, platform, routing, domain_map, shipper, commit, false,
+    )
+    .await
+}
+
+/// The cold boot of a VM without an allocation, for the wake that drives it: the wake's own `Waking`
+/// stays up until the VM is committed, so other wakes, deploys and a teardown wait for this one.
+pub(crate) async fn deploy_for_wake(
+    project_id: &str,
+    platform: Arc<Mutex<PlatformState>>,
+    routing: jkbase_proxy::RoutingTable,
+    domain_map: DomainMap,
+    shipper: Arc<LogShipper>,
+) -> Result<()> {
+    // Boots the version already served: not an activation, so no commit to observe.
+    let commit = jkbase_control::api::DeployCommit::unobserved();
+    deploy_vms(
+        project_id, platform, routing, domain_map, shipper, commit, true,
+    )
+    .await
+}
+
+async fn deploy_vms(
+    project_id: &str,
+    platform: Arc<Mutex<PlatformState>>,
+    routing: jkbase_proxy::RoutingTable,
+    domain_map: DomainMap,
+    shipper: Arc<LogShipper>,
+    commit: jkbase_control::api::DeployCommit,
+    // The `Waking` on the project is the caller's.
+    in_wake: bool,
+) -> Result<()> {
     let deploying = platform.lock().await.deploying.clone();
     // Until every VM is up and routed, or the deploy has failed.
     let _deploying = deploying.begin(project_id);
@@ -44,15 +80,18 @@ pub(crate) async fn handle_deploy(
     // or worse (b) for a still-live hibernate, detach the disk its paused-but-alive FC
     // still maps and start a second writer. Budget ~80s to actually outlast hibernate's
     // worst case (3s log-ship + 60s snapshot timeout); on expiry FAIL CLOSED rather than
-    // charge ahead into a re-fence under a live peer — deploy is retryable.
+    // charge ahead into a re-fence under a live peer — deploy is retryable. The same goes for a
+    // wake's cold boot past its commit: it still waits for its agent, or boots the DB VM. (Two
+    // deploys that both wait can't meet: the control plane's deploy lock admits one, and a wake
+    // starts none while a deploy is marked.)
     let mut plat = {
         let mut attempt = 0;
         loop {
             let plat = platform.lock().await;
-            if matches!(
-                plat.vm_states.get(project_id),
-                Some(VmLifecycle::Waking) | Some(VmLifecycle::Hibernating)
-            ) {
+            if !in_wake
+                && (lifecycle_in_flight(plat.vm_states.get(project_id))
+                    || deploying.others(project_id))
+            {
                 if attempt >= 400 {
                     // Nothing touched yet: typed as a refusal so the control plane puts `live`
                     // back on the version the (still-running) old VM serves.
@@ -476,7 +515,7 @@ pub(crate) async fn handle_deploy(
     plat.vms.insert(project_id.to_string(), vm);
     plat.vm_states
         .insert(project_id.to_string(), VmLifecycle::Running);
-    plat.vm_incarnations.commit(project_id);
+    let incarnation = plat.vm_incarnations.commit(project_id);
     // [R4] Stamp the tier this deploy committed so the NEXT deploy can detect an in-place flip.
     // Stamped HERE, at commit-to-Running — not after `wait_for_agent`/`boot_db_vm` — because the
     // VM can already be writing its DB from this point: a later failure leaves this tree live (a
@@ -505,10 +544,6 @@ pub(crate) async fn handle_deploy(
         .ok()
         .flatten()
         .and_then(|p| p.current_version);
-    let active_domains = plat
-        .store
-        .list_active_domains_for_project(project_id)
-        .unwrap_or_default();
     drop(plat);
 
     // Persist the re-adoption record so a future jkbase-server upgrade re-adopts this VM (no
@@ -527,14 +562,15 @@ pub(crate) async fn handle_deploy(
 
     wait_for_agent(&alloc.ip).await?;
 
-    register_active_routes(
+    route_if_current(
+        &platform,
         &routing,
         &domain_map,
-        &active_domains,
         project_id,
+        incarnation,
         &alloc.ip,
     )
-    .await;
+    .await?;
 
     info!(project = %project_id, ip = %alloc.ip, "VM ready, routing active");
 

@@ -16,16 +16,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
-/// RAII reset of the in-memory `Waking` lifecycle for the task that elected itself the wake
-/// driver. On drop WITHOUT an explicit `commit()`, it removes the project's `Waking` entry so
-/// the project can be re-driven on the next request. This closes the brick (incident: nlnwt)
-/// where a client disconnect — the proxy awaits the wake inline per-request, so a disconnect
-/// DROPS this future mid-boot — or ANY early `?` exit (alloc read, `setup_tap`, `fence_data_disk`,
-/// the boot block) left `vm_states` stuck at `Waking` forever, recoverable only by a full service
-/// restart. Drop can't await the async mutex, so it spawns the removal (eventually-consistent),
-/// but it ALWAYS fires: the success path `commit()`s (disarming it); every other exit, including
-/// cancel/unwind, runs Drop. It only removes an entry that is STILL `Waking`, so it can't stomp a
-/// concurrent transition.
+/// The `Waking` lifecycle of the task elected to drive a wake, which must not outlive it: left
+/// behind, it makes every later wake wait for nobody until the service restarts (incident: nlnwt).
+/// The driver ends it with [`Self::failed`] or [`Self::commit`]; if it panics, Drop does. Drop can't
+/// await the async mutex, so it spawns the reset (eventually-consistent). Only an entry that is
+/// STILL `Waking` is touched, so it can't stomp a concurrent transition.
 pub(crate) struct WakingGuard {
     platform: Arc<Mutex<PlatformState>>,
     project_id: String,
@@ -44,6 +39,30 @@ impl WakingGuard {
     pub(crate) fn commit(mut self) {
         self.committed = true;
     }
+    /// The wake failed: throttle the next one and end `Waking` in one step, so that nobody starts
+    /// another boot in between.
+    pub(crate) async fn failed(self) {
+        let mut plat = self.platform.lock().await;
+        plat.wake_failures
+            .insert(self.project_id.clone(), std::time::Instant::now());
+        end_waking(&mut plat, &self.project_id);
+        drop(plat);
+        self.commit();
+    }
+}
+
+/// `Running` if the VM is there after all (a wake of a VM without a route), else no state: the next
+/// request boots it.
+fn end_waking(plat: &mut PlatformState, id: &str) {
+    if plat.vm_states.get(id) != Some(&VmLifecycle::Waking) {
+        return;
+    }
+    if plat.vms.contains_key(id) {
+        plat.vm_states.insert(id.to_string(), VmLifecycle::Running);
+    } else {
+        plat.vm_states.remove(id);
+        plat.vm_rootfs_hashes.remove(id);
+    }
 }
 
 impl Drop for WakingGuard {
@@ -54,11 +73,7 @@ impl Drop for WakingGuard {
         let platform = self.platform.clone();
         let pid = self.project_id.clone();
         tokio::spawn(async move {
-            let mut plat = platform.lock().await;
-            if plat.vm_states.get(&pid) == Some(&VmLifecycle::Waking) {
-                plat.vm_states.remove(&pid);
-                plat.vm_rootfs_hashes.remove(&pid);
-            }
+            end_waking(&mut *platform.lock().await, &pid);
         });
     }
 }
@@ -253,11 +268,10 @@ pub(crate) fn snapshot_restore_decision(
     }
 }
 
-/// A non-driver request waits here for the elected wake driver to publish the project's route.
-/// It also fast-fails the moment the driver leaves `Waking`/`Running` WITHOUT a route — i.e. the
-/// driver failed and reset the state — instead of hanging the full 30s, so the proxy returns
-/// Retry-After promptly and a fresh request re-drives a boot. (`Running` is tolerated: there's a
-/// brief window where the driver set `Running` but hasn't registered the route yet.)
+/// A request that isn't the wake's driver waits here for the route that the driver, or a deploy at
+/// work on the project, publishes. It also fast-fails the moment neither is at work any more without
+/// a route, i.e. the boot failed, instead of hanging the full 30s, so the proxy returns Retry-After
+/// promptly and a fresh request re-drives a boot.
 pub(crate) async fn wait_for_route(
     project_id: &str,
     platform: &Arc<Mutex<PlatformState>>,
@@ -265,19 +279,15 @@ pub(crate) async fn wait_for_route(
 ) -> Result<String> {
     for _ in 0..150 {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        {
-            let table = routing.read().await;
-            if let Some(ip) = table.get(project_id) {
-                return Ok(ip.clone());
-            }
+        // Both under the platform lock, under which a VM becomes `Running` and routed.
+        let plat = platform.lock().await;
+        if let Some(ip) = routing.read().await.get(project_id) {
+            return Ok(ip.clone());
         }
-        let p = platform.lock().await;
-        match p.vm_states.get(project_id) {
-            Some(VmLifecycle::Waking) | Some(VmLifecycle::Running) => {}
-            _ => {
-                drop(p);
-                anyhow::bail!("wake of {project_id} did not complete; retry");
-            }
+        if plat.vm_states.get(project_id) != Some(&VmLifecycle::Waking)
+            && !plat.deploying.contains(project_id)
+        {
+            anyhow::bail!("wake of {project_id} did not complete; retry");
         }
     }
     anyhow::bail!("timed out waiting for {project_id} to wake");

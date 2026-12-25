@@ -149,6 +149,11 @@ impl Deploying {
         self.map().contains_key(project)
     }
 
+    /// Whether a second deploy of `project` is at work besides the caller's own.
+    pub(crate) fn others(&self, project: &str) -> bool {
+        self.map().get(project).is_some_and(|n| *n > 1)
+    }
+
     fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, u32>> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -305,6 +310,11 @@ impl PlatformState {
     /// ([`Store::allocate_vm`]), so no concurrent deploy can take the same address. Returns it and
     /// whether it was created now.
     pub(crate) fn allocate_vm(&self, vm_id: &str) -> Result<(VmAllocation, bool)> {
+        #[cfg(test)]
+        if let Some(slot) = crate::vm_test_host::take_slot(vm_id) {
+            self.store.save_vm_allocation(&slot)?;
+            return Ok((slot, true));
+        }
         self.store.allocate_vm(vm_id, &self.host_id, &slot_identity)
     }
 

@@ -69,7 +69,11 @@ mod socket_activation;
 mod tap;
 mod teardown;
 mod vm_identity;
+mod vm_repair;
+mod vm_routes;
 mod vm_runtime;
+#[cfg(test)]
+mod vm_test_host;
 mod wake;
 mod wake_commit;
 mod wake_vm;

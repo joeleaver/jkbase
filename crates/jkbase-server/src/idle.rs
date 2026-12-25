@@ -5,10 +5,21 @@ use crate::hibernate::hibernate_unless;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use jkbase_proxy::ActivityTracker;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::info;
+
+/// An idle clock for each VM that runs, from now unless it has one, and none for any other. A stamp
+/// from before a VM stopped would put it to sleep right after its next boot, before anyone uses it.
+fn set_clocks(tracker: &mut HashMap<String, Instant>, running: HashSet<String>) {
+    tracker.retain(|id, _| running.contains(id));
+    let now = Instant::now();
+    for id in running {
+        tracker.entry(id).or_insert(now);
+    }
+}
 
 pub(crate) async fn idle_detection_loop(
     platform: Arc<Mutex<PlatformState>>,
@@ -33,7 +44,7 @@ pub(crate) async fn idle_detection_loop(
         // hibernation candidate and never scale to zero. Seeding `now` gives it an
         // idle clock that ages out after `idle_timeout` of no further activity.
         {
-            let running: Vec<String> = {
+            let running: HashSet<String> = {
                 let plat = platform.lock().await;
                 plat.vm_states
                     .iter()
@@ -41,11 +52,7 @@ pub(crate) async fn idle_detection_loop(
                     .map(|(id, _)| id.clone())
                     .collect()
             };
-            let mut tracker = activity.write().await;
-            let now = Instant::now();
-            for id in running {
-                tracker.entry(id).or_insert(now);
-            }
+            set_clocks(&mut *activity.write().await, running);
         }
 
         let candidates: Vec<String> = {
@@ -84,5 +91,24 @@ pub(crate) async fn idle_detection_loop(
                 tracker.remove(&project_id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vm_that_slept_starts_with_a_new_idle_clock() {
+        let long_ago = Instant::now() - Duration::from_secs(3600);
+        let mut tracker: HashMap<_, _> = ["asleep", "runs"]
+            .map(|id| (id.to_string(), long_ago))
+            .into();
+        set_clocks(&mut tracker, HashSet::from(["runs".into(), "new".into()]));
+        assert_eq!(tracker["runs"], long_ago, "still idle since then");
+        assert!(!tracker.contains_key("asleep"));
+        assert!(tracker["new"] > long_ago);
+        set_clocks(&mut tracker, HashSet::from(["asleep".into()]));
+        assert!(tracker["asleep"] > long_ago);
     }
 }

@@ -152,3 +152,73 @@ async fn http_wake_uses_the_app_seam_never_the_db_seam() {
         "HTTP routing must never wake through the DB seam"
     );
 }
+
+/// A visit restarts the app's idle clock only once it reaches the app: one whose wake fails must not
+/// keep a VM awake that can't serve it.
+#[tokio::test]
+async fn only_a_visit_that_reaches_the_app_counts_as_activity() {
+    let backend_port = spawn_backend().await;
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let domains = new_domain_map();
+    let routes = new_routing_table();
+    for project in ["broken", "asleep", "awake"] {
+        let target = DomainTarget {
+            project_id: project.to_string(),
+            site: None,
+            acme_delegation: None,
+        };
+        let host = format!("{project}.example.com");
+        domains.write().await.insert(host.clone(), target);
+        if project == "awake" {
+            routes.write().await.insert(host, "127.0.0.1".into());
+        }
+    }
+    let activity = jkbase_proxy::ActivityTracker::default();
+    let cfg = ProxyConfig {
+        http_port: proxy_port,
+        https_port: None,
+        platform_domain: "test.local".to_string(),
+        cert_manager: None,
+        api_addr: None,
+        storage_addr: None,
+        auth_addr: None,
+        mail_addr: None,
+        domains: Some(domains),
+        activity_tracker: Some(activity.clone()),
+        wake_callback: Some(Arc::new(|project: String| {
+            Box::pin(async move {
+                match project.as_str() {
+                    "asleep" => Ok("127.0.0.1".to_string()),
+                    _ => Err(jkbase_proxy::WakeError::Unavailable("test".into())),
+                }
+            })
+        })),
+        db_wake_callback: None,
+        backend_port,
+        relay_idle_timeout: Duration::from_secs(600),
+        max_concurrent_upgrades: 64,
+        http_listener: Some(proxy_listener),
+        https_listener: None,
+        db_auth_callback: None,
+        db_relay_registry: None,
+        db_max_concurrent: 1024,
+        db_preauth_max: 256,
+        db_preauth_per_ip_max: 32,
+        db_max_per_project: 64,
+        static_edge: None,
+    };
+    tokio::spawn(async move {
+        let _ = serve(cfg, routes, tokio_util::sync::CancellationToken::new()).await;
+    });
+    for (project, code, counts) in [
+        ("broken", "503", false),
+        ("asleep", "200", true),
+        ("awake", "200", true),
+    ] {
+        let (status, _) = get(proxy_port, &format!("{project}.example.com")).await;
+        assert!(status.contains(code), "{project}: {status}");
+        let stamped = activity.read().await.contains_key(project);
+        assert_eq!(stamped, counts, "{project}");
+    }
+}

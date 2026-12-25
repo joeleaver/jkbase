@@ -5,7 +5,7 @@
 use crate::agent_client::{agent_alive, agent_protocol_version};
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
-use crate::vm_runtime::register_active_routes;
+use crate::vm_routes::register_routes;
 use crate::{handoff, rootfs_cas, vm_identity};
 use jkbase_orch::vm::VmInstance;
 use jkbase_proxy::DomainMap;
@@ -302,7 +302,6 @@ pub(crate) async fn finish_adoption(
     );
     let (base_pid, vm_role) = vm_identity::split_vm_id(id);
     let over_quota;
-    let active_domains;
     {
         let mut plat = platform.lock().await;
         // A survivor's rendered id may be a DB VM (`{base}.db`): its BASE project is what every
@@ -336,14 +335,6 @@ pub(crate) async fn finish_adoption(
         plat.vm_rootfs_hashes
             .insert(id.to_string(), rec.base_rootfs_hash.clone());
         plat.wake_failures.remove(id);
-        // Never proxy-routed → no domains to register.
-        active_domains = if vm_identity::proxy_routed(vm_role) {
-            plat.store
-                .list_active_domains_for_project(base_pid)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
     }
 
     // Rewrite the handoff with the refreshed lease epoch so run/<id>/handoff.json stays
@@ -360,7 +351,10 @@ pub(crate) async fn finish_adoption(
     } else if over_quota {
         warn!(project = %id, "re-adoption: adopted an OVER-QUOTA survivor; not registering routes");
     } else {
-        register_active_routes(routing, domain_map, &active_domains, id, &rec2.ip).await;
+        let plat = platform.lock().await;
+        if let Err(e) = register_routes(&plat, routing, domain_map, id, &rec2.ip).await {
+            warn!(project = %id, error = %e, "re-adoption: not routed; the next request routes it");
+        }
     }
     info!(project = %id, %fc_pid, ip = %rec2.ip, "VM re-adopted (no bounce)");
     AdoptOutcome::Adopted
