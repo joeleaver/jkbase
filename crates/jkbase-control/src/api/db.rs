@@ -166,6 +166,11 @@ pub(super) async fn trigger_db_backup(
             .into_response();
     };
 
+    // It would have to wake the database.
+    if let Some(refused) = start_refusal(&state, &id) {
+        return refused;
+    }
+
     // Single-flight: refuse a new backup while one is already in progress, so a tenant can't
     // accumulate concurrent full-DB pulls into off-quota host disk (adversarial-review finding).
     if matches!(state.store.has_active_backup(&id), Ok(true)) {
@@ -247,6 +252,9 @@ async fn db_query_dispatch(
         )
             .into_response();
     };
+    if let Some(refused) = start_refusal(state, &id) {
+        return refused;
+    }
     match cb(id, op).await {
         Ok(res) => {
             let status = StatusCode::from_u16(res.status).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -568,12 +576,28 @@ pub(super) async fn db_schema_apply(
 
     // Reconcile gate: rhypedb crash-loops on an incompatible schema → roll back to the prior version.
     if let Err(reason) = wait_db_healthy(&state, &id).await {
+        // Put to sleep by the bandwidth cap before it answered: that says nothing of the schema, and
+        // no rollback could start.
+        if let Err(e) = may_start(&state, &id) {
+            return (
+                deploy_error_status(&e),
+                Json(ErrorResponse {
+                    error: format!(
+                        "{e}. The new schema is live as v{new_version}, but the database could \
+                         not be checked with it: if it doesn't come up then, roll back to \
+                         v{prev_version}"
+                    ),
+                }),
+            )
+                .into_response();
+        }
         // do_rollback repoints `live` + persists current_version=prev BEFORE its fallible VM-restart
         // callback, so on Err the deployment pointer is still on the prior version — but say so
         // rather than claiming a clean rollback. [adversarial-review: swallowed rollback error]
         let tail = match do_rollback(&state, &mut project, &prev_deploy_path, prev_version).await {
             Ok(()) => format!("rolled back to v{prev_version}."),
-            Err(e) if e.downcast_ref::<DeployRefused>().is_some() => format!(
+            // It never moved the pointer, or put it back.
+            Err(e) if project.current_version != Some(prev_version) => format!(
                 "rolling back to v{prev_version} was refused ({e}) — the new schema is still live; \
                  roll back or redeploy explicitly."
             ),

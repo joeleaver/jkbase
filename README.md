@@ -877,7 +877,8 @@ jkbase deploy
 ```
 
 **2. Push-to-deploy over git.** `connect` only mints a token and adds a local `jkbase` remote (it
-touches `.git/config`, nothing tracked); a push to `main` builds and deploys:
+touches `.git/config`, nothing tracked); a push to `main` builds and deploys. One that arrives during
+another build, a restart or a rollback is built and deployed right after it:
 
 ```bash
 jkbase repo connect          # mint a push token + add the local `jkbase` remote
@@ -1221,7 +1222,9 @@ A single `jkbase-server` process is the control plane, the reverse proxy, and th
 - **On-demand boot & hibernation.** Idle projects (default 5 min) hibernate to a snapshot; the next
   request — HTTP *or* the first UDP datagram — wakes them in ~125ms. A project
   over its monthly bandwidth cap is put to sleep whole, a dedicated database's VM included, and
-  stays parked until the monthly reset or a raised cap. The cap counts the traffic of all its VMs
+  stays parked until the monthly reset or a raised cap; until then deploys, git pushes (to
+  any branch), rollbacks, restarts, and database schema changes, restores, backups and queries are
+  refused. The cap counts the traffic of all its VMs
   plus the mail it sent, the figure `jkbase usage` shows.
 - **Per-project microVM.** Each project boots its own kernel under Firecracker + the jailer with a
   content-addressed, layered read-only rootfs (shared Wolfi base + per-language runtime, page-cached
