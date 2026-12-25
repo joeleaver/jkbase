@@ -301,12 +301,13 @@ async fn vm_answers(
         .find_map(|l| l.strip_prefix("content-length: ")?.parse().ok());
     let mut body = vec![0; length.unwrap_or(0)];
     stream.read_exact(&mut body).await?;
+    // Before it counts as seen: a test then changes the next one's answer, not this one's.
+    let answer = answer.lock().unwrap().clone();
     seen.lock().unwrap().push(Seen {
         client,
         head,
         body: body.len(),
     });
-    let answer = answer.lock().unwrap().clone();
     stream.write_all(answer.as_bytes()).await?;
     // Until the host has had enough.
     while stream.read(&mut [0; 1024]).await? > 0 {}

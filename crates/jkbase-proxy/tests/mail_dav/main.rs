@@ -459,7 +459,7 @@ async fn an_address_has_so_many_at_once_over_all_projects() {
             format!("GET /dav/cal/ HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n{LOGIN}\r\n");
         held.push(host.send(1, request.as_bytes()).await);
     }
-    until(|| host.open.load(Ordering::SeqCst) == 2).await;
+    until(|| host.seen.lock().unwrap().len() == 2).await;
     host.says(OK);
     let answer = host.ask(1, "GET /dav/cal/", LOGIN).await;
     assert!(status(&answer) == 429 && answer.contains("retry-after: "));
