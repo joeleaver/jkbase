@@ -237,3 +237,37 @@ async fn a_pinned_client_talks_to_its_own_process_only() {
         .unwrap();
     assert_eq!(served.await.unwrap(), [false, true]);
 }
+
+/// One that won't die, as in an I/O that hangs: the stop ends without having waited for the child.
+#[tokio::test(start_paused = true)]
+async fn a_stop_gives_up_on_a_process_that_doesnt_die() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = JailConfig {
+        chroot_base: dir.path().join("jail"),
+        cgroup_mount: dir.path().join("cg"),
+        ..config()
+    };
+    let jail = jail(&config).unwrap();
+    // A leaf that can't be removed, as one with a process in it.
+    let leaf = jail.layout.cgroup_dir.clone();
+    std::fs::create_dir_all(leaf.join("held")).unwrap();
+    let mut child = tokio::process::Command::new("sleep");
+    let child = child.arg("600").kill_on_drop(true).spawn().unwrap();
+    let mut vm = VmInstance {
+        id: "x".into(),
+        socket_path: dir.path().join("sock"),
+        vsock_path: None,
+        log_path: dir.path().join("log"),
+        handle: FcHandle::Owned(child),
+        client: FirecrackerClient::new(&dir.path().join("sock")),
+        cgroup_leaf: None,
+        jail: Some(jail),
+        out_of_step: AtomicBool::new(false),
+    };
+    assert!(vm.stop().await.is_err());
+    assert!(vm.pid().is_some(), "it was waited for");
+    std::fs::remove_dir_all(leaf).unwrap();
+    tokio::time::resume();
+    vm.stop().await.unwrap();
+    assert!(vm.pid().is_none(), "a dead one's exit is collected");
+}

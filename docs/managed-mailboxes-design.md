@@ -119,8 +119,9 @@ binary, the spam rules, and the first-boot settings. Built with
 binary carries an enterprise-only symbol. The layer records the fork commit and the hash of its source
 archive (§8.4).
 
-The metadata image pins the layer the VM boots, as for `.db`, so a new layer changes nothing until the
-VM is upgraded (§3.6).
+The metadata image pins the layers the VM boots, from the first try of its first boot, so a new layer changes
+nothing until the VM is upgraded (§3.6). When its facts change (host name, source address), the host makes a new image
+with the same layers and starts the VM cold. Operating it: [mail-vm.md](mail-vm.md).
 
 ### 3.3 Settings and first boot
 
@@ -137,6 +138,9 @@ Stalwart's file holds only where its store is. Everything else is objects in the
 The same runs at any cold boot where the settings version or the secret's hash differs from the store's: after
 an upgrade, a way back, or a restore, disk and host may disagree on both. Each step can be repeated:
 a crash in the middle starts again from step 1. This took 0.2 s where nothing waited on the network [M].
+
+The host gives the mail server 5 minutes to answer. If it doesn't, the VM is stopped and the plane is `failed` with
+the reason; the disk stays, and it is tried again after 30 s, then ever more rarely, up to once an hour.
 
 What the settings must say, and why:
 
@@ -171,14 +175,29 @@ What the settings must say, and why:
   storing and deleting in a loop can fill the disk in between. Before customers (§13), Stalwart must count what isn't cleaned
   up yet: a mailbox's use plus that stays under 1.25 × its quota.
 - The image is sparse. The project's storage quota counts its full size, as for other disks; billing
-  counts what is in use.
+  counts what is in use. Adding a mailbox or raising a quota is refused when the size the disk would
+  need doesn't fit beside the project's other files. Deleted mailboxes count until they are purged.
+- **A disk belongs to one plane (`mbx_id`), not to a project name.** The plane is marked
+  `vm_recorded` before anything of its VM is made on the host. Deleted, the mark goes with it to its
+  purge record, which stays until the server has removed the VM and its files; until then no newer plane
+  of that name may run.
+- **A file beside the disk names its plane**, written before the disk is made. A control store put back from
+  a backup may know less than the disk does, so a disk that names another plane, or none, is neither
+  booted nor deleted.
+- **No room on the host to grow it:** the VM goes on with the disk it has, and growing is tried again.
 - Should it fill anyway, rhypedb refuses writes, keeps reading, and recovers by itself when space
   returns [R]. Then LMTP answers `4xx` and the host keeps the message (§5.4).
 
 ### 3.5 Memory, sleep and how many fit
 
-**512 MiB and 1 vCPU.** Stalwart peaked at 153 MiB; kernel, agent and page cache need the rest [A: PR 4
-measures it, and may lower it to 384].
+**512 MiB and 1 vCPU.** Stalwart alone peaked at 153 MiB. The whole VM with its Firecracker, as its jail's
+cgroup counts it against the limit of 640 MiB [M]: 200 MiB after a first boot, 204 with 100 IMAP sessions in IDLE and
+214 with 300, over eight mailboxes. Filling the disk with messages of 8 MiB takes it to the limit: 510 are the guest's,
+which by then has used all its RAM, its own page cache included, and 123 the host's cache. Nothing was killed. Just
+woken it is a few MiB, as pages of the snapshot come in only when used and are partly counted elsewhere: no figure to
+plan with. Whether 384 MiB would do hasn't been tried.
+
+A first boot takes 8 to 9 s until clients are served, a wake from a snapshot 0.4 s [M].
 
 **The role runs jailed, with hard limits on memory, CPU and processes, from its first version.** It
 parses hostile mail all day. PR 4 doesn't merge without a test that shows each limit holding.
@@ -187,14 +206,18 @@ parses hostile mail all day. PR 4 doesn't merge without a test that shows each l
   minutes it hibernates as the others do. Any phone with push keeps it awake, so plan for mailboxes in
   use being **always on**; sleeping only pays for unused ones.
 - It isn't hibernated while its outbound queue is non-empty; after an hour of that it is allowed to
-  sleep and is woken hourly until the queue is empty.
+  sleep and is woken hourly until the queue is empty. **Until the host can ask for the queue and sees deliveries (PRs 5
+  and 6), a mail VM never sleeps by itself**, only at a stop of the server.
 - Timed jobs (expunge at midnight, body cleanup at 04:00) don't run while it sleeps. Whether they catch
-  up after a wake is [A: PR 4].
+  up after a wake is [A]: PR 4's pass didn't look.
 - **Memory is reserved when mail is enabled for a project, not when the VM wakes.** A new server
-  setting, `--mail-vm-budget-mib`, is the total. Enabling beyond it is refused with a clear message to
-  the operator; a wake is never refused for memory. Mail that can't be delivered because the host is
+  setting, `--mail-vm-budget-mib` (default 0: none), is the total. Enabling beyond it is refused with a
+  clear message to the operator, and the customer hears only that mailboxes aren't available now; a wake
+  is never refused for memory. A plane that is off, revoked or deleted gives its memory back once its VM
+  is proven gone; a `failed` one keeps it, as it is to be tried again. Mail that can't be delivered because the host is
   full is worse than a project that must wait.
-- How many fit: `budget / (512 + about 50 overhead)` [A], so a 16 GiB budget holds about 29 projects.
+- How many fit: `budget / 640`, the VM's memory limit (512 for the guest, 128 for the VMM), so a 16 GiB
+  budget holds 25 projects.
   Each also uses one of the host's 253 VM addresses.
 
 ### 3.6 Upgrade and rollback
@@ -588,7 +611,8 @@ reaches every copy.
 Two tables in the control store, bound to the project's owner like the approval, so a re-used project name inherits nothing.
 
 - `mailbox_plane`: `mbx_id`, state (`off`, `starting`, `on`, `upgrading`, `revoked`, `failed`), layer, settings version,
-  reserved memory, disk size.
+  reserved memory, why it failed, whether it may have a VM on the host, and the management secret, which no
+  answer or log shows. The disk's size is computed from the mailboxes.
 - `mailboxes`: a random id of the host's own, never used twice (§5.4), domain, local part, aliases, quota, last known use, state (`active`, `suspended`, `deleted` + date), its
   id in the VM, and for each app password its **tag** (§4.4), name and state (`active`, `revoked`, `lost`: §7). Never its number, which
   is used again, nor a secret.
@@ -639,7 +663,7 @@ All under the project's usual authorisation; "admin" is the project's.
 | `POST mailboxes/{addr}/export` | `mailbox export` | admin |
 | `GET mailboxes/{addr}/held` · `POST …/held/deliver` | `mailbox held <address> [--deliver]` | admin |
 | `GET client-settings` | `mailbox settings` | admin |
-| `/admin/mail/planes` … | `mail admin planes`, `limits`, `upgrade`, `platform-domain`, `grant-platform-domain`, `withdraw-platform-domain` | jkbase admin, by token |
+| `/admin/mail/planes` …, `/admin/mail/budget` | `mail admin planes`, `limits`, `upgrade`, `platform-domain`, `grant-platform-domain`, `withdraw-platform-domain` | jkbase admin, by token |
 
 **Every change is recorded** (who, what, when; never a secret). An admin can make a password for any mailbox in the
 project, and so read it. That is inherent in "the project's admins manage mailboxes", so the mailbox's owner gets a
@@ -878,7 +902,7 @@ else's.
 | 1 | **Exhaustive VM roles**, then keep-warm keyed by VM id. No behaviour change | – | test |
 | 2 | **The host's tables**, mailbox and alias rules, `RCPT` decision, API and CLI for them. Nothing delivers yet. The list of needs and the check before each start (§3.1), with no name in it yet | – | test |
 | 3 | **The layer**: bake, settings file, first boot in the agent, process test of §12. Fork: source offer in IMAP, after-restore command (§7) | – | test |
-| 4 | **The `.mail` VM**: role, disk, jail and caps, fence, memory budget, wake and sleep, teardown, re-adoption | 1, 3 | test |
+| 4 | **The `.mail` VM**: role, disk, jail and caps, fence, memory budget, wake and sleep, teardown, re-adoption | 1, 3 | test. Built, off; passed on a real VM |
 | 5 | **Management client** and reconciler, app passwords, setup link, header `From` script | 2, 4 | test |
 | 6 | **Inbound**: server's LMTP relay, header removal, room, probe, held and set-aside mail (§5.4). Switches PR 2's table on; server and edge can now do `mailboxes` | 5 | test |
 | 7 | **Client ports**: sockets, TLS names and wildcard certificate, 587 prologue, PROXY, limits | 1; whole path with 4 | test. Built, off |
@@ -898,10 +922,14 @@ with its fence, disk and lifecycle. The jail passed on a real VM on 2026-12-24 (
 limits on CPU, processes and memory held when run into, and the VM was adopted, slept, and woke as another uid on another loop
 device. The file-size limit was only read back, and what the guest does with its disk and network wasn't looked at.
 
-A jailed VM can't be snapshotted into the host's RAM as other VMs are: Firecracker can't open our file from inside the jail. It
-writes to the disk itself (`snapshot_into_dir`), and until that is done the sleep can't be called off. The part with the
-lifecycle has to choose that way for this role, and `MemoryReader::flush_drives` has to learn its disk, which has another
-name in the jail.
+The role passed on a real VM the same day (`mail_vm/onbox.rs` and `tap/mail_fence_onbox.rs`, kernel and network of a test
+machine, in a namespace of their own). From inside, a mail VM reached the host's submission port and nothing else, and forged frames
+didn't get out. It slept, woke, was adopted by the next server, and was replaced when it died or hung. Its mail outlived that, a
+server killed during launches and hibernates, and a full disk that then grew. A client at PR 7's ports woke it, signed in by IMAP and
+on both submission ports, and stored a message. Not looked at: submitting a message, timed jobs, many mail VMs side by side.
+
+A jailed VM isn't snapshotted into the host's RAM as other VMs are: Firecracker can't open our file from inside the jail. It
+writes to the disk itself (`snapshot_into_dir`), and until that is done the sleep can't be called off.
 
 **1, 2 and 3 can start now**, side by side. After 2: 8a, then 9. After 1: 7, against a scripted backend. After 4: 5, 10 and 12.
 Then 6, then 8b. Until 6 is in, PR 2's table is switched off and no mailbox address is accepted. The check of §3.1 must be installed on

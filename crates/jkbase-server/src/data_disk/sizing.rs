@@ -97,6 +97,8 @@ fn disk_size_for(data_dir: &Path, disk_id: &str, holds_db: bool, cap_bytes: u64)
         jkbase_common::storage::project_reserved_bytes(data_dir, base).saturating_sub(own_bytes);
     let app_disk_to_come = match role {
         vm_identity::VmRole::App => false, // its own
+        // Never holds the managed database, so it isn't sized here.
+        vm_identity::VmRole::Mail => false,
         vm_identity::VmRole::Db => {
             !image(vm_identity::VmRole::App).is_file() && check_project_has_volumes(data_dir, base)
         }

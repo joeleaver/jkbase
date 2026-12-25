@@ -7,6 +7,7 @@
 use super::Planes;
 use crate::cli::Args;
 use crate::socket_activation;
+use crate::vm_identity::{VmRole, vm_id};
 use crate::wake::app_wake_callback;
 use async_trait::async_trait;
 use jkbase_common::mailbox::{IMAP_PORT, SUBMISSION_PORT};
@@ -75,23 +76,21 @@ pub(crate) fn start(
         return closed(sessions);
     }
     certs.enable_mail_cert();
-    info!(
-        "mail client ports on; no project has a mail VM in this version, so every name is refused"
-    );
+    info!("mail client ports on");
     let config = MailPortsConfig {
         domain: args.domain.clone(),
         imap_tls: certs.mail_server_config(b"imap"),
         smtp_tls: certs.mail_server_config(b"smtp"),
-        backend: Arc::new(Backend {
-            store: store.clone(),
-            // Wakes by VM id, whatever its role.
-            wake: app_wake_callback(
+        // Wakes by VM id, whatever its role.
+        backend: backend(
+            store.clone(),
+            app_wake_callback(
                 planes.platform.clone(),
                 planes.routing.clone(),
                 planes.domains.clone(),
                 planes.shipper.clone(),
             ),
-        }),
+        ),
         sessions: sessions.clone(),
         activity: Some(activity.clone()),
         limits: MailLimits::default(),
@@ -137,6 +136,11 @@ fn bind(port: u16) -> anyhow::Result<TcpListener> {
     Ok(l)
 }
 
+/// What the ports ask: the store for a name, `wake` for its VM.
+pub(crate) fn backend(store: Store, wake: WakeCallback) -> Arc<dyn MailBackend> {
+    Arc::new(Backend { store, wake })
+}
+
 struct Backend {
     store: Store,
     wake: WakeCallback,
@@ -146,7 +150,7 @@ struct Backend {
 impl MailBackend for Backend {
     fn find(&self, mbx_id: &str) -> MailLookup {
         match self.store.mailbox_plane_named(mbx_id) {
-            Ok(plane) => lookup(plane, mail_vm_of),
+            Ok(plane) => lookup(plane),
             Err(e) => {
                 warn!(error = %e, "mail name not looked up");
                 MailLookup::TryAgain
@@ -159,25 +163,16 @@ impl MailBackend for Backend {
     }
 }
 
-/// The id of the project's mail VM. `None`: VMs have no mail role in this version
-/// ([`jkbase_common::vm_role::VmRole`]), so there is none to connect to.
-fn mail_vm_of(_project_id: &str) -> Option<String> {
-    None
-}
-
-fn lookup(plane: Option<MailboxPlane>, vm_of: impl Fn(&str) -> Option<String>) -> MailLookup {
+fn lookup(plane: Option<MailboxPlane>) -> MailLookup {
     let Some(plane) = plane else {
         return MailLookup::Unknown;
     };
     match plane.state {
         // `shut` is about mail arriving, not about reading it.
-        PlaneState::On => match vm_of(&plane.project_id) {
-            Some(vm_id) => MailLookup::Serve(MailRoute {
-                project_id: plane.project_id,
-                vm_id,
-            }),
-            None => MailLookup::TryAgain,
-        },
+        PlaneState::On => MailLookup::Serve(MailRoute {
+            vm_id: vm_id(&plane.project_id, VmRole::Mail),
+            project_id: plane.project_id,
+        }),
         PlaneState::Starting | PlaneState::Upgrading | PlaneState::Failed | PlaneState::Unknown => {
             MailLookup::TryAgain
         }
@@ -197,10 +192,13 @@ mod tests {
             tenant_id: "t".into(),
             generation: "g".into(),
             state,
+            state_seq: 0,
+            failure: None,
+            vm_recorded: true,
+            disk_made: true,
             layer: None,
             settings_version: 0,
             reserved_mem_mib: 0,
-            disk_bytes: 0,
             shut: true,
             max_mailboxes: 1,
             created_unix: 0,
@@ -208,18 +206,13 @@ mod tests {
     }
 
     #[test]
-    fn only_mail_that_is_on_is_served_and_only_where_there_is_a_vm() {
-        let vm = |p: &str| Some(format!("{p}.mail"));
-        let of = |state| lookup(Some(plane(state)), vm);
+    fn only_mail_that_is_on_is_served_by_the_projects_mail_vm() {
+        let of = |state| lookup(Some(plane(state)));
         let route = MailRoute {
             project_id: "shop".into(),
             vm_id: "shop.mail".into(),
         };
         assert_eq!(of(PlaneState::On), MailLookup::Serve(route));
-        assert_eq!(
-            lookup(Some(plane(PlaneState::On)), |_| None),
-            MailLookup::TryAgain
-        );
         for later in [
             PlaneState::Starting,
             PlaneState::Upgrading,
@@ -231,7 +224,7 @@ mod tests {
         for never in [PlaneState::Off, PlaneState::Revoked] {
             assert_eq!(of(never), MailLookup::Unknown, "{never:?}");
         }
-        assert_eq!(lookup(None, vm), MailLookup::Unknown);
+        assert_eq!(lookup(None), MailLookup::Unknown);
     }
 
     #[test]

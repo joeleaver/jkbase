@@ -3,6 +3,7 @@
 use crate::cli::Args;
 use crate::{handoff, rootfs_cas};
 use anyhow::Result;
+use jkbase_common::vm_paths;
 use jkbase_control::store::Store;
 use jkbase_orch::rootfs;
 use std::collections::HashSet;
@@ -30,7 +31,6 @@ pub(crate) async fn place_and_gc(
     let staging_rootfs = data_dir.join("base-rootfs.ext4");
     rootfs::build_base_rootfs(&args.agent_bin, &staging_rootfs).await?;
     let cas_dir = data_dir.join("base-rootfs");
-    let runtime_dir = data_dir.join("run");
     let (base_rootfs_path, base_rootfs_hash) = rootfs_cas::place(&staging_rootfs, &cas_dir)?;
     // FAIL CLOSED: only reap a blob we can PROVE no restorable snapshot references. If we can't
     // enumerate every snapshot's stamped hash, skip all deletes (a partial set would reap a live
@@ -50,7 +50,8 @@ pub(crate) async fn place_and_gc(
             // current_hash, and a survivor that hibernated before this start carries no snapshot
             // yet, so without this union its (old) blob would be reaped and its next hibernate
             // would stamp a missing blob → forced cold-boot. Cheap scan of run/*/handoff.json.
-            for rec in handoff::scan(&runtime_dir) {
+            let runs = vm_paths::roots(data_dir).into_iter().map(|r| r.join("run"));
+            for rec in runs.flat_map(|d| handoff::scan(&d)) {
                 if rootfs_cas::is_sha256_hex(&rec.base_rootfs_hash) {
                     keep.insert(rec.base_rootfs_hash.clone());
                 }

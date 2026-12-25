@@ -10,13 +10,13 @@
 //! does, after [`VmInstance::end_paused`] confirmed the VM's death, or resumes the VM and drops it.
 
 use super::jailed::Jail;
-use super::{FcHandle, VmInstance, kill_and_confirm, proc_alive_at, proc_starttime};
+use super::{FcHandle, VmInstance, proc_alive_at, proc_starttime};
 use crate::firecracker::Refused;
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -213,12 +213,14 @@ impl MemoryReader {
     pub fn flush_drives(&self, stop: &AtomicBool) -> Result<()> {
         let mut failed = None;
         for fd in std::fs::read_dir(format!("/proc/{}/fd", self.pid))? {
-            let Ok(dev) = std::fs::read_link(fd?.path()) else {
+            // By the device, not by its name: in a jail that is another.
+            let Ok(open) = std::fs::metadata(fd?.path()) else {
                 continue;
             };
-            let Some(name) = dev.to_str().and_then(|d| d.strip_prefix("/dev/loop")) else {
+            let Some(name) = loop_number(open.file_type().is_block_device(), open.rdev()) else {
                 continue;
             };
+            let dev = PathBuf::from(format!("/dev/loop{name}"));
             if let Err(e) = self.flush_drive(&dev, name, stop) {
                 if stop.load(Ordering::Relaxed) || !proc_alive_at(self.pid, self.starttime) {
                     return Err(e);
@@ -229,7 +231,7 @@ impl MemoryReader {
         failed.map_or(Ok(()), Err)
     }
 
-    fn flush_drive(&self, dev: &Path, name: &str, stop: &AtomicBool) -> Result<()> {
+    fn flush_drive(&self, dev: &Path, name: u32, stop: &AtomicBool) -> Result<()> {
         const STEP: u64 = 8 << 20;
         let backing = format!("/sys/block/loop{name}/loop/backing_file");
         let backing = std::fs::read_to_string(backing)?;
@@ -250,6 +252,12 @@ impl MemoryReader {
         File::open(backing.trim_end_matches('\n'))?.sync_all()?;
         Ok(())
     }
+}
+
+/// Which loop device a file is, if it is one.
+fn loop_number(block_device: bool, rdev: u64) -> Option<u32> {
+    const LOOP_MAJOR: u32 = 7;
+    (block_device && libc::major(rdev) == LOOP_MAJOR).then(|| libc::minor(rdev))
 }
 
 /// Write out the dirty pages in a part of `f`, and wait for them.
@@ -290,6 +298,12 @@ impl VmInstance {
             } => (*fc_pid, *fc_starttime),
         };
         Some(MemoryReader { pid, starttime })
+    }
+
+    /// Whether it runs in a jail, where it opens no file of ours: see
+    /// [`snapshot_into_ram`](Self::snapshot_into_ram).
+    pub fn is_jailed(&self) -> bool {
+        self.jail.is_some()
     }
 
     /// Whether the VM can no longer be snapshotted, only run on or be stopped.
@@ -381,23 +395,7 @@ impl VmInstance {
     /// not be used before.
     pub async fn end_paused(&mut self) -> Result<()> {
         info!(self.id, "snapshot created, killing process");
-        match &mut self.handle {
-            FcHandle::Owned(process) => {
-                process.kill().await?;
-                process.wait().await?;
-            }
-            FcHandle::Adopted {
-                fc_pid,
-                fc_starttime,
-            } if self.jail.is_none() => kill_and_confirm(*fc_pid, *fc_starttime).await?,
-            FcHandle::Adopted { .. } => {} // the jail's `reap` below kills and confirms
-        }
-        if let Some(jail) = &self.jail {
-            jail.reap().await?;
-        } else if self.socket_path.exists() {
-            let _ = tokio::fs::remove_file(&self.socket_path).await;
-        }
-        Ok(())
+        self.kill().await
     }
 
     /// Snapshot the VM into `snapshot_dir` and end it, in one go. Returns the snapshot's files.
