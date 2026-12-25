@@ -50,6 +50,8 @@ export function loadHeldMail(projectId, more) {
     render();
   }).catch(function(e) {
     if (!open(projectId)) return;
+    // What was there before the reload may be gone: not shown as if it were true.
+    if (!more) state.heldMail = state.heldNext = null;
     state.heldError = e.message;
     state.heldLoading = false;
     render();

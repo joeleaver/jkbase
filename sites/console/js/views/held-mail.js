@@ -76,7 +76,7 @@ export function renderHeldMailView(project) {
   } else if (!letters.length) {
     body = h("div", { className: "empty-state" },
       h("div", { className: "empty-state-title" }, "No mail is waiting"),
-      h("div", { className: "empty-state-desc" }, "Everything that came for your mailboxes was delivered.")
+      h("div", { className: "empty-state-desc" }, "Letters show here when we can't deliver them at once.")
     );
   } else {
     body = letters.map(function(l) { return letter(project, l); });
@@ -95,7 +95,7 @@ export function renderHeldMailView(project) {
         again ? h("button", {
           className: "btn btn-secondary btn-sm",
           disabled: state.heldLoading ? "disabled" : null,
-          onClick: function() { loadHeldMail(project.id, !state.heldError); },
+          onClick: function() { loadHeldMail(project.id, !!letters); },
         }, state.heldLoading ? "Loading..." : (state.heldError ? "Try again" : "Show more")) : null
       )
     )
