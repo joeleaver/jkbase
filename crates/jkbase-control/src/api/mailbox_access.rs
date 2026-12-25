@@ -6,6 +6,7 @@
 
 use super::mailboxes::{Gives, change, not_available, not_enabled, refusal};
 use super::*;
+use crate::mail::client_setup::PORTS;
 use crate::store::{
     AppPasswordState, By, Mailbox, MailboxPlane, MailboxRefusal, app_password_name,
 };
@@ -91,20 +92,25 @@ pub(super) fn unkept(answer: impl IntoResponse) -> Response {
     ([(axum::http::header::CACHE_CONTROL, "no-store")], answer).into_response()
 }
 
-fn platform(state: &AppState) -> String {
+pub(super) fn platform(state: &AppState) -> String {
     jkbase_common::routing::normalize_host(&state.platform_domain)
+}
+
+/// The one name of the plane's servers, for all protocols.
+pub(super) fn mail_host(state: &AppState, mbx_id: &str) -> String {
+    format!("{mbx_id}.mail.{}", platform(state))
 }
 
 fn settings_of(state: &AppState, mbx_id: &str) -> ClientSettings {
     let at = |port, security| MailServer {
-        host: format!("{mbx_id}.mail.{}", platform(state)),
+        host: mail_host(state, mbx_id),
         port,
         security,
     };
     ClientSettings {
-        imap: at(993, "tls"),
-        smtp: at(465, "tls"),
-        smtp_starttls: at(587, "starttls"),
+        imap: at(PORTS.imaps, "tls"),
+        smtp: at(PORTS.submissions, "tls"),
+        smtp_starttls: at(PORTS.submission, "starttls"),
     }
 }
 

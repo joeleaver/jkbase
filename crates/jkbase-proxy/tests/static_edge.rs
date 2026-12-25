@@ -196,6 +196,7 @@ async fn setup_limited(
         db_preauth_per_ip_max: 32,
         db_max_per_project: 64,
         static_edge: Some(edge.clone()),
+        mail_setup: false,
         mail_dav: None,
     };
     tokio::spawn(async move {

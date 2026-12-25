@@ -421,6 +421,8 @@ async fn async_main() -> Result<()> {
         cert_manager.as_ref(),
         &mail_sessions,
     );
+    // Mail programs are told the servers' names only where those answer.
+    proxy_config.mail_setup = proxy_config.mail_dav.is_some() && mail_vm::available();
     let proxy_port = proxy_config.http_port;
     let proxy_routes = routing_table.clone();
 

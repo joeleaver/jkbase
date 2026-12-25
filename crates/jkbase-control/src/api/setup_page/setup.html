@@ -7,6 +7,7 @@
     <title>Set up your mailbox</title>
     <link rel="stylesheet" href="/mail/setup.css" />
     <script src="/mail/setup.js" defer></script>
+    <script src="/mail/profile.js" defer></script>
   </head>
   <body>
     <main>
@@ -32,6 +33,14 @@
           <dt>Outgoing mail, if your program can't use that</dt>
           <dd id="smtp_starttls"></dd>
         </dl>
+        <form id="profile" method="post" action="/mail/profile">
+          <input type="hidden" name="address" />
+          <p>
+            On an iPhone, iPad or Mac, a profile can enter all but the password, for mail, calendars
+            and contacts. Copy the password first: the device asks for it.
+          </p>
+          <button type="submit">Get the profile</button>
+        </form>
       </section>
       <p id="said" role="status"></p>
       <noscript><p>This page needs JavaScript.</p></noscript>
