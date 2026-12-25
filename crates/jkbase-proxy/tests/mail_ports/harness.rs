@@ -63,6 +63,9 @@ impl MailBackend for Plane {
     fn find(&self, mbx_id: &str) -> MailLookup {
         (self.answers.lock().unwrap())(mbx_id)
     }
+    async fn running(&self, _: &str) -> Option<String> {
+        None // not asked by the ports
+    }
     async fn wake(&self, vm_id: &str) -> Result<String, WakeError> {
         assert_eq!(vm_id, VM);
         self.wakes.fetch_add(1, Ordering::SeqCst);

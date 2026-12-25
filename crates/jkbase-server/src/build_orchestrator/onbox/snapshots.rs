@@ -329,6 +329,7 @@ async fn wake_on_ws_restamp_e2e() {
         db_preauth_per_ip_max: 32,
         db_max_per_project: 64,
         static_edge: None,
+        mail_dav: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
     let proxy = tokio::spawn(jkbase_proxy::serve(cfg, routes, shutdown.clone()));

@@ -1,7 +1,7 @@
 //! The first check on a connection, before a byte is read: how fast its address opens new ones,
 //! and how many are open in all.
 
-use super::{AddressKey, MailLimits};
+use super::AddressKey;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,7 @@ use tokio::time::Instant;
 /// still holds): refusing would let a crowd lock everybody else out.
 const MAX_TRACKED: usize = 100_000;
 
-pub(super) struct Door {
+pub(crate) struct Door {
     open: Arc<Semaphore>,
     /// Connections an address may open at once, and gets back over a minute.
     burst: f64,
@@ -39,10 +39,10 @@ impl Bucket {
 }
 
 impl Door {
-    pub(super) fn new(limits: &MailLimits) -> Door {
+    pub(crate) fn new(new_per_minute: u32, open_total: usize) -> Door {
         Door {
-            open: Arc::new(Semaphore::new(limits.open_total)),
-            burst: f64::from(limits.new_per_minute),
+            open: Arc::new(Semaphore::new(open_total)),
+            burst: f64::from(new_per_minute),
             recent: Mutex::new(Recent {
                 by_address: HashMap::new(),
                 swept: None,
@@ -52,7 +52,7 @@ impl Door {
     }
 
     /// A place for one connection, held until it is dropped; `None` = close it.
-    pub(super) fn enter(&self, ip: IpAddr, now: Instant) -> Option<OwnedSemaphorePermit> {
+    pub(crate) fn enter(&self, ip: IpAddr, now: Instant) -> Option<OwnedSemaphorePermit> {
         if !self.under_rate(ip.into(), now) {
             return None;
         }
@@ -104,11 +104,7 @@ mod tests {
     use super::*;
 
     fn door(new_per_minute: u32, open_total: usize) -> Door {
-        Door::new(&MailLimits {
-            new_per_minute,
-            open_total,
-            ..Default::default()
-        })
+        Door::new(new_per_minute, open_total)
     }
 
     fn ip(s: &str) -> IpAddr {

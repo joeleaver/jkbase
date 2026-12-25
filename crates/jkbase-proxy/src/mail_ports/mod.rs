@@ -9,9 +9,9 @@
 //! ([`relay`]). Nothing is woken for a name that isn't a mailbox plane's, and no byte of IMAP, nor
 //! of SMTP after TLS, is read for its meaning.
 
-mod door;
+pub(crate) mod door;
 mod prologue;
-mod proxy_v2;
+pub(crate) mod proxy_v2;
 mod relay;
 mod session;
 pub mod sessions;
@@ -72,6 +72,8 @@ pub trait MailBackend: Send + Sync {
     fn find(&self, mbx_id: &str) -> MailLookup;
     /// Bring the mail VM up and return its private address.
     async fn wake(&self, vm_id: &str) -> Result<String, WakeError>;
+    /// The private address of the mail VM if it runs now. Wakes nothing.
+    async fn running(&self, vm_id: &str) -> Option<String>;
 }
 
 /// The limits at the door (§4.3) and the deadlines of a session.
@@ -175,7 +177,7 @@ pub async fn serve(
         backend: config.backend,
         sessions: config.sessions,
         activity: config.activity,
-        door: Door::new(&config.limits),
+        door: Door::new(config.limits.new_per_minute, config.limits.open_total),
         limits: config.limits,
         vm_imap_port: config.vm_imap_port,
         vm_submission_port: config.vm_submission_port,

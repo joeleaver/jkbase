@@ -13,7 +13,7 @@ const TLV_SSL_CIPHER: u8 = 0x23;
 const CLIENT_SSL: u8 = 0x01;
 
 /// `tls`: the client's protocol version and cipher suite, by name.
-pub(super) fn header(client: SocketAddr, server: SocketAddr, tls: (&str, &str)) -> Vec<u8> {
+pub(crate) fn header(client: SocketAddr, server: SocketAddr, tls: (&str, &str)) -> Vec<u8> {
     let mut body = Vec::with_capacity(96);
     let family = match (client.ip().to_canonical(), server.ip().to_canonical()) {
         (IpAddr::V4(c), IpAddr::V4(s)) => {

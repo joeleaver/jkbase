@@ -1,5 +1,6 @@
 //! The managed mailboxes' client ports (993, 465, 587; docs/mailbox-client-ports.md): their
-//! sockets, their certificate, and what a mail name leads to. Off unless `--mailbox-ports`.
+//! sockets, their certificate, and what a mail name leads to, there and for calendars and contacts
+//! on the public HTTPS port. Off unless `--mailbox-ports`.
 //!
 //! Nothing here stops the server from booting: a port that can't be had is logged and stays
 //! closed, since web hosting must not go down for mail.
@@ -10,14 +11,16 @@ use crate::socket_activation;
 use crate::vm_identity::{VmRole, split_vm_id, vm_id};
 use crate::wake::app_wake_callback;
 use async_trait::async_trait;
-use jkbase_common::mailbox::{IMAP_PORT, SUBMISSION_PORT};
+use jkbase_common::mailbox::{HTTP_PORT, IMAP_PORT, SUBMISSION_PORT};
+use jkbase_common::routing::vm_key;
 use jkbase_control::store::{MailboxPlane, PlaneState, Store};
+use jkbase_proxy::mail_dav::{DavLimits, MailDavConfig};
 use jkbase_proxy::mail_ports::sessions::MailSessions;
 use jkbase_proxy::mail_ports::{
     MailBackend, MailLimits, MailLookup, MailPort, MailPortsConfig, MailRoute, serve,
 };
 use jkbase_proxy::tls::CertManager;
-use jkbase_proxy::{ActivityTracker, WakeCallback, WakeError};
+use jkbase_proxy::{ActivityTracker, RoutingTable, WakeCallback, WakeError};
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Arc;
 use tokio::task::JoinHandle;
@@ -45,9 +48,9 @@ pub(crate) fn start(
     store: &Store,
     activity: &ActivityTracker,
     certs: Option<&Arc<CertManager>>,
+    sessions: Arc<MailSessions>,
     shutdown: &CancellationToken,
 ) -> MailboxPorts {
-    let sessions = MailSessions::new();
     let closed = |sessions| MailboxPorts {
         sessions,
         serving: tokio::spawn(async {}),
@@ -67,6 +70,8 @@ pub(crate) fn start(
         error!("--mailbox-ports needs --tls: the mail client ports stay closed");
         return closed(sessions);
     };
+    // Calendars and contacts need it too, whatever becomes of the ports.
+    certs.enable_mail_cert();
     let listeners = listeners(
         &args.mailbox_port_numbers,
         socket_activation::activated(),
@@ -75,22 +80,12 @@ pub(crate) fn start(
     if listeners.is_empty() {
         return closed(sessions);
     }
-    certs.enable_mail_cert();
     info!("mail client ports on");
     let config = MailPortsConfig {
         domain: args.domain.clone(),
         imap_tls: certs.mail_server_config(b"imap"),
         smtp_tls: certs.mail_server_config(b"smtp"),
-        // Wakes by VM id, whatever its role.
-        backend: backend(
-            store.clone(),
-            app_wake_callback(
-                planes.platform.clone(),
-                planes.routing.clone(),
-                planes.domains.clone(),
-                planes.shipper.clone(),
-            ),
-        ),
+        backend: planes_backend(planes, store),
         sessions: sessions.clone(),
         activity: Some(activity.clone()),
         limits: MailLimits::default(),
@@ -101,6 +96,34 @@ pub(crate) fn start(
         sessions,
         serving: tokio::spawn(serve(config, listeners, shutdown.clone())),
     }
+}
+
+/// Calendars and contacts, for the public proxy: with the ports, or not at all.
+pub(crate) fn dav(
+    args: &Args,
+    planes: &Planes,
+    store: &Store,
+    certs: Option<&Arc<CertManager>>,
+    sessions: &Arc<MailSessions>,
+) -> Option<MailDavConfig> {
+    // Without TLS the passwords would cross the internet as they are.
+    (args.mailbox_ports && certs.is_some()).then(|| MailDavConfig {
+        backend: planes_backend(planes, store),
+        sessions: sessions.clone(),
+        limits: DavLimits::default(),
+        vm_port: HTTP_PORT,
+    })
+}
+
+fn planes_backend(planes: &Planes, store: &Store) -> Arc<dyn MailBackend> {
+    // Wakes by VM id, whatever its role.
+    let wake = app_wake_callback(
+        planes.platform.clone(),
+        planes.routing.clone(),
+        planes.domains.clone(),
+        planes.shipper.clone(),
+    );
+    backend(store.clone(), planes.routing.clone(), wake)
 }
 
 /// The ports that can be had: from systemd if it started us with sockets, else bound here.
@@ -136,13 +159,22 @@ fn bind(port: u16) -> anyhow::Result<TcpListener> {
     Ok(l)
 }
 
-/// What the ports ask: the store for a name, `wake` for its VM.
-pub(crate) fn backend(store: Store, wake: WakeCallback) -> Arc<dyn MailBackend> {
-    Arc::new(Backend { store, wake })
+/// What the ports ask: the store for a name, `routing` and `wake` for its VM.
+pub(crate) fn backend(
+    store: Store,
+    routing: RoutingTable,
+    wake: WakeCallback,
+) -> Arc<dyn MailBackend> {
+    Arc::new(Backend {
+        store,
+        routing,
+        wake,
+    })
 }
 
 struct Backend {
     store: Store,
+    routing: RoutingTable,
     wake: WakeCallback,
 }
 
@@ -179,6 +211,10 @@ impl MailBackend for Backend {
             Ok(false) => Ok(ip),
             Ok(true) | Err(_) => Err(WakeError::Unavailable("mail is closed for now".into())),
         }
+    }
+
+    async fn running(&self, vm_id: &str) -> Option<String> {
+        self.routing.read().await.get(&vm_key(vm_id)).cloned()
     }
 }
 

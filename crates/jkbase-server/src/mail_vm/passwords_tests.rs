@@ -44,7 +44,8 @@ impl Rig {
     }
 
     fn ports(&self) -> Arc<dyn MailBackend> {
-        backend(self.store.clone(), self.reconciler.wake.clone())
+        let wake = self.reconciler.wake.clone();
+        backend(self.store.clone(), Default::default(), wake)
     }
 
     fn open(&self) -> bool {
