@@ -8,11 +8,13 @@
 //!   that might not have room for it gets a transaction of its own.
 //! - **DATA** ([`data`]): authenticated as received, then [`headers::rewrite`]; room and a place in the
 //!   daily cap reserved at the server; spooled ([`spool`]); `250`.
-//! - **After** ([`dispatch`]): the copy goes when the server says delivered, deleted or purged, and on
-//!   nothing else.
+//! - **After** ([`dispatch`], [`slots`], [`offer`]): the copy goes when the server says delivered,
+//!   deleted or purged, or has the loss of its message on record, and on nothing else.
 
 pub mod dispatch;
 pub mod headers;
+mod offer;
+pub mod slots;
 pub mod spool;
 mod store;
 pub mod upload;
@@ -289,6 +291,7 @@ pub(super) async fn data(
         sha256: sha256_hex(&full_message),
         cost: 0,
         reported: false,
+        body_missing_since: None,
         copies,
     };
     let Err(e) = m.spool.accept(envelope, &limits, full_message).await else {

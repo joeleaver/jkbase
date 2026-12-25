@@ -6,6 +6,9 @@
 //! directory alone, where it would drop such a copy at the server's first refusal. The writing is
 //! the same: body, then envelope, then `250`; envelope gone, then body.
 //!
+//! **A body that is gone** is noted in its envelope, with when it was first missed: only one still
+//! missing long after ([`super::offer`]) counts as lost, across restarts too.
+//!
 //! **Ceilings.** A message costs what it takes on disk, its row included, once in the host's total
 //! and once for each of:
 //! - its mailbox, which may have a quarter of the project's ceiling, set-aside copies included;
@@ -14,7 +17,8 @@
 //!   that mail set aside in many mailboxes can't take the host's spool from everybody.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Context as _;
@@ -26,12 +30,16 @@ use tokio::sync::Notify;
 
 use super::Taken;
 use super::store::{ENVELOPES, EnvelopeStore};
+use super::upload::Spooled;
 use crate::inbound::bodies::{Bodies, valid_in_id};
 use crate::inbound::spool::InboundSpoolError;
 use crate::spool_budget::{Over, SpoolBudget};
 
 /// Files take whole blocks.
 const BLOCK: u64 = 4096;
+const STORE: &str = "mailbox.redb";
+/// [`Bodies`]' directory.
+const BODIES: &str = "bodies";
 /// A project's mailboxes may have this many times its ceiling, copies set aside included.
 const WITH_ASIDE: u64 = 2;
 
@@ -67,6 +75,9 @@ pub struct MailboxEnvelope {
     pub cost: u64,
     /// The server has its record: copies may be delivered.
     pub reported: bool,
+    /// Since when its body has been missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_missing_since: Option<u64>,
     pub copies: Vec<MailboxCopy>,
 }
 
@@ -122,6 +133,7 @@ struct Unsure {
 }
 
 pub struct MailboxSpool {
+    dir: PathBuf,
     store: EnvelopeStore,
     bodies: Bodies,
     budget: Arc<SpoolBudget>,
@@ -152,7 +164,7 @@ impl MailboxSpool {
     pub async fn open(dir: impl AsRef<Path>, budget: Arc<SpoolBudget>) -> anyhow::Result<Self> {
         let dir = dir.as_ref();
         let bodies = Bodies::open(dir)?;
-        let store = EnvelopeStore::open(dir.join("mailbox.redb"))
+        let store = EnvelopeStore::open(dir.join(STORE))
             .context("opening the mailbox spool's envelope store")?;
         // By key: the body of a row this build can't read stays too.
         let rows = store.rows().await?;
@@ -162,6 +174,7 @@ impl MailboxSpool {
             .collect();
         bodies.sweep(&live)?;
         let spool = MailboxSpool {
+            dir: dir.to_path_buf(),
             store,
             bodies,
             budget,
@@ -312,8 +325,44 @@ impl MailboxSpool {
         Ok(out)
     }
 
+    /// The whole message in memory, for tests and tools; it is sent by [`MailboxSpool::open_body`].
     pub async fn read_body(&self, in_id: &str) -> std::io::Result<Vec<u8>> {
         self.bodies.read(in_id).await
+    }
+
+    /// The message of `size` bytes, to be sent. `None`: its file is gone, and the spool around it is
+    /// there. With that gone too, as on a disk that isn't mounted, it's an error like any other.
+    pub(super) async fn open_body(
+        &self,
+        in_id: &str,
+        size: u64,
+    ) -> std::io::Result<Option<Spooled>> {
+        let path = self.dir.join(BODIES).join(in_id);
+        match Spooled::open(&path, size).await {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            opened => return opened.map(Some),
+        }
+        let dir = self.dir.clone();
+        tokio::task::spawn_blocking(move || {
+            std::fs::metadata(dir.join(STORE))?;
+            std::fs::read_dir(dir.join(BODIES))?.next().transpose()
+        })
+        .await?
+        .map_err(|e| std::io::Error::other(format!("the spool isn't there: {e}")))?;
+        // Again: the spool may have come back in between.
+        match Spooled::open(&path, size).await {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            opened => opened.map(Some),
+        }
+    }
+
+    /// Note since when the message's body is missing; `None`, that it is there.
+    pub(super) async fn body_missing(
+        &self,
+        in_id: &str,
+        since: Option<u64>,
+    ) -> Result<(), InboundSpoolError> {
+        self.change(in_id, |e| e.body_missing_since = since).await
     }
 
     /// The envelope as stored now.
@@ -370,7 +419,8 @@ impl MailboxSpool {
         self.change(in_id, |e| e.reported = true).await
     }
 
-    /// The server said that the copy is delivered, deleted or purged. Nothing else removes one.
+    /// The server said that the copy is delivered, deleted or purged, or that its loss is on record.
+    /// Nothing else removes one.
     pub async fn finish_copy(&self, in_id: &str, mailbox: &str) -> Result<(), InboundSpoolError> {
         self.change(in_id, |e| {
             e.copies.retain(|c| mailbox_key(&c.mailbox) != mailbox)

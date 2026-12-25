@@ -1,11 +1,10 @@
 //! After the `250` for a mailbox: report the message to the server, then offer its copies until the
-//! server says of each that it is delivered, deleted or purged (docs/managed-mailboxes-design.md
-//! §5.4). **Nothing else drops one**: no answer, no refusal, no age, not even a body that is gone.
+//! server lets go of each ([`super::offer`]: one try, and what ends a copy;
+//! docs/managed-mailboxes-design.md §5.4).
 //!
 //! Apart from the apps' dispatcher ([`crate::inbound::dispatch`]), with slots, fairness and a server
-//! gate of its own ([`Schedule`]): mail servers that hang, or a fault in the server's part for
-//! mailboxes, hold up no app's mail. Among mailboxes, a tenant has [`PER_TENANT`] slots of
-//! [`CONCURRENCY`] and rests after a try that hung, and a mailbox gets one message at a time.
+//! gate of its own ([`Slots`]): mail servers that hang, or a fault in the server's part for
+//! mailboxes, hold up no app's mail, and a hanging one not another's.
 //!
 //! What is spooled is known in memory: read whole at the start, then told by each accept. A rescan
 //! every [`RESCAN`] adds what is missing, and nothing should be, and mends due times that a wrong
@@ -18,34 +17,22 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use jkbase_common::mail_inbound::{
-    AcceptedRecipient, AcceptedReport, DeliverMeta, DeliverResponse,
-};
+use jkbase_common::mail_inbound::{AcceptedRecipient, AcceptedReport};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::accepted_recipients;
-use super::spool::{MailboxCopy, MailboxEnvelope, MailboxSpool, mailbox_key};
-use crate::inbound::dispatch::backoff;
+use super::slots::{Claim, Slots};
+use super::spool::{MailboxEnvelope, MailboxSpool};
 use crate::inbound::policy::InboundPolicy;
-use crate::inbound::schedule::{
-    Claim, CopyKey, FAST_FAIL, FAULT_REST, Limits, Outcome, SERVER_REST, Schedule, Server,
-    rest_for, unit_of,
-};
+use crate::inbound::schedule::{FAULT_REST, Outcome, Server, unit_of};
 use crate::now_unix;
 use crate::policy::PolicyError;
 
-/// Copies handed over at once. The server has to have as many slots for mailboxes, or it decides
-/// who goes next instead of the schedule. Each holds its message in memory, twice while it's sent.
-pub const CONCURRENCY: usize = 6;
-pub const PER_TENANT: usize = 2;
-/// How often a copy that the server set aside is asked about, and how long one whose body is gone
-/// waits. No due time is further ahead than this.
+/// How often a copy that the server set aside is asked about, and one whose message is lost. No due
+/// time is further ahead than this.
 pub const SELDOM: u64 = 4 * 3600;
-/// Longest wait after a try that the server didn't answer: its trouble, over sooner than a mail
-/// server's.
-const UNANSWERED_MAX: u64 = 300;
 pub const RESCAN: Duration = Duration::from_secs(600);
 /// After a failure the spool is opened again after this, and as often as it takes.
 const REOPEN: Duration = Duration::from_secs(30);
@@ -58,18 +45,18 @@ const REPORTS_DOWN: u32 = 3;
 /// Clones share one dispatcher.
 #[derive(Clone)]
 pub struct MailboxDispatcher {
-    inner: Arc<Inner>,
+    pub(super) inner: Arc<Inner>,
 }
 
-struct Inner {
-    spool: Arc<MailboxSpool>,
-    policy: Arc<dyn InboundPolicy>,
+pub(super) struct Inner {
+    pub spool: Arc<MailboxSpool>,
+    pub policy: Arc<dyn InboundPolicy>,
     /// A slot is free, or a copy was queued.
     kick: Notify,
     /// Something to report.
     report: Notify,
     settled: Notify,
-    sched: Mutex<Schedule>,
+    slots: Mutex<Slots>,
     tasks: Mutex<JoinSet<()>>,
     reports: Mutex<HashMap<String, Report>>,
 }
@@ -90,16 +77,6 @@ enum Reported {
     Refused,
 }
 
-/// What a try came to.
-enum Done {
-    Drop,
-    /// Due again at `at`; `aside`: what the server said of its being set aside, if it did.
-    Keep {
-        at: u64,
-        aside: Option<bool>,
-    },
-}
-
 /// A copy's hold on its slot, handed back however the try ends.
 struct Slot {
     inner: Arc<Inner>,
@@ -117,7 +94,7 @@ impl Drop for Slot {
             };
             Outcome::requeue(self.claim.at, rest, Server::Silent)
         });
-        lock(&self.inner.sched).finish(&self.claim, out, Instant::now());
+        lock(&self.inner.slots).finish(&self.claim, out, Instant::now());
         self.inner.settled.notify_waiters();
         self.inner.kick.notify_one();
     }
@@ -138,11 +115,6 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 
 impl MailboxDispatcher {
     pub fn new(spool: Arc<MailboxSpool>, policy: Arc<dyn InboundPolicy>) -> Self {
-        let limits = Limits {
-            slots: CONCURRENCY,
-            per_tenant: PER_TENANT,
-            per_project: 1,
-        };
         Self {
             inner: Arc::new(Inner {
                 spool,
@@ -150,7 +122,7 @@ impl MailboxDispatcher {
                 kick: Notify::new(),
                 report: Notify::new(),
                 settled: Notify::new(),
-                sched: Mutex::new(Schedule::new(limits)),
+                slots: Mutex::default(),
                 tasks: Mutex::new(JoinSet::new()),
                 reports: Mutex::new(HashMap::new()),
             }),
@@ -234,7 +206,7 @@ impl MailboxDispatcher {
             let settled = self.inner.settled.notified();
             tokio::pin!(settled);
             settled.as_mut().enable();
-            if lock(&self.inner.sched).flight.is_empty() {
+            if lock(&self.inner.slots).idle() {
                 return;
             }
             settled.await;
@@ -249,10 +221,10 @@ impl MailboxDispatcher {
             return;
         }
         {
-            let mut sched = lock(&self.inner.sched);
-            sched.forget(Instant::now());
+            let mut slots = lock(&self.inner.slots);
+            slots.forget(Instant::now());
             let now = now_unix();
-            sched.mend(now + SELDOM + 60, now);
+            slots.mend(now + SELDOM + 60, now);
         }
         let all = match self.inner.spool.all().await {
             Ok(a) => a,
@@ -289,17 +261,13 @@ impl MailboxDispatcher {
     /// Queue the copies of a reported message.
     fn queue(&self, env: &MailboxEnvelope) {
         let now = now_unix();
-        let mut sched = lock(&self.inner.sched);
+        let mut slots = lock(&self.inner.slots);
         for c in &env.copies {
-            let key = CopyKey {
-                in_id: env.in_id.clone(),
-                project: mailbox_key(&c.mailbox),
-                recipient: String::new(),
-            };
             let unit = unit_of(&c.mailbox.mbx_id, &c.tenant);
-            sched.add_missing(key, unit, due(c.next_attempt_unix, now));
+            let at = due(c.next_attempt_unix, now);
+            slots.add_missing(&env.in_id, &c.mailbox, unit, at);
         }
-        drop(sched);
+        drop(slots);
         self.inner.kick.notify_one();
     }
 
@@ -397,7 +365,7 @@ impl MailboxDispatcher {
         }
         let (now, now_u) = (Instant::now(), now_unix());
         let (claims, next): (Vec<Claim>, _) = {
-            let mut s = lock(&self.inner.sched);
+            let mut s = lock(&self.inner.slots);
             let claims = std::iter::from_fn(|| s.pick(now, now_u)).collect();
             (claims, s.next_start(now, now_u))
         };
@@ -417,135 +385,6 @@ impl MailboxDispatcher {
     async fn one(self, mut slot: Slot) {
         let out = self.attempt(&slot.claim).await;
         slot.outcome = Some(out);
-    }
-
-    async fn attempt(&self, claim: &Claim) -> Outcome {
-        let began = Instant::now();
-        let spool = &self.inner.spool;
-        let (id, mailbox) = (&claim.key.in_id, &claim.key.project);
-        if !spool.takes_mail() {
-            // The answer couldn't be noted, so the copy would be offered over and over.
-            return Outcome::requeue(claim.at, FAULT_REST, Server::Silent);
-        }
-        let env = match spool.get(id).await {
-            Ok(Some(env)) => env,
-            Ok(None) => return Outcome::settled(Server::Silent),
-            Err(e) => {
-                tracing::error!(in_id = %id, error = %e, "inbound: mailbox envelope unreadable");
-                return Outcome::requeue(claim.at, FAULT_REST, Server::Silent);
-            }
-        };
-        let Some(c) = env
-            .copies
-            .iter()
-            .find(|c| mailbox_key(&c.mailbox) == *mailbox)
-        else {
-            return Outcome::settled(Server::Silent);
-        };
-        let (done, server) = match spool.read_body(id).await {
-            Ok(body) => self.try_copy(&env, c, &body).await,
-            Err(e) => {
-                // Not the other mail's trouble: no rest.
-                tracing::error!(in_id = %id, %mailbox, error = %e,
-                    "inbound: a mailbox's message can't be read; its record is kept");
-                let wait = match e.kind() {
-                    std::io::ErrorKind::NotFound => SELDOM,
-                    _ => backoff(c.attempts),
-                };
-                let keep = Done::Keep {
-                    at: now_unix() + wait,
-                    aside: None,
-                };
-                (keep, Server::Silent)
-            }
-        };
-        let held = began.elapsed();
-        // Fast: the server's trouble, so the gate closes and this tenant steps back. Slow: a hang
-        // the mail server may have caused, so only the tenant rests.
-        let (server, floor) = match server {
-            Server::Down if held < FAST_FAIL => (Server::Down, SERVER_REST),
-            Server::Down => (Server::Silent, Duration::ZERO),
-            other => (other, Duration::ZERO),
-        };
-        let rest = rest_for(held).max(floor);
-        let (stored, out) = match done {
-            Done::Drop => (
-                spool.finish_copy(id, mailbox).await,
-                Outcome::settled(server),
-            ),
-            Done::Keep { at, aside } => (
-                spool.keep_copy(id, mailbox, at, aside).await,
-                Outcome::requeue(at, rest, server),
-            ),
-        };
-        match stored {
-            Ok(()) => out,
-            Err(e) => {
-                tracing::error!(in_id = %id, error = %e, "inbound: settling a mailbox's copy failed");
-                Outcome::requeue(claim.at, rest.max(FAULT_REST), server)
-            }
-        }
-    }
-
-    async fn try_copy(
-        &self,
-        env: &MailboxEnvelope,
-        c: &MailboxCopy,
-        body: &[u8],
-    ) -> (Done, Server) {
-        let meta = DeliverMeta {
-            in_id: env.in_id.clone(),
-            project_id: c.project_id.clone(),
-            recipient: c.recipients.first().cloned().unwrap_or_default(),
-            envelope_from: env.envelope_from.clone(),
-            auth_results: env.auth_results.clone(),
-            remote_ip: env.remote_ip.clone(),
-            body_sha256: env.sha256.clone(),
-            mailbox: Some(c.mailbox.clone()),
-            body_lost: false,
-        };
-        let (in_id, mailbox) = (&env.in_id, &c.mailbox.mailbox_id);
-        let answer = self.inner.policy.deliver(&meta, body).await;
-        let wait = backoff(c.attempts);
-        let (wait, aside, server) = match answer {
-            Ok(
-                end @ (DeliverResponse::Delivered
-                | DeliverResponse::Deleted
-                | DeliverResponse::Purged),
-            ) => {
-                tracing::info!(%in_id, %mailbox, ?end, "inbound: a mailbox's copy is done");
-                return (Done::Drop, Server::Answered);
-            }
-            Ok(DeliverResponse::SetAside) => (SELDOM, Some(true), Server::Answered),
-            Ok(DeliverResponse::Retry { reason }) => {
-                tracing::info!(%in_id, %mailbox, %reason, attempts = c.attempts,
-                    "inbound: mailbox delivery deferred");
-                (wait, Some(false), Server::Answered)
-            }
-            Ok(DeliverResponse::Hold { reason }) => {
-                tracing::error!(%in_id, %mailbox, %reason,
-                    "inbound: the server doesn't know a mailbox's copy; kept");
-                (wait, None, Server::Answered)
-            }
-            Ok(DeliverResponse::Failed { reason }) => {
-                tracing::error!(%in_id, %mailbox, %reason,
-                    "inbound: not a mailbox copy's answer; kept");
-                (wait, None, Server::Answered)
-            }
-            Err(PolicyError::Final(code)) => {
-                tracing::error!(%in_id, %mailbox, code,
-                    "inbound: the server refused a mailbox's copy; kept");
-                (wait, None, Server::Answered)
-            }
-            // The try counts, unlike an app's: else this copy would be first again, and if it is the
-            // cause, the mail behind it would never go.
-            Err(PolicyError::Retryable(e)) => {
-                tracing::warn!(%in_id, %mailbox, error = %e, "inbound: server unavailable");
-                (wait.min(UNANSWERED_MAX), None, Server::Down)
-            }
-        };
-        let at = now_unix() + wait;
-        (Done::Keep { at, aside }, server)
     }
 }
 
