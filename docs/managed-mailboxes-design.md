@@ -388,7 +388,8 @@ only those with our name, then adds its own. It also removes and re-adds `X-Jkba
 a single word for a rule in the VM to act on: `fail` from a domain whose policy is `quarantine` goes to
 Junk. (`reject` never got this far; a failure under policy `none` is `none`.) A header with
 a line that is neither a field nor goes on from one is refused (`550 5.6.0`): readers differ on where such a header ends, so the
-author we checked might not be the one shown. That a system-wide rule in Stalwart can file on it is [A: PR 6].
+author we checked might not be the one shown. A script for the whole system files on it (`images/stalwart/settings.json`). The filter's own
+thresholds for discarding and rejecting are pinned to off: a letter it dropped would have had its `250` [M].
 
 Stalwart's filter then scores content and learns from what each user moves to or from Junk. Its rules
 that need DNS don't fire.
@@ -402,8 +403,8 @@ spool directory and a dispatcher of their own** (`inbound/mailbox/`): a VM that 
 older edge binary, which can't read them, doesn't touch them. The host's ceiling counts both spools. The question is then **whose
 trouble it is**, and a customer's message can't answer that: one bad message or one full mailbox would speak for everybody.
 
-**The VM's: asked with a message of our own.** While anything waits after a failed try, or the project is shut, the host delivers a small probe every 5
-minutes to an internal mailbox made at first boot, and deletes it again [A: PR 6]. A `250` proves waking, LMTP and a durable write. **After an hour with no
+**The VM's: asked with a message of our own.** While anything waits after a failed try (not one that only lacks room), an earlier probe heard nothing, or the project is shut, the host delivers a small probe every 5
+minutes to an internal mailbox made at first boot, and deletes it again. A `250` proves waking and LMTP, not that the letter was filed: the program says it for an account that may take no mail, too [M]. **After an hour with no
 good probe, all the project's mailboxes get `451 4.3.0` at `RCPT`**; the sender's server then holds the mail and in the end tells the
 sender, which we never may. The first good probe opens them. A stopped VM (revoked, upgrading) isn't probed.
 A `250` for any customer's message counts as a good probe too. **A probe the VM answers but refuses (`5xx`) isn't the VM's trouble**: it
@@ -411,11 +412,17 @@ is up and the internal mailbox is broken, so the host makes that one anew and al
 mailbox together could shut a healthy project, and the `451` would then keep out the very mail that could open it again. So the hour counts only
 from probes that got no answer or a `4xx`, a refused one ends it, and a project already shut opens on a refused probe as on a good one.
 
+The hour is the time between probes that followed each other, kept in the plane's row: a restart goes on counting, and a server that was down, or a
+clock that leapt, hasn't listened meanwhile.
+
+**No VM can hold up another's mail.** At the edge and in the server each mail VM has a first slot that no other's letters take (32 of them), and up to
+two more out of a small shared pool. After a slow try (20 s) it has only its first and rests as long as the try took, then twice as long each time, up to 5 minutes.
+
 **One mailbox's: only that mailbox waits.** Its colleagues' mail goes on.
 
 | What happened, with the project open | That mailbox at `RCPT` | Its spooled mail |
 |---|---|---|
-| **Refused** (`5xx`) at the VM's `RCPT`. The host accepted it from its own list, so the two disagree | `451` at once, until a delivery succeeds or, with none left to try, the reconciler has confirmed the mailbox | Held. The reconciler repairs the mailbox, then it is tried again. Operator alert |
+| **Refused** (`5xx`) at the VM's `RCPT`. The host accepted it from its own list, so the two disagree | `451` at once, until the VM is seen to have it: it takes the mailbox at `RCPT` (whatever becomes of the letter), says what the mailbox holds, or, with no refused copy left to try, the reconciler has confirmed it | Held. The reconciler repairs the mailbox, then it is tried again. Operator alert |
 | **Won't fit** (user's own uploads, a lowered quota) | `452 4.2.2` | Held, not offered to the VM. Tried when use falls or the quota is raised |
 | Any other failure, `5xx` after `DATA` included | open: it may be this one message | Held, with backoff |
 
@@ -436,7 +443,8 @@ mailbox's main address, which never changes; the address the sender used goes al
   (`store/mail_inbound.rs:247`), then answers `409`, on which the edge drops the copy. Rows of mailbox copies are exempt until
   settled, and then kept 30 days **from settling**, not from acceptance: if the edge missed the answer to a delivery on day 43, its next try must
   hear "delivered" and not find the row gone. PR 6 tests both.
-- **The edge drops a copy on three answers only**: delivered, deleted by the rules here, or **purged**. A `409` isn't one. Deleting a project removes
+- **The edge drops a copy on three answers only**: delivered, deleted by the rules here, or **purged**. A fourth is for a copy whose message the edge has lost
+  (its file gone for an hour, and the directory there): it says so, the server records the loss, logs an error and enters it in the project's change log, and answers **lost**. A `409` isn't one. Deleting a project removes
   its rows, so "purged" needs a record of its own, kept 60 days, longer than any copy lives: the purged mailboxes, and the `<mbx_id>` of deleted
   projects. **Never a project's name**, which the next owner can take at once: their new mail would be dropped as the old one's. A mailbox's
   id is the host's own (§8.1), as random; the host's answer at `RCPT` gives both and the spooled copy carries them. No row and no such record: hold and alert.
