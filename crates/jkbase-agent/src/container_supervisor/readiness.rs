@@ -126,10 +126,15 @@ impl Readiness {
     /// is first — and return the phase then (never `Starting`). Returns at once in any other phase.
     pub(crate) async fn settled(&self) -> Phase {
         let mut rx = self.inner.tx.subscribe();
-        let waited =
+        // Only the verdict leaves this statement: `wait_for` returns a `watch::Ref`, a READ lock on
+        // the channel. Alive while `phase` below read-locks again, it deadlocked with any
+        // `transition` (a WRITE lock, even for a no-op) queued in between: the second read waits
+        // behind the writer, the writer behind the first read. Both runtime workers block for good.
+        let timed_out =
             tokio::time::timeout_at(self.inner.deadline, rx.wait_for(|p| *p != Phase::Starting))
-                .await;
-        if waited.is_err() {
+                .await
+                .is_err();
+        if timed_out {
             // The window is over: record it here rather than racing the probe, which wakes on the
             // same deadline. A no-op if the probe (or anything else) settled it first.
             transition(&self.inner.tx, Phase::StartTimedOut);
