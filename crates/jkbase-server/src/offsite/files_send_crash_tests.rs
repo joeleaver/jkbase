@@ -9,14 +9,16 @@ use crate::slow_remote::keys::MoverKeys;
 use jkbase_control::store::{BackupUsage, Usage};
 use jkbase_objectstore::StorageClass;
 use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 
 /// The commits each store made.
 #[derive(Default)]
 pub(in crate::offsite) struct Commits {
     index: AtomicU64,
     ledger: AtomicU64,
+    /// Uploads the provider had been sent as each was made.
+    puts: Mutex<Vec<usize>>,
 }
 
 impl Commits {
@@ -42,6 +44,7 @@ pub(in crate::offsite) fn count(r: &Rig, allowed: u64, arrive: usize) -> Arc<Com
                 s3.puts_allowed = s3.puts + arrive;
                 s3.refuse_puts_after = true;
             }
+            made.puts.lock().unwrap().push(s3.lock().unwrap().puts);
             of(&made).fetch_add(1, SeqCst);
             true
         }
@@ -175,34 +178,32 @@ pub(in crate::offsite) async fn assert_held(r: &Rig, at: &str) {
     }
 }
 
-/// How many of the uploads under way at a crash had arrived: none, all, or some of a group's, which
-/// is a crash between two of them.
-const ARRIVED: [usize; 4] = [0, 1, 5, usize::MAX];
-
-/// Crash `files`' round at every commit there is, for each of [`ARRIVED`], and check what the next
-/// start's round makes of it against a round nothing cut. Returns the commits a whole round makes.
+/// Crash `files`' round at every commit there is, each with none, one, and so on to all of the
+/// uploads that follow it having arrived, which is a crash between any two of them, and check what
+/// the next start's round makes of it against a round nothing cut. Returns the commits a whole round
+/// makes.
 pub(in crate::offsite) fn crash_everywhere(files: AsyncRig) -> u64 {
-    let (all, versions, want) = on_a_runtime(async {
+    let (cases, versions, want) = on_a_runtime(async {
         let mut clean = files().await;
+        let mut before = clean.s3.state().puts;
         let made = count(&clean, u64::MAX, usize::MAX);
         clean.round().await;
         clean.assert_settled().await;
         assert_held(&clean, "clean").await;
-        let (index, ledger) = made.both();
-        (index + ledger, clean.versions(), clean.usage())
+        let mut cases = Vec::new();
+        for (n, puts) in made.puts.lock().unwrap().iter().enumerate() {
+            cases.extend((0..=puts - before).map(|arrives| (n as u64, arrives)));
+            before = *puts;
+        }
+        (cases, clean.versions(), clean.usage())
     });
+    let all = cases.last().unwrap().0 + 1;
     // Side by side: each has stores of its own, and there are many.
-    let next = AtomicU64::new(0);
+    let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..8 {
             s.spawn(|| {
-                loop {
-                    let case = next.fetch_add(1, SeqCst);
-                    let ways = ARRIVED.len() as u64;
-                    if case >= ways * all {
-                        break;
-                    }
-                    let (n, arrives) = (case / ways, ARRIVED[(case % ways) as usize]);
+                while let Some(&(n, arrives)) = cases.get(next.fetch_add(1, SeqCst)) {
                     let at = format!("dead after commit {n} of {all}, uploads arrived: {arrives}");
                     let left = on_a_runtime(crash_at(files, n, arrives, &at));
                     assert_eq!(left.versions, versions, "{at}: sent twice or not");
