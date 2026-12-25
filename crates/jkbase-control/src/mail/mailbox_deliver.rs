@@ -160,9 +160,12 @@ pub(super) async fn deliver(
     // next try waits for the place until it is.
     let st = st.clone();
     let tried = tokio::spawn(async move {
-        let answer = attempt(&st, &*host, &to, &meta.in_id, &mut message, times).await;
+        let ended = attempt(&st, &*host, &to, &meta.in_id, &mut message, times).await;
         drop(place);
-        message.unread(answer).await
+        match ended {
+            Ok(answer) => message.unread(answer).await,
+            Err(answer) => message.checked(answer).await,
+        }
     });
     tried.await.unwrap_or_else(|e| {
         tracing::error!(error = %e, "a delivery to a mailbox ended early");
@@ -170,6 +173,7 @@ pub(super) async fn deliver(
     })
 }
 
+/// `Err`: the VM was asked, and the copy stays.
 async fn attempt(
     st: &Arc<InboundEdge>,
     host: &dyn MailboxHost,
@@ -177,17 +181,17 @@ async fn attempt(
     in_id: &str,
     message: &mut Message,
     times: Times,
-) -> Response {
+) -> Result<Response, Response> {
     // Again: whoever had the place before may have delivered this very copy.
     let copy = match decide(st, to, in_id).await {
         Ok(copy) => copy,
-        Err(answer) => return answer,
+        Err(answer) => return Ok(answer),
     };
     let began = Instant::now();
     let tried = host.deliver(&copy, message, times).await;
     if let Some(answer) = message.broken() {
         // No try of the VM's: it was never told that the letter was over.
-        return answer;
+        return Err(answer);
     }
     let stored = matches!(tried, Tried::Stored);
     st.places.took(&to.mbx_id, began.elapsed(), stored);
@@ -200,7 +204,7 @@ async fn attempt(
     };
     let (known, answer) = match tried {
         Tried::NotThisOne(_) | Tried::NoVm(_) => unreachable!("made a `Held` above"),
-        Tried::Answer(a) => return Json(a).into_response(),
+        Tried::Answer(a) => return Ok(Json(a).into_response()),
         Tried::Stored => {
             let settled = blocking("mailbox settle", move || {
                 store.settle_mailbox_copy(&t, &id, MailboxCopyEnd::Delivered, now)
@@ -208,9 +212,9 @@ async fn attempt(
             match settled.await {
                 Ok(end) => (
                     end != InboundSettle::Unknown,
-                    Json(DeliverResponse::Delivered).into_response(),
+                    Ok(Json(DeliverResponse::Delivered).into_response()),
                 ),
-                Err(answer) => return answer,
+                Err(answer) => return Err(answer),
             }
         }
         Tried::Held(why, reason) => {
@@ -224,9 +228,9 @@ async fn attempt(
                 store.hold_mailbox_copy(&t, &id, why, knows, now)
             });
             match held.await {
-                Ok(known) if soon => (known, retry_soon(&reason)),
-                Ok(known) => (known, retry(&reason)),
-                Err(answer) => return answer,
+                Ok(known) if soon => (known, Err(retry_soon(&reason))),
+                Ok(known) => (known, Err(retry(&reason))),
+                Err(answer) => return Err(answer),
             }
         }
     };
@@ -235,5 +239,8 @@ async fn attempt(
     }
     // Purged or settled while the VM was at it: the store knows which.
     let now = decide(st, to, in_id).await;
-    now.err().unwrap_or_else(|| retry("the copy has changed"))
+    match now {
+        Err(answer) => Ok(answer),
+        Ok(_) => Err(retry("the copy has changed")),
+    }
 }

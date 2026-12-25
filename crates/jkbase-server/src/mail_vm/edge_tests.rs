@@ -249,3 +249,32 @@ async fn a_letter_goes_soon_after_its_vm_is_back() {
     e.dispatcher.settle().await;
     assert!(e.copies().await.is_empty());
 }
+
+/// Its bytes are wrong in a way that no VM gets to see: a line that can't be sent, or a VM that says no
+/// before it has them. The edge hears that they are wrong all the same.
+#[tokio::test]
+async fn a_damaged_letter_is_found_out_whatever_ends_the_try() {
+    const LATER: Says = &["220 hi\r\n", "250 hi\r\n", "250 ok\r\n", "451 no\r\n"];
+    const NOBODY: Says = &["421 not now\r\n"];
+    for (says, with) in [(WELL, b'\n'), (LATER, b'x'), (NOBODY, b'x')] {
+        let m = mail().await;
+        let e = edge(&m, says).await;
+        e.ill.store(true, Ordering::SeqCst);
+        assert_eq!(e.receives("jo@shop.example").await.code, 250);
+        let copies = e.copies().await;
+        let id = &copies[0].0;
+        let file = m.r.dir.path().join("in/mailbox/bodies").join(id);
+        let mut bytes = std::fs::read(&file).unwrap();
+        let end = bytes.len() - 3;
+        bytes[end] = with;
+        std::fs::write(&file, bytes).unwrap();
+        e.dispatcher.settle().await;
+        let env = e.spool.get(id).await.unwrap().unwrap();
+        assert!(env.body_damage.is_some(), "{says:?}");
+        assert!(
+            m.letters()
+                .iter()
+                .all(|heard| !heard.ends_with("\r\n.\r\n"))
+        );
+    }
+}

@@ -422,13 +422,13 @@ two more out of a small shared pool. After a slow try (20 s) it has only its fir
 Tries that were slow but got the letter in don't add up: the rest stays as long as the try.
 
 **A VM that takes nothing now is no word against a letter.** Asleep, waking, down, busy, or a `5xx` before `MAIL`: the server says `retry` with `soon`,
-the letter's wait doesn't grow, and the edge asks that VM again once a minute, for one letter, not for each. So mail goes within
-minutes of its being back. Only what is said to the letter or its mailbox doubles the wait, up to an hour.
+the letter's wait doesn't grow, and the edge asks that VM again a minute later, for a letter or two, not for all. So mail goes within
+minutes of its being back. What happens from `MAIL` on, a VM that then falls silent included, may be the letter's doing and doubles its wait, up to an hour.
 
 **The server doesn't hold a message**: it passes each piece on to the VM as it comes from the edge, and sends LMTP's closing line only once length and
 hash are right. A message that breaks off or turns out wrong is never complete, so the VM files nothing.
 
-**A spooled message that is damaged** (another length, other bytes) would be refused by the server for ever. After 6 looks and an hour that all found it so, it is
+**A spooled message that is damaged** (another length, other bytes) would be refused by the server for ever. The server checks the bytes whatever ended the try. After 6 looks a minute or more apart, and an hour, that all found it so, it is
 settled like one whose file is gone: a `mail_lost` on record, and the copy goes. A file that can't be read counts for neither. If
 the whole `bodies/` directory is gone while messages are on record, the edge doesn't open the mailbox spool (mailboxes get `451`, app mail runs):
 that is a disk or a path to put right, not thousands of losses.

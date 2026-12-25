@@ -213,6 +213,17 @@ impl Message {
         }
     }
 
+    /// `answer`, unless the message isn't the right one. A VM that ended the try before it had all, or
+    /// a line that can't be sent, would hide that each time, and the edge would offer it for ever.
+    pub(super) async fn checked(mut self, answer: Response) -> Response {
+        let all = async { while let Ok(Some(_)) = self.next().await {} };
+        let _ = timeout(BODY_READ, all).await;
+        match self.state {
+            State::Broken(Broken::Bad) => bad(),
+            _ => answer,
+        }
+    }
+
     /// One that is in memory, for tests of who passes it on.
     #[cfg(any(test, feature = "test-support"))]
     pub fn whole(message: &[u8]) -> Self {

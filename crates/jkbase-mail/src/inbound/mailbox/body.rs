@@ -24,6 +24,8 @@ use crate::now_unix;
 
 /// How long after it was first found so a body that is missing or damaged still is taken for lost.
 pub(super) const LOST_AFTER: u64 = 3600;
+/// Two looks sooner after each other are one.
+const APART: u64 = 60;
 /// So many looks at a damaged one at least, whatever the clock did.
 pub(super) const DAMAGED_TRIES: u32 = 6;
 
@@ -33,6 +35,8 @@ pub struct Damage {
     pub since: u64,
     /// Looks that found it so, all since then.
     pub tries: u32,
+    /// The last that counted. The copies of one message share its file, and may look all at once.
+    pub last: u64,
 }
 
 /// What there is of a body.
@@ -118,22 +122,29 @@ impl MailboxDispatcher {
         why: &str,
     ) -> Result<Message, InboundSpoolError> {
         let (in_id, now) = (&env.in_id, now_unix());
-        let before = env.body_damage.filter(|d| d.since <= now);
-        let before = before.unwrap_or(Damage {
-            since: now,
-            tries: 0,
-        });
-        let damage = Damage {
-            tries: before.tries.saturating_add(1),
-            ..before
+        let before = env.body_damage.filter(|d| d.since <= now && d.last <= now);
+        let damage = match before {
+            None => Damage {
+                since: now,
+                tries: 1,
+                last: now,
+            },
+            Some(d) if now - d.last < APART => d,
+            Some(d) => Damage {
+                tries: d.tries.saturating_add(1),
+                last: now,
+                ..d
+            },
         };
-        self.inner.spool.body_damaged(in_id, Some(damage)).await?;
+        if before != Some(damage) {
+            self.inner.spool.body_damaged(in_id, Some(damage)).await?;
+        }
         if damage.tries >= DAMAGED_TRIES && now - damage.since >= LOST_AFTER {
             return Ok(Message::Lost);
         }
         tracing::error!(%in_id, %why, tries = damage.tries,
             "inbound: a mailbox's message isn't what was spooled");
-        Ok(Message::NotNow(now + backoff(before.tries)))
+        Ok(Message::NotNow(now + backoff(damage.tries - 1)))
     }
 
     /// The server didn't take the message for what it should be, or it broke off on its way: if it is

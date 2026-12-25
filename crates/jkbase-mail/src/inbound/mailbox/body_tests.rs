@@ -46,12 +46,12 @@ impl Case {
         self.s.get("in_01").await.unwrap().unwrap()
     }
 
-    /// The copy's time has come, and its damage was found `ago` seconds sooner than it was.
+    /// The copy's time has come a minute later, and its damage was found `ago` seconds sooner still.
     async fn look(&self, ago: u64) {
         if let Some(e) = self.s.get("in_01").await.unwrap() {
             if let Some(d) = e.body_damage {
-                let since = d.since - ago;
-                let damage = Some(Damage { since, ..d });
+                let (since, last) = (d.since - ago - APART, d.last - APART);
+                let damage = Some(Damage { since, last, ..d });
                 self.s.body_damaged("in_01", damage).await.unwrap();
             }
             let key = mailbox_key(&e.copies[0].mailbox);
@@ -109,11 +109,43 @@ async fn one_cut_short_on_its_way_is_damaged() {
     assert!(c.s.all().await.unwrap().is_empty());
 }
 
+/// All who were to get the message look at its one file, one after the other: that is one look.
+#[tokio::test]
+async fn the_copies_of_one_message_dont_add_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path()).await;
+    let to: Vec<_> = (0..2 * DAMAGED_TRIES)
+        .map(|i| taken("p", &format!("m{i}")))
+        .collect();
+    let spooled = spool(&s, "in_01", &to, b"mmm".to_vec(), now_unix());
+    spooled.await.unwrap();
+    std::fs::write(dir.path().join("bodies/in_01"), b"mm").unwrap();
+    // A clock that leapt a day ahead after the first look must not make a loss of the others.
+    let d = MailboxDispatcher::new(s.clone(), Arc::new(Script::default()));
+    let e = s.get("in_01").await.unwrap().unwrap();
+    d.message(&e, &e.copies[0]).await.unwrap();
+    let first = s.get("in_01").await.unwrap().unwrap().body_damage.unwrap();
+    let (since, last) = (first.since - 86400, first.last - 86400);
+    let leapt = Damage {
+        since,
+        last,
+        ..first
+    };
+    s.body_damaged("in_01", Some(leapt)).await.unwrap();
+    for i in 0..to.len() {
+        let e = s.get("in_01").await.unwrap().unwrap();
+        let found = d.message(&e, &e.copies[i]).await.unwrap();
+        assert!(matches!(found, Message::NotNow(_)));
+    }
+    let e = s.get("in_01").await.unwrap().unwrap();
+    assert_eq!(e.body_damage.unwrap().tries, 2);
+}
+
 /// Many looks in a short time are no loss: whatever it is may pass.
 #[tokio::test]
 async fn it_takes_the_hour_too() {
     let c = Case::new(b"mm").await;
-    for _ in 0..3 * DAMAGED_TRIES {
+    for _ in 0..2 * DAMAGED_TRIES {
         c.look(0).await;
     }
     assert_eq!(c.told_lost(), 0);
