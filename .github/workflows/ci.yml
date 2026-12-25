@@ -172,6 +172,7 @@ jobs:
   # console's asset-hash generator (sites/console has no build step).
   tools:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
         with:

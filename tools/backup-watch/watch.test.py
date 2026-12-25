@@ -220,6 +220,7 @@ class Watching(Case):
     def watcher(self):
         w = watch.Watcher(self.paths, "1700000000", self.credentials)
         w.follower = (Reader(), time.monotonic() - 60)
+        w.sites_ok = True  # as after a first round of visits
         return w
 
     def tick(self, minutes=1, quiet=False):
@@ -503,13 +504,19 @@ class Watching(Case):
         self.assertEqual(self.pings(), pings + 1)
 
     def test_no_ping_until_a_site_answers(self):
+        new = watch.Watcher(self.paths, "1700000000", self.credentials)
+        self.assertFalse(new.sites_ok)  # nor while the first round of visits lasts
         self.sites(a="503")
         rounds = []
 
         class Done(Exception):
             pass
 
+        real = time.sleep
+
         def sleep(seconds):
+            if seconds < 1:  # subprocess's own, while it waits for a curl to end
+                return real(seconds)
             rounds.append((seconds, self.w.sites_ok))
             if len(rounds) == 2:
                 raise Done

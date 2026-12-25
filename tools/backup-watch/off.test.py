@@ -193,7 +193,10 @@ class SwitchOff(Case):
         self.is_off()
         self.again()
         self.set(reload_fails=9)
+        before = self.calls().count('"daemon-reload"')
         self.assertEqual(self.go(), 1)
+        # Again once the drop-in is back: one that timed out may have been done without it.
+        self.assertEqual(self.calls().count('"daemon-reload"') - before, 2 * off.RELOADS)
         self.untouched("failed 1700000000 failed reload\n")
         self.assertFalse(os.path.exists(self.paths.off + "/95-backups.conf.1700000000"))
 

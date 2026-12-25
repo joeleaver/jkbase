@@ -370,6 +370,9 @@ def go(paths, latch):
         if not reload_units():
             put_back(paths, latch)
             say(FAULTS["reload"])
+            # One that only took too long may have been done, without the drop-in.
+            if not reload_units():
+                say("systemd didn't reload its units: do it before the next restart")
             return end(paths, latch, "failed", "reload")
         # Again, now that systemd has forgotten the drop-in, and builds may have taken minutes.
         why = obstacle(paths, moved=True)

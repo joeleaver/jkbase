@@ -212,7 +212,6 @@ class Watcher:
         self.base = load(paths.watch + "/base.json")
         self.lines = Lines(paths.proc)
         self.follower = None  # (process, since when)
-        self.sites_ok = True
         self.sites_down = None  # the epoch in which one failed twice
         self.epoch = 0  # goes up when the server is taken anew
         self.last_judged = time.time()
@@ -229,6 +228,7 @@ class Watcher:
         self.slow_at = old.get("slow_at")
         self.asked = old.get("asked")
         self.answered = old.get("answered")  # the sites that did at the start
+        self.sites_ok = bool(self.answered)  # no pings before the first round of visits is over
         self.cursor = old.get("cursor")
         self.read_to = old.get("read_to", time.time())
         self.beat = old.get("beat", 0.0)  # the server's last sign of life in the journal
