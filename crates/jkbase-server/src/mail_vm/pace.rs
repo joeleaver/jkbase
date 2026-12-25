@@ -9,8 +9,10 @@ use tokio::time::Instant;
 /// After the first failure; twice as long after each more.
 const RETRY_FIRST: Duration = Duration::from_secs(30);
 const RETRY_MOST: Duration = Duration::from_secs(3600);
-/// Between two tries to end one.
+/// After the first end without a proof; twice as long after each more. Memory and names wait for it,
+/// but one that hangs may do so for days, and each try takes one of the few places for ends.
 const END_AGAIN: Duration = Duration::from_secs(15);
+const END_AGAIN_MOST: Duration = Duration::from_secs(240);
 /// Answering for this long, after the pause the last trouble earned, makes up for it.
 const STEADY: Duration = Duration::from_secs(600);
 /// Health checks without an answer, in a row, that a running VM is given: about a minute and a half.
@@ -28,14 +30,18 @@ pub(super) enum Try {
 pub(super) struct Pace {
     tries: HashMap<(String, Try), (u32, Instant)>,
     /// By project, as ends are: they take all its deleted planes at once.
-    ends: HashMap<String, Instant>,
+    ends: HashMap<String, (u32, Instant)>,
     silent: HashMap<String, u32>,
 }
 
-fn retry_after(failures: u32) -> Duration {
-    RETRY_FIRST
+fn doubled(first: Duration, most: Duration, failures: u32) -> Duration {
+    first
         .saturating_mul(1 << failures.saturating_sub(1).min(16))
-        .min(RETRY_MOST)
+        .min(most)
+}
+
+fn retry_after(failures: u32) -> Duration {
+    doubled(RETRY_FIRST, RETRY_MOST, failures)
 }
 
 impl Pace {
@@ -86,14 +92,18 @@ impl Pace {
 
     pub(super) fn may_end(&self, project: &str) -> bool {
         let until = self.ends.get(project);
-        until.is_none_or(|until| Instant::now() >= *until)
+        until.is_none_or(|(_, until)| Instant::now() >= *until)
     }
 
     pub(super) fn ended(&mut self, project: &str, well: bool) {
-        match well {
-            true => drop(self.ends.remove(project)),
-            false => drop(self.ends.insert(project.into(), Instant::now() + END_AGAIN)),
+        if well {
+            self.ends.remove(project);
+            return;
         }
+        let now = Instant::now();
+        let ended = self.ends.entry(project.into()).or_insert((0, now));
+        ended.0 = ended.0.saturating_add(1);
+        ended.1 = now + doubled(END_AGAIN, END_AGAIN_MOST, ended.0);
     }
 
     /// The plane is gone for good.
@@ -159,13 +169,30 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_end_is_tried_again_soon_however_often_it_failed() {
+    async fn an_end_without_proof_is_tried_again_ever_later_up_to_minutes() {
         let mut p = Pace::default();
-        for _ in 0..20 {
+        for pause in [15, 30, 60, 120, 240, 240, 240] {
             p.ended("shop", false);
             assert!(!p.may_end("shop") && p.may_end("blog"));
-            advance(END_AGAIN).await;
-            assert!(p.may_end("shop"));
+            advance(Duration::from_secs(pause - 1)).await;
+            assert!(!p.may_end("shop"), "{pause}");
+            advance(Duration::from_secs(1)).await;
+            assert!(p.may_end("shop"), "{pause}");
         }
+        p.ended("shop", true);
+        p.ended("shop", false);
+        advance(END_AGAIN).await;
+        assert!(p.may_end("shop"), "a proof makes up for it");
+    }
+
+    /// However often a boot failed or a VM died, its end is asked for at once.
+    #[tokio::test(start_paused = true)]
+    async fn boots_that_failed_hold_up_no_end() {
+        let mut p = Pace::default();
+        for _ in 0..9 {
+            p.tried("shop", Try::Boot);
+            p.died("shop");
+        }
+        assert!(!p.may("shop", Try::Boot) && p.may_end("shop"));
     }
 }
