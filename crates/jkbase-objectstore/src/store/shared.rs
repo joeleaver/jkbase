@@ -2,7 +2,7 @@ use super::error::{ObjectError, Result};
 use super::tier_types::OpenOptions;
 use crate::index::{Index, Retired, SegRef};
 use crate::segments::{FileIdent, SegmentStore, file_ident};
-use jkbase_pace::priority::{self, Normal};
+use jkbase_pace::priority::{self, DropAtNormal, Normal};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
@@ -71,7 +71,8 @@ type Slot = Arc<Mutex<Weak<Shared>>>;
 pub(super) static OPEN: LazyLock<Mutex<HashMap<PathBuf, Slot>>> = LazyLock::new(Default::default);
 
 pub(super) struct Shared {
-    pub(super) index: Index,
+    /// Whoever opens the store next waits for its close.
+    pub(super) index: DropAtNormal<Index>,
     pub(super) segments: Arc<dyn SegmentStore>,
     pub(super) pins: Pins,
     pub(super) list_permits: tokio::sync::Semaphore,

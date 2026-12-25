@@ -61,7 +61,7 @@ use crate::store::{
     ListV2Page, MoveJob, MultipartUpload, ObjectError, ObjectMeta, RemoteCopy, RemoteGarbage,
     RemotePlacement, StorageClass, TierUsage, UploadInfo,
 };
-use jkbase_pace::priority::{DropAtNormal, Normal};
+use jkbase_pace::priority::Normal;
 use md5::{Digest, Md5};
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
@@ -298,8 +298,7 @@ impl Retired {
 }
 
 pub(crate) struct Index {
-    /// Whoever opens the project next waits for its close ([`once_closed`]).
-    db: DropAtNormal<Database>,
+    db: Database,
 }
 
 impl From<redb::Error> for ObjectError {
@@ -347,7 +346,7 @@ impl Index {
     /// Open (creating if absent) the index at `path`, with every table present so reads
     /// never meet a missing one.
     pub fn open(path: &Path) -> Result<Self> {
-        let db = DropAtNormal::new(once_closed(|| db_builder().create(path))?);
+        let db = once_closed(|| db_builder().create(path))?;
         let w = db.begin_write()?;
         macro_rules! open_tables {
             ($w:ident; $($t:ident),*) => {$( $w.open_table($t)?; )*};

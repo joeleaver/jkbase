@@ -62,7 +62,7 @@ use crate::index::{Index, ObjectRow, PartRow, Retired, SegRef};
 use crate::segments::{LocalSegments, file_ident};
 use error::Result;
 use ids::hex;
-use jkbase_pace::priority::Normal;
+use jkbase_pace::priority::{DropAtNormal, Normal};
 use pending::PendingSegment;
 use shared::{OPEN, PinGuard, Pins, Shared};
 use std::path::Path;
@@ -132,7 +132,7 @@ impl ObjectStore {
             crate::legacy::migrate(&root, &index, &local)?;
         }
         let inner = Arc::new(Shared {
-            index,
+            index: DropAtNormal::new(index),
             segments: local,
             pins: Pins::default(),
             list_permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_LISTS),
