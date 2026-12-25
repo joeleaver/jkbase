@@ -128,7 +128,7 @@ async fn a_forced_stop_keeps_the_disk() {
     assert_eq!(h.detached(), 2);
 }
 
-/// A boot dropped halfway: the client of a wake went away.
+/// A boot dropped halfway, as when its task panics.
 #[tokio::test(start_paused = true)]
 async fn a_dropped_boot_keeps_the_disk() {
     let h = host();

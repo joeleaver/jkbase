@@ -71,14 +71,19 @@ on every wake), then cold-boot **reusing the already-held disk fence** (do not r
 → RWO self-deadlock). Net: a base-image/agent mismatch can never brick; worst case is one cold boot.
 
 ### 4. Never leak `Waking` (RAII) + no hot-loop
-`Waking` is committed/reset via a **RAII `WakingGuard`** that wraps the *entire* post-`Waking` body.
-On drop, if the wake didn't commit to `Running`, it removes the entry — so a client **disconnect /
-cancellation** mid-boot (the most common trigger) and every early `?` exit (`get_vm_allocation`,
-`setup_tap`, `fence_data_disk`, the boot block) all reset cleanly. The reset is ordered **after** the
-awaited disk-fence release so the retry doesn't hit a transient `LeaseHeld`/`RwoUnsafe`. A short
-per-project **negative-cache** after a failed wake fast-fails (Retry-After) instead of letting
-hostile traffic spin unbounded full-boot attempts. `wait_for_route` waiters bail early when the
-driver leaves `Waking` without a route, instead of hanging the full 30s.
+The elected wake driver is a **task of its own**, so a client **disconnect / cancellation** mid-boot
+(once the most common trigger) no longer cuts it off: it ends with a VM that is up and routed, or
+with everything it set up released. It ends `Waking` through a `WakingGuard`, on success and on every
+early `?` exit, and the guard's drop covers a panic. That is ordered **after** the awaited disk-fence
+release so the retry doesn't hit a transient `LeaseHeld`/`RwoUnsafe`. A short per-project
+**negative-cache** after a failed wake fast-fails (Retry-After) instead of letting hostile traffic
+spin unbounded full-boot attempts. `wait_for_route` waiters bail early when the driver ends without a
+route, instead of hanging the full 30s.
+
+A VM that is `Running` without a route, with no deploy at work on the project, is put right by the
+next visit: routed if it is the project's committed VM and its agent answers, else stopped and booted
+afresh. Routes are only ever written under the platform lock (`vm_routes`), for the current VM of a
+project that still exists.
 
 ### 5. GC, fail-closed, before anything can boot
 At startup, **before** any boot-capable loop is spawned and before the listener binds:

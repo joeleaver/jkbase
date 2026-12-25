@@ -9,13 +9,14 @@ use crate::agent_client::{agent_alive, sync_agent};
 use crate::data_disk::release_data_disk;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle, settle_superseded_hibernate};
-use crate::sleeps::{Calls, GetUp, drop_routes, take_snapshot};
+use crate::sleeps::{Calls, GetUp, take_snapshot};
 use crate::snapshot_single_use::{
     deployment_version, new_snapshot_dir, publish_snapshot, snapshots_root,
 };
 use crate::teardown::force_stop_and_cleanup;
 use crate::{handoff, vm_identity};
 use anyhow::Result;
+use jkbase_common::routing::drop_vm_routes;
 use jkbase_common::vm_paths;
 use jkbase_control::store::{ProjectState, SnapshotMeta};
 use jkbase_orch::vm::VmInstance;
@@ -118,7 +119,7 @@ async fn fall_asleep(
 
     // Remove from the routes fast-path first (new requests will trigger wake).
     // Leave the domain map intact so hibernated hosts still resolve + wake.
-    drop_routes(&plat, routing, project_id).await;
+    drop_vm_routes(&mut *routing.write().await, project_id);
 
     let mut vm = match plat.vms.remove(project_id) {
         Some(vm) => vm,

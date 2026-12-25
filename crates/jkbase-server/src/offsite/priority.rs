@@ -4,6 +4,10 @@
 //! and a new thread inherits them from the one that spawns it, so the blocking-pool threads
 //! that seal and compress (spawned from this runtime's thread) are low priority too, while
 //! the rest of the server is untouched.
+//!
+//! That alone doesn't keep a steady read out of tenants' way, as a disk is busy with what it was
+//! already given. So each also reads at a set rate: the job's is `read_limit_mb_per_s`
+//! ([`super::config`]), the check's its own.
 
 use std::io;
 

@@ -1,13 +1,13 @@
-//! The body of a wake, run by the task that won the single-flight election in [`crate::wake`]:
-//! restore the VM from its snapshot when that is viable, else cold-boot it, then commit it to
-//! Running.
+//! A wake: the single-flight election, and the driver it elects, which restores the VM from its
+//! snapshot when that is viable, else cold-boots it, then commits it to Running. The driver is a task
+//! of its own, so it reaches its end, up or cleaned up, though the request that started it is gone.
 
 use crate::agent_client::{resync_clock_agent, wait_for_agent};
 use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk};
 use crate::db_vm::wait_for_db_vm_running;
-use crate::deploy::handle_deploy;
+use crate::deploy::deploy_for_wake;
 use crate::log_shipper::LogShipper;
-use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
+use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle, settle_failed_deploy};
 use crate::project_facts::{
     check_project_has_database, check_project_has_volumes, project_is_dedicated,
 };
@@ -16,11 +16,14 @@ use crate::snapshot_single_use::{deployment_version, snapshots_root, take_restor
 use crate::tap::setup_tap;
 use crate::vm_identity::VmRole;
 use crate::vm_launch::Launcher;
-use crate::vm_runtime::{register_active_routes, write_handoff_record};
+use crate::vm_repair::{route_or_stop, undo_cold_boot};
+use crate::vm_routes::register_routes;
+use crate::vm_runtime::write_handoff_record;
 use crate::wake::{WAKE_BACKOFF, WakingGuard, wait_for_route};
 use crate::wake_commit::{abort_wake, persist_active, still_this_incarnation};
 use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
+use jkbase_common::routing::vm_key;
 use jkbase_common::vm_paths;
 use jkbase_orch::vm::{VmConfig, VmInstance};
 use jkbase_proxy::DomainMap;
@@ -28,7 +31,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-use tracing::info;
+use tracing::{info, warn};
 
 /// How long a request waits for a VM that is falling asleep to be up again or asleep. Either takes
 /// seconds; what may take minutes is called off, or given up after [`GRACE`].
@@ -61,10 +64,6 @@ pub(crate) async fn wake_project_inner(
     }
 
     match plat.vm_states.get(project_id) {
-        Some(VmLifecycle::Hibernated) => {
-            plat.vm_states
-                .insert(project_id.to_string(), VmLifecycle::Waking);
-        }
         Some(VmLifecycle::Waking) => {
             drop(plat);
             // With no route to wait for, a concurrent waiter waits on the VM's lifecycle and
@@ -83,10 +82,10 @@ pub(crate) async fn wake_project_inner(
                 anyhow::bail!("VM {project_id} running but has no allocation");
             }
             let table = routing.read().await;
-            if let Some(ip) = table.get(project_id) {
+            if let Some(ip) = table.get(&vm_key(project_id)) {
                 return Ok(ip.clone());
             }
-            anyhow::bail!("VM running but not in routing table");
+            // Without a route: its deploy is still at work, or it is ours to put right (below).
         }
         Some(VmLifecycle::Hibernating) => {
             // Keep it awake, or wait until it sleeps if it is past that; then look again.
@@ -110,43 +109,74 @@ pub(crate) async fn wake_project_inner(
             }
             anyhow::bail!("timed out waiting for {project_id}, which was falling asleep");
         }
-        None => {
-            // No lifecycle state — cold boot
-            plat.vm_states
-                .insert(project_id.to_string(), VmLifecycle::Waking);
-        }
+        // No lifecycle state — cold boot
+        Some(VmLifecycle::Hibernated) | None => {}
+    }
+    // A deploy is bringing the VM up and will route it. A boot beside it would be a second
+    // Firecracker on the same TAP and disk, and a repair would restart a VM that is still starting.
+    if vm_identity::proxy_routed(vm_role) && plat.deploying.contains(base_pid) {
+        drop(plat);
+        return wait_for_route(project_id, &platform, &routing).await;
     }
 
-    // We are now the elected wake driver in `Waking`. This guard resets that state on ANY exit
-    // that doesn't reach `Running` — including a client-disconnect cancellation that DROPS this
-    // future mid-boot, and every early `?` below — so the project can never get stuck `Waking`
-    // (the nlnwt brick). The success path `commit()`s it.
-    let waking_guard = WakingGuard::new(platform.clone(), project_id.to_string());
+    // We are the elected wake driver. Nothing awaits between `Waking` and the spawn, so from here on
+    // it is the driver that ends it, whatever becomes of this request.
+    let running = plat
+        .vm_states
+        .insert(project_id.to_string(), VmLifecycle::Waking)
+        == Some(VmLifecycle::Running);
+    let guard = WakingGuard::new(platform.clone(), project_id.to_string());
+    drop(plat);
+    let id = project_id.to_string();
+    let driver = async move {
+        let woken = drive(&id, running, &platform, routing, domain_map, shipper).await;
+        match &woken {
+            Ok(_) => guard.commit(),
+            Err(e) => {
+                // Said here too: the request that would report it may be gone.
+                warn!(project = %id, error = format!("{e:#}"), "wake failed");
+                guard.failed().await;
+            }
+        }
+        woken
+    };
+    tokio::spawn(driver).await.context("wake task")?
+}
+
+/// The elected driver's work, with `Waking` set. `running`: the VM ran, but without a route.
+async fn drive(
+    project_id: &str,
+    running: bool,
+    platform: &Arc<Mutex<PlatformState>>,
+    routing: jkbase_proxy::RoutingTable,
+    domain_map: DomainMap,
+    shipper: Arc<LogShipper>,
+) -> Result<String> {
+    if running && let Some(ip) = route_or_stop(project_id, platform, &routing, &domain_map).await? {
+        return Ok(ip);
+    }
+    let (base_pid, vm_role) = vm_identity::split_vm_id(project_id);
+    let plat = platform.lock().await;
 
     let alloc = match plat.store.get_vm_allocation(project_id)? {
         Some(a) => a,
         None => {
-            // No allocation — need full cold boot via handle_deploy (which drives its own
-            // lifecycle); drop our Waking driver state and disarm the guard so it no-ops. It boots
-            // from the id's own deployment tree, which only an app VM has: for a DB VM it fails,
-            // and the project's next deploy boots it.
+            // No allocation — need a full cold boot, as a deploy does it. It boots from the id's own
+            // deployment tree, which only an app VM has: for a DB VM it fails, and the project's
+            // next deploy boots it.
             anyhow::ensure!(
                 vm_identity::booted_by_deploy(vm_role),
                 "{project_id} has no allocation, and no deploy boots it"
             );
-            plat.vm_states.remove(project_id);
+            // Deleted before this wake began; a delete from here on waits for its end.
+            anyhow::ensure!(
+                plat.store.get_project(base_pid)?.is_some(),
+                "project {project_id} is deleted"
+            );
+            // Marked until what a failure leaves is cleaned up too, not just while the deploy runs.
+            let _deploying = plat.deploying.begin(project_id);
             drop(plat);
-            waking_guard.commit();
-            info!(project = %project_id, "no allocation, cold booting");
-            let routing_clone = routing.clone();
-            // Boots the version already served: not an activation, so no commit to observe.
-            let commit = jkbase_control::api::DeployCommit::unobserved();
-            handle_deploy(project_id, platform, routing, domain_map, shipper, commit).await?;
-            let table = routing_clone.read().await;
-            return table
-                .get(project_id)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("cold boot completed but no route"));
+            return cold_boot_afresh(project_id, platform, routing, domain_map, shipper).await;
         }
     };
 
@@ -221,18 +251,18 @@ pub(crate) async fn wake_project_inner(
                 current_version.is_some(),
                 "{project_id} has no image to boot"
             );
-            Some(crate::mail_vm::disk_mib(&plat.store, &plat.data_dir, base_pid)?)
+            Some(crate::mail_vm::disk_mib(
+                &plat.store,
+                &plat.data_dir,
+                base_pid,
+            )?)
         }
     };
-    let active_domains = plat
-        .store
-        .list_active_domains_for_project(project_id)
-        .unwrap_or_default();
     drop(plat);
 
     match vm_role {
         VmRole::App | VmRole::Db => {}
-        VmRole::Mail => crate::mail_vm::clear_earlier(&platform, &launcher, project_id).await?,
+        VmRole::Mail => crate::mail_vm::clear_earlier(platform, &launcher, project_id).await?,
     }
     setup_tap(&alloc.tap_device, vm_role).await?;
 
@@ -296,11 +326,6 @@ pub(crate) async fn wake_project_inner(
             if let Some(g) = disk_guard {
                 g.release().await;
             }
-            platform
-                .lock()
-                .await
-                .wake_failures
-                .insert(project_id.to_string(), std::time::Instant::now());
             return Err(e.context(format!("consume snapshot record of {project_id}")));
         }
     };
@@ -422,15 +447,14 @@ pub(crate) async fn wake_project_inner(
     let (vm, ran_hash, outcome) = match boot {
         Ok(t) => t,
         Err(e) => {
-            // Release the fenced disk AWAITED, THEN record the failure. Ordering matters: the
-            // disk is fully released before the next request can re-fence, so the retry doesn't
-            // hit a transient LeaseHeld/RwoUnsafe. `waking_guard` (dropped on return) resets the
-            // `Waking` state so the project isn't bricked.
+            // Release the fenced disk AWAITED, before the caller ends `Waking`: the disk is fully
+            // released before the next request can re-fence, so the retry doesn't hit a transient
+            // LeaseHeld/RwoUnsafe.
             if let Some(g) = disk_guard {
                 let gone = match vm_role {
                     VmRole::App | VmRole::Db => true, // each arm above saw to it
                     VmRole::Mail => {
-                        let dead = crate::mail_vm::prove_dead(&platform, &launcher, project_id);
+                        let dead = crate::mail_vm::prove_dead(platform, &launcher, project_id);
                         dead.await.is_ok()
                     }
                 };
@@ -441,10 +465,6 @@ pub(crate) async fn wake_project_inner(
                     p.disk_tokens.insert(project_id.to_string(), g.hold());
                 }
             }
-            let mut p = platform.lock().await;
-            p.wake_failures
-                .insert(project_id.to_string(), std::time::Instant::now());
-            drop(p);
             return Err(e);
         }
     };
@@ -513,8 +533,15 @@ pub(crate) async fn wake_project_inner(
     plat.vm_rootfs_hashes
         .insert(project_id.to_string(), ran_hash.clone());
     plat.wake_failures.remove(project_id);
+    // App VMs register their fast-path route + domains, in the same critical section, so that a
+    // Running one without a route is never just a wake about to add it. One the proxy may not route
+    // to must NOT enter the table; its address is the allocation IP, returned below.
+    let routed = if vm_identity::proxy_routed(vm_role) {
+        register_routes(&plat, &routing, &domain_map, project_id, &alloc.ip).await
+    } else {
+        Ok(())
+    };
     drop(plat);
-    waking_guard.commit();
 
     // Persist the re-adoption record (mirrors the deploy commit; removed on every teardown).
     write_handoff_record(
@@ -528,19 +555,40 @@ pub(crate) async fn wake_project_inner(
         current_version,
     );
 
-    // App VMs register their fast-path route + domains. One the proxy may not route to must NOT
-    // enter the table; its address is the allocation IP, returned below.
-    if vm_identity::proxy_routed(vm_role) {
-        register_active_routes(
-            &routing,
-            &domain_map,
-            &active_domains,
-            project_id,
-            &alloc.ip,
-        )
-        .await;
-    }
-
+    routed?;
     info!(project = %project_id, ip = %alloc.ip, wake_outcome = outcome, "VM awake");
     Ok(alloc.ip)
 }
+
+/// Boot an app VM that has no allocation, through the deploy path, and return its address.
+async fn cold_boot_afresh(
+    project_id: &str,
+    platform: &Arc<Mutex<PlatformState>>,
+    routing: jkbase_proxy::RoutingTable,
+    domain_map: DomainMap,
+    shipper: Arc<LogShipper>,
+) -> Result<String> {
+    info!(project = %project_id, "no allocation, cold booting");
+    let booted = deploy_for_wake(
+        project_id,
+        platform.clone(),
+        routing.clone(),
+        domain_map,
+        shipper,
+    )
+    .await;
+    if let Err(e) = booted {
+        let db_id = vm_identity::vm_id(project_id, vm_identity::VmRole::Db);
+        settle_failed_deploy(platform, &routing, &db_id).await;
+        undo_cold_boot(project_id, platform, &routing).await;
+        return Err(e);
+    }
+    let alloc = platform.lock().await.store.get_vm_allocation(project_id)?;
+    alloc
+        .map(|a| a.ip)
+        .with_context(|| format!("{project_id} lost its allocation after its cold boot"))
+}
+
+#[cfg(test)]
+#[path = "wake_vm_tests.rs"]
+mod tests;

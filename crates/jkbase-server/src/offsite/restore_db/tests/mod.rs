@@ -110,7 +110,7 @@ impl Old {
     }
 
     /// Lose the machine, and bring its control store back on a new one.
-    async fn lose(mut self) -> New {
+    async fn lose(self) -> New {
         self.worker.send_control_store().await.unwrap();
         let l = New {
             dir: tempfile::tempdir().unwrap(),

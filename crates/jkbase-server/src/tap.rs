@@ -14,6 +14,11 @@ mod mail_fence_onbox;
 /// Bring up `tap_name` behind the fence for a VM of `role`. A TAP name is reused by whichever VM
 /// gets its slot next, so this must (re)assert everything a role's fence consists of.
 pub(crate) async fn setup_tap(tap_name: &str, role: VmRole) -> Result<()> {
+    // A test's VM has none, as that takes root.
+    #[cfg(test)]
+    if tap_name == crate::vm_test_host::NO_TAP {
+        return Ok(());
+    }
     match role {
         VmRole::App | VmRole::Db => {
             clear_of_mail(tap_name).await?;

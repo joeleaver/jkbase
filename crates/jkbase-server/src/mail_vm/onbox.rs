@@ -129,6 +129,7 @@ async fn server() {
                     "plane": plane().map(|p| p.state), "failure": plane().and_then(|p| p.failure),
                     "vm": format!("{running:?}"), "ip": slot.map(|s| s.ip),
                     "left": store.mail_vms_to_remove().unwrap().len(),
+                    "routes": keeper.routing.read().await.len(),
                 })
             }
             "hibernate" => {
@@ -147,6 +148,17 @@ async fn server() {
                 let logs = keeper.shipper.clone();
                 let r = crate::wake::wake_project(ID, plat.clone(), routing, domains, logs);
                 json!(r.await.map_err(|e| format!("{e:?}")).err())
+            }
+            "wake and leave" => {
+                let (routing, domains) = (keeper.routing.clone(), keeper.domains.clone());
+                let logs = keeper.shipper.clone();
+                let r = crate::wake::wake_project(ID, plat.clone(), routing, domains, logs);
+                let stayed = tokio::time::timeout(Duration::from_millis(50), r).await;
+                json!(
+                    stayed
+                        .ok()
+                        .map(|r| format!("over before the client left: {r:?}"))
+                )
             }
             "ports" => json!(ports::open(&keeper, store.clone(), &data).await),
             // From cold, as after a change.
@@ -280,6 +292,7 @@ impl Server {
                 && vmm() != than
                 && vmm().is_some()
         });
+        assert_eq!(state["routes"], 0, "in the proxy's table");
         state["ip"].as_str().unwrap().to_string()
     }
 }
@@ -378,6 +391,14 @@ fn a_mail_vms_whole_life() {
         kept("sleep");
         mail.append(&user, 10 + round, 1 << 10).unwrap();
     }
+
+    // The client that wakes it leaves at once. It comes up all the same, and not from cold.
+    server.sleeps();
+    server.does("wake and leave");
+    server.on("woken by a client that left", None);
+    server.restored();
+    assert_eq!(world.loops(&disk), 1);
+    kept("a wake without its client");
 
     // Asleep, and a client comes to the host's own ports.
     server.sleeps();

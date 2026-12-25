@@ -196,7 +196,19 @@ async fn parts_come_by_file_id() {
     s.backup_snapshot(&d.join("copy.redb")).await.unwrap();
     let reader = crate::BackupCopyReader::open(&d.join("copy.redb")).unwrap();
     let skip = ["L".to_string()].into_iter().collect();
-    let (order, live) = reader.order_by_file(&d.join("order.redb"), &skip).unwrap();
+    let limit = ReadLimit::bytes_per_sec(1 << 40);
+    let sorted = reader.order_by_file(&d.join("order.redb"), &skip, &limit);
+    let (order, live) = sorted.unwrap();
+    let rows = reader.parts(None, 10).unwrap();
+    let bytes: usize = rows
+        .iter()
+        .map(|r| serde_json::to_vec(r).unwrap().len())
+        .sum();
+    assert_eq!(
+        limit.taken(),
+        bytes as u64,
+        "every row read, skipped or not"
+    );
     assert_eq!(live.get("L"), Some(&2));
     let ids = |p: Vec<ViewPart>| p.into_iter().map(|p| p.sent.file_id).collect::<Vec<_>>();
     let first = ids(order.page(None, 1).unwrap());

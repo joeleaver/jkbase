@@ -27,8 +27,8 @@ pub(crate) async fn handle_teardown(
     project_id: &str,
     platform: &Arc<Mutex<PlatformState>>,
 ) -> Result<()> {
-    // Reap under the platform lock, but only once no wake/hibernate is mid-flight for
-    // this project: those drop the lock during the slow VM op, and destroying the disk
+    // Reap under the platform lock, but only once no wake/hibernate, nor the deploy a wake
+    // without an allocation runs, is mid-flight for this project: those drop the lock during the slow VM op, and destroying the disk
     // under a live restoring VM would free a loop device another project could reuse
     // (silent corruption). Wait it out (bounded ~30s), then do stop + release + destroy
     // in ONE locked section so a new wake can't interleave (it needs the lock to set
@@ -42,7 +42,8 @@ pub(crate) async fn handle_teardown(
             if matches!(
                 plat.vm_states.get(project_id),
                 Some(VmLifecycle::Waking) | Some(VmLifecycle::Hibernating)
-            ) {
+            ) || plat.deploying.contains(project_id)
+            {
                 plat.sleeps.call_off(project_id);
                 drop(plat);
                 if attempt >= 150 {
@@ -485,7 +486,12 @@ pub(crate) async fn force_stop_and_cleanup(
         settle_superseded_hibernate(&mut plat, project_id);
         return;
     }
+    force_stop_locked(&mut plat, project_id).await;
+}
 
+/// [`force_stop_and_cleanup`] of whatever VM the id has, for a caller that holds the platform lock
+/// and goes on under it.
+pub(crate) async fn force_stop_locked(plat: &mut PlatformState, project_id: &str) {
     // The VM handle may already be gone (hibernate_project removes it before the
     // pause that fails) — stop() it if present, but don't rely on it.
     if let Some(mut vm) = plat.vms.remove(project_id) {

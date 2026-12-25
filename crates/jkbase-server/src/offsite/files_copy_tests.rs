@@ -21,9 +21,9 @@ use std::time::Duration;
 pub(in crate::offsite) struct CopyRig {
     pub(in crate::offsite) r: Rig,
     recovery: Identity,
-    pub(super) hourly_s3: FakeS3,
-    pub(super) hourly: Option<Sender>,
-    pub(super) work: PathBuf,
+    pub(in crate::offsite) hourly_s3: FakeS3,
+    pub(in crate::offsite) hourly: Option<Sender>,
+    pub(in crate::offsite) work: PathBuf,
     pub(super) list_entries: usize,
     pub(super) page: usize,
     pub(super) budget: Duration,
@@ -98,7 +98,7 @@ impl CopyRig {
     }
 
     /// Put `keys` and send their files, so a copy has parts to name.
-    pub(super) async fn put_sent(&mut self, keys: &[&str]) {
+    pub(in crate::offsite) async fn put_sent(&mut self, keys: &[&str]) {
         self.r.confirm_key();
         for k in keys {
             self.r
@@ -161,7 +161,7 @@ impl CopyRig {
         self.r.control.list_backup_copies(&self.item()).unwrap()
     }
 
-    pub(super) fn bucket_names(s3: &FakeS3, prefix: &str) -> Vec<String> {
+    pub(in crate::offsite) fn bucket_names(s3: &FakeS3, prefix: &str) -> Vec<String> {
         s3.state()
             .objects
             .keys()
@@ -197,7 +197,7 @@ impl CopyRig {
     }
 
     /// File ids of the parts the live engine would name now.
-    pub(super) async fn live_part_ids(&self) -> BTreeSet<String> {
+    pub(in crate::offsite) async fn live_part_ids(&self) -> BTreeSet<String> {
         self.r.parts().await.into_iter().map(|(_, f)| f).collect()
     }
 
