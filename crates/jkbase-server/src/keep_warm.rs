@@ -8,7 +8,7 @@ use jkbase_proxy::mail_ports::sessions::MailSessions;
 use std::sync::Arc;
 
 /// Whether something live holds VM `vm_id` awake, however long it has been silent. `None` for a
-/// plane that isn't running, or that the caller lets the hibernate win over.
+/// plane that isn't running.
 ///
 /// The database and L4 registries count per project, for their own caps; which of a project's VMs
 /// a count holds is decided here, per role. Mail sessions are counted by the VM that serves them.

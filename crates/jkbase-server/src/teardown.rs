@@ -42,6 +42,7 @@ pub(crate) async fn handle_teardown(
                 plat.vm_states.get(project_id),
                 Some(VmLifecycle::Waking) | Some(VmLifecycle::Hibernating)
             ) {
+                plat.sleeps.call_off(project_id);
                 drop(plat);
                 if attempt >= 150 {
                     anyhow::bail!("a wake/hibernate of {project_id} is still in flight; nothing torn down");
@@ -296,6 +297,7 @@ async fn lock_when_db_vm_idle<'a>(
         if !in_flight {
             return Some(plat);
         }
+        plat.sleeps.call_off(db_id);
         drop(plat);
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
