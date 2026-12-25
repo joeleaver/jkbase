@@ -6,7 +6,8 @@ use crate::boot::Planes;
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
-use crate::vm_ops::{deploy, drop_dedicated_db, teardown, vm_locks};
+use crate::vm_lock::lock_vm;
+use crate::vm_ops::{deploy, drop_dedicated_db, teardown};
 use crate::wake::wake_project;
 use anyhow::Result;
 use jkbase_control::api::{DbDropOutcome, DeployCommit};
@@ -388,8 +389,7 @@ impl Host {
 
     /// Until nobody works on `id`.
     pub(crate) async fn free(&self, id: &str) {
-        let locks = vm_locks(&self.planes.platform).await;
-        let free = locks.lock(id, Duration::from_secs(20)).await;
+        let free = lock_vm(&self.planes.platform, id, Duration::from_secs(20)).await;
         assert!(free.is_some(), "still at work");
     }
 

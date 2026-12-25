@@ -66,6 +66,7 @@ mod scheduler;
 mod self_fence;
 mod shutdown;
 mod slow_remote;
+mod sleeps;
 mod snapshot_single_use;
 mod socket_activation;
 mod tap;
@@ -286,6 +287,7 @@ async fn async_main() -> Result<()> {
         vm_locks: Default::default(),
         fc_stopping: HashMap::new(),
         closing: false,
+        sleeps: Default::default(),
         deploying: Default::default(),
         store: store.clone(),
         firecracker_bin: args

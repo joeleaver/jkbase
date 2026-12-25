@@ -4,11 +4,11 @@
 //! survive VM hibernation, restart, and crashes — the in-VM ring buffer only holds
 //! the last ~1000 lines and is lost when the microVM goes away.
 //!
-//! Storage is append-only JSONL, one directory per project, with size-based
+//! Storage is append-only JSONL, one directory per VM id, with size-based
 //! rotation and a fixed retention window. Keeping logs out of the control redb
 //! is deliberate: under the all-tenants-untrusted threat model a tenant can emit
 //! arbitrary log volume, and we don't want that to bloat or contend the database
-//! that holds projects, auth, and allocations. Each project's on-disk footprint
+//! that holds projects, auth, and allocations. Each directory's on-disk footprint
 //! is hard-bounded by `MAX_FILE_BYTES * (MAX_ROTATED + 1)`.
 //!
 //! Each persisted line carries a store-assigned, per-project monotonic `seq`
@@ -261,13 +261,15 @@ fn last_seq(path: &Path) -> u64 {
     lines.last().map(|l| l.seq).unwrap_or(0)
 }
 
-/// Restrict a project id to a safe path component (defense in depth against
-/// traversal even though ids are server-generated slugs).
-fn sanitize(project_id: &str) -> String {
-    let s: String = project_id
+/// Restrict a VM id to a safe path component (defense in depth against traversal even though
+/// ids are server-generated). A `.` past the first character is kept, as in a VM id with a role
+/// suffix: each VM id has its own directory.
+fn sanitize(vm_id: &str) -> String {
+    let s: String = vm_id
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+        .enumerate()
+        .map(|(i, c)| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || (c == '.' && i > 0) {
                 c
             } else {
                 '-'

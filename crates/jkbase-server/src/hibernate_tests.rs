@@ -16,7 +16,7 @@ impl Host {
     async fn hibernating(&self, id: &str) -> JoinHandle<bool> {
         let (p, vm) = (self.planes.clone(), id.to_string());
         let asleep = tokio::spawn(async move {
-            hibernate_if_free(&vm, &p.platform, &p.routing, &p.shipper, regardless).await
+            hibernate_if_free(&vm, &p.platform, &p.routing, &p.shipper, Why::MustStop).await
         });
         let asked = Instant::now();
         while self.state(id).await != Some(VmLifecycle::Hibernating) {
@@ -77,7 +77,7 @@ async fn a_hibernation_skips_a_vm_being_deployed() {
     let deploy = tokio::spawn(h.deploy(A));
     h.stopping(A).await;
     let p = &h.planes;
-    let tried = hibernate_if_free(A, &p.platform, &p.routing, &p.shipper, regardless);
+    let tried = hibernate_if_free(A, &p.platform, &p.routing, &p.shipper, Why::MustStop);
     let free = tokio::time::timeout(SOON, tried).await;
     assert!(!free.expect("it waits"));
     assert_eq!(h.state(A).await, Some(VmLifecycle::Running));
@@ -143,7 +143,7 @@ async fn only_a_running_vm_is_hibernated() {
     let p = &h.planes;
     for state in [VmLifecycle::Waking, VmLifecycle::Hibernated] {
         h.plat().await.vm_states.insert(A.into(), state);
-        assert!(hibernate_if_free(A, &p.platform, &p.routing, &p.shipper, regardless).await);
+        assert!(hibernate_if_free(A, &p.platform, &p.routing, &p.shipper, Why::MustStop).await);
         assert_eq!(h.state(A).await, Some(state));
     }
 }
@@ -156,10 +156,12 @@ async fn a_vm_in_use_stays_up_unless_it_must_sleep() {
     let mut child = h.run_vm(A).await;
     let p = &h.planes;
     let held = |id: &str| id == A;
-    assert!(hibernate_if_free(A, &p.platform, &p.routing, &p.shipper, held).await);
+    let idle = Why::Idle { held: &held };
+    assert!(hibernate_if_free(A, &p.platform, &p.routing, &p.shipper, idle).await);
     assert_eq!(h.state(A).await, Some(VmLifecycle::Running));
     assert!(!child.killed());
-    assert!(hibernate_if_free(A, &p.platform, &p.routing, &p.shipper, regardless).await);
+    let _reaper = child.dies_when_killed();
+    assert!(hibernate_if_free(A, &p.platform, &p.routing, &p.shipper, Why::MustStop).await);
     h.assert_settled(A).await;
 }
 
@@ -171,7 +173,7 @@ async fn a_running_state_without_a_vm_is_settled() {
     h.plat().await.vms.remove(A);
     drop(child);
     let p = &h.planes;
-    assert!(hibernate_if_free(A, &p.platform, &p.routing, &p.shipper, regardless).await);
+    assert!(hibernate_if_free(A, &p.platform, &p.routing, &p.shipper, Why::MustStop).await);
     h.assert_settled(A).await;
 }
 

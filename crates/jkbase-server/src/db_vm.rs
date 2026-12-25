@@ -5,7 +5,8 @@ use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk};
 use crate::deploy::LAST_SYNC;
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::tap::setup_tap;
-use crate::vm_ops::{DEPLOY_WAIT, vm_locks};
+use crate::vm_lock::lock_vm;
+use crate::vm_ops::DEPLOY_WAIT;
 use crate::vm_retire::{clear_leftover, release_hold, take_handle};
 use crate::vm_runtime::{started, write_handoff_record};
 use crate::{layer_plan, vm_identity};
@@ -34,9 +35,9 @@ pub(crate) async fn boot_db_vm(
     let db_id = vm_identity::vm_id(project_id, vm_identity::VmRole::Db);
 
     // Held to the end, so that a drop or delete can't free the allocation, TAP or disk under it.
-    let locks = vm_locks(platform).await;
     let busy = || anyhow::anyhow!("DB VM {db_id} busy for ~80s; retry deploy");
-    let db_guard = locks.lock(&db_id, DEPLOY_WAIT).await.ok_or_else(busy)?;
+    let db_guard = lock_vm(platform, &db_id, DEPLOY_WAIT).await;
+    let db_guard = db_guard.ok_or_else(busy)?;
 
     // Supersede a prior DB VM (redeploy), as the app's deploy does: its stale snapshot, the VM, its
     // hold on the disk.

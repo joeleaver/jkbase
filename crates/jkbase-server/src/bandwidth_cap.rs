@@ -3,7 +3,7 @@
 //! has all of them put to sleep: nothing it runs may go on moving bytes. It stays blocked (the wake
 //! gate reads the block) until the month turns or its cap is raised above what it used.
 
-use crate::hibernate::{hibernate_if_free, regardless};
+use crate::hibernate::{Why, hibernate_if_free};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::vm_identity::{VmRole, vm_id};
@@ -82,11 +82,12 @@ fn update_block(store: &Store, id: &str, now: u64) -> anyhow::Result<bool> {
     Ok(false)
 }
 
-/// Hibernate every running VM of `project`, whatever holds it awake. The caller has written the
+/// Hibernate every VM of `project` that is up, whatever holds it awake. The caller has written the
 /// block, so nothing that is put to sleep, or cut off, here can wake one again.
 ///
 /// The app goes first ([`VmRole::ALL`]'s order), while what it writes to still runs: whatever it
-/// was told is written, is. Then the database connections are ended, so that their clients see them
+/// was told is written, is. (Only one that was falling asleep already, idle, may still be at it when
+/// the database goes.) Then the database connections are ended, so that their clients see them
 /// close, rather than hang on a VM that no longer answers.
 ///
 /// A running VM that another operation has is left for a later tick, and so are the VMs after it: it
@@ -108,10 +109,11 @@ async fn put_to_sleep(
             }
             plat.vm_states.get(&id).copied()
         };
-        if state == Some(VmLifecycle::Running) {
+        // One that is falling asleep because it is idle would go on running if somebody wanted it.
+        if matches!(state, Some(VmLifecycle::Running | VmLifecycle::Hibernating)) {
             tracing::warn!(vm = %id, "over its project's bandwidth cap; hibernating");
             // A live connection doesn't keep it awake.
-            if !hibernate_if_free(&id, platform, routing, shipper, regardless).await {
+            if !hibernate_if_free(&id, platform, routing, shipper, Why::MustStop).await {
                 return;
             }
         }
@@ -294,6 +296,25 @@ mod tests {
                 assert!(h.runs(&vm).await, "{vm} runs on");
             }
         }
+    }
+
+    /// It would get up again for its next visitor.
+    #[tokio::test]
+    async fn a_vm_falling_asleep_must_stop_too() {
+        let h = Host::new(&["bwdozing"]);
+        h.moved("bwdozing", 50);
+        h.cap("bwdozing", 10);
+        let (_lock, calls) = {
+            let mut plat = h.platform.lock().await;
+            let lock = plat.vm_locks.try_lock("bwdozing").unwrap();
+            plat.vm_states
+                .insert("bwdozing".into(), VmLifecycle::Hibernating);
+            (lock, plat.sleeps.begin("bwdozing").unwrap())
+        };
+        h.tick(NOW).await;
+        h.platform.lock().await.sleeps.call_off("bwdozing");
+        let wanted = tokio::time::timeout(std::time::Duration::ZERO, calls.wanted()).await;
+        assert!(wanted.is_err(), "nobody can call it off now");
     }
 
     /// An open connection to the database keeps neither VM awake. The app goes first, then the

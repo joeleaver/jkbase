@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::ha_lease::DISK_LEASE_TTL;
-use crate::hibernate::{hibernate_if_free, regardless};
+use crate::hibernate::{Why, hibernate_if_free};
 use crate::vm_test_host::{ATTACH, Disk, Guest, Host, SOON, project};
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Instant;
@@ -22,7 +22,7 @@ async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
 impl Host {
     async fn hibernate(&self, id: &str) -> bool {
         let p = &self.planes;
-        hibernate_if_free(id, &p.platform, &p.routing, &p.shipper, regardless).await
+        hibernate_if_free(id, &p.platform, &p.routing, &p.shipper, Why::MustStop).await
     }
 
     /// A wake of `id`, held up at `at`.

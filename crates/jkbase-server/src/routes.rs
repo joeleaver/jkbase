@@ -77,13 +77,42 @@ fn address_of(store: &Store, id: &str) -> Option<String> {
 
 /// Take a project's fast-path routes away: its next request goes through a wake. The domain map stays,
 /// so that its hosts still resolve. By the address, as the key `id` may be another project's
-/// ([`owns_key`]).
-pub(crate) async fn drop_routes(plat: &PlatformState, routing: &RoutingTable, id: &str) {
+/// ([`owns_key`]). Returns their hosts, for [`restore_routes`].
+pub(crate) async fn drop_routes(
+    plat: &PlatformState,
+    routing: &RoutingTable,
+    id: &str,
+) -> Vec<String> {
     let ip = address_of(&plat.store, id);
     let mut table = routing.write().await;
-    match ip {
-        Some(ip) => table.retain(|_, to| *to != ip),
-        None => drop(table.remove(id)),
+    let ours = |host: &str, to: &str| ip.as_ref().map_or(host == id, |ip| to == ip);
+    let gone = table.iter().filter(|(host, to)| ours(host, to));
+    let gone = gone.map(|(host, _)| host.clone()).collect();
+    table.retain(|host, to| !ours(host, to));
+    gone
+}
+
+/// Put back what [`drop_routes`] took of a VM that is up again after all, but for the hosts the project
+/// lost since. One it got since has its route at its first request. The domain map never changed.
+pub(crate) async fn restore_routes(
+    store: &Store,
+    routing: &RoutingTable,
+    id: &str,
+    hosts: &[String],
+    ip: &str,
+) {
+    // The rows are read under the table, as for every writer here.
+    let mut table = routing.write().await;
+    for host in hosts {
+        let ours = match store.get_domain(host) {
+            Ok(Some(d)) => d.project_id == id && d.status == DomainStatus::Active,
+            // The primary label may predate the registry.
+            Ok(None) => host == id,
+            Err(_) => false,
+        };
+        if ours {
+            table.insert(host.clone(), ip.to_string());
+        }
     }
 }
 

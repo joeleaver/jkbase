@@ -6,6 +6,7 @@ use crate::l4_ports::{
     L4_PORT_RANGE, l4_bind_probe, l4_port_candidates, next_agent_udp_port, validate_l4_port_range,
 };
 use crate::routes::drop_routes;
+use crate::sleeps::Sleeps;
 use crate::tap::slot_identity;
 use crate::vm_lock::VmLocks;
 use anyhow::{Context, Result};
@@ -91,7 +92,8 @@ pub(crate) async fn settle_failed_deploy(
 }
 
 /// The projects a [`crate::deploy::handle_deploy`] is at work on. The app's VM lock says so of the app
-/// alone: the bandwidth cap leaves the project's other VMs alone too until the deploy is done.
+/// alone: the bandwidth cap and the idle loop leave the project's other VMs alone too until the deploy
+/// is done.
 #[derive(Clone, Default)]
 pub(crate) struct Deploying(Arc<std::sync::Mutex<HashMap<String, u32>>>);
 
@@ -137,6 +139,8 @@ pub(crate) struct PlatformState {
     pub(crate) vm_states: HashMap<String, VmLifecycle>,
     /// See [`Incarnations`]: lets a lock-dropping hibernate tell "my VM" from a newer one.
     pub(crate) vm_incarnations: Incarnations,
+    /// The VMs falling asleep that can still be kept awake, see [`Sleeps`].
+    pub(crate) sleeps: Sleeps,
     /// The base-rootfs hash each RUNNING VM is ACTUALLY mapped against (cold boot ⇒ the current
     /// hash; a restored VM ⇒ the hash it restored from, which after a redeploy is the OLD blob,
     /// not `base_rootfs_hash`). Stamped into the snapshot at hibernate so the next restore + the
@@ -217,6 +221,7 @@ impl PlatformState {
             vm_locks: VmLocks::default(),
             fc_stopping: HashMap::new(),
             closing: false,
+            sleeps: Sleeps::default(),
             deploying: Deploying::default(),
             vm_rootfs_hashes: HashMap::new(),
             wake_failures: HashMap::new(),

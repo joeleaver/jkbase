@@ -203,6 +203,8 @@ pub(crate) async fn self_fence_project(
     }
     // Tells a hibernation at work that its snapshot is worthless. No later start may re-adopt it.
     plat.vm_incarnations.retire(project_id);
+    // An idle VM's sleep ends at once, and lets go of the disk, rather than copy on for minutes.
+    plat.sleeps.call_off(project_id);
     handoff::remove(&plat.data_dir.join("run"), project_id);
 
     let Some(vm) = plat.vm_locks.try_lock(project_id) else {

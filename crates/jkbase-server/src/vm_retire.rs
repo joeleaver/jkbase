@@ -17,6 +17,8 @@ pub(crate) async fn clear_leftover(platform: &Mutex<PlatformState>, vm: &VmGuard
     let id = vm.id();
     let handle = {
         let mut plat = platform.lock().await;
+        // Nobody is at it while we hold its lock.
+        plat.sleeps.end(id);
         let whole = match plat.vm_states.get(id) {
             Some(VmLifecycle::Running) => plat.vms.contains_key(id),
             Some(VmLifecycle::Waking | VmLifecycle::Hibernating) => false,

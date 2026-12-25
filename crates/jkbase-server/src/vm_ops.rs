@@ -11,11 +11,12 @@ use crate::deploy::handle_deploy;
 use crate::platform::{PlatformState, VmLifecycle, settle_failed_deploy};
 use crate::project_facts::live_tree;
 use crate::routes::route_of;
+use crate::sleeps::GRACE;
 use crate::teardown::{handle_teardown, reap_dedicated_db};
 use crate::vm_identity::{
     VmRole, base_project_id, booted_by_deploy, deployed_by_wake, proxy_routed, split_vm_id, vm_id,
 };
-use crate::vm_lock::{VmGuard, VmLocks};
+use crate::vm_lock::{VmGuard, lock_vm};
 use crate::vm_retire::clear_leftover;
 use crate::wake::may_wake;
 use crate::wake_vm::boot_vm;
@@ -31,12 +32,14 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-/// Outlasts a hibernation at its worst (3 s of logs, 60 s of snapshot).
+/// Outlasts a hibernation at its worst, one that can't be called off (3 s of logs, 60 s of snapshot).
 pub(crate) const DEPLOY_WAIT: Duration = Duration::from_secs(80);
 /// A delete or drop that finds the VM busy for longer is retried by whoever asked.
 pub(crate) const TEARDOWN_WAIT: Duration = Duration::from_secs(30);
-/// How long a visitor queues behind whoever has the VM.
+/// How long a visitor queues behind whoever has the VM. Outlasts a sleep that is called off, or given up
+/// after [`GRACE`].
 const VISITOR_WAIT: Duration = Duration::from_secs(30);
+const _: () = assert!(GRACE.as_secs() * 2 <= VISITOR_WAIT.as_secs());
 
 type Platform = Arc<Mutex<PlatformState>>;
 
@@ -45,10 +48,6 @@ async fn to_the_end<T: Send + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
     tokio::spawn(work).await.context("the VM operation ended")?
-}
-
-pub(crate) async fn vm_locks(platform: &Platform) -> VmLocks {
-    platform.lock().await.vm_locks.clone()
 }
 
 /// (Re)boot `project_id` on its live tree. Whatever keeps it from starting is a [`DeployRefused`]:
@@ -60,11 +59,8 @@ pub(crate) async fn deploy(planes: Planes, project_id: String, commit: DeployCom
             let g = plat.store.project_generation(&project_id);
             g.map_err(|e| refused(format!("reading it failed ({e:#}); retry deploy")))
         };
-        let (locks, asked_for) = {
-            let plat = planes.platform.lock().await;
-            (plat.vm_locks.clone(), generation(&plat)?)
-        };
-        let Some(vm) = locks.lock(&project_id, DEPLOY_WAIT).await else {
+        let asked_for = generation(&*planes.platform.lock().await)?;
+        let Some(vm) = lock_vm(&planes.platform, &project_id, DEPLOY_WAIT).await else {
             return Err(refused("busy for ~80s; retry deploy".into()).into());
         };
         // It may have queued behind a delete, and the id may have a new owner since.
@@ -93,13 +89,12 @@ pub(crate) async fn deploy_locked(
         .unwrap_or_else(|_| Err(anyhow::anyhow!("the deploy of {} panicked", vm.id())));
     if done.is_err() {
         let (platform, routing) = (&planes.platform, &planes.routing);
-        let locks = vm_locks(platform).await;
         // The app VM last. It is the one whose lock is held already.
         for role in VmRole::ALL.iter().rev().filter(|r| booted_by_deploy(**r)) {
             let id = vm_id(vm.id(), *role);
             let _sibling = match role {
                 VmRole::App => None,
-                VmRole::Db => match locks.try_lock(&id) {
+                VmRole::Db => match platform.lock().await.vm_locks.try_lock(&id) {
                     Some(held) => Some(held),
                     // Held by another (a delete, a drop): then what is left of that VM is theirs.
                     None => continue,
@@ -124,15 +119,15 @@ pub(crate) async fn wake(planes: Planes, id: &str) -> Result<String, WakeError> 
         let g = plat.store.project_generation(base_project_id(id));
         g.map_err(|e| unavailable(format!("reading its project failed ({e:#})")))
     };
-    let (locks, asked_for) = {
+    let asked_for = {
         let plat = planes.platform.lock().await;
         may_wake(&plat, id)?;
         if let Some(ip) = address(&plat, &planes, id).await {
             return Ok(ip);
         }
-        (plat.vm_locks.clone(), generation(&plat)?)
+        generation(&plat)?
     };
-    let Some(vm) = locks.lock(id, VISITOR_WAIT).await else {
+    let Some(vm) = lock_vm(&planes.platform, id, VISITOR_WAIT).await else {
         return Err(unavailable("busy; retry shortly".into()));
     };
     {
@@ -190,8 +185,7 @@ fn boot(planes: Planes, vm: VmGuard, generation: Option<String>) -> JoinHandle<R
 /// Remove everything a deleted project has on this host.
 pub(crate) async fn teardown(planes: Planes, project_id: String) -> Result<()> {
     to_the_end(async move {
-        let locks = vm_locks(&planes.platform).await;
-        let Some(vm) = locks.lock(&project_id, TEARDOWN_WAIT).await else {
+        let Some(vm) = lock_vm(&planes.platform, &project_id, TEARDOWN_WAIT).await else {
             anyhow::bail!("{project_id} is busy; nothing torn down");
         };
         handle_teardown(&vm, &planes).await
@@ -206,8 +200,7 @@ pub(crate) async fn drop_dedicated_db(
 ) -> Result<DbDropOutcome> {
     to_the_end(async move {
         let db_id = vm_id(&project_id, VmRole::Db);
-        let locks = vm_locks(&platform).await;
-        let Some(db) = locks.lock(&db_id, TEARDOWN_WAIT).await else {
+        let Some(db) = lock_vm(&platform, &db_id, TEARDOWN_WAIT).await else {
             return Ok(DbDropOutcome::Busy);
         };
         reap_dedicated_db(&project_id, &db, &platform).await
