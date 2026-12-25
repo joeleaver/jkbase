@@ -55,6 +55,23 @@ fn send(s: &Store, provider_id: &str) -> NoticeItem {
     l.remove(0)
 }
 
+fn event(n: &str, provider_id: &str, kind: ProviderEventKind) -> ProviderEvent {
+    ProviderEvent {
+        notification_id: n.into(),
+        provider_message_id: provider_id.into(),
+        kind,
+        timestamp: NOW,
+    }
+}
+
+fn bounce(n: &str, provider_id: &str) -> ProviderEvent {
+    let kind = ProviderEventKind::Bounce {
+        permanent: true,
+        recipients: vec!["owner@example.net".into()],
+    };
+    event(n, provider_id, kind)
+}
+
 fn answer(s: &Store, t: &MailboxTarget, in_id: &str) -> Option<DeliverResponse> {
     match s.mailbox_delivery(t, in_id).unwrap() {
         MailboxDelivery::Answer(a) => Some(a),
@@ -152,24 +169,6 @@ fn a_notice_that_comes_back_told_nobody() {
     let (_d, s, t) = waiting(&["in_01"]);
     later(&s, 2 * HOUR);
     send(&s, "p1");
-    let event = |n: &str, provider_id: &str, kind| ProviderEvent {
-        notification_id: n.into(),
-        provider_message_id: provider_id.into(),
-        kind,
-        timestamp: NOW,
-    };
-    let bounce = |n, p| {
-        let recipients = vec!["owner@example.net".to_string()];
-        let permanent = true;
-        event(
-            n,
-            p,
-            ProviderEventKind::Bounce {
-                permanent,
-                recipients,
-            },
-        )
-    };
     let apply = |e| s.apply_mail_event(&e, NOW).unwrap().outcome;
     assert_eq!(apply(bounce("n0", "other")), EventOutcome::Unknown);
     assert_eq!(apply(bounce("n1", "p1")), EventOutcome::Applied);
@@ -344,4 +343,46 @@ fn lost_letters_neither_flood_the_log_nor_fall_out_of_it_unseen() {
     let last = log.last().unwrap();
     assert_eq!((last.what.as_str(), last.count), ("mail_lost", 30));
     assert_eq!(last.at_unix, NOW);
+}
+
+#[test]
+fn a_letter_found_again_is_not_told_of_as_lost() {
+    let ids = ["in_01", "in_02", "in_03", "in_04", "in_05"];
+    let (_d, s, t) = waiting(&ids);
+    let lose = |id| s.lose_mailbox_copy(&t, id, NOW).unwrap();
+    let find = |id| s.found_mailbox_copy(&t, id).unwrap();
+    // Found before a notice is made: there is none.
+    lose("in_01");
+    assert!(find("in_01"));
+    assert!(!find("in_01"), "once");
+    pass(&s, 600, NOW).unwrap();
+    assert!(lease(&s).is_empty());
+    // Found when it is made and not sent: that one doesn't go, the next has the other letter only.
+    lose("in_01");
+    lose("in_02");
+    pass(&s, 600, NOW).unwrap();
+    assert!(find("in_01"));
+    assert!(lease(&s).is_empty());
+    pass(&s, 600, NOW).unwrap();
+    let l = lease(&s);
+    assert_eq!(l[0].news.lost, 1);
+    // Lost while it is on its way: for the next.
+    lose("in_03");
+    s.mailbox_notice_sent(&l[0].notice_id, "p1").unwrap();
+    // Told of already: that takes nothing from the one that isn't.
+    assert!(find("in_02"));
+    lose("in_04");
+    later(&s, 6 * HOUR);
+    assert_eq!(send(&s, "p2").news.lost, 2);
+    // The notice comes back: what was found, before that or after, isn't told of again.
+    lose("in_05");
+    assert!(find("in_03"));
+    s.apply_mail_event(&bounce("n1", "p2"), NOW).unwrap();
+    s.apply_mail_event(&bounce("n2", "p1"), NOW).unwrap();
+    later(&s, 7 * DAY);
+    assert_eq!(send(&s, "p3").news.lost, 2, "in_04 and in_05");
+    s.apply_mail_event(&bounce("n3", "p3"), NOW).unwrap();
+    assert!(find("in_04") && find("in_05"));
+    later(&s, 7 * DAY);
+    assert_eq!(send(&s, "p4").news.lost, 0);
 }

@@ -463,7 +463,7 @@ mailbox's main address, which never changes; the address the sender used goes al
 
 - *Alias removed or moved:* no effect. The mail goes where it was accepted for, and the VM is never asked about the alias.
 - *Mailbox deleted:* held, not offered to the VM, whose closed account takes no mail. `undelete` has it delivered. The purge takes
-  whatever is still held or set aside with the rest.
+  whatever is still held or set aside with the rest, and the change log says how many letters that were.
 - *Domain removed, lost or taken over:* the same, and the account keeps its address until the purge. Phase 1 drops such mail, on the edge's report
   (`409`) and at delivery; mailbox copies must not take that path.
 - *Project deleted:* its spooled mail goes with it.
@@ -493,7 +493,9 @@ mailbox's main address, which never changes; the address the sender used goes al
   `notices@unsub.<suffix>`), never only into a mailbox of the project, which may be the one that is down. One tells of everything
   new in a project: held, set aside, lost, shut. At most one a day, or one in 6 hours if mail was lost or shut out; one a week to an
   address that sent one back. The server decides, the edge has the words and sends. They name numbers and the project's own
-  mailboxes, never a sender or anything else a stranger wrote, and have no link.
+  mailboxes, never a sender or anything else a stranger wrote, and have no link. A lost letter that is found again is no longer told of.
+- **With mailboxes switched off** a project that has some keeps the console's tab, which says so: what is held can be seen and deleted, and
+  is neither delivered nor aged.
 - **The change log** (1,000 entries) counts letters: one entry a day per mailbox, person and kind. If entries of lost or deleted mail
   are too old to be kept, their letters stay in a sum at the log's end.
 - **One mailbox may use a quarter of the project's spool ceiling**, set-aside mail included; past that it alone gets `452`. Else its pile would

@@ -20,6 +20,9 @@ use jkbase_common::storage::{StorageInUse, storage_in_use};
 pub struct PlaneStatus {
     /// `off` | `starting` | `on` | `upgrading` | `revoked` | `failed` | `unknown`.
     pub state: PlaneState,
+    /// Whether this server has mailboxes on. While not, those there are get no mail, and what is
+    /// held for them stays.
+    pub available: bool,
     pub max_mailboxes: usize,
     pub created_unix: u64,
 }
@@ -103,9 +106,10 @@ pub struct ChangesQuery {
     pub limit: Option<usize>,
 }
 
-fn plane_status(p: &MailboxPlane) -> PlaneStatus {
+fn plane_status(p: &MailboxPlane, available: bool) -> PlaneStatus {
     PlaneStatus {
         state: p.state,
+        available,
         max_mailboxes: p.max_mailboxes,
         created_unix: p.created_unix,
     }
@@ -261,7 +265,7 @@ pub(super) async fn get_mailbox_plane(
         return project_not_found(&id);
     }
     match state.store.mailbox_plane(&id) {
-        Ok(Some(p)) => Json(plane_status(&p)).into_response(),
+        Ok(Some(p)) => Json(plane_status(&p, state.mailboxes)).into_response(),
         Ok(None) => not_enabled(&id),
         Err(e) => internal_error(e),
     }
@@ -282,7 +286,7 @@ pub(super) async fn enable_mailbox_plane(
     let (budget, now) = (state.mail_vm_budget_mib, crate::auth::timestamp());
     match state.store.enable_mailboxes(&id, &tenant.id, budget, now) {
         Ok(PlaneEnable::Enabled(p) | PlaneEnable::Already(p)) => {
-            Json(plane_status(&p)).into_response()
+            Json(plane_status(&p, state.mailboxes)).into_response()
         }
         Ok(PlaneEnable::ProjectGone) => project_not_found(&id),
         Ok(PlaneEnable::NotApproved) => mail_not_approved(&id),
@@ -482,7 +486,7 @@ fn admin_status(state: &AppState, p: &MailboxPlane) -> AdminPlaneStatus {
         project_id: p.project_id.clone(),
         tenant_id: p.tenant_id.clone(),
         mbx_id: p.mbx_id.clone(),
-        status: plane_status(p),
+        status: plane_status(p, state.mailboxes),
         failure: p.failure.clone(),
         layer: p.layer.clone(),
         reserved_mem_mib: p.reserved_mem_mib,

@@ -23,6 +23,7 @@ use super::mail_inbound::{INBOUND_RETENTION_SECS, InboundSettle, daily_key, vali
 use super::mail_inbound_gate::RESERVATION_TTL_SECS;
 use super::mail_sends::decode;
 use super::mailbox_age::Count;
+use super::mailbox_log::MAIL_LOST;
 use super::mailbox_plane::{entry, under};
 use super::*;
 use jkbase_common::mail_inbound::{DeliverResponse, MailboxTarget};
@@ -82,9 +83,12 @@ pub enum MailboxCopyState {
         at: u64,
         who: String,
     },
-    /// Its message was lost on the host before it could be delivered.
+    /// Its message was lost on the host before it could be delivered; `nth` of the project's, by
+    /// which its owner is told of it ([`super::mailbox_lost`]).
     Lost {
         at: u64,
+        #[serde(default)]
+        nth: Option<u64>,
     },
     /// A newer build's: never written over.
     #[serde(other)]
@@ -455,7 +459,10 @@ impl Store {
             copy.state = match end {
                 MailboxCopyEnd::Delivered => MailboxCopyState::Delivered { at: now },
                 MailboxCopyEnd::Deleted { who } => MailboxCopyState::Deleted { at: now, who },
-                MailboxCopyEnd::Lost => MailboxCopyState::Lost { at: now },
+                MailboxCopyEnd::Lost => MailboxCopyState::Lost {
+                    at: now,
+                    nth: Some(Self::note_lost_in(&txn, &t.mbx_id)?),
+                },
             };
             from_whom = copy.envelope_from.clone();
             rows.remove(from.as_str())?;
@@ -468,12 +475,11 @@ impl Store {
         if lost {
             // Where the project's people look: nobody loses mail without being told.
             let (mailbox, _) = Self::find_mailbox_in(&*txn, &t.mbx_id, |m| m.id == t.mailbox_id)?;
-            let mut e = entry(now, "system", "mail_lost");
+            let mut e = entry(now, "system", MAIL_LOST);
             e.address = mailbox.map(|m| m.address).unwrap_or_default();
             e.detail = format!("{in_id} from <{from_whom}>");
             e.count = 1;
             Self::log_mailbox_change_in(&txn, &t.mbx_id, e)?;
-            Self::note_lost_in(&txn, &t.mbx_id)?;
         }
         txn.commit()?;
         Ok(InboundSettle::Applied)
@@ -500,7 +506,8 @@ impl Store {
         }
     }
 
-    /// The message of a copy on record as lost is there after all: it is to be delivered again.
+    /// The message of a copy on record as lost is there after all: it is to be delivered again, and
+    /// its owner no longer to be told that it is lost.
     /// `false`: it isn't on record as lost.
     pub fn found_mailbox_copy(&self, t: &MailboxTarget, in_id: &str) -> Result<bool> {
         let (to, from) = (waiting_key(t, in_id), settled_key(t, in_id));
@@ -513,8 +520,11 @@ impl Store {
             let Some(mut copy) = row.transpose()? else {
                 return Ok(false);
             };
-            if !matches!(copy.state, MailboxCopyState::Lost { .. }) {
+            let MailboxCopyState::Lost { nth, .. } = copy.state else {
                 return Ok(false);
+            };
+            if let Some(nth) = nth {
+                Self::note_found_in(&txn, &t.mbx_id, nth)?;
             }
             copy.state = MailboxCopyState::Waiting { held: None };
             copy.past_since = None;
@@ -527,23 +537,33 @@ impl Store {
     }
 
     /// With the record of a purge, in its transaction: every copy and count of a plane, or of one
-    /// of its mailboxes.
+    /// of its mailboxes. How many of them were accepted letters that weren't settled.
     pub(super) fn drop_copies_in(
         txn: &redb::WriteTransaction,
         mbx_id: &str,
         mailbox_id: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let whose = mailbox_id.map_or(mbx_id.to_string(), |m| format!("{mbx_id}|{m}"));
         let (lo, hi) = under(&whose);
+        let mut waited = 0;
         txn.open_table(MAIL_INBOUND)?
-            .retain_in(lo.as_str()..hi.as_str(), |_, _| false)?;
+            .retain_in(lo.as_str()..hi.as_str(), |k, v| {
+                // One that can't be read may be a letter, and is counted as one.
+                waited += u64::from(
+                    k.split('|').nth(2) == Some("w")
+                        && decode::<MailboxCopy>(v).map_or(true, |c| {
+                            !matches!(c.state, MailboxCopyState::Reserved { .. })
+                        }),
+                );
+                false
+            })?;
         let mut daily = txn.open_table(MAIL_INBOUND_DAILY)?;
         daily.retain_in(lo.as_str()..hi.as_str(), |_, _| false)?;
         if mailbox_id.is_some() {
             let (lo, hi) = (format!("{whose}:"), format!("{whose};"));
             daily.retain_in(lo.as_str()..hi.as_str(), |_, _| false)?;
         }
-        Ok(())
+        Ok(waited)
     }
 
     /// Part of [`Store::gc_mail_inbound`]: settled copies 30 days from then, reservations that were
@@ -587,7 +607,7 @@ impl Store {
                 }
                 MailboxCopyState::Delivered { at }
                 | MailboxCopyState::Deleted { at, .. }
-                | MailboxCopyState::Lost { at } => {
+                | MailboxCopyState::Lost { at, .. } => {
                     let over = now.saturating_sub(*at) > INBOUND_RETENTION_SECS;
                     let early = *at > now.saturating_add(CLOCK_SLACK_SECS);
                     if early {

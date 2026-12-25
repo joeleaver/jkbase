@@ -65,6 +65,7 @@ mod mailbox_age;
 mod mailbox_held;
 mod mailbox_held_list;
 mod mailbox_log;
+mod mailbox_lost;
 mod mailbox_notices;
 mod mailbox_plane;
 mod mailbox_probe;
