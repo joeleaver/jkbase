@@ -69,7 +69,7 @@ class SwitchOff(Case):
         self.assertTrue(os.path.exists(self.paths.backup_conf))
 
     def test_not_armed_or_no_whole_latch(self):
-        for text in ("disarmed 1700000000 - -\n", "", "armed", "armed 1700000000 - -\narmed 1 - -\n", "Armed 1 - -\n"):
+        for text in ("disarmed 1700000000 - -\n", "arming 1700000000 - -\n", "", "armed", "armed 1700000000 - -\narmed 1 - -\n", "Armed 1 - -\n"):
             self.latch(text)
             self.go()
             self.untouched(text)

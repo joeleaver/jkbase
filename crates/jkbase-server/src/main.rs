@@ -27,6 +27,7 @@ mod db_retention;
 mod db_vm;
 mod deploy;
 mod deploy_gate;
+mod deploy_slots;
 mod disk_io_priority;
 mod dns_forwarder;
 mod egress;
@@ -66,6 +67,7 @@ mod rootfs_cas;
 mod scheduler;
 mod shutdown;
 mod sleeps;
+mod slot_release;
 mod slow_remote;
 mod snapshot_single_use;
 mod socket_activation;
@@ -388,7 +390,7 @@ async fn async_main() -> Result<()> {
     let state = Arc::new(state);
     let router = api::router(state.clone(), args.domain.clone());
 
-    let proxy_config = boot::proxy::proxy_config(
+    let mut proxy_config = boot::proxy::proxy_config(
         &args,
         &store,
         &planes,
@@ -397,6 +399,15 @@ async fn async_main() -> Result<()> {
         &db_relay_registry,
         static_edge.clone(),
     )?;
+    // The managed mailboxes' clients, on all their ports.
+    let mail_sessions = jkbase_proxy::mail_ports::sessions::MailSessions::new();
+    proxy_config.mail_dav = boot::mailbox_ports::dav(
+        &args,
+        &planes,
+        &store,
+        cert_manager.as_ref(),
+        &mail_sessions,
+    );
     let proxy_port = proxy_config.http_port;
     let proxy_routes = routing_table.clone();
 
@@ -438,6 +449,7 @@ async fn async_main() -> Result<()> {
         &store,
         &activity_tracker,
         cert_manager.as_ref(),
+        mail_sessions,
         &proxy_shutdown,
     );
 

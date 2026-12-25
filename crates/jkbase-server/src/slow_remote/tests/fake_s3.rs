@@ -21,6 +21,19 @@ pub(crate) struct FakeVersion {
     pub(crate) class: String,
 }
 
+/// How GETs and HEADs of one object fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unclear {
+    /// Never answered.
+    Hangs,
+    /// 403.
+    Refused,
+    /// The HEAD answers well, and no GET is.
+    Unread,
+    /// The HEAD answers well, and a GET ends halfway, its connection cut.
+    CutShort,
+}
+
 #[derive(Default)]
 pub(crate) struct FakeState {
     /// key → versions, oldest first.
@@ -60,6 +73,8 @@ pub(crate) struct FakeState {
     pub(crate) stall_get_body: Option<(usize, Arc<tokio::sync::Notify>)>,
     /// HEAD requests received.
     pub(crate) heads: usize,
+    /// Objects of which nothing clear is told, by key.
+    pub(crate) unclear: BTreeMap<String, Unclear>,
     /// `?versions` listings answered (each one page).
     pub(crate) lists: usize,
     /// Entries per listing page, at most: 0 is S3's 1000.
@@ -264,7 +279,13 @@ async fn handle(
     let hang = {
         let mut s = state.lock().unwrap();
         s.gets += usize::from(matches!(method, Method::GET | Method::HEAD));
+        let unclear = s.unclear.get(&key).copied();
         let hang = method == Method::GET && s.hang_gets_past.is_some_and(|n| s.gets > n);
+        let hang = match (unclear, &method) {
+            (Some(Unclear::Hangs), &Method::GET | &Method::HEAD)
+            | (Some(Unclear::Unread), &Method::GET) => true,
+            _ => hang,
+        };
         s.hung_gets += usize::from(hang);
         hang
     };
@@ -335,7 +356,8 @@ async fn handle(
             StatusCode::NO_CONTENT.into_response()
         }
         Method::GET | Method::HEAD => {
-            if s.refuse_gets {
+            let unclear = s.unclear.get(&key).copied();
+            if s.refuse_gets || unclear == Some(Unclear::Refused) {
                 return error(StatusCode::FORBIDDEN, "AccessDenied");
             }
             let found = s.objects.get(&key).and_then(|l| match &version {
@@ -361,6 +383,12 @@ async fn handle(
                 r.headers_mut().insert("content-length", data.len().into());
                 *r.body_mut() = Body::empty();
                 return r;
+            }
+            if unclear == Some(Unclear::CutShort) {
+                let half = Bytes::from(data[..data.len() / 2].to_vec());
+                let cut = std::io::Error::other("cut");
+                let body = futures_util::stream::iter([Ok(half), Err(cut)]);
+                return (StatusCode::OK, common, Body::from_stream(body)).into_response();
             }
             match range_of(&headers) {
                 Some((a, b)) => {

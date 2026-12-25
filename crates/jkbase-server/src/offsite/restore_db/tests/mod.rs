@@ -69,6 +69,7 @@ async fn old() -> Old {
     let to = vec![Identity::generate().to_public(), u.recovery.to_public()];
     let setup = Setup {
         sender: Sender::new(u.r.s3.client(), to, StorageClass::Standard, u.work()).unwrap(),
+        file_charge: 0,
         hourly: None,
         keys: u.r.keys.clone(),
         work_dir: u.work(),

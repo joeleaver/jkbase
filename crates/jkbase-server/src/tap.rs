@@ -16,7 +16,7 @@ mod mail_fence_onbox;
 pub(crate) async fn setup_tap(tap_name: &str, role: VmRole) -> Result<()> {
     // A test's VM has none, as that takes root.
     #[cfg(test)]
-    if tap_name == crate::vm_test_host::NO_TAP {
+    if tap_name.starts_with(crate::vm_test_host::NO_TAP) {
         return Ok(());
     }
     match role {
