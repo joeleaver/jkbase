@@ -260,6 +260,7 @@ separate program that runs once a day. Only it can extend locks and delete, and 
 key file, and the server never loads that key. So an ordinary bug in the server can't delete backups. **A break-in can**, once the locks
 run out: jkbase-server itself runs as root, so anyone running code in it can read every file on the machine, the keeper's key included. The locks are then the only protection: about 30 days to notice. The keeper
 uses nothing else on the machine, so it can move to another one later by moving its key and notes. Running it: [keeper.md](keeper.md).
+Stopping a first round that harms the platform: [backup-watch.md](backup-watch.md).
 
 1. **Sent.** The bucket locks every new file for 30 days in **Compliance mode**: nobody can shorten that, not even
    the account's own credentials. (Governance mode can be bypassed.) The server isn't allowed to choose lock dates.
@@ -608,6 +609,7 @@ need the backup keys, so the tier also needs `--backup-config`: without it the p
 keys don't start, and that is logged once. Draining and the provider check run either way. A boot
 missing either config while objects were already moved is not refused, but those objects answer
 500 until both are back (their copies are intact); the boot logs at `error` how many there are.
+So the watcher that can switch the backups off ([backup-watch.md](backup-watch.md)) can't be armed with the tier on.
 
 The passes (`slow_remote::runner`), each holding the project's write gate per step and stopping
 at shutdown or when a delete drains the project:
