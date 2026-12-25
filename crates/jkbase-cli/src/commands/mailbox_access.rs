@@ -18,7 +18,8 @@ pub enum PasswordCommand {
         #[command(flatten)]
         at: At,
     },
-    /// List a mailbox's app passwords by name, never the passwords themselves
+    /// List a mailbox's app passwords by name, never the passwords themselves, and its open setup
+    /// link
     List {
         address: String,
         #[command(flatten)]
@@ -60,6 +61,16 @@ fn password_line(p: &Value) -> String {
         text(p, "state"),
         text(p, "name")
     )
+}
+
+/// `null` if none is open.
+fn open_link_line(address: &str, link: &Value) -> Option<String> {
+    let made = date(&link["created_unix"])?;
+    let until = date(&link["expires_unix"])?;
+    Some(format!(
+        "A setup link is open: made {made}, works once until {until}. To cancel it:\n\
+         jkbase mail mailbox invite {address} --cancel"
+    ))
 }
 
 fn server_line(what: &str, s: &Value) -> String {
@@ -113,12 +124,18 @@ pub(super) async fn run_password(cmd: PasswordCommand) -> anyhow::Result<()> {
             println!("{}", new_password_lines(&made));
         }
         PasswordCommand::List { address, at } => {
-            let l: Vec<Value> = api_json(client.get(of(at, &address, "")?).send().await?).await?;
+            let mailbox = at.url(&format!("mailboxes/{}", address_segment(&address)?))?;
+            let get = |what| client.get(format!("{mailbox}/{what}")).send();
+            let l: Vec<Value> = api_json(get("passwords").await?).await?;
             if l.is_empty() {
                 println!("No app passwords.");
             }
             for p in &l {
                 println!("{}", password_line(p));
+            }
+            let link: Value = api_json(get("setup-link").await?).await?;
+            if let Some(line) = open_link_line(address.trim(), &link) {
+                println!("{line}");
             }
         }
         PasswordCommand::Remove { address, tag, at } => {
@@ -130,12 +147,18 @@ pub(super) async fn run_password(cmd: PasswordCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) async fn run_invite(address: &str, at: At) -> anyhow::Result<()> {
+pub(super) async fn run_invite(address: &str, cancel: bool, at: At) -> anyhow::Result<()> {
     let url = at.url(&format!(
         "mailboxes/{}/setup-link",
         address_segment(address)?
     ))?;
-    let link: Value = api_json(auth_client()?.post(url).send().await?).await?;
+    let client = auth_client()?;
+    if cancel {
+        let _: Value = api_json(client.delete(url).send().await?).await?;
+        println!("Cancelled. The setup link for {address} no longer works.");
+        return Ok(());
+    }
+    let link: Value = api_json(client.post(url).send().await?).await?;
     println!("{}\n", text(&link, "url"));
     let until = date(&link["expires_unix"]).unwrap_or_default();
     println!(
@@ -187,6 +210,16 @@ mod tests {
              Outgoing (SMTP)  mbx-0a.mail.x.example  port 465  SSL/TLS\n  \
              or, if it can't do that  mbx-0a.mail.x.example  port 587  STARTTLS"
         );
+    }
+
+    #[test]
+    fn an_open_link_says_until_when_and_how_to_cancel_it() {
+        let link = json!({"created_unix": 0, "expires_unix": 604800});
+        let line = open_link_line("jo@x.example", &link).unwrap();
+        let (made, until) = (date(&json!(0)).unwrap(), date(&json!(604800)).unwrap());
+        assert!(line.contains(&format!("made {made}, works once until {until}")));
+        assert!(line.ends_with("mailbox invite jo@x.example --cancel"));
+        assert_eq!(open_link_line("jo@x.example", &Value::Null), None);
     }
 
     #[test]

@@ -121,6 +121,9 @@ pub enum MailboxCommand {
     /// Make a link for whoever is to have the mailbox: it shows them one app password, once
     Invite {
         address: String,
+        /// End the open link instead: nobody gets a password with it any more
+        #[arg(long)]
+        cancel: bool,
         #[command(flatten)]
         at: At,
     },
@@ -270,7 +273,7 @@ pub(super) async fn run_mailbox(cmd: MailboxCommand) -> anyhow::Result<()> {
             return Ok(());
         }
         MailboxCommand::Password(c) => return run_password(c).await,
-        MailboxCommand::Invite { address, at } => return run_invite(&address, at).await,
+        MailboxCommand::Invite { address, cancel, at } => return run_invite(&address, cancel, at).await,
         MailboxCommand::Settings { at } => return run_settings(at).await,
         MailboxCommand::Log { limit, at } => {
             let req = client.get(at.url("changes")?).query(&[("limit", limit)]);

@@ -165,7 +165,7 @@ async fn take(
 fn no_link() -> Response {
     answer(
         StatusCode::NOT_FOUND,
-        "this link doesn't work: it was used, has expired or was replaced",
+        "this link doesn't work: it was used, has expired or was withdrawn",
     )
 }
 

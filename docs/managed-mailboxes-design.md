@@ -312,7 +312,8 @@ The console shows failures per mailbox and the refused addresses, and can clear 
   takes away exactly this is [A: PR 5 tests each forbidden call].
 - The admin needn't see it: **a setup link**, valid once and for 7 days, shows the mailbox's owner their
   app password, the server names and a profile for Apple devices. The link's secret is in the URL's
-  fragment, so it reaches no log, and a `GET` spends nothing: only a button does.
+  fragment, so it reaches no log, and a `GET` spends nothing: only a button does. The admin sees that one is open, since
+  when and until when, and can cancel it.
 - Each carries **a random tag from the host in its description**. Stalwart numbers them "highest so far plus one" [R], so the
   number of a revoked one is given out again; the host knows a password by its tag, never by its number.
 - For the same reason, revoking one **cuts all open sessions of the project**. A session is renewed by number, so the revoked
@@ -662,7 +663,7 @@ All under the project's usual authorisation; "admin" is the project's.
 | `GET`, `POST mailboxes` | `mailbox list`, `add <address> [--quota 2G]` | admin |
 | `PATCH`, `DELETE mailboxes/{addr}` · `POST …/restore` | `mailbox set`, `suspend`, `rm`, `undelete` | admin |
 | `GET`, `POST`, `DELETE mailboxes/{addr}/passwords` | `mailbox password add <address> --name <name>`, `list <address>`, `rm <address> <tag>` | admin |
-| `POST mailboxes/{addr}/setup-link` | `mailbox invite <address>` | admin |
+| `GET`, `POST`, `DELETE mailboxes/{addr}/setup-link` | `mailbox invite <address> [--cancel]`; an open one is shown by `password list` | admin |
 | `POST mailboxes/{addr}/export` | `mailbox export` | admin |
 | `GET mailboxes/{addr}/held` · `POST …/held/deliver` | `mailbox held <address> [--deliver]` | admin |
 | `GET client-settings` | `mailbox settings` | admin |

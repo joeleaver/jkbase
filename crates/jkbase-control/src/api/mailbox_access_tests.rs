@@ -126,6 +126,8 @@ async fn they_are_the_owners_alone() {
         ("POST", OF_JO),
         ("DELETE", one.as_str()),
         ("POST", LINK),
+        ("GET", LINK),
+        ("DELETE", LINK),
         ("GET", "/projects/a/mail/client-settings"),
     ] {
         let (s, _) = call(&st, "t2", m, p, j!({"name": "x"})).await;
@@ -235,6 +237,38 @@ async fn a_link_that_gave_nothing_works_again() {
     servers.down.store(false, Ordering::Relaxed);
     let (s, v) = take(&st, "192.0.2.1", &link).await;
     assert_eq!((s, &v["password"]), (StatusCode::OK, &j!(PASSWORD)));
+}
+
+#[tokio::test]
+async fn the_owner_sees_an_open_link_and_can_cancel_it() {
+    let (st, servers) = with_jo("mbx-link-cancel").await;
+    let t1 = |m| call(&st, "t1", m, LINK, j!({}));
+    assert_eq!(t1("GET").await, (StatusCode::OK, Value::Null));
+    assert_eq!(t1("DELETE").await.0, StatusCode::NOT_FOUND);
+    let link = invite(&st).await;
+    let (_, open) = t1("GET").await;
+    let of = |key: &str| open[key].as_u64().unwrap();
+    assert_eq!(
+        of("expires_unix") - of("created_unix"),
+        Store::SETUP_LINK_SECS
+    );
+    // The two times and nothing else: no secret, nor its hash.
+    assert_eq!(open.as_object().unwrap().len(), 2);
+
+    assert_eq!(t1("DELETE").await.0, StatusCode::OK);
+    assert_eq!(t1("GET").await.1, Value::Null);
+    assert_eq!(take(&st, "192.0.2.1", &link).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(servers.made.load(Ordering::Relaxed), 0);
+    assert!(
+        servers.closed.lock().unwrap().is_empty(),
+        "nobody is cut off"
+    );
+
+    // One that was used isn't open, and can't be cancelled.
+    let link = invite(&st).await;
+    assert_eq!(take(&st, "192.0.2.1", &link).await.0, StatusCode::OK);
+    assert_eq!(t1("GET").await.1, Value::Null);
+    assert_eq!(t1("DELETE").await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

@@ -89,7 +89,7 @@ pub struct Mailbox {
     /// as long as it is set, nobody gets to the plane's VM ([`Store::mail_sign_in_shut`]).
     #[serde(default)]
     pub closing: Option<u64>,
-    /// The link that gives its owner an app password, until it is used or replaced.
+    /// The link that gives its owner an app password, until it is used, replaced or withdrawn.
     #[serde(default)]
     pub setup: Option<SetupLink>,
     /// How many links there were, those withdrawn counted too: which one was the last.
@@ -173,6 +173,9 @@ fn describe(old: Option<&Mailbox>, new: &Mailbox) -> String {
     let had = old.map_or(&[][..], |o| &o.aliases);
     if old.is_some_and(|o| new.setup.is_some() && o.setups != new.setups) {
         out.push("setup link".into());
+    }
+    if old.is_some_and(|o| o.setup.is_some()) && new.setup.is_none() {
+        out.push("setup link withdrawn".into());
     }
     out.extend(new.passwords.iter().filter_map(|p| {
         let had = old.and_then(|o| o.passwords.iter().find(|h| h.tag == p.tag));

@@ -60,6 +60,13 @@ pub struct SetupLinkAnswer {
     pub expires_unix: u64,
 }
 
+/// A setup link that nobody has used yet. Its secret was in the answer that made it alone.
+#[derive(Serialize)]
+pub struct SetupLinkStatus {
+    pub created_unix: u64,
+    pub expires_unix: u64,
+}
+
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(
@@ -72,7 +79,9 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         )
         .route(
             "/projects/{id}/mail/mailboxes/{address}/setup-link",
-            post(make_setup_link),
+            get(open_setup_link)
+                .post(make_setup_link)
+                .delete(cancel_setup_link),
         )
         .route("/projects/{id}/mail/client-settings", get(client_settings))
 }
@@ -263,6 +272,52 @@ async fn make_setup_link(
             ),
             expires_unix: m.setup.map_or(now, |l| l.expires_unix),
         })),
+        Ok(Err(r)) => refusal(&id, r),
+        Err(e) => internal_error(e),
+    }
+}
+
+/// `GET /projects/{id}/mail/mailboxes/{address}/setup-link`: the open one, or `null`.
+async fn open_setup_link(
+    State(state): State<Arc<AppState>>,
+    Extension(tenant): Extension<Tenant>,
+    Path((id, address)): Path<(String, String)>,
+) -> Response {
+    let m = match mailbox_at(&state, &tenant, &id, &address) {
+        Ok((_, m)) => m,
+        Err(e) => return *e,
+    };
+    let status = |l: &crate::store::SetupLink| SetupLinkStatus {
+        created_unix: l.created_unix,
+        expires_unix: l.expires_unix,
+    };
+    Json(m.open_setup(crate::auth::timestamp()).map(status)).into_response()
+}
+
+/// `DELETE /projects/{id}/mail/mailboxes/{address}/setup-link`. Whoever used it first keeps the
+/// password they got: then this finds none.
+async fn cancel_setup_link(
+    State(state): State<Arc<AppState>>,
+    Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
+    Path((id, address)): Path<(String, String)>,
+) -> Response {
+    if !owns_project(&state, &tenant, &id) {
+        return project_not_found(&id);
+    }
+    let by = By {
+        tenant_id: &tenant.id,
+        platform_domain: &platform(&state),
+        operator: state.is_admin_request(&headers),
+    };
+    let now = crate::auth::timestamp();
+    match state.store.cancel_mailbox_setup(&id, by, &address, now) {
+        Ok(Ok(true)) => Json(serde_json::json!({ "cancelled": true })).into_response(),
+        Ok(Ok(false)) => super::mailboxes::answer(
+            StatusCode::NOT_FOUND,
+            "no setup link is open: it was used or withdrawn, or has expired; if it was used, its \
+             password is in the mailbox's list",
+        ),
         Ok(Err(r)) => refusal(&id, r),
         Err(e) => internal_error(e),
     }

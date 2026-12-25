@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 pub struct SetupLink {
     /// SHA-256 of its secret, in hex. The secret is 256 random bits, so nothing slower is needed.
     pub secret_sha256: String,
+    pub created_unix: u64,
     pub expires_unix: u64,
     /// The mailbox's [`Mailbox::setups`] when it was made.
     pub number: u64,
@@ -61,6 +62,11 @@ impl Mailbox {
     pub(super) fn withdraw_setup(&mut self) {
         self.setup = None;
         self.setups += 1;
+    }
+
+    /// The setup link that somebody could still use.
+    pub fn open_setup(&self, now: u64) -> Option<&SetupLink> {
+        self.setup.as_ref().filter(|l| now < l.expires_unix)
     }
 
     /// Whether it can be given an app password now.
@@ -129,6 +135,7 @@ impl Book<'_> {
         m.withdraw_setup();
         m.setup = Some(SetupLink {
             secret_sha256: hashed(secret),
+            created_unix: now,
             expires_unix: now.saturating_add(Store::SETUP_LINK_SECS),
             number: m.setups,
         });
@@ -270,6 +277,27 @@ impl Store {
         })
     }
 
+    /// End the setup link of the mailbox at `address`, and say whether one was open. `false` too for
+    /// one that was spent first: its password may be on its way still. If none comes of it, the
+    /// link doesn't come back ([`Self::unspend_mailbox_setup`]).
+    pub fn cancel_mailbox_setup(
+        &self,
+        project_id: &str,
+        by: By,
+        address: &str,
+        now: u64,
+    ) -> Result<Refusable<bool>> {
+        let mut open = false;
+        let none = StorageInUse::default();
+        let done = self.edit_mailboxes(project_id, by, "cancel setup link", none, now, |b| {
+            let i = b.find(address)?;
+            open = b.rows[i].open_setup(now).is_some();
+            b.rows[i].withdraw_setup();
+            Ok(i)
+        })?;
+        Ok(done.map(|_| open))
+    }
+
     /// The link's mailbox, if it would be taken now.
     fn setup_link_in(
         txn: &impl ReadTxn,
@@ -287,7 +315,7 @@ impl Store {
         let Some(m) = row.filter(|m| m.state == MailboxState::Active) else {
             return Ok(None);
         };
-        let Some(link) = m.setup.clone().filter(|l| now < l.expires_unix) else {
+        let Some(link) = m.open_setup(now).cloned() else {
             return Ok(None);
         };
         // Both are hashes, so how long this takes says nothing of the secret; kept constant anyway.

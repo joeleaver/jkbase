@@ -298,6 +298,74 @@ fn a_link_comes_back_only_if_nothing_ended_it_since() {
     assert!(!s.unspend_mailbox_setup(&a, &id, &three).unwrap());
 }
 
+fn cancel(s: &Store, now: u64) -> bool {
+    let done = s.cancel_mailbox_setup("a", by("t1"), JO, now);
+    done.unwrap().unwrap()
+}
+
+#[test]
+fn a_cancelled_link_gives_nothing_and_a_new_one_does() {
+    let (_d, s, a) = with_jo();
+    assert!(!cancel(&s, NOW), "there is none");
+    let link = offer(&s, SECRET, NOW);
+    let id = jo(&s).id;
+    assert_eq!(jo(&s).open_setup(NOW), Some(&link));
+    assert_eq!(
+        (link.created_unix, jo(&s).open_setup(link.expires_unix)),
+        (NOW, None)
+    );
+    let revision = jo(&s).revision;
+    assert!(cancel(&s, NOW) && !cancel(&s, NOW));
+    assert!(
+        s.spend_mailbox_setup(&a, &id, SECRET, NOW)
+            .unwrap()
+            .is_none()
+    );
+    let row = jo(&s);
+    assert_eq!(
+        (row.open_setup(NOW), row.revision, row.closing),
+        (None, revision, None)
+    );
+    offer(&s, "two", NOW);
+    assert!(
+        s.spend_mailbox_setup(&a, &id, "two", NOW)
+            .unwrap()
+            .is_some()
+    );
+    let old = offer(&s, "three", NOW);
+    assert!(!cancel(&s, old.expires_unix), "it had ended by itself");
+
+    let refused = s.cancel_mailbox_setup("a", by("t1"), "no@a.example", NOW);
+    assert_eq!(refused.unwrap().unwrap_err(), MailboxRefusal::NotFound);
+}
+
+#[test]
+fn of_a_cancel_and_a_spend_at_once_one_wins() {
+    let (_d, s, a) = with_jo();
+    let id = jo(&s).id;
+    for n in 0..40 {
+        let secret = format!("s{n}");
+        offer(&s, &secret, NOW);
+        let start = std::sync::Barrier::new(2);
+        let (spent, cancelled) = std::thread::scope(|scope| {
+            let spend = scope.spawn(|| {
+                start.wait();
+                s.spend_mailbox_setup(&a, &id, &secret, NOW).unwrap()
+            });
+            start.wait();
+            let cancelled = cancel(&s, NOW);
+            (spend.join().unwrap(), cancelled)
+        });
+        assert_ne!(spent.is_some(), cancelled, "round {n}");
+        // Cancelled while its password was being made, and none was: it stays gone.
+        if let Some(spent) = spent {
+            cancel(&s, NOW);
+            assert!(!s.unspend_mailbox_setup(&a, &id, &spent.link).unwrap());
+        }
+        assert_eq!(jo(&s).setup, None);
+    }
+}
+
 #[test]
 fn a_row_from_before_has_no_way_in_to_close() {
     let (_d, s, _) = with_jo();
