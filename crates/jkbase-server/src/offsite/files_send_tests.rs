@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::offsite::files_round::{RoundReport, files_round};
+use crate::offsite::send_version::{Sent, send_version};
 use crate::slow_remote::keys::MoverKeys;
 use crate::slow_remote::tests::fake_s3::FakeS3;
 use jkbase_backup::FileRole;
@@ -101,11 +102,11 @@ pub(crate) fn copy_parts(path: &std::path::Path) -> Vec<jkbase_objectstore::View
         .unwrap()
 }
 
-/// Run `work` with the clock stopped, and moved on by `by` while the provider holds an upload:
-/// the first one after `pass` more. So what outlasts what is the test's to say, however slow
-/// the machine. Fails if `work` ends with nothing held. `by` stays under the two minutes
-/// without progress that end an upload, which run on the same clock: past it the client waits to try again, on a clock
-/// that no longer moves. Whatever never ends fails after a minute of real time.
+/// Run `work` with the clock stopped, and moved on by `by` while the provider holds an upload: the
+/// first one after `pass` more. So what outlasts what is the test's to say, however slow the
+/// machine. Fails if `work` ends with nothing held. `by` stays under the two minutes without
+/// progress that end an upload, which run on the same clock: past it the client waits to try again,
+/// on a clock that no longer moves. Whatever never ends fails after a minute of real time.
 pub(crate) async fn with_held_put<T>(
     s3: &FakeS3,
     pass: usize,

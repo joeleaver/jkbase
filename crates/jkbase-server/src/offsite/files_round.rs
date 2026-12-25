@@ -31,12 +31,14 @@
 //!   owner's other projects have to send, one each at most: twice, as each may be cut short
 //!   once before its whole turn. If its own is cut short, a whole turn is the owner's next.
 //!
-//! No other owner's number of projects appears. `A` does, and nothing caps it, as for copies.
-//! `L` is one version's upload, which only its owner's storage quota limits, after one read as
-//! long, if a marked file's ended in vain past the time: one version more is tried then. Or it is a
-//! pass's first steps: up to `B` more of sweeping, and the uploads [`files_resolve`] looks up.
-//! Each holds one version's charge besides ([`FilesCtx::file_charge`]): with three lanes reading, 2.4 s
-//! at the defaults, 5 minutes at the highest charge and the lowest read limit.
+//! No other owner's number of projects appears. `A` does, and nothing caps it, as for copies. `L`
+//! is one version's upload, which only its owner's storage quota limits, after one read as long, if
+//! a marked file's ended in vain past the time: one version more is tried then. A group of small
+//! ones is no longer: past the time it begins no other upload. Or it is a pass's first steps: up to
+//! `B` more of sweeping, or a minute of looking uploads up and one such check more
+//! ([`files_resolve`]), as long as that file's own size allows. Each holds one version's or group's
+//! charge besides ([`FilesCtx::file_charge`]): with three lanes reading, 7 s at the defaults, 15
+//! minutes at the highest charge and the lowest read limit.
 //!
 //! [`FilesCtx::file_charge`]: super::files_send::FilesCtx::file_charge
 //! [`files_resolve`]: super::files_resolve
@@ -119,7 +121,7 @@ pub(crate) async fn files_round(
                 }
             }
             // Files that failed wait for the next round, and their owners' debts with them.
-            if pass.failed > 0 {
+            if pass.failed > 0 || pass.resolved.down {
                 failing.insert(pid.clone());
             } else {
                 failing.remove(&pid);

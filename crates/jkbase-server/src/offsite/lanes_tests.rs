@@ -105,7 +105,7 @@ async fn a_large_database_holds_up_nothing_else() {
         .expect("still reading");
 }
 
-/// The config's charge for each file sent reaches the round.
+/// The config's charge reaches the round: once, as the files go together.
 #[tokio::test]
 async fn a_round_of_files_counts_the_configs_charge() {
     const CHARGE: u64 = 1 << 40;
@@ -118,7 +118,7 @@ async fn a_round_of_files_counts_the_configs_charge() {
     let mut w = worker(&mut c, &limit);
     w.setup.file_charge = CHARGE;
     w.send_files().await;
-    assert_eq!(limit.taken() / CHARGE, 2);
+    assert_eq!(limit.taken() / CHARGE, 1);
 }
 
 /// A new project's first index copy waits until its files could be sent. The round that only finds

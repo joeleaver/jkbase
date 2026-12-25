@@ -314,6 +314,24 @@ fn levels(s: &Store) -> Vec<(LimitLevel, LimitLevel)> {
         .collect()
 }
 
+/// A booking for several files is all or nothing, and one that doesn't fit is no refused send: the
+/// first of them may fit alone.
+#[test]
+fn a_booking_for_a_group_that_does_not_fit_writes_nothing() {
+    let (s, _d) = store();
+    quota_project(&s, "alpha", "t", 50, 5);
+    let before = s.backup_usage(T, NOW).unwrap();
+    for ask in [u(101, 2), u(10, 11)] {
+        let booked = s.reserve_backup_together(T, ask, NOW).unwrap();
+        assert_eq!(booked, Reserve::Refused);
+        assert_eq!(s.backup_usage(T, NOW).unwrap(), before);
+    }
+    assert!(s.drain_backup_notices(9).unwrap().is_empty());
+    let booked = s.reserve_backup_together(T, u(100, 10), NOW).unwrap();
+    assert_eq!(booked, Reserve::Granted);
+    assert_eq!(s.backup_usage(T, NOW).unwrap().reserved, u(100, 10));
+}
+
 /// One send of alpha's, booked, landed or failed, and its booking given back.
 fn send(s: &Store, bytes: u64, files: u64, lands: bool, now: u64) {
     let named = s.backup_usage(T, now).unwrap().named;

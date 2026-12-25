@@ -20,6 +20,7 @@ mod backup_ledger;
 mod backup_notices;
 mod backup_out_of_time;
 mod backup_replaced;
+mod backup_take_back;
 mod backup_verdict;
 mod bandwidth_block;
 mod builds;

@@ -125,3 +125,52 @@ fn a_lowered_threads_snapshot_is_not_idle() {
     };
     std::thread::spawn(lane).join().unwrap();
 }
+
+/// A group's booking, granted or refused: the refusal lets go of the lock without a commit.
+#[test]
+fn a_lowered_threads_group_booking_is_not_idle() {
+    let lane = || {
+        let probe = Probe::default();
+        let db = Database::builder().create_with_backend(probe.clone());
+        let s = Store::start(db.unwrap()).unwrap();
+        project(&s, "p", "t");
+        lower_this_thread().unwrap();
+        for (bytes, booked) in [(1, Reserve::Granted), (u64::MAX / 4, Reserve::Refused)] {
+            probe.noted();
+            let ask = Usage { bytes, files: 2 };
+            let owner = LedgerOwner::Tenant("t");
+            let got = s.reserve_backup_together(owner, ask, 1).unwrap();
+            assert_eq!(got, booked);
+            let noted = probe.noted();
+            assert_eq!(noted.is_empty(), booked == Reserve::Refused, "{noted:?}");
+            assert!(!noted.contains(&true), "{noted:?}");
+            assert!(io_is_idle(), "after it");
+        }
+    };
+    std::thread::spawn(lane).join().unwrap();
+}
+
+/// Taking an upload back out of the tail, which moves its owner's level too.
+#[test]
+fn a_lowered_threads_taking_back_is_not_idle() {
+    let lane = || {
+        let probe = Probe::default();
+        let db = Database::builder().create_with_backend(probe.clone());
+        let s = Store::start(db.unwrap()).unwrap();
+        project(&s, "p", "t");
+        let g = s.project_generation("p").unwrap().unwrap();
+        let entry = TailEntry {
+            file_id: "f",
+            bytes: 1,
+            sent_unix: 1,
+        };
+        s.add_backup_tail("p", &g, &[entry], 1).unwrap();
+        lower_this_thread().unwrap();
+        probe.noted();
+        assert_eq!(s.take_back_tail("p", &g, &[("f", 1)], 1).unwrap(), Some(1));
+        let noted = probe.noted();
+        assert!(!noted.is_empty() && !noted.contains(&true), "{noted:?}");
+        assert!(io_is_idle(), "after it");
+    };
+    std::thread::spawn(lane).join().unwrap();
+}

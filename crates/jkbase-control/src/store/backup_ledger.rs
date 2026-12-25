@@ -19,7 +19,8 @@
 //! - **Idempotent outbox.** The engine hands over each off-host file that left the named set,
 //!   keyed by file id (a segment resent after a crash is two files, both locked);
 //!   [`BACKUP_TAIL_SEEN`] remembers it (per project generation) until its tail runs out, after
-//!   which a replay is skipped as expired anyway.
+//!   which a replay is skipped as expired anyway. Only an upload that never arrived leaves the
+//!   tail sooner (`backup_take_back`).
 //! - **Reserve before sending.** [`Store::reserve_backup`] checks and books in one transaction,
 //!   so two sends can't both fit in the last room (`backup_booking`).
 //! - **The level** (ok / 80% / 100%) queues a notice per transition: each fires once, with
@@ -38,7 +39,7 @@ use super::*;
 
 /// How long a sent version stays locked off-host (Compliance mode).
 pub const BACKUP_LOCK_DAYS: u64 = 30;
-const DAY: u64 = 86_400;
+pub(super) const DAY: u64 = 86_400;
 
 /// Bytes and files, counted together.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,7 +212,7 @@ fn current_project(
 }
 
 /// Who the incarnation `generation` of `project_id` counts against, if it still may count.
-enum Incarnation {
+pub(super) enum Incarnation {
     Live(Project),
     /// Deleted, cleanup pending: the tombstone names the generation (P0-LED-2). A tombstone
     /// blocks registering the id, so no other incarnation can share it meanwhile.
@@ -219,7 +220,11 @@ enum Incarnation {
 }
 
 impl Incarnation {
-    fn find(txn: &impl ReadTxn, project_id: &str, generation: &str) -> Result<Option<Self>> {
+    pub(super) fn find(
+        txn: &impl ReadTxn,
+        project_id: &str,
+        generation: &str,
+    ) -> Result<Option<Self>> {
         if let Some(p) = current_project(txn, project_id, generation)? {
             return Ok(Some(Self::Live(p)));
         }
@@ -230,15 +235,19 @@ impl Incarnation {
             .map(Self::Deleted))
     }
 
-    fn owner_key(&self) -> Result<String> {
+    pub(super) fn owner(&self) -> LedgerOwner<'_> {
         match self {
-            Self::Live(p) => owner_of(p).key(),
-            Self::Deleted(t) => LedgerOwner::of(t.tenant_id.as_deref(), &t.project_id).key(),
+            Self::Live(p) => owner_of(p),
+            Self::Deleted(t) => LedgerOwner::of(t.tenant_id.as_deref(), &t.project_id),
         }
+    }
+
+    fn owner_key(&self) -> Result<String> {
+        self.owner().key()
     }
 }
 
-fn tail_key(owner: &str, day: u64) -> String {
+pub(super) fn tail_key(owner: &str, day: u64) -> String {
     format!("{owner}\0{day:010}")
 }
 

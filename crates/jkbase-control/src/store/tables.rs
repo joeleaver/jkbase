@@ -319,7 +319,8 @@ pub(super) const BACKUP_NAMED: TableDefinition<&str, &[u8]> = TableDefinition::n
 /// Versions no longer named but still locked off-host, `{owner}\0{expiry_day:010}` →
 /// [`super::Usage`]: each version in the row of the first UTC day boundary at or after its
 /// upload + 30 days, so a row counts until `expiry_day` and never stops before a real lock.
-/// Rows leave only by expiry.
+/// Rows leave by expiry; an upload that never arrived is taken back out of its row
+/// ([`super::Store::take_back_tail`]).
 pub(super) const BACKUP_TAIL: TableDefinition<&str, &[u8]> = TableDefinition::new("backup_tail");
 /// Off-host files already counted in [`BACKUP_TAIL`], `{project}\0{generation}\0{file_id}` →
 /// the expiry of the tail row it went into (unix secs): what makes a replayed outbox a no-op.
