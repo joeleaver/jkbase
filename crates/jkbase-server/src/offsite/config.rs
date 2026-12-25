@@ -435,7 +435,9 @@ fn prepare_work_dir(dir: &Path) -> Result<()> {
             .iter()
             .any(|p| n.starts_with(p))
         });
-        if !named_ours || !entry.file_type()?.is_file() {
+        let kind = entry.file_type()?;
+        let is_dir = kind.is_dir();
+        if !named_ours || !(kind.is_file() || is_dir && is_check_dir(&entry)?) {
             bail!(
                 "work_dir {} holds {:?}, which the backup job didn't make; give it a directory \
                  of its own",
@@ -443,15 +445,40 @@ fn prepare_work_dir(dir: &Path) -> Result<()> {
                 name
             );
         }
-        ours.push(entry.path());
+        ours.push((entry.path(), is_dir));
     }
     // Snapshots hold every secret in the control store: nobody else may even list them.
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    for path in ours {
-        std::fs::remove_file(&path)
-            .with_context(|| format!("removing stale {}", path.display()))?;
+    for (path, is_dir) in ours {
+        // Neither follows a link.
+        let removed = if is_dir {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        removed.with_context(|| format!("removing stale {}", path.display()))?;
     }
     Ok(())
+}
+
+/// Is `entry`, a directory, one that a download is checked in (`Sender::verify_stream`): a
+/// tempfile's name, ours, nothing in it but regular files? A restart in mid-check leaves it, and
+/// it mustn't fail the next start.
+fn is_check_dir(entry: &std::fs::DirEntry) -> Result<bool> {
+    let name = entry.file_name();
+    let random = name.to_str().and_then(|n| n.strip_prefix(TEMPFILE_PREFIX));
+    // As tempfile names them.
+    let named =
+        random.is_some_and(|r| r.len() == 6 && r.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if !named || entry.metadata()?.uid() != euid() {
+        return Ok(false);
+    }
+    for inner in std::fs::read_dir(entry.path())? {
+        if !inner?.file_type()?.is_file() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
