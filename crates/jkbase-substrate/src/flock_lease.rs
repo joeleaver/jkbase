@@ -26,8 +26,8 @@ pub struct FlockLease {
 }
 
 struct Held {
-    /// Kept open to hold the advisory lock; dropping it releases the lock.
-    _lock: File,
+    /// Kept open to hold the advisory lock.
+    lock: File,
     token: FenceToken,
 }
 
@@ -137,7 +137,7 @@ impl Lease for FlockLease {
         self.held.lock().unwrap().insert(
             scope.to_string(),
             Held {
-                _lock: lock_file,
+                lock: lock_file,
                 token: token.clone(),
             },
         );
@@ -165,10 +165,14 @@ impl Lease for FlockLease {
             }
             _ => {}
         }
-        // Drop the entry -> closes the File -> releases the advisory lock. Keep the
-        // .epoch file (monotonic across acquisitions); clear the holder record.
-        held.remove(&token.scope);
+        // Clear the holder record while the lock is still ours: after it, the record is the next
+        // holder's. Keep the .epoch file (monotonic across acquisitions).
         let _ = std::fs::remove_file(self.token_path(&token.scope));
+        if let Some(h) = held.remove(&token.scope) {
+            // Closing alone isn't enough: a child forked at this moment has the same open file, and
+            // with it the lock, until it execs.
+            h.lock.unlock()?;
+        }
         Ok(())
     }
 
@@ -225,6 +229,18 @@ mod tests {
             .unwrap();
         assert_eq!(t2.epoch, 2);
         assert!(t2.supersedes(&t1).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_release_frees_the_lock_while_a_forked_child_has_the_file() {
+        let l = FlockLease::open(tmp("forked"), "node-a").unwrap();
+        let t = l.acquire("p", "h", Duration::from_secs(30)).await.unwrap();
+        // What a child has between its fork and its exec: the same open file.
+        let childs = l.held.lock().unwrap()["p"].lock.try_clone().unwrap();
+        l.release(&t).await.unwrap();
+        let again = l.acquire("p", "h", Duration::from_secs(30)).await;
+        assert_eq!(again.unwrap().epoch, 2);
+        drop(childs);
     }
 
     #[tokio::test]

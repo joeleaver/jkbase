@@ -193,8 +193,9 @@ What the settings must say, and why:
 **512 MiB and 1 vCPU.** Stalwart alone peaked at 153 MiB. The whole VM with its Firecracker, as its jail's
 cgroup counts it against the limit of 640 MiB [M]: 200 MiB after a first boot, 204 with 100 IMAP sessions in IDLE and
 214 with 300, over eight mailboxes. Filling the disk with messages of 8 MiB takes it to the limit: 510 are the guest's,
-which by then has used all its RAM, its own page cache included, and 123 the host's cache. Nothing was killed. Just woken it is a few MiB, as pages of the snapshot come in only when used and are
-partly counted elsewhere: no figure to plan with. Whether 384 MiB would do hasn't been tried.
+which by then has used all its RAM, its own page cache included, and 123 the host's cache. Nothing was killed. Just
+woken it is a few MiB, as pages of the snapshot come in only when used and are partly counted elsewhere: no figure to
+plan with. Whether 384 MiB would do hasn't been tried.
 
 A first boot takes 8 to 9 s until clients are served, a wake from a snapshot 0.4 s [M].
 
