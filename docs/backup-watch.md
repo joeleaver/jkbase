@@ -136,7 +136,7 @@ this machine's, the alarm's and the DNS server's. `arm` looks those up; if the a
 
 ## Tests
 
-`tools/backup-watch/` `watch.test.py`, `off.test.py` and `ctl.test.py`, and `tools/install-backup-watch.test.sh`: made-up servers, no root.
+`tools/backup-watch/` `rule.test.py`, `watch.test.py`, `off.test.py` and `ctl.test.py`, and `tools/install-backup-watch.test.sh`: made-up servers, no root.
 Its `--systemd` (root, a throwaway machine such as CI's only) installs and arms the real units, so that the watcher reads the real journal.
 
 **Try the switch-off once** on a test host (never production) with backups on: `baseline`, `arm`, then

@@ -225,6 +225,7 @@ jobs:
       - name: backup watcher and its switch-off
         if: steps.scope.outputs.docs_only != 'true'
         run: |
+          python3 tools/backup-watch/rule.test.py
           python3 tools/backup-watch/watch.test.py
           python3 tools/backup-watch/off.test.py
           python3 tools/backup-watch/ctl.test.py

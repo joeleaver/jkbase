@@ -56,7 +56,7 @@ FRAME = re.compile(DIM + r"\d{4}-\d\d-\d\dT[\d:.]+Z" + OFF + r" \x1b\[3[1-5]m *(
 FIELD = re.compile(" " + ITALIC + "project" + OFF + DIM + "=" + OFF + r"([\w.-]{1,128})(?= |$)", re.A)
 # Rust's own report of a panic has no frame. Its thread id is what a forger can't know.
 PANIC = re.compile(r"thread '(.{0,200}?)' (?:\((\d{1,10})\) )?panicked at ")
-# watch.test.py checks that each is still in the server's source.
+# rule.test.py checks that each is still in the server's source.
 MESSAGES = {
     "waking hibernated project": ("INFO", "waking"),
     "VM awake": ("INFO", "awake"),
