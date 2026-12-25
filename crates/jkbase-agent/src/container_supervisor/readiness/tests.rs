@@ -130,3 +130,49 @@ async fn the_probe_ends_when_its_handle_is_dropped() {
         .expect("probe task still running after its handle was dropped")
         .unwrap();
 }
+
+/// Every proxied request calls `settled` then `mark_ready`, so overlapping requests interleave the
+/// two on different workers. `settled` once held a read lock on the channel while taking it again:
+/// a `mark_ready` queued in between blocked both workers for good, and the agent stopped answering.
+///
+/// Not `#[tokio::test]`: a regression blocks the runtime's own threads, so the time limit is kept by
+/// this (non-runtime) thread, and the runtime is shut down without joining them.
+#[test]
+fn overlapping_requests_never_deadlock_the_runtime() {
+    const WORKERS: usize = 4;
+    const ROUNDS: usize = 50_000;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(WORKERS)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    rt.spawn(async move {
+        // No process and no listener: ready by hand, so the probe ends at its next look.
+        let r = Readiness::track("app", 0, None, Duration::from_secs(60));
+        r.mark_ready();
+        for _ in 0..WORKERS {
+            let (r, done) = (r.clone(), done.clone());
+            tokio::spawn(async move {
+                for _ in 0..ROUNDS {
+                    assert_eq!(r.settled().await, Phase::Ready);
+                    r.mark_ready();
+                }
+                done.send(()).unwrap();
+            });
+        }
+    });
+    // Well under a second when healthy; one limit for all of them.
+    let limit = std::time::Instant::now() + Duration::from_secs(20);
+    let ended = (0..WORKERS)
+        .take_while(|_| {
+            let left = limit.saturating_duration_since(std::time::Instant::now());
+            finished.recv_timeout(left).is_ok()
+        })
+        .count();
+    rt.shutdown_background();
+    assert_eq!(
+        ended, WORKERS,
+        "requests never finished: workers deadlocked, unless a task's own panic is printed above"
+    );
+}

@@ -182,6 +182,12 @@ if ! command -v bridge >/dev/null 2>&1; then
     sudo apt-get install -y -qq iproute2
 fi
 
+# Without it no address of a removed VM is ever given out again.
+if ! command -v conntrack >/dev/null 2>&1; then
+    echo "Installing conntrack (runtime VM slot dependency)..."
+    sudo apt-get install -y -qq conntrack
+fi
+
 # udev leaves jkbase's own disks alone. Checked on the spot: a failure stops the deploy here,
 # before the restart.
 echo "Installing the udev rule for jkbase's disks..."

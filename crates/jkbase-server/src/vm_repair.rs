@@ -51,10 +51,11 @@ pub(crate) async fn route_or_stop(
     Ok(None)
 }
 
-/// A cold boot of `id`, which had no allocation, failed: stop what it left and free the slot it took,
-/// so that the next one starts over. Kept with its allocation, the VM would next be booted from a
-/// metadata image that may never have been built. A VM that is routed stays: its app is up, and what
-/// failed came after it (the dedicated DB VM).
+/// A cold boot of `id`, which had no allocation, failed: stop what it left and give up the slot it
+/// took, so that the next one starts over, in the same slot if it comes soon
+/// (`Store::allocate_vm`). Kept with its allocation, the VM would next be booted from a metadata
+/// image that may never have been built. A VM that is routed stays: its app is up, and what failed
+/// came after it (the dedicated DB VM).
 pub(crate) async fn undo_cold_boot(
     id: &str,
     platform: &Mutex<PlatformState>,
@@ -68,7 +69,7 @@ pub(crate) async fn undo_cold_boot(
     force_stop_locked(&mut plat, id).await;
     // Still the caller's to end, once the failure is on record.
     plat.vm_states.insert(id.to_string(), VmLifecycle::Waking);
-    // The address may go to another project next, so nothing may still speak from it.
+    // Once it has rested, the address may go to another project, so nothing may still speak from it.
     match reap_firecracker(id).await {
         Ok(()) => {
             if let Err(e) = plat.store.remove_vm_allocation(id) {

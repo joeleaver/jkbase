@@ -6,6 +6,7 @@ mod auth_keys;
 mod backup_catalogue;
 mod backup_ledger;
 mod backup_replaced;
+mod backup_take_back;
 mod backup_verdict;
 mod bandwidth_block;
 mod copy_check;

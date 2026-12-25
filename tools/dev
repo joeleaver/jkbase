@@ -250,7 +250,7 @@ cmd_preflight() {
 # ─────────────────────────────────────────────────────────────────────────────
 # deps — apt packages + rust targets + kvm group (root)
 # ─────────────────────────────────────────────────────────────────────────────
-APT_PKGS=(build-essential musl-tools pkg-config libssl-dev git curl jq iptables
+APT_PKGS=(build-essential musl-tools pkg-config libssl-dev git curl jq iptables conntrack
     busybox-static e2fsprogs unzip python3 file ca-certificates
     flex bison libelf-dev bc libncurses-dev
     erofs-utils fsverity)

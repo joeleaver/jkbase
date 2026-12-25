@@ -3,7 +3,7 @@
 //!
 //! 1. **Databases**: whatever is queued, as it is offered, the smallest first, but for what waited
 //!    too long ([`super::queue`]).
-//! 2. **Files**: a round of [`super::files_send`], then a pause of [`TICK`].
+//! 2. **Files**: a round of [`super::files_round`], then a pause of [`TICK`].
 //! 3. **Copies**: what is late or waiting is said, then a round of [`super::files_copy`], retire
 //!    notes, and the control store ([`super::control_copy`]). It comes every [`TICK`], and when
 //!    another lane has something for it.
@@ -19,7 +19,8 @@
 //! alone, half an hour with both other lanes busy. An index is read about twice more, ahead of its
 //! snapshot and to sort its parts: up to 6 GB for each, an hour at a third of 5 MB/s. So hourly
 //! copies stay within their hour while the indexes changed in it, and the control store, come to
-//! about half a GB together. Nothing is dropped for being slow but an index copy
+//! about half a GB together. Each object file counts a fixed amount besides, for the disk writes its
+//! commits cost (`file_charge_mb`). Nothing is dropped for being slow but an index copy
 //! ([`super::files_copy`]): a large database takes as long as it takes.
 //!
 //! **Within a lane things still wait.** The smallest database first, so the many don't wait for

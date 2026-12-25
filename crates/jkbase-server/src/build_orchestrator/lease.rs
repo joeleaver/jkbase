@@ -7,7 +7,7 @@
 //! the pool's slots, nor a grant that outlives the network window it was for.
 
 use super::net::BuildNet;
-use super::net_host::argv;
+use super::net_host::{NetHost, argv};
 use anyhow::{Result, bail};
 use jkbase_orch::build_vm::SealFn;
 use std::net::IpAddr;
@@ -179,19 +179,7 @@ impl BuildNet {
     /// probe proves it on a real loopback connection: it kills the accepted end, matched on both
     /// ports so no other socket is touched, and looks for the abort (ECONNABORTED) on it.
     pub async fn probe_socket_destroy(&self) -> bool {
-        let destroyed = async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
-            let lport = listener.local_addr().ok()?.port();
-            let client = tokio::net::TcpStream::connect(("127.0.0.1", lport)).await.ok()?;
-            let (server, _) = listener.accept().await.ok()?;
-            let cport = client.local_addr().ok()?.port();
-            let (sport, dport) = (format!(":{lport}"), format!(":{cport}"));
-            let mut args = argv(&["-K", "-t", "src", "127.0.0.1", "and", "sport", "="]);
-            args.extend(argv(&[&sport, "and", "dport", "=", &dport]));
-            self.host.run("ss", args).await;
-            Some(server.take_error().ok().flatten().is_some())
-        };
-        destroyed.await == Some(true)
+        destroys_sockets(&*self.host).await
     }
 
     async fn setup_tap(&self, tap: &str) -> Result<()> {
@@ -222,6 +210,23 @@ impl BuildNet {
     }
 }
 
+/// [`BuildNet::probe_socket_destroy`] of `host`.
+pub(crate) async fn destroys_sockets(host: &dyn NetHost) -> bool {
+    let destroyed = async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+        let lport = listener.local_addr().ok()?.port();
+        let client = tokio::net::TcpStream::connect(("127.0.0.1", lport)).await.ok()?;
+        let (server, _) = listener.accept().await.ok()?;
+        let cport = client.local_addr().ok()?.port();
+        let (sport, dport) = (format!(":{lport}"), format!(":{cport}"));
+        let mut args = argv(&["-K", "-t", "src", "127.0.0.1", "and", "sport", "="]);
+        args.extend(argv(&[&sport, "and", "dport", "=", &dport]));
+        host.run("ss", args).await;
+        Some(server.take_error().ok().flatten().is_some())
+    };
+    destroyed.await == Some(true)
+}
+
 /// The host commands that end everything still tied to a released guest IP, run after its TAP
 /// is gone (so nothing new can arrive from it) and before its slot is reused:
 ///
@@ -240,7 +245,7 @@ impl BuildNet {
 ///   outright. Destroying a socket sends at most an RST, which goes nowhere: the TAP is
 ///   already gone.
 /// - `conntrack -D -s/-d <ip>` drops every tracked flow from or to `ip`.
-fn purge_ip(ip: &str) -> [(&'static str, Vec<String>); 3] {
+pub(crate) fn purge_ip(ip: &str) -> [(&'static str, Vec<String>); 3] {
     [
         ("ss", argv(&["-K", "dst", ip])),
         ("conntrack", argv(&["-D", "-s", ip])),
