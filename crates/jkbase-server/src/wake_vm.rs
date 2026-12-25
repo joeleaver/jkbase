@@ -299,10 +299,10 @@ async fn drive(
 
     // CONSUME the snapshot record — the last step before anything boots over the data disk,
     // restore and cold boot alike (see [`crate::snapshot_single_use`]). From here on no record
-    // exists, so no later exit of this wake — an abort, a panic, this future being dropped by a
-    // client disconnect or the L4 wake timeout, a host crash — can leave a snapshot that a later
-    // wake would resume onto the disk this guest is about to write. Consuming it this late (after
-    // the TAP and fence, which can fail before any guest runs) keeps it for the retry on those.
+    // exists, so no later exit of this wake — an abort, a panic, a crash of the server or the host —
+    // can leave a snapshot that a later wake would resume onto the disk this guest is about to
+    // write. Consuming it this late (after the TAP and fence, which can fail before any guest
+    // runs) keeps it for the retry on those.
     //
     // The decision is made on what was consumed. A restore is byte-correct ONLY if the snapshot
     // stamps the rootfs it ACTUALLY ran (valid hex, its immutable CAS blob still present) AND its
@@ -451,14 +451,14 @@ async fn drive(
             // released before the next request can re-fence, so the retry doesn't hit a transient
             // LeaseHeld/RwoUnsafe.
             if let Some(g) = disk_guard {
-                let gone = match vm_role {
+                let over = match vm_role {
                     VmRole::App | VmRole::Db => true, // each arm above saw to it
                     VmRole::Mail => {
-                        let dead = crate::mail_vm::prove_dead(platform, &launcher, project_id);
-                        dead.await.is_ok()
+                        let over = crate::mail_vm::prove_over(platform, &launcher, project_id);
+                        over.await.is_ok()
                     }
                 };
-                if gone {
+                if over {
                     g.release().await;
                 } else {
                     let mut p = platform.lock().await;

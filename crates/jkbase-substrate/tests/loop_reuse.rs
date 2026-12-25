@@ -3,7 +3,8 @@
 //! test at a time (`--ignored --test-threads=1`).
 
 use jkbase_substrate::{DataDiskProvider, FenceToken, LocalLoop};
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -206,6 +207,69 @@ async fn the_number_stays_until_the_vm_has_let_go() {
     drop(vm);
     p.detach("a").await.unwrap();
     assert_eq!(freed(dev), "", "still bound");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// When this process started, as the kernel has it.
+fn since() -> u64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let after_name = stat.rsplit(')').next().unwrap();
+    after_name
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// A VM that has turned on its host unbinds the loop through its own descriptor, closes it and waits
+/// for another disk to get the number. It doesn't as long as the pin is kept, nor after an adoption by
+/// the next server; closing the pin frees it, with all that was written on the image.
+#[tokio::test]
+#[ignore = "needs root + losetup + mkfs.ext4, in a throwaway VM"]
+async fn a_kept_pin_holds_the_number_against_the_vm() {
+    let d = dir("kept");
+    let open = || LocalLoop::open(d.join("disks")).unwrap().keeping_pins();
+    let mut p = open();
+    p.ensure("a", SIZE).await.unwrap();
+    let other = image(&d, "other");
+    let dev = p.attach_rwo("a", &token()).await.unwrap().path;
+    let dev = dev.to_str().unwrap();
+    let me = std::process::id();
+    let device = || {
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true).write(true).open(dev).unwrap()
+    };
+    let mut vm = device();
+    p.set_writer_pid("a", &token(), me).await.unwrap();
+    for (at, adopted) in [(0, false), (4096, true)] {
+        if adopted {
+            drop(p); // with its pin: the server is gone, the VM isn't
+            p = open();
+            let t = token();
+            let adopted = p.adopt_writer("a", &t, dev, me, since());
+            adopted.await.unwrap();
+        }
+        vm.write_all_at(&[7; 4096], (4 << 20) + at).unwrap();
+        // SAFETY: LOOP_CLR_FD takes no argument, and the descriptor is open.
+        let asked = unsafe { libc::ioctl(vm.as_raw_fd(), 0x4C01) };
+        println!("adopted {adopted}: LOOP_CLR_FD {asked}");
+        drop(vm);
+        for _ in 0..100 {
+            losetup(&[dev, &other]);
+            assert_eq!(backing(dev), img(&d, "a"), "adopted {adopted}: it moved");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        vm = device();
+    }
+    drop(vm);
+    p.close_pin("a").await.unwrap();
+    p.detach("a").await.unwrap();
+    assert_eq!(freed(dev), "", "still bound");
+    let mut wrote = [0; 8192];
+    let image = std::fs::File::open(img(&d, "a")).unwrap();
+    image.read_exact_at(&mut wrote, 4 << 20).unwrap();
+    assert!(wrote.iter().all(|b| *b == 7), "not on the image");
     let _ = std::fs::remove_dir_all(&d);
 }
 

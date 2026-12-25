@@ -6,7 +6,7 @@
 //! marker.
 
 use crate::agent_client::{agent_alive, sync_agent};
-use crate::data_disk::release_data_disk;
+use crate::data_disk::{close_pin, release_data_disk};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle, settle_superseded_hibernate};
 use crate::sleeps::{Calls, GetUp, take_snapshot};
@@ -265,7 +265,12 @@ async fn fall_asleep(
     }
     // From here on it sleeps: nothing calls this off any more. The snapshot is whole, on the disk
     // and nowhere recorded, so it can't be restored before the VM is dead.
-    if let Err(e) = vm.end_paused().await {
+    let disk = platform.lock().await.data_disk.clone();
+    let ended = async {
+        vm.end_paused().await?;
+        close_pin(&disk, project_id).await
+    };
+    if let Err(e) = ended.await {
         tracing::error!(project = %project_id, error = %e, "hibernate failed, force-stopping");
         stop_for_good(&mut vm).await;
         force_stop_and_cleanup(project_id, platform, Some(incarnation)).await;

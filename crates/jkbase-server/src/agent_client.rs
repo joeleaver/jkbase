@@ -63,7 +63,7 @@ async fn agent_alive_at(addr: &str) -> bool {
 /// size: it is the guest's.
 pub(crate) async fn agent_health(ip: &str) -> Option<serde_json::Value> {
     use http_body_util::BodyExt;
-    let addr = format!("{ip}:{AGENT_PORT}");
+    let addr = agent_addr(ip);
     let probe = async {
         let resp = agent_call(&addr, hyper::Method::GET, "/_jkbase/health").await?;
         let body = http_body_util::Limited::new(resp.into_body(), 64 * 1024);

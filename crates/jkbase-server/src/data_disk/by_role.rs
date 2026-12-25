@@ -18,7 +18,7 @@ impl DisksByRole {
     pub(crate) fn open(data_dir: &Path) -> Result<Self> {
         Ok(Self {
             tenant: LocalLoop::open(vm_paths::data_disks(data_dir, VmRole::App))?,
-            mail: LocalLoop::open(vm_paths::data_disks(data_dir, VmRole::Mail))?,
+            mail: LocalLoop::open(vm_paths::data_disks(data_dir, VmRole::Mail))?.keeping_pins(),
         })
     }
 
@@ -66,6 +66,9 @@ impl DataDiskProvider for DisksByRole {
             .adopt_writer(id, token, loop_dev, fc_pid, fc_starttime)
             .await
     }
+    async fn close_pin(&self, id: &str) -> Result<()> {
+        self.of(id).close_pin(id).await
+    }
     async fn detach(&self, id: &str) -> Result<()> {
         self.of(id).detach(id).await
     }
@@ -77,6 +80,17 @@ impl DataDiskProvider for DisksByRole {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mail disks alone stay pinned. An id no disk can have is refused by both, not passed over.
+    #[tokio::test]
+    async fn a_pins_end_is_passed_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let disks = DisksByRole::open(dir.path()).unwrap();
+        assert!(disks.of("shop.mail").keeps_pins());
+        assert!(!disks.of("shop").keeps_pins());
+        assert!(disks.close_pin("../shop.mail").await.is_err());
+        disks.close_pin("shop.mail").await.unwrap();
+    }
 
     #[tokio::test]
     async fn a_mail_disk_is_only_ever_under_mail() {
