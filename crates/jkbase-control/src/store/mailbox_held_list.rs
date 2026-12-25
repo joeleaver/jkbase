@@ -10,7 +10,7 @@ use super::mailbox_log::MAIL_DELETED;
 use super::mailbox_plane::{entry, under};
 use super::*;
 use jkbase_common::mail_inbound::MailboxTarget;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Rows one page looks at: what it doesn't show counts too.
 const LOOKED_AT: usize = 5000;
@@ -169,7 +169,7 @@ impl Store {
         let mut told: BTreeMap<String, (u64, String)> = BTreeMap::new();
         {
             let mut rows = txn.open_table(MAIL_INBOUND)?;
-            for id in ids {
+            for id in ids.iter().collect::<BTreeSet<_>>() {
                 let copy = match letter(&plane.mbx_id, id) {
                     Some((t, in_id)) => {
                         let row = rows.get(waiting_key(&t, &in_id).as_str())?;
@@ -182,7 +182,7 @@ impl Store {
                 let Some((t, in_id, mut c)) =
                     copy.filter(|(_, _, c)| matches!(c.state, Waiting { .. } | SetAside { .. }))
                 else {
-                    out.not_found.push(id.clone());
+                    out.not_found.push(id.to_string());
                     continue;
                 };
                 c.count = None;
