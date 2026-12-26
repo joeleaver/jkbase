@@ -258,20 +258,29 @@ async fn a_notice_goes_to_its_writer_once() {
     assert_eq!(p.tried(), []);
 }
 
-/// However many letters fail, the VM is asked for once in ten minutes at most.
+/// However many letters fail, the VM is asked for once in ten minutes at most: also if they come so
+/// far apart that there is nothing to do at some looks, when the project's rest must not be forgotten.
 #[tokio::test(start_paused = true)]
 async fn letters_that_fail_dont_keep_a_vm_awake() {
-    let p = post(true);
-    for _ in 0..60 {
-        p.fail(JO, &[X]);
-        sleep(MINUTE).await;
+    for apart in [1, 3] {
+        let p = post(true);
+        // Between two looks, so it is known which of them sees a letter first.
+        sleep(MINUTE / 2).await;
+        for _ in 0..60 / apart {
+            p.fail(JO, &[X]);
+            sleep(apart * MINUTE).await;
+        }
+        let mut minutes: Vec<u64> = p.tried().into_iter().map(|t| t.0).collect();
+        minutes.dedup();
+        assert!(minutes.len() <= 6, "{apart} apart: {minutes:?}");
+        assert!(
+            minutes.windows(2).all(|m| m[1] - m[0] >= 10),
+            "{apart} apart: {minutes:?}"
+        );
+        sleep(11 * MINUTE).await;
+        assert_eq!(p.waiting(), 0, "{apart} apart");
+        p.looks.abort();
     }
-    let mut minutes: Vec<u64> = p.tried().into_iter().map(|t| t.0).collect();
-    minutes.dedup();
-    assert!(minutes.len() <= 6, "{minutes:?}");
-    assert!(minutes.windows(2).all(|m| m[1] - m[0] >= 10), "{minutes:?}");
-    sleep(11 * MINUTE).await;
-    assert_eq!(p.waiting(), 0);
 }
 
 #[tokio::test(start_paused = true)]
