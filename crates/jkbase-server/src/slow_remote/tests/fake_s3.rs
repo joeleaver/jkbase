@@ -71,6 +71,8 @@ pub(crate) struct FakeState {
     /// The next ranged GET sends this many body bytes, signals the `Notify`, then stalls
     /// forever (a read cut off mid-body by whoever drops it).
     pub(crate) stall_get_body: Option<(usize, Arc<tokio::sync::Notify>)>,
+    /// The next this many HEADs of data files (`o/`) answer 404, as if they were never stored.
+    pub(crate) miss_heads: usize,
     /// HEAD requests received.
     pub(crate) heads: usize,
     /// Objects of which nothing clear is told, by key.
@@ -295,6 +297,10 @@ async fn handle(
     let mut s = state.lock().unwrap();
     if method == Method::HEAD {
         s.heads += 1;
+        if key.starts_with("o/") && s.miss_heads > 0 {
+            s.miss_heads -= 1;
+            return error(StatusCode::NOT_FOUND, "NoSuchKey");
+        }
     }
     if method == Method::GET && headers.contains_key("range") {
         s.range_gets += 1;

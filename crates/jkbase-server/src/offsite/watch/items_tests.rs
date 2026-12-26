@@ -32,6 +32,12 @@ impl Bench {
         self.look(self.now).await
     }
 
+    fn on_since(&self, unix: Option<u64>) {
+        let mut state = self.r.control.keeper_state().unwrap();
+        state.disks_on_since = unix;
+        self.r.control.put_keeper_state(&state).unwrap();
+    }
+
     fn known_of(&mut self, items: &[(ItemId, u64)]) {
         self.watch.set_aside = items.iter().copied().collect();
     }
@@ -87,6 +93,74 @@ async fn a_disk_opted_in_and_never_copied_is_said() {
     let s = b.on_day(3).await;
     assert!(never_copied_disk(&s, PROJECT), "{:?}", s.problems);
     assert!(!never_copied_disk(&s, "out"));
+}
+
+/// With disk copies switched off on the server nobody's disk is late, by our list or the keeper's; a
+/// copy found bad is still said, and so is all of it once they are on.
+#[tokio::test]
+async fn a_disk_is_not_late_while_disks_are_not_copied() {
+    use ProblemKind::{BadCopy, CopiedAfterDelete, NeverCopied, NoGoodCopy, NoNewCopy};
+    for on in [false, true] {
+        let mut b = bench().await;
+        b.watch.disks = on;
+        let generation = b.r.control.project_generation(PROJECT).unwrap().unwrap();
+        let price = jkbase_common::disk_backup::PRICING.micro_usd_per_gb_month;
+        (b.r.control)
+            .set_disk_backup(PROJECT, &generation, Some(price))
+            .unwrap();
+        let item = b.r.control.disk_backup_item(PROJECT, &generation);
+        let item = item.unwrap().unwrap();
+        let of_disk = |s: &BackupStatus| {
+            let ours = s.problems.iter().filter(|p| p.kind == "disk");
+            ours.map(|p| p.what).collect::<Vec<_>>()
+        };
+        // As if on for long.
+        b.on_since(on.then_some(1));
+        let late: &[ProblemKind] = if on { &[NeverCopied] } else { &[] };
+        assert_eq!(of_disk(&b.on_day(3).await), late);
+        let alerts = each(Subject::Item(item)).map(|(_, a)| a);
+        let told = of_disk(&b.told(1, alerts.into()).await);
+        let all = [NoNewCopy, NoGoodCopy, BadCopy, CopiedAfterDelete];
+        assert_eq!(told, all[if on { 0 } else { 2 }..]);
+    }
+}
+
+/// Switched on again after days off, a disk isn't late until a copy has had its time from then on.
+#[tokio::test]
+async fn a_disk_has_its_time_from_when_copies_were_switched_on() {
+    use ProblemKind::{NeverCopied, NoGoodCopy, NoNewCopy};
+    let mut b = bench().await;
+    b.watch.disks = true;
+    let generation = b.r.control.project_generation(PROJECT).unwrap().unwrap();
+    let price = jkbase_common::disk_backup::PRICING.micro_usd_per_gb_month;
+    (b.r.control)
+        .set_disk_backup(PROJECT, &generation, Some(price))
+        .unwrap();
+    let mut late = Vec::new();
+    for (day, on) in [
+        (0, true),
+        (3, true),
+        (4, false),
+        (20, true),
+        (21, true),
+        (22, true),
+    ] {
+        b.watch.disks = on;
+        if never_copied_disk(&b.on_day(day).await, PROJECT) {
+            late.push(day);
+        }
+    }
+    assert_eq!(late, [3, 22]);
+    // A good copy takes longer, as anywhere.
+    let says = |days: u64, what| {
+        let expect = Expect {
+            aside: &SetAside::new(),
+            disks_for: Some(days * DAY),
+        };
+        expect.says(ItemKind::Disk, what)
+    };
+    assert!(says(2, NeverCopied) && says(2, NoNewCopy) && !says(9, NoGoodCopy));
+    assert!(says(10, NoGoodCopy));
 }
 
 /// Make looking at the disks of whoever opted in fail, or work again.

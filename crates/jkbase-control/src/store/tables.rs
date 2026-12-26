@@ -292,7 +292,8 @@ pub(super) const BACKUP_ITEMS_BY_PROJECT: TableDefinition<&str, &[u8]> =
 /// Copies sent, `{item}:{taken_unix:020}:{record name}` → [`super::BackupCopy`].
 pub(super) const BACKUP_COPIES: TableDefinition<&str, &[u8]> = TableDefinition::new("backup_copies");
 /// Copies by send time, `{item}:{sent_unix:020}:{record name}` → empty: the daily copy cap
-/// counts what went out, not when its data was taken.
+/// counts what went out, not when its data was taken. An upload begun and not recorded, or not yet, is
+/// there as `{item}:{begun_unix:020}:o/{file id}`.
 pub(super) const BACKUP_COPIES_SENT: TableDefinition<&str, &[u8]> =
     TableDefinition::new("backup_copies_sent");
 /// Retired items whose retire note is not yet off-host, item → empty. The backup job drains it.

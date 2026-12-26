@@ -34,6 +34,10 @@ pub struct KeeperState {
     pub control_doubt_unix: Option<u64>,
     /// The control-store copy sent last, once a report has said anything of it.
     pub control_newest: Option<NewestControl>,
+    /// Since when the server copies data disks; `None` while it doesn't. An older server's rewrite
+    /// drops it, and it counts from anew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disks_on_since: Option<u64>,
 }
 
 /// What the reports say of the control-store copy sent last. If it is gone this stays until the next

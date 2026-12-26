@@ -70,6 +70,7 @@ async fn old() -> Old {
     let setup = Setup {
         sender: Sender::new(u.r.s3.client(), to, StorageClass::Standard, u.work()).unwrap(),
         file_charge: 0,
+        offer_disk_backups: false,
         hourly: None,
         keys: u.r.keys.clone(),
         work_dir: u.work(),

@@ -187,6 +187,30 @@ fn an_older_server_reads_what_is_kept() {
     assert_eq!(keys, known);
 }
 
+/// An upload counts from its start, as one with the copy it becomes, for its tenant even once its item
+/// is retired; a retired item gets none.
+#[test]
+fn an_upload_counts_from_its_start_and_once() {
+    let (s, _d) = store();
+    project(&s, "alpha", "t");
+    set(&s, "alpha", true);
+    let first = begin(&s, "alpha").unwrap();
+    let upload = |item: &ItemId, file: &str| s.begin_backup_upload(item, file, 2).unwrap();
+    assert!(upload(&first, "f1"));
+    copy(&s, &first, "f1", 1).unwrap();
+    assert!(s.may_send_backup_copy(&first, 2).unwrap(), "counted twice");
+    assert!(upload(&first, "f2"));
+    assert!(!upload(&first, "f3"));
+    // Another file's record leaves it counted.
+    copy(&s, &first, "f1-again", 1).unwrap();
+    assert!(!s.may_send_backup_copy(&first, 3).unwrap());
+    set(&s, "alpha", false);
+    assert!(!upload(&first, "f4"));
+    set(&s, "alpha", true);
+    let second = begin(&s, "alpha").unwrap();
+    assert!(!upload(&second, "f5"), "off and on buys more");
+}
+
 #[test]
 fn a_disk_copy_says_what_it_is_billed_on_and_no_other_does() {
     let (s, _d) = store();

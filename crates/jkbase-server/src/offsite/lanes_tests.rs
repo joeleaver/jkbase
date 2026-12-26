@@ -31,6 +31,7 @@ fn worker(c: &mut CopyRig, limit: &ReadLimit) -> Worker {
     let setup = Setup {
         sender: nightly.unwrap().with_read_limit(limit.clone()),
         file_charge: 0,
+        offer_disk_backups: false,
         hourly: Some(hourly.with_read_limit(limit.clone())),
         keys: c.r.keys.clone(),
         work_dir: c.work.clone(),

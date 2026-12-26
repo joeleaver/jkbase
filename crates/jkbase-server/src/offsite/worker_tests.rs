@@ -172,6 +172,7 @@ async fn harness() -> Harness {
     let setup = Setup {
         sender,
         file_charge: 0,
+        offer_disk_backups: false,
         hourly: None,
         keys: Arc::new(BackupKeys {
             host_key: HostKey::create_file(&dir.path().join("host.key")).unwrap(),

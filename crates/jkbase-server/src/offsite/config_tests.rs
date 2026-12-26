@@ -179,6 +179,48 @@ fn the_file_charge_is_within_bounds() {
     }
 }
 
+/// Data disks are left alone unless the config offers their backups: whoever hands over their
+/// devices is told which, and the watch calls a disk late only then.
+#[tokio::test]
+async fn disk_backups_are_offered_only_if_the_config_says_so() {
+    let f = fixture();
+    let store = jkbase_control::store::Store::open(&f.dir.path().join("ctl.redb")).unwrap();
+    let project = jkbase_control::store::Project {
+        id: "p".into(),
+        name: "p".into(),
+        tenant_id: Some("t".into()),
+        current_version: None,
+        state: jkbase_control::store::ProjectState::Stopped,
+        vm_ip: None,
+        domains: Vec::new(),
+        generation: None,
+        offsite_backup: false,
+    };
+    store.create_project(&project).unwrap();
+    let generation = store.project_generation("p").unwrap().unwrap();
+    let price = jkbase_common::disk_backup::PRICING.micro_usd_per_gb_month;
+    (store.set_disk_backup("p", &generation, Some(price))).unwrap();
+    for (line, offered) in [
+        ("", false),
+        ("offer_disk_backups = false", false),
+        ("offer_disk_backups = true", true),
+    ] {
+        let setup = f.load(&f.toml("https://s3.example.com", line)).unwrap();
+        assert_eq!(setup.offer_disk_backups, offered);
+        let (_, mut watch, handle) = crate::offsite::assemble(setup, &store);
+        let devices = Arc::new(crate::offsite::disk_stand_in::NoDevices);
+        assert_eq!(handle.serve_disks(devices), offered);
+        let now = crate::offsite::now_unix();
+        for days in [0, 3] {
+            watch.look(now + days * 24 * 60 * 60).await;
+        }
+        let late = handle.board().get().problems;
+        assert_eq!(late.iter().any(|p| p.kind == "disk"), offered);
+    }
+    let bad = f.load(&f.toml("https://s3.example.com", "offer_disk_backups = 1"));
+    assert!(bad.is_err());
+}
+
 #[test]
 fn a_config_or_secret_others_could_touch_is_refused() {
     let f = fixture();

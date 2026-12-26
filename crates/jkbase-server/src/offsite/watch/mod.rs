@@ -97,6 +97,8 @@ pub(super) struct Watch {
     bucket: String,
     outbox: Outbox,
     set_aside: SetAside,
+    /// Data disks are copied (`offer_disk_backups`): if not, no copy of one is late.
+    disks: bool,
     board: Arc<BackupBoard>,
     /// When each line was last logged.
     said: HashMap<String, u64>,
@@ -175,9 +177,14 @@ impl Watch {
             bucket: setup.bucket,
             outbox: Outbox::new(setup.dir),
             set_aside: setup.set_aside,
+            disks: false,
             board,
             said: HashMap::new(),
         }
+    }
+
+    pub(super) fn with_disks(self, disks: bool) -> Self {
+        Self { disks, ..self }
     }
 
     /// Take in what the keeper left, look at everything, and put up what was seen.
@@ -205,6 +212,7 @@ impl Watch {
                 on_since: now,
                 emails: state.emails,
                 uncopied: state.uncopied,
+                disks_on_since: state.disks_on_since,
                 ..KeeperState::default()
             };
         }
@@ -222,7 +230,13 @@ impl Watch {
         }
         let svc = self.files.get().cloned();
         let svc = svc.as_deref();
-        let looked = items::look(&self.store, svc, &mut state, &self.set_aside, now).await?;
+        let since = state.disks_on_since.filter(|t| !is_to_come(*t, now));
+        state.disks_on_since = self.disks.then(|| since.unwrap_or(now));
+        let expect = items::Expect {
+            aside: &self.set_aside,
+            disks_for: state.disks_on_since.map(|t| now.saturating_sub(t)),
+        };
+        let looked = items::look(&self.store, svc, &mut state, expect, now).await?;
         // Kept for as long as the same one may come again.
         let unfinished = state.last.as_ref().is_some_and(|l| !l.deleting.is_none());
         let fresh = |(received, ..): &(u64, u64, Email)| now.abs_diff(*received) < EMAIL_TOLD_SECS;
