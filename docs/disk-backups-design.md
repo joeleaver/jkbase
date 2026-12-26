@@ -1,6 +1,6 @@
 # Disk backups: a nightly off-server copy of an app's data disk
 
-Status: **design, with a measured prototype** (2026-12-22). No product code yet. This is step 4 of the
+Status: **design, with a measured prototype** (2026-12-22). Built so far: [the keeper's check](#the-keepers-check). This is step 4 of the
 [slow-tier design's order of work](cold-storage-tier-design.md#order-of-work) and step 3 of
 [storage-scale-out-design.md](storage-scale-out-design.md). Everything after "a file is ready to seal" (sealing, copy records,
 locks, the keeper, retire notes) is that first document's and isn't repeated here.
@@ -277,15 +277,22 @@ space with zeros and delete the file, which also makes the copies smaller. Givin
 
 ## The keeper's check
 
-In its throwaway microVM, on a scratch copy of the decrypted image:
+The host decrypts and decompresses the image into a sparse file, never longer than its record says, and only if there is room for all of it. It never looks inside.
+In the throwaway microVM (`crates/jkbase-copycheck/src/disk.rs`), on that scratch copy:
 
-1. `e2fsck -E journal_only`, as a real mount would do. A copy like this normally has a journal to replay.
-2. `e2fsck -fn`. Clean is good; anything it would repair is bad.
-3. Mount read-only and list the root.
+1. The first superblock must be there, with a right checksum: `e2fsck` would quietly take a backup of it, and a mount wouldn't.
+2. `e2fsck -E journal_only -p`, as a real mount would do. A copy like this normally has a journal to replay.
+3. `e2fsck -fn`. Clean is good; anything it would repair is bad.
+4. Mount read-only and list the root.
 
-Out of time or memory is `CouldNotTell`, never bad. The first copy is checked, then one a week, as designed for disks.
+**The exit codes aren't enough for the journal.** With a damaged one, `e2fsck` makes a new journal (exit 1) or gives up half-way (exit 0, and only its output says so), and step 3 then finds
+the rest clean. So exit 1 in step 2 is bad, and so are the few fixed phrases it has for a journal it gave up on. A replay, and files deleted while still open, exit 0. **What neither shows:** a journal whose newest
+entries are wiped out looks the same as one that ended there, to `e2fsck` and to the kernel. The SHA-256 in the record rules out that it happened to the copy.
 
-**A bad copy may mean a bad live disk.** If the live filesystem is damaged, every copy fails, the last good one is kept however old it is, and the owner is told that the *disk* needs attention. We don't open the tenant's own
+Out of time, memory or space, `e2fsck` failing, a feature it doesn't know and a scratch drive that can't be read are `CouldNotTell`, never bad. The first copy is checked, then one a week, as designed for disks.
+
+**A bad copy may mean a bad live disk.** If the live filesystem is damaged, every copy fails, the last good one is kept however old it is, and the owner is told that the *disk* needs attention, in fixed words (`DISK_NEEDS_ATTENTION`):
+the check's reason comes from a VM that read the tenant's bytes, and only we see it. We don't open the tenant's own
 databases: the check promises a sound filesystem as it was at one moment, no more.
 
 ## Restoring
@@ -332,10 +339,10 @@ A project that didn't opt in gets an empty disk and is listed.
 
 ## What the first version needs now
 
-**Nothing in the format.** `ItemKind::Disk` exists, `CopyRecord::validate` accepts a disk as exactly one `Main` file, uploads above the single-file limit go in parts, and the keeper's report names records, not kinds. An 8 GB image fits all of it. Two rules
-to confirm in the keeper before it ships (its deletion code wasn't written yet when this was, so neither is checked):
+**Nothing in the format.** `ItemKind::Disk` exists, `CopyRecord::validate` accepts a disk as exactly one `Main` file, uploads above the single-file limit go in parts, and the keeper's report names records, not kinds. An 8 GB image fits all of it. The keeper holds
+to two rules that this rests on (tests: `crates/jkbase-keeper/src/sim/disks.rs`):
 
-1. **A disk copy it can't check yet is `CouldNotTell`**, not good and not bad.
+1. **A disk copy it can't check is `CouldNotTell`**, not good and not bad.
 2. **A record it can't read or doesn't understand stops all deletion.** Otherwise a later record format, met by an older keeper, would leave its files looking unnamed, and they would be deleted once their locks ran out.
 
 If changed blocks ever come, the keeper is upgraded before the server.
@@ -350,7 +357,7 @@ Each PR gets the adversarial review that isolation changes get.
 | 2 | **The two moves**: devices, names and table checks, **the condition and its watch** with a test for each way to break it, push and empty, budget and watchdog, cancel, hibernate and wake during a copy, recovery at boot, sweep. A test that kills the server at every step, with this and the previous version starting after. **Passes the [limits](#what-was-measured) on production's disks** | 1 |
 | 3 | **The setting**, catalogue item, usage figures, API, CLI, console | – |
 | 4 | **The copy job**: owner turns, read cap, space check, seal, record, retire. Off unless the setting is on | 2, 3 |
-| 5 | **The keeper's disk check** | the keeper and its microVM |
+| 5 | **The keeper's disk check** (built) | the keeper and its microVM |
 | 6 | **Restore one app**: fetch, intent, exchange, undo. A test that kills the server at every step | 1, 4 |
 | 7 | **`restore-disk`** for a lost server, runbook, one full rehearsal | 4 |
 

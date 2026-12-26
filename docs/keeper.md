@@ -5,7 +5,8 @@ separate program that extends their locks, checks them and deletes the old ones.
 [cold-storage-tier-design.md](cold-storage-tier-design.md), "The life of a copy" and "What the keeper trusts".
 
 Checking a copy opens tenants' data, which only ever happens in a throwaway microVM: "The check VM" below. It checks
-databases, files indexes and the control store. Disks and mail aren't in the backups yet.
+databases, files indexes, the control store and apps' disks. Mail isn't in the backups yet, and no disk is copied before the server's
+copy job is there.
 
 **Nobody is told by the keeper itself**, and the unit has no `OnFailure=`. The server reads the reports once it has
 `keeper_report_key`, and a check outside it must ask what it found: "What the server does with a report", below. Until both
@@ -258,8 +259,9 @@ Each copy is opened in a Firecracker microVM of its own, which has no network an
 `/run/jkbase-keeper-check.sock`; systemd then starts `jkbase-keeper-check@.service`, which runs it as a throwaway user.
 
 `/usr/local/lib/jkbase-keeper-check` holds all it is made of, owned by root: `start` (the helper the unit runs), `check.ext4`
-(the guest, one static binary), `firecracker` and `vmlinux`. A database is opened by the engine in
+(the guest: one static binary, and the `e2fsck` it runs on disks), `firecracker` and `vmlinux`. A database is opened by the engine in
 `/var/jkbase/baselayers`, the one a restore on this machine would use, so shipping a new engine needs nothing here.
+`tools/build-e2fsck.sh` builds that `e2fsck` from the pinned upstream release, once: it needs the network, a C compiler and glibc's static library.
 
 **After every update of jkbase, run `tools/install-keeper-check.sh` again:** the guest only knows the index layouts and control-store
 tables of the version it was built from, and answers "could not tell" about newer ones. `tools/deploy-server.sh` does it by itself on a
@@ -268,15 +270,18 @@ afterwards. It holds the keeper's own lock and stops its timer meanwhile, so no 
 starts right after. `tools/install-keeper-check-test.sh` tries this under made-up names.
 
 **Disk:** while a copy is checked, `/var/lib/jkbase-keeper/work` holds the copy and the VM's scratch disk: three times the copy and
-512 MiB for a database, a quarter of it and 256 MiB for the others. Without that much above `keep_free_gib` the copy isn't checked.
+512 MiB for a database, its full size (holes included) and 16 MiB for an app's disk, and one and a quarter of it and 256 MiB for the others. Without that much above `keep_free_gib` the copy isn't checked.
 
 **Memory:** if the report says a check ran out of memory, raise `check_mem_mib`, and `MemoryMax` with it, to 256 MiB more:
 `sudo systemctl edit jkbase-keeper-check@.service`.
 
-**Time:** a check gets 10 minutes, and another second for every 2 MiB of a database or 256 KiB of the others, at one processor's worth
+**Time:** a check gets 10 minutes, and another second for every 2 MiB of a database or a disk or 256 KiB of the others, at one processor's worth
 of work and, on a spinning disk, within the cap above. Under that cap a database is read and written at a few MiB of its size a
 second. On a development machine with a fast disk, starting and ending the VM took about 0.4 s, a 64 MiB index
 1.2 s and a 550 MiB database 7 s, nearly all of it processor time. With 256 MiB of memory instead of 2048, a 130 MiB index took 5 s and the same database 10 s.
+
+**A disk found bad** probably means that the app's live disk is damaged: a copy is the disk as it was at one moment. Its new copies will be bad too, and
+the last good one stays. `jkbase backup` tells the owner that the disk needs attention, never the reason in the report.
 
 **Memory running out on the host:** the kernel ends the check VM first, then the keeper, before any tenant's VM. The copy is
 tried again the next day.
