@@ -3,8 +3,8 @@
 //! the managed-database specifics in [`database`], the mail server's in [`mail`].
 
 mod database;
-mod log_pipe;
-mod mail;
+pub(crate) mod log_pipe;
+pub(crate) mod mail;
 mod readiness;
 mod spawn;
 #[cfg(test)]

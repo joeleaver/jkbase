@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use jkbase_proxy::mail_ports::sessions::MailSessions;
+use jkbase_proxy::mail_ports::standing::Standings;
 use jkbase_proxy::mail_ports::{
     MailBackend, MailLimits, MailLookup, MailPort, MailPortsConfig, MailRoute, RunningVm, serve,
 };
@@ -104,6 +105,7 @@ impl MailBackend for Plane {
 pub struct Host {
     pub plane: Arc<Plane>,
     pub sessions: Arc<MailSessions>,
+    pub standings: Arc<Standings>,
     pub activity: ActivityTracker,
     /// 993, 465, 587.
     pub ports: [SocketAddr; 3],
@@ -188,6 +190,7 @@ impl Host {
         let mut host = Host {
             plane: Arc::default(),
             sessions: MailSessions::new(),
+            standings: Arc::new(Standings::new(&Default::default())),
             activity: Default::default(),
             ports: [0, 1, 2].map(|i: usize| listeners[i].local_addr().unwrap()),
             vm,
@@ -216,6 +219,7 @@ impl Host {
             smtp_tls: self.tls[1].clone(),
             backend: self.plane.clone(),
             sessions: self.sessions.clone(),
+            standings: self.standings.clone(),
             activity: Some(self.activity.clone()),
             limits,
             vm_imap_port: self.vm_port,

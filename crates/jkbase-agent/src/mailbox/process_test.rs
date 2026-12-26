@@ -13,6 +13,7 @@ mod management;
 mod own_address;
 mod passwords;
 mod probe;
+mod sign_ins;
 
 use harness::Mail;
 
@@ -34,6 +35,7 @@ async fn the_layers_settings_on_the_real_program() {
     access::only_the_host_writes_to_the_probe(&mail, &user, &other).await;
     access::the_source_is_offered(&mail, &user).await;
     access::failures_are_logged_and_secrets_are_not(&mail, &user).await;
+    sign_ins::wrong_passwords_are_counted_exactly(&mail, &user).await;
     mail.stop().await;
 
     lifecycle::no_default_is_back(&mut mail, &fresh).await;

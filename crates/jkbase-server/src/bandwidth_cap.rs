@@ -333,8 +333,8 @@ mod tests {
     #[tokio::test]
     async fn a_busy_mail_vms_sessions_end_at_once() {
         let h = Host::new(&["bwmailbusy"]);
-        let from: std::net::IpAddr = "192.0.2.1".parse().unwrap();
-        let session = h.mail.open("bwmailbusy.mail", from.into(), 9, 9).unwrap();
+        let from: std::net::SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let session = h.mail.open("bwmailbusy.mail", from, 9, 9).unwrap();
         h.run("bwmailbusy.mail").await;
         h.moved("bwmailbusy.mail", 50);
         h.cap("bwmailbusy", 10);
@@ -351,8 +351,8 @@ mod tests {
     #[tokio::test]
     async fn an_open_mail_session_is_ended() {
         let h = Host::new(&["bwmail", "bwother"]);
-        let from: std::net::IpAddr = "192.0.2.1".parse().unwrap();
-        let open = |vm| h.mail.open(vm, from.into(), 9, 9).unwrap();
+        let from: std::net::SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let open = |vm| h.mail.open(vm, from, 9, 9).unwrap();
         let (session, other) = (open("bwmail.mail"), open("bwother.mail"));
         h.run("bwmail.mail").await;
         h.moved("bwmail.mail", 50);

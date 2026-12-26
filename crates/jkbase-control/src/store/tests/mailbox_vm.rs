@@ -71,7 +71,8 @@ fn only_an_approved_plane_in_a_state_that_runs() {
         let mut p = raw(&s, MAILBOX_PLANE, "a");
         p["state"] = serde_json::to_value(state).unwrap();
         put(&s, MAILBOX_PLANE, "a", p.to_string().as_bytes());
-        let runs = matches!(state, PlaneState::On | PlaneState::Upgrading);
+        // `Upgrading` without a record of how far: nothing says what is on the disk.
+        let runs = state == PlaneState::On;
         assert_eq!(may(&s), runs, "{state:?}");
     }
     let good = serde_json::to_value(&started).unwrap();

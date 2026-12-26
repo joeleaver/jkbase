@@ -458,3 +458,39 @@ async fn while_the_vm_is_asked_for_a_cut_still_counts_and_so_does_the_clock() {
         assert!(h.vm.try_recv().is_err());
     }
 }
+
+/// Design §4.3: the count is the address's and the project's, over all ports, and costs the VM
+/// nothing once it is full.
+#[tokio::test]
+async fn too_many_wrong_passwords_shut_an_address_out_before_the_wake() {
+    let h = Host::start(quick(), IMAP_HELLO).await;
+    let wrong = |vm: &str, n: u8, times| {
+        let who = std::net::IpAddr::from([127, 0, 0, n]).into();
+        h.standings
+            .wrong_passwords(vm, who, times, tokio::time::Instant::now());
+    };
+    wrong(VM, 1, 19);
+    wrong("blog.mail", 1, 20);
+    wrong(VM, 2, 20);
+    let mut open = h.imaps_from(1).await.unwrap();
+    expect(&mut open, IMAP_HELLO).await;
+    assert_eq!(h.wakes(), 1);
+
+    wrong(VM, 1, 1);
+    let mut c = h.imaps_from(1).await.unwrap();
+    assert_eq!(rest(&mut c).await, BYE);
+    let tcp = dial_from(1, h.ports[1]).await.unwrap();
+    let mut c = h.secure(tcp, NAME).await.unwrap();
+    assert_eq!(rest(&mut c).await, "421 4.3.2 Try again later\r\n");
+    let mut c = h.secure(h.starttls().await, NAME).await.unwrap();
+    assert_eq!(rest(&mut c).await, "421 4.3.2 Try again later\r\n");
+    assert_eq!(h.wakes(), 1);
+    assert_eq!(
+        h.sessions.conn_count(VM),
+        1,
+        "the open one, and no slot for the others"
+    );
+
+    let mut c = h.imaps_from(3).await.unwrap();
+    expect(&mut c, IMAP_HELLO).await;
+}

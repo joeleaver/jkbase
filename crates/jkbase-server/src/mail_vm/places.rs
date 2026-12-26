@@ -17,7 +17,7 @@ fn marker(data_dir: &Path, project: &str) -> PathBuf {
     vm_paths::data_disks(data_dir, VmRole::Mail).join(format!("{id}.mbx"))
 }
 
-fn disk(data_dir: &Path, project: &str) -> PathBuf {
+pub(super) fn disk(data_dir: &Path, project: &str) -> PathBuf {
     let id = vm_id(project, VmRole::Mail);
     vm_paths::data_disks(data_dir, VmRole::Mail).join(format!("{id}.img"))
 }
@@ -30,6 +30,11 @@ fn owner(data_dir: &Path, project: &str) -> Result<Option<String>> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
+}
+
+/// Whether the files in the places of its project are `plane`'s.
+pub(super) fn are_of(data_dir: &Path, plane: &MailboxPlane) -> Result<bool> {
+    Ok(owner(data_dir, &plane.project_id)?.as_deref() == Some(&plane.mbx_id))
 }
 
 /// `Ok` if what is there is `plane`'s. One that was ever `on` has a disk: without it, its mail
@@ -58,8 +63,12 @@ pub(super) fn claim(data_dir: &Path, plane: &MailboxPlane, first: bool) -> Resul
         return Ok(());
     }
     let image = vm_paths::metadata_image(data_dir, &vm_id(project, VmRole::Mail));
+    let disk = disk(data_dir, project);
     ensure!(
-        owner.is_none() && !disk(data_dir, project).try_exists()? && !image.try_exists()?,
+        owner.is_none()
+            && !disk.try_exists()?
+            && !vm_paths::kept(&disk).try_exists()?
+            && !image.try_exists()?,
         "files of another mail VM ({owner:?}) are in the places of {project}'s"
     );
     let path = marker(data_dir, project);
@@ -82,10 +91,13 @@ pub(super) fn may_delete(data_dir: &Path, project: &str, left: &[MailVmLeft]) ->
                 .any(|l| l.project_id == project && l.mbx_id == id),
             "the mail disk of {project} is of {id}, which the store doesn't call deleted"
         ),
-        None => ensure!(
-            !disk(data_dir, project).try_exists()?,
-            "the mail disk of {project} doesn't say whose it is"
-        ),
+        None => {
+            let disk = disk(data_dir, project);
+            ensure!(
+                !disk.try_exists()? && !vm_paths::kept(&disk).try_exists()?,
+                "the mail disk of {project} doesn't say whose it is"
+            );
+        }
     }
     Ok(())
 }
@@ -181,9 +193,13 @@ mod tests {
         let d = dir.path();
         std::fs::create_dir_all(vm_paths::data_disks(d, VmRole::Mail)).unwrap();
         may_delete(d, "shop", &[left("old")]).expect("nothing there");
-        std::fs::write(disk(d, "shop"), b"mail").unwrap();
-        assert!(claim(d, &plane("new", "starting"), false).is_err());
-        assert!(may_delete(d, "shop", &[left("old")]).is_err());
+        // Or the copy of one, which an upgrade made.
+        for disk in [disk(d, "shop"), vm_paths::kept(&disk(d, "shop"))] {
+            std::fs::write(&disk, b"mail").unwrap();
+            assert!(claim(d, &plane("new", "starting"), false).is_err());
+            assert!(may_delete(d, "shop", &[left("old")]).is_err());
+            std::fs::remove_file(&disk).unwrap();
+        }
     }
 
     #[test]
