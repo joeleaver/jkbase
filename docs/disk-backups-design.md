@@ -65,7 +65,7 @@ the app goes back to loop B and the devices go, by the same steps as [the sweep]
 - A disk whose VM is busy (being started, stopped or deployed) for 30 s, or whose last VM isn't proven dead.
 - **The disk of a jailed VM.** A server that starts after a crash couldn't find such a VM if it was left paused. No app's VM is jailed today.
 - Any disk, while another's snapshot is in place, also one that a crash or a failed way back left.
-- If a foreign loop holds the image for a moment, the job tries again twice, 2 s apart. For anything else it waits for the usual retry.
+- If a foreign loop holds the image for a moment, the job tries again twice, 2 s apart. For anything else it waits for the [usual retry](#when-a-copy-fails).
 
 ### Who else could write: one condition
 
@@ -188,8 +188,15 @@ A sealed file over 1 GiB goes up in parts. The upload is given up when backups a
 [rule for unfinished uploads](cold-storage-tier-design.md#setting-up-a-backup-bucket) ends them 7 days after the upload began. Until then no listing of files shows them.
 
 - **What an owner can cause is bounded by the allowance**: two uploads begun a day per disk, given up or not, so parts of about 14 of them at a time.
-- **The price of that:** a disk whose upload failed twice in a day isn't tried again until the first of the two is a day old, also when the provider was to blame.
+- **The price of that:** a disk whose upload failed twice in a day isn't tried again until the first of the two is a day old, also when the provider was to blame. So the second waits for hours after the first, [see below](#when-a-copy-fails).
 - A smaller file goes in one piece, and cut off it leaves nothing. If it lands as backups are turned off, it is locked for its 30 days with no record, counted all the same, and then the keeper deletes it.
+
+### When a copy fails
+
+- **Before its upload began** (freezing, reading, sealing): again after 5 minutes, then twice as long each time, up to 12 hours. Nothing of the day's allowance is used.
+- **Once its upload began,** whatever then failed: not before 4 hours have gone by (`DiskLimits::send_again`). An outage of an hour or two at the provider so costs one of the day's two uploads, and that night's copy comes hours late. Tried again within minutes, both would be used up.
+- **A restart** forgets all but that last wait: a started upload with no copy is in the control store, and the wait goes on, counted from the upload's start. That holds for an upload the restart itself cut off, too.
+- If the second upload fails as well, the next one is a day after the first: **there can then be about two days between two copies.** At two days it is reported.
 
 ## If something crashes
 
@@ -226,7 +233,7 @@ A frozen view that is dropped gets a table that fails, and its area is deleted a
 | Host crash or power cut | All dm and loop devices are gone. The image is the live disk, as today. The snapshot isn't persistent, so nothing can bring an old one back |
 | The way back keeps failing | The app runs on through the dm device, reported after an hour, and no new copy of it starts. We never restart it for this: its next sleep, deploy or stop ends it |
 | Snapshot area full or failing | The kernel marks the snapshot invalid, the reader gets `EIO`, the copy fails. Tested: the app ran on and its disk was intact |
-| The copy can't be sealed, uploaded or recorded | Snapshot dropped, retried with backoff, reported after two days as for any item |
+| The copy can't be sealed, uploaded or recorded | Snapshot dropped. Tried again after minutes, or after hours [once its upload began](#when-a-copy-fails); reported after two days as for any item |
 
 A planned restart waits for a pause in progress. It doesn't wait for a copy to be read: it ends it.
 
@@ -371,10 +378,10 @@ A project that didn't opt in gets an empty disk and is listed.
 - Each copy is the whole disk at one moment, **as after a power cut**. SQLite and other databases recover from that; an app that writes files without care might not.
 - The app pauses twice each night, usually for some milliseconds, never for over half a second.
 - A disk with more than 27 GB in use can't be backed up.
-- Up to a day's changes can be lost. Deleted files can stay in copies.
+- Normally up to a day's changes can be lost, and up to two days' if copies fail. Deleted files can stay in copies.
 - Never the keeper's raw reason text, which may quote other bytes.
 
-**The last attempt** is kept on the disk's item when the disk lane ends one (`DiskAttempt`: when, and if it failed why), so it outlives a restart and goes with the item when backups are turned off. The reason is one of a few fixed words, never an error's own text, which can name paths and devices: no room, too big, too slow to read, disk in use, couldn't be read, couldn't be sent, or the server couldn't make the copy. A client that doesn't know a word shows the last of these. A copy that was called off, or found nothing to do, is no attempt; one that works clears the reason. Keeping it is a single write after the copy is over: if it fails, that is logged and nothing else changes. Older servers send no attempt, older clients ignore it, and an older server's rewrite of the item drops it.
+**The last attempt** is kept on the disk's item when the disk lane ends one (`DiskAttempt`: when, and if it failed why), so it outlives a restart and goes with the item when backups are turned off. The reason is one of a few fixed words, never an error's own text, which can name paths and devices: no room, too big, too slow to read, disk in use (being started, stopped or deployed, too), couldn't be read, couldn't be sent, or the server couldn't make the copy. **"Couldn't be read" is said only if the disk was at fault**: a freeze that failed, or a snapshot that ended under its reader, is the server's. A client that doesn't know a word shows the last of these. A copy that was called off, or found nothing to do, is no attempt; one that works clears the reason. Keeping it is a single write after the copy is over: if it fails, that is logged and nothing else changes. Older servers send no attempt, older clients ignore it, and an older server's rewrite of the item drops it.
 
 ## What the first version needs now
 
