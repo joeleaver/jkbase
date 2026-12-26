@@ -42,6 +42,7 @@ pub async fn doh_lookup(name: String, rtype: &'static str) -> anyhow::Result<Vec
     let want = match rtype {
         "TXT" => 16,
         "CNAME" => 5,
+        "SRV" => 33,
         "CAA" => 257,
         _ => anyhow::bail!("unsupported DNS record type {rtype}"),
     };

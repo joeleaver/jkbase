@@ -4,6 +4,7 @@
 //! Every handler is owner-scoped, and another project's mail domain answers exactly like a missing
 //! one (404), so domains and ids can't be probed across tenants.
 
+use super::mail_client_setup::{check_srv, srv_records};
 use super::*;
 use crate::mail::dkim::{Selector, generate_dkim_key};
 use crate::store::{
@@ -168,9 +169,11 @@ fn status_str(md: &MailDomain, bound: bool) -> &'static str {
 pub(super) fn mail_domain_response(state: &AppState, md: MailDomain) -> anyhow::Result<MailDomainResponse> {
     let bound = state.store.mail_domain_binding_valid(&md)?;
     let dkim = state.store.get_dkim_state(&md.dom_id)?.map(|s| dkim_summary(&s));
+    let mut records = tenant_records(state, &md);
+    records.extend(srv_records(state, &md)?);
     Ok(MailDomainResponse {
         status: status_str(&md, bound),
-        records: tenant_records(state, &md),
+        records,
         created_unix: md.created_unix,
         verified_unix: md.verified_unix,
         domain: md.domain,
@@ -314,6 +317,10 @@ pub(super) async fn verify_mail_domain(
         }
         Err(e) => return mail_internal(e),
     }
+    let programs = match srv_records(&state, &md) {
+        Ok(records) => records,
+        Err(e) => return mail_internal(e),
+    };
     let mut checks = Vec::new();
     let mut all_ok = true;
     for r in tenant_records(&state, &md).into_iter().filter(|r| r.required) {
@@ -357,6 +364,8 @@ pub(super) async fn verify_mail_domain(
             Err(e) => return mail_internal(e),
         }
     }
+    // Mail works without these: they say nothing about the domain's status.
+    checks.extend(check_srv(&state, programs).await);
     Json(MailVerifyResponse {
         domain,
         status,

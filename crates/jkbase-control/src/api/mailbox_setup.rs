@@ -25,6 +25,8 @@ const PER_IP: u32 = 20;
 /// Links taken in a window for one project's mail server. Only right ones count, so that nobody
 /// else can use it up.
 const PER_PLANE: u32 = 10;
+/// Questions for a mail program's settings in a window from one address: an office may be behind it.
+const ASKS_PER_IP: u32 = 60;
 /// More are not kept track of: then all start anew.
 const TRACKED: usize = 20_000;
 
@@ -56,6 +58,14 @@ impl<K: Hash + Eq> Often<K> {
 pub struct Limits {
     by_ip: Often<Option<IpAddr>>,
     by_plane: Often<String>,
+    asks: Often<Option<IpAddr>>,
+}
+
+impl Limits {
+    /// Whether one more question for a mail program's settings may come from the caller.
+    pub(super) fn asks(&self, headers: &HeaderMap, now: Instant) -> bool {
+        self.asks.allows(caller(headers), ASKS_PER_IP, now)
+    }
 }
 
 /// The caller's address as our own proxy names it, which takes off what a client says: the API
@@ -90,8 +100,12 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .layer(DefaultBodyLimit::max(1024))
 }
 
+const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+                           connect-src 'self'; base-uri 'none'; form-action 'self'; \
+                           frame-ancestors 'none'";
+
 /// Nothing from elsewhere, in no frame, kept nowhere, and the address is told to nobody.
-fn guarded(kind: &'static str, body: &'static str) -> Response {
+pub(super) fn guarded(kind: &'static str, body: &'static str) -> Response {
     const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
                           connect-src 'self'; base-uri 'none'; form-action 'none'; \
                           frame-ancestors 'none'";
@@ -110,10 +124,15 @@ async fn page(State(state): State<Arc<AppState>>) -> Response {
     if !state.mailboxes {
         return StatusCode::NOT_FOUND.into_response();
     }
-    guarded(
+    let mut page = guarded(
         "text/html; charset=utf-8",
         include_str!("setup_page/setup.html"),
-    )
+    );
+    // Its one form asks for the Apple profile.
+    let policy = HeaderValue::from_static(PAGE_POLICY);
+    let headers = page.headers_mut();
+    headers.insert(header::CONTENT_SECURITY_POLICY, policy);
+    page
 }
 
 async fn script() -> Response {
@@ -130,7 +149,7 @@ async fn style() -> Response {
     )
 }
 
-fn too_often() -> Response {
+pub(super) fn too_often() -> Response {
     let wait = [(header::RETRY_AFTER, "60")];
     let why = answer(
         StatusCode::TOO_MANY_REQUESTS,

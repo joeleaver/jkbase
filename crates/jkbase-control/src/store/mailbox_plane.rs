@@ -8,6 +8,7 @@
 //! is random and never used twice.
 
 use super::mail_domains::decode;
+use super::mail_inbound_gate::GateTables;
 use super::mailbox_vm::VmFacts;
 use super::txn::ReadTxn;
 use super::*;
@@ -27,6 +28,16 @@ pub enum PlaneState {
     /// Written by a newer binary: takes no mail (`451`), and nothing is deleted for it.
     #[serde(other)]
     Unknown,
+}
+
+impl PlaneState {
+    /// Whether mail programs are told its servers' names: also while it is down for a while.
+    pub fn keeps_names(self) -> bool {
+        match self {
+            Self::On | Self::Starting | Self::Upgrading | Self::Failed => true,
+            Self::Off | Self::Revoked | Self::Unknown => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +189,23 @@ impl Store {
     /// be an id reads nothing.
     pub fn mailbox_plane_named(&self, mbx_id: &str) -> Result<Option<MailboxPlane>> {
         Self::plane_named_in(&self.db.begin_read()?, mbx_id)
+    }
+
+    /// The `mbx_id` whose servers mail programs of `address`'s domain are told, for whoever asks. The
+    /// address itself isn't looked up. Only for a verified domain: its owner then has records in
+    /// public DNS that lead here, so the answer gives no customer away.
+    pub fn mail_setup_plane(&self, address: &str) -> Result<Option<String>> {
+        let txn = self.db.begin_read()?;
+        // Its owner, approved and still bound: as at `RCPT`.
+        let gate = GateTables::open(|d| txn.read_table(d))?;
+        let Some((_, md)) = gate.bound(address)? else {
+            return Ok(None);
+        };
+        if md.status != MailDomainStatus::Verified {
+            return Ok(None);
+        }
+        let plane = Self::plane_bound_in(&txn, &md.project_id)?;
+        Ok(plane.filter(|p| p.state.keeps_names()).map(|p| p.mbx_id))
     }
 
     pub(super) fn plane_named_in(txn: &impl ReadTxn, mbx_id: &str) -> Result<Option<MailboxPlane>> {
