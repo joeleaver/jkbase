@@ -70,7 +70,6 @@ async fn reap_vm(vm: &VmGuard, platform: &Arc<Mutex<PlatformState>>) -> Result<V
     let (handle, data_dir) = {
         let mut plat = platform.lock().await;
         let handle = take_handle(&mut plat, vm);
-        lease_from_copy(&mut plat, id);
         (handle, plat.data_dir.clone())
     };
     if let Some(mut handle) = handle {
@@ -97,7 +96,8 @@ pub(crate) async fn free_vm(
 ) -> Vec<String> {
     let id = vm.id();
     let (dd, data_dir) = {
-        let plat = platform.lock().await;
+        let mut plat = platform.lock().await;
+        lease_from_copy(&mut plat, id);
         (plat.data_disk.clone(), plat.data_dir.clone())
     };
     // The lease goes last, so that nobody can attach a disk that is being destroyed.
