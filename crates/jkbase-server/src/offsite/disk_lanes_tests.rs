@@ -141,8 +141,8 @@ async fn a_wait_for_the_other_lane_is_not_charged() {
     ] {
         r.project(id, tenant);
     }
-    // Far more than a copy takes, however busy the machine: only the wait can use it up.
-    let turn = Duration::from_secs(5);
+    // Two are free: far more than a copy takes on a busy machine, so only the wait can go past them.
+    let turn = Duration::from_secs(3);
     let state = state(DiskLimits { turn, ..limits() });
     let mut lane = DiskLane::new(Size::Small);
     // Taken once `a1`'s turn has begun, as the other lane may.
@@ -158,7 +158,7 @@ async fn a_wait_for_the_other_lane_is_not_charged() {
         arrived.notified().await;
         let _its_snapshot = state.shared.snapshot.lock().await;
         release.notify_one();
-        sleep(turn + turn / 5).await;
+        sleep(turn * 2 + turn / 5).await;
     };
     let (report, ()) = tokio::join!(round(&r, &state, &mut lane), other);
     let order: Vec<&str> = done(&report).iter().map(|(p, _)| *p).collect();
