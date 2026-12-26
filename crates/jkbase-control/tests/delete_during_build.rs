@@ -52,7 +52,6 @@ async fn delete_is_refused_while_a_build_holds_the_lock_and_touches_nothing() {
             vm_ip: None,
             domains: vec![],
             generation: None,
-            offsite_backup: false,
         })
         .unwrap();
     let generation = store.project_generation("app").unwrap().unwrap();

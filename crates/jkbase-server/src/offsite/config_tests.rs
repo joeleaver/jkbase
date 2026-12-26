@@ -194,7 +194,6 @@ async fn disk_backups_are_offered_only_if_the_config_says_so() {
         vm_ip: None,
         domains: Vec::new(),
         generation: None,
-        offsite_backup: false,
     };
     store.create_project(&project).unwrap();
     let generation = store.project_generation("p").unwrap().unwrap();

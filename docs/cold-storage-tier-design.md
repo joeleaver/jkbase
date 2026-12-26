@@ -857,7 +857,7 @@ OVH Virginia, 2026-12-17, made-up files, Infrequent Access unless noted:
    and its ledger. Until that lands, customers' files have no backup, as today. The keeper deletes nothing until its rules have been tested against false notes and bad copies.
 3. **Customer slow tier**: `RemoteSegments`, tiers in the index, mover, metering, quota, console and CLI,
    terms. Private first, then public.
-4. **Tenant data-disk backups** ([design](disk-backups-design.md)), opt-in and billed, on the same path as step 2, with the per-project opt-in flag. The projects
+4. **Tenant data-disk backups** ([design](disk-backups-design.md)), opt-in and billed, on the same path as step 2, turned on project by project. The projects
    the owner has chosen are opted in when this lands.
 5. **Sync app**: its own design.
 

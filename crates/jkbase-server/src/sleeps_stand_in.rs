@@ -316,7 +316,6 @@ impl Vm {
                 vm_ip: None,
                 domains: vec![],
                 generation: None,
-                offsite_backup: false,
             })
             .unwrap();
         let agent = TcpListener::bind("127.0.0.1:0").await.unwrap();

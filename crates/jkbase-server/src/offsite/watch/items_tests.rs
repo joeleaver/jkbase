@@ -9,12 +9,18 @@ use jkbase_backup::report::CopyName;
 use jkbase_common::backup_status::BackupStatus;
 
 impl Bench {
-    /// `id`, opted in to disk backups, and its data disk.
-    fn with_disk(&self, id: &str) {
-        self.r.control.set_project_offsite_backup(id, true).unwrap();
-        let disks = self.r.data_dir().join("data-disks");
-        std::fs::create_dir_all(&disks).unwrap();
-        std::fs::write(disks.join(format!("{id}.img")), "").unwrap();
+    /// `id`'s disk backups on, on a server that copies disks.
+    fn with_disk(&mut self, id: &str) {
+        self.watch.disks = true;
+        self.disk_backups(id, true);
+    }
+
+    fn disk_backups(&self, id: &str, on: bool) {
+        let generation = self.r.control.project_generation(id).unwrap().unwrap();
+        let price = jkbase_common::disk_backup::PRICING.micro_usd_per_gb_month;
+        (self.r.control)
+            .set_disk_backup(id, &generation, on.then_some(price))
+            .unwrap();
     }
 
     /// The next look, `days` after the first, all copied until then but what the test is about.
@@ -86,9 +92,7 @@ async fn a_disk_opted_in_and_never_copied_is_said() {
     b.with_disk(PROJECT);
     b.r.add_project("out", TENANT);
     b.with_disk("out");
-    b.r.control
-        .set_project_offsite_backup("out", false)
-        .unwrap();
+    b.disk_backups("out", false);
     assert!(!never_copied_disk(&b.on_day(0).await, PROJECT));
     let s = b.on_day(3).await;
     assert!(never_copied_disk(&s, PROJECT), "{:?}", s.problems);
@@ -163,18 +167,21 @@ async fn a_disk_has_its_time_from_when_copies_were_switched_on() {
     assert!(says(10, NoGoodCopy));
 }
 
-/// Make looking at the disks of whoever opted in fail, or work again.
-fn disks_fail(b: &Bench, fail: bool) {
-    let (disks, away) = (
-        b.r.data_dir().join("data-disks"),
-        b.r.data_dir().join("away"),
-    );
+/// A project with its disk's backups on whose look can be made to fail: it has no object store, and
+/// whether it has can't be told while its root is a link to itself.
+const UNSURE: &str = "unsure";
+
+fn unsure(b: &mut Bench) {
+    b.r.add_project(UNSURE, TENANT);
+    b.with_disk(UNSURE);
+}
+
+fn look_fails(b: &Bench, fail: bool) {
+    let root = b.r.data_dir().join("objectstore").join(UNSURE);
     if fail {
-        std::fs::rename(&disks, away).unwrap();
-        std::os::unix::fs::symlink(&disks, &disks).unwrap();
+        std::os::unix::fs::symlink(&root, &root).unwrap();
     } else {
-        std::fs::remove_file(&disks).unwrap();
-        std::fs::rename(away, disks).unwrap();
+        std::fs::remove_file(&root).unwrap();
     }
 }
 
@@ -182,52 +189,66 @@ fn disks_fail(b: &Bench, fail: bool) {
 #[tokio::test]
 async fn a_project_that_cannot_be_read_is_said_at_once() {
     let mut b = bench().await;
-    b.with_disk(PROJECT);
+    unsure(&mut b);
     b.r.add_project("other", TENANT);
     b.r.control.set_deployed_tier("other", "colocated").unwrap();
     b.on_day(0).await;
-    disks_fail(&b, true);
+    look_fails(&b, true);
     let s = b.on_day(3).await;
-    assert!(has(&s, ProblemKind::Unreadable, Some(PROJECT)));
+    assert!(has(&s, ProblemKind::Unreadable, Some(UNSURE)));
     assert!(!has(&s, ProblemKind::Unreadable, Some("other")));
     assert!(has(&s, ProblemKind::NeverCopied, Some("other")));
     assert!(says(&s, "can't tell how its backups stand"));
-    disks_fail(&b, false);
+    look_fails(&b, false);
     let s = b.on_day(3).await;
-    assert!(!has(&s, ProblemKind::Unreadable, Some(PROJECT)));
+    assert!(!has(&s, ProblemKind::Unreadable, Some(UNSURE)));
 }
 
-/// Since when a thing has no copy outlasts a look before boot has handed over the object stores.
+/// A disk's item says it is to be copied: that needs no object stores up.
 #[tokio::test]
-async fn two_days_go_on_while_the_object_stores_are_not_up() {
+async fn a_disk_is_watched_before_the_object_stores_are_up() {
     let mut b = bench().await;
     b.with_disk(PROJECT);
-    b.on_day(0).await;
     let up = std::mem::take(&mut b.watch.files);
     assert!(!never_copied_disk(&b.on_day(1).await, PROJECT));
+    assert!(never_copied_disk(&b.on_day(3).await, PROJECT));
     b.watch.files = up;
-    assert!(never_copied_disk(&b.on_day(2).await, PROJECT));
 }
 
-/// And one at which the project couldn't be read. But what was seen to be gone starts anew.
+/// Since when a thing without an item has no copy outlasts a look at which its project couldn't be
+/// read.
 #[tokio::test]
 async fn two_days_go_on_while_a_project_is_unread() {
     let mut b = bench().await;
-    b.with_disk(PROJECT);
+    b.r.add_project(UNSURE, TENANT);
+    b.r.control.set_deployed_tier(UNSURE, "colocated").unwrap();
+    let never = |s: &BackupStatus| has(s, ProblemKind::NeverCopied, Some(UNSURE));
     b.on_day(0).await;
-    disks_fail(&b, true);
+    look_fails(&b, true);
     b.on_day(1).await;
-    disks_fail(&b, false);
-    assert!(never_copied_disk(&b.on_day(2).await, PROJECT));
+    look_fails(&b, false);
+    assert!(never(&b.on_day(2).await));
+}
 
-    b.r.control
-        .set_project_offsite_backup(PROJECT, false)
+/// What wasn't seen is forgotten only by a look that saw everything: with the object stores up and
+/// every project read.
+#[tokio::test]
+async fn an_unseen_wait_is_forgotten_only_by_a_whole_look() {
+    let b = bench().await;
+    let control = &b.r.control;
+    let expect = Expect {
+        aside: &b.watch.set_aside,
+        disks_for: None,
+    };
+    let mut state = KeeperState::default();
+    state.uncopied.insert("unseen".into(), 5);
+    look(control, None, &mut state, expect, b.now)
+        .await
         .unwrap();
-    b.on_day(3).await;
-    b.r.control
-        .set_project_offsite_backup(PROJECT, true)
-        .unwrap();
-    assert!(!never_copied_disk(&b.on_day(4).await, PROJECT));
+    assert_eq!(state.uncopied.get("unseen"), Some(&5));
+    let svc = Some(&*b.r.svc);
+    look(control, svc, &mut state, expect, b.now).await.unwrap();
+    assert_eq!(state.uncopied.get("unseen"), None);
 }
 
 /// The two days don't start again when the item is made.

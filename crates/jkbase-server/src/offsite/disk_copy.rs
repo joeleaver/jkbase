@@ -119,6 +119,27 @@ pub(crate) trait Hold: Send {
     fn end(self: Box<Self>) -> BoxFuture<'static, Result<()>>;
 }
 
+/// Which part of a copy an error is of: the context it carries, for what its owner is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stage {
+    /// A device was held, every time it was tried.
+    Held,
+    Freeze,
+    Read,
+    /// The file or its record, on the way to the provider.
+    Send,
+}
+
+impl std::fmt::Display for Stage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Held | Self::Freeze => "freezing the disk",
+            Self::Read => "reading the disk",
+            Self::Send => "getting the copy off this server",
+        })
+    }
+}
+
 /// Why a disk couldn't be frozen.
 #[derive(Debug)]
 pub(crate) enum NotFrozen {
@@ -297,7 +318,7 @@ impl Worker {
         let (sealed, stamp) = self
             .read_frozen(devices, limits, &of, &key, frozen)
             .await
-            .context("reading the disk")?;
+            .context(Stage::Read)?;
         drop(one_snapshot);
         let name = sealed.id().to_hex();
         if !(self.store).begin_backup_upload(&item, &name, DISK_COPIES_PER_DAY)? {
@@ -307,7 +328,8 @@ impl Worker {
                 false => Skip::Off,
             });
         }
-        let Some(file) = self.upload_disk(limits, &item, &sealed).await? else {
+        let sent = self.upload_disk(limits, &item, &sealed).await;
+        let Some(file) = sent.context(Stage::Send)? else {
             return skip(Skip::Off);
         };
         drop(sealed);
@@ -366,7 +388,7 @@ impl Worker {
             list: None,
         };
         let file = file_ref(key, &sent, FileRole::Main)?;
-        if !self.holds(&file).await? {
+        if !self.holds(&file).await.context(Stage::Send)? {
             warn!(project = %of.pid, item = %of.item,
                 "off-host disk copy: the provider doesn't hold the last copy's file; copied whole");
             return Ok(None);
@@ -402,9 +424,8 @@ impl Worker {
                     info!(project = %pid, error = %format!("{e:#}"),
                         "off-host disk copy: a device was held; trying again");
                 }
-                Err(NotFrozen::Briefly(e) | NotFrozen::Failed(e)) => {
-                    return Err(e.context("freezing the disk"));
-                }
+                Err(NotFrozen::Briefly(e)) => return Err(e.context(Stage::Held)),
+                Err(NotFrozen::Failed(e)) => return Err(e.context(Stage::Freeze)),
             }
             tries += 1;
             sleep(limits.freeze_again).await;
@@ -474,7 +495,7 @@ impl Worker {
                 }
                 () = sleep_until(hangs) => match wanted.is_reading() {
                     true => bail!("a read of the frozen device hangs"),
-                    false => bail!("the sealed file isn't written in time: the work dir's disk is too slow"),
+                    false => return Err(Ended::Unwritten.into()),
                 },
                 () = sleep(limits.ask_every) => {
                     // Can't tell: asked again before anything is sent.
@@ -538,13 +559,16 @@ impl Worker {
         let main = catalogue_file(&file);
         let record = CopyRecord::new(of.item, ItemKind::Disk, taken_unix, vec![file])
             .owned_by(self.store.backup_item_owner(&of.item)?);
-        let (name, put) = self.setup.sender.send_record(&record).await?;
+        let sent = self.setup.sender.send_record(&record).await;
+        let (name, put) = sent.context(Stage::Send)?;
         let sent = SentObject {
             name,
             version_id: put.version_id,
         };
+        // Not `Stage::Send`: the copy is off this server, and it is our own store that failed.
         self.store
-            .record_disk_copy(&of.item, sent, taken_unix, main, of.disk.allocated)?;
+            .record_disk_copy(&of.item, sent, taken_unix, main, of.disk.allocated)
+            .context("keeping the copy in the catalogue")?;
         Ok(true)
     }
 }

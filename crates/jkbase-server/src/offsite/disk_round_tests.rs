@@ -1,10 +1,11 @@
 //! Whose turn it is, how long a failure waits, and the lane from boot to a copy.
 
 use super::*;
-use crate::offsite::disk_copy::NotFrozen;
+use crate::offsite::disk_copy::{DISK_COPIES_PER_DAY, NotFrozen};
 use crate::offsite::disk_stand_in::{Rig, limits, rig};
 use anyhow::anyhow;
 use jkbase_control::store::{CopyFile, SentObject};
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::time::sleep;
 
@@ -453,4 +454,125 @@ async fn the_lane_begins_with_the_devices_and_only_if_offered() {
         assert_eq!(r.copies(&item).len(), usize::from(offered));
         assert_eq!(looked.load(Ordering::SeqCst), usize::from(offered));
     }
+}
+
+/// How the last try at `item`'s copy ended, `None` before the first.
+fn last_try(r: &Rig, item: &ItemId) -> Option<Option<DiskCopyFailure>> {
+    let row = r.store.get_backup_item(item).unwrap().unwrap();
+    row.last_attempt.map(|a| a.failed)
+}
+
+/// What went wrong is told in the fixed words, and a later copy clears it.
+#[tokio::test]
+async fn the_owner_is_told_how_the_last_try_ended() {
+    use DiskCopyFailure::{InUse, Other, Unreadable, Unsent};
+    let r = rig().await;
+    let (_, item) = r.project("a1", "a");
+    let mut state = state();
+    let held = |_| NotFrozen::Briefly(anyhow!("/dev/loop7 is held by another's"));
+    r.devices.said().refuse.extend((0..3).map(held));
+    round(&r, &mut state).await;
+    assert_eq!(last_try(&r, &item), Some(Some(InUse)));
+    let failed = NotFrozen::Failed(anyhow!("no"));
+    r.devices.said().refuse.push_back(failed);
+    waited(&mut state);
+    round(&r, &mut state).await;
+    assert_eq!(last_try(&r, &item), Some(Some(Unreadable)));
+    // Nothing to copy is no try, and leaves what was said.
+    r.devices.said().refuse.push_back(NotFrozen::NoDisk);
+    waited(&mut state);
+    round(&r, &mut state).await;
+    assert_eq!(last_try(&r, &item), Some(Some(Unreadable)));
+    let s3 = r.s3.state.clone();
+    let refuse = move |_: &str| s3.lock().unwrap().refuse_puts = true;
+    *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(refuse));
+    waited(&mut state);
+    round(&r, &mut state).await;
+    assert_eq!(last_try(&r, &item), Some(Some(Unsent)));
+    r.s3.state().refuse_puts = false;
+    // The disk is read, and the sealed file may not be written.
+    let work = r.worker.setup.work_dir.clone();
+    let mode = |m| std::fs::set_permissions(&work, std::fs::Permissions::from_mode(m)).unwrap();
+    let dir = work.clone();
+    let shut = move |_: &str| {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap()
+    };
+    *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(shut));
+    waited(&mut state);
+    round(&r, &mut state).await;
+    assert_eq!(last_try(&r, &item), Some(Some(Other)));
+    mode(0o700);
+    *r.devices.on_freeze.lock().unwrap() = None;
+    waited(&mut state);
+    assert_eq!(copied(&round(&r, &mut state).await), ["a1"]);
+    assert_eq!(last_try(&r, &item), Some(None));
+}
+
+/// Put off because the day has no upload left, a copy is no try: what was said before stays.
+#[tokio::test]
+async fn a_copy_our_catalogue_refuses_is_told_and_one_put_off_is_not() {
+    let r = rig().await;
+    let (_, item) = r.project("a1", "a");
+    let mut state = state();
+    // The copy arrives, and our own catalogue refuses it.
+    let store = r.store.clone();
+    let noted = move |_: &str| store.set_backup_item_noted(&item, true).unwrap();
+    *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(noted));
+    for _ in 0..DISK_COPIES_PER_DAY {
+        round(&r, &mut state).await;
+        assert_eq!(last_try(&r, &item), Some(Some(DiskCopyFailure::Other)));
+        waited(&mut state);
+    }
+    r.store.set_backup_item_noted(&item, false).unwrap();
+    *r.devices.on_freeze.lock().unwrap() = None;
+    let put_off = ("a1".to_string(), Outcome::Skipped(Skip::Allowance));
+    assert_eq!(round(&r, &mut state).await.done, [put_off]);
+    assert_eq!(last_try(&r, &item), Some(Some(DiskCopyFailure::Other)));
+}
+
+/// Turned off while it is frozen, the copy is called off: that is no failure.
+#[tokio::test]
+async fn a_copy_called_off_is_no_try() {
+    let r = rig().await;
+    let (p, item) = r.project("a1", "a");
+    let store = r.store.clone();
+    let hook = move |_: &str| Rig::turn_off(&store, &p);
+    *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(hook));
+    let report = round(&r, &mut state()).await;
+    assert_eq!(
+        report.done,
+        [("a1".to_string(), Outcome::Skipped(Skip::Off))]
+    );
+    assert_eq!(last_try(&r, &item), None);
+}
+
+#[test]
+fn an_error_is_told_by_what_ended_it_or_where() {
+    use DiskCopyFailure::*;
+    let at = |stage: Stage| why(&anyhow!("/var/x: secret").context(stage));
+    assert_eq!(at(Stage::Read), Unreadable);
+    assert_eq!(at(Stage::Send), Unsent);
+    assert_eq!(why(&anyhow!("the store")), Other);
+    for (ended, want) in [
+        (Ended::TooBig, TooBig),
+        (Ended::TooLong, TooSlow),
+        (Ended::NoRoom, NoRoom),
+    ] {
+        let e = anyhow::Error::new(ended).context("details");
+        assert_eq!(why(&e.context(Stage::Read)), want);
+    }
+    assert_eq!(why(&Ended::Unwritten.into()), Other);
+    // Sealing reads the disk and writes our file: whose failure it was is told apart.
+    use jkbase_backup::Error as Sealing;
+    use std::io::{Error as Io, ErrorKind};
+    let of = |e: Sealing| why(&anyhow::Error::new(e).context(Stage::Read));
+    let full = || Io::from(ErrorKind::StorageFull);
+    let quota = Io::from(ErrorKind::QuotaExceeded);
+    assert_eq!(of(Sealing::Io(full())), NoRoom);
+    assert_eq!(of(Sealing::Seal(SealError::Io(quota))), NoRoom);
+    assert_eq!(
+        of(Sealing::Io(Io::from(ErrorKind::PermissionDenied))),
+        Other
+    );
+    assert_eq!(of(Sealing::Source(full())), Unreadable);
 }

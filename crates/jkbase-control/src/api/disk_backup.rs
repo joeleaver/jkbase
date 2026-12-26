@@ -110,6 +110,7 @@ fn answer(
             .map(full_month),
         cost: None,
         pricing,
+        last_attempt: before.last_attempt.filter(|_| on),
         ..before
     }
 }
@@ -161,6 +162,7 @@ pub(super) async fn view(
         cost,
         pricing,
         kept_after_off_days: KEPT_AFTER_OFF_DAYS,
+        last_attempt: on.and_then(|on| on.last_attempt),
     }))
 }
 
@@ -181,6 +183,7 @@ mod tests {
             cost: since_unix.map(|_| common::DiskCost::default()),
             pricing: PRICING,
             kept_after_off_days: KEPT_AFTER_OFF_DAYS,
+            last_attempt: None,
         };
         let failed = || Err(anyhow::anyhow!("unreadable"));
         let read = answer(Ok(Some(state(Some(5)))), state(None), true, 9);
@@ -197,6 +200,17 @@ mod tests {
             };
             assert_eq!(a, want);
         }
+        // The last try stays what it was while on, and goes with them.
+        let tried = DiskBackup {
+            last_attempt: Some(common::DiskAttempt {
+                at_unix: 7,
+                failed: None,
+            }),
+            ..state(Some(5))
+        };
+        let on = answer(failed(), tried.clone(), true, 9);
+        assert_eq!(on.last_attempt, tried.last_attempt);
+        assert_eq!(answer(failed(), tried, false, 9).last_attempt, None);
         // Off, it is today's price again.
         let old = DiskBackup {
             pricing: DiskPricing::at(1),

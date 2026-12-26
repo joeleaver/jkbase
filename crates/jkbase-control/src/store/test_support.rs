@@ -4,6 +4,7 @@
 use jkbase_backup::ItemId;
 use jkbase_common::mail_edge::Stream;
 
+use super::backup_catalogue::read_item;
 use super::*;
 use crate::mail::dkim::{DkimKey, Selector};
 
@@ -30,7 +31,6 @@ pub fn mail_sender(store: &Store, p: &str, t: &str, host: &str, approve: bool, n
                 vm_ip: None,
                 domains: vec![],
                 generation: None,
-                offsite_backup: false,
             })
             .unwrap();
     }
@@ -180,4 +180,20 @@ pub fn drop_mail_secret(store: &Store, project_id: &str) {
         t.insert(project_id, bytes.as_slice()).unwrap();
     }
     txn.commit().unwrap();
+}
+
+impl Store {
+    /// Mark `item` as only noted, or not: a copy of one that is can't be recorded, which is how a
+    /// test fails that write alone.
+    pub fn set_backup_item_noted(&self, item: &ItemId, noted: bool) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut items = txn.open_table(BACKUP_ITEMS)?;
+            let mut row = read_item(&items, item)?.context("no such item")?;
+            row.noted = noted;
+            items.insert(item.to_hex().as_str(), serde_json::to_vec(&row)?.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
 }

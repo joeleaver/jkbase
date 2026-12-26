@@ -2,9 +2,9 @@
 //! knows of a thing only once a copy of it arrived, so one never copied is unknown to it.
 //!
 //! **What should be:** the control store, every managed database, every object store, the data
-//! disk of every project opted in, and whatever else has an item. Since when a thing goes without
-//! any copy is remembered apart ([`KeeperState::uncopied`]): a database's item is made only when
-//! its first copy starts.
+//! disk whose backups are on (that IS its item), and whatever else has an item. Since when a thing
+//! goes without any copy is remembered apart ([`KeeperState::uncopied`]): a database's item is
+//! made only when its first copy starts.
 //!
 //! **A time still to come hides nothing** ([`is_to_come`]): such a thing is late at once.
 //!
@@ -106,9 +106,7 @@ pub(super) async fn look(
             let mut found = Vec::new();
             for t in &things {
                 let all = problems(store, t, state, &mut uncopied, now)?;
-                // One opted in the old way has no item, and is no matter of the disk lanes'.
-                let said = |p: &Problem| t.item.is_none() || expect.says(t.kind, p.what);
-                found.extend(all.into_iter().filter(said));
+                found.extend(all.into_iter().filter(|p| expect.says(t.kind, p.what)));
             }
             anyhow::Ok((things.len() as u64, found))
         };
@@ -181,17 +179,11 @@ async fn things<'a>(
             out.push(thing(ItemKind::Database, &what, None));
         }
     }
-    if let Some(svc) = svc {
-        if !has(ItemKind::Files) && svc.root_in_use(&project.id).await? {
-            out.push(thing(ItemKind::Files, FILES_ITEM, None));
-        }
-        let disks = svc.objectstore_dir().with_file_name("data-disks");
-        if project.offsite_backup
-            && !has(ItemKind::Disk)
-            && disks.join(format!("{}.img", project.id)).try_exists()?
-        {
-            out.push(thing(ItemKind::Disk, "disk", None));
-        }
+    if let Some(svc) = svc
+        && !has(ItemKind::Files)
+        && svc.root_in_use(&project.id).await?
+    {
+        out.push(thing(ItemKind::Files, FILES_ITEM, None));
     }
     for (id, row) in live {
         let what = row.what.clone();

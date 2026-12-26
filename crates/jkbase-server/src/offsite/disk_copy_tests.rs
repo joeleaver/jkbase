@@ -411,7 +411,7 @@ fn a_seal_that_is_late_is_not_called_a_hanging_device() {
         let ended = tokio::time::timeout(Duration::from_secs(20), copy(&r, &p, &limits)).await;
         drop(go);
         let e = ended.expect("it waits for the seal").unwrap_err();
-        assert!(format!("{e:#}").contains("isn't written in time"), "{e:#}");
+        assert_eq!(e.downcast_ref(), Some(&Ended::Unwritten), "{e:#}");
     });
 }
 

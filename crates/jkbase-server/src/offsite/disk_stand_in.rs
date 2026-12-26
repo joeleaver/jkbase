@@ -330,7 +330,6 @@ impl Rig {
             vm_ip: None,
             domains: Vec::new(),
             generation: None,
-            offsite_backup: false,
         };
         self.store.create_project(&p).unwrap();
         p = self.store.get_project(id).unwrap().unwrap();

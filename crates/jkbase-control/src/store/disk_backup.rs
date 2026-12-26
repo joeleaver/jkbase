@@ -14,7 +14,7 @@ use super::*;
 use anyhow::ensure;
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::backup::LATE_AFTER_SECS;
-use jkbase_common::disk_backup::{BilledSpan, FIRST_MICRO_USD_PER_GB_MONTH, PRICING};
+use jkbase_common::disk_backup::{BilledSpan, DiskAttempt, FIRST_MICRO_USD_PER_GB_MONTH, PRICING};
 
 /// How long the nightly bucket locks a copy.
 const LOCK_DAYS: u64 = 30;
@@ -35,6 +35,7 @@ pub struct DiskBackupOn {
     pub since_unix: u64,
     /// What the owner agreed to.
     pub micro_usd_per_gb_month: u64,
+    pub last_attempt: Option<DiskAttempt>,
 }
 
 fn live_in(
@@ -112,6 +113,7 @@ impl Store {
         Ok(disk.map(|(_, i)| DiskBackupOn {
             since_unix: i.created_unix,
             micro_usd_per_gb_month: i.disk_price(),
+            last_attempt: i.last_attempt,
         }))
     }
 
@@ -128,6 +130,23 @@ impl Store {
             txn.commit()?;
         }
         Ok(Some(id))
+    }
+
+    /// Keep how the last try at `item`'s copy ended. Nothing to keep once it is retired.
+    pub fn note_disk_attempt(&self, item: &ItemId, attempt: DiskAttempt) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut items = txn.open_table(BACKUP_ITEMS)?;
+            let row = backup_catalogue::read_item(&items, item)?;
+            let live = |r: &BackupItem| r.kind == ItemKind::Disk && r.retired_unix.is_none();
+            let Some(mut row) = row.filter(live) else {
+                return Ok(());
+            };
+            row.last_attempt = Some(attempt);
+            items.insert(item.to_hex().as_str(), serde_json::to_vec(&row)?.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     /// As [`Self::record_backup_copy`], for a disk's copy: its image is the file `main`, and the
