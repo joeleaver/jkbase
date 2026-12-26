@@ -37,7 +37,7 @@
 
 use super::config::{HOURLY_LOCK_DAYS, NIGHTLY_LOCK_DAYS, Setup, check_lock};
 use super::copy_job::catalogue_file;
-use super::disk_round::{DiskSource, DiskState};
+use super::disk_round::DiskSource;
 use super::files_copy::{CopyCtx, CopyState, FIRST_WAITS_SECS, copy_round};
 use super::files_round::files_round;
 use super::files_send::{FilesCtx, FilesState, SendLimits};
@@ -105,8 +105,7 @@ pub(crate) struct Worker {
     queue: Arc<Queue>,
     /// The devices of disk copies, once there are any.
     pub(super) disk_source: Arc<DiskSource>,
-    pub(super) disk_state: Mutex<DiskState>,
-    /// The items a database's and a disk's copy are on their way for.
+    /// The items a database's and each size of disk's copy are on their way for.
     in_flight: RefCell<HashSet<ItemId>>,
     /// Something the copies lane should look at now.
     pub(super) copies_wanted: Notify,
@@ -184,7 +183,6 @@ impl Worker {
             checking_locks: Mutex::default(),
             queue: Queue::new(),
             disk_source: Arc::default(),
-            disk_state: Mutex::default(),
             in_flight: RefCell::default(),
             copies_wanted: Notify::new(),
             tick: TICK,

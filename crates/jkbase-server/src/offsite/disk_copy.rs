@@ -8,7 +8,9 @@
 //! 2. A disk **unchanged** since its last copy gets a new record of the same file, if the provider
 //!    still holds that: nothing is frozen, read or sent. Only a copy of a sleeping app can say what
 //!    unchanged is ([`Stamp`]).
-//! 3. No other snapshot in place, and room for this one with a fifth of the disk still free.
+//! 3. The lock both lanes share, held until the snapshot has ended, so there are never two. Under it:
+//!    no snapshot left over, no more in use than can be read in time, and room with a fifth of the disk
+//!    still free, all by what the disk takes up now.
 //! 4. Freeze, read and seal to a temp file ([`super::disk_read`]), ask whether what was read was
 //!    exact, and end the snapshot. **Only then upload**: the snapshot lives for the reading, never
 //!    for the network.
@@ -18,7 +20,7 @@
 //! - **Whatever stops it, nothing is left**: the snapshot is ended before anything else is decided,
 //!   the temp file goes when dropped, and without a record there is no copy. Dropped at an await it
 //!   is the same, by [`Hold`]'s own drop.
-//! - **The item is asked for again** while the disk is read, after that, and before the record: one
+//! - **The item is asked for again** while the disk is read, while it is sent, and before the record: one
 //!   retired meanwhile (switched off, or the project deleted) ends the copy, and that is no failure.
 //!   It also is what tells the project's disk from another's: a slug registered anew has another
 //!   item, so nothing read from its disk is ever recorded for the one before (P0-KEY-2).
@@ -26,22 +28,24 @@
 //!   that, and the next copy waits for it.
 
 use super::copy_job::catalogue_file;
+use super::disk_limits::{DiskLimits, check_room};
 use super::disk_read::{DiskReader, Ended};
 use super::part_lists::file_ref;
 use super::worker::{Worker, now_unix};
 use anyhow::{Context, Result, bail};
 use futures_util::future::BoxFuture;
 use jkbase_backup::{CopyRecord, FileRef, FileRole, ItemId, ItemKind, SealedFile};
-use jkbase_control::store::{CopySchedule, Project, SentObject};
+use jkbase_control::store::{Project, SentObject};
 use jkbase_objectstore::SentSegment;
-use jkbase_pace::ReadLimit;
 use jkbase_seal::{DataKey, Encoding};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, sleep_until};
 use tracing::{error, info, warn};
 
@@ -171,66 +175,23 @@ pub(super) struct Stamped {
 
 pub(super) type Stamps = HashMap<ItemId, Stamped>;
 
-/// A file system's room, as an unprivileged writer has it.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct FsRoom {
-    /// Which file system.
-    pub(crate) dev: u64,
-    pub(crate) total: u64,
-    pub(crate) free: u64,
+/// What the copies of both lanes share.
+#[derive(Default)]
+pub(super) struct Shared {
+    pub(super) limits: DiskLimits,
+    pub(super) stamps: RefCell<Stamps>,
+    /// Held from the look for other snapshots until this one has ended, never while sending: a small
+    /// disk waits for a big one's reading at most.
+    pub(super) snapshot: Mutex<()>,
 }
 
-pub(crate) type Room = Arc<dyn Fn(&Path) -> std::io::Result<FsRoom> + Send + Sync>;
-
-/// The room where `path` is, or will be.
-fn room_at(path: &Path) -> std::io::Result<FsRoom> {
-    use crate::build_disk_budget::{blocks_to_bytes, statvfs};
-    let there = path.ancestors().find(|p| p.exists()).unwrap_or(path);
-    let st = statvfs(there)?;
-    Ok(FsRoom {
-        dev: std::fs::metadata(there)?.dev(),
-        total: blocks_to_bytes(st.f_blocks, st.f_frsize)?,
-        free: blocks_to_bytes(st.f_bavail, st.f_frsize)?,
-    })
-}
-
-/// What a copy may take. Shared by all copies, `pace` above all.
-#[derive(Clone)]
-pub(crate) struct DiskLimits {
-    /// Not the job's read limit: at 5 MB/s a snapshot of 8 GB would live for half an hour.
-    pub(crate) pace: ReadLimit,
-    /// Longest a disk is read: at 30 MB/s one with some 27 GB in use, less if it makes way.
-    pub(crate) reading: Duration,
-    /// How long past that a read hanging in the kernel is waited for before its snapshot is ended
-    /// under it, which fails the read.
-    pub(crate) hanging: Duration,
-    /// Longest one copy makes way for other apps' memory snapshots.
-    pub(crate) others: Duration,
-    /// How often a copy looks whether it is still wanted.
-    pub(crate) ask_every: Duration,
-    /// Between two tries at a freeze.
-    pub(crate) freeze_again: Duration,
-    /// Bytes read between two looks at the room left.
-    pub(crate) look_every: u64,
-    /// What a turn may take before it is charged for: as long as a disk may be read.
-    pub(crate) turn: Duration,
-    pub(crate) room: Room,
-}
-
-impl Default for DiskLimits {
-    fn default() -> Self {
-        Self {
-            pace: ReadLimit::bytes_per_sec(30_000_000),
-            reading: Duration::from_secs(15 * 60),
-            hanging: Duration::from_secs(30),
-            others: Duration::from_secs(2 * 60),
-            ask_every: Duration::from_secs(5),
-            freeze_again: Duration::from_secs(2),
-            look_every: 256 << 20,
-            turn: Duration::from_secs(15 * 60),
-            room: Arc::new(room_at),
-        }
-    }
+/// The turn a copy is made in.
+#[derive(Default)]
+pub(super) struct Turn {
+    /// A disk with more in use by the time it is frozen isn't this lane's.
+    pub(super) most: Option<u64>,
+    /// How long it waited for the other lane's snapshot: not the owner's doing.
+    pub(super) waited: Cell<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,36 +210,19 @@ pub(crate) enum Skip {
     NoDisk,
     /// Today's copies were sent.
     Allowance,
-    /// Another snapshot is in place.
+    /// Another snapshot is in place, and not the other lane's.
     Occupied,
+    /// It has grown past what this lane copies ([`Turn::most`]).
+    Grown,
     /// The server is going down.
     Stopping,
-}
-
-/// Refuse a copy that wouldn't leave a fifth of each file system it writes to free.
-fn check_room(room: &Room, disk: &Disk, work_dir: &Path) -> Result<()> {
-    let (areas, work) = (room(&disk.areas)?, room(work_dir)?);
-    // What doesn't compress takes up as much sealed.
-    let needs = match areas.dev == work.dev {
-        true => vec![(areas, disk.area_bytes.saturating_add(disk.allocated))],
-        false => vec![(areas, disk.area_bytes), (work, disk.allocated)],
-    };
-    for (fs, need) in needs {
-        if fs.free.saturating_sub(need) < fs.total / 5 {
-            return Err(anyhow::Error::new(Ended::NoRoom).context(format!(
-                "{} bytes are free of {}, and it may take {need}",
-                fs.free, fs.total
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// What one copy is of.
 struct Of<'a> {
     pid: &'a str,
     item: ItemId,
-    /// Read before the copy began, as the space it needs was.
+    /// As it was just before the freeze, or at the start for one that is unchanged.
     disk: Disk,
 }
 
@@ -287,13 +231,13 @@ impl Worker {
     pub(super) async fn copy_disk(
         &self,
         devices: &Arc<dyn Devices>,
-        limits: &DiskLimits,
+        shared: &Shared,
         project: &Project,
         item: ItemId,
-        stamps: &mut Stamps,
+        turn: &Turn,
     ) -> Result<Outcome> {
         let done = self
-            .try_copy_disk(devices, limits, project, item, stamps)
+            .try_copy_disk(devices, shared, project, item, turn)
             .await;
         match done {
             // Whatever failed, it did because the project or its disk is going, or no longer matters.
@@ -309,12 +253,12 @@ impl Worker {
     async fn try_copy_disk(
         &self,
         devices: &Arc<dyn Devices>,
-        limits: &DiskLimits,
+        shared: &Shared,
         project: &Project,
         item: ItemId,
-        stamps: &mut Stamps,
+        turn: &Turn,
     ) -> Result<Outcome> {
-        let pid = project.id.as_str();
+        let (pid, limits) = (project.id.as_str(), &shared.limits);
         let skip = |why| Ok(Outcome::Skipped(why));
         let Some(generation) = project.generation.as_deref() else {
             return skip(Skip::Off);
@@ -332,12 +276,27 @@ impl Worker {
         if !(self.store).may_send_backup_copy(&item, DISK_COPIES_PER_DAY)? {
             return skip(Skip::Allowance);
         }
-        let of = Of { pid, item, disk };
-        if let Some(outcome) = self.repeat(devices, &of, &key, stamps).await? {
+        let mut of = Of { pid, item, disk };
+        if let Some(outcome) = self.repeat(devices, &of, &key, &shared.stamps).await? {
             return Ok(outcome);
         }
-        check_room(&limits.room, &of.disk, &self.setup.work_dir)?;
-        let (taken_unix, frozen) = match self.freeze(devices, limits, pid).await? {
+        let asked = Instant::now();
+        let one_snapshot = shared.snapshot.lock().await;
+        turn.waited.set(asked.elapsed());
+        // The key and that wait may have taken long.
+        if !self.is_on(&item)? {
+            return skip(Skip::Off);
+        }
+        let disk = devices.disk(pid).await.context("looking at the disk")?;
+        let Some(disk) = disk else {
+            return skip(Skip::NoDisk);
+        };
+        if turn.most.is_some_and(|most| disk.allocated > most) {
+            return skip(Skip::Grown);
+        }
+        limits.check_size(&disk)?;
+        of.disk = disk;
+        let (taken_unix, frozen) = match self.freeze(devices, limits, &of).await? {
             Ok(frozen) => frozen,
             Err(why) => return skip(why),
         };
@@ -345,15 +304,16 @@ impl Worker {
             .read_frozen(devices, limits, &of, &key, frozen)
             .await
             .context("reading the disk")?;
-        if !self.is_on(&item)? {
+        drop(one_snapshot);
+        let Some(file) = self.upload_disk(limits, &item, &sealed).await? else {
             return skip(Skip::Off);
-        }
-        let file = self.upload_disk(&sealed).await?;
+        };
         drop(sealed);
         let file_id = file.id.to_hex();
         if !self.record_disk(&of, taken_unix, file).await? {
             return skip(Skip::Off);
         }
+        let mut stamps = shared.stamps.borrow_mut();
         match stamp {
             Some(stamp) => stamps.insert(item, Stamped { stamp, file_id }),
             None => stamps.remove(&item),
@@ -373,16 +333,15 @@ impl Worker {
         devices: &Arc<dyn Devices>,
         of: &Of<'_>,
         key: &DataKey,
-        stamps: &Stamps,
+        stamps: &RefCell<Stamps>,
     ) -> Result<Option<Outcome>> {
         let now = now_unix();
-        let Some(stamped) = stamps.get(&of.item) else {
+        let stamped = stamps.borrow().get(&of.item).cloned();
+        let Some(stamped) = stamped else {
             return Ok(None);
         };
-        let nightly = Some(CopySchedule::Nightly);
-        let last = self.store.latest_backup_copy(&of.item, nightly, now)?;
         // Found bad, or not there: only the disk itself makes another.
-        let last = last.filter(|c| c.unfit_since().is_none());
+        let last = self.store.fit_disk_copy(&of.item, now)?;
         let Some(main) = last.and_then(|c| c.main) else {
             return Ok(None);
         };
@@ -422,14 +381,15 @@ impl Worker {
         &self,
         devices: &Arc<dyn Devices>,
         limits: &DiskLimits,
-        pid: &str,
+        of: &Of<'_>,
     ) -> Result<Result<(u64, Frozen), Skip>> {
-        let mut tries = 1;
+        let (pid, mut tries) = (of.pid, 1);
         loop {
             let occupied = devices.occupied().await;
             if occupied.context("looking for other snapshots")? {
                 return Ok(Err(Skip::Occupied));
             }
+            check_room(&limits.room, &of.disk, &self.setup.work_dir)?;
             // Before, not after: a copy never says it holds more than it does.
             let taken_unix = now_unix();
             match devices.freeze(pid).await {
@@ -510,7 +470,10 @@ impl Worker {
                         None => e.into(),
                     });
                 }
-                () = sleep_until(hangs) => bail!("a read of the frozen device hangs"),
+                () = sleep_until(hangs) => match wanted.is_reading() {
+                    true => bail!("a read of the frozen device hangs"),
+                    false => bail!("the sealed file isn't written in time: the work dir's disk is too slow"),
+                },
                 () = sleep(limits.ask_every) => {
                     // Can't tell: asked again before anything is sent.
                     if !self.is_on(&of.item).unwrap_or(true) {
@@ -528,16 +491,39 @@ impl Worker {
     }
 
     /// Send the sealed disk until the provider holds that exact version: once more if it doesn't, and
-    /// then no more.
-    async fn upload_disk(&self, sealed: &SealedFile) -> Result<FileRef> {
-        for _ in 0..2 {
-            let sent = self.setup.sender.send_sealed(sealed, FileRole::Main).await;
-            let file = sent.context("sending the disk")?;
-            if self.holds(&file).await? {
-                return Ok(file);
+    /// then no more. `None` once backups are off, asked all the while: what is sent is locked for a
+    /// month, and with no record nobody is billed for it or counts it. A file sent in parts is then left
+    /// unfinished, which the bucket's own rule clears away, as when the server stops.
+    async fn upload_disk(
+        &self,
+        limits: &DiskLimits,
+        item: &ItemId,
+        sealed: &SealedFile,
+    ) -> Result<Option<FileRef>> {
+        let mut sending = std::pin::pin!(async {
+            for _ in 0..2 {
+                if !self.is_on(item)? {
+                    return Ok(None);
+                }
+                let sent = self.setup.sender.send_sealed(sealed, FileRole::Main).await;
+                let file = sent.context("sending the disk")?;
+                if self.holds(&file).await? {
+                    return Ok(Some(file));
+                }
+            }
+            bail!("the provider doesn't hold the file it just accepted")
+        });
+        loop {
+            tokio::select! {
+                sent = &mut sending => return sent,
+                () = sleep(limits.ask_every) => {
+                    // Can't tell: asked again before the record.
+                    if !self.is_on(item).unwrap_or(true) {
+                        return Ok(None);
+                    }
+                }
             }
         }
-        bail!("the provider doesn't hold the file it just accepted")
     }
 
     /// The record, then its row. `false`, and neither, if backups were turned off meanwhile.

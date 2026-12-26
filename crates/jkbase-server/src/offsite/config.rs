@@ -56,7 +56,8 @@
 //!   SSD, 0 turns it off.
 //! - **`offer_disk_backups` lets owners turn on backups of their apps' data disks**
 //!   ([`super::disk_round`]). Off, nobody is shown them and no disk is copied, one turned on before
-//!   included: its copies stay as they are and nothing is billed for the nights without one. A frozen
+//!   included: its copies stay as they are and nothing is billed for the nights without one,
+//!   and the watch calls none of them late. A frozen
 //!   disk is read at 30 MB/s, outside `read_limit_mb_per_s`: its snapshot costs the app more than that
 //!   the longer it lives. A server from before this setting refuses a config that has it: take it out
 //!   before going back to one.

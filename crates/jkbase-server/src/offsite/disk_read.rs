@@ -15,7 +15,8 @@
 //! - **It gives up before the disk is full** (P0-DISK-3): what the snapshot and the sealed file may
 //!   still take was counted before it began, but others write too.
 
-use super::disk_copy::{Devices, DiskLimits, Room, Whose};
+use super::disk_copy::{Devices, Whose};
+use super::disk_limits::{DiskLimits, Room};
 use jkbase_pace::ReadLimit;
 use std::fs::File;
 use std::io::{self, Read};
@@ -34,11 +35,14 @@ const CHUNK: usize = 1 << 20;
 /// How often a reader that makes way looks again.
 const LOOK: Duration = Duration::from_millis(20);
 
-/// Why a reading was ended from here, and not by an error of the disk's.
+/// Why a reading was ended from here, or never begun, and not by an error of the disk's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ended {
     /// Nobody wants it any more.
     Unwanted,
+    /// More is in use than could be read in time: trying again soon doesn't help.
+    TooBig,
+    /// It could have been read in time, and wasn't.
     TooLong,
     NoRoom,
 }
@@ -47,7 +51,8 @@ impl std::fmt::Display for Ended {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Unwanted => "the copy isn't wanted any more",
-            Self::TooLong => "the disk holds more than can be read in the time a copy may take",
+            Self::TooBig => "the disk has more in use than can be read in the time a copy may take",
+            Self::TooLong => "reading the disk took longer than a copy may take",
             Self::NoRoom => "this server's disk is too full for the copy",
         })
     }
@@ -66,11 +71,19 @@ impl Ended {
 }
 
 /// Ends the reading once dropped, or told to.
-pub(super) struct Wanted(Arc<AtomicBool>);
+pub(super) struct Wanted {
+    unwanted: Arc<AtomicBool>,
+    reading: Arc<AtomicBool>,
+}
 
 impl Wanted {
     pub(super) fn no_more(&self) {
-        self.0.store(true, Relaxed);
+        self.unwanted.store(true, Relaxed);
+    }
+
+    /// Whether the reader is at the device, and not whoever takes what it read.
+    pub(super) fn is_reading(&self) -> bool {
+        self.reading.load(Relaxed)
     }
 }
 
@@ -87,10 +100,11 @@ enum Run {
     Data(u64),
 }
 
-pub(super) struct DiskReader {
+/// `V` is the frozen device, a file but in tests.
+pub(super) struct DiskReader<V = File> {
     pid: String,
     image: File,
-    view: File,
+    view: V,
     len: u64,
     /// The next byte to hand out.
     pos: u64,
@@ -102,6 +116,8 @@ pub(super) struct DiskReader {
     left: std::ops::Range<usize>,
     pace: ReadLimit,
     unwanted: Arc<AtomicBool>,
+    /// While [`Self::fill`] runs.
+    reading: Arc<AtomicBool>,
     until: Instant,
     /// What is left of the time to make way for other apps' snapshots.
     others: Duration,
@@ -122,8 +138,21 @@ impl DiskReader {
         limits: &DiskLimits,
         places: [PathBuf; 2],
     ) -> io::Result<(Self, Wanted)> {
-        let len = image.metadata()?.len();
         let device = io::Seek::seek(&mut &view, io::SeekFrom::End(0))?;
+        Self::over(pid, (image, view, device), devices, limits, places)
+    }
+}
+
+impl<V: FileExt> DiskReader<V> {
+    /// [`DiskReader::new`], with the frozen device's length.
+    fn over(
+        pid: &str,
+        (image, view, device): (File, V, u64),
+        devices: Arc<dyn Devices>,
+        limits: &DiskLimits,
+        places: [PathBuf; 2],
+    ) -> io::Result<(Self, Wanted)> {
+        let len = image.metadata()?.len();
         // The keeper calls any other length bad.
         if len == 0 || !len.is_multiple_of(512) || device != len {
             return Err(io::Error::other(format!(
@@ -133,7 +162,11 @@ impl DiskReader {
         let buf = vec![0; CHUNK + ALIGN];
         let at = buf.as_ptr().align_offset(ALIGN);
         let unwanted = Arc::new(AtomicBool::new(false));
-        let wanted = Wanted(unwanted.clone());
+        let reading = Arc::new(AtomicBool::new(false));
+        let wanted = Wanted {
+            unwanted: unwanted.clone(),
+            reading: reading.clone(),
+        };
         let reader = Self {
             pid: pid.to_string(),
             image,
@@ -146,6 +179,7 @@ impl DiskReader {
             left: 0..0,
             pace: limits.pace.clone(),
             unwanted,
+            reading,
             until: Instant::now() + limits.reading,
             others: limits.others,
             devices,
@@ -240,6 +274,10 @@ impl DiskReader {
         // Always whole blocks: the device's end, not ours, cuts the last one short.
         let ask = (want as usize).next_multiple_of(ALIGN);
         let buf = &mut self.buf[self.at..self.at + ask];
+        // Or the device refuses it, which on a lenient one no test would see.
+        let aligned =
+            buf.as_ptr().align_offset(ALIGN) == 0 && self.pos.is_multiple_of(ALIGN as u64);
+        assert!(aligned, "an unaligned read of a frozen device");
         let got = loop {
             match self.view.read_at(buf, self.pos) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -262,7 +300,7 @@ impl DiskReader {
     }
 }
 
-impl Read for DiskReader {
+impl<V: FileExt> Read for DiskReader<V> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() || self.pos == self.len {
             return Ok(0);
@@ -283,7 +321,12 @@ impl Read for DiskReader {
                     self.pos += n as u64;
                     return Ok(n);
                 }
-                Run::Data(end) => self.fill(end)?,
+                Run::Data(end) => {
+                    self.reading.store(true, Relaxed);
+                    let filled = self.fill(end);
+                    self.reading.store(false, Relaxed);
+                    filled?;
+                }
             }
         }
         let n = out.len().min(self.left.len());

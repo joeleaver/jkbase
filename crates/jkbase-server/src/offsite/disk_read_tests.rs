@@ -1,7 +1,7 @@
 //! The reader alone: every byte of a sparse image, and each way it ends early.
 
 use super::*;
-use crate::offsite::disk_copy::FsRoom;
+use crate::offsite::disk_limits::FsRoom;
 use crate::offsite::disk_stand_in::{MB, Rig, limits, rig};
 use std::sync::atomic::AtomicUsize;
 
@@ -125,6 +125,75 @@ async fn it_ends_once_unwanted_or_too_long() {
         Some(Ended::TooLong)
     );
     assert!(out.is_empty());
+}
+
+/// Nor does it go on through a hole, of which there may be hundreds of GB.
+#[tokio::test]
+async fn a_hole_is_read_no_longer_than_data() {
+    let r = rig().await;
+    let image = File::create(r.devices.image("p")).unwrap();
+    image.set_len(64 * MB as u64).unwrap();
+    let mut out = vec![0; MB];
+    for why in [Ended::Unwanted, Ended::TooLong] {
+        let limits = DiskLimits {
+            reading: Duration::from_millis(300),
+            ..limits()
+        };
+        let (mut from, wanted) = reader(&r, &limits).unwrap();
+        from.read_exact(&mut out).unwrap();
+        match why {
+            Ended::Unwanted => wanted.no_more(),
+            _ => std::thread::sleep(limits.reading),
+        }
+        assert_eq!(ended(from.read_exact(&mut out).unwrap_err()), Some(why));
+    }
+}
+
+/// A device that hands out at most `most` bytes at a time, and takes only what `O_DIRECT` does.
+struct Short {
+    file: File,
+    most: usize,
+}
+
+impl FileExt for Short {
+    fn read_at(&self, buf: &mut [u8], at: u64) -> io::Result<usize> {
+        assert!(at.is_multiple_of(4096) && buf.len().is_multiple_of(4096));
+        assert!(buf.as_ptr().addr().is_multiple_of(4096));
+        let most = buf.len().min(self.most);
+        self.file.read_at(&mut buf[..most], at)
+    }
+
+    fn write_at(&self, _: &[u8], _: u64) -> io::Result<usize> {
+        unreachable!()
+    }
+}
+
+/// Reads cut short go on from a whole block; one that brings none is an error, never the end.
+#[tokio::test]
+async fn short_reads_lose_nothing() {
+    let r = rig().await;
+    let data: Vec<u8> = (0..MB + 512).map(|i| (i % 251) as u8 + 1).collect();
+    std::fs::write(r.devices.image("p"), &data).unwrap();
+    for (most, whole) in [
+        (4096, true),
+        (5000, true),
+        (MB, true),
+        (4095, false),
+        (0, false),
+    ] {
+        let open = || File::open(r.devices.image("p")).unwrap();
+        let view = Short { file: open(), most };
+        let places = [r.devices.dir.clone(), r.devices.dir.clone()];
+        let files = (open(), view, data.len() as u64);
+        let (mut from, _wanted) =
+            DiskReader::over("p", files, r.devices(), &limits(), places).unwrap();
+        let mut got = Vec::new();
+        let read = from.read_to_end(&mut got);
+        match whole {
+            true => assert!(read.is_ok() && got == data, "{most}"),
+            false => assert_eq!(read.unwrap_err().kind(), io::ErrorKind::UnexpectedEof),
+        }
+    }
 }
 
 /// It looks at both places every so many bytes, and gives up at a tenth left.

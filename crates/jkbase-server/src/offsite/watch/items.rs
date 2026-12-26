@@ -47,6 +47,24 @@ pub(super) struct Looked {
     pub(super) set_aside: u64,
 }
 
+/// What the config says of what should be there.
+#[derive(Clone, Copy)]
+pub(super) struct Expect<'a> {
+    pub(super) aside: &'a SetAside,
+    /// Data disks are copied. Switched off, those with backups on get no more copies: that is no
+    /// lateness, and the copies there are are watched as before.
+    pub(super) disks: bool,
+}
+
+impl Expect<'_> {
+    /// Whether `what` may be said of an item of `kind`.
+    fn says(&self, kind: ItemKind, what: ProblemKind) -> bool {
+        use ProblemKind::{NeverCopied, NoGoodCopy, NoNewCopy};
+        let late = matches!(what, NeverCopied | NoNewCopy | NoGoodCopy);
+        self.disks || kind != ItemKind::Disk || !late
+    }
+}
+
 struct Thing<'a> {
     project: &'a Project,
     kind: ItemKind,
@@ -65,7 +83,7 @@ pub(super) async fn look(
     store: &Store,
     svc: Option<&ObjectStoreService>,
     state: &mut KeeperState,
-    aside: &SetAside,
+    expect: Expect<'_>,
     now: u64,
 ) -> Result<Looked> {
     if let Some(svc) = svc
@@ -82,7 +100,10 @@ pub(super) async fn look(
             let things = things(store, svc, &project).await?;
             let mut found = Vec::new();
             for t in &things {
-                found.extend(problems(store, t, state, &mut uncopied, now)?);
+                let all = problems(store, t, state, &mut uncopied, now)?;
+                // One opted in the old way has no item, and is no matter of the disk lanes'.
+                let said = |p: &Problem| t.item.is_none() || expect.says(t.kind, p.what);
+                found.extend(all.into_iter().filter(said));
             }
             anyhow::Ok((things.len() as u64, found))
         };
@@ -113,7 +134,7 @@ pub(super) async fn look(
         }
     }
     state.uncopied = uncopied;
-    let set_aside = keepers(store, state, aside, &mut out)?;
+    let set_aside = keepers(store, state, expect, &mut out)?;
     Ok(Looked {
         items: count,
         problems: out,
@@ -271,11 +292,11 @@ fn control_store(store: &Store, state: &KeeperState, now: u64) -> Result<Vec<Own
 
 /// Add what the keeper's last report says of single things and the server didn't find itself:
 /// where the two differ, the provider may not hold what the server sent. Returns how many items
-/// `aside` kept out.
+/// `expect` sets aside.
 fn keepers(
     store: &Store,
     state: &KeeperState,
-    aside: &SetAside,
+    expect: Expect<'_>,
     out: &mut Vec<Owned>,
 ) -> Result<u64> {
     let Some(last) = &state.last else {
@@ -313,6 +334,7 @@ fn keepers(
                 {
                     continue;
                 }
+                Some(row) if !expect.says(row.kind, what) => continue,
                 Some(row) => {
                     whose = owner(row.tenant_id.as_deref(), &row.project_id);
                     p.kind = kind_name(row.kind).into();
@@ -334,7 +356,7 @@ fn keepers(
     }
     let mut set_aside = 0;
     for (id, newest) in unknown {
-        if newest.is_some_and(|t| aside.contains(&(id, t))) {
+        if newest.is_some_and(|t| expect.aside.contains(&(id, t))) {
             set_aside += 1;
             continue;
         }

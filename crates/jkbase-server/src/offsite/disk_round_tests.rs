@@ -6,19 +6,28 @@ use crate::offsite::disk_stand_in::{Rig, limits, rig};
 use anyhow::anyhow;
 use jkbase_control::store::{CopyFile, SentObject};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::time::sleep;
 
 const DAY: u64 = 24 * 60 * 60;
 const TURN: Duration = Duration::from_secs(1);
 
-fn state() -> DiskState {
-    DiskState {
-        limits: limits(),
-        ..DiskState::default()
+/// The lane all disks here are in, and what it shares with the other.
+struct Lane {
+    state: DiskState,
+    lane: DiskLane,
+}
+
+fn state() -> Lane {
+    Lane {
+        state: DiskState::with(limits()),
+        lane: DiskLane::new(Size::Small),
     }
 }
 
-async fn round(r: &Rig, state: &mut DiskState) -> DiskReport {
-    let report = r.worker.disks_round(&r.devices(), state).await.unwrap();
+async fn round(r: &Rig, l: &mut Lane) -> DiskReport {
+    let devices = r.devices();
+    let round = r.worker.disks_round(&devices, &l.state, &mut l.lane);
+    let report = round.await.unwrap();
     r.assert_nothing_left();
     report
 }
@@ -57,10 +66,8 @@ fn copied_before(r: &Rig, p: &Project, age: u64) -> SentObject {
 }
 
 /// Let what waits be tried now.
-fn waited(state: &mut DiskState) {
-    for w in state.waits.values_mut() {
-        w.until = Instant::now();
-    }
+fn waited(l: &mut Lane) {
+    l.state.try_all_now();
 }
 
 /// One owner's many disks cost another a turn each, not a turn a disk.
@@ -129,6 +136,7 @@ async fn a_turn_that_ran_over_is_paid_for() {
     r.devices.said().broken.insert("a1".into());
     let mut state = state();
     state
+        .lane
         .turns
         .charge(&Owner::Tenant("a".into()), TURN * 3, TURN);
     let report = round(&r, &mut state).await;
@@ -143,7 +151,7 @@ async fn a_turn_that_ran_over_is_paid_for() {
 
     // Its failed disk waits, and so does the debt: `c` goes first, twice.
     let a = Owner::Tenant("a".into());
-    state.turns.charge(&a, TURN * 3, TURN);
+    state.lane.turns.charge(&a, TURN * 3, TURN);
     assert!(round(&r, &mut state).await.done.is_empty());
     r.project("c1", "c");
     r.project("c2", "c");
@@ -152,7 +160,7 @@ async fn a_turn_that_ran_over_is_paid_for() {
     assert_eq!(copied(&round(&r, &mut state).await), ["c1", "c2", "a1"]);
 
     // Nothing left to try: forgiven.
-    state.turns.charge(&a, TURN * 3, TURN);
+    state.lane.turns.charge(&a, TURN * 3, TURN);
     assert!(round(&r, &mut state).await.done.is_empty());
     for (id, tenant) in [("a2", "a"), ("c3", "c"), ("c4", "c")] {
         r.project(id, tenant);
@@ -177,7 +185,7 @@ async fn a_slow_disk_costs_its_owner_turns() {
     };
     *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(slow));
     let mut state = state();
-    state.limits.turn = TURN;
+    state.state.shared.limits.turn = TURN;
     let report = round(&r, &mut state).await;
     assert_eq!(copied(&report), ["a1", "b1", "b2", "b3", "a2"]);
 }
@@ -211,7 +219,7 @@ async fn retries_are_timed_by_failures_in_a_row() {
     let r = rig().await;
     let (p, item) = r.project("p", "t");
     let mut state = state();
-    let left = |s: &DiskState| s.waits[&item].until - Instant::now();
+    let left = |l: &Lane| l.state.waits.borrow()[&item].until - Instant::now();
     for nth in 1..=3 {
         let why = NotFrozen::Failed(anyhow!("no"));
         r.devices.said().refuse.push_back(why);
@@ -220,7 +228,7 @@ async fn retries_are_timed_by_failures_in_a_row() {
         assert_eq!(report.failed, [("p".to_string(), nth)]);
         let (left, all) = (left(&state), retry_after(nth));
         assert!(left <= all && left > all - Duration::from_secs(60), "{nth}");
-        assert!(state.next_retry() <= all);
+        assert!(state.state.next_retry(Size::Small) <= all);
     }
     r.devices.said().refuse.push_back(NotFrozen::NoDisk);
     waited(&mut state);
@@ -229,17 +237,17 @@ async fn retries_are_timed_by_failures_in_a_row() {
         report.done,
         [("p".to_string(), Outcome::Skipped(Skip::NoDisk))]
     );
-    assert_eq!(state.waits[&item].failures, 3);
+    assert_eq!(state.state.waits.borrow()[&item].failures, 3);
     assert!(left(&state) <= r.worker.tick);
     waited(&mut state);
     assert_eq!(copied(&round(&r, &mut state).await), ["p"]);
-    assert!(state.waits.is_empty());
+    assert!(state.state.waits.borrow().is_empty());
 
-    state.failed(item);
+    state.state.failed(item, false);
     Rig::turn_off(&r.store, &p);
     r.turn_on(&p);
     assert_eq!(copied(&round(&r, &mut state).await), ["p"]);
-    assert!(state.waits.is_empty() && state.stamps.is_empty());
+    assert!(state.state.waits.borrow().is_empty() && state.state.shared.stamps.borrow().is_empty());
 }
 
 /// What waits and may be tried by now, but isn't due, is nothing to wake up for.
@@ -247,9 +255,10 @@ async fn retries_are_timed_by_failures_in_a_row() {
 async fn a_wait_that_is_over_does_not_wake_the_lane() {
     let r = rig().await;
     let (_, item) = r.project("p", "t");
-    let mut state = state();
+    let state = state().state;
+    state.sizes.borrow_mut().insert(item, Size::Small);
     state.put_off(item, Duration::ZERO);
-    assert_eq!(state.next_retry(), Duration::MAX);
+    assert_eq!(state.next_retry(Size::Small), Duration::MAX);
 }
 
 /// Due a day after the last copy, or at once after one found bad.
@@ -279,9 +288,61 @@ async fn another_snapshot_makes_everybody_wait() {
     let mut state = state();
     let report = round(&r, &mut state).await;
     assert!(report.occupied && report.done.is_empty() && report.failed.is_empty());
-    assert!(state.waits.is_empty() && r.log().is_empty());
+    assert!(state.state.waits.borrow().is_empty() && r.log().is_empty());
     r.devices.said().occupied = false;
     assert_eq!(copied(&round(&r, &mut state).await), ["a1", "b1"]);
+}
+
+/// A snapshot that stays in the way is said every hour, not at once, and no more once it is gone.
+#[test]
+fn what_stops_every_copy_is_said_every_hour() {
+    let (state, start) = (DiskState::default(), Instant::now());
+    let minutes = |n: u64| Duration::from_secs(60 * n);
+    let mut said = Vec::new();
+    for n in 0..=130 {
+        said.extend(state.stuck_for(true, start + minutes(n)));
+    }
+    assert_eq!(said, [minutes(60), minutes(120)]);
+    assert_eq!(state.stuck_for(false, start + minutes(200)), None);
+    assert_eq!(state.stuck_for(true, start + minutes(201)), None);
+    assert_eq!(state.stuck_for(true, start + minutes(260)), None);
+    let said = state.stuck_for(true, start + minutes(261));
+    assert_eq!(said, Some(minutes(60)));
+}
+
+/// The control store is asked for once a round, and not for one that copied nothing.
+#[tokio::test]
+async fn a_round_asks_for_the_control_store_once() {
+    let r = rig().await;
+    r.project("a1", "a");
+    r.project("b1", "b");
+    r.devices.said().broken.insert("b1".into());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let mut state = state();
+    let count = async {
+        loop {
+            r.worker.copies_wanted.notified().await;
+            asked.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    let rounds = async {
+        r.project("c1", "c");
+        // The second has nothing but a failure.
+        for (copies, failures) in [(2, 1), (0, 1)] {
+            waited(&mut state);
+            let report = round(&r, &mut state).await;
+            assert_eq!(
+                (copied(&report).len(), report.failed.len()),
+                (copies, failures)
+            );
+            sleep(Duration::from_millis(50)).await;
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+        }
+    };
+    tokio::select! {
+        () = count => unreachable!(),
+        () = rounds => {}
+    }
 }
 
 /// The server going down ends the round, not only the copy.

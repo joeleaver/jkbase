@@ -2,9 +2,12 @@
 //! and that nothing is left however it ends.
 
 use super::*;
+use crate::offsite::disk_limits::{FsRoom, room_at};
+use crate::offsite::disk_read::Ended;
 use crate::offsite::disk_stand_in::{MB, Rig, limits, rig};
 use anyhow::anyhow;
 use jkbase_control::store::DataKeyState;
+use jkbase_pace::ReadLimit;
 use std::os::unix::fs::FileExt;
 use tokio::sync::Notify;
 
@@ -18,8 +21,15 @@ async fn copy_with(
     limits: &DiskLimits,
     stamps: &mut Stamps,
 ) -> Result<Outcome> {
-    let devices = r.devices();
-    r.worker.copy_disk(&devices, limits, p, *item, stamps).await
+    let shared = Shared {
+        limits: limits.clone(),
+        stamps: RefCell::new(std::mem::take(stamps)),
+        ..Shared::default()
+    };
+    let (devices, turn) = (r.devices(), Turn::default());
+    let done = r.worker.copy_disk(&devices, &shared, p, *item, &turn).await;
+    *stamps = shared.stamps.into_inner();
+    done
 }
 
 /// The whole of it: the key's control store first, the snapshot ended before a byte is sent, then
@@ -195,18 +205,29 @@ async fn turned_off_meanwhile_it_ends_without_a_copy() {
 
     *r.devices.on_freeze.lock().unwrap() = None;
     r.devices.said().memory = None;
-    let p = (p.0.clone(), r.turn_on(&p.0));
-    let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    r.s3.state().hold_put = Some((arrived.clone(), release.clone()));
-    let off = async {
-        arrived.notified().await;
-        Rig::turn_off(&r.store, &p.0);
-        release.notify_one();
-    };
-    let (copied, ()) = tokio::join!(copy(&r, &p, &limits), off);
-    assert_eq!(copied.unwrap(), Outcome::Skipped(Skip::Off));
-    assert_eq!(r.held("o/"), 1);
-    r.assert_no_copy(&p.1);
+    // Once it asks in time, and the upload the provider never answers is given up; once it doesn't.
+    for (ask_every, held) in [(20, 0), (3_600_000, 1)] {
+        let limits = DiskLimits {
+            ask_every: Duration::from_millis(ask_every),
+            ..limits.clone()
+        };
+        let p = (p.0.clone(), r.turn_on(&p.0));
+        let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        r.s3.state().hold_put = Some((arrived.clone(), release.clone()));
+        let off = async {
+            arrived.notified().await;
+            Rig::turn_off(&r.store, &p.0);
+            if held > 0 {
+                release.notify_one();
+            }
+        };
+        let ended = async { tokio::join!(copy(&r, &p, &limits), off) };
+        let ended = tokio::time::timeout(Duration::from_secs(20), ended).await;
+        let (copied, ()) = ended.expect("it is sent to the end");
+        assert_eq!(copied.unwrap(), Outcome::Skipped(Skip::Off));
+        assert_eq!(r.held("o/"), held);
+        r.assert_no_copy(&p.1);
+    }
 }
 
 /// Turned off after the reading last asked: asked again before the file is sent.
@@ -362,6 +383,89 @@ async fn a_hanging_read_does_not_hold_the_snapshot() {
     assert_eq!(r.devices.said().in_place, 0);
 }
 
+/// Nothing hangs in the device: what is slow is whoever writes the sealed file, here for want of a
+/// thread.
+#[test]
+fn a_seal_that_is_late_is_not_called_a_hanging_device() {
+    let one_thread = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(Some(wait));
+    one_thread.block_on(async {
+        let r = rig().await;
+        let p = r.project("p", "t");
+        let hook = move |_: &str| {
+            let wait = wait.lock().unwrap().take().unwrap();
+            tokio::task::spawn_blocking(move || wait.recv());
+        };
+        *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(hook));
+        r.devices.said().may_hang = true;
+        let limits = DiskLimits {
+            reading: Duration::from_millis(50),
+            hanging: Duration::from_millis(50),
+            ..limits()
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(20), copy(&r, &p, &limits)).await;
+        drop(go);
+        let e = ended.expect("it waits for the seal").unwrap_err();
+        assert!(format!("{e:#}").contains("isn't written in time"), "{e:#}");
+    });
+}
+
+/// More in use than can be read in time: refused, by its own name, before anything is frozen.
+#[tokio::test]
+async fn a_disk_too_big_to_read_in_time_is_not_frozen() {
+    assert_eq!(DiskLimits::default().readable(), Some(27_000_000_000));
+    let r = rig().await;
+    let p = r.project("p", "t");
+    let used = r.devices().disk("p").await.unwrap().unwrap().allocated;
+    let limits = |rate| DiskLimits {
+        pace: ReadLimit::bytes_per_sec(rate),
+        reading: Duration::from_secs(2),
+        ..limits()
+    };
+    assert_eq!(used % 2, 0);
+    let e = copy(&r, &p, &limits(used / 2 - 1)).await.unwrap_err();
+    assert_eq!(e.downcast_ref(), Some(&Ended::TooBig));
+    assert!(r.log().is_empty(), "frozen for nothing");
+    r.assert_no_copy(&p.1);
+    let fits = DiskLimits {
+        // Read at once all the same.
+        hanging: Duration::from_secs(20),
+        ..limits(used / 2)
+    };
+    fits.check_size(&r.devices().disk("p").await.unwrap().unwrap())
+        .unwrap();
+}
+
+/// What the disk takes up is asked again just before the freeze: the key's control store may have
+/// taken long.
+#[tokio::test]
+async fn a_disk_is_billed_as_it_was_when_frozen() {
+    let r = rig().await;
+    let p = r.project("p", "t");
+    let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    r.s3.state().hold_put = Some((arrived.clone(), release.clone()));
+    let grow = async {
+        arrived.notified().await;
+        let image = File::options().write(true).open(r.devices.image("p"));
+        let image = image.unwrap();
+        image.write_all_at(&vec![2; MB], MB as u64).unwrap();
+        image.sync_all().unwrap();
+        release.notify_one();
+    };
+    let limits = limits();
+    let (copied, ()) = tokio::join!(copy(&r, &p, &limits), grow);
+    assert_eq!(copied.unwrap(), Outcome::Copied);
+    let now = std::fs::metadata(r.devices.image("p")).unwrap();
+    let billed = r.copies(&p.1)[0].billed_bytes;
+    assert_eq!(billed, Some(now.blocks() * 512));
+    assert!(billed >= Some(3 * MB as u64));
+}
+
 /// Refused before the freeze unless a fifth stays free: of one file system for both, or of each.
 #[tokio::test]
 async fn a_copy_without_room_is_refused() {
@@ -501,6 +605,46 @@ async fn a_disk_that_may_have_changed_is_copied_whole() {
         assert_eq!(asks, asked, "{what}");
         assert_eq!(log.len(), asks + 3, "{what}");
     }
+}
+
+/// Two records name one file, and the verdict reaches the older: the file is as bad for the newer,
+/// so it is due, and copied whole.
+#[tokio::test]
+async fn a_file_any_copy_knows_to_be_bad_is_not_recorded_again() {
+    let r = rig().await;
+    let p = r.project("p", "t");
+    r.devices.said().asleep.insert("p".into());
+    let (limits, mut stamps) = (limits(), Stamps::new());
+    for want in [Outcome::Copied, Outcome::Repeated] {
+        let done = copy_with(&r, &p, &limits, &mut stamps).await.unwrap();
+        assert_eq!(done, want);
+    }
+    let fit = || r.store.fit_disk_copy(&p.1, now_unix()).unwrap();
+    let copies = r.copies(&p.1);
+    let file = |c: &jkbase_control::store::BackupCopy| c.main.as_ref().unwrap().file_id.clone();
+    assert_eq!(file(&copies[0]), file(&copies[1]));
+    assert!(fit().is_some());
+    let last = fit().unwrap().record;
+    let old = copies.iter().find(|c| c.record != last).unwrap();
+    r.store
+        .record_copy_verdict(&old.record.name, &old.record.version_id, false, now_unix())
+        .unwrap();
+    let last = r.store.latest_backup_copy(&p.1, None, now_unix()).unwrap();
+    assert!(last.unwrap().unfit_since().is_none(), "it is the older's");
+    assert!(fit().is_none(), "due");
+    r.log();
+    let key = r
+        .worker
+        .sealing_key("p", p.0.generation.as_deref().unwrap());
+    let of = Of {
+        pid: "p",
+        item: p.1,
+        disk: r.devices().disk("p").await.unwrap().unwrap(),
+    };
+    let (key, stamps, devices) = (key.await.unwrap(), RefCell::new(stamps), r.devices());
+    let again = r.worker.repeat(&devices, &of, &key, &stamps);
+    assert_eq!(again.await.unwrap(), None);
+    assert!(r.log().is_empty(), "not even asked");
 }
 
 /// File times are only as fine as the kernel's tick.

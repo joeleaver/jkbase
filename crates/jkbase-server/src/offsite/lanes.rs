@@ -7,21 +7,22 @@
 //! 3. **Copies**: what is late or waiting is said, then a round of [`super::files_copy`], retire
 //!    notes, and the control store ([`super::control_copy`]). It comes every [`TICK`], and when
 //!    another lane has something for it.
-//! 4. **Disks**, only with `offer_disk_backups`: apps' data disks, one at a time
-//!    ([`super::disk_round`]). A disk is read at a pace of its own, outside the limit; what is sealed of
-//!    it is hashed and uploaded under it.
+//! 4. **Small disks** and
+//! 5. **large ones**, only with `offer_disk_backups`: apps' data disks, one at a time in each
+//!    ([`super::disk_round`]), and never two of them frozen at once. A disk is read at a pace of its own,
+//!    outside the limit; what is sealed of it is hashed and uploaded under it.
 //!
 //! **Why not one after the other.** Under the limit time is what each byte costs: a database of
 //! 20 GB is read for hours, and the first round of files too. In one line the hourly copies would
 //! wait for all of that. The limit hands out small slices in the order they are asked for, so of
 //! `n` lanes reading at once each gets a `n`th: another lane's work can slow the copies to a
-//! third, or a quarter while a disk is uploaded, never stop them.
+//! third, or a fifth while a small disk and a large one are uploaded, never stop them.
 //!
 //! **What it takes.** A byte sent is read about three times (sealed from its source, the sealed
 //! file hashed, then uploaded), so a GB that doesn't compress counts 3 GB: 10 minutes at 5 MB/s
-//! alone, half an hour with two other lanes busy. A disk's sealed GB counts 2. An index is read about twice more, ahead of its
-//! snapshot and to sort its parts: up to 6 GB for each, an hour at a third of 5 MB/s. So hourly
-//! copies stay within their hour while the indexes changed in it, and the control store, come to
+//! alone, half an hour with two other lanes busy, 50 minutes with all four. A sealed GB of a disk
+//! counts 2 GB. An index is read about twice more, ahead of its snapshot and to sort its parts: up to
+//! 6 GB for each, an hour at a third of 5 MB/s. So hourly copies stay within their hour while the indexes changed in it, and the control store, come to
 //! about half a GB together. Each object file counts a fixed amount besides, for the disk writes its
 //! commits cost (`file_charge_mb`). Nothing is dropped for being slow but an index copy
 //! ([`super::files_copy`]): a large database takes as long as it takes.
@@ -33,9 +34,10 @@
 //!
 //! **Room in the work dir** is for all of them at once: the largest database and the largest object
 //! segment, each sealed; and of the copies, a staged index with its sorted parts for each half done
-//! ([`super::files_copy::MAX_PAUSED`]) and one more, and one sealed file. Nothing checks for it: a lane
-//! that runs out fails its send and tries again later. Only a disk's copy looks first, and while it
-//! is made, as it may take the most and its snapshot's area besides ([`super::disk_copy`]).
+//! ([`super::files_copy::MAX_PAUSED`]) and one more, and one sealed file; and a sealed disk from each of those
+//! lanes. Nothing checks for it: a lane that runs out fails its send and tries again later. Only a
+//! disk's copy looks first, and while it is made, as it may take the most and its snapshot's area
+//! besides ([`super::disk_copy`]); the other lane's sealed disk is there in full by then.
 //!
 //! **Stopping.** Nothing waits for the job when the server stops, so a wait for the limit holds up
 //! nothing; what it left in the work dir goes at the next start.

@@ -15,6 +15,9 @@ mod control_copy;
 mod copy_job;
 mod copy_turns;
 pub(crate) mod disk_copy;
+#[cfg(test)]
+mod disk_lanes_tests;
+mod disk_limits;
 mod disk_read;
 mod disk_round;
 #[cfg(test)]
@@ -136,13 +139,14 @@ fn assemble(mut setup: config::Setup, store: &Store) -> (worker::Worker, watch::
     let files = FilesSource::default();
     let reports = std::mem::take(&mut setup.reports);
     let board = Arc::new(BackupBoard::new(reports.watch_token_sha256));
+    let offered = setup.offer_disk_backups;
     let worker = worker::Worker::new(setup, store.clone(), files.clone());
     let queue = worker.queue().clone();
-    let offered = worker.setup.offer_disk_backups;
     let disks = offered.then(|| worker.disk_source.clone());
     (
         worker,
-        watch::Watch::new(reports, store.clone(), files.clone(), board.clone()),
+        watch::Watch::new(reports, store.clone(), files.clone(), board.clone())
+            .with_disks(offered),
         Offsite {
             queue,
             keys,
@@ -159,8 +163,9 @@ fn run(worker: worker::Worker) {
     }
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        // Each lane may hold one a while, waiting for the read limit, and two to seal a stream.
-        .max_blocking_threads(10)
+        // Each of the five lanes may hold one a while, waiting for the read limit, and two to seal a
+        // stream.
+        .max_blocking_threads(12)
         .build()
     {
         Ok(rt) => rt,

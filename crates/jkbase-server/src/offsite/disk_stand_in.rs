@@ -3,7 +3,8 @@
 //! at two snapshots at once, and at a device still open where it must be closed.
 
 use super::config::Setup;
-use super::disk_copy::{Devices, Disk, DiskLimits, Frozen, FsRoom, Hold, NotFrozen, Stamp, Whose};
+use super::disk_copy::{Devices, Disk, Frozen, Hold, NotFrozen, Stamp, Whose};
+use super::disk_limits::{DiskLimits, FsRoom};
 use super::keys::BackupKeys;
 use super::worker::Worker;
 use crate::slow_remote::tests::fake_s3::{FakeS3, FakeState};
@@ -23,6 +24,7 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 type Hook = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -56,6 +58,8 @@ pub(super) struct StandIn {
     /// Called with the project once frozen, and before each chunk is read.
     pub(super) on_freeze: Mutex<Option<Hook>>,
     pub(super) on_chunk: Mutex<Option<Hook>>,
+    /// The next look at a disk tells the first, and answers what it saw once the second is told.
+    pub(super) hold_look: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 fn data_files(s3: &Mutex<FakeState>) -> usize {
@@ -129,7 +133,15 @@ impl Devices for StandIn {
             area_bytes: md.len(),
             areas: self.dir.clone(),
         });
-        async { Ok(disk) }.boxed()
+        let held = self.hold_look.lock().unwrap().take();
+        async {
+            if let Some((looked, go_on)) = held {
+                looked.notify_one();
+                go_on.notified().await;
+            }
+            Ok(disk)
+        }
+        .boxed()
     }
 
     fn unchanged<'a>(&'a self, pid: &'a str, stamp: Stamp) -> BoxFuture<'a, Result<bool>> {
@@ -277,6 +289,7 @@ pub(super) async fn rig() -> Rig {
         s3: s3.state.clone(),
         on_freeze: Mutex::default(),
         on_chunk: Mutex::default(),
+        hold_look: Mutex::default(),
     });
     Rig {
         worker: Worker::new(setup, store.clone(), Default::default()),
