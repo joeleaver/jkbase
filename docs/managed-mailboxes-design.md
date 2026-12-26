@@ -639,6 +639,8 @@ As built (8b, fourth part; `mail_letter_ids.rs` in the store, `letter_ids.rs` in
 - **Signatures:** SES signs what the edge has rewritten; a signature by the client is taken off before that
   anyway, and PGP or S/MIME cover the body, which is not touched. On inbound mail the sender's DKIM or ARC may no
   longer verify. The edge verified it before, the VM checks nothing, and a user who checks by hand sees it.
+- **A known limit:** if a letter reaches a colleague by way of an outside list, their copy has SES's id. A reply to it
+  gets the writer's id in every mailbox of the project, so it threads for the writer and not for that colleague.
 - **Never in the way:** the server is asked once, for 5 seconds at most. After any failure, and for ids it doesn't
   know, the letter goes as it is. A replacement that would make a line longer than 998 bytes, or a message larger
   than the server takes, isn't made.

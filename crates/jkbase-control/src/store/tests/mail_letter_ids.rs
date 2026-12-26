@@ -109,6 +109,23 @@ fn the_right_domains_id_or_the_newest() {
     }
 }
 
+/// However often an id was used, only its last fifty pairs are looked at.
+#[test]
+fn an_id_used_over_and_over_costs_no_more() {
+    let (_d, s, _) = ready();
+    let send = ok(write(&s, JO, &["z@one.example"], NOW)).send_id;
+    let txn = s.db.begin_write().unwrap();
+    for i in 0..=50 {
+        let host = if i == 0 { "one" } else { "two" };
+        let to = [format!("x@{host}.example")].into();
+        let id = mail_id(&s);
+        Store::note_letter_id_in(&txn, &id, ONE, &format!("p-{i}"), &to, NOW + i).unwrap();
+    }
+    txn.commit().unwrap();
+    let newest = "p-50".to_string();
+    assert_eq!(theirs(&s, &send, ONE), Some(newest));
+}
+
 /// An id that can't be paired, or none, is no reason to refuse the report.
 #[test]
 fn a_report_counts_without_a_pair() {
