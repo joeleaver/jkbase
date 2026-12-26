@@ -616,10 +616,11 @@ records the failure, and kept until the VM has it.
   given up.
 - **What the other server said** is a stranger's text: one line of at most 300 printable ASCII characters, no links, marked as theirs
   and only in the body.
-- **Limits:** 100 wait for a mailbox; more are counted in one last notice. One project's VM is asked at most once in ten minutes, less
-  often if it doesn't wake (up to an hour); a mailbox that takes nothing is tried alone after up to six hours.
+- **Limits:** 100 wait for a mailbox; more are counted in one last notice. One project's VM gets a round of
+  about a minute, at most once in ten; less often if it doesn't wake (up to an hour). A notice that isn't taken holds up no
+  other, and its mailbox is tried again after up to six hours.
 - **Twice is once:** if the server stops after the VM took a notice and before that is written down, it goes again with the same
-  `Message-ID`, and the mail program drops the second.
+  `Message-ID`, and the mail program drops the second. A count is final once it is offered: what fails later is counted in a new one.
 
 ### 6.4 `Message-ID` and the Sent copy
 

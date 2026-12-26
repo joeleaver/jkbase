@@ -16,16 +16,20 @@ pub fn plain_words(said: &str, most: usize) -> String {
         if !out.is_empty() {
             out.push(' ');
         }
-        let lower = word.to_ascii_lowercase();
-        if lower.contains("://") || lower.contains("www.") {
-            out.push_str("[link]");
-        } else {
-            out.extend(word.chars().map(|c| match c {
+        let word: String = word
+            .chars()
+            .map(|c| match c {
                 '"' => '\'',
                 '\\' => '/',
                 c if c.is_ascii_graphic() => c,
                 _ => '?',
-            }));
+            })
+            .collect();
+        // As it is by now: a changed character can make one.
+        let lower = word.to_ascii_lowercase();
+        match lower.contains("://") || lower.contains("www.") {
+            true => out.push_str("[link]"),
+            false => out.push_str(&word),
         }
         if out.len() > most {
             break;
@@ -55,6 +59,7 @@ mod tests {
             ),
             ("a\0b\x1b[31m\u{85}c", "a b [31m c"),
             ("\u{202e}evil \"q\" \\", "?evil 'q' /"),
+            ("http:\\\\evil.example", "[link]"),
             (
                 "see HTTPS://evil.example/x or (www.evil.example)",
                 "see [link] or [link]",

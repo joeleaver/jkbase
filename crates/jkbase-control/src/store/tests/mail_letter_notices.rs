@@ -350,15 +350,24 @@ fn a_flood_is_counted() {
         s.letter_notices("a").unwrap().unwrap().of[0].1.len(),
         LETTER_NOTICES_AT_ONCE
     );
+    let told = s.close_letter_notice("a", &last).unwrap().unwrap();
+    assert_eq!((told.more, &told.id), (4, &last.id));
     fail(52..53, NOW + 2);
-    s.letter_notice_delivered("a", &last).unwrap();
-    let left = all(&s).into_iter().find(|n| n.more > 0).unwrap();
+    // It has to go again: as the same letter, whatever failed since.
+    let again = s.close_letter_notice("a", &told).unwrap().unwrap();
+    assert_eq!(again, told);
+    assert_eq!(s.close_letter_notice("a", &last).unwrap(), None);
+    let counts = || Vec::from_iter(all(&s).into_iter().filter(|n| n.more > 0));
+    let left = counts().pop().unwrap();
+    assert_eq!(counts(), [told.clone(), left.clone()]);
     assert_eq!(left.more, 2);
-    assert_ne!(left.id, last.id);
-    s.letter_notice_delivered("a", &last).unwrap();
-    assert_eq!(all(&s).into_iter().find(|n| n.more > 0), Some(left.clone()));
+    assert_ne!(left.id, told.id);
+    s.letter_notice_delivered("a", &told).unwrap();
+    s.letter_notice_delivered("a", &told).unwrap();
+    assert_eq!(counts(), std::slice::from_ref(&left));
+    let left = s.close_letter_notice("a", &left).unwrap().unwrap();
     s.letter_notice_delivered("a", &left).unwrap();
-    assert!(all(&s).iter().all(|n| n.more == 0));
+    assert_eq!(counts(), []);
 }
 
 #[test]

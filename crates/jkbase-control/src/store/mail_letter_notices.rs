@@ -77,6 +77,9 @@ pub struct LetterNotice {
     /// Not 0: this many failures that had no room for a notice of their own.
     #[serde(default)]
     pub more: u64,
+    /// Its count is final, as it is about to be told: what fails now is counted in another.
+    #[serde(default)]
+    pub closed: bool,
 }
 
 /// A project's notices that can go now.
@@ -103,9 +106,9 @@ fn of_mailbox(project_id: &str, mailbox: &str) -> (String, String) {
 
 fn key(project_id: &str, n: &LetterNotice) -> String {
     let (lo, _) = of_mailbox(project_id, &n.mailbox);
-    match n.more {
-        0 => format!("{lo}{:020}:{}", n.at_unix, n.id),
-        _ => format!("{lo}{REST}"),
+    match n.more > 0 && !n.closed {
+        true => format!("{lo}{REST}"),
+        false => format!("{lo}{:020}:{}", n.at_unix, n.id),
     }
 }
 
@@ -169,6 +172,7 @@ impl Store {
                 why,
                 said: said.filter(|s| !s.is_empty()),
                 more: 0,
+                closed: false,
             };
             t.insert(
                 key(&rec.project_id, &n).as_str(),
@@ -186,6 +190,7 @@ impl Store {
                 why: LetterFailure::Unknown,
                 said: None,
                 more: 0,
+                closed: false,
             };
             let before = match t.get(rest.as_str())? {
                 Some(v) => decode(v.value()),
@@ -303,28 +308,42 @@ impl Store {
         }))
     }
 
-    /// The writer's mail VM has it.
-    pub fn letter_notice_delivered(&self, project_id: &str, told: &LetterNotice) -> Result<()> {
+    /// Before a notice is offered to the VM: it as it goes, now and however often it has to go again.
+    /// `None` if it isn't there any more.
+    pub fn close_letter_notice(
+        &self,
+        project_id: &str,
+        n: &LetterNotice,
+    ) -> Result<Option<LetterNotice>> {
+        if n.more == 0 || n.closed {
+            return Ok(Some(n.clone()));
+        }
         let txn = self.db.begin_write()?;
-        {
+        let closed = {
             let mut t = txn.open_table(MAIL_GLOBAL)?;
-            let key = key(project_id, told);
-            let now: Option<LetterNotice> = match t.get(key.as_str())? {
+            let open: Option<LetterNotice> = match t.remove(key(project_id, n).as_str())? {
                 Some(v) => Some(decode(v.value())?),
                 None => None,
             };
-            let Some(mut n) = now.filter(|n| n.id == told.id) else {
-                return Ok(());
+            let Some(mut n) = open.filter(|o| o.id == n.id) else {
+                return Ok(None);
             };
-            n.more = n.more.saturating_sub(told.more);
-            if n.more == 0 {
-                t.remove(key.as_str())?;
-            } else {
-                // Those counted since are news, and another letter.
-                n.id = new_id();
-                t.insert(key.as_str(), serde_json::to_vec(&n)?.as_slice())?;
-            }
-        }
+            n.closed = true;
+            t.insert(
+                key(project_id, &n).as_str(),
+                serde_json::to_vec(&n)?.as_slice(),
+            )?;
+            n
+        };
+        txn.commit()?;
+        Ok(Some(closed))
+    }
+
+    /// The writer's mail VM has it.
+    pub fn letter_notice_delivered(&self, project_id: &str, told: &LetterNotice) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        txn.open_table(MAIL_GLOBAL)?
+            .remove(key(project_id, told).as_str())?;
         txn.commit()
     }
 

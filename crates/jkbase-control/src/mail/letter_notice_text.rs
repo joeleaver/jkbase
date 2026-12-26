@@ -13,7 +13,7 @@ const WIDE: usize = 72;
 /// The message, for the mailbox with the main address `to`. `None` if that has no domain.
 ///
 /// The same each time, by its `Message-ID` too: the mail program drops the second of a notice that
-/// comes twice. One that counts more than the last time isn't the same.
+/// comes twice.
 pub(super) fn message(n: &LetterNotice, to: &str) -> Option<Vec<u8>> {
     let (_, domain) = to.rsplit_once('@')?;
     let (to, domain) = (plain(to), plain(domain));
@@ -28,13 +28,12 @@ pub(super) fn message(n: &LetterNotice, to: &str) -> Option<Vec<u8>> {
          From: Mail delivery <postmaster@{domain}>\r\n\
          To: <{to}>\r\n\
          Subject: {subject}\r\n\
-         Message-ID: <{}.{}@{domain}>\r\n\
+         Message-ID: <{}@{domain}>\r\n\
          Auto-Submitted: auto-replied\r\n\
          MIME-Version: 1.0\r\n\
          Content-Type: text/plain; charset=us-ascii\r\n\
          Content-Transfer-Encoding: 7bit\r\n",
-        plain(&n.id),
-        n.more
+        plain(&n.id)
     );
     for p in paragraphs {
         out.push_str("\r\n");

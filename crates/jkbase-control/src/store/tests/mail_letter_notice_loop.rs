@@ -44,6 +44,10 @@ enum Does {
     Full,
     Down,
     Hang,
+    /// Takes it, after eight seconds.
+    Dawdle,
+    /// Not the first one it is offered, ever.
+    Pick,
 }
 
 /// Every try: when, for whom, what.
@@ -68,6 +72,14 @@ impl MailboxHost for Host {
         match does.unwrap_or(Does::Take) {
             Does::Take => Tried::Stored,
             Does::Full => Tried::Held(HeldWhy::NoRoom, "full".into()),
+            Does::Dawdle => {
+                sleep(Duration::from_secs(8)).await;
+                Tried::Stored
+            }
+            Does::Pick => match self.tries.lock().unwrap().len() {
+                1 => Tried::NotThisOne("no".into()),
+                _ => Tried::Stored,
+            },
             Does::Down => Tried::NoVm("down".into()),
             Does::Hang => {
                 sleep_until(times.over_by + MINUTE).await;
@@ -224,8 +236,38 @@ async fn a_vm_that_hangs_ends() {
     p.fail(JO, &[X, Y]);
     sleep(8 * MINUTE).await;
     assert_eq!(p.tried(), [(1, JO.to_string())]);
+    assert_eq!(p.waiting(), 2, "what it said too late doesn't count");
     p.does(JO, Does::Take);
     sleep(60 * MINUTE).await;
+    assert_eq!(p.waiting(), 0);
+}
+
+/// One that takes them slowly doesn't keep its turn for ever.
+#[tokio::test(start_paused = true)]
+async fn a_round_ends() {
+    let p = post(true);
+    p.does(JO, Does::Dawdle);
+    for _ in 0..6 {
+        p.fail(JO, &[X, Y]);
+    }
+    sleep(8 * MINUTE).await;
+    // The last begins in the round's 56th second.
+    assert_eq!(p.tried().len(), 8);
+    assert_eq!(p.waiting(), 4);
+    sleep(12 * MINUTE).await;
+    assert_eq!(p.waiting(), 0);
+}
+
+/// The mail server takes the mailbox, but not this message: the others don't wait for it.
+#[tokio::test(start_paused = true)]
+async fn one_that_isnt_taken_holds_up_no_other() {
+    let p = post(true);
+    p.does(JO, Does::Pick);
+    p.fail(JO, &[X, Y]);
+    sleep(2 * MINUTE).await;
+    assert_eq!(p.tries.lock().unwrap().len(), 2);
+    assert_eq!(p.waiting(), 1);
+    sleep(20 * MINUTE).await;
     assert_eq!(p.waiting(), 0);
 }
 

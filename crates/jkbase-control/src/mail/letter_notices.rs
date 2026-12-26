@@ -165,13 +165,18 @@ async fn round(
             if begun.elapsed() > ROUND {
                 break 'mailboxes;
             }
-            let Some(tried) = offer(edge, host, &waiting.plane, mailbox, notice).await else {
+            let (id, n) = (project.to_string(), notice.clone());
+            let closed = ask(&edge.store, move |s| s.close_letter_notice(&id, &n)).await?;
+            let Some(notice) = closed else {
+                continue;
+            };
+            let Some(tried) = offer(edge, host, &waiting.plane, mailbox, &notice).await else {
                 // Mail from outside has the VM's places.
                 break 'mailboxes;
             };
-            let why = match tried {
+            let (why, all) = match tried {
                 Tried::Stored => {
-                    let (id, told) = (project.to_string(), notice.clone());
+                    let (id, told) = (project.to_string(), notice);
                     ask(&edge.store, move |s| s.letter_notice_delivered(&id, &told)).await?;
                     continue;
                 }
@@ -180,13 +185,17 @@ async fn round(
                     round.no_vm = true;
                     break 'mailboxes;
                 }
-                Tried::Held(_, why) | Tried::NotThisOne(why) => why,
-                Tried::Answer(_) => "the mailbox has changed".into(),
+                // The next may be taken: it is about another letter.
+                Tried::NotThisOne(why) => (why, false),
+                Tried::Held(_, why) => (why, true),
+                Tried::Answer(_) => ("the mailbox has changed".into(), true),
             };
             tracing::info!(%project, mailbox = %mailbox.id, %why,
                 "a notice about a letter that failed waits");
             well = false;
-            break;
+            if all {
+                break;
+            }
         }
         round.mailboxes.push((mailbox.id.clone(), well));
     }

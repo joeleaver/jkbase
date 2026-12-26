@@ -13,6 +13,7 @@ fn notice(why: LetterFailure, said: Option<&str>) -> LetterNotice {
         why,
         said: said.map(Into::into),
         more: 0,
+        closed: false,
     }
 }
 
@@ -36,7 +37,7 @@ fn a_whole_notice() {
         From: Mail delivery <postmaster@a.example>\r\n\
         To: <jo@a.example>\r\n\
         Subject: Your letter to x@d.example wasn't delivered\r\n\
-        Message-ID: <lfn_1.0@a.example>\r\n\
+        Message-ID: <lfn_1@a.example>\r\n\
         Auto-Submitted: auto-replied\r\n\
         MIME-Version: 1.0\r\n\
         Content-Type: text/plain; charset=us-ascii\r\n\
@@ -96,19 +97,10 @@ fn nothing_in_a_row_gets_out_of_its_place() {
 }
 
 #[test]
-fn a_count_that_grew_is_another_message() {
+fn a_count_says_how_many() {
     let mut n = notice(LetterFailure::Unknown, None);
     n.more = 1;
-    let one = text(&n);
-    assert!(one.contains("Subject: 1 more letter of yours failed\r\n"));
+    assert!(text(&n).contains("Subject: 1 more letter of yours failed\r\n"));
     n.more = 7;
-    let seven = text(&n);
-    assert!(seven.contains("7 more letters of yours failed, counted by recipient."));
-    let id = |t: &str| {
-        t.lines()
-            .find(|l| l.starts_with("Message-ID"))
-            .unwrap()
-            .to_string()
-    };
-    assert_ne!(id(&one), id(&seven));
+    assert!(text(&n).contains("7 more letters of yours failed, counted by recipient."));
 }
