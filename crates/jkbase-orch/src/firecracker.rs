@@ -89,6 +89,14 @@ impl FirecrackerClient {
         }
     }
 
+    /// The same socket under the same rule, for a pause.
+    pub(crate) fn api(&self) -> crate::pause::Api {
+        crate::pause::Api {
+            socket: self.socket_path.clone(),
+            pid: self.pid,
+        }
+    }
+
     /// One request. A [pinned](Self::pinned) VMM may be the attacker's, so its answer also has a
     /// deadline: a long one where Firecracker writes or reads the guest's whole memory.
     async fn request(&self, method: &str, path: &str, body: Option<String>) -> Result<String> {

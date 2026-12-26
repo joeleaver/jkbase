@@ -16,12 +16,13 @@
 //! - **P0-JAIL-4** Death is the *cgroup's*: no process left in the leaf, not just the one we knew.
 //!   A jailed VMM's command line has no host path, so nothing that searches for one finds it.
 
+use super::data_drive::DataDrive;
 use super::{FcHandle, VmConfig, VmInstance};
 use crate::fc_process::proc_alive_at;
 use crate::firecracker::FirecrackerClient;
 use crate::jailer::{JailerConfig, JailerLayout, chown_to, sanitize_id, stage_ro};
 use anyhow::{Context, Result, bail, ensure};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -163,7 +164,7 @@ impl Jail {
             .map(|(i, src)| self.shared(src, &format!("drives/layer{i}")))
             .collect::<Result<_>>()?;
         let data = match &config.data_disk_path {
-            Some(src) => Some(self.data_disk(src)?),
+            Some(src) => Some(self.data_drive().seen_as(src)?),
             None => None,
         };
         if let Some((snapshot, mem)) = from {
@@ -230,32 +231,8 @@ impl Jail {
         Ok(inside.into())
     }
 
-    /// The data disk: a node of our own for the block device it is attached as, so the device's
-    /// node in `/dev` stays root's. A snapshot names the disk by this path too, so a restored VM
-    /// opens what is attached *now*, with nothing to repoint.
-    fn data_disk(&self, src: &Path) -> Result<PathBuf> {
-        const INSIDE: &str = "drives/data";
-        let meta = std::fs::metadata(src).with_context(|| format!("stat {}", src.display()))?;
-        ensure!(
-            meta.file_type().is_block_device(),
-            "{} is not a block device",
-            src.display()
-        );
-        let node = self.layout.chroot_root.join(INSIDE);
-        let c = std::ffi::CString::new(node.as_os_str().as_encoded_bytes())?;
-        // SAFETY: `c` is a NUL-terminated path that outlives the call.
-        if unsafe { libc::mknod(c.as_ptr(), libc::S_IFBLK | 0o600, meta.rdev()) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("mknod {}", node.display()));
-        }
-        chown_to(&node, self.config.uid, self.config.uid)?;
-        Ok(INSIDE.into())
-    }
-
-    /// The same for a VM that has one: from now on that path is `src`. What Firecracker has open stays.
-    pub(super) fn replace_data_disk(&self, src: &Path) -> Result<PathBuf> {
-        remove_if_there(&self.layout.chroot_root.join("drives/data"))?;
-        self.data_disk(src)
+    pub(super) fn data_drive(&self) -> DataDrive {
+        DataDrive::jailed(&self.layout.chroot_root, self.config.uid)
     }
 
     /// Start the VMM and wait until it answers, jailed as asked.
@@ -435,7 +412,7 @@ fn runs_as(status: &str, uid: u32) -> bool {
         && line("Groups:").is_some_and(|g| g.iter().all(|i| *i == uid))
 }
 
-fn remove_if_there(path: &Path) -> Result<()> {
+pub(super) fn remove_if_there(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             Err(e).with_context(|| format!("remove {}", path.display()))

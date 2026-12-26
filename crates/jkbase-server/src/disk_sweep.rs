@@ -11,8 +11,8 @@ use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::PlatformState;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
-use jkbase_orch::pause;
-use jkbase_orch::vm::FcProcess;
+use jkbase_orch::pause::{self, Api};
+use jkbase_orch::vm::{DataDrive, FcProcess};
 use jkbase_substrate::disk_copy::{CopyDevices, has_open};
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -137,11 +137,37 @@ impl Sweeper {
     }
 }
 
-/// The VM this server runs, which may be on the live device.
-struct Running {
-    fc: FcProcess,
-    api: PathBuf,
-    records: DiskRecords,
+/// The VM this server runs, which may be on the live device: what a move of it needs, for a blocking
+/// thread. An adopted one is the same.
+pub(crate) struct Running {
+    pub fc: FcProcess,
+    pub api: Api,
+    pub drive: DataDrive,
+    pub records: DiskRecords,
+}
+
+impl Running {
+    /// To be asked under the VM's lock, and good for as long as that is held. `None` if it doesn't run.
+    pub(crate) fn of(
+        plat: &PlatformState,
+        id: &str,
+        runtime_dir: PathBuf,
+        runtime: Handle,
+    ) -> Option<Self> {
+        let vm = plat.vms.get(id)?;
+        Some(Self {
+            fc: vm.process()?,
+            api: vm.api(),
+            drive: vm.data_drive(),
+            records: DiskRecords {
+                disks: plat.data_disk.clone(),
+                token: plat.disk_tokens.get(id)?.clone(),
+                runtime_dir,
+                id: id.to_string(),
+                runtime,
+            },
+        })
+    }
 }
 
 /// For the last look of somebody who has no business with a device, as udev.
@@ -160,19 +186,7 @@ pub(crate) async fn sweep_disk(
     leased(platform, id, move |lock| {
         // Under the VM's lock, so that it is still so when it is used.
         let plat = vms.blocking_lock();
-        let running = plat.vms.get(lock.id()).and_then(|vm| {
-            Some(Running {
-                fc: vm.process()?,
-                api: vm.socket_path().to_path_buf(),
-                records: DiskRecords {
-                    disks: plat.data_disk.clone(),
-                    token: plat.disk_tokens.get(lock.id())?.clone(),
-                    runtime_dir,
-                    id: lock.id().to_string(),
-                    runtime,
-                },
-            })
-        });
+        let running = Running::of(&plat, lock.id(), runtime_dir, runtime);
         drop(plat);
         let taken = copies.take_over(lock.id())?;
         let Some(d) = taken.as_ref().and_then(|t| t.devices.as_ref()) else {
@@ -232,6 +246,7 @@ fn come_back(lock: &VmGuard, d: &CopyDevices, r: &Running) -> Result<()> {
     let vm = Vm {
         api: &r.api,
         drive_id: "data",
+        drive: &r.drive,
         records: &r.records,
         doubt: doubt(r.fc.pid, r.fc.starttime).until(Instant::now() + PUSH_WAIT),
         budget: pause::BUDGET,
@@ -247,9 +262,10 @@ fn come_back(lock: &VmGuard, d: &CopyDevices, r: &Running) -> Result<()> {
     }
 }
 
-/// Resuming is safe at every instant of a move. A VM that can't be is killed: its app then boots anew
-/// as after any crash, which waits for its loops, so nothing written is lost.
-fn not_left_paused(id: &str, r: &Running) {
+/// After [`On::Lost`], on either way. Resuming is safe at every instant of a move. A VM that can't be is
+/// killed: its app then boots anew as after any crash, which waits for its loops, so nothing written is
+/// lost.
+pub(crate) fn not_left_paused(id: &str, r: &Running) {
     if let Err(e) = pause::resume_if_paused(&r.api) {
         error!(project = %id, error = %format!("{e:#}"), "a VM doesn't resume after its move off a disk copy: killed");
         r.fc.kill();

@@ -5,13 +5,16 @@ use crate::fc_process::{STOP_WAIT, kill_and_confirm, proc_alive_at, proc_startti
 use crate::firecracker::{
     BootSource, Drive, FirecrackerClient, MachineConfig, NetworkInterface, VsockConfig,
 };
+use crate::pause::Api;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use tokio::process::{Child, Command};
 use tracing::info;
 
+mod data_drive;
 mod jailed;
+pub use data_drive::DataDrive;
 pub use jailed::{JailConfig, reap_jail};
 
 #[derive(Clone)]
@@ -341,6 +344,11 @@ impl VmInstance {
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// Its API, for a pause.
+    pub fn api(&self) -> Api {
+        self.client.api()
     }
 
     pub fn vsock_path(&self) -> Option<&Path> {
