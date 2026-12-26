@@ -155,6 +155,13 @@ pub trait MailAccess: Send + Sync {
     fn close(&self, project_id: &str);
 }
 
+/// What the server knows of the mail VMs' versions (jkbase-server `mail_vm/forward.rs`).
+#[async_trait::async_trait]
+pub trait MailVersions: Send + Sync {
+    /// Whether there is no other version to go to than the one the project's mail server has.
+    async fn has_newest(&self, project_id: &str) -> anyhow::Result<bool>;
+}
+
 /// Inputs handed to the server-provided build orchestrator for one build job.
 pub struct BuildContext {
     pub project_id: String,
@@ -389,6 +396,8 @@ pub struct AppState {
     /// The mail servers' side of who gets into a mailbox; set once they are reachable. Not set ⇒ no
     /// app password can be made (503). Taking one away works even so: the store does that.
     pub mail_access: std::sync::OnceLock<Arc<dyn MailAccess>>,
+    /// Set once whoever upgrades the mail servers is there. Not set ⇒ no upgrade can begin (503).
+    pub mail_versions: std::sync::OnceLock<Arc<dyn MailVersions>>,
     /// How often setup links may be tried.
     pub(super) setup_limits: super::mailbox_setup::Limits,
     /// The host's memory for mail VMs, in MiB (jkbase-server `--mail-vm-budget-mib`): each plane
@@ -455,6 +464,7 @@ impl AppState {
             backup_keys: None,
             backup_board: None,
             mail_access: Default::default(),
+            mail_versions: Default::default(),
             setup_limits: Default::default(),
             mailboxes: false,
             mail_vm_budget_mib: 0,

@@ -175,7 +175,9 @@ async fn server() {
             // The operator's word, which also gives up a copy that is kept.
             "upgrade" | "upgrade and die" => {
                 let now = crate::platform::unix_now();
-                let begun = store.begin_mail_upgrade("shop", true, now).unwrap();
+                let begun = store
+                    .begin_mail_upgrade(&plane().unwrap(), true, now)
+                    .unwrap();
                 if command.ends_with("die") {
                     std::process::exit(0);
                 }

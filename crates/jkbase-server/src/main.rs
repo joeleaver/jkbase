@@ -474,11 +474,9 @@ async fn async_main() -> Result<()> {
     );
 
     // Makes, changes and removes the mail VMs; nothing while mailboxes are off in this build.
-    tokio::spawn(mail_vm::keeper::run(mail_vm::keeper::Keeper::new(
-        &planes,
-        mailbox_ports.sessions.clone(),
-        &args,
-    )));
+    let mail_keeper = mail_vm::keeper::Keeper::new(&planes, mailbox_ports.sessions.clone(), &args);
+    let _ = state.mail_versions.set(mail_keeper.clone()); // set nowhere else
+    tokio::spawn(mail_vm::keeper::run(mail_keeper));
     // And what is in them: the accounts follow the store's mailboxes.
     let mail_accounts =
         mail_vm::reconcile::Reconciler::new(&planes, store.clone(), mailbox_ports.sessions.clone());

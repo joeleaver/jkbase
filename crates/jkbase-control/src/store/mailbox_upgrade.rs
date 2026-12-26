@@ -34,7 +34,8 @@ pub enum UpgradeStep {
     Trying,
     /// The copy is being put in the disk's place, or is there already.
     Back,
-    /// Over: the old version, on the disk it had, which it may never have left.
+    /// Over: the old version, on the disk it had, which it may never have left. Or the new one, if
+    /// [`Upgrade::new_stays`].
     WentBack,
     /// Over: the new version serves. The copy is no way back any more, and is still there.
     Kept,
@@ -44,6 +45,7 @@ pub enum UpgradeStep {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Upgrade {
     pub step: UpgradeStep,
+    /// Also its name: later than that of the upgrade on record before it.
     pub begun_unix: u64,
     /// The copy's inode. A rename keeps it, so the disk that has it IS the copy, put back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,6 +56,16 @@ pub struct Upgrade {
     /// Why it went back. The operator's to know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// It came as far as [`UpgradeStep::Copying`], before which the disk is no longer said to be
+    /// proven: if it is said again, it is of this upgrade's version.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copied: bool,
+    /// It ended before anything was changed ([`UpgradeMove::Refused`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
+    /// [`UpgradeStep::WentBack`], but with the new version ([`UpgradeMove::Stays`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_stays: bool,
 }
 
 impl Upgrade {
@@ -76,7 +88,8 @@ impl Upgrade {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpgradeBegin {
     Begun(Box<MailboxPlane>),
-    NoPlane,
+    /// It isn't as it was seen: look again.
+    Changed,
     /// Only one that serves is upgraded.
     NotOn(PlaneState),
     /// This project's isn't over, whatever its plane's state is.
@@ -103,6 +116,9 @@ pub enum UpgradeMove<'a> {
     /// The old version's disk is in its place, its layers are in the metadata image, and nothing else
     /// of the upgrade is left. Said too early, the new version boots on the old disk, without a copy.
     IsBack,
+    /// In the place of `IsBack`: the new version had passed its checks when it was interrupted, so its
+    /// disk and layers stay, and nothing else is left.
+    Stays,
 }
 
 impl MailboxPlane {
@@ -128,17 +144,18 @@ impl MailboxPlane {
 }
 
 impl Store {
-    /// Operator: begin the upgrade of `project_id`'s mail server. From this transaction on its gate
-    /// is closed in all directions. `give_up_copy`: the disk kept from the upgrade before may go.
+    /// Operator: begin the upgrade of the mail server of the plane seen as `seen`. From this
+    /// transaction on its gate is closed in all directions. `give_up_copy`: the disk kept from the
+    /// upgrade before may go.
     pub fn begin_mail_upgrade(
         &self,
-        project_id: &str,
+        seen: &MailboxPlane,
         give_up_copy: bool,
         now: u64,
     ) -> Result<UpgradeBegin> {
         let txn = self.db.begin_write()?;
-        let Some(mut plane) = Self::plane_bound_in(&txn, project_id)? else {
-            return Ok(UpgradeBegin::NoPlane);
+        let Some(mut plane) = Self::plane_as_seen_in(&txn, seen)? else {
+            return Ok(UpgradeBegin::Changed);
         };
         if let Some(busy) = Self::mail_upgrade_at_work_in(&txn)? {
             return Ok(UpgradeBegin::Busy(busy));
@@ -150,13 +167,17 @@ impl Store {
         if let Some(until) = kept.filter(|_| !give_up_copy) {
             return Ok(UpgradeBegin::CopyKept(until));
         }
-        Self::mail_vm_may_run_in(&txn, project_id)?;
+        Self::mail_vm_may_run_in(&txn, &plane.project_id)?;
+        let last = plane.upgrade.as_ref().map_or(0, |u| u.begun_unix);
         plane.upgrade = Some(Upgrade {
             step: UpgradeStep::Asked,
-            begun_unix: now,
+            begun_unix: now.max(last.saturating_add(1)),
             copy_ino: None,
             kept_until_unix: None,
             why: None,
+            copied: false,
+            refused: false,
+            new_stays: false,
         });
         plane.go(PlaneState::Upgrading);
         Self::put_plane_in(&txn, &plane)?;
@@ -209,7 +230,7 @@ impl Store {
             UpgradeMove::Try { .. } => upgrading && from == S::Copying,
             UpgradeMove::Proven { .. } => upgrading && from == S::Trying,
             UpgradeMove::Back(_) => matches!(from, S::Asked | S::Copying | S::Trying),
-            UpgradeMove::IsBack => from == S::Back,
+            UpgradeMove::IsBack | UpgradeMove::Stays => from == S::Back,
         };
         ensure!(
             may,
@@ -222,9 +243,13 @@ impl Store {
             UpgradeMove::Refused(why) => {
                 record.step = S::WentBack;
                 record.why = Some(super::mailbox_vm::short_reason(why));
+                record.refused = true;
                 state = PlaneState::On;
             }
-            UpgradeMove::Copy => record.step = S::Copying,
+            UpgradeMove::Copy => {
+                record.step = S::Copying;
+                record.copied = true;
+            }
             UpgradeMove::Try { copy_ino } => {
                 record.step = S::Trying;
                 record.copy_ino = Some(copy_ino);
@@ -239,8 +264,9 @@ impl Store {
                 record.step = S::Back;
                 record.why = Some(super::mailbox_vm::short_reason(why));
             }
-            UpgradeMove::IsBack => {
+            UpgradeMove::IsBack | UpgradeMove::Stays => {
                 record.step = S::WentBack;
+                record.new_stays = to == UpgradeMove::Stays;
                 record.copy_ino = None;
                 // A revoked or failed one stays that.
                 if upgrading {

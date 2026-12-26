@@ -116,6 +116,24 @@ async fn an_operator_gives_shows_and_takes_back() {
     assert_eq!(grant(&st, "b").await.0, StatusCode::CREATED);
 }
 
+/// The one that is upgraded before the customers' is marked in the operator's list.
+#[tokio::test]
+async fn the_operators_list_says_whose_mail_is_the_platforms() {
+    let st = ready("pmd-own");
+    let room = 2 * jkbase_common::mailbox::MAIL_VM_SHARE_MIB as u64;
+    for (p, t) in [("a", "t1"), ("b", "t2")] {
+        st.store.enable_mailboxes(p, t, room, 1).unwrap();
+    }
+    let own = async || {
+        let all = mailboxes::admin_list_planes(State(st.clone()), admin()).await;
+        let (_, all) = json(all).await;
+        [0, 1].map(|n| all[n]["platform_own"].as_bool().unwrap())
+    };
+    assert_eq!(own().await, [false, false]);
+    assert_eq!(grant(&st, "b").await.0, StatusCode::CREATED);
+    assert_eq!(own().await, [false, true]);
+}
+
 #[tokio::test]
 async fn no_grant_without_the_list_of_needs_or_in_our_own_mail_zone() {
     let mut st = Arc::into_inner(ready("pmd-needs")).unwrap();

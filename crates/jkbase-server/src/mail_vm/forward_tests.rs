@@ -142,7 +142,7 @@ async fn begun(fake: Fake) -> (Rig, Kept, Arc<Fake>) {
     let facts = r.keeper.about.facts(&r.store, &r.plane()).unwrap();
     write_mail_image(&layers, &facts, &k.image).unwrap();
     mail_layer_store(&layers, b"base", Some(b"two"), true);
-    let begun = r.store.begin_mail_upgrade("shop", false, 1).unwrap();
+    let begun = r.store.begin_mail_upgrade(&r.plane(), false, 1).unwrap();
     assert!(matches!(begun, UpgradeBegin::Begun(_)));
     let fake = Arc::new(fake);
     Arc::get_mut(&mut r.keeper).unwrap().versions = fake.clone();
@@ -192,7 +192,9 @@ fn went_back(r: &Rig, k: &Kept) {
     for left in [&k.copy, &k.part, &k.old_image, &k.proven] {
         assert!(!left.exists(), "{left:?}");
     }
-    assert_eq!(step(r), UpgradeStep::WentBack);
+    let record = r.plane().upgrade.unwrap();
+    assert_eq!(record.step, UpgradeStep::WentBack);
+    assert!(!record.refused && !record.new_stays);
     assert_eq!(r.plane().state, PlaneState::Starting);
 }
 
@@ -236,13 +238,26 @@ async fn a_good_upgrade_serves_with_the_new_version_and_keeps_the_old_disk() {
     assert_eq!(r.vm().await, Some(VmLifecycle::Running));
     assert_eq!(std::fs::read(&blog).unwrap(), OLD, "another project's");
     // And once more: the copy is given up, and there is nothing newer.
-    r.store.begin_mail_upgrade("shop", true, 2).unwrap();
+    r.store.begin_mail_upgrade(&r.plane(), true, 2).unwrap();
     r.round(true).await;
     let why = serves_on(&r, &k, NEW).await;
     assert!(why.contains("newest"), "{why}");
     assert!(is_new(&r, &k), "never the one before that");
     assert!(k.proven.exists(), "it still is");
     assert_eq!(*fake.started.lock().unwrap(), ["old", "new"]);
+}
+
+/// What the operator's command asks before it begins one.
+#[tokio::test]
+async fn it_knows_who_has_the_newest_version() {
+    use jkbase_control::api::MailVersions;
+    let (r, k, _) = begun(Fake::default()).await;
+    assert!(!r.keeper.has_newest("shop").await.unwrap());
+    r.round(true).await;
+    went_well(&r, &k);
+    assert!(r.keeper.has_newest("shop").await.unwrap());
+    std::fs::remove_file(&k.image).unwrap();
+    assert!(r.keeper.has_newest("shop").await.is_err(), "no guess");
 }
 
 /// The old version isn't started if it runs.
@@ -471,6 +486,31 @@ async fn one_that_doesnt_say_what_it_holds_isnt_upgraded() {
             false => assert!(serves_on(&r, &k, OLD).await.contains("says nothing")),
         }
         assert!(fake.started.lock().unwrap().is_empty());
+    }
+}
+
+/// The disk is said to be proven by the upgrade before: this one, which ended before its copy, isn't
+/// told as one whose new version stays.
+#[tokio::test]
+async fn what_an_earlier_upgrade_proved_isnt_this_ones() {
+    let dies = Fake {
+        dies: true,
+        ..Fake::default()
+    };
+    let (r, k, _) = begun(dies).await;
+    std::fs::write(&k.proven, b"").unwrap();
+    runs(&r.keeper).await;
+    r.round(true).await;
+    let revoked = begun(Fake::default()).await;
+    std::fs::write(&revoked.1.proven, b"").unwrap();
+    revoked.0.store.revoke_mail("shop", "", 2).unwrap();
+    revoked.0.round(true).await;
+    revoked.0.round(true).await;
+    for (r, k) in [(r, k), (revoked.0, revoked.1)] {
+        let record = r.plane().upgrade.unwrap();
+        assert_eq!(record.step, UpgradeStep::WentBack);
+        assert!(!record.new_stays && !record.why.unwrap().contains("stays"));
+        assert!(!is_new(&r, &k) && k.proven.exists());
     }
 }
 

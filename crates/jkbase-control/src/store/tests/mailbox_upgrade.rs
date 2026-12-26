@@ -19,7 +19,8 @@ fn on(s: &Store, project: &str) {
 }
 
 fn begin(s: &Store, project: &str) -> UpgradeBegin {
-    s.begin_mail_upgrade(project, false, NOW).unwrap()
+    s.begin_mail_upgrade(&plane(s, project), false, NOW)
+        .unwrap()
 }
 
 fn go(s: &Store, to: UpgradeMove) -> Result<MailboxPlane> {
@@ -127,6 +128,7 @@ fn only_one_that_changed_nothing_can_be_refused() {
         let record = on.upgrade.unwrap();
         assert_eq!(record.step, UpgradeStep::WentBack);
         assert_eq!(record.why.as_deref(), Some("no room"));
+        assert!(record.refused);
         assert_eq!(secret(&s), old);
         // Whoever drove it knows the plane of before.
         assert!(s.step_mail_upgrade(&before, Copy).unwrap().is_none());
@@ -259,7 +261,6 @@ fn a_deleted_plane_takes_its_upgrade_along() {
 #[test]
 fn one_at_a_time_and_only_one_that_serves() {
     let (_d, s) = two();
-    assert_eq!(begin(&s, "nobody"), UpgradeBegin::NoPlane);
     assert_eq!(begin(&s, "a"), UpgradeBegin::NotOn(PlaneState::Starting));
     on(&s, "a");
     on(&s, "b");
@@ -274,7 +275,7 @@ fn one_at_a_time_and_only_one_that_serves() {
     // Failed or revoked in the middle, it still has to be put back.
     let failed = PlaneStep::Failed("x");
     s.step_mailbox_plane(&plane(&s, "b"), failed).unwrap();
-    let again = || s.begin_mail_upgrade("a", true, NOW).unwrap();
+    let again = || s.begin_mail_upgrade(&plane(&s, "a"), true, NOW).unwrap();
     assert_eq!(again(), UpgradeBegin::Busy("b".into()));
     s.revoke_mail("b", "", NOW).unwrap();
     assert_eq!(again(), UpgradeBegin::Busy("b".into()));
@@ -286,12 +287,52 @@ fn one_at_a_time_and_only_one_that_serves() {
         go(&s, to).unwrap();
     }
     // A row nobody can read may be of one that is at it.
+    let a = plane(&s, "a");
     let txn = s.db.begin_write().unwrap();
     let mut t = txn.open_table(MAILBOX_PLANE).unwrap();
     t.insert("b", b"{".as_slice()).unwrap();
     drop(t);
     txn.commit().unwrap();
-    assert!(s.begin_mail_upgrade("a", true, NOW).is_err());
+    assert!(s.begin_mail_upgrade(&a, true, NOW).is_err());
+}
+
+/// Whoever decided on what it saw decides anew: the copy it gives up may be another upgrade's by now.
+#[test]
+fn one_that_changed_since_it_was_seen_isnt_begun() {
+    let (_d, s) = two();
+    on(&s, "a");
+    let seen = plane(&s, "a");
+    assert!(matches!(begin(&s, "a"), UpgradeBegin::Begun(_)));
+    for to in [Copy, TRY, DONE] {
+        go(&s, to).unwrap();
+    }
+    let kept = plane(&s, "a");
+    let late = s.begin_mail_upgrade(&seen, true, NOW + 9).unwrap();
+    assert_eq!(late, UpgradeBegin::Changed);
+    assert_eq!(plane(&s, "a"), kept);
+    s.delete_mailbox_plane("a", NOW).unwrap();
+    let gone = s.begin_mail_upgrade(&kept, true, NOW).unwrap();
+    assert_eq!(gone, UpgradeBegin::Changed);
+}
+
+/// By its time of beginning an upgrade is told from the one before, also within a second or with
+/// the clock set back; and one put back from one that changed nothing.
+#[test]
+fn an_upgrade_isnt_taken_for_the_one_before() {
+    let (_d, s) = at(&[]);
+    let begun = |s: &Store| plane(s, "a").upgrade.unwrap().begun_unix;
+    go(&s, Refused("x")).unwrap();
+    for now in [NOW, NOW - 5] {
+        let last = begun(&s);
+        s.begin_mail_upgrade(&plane(&s, "a"), false, now).unwrap();
+        assert_eq!(begun(&s), last + 1);
+        assert!(!plane(&s, "a").upgrade.unwrap().refused);
+        go(&s, Refused("x")).unwrap();
+    }
+    s.begin_mail_upgrade(&plane(&s, "a"), false, NOW).unwrap();
+    go(&s, Back("x")).unwrap();
+    go(&s, IsBack).unwrap();
+    assert!(!plane(&s, "a").upgrade.unwrap().refused);
 }
 
 #[test]
@@ -310,7 +351,9 @@ fn a_kept_copy_goes_only_when_it_is_given_up_or_deleted() {
     assert!(!s.mail_upgrade_copy_gone(&kept).unwrap());
 
     let (_d, s) = at(&[Copy, TRY, DONE]);
-    let begun = s.begin_mail_upgrade("a", true, NOW + 1).unwrap();
+    let begun = s
+        .begin_mail_upgrade(&plane(&s, "a"), true, NOW + 1)
+        .unwrap();
     assert!(matches!(begun, UpgradeBegin::Begun(_)));
     let record = plane(&s, "a").upgrade.unwrap();
     assert_eq!(
@@ -323,6 +366,7 @@ fn a_kept_copy_goes_only_when_it_is_given_up_or_deleted() {
 #[test]
 fn a_step_of_a_newer_build_runs_nothing_and_is_kept() {
     let (_d, s) = at(&[Copy, TRY]);
+    let b = plane(&s, "b");
     let mut row = serde_json::to_value(plane(&s, "a")).unwrap();
     row["upgrade"]["step"] = "moving".into();
     let row = row.to_string();
@@ -331,7 +375,7 @@ fn a_step_of_a_newer_build_runs_nothing_and_is_kept() {
     t.insert("a", row.as_bytes()).unwrap();
     drop(t);
     txn.commit().unwrap();
-    assert!(!may(&s) && s.begin_mail_upgrade("b", false, NOW).is_err());
+    assert!(!may(&s) && s.begin_mail_upgrade(&b, false, NOW).is_err());
     s.revoke_mail("a", "", NOW).unwrap();
     let t =
         s.db.begin_read()

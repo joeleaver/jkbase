@@ -252,6 +252,12 @@ the 7 days needs the operator's word that the earlier copy may go. VMs are upgra
 operator command, first the platform's own project, and a failure stops the run. Downtime is mostly the copy,
 so it grows with the disk [A].
 
+**The command** (`jkbase mail admin upgrade <project>…` or `--all`) only begins an upgrade and looks on: the server
+does it by itself, and `mail admin planes` tells how the last one went. A run skips who has the newest version, so it can
+be repeated; with `--all` it leaves out mailboxes that are off or revoked. One that is `failed` or `starting` stops it.
+`--give-up-copy` is only for projects named, and gives nothing up where there is no newer version. The request says which
+upgrade the caller knew of last, so asking again after a lost answer begins no second one.
+
 ## 4. Client access
 
 ### 4.1 Names and certificates

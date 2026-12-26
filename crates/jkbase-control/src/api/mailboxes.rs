@@ -11,7 +11,7 @@ use super::git::data_dir;
 use super::*;
 use crate::store::{
     By, MailVmMemory, Mailbox, MailboxChange, MailboxChangeEntry, MailboxPlane, MailboxRefusal,
-    MailboxState, PlaneEnable, PlaneState,
+    MailboxState, PlaneEnable, PlaneState, Upgrade, UpgradeStep,
 };
 use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
 use jkbase_common::storage::{StorageInUse, storage_in_use};
@@ -43,6 +43,27 @@ pub struct AdminPlaneStatus {
     pub disk_mib: Option<u64>,
     /// Not deleted ones; `None` if a row can't be read.
     pub mailboxes: Option<usize>,
+    /// It has mail on the platform's own domain, so it is upgraded before the others.
+    pub platform_own: bool,
+    /// The last upgrade of its mail server. `null`, not left out: by that a command line knows a
+    /// server that can begin one.
+    pub upgrade: Option<UpgradeStatus>,
+}
+
+/// How far an upgrade is, or how it ended. By whom the disk is found again is the store's alone.
+#[derive(Serialize)]
+pub struct UpgradeStatus {
+    pub step: UpgradeStep,
+    /// Also its name: a later one's is larger.
+    pub begun_unix: u64,
+    /// Why the old version serves. It may quote what a mail server said.
+    pub why: Option<String>,
+    /// With `went_back`: nothing was changed, the old version never stopped.
+    pub refused: bool,
+    /// With `went_back`: the new version serves all the same, it had passed its checks.
+    pub new_stays: bool,
+    /// Until when the disk of before is kept.
+    pub kept_until_unix: Option<u64>,
 }
 
 /// The host's memory for mail VMs, for the operator.
@@ -244,6 +265,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         )
         .merge(super::mailbox_access::routes())
         .merge(super::mailbox_held::routes())
+        .merge(super::mailbox_upgrade::routes())
         .route("/projects/{id}/mail/changes", get(list_mailbox_changes))
         .route("/admin/mail/planes", get(admin_list_planes))
         .route("/admin/mail/budget", get(admin_mail_budget))
@@ -478,7 +500,33 @@ pub(super) async fn list_mailbox_changes(
     }
 }
 
-fn admin_status(state: &AppState, p: &MailboxPlane) -> AdminPlaneStatus {
+fn upgrade_status(u: &Upgrade) -> UpgradeStatus {
+    UpgradeStatus {
+        step: u.step,
+        begun_unix: u.begun_unix,
+        why: u.why.clone(),
+        refused: u.refused,
+        new_stays: u.new_stays,
+        kept_until_unix: u.kept_until_unix,
+    }
+}
+
+/// The project that has mail on the platform's own domain.
+fn platform_own(state: &AppState) -> anyhow::Result<Option<String>> {
+    let platform = jkbase_common::routing::normalize_host(&state.platform_domain);
+    let holder = state.store.platform_mail_holder(&platform)?;
+    Ok(holder.map(|h| h.project_id))
+}
+
+/// `p` as the operator sees it.
+pub(super) fn admin_answer(state: &AppState, status: StatusCode, p: &MailboxPlane) -> Response {
+    match platform_own(state) {
+        Ok(own) => (status, Json(admin_status(state, p, own.as_deref()))).into_response(),
+        Err(e) => internal_error(e),
+    }
+}
+
+fn admin_status(state: &AppState, p: &MailboxPlane, own: Option<&str>) -> AdminPlaneStatus {
     let count = |l: Vec<Mailbox>| {
         l.iter()
             .filter(|m| m.state != MailboxState::Deleted)
@@ -495,6 +543,8 @@ fn admin_status(state: &AppState, p: &MailboxPlane) -> AdminPlaneStatus {
         reserved_mem_mib: p.reserved_mem_mib,
         disk_mib: state.store.mail_disk_mib(&p.project_id).ok(),
         mailboxes: list.ok().flatten().map(count),
+        platform_own: own == Some(p.project_id.as_str()),
+        upgrade: p.upgrade.as_ref().map(upgrade_status),
     }
 }
 
@@ -506,9 +556,11 @@ pub(super) async fn admin_list_planes(
     if !state.is_admin_request(&headers) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match state.store.list_mailbox_planes() {
-        Ok(l) => {
-            let l: Vec<_> = l.iter().map(|p| admin_status(&state, p)).collect();
+    let planes = state.store.list_mailbox_planes();
+    match planes.and_then(|l| Ok((l, platform_own(&state)?))) {
+        Ok((l, own)) => {
+            let status = |p| admin_status(&state, p, own.as_deref());
+            let l: Vec<_> = l.iter().map(status).collect();
             Json(l).into_response()
         }
         Err(e) => internal_error(e),
@@ -552,7 +604,7 @@ pub(super) async fn admin_set_mailbox_limits(
         .store
         .set_max_mailboxes(&id, max, crate::auth::timestamp())
     {
-        Ok(Some(p)) => Json(admin_status(&state, &p)).into_response(),
+        Ok(Some(p)) => admin_answer(&state, StatusCode::OK, &p),
         Ok(None) => not_enabled(&id),
         Err(e) => internal_error(e),
     }
