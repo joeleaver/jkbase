@@ -64,7 +64,6 @@ fn add_project(r: &Rig, id: &str) {
             vm_ip: None,
             domains: Vec::new(),
             generation: None,
-            offsite_backup: false,
         })
         .unwrap();
 }

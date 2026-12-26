@@ -116,7 +116,6 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
             vm_ip: None,
             domains: Vec::new(),
             generation: None,
-            offsite_backup: false,
         })
         .unwrap();
     // Boot from a CAS-shaped rootfs path so a hibernate's snapshot is restore-viable on wake.

@@ -177,7 +177,6 @@ mod tests {
             vm_ip: None,
             domains: Vec::new(),
             generation: None,
-            offsite_backup: false,
         };
         store.create_project(&row).unwrap();
         store.mint_db_admin_token(id).unwrap();

@@ -88,6 +88,23 @@ impl Loops {
     /// Fails closed: what can't be read is an error, not "none".
     pub(crate) fn bound_to(&self, img: &Path) -> Result<Vec<String>> {
         let want = identity(img)?;
+        self.those(|file| names(Path::new(file), img, Some(want)))
+    }
+
+    /// The loops bound to `img` or, there or not, to one that was there before it: whoever runs on
+    /// one of those has a disk of that name open.
+    fn using(&self, img: &Path) -> Result<Vec<String>> {
+        let want = match identity(img) {
+            Ok(i) => Some(i),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let before = deleted(img)?;
+        self.those(|file| Path::new(file) == before || names(Path::new(file), img, want))
+    }
+
+    /// The loops whose file, by the kernel's name for it, is `ours`.
+    fn those(&self, ours: impl Fn(&str) -> bool) -> Result<Vec<String>> {
         let mut bound = Vec::new();
         for entry in std::fs::read_dir(&self.sys_block)? {
             let entry = entry?;
@@ -99,9 +116,7 @@ impl Loops {
             let Some(file) = self.backing_file(&dev)? else {
                 continue;
             };
-            let file = Path::new(&file);
-            let ours = names(file, img, Some(want));
-            if ours {
+            if ours(&file) {
                 bound.push(dev);
             }
         }
@@ -280,6 +295,12 @@ pub async fn release_image(img: &Path) -> Result<()> {
         let _ = loops.unbind(&dev, img).await;
     }
     Ok(())
+}
+
+/// The loops bound to `img`, or to one of its name that is deleted or replaced, as `/dev/loopN`. For
+/// one who means to put another image there: that takes nobody using either. Fails closed.
+pub fn loops_using(img: &Path) -> Result<Vec<String>> {
+    Loops::new().using(img)
 }
 
 #[cfg(test)]
@@ -497,9 +518,30 @@ pub(crate) mod tests {
             got,
             ["/dev/loop-elsewhere", "/dev/loop-linked", "/dev/loop-same"]
         );
+        let using = |img: &Path| {
+            let mut got = l.using(img).unwrap();
+            got.sort();
+            got
+        };
+        got.insert(0, "/dev/loop-deleted".into());
+        assert_eq!(using(&img), got);
+        // Deleted, it may still be a running VM's.
+        std::fs::remove_file(&img).unwrap();
+        assert_eq!(
+            using(&img),
+            [
+                "/dev/loop-deleted",
+                "/dev/loop-elsewhere",
+                "/dev/loop-linked",
+                "/dev/loop-same"
+            ]
+        );
+        assert!(using(&d.join("c.img")).is_empty());
+        std::fs::write(&img, b"").unwrap();
         // An unreadable list is an error, never "nobody".
         std::fs::remove_dir_all(&l.sys_block).unwrap();
         assert!(l.bound_to(&img).is_err());
+        assert!(l.using(&img).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

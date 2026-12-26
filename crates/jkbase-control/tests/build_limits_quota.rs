@@ -47,7 +47,6 @@ async fn serve(base: &std::path::Path, admin_token: Option<&str>) -> (std::net::
             vm_ip: None,
             domains: vec![],
             generation: None,
-            offsite_backup: false,
         })
         .unwrap();
 
@@ -119,51 +118,6 @@ async fn a_tenant_cannot_set_its_own_build_timeout_or_vcpus() {
             assert_eq!(set_quota(addr, &token, Some(ADMIN), body).await, 200);
             let q = store.get_quota("app").unwrap();
             assert_eq!((q.build_timeout_secs, q.build_vcpus), (Some(3600), Some(8)));
-        }
-        let _ = std::fs::remove_dir_all(&base);
-    }
-}
-
-async fn set_offsite(
-    addr: std::net::SocketAddr,
-    token: &str,
-    project: &str,
-    admin: Option<&str>,
-    body: serde_json::Value,
-) -> u16 {
-    let mut req = reqwest::Client::new()
-        .put(format!("http://{addr}/projects/{project}/offsite-backup"))
-        .bearer_auth(token)
-        .json(&body);
-    if let Some(a) = admin {
-        req = req.header("x-admin-token", a);
-    }
-    req.send().await.unwrap().status().as_u16()
-}
-
-/// The billed off-host backup opt-in is the operator's to set, never the owner's.
-#[tokio::test]
-async fn only_the_operator_sets_the_offsite_backup_opt_in() {
-    for admin_configured in [false, true] {
-        let base = std::env::temp_dir().join(format!(
-            "jkbase-offsite-opt-in-{}-{admin_configured}",
-            std::process::id()
-        ));
-        let (addr, token, store) = serve(&base, admin_configured.then_some(ADMIN)).await;
-        let on = json!({ "enabled": true });
-        assert_eq!(set_offsite(addr, &token, "app", None, on.clone()).await, 404);
-        assert_eq!(set_offsite(addr, &token, "app", Some("wrong"), on.clone()).await, 404);
-        assert!(!store.get_project("app").unwrap().unwrap().offsite_backup);
-        if admin_configured {
-            assert_eq!(set_offsite(addr, &token, "app", Some(ADMIN), on.clone()).await, 200);
-            assert!(store.get_project("app").unwrap().unwrap().offsite_backup);
-            assert_eq!(set_offsite(addr, &token, "app", Some(ADMIN), on.clone()).await, 200);
-            let off = json!({ "enabled": false });
-            assert_eq!(set_offsite(addr, &token, "app", Some(ADMIN), off).await, 200);
-            assert!(!store.get_project("app").unwrap().unwrap().offsite_backup);
-            assert_eq!(set_offsite(addr, &token, "nope", Some(ADMIN), on.clone()).await, 404);
-            let typo = json!({ "enable": true });
-            assert_eq!(set_offsite(addr, &token, "app", Some(ADMIN), typo).await, 422);
         }
         let _ = std::fs::remove_dir_all(&base);
     }

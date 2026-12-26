@@ -30,7 +30,6 @@ impl Server {
             vm_ip: None,
             domains: vec![],
             generation: None,
-            offsite_backup: false,
         };
         store.create_project(&project).unwrap();
         let generation = store.project_generation("p").unwrap().unwrap();

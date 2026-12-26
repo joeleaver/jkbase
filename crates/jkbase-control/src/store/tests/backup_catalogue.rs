@@ -288,37 +288,17 @@ fn the_confirmed_index_seq_only_rises_and_goes_with_the_project() {
     assert_eq!(s.confirmed_index_seq("alpha").unwrap(), None);
 }
 
+/// Rows written while the opt-in was in them still load, and a write drops it.
 #[test]
-fn the_opt_in_is_set_on_the_stored_row_and_only_there() {
-    let (s, _d) = store();
-    project(&s, "alpha", "t");
-    assert!(!s.get_project("alpha").unwrap().unwrap().offsite_backup);
-    assert!(s.set_project_offsite_backup("alpha", true).unwrap());
-    assert!(s.get_project("alpha").unwrap().unwrap().offsite_backup);
-    assert!(s.set_project_offsite_backup("alpha", false).unwrap());
-    assert!(!s.get_project("alpha").unwrap().unwrap().offsite_backup);
-    assert!(!s.set_project_offsite_backup("nobody", true).unwrap());
-
-    // Store-owned: a whole-row write from a copy read before the admin's change keeps it...
-    let stale = s.get_project("alpha").unwrap().unwrap();
-    s.set_project_offsite_backup("alpha", true).unwrap();
-    s.update_project(&stale).unwrap();
-    assert!(s.get_project("alpha").unwrap().unwrap().offsite_backup);
-    // ...nor can a copy turn it on, and a new row starts off whatever it says.
-    let mut forged = s.get_project("alpha").unwrap().unwrap();
-    s.set_project_offsite_backup("alpha", false).unwrap();
-    forged.offsite_backup = true;
-    s.update_project(&forged).unwrap();
-    assert!(!s.get_project("alpha").unwrap().unwrap().offsite_backup);
-    forged.id = "gamma".into();
-    s.create_project(&forged).unwrap();
-    assert!(!s.get_project("gamma").unwrap().unwrap().offsite_backup);
-    // A row from before the field reads back opted out.
+fn a_row_with_the_old_opt_in_loads() {
     let legacy: Project = serde_json::from_str(
-        r#"{"id":"x","name":"x","tenant_id":null,"current_version":null,"vm_ip":null}"#,
+        r#"{"id":"x","name":"x","tenant_id":null,"current_version":null,"vm_ip":null,
+            "offsite_backup":true}"#,
     )
     .unwrap();
-    assert!(!legacy.offsite_backup);
+    assert_eq!(legacy.id, "x");
+    let written = serde_json::to_string(&legacy).unwrap();
+    assert!(!written.contains("offsite_backup"), "{written}");
 }
 
 /// An item only noted as due is unknown off-host: a delete removes it and queues no note. Once a

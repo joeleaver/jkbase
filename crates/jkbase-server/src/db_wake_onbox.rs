@@ -76,7 +76,6 @@ fn deployed(data_dir: &Path, baselayers: &Path, rootfs: &Path) -> (Store, PathBu
             vm_ip: None,
             domains: Vec::new(),
             generation: None,
-            offsite_backup: false,
         })
         .unwrap();
     store.mint_db_splice_secret(PROJECT).unwrap();

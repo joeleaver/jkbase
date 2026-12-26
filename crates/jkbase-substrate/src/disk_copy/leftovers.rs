@@ -4,6 +4,7 @@
 use super::removal::drop_view;
 use super::*;
 use crate::loops::deleted;
+use crate::writer::{Fate, fate};
 
 /// The major number of loop devices.
 const LOOP_MAJOR: &str = "7:";
@@ -65,6 +66,22 @@ impl Place {
             }
             _ => true,
         }
+    }
+
+    /// A disk that has a snapshot's area, if any does. A VM that can't leave its live device has none
+    /// any more, so it is in no other disk's way.
+    pub fn with_area(&self) -> Result<Option<String>> {
+        let dirs = match std::fs::read_dir(&self.areas) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            dirs => dirs?,
+        };
+        for dir in dirs {
+            let dir = dir?;
+            if dir.path().join("area").try_exists()? {
+                return Ok(Some(dir.file_name().to_string_lossy().into_owned()));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether anything is there by `id`'s names, whoever's it is. Asks the kernel's device-mapper
@@ -258,6 +275,18 @@ pub fn loop_open_by(pid: u32, img: &Path) -> Result<Option<PathBuf>> {
         }
     }
     Ok(None)
+}
+
+/// [`has_open`], of a VM that may have died: one proven dead has nothing open. A live one that can't be
+/// looked at is an error, and so is one that isn't done exiting.
+pub fn has_open_still(pid: u32, starttime: u64, dev: &Path) -> Result<bool> {
+    let open = has_open(pid, dev);
+    // Only now, so that it can't have died in between.
+    match fate(pid, starttime)? {
+        Fate::Gone => Ok(false),
+        Fate::Exiting => err(format!("process {pid} is still exiting")),
+        Fate::Runs => open,
+    }
 }
 
 /// Whether `pid` has the block device `dev` open, by device number: a path can be another's by now.

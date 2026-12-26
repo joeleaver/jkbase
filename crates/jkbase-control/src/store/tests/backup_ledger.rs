@@ -41,7 +41,6 @@ fn tenantless(s: &Store, id: &str) {
         vm_ip: None,
         domains: vec![],
         generation: None,
-        offsite_backup: false,
     })
     .unwrap();
 }

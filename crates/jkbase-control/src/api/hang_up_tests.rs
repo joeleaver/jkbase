@@ -38,7 +38,6 @@ async fn a_refused_deploy_is_undone_after_the_client_hung_up() {
             vm_ip: None,
             domains: vec![],
             generation: None,
-            offsite_backup: false,
         })
         .unwrap();
     let hosting = dir.path().join("hosting");

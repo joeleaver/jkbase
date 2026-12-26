@@ -1,6 +1,7 @@
 //! Multipart upload for files over the client's threshold (1 GiB by default). Each
-//! part carries its own signed SHA-256 and Content-MD5; a failed upload is aborted so no
-//! orphaned parts are billed.
+//! part carries its own signed SHA-256 and Content-MD5; a failed upload is aborted, if the
+//! key may do that. One dropped or cut off, or whose key may not, leaves its parts at the provider, billed
+//! and in no listing of versions, until the bucket's own rule for unfinished uploads ends it.
 
 use crate::objects::{PutResult, digest_file, version_of};
 use crate::{Body, EMPTY_SHA256, Error, Req, Result, S3Client, StorageClass};

@@ -15,7 +15,6 @@ fn project(control: &Store, id: &str, tenant: &str) {
         vm_ip: None,
         domains: Vec::new(),
         generation: None,
-        offsite_backup: false,
     };
     control.create_project(&p).unwrap();
 }

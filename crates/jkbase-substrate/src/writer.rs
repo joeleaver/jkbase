@@ -1,6 +1,7 @@
 //! The process that writes a disk: that it still is the one we knew, and that it has the disk open.
 
 use std::fs::Metadata;
+use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
 /// Process start time (jiffies since boot) from field 22 of `/proc/<pid>/stat`, or
@@ -54,9 +55,99 @@ pub(crate) fn process_alive_with_identity(pid: u32, expected_starttime: u64) -> 
     }
 }
 
+/// What is known of a process by its pid and start time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fate {
+    Runs,
+    /// Its main thread has exited and shows no open files; another has them still.
+    Exiting,
+    /// Proven: it has nothing open.
+    Gone,
+}
+
+/// Unlike [`process_alive_with_identity`], what can't be read is an error, as the process may run.
+pub(crate) fn fate(pid: u32, starttime: u64) -> io::Result<Fate> {
+    let threads = || Ok(std::fs::read_dir(format!("/proc/{pid}/task"))?.count());
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+    fate_by(stat, starttime, || exists(pid), threads)
+}
+
+/// Asked without `/proc`, which can hide a process.
+fn exists(pid: u32) -> bool {
+    let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0) else {
+        return false;
+    };
+    // SAFETY: no memory is involved, and signal 0 only asks. Not a group, as `pid` is positive.
+    let there = unsafe { libc::kill(pid, 0) } == 0;
+    there || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+fn fate_by(
+    stat: io::Result<String>,
+    starttime: u64,
+    exists: impl FnOnce() -> bool,
+    threads: impl FnOnce() -> io::Result<usize>,
+) -> io::Result<Fate> {
+    let stat = match stat {
+        Ok(s) => s,
+        // The second if it went while it was read.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) && !exists() => {
+            return Ok(Fate::Gone);
+        }
+        Err(e) => return Err(e),
+    };
+    let known = stat.rsplit_once(')').and_then(|(_, rest)| {
+        let mut rest = rest.split_whitespace();
+        Some((rest.next()?, rest.nth(18)?.parse::<u64>().ok()?))
+    });
+    let Some((state, started)) = known else {
+        return Err(io::Error::other("its stat can't be read"));
+    };
+    Ok(match state {
+        // The pid is another's by now.
+        _ if started != starttime => Fate::Gone,
+        // A zombie closed its files before it became one.
+        "Z" | "X" => match threads()? {
+            0 | 1 => Fate::Gone,
+            _ => Fate::Exiting,
+        },
+        _ => Fate::Runs,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_proven_death_is_one() {
+        let stat = |state: &str| Ok(format!("7 (a) Z (b) {state} {} 42 0", "1 ".repeat(18)));
+        let of = |stat, exists, threads| fate_by(stat, 42, || exists, || Ok(threads));
+        for state in ["R", "S", "D", "T"] {
+            assert_eq!(of(stat(state), true, 1).unwrap(), Fate::Runs, "{state}");
+        }
+        assert_eq!(of(stat("Z"), true, 1).unwrap(), Fate::Gone);
+        assert_eq!(of(stat("Z"), true, 2).unwrap(), Fate::Exiting);
+        let reused = fate_by(stat("S"), 41, || true, || Ok(1));
+        assert_eq!(reused.unwrap(), Fate::Gone);
+
+        let fails = |no| Err(io::Error::from_raw_os_error(no));
+        for no in [libc::ENOENT, libc::ESRCH] {
+            assert_eq!(of(fails(no), false, 0).unwrap(), Fate::Gone);
+            assert!(of(fails(no), true, 1).is_err(), "hidden, not gone");
+        }
+        for no in [libc::EACCES, libc::EPERM, libc::EMFILE, libc::EIO] {
+            assert!(of(fails(no), false, 0).is_err(), "{no}");
+        }
+        assert!(of(Ok("7 (a) S 1".into()), true, 1).is_err());
+        let unread = fate_by(
+            stat("Z"),
+            42,
+            || true,
+            || fails(libc::EMFILE).map(|_: String| 0),
+        );
+        assert!(unread.is_err());
+    }
 
     #[test]
     fn process_starttime_reads_self_and_handles_dead() {

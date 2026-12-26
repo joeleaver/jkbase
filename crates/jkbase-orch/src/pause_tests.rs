@@ -58,8 +58,15 @@ impl Fake {
         Self { dir, log }
     }
 
+    fn api(&self) -> Api {
+        Api {
+            socket: self.dir.path().join("s"),
+            pid: None,
+        }
+    }
+
     fn pause(&self, ms: u64, work: impl FnOnce(&mut Pause<'_>) -> Result<()>) -> Outcome {
-        paused(&self.dir.path().join("s"), Duration::from_millis(ms), work).unwrap()
+        paused(&self.api(), Duration::from_millis(ms), work).unwrap()
     }
 
     fn asked(&self) -> Vec<String> {
@@ -152,7 +159,44 @@ fn a_broken_connection_still_resumes() {
 fn a_dead_vm_is_told() {
     let f = Fake::new(|b| (0, if b.contains("Resumed") { 400 } else { 204 }));
     assert_eq!(f.pause(5000, go).resumed, Resumed::No);
-    assert!(paused(&f.dir.path().join("none"), BUDGET, |_| Ok(())).is_err());
+    let none = Api {
+        socket: f.dir.path().join("none"),
+        pid: None,
+    };
+    assert!(paused(&none, BUDGET, |_| Ok(())).is_err());
+}
+
+/// P0-JAIL-2: a socket another process answers gets no request.
+#[test]
+fn a_known_vm_is_asked_at_its_own_process_only() {
+    let f = Fake::new(|_| (0, 204));
+    let me = std::process::id();
+    let at = |pid| Api {
+        pid: Some(pid),
+        ..f.api()
+    };
+    let e = paused(&at(me + 1), BUDGET, |_| Ok(())).unwrap_err();
+    assert!(format!("{e:#}").contains("is answered by"), "{e:#}");
+    assert!(f.asked().is_empty());
+    assert!(paused(&at(me), BUDGET, |_| Ok(())).unwrap().committed);
+}
+
+#[test]
+fn an_answer_without_an_end_is_cut_off() {
+    let long = format!("HTTP/1.1 200 \r\nContent-Length: {}\r\n\r\n", usize::MAX);
+    assert!(parse(long.as_bytes()).is_err());
+    let (conn, mut vm) = UnixStream::pair().unwrap();
+    let writer = std::thread::spawn(move || while vm.write_all(&[b'x'; 65536]).is_ok() {});
+    let mut answers = Answers {
+        conn,
+        buf: Vec::new(),
+        owed: 1,
+    };
+    let e = answers.next(ANSWER_WAIT).unwrap_err();
+    assert!(e.to_string().contains("doesn't end"), "{e}");
+    assert!(answers.buf.len() < 2 * MAX_ANSWER);
+    drop(answers);
+    writer.join().unwrap();
 }
 
 #[test]

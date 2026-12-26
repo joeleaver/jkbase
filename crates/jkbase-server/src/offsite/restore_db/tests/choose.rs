@@ -27,7 +27,6 @@ fn rows_of(tenant: Option<&str>) -> Rows {
         vm_ip: None,
         domains: Vec::new(),
         generation: None,
-        offsite_backup: false,
     };
     control.create_project(&project).unwrap();
     control.set_deployed_tier("p", "colocated").unwrap();

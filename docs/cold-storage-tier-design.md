@@ -298,7 +298,8 @@ and sends it again under a new random name, and the next copy names that one. A 
 is tried 10 minutes later each time. Any other failure doubles the wait, up to 6 hours.
 
 **After losing the whole server:** `docs/restore-control.md` puts the control store back with only the recovery key.
-Then `restore-db` brings managed databases' copies back as local backups, which their owners restore.
+Then `restore-disk` puts back the apps' disks that were backed up, and after it `restore-db` brings the other managed databases' copies back as local
+backups, which their owners restore.
 
 **Restoring one project's index and files by hand:** `docs/restore-files.md`. A copy that lacks a part is refused, unless the operator says to go on
 without the objects it held; a slow-tier copy that is gone is only reported, because the backup never held it. With the project's data key each
@@ -477,6 +478,18 @@ Databases, disks and mail trees: the first copy, then one a week, because each c
 the newest copy again the next day. If a check comes to nothing, a second copy of the item, the one that has waited longest, is tried the same day. So the newest good copy of a healthy item is at most about a week old. Weekly checks cost about $0.59 a month per TB of nightly copies kept.
 The keeper alerts when an item has no new copy for two days, or no good one for ten.
 **A check isn't a restore:** mail's go-live still needs one full restore done by hand, using only the recovery key, and we repeat that twice a year.
+
+#### Setting up a backup bucket
+
+By hand, with the bucket owner's key, before a server is given the bucket:
+
+- **Its storage class and its lock**: Infrequent Access and 30 days for the nightly bucket, Standard and 2 days for the hourly one, in Compliance mode.
+- **A lifecycle rule that aborts unfinished uploads 7 days after they began**, for the whole bucket, and does nothing else: no expiry, of versions or of delete markers. In S3's terms `AbortIncompleteMultipartUpload` with
+  `DaysAfterInitiation` 7. It touches unfinished uploads only, never a stored file.
+  - A file over 1 GiB goes up in parts. If the server stops, crashes or gives the upload up halfway, the parts sent stay and are billed, in no listing of files or versions, so neither the server nor the keeper sees them.
+  - The server's key [may not abort an upload](#trial-results), and doesn't get that right: this rule is what ends them. Nor may it read the rule, so **the server can't check it**: read it back with the owner's key after setting it.
+  - Seven days is longer than any upload takes. Try the rule on a trial bucket first: that OVH acts on it isn't shown under [Trial results](#trial-results).
+- **The keys**, each with its own policy ([Trial results](#trial-results)).
 
 #### How a copy is opened
 
@@ -846,7 +859,7 @@ OVH Virginia, 2026-12-17, made-up files, Infrequent Access unless noted:
    and its ledger. Until that lands, customers' files have no backup, as today. The keeper deletes nothing until its rules have been tested against false notes and bad copies.
 3. **Customer slow tier**: `RemoteSegments`, tiers in the index, mover, metering, quota, console and CLI,
    terms. Private first, then public.
-4. **Tenant data-disk backups** ([design](disk-backups-design.md)), opt-in and billed, on the same path as step 2, with the per-project opt-in flag. The projects
+4. **Tenant data-disk backups** ([design](disk-backups-design.md)), opt-in and billed, on the same path as step 2, turned on project by project. The projects
    the owner has chosen are opted in when this lands.
 5. **Sync app**: its own design.
 

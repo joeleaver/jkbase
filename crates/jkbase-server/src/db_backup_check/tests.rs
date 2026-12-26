@@ -25,7 +25,6 @@ impl Kept {
             vm_ip: None,
             domains: Vec::new(),
             generation: None,
-            offsite_backup: false,
         };
         store.create_project(&project).unwrap();
         std::fs::create_dir_all(dir.path().join("db-backups/p")).unwrap();

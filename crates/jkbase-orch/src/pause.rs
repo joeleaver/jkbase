@@ -14,11 +14,23 @@
 use crate::uds::UdsAddr;
 use anyhow::{Context, Result, anyhow, bail};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
+
+/// Firecracker's API socket, and the process every connection has to end at, if it is known: see
+/// [`FirecrackerClient::pinned`](crate::firecracker::FirecrackerClient::pinned).
+#[derive(Debug, Clone)]
+pub struct Api {
+    pub socket: PathBuf,
+    pub pid: Option<u32>,
+}
+
+/// Longer than any answer of Firecracker's. One that runs a jailed VM may be the attacker's.
+const MAX_ANSWER: usize = 1 << 20;
 
 /// How long a pause may last.
 pub const BUDGET: Duration = Duration::from_millis(500);
@@ -112,6 +124,9 @@ impl Answers {
                 self.buf.drain(..used);
                 return Ok((status, body));
             }
+            if self.buf.len() > MAX_ANSWER {
+                bail!("Firecracker's answer doesn't end");
+            }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 bail!("Firecracker didn't answer within {wait:?}");
@@ -145,6 +160,9 @@ fn parse(buf: &[u8]) -> Result<Option<(u16, String, usize)>> {
         if name.eq_ignore_ascii_case("content-length") {
             len = value.trim().parse::<usize>().context("content-length")?;
         }
+    }
+    if len > MAX_ANSWER {
+        bail!("an answer of {len} bytes");
     }
     let used = end + 4 + len;
     if buf.len() < used {
@@ -205,14 +223,14 @@ fn lock(m: &Mutex<Sending>) -> std::sync::MutexGuard<'_, Sending> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Pause the VM behind the API `socket`, do `work`, resume. The VM is resumed after `budget` whether
+/// Pause the VM behind `api`, do `work`, resume. The VM is resumed after `budget` whether
 /// `work` is done or not, and also if it fails or panics. An error means that nothing was sent.
 pub fn paused(
-    socket: &Path,
+    api: &Api,
     budget: Duration,
     work: impl FnOnce(&mut Pause<'_>) -> Result<()>,
 ) -> Result<Outcome> {
-    let conn = connect(socket)?;
+    let conn = connect(api)?;
     let answers = Answers {
         conn: conn.try_clone()?,
         buf: Vec::new(),
@@ -260,7 +278,7 @@ pub fn paused(
             (s.state, s.ended.unwrap_or(begun))
         };
         drop(done);
-        let resumed = finish(socket, &mut pause);
+        let resumed = finish(api, &mut pause);
         let error = match worked {
             Err(e) => Some(e),
             Ok(()) if state == State::Committed => None,
@@ -280,17 +298,46 @@ pub fn paused(
     })
 }
 
-fn connect(socket: &Path) -> Result<UnixStream> {
-    let addr = UdsAddr::resolve(socket)?;
+fn connect(api: &Api) -> Result<UnixStream> {
+    let addr = UdsAddr::resolve(&api.socket)?;
     let conn = UnixStream::connect(addr.path())
-        .with_context(|| format!("connect to {}", socket.display()))?;
+        .with_context(|| format!("connect to {}", api.socket.display()))?;
+    if let Some(pid) = api.pid {
+        let peer = peer(&conn).context("who answers the socket")?;
+        if peer != pid {
+            bail!("the socket is answered by {peer}, not by Firecracker {pid}");
+        }
+    }
     // Requests are far smaller than the socket's buffer: this only bounds what can't happen.
     conn.set_write_timeout(Some(ANSWER_WAIT))?;
     Ok(conn)
 }
 
+fn peer(conn: &UnixStream) -> std::io::Result<u32> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the descriptor is open, and the kernel writes at most `len` bytes of `cred`.
+    let r = unsafe {
+        libc::getsockopt(
+            conn.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    match r {
+        0 => Ok(cred.pid as u32),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
 /// Read up to the resume's answer. If this connection doesn't bring it, ask over a new one.
-fn finish(socket: &Path, pause: &mut Pause<'_>) -> Resumed {
+fn finish(api: &Api, pause: &mut Pause<'_>) -> Resumed {
     let answers = &mut pause.answers;
     let left = |until: Instant| until.saturating_duration_since(Instant::now());
     while let Ok((status, _)) = answers.next(left(pause.until)) {
@@ -306,16 +353,16 @@ fn finish(socket: &Path, pause: &mut Pause<'_>) -> Resumed {
             pause.drive = if status < 300 { Drive::New } else { Drive::Old };
         }
     }
-    match once(socket, "PATCH", "/vm", RESUME, left(pause.until)) {
+    match once(api, "PATCH", "/vm", RESUME, left(pause.until)) {
         Ok(_) => Resumed::Yes,
         Err(_) => Resumed::No,
     }
 }
 
 /// One request over a connection of its own.
-fn once(socket: &Path, method: &str, path: &str, body: &str, wait: Duration) -> Result<String> {
+fn once(api: &Api, method: &str, path: &str, body: &str, wait: Duration) -> Result<String> {
     let mut s = Sending {
-        conn: connect(socket)?,
+        conn: connect(api)?,
         state: State::Frozen,
         ended: None,
     };
@@ -332,12 +379,12 @@ fn once(socket: &Path, method: &str, path: &str, body: &str, wait: Duration) -> 
 }
 
 /// Resume the VM if a server died in its pause. Whether it was paused.
-pub fn resume_if_paused(socket: &Path) -> Result<bool> {
-    let vm: serde_json::Value = serde_json::from_str(&once(socket, "GET", "/", "", ANSWER_WAIT)?)?;
+pub fn resume_if_paused(api: &Api) -> Result<bool> {
+    let vm: serde_json::Value = serde_json::from_str(&once(api, "GET", "/", "", ANSWER_WAIT)?)?;
     if vm["state"] != "Paused" {
         return Ok(false);
     }
-    once(socket, "PATCH", "/vm", RESUME, ANSWER_WAIT)?;
+    once(api, "PATCH", "/vm", RESUME, ANSWER_WAIT)?;
     Ok(true)
 }
 

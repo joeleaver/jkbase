@@ -25,7 +25,7 @@ use crate::loop_dev::{self, backing};
 use crate::loops::{Loops, identity};
 use crate::{Result, SubstrateError};
 pub use doubt::Doubt;
-pub use leftovers::{Leftover, has_open, loop_open_by};
+pub use leftovers::{Leftover, has_open, has_open_still, loop_open_by};
 pub use registry::{AtWork, Copies, TakenOver};
 use removal::remove;
 use std::fs::File;
@@ -33,7 +33,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 pub use steps::{Back, There};
 use watch::Watch;
@@ -52,6 +52,10 @@ const POLL: Duration = Duration::from_millis(2);
 
 fn err<T>(why: impl Into<String>) -> Result<T> {
     Err(SubstrateError::Backend(why.into()))
+}
+
+fn also_on<T>(others: &[String]) -> Result<T> {
+    err(format!("also on the image: {}", others.join(", ")))
 }
 
 /// Where snapshot areas live (one directory per id, outside the data disks) and how devices are named.
@@ -89,6 +93,14 @@ impl Place {
 
     pub fn area(&self, id: &str) -> PathBuf {
         self.areas.join(id).join("area")
+    }
+
+    /// The room that the area of a disk of `disk` bytes takes, all of it from the start: the disk and
+    /// 2%, so that a small one can't overflow it, up to the most.
+    pub fn area_bytes(&self, disk: u64) -> u64 {
+        (disk + disk / 50)
+            .min(self.area_max)
+            .next_multiple_of(CHUNK * 512)
     }
 }
 
@@ -162,7 +174,7 @@ impl Cancel {
 
     fn check(&self) -> Result<()> {
         if self.is_cancelled() {
-            return err("the copy was cancelled while it was prepared");
+            return Err(SubstrateError::CopyGaveWay);
         }
         Ok(())
     }
@@ -204,11 +216,6 @@ struct Area {
 }
 
 impl Area {
-    /// The disk and 2%, so that a small one can't overflow it.
-    fn bytes(disk: u64, max: u64) -> u64 {
-        (disk + disk / 50).min(max).next_multiple_of(CHUNK * 512)
-    }
-
     fn make(path: PathBuf, bytes: u64, cancel: &Cancel) -> Result<(Self, File)> {
         let dir = path.parent().expect("an area is in its id's directory");
         std::fs::create_dir_all(dir)?;
@@ -284,8 +291,7 @@ impl Prepared {
         if !m.is_file() || m.len() == 0 || m.len() % 4096 != 0 {
             return err(format!("{} is not a disk image", img.display()));
         }
-        let (area, area_file) =
-            Area::make(place.area(id), Area::bytes(m.len(), place.area_max), cancel)?;
+        let (area, area_file) = Area::make(place.area(id), place.area_bytes(m.len()), cancel)?;
         // Before the first look at who has the image, so that nothing falls between the two.
         let watch = Watch::new(&file)?;
         let bind = |f: &File, name: &Path| -> Result<Loop> {
@@ -492,7 +498,7 @@ impl CopyDevices {
         if others.is_empty() {
             return Ok(());
         }
-        err(format!("also on the image: {}", others.join(", ")))
+        also_on(&others)
     }
 
     /// The live device is the one made here, over loop B.
@@ -552,13 +558,23 @@ impl CopyDevices {
     /// Asked when the reading has ended and before anything read is used: was it the disk as it was at
     /// the one moment? Nobody else can have written since, and the snapshot lost nothing.
     pub fn still_exact(&self) -> Result<()> {
-        let checked = (|| {
+        self.exact_and_alone()?;
+        std::thread::sleep(SETTLE);
+        self.undisturbed()
+    }
+
+    /// The kernel takes a loop off its list a moment before it closes the file, so one that had just
+    /// gone at this look is given [`SETTLE`] to show at the next. One that comes from here on is too
+    /// late to matter: the reading has ended.
+    fn exact_and_alone(&self) -> Result<()> {
+        self.or_void(|| {
             self.check_exact()?;
-            self.alone()?;
-            // The kernel takes a loop off its list a moment before it closes the file, so one that
-            // had just gone when we looked is given time to show. One that comes from here on is
-            // too late to matter: the reading has ended.
-            std::thread::sleep(SETTLE);
+            self.alone()
+        })
+    }
+
+    fn undisturbed(&self) -> Result<()> {
+        self.or_void(|| {
             if self.closed()? != 0 {
                 return err("somebody else had the image open for writing");
             }
@@ -571,12 +587,28 @@ impl CopyDevices {
             }
             // Dropping the view voids it first, so one dropped meanwhile shows here.
             self.check_exact()
-        })();
+        })
+    }
+
+    fn or_void(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
+        let checked = check();
         if let Err(e) = &checked {
             self.void(e.to_string());
         }
         checked
     }
+}
+
+/// [`CopyDevices::still_exact`] for a copier, which has no share in the devices while it waits: a boot
+/// that ends the copy meanwhile would find loop B kept.
+pub fn still_exact(copy: &Weak<CopyDevices>) -> Result<()> {
+    let there = || {
+        let gone = || SubstrateError::Backend("the copy gave way".into());
+        copy.upgrade().ok_or_else(gone)
+    };
+    there()?.exact_and_alone()?;
+    std::thread::sleep(SETTLE);
+    there()?.undisturbed()
 }
 
 #[cfg(test)]

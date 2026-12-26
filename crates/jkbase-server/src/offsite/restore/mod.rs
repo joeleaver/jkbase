@@ -15,6 +15,7 @@
 //! checked before they become paths or requests.
 
 mod abandon;
+pub(in crate::offsite) mod by_hand;
 pub(crate) mod cli;
 pub(in crate::offsite) mod fetch;
 pub(in crate::offsite) mod install;

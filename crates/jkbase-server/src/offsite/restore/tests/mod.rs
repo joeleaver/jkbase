@@ -276,7 +276,6 @@ impl Down {
             vm_ip: None,
             domains: Vec::new(),
             generation: None,
-            offsite_backup: false,
         };
         self.control.create_project(&p).unwrap();
     }

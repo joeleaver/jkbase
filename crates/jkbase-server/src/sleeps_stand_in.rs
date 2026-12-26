@@ -316,7 +316,6 @@ impl Vm {
                 vm_ip: None,
                 domains: vec![],
                 generation: None,
-                offsite_backup: false,
             })
             .unwrap();
         let agent = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -484,7 +483,7 @@ impl Vm {
         }
     }
 
-    fn snapshots(&self) -> Vec<std::path::PathBuf> {
+    pub(super) fn snapshots(&self) -> Vec<std::path::PathBuf> {
         let root = self.dir.path().join("snapshots").join(self.id);
         let found = std::fs::read_dir(root).into_iter().flatten();
         found.map(|e| e.unwrap().path()).collect()

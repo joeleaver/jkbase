@@ -187,6 +187,56 @@ fn an_older_server_reads_what_is_kept() {
     assert_eq!(keys, known);
 }
 
+/// An upload counts from its start, as one with the copy it becomes, for its tenant even once its item
+/// is retired; a retired item gets none.
+#[test]
+fn an_upload_counts_from_its_start_and_once() {
+    let (s, _d) = store();
+    project(&s, "alpha", "t");
+    set(&s, "alpha", true);
+    let first = begin(&s, "alpha").unwrap();
+    let upload = |item: &ItemId, file: &str| s.begin_backup_upload(item, file, 2).unwrap();
+    assert!(upload(&first, "f1"));
+    copy(&s, &first, "f1", 1).unwrap();
+    assert!(s.may_send_backup_copy(&first, 2).unwrap(), "counted twice");
+    assert!(upload(&first, "f2"));
+    assert!(!upload(&first, "f3"));
+    // Another file's record leaves it counted.
+    copy(&s, &first, "f1-again", 1).unwrap();
+    assert!(!s.may_send_backup_copy(&first, 3).unwrap());
+    set(&s, "alpha", false);
+    assert!(!upload(&first, "f4"));
+    set(&s, "alpha", true);
+    let second = begin(&s, "alpha").unwrap();
+    assert!(!upload(&second, "f5"), "off and on buys more");
+}
+
+/// The last upload that came to nothing, of this item alone, until a day has gone by; a copy is none.
+#[test]
+fn an_upload_without_a_copy_is_known_for_a_day() {
+    let (s, _d) = store();
+    for id in ["alpha", "beta"] {
+        project(&s, id, "t");
+        set(&s, id, true);
+    }
+    let (item, other) = (begin(&s, "alpha").unwrap(), begin(&s, "beta").unwrap());
+    let begun = |now: u64| s.unrecorded_upload(&item, now).unwrap();
+    let before = now_unix();
+    assert_eq!(begun(before), None);
+    assert!(s.begin_backup_upload(&other, "f0", 2).unwrap());
+    assert!(s.begin_backup_upload(&item, "f1", 2).unwrap());
+    let at = begun(now_unix()).unwrap();
+    assert!((before..=now_unix()).contains(&at));
+    // Another file's copy, sent later, neither is it nor hides it.
+    copy(&s, &item, "f2", 1).unwrap();
+    assert_eq!(begun(now_unix()), Some(at));
+    assert_eq!(begun(at + DAY_SECS + 1), None);
+    // From a clock that was ahead.
+    assert_eq!(begun(at - 2 * CLOCK_SLACK_SECS), None);
+    copy(&s, &item, "f1", 1).unwrap();
+    assert_eq!(begun(now_unix()), None);
+}
+
 #[test]
 fn a_disk_copy_says_what_it_is_billed_on_and_no_other_does() {
     let (s, _d) = store();

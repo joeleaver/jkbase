@@ -26,7 +26,6 @@ fn pushed(dir: &std::path::Path) -> (Arc<AppState>, UnboundedReceiver<()>) {
             vm_ip: None,
             domains: vec![],
             generation: None,
-            offsite_backup: false,
         })
         .unwrap();
     let mut state = AppState::new(store, LogStore::new(dir.join("logs")), hosting);

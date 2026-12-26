@@ -147,8 +147,19 @@ fn names_and_areas_can_not_collide() {
 
 #[test]
 fn an_area_holds_a_small_disk_whole_and_is_capped() {
-    assert!(Area::bytes(1 << 30, AREA_MAX) > 1 << 30);
-    assert_eq!(Area::bytes(8 << 30, AREA_MAX), AREA_MAX);
+    let place = Place::new("/areas");
+    assert!(place.area_bytes(1 << 30) > 1 << 30);
+    assert_eq!(place.area_bytes(8 << 30), AREA_MAX);
+}
+
+#[test]
+fn an_area_is_whole_chunks() {
+    let mut place = Place::new("/areas");
+    let chunk = CHUNK * 512;
+    // With its 2%, one chunk and a bit.
+    assert_eq!(place.area_bytes(chunk), 2 * chunk);
+    place.area_max = chunk + 1;
+    assert_eq!(place.area_bytes(1 << 30), 2 * chunk);
 }
 
 #[test]
@@ -279,8 +290,8 @@ fn a_loop_that_does_not_go_voids_the_move() {
     let mut lab = Lab::new("held");
     let d = lab.devices();
     let other = rw(&lab.a);
-    let e = lab.there(&d).unwrap_err().to_string();
-    assert!(e.contains("also on the image"), "{e}");
+    let e = lab.there(&d).unwrap_err();
+    assert!(matches!(e, SubstrateError::LoopHeld { .. }), "{e}");
     assert!(d.open_frozen().is_err());
     d.void("the move there");
     d.drop_frozen().unwrap();
@@ -484,6 +495,15 @@ fn a_write_lost_before_the_pause_is_told_by_its_push() {
             d.remove().unwrap();
         });
     }
+}
+
+/// Told apart from a failure: whoever came first was in the right.
+#[test]
+fn a_cancelled_preparation_gave_way() {
+    let cancel = Cancel::default();
+    assert!(matches!(cancel.take(), Err(SubstrateError::Backend(_))));
+    cancel.cancel();
+    assert!(matches!(cancel.take(), Err(SubstrateError::CopyGaveWay)));
 }
 
 /// Whoever stops or attaches a disk whose copy is prepared and waits for the lock waits for nobody.

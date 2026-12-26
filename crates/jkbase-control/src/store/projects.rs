@@ -71,14 +71,6 @@ pub struct Project {
     /// binary ignores the key (its rewrite drops it → re-minted here → caches go cold: safe).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
-    /// The tenant opted in (billed) to off-host backups of what isn't always backed up: today,
-    /// server apps' data disks. Managed databases, the local object store and the control store
-    /// are backed up regardless. Store-owned like `generation`: only
-    /// [`Store::set_project_offsite_backup`] (platform admin) changes it; a new row starts
-    /// opted out and [`Store::update_project`] keeps the stored value, so a whole-row write
-    /// from a copy read before the admin's change can't revert it.
-    #[serde(default)]
-    pub offsite_backup: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,7 +192,7 @@ pub(super) fn backfill_generations(txn: &redb::WriteTransaction) -> Result<usize
 impl Store {
     /// Register `project` as a NEW incarnation of its slug: insert-only, with a freshly minted
     /// generation (the caller's `generation` is ignored, so a hand-built copy can never forge
-    /// it; likewise its `offsite_backup`, which starts off). Refuses ([`ProjectExists`]) when
+    /// it). Refuses ([`ProjectExists`]) when
     /// the id is taken: by a live row — an upsert would keep the old incarnation's generation
     /// and hand its build caches to whoever re-registered the slug — or by a delete tombstone
     /// whose cleanup hasn't finished (see `tombstones`), so the next owner can't inherit the
@@ -219,7 +211,6 @@ impl Store {
             }
             let mut row = project.clone();
             row.generation = Some(mint_generation());
-            row.offsite_backup = false;
             let data = serde_json::to_vec(&row)?;
             table.insert(project.id.as_str(), data.as_slice())?;
             project_owners::add_in(&txn, &row)?;
@@ -262,10 +253,7 @@ impl Store {
                 "project '{}': update_project cannot change its tenant",
                 project.id
             );
-            // Store-owned: the copy's value may predate the admin's last change.
-            let mut row = project.clone();
-            row.offsite_backup = stored.offsite_backup;
-            let data = serde_json::to_vec(&row)?;
+            let data = serde_json::to_vec(project)?;
             table.insert(project.id.as_str(), data.as_slice())?;
         }
         // A served deployment the new row no longer serves (needs-redeploy, or `current_version`
@@ -283,23 +271,6 @@ impl Store {
         }
         txn.commit()?;
         Ok(())
-    }
-
-    /// Set the off-host backup opt-in ([`Project::offsite_backup`]) on the row as stored, in
-    /// one write transaction (never from a cached copy). `false` if the project doesn't exist.
-    pub fn set_project_offsite_backup(&self, id: &str, enabled: bool) -> Result<bool> {
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(PROJECTS)?;
-            let mut row = match table.get(id)? {
-                Some(data) => serde_json::from_slice::<Project>(data.value())?,
-                None => return Ok(false),
-            };
-            row.offsite_backup = enabled;
-            table.insert(id, serde_json::to_vec(&row)?.as_slice())?;
-        }
-        txn.commit()?;
-        Ok(true)
     }
 
     /// The project's current generation (see [`Project::generation`]), or `None` if it doesn't

@@ -139,7 +139,6 @@ mod tests {
             vm_ip: None,
             domains: Vec::new(),
             generation: None,
-            offsite_backup: false,
         };
         store.create_project(&project).unwrap();
         store.create_db_backup("p", "t", "b", "p/b.tar").unwrap();

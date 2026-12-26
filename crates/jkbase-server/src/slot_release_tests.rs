@@ -253,7 +253,6 @@ async fn a_slot_taken_back_rests_from_its_last_end() {
         vm_ip: None,
         domains: vec![],
         generation: None,
-        offsite_backup: false,
     };
     fx.store.create_project(&project).unwrap();
     assert_eq!(fx.next("srback"), OLD);

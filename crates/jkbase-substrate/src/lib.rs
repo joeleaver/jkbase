@@ -39,7 +39,7 @@ mod writer;
 pub use flock_lease::FlockLease;
 pub use localfs_blob::LocalFsBlobStore;
 pub use localloop_disk::LocalLoop;
-pub use loops::release_image;
+pub use loops::{loops_using, release_image};
 pub use redb_control::RedbControlStore;
 
 // Cluster-grade R4 over any S3-compatible endpoint (optional, no cloud dep by default).
@@ -121,6 +121,17 @@ pub enum SubstrateError {
     /// Somebody writes the VM's pages down already ([`disk_copy::Doubt::marked`]).
     #[error("the VM's pages are being written down already")]
     PushGoesOn,
+    /// The loop a VM was moved off is held by somebody without business there, as udev, so the copy is
+    /// void. The VM runs on, and the next try may well do.
+    #[error("{dev}, which the VM left, is still held after {waited:?}")]
+    LoopHeld {
+        dev: String,
+        waited: std::time::Duration,
+    },
+    /// A copy of the disk was called off before it was made: whoever starts, stops or attaches the disk
+    /// comes first, and so does a server that goes down.
+    #[error("the copy gave way")]
+    CopyGaveWay,
     /// The lease for `scope` is currently held by a live holder (not expired).
     #[error("lease for '{scope}' is held by another holder")]
     LeaseHeld { scope: String },

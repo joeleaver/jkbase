@@ -11,7 +11,8 @@ use crate::disk_sweep::Sweeper;
 use crate::handoff::HandoffRecord;
 use crate::vm_lock::VmLocks;
 use jkbase_control::store::Store;
-use jkbase_orch::vm::{FcProcess, VmInstance};
+use jkbase_orch::pause::Api;
+use jkbase_orch::vm::{DataDrive, FcProcess, VmInstance};
 use jkbase_substrate::disk_copy::{Cancel, Place, Prepared, has_open};
 use jkbase_substrate::{FlockLease, Lease, LocalLoop};
 use std::time::Instant;
@@ -137,14 +138,19 @@ fn a_server_that_dies() {
         runtime: runtime.handle().clone(),
     };
     let lock = VmLocks::default().try_lock(&id).unwrap();
-    let sock = site.runtime_dir.join(&id).join("firecracker.sock");
+    let api = Api {
+        socket: site.runtime_dir.join(&id).join("firecracker.sock"),
+        pid: Some(rec.fc_pid),
+    };
+    let drive = DataDrive::default();
     let (going, coming) = (
         |s: Step| die_at(&format!("there {s:?}")),
         |s: Step| die_at(&format!("back {s:?}")),
     );
     let vm = |at| Vm {
-        api: &sock,
+        api: &api,
         drive_id: "data",
+        drive: &drive,
         records: &records,
         doubt: doubt(rec.fc_pid, rec.fc_starttime),
         budget: pause::BUDGET,
@@ -310,7 +316,7 @@ fn an_abandoned_copy_is_swept_while_the_server_runs() {
     } = real;
     let site = site(&s.dir);
     let fc = vm.process().unwrap();
-    let api = vm.socket_path().to_path_buf();
+    let api = vm.api();
     let rec = record(&s.id, fc.pid, fc.starttime, &on);
     handoff::write(&site.runtime_dir, &s.id, &rec).unwrap();
     let platform = server(&s.dir);
@@ -340,6 +346,7 @@ fn an_abandoned_copy_is_swept_while_the_server_runs() {
     let to_vm = Vm {
         api: &api,
         drive_id: "data",
+        drive: &DataDrive::default(),
         records: &records,
         doubt: doubt(fc.pid, fc.starttime),
         budget: pause::BUDGET,
