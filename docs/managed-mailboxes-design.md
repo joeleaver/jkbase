@@ -236,9 +236,13 @@ of the disk**, and the copy is only useful while nothing new has been accepted:
    **Bad, or no answer in 5 minutes:** put the copy back and boot the old layer. Nothing was accepted in
    between and nothing sent, so nothing is lost or doubled.
 
-The step reached is recorded in the control store before each move, so a server restart continues or
-undoes it. VMs are upgraded one at a time by an operator command, first the platform's own project,
-and a failure stops the run. Downtime is mostly the copy, so it grows with the disk [A].
+The step reached is recorded in the control store before each move (`store/mailbox_upgrade.rs`), so after a
+restart in the middle the next server undoes it. A plane with an unfinished record can't become `on`, and its
+VM runs for the upgrade only, also after a revocation and a new approval: first the old disk is put back. The
+copy's inode is on record: a disk that has it is the copy, already back in its place. A second upgrade within
+the 7 days needs the operator's word that the earlier copy may go. VMs are upgraded one at a time by an
+operator command, first the platform's own project, and a failure stops the run. Downtime is mostly the copy,
+so it grows with the disk [A].
 
 ## 4. Client access
 
