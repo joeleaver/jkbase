@@ -133,7 +133,6 @@ async fn a_project_that_ran_can_be_deployed_again() {
         vm_ip: Some("172.16.0.2".into()),
         domains: vec!["plain.example.com".into()],
         generation: None,
-        offsite_backup: false,
     };
     u.r.control.create_project(&plain).unwrap();
     let slot = |n: u8| (format!("172.16.0.{n}"), "02::1".into(), format!("tap{n}"));

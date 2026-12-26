@@ -204,7 +204,6 @@ impl Harness {
                 vm_ip: None,
                 domains: Vec::new(),
                 generation: None,
-                offsite_backup: false,
             })
             .unwrap();
         self.store.set_deployed_tier(id, "colocated").unwrap();
