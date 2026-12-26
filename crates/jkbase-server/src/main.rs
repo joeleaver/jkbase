@@ -484,6 +484,11 @@ async fn async_main() -> Result<()> {
     let mail_deliveries =
         mail_vm::deliver::Deliverer::new(mail_accounts.clone(), activity_tracker.clone());
     tokio::spawn(mail_vm::reconcile::run(mail_accounts));
+    // Reads a mailbox out into its project's bucket. First what the last server left of that.
+    let mail_exports =
+        mail_vm::export::Exporter::new(mail_deliveries.clone(), objectstore_svc.clone());
+    mail_exports.end_old();
+    let _ = state.mail_exports.set(mail_exports); // set nowhere else
     // Whether each of them takes mail at all.
     tokio::spawn(mail_vm::probe::run(mail_vm::probe::Prober::new(
         mail_deliveries.clone(),

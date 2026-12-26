@@ -15,6 +15,8 @@ use tokio::time::sleep;
 
 #[path = "edge_tests.rs"]
 mod edge;
+#[path = "export_tests.rs"]
+mod export;
 #[path = "notify_tests.rs"]
 mod notify;
 #[path = "probe_tests.rs"]
