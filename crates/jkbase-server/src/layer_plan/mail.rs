@@ -174,7 +174,12 @@ pub(crate) fn write_mail_image(store_dir: &Path, facts: &MailboxFacts, image: &P
         .context("mkfs of the mail VM's metadata image")?;
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
     std::fs::File::open(&tmp)?.sync_all()?;
-    std::fs::rename(&tmp, image).context("publish the mail VM's metadata image")
+    std::fs::rename(&tmp, image).context("publish the mail VM's metadata image")?;
+    // There for good: what is noted of the disk next goes with these layers.
+    let dir = image.parent().context("an image is in a directory")?;
+    std::fs::File::open(dir)?
+        .sync_all()
+        .context("sync the directory of the mail VMs' images")
 }
 
 #[cfg(test)]

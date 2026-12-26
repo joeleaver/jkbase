@@ -12,7 +12,7 @@
 //!   on the disk for good. Only then is its inode put on record, and only then does anything touch the
 //!   disk itself;
 //! - the image of before is kept as a hard link, after that inode is on record, and the link is on the
-//!   disk for good before the image is replaced;
+//!   disk for good before the image is replaced, for good too;
 //! - when all checks have passed, `proven` is made, for good, and only then is the plane opened.
 //!
 //! So without an inode on record disk and image are the old version's, and an image that is kept
@@ -43,9 +43,9 @@ pub(super) fn to_undo(plane: &MailboxPlane) -> bool {
     plane.in_upgrade() && !begun && plane.state != PlaneState::Unknown
 }
 
-/// Put the old version's disk and layers back, with the VM proven dead; or end the upgrade with the new
-/// version, if that is proven. After an `Ok` the upgrade is over, or the plane changed meanwhile and the next round looks again. May be done again from
-/// wherever it was killed.
+/// Put the old version's disk and layers back, with the VM proven dead; or end the upgrade with the
+/// new version, if that is proven. After an `Ok` the upgrade is over, or the plane changed meanwhile
+/// and the next round looks again. May be done again from wherever it was killed.
 pub(super) async fn undo(platform: &Arc<Mutex<PlatformState>>, plane: &MailboxPlane) -> Result<()> {
     let (platform, plane) = (platform.clone(), plane.clone());
     to_the_end(async move {
