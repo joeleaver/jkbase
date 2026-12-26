@@ -1,6 +1,7 @@
 //! Hears from the mail VMs who gave them a wrong password at the mail ports (design §4.3), for
-//! [`Standings`] to count, and ends the sessions of a refused address that go on trying: the mail
-//! server's own limit on a session starts anew when a client signs out in it. The host can't see it itself: it passes those sessions on unread.
+//! [`Standings`] to count. The host passes those sessions on unread, so it can't see one itself. It
+//! also ends the sessions of a refused address that go on trying: the mail server's own limit on a
+//! session starts anew when a client signs out in it.
 //!
 //! The VM isn't trusted. What it says is counted for the VM that was asked, by the host's own name
 //! for it, and only if it is still the one that runs there; it may shut addresses out of itself.
@@ -8,7 +9,8 @@
 //! others' by more than that time.
 //!
 //! What a server start forgets: all of it. What the VMs told the server before isn't counted again.
-//! What a VM's cold start forgets: what it hadn't been asked for yet, at most a round's worth.
+//! What a VM's cold start forgets: what it hadn't been asked for yet, and what it notes before it is
+//! first asked again, each at most a round's worth.
 
 use crate::agent_client::agent_json;
 use crate::platform::{PlatformState, VmLifecycle};

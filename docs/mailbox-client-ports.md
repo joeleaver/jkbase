@@ -126,7 +126,7 @@ for the addresses (`jkbase-server/src/mail_vm/wrong_passwords.rs`). So an addres
 more, on the connections it has and those it makes. A session that gives a wrong
 password while its address is refused is ended the same way. What isn't counted:
 
-- what a VM noted before the first time a started server asks it;
+- what a VM noted before the first time it is asked, after the server's start or its own cold start;
 - when a VM stops, what it hadn't been asked for yet. One that only sleeps keeps it;
 - beyond 512 between two questions, the oldest.
 
