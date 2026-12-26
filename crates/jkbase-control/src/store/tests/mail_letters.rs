@@ -381,6 +381,21 @@ fn the_gate_and_the_worker_judge_a_letter_alike() {
                 newer(s, MAIL_OUTBOUND, "a", "state");
             },
         ),
+        (
+            "outbound is only requested, the approval is a newer build's",
+            Never,
+            |s| {
+                let mut o = s.get_mail_outbound("a").unwrap().unwrap();
+                o.state = OutboundState::Requested;
+                let row = serde_json::to_vec(&o).unwrap();
+                let txn = s.db.begin_write().unwrap();
+                let mut t = txn.open_table(MAIL_OUTBOUND).unwrap();
+                t.insert("a", row.as_slice()).unwrap();
+                drop(t);
+                txn.commit().unwrap();
+                newer(s, MAIL_APPROVALS, "a", "state");
+            },
+        ),
         ("outbound mail is gone", Never, |s| {
             s.delete_mail_outbound("a").unwrap();
         }),

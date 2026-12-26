@@ -540,7 +540,8 @@ What only one side asks, on purpose:
 An accepted letter can also fail at the provider (refused for good) or with the edge's disk (its body lost). Until §6.3's failure notices
 exist, each of these ends is in the project's send log, among the failures, with its reason and mailbox; nothing tells the writer yet,
 so **mailboxes aren't switched on before the notices**. If the record itself is gone (the project was deleted, or the control
-store restored to before the letter), only the edge's log has it.
+store restored to before the letter), or is still in a state only a newer server understands after the 24 hours, only the edge's
+log has it.
 
 Mail between two mailboxes of one project never leaves the VM, so there the Sieve script of §3.3 checks the header [M, but for
 a bare CR: PR 19 of §13]. A hostile VM can skip it, but that only fools its own project.

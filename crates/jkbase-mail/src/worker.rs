@@ -471,6 +471,11 @@ impl Inner {
                 if matches!(r, Report::Submitted { .. } | Report::SubmittedLetter { .. }) {
                     tracing::error!(send_id = %id, status, "mail submitted report refused");
                 }
+                // The send log won't say how this letter ended, so this line does.
+                if let (true, Report::Failed { reason }) = (env.letter, &r) {
+                    tracing::warn!(send_id = %id, status, %reason,
+                        "letter failed, and the server's record can't show it");
+                }
             }
             Err(e) => {
                 tracing::warn!(send_id = %id, error = %e, "mail report deferred");
