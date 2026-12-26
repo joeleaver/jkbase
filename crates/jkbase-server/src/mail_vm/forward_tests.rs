@@ -24,6 +24,11 @@ struct Fake {
     /// The new version doesn't come up, or doesn't pass its checks.
     no_start: bool,
     wrong: bool,
+    /// The old version doesn't say what it holds; and its VM ends over it.
+    silent: bool,
+    dies: bool,
+    /// The old version's disk is larger once it has started.
+    grows_to: Option<u64>,
     /// The versions that were started, in turn.
     started: SyncMutex<Vec<&'static str>>,
 }
@@ -38,6 +43,14 @@ fn read(disk: &Path) -> Vec<u8> {
     let disk = std::fs::File::open(disk).unwrap();
     disk.read_exact_at(&mut is, 4096).unwrap();
     is
+}
+
+/// The VM of `shop` is up.
+async fn runs(k: &Keeper) {
+    let mut plat = k.platform.lock().await;
+    plat.vm_states
+        .insert("shop.mail".into(), VmLifecycle::Running);
+    plat.vm_incarnations.commit("shop.mail");
 }
 
 #[async_trait::async_trait]
@@ -58,14 +71,20 @@ impl Versions for Fake {
             write(&kept.disk, NEW);
         }
         ensure!(!(is_new && self.no_start), "no answer");
-        let mut plat = k.platform.lock().await;
-        plat.vm_states
-            .insert("shop.mail".into(), VmLifecycle::Running);
+        if let Some(len) = self.grows_to.filter(|_| !is_new) {
+            let disk = std::fs::OpenOptions::new().write(true).open(&kept.disk);
+            disk.unwrap().set_len(len).unwrap();
+        }
+        runs(k).await;
         Ok(())
     }
 
-    async fn holds(&self, _: &Keeper, plane: &MailboxPlane) -> Result<Holds> {
+    async fn holds(&self, k: &Keeper, plane: &MailboxPlane) -> Result<Holds> {
         assert_eq!(plane.state, PlaneState::Upgrading);
+        if self.dies {
+            k.platform.lock().await.vm_states.clear();
+        }
+        ensure!(!self.silent && !self.dies, "it says nothing");
         Ok(Holds::default())
     }
 
@@ -179,6 +198,18 @@ fn went_well(r: &Rig, k: &Kept) {
     assert_eq!(r.plane().state, PlaneState::On);
 }
 
+/// It was refused: the version that served does so on, undisturbed. Returns why.
+async fn serves_on(r: &Rig, k: &Kept, disk: &[u8]) -> String {
+    assert_eq!(read(&k.disk), disk);
+    for left in [&k.copy, &k.part, &k.old_image] {
+        assert!(!left.exists(), "{left:?}");
+    }
+    assert_eq!(step(r), UpgradeStep::WentBack);
+    assert_eq!(r.plane().state, PlaneState::On);
+    assert_eq!(r.vm().await, Some(VmLifecycle::Running));
+    r.plane().upgrade.unwrap().why.unwrap()
+}
+
 #[tokio::test]
 async fn a_good_upgrade_serves_with_the_new_version_and_keeps_the_old_disk() {
     let (r, k, fake) = begun(Fake::default()).await;
@@ -199,21 +230,18 @@ async fn a_good_upgrade_serves_with_the_new_version_and_keeps_the_old_disk() {
     // And once more: the copy is given up, and there is nothing newer.
     r.store.begin_mail_upgrade("shop", true, 2).unwrap();
     r.round(true).await;
-    assert!(r.plane().upgrade.unwrap().why.unwrap().contains("newest"));
-    assert_eq!(read(&k.disk), NEW, "never the one before that");
-    assert!(is_new(&r, &k) && !k.copy.exists());
+    let why = serves_on(&r, &k, NEW).await;
+    assert!(why.contains("newest"), "{why}");
+    assert!(is_new(&r, &k), "never the one before that");
+    assert!(k.proven.exists(), "it still is");
+    assert_eq!(*fake.started.lock().unwrap(), ["old", "new"]);
 }
 
 /// The old version isn't started if it runs.
 #[tokio::test]
 async fn one_that_runs_is_asked_as_it_is() {
     let (r, k, fake) = begun(Fake::default()).await;
-    r.keeper
-        .platform
-        .lock()
-        .await
-        .vm_incarnations
-        .commit("shop.mail");
+    runs(&r.keeper).await;
     r.round(true).await;
     went_well(&r, &k);
     assert_eq!(*fake.started.lock().unwrap(), ["new"]);
@@ -269,6 +297,34 @@ async fn killed_anywhere_it_ends_on_one_version_or_the_other() {
     }
 }
 
+/// Killed between two of the steps a test can stop at: what the kill leaves is there in part.
+#[tokio::test]
+async fn killed_in_the_middle_of_a_file_it_goes_back() {
+    type Leaves = fn(&Kept);
+    let killed: [(Reached, Leaves); 4] = [
+        (Reached::Stopped, |k| {
+            std::fs::write(&k.part, b"some of it").unwrap()
+        }),
+        // Whole, and its inode not yet on record.
+        (Reached::Stopped, |k| {
+            std::fs::copy(&k.disk, &k.copy).map(drop).unwrap()
+        }),
+        (Reached::TryOnRecord, |k| {
+            std::fs::hard_link(&k.image, &k.old_image).unwrap()
+        }),
+        // The new version wrote, and never came up.
+        (Reached::NewImage, |k| write(&k.disk, NEW)),
+    ];
+    for (at, leaves) in killed {
+        let (mut r, k, mut steps) = halted(at).await;
+        steps.shutdown().await;
+        leaves(&k);
+        next_server(&mut r);
+        r.round(true).await;
+        went_back(&r, &k);
+    }
+}
+
 /// Deleted or revoked in the middle: the step ends by itself, and the next one does as usual.
 #[tokio::test(start_paused = true)]
 async fn a_deletion_or_revocation_isnt_held_up() {
@@ -296,7 +352,8 @@ async fn a_deletion_or_revocation_isnt_held_up() {
     }
 }
 
-/// Before anything of the old version is touched.
+/// The old version isn't even restarted, and what is said of its disk stays. Only the copy that was
+/// given up is gone, for no record names it any more.
 #[tokio::test]
 async fn it_is_refused_without_a_new_version_or_room() {
     // The disk is of 512 MiB; beside it and the image a copy of it doesn't fit in this.
@@ -319,16 +376,59 @@ async fn it_is_refused_without_a_new_version_or_room() {
     ];
     for (why, refuse) in refusals {
         let (r, k, fake) = begun(Fake::default()).await;
+        runs(&r.keeper).await;
+        let up = |r: &Rig| {
+            let platform = r.keeper.platform.clone();
+            async move { platform.lock().await.vm_incarnations.current("shop.mail") }
+        };
+        for left in [&k.copy, &k.part, &k.old_image, &k.proven] {
+            std::fs::write(left, b"earlier").unwrap();
+        }
         refuse(&r);
-        let inode_before = inode(&k.disk).unwrap();
+        let before = (inode(&k.disk).unwrap(), inode(&k.image).unwrap());
+        let was_up = up(&r).await;
         r.round(true).await;
-        let said = r.plane().upgrade.unwrap().why.unwrap();
+        let said = serves_on(&r, &k, OLD).await;
         assert!(said.contains(why), "{said}");
         assert!(fake.started.lock().unwrap().is_empty(), "{why}");
-        assert_eq!(inode(&k.disk).unwrap(), inode_before);
-        assert_eq!(read(&k.disk), OLD);
-        assert_eq!(step(&r), UpgradeStep::WentBack);
+        let after = (inode(&k.disk).unwrap(), inode(&k.image).unwrap());
+        assert_eq!(after, before);
+        assert_eq!(up(&r).await, was_up, "{why}: the same start of its VM");
+        assert!(k.proven.exists(), "{why}");
     }
+}
+
+/// Nothing was changed: one that runs does so on, one that went down starts again as ever.
+#[tokio::test]
+async fn one_that_doesnt_say_what_it_holds_isnt_upgraded() {
+    for dies in [false, true] {
+        let fake = Fake {
+            silent: !dies,
+            dies,
+            ..Fake::default()
+        };
+        let (r, k, fake) = begun(fake).await;
+        runs(&r.keeper).await;
+        r.round(true).await;
+        match dies {
+            true => went_back(&r, &k),
+            false => assert!(serves_on(&r, &k, OLD).await.contains("says nothing")),
+        }
+        assert!(fake.started.lock().unwrap().is_empty());
+    }
+}
+
+/// Its disk grew at the start that the upgrade itself had to make.
+#[tokio::test]
+async fn the_room_is_asked_for_the_disk_that_is_copied() {
+    let fake = Fake {
+        grows_to: Some(3 << 30),
+        ..Fake::default()
+    };
+    let (r, k, fake) = begun(fake).await;
+    r.round(true).await;
+    assert!(serves_on(&r, &k, OLD).await.contains("quota"));
+    assert_eq!(*fake.started.lock().unwrap(), ["old"]);
 }
 
 /// It fits to the byte.
@@ -337,8 +437,8 @@ async fn a_copy_that_just_fits_is_made() {
     for (short, fits) in [(0, true), (1, false)] {
         let (r, k, _) = begun(Fake::default()).await;
         let has = storage::project_reserved_bytes(r.dir.path(), "shop");
-        let disk = std::fs::metadata(&k.disk).unwrap().len();
-        quota(&r, has + disk - short);
+        let len = |file: &Path| std::fs::metadata(file).unwrap().len();
+        quota(&r, has + len(&k.disk) + len(&k.image) - short);
         r.round(true).await;
         assert_eq!(k.copy.exists(), fits);
     }
@@ -347,20 +447,27 @@ async fn a_copy_that_just_fits_is_made() {
 /// What an upgrade before it left says nothing of this one.
 #[tokio::test]
 async fn what_an_earlier_upgrade_left_is_gone_first() {
-    let (r, k, mut steps) = {
-        let (r, k, fake) = begun(at(Reached::Cleared)).await;
-        for left in [&k.copy, &k.part, &k.old_image, &k.proven] {
-            std::fs::write(left, b"earlier").unwrap();
-        }
-        let steps = r.keeper.round(true).await;
-        fake.is_there.notified().await;
-        (r, k, steps)
-    };
+    let (r, k, fake) = begun(at(Reached::CopyOnRecord)).await;
+    for left in [&k.copy, &k.part, &k.old_image, &k.proven] {
+        std::fs::write(left, b"earlier").unwrap();
+    }
+    let mut steps = r.keeper.round(true).await;
+    fake.is_there.notified().await;
     for left in [&k.copy, &k.part, &k.old_image, &k.proven] {
         assert!(!left.exists(), "{left:?}");
     }
-    assert_eq!(step(&r), UpgradeStep::Asked);
+    assert_eq!(step(&r), UpgradeStep::Copying);
     steps.shutdown().await;
+}
+
+/// The host hears of the copy before its file is there.
+#[tokio::test]
+async fn its_room_is_held_until_the_copy_is_there() {
+    let (r, _, mut steps) = halted(Reached::Stopped).await;
+    let held = |r: &Rig| r.keeper.room.holds_a_copy_of("shop");
+    assert!(held(&r));
+    steps.shutdown().await;
+    assert!(!held(&r));
 }
 
 /// With the disk missing, the copy that is there is the last of the mail.

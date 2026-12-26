@@ -4,7 +4,8 @@
 //!
 //! **No unproven version ever serves** (P0-MBX-UPGRADE). While a record is unfinished:
 //! - the plane can't become `on`, which is what lets clients and deliveries in; only
-//!   [`UpgradeMove::Proven`] opens it, in the transaction that ends the way back;
+//!   [`UpgradeMove::Proven`] opens it, in the transaction that ends the way back, and
+//!   [`UpgradeMove::Refused`], for the version that served before, while nothing was changed;
 //! - its VM may run only for the upgrade itself ([`Upgrade::lets_run`]). A plane revoked in the middle
 //!   and enabled again keeps the record, and has to be put back before it starts;
 //! - nothing it submits is accepted (`mail_personal.rs`): the version put back would send it again.
@@ -33,7 +34,7 @@ pub enum UpgradeStep {
     Trying,
     /// The copy is being put in the disk's place, or is there already.
     Back,
-    /// Over: the old version, on the disk it had.
+    /// Over: the old version, on the disk it had, which it may never have left.
     WentBack,
     /// Over: the new version serves. The copy is no way back any more, and is still there.
     Kept,
@@ -87,6 +88,9 @@ pub enum UpgradeBegin {
 /// The next step of an upgrade, said before it is taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpgradeMove<'a> {
+    /// It isn't begun, for this reason: the old version serves on. Only from the first step, with
+    /// disk and image untouched.
+    Refused(&'a str),
     /// The VM goes down, and its disk is copied.
     Copy,
     /// The copy is whole and on the disk for good, at this inode. The VM gets a new management
@@ -201,7 +205,7 @@ impl Store {
         let record = record.with_context(|| format!("{project} has no upgrade"))?;
         let from = record.step;
         let may = match to {
-            UpgradeMove::Copy => upgrading && from == S::Asked,
+            UpgradeMove::Copy | UpgradeMove::Refused(_) => upgrading && from == S::Asked,
             UpgradeMove::Try { .. } => upgrading && from == S::Copying,
             UpgradeMove::Proven { .. } => upgrading && from == S::Trying,
             UpgradeMove::Back(_) => matches!(from, S::Asked | S::Copying | S::Trying),
@@ -215,6 +219,11 @@ impl Store {
         let mut state = plane.state;
         let mut new_secret = false;
         match to {
+            UpgradeMove::Refused(why) => {
+                record.step = S::WentBack;
+                record.why = Some(super::mailbox_vm::short_reason(why));
+                state = PlaneState::On;
+            }
             UpgradeMove::Copy => record.step = S::Copying,
             UpgradeMove::Try { copy_ino } => {
                 record.step = S::Trying;

@@ -81,6 +81,12 @@ impl Room {
         self.reserve_file(data_dir, File::Copy(project.into()), mib)
     }
 
+    #[cfg(test)]
+    pub(super) fn holds_a_copy_of(&self, project: &str) -> bool {
+        let held = self.0.lock().unwrap();
+        held.contains_key(&File::Copy(project.into()))
+    }
+
     fn reserve_file(self: &Arc<Self>, data_dir: &Path, file: File, mib: u64) -> Result<Reserved> {
         // What can't be asked counts in full.
         let lacks = |file: &File, mib: u64| {

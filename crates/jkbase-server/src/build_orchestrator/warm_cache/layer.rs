@@ -19,10 +19,10 @@
 //!   ([`QuotaGate`]); the build itself still succeeds.
 
 use super::lineage::{CacheMeta, Stale};
+use crate::sparse::seek;
 use sha2::{Digest, Sha256};
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
-use crate::sparse::seek;
 use std::path::{Path, PathBuf};
 
 /// Logical size of a Dockerfile layer-cache image (sparse; billed by allocated blocks). The

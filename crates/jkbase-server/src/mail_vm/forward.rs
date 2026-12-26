@@ -8,6 +8,7 @@
 
 use super::keeper::{Keeper, blocked};
 use super::places;
+use super::room::Reserved;
 use super::stop;
 use super::upgrade::{self, Kept, inode, sync_parent};
 use super::versions::Reached;
@@ -29,6 +30,20 @@ use tracing::{info, warn};
 
 /// Between two looks whether the plane is still the one that is upgraded.
 const STILL_OURS: Duration = Duration::from_millis(500);
+
+/// What ended an upgrade before its end.
+enum Ended {
+    /// Nothing of the old version was changed, nor has it to be started again.
+    Refused(anyhow::Error),
+    GoesBack(anyhow::Error),
+}
+
+/// Any other error puts everything back.
+impl<E: Into<anyhow::Error>> From<E> for Ended {
+    fn from(e: E) -> Self {
+        Self::GoesBack(e.into())
+    }
+}
 
 /// The plane as this upgrade last wrote it.
 struct Driver<'a> {
@@ -66,11 +81,20 @@ pub(super) async fn go(k: &Keeper, plane: &MailboxPlane) -> Result<()> {
             return Ok(());
         }
     };
-    let Err(why) = went else {
-        info!(%project, "mail server upgraded");
-        return Ok(());
+    let why = match went {
+        Ok(()) => {
+            info!(%project, "mail server upgraded");
+            return Ok(());
+        }
+        Err(Ended::Refused(why)) => {
+            let why = format!("{why:#}");
+            warn!(%project, %why, "a mail server isn't upgraded");
+            d.store
+                .step_mail_upgrade(&d.plane(), UpgradeMove::Refused(&why))?;
+            return Ok(());
+        }
+        Err(Ended::GoesBack(why)) => format!("{why:#}"),
     };
-    let why = format!("{why:#}");
     warn!(%project, %why, "a mail server's upgrade goes back");
     match d
         .store
@@ -108,36 +132,45 @@ impl Driver<'_> {
         }
     }
 
-    async fn forward(&self) -> Result<()> {
+    async fn forward(&self) -> Result<(), Ended> {
         let (k, vm) = (self.k, &self.k.versions);
         let plane = self.plane();
         let project = plane.project_id.clone();
         let id = vm_id(&project, VmRole::Mail);
-        k.sessions.cut_vm(&id);
-        ensure!(
-            !blocked(&self.store, &project),
-            "the project is over its bandwidth cap"
-        );
         let kept = Arc::new(Kept::of(&self.dir, &project));
 
-        // Nothing of the disk or the image is changed before all of this is sure.
-        let new = self.new_layers(&kept).await?;
-        let _room = self.clear_and_make_room(&plane).await?;
+        // Until the copy is on record nothing of the disk or the image is changed. The old version
+        // isn't even disturbed before it is sure that there is something to go to, and room for it.
+        self.clear(&plane).await?;
         vm.reached(Reached::Cleared).await;
-        let up = super::reconcile::incarnation(&*k.platform.lock().await, &id).is_some();
-        if !up {
+        let new = self.new_layers(&kept).await.map_err(Ended::Refused)?;
+        let mut room = self.room_for_a_copy(&kept).map_err(Ended::Refused)?;
+        k.sessions.cut_vm(&id);
+        if !self.is_up(&id).await {
             vm.start(k, &plane).await?;
+            // It may have a larger disk now.
+            drop(room);
+            room = self.room_for_a_copy(&kept).map_err(Ended::Refused)?;
         }
-        let before = vm.holds(k, &plane).await?;
+        let before = match vm.holds(k, &plane).await {
+            Ok(holds) => holds,
+            Err(e) if self.is_up(&id).await => return Err(Ended::Refused(e)),
+            Err(e) => return Err(Ended::GoesBack(e)),
+        };
         vm.reached(Reached::BaselineRead).await;
 
-        let lock = stop::lock(&k.platform, &project).await?;
+        let lock = stop::lock(&k.platform, &project).await;
+        let lock = lock.map_err(Ended::Refused)?;
+        let files = kept.clone();
+        // Said of the disk by the upgrade before: not of what this one makes of it.
+        let lock = spawn_blocking(move || files.forget_proven().map(|()| lock)).await??;
         self.step(UpgradeMove::Copy)?;
         vm.reached(Reached::CopyOnRecord).await;
         k.sessions.cut_vm(&id);
         let lock = stop::stop_held(&k.platform, lock).await?;
         vm.reached(Reached::Stopped).await;
         let (lock, copy_ino) = copy(kept.clone(), lock).await?;
+        drop(room); // the file says it all now
         vm.reached(Reached::CopyWhole).await;
         self.step(UpgradeMove::Try { copy_ino })?;
         vm.reached(Reached::TryOnRecord).await;
@@ -161,7 +194,11 @@ impl Driver<'_> {
         vm.reached(Reached::Checked).await;
         spawn_blocking(move || prove(&kept.proven)).await??;
         vm.reached(Reached::Proven).await;
-        self.step(UpgradeMove::Proven { now: unix_now() })
+        Ok(self.step(UpgradeMove::Proven { now: unix_now() })?)
+    }
+
+    async fn is_up(&self, id: &str) -> bool {
+        super::reconcile::incarnation(&*self.k.platform.lock().await, id).is_some()
     }
 
     /// The layers to go to, each checked.
@@ -171,27 +208,37 @@ impl Driver<'_> {
         new.await??.context("it has the newest version already")
     }
 
-    /// Delete what an earlier upgrade left, which the operator gave up, and hold the room for a copy.
-    async fn clear_and_make_room(&self, plane: &MailboxPlane) -> Result<super::room::Reserved> {
-        let project = plane.project_id.clone();
+    /// Delete the copy an earlier upgrade kept, which the operator gave up: no record names it any
+    /// more, so it goes whatever becomes of this one.
+    async fn clear(&self, plane: &MailboxPlane) -> Result<()> {
         let (dir, p) = (self.dir.clone(), plane.clone());
-        let lock = stop::lock(&self.k.platform, &project).await?;
-        let (disk, reserved) = spawn_blocking(move || {
+        let lock = stop::lock(&self.k.platform, &plane.project_id).await?;
+        spawn_blocking(move || {
+            let _lock = lock;
             // Without its disk, what is kept is the last there is of the mail.
             places::check(&dir, &p)?;
-            let disk = std::fs::metadata(places::disk(&dir, &p.project_id));
-            let disk = disk.context("the mail disk")?.len();
-            upgrade::remove_all(&dir, &p.project_id)?;
-            drop(lock);
-            let reserved = storage::project_reserved_bytes(&dir, &p.project_id);
-            anyhow::Ok((disk, reserved))
+            Kept::of(&dir, &p.project_id).remove()
         })
-        .await??;
+        .await?
+    }
+
+    /// Hold the room for a copy of the disk; an `Err` if the project or the host hasn't got it.
+    fn room_for_a_copy(&self, kept: &Kept) -> Result<Reserved> {
+        let project = self.plane().project_id;
+        ensure!(
+            !blocked(&self.store, &project),
+            "the project is over its bandwidth cap"
+        );
+        let len = |file: &Path| anyhow::Ok(std::fs::metadata(file)?.len());
+        let disk = len(&kept.disk).context("the mail disk")?;
+        // The image is kept too.
+        let more = disk.saturating_add(len(&kept.image).context("the mail image")?);
+        let has = storage::project_reserved_bytes(&self.dir, &project);
         let most = self.store.get_quota(&project)?.storage_bytes_max;
         ensure!(
-            reserved.saturating_add(disk) <= most,
+            has.saturating_add(more) <= most,
             "a copy of the mail disk doesn't fit in the project's storage quota: \
-             {disk} bytes beside {reserved}, of {most}"
+             {more} bytes beside {has}, of {most}"
         );
         self.k.room.reserve_copy(&self.dir, &project)
     }

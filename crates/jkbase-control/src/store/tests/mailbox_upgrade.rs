@@ -3,7 +3,7 @@
 
 use super::mailboxes::{NOW, ROOM, two};
 use super::*;
-use UpgradeMove::{Back, Copy, IsBack, Proven, Try};
+use UpgradeMove::{Back, Copy, IsBack, Proven, Refused, Try};
 
 const TRY: UpgradeMove = Try { copy_ino: 7 };
 const DONE: UpgradeMove = Proven { now: NOW };
@@ -107,6 +107,34 @@ fn an_upgrade_that_is_over_is_never_undone() {
         }
         assert_eq!(plane(&s, "a"), before);
     }
+}
+
+/// The old version serves on, as it did; but never from a step that may have changed its disk, nor
+/// if it was revoked and enabled again meanwhile.
+#[test]
+fn only_one_that_changed_nothing_can_be_refused() {
+    for (steps, _) in UNFINISHED {
+        let (_d, s) = at(steps);
+        let (old, before) = (secret(&s), plane(&s, "a"));
+        let refused = go(&s, Refused("no room"));
+        if !steps.is_empty() {
+            assert!(refused.is_err(), "{steps:?}");
+            assert_eq!(plane(&s, "a"), before);
+            continue;
+        }
+        let on = refused.unwrap();
+        assert!(on.state == PlaneState::On && !on.in_upgrade() && may(&s));
+        let record = on.upgrade.unwrap();
+        assert_eq!(record.step, UpgradeStep::WentBack);
+        assert_eq!(record.why.as_deref(), Some("no room"));
+        assert_eq!(secret(&s), old);
+        // Whoever drove it knows the plane of before.
+        assert!(s.step_mail_upgrade(&before, Copy).unwrap().is_none());
+        assert!(matches!(begin(&s, "a"), UpgradeBegin::Begun(_)));
+    }
+    let (_d, s) = at(&[]);
+    s.revoke_mail("a", "", NOW).unwrap();
+    assert!(go(&s, Refused("no room")).is_err(), "it stays revoked");
 }
 
 #[test]

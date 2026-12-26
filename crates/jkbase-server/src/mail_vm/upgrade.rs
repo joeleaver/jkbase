@@ -6,8 +6,8 @@
 //! - it works in the keeper's own step for the project, from begin to end, so that nothing here runs
 //!   beside it. The next step finds a record past `Asked` only if it died. One still at `Asked` is
 //!   driven from there, by whichever server finds it;
-//! - before the VM goes down, all that an earlier upgrade left is deleted, for good: what it kept, and
-//!   [`vm_paths::proven`];
+//! - before `Copying` is on record, all that an earlier upgrade left is deleted, for good: what it kept
+//!   first of all, and [`vm_paths::proven`] last, for one that is refused leaves the disk as it is;
 //! - the copy is made as [`vm_paths::kept_part`] and becomes [`vm_paths::kept`] when it is whole and
 //!   on the disk for good. Only then is its inode put on record, and only then does anything touch the
 //!   disk itself;
@@ -133,8 +133,13 @@ impl Kept {
     }
 
     /// Delete it all, for good.
-    fn remove(&self) -> Result<()> {
+    pub(super) fn remove(&self) -> Result<()> {
         self.remove_these(&[&self.copy, &self.part, &self.old_image])
+    }
+
+    /// The disk is about to be a version's that has yet to be proven.
+    pub(super) fn forget_proven(&self) -> Result<()> {
+        self.remove_these(&[&self.proven])
     }
 
     fn remove_these(&self, these: &[&Path]) -> Result<()> {
@@ -214,7 +219,7 @@ pub(super) async fn expire(
 pub(super) fn remove_all(data_dir: &Path, project: &str) -> Result<()> {
     let kept = Kept::of(data_dir, project);
     kept.remove()?;
-    kept.remove_these(&[&kept.proven])
+    kept.forget_proven()
 }
 
 pub(super) fn inode(path: &Path) -> Result<Option<u64>> {
