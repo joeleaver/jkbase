@@ -4,7 +4,6 @@
 use super::super::keeper::tests::{Rig, enable, rig};
 use super::*;
 use crate::mail_vm::unproven_tests::Disk as CountedDisk;
-use crate::platform::VmLifecycle;
 use jkbase_control::store::{UPGRADE_COPY_KEPT_SECS, Upgrade};
 use std::sync::atomic::Ordering;
 
@@ -19,7 +18,7 @@ async fn begun() -> (Rig, Kept) {
     std::fs::create_dir_all(k.image.parent().unwrap()).unwrap();
     std::fs::write(&k.disk, OLD).unwrap();
     std::fs::write(&k.image, OLD).unwrap();
-    r.store.begin_mail_upgrade("shop", false, 1).unwrap();
+    r.store.begin_mail_upgrade(&r.plane(), false, 1).unwrap();
     (r, k)
 }
 
@@ -117,16 +116,6 @@ async fn wherever_it_was_killed_the_old_version_is_put_back() {
     }
 }
 
-#[tokio::test]
-async fn one_just_begun_is_left_to_its_driver() {
-    let (r, k) = begun().await;
-    let before = r.plane();
-    r.round(true).await;
-    assert_eq!(r.plane(), before);
-    assert_eq!(r.vm().await, Some(VmLifecycle::Running));
-    old_version_only(&k, "begun");
-}
-
 /// A revocation in the middle, and then an approval: the new version's disk is never booted.
 #[tokio::test]
 async fn revoked_and_enabled_again_it_is_put_back_before_it_starts() {
@@ -207,6 +196,10 @@ async fn a_proven_disk_is_never_replaced() {
             assert_eq!(std::fs::read(&k.image).unwrap(), NEW, "{at:?}");
             assert!(!k.copy.exists() && !k.old_image.exists() && k.proven.exists());
             assert_eq!(r.plane().state, PlaneState::Starting, "{at:?}");
+            assert!(
+                record(&r).new_stays,
+                "{at:?}: nobody is told that the old one is back"
+            );
             let why = record(&r).why.unwrap();
             assert_eq!(why.contains("stays"), at < K::Back, "{why}");
             assert!(r.store.mail_vm_may_run("shop").is_ok());

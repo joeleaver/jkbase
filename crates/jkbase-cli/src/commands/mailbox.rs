@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::mailbox_access::{PasswordCommand, run_invite, run_password, run_settings};
 use super::mailbox_held::{HeldCommand, run_held};
+use super::mailbox_upgrade::{Which, last_upgrade, run_upgrade};
 use super::mail_outbound::{admin_post, project_segment};
 use super::usage::fmt_bytes;
 use super::{api_json, auth_client, resolve_project_id};
@@ -161,6 +162,17 @@ pub enum MailAdminCommand {
         project: String,
         #[arg(long)]
         mailboxes: usize,
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: String,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// Upgrade mail servers to the version this server has, one after the other: first the project
+    /// with mail on the platform's own domain; the first that isn't upgraded ends it. Run again, it
+    /// skips those that have that version. Each is out of reach while its mail disk is copied
+    Upgrade {
+        #[command(flatten)]
+        which: Which,
         #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
         admin_token: String,
         #[arg(long, default_value = "https://api.jkbase.app")]
@@ -339,7 +351,11 @@ pub(super) async fn run_mailbox(cmd: MailboxCommand) -> anyhow::Result<()> {
 }
 
 fn print_admin(p: &Value) {
-    println!(
+    println!("{}", admin_lines(p));
+}
+
+fn admin_lines(p: &Value) -> String {
+    let mut out = format!(
         "{}  [{}]  {} of {} mailboxes  owner {}  {}",
         text(p, "project_id"),
         text(p, "state"),
@@ -349,8 +365,13 @@ fn print_admin(p: &Value) {
         text(p, "mbx_id")
     );
     if let Some(why) = p["failure"].as_str() {
-        println!("    failed: {why}");
+        // It may quote what the project's own machine said.
+        out += &format!("\n    failed: {}", printable(why));
     }
+    if let Some(line) = last_upgrade(p) {
+        out += &format!("\n    {line}");
+    }
+    out
 }
 
 fn budget_line(b: &Value) -> String {
@@ -399,6 +420,11 @@ pub(super) async fn run_mail_admin(cmd: MailAdminCommand) -> anyhow::Result<()> 
             let body = json!({ "max_mailboxes": mailboxes });
             print_admin(&admin_post(&api, &path, &admin_token, body).await?);
         }
+        MailAdminCommand::Upgrade {
+            which,
+            admin_token,
+            api,
+        } => run_upgrade(which, &admin_token, &api).await?,
         MailAdminCommand::PlatformDomain { admin_token, api } => {
             let req = auth_client()?.get(format!("{api}{PLATFORM_DOMAIN}"));
             let resp = req.header("X-Admin-Token", admin_token).send().await?;
@@ -463,6 +489,21 @@ mod tests {
             budget_line(&b(640)),
             format!("{line} (640 MiB by deleted ones, until their VMs are gone)")
         );
+    }
+
+    /// Also from a server that knows nothing of upgrades.
+    #[test]
+    fn a_plane_as_printed() {
+        let mut p = json!({
+            "project_id": "a", "state": "failed", "mailboxes": 1, "max_mailboxes": 5,
+            "tenant_id": "t1", "mbx_id": "m1", "failure": "no\u{1b}[2J disk",
+        });
+        let lines = "a  [failed]  1 of 5 mailboxes  owner t1  m1\n    failed: no\\u{1b}[2J disk";
+        assert_eq!(admin_lines(&p), lines);
+        p["upgrade"] = json!({"step": "went_back", "begun_unix": 0, "why": "no room", "refused": true});
+        let last = admin_lines(&p).replace(lines, "");
+        assert!(last.starts_with("\n    upgrade of 1970-01-01"), "{last}");
+        assert!(last.contains("no room") && last.lines().count() == 2, "{last}");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //!
 //! **An image keeps its layers.** They are taken from the store's `platform.json` once, for the
 //! first image; a later one with other facts carries them over as they are. So a new layer in the
-//! store changes no VM that exists: only an upgrade does.
+//! store changes no VM that exists: only an upgrade does ([`newer_mail_layers`]).
 
 use super::metadata::{BUILD_SEQ, LAYER_PATHS_FILE, TempCleanup, write_fresh};
 use super::*;
@@ -153,6 +153,26 @@ pub(crate) fn write_mail_image(store_dir: &Path, facts: &MailboxFacts, image: &P
         Some(plan) => plan,
         None => plan_from_store(store_dir)?,
     };
+    write_new_mail_image(&plan, facts, image)
+}
+
+/// The store's layers, if they aren't those of `image`, which an upgrade is to give it.
+pub(crate) fn newer_mail_layers(store_dir: &Path, image: &Path) -> Result<Option<LayerPlan>> {
+    let has = plan_of_image(image)?.context("the mail VM has no image")?;
+    let new = plan_from_store(store_dir)?;
+    // By content address.
+    Ok((new.layer_paths != has.layer_paths).then_some(new))
+}
+
+/// Make `image` say `facts` and have the layers of `plan`, whatever it had. Only while its VM is down.
+pub(crate) fn write_new_mail_image(
+    plan: &LayerPlan,
+    facts: &MailboxFacts,
+    image: &Path,
+) -> Result<()> {
+    facts
+        .validate()
+        .map_err(|e| anyhow::anyhow!("facts for the mail VM: {e}"))?;
     // Both inside it: the builder makes an image everybody may read, and the secret is in it.
     let work = beside(image, "new")?;
     let _cleanup = TempCleanup(vec![work.clone()]);

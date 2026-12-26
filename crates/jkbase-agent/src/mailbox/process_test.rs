@@ -84,6 +84,7 @@ async fn the_probes_account_is_emptied_and_made_anew() {
     let user = mail.make_mailbox("alice", "customer.example").await;
     probe::emptied_and_nobody_elses_is(&mail, &user).await;
     probe::made_anew_it_takes_letters_again(&mut mail, &user).await;
+    probe::read_back_and_all_is_there(&mut mail, &user).await;
     mail.stop().await;
 }
 
