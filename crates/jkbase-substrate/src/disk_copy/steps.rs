@@ -113,6 +113,26 @@ impl CopyDevices {
     }
 }
 
+/// Whether the wait for loop `a`'s end is over, and how it went: `others` are the loops on the image
+/// besides B, `closed` says whether the end of one was seen, and `late` that the time is up.
+fn gone(others: Result<Vec<String>>, closed: bool, a: &str, late: bool) -> Option<Result<()>> {
+    let others = match others {
+        Ok(others) if others.is_empty() && closed => return Some(Ok(())),
+        _ if !late => return None,
+        Ok(others) => others,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(match &others[..] {
+        [] => err("loop A's end wasn't seen"),
+        [dev] if dev == a => Err(SubstrateError::LoopHeld {
+            dev: a.to_string(),
+            waited: GONE_WAIT,
+        }),
+        // Somebody attached the image: that is no matter of a moment.
+        _ => also_on(&others),
+    })
+}
+
 impl There<'_> {
     /// VM paused, still on loop A.
     pub fn ready(&self) -> Result<()> {
@@ -124,7 +144,8 @@ impl There<'_> {
     }
 
     /// VM paused, now on the live device: unbind loop A, and wait until nobody else can write. After
-    /// an error the app is fine where it is, and the copy is void.
+    /// an error the app is fine where it is, and the copy is void. [`SubstrateError::LoopHeld`] is the
+    /// one that is worth another try at once.
     pub fn left(&mut self) -> Result<()> {
         let until = Instant::now() + GONE_WAIT;
         let a = self.a.take().expect("left only once");
@@ -134,15 +155,13 @@ impl There<'_> {
         drop(a);
         let mut closed = 0;
         loop {
-            let alone = self.d.alone();
+            let others = self.d.others();
             // The loop's own end closes the image too, a moment after it has gone from the list. That
             // one must be seen now, or it would count against the copy later.
             closed += self.d.closed()?;
-            match alone {
-                Ok(()) if closed != 0 => return Ok(()),
-                Ok(()) if Instant::now() > until => return err("loop A's end wasn't seen"),
-                Err(e) if Instant::now() > until => return Err(e),
-                _ => std::thread::sleep(Duration::from_micros(200)),
+            match gone(others, closed != 0, &self.dev, Instant::now() > until) {
+                Some(done) => return done,
+                None => std::thread::sleep(Duration::from_micros(200)),
             }
         }
     }
@@ -152,5 +171,33 @@ impl Back<'_> {
     /// VM paused, still on the live device.
     pub fn ready(&self) -> Result<()> {
         ready(&self.live, &self.d.b.held, self.doubt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_loop_a_that_is_held_is_worth_a_try_at_once() {
+        let on = |devs: &[&str]| Ok(devs.iter().map(|d| d.to_string()).collect::<Vec<_>>());
+        let a = "/dev/loop7";
+        let held = |r| matches!(r, Some(Err(SubstrateError::LoopHeld { dev, .. })) if dev == a);
+        assert!(held(gone(on(&[a]), false, a, true)));
+        // Its end is waited for, and so is the sight of it.
+        assert!(gone(on(&[a]), false, a, false).is_none());
+        assert!(gone(on(&[]), false, a, false).is_none());
+        assert!(matches!(gone(on(&[]), true, a, false), Some(Ok(()))));
+        let others: [Result<Vec<String>>; 4] = [
+            on(&[]),
+            on(&["/dev/loop8"]),
+            on(&[a, "/dev/loop8"]),
+            err("another image"),
+        ];
+        for o in others {
+            let why = format!("{o:?}");
+            let r = gone(o, false, a, true);
+            assert!(matches!(r, Some(Err(SubstrateError::Backend(_)))), "{why}");
+        }
     }
 }

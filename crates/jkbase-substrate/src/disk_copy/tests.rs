@@ -147,8 +147,9 @@ fn names_and_areas_can_not_collide() {
 
 #[test]
 fn an_area_holds_a_small_disk_whole_and_is_capped() {
-    assert!(Area::bytes(1 << 30, AREA_MAX) > 1 << 30);
-    assert_eq!(Area::bytes(8 << 30, AREA_MAX), AREA_MAX);
+    let place = Place::new("/areas");
+    assert!(place.area_bytes(1 << 30) > 1 << 30);
+    assert_eq!(place.area_bytes(8 << 30), AREA_MAX);
 }
 
 #[test]
@@ -279,8 +280,8 @@ fn a_loop_that_does_not_go_voids_the_move() {
     let mut lab = Lab::new("held");
     let d = lab.devices();
     let other = rw(&lab.a);
-    let e = lab.there(&d).unwrap_err().to_string();
-    assert!(e.contains("also on the image"), "{e}");
+    let e = lab.there(&d).unwrap_err();
+    assert!(matches!(e, SubstrateError::LoopHeld { .. }), "{e}");
     assert!(d.open_frozen().is_err());
     d.void("the move there");
     d.drop_frozen().unwrap();
