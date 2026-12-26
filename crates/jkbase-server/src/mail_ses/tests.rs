@@ -105,6 +105,9 @@ impl SesApi for Fake {
     async fn delete_email_identity(&self, d: &str) -> SesResult<()> {
         self.answer("DeleteEmailIdentity", d.into())
     }
+    async fn identity_verified(&self, d: &str) -> SesResult<bool> {
+        self.answer("GetEmailIdentity", d.into()).map(|()| true)
+    }
     async fn set_tenant_sending(&self, arn: &str, enabled: bool) -> SesResult<()> {
         let s = if enabled { "ENABLED" } else { "DISABLED" };
         self.answer(
@@ -342,4 +345,18 @@ fn topic_arn_fixes_account_and_region() {
     ] {
         assert!(SesScope::new(bad, "ca-central-1").is_err(), "{bad}");
     }
+}
+
+/// Asking changes nothing at SES, and "it isn't there" is told apart from "it can't say".
+#[tokio::test]
+async fn identity_verified_is_one_read() {
+    let (fake, p) = setup();
+    assert!(p.identity_verified("a.example").await.unwrap());
+    assert_eq!(fake.calls(), strs(&["GetEmailIdentity a.example"]));
+    let is_gone = |e: anyhow::Error| e.chain().any(|c| c.is::<ProviderGone>());
+    fake.fail("GetEmailIdentity", SesError::NotFound);
+    assert!(is_gone(p.identity_verified("a.example").await.unwrap_err()));
+    let denied = "GetEmailIdentity: AccessDeniedException".to_string();
+    fake.fail("GetEmailIdentity", SesError::Failed(denied));
+    assert!(!is_gone(p.identity_verified("a.example").await.unwrap_err()));
 }

@@ -162,5 +162,8 @@ pub fn mailbox(store: &Store, p: &str, t: &str, address: &str, now: u64) {
     let id = store.get_mail_outbound(p).unwrap().unwrap().mail_id;
     let mut prov = store.get_mail_provisioned(&id).unwrap().unwrap();
     prov.streams = Stream::ALL.to_vec();
+    for domain in prov.identities.keys().cloned().collect::<Vec<_>>() {
+        prov.set_personal_ready(&domain, now);
+    }
     store.put_mail_provisioned(&prov).unwrap();
 }

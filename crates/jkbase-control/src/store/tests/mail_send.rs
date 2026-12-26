@@ -69,6 +69,7 @@ pub(super) fn provision(store: &Store, p: &str, host: &str, dom_id: &str) {
             public_spki_b64: "pub".into(),
         },
     );
+    prov.set_personal_ready(host, NOW);
     store.put_mail_provisioned(&prov).unwrap();
 }
 

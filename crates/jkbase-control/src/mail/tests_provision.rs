@@ -11,16 +11,18 @@ use jkbase_common::mail_edge::Stream;
 use std::sync::Mutex;
 
 #[derive(Default)]
-struct Recorder {
+pub(super) struct Recorder {
     calls: Mutex<Vec<String>>,
     /// Calls whose name starts with this fail.
-    fail: Mutex<Option<String>>,
+    pub(super) fail: Mutex<Option<String>>,
     /// The next call whose name starts with this finds its resource gone ([`ProviderGone`]).
-    gone: Mutex<Option<String>>,
+    pub(super) gone: Mutex<Option<String>>,
+    /// The provider has verified no identity.
+    pub(super) unverified: std::sync::atomic::AtomicBool,
 }
 
 impl Recorder {
-    fn take(&self) -> Vec<String> {
+    pub(super) fn take(&self) -> Vec<String> {
         std::mem::take(&mut *self.calls.lock().unwrap())
     }
     fn call(&self, c: String) -> anyhow::Result<()> {
@@ -66,9 +68,13 @@ impl MailProvider for Recorder {
     async fn set_paused(&self, t: &str, p: bool) -> anyhow::Result<()> {
         self.call(format!("set_paused {t} {p}"))
     }
+    async fn identity_verified(&self, d: &str) -> anyhow::Result<bool> {
+        self.call(format!("identity_verified {d}"))?;
+        Ok(!self.unverified.load(std::sync::atomic::Ordering::SeqCst))
+    }
 }
 
-fn key(selector: Selector, tag: &str) -> DkimKey {
+pub(super) fn key(selector: Selector, tag: &str) -> DkimKey {
     DkimKey {
         selector,
         private_pkcs8_b64: format!("priv-{tag}"),
@@ -77,7 +83,7 @@ fn key(selector: Selector, tag: &str) -> DkimKey {
     }
 }
 
-fn tmp() -> (Store, std::path::PathBuf) {
+pub(super) fn tmp() -> (Store, std::path::PathBuf) {
     // A counter too: two tests starting in the same nanosecond (seen under a loaded CI box) would
     // otherwise share a file and fail on its lock.
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -94,7 +100,7 @@ fn tmp() -> (Store, std::path::PathBuf) {
 }
 
 /// Project `p` of `t`, approved, with `host` verified. Returns the mail domain's dom_id.
-fn approved(store: &Store, p: &str, t: &str, host: &str) -> String {
+pub(super) fn approved(store: &Store, p: &str, t: &str, host: &str) -> String {
     if store.get_project(p).unwrap().is_none() {
         store
             .create_project(&Project {
@@ -164,7 +170,7 @@ async fn approval_provisions_once_and_converges() {
     approved(&store, "a", "t1", "a.example.com");
     let t = tenant(&store, "a");
     let m = mk_tenant(&store, "a");
-    provision_pass(&store, &rec, 10).await.unwrap();
+    provision_pass(&store, &rec, false, 10).await.unwrap();
     assert_eq!(
         rec.take(),
         vec![
@@ -184,7 +190,7 @@ async fn approval_provisions_once_and_converges() {
     assert_eq!(row.streams, vec![Stream::Transactional, Stream::Marketing]);
     assert!(row.identities.contains_key("a.example.com"));
     // Nothing changed: nothing called.
-    let r = provision_pass(&store, &rec, 11).await.unwrap();
+    let r = provision_pass(&store, &rec, false, 11).await.unwrap();
     assert_eq!(r, ProvisionReport::default());
     assert!(rec.take().is_empty());
     let _ = std::fs::remove_file(&path);
@@ -197,7 +203,7 @@ async fn an_unapproved_project_gets_nothing() {
     approved(&store, "a", "t1", "a.example.com");
     store.delete_mail_outbound("a").unwrap();
     store.request_mail_outbound("a", "t1", "", 2).unwrap();
-    provision_pass(&store, &rec, 10).await.unwrap();
+    provision_pass(&store, &rec, false, 10).await.unwrap();
     assert!(rec.take().is_empty());
     assert!(store.list_mail_provisioned().unwrap().is_empty());
     let _ = std::fs::remove_file(&path);
@@ -209,22 +215,22 @@ async fn pauses_reach_the_provider() {
     let rec = Recorder::default();
     approved(&store, "a", "t1", "a.example.com");
     let t = tenant(&store, "a");
-    provision_pass(&store, &rec, 10).await.unwrap();
+    provision_pass(&store, &rec, false, 10).await.unwrap();
     rec.take();
     store
         .pause_mail_outbound("a", Some(Stream::Transactional), "", 11)
         .unwrap();
-    provision_pass(&store, &rec, 12).await.unwrap();
+    provision_pass(&store, &rec, false, 12).await.unwrap();
     assert_eq!(rec.take(), vec![format!("set_paused {t} true")]);
     store.unpause_mail_outbound("a", None, 13).unwrap();
     store.set_global_mail_pause(true, "", 13).unwrap();
-    provision_pass(&store, &rec, 14).await.unwrap();
+    provision_pass(&store, &rec, false, 14).await.unwrap();
     // The transactional tenant stays paused (by the global switch now); the marketing one,
     // untouched by the stream pause, is paused by it too.
     let m = mk_tenant(&store, "a");
     assert_eq!(rec.take(), vec![format!("set_paused {m} true")]);
     store.set_global_mail_pause(false, "", 15).unwrap();
-    provision_pass(&store, &rec, 16).await.unwrap();
+    provision_pass(&store, &rec, false, 16).await.unwrap();
     assert_eq!(
         rec.take(),
         vec![
@@ -242,7 +248,7 @@ async fn a_failed_step_resumes_where_it_stopped() {
     approved(&store, "a", "t1", "a.example.com");
     let t = tenant(&store, "a");
     *rec.fail.lock().unwrap() = Some("associate".into());
-    let r = provision_pass(&store, &rec, 10).await.unwrap();
+    let r = provision_pass(&store, &rec, false, 10).await.unwrap();
     assert_eq!(r.failed, 1);
     let row = store.list_mail_provisioned().unwrap().pop().unwrap();
     assert!(
@@ -252,7 +258,7 @@ async fn a_failed_step_resumes_where_it_stopped() {
     *rec.fail.lock().unwrap() = None;
     rec.take();
     let m = mk_tenant(&store, "a");
-    provision_pass(&store, &rec, 11).await.unwrap();
+    provision_pass(&store, &rec, false, 11).await.unwrap();
     assert_eq!(
         rec.take(),
         vec![
@@ -269,7 +275,7 @@ async fn rotation_switches_the_provider_before_promotion() {
     let (store, path) = tmp();
     let rec = Recorder::default();
     let dom = approved(&store, "a", "t1", "a.example.com");
-    provision_pass(&store, &rec, 10).await.unwrap();
+    provision_pass(&store, &rec, false, 10).await.unwrap();
     rec.take();
     store
         .start_dkim_rotation("a", "a.example.com", key(Selector::Jk2, "k2"))
@@ -283,6 +289,7 @@ async fn rotation_switches_the_provider_before_promotion() {
     provision_pass(
         &store,
         &rec,
+        false,
         100 + Store::DKIM_PROMOTE_AFTER_VISIBLE_SECS - 1,
     )
     .await
@@ -293,7 +300,7 @@ async fn rotation_switches_the_provider_before_promotion() {
         Some("pub-a.example.com")
     );
     let ready = 100 + Store::DKIM_PROMOTE_AFTER_VISIBLE_SECS;
-    provision_pass(&store, &rec, ready).await.unwrap();
+    provision_pass(&store, &rec, false, ready).await.unwrap();
     assert_eq!(
         rec.take(),
         vec!["set_signing_key a.example.com pub-k2".to_string()]
@@ -304,7 +311,9 @@ async fn rotation_switches_the_provider_before_promotion() {
     );
     // After promotion the active key is the one already signing: no further call.
     assert!(store.promote_dkim_pending(&dom, "pub-k2", ready).unwrap());
-    provision_pass(&store, &rec, ready + 1).await.unwrap();
+    provision_pass(&store, &rec, false, ready + 1)
+        .await
+        .unwrap();
     assert!(rec.take().is_empty());
     let _ = std::fs::remove_file(&path);
 }
@@ -317,14 +326,14 @@ async fn teardown_removes_everything_but_a_domain_someone_else_now_holds() {
     approved(&store, "a", "t1", "shared.example.com");
     let ta = tenant(&store, "a");
     let ma = mk_tenant(&store, "a");
-    provision_pass(&store, &rec, 10).await.unwrap();
+    provision_pass(&store, &rec, false, 10).await.unwrap();
     // shared.example.com moves to tenant t2's approved project b.
     assert!(store.remove_domain("shared.example.com").unwrap());
     store.gc_mail_domains(0).unwrap();
     approved(&store, "b", "t2", "shared.example.com");
     let tb = tenant(&store, "b");
     rec.take();
-    provision_pass(&store, &rec, 11).await.unwrap();
+    provision_pass(&store, &rec, false, 11).await.unwrap();
     let calls = rec.take();
     assert!(calls.contains(&format!("dissociate {ta} shared.example.com")));
     assert!(calls.contains(&format!("associate {tb} shared.example.com")));
@@ -336,7 +345,7 @@ async fn teardown_removes_everything_but_a_domain_someone_else_now_holds() {
     );
     // a's approval goes: its tenant and its own identity are deleted, b's survives.
     store.delete_mail_outbound("a").unwrap();
-    provision_pass(&store, &rec, 12).await.unwrap();
+    provision_pass(&store, &rec, false, 12).await.unwrap();
     let calls = rec.take();
     assert_eq!(
         calls,
@@ -360,7 +369,7 @@ async fn teardown_deletes_no_identity_while_a_row_is_unreadable() {
     let rec = Recorder::default();
     approved(&store, "a", "t1", "shared.example.com");
     let (ta, ma) = (tenant(&store, "a"), mk_tenant(&store, "a"));
-    provision_pass(&store, &rec, 10).await.unwrap();
+    provision_pass(&store, &rec, false, 10).await.unwrap();
     // shared.example.com moves to t2's project b, whose row then can't be read, as a loses approval.
     assert!(store.remove_domain("shared.example.com").unwrap());
     store.gc_mail_domains(0).unwrap();
@@ -368,7 +377,7 @@ async fn teardown_deletes_no_identity_while_a_row_is_unreadable() {
     crate::store::test_support::put_raw_mail_rows(&store, "shared.example.com", &b_dom, b"\xff");
     store.delete_mail_outbound("a").unwrap();
     rec.take();
-    provision_pass(&store, &rec, 11).await.unwrap();
+    provision_pass(&store, &rec, false, 11).await.unwrap();
     let calls = rec.take();
     assert!(
         !calls.iter().any(|c| c.starts_with("delete_identity")),
@@ -399,7 +408,7 @@ async fn the_confirm_identity_is_registered_once_and_joins_only_marketing_tenant
         .unwrap();
     approved(&store, "a", "t1", "a.example.com");
     let (t, m) = (tenant(&store, "a"), mk_tenant(&store, "a"));
-    provision_pass(&store, &rec, 10).await.unwrap();
+    provision_pass(&store, &rec, false, 10).await.unwrap();
     let calls = rec.take();
     assert_eq!(
         calls[0], "ensure_identity unsub.m.jkbase.app pub-unsub",
@@ -417,11 +426,11 @@ async fn the_confirm_identity_is_registered_once_and_joins_only_marketing_tenant
     let row = store.list_mail_provisioned().unwrap().pop().unwrap();
     assert_eq!(row.confirm_identity.as_deref(), Some("unsub.m.jkbase.app"));
     // Converged: neither the identity nor the association is redone.
-    provision_pass(&store, &rec, 11).await.unwrap();
+    provision_pass(&store, &rec, false, 11).await.unwrap();
     assert!(rec.take().is_empty());
     // Teardown never deletes jkbase's own identity.
     store.delete_mail_outbound("a").unwrap();
-    provision_pass(&store, &rec, 12).await.unwrap();
+    provision_pass(&store, &rec, false, 12).await.unwrap();
     let calls = rec.take();
     assert!(
         !calls.iter().any(|c| c.contains("delete_identity unsub.")),
@@ -437,7 +446,7 @@ async fn an_m2_row_gains_its_marketing_tenant_without_holding_up_the_rest() {
     let rec = Recorder::default();
     approved(&store, "a", "t1", "a.example.com");
     let (t, m) = (tenant(&store, "a"), mk_tenant(&store, "a"));
-    provision_pass(&store, &rec, 10).await.unwrap();
+    provision_pass(&store, &rec, false, 10).await.unwrap();
     rec.take();
     // The row as M2 left it: the transactional tenant and its identity, no marketing stream.
     let mut row = store.list_mail_provisioned().unwrap().pop().unwrap();
@@ -452,7 +461,7 @@ async fn an_m2_row_gains_its_marketing_tenant_without_holding_up_the_rest() {
     store
         .pause_mail_outbound("a", Some(Stream::Transactional), "", 11)
         .unwrap();
-    let r = provision_pass(&store, &rec, 11).await.unwrap();
+    let r = provision_pass(&store, &rec, false, 11).await.unwrap();
     assert_eq!(r.failed, 1, "{r:?}");
     let calls = rec.take();
     assert!(calls.contains(&format!("ensure_tenant {m}")), "{calls:?}");
@@ -462,7 +471,7 @@ async fn an_m2_row_gains_its_marketing_tenant_without_holding_up_the_rest() {
 
     // Next pass: every existing identity joins the marketing tenant before it counts as there.
     *rec.fail.lock().unwrap() = None;
-    let r = provision_pass(&store, &rec, 12).await.unwrap();
+    let r = provision_pass(&store, &rec, false, 12).await.unwrap();
     assert_eq!(r.failed, 0, "{r:?}");
     let calls = rec.take();
     assert!(
@@ -482,7 +491,7 @@ async fn a_resource_gone_at_the_provider_is_re_created() {
     let rec = Recorder::default();
     let dom = approved(&store, "a", "t1", "a.example.com");
     let (t, m) = (tenant(&store, "a"), mk_tenant(&store, "a"));
-    provision_pass(&store, &rec, 10).await.unwrap();
+    provision_pass(&store, &rec, false, 10).await.unwrap();
     rec.take();
 
     // The identity vanished: the switch to jk2 finds nothing, so it is re-created with jk2 and
@@ -495,7 +504,7 @@ async fn a_resource_gone_at_the_provider_is_re_created() {
         .unwrap();
     *rec.gone.lock().unwrap() = Some("set_signing_key".into());
     let ready = 100 + Store::DKIM_PROMOTE_AFTER_VISIBLE_SECS;
-    let r = provision_pass(&store, &rec, ready).await.unwrap();
+    let r = provision_pass(&store, &rec, false, ready).await.unwrap();
     assert_eq!((r.failed, r.identities_created), (1, 1));
     assert_eq!(
         rec.take(),
@@ -516,12 +525,16 @@ async fn a_resource_gone_at_the_provider_is_re_created() {
         .pause_mail_outbound("a", Some(Stream::Marketing), "x", ready)
         .unwrap();
     *rec.gone.lock().unwrap() = Some(format!("set_paused {m}"));
-    let r = provision_pass(&store, &rec, ready + 1).await.unwrap();
+    let r = provision_pass(&store, &rec, false, ready + 1)
+        .await
+        .unwrap();
     assert_eq!(r.failed, 1);
     let row = store.list_mail_provisioned().unwrap().pop().unwrap();
     assert_eq!(row.streams, vec![Stream::Transactional]);
     rec.take();
-    provision_pass(&store, &rec, ready + 2).await.unwrap();
+    provision_pass(&store, &rec, false, ready + 2)
+        .await
+        .unwrap();
     let calls = rec.take();
     assert!(calls.contains(&format!("ensure_tenant {m}")), "{calls:?}");
     assert!(
@@ -529,7 +542,12 @@ async fn a_resource_gone_at_the_provider_is_re_created() {
         "{calls:?}"
     );
     assert!(calls.contains(&format!("set_paused {m} true")), "{calls:?}");
-    assert!(provision_pass(&store, &rec, ready + 3).await.unwrap() == ProvisionReport::default());
+    assert!(
+        provision_pass(&store, &rec, false, ready + 3)
+            .await
+            .unwrap()
+            == ProvisionReport::default()
+    );
     let _ = std::fs::remove_file(&path);
 }
 
@@ -552,7 +570,7 @@ async fn the_platforms_own_domain_joins_no_app_stream() {
         let apex = calls.into_iter().filter(|c| c.contains("jkbase.app"));
         apex.collect::<Vec<_>>()
     };
-    provision_pass(&store, &rec, 10).await.unwrap();
+    provision_pass(&store, &rec, false, 10).await.unwrap();
     assert_eq!(joined(rec.take()), ["ensure_identity jkbase.app pub-apex"]);
     // A stream that comes later joins the identities already there: not this one.
     let id = store.get_mail_outbound("a").unwrap().unwrap().mail_id;
@@ -560,7 +578,7 @@ async fn the_platforms_own_domain_joins_no_app_stream() {
     assert!(row.identities.contains_key("jkbase.app"));
     row.streams.retain(|s| *s != Stream::Marketing);
     store.put_mail_provisioned(&row).unwrap();
-    provision_pass(&store, &rec, 11).await.unwrap();
+    provision_pass(&store, &rec, false, 11).await.unwrap();
     let calls = rec.take();
     assert!(calls.contains(&format!(
         "associate {} a.example.com",
