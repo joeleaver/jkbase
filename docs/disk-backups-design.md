@@ -279,7 +279,7 @@ space with zeros and delete the file, which also makes the copies smaller. Givin
 
 ## Turning it on, and billing
 
-- **A project setting in the control store**, `disk_backup`, off by default. Not in `jkbase.toml`: it costs money, and a deploy token or an old branch mustn't change it.
+- **A project setting in the control store**, `disk_backup`, off by default. Not in `jkbase.toml`: it costs money, and a deploy token or an old branch mustn't change it. The setting is the project's live disk item itself: on is one, off is none. The operator-only `offsite_backup` flag in the project's row, and `PUT /projects/{id}/offsite-backup`, came before it and are gone; a row that still has the flag loads, and the flag counts for nothing.
 - **The project's owner sets it** (`jkbase backup disk on|off`, console). An admin can too. Each change is logged with who and when.
 - It covers the project's app disk. A dedicated database VM's disk isn't copied: managed databases have their own backups, always. Nor is a mail VM's: it stays on its own loop for as long as it runs, so it can't be moved to a copy's device.
 - **Off, or the disk deleted:** the job stops, then a retire note goes, so every copy is gone about 30 days later. On again starts a **new item** (`data-disk:<incarnation>`, as databases do), because
@@ -348,6 +348,8 @@ A project that didn't opt in gets an empty disk and is listed.
 - A disk with more than 27 GB in use can't be backed up.
 - Up to a day's changes can be lost. Deleted files can stay in copies.
 - Never the keeper's raw reason text, which may quote other bytes.
+
+**The last attempt** is kept on the disk's item when the disk lane ends one (`DiskAttempt`: when, and if it failed why), so it outlives a restart and goes with the item when backups are turned off. The reason is one of a few fixed words, never an error's own text, which can name paths and devices: no room, too big, too slow to read, disk in use, couldn't be read, couldn't be sent, or the server couldn't make the copy. A client that doesn't know a word shows the last of these. A copy that was called off, or found nothing to do, is no attempt; one that works clears the reason. Keeping it is a single write after the copy is over: if it fails, that is logged and nothing else changes. Older servers send no attempt, older clients ignore it, and an older server's rewrite of the item drops it.
 
 ## What the first version needs now
 
