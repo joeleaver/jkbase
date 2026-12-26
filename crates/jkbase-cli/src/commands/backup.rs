@@ -9,7 +9,7 @@
 
 use super::resolve_project_id;
 use jkbase_common::backup::{
-    BackedUp, BackupLimit, BackupSummary, CopyTimes, DISK_NEEDS_ATTENTION, FilesWaiting, LastCopy,
+    BAD_DISK_COPY, BackedUp, BackupLimit, BackupSummary, CopyTimes, FilesWaiting, LastCopy,
     WaitingFilesPage, WaitingWhy, printable,
 };
 use jkbase_common::slow_tier::fmt_decimal_bytes as b;
@@ -242,7 +242,7 @@ fn copies(item: &BackedUp, on: bool, now: u64, out: &mut Vec<String>) {
     }
     out.push(format!("  {label:<11} {line}"));
     if item.newer_copy_bad && item.kind == "disk" {
-        out.push(format!("{INDENT}{DISK_NEEDS_ATTENTION}"));
+        out.push(format!("{INDENT}{BAD_DISK_COPY}"));
     }
     if on && item.late {
         out.push(format!(
