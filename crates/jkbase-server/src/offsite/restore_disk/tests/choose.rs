@@ -123,11 +123,16 @@ async fn a_mark_holds_only_for_the_disk_it_was_written_for() {
     // Another with the same bytes isn't, nor one that got its inode's number.
     let mark = l.places(P).mark;
     let text = std::fs::read_to_string(&mark).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let inode = json["file"]["inode"].as_u64().unwrap();
+    assert_eq!(inode, l.disk(P).metadata().unwrap().ino());
+    json["file"]["inode"] = (inode + 1).into();
+    std::fs::write(&mark, json.to_string()).unwrap();
+    assert!(l.mark(P).is_none(), "told by its birth time alone");
     std::fs::remove_file(l.disk(P)).unwrap();
     assert!(l.mark(P).is_none());
     l.make_disk(P, &p);
     assert!(l.mark(P).is_none());
-    let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
     json["file"]["inode"] = l.disk(P).metadata().unwrap().ino().into();
     std::fs::write(&mark, json.to_string()).unwrap();
     assert!(l.mark(P).is_none(), "told by its number alone");
