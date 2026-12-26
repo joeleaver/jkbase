@@ -129,7 +129,8 @@ impl Store {
         provider_message_id: &str,
         now: u64,
     ) -> Result<ReportOutcome> {
-        self.submitted(send_id, &[recipient], provider_message_id, false, now)
+        let to = [recipient];
+        self.submitted(send_id, &to, provider_message_id, false, None, now)
     }
 
     /// The provider accepted one submission of a `personal` send, for all of `recipients`: as
@@ -141,7 +142,21 @@ impl Store {
         provider_message_id: &str,
         now: u64,
     ) -> Result<ReportOutcome> {
-        self.submitted(send_id, recipients, provider_message_id, true, now)
+        self.submitted_letter(send_id, recipients, provider_message_id, None, now)
+    }
+
+    /// [`Self::submitted_personal_send`] of a letter written as `message_id`, whose pair with the
+    /// provider's is kept, in the same commit (`mail_letter_ids.rs`).
+    pub fn submitted_letter(
+        &self,
+        send_id: &str,
+        recipients: &[&str],
+        provider_message_id: &str,
+        message_id: Option<&str>,
+        now: u64,
+    ) -> Result<ReportOutcome> {
+        let id = provider_message_id;
+        self.submitted(send_id, recipients, id, true, message_id, now)
     }
 
     fn submitted(
@@ -150,6 +165,7 @@ impl Store {
         recipients: &[&str],
         provider_message_id: &str,
         personal: bool,
+        message_id: Option<&str>,
         now: u64,
     ) -> Result<ReportOutcome> {
         if provider_message_id.is_empty() || provider_message_id.len() > 256 {
@@ -201,6 +217,9 @@ impl Store {
             )?;
         }
         let id = provider_message_id;
+        if let Some(written) = message_id {
+            Self::note_letter_id_in(&txn, &rec.mail_id, written, id, &recipients, now)?;
+        }
         rec.sent
             .extend(recipients.into_iter().map(|r| (r, id.to_string())));
         rec.finish_if_done("", now);

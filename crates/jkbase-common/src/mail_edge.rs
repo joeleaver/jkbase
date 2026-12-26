@@ -298,6 +298,10 @@ pub struct SubmittedReport {
     /// A letter's recipients, `recipient` (the first) included; empty for an app's copy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recipients: Vec<String>,
+    /// The `Message-ID` a letter was written with, which the provider replaces
+    /// ([`crate::mail_letter_ids`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
 }
 
 /// A copy will never be delivered: a permanent provider refusal, or the retry window ran out.

@@ -138,6 +138,7 @@ pub fn edge_router(state: Arc<EdgeState>) -> Router {
         .route(PATH_HEALTH, post(health))
         .merge(super::edge_marketing::marketing_routes())
         .merge(super::mailbox_notices::notice_routes())
+        .merge(super::letter_ids::letter_id_routes())
         .layer(axum::extract::DefaultBodyLimit::max(MAX_EDGE_BODY))
         .with_state(state)
 }
@@ -299,7 +300,9 @@ async fn submitted(State(st): State<Arc<EdgeState>>, Json(req): Json<SubmittedRe
                 .submitted_mail_send(&req.send_id, &req.recipient, id, now);
         }
         let to: Vec<&str> = req.recipients.iter().map(String::as_str).collect();
-        s.store.submitted_personal_send(&req.send_id, &to, id, now)
+        let written = req.message_id.as_deref();
+        s.store
+            .submitted_letter(&req.send_id, &to, id, written, now)
     })
     .await;
     match res {
@@ -351,7 +354,8 @@ async fn health(State(st): State<Arc<EdgeState>>, Json(_): Json<HealthRequest>) 
     }
 }
 
-/// Ledger retention (sends 30 days, day rows 8, replay keys 29: `SNS_SEEN_RETENTION_SECS`), hourly.
+/// Ledger retention (sends 30 days, day rows 8, replay keys 29: `SNS_SEEN_RETENTION_SECS`; letters'
+/// ids 400), hourly.
 pub async fn ledger_gc_loop(store: Store) {
     loop {
         let s = store.clone();
@@ -367,6 +371,7 @@ pub async fn ledger_gc_loop(store: Store) {
             Ok(Err(e)) => tracing::error!(error = %e, "mail ledger gc failed"),
             Err(e) => tracing::error!(error = %e, "mail ledger gc panicked"),
         }
+        super::letter_ids::sweep(&store, crate::auth::timestamp()).await;
         tokio::time::sleep(LEDGER_GC_EVERY).await;
     }
 }

@@ -602,10 +602,10 @@ impl Store {
     }
 
     pub(super) fn get_send_in(
-        txn: &redb::WriteTransaction,
+        txn: &impl super::txn::ReadTxn,
         send_id: &str,
     ) -> Result<Option<SendRecord>> {
-        match txn.open_table(MAIL_SENDS)?.get(send_id)? {
+        match txn.read_table(MAIL_SENDS)?.get(send_id)? {
             Some(v) => Ok(Some(decode(v.value())?)),
             None => Ok(None),
         }
