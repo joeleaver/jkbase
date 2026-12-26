@@ -1,6 +1,8 @@
 //! Exports from a server that behaves, one whose mailbox changes meanwhile, and one that is hostile.
 //! Time is paused in all of them, so waiting costs none and nothing depends on speed.
 
+mod dav;
+mod dav_server;
 mod hostile;
 mod server;
 
@@ -122,6 +124,7 @@ async fn all_of_a_mailbox_is_in_the_archive() {
         letters: 120,
         letter_bytes: bytes as u64,
         folders: 4,
+        ..Counts::default()
     };
     assert_eq!(counts, expected);
 
@@ -158,7 +161,8 @@ async fn all_of_a_mailbox_is_in_the_archive() {
     assert_eq!(folders, expected);
     let (last, _) = files.last().unwrap();
     assert_eq!(last, "complete.json");
-    let complete = json!({"format": 1, "letters": 120, "letterBytes": bytes, "folders": 4});
+    let complete = json!({"format": 1, "letters": 120, "letterBytes": bytes, "folders": 4,
+        "calendars": 0, "events": 0, "addressBooks": 0, "contacts": 0});
     assert_eq!(parsed(&files, last), complete);
 
     // Again, and it is the same.
@@ -172,7 +176,8 @@ async fn an_empty_mailbox_has_a_whole_archive() {
         let (counts, files) = whole(Vm::plain(mailbox)).await;
         assert_eq!((counts.letters, counts.folders), (0, folders));
         let paths: Vec<_> = files.iter().map(|(p, _)| p.as_str()).collect();
-        assert_eq!(paths, ["folders.json", "complete.json"]);
+        let all = ["calendars.json", "contacts.json", "folders.json"];
+        assert_eq!(paths, [&all[..], &["complete.json"]].concat());
     }
 }
 
@@ -301,7 +306,7 @@ async fn dropped_it_leaves_nothing_running() {
             std::future::pending().await
         }
     }
-    for hangs in ["Mailbox/query", "download", "the sink"] {
+    for hangs in ["Mailbox/query", "download", "PROPFIND", "the sink"] {
         let vm = Vm::new(Mailbox::of(3), move |method, _, _| match method {
             "download" if method == hangs => Some(Reply::Hang([head(21), b"Sub".into()].concat())),
             _ if method == hangs => Some(Reply::Hang(Vec::new())),

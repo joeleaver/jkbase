@@ -1,6 +1,7 @@
 //! A mail server as far as an export goes, which does what a test says at any request.
 
 use super::super::*;
+use super::dav_server::Group;
 use serde_json::json;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,6 +22,8 @@ pub struct Letter {
 pub struct Mailbox {
     pub folders: Vec<(&'static str, String, Option<&'static str>)>,
     pub letters: Vec<Letter>,
+    pub calendars: Vec<Group>,
+    pub contacts: Vec<Group>,
 }
 
 impl Mailbox {
@@ -35,6 +38,7 @@ impl Mailbox {
         Self {
             folders: vec![("in", "Inbox".into(), None)],
             letters: (0..letters).map(letter).collect(),
+            ..Self::default()
         }
     }
 
@@ -120,7 +124,8 @@ pub fn status(code: u16) -> Reply {
     Reply::Raw(format!("HTTP/1.1 {code} No\r\ncontent-length: 0\r\n\r\n").into_bytes())
 }
 
-/// Method and arguments of a call; `download` and the blob.
+/// Method and arguments of a call; `download` and the blob; a WebDAV method and the path, for `REPORT`
+/// with the token.
 type Twist = dyn FnMut(&str, &Value, &mut Mailbox) -> Option<Reply> + Send;
 
 pub struct Vm {
@@ -170,6 +175,9 @@ impl Vm {
         self.asked.lock().unwrap().push(own);
         let twisted = (self.twist.lock().unwrap())(method, arguments, &mut mailbox);
         twisted.unwrap_or_else(|| {
+            if ["PROPFIND", "REPORT", "GET"].contains(&method) {
+                return mailbox.dav(method, arguments);
+            }
             if method != "download" {
                 return Reply::Said(mailbox.call(method, arguments));
             }
@@ -196,6 +204,16 @@ impl Vm {
             Some(rest) => {
                 let blob = rest.split_once("/l HTTP/1.1").unwrap().0;
                 ("download".to_string(), json!(blob))
+            }
+            None if !head.starts_with("POST ") => {
+                let mut words = head.split(' ');
+                let (method, path) = (words.next().unwrap(), words.next().unwrap());
+                let length = head.split("content-length: ").nth(1);
+                let length = length.map_or(0, |l| l.lines().next().unwrap().parse().unwrap());
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.ok()?;
+                let arguments = super::dav_server::arguments(method, path, &head, &body);
+                (method.to_string(), arguments)
             }
             None => {
                 assert!(head.starts_with("POST /jmap/ "), "{head}");

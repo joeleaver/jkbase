@@ -5,12 +5,15 @@
 //! in the next listing, and only a listing that ends with nothing missing makes the archive whole:
 //! then `complete.json` comes last, and [`export`] says so. A letter that comes or goes while it runs
 //! may be in the archive or not. One whose conversation is joined with another meanwhile gets a new
-//! id, and may be in it twice.
+//! id, and may be in it twice. Events and contacts ([`dav`]) come after the letters, and the same
+//! holds for them: one that is moved meanwhile may be in it twice.
 //!
-//! **The VM is hostile,** and can spoil its own archive only: letters are passed on without a look,
-//! each with the length that was announced; ids, pages, bytes and time are limited; the paths are ours.
+//! **The VM is hostile,** and can spoil its own archive only: letters, events and contacts are
+//! passed on without a look, each with the length that was announced; ids, pages, bytes and time are limited; the paths are ours.
 
 mod archive;
+mod dav;
+mod multistatus;
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +23,7 @@ use crate::client::{ANCHOR_GONE, Client, Dial, Ends, Error, broken, taken};
 use crate::ops::Op;
 use crate::passwords::NewPassword;
 use archive::{Archive, directory};
+use dav::{Item, Kind};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::{Request, StatusCode};
@@ -39,13 +43,14 @@ const BATCH: usize = 50;
 const MAX_FOLDERS: usize = 1000;
 /// Longer than Stalwart lets a name be, 255 characters.
 const MAX_FOLDER_NAME: usize = 1024;
-/// Over the VM's own limit of 40 MiB, with room for what it adds on arrival.
+/// Over the VM's own limit of 40 MiB, with room for what it adds on arrival. No event or contact is
+/// near it.
 const MAX_LETTER: u64 = 48 << 20;
 
 /// What an export may come to.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Held in memory by id, about 40 bytes each.
+    /// With events and contacts. Held in memory by id, about 40 bytes each, or by place, about 60.
     pub letters: usize,
     /// Of the archive.
     pub bytes: u64,
@@ -61,13 +66,19 @@ pub struct Counts {
     /// Of the letters alone.
     pub letter_bytes: u64,
     pub folders: u64,
+    pub calendars: u64,
+    /// Files in them: an event with all its repetitions, or a task.
+    pub events: u64,
+    pub address_books: u64,
+    pub contacts: u64,
 }
 
 /// Why there is no whole archive. Holds nothing the VM chose.
 #[derive(Debug)]
 pub enum ExportError {
     Server(Error),
-    /// It never came to a listing with nothing missing; so many letters were, the last time.
+    /// It never came to a listing with nothing missing; so many letters were, the last time, or so
+    /// many events or contacts were missing or new.
     Unsettled(u64),
     /// More of these than the [`Limits`] allow.
     TooMuch(&'static str),
@@ -82,8 +93,8 @@ impl std::fmt::Display for ExportError {
             Self::Server(e) => write!(f, "{e}"),
             Self::Unsettled(missing) => write!(
                 f,
-                "the mailbox changes too fast, or a letter can't be read: \
-                 {missing} missing after {LISTINGS} listings"
+                "the mailbox changes too fast, or something in it can't be read: \
+                 {missing} missing or new after {LISTINGS} listings"
             ),
             Self::TooMuch(what) => write!(f, "too many {what} for one export"),
             Self::TimeUp => write!(f, "not done in time"),
@@ -103,6 +114,7 @@ impl From<Error> for ExportError {
 /// The way into one mailbox. Never the host's own account, which could do more than read.
 pub struct Reader<D> {
     client: Client<D>,
+    address: String,
     account: String,
 }
 
@@ -111,6 +123,7 @@ impl<D: Dial> Reader<D> {
     pub fn new(dial: D, address: &str, account: &str, password: &NewPassword) -> Self {
         Self {
             client: Client::signed_in(dial, address, password.expose(), STALL),
+            address: address.into(),
             account: account.into(),
         }
     }
@@ -131,6 +144,7 @@ pub async fn export<D: Dial, S: Sink>(
         archive: Archive::new(sink, limits.bytes),
         most: limits.letters,
         letters: HashMap::new(),
+        items: HashMap::new(),
         folders: BTreeMap::new(),
         counts: Counts::default(),
         batches: 0,
@@ -157,7 +171,7 @@ fn letter_id(id: &str) -> Result<Id, Error> {
     Ok(out)
 }
 
-/// What is known of a letter.
+/// What is known of a letter, an event or a contact.
 #[derive(Default)]
 struct Seen {
     /// The last listing that named it, from 1.
@@ -230,6 +244,7 @@ struct Run<'a, D, S> {
     archive: Archive<'a, S>,
     most: usize,
     letters: HashMap<Id, Seen>,
+    items: HashMap<Item, Seen>,
     /// By the VM's id. One that goes meanwhile stays: letters in the archive name it.
     folders: BTreeMap<String, Folder>,
     counts: Counts,
@@ -244,6 +259,8 @@ impl<D: Dial, S: Sink> Run<'_, D, S> {
             let settled;
             (settled, missing) = self.list_letters(listing).await?;
             if settled && missing == 0 {
+                self.collections(Kind::Calendars).await?;
+                self.collections(Kind::Contacts).await?;
                 return self.close().await;
             }
         }
@@ -323,6 +340,14 @@ impl<D: Dial, S: Sink> Run<'_, D, S> {
         Ok(())
     }
 
+    /// For one more of anything that is held in memory.
+    fn room(&self) -> Result<(), ExportError> {
+        match self.letters.len() + self.items.len() > self.most {
+            true => Err(ExportError::TooMuch("letters, events and contacts")),
+            false => Ok(()),
+        }
+    }
+
     /// Go through all letters there are, and take those that aren't in the archive. Whether it got
     /// to the end, and how many it couldn't take.
     async fn list_letters(&mut self, listing: u8) -> Result<(bool, u64), ExportError> {
@@ -352,9 +377,7 @@ impl<D: Dial, S: Sink> Run<'_, D, S> {
                     }
                 }
             }
-            if self.letters.len() > self.most {
-                return Err(ExportError::TooMuch("letters"));
-            }
+            self.room()?;
             // Without an end, and it doesn't count as one.
             if !any {
                 return Err(broken("the list of letters goes in circles").into());
@@ -412,20 +435,10 @@ impl<D: Dial, S: Sink> Run<'_, D, S> {
 
         let opened = tokio::time::timeout(STALL, self.open(&said)).await;
         let opened = opened.unwrap_or_else(|_| Err(broken("no answer about a letter")))?;
-        let Some((mut body, _ends)) = opened else {
+        let Some((body, _ends)) = opened else {
             return Ok(None);
         };
-        self.archive.begin(&file, said.size).await?;
-        loop {
-            let piece = tokio::time::timeout(STALL, body.frame()).await;
-            let piece = piece.map_err(|_| broken("a letter stopped coming"))?;
-            let Some(piece) = piece else { break };
-            let piece = piece.map_err(|_| broken("a letter broke off"))?;
-            if let Ok(piece) = piece.into_data() {
-                self.archive.body(piece).await?;
-            }
-        }
-        self.archive.end().await?;
+        self.pour(&file, said.size, body).await?;
         self.counts.letters += 1;
         self.counts.letter_bytes += said.size;
         let set = said.keywords.into_iter().filter(|(_, is)| *is);
@@ -436,6 +449,21 @@ impl<D: Dial, S: Sink> Run<'_, D, S> {
             received_at: said.received_at,
             size: said.size,
         }))
+    }
+
+    /// `body` into the archive, as a file of `size` bytes.
+    async fn pour(&mut self, file: &str, size: u64, mut body: Incoming) -> Result<(), ExportError> {
+        self.archive.begin(file, size).await?;
+        loop {
+            let piece = tokio::time::timeout(STALL, body.frame()).await;
+            let piece = piece.map_err(|_| broken("a file stopped coming"))?;
+            let Some(piece) = piece else { break };
+            let piece = piece.map_err(|_| broken("a file broke off"))?;
+            if let Ok(piece) = piece.into_data() {
+                self.archive.body(piece).await?;
+            }
+        }
+        self.archive.end().await
     }
 
     /// The letter's bytes, announced with the length it has; `None` if it isn't there.

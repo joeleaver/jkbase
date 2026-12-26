@@ -340,10 +340,13 @@ mod tests {
         assert!(!permissions(HOST_ROLE).is_empty());
         // An export reads, and an app password can't do what only an export may.
         for p in EXPORT_PERMISSIONS {
-            let reads = p.starts_with("jmap") && (p.ends_with("Get") || p.ends_with("Query"));
+            let jmap = p.starts_with("jmap") && (p.ends_with("Get") || p.ends_with("Query"));
+            // The last lists what is in a collection.
+            let dav = ["davCalPropFind", "davCalGet", "davCardPropFind", "davCardGet"].contains(p)
+                || *p == "davSyncCollection";
             let signs_in = *p == "authenticate";
-            assert!(reads || signs_in || *p == "unlimitedRequests", "{p}");
-            assert!(signs_in || !APP_PASSWORD_PERMISSIONS.contains(p), "{p}");
+            assert!(jmap || dav || signs_in || *p == "unlimitedRequests", "{p}");
+            assert!(signs_in || dav || !APP_PASSWORD_PERMISSIONS.contains(p), "{p}");
         }
         // Nothing that manages, reads by JMAP, forwards or shares is in an app password's reach.
         for p in APP_PASSWORD_PERMISSIONS {
