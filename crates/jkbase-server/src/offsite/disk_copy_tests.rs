@@ -209,6 +209,25 @@ async fn turned_off_meanwhile_it_ends_without_a_copy() {
     r.assert_no_copy(&p.1);
 }
 
+/// Turned off after the reading last asked: asked again before the file is sent.
+#[tokio::test]
+async fn turned_off_as_the_reading_ends_nothing_is_sent() {
+    let r = rig().await;
+    let p = r.project("p", "t");
+    let (store, project) = (r.store.clone(), p.0.clone());
+    let hook = move |_: &str| Rig::turn_off(&store, &project);
+    *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(hook));
+    let limits = DiskLimits {
+        ask_every: Duration::from_secs(3600),
+        ..limits()
+    };
+    let copied = copy(&r, &p, &limits).await.unwrap();
+    assert_eq!(copied, Outcome::Skipped(Skip::Off));
+    assert_eq!(r.log(), ["freeze p 0", "exact? p 0", "end p 0"]);
+    assert_eq!(r.held("o/"), 0);
+    r.assert_no_copy(&p.1);
+}
+
 /// What is asked for under an item that isn't the live one gets nothing.
 #[tokio::test]
 async fn what_is_off_gone_or_used_up_is_skipped() {
