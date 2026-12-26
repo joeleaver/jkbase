@@ -10,7 +10,10 @@ use crate::store::{Store, VmAllocation};
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
-use jkbase_common::mail_edge::{AuthorizeRequest, AuthorizeResponse, RefusalCode, Stream};
+use jkbase_common::mail_edge::{
+    AuthorizeRequest, AuthorizeResponse, LetterRecipientResponse, PATH_LETTER_RECIPIENT,
+    RefusalCode, Stream,
+};
 use jkbase_common::vm_role::VmRole;
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -544,4 +547,40 @@ async fn a_mail_vm_that_proves_nothing_is_told_to_come_back() {
         };
         assert_eq!(got, want, "{on}");
     }
+}
+
+/// Only a mail VM's ticket gets an answer about a recipient, once, and only while it holds its
+/// address.
+#[tokio::test]
+async fn a_recipient_is_answered_to_its_projects_mail_vm() {
+    const MAIL: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 77);
+    let f = fixture_of(crate::mail::peer::FRESH, ATTEST_WORKERS, true);
+    alloc(&f.store, "a.mail", MAIL);
+    let (mail, _c1) = dial(&f.listener, MAIL);
+    let (app, _c2) = dial(&f.listener, VM);
+    let ticket =
+        async |s: &TcpStream| ticket_of(ask(&f.attest, ATTEST_TICKET, s.as_raw_fd()).await);
+    let ask = async |ticket: &str, to: &str| {
+        let body = serde_json::json!({"gateway_ticket": ticket, "recipient": to});
+        let req = Request::post(PATH_LETTER_RECIPIENT)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let r = edge_router(f.st.clone()).oneshot(req).await.unwrap();
+        assert!(r.status().is_success());
+        let b = r.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice::<LetterRecipientResponse>(&b).unwrap()
+    };
+    use LetterRecipientResponse::*;
+    let t = ticket(&mail).await;
+    assert_eq!(ask(&t, "x@example.org").await, Accepted);
+    assert_eq!(ask(&t, "x@example.org").await, Unknown, "used");
+    let t = ticket(&mail).await;
+    assert!(matches!(ask(&t, "nobody").await, Refused { .. }));
+    let t = ticket(&app).await;
+    assert_eq!(ask(&t, "x@example.org").await, Unknown, "an app VM");
+    let t = ticket(&mail).await;
+    f.store.remove_vm_allocation("a.mail").unwrap();
+    alloc(&f.store, "b.mail", MAIL);
+    assert_eq!(ask(&t, "x@example.org").await, Unknown, "changed hands");
 }
