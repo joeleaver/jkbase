@@ -66,12 +66,12 @@ pub(super) fn write(s: &Store, from: &str, to: &[&str], now: u64) -> AuthorizeRe
     gate(s, &message(from, &to), now)
 }
 
-fn change(s: &Store, address: &str, c: MailboxChange) {
+pub(super) fn change(s: &Store, address: &str, c: MailboxChange) {
     let r = s.change_mailbox("a", by("t1"), address, &c, FREE, NOW);
     r.unwrap().unwrap();
 }
 
-fn alias(add: &[&str], remove: &[&str]) -> MailboxChange {
+pub(super) fn alias(add: &[&str], remove: &[&str]) -> MailboxChange {
     let own = |v: &[&str]| v.iter().map(|a| a.to_string()).collect();
     MailboxChange {
         add_aliases: own(add),
@@ -80,7 +80,7 @@ fn alias(add: &[&str], remove: &[&str]) -> MailboxChange {
     }
 }
 
-fn suspend(on: bool) -> MailboxChange {
+pub(super) fn suspend(on: bool) -> MailboxChange {
     MailboxChange {
         suspended: Some(on),
         ..Default::default()
@@ -164,7 +164,11 @@ fn an_address_counts_only_while_its_domain_is_verified_and_bound() {
     let two = "jo@two.example";
     crate::store::test_support::mail_sender(&s, "a", "t1", "two.example", false, NOW);
     change(&s, JO, alias(&[two], &[]));
-    assert_eq!(code(write(&s, two, &[X], NOW)), DENIED, "no identity yet");
+    assert_eq!(
+        code(write(&s, two, &[X], NOW)),
+        RefusalCode::StreamUnavailable,
+        "no identity yet"
+    );
     let md = s.get_mail_domain("two.example").unwrap().unwrap();
     provision(&s, "a", "two.example", &md.dom_id);
     streams(&s, &Stream::ALL);
@@ -216,7 +220,7 @@ fn only_an_active_mailbox_of_a_plane_that_is_on() {
         ok(plane(on));
     }
     for off in [PlaneState::Off, PlaneState::Revoked, PlaneState::Failed] {
-        assert_eq!(code(plane(off)), RefusalCode::NotApproved, "{off:?}");
+        assert_eq!(code(plane(off)), RefusalCode::StreamUnavailable, "{off:?}");
         assert!(proceeds(&s, &accepted), "a letter once accepted goes");
     }
 }
@@ -296,12 +300,52 @@ fn approval_owner_and_pauses() {
     ));
 }
 
-/// What keeps it off today: no build provisions the stream.
 #[test]
 fn nothing_is_sent_before_the_provider_has_the_stream() {
     let (_d, s, _) = ready();
     streams(&s, &crate::mail::provision::PROVISIONED_STREAMS);
-    assert_eq!(code(write(&s, JO, &[X], NOW)), RefusalCode::NotApproved);
+    assert_eq!(
+        code(write(&s, JO, &[X], NOW)),
+        RefusalCode::StreamUnavailable
+    );
+}
+
+/// Asked for and not yet verified, or verified with another key than it signs with now: the
+/// provider would refuse for good, so letters wait. App mail goes meanwhile.
+#[test]
+fn a_letter_waits_until_its_domain_is_verified() {
+    let (_d, s, key) = ready();
+    let queued = ok(write(&s, JO, &[X], NOW)).send_id;
+    let had = s.get_mail_provisioned(&mail_id(&s)).unwrap().unwrap();
+    type Change = fn(&mut MailProvisioned);
+    let changes: [(&str, Change); 4] = [
+        ("a row of a build from before", |p| p.personal = None),
+        ("not verified yet", |p| {
+            let id = p.personal.as_mut().unwrap().identities.get_mut("a.example");
+            id.unwrap().verified_spki_b64 = None;
+        }),
+        ("signs with another key now", |p| {
+            p.identities.get_mut("a.example").unwrap().public_spki_b64 = "next".into();
+        }),
+        ("the domain was removed and added again", |p| {
+            let id = p.personal.as_mut().unwrap().identities.get_mut("a.example");
+            id.unwrap().dom_id = "old".into();
+        }),
+    ];
+    for (what, change) in changes {
+        let mut p = had.clone();
+        change(&mut p);
+        s.put_mail_provisioned(&p).unwrap();
+        let r = code(write(&s, JO, &[X], NOW));
+        assert_eq!(r, RefusalCode::StreamUnavailable, "{what}");
+        assert!(
+            matches!(check(&s, &queued, NOW), CheckResponse::Hold { .. }),
+            "{what}"
+        );
+        ok(authorize(&s, &req(&key, "app@a.example", &[X])));
+    }
+    s.put_mail_provisioned(&had).unwrap();
+    ok(write(&s, JO, &[X], NOW));
 }
 
 /// An app can't get onto the stream, whatever it or the edge says.

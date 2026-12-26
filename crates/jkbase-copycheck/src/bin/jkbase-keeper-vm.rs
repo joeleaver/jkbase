@@ -17,8 +17,12 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+#[path = "../reap.rs"]
+mod reap;
+use reap::reap;
 
 /// Where the unit puts them.
 const FIRECRACKER: &str = "/check/firecracker";
@@ -130,7 +134,7 @@ fn engine_layers(dir: &Path) -> Result<[String; 2]> {
 fn vm(order: &Order, drives: &Drives) -> Result<Value> {
     let mut paths = vec![
         (IMAGE.to_string(), true),
-        (pass(&drives.copy)?, true),
+        (pass(&drives.copy)?, !order.disk),
         (pass(&drives.question)?, true),
         (pass(&drives.answer)?, false),
         (pass(&drives.scratch)?, false),
@@ -172,9 +176,13 @@ fn in_memory(bytes: &[u8]) -> Result<OwnedFd> {
 
 /// No file Firecracker writes may grow past what the keeper made it: the drives are open to
 /// it, and a guest that broke out could else fill the keeper's disk.
-fn largest(drives: &Drives) -> Result<u64> {
+fn largest(order: &Order, drives: &Drives) -> Result<u64> {
     let len = |fd: &OwnedFd| Ok::<_, std::io::Error>(File::from(fd.try_clone()?).metadata()?.len());
-    Ok(len(&drives.answer)?.max(len(&drives.scratch)?))
+    let own = len(&drives.answer)?.max(len(&drives.scratch)?);
+    Ok(match order.disk {
+        true => own.max(len(&drives.copy)?),
+        false => own,
+    })
 }
 
 fn limit_files(cmd: &mut Command, len: u64) {
@@ -191,21 +199,6 @@ fn limit_files(cmd: &mut Command, len: u64) {
     }
 }
 
-/// Reap `child`, killing it if it is still there after `wait` (`None`): a process can close its
-/// console and stay.
-fn reap(child: &mut Child, wait: Duration) -> Result<Option<ExitStatus>> {
-    let end = Instant::now() + wait;
-    while Instant::now() < end {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(status));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let _ = child.kill();
-    child.wait()?;
-    Ok(None)
-}
-
 fn run(keeper: &UnixStream, order: &Order, drives: &Drives) -> Result<(End, String)> {
     let config = in_memory(&serde_json::to_vec(&vm(order, drives)?)?)?;
     let (mut console, out) = std::io::pipe()?;
@@ -216,7 +209,7 @@ fn run(keeper: &UnixStream, order: &Order, drives: &Drives) -> Result<(End, Stri
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out);
-    limit_files(&mut cmd, largest(drives)?);
+    limit_files(&mut cmd, largest(order, drives)?);
     let mut child = cmd.spawn().context(FIRECRACKER)?;
     // Ours of the pipe, else it never ends.
     drop(cmd);
@@ -345,7 +338,15 @@ mod tests {
             answer: of("answer", 4096),
             scratch: of("scratch", 8192),
         };
-        let max = largest(&drives).unwrap();
+        let mut order = Order {
+            mem_mib: 1,
+            seconds: 1,
+            database: false,
+            disk: true,
+        };
+        assert_eq!(largest(&order, &drives).unwrap(), 1 << 20);
+        order.disk = false;
+        let max = largest(&order, &drives).unwrap();
         assert_eq!(max, 8192);
         let write = |blocks: u32| {
             let mut cmd = Command::new("dd");
@@ -359,6 +360,32 @@ mod tests {
         assert!(!write(3));
         let len = std::fs::metadata(dir.path().join("scratch")).unwrap().len();
         assert_eq!(len, 8192);
+    }
+
+    #[test]
+    fn only_a_disks_copy_may_be_written() {
+        let null = || OwnedFd::from(File::open("/dev/null").unwrap());
+        let drives = Drives {
+            copy: null(),
+            question: null(),
+            answer: null(),
+            scratch: null(),
+        };
+        let read_only = |disk| {
+            let order = Order {
+                mem_mib: 1,
+                seconds: 1,
+                database: false,
+                disk,
+            };
+            let vm = vm(&order, &drives).unwrap();
+            let all = vm["drives"].as_array().unwrap().clone();
+            all.iter()
+                .map(|d| d["is_read_only"].as_bool().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read_only(false), [true, true, true, false, false]);
+        assert_eq!(read_only(true), [true, false, true, false, false]);
     }
 
     #[test]

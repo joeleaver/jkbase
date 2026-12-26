@@ -79,7 +79,7 @@ pub struct SendRecord {
     pub state: SendState,
     /// Per-recipient outcomes seen so far, `kind:address` (`delivery`, `bounce`, `complaint`):
     /// each (kind, recipient) is counted toward metering and the gate at most once, whatever the
-    /// provider re-sends.
+    /// provider re-sends. And [`LETTER_NOTICED`], which no provider said.
     #[serde(default)]
     pub outcomes: BTreeSet<String>,
     /// On the `personal` stream, the id of the mailbox that wrote it: an address can move to a
@@ -190,9 +190,7 @@ pub(super) fn refuse(code: RefusalCode, message: impl Into<String>) -> Authorize
 }
 
 /// Envelope recipients: 1..=50, canonical, sorted and each once; or why not.
-pub(super) fn canonical_recipients(
-    asked: &[String],
-) -> std::result::Result<Vec<String>, String> {
+pub(super) fn canonical_recipients(asked: &[String]) -> std::result::Result<Vec<String>, String> {
     let mut recipients = Vec::with_capacity(asked.len());
     for r in asked {
         let Some(c) = policy::outbound_address(r) else {
@@ -253,7 +251,8 @@ impl Store {
             &txn.open_table(MAIL_APPROVALS)?,
             project_id,
         )?;
-        let Some(outbound) = outbound.filter(|o| o.approved() && o.tenant_id == principal.tenant_id)
+        let Some(outbound) =
+            outbound.filter(|o| o.approved() && o.tenant_id == principal.tenant_id)
         else {
             return Ok(refuse(
                 RefusalCode::NotApproved,
@@ -261,8 +260,8 @@ impl Store {
             ));
         };
         // 3. Pauses: global, project, stream.
-        if let Some(refusal) = Self::paused_in(&txn, &outbound, req.stream)? {
-            return Ok(refusal);
+        if let Some(paused) = Self::paused_in(&txn, &outbound, req.stream)? {
+            return Ok(AuthorizeResponse::Refused(paused));
         }
         // 4. The stream's shape (§4(l)): a marketing message names its list and goes to exactly
         //    one recipient (its unsubscribe link is that recipient's); a transactional one has no
@@ -298,7 +297,7 @@ impl Store {
             Ok(p) => p,
             Err(refusal) => return Ok(refusal),
         };
-        let verified = Self::sendable_domains_in(&txn, project_id, req.stream, &provisioned)?;
+        let verified = Self::sendable_domains_in(&txn, project_id, &provisioned)?;
         let aligned = |addr: &str| {
             policy::outbound_address(addr)
                 .filter(|a| policy::sending_domain(a, &verified, ctx.mail_suffix).is_some())
@@ -435,23 +434,25 @@ impl Store {
         txn: &redb::WriteTransaction,
         outbound: &MailOutbound,
         stream: Stream,
-    ) -> Result<Option<AuthorizeResponse>> {
+    ) -> Result<Option<Refusal>> {
+        let paused = |message: String| Refusal {
+            code: RefusalCode::Paused,
+            message,
+        };
         let global: GlobalOutbound = match txn.open_table(MAIL_GLOBAL)?.get("outbound")? {
             Some(v) => decode(v.value())?,
             None => GlobalOutbound::default(),
         };
         if global.paused.is_some() {
-            return Ok(Some(refuse(
-                RefusalCode::Paused,
-                "outbound mail is paused platform-wide",
-            )));
+            return Ok(Some(paused("outbound mail is paused platform-wide".into())));
         }
         Ok(outbound
             .pause_for(stream)
-            .map(|p| refuse(RefusalCode::Paused, pause_message(stream, p))))
+            .map(|p| paused(pause_message(stream, p))))
     }
 
-    /// What the provider has for the project, `stream`'s tenant included.
+    /// What the provider has for the project, `stream`'s tenant included. For `personal`, only the
+    /// identities it takes letters from.
     pub(super) fn provisioned_in(
         txn: &redb::WriteTransaction,
         outbound: &MailOutbound,
@@ -466,6 +467,15 @@ impl Store {
         };
         Ok(row
             .filter(|p| p.project_id == outbound.project_id && p.streams.contains(&stream))
+            .map(|mut p| {
+                if stream == Stream::Personal {
+                    let ready = |d: &String| p.personal_ready(d);
+                    let waiting: Vec<_> =
+                        p.identities.keys().filter(|d| !ready(d)).cloned().collect();
+                    waiting.iter().for_each(|d| p.forget_identity(d));
+                }
+                p
+            })
             .ok_or_else(|| {
                 refuse(
                     RefusalCode::NotApproved,
@@ -538,14 +548,13 @@ impl Store {
         Ok(Ok(quota))
     }
 
-    /// The mail domains `project_id` may send from on `stream` now: verified, still bound, and
-    /// registered with the provider (in `provisioned`). The platform's own only as a person
-    /// ([`Stream::Personal`]): an app that could use it could write as any customer's
+    /// The mail domains an app of `project_id` may send from now: verified, still bound, and
+    /// registered with the provider (in `provisioned`). Never the platform's own, which is for
+    /// people ([`Self::letter_sender_in`]): an app that could use it could write as any customer's
     /// `<name>.<platform>` too, since an app's sender may be below its mail domain.
     pub(super) fn sendable_domains_in(
         txn: &redb::WriteTransaction,
         project_id: &str,
-        stream: Stream,
         provisioned: &MailProvisioned,
     ) -> Result<Vec<String>> {
         let index = txn.open_table(MAIL_DOMAINS_BY_PROJECT)?;
@@ -564,10 +573,7 @@ impl Store {
             let md: MailDomain = decode(row.value())?;
             if md.project_id == project_id
                 && md.status == MailDomainStatus::Verified
-                && match stream {
-                    Stream::Personal => binding_valid_in(&domains, &projects, &md)?,
-                    _ => app_bound_in(&domains, &projects, &md)?,
-                }
+                && app_bound_in(&domains, &projects, &md)?
                 && provisioned
                     .identities
                     .get(&md.domain)
@@ -596,10 +602,10 @@ impl Store {
     }
 
     pub(super) fn get_send_in(
-        txn: &redb::WriteTransaction,
+        txn: &impl super::txn::ReadTxn,
         send_id: &str,
     ) -> Result<Option<SendRecord>> {
-        match txn.open_table(MAIL_SENDS)?.get(send_id)? {
+        match txn.read_table(MAIL_SENDS)?.get(send_id)? {
             Some(v) => Ok(Some(decode(v.value())?)),
             None => Ok(None),
         }

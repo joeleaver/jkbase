@@ -497,6 +497,15 @@ fn a_write_lost_before_the_pause_is_told_by_its_push() {
     }
 }
 
+/// Told apart from a failure: whoever came first was in the right.
+#[test]
+fn a_cancelled_preparation_gave_way() {
+    let cancel = Cancel::default();
+    assert!(matches!(cancel.take(), Err(SubstrateError::Backend(_))));
+    cancel.cancel();
+    assert!(matches!(cancel.take(), Err(SubstrateError::CopyGaveWay)));
+}
+
 /// Whoever stops or attaches a disk whose copy is prepared and waits for the lock waits for nobody.
 #[test]
 #[ignore = "on-box: needs root and loops"]

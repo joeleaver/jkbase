@@ -55,7 +55,7 @@ pub(crate) struct Sweeper {
     platform: Arc<Mutex<PlatformState>>,
     site: Site,
     /// A try that hangs holds up no other disk's.
-    tries: JoinSet<(String, Result<()>)>,
+    tries: JoinSet<(String, Result<bool>)>,
     trying: HashSet<String>,
     stuck: HashMap<String, Stuck>,
 }
@@ -110,11 +110,15 @@ impl Sweeper {
         }
     }
 
-    fn note(&mut self, id: String, done: Result<()>) {
+    /// `done` as [`sweep_disk`] says it.
+    fn note(&mut self, id: String, done: Result<bool>) {
         let e = match done {
-            Ok(()) => {
+            Ok(removed) => {
                 self.stuck.remove(&id);
-                return info!(project = %id, "removed what was left of a disk copy");
+                if removed {
+                    info!(project = %id, "removed what was left of a disk copy");
+                }
+                return;
             }
             Err(e) => format!("{e:#}"),
         };
@@ -175,12 +179,13 @@ const LOOK_WAIT: Duration = Duration::from_millis(200);
 /// How long one try writes the app's pages down, holding the VM's lock. The next goes on from there.
 const PUSH_WAIT: Duration = Duration::from_secs(2);
 
-/// One try. A VM on the live device is moved back on to a loop first.
+/// One try. A VM on the live device is moved back on to a loop first. `false` if nothing was removed: a
+/// copy is at work, or a boot was first.
 pub(crate) async fn sweep_disk(
     platform: &Arc<Mutex<PlatformState>>,
     site: &Site,
     id: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let (vms, copies) = (platform.clone(), site.copies.clone());
     let (runtime_dir, runtime) = (site.runtime_dir.clone(), Handle::current());
     leased(platform, id, move |lock| {
@@ -188,25 +193,31 @@ pub(crate) async fn sweep_disk(
         let plat = vms.blocking_lock();
         let running = Running::of(&plat, lock.id(), runtime_dir, runtime);
         drop(plat);
-        let taken = copies.take_over(lock.id())?;
-        let Some(d) = taken.as_ref().and_then(|t| t.devices.as_ref()) else {
-            return Ok(());
+        if copies.is_clear(lock.id())? {
+            return Ok(false);
+        }
+        let Some(taken) = copies.take_over(lock.id())? else {
+            return Ok(false);
+        };
+        let Some(d) = &taken.devices else {
+            return Ok(true);
         };
         if let Some(r) = &running {
             come_back(lock, d, r)?;
         }
-        Ok(d.remove_within(LOOK_WAIT)?)
+        d.remove_within(LOOK_WAIT)?;
+        Ok(true)
     })
     .await
 }
 
 /// Do `work` holding the VM's lock and its disk's lease, so that it is no other live server's. Not to
-/// be dropped: the lease would stay.
+/// be dropped: the lease would stay. `false`, and no work done, if a copy is at work.
 async fn leased(
     platform: &Arc<Mutex<PlatformState>>,
     id: &str,
-    work: impl FnOnce(&VmGuard) -> Result<()> + Send + 'static,
-) -> Result<()> {
+    work: impl FnOnce(&VmGuard) -> Result<bool> + Send + 'static,
+) -> Result<bool> {
     let (lock, lease, host, held, copies) = {
         let plat = platform.lock().await;
         (
@@ -222,7 +233,7 @@ async fn leased(
     let all = tokio::task::spawn_blocking(move || {
         // The lease is that copy's, and there is nothing to sweep.
         if copies.as_ref().is_some_and(|c| c.is_at_work(&id)) {
-            return Ok(());
+            return Ok(false);
         }
         let token = match (held, copies.and_then(|c| c.take_lease(&id))) {
             (true, by_copy) => by_copy,
@@ -244,7 +255,23 @@ async fn leased(
 fn come_back(lock: &VmGuard, d: &CopyDevices, r: &Running) -> Result<()> {
     // First, whatever becomes of the VM: its area is in the way of every other disk's copy. If it stays
     // only because a reader has it open, that is in nobody's way. Else `back` refuses.
-    let _ = d.drop_frozen();
+    let dropped = d.drop_frozen();
+    let went = off_the_live_device(lock, d, r);
+    also_the_view(went, dropped.map_err(Into::into))
+}
+
+/// How the way back went, with why the frozen view stays if it does: said only here, as no more is
+/// removed after an error. After none the removal tries it again, and says so itself.
+fn also_the_view(went: Result<()>, dropped: Result<()>) -> Result<()> {
+    match (went, dropped) {
+        (Err(e), Err(stays)) => {
+            Err(e.context(format!("and the frozen view stays for now: {stays:#}")))
+        }
+        (went, _) => went,
+    }
+}
+
+fn off_the_live_device(lock: &VmGuard, d: &CopyDevices, r: &Running) -> Result<()> {
     let on_it = has_open_still(r.fc.pid, r.fc.starttime, d.node());
     if !on_it.context("whether the VM is on the live device")? {
         return Ok(());
@@ -281,3 +308,63 @@ pub(crate) fn not_left_paused(id: &str, r: &Running) {
 #[cfg(test)]
 #[path = "disk_sweep_tests.rs"]
 mod tests;
+
+/// What needs no root: no device is made.
+#[cfg(test)]
+mod said {
+    use super::*;
+    use crate::vm_test_host::Host;
+    use anyhow::anyhow;
+
+    const ID: &str = "vmops-a";
+
+    /// Neither beside a copy at work nor after somebody who was first is anything removed.
+    #[tokio::test]
+    async fn a_sweep_that_removes_nothing_says_so() {
+        let h = Host::new();
+        let site = Site::of(&h.planes.platform).await.unwrap();
+        let sweep = async || sweep_disk(&h.planes.platform, &site, ID).await;
+        let at_work = site.copies.take_over(ID).unwrap().unwrap();
+        assert!(site.copies.is_at_work(ID));
+        assert!(!sweep().await.unwrap());
+        drop(at_work);
+        assert!(!sweep().await.unwrap());
+        let _busy = h.plat().await.vm_locks.try_lock(ID).unwrap();
+        assert!(sweep().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn only_what_was_removed_is_logged_as_removed() {
+        let h = Host::new();
+        let site = Site::of(&h.planes.platform).await.unwrap();
+        let mut sweeper = Sweeper::new(h.planes.platform.clone(), site);
+        let log = h.dir.path().join("log");
+        let to = Arc::new(std::fs::File::create(&log).unwrap());
+        let sub = tracing_subscriber::fmt().with_ansi(false).with_writer(to);
+        let _logging = tracing::subscriber::set_default(sub.finish());
+        let mut said = |done| {
+            sweeper.note(ID.into(), done);
+            std::fs::read_to_string(&log).unwrap()
+        };
+        assert_eq!(said(Ok(false)), "");
+        assert!(said(Err(anyhow!("the VM is busy"))).contains("stays for now"));
+        assert!(!said(Ok(false)).contains("removed"));
+        assert!(said(Ok(true)).contains("removed what was left"));
+    }
+
+    #[test]
+    fn a_view_that_stays_is_said_with_what_stopped_the_way_back() {
+        let e = |why: &'static str| Err(anyhow!(why));
+        let both = also_the_view(e("no answer"), e("busy")).unwrap_err();
+        let both = format!("{both:#}");
+        assert!(both.contains("view stays for now: busy") && both.contains("no answer"));
+        assert_eq!(
+            also_the_view(e("no answer"), Ok(()))
+                .unwrap_err()
+                .to_string(),
+            "no answer"
+        );
+        // The removal that follows says it.
+        also_the_view(Ok(()), e("busy")).unwrap();
+    }
+}

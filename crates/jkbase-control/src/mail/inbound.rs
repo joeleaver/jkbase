@@ -95,6 +95,23 @@ impl InboundEdge {
     }
 }
 
+#[cfg(test)]
+impl InboundEdge {
+    /// As a letter on its way into a mailbox has it, until it is dropped.
+    pub(crate) async fn place_of(&self, t: &MailboxTarget) -> impl Drop + use<> {
+        struct Has<T>(#[allow(dead_code)] T);
+        impl<T> Drop for Has<T> {
+            fn drop(&mut self) {}
+        }
+        Has(self.places.take(t).await)
+    }
+
+    /// As after a try that took a VM this long, and brought nothing.
+    pub(crate) fn was_slow(&self, mbx_id: &str, time: std::time::Duration) {
+        self.places.took(mbx_id, time, false);
+    }
+}
+
 /// The inbound routes, to merge into [`super::edge::edge_router`]. Only the deliver route takes
 /// a message-sized body.
 pub fn inbound_router(state: Arc<InboundEdge>) -> Router {

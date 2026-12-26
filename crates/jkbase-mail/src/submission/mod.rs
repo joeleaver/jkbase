@@ -4,11 +4,18 @@
 //!
 //! **Identity is the source address.** The per-TAP ebtables source guard pins each VM to its own
 //! address, so a VM can't submit as another; the server resolves the address among this host's
-//! app-VM allocations (a dedicated DB VM, `<p>.db`, is refused) and answers only for a project
+//! allocations (a dedicated DB VM, `<p>.db`, is refused) and answers only for a project
 //! that can send now. It does so twice: at connect (admission, below) and again at `authorize`,
 //! which is the gate. The edge never decides who a sender is, and never names an address: it
 //! hands the server the accepted socket itself ([`crate::attest`]), which the server reads the
 //! peer from, at connect and again for each message's single-use `authorize` ticket.
+//!
+//! **A project's mail VM** sends what people write in their mailboxes. The server says so, with the
+//! VM's role: its messages are letters, on the `personal` stream, whatever they claim, up to 25 MiB,
+//! with one address in `MAIL FROM`, `From` and `Sender`. It has no mail key. It is charged per
+//! project, in a pool of its own ([`crate::api::LETTER_POOL`]), so it takes nothing from any app.
+//! It is let in even while its project can't send: its server then hears the gate's own answer,
+//! and keeps the letter or tells the writer.
 //!
 //! **`AUTH PLAIN` is optional but checked** (D5): apps whose libraries insist on auth still work,
 //! and the password must be a mail key of the source VM's own project, so a key from project A
@@ -38,7 +45,9 @@
 //! **The sender is fixed for the session.** Each message is authorized against the address
 //! again, and a message whose address now resolves to another project or tenant (the VM was torn
 //! down and its address reused mid-session) is refused with `421` and the session closed: its
-//! bytes were charged to the old tenant, and the new owner must open its own session.
+//! bytes were charged to the old tenant, and the new owner must open its own session. If the
+//! address changes hands between that question and the gate's, a letter gets `451` and an app's
+//! message `550`; the session's next message is the one that gets the `421`.
 
 pub mod listener;
 mod refused;
@@ -49,11 +58,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jkbase_common::mail_attest::{ATTEST_GATEWAY, ATTEST_TICKET, AttestResponse};
-use jkbase_common::mail_edge::{KeyResponse, MAX_MESSAGE_BYTES, RefusalCode, Stream};
+use jkbase_common::mail_edge::{
+    KeyResponse, LetterRecipientResponse, MAX_MESSAGE_BYTES, MAX_PERSONAL_MESSAGE_BYTES,
+    RefusalCode, Stream,
+};
+use jkbase_common::vm_role::VmRole;
 
 use crate::api::admission::{Refused, Ticket};
 use crate::api::{ApiState, ClientId, Pool, PoolLimits, is_mail_key};
-use crate::message::{MessageError, check_recipient, prepare_submission};
+use crate::message::{
+    Directives, MessageError, check_recipient, prepare_letter, prepare_submission,
+};
 use crate::smtp::{Envelope, Handler, Reply, SessionInfo};
 use crate::submit::{Sender, Submission, SubmitError, submit};
 
@@ -66,6 +81,7 @@ use refused::RefusedCache;
 pub struct Conn {
     tenant_id: String,
     project_id: String,
+    role: VmRole,
     /// The `AUTH PLAIN` key, checked to be the project's own; passed to `authorize`, which checks
     /// it again.
     key: Option<String>,
@@ -80,6 +96,24 @@ pub struct SubmissionHandler {
     /// Sessions per tenant once named; counts only.
     sessions: Arc<Pool>,
     refused: RefusedCache,
+}
+
+impl Conn {
+    /// From a mail VM: every message is a letter.
+    fn letters(&self) -> bool {
+        match self.role {
+            VmRole::Mail => true,
+            VmRole::App | VmRole::Db => false,
+        }
+    }
+
+    /// Whom the session and its messages are charged to.
+    fn client(&self) -> ClientId {
+        match self.letters() {
+            true => ClientId::Mailboxes(self.project_id.clone()),
+            false => ClientId::Tenant(self.tenant_id.clone()),
+        }
+    }
 }
 
 impl SubmissionHandler {
@@ -139,12 +173,20 @@ impl Handler for SubmissionHandler {
         };
         let answer = self.st.policy.attest(ATTEST_GATEWAY, sock.as_fd()).await;
         drop(turn);
-        let (tenant_id, project_id) = match answer {
+        let mut conn = match answer {
             Ok(AttestResponse::Known {
                 tenant_id,
                 project_id,
+                role,
                 ..
-            }) => (tenant_id, project_id),
+            }) => Conn {
+                tenant_id,
+                project_id,
+                role,
+                key: None,
+                _slot: None,
+                sock: Some(sock),
+            },
             Ok(AttestResponse::Unknown) => {
                 self.refused.remember(peer);
                 return Err(Reply::new(
@@ -165,8 +207,8 @@ impl Handler for SubmissionHandler {
                 ));
             }
         };
-        let slot = match self.sessions.enter(ClientId::Tenant(tenant_id.clone())) {
-            Ok(t) => t,
+        match self.sessions.enter(conn.client()) {
+            Ok(t) => conn._slot = Some(t),
             Err(Refused::Client) => {
                 return Err(Reply::new(
                     421,
@@ -175,22 +217,16 @@ impl Handler for SubmissionHandler {
                 ));
             }
             Err(Refused::Full) => return Err(busy()),
-        };
-        Ok(Conn {
-            tenant_id,
-            project_id,
-            key: None,
-            _slot: Some(slot),
-            sock: Some(sock),
-        })
+        }
+        Ok(conn)
     }
 
     fn transaction(&self, conn: &Conn) -> Result<Option<Ticket>, Reply> {
-        match self
-            .st
-            .sends
-            .enter(ClientId::Tenant(conn.tenant_id.clone()))
-        {
+        let pool = match conn.letters() {
+            true => &self.st.letters,
+            false => &self.st.sends,
+        };
+        match pool.enter(conn.client()) {
             Ok(t) => Ok(Some(t)),
             Err(Refused::Client) => Err(Reply::new(
                 451,
@@ -211,6 +247,9 @@ impl Handler for SubmissionHandler {
 
     async fn auth(&self, conn: &mut Conn, s: &SessionInfo, response: &[u8]) -> Result<(), Reply> {
         let bad = || Reply::new(535, "5.7.8", "authentication credentials invalid");
+        if conn.letters() {
+            return Err(bad());
+        }
         // RFC 4616: authzid NUL authcid NUL passwd. The user name is free; the password is the key.
         let mut parts = response.split(|&b| b == 0);
         let (Some(_authzid), Some(_authcid), Some(passwd), None) =
@@ -246,16 +285,36 @@ impl Handler for SubmissionHandler {
 
     async fn rcpt(
         &self,
-        _conn: &Conn,
+        conn: &Conn,
         _s: &SessionInfo,
-        _txn: &Envelope<()>,
+        txn: &Envelope<()>,
         to: &str,
     ) -> Result<(), Reply> {
-        check_recipient(to).map_err(|e| Reply::new(553, "5.1.3", e.to_string()))
+        // The mail server's own notices and automatic replies stay inside.
+        if conn.letters() && txn.from.is_empty() {
+            return Err(Reply::new(
+                550,
+                "5.7.1",
+                "a letter needs its writer's address in MAIL FROM",
+            ));
+        }
+        check_recipient(to).map_err(|e| Reply::new(553, "5.1.3", e.to_string()))?;
+        match conn.letters() {
+            true => self.letter_recipient(conn, to).await,
+            false => Ok(()),
+        }
     }
 
-    fn max_size(&self, _conn: &Conn, _txn: &Envelope<()>, advertised: u64) -> u64 {
-        advertised.min(MAX_MESSAGE_BYTES)
+    /// A letter may well go to more people it can't reach than a stranger's session may err.
+    fn limits_errors(&self, conn: &Conn) -> bool {
+        !conn.letters()
+    }
+
+    fn message_limit(&self, conn: &Conn, _configured: u64) -> u64 {
+        match conn.letters() {
+            true => MAX_PERSONAL_MESSAGE_BYTES,
+            false => MAX_MESSAGE_BYTES,
+        }
     }
 
     async fn data(
@@ -273,7 +332,10 @@ impl Handler for SubmissionHandler {
             Err(r) => return r,
         };
         let Envelope {
-            recipients, charge, ..
+            from: mail_from,
+            recipients,
+            charge,
+            ..
         } = txn;
         // Every transaction has one (`transaction` refuses the MAIL otherwise).
         let Some(charge) = charge else {
@@ -287,7 +349,12 @@ impl Handler for SubmissionHandler {
         let recipients: Vec<String> = recipients.into_iter().map(|(r, _)| r).collect();
         let msg_id = format!("msg_{}", crate::random_hex(16));
         let now = crate::now_unix();
-        let parsed = prepare_submission(&message, &recipients, &msg_id, now);
+        let letter = conn.letters();
+        let parsed = match letter {
+            true => prepare_letter(&message, &recipients, &msg_id, now)
+                .map(|p| (p, Directives::default())),
+            false => prepare_submission(&message, &recipients, &msg_id, now),
+        };
         drop(message);
         let (prepared, directives) = match parsed {
             Ok(p) => p,
@@ -295,6 +362,7 @@ impl Handler for SubmissionHandler {
             Err(e @ MessageError::Invalid(_)) => return Reply::new(554, "5.6.0", e.to_string()),
         };
         let stream = match directives.stream.as_deref() {
+            None if letter => Stream::Personal,
             None => Stream::Transactional,
             Some(v) => match Stream::parse(v) {
                 Some(s) => s,
@@ -314,6 +382,7 @@ impl Handler for SubmissionHandler {
             list: directives.list,
             msg_id,
             prepared,
+            mail_from: letter.then_some(mail_from),
             now,
             sender: Some(Sender {
                 tenant_id: conn.tenant_id.clone(),
@@ -334,6 +403,12 @@ impl Handler for SubmissionHandler {
                 "2.0.0",
                 format!("queued as {} <{}>", a.send_id, a.message_id),
             ),
+            // The server can't tell any more whose connection this is: it restarted since the
+            // ticket, or the address changed hands. No fault of the letter's, which a `550` would
+            // return to its writer.
+            Ok(Err(SubmitError::Refused(r))) if letter && r.code == RefusalCode::Unauthorized => {
+                Reply::new(451, "4.7.0", r.message)
+            }
             Ok(Err(e)) => refusal_reply(e),
             Err(_) => unavailable(),
         }
@@ -341,6 +416,22 @@ impl Handler for SubmissionHandler {
 }
 
 impl SubmissionHandler {
+    /// This one recipient's own answer; no answer is "try again", for this one alone.
+    async fn letter_recipient(&self, conn: &Conn, to: &str) -> Result<(), Reply> {
+        let ticket = self.attest_ticket(conn).await?;
+        match self.st.policy.letter_recipient(&ticket, to).await {
+            Ok(LetterRecipientResponse::Accepted) => Ok(()),
+            Ok(LetterRecipientResponse::Refused { message }) => {
+                Err(Reply::new(550, "5.1.1", message))
+            }
+            Ok(LetterRecipientResponse::Unknown) => Err(unavailable()),
+            Err(e) => {
+                tracing::warn!(error = %e, "submission: recipient check failed");
+                Err(unavailable())
+            }
+        }
+    }
+
     async fn attest_ticket(&self, conn: &Conn) -> Result<String, Reply> {
         let Some(sock) = conn.sock.as_ref() else {
             return Err(unavailable());
@@ -350,7 +441,13 @@ impl SubmissionHandler {
                 tenant_id,
                 project_id,
                 ticket: Some(t),
-            }) if tenant_id == conn.tenant_id && project_id == conn.project_id => Ok(t),
+                role,
+            }) if tenant_id == conn.tenant_id
+                && project_id == conn.project_id
+                && role == conn.role =>
+            {
+                Ok(t)
+            }
             Ok(AttestResponse::Known {
                 ticket: Some(_), ..
             })

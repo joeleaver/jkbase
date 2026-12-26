@@ -157,7 +157,8 @@ impl Copies {
     pub fn build(&self, id: &str) -> Result<Weak<CopyDevices>> {
         let (cancel, copier) = match self.map().get(id) {
             Some(At::Preparing(c, copier)) => (c.clone(), copier.clone()),
-            _ => return err(format!("no copy of {id} is prepared")),
+            // Prepared it was: whoever gave it up took it out.
+            _ => return Err(SubstrateError::CopyGaveWay),
         };
         let prepared = cancel.take()?;
         let mut ended = Ended {

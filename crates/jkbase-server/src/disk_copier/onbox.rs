@@ -170,6 +170,11 @@ fn an_app_put_to_sleep_during_its_copy() {
         let logs = dir.join("logs");
         let shipper = LogShipper::new(LogStore::new(logs.clone()), logs.join("cursors"));
         let lock = locks.try_lock(&id).unwrap();
+        // An adopted Firecracker is init's child; this one is the test's, and stays a zombie unless reaped.
+        let pid = fc.pid as libc::pid_t;
+        // SAFETY: a wait for a child of ours, with nowhere to write its status to.
+        let reaper =
+            std::thread::spawn(move || unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) });
         hibernate_project(
             &lock,
             &platform,
@@ -180,6 +185,7 @@ fn an_app_put_to_sleep_during_its_copy() {
         .await;
         drop(lock);
         assert!(!Path::new(&format!("/proc/{}/fd/0", fc.pid)).exists());
+        assert_eq!(reaper.join().unwrap(), pid);
         assert!(read(&f.view, len) == copy, "it moved");
         drop((f.image, f.view));
         f.hold.still_exact().await.unwrap();

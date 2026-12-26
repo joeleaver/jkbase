@@ -6,11 +6,13 @@
 mod arrivals;
 mod daily;
 mod damage;
+mod disks;
 mod fair;
 mod faults;
 mod hostile;
 mod reread;
 mod returned;
+mod same_file;
 mod telling;
 mod unsure;
 
@@ -27,6 +29,7 @@ use jkbase_backup::{RetireNote, Sender, names};
 use jkbase_s3::StorageClass;
 use jkbase_seal::{DataKey, Encoding, Identity, Recipient};
 use std::collections::BTreeSet;
+use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,6 +37,8 @@ use std::time::Duration;
 #[derive(Default)]
 pub struct Reader {
     pub seen: Mutex<Vec<(CopyKind, usize, Option<u64>)>>,
+    /// The room the last one's main file took on disk.
+    pub took: Mutex<u64>,
     /// A kind it can't check.
     pub unknown: Option<CopyKind>,
     /// Kinds whose checks all come to nothing for now, whatever is in the copy.
@@ -55,6 +60,7 @@ impl Checker for Reader {
     async fn check(&self, c: CopyFiles<'_>, limit: Duration) -> Answer {
         let seen = (c.kind, c.parts.len(), c.index_seq);
         self.seen.lock().unwrap().push(seen);
+        *self.took.lock().unwrap() = std::fs::metadata(c.main).unwrap().blocks() * 512;
         let main = std::fs::read(c.main).unwrap();
         let late = self.moody.is_some_and(|m| main.starts_with(m.as_bytes()));
         if self.down.contains(&c.kind) {
@@ -210,6 +216,13 @@ impl World {
     /// A database copy: one main file, `text`.
     pub async fn database(&mut self, item: ItemId, text: &str) -> Sent {
         self.database_of(None, item, text).await
+    }
+
+    /// A copy of an app's disk: one main file, `text`.
+    pub async fn disk(&mut self, item: ItemId, text: &str) -> Sent {
+        let main = self.file(text, FileRole::Main).await;
+        let r = CopyRecord::new(item, ItemKind::Disk, self.now, vec![main]);
+        self.record(&r, &[], text.starts_with("good")).await
     }
 
     pub async fn database_of(&mut self, owner: Option<OwnerId>, item: ItemId, text: &str) -> Sent {

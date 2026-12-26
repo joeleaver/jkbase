@@ -520,14 +520,41 @@ For each message the edge requires:
 - the project is approved for outbound. Without that, mailboxes receive and write to each other only, and
   the console says so. `mail approval approve --with-outbound` grants both at once.
 
-What waits in the spool is asked again before it goes: approval, pauses, address, mailbox and domain. Not whether the
-mailboxes are on: switching them off, or a mail server that fails, doesn't lose a letter already accepted. The record names the mailbox, so an address that moved to a colleague
-in the meantime takes no mail along.
+What waits in the spool is asked again before it goes, by **the same rule** (`store/mail_letter_sender.rs`), so that the gate
+takes nothing the edge would then throw away. It has three answers:
+
+| Whether this address may send now | New letter | Letter already accepted |
+|---|---|---|
+| Yes | `250` | goes |
+| Not now: paused; the stream or exactly this domain isn't at the provider (yet, or lost and being made again); a row only a newer server understands | `451`, the VM keeps it | held, asked again every 5 minutes; after 24 hours failed, `expired` |
+| No: approval, domain, mailbox or alias gone, or the mailbox suspended | `550`, the VM tells the writer | failed, with that reason |
+
+What only one side asks, on purpose:
+
+- **Only the gate:** whether mailboxes are on, caps, burst and size. An accepted letter was counted then, and goes: switching
+  mailboxes off, or a mail server that fails, doesn't lose it.
+- **Only before it goes:** whether the address is still the same mailbox's (one that moved to a colleague takes no mail along)
+  and the approval the same one.
+- **A recipient refused for bounces** refuses a new letter; from an accepted one it is taken off, and the rest go (§6.3).
+
+An accepted letter can also fail at the provider (refused for good) or with the edge's disk (its body lost). Each of these ends is in
+the project's send log, among the failures, with its reason and mailbox, and the writer gets a notice (§6.3). So does the writer of
+one that is still in a state only a newer server understands after the 24 hours: that record stays as it is, and the notice says
+that we can't tell. If the record itself is gone (the project was deleted, or the control store restored to before the letter), nobody
+knows whose it was, and only the edge's log has it.
 
 Mail between two mailboxes of one project never leaves the VM, so there the Sieve script of §3.3 checks the header [M, but for
 a bare CR: PR 19 of §13]. A hostile VM can skip it, but that only fools its own project.
 
 So a VM that is wholly taken over can write as its own project's mailboxes, within its caps, and nothing else.
+
+As built (8b, first part): the attestation names the VM's role with its project (`mail_attest.rs`), and
+`Store::authorize_letter` is the mail VM's gate, `authorize_mail_send` the app VM's; each refuses the other's. A mail VM is
+let in even while its project can't send, so a pause is a `451` its server waits out, not a `554` it would bounce waiting
+letters on. "Not on yet" and "not provisioned yet" are `451` too. Its mail key is of no use there, and an empty
+`MAIL FROM` is refused. A letter may be 25 MiB. Letters share no room with app mail: they have their own read
+and parse pool (`api::LETTER_POOL`, per project), a quarter of the spool at most (an eighth of that a project), and their own
+worker (`worker/letters.rs`), one letter a project in each round. The server names no mail VM while mailboxes are switched off.
 
 ### 6.2 One message, one submission
 
@@ -535,15 +562,31 @@ Phase 1 sends one copy per recipient. For a person writing to six colleagues tha
 message that arrived alone, and costs six times the upload. `personal` calls SES once with all envelope
 recipients (SES allows 50).
 
+Stalwart hands a letter over once for each recipient *domain*, so a letter to people at three domains is three
+submissions with three provider ids, each for everybody at its domain. `To` and `Cc` name everybody in all of them.
+
 The send record therefore has one provider id and many recipients. Bounce and complaint events name the
 recipients they are about; those are matched to the record's, and one that isn't in it is ignored
 (P0-MAIL-9 holds). `Stream` gets a third value everywhere it is matched: `mail_edge.rs:49`,
 `mail/provision.rs`, `store/mail_sends.rs`, `mail_outbound.rs`, `mail_events.rs`, the edge's `submit.rs`. An older
-binary can't read a record with it, so the reader ships one release before the writer. Until then (8a) nothing writes it: the
-stream isn't provisioned, and the pause command refuses its name. The day's traffic counts every recipient, and the bytes once.
+binary can't read a record with it, so the reader (8a) ships one release before the writer (8b). The day's traffic counts every recipient, and the bytes once.
 
 `personal` has its own SES tenant and configuration set, so its gate can't be tripped by marketing. That makes
 three per project instead of two: SES's default quota of 10,000 then holds about 3,300 projects.
+
+As built (8b, second part, `mail/provision_personal.rs`):
+
+- **Only a project with mailboxes has the tenant.** It is made once this build runs mailboxes and the project's are on, after
+  every project's app streams in the same pass. Otherwise nothing of `personal` is made, called or written.
+- **It stays** while the project may send, and is repaired also while its mail server fails: accepted letters still go, and making it anew would lift
+  a pause of SES's own. A revoke or the project's deletion removes it, a half-made one too.
+- **Its pause is set before anything can go out on it.** The admin's `mail outbound pause --stream personal` works where there
+  are mailboxes; only the admin lifts it. The status shows the stream to the same projects.
+- **A domain counts only once SES has verified it** (`GetEmailIdentity`: sending, DKIM and MAIL FROM), with the key it signs
+  with now, and is asked about again every 6 hours. Before that SES refuses for good what it would take minutes later. No
+  answer, a rotation or an older build's rewrite of the row means that letters wait; an answer that fails later changes nothing.
+  A build from before this doesn't ask: after a rollback it hands a letter that waits here to SES, whose refusal is then final.
+- **Should SES still say "not verified"** to a letter, it stays in the spool; to an app's message that is final, as before.
 
 ### 6.3 Bounces, complaints, suppression
 
@@ -552,7 +595,7 @@ three per project instead of two: SES's default quota of 10,000 then holds about
 | Address suppressed by another stream | Send. That person's choice about newsletters isn't about letters |
 | Hard bounce | Count it in the gate. No suppression for the first two; a third in 7 days refuses that address for 7 days. People mistype, then correct |
 | Complaint | Count it **once per message** in the gate. Suppress nobody: with several recipients at one provider it may not be clear who, and blocking a colleague for good is worse than one more letter |
-| Refused recipient | `550` for that recipient only, at `RCPT`; the rest go |
+| Refused recipient | `550` for that recipient only, at `RCPT` (`Store::letter_recipient`); the rest go. No answer: `451`, for that one |
 
 The gate pauses only `personal`, on the same rates as transactional but never on fewer than 5 events, as
 small numbers prove nothing: hard bounces and complaints each need their own 5.
@@ -565,6 +608,35 @@ goes to the project's event outbox, which is for its app; the send log shows its
 **The writer must learn of failures.** Stalwart reports a refusal at `RCPT` itself, inside the VM. For a bounce
 that comes later the host delivers a failure notice over LMTP to the mailbox that sent it, and to no
 one else. It goes to an authenticated sender, so it isn't backscatter (P0-MAIL-3).
+
+As built (8b, third part; `store/mail_letter_notices.rs`, `mail/letter_notices.rs`): plain text from `postmaster@` the domain of the
+writer's main address, **one for each letter and recipient**, whatever is reported later or again. It is made in the transaction that
+records the failure, and kept until the VM has it.
+
+| What happened | Notice |
+|---|---|
+| Expired, stopped by the rule of §6.1, body lost, refused by the provider at once | not sent, with the reason |
+| Hard bounce | refused, with what the recipient's server said |
+| Other bounce | probably not delivered; it may be an automatic reply |
+| Rejected by the provider after it took it | not sent |
+| Recipient taken off while it waited | not sent; letters to that address keep coming back |
+| Complaint, delay, delivery | none |
+
+- **Whose it is** is the mailbox id in the send record, never an address: an alias that moved to a colleague takes no notice along.
+  The envelope sender is empty and a notice is no letter, so none is ever about a notice.
+- **Mailbox suspended:** delivered. **Deleted:** it waits, as the mailbox may come back. **Purged,** or the project's mailboxes made
+  anew: the notices are dropped. **Full, or mailboxes off:** it waits. After 30 days, as long as the send log has the letter, it is
+  given up.
+- **What the other server said** is a stranger's text: one line of at most 300 printable ASCII characters, no links, marked as theirs
+  and only in the body.
+- **Limits:** 100 wait for a mailbox; more are counted in one last notice. One project's VM gets a round of
+  about a minute, at most once in ten; less often if it doesn't wake (up to an hour).
+- **Turns:** projects stand in one line, eight served at once. In a round the mailbox whose last turn is longest ago gets one
+  notice, then the next mailbox; the turn counts however it ends. A notice that isn't taken goes behind the mailbox's others.
+  A mailbox that takes none rests for longer each time, up to six hours, and what fails for it meanwhile waits too. What each
+  end of a try costs is the table in `mail/letter_notices.rs`.
+- **Twice is once:** if the server stops after the VM took a notice and before that is written down, it goes again with the same
+  `Message-ID`, and the mail program drops the second. A count is final once it is offered: what fails later is counted in a new one.
 
 ### 6.4 `Message-ID` and the Sent copy
 
@@ -580,12 +652,36 @@ with the send report.
   recipient's client threads our user's follow-ups too.
 
 Only those two headers, only ids in this project's table, at most 50 a message. A lost pair costs a broken
-thread, nothing more. Pairs live 400 days, about 200 bytes each.
+thread, nothing more. Pairs live 400 days.
 
 Not chosen: rewriting the Sent copy (the client wrote it and will not look again), saving Sent on the server
 instead (clients then file two), or sending `personal` from our own addresses, which gives up the reason for SES.
 
 A missing `Message-ID` is added at submission.
+
+As built (8b, fourth part; `mail_letter_ids.rs` in the store, `letter_ids.rs` in the edge):
+
+- **One id of the client's has several of SES's:** its server submits a letter once per recipient domain. A
+  follow-up names the one whose recipients share a domain with its own, else the newest.
+- **Whose pairs:** they are filed under the project's `mail_id`, which is random and never reused, and the server
+  finds that by the send's record or the mailbox. The edge only says which ids a message names.
+- **Signatures:** SES signs what the edge has rewritten; a signature by the client is taken off before that
+  anyway, and PGP or S/MIME cover the body, which is not touched. On inbound mail the sender's DKIM or ARC may no
+  longer verify. The edge verified it before, the VM checks nothing, and a user who checks by hand sees it.
+- **A known limit:** if a letter reaches a colleague by way of an outside list, their copy has SES's id. A reply to it
+  gets the writer's id in every mailbox of the project, so it threads for the writer and not for that colleague.
+- **Never in the way:** the server is asked once, for 5 seconds at most. After any failure, and for ids it doesn't
+  know, the letter goes as it is. A replacement that would make a line longer than 998 bytes, or a message larger
+  than the server takes, isn't made.
+- **A damaged spool file** is still found out: a message gets a new hash only if its file has the old one.
+- **A crash** after SES took a letter and before the spool noted it: the letter goes again, as for all mail, and
+  only the second one has a pair. From the spool's note on, the pair is written with the report, in one commit.
+- **Bounds:** 20,000 pairs a project (about 500 bytes each, the oldest go first), 400 days, removed 500 at a time.
+  A project that is gone loses its pairs within the hour.
+- The rows are in the table `mail_global`, so an older server starts on the store and copies it.
+- **To be confirmed with a real letter before this is switched on:** that SES's ids are
+  `{its message id}@{region}.amazonses.com` (`email.` in us-east-1). AWS doesn't document it. If they aren't,
+  ids go unchanged on inbound mail and follow-ups name an unknown id, so threads break as they would without this.
 
 ### 6.5 Caps, automatic replies, forwarding
 

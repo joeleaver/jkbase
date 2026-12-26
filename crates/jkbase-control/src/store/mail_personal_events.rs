@@ -8,15 +8,19 @@
 //! refuses that address for a week. A complaint counts once per message, however many are named:
 //! the provider names everybody at the complainer's provider, so it may not be clear who.
 //!
+//! **Who wrote the letter gets a notice** ([`super::mail_letter_notices`]) for each recipient it
+//! came back from, for good or not, and for all of them if the provider wouldn't send it.
+//!
 //! **Nothing goes to the project's event outbox:** that is for its app, and these are people's
 //! letters.
 
+use super::mail_letter_notices::LetterFailure;
 use super::mail_sends::SendRecord;
 use super::*;
 use crate::mail::policy::day_of;
 use jkbase_common::mail_address::canonical_address;
-use jkbase_common::mail_edge::{EventOutcome, ProviderEventKind};
-use std::collections::BTreeSet;
+use jkbase_common::mail_edge::{EventOutcome, ProviderEvent, ProviderEventKind};
+use std::collections::{BTreeMap, BTreeSet};
 
 impl Store {
     /// Apply one event about `rec`, whose provider id was recorded for `sent_to`. The notification
@@ -25,10 +29,10 @@ impl Store {
         txn: WriteTxn,
         mut rec: SendRecord,
         sent_to: &BTreeSet<String>,
-        kind: &ProviderEventKind,
+        ev: &ProviderEvent,
         now: u64,
     ) -> Result<EventApplied> {
-        let (tag, recipients) = match kind {
+        let (tag, recipients) = match &ev.kind {
             ProviderEventKind::Delivery { recipients } => ("delivery", &recipients[..]),
             ProviderEventKind::Bounce {
                 permanent: true,
@@ -69,13 +73,45 @@ impl Store {
                 paused = Some((rec.project_id.clone(), rec.stream));
             }
         }
-        if !fresh.is_empty() {
-            Self::put_send_in(&txn, &rec)?;
+        let failed = Self::letter_came_back_in(&txn, &mut rec, sent_to, ev, now)?;
+        if !fresh.is_empty() || failed {
+            Self::put_outcomes_in(&txn, &rec)?;
         }
         txn.commit()?;
         Ok(EventApplied {
             outcome: EventOutcome::Applied,
             paused,
         })
+    }
+
+    /// Notices for whom `ev` says that the letter failed; whether there are new ones.
+    fn letter_came_back_in(
+        txn: &redb::WriteTransaction,
+        rec: &mut SendRecord,
+        sent_to: &BTreeSet<String>,
+        ev: &ProviderEvent,
+        now: u64,
+    ) -> Result<bool> {
+        let (why, about) = match &ev.kind {
+            ProviderEventKind::Reject => (LetterFailure::Rejected, sent_to.clone()),
+            ProviderEventKind::Bounce {
+                permanent,
+                recipients,
+            } => {
+                let about = recipients.iter().filter_map(|r| canonical_address(r));
+                let why = match permanent {
+                    true => LetterFailure::Bounced,
+                    false => LetterFailure::SentBack,
+                };
+                (why, about.filter(|r| sent_to.contains(r)).collect())
+            }
+            _ => return Ok(false),
+        };
+        let said: BTreeMap<String, &str> = ev
+            .said
+            .iter()
+            .filter_map(|(r, words)| Some((canonical_address(r)?, words.as_str())))
+            .collect();
+        Self::note_letter_failed_in(txn, rec, &about, why, |r| said.get(r).copied(), now)
     }
 }

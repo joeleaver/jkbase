@@ -87,6 +87,18 @@ pub(crate) async fn serve(offsite: Option<&Offsite>, platform: &Arc<Mutex<Platfo
     offered
 }
 
+/// Somebody else has the disk, or may have.
+#[derive(Debug)]
+struct InUse(&'static str);
+
+impl std::fmt::Display for InUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for InUse {}
+
 /// Cloning shares it.
 #[derive(Clone)]
 pub(crate) struct DiskCopier {
@@ -160,7 +172,7 @@ impl DiskCopier {
                 return Ok(lock);
             }
             if self.is_stopping() || Instant::now() > until {
-                bail!("the VM is busy");
+                return Err(InUse("the VM is busy").into());
             }
             tokio::time::sleep(LOCK_POLL).await;
         }
@@ -249,7 +261,7 @@ impl DiskCopier {
             return self.take_running(lock, &running);
         }
         if has_vm(&plat, id) {
-            bail!("its last VM may still write to it");
+            return Err(InUse("its last VM may still write to it").into());
         }
         let (lease, host) = (plat.lease.clone(), plat.host_id.clone());
         drop(plat);
@@ -267,7 +279,7 @@ impl DiskCopier {
         refuse_jailed(r.drive.is_jailed())?;
         let from = loop_open_by(r.fc.pid, &img)?.context("the VM is on no loop of its disk")?;
         let devices = self.copies().build(id)?;
-        let d = devices.upgrade().context("the copy gave way")?;
+        let d = devices.upgrade().ok_or(SubstrateError::CopyGaveWay)?;
         let vm = Vm {
             api: &r.api,
             drive_id: "data",
@@ -301,7 +313,7 @@ impl DiskCopier {
         // never an unchanged one.
         let stamp = Stamp::of(&image.metadata()?);
         let devices = self.copies().build(id)?;
-        let d = devices.upgrade().context("the copy gave way")?;
+        let d = devices.upgrade().ok_or(SubstrateError::CopyGaveWay)?;
         d.freeze_asleep()?;
         Ok(Taken {
             image,
@@ -383,8 +395,13 @@ fn why_not(e: anyhow::Error, stopping: bool) -> NotFrozen {
     if stopping {
         return NotFrozen::Stopping;
     }
+    if e.is::<InUse>() {
+        return NotFrozen::InUse(e);
+    }
     match e.downcast_ref() {
         Some(SubstrateError::LoopHeld { .. }) => NotFrozen::Briefly(e),
+        // It gave way to a boot or a deploy, over again before our turn at the lock.
+        Some(SubstrateError::LeaseHeld { .. } | SubstrateError::CopyGaveWay) => NotFrozen::InUse(e),
         _ => NotFrozen::Failed(e),
     }
 }

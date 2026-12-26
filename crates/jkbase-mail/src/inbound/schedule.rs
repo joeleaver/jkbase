@@ -25,7 +25,8 @@
 //! The bound: one tenant alone can't hold a slot another needs (it never has more than 2 of 8).
 //! When tenants whose tries take long fill every slot, a tenant whose tries are quick has used
 //! less and starts at the next release, and keeps its 2 slots while its burst lasts; the 8 slots
-//! release at least 8 times per [`super::policy::DELIVER_TIMEOUT`]. A tenant new to the schedule
+//! release at least 8 times per [`super::policy::DELIVER_TIMEOUT`] (and what a try takes before it:
+//! the read of the file, for a mailbox twice, and its ids' answer, 5 s at most). A tenant new to the schedule
 //! has used nothing and may go first once; then its slot time counts. Each such tenant needs a
 //! verified mail domain of its own. The cost of a fair share is the other way round: a tenant
 //! that has held its two slots a long while (a slow app, a big burst) goes behind tenants that

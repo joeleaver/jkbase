@@ -30,6 +30,8 @@ pub enum ClientId {
     Addr(IpAddr),
     /// A tenant, whose key the server named as able to send now.
     Tenant(String),
+    /// A project's mail VM: per project, apart from its tenant's apps.
+    Mailboxes(String),
     /// No `X-Real-IP`: a local caller that bypassed the proxy. They share one bucket.
     Unknown,
 }
@@ -39,6 +41,7 @@ impl fmt::Display for ClientId {
         match self {
             ClientId::Addr(a) => write!(f, "addr:{a}"),
             ClientId::Tenant(t) => write!(f, "tenant:{t}"),
+            ClientId::Mailboxes(p) => write!(f, "mailboxes:{p}"),
             ClientId::Unknown => f.write_str("unknown"),
         }
     }

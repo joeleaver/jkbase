@@ -8,6 +8,7 @@
 //! envelope spooled and tries again later. Getting that backwards either loses mail
 //! or retries forever.
 
+use std::collections::BTreeMap;
 use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -22,6 +23,7 @@ use hyper_util::rt::TokioIo;
 use jkbase_common::mail_attest::{ATTEST_GATEWAY, ATTEST_TICKET};
 use jkbase_common::mail_attest::{AttestResponse, attest_socket_path};
 use jkbase_common::mail_edge::*;
+use jkbase_common::mail_letter_ids::{LetterIdsRequest, LetterIdsResponse, PATH_LETTER_IDS};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::task::JoinSet;
@@ -81,6 +83,14 @@ pub trait PolicyClient: Send + Sync {
     }
     /// The policy gate and reservation (§4(d)). A refusal is an `Ok`: it's an answer, not a fault.
     async fn authorize(&self, req: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError>;
+    /// May a letter go to `recipient`, by itself? A client that can't say keeps it waiting.
+    async fn letter_recipient(
+        &self,
+        _gateway_ticket: &str,
+        _recipient: &str,
+    ) -> Result<LetterRecipientResponse, PolicyError> {
+        Err(PolicyError::Retryable("no answer".into()))
+    }
     /// Give back a reservation the edge couldn't spool.
     async fn release(&self, send_id: &str) -> Result<(), PolicyError>;
     /// May this spooled send's next copy go now, and to whom?
@@ -92,6 +102,22 @@ pub trait PolicyClient: Send + Sync {
         recipient: &str,
         provider_message_id: &str,
     ) -> Result<(), PolicyError>;
+    /// The provider accepted a letter, for all of `recipients` at once, under this id.
+    /// `message_id`: what its writer called it.
+    async fn submitted_letter(
+        &self,
+        send_id: &str,
+        recipients: &[String],
+        provider_message_id: &str,
+        message_id: Option<&str>,
+    ) -> Result<(), PolicyError>;
+    /// The provider's ids of the letters that one on its way out names by its writer's.
+    async fn letter_ids(
+        &self,
+        _req: &LetterIdsRequest,
+    ) -> Result<BTreeMap<String, String>, PolicyError> {
+        Err(PolicyError::Retryable("no answer".into()))
+    }
     /// `recipient`'s copy will never go; `None` for every copy still to be sent.
     async fn failed(
         &self,
@@ -236,6 +262,18 @@ impl PolicyClient for UdsPolicyClient {
         self.call(PATH_AUTHORIZE, req).await
     }
 
+    async fn letter_recipient(
+        &self,
+        gateway_ticket: &str,
+        recipient: &str,
+    ) -> Result<LetterRecipientResponse, PolicyError> {
+        let req = LetterRecipientRequest {
+            gateway_ticket: gateway_ticket.into(),
+            recipient: recipient.into(),
+        };
+        self.call(PATH_LETTER_RECIPIENT, &req).await
+    }
+
     async fn release(&self, send_id: &str) -> Result<(), PolicyError> {
         let req = ReleaseRequest {
             send_id: send_id.into(),
@@ -260,8 +298,35 @@ impl PolicyClient for UdsPolicyClient {
             send_id: send_id.into(),
             recipient: recipient.into(),
             provider_message_id: provider_message_id.into(),
+            recipients: Vec::new(),
+            message_id: None,
         };
         self.report(PATH_SUBMITTED, &req).await
+    }
+
+    async fn submitted_letter(
+        &self,
+        send_id: &str,
+        recipients: &[String],
+        provider_message_id: &str,
+        message_id: Option<&str>,
+    ) -> Result<(), PolicyError> {
+        let req = SubmittedReport {
+            send_id: send_id.into(),
+            recipient: recipients.first().cloned().unwrap_or_default(),
+            provider_message_id: provider_message_id.into(),
+            recipients: recipients.to_vec(),
+            message_id: message_id.map(Into::into),
+        };
+        self.report(PATH_SUBMITTED, &req).await
+    }
+
+    async fn letter_ids(
+        &self,
+        req: &LetterIdsRequest,
+    ) -> Result<BTreeMap<String, String>, PolicyError> {
+        let r: LetterIdsResponse = self.call(PATH_LETTER_IDS, req).await?;
+        Ok(r.ids)
     }
 
     async fn failed(
@@ -398,6 +463,7 @@ mod tests {
             provider_message_id: "p".into(),
             kind: ProviderEventKind::Reject,
             timestamp: 1,
+            said: Default::default(),
         };
         assert!(matches!(c.event(&ev).await, Err(PolicyError::Retryable(_))));
         let r = c
@@ -411,6 +477,7 @@ mod tests {
                 size: 1,
                 list: None,
                 body_hash: None,
+                mail_from: None,
             })
             .await
             .unwrap();

@@ -207,6 +207,21 @@ fn sent_is_not_said_to_be_backed_up() {
     }
 }
 
+/// It may have been lost at the provider, with the disk as sound as ever: only that it goes on
+/// points at the disk. A bad copy of anything else doesn't.
+#[test]
+fn a_bad_disk_copy_does_not_say_that_the_disk_is_damaged() {
+    let mut s = summary();
+    s.items[0].kind = "disk".into();
+    assert!(!text(&s).contains("DISK"));
+    s.items[0].newer_copy_bad = true;
+    let said = text(&s);
+    assert!(said.contains("The newest copy can't be used. The last good one"));
+    assert!(said.contains("If this goes on, the app's DISK itself may be damaged"));
+    s.items[0].kind = "database".into();
+    assert!(!text(&s).contains("DISK"));
+}
+
 /// What was never copied, is late or was found bad is said, and so are figures that couldn't
 /// be read; a project with nothing to copy isn't told that something is missing.
 #[test]

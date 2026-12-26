@@ -228,6 +228,21 @@ async fn it_gives_up_before_the_disk_is_full() {
     }
 }
 
+/// Not being able to tell how full a place is ends the copy too, and isn't taken for the disk's error.
+#[tokio::test]
+async fn it_gives_up_if_the_room_cant_be_told() {
+    let r = rig().await;
+    r.project("p", "t");
+    let limits = DiskLimits {
+        look_every: 1,
+        room: Arc::new(|_| Err(io::ErrorKind::PermissionDenied.into())),
+        ..limits()
+    };
+    let (mut from, _wanted) = reader(&r, &limits).unwrap();
+    let e = from.read_to_end(&mut Vec::new()).unwrap_err();
+    assert_eq!(ended(e), Some(Ended::Unsure));
+}
+
 /// For its own app's memory snapshot it waits as long as that takes, for others' only so long.
 #[tokio::test]
 async fn it_makes_way_for_memory_snapshots() {

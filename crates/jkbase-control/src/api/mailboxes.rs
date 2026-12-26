@@ -285,9 +285,12 @@ pub(super) async fn enable_mailbox_plane(
     }
     let (budget, now) = (state.mail_vm_budget_mib, crate::auth::timestamp());
     match state.store.enable_mailboxes(&id, &tenant.id, budget, now) {
-        Ok(PlaneEnable::Enabled(p) | PlaneEnable::Already(p)) => {
+        Ok(PlaneEnable::Enabled(p)) => {
+            // Its letters' stream at the provider.
+            state.mail.changed();
             Json(plane_status(&p, state.mailboxes)).into_response()
         }
+        Ok(PlaneEnable::Already(p)) => Json(plane_status(&p, state.mailboxes)).into_response(),
         Ok(PlaneEnable::ProjectGone) => project_not_found(&id),
         Ok(PlaneEnable::NotApproved) => mail_not_approved(&id),
         // How full the host is, is the operator's to know: the customer hears what it hears when

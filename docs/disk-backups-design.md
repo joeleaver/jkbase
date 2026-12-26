@@ -1,6 +1,6 @@
 # Disk backups: a nightly off-server copy of an app's data disk
 
-Status: **the server's side is written, and off** (2026-12-25): nothing of it runs until the backup config says `offer_disk_backups = true`, and the figures below are the prototype's.
+Status: **the server's side is written, and off** (2026-12-25): nothing of it runs until the backup config says `offer_disk_backups = true`, and the figures below are the prototype's. [The keeper's check](#the-keepers-check) is written too.
 What is still to come is in the [order of work](#order-of-work). This is step 4 of the
 [slow-tier design's order of work](cold-storage-tier-design.md#order-of-work) and step 3 of
 [storage-scale-out-design.md](storage-scale-out-design.md). Everything after "a file is ready to seal" (sealing, copy records,
@@ -65,7 +65,7 @@ the app goes back to loop B and the devices go, by the same steps as [the sweep]
 - A disk whose VM is busy (being started, stopped or deployed) for 30 s, or whose last VM isn't proven dead.
 - **The disk of a jailed VM.** A server that starts after a crash couldn't find such a VM if it was left paused. No app's VM is jailed today.
 - Any disk, while another's snapshot is in place, also one that a crash or a failed way back left.
-- If a foreign loop holds the image for a moment, the job tries again twice, 2 s apart. For anything else it waits for the usual retry.
+- If a foreign loop holds the image for a moment, the job tries again twice, 2 s apart. For anything else it waits for the [usual retry](#when-a-copy-fails).
 
 ### Who else could write: one condition
 
@@ -188,8 +188,15 @@ A sealed file over 1 GiB goes up in parts. The upload is given up when backups a
 [rule for unfinished uploads](cold-storage-tier-design.md#setting-up-a-backup-bucket) ends them 7 days after the upload began. Until then no listing of files shows them.
 
 - **What an owner can cause is bounded by the allowance**: two uploads begun a day per disk, given up or not, so parts of about 14 of them at a time.
-- **The price of that:** a disk whose upload failed twice in a day isn't tried again until the first of the two is a day old, also when the provider was to blame.
+- **The price of that:** a disk whose upload failed twice in a day isn't tried again until the first of the two is a day old, also when the provider was to blame. So the second waits for hours after the first, [see below](#when-a-copy-fails).
 - A smaller file goes in one piece, and cut off it leaves nothing. If it lands as backups are turned off, it is locked for its 30 days with no record, counted all the same, and then the keeper deletes it.
+
+### When a copy fails
+
+- **Before its upload began** (freezing, reading, sealing): again after 5 minutes, then twice as long each time, up to 12 hours. Nothing of the day's allowance is used.
+- **Once its upload began,** whatever then failed: not before 4 hours have gone by (`DiskLimits::send_again`). An outage of an hour or two at the provider so costs one of the day's two uploads, and that night's copy comes hours late. Tried again within minutes, both would be used up.
+- **A restart** forgets all but that last wait: a started upload with no copy is in the control store, and the wait goes on, counted from the upload's start. That holds for an upload the restart itself cut off, too.
+- If the second upload fails as well, the next one is a day after the first: **there can then be about two days between two copies.** At two days it is reported.
 
 ## If something crashes
 
@@ -226,7 +233,7 @@ A frozen view that is dropped gets a table that fails, and its area is deleted a
 | Host crash or power cut | All dm and loop devices are gone. The image is the live disk, as today. The snapshot isn't persistent, so nothing can bring an old one back |
 | The way back keeps failing | The app runs on through the dm device, reported after an hour, and no new copy of it starts. We never restart it for this: its next sleep, deploy or stop ends it |
 | Snapshot area full or failing | The kernel marks the snapshot invalid, the reader gets `EIO`, the copy fails. Tested: the app ran on and its disk was intact |
-| The copy can't be sealed, uploaded or recorded | Snapshot dropped, retried with backoff, reported after two days as for any item |
+| The copy can't be sealed, uploaded or recorded | Snapshot dropped. Tried again after minutes, or after hours [once its upload began](#when-a-copy-fails); reported after two days as for any item |
 
 A planned restart waits for a pause in progress. It doesn't wait for a copy to be read: it ends it.
 
@@ -320,15 +327,29 @@ space with zeros and delete the file, which also makes the copies smaller. Givin
 
 ## The keeper's check
 
-In its throwaway microVM, on a scratch copy of the decrypted image:
+The host decrypts and decompresses the image into a sparse file, never longer than its record says, and only if there is room for all of it. It never looks inside.
+In the throwaway microVM (`crates/jkbase-copycheck/src/disk.rs`), on that scratch copy:
 
-1. `e2fsck -E journal_only`, as a real mount would do. A copy like this normally has a journal to replay.
-2. `e2fsck -fn`. Clean is good; anything it would repair is bad.
-3. Mount read-only and list the root.
+1. The first superblock must be there, with a right checksum: `e2fsck` would quietly take a backup of it, and a mount wouldn't.
+2. `e2fsck -E journal_only -p`, as a real mount would do. A copy like this normally has a journal to replay.
+3. `e2fsck -fn`. Clean is good; anything it would repair is bad.
+4. Mount read-only and list the root.
 
-Out of time or memory is `CouldNotTell`, never bad. The first copy is checked, then one a week, as designed for disks.
+**The exit codes aren't enough for the journal.** With a damaged one, `e2fsck` makes a new journal (exit 1) or gives up half-way (exit 0, and only its output says so), and step 3 then finds
+the rest clean. So exit 1 in step 2 is bad, and so are the few fixed phrases it has for a journal it gave up on. A replay, and files deleted while still open, exit 0. **What neither shows:** a journal whose newest
+entries are wiped out looks the same as one that ended there, to `e2fsck` and to the kernel. The SHA-256 in the record rules out that it happened to the copy.
 
-**A bad copy may mean a bad live disk.** If the live filesystem is damaged, every copy fails, the last good one is kept however old it is, and the owner is told that the *disk* needs attention. We don't open the tenant's own
+**Known limit: a noted error and a file deleted while open, together, are bad.** Each alone is good. But once the kernel has noted an error in the superblock, `e2fsck` no longer goes by the list of files
+that were deleted while still open, and what they hold is then left to repair. The data in such a copy could be restored all the same. We keep the stricter answer: it errs on the safe side,
+as the last good copy stays. An app that always holds a deleted file open gets no new good copy from then on, until its file system is repaired.
+
+**Each `e2fsck` gets a third of the VM's time** (`fsck_limit`), as some damage hangs it for good. One that is ended for it says nothing about the copy.
+
+Out of time, memory or space, `e2fsck` failing, a feature it doesn't know and a scratch drive that can't be read are `CouldNotTell`, never bad. The first copy is checked, then one a week, as designed for disks.
+
+**A bad copy may mean a bad live disk, or only a bad copy.** If the live filesystem is damaged, every copy fails, and the last good one is kept however old it is. A copy lost or altered at the provider is bad too, with the disk
+as sound as ever, and the verdict doesn't say which it was. So the owner is told, in fixed words true of both (`BAD_DISK_COPY`), that the newest copy can't be used, that the last good one is kept, and that the disk itself may be damaged if this goes on.
+The check's reason comes from a VM that read the tenant's bytes, and only we see it: it tells us which. We don't open the tenant's own
 databases: the check promises a sound filesystem as it was at one moment, no more.
 
 ## Restoring
@@ -371,17 +392,17 @@ A project that didn't opt in gets an empty disk and is listed.
 - Each copy is the whole disk at one moment, **as after a power cut**. SQLite and other databases recover from that; an app that writes files without care might not.
 - The app pauses twice each night, usually for some milliseconds, never for over half a second.
 - A disk with more than 27 GB in use can't be backed up.
-- Up to a day's changes can be lost. Deleted files can stay in copies.
+- Normally up to a day's changes can be lost. If copies fail it is more: two days' when it is one night's, and as long as it lasts when it goes on, which the backup's state then says. Deleted files can stay in copies.
 - Never the keeper's raw reason text, which may quote other bytes.
 
-**The last attempt** is kept on the disk's item when the disk lane ends one (`DiskAttempt`: when, and if it failed why), so it outlives a restart and goes with the item when backups are turned off. The reason is one of a few fixed words, never an error's own text, which can name paths and devices: no room, too big, too slow to read, disk in use, couldn't be read, couldn't be sent, or the server couldn't make the copy. A client that doesn't know a word shows the last of these. A copy that was called off, or found nothing to do, is no attempt; one that works clears the reason. Keeping it is a single write after the copy is over: if it fails, that is logged and nothing else changes. Older servers send no attempt, older clients ignore it, and an older server's rewrite of the item drops it.
+**The last attempt** is kept on the disk's item when the disk lane ends one (`DiskAttempt`: when, and if it failed why), so it outlives a restart and goes with the item when backups are turned off. The reason is one of a few fixed words, never an error's own text, which can name paths and devices: no room, too big, too slow to read, disk in use (being started, stopped or deployed, too), couldn't be read, couldn't be sent, or the server couldn't make the copy. **"Couldn't be read" is said only if the disk was at fault**: a freeze that failed, or a snapshot that ended under its reader, is the server's. A client that doesn't know a word shows the last of these. A copy that was called off, or found nothing to do, is no attempt; one that works clears the reason. Keeping it is a single write after the copy is over: if it fails, that is logged and nothing else changes. Older servers send no attempt, older clients ignore it, and an older server's rewrite of the item drops it.
 
 ## What the first version needs now
 
-**Nothing in the format.** `ItemKind::Disk` exists, `CopyRecord::validate` accepts a disk as exactly one `Main` file, uploads above the single-file limit go in parts, and the keeper's report names records, not kinds. An 8 GB image fits all of it. Two rules
-to confirm in the keeper before it ships (its deletion code wasn't written yet when this was, so neither is checked):
+**Nothing in the format.** `ItemKind::Disk` exists, `CopyRecord::validate` accepts a disk as exactly one `Main` file, uploads above the single-file limit go in parts, and the keeper's report names records, not kinds. An 8 GB image fits all of it. The keeper holds
+to two rules that this rests on (tests: `crates/jkbase-keeper/src/sim/disks.rs`):
 
-1. **A disk copy it can't check yet is `CouldNotTell`**, not good and not bad.
+1. **A disk copy it can't check is `CouldNotTell`**, not good and not bad.
 2. **A record it can't read or doesn't understand stops all deletion.** Otherwise a later record format, met by an older keeper, would leave its files looking unnamed, and they would be deleted once their locks ran out.
 
 If changed blocks ever come, the keeper is upgraded before the server.
@@ -396,11 +417,11 @@ Each PR gets the adversarial review that isolation changes get.
 | 2 | **The two moves**: devices, names and table checks, **the condition and its watch** with a test for each way to break it, push and empty, budget and watchdog, cancel, hibernate and wake during a copy, recovery at boot, sweep. A test that kills the server at every step, with this and the previous version starting after. **Passes the [limits](#what-was-measured) on production's disks** | 1 |
 | 3 | **The setting**, catalogue item, usage figures, API, CLI, console | – |
 | 4 | **The copy job**: owner turns, read cap, space check, seal, record, retire. Off unless the setting is on | 2, 3 |
-| 5 | **The keeper's disk check** | the keeper and its microVM |
+| 5 | **The keeper's disk check** (built) | the keeper and its microVM |
 | 6 | **Restore one app**: fetch, intent, exchange, undo. A test that kills the server at every step | 1, 4 |
 | 7 | **`restore-disk`** for a lost server, runbook, one full rehearsal | 4 |
 
-**Written:** 1 to 4. The real devices' on-box tests (`disk_copier/onbox.rs`) and the limits on production's disks are still to be passed.
+**Written:** 1 to 5. The real devices' on-box tests (`disk_copier/onbox.rs`) and the limits on production's disks are still to be passed.
 
 PRs 1 and 3 can start at once. PR 5 needs no other PR here. **Turn it on after 4, 5 and 7**: a backup nobody has restored isn't one yet. **And only once the bucket has its
 [rule for unfinished uploads](cold-storage-tier-design.md#setting-up-a-backup-bucket)**, read back with the owner's key: the server can't check it, and without it [parts of uploads given up](#unfinished-uploads) stay for good. PR 6 can follow: until it lands, restoring one app

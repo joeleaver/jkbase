@@ -60,6 +60,8 @@ pub(super) struct StandIn {
     pub(super) on_chunk: Mutex<Option<Hook>>,
     /// The next look at a disk tells the first, and answers what it saw once the second is told.
     pub(super) hold_look: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    /// The same for the next look for other snapshots, which answers what is so by then.
+    pub(super) hold_occupied: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 fn data_files(s3: &Mutex<FakeState>) -> usize {
@@ -152,9 +154,17 @@ impl Devices for StandIn {
     }
 
     fn occupied(&self) -> BoxFuture<'_, Result<Option<String>>> {
-        let said = self.said();
-        let occupied = said.occupied || said.in_place > 0;
-        async move { Ok(occupied.then(|| "another".to_string())) }.boxed()
+        let held = self.hold_occupied.lock().unwrap().take();
+        async move {
+            if let Some((looked, go_on)) = held {
+                looked.notify_one();
+                go_on.notified().await;
+            }
+            let said = self.said();
+            let occupied = said.occupied || said.in_place > 0;
+            Ok(occupied.then(|| "another".to_string()))
+        }
+        .boxed()
     }
 
     fn freeze<'a>(&'a self, pid: &'a str) -> BoxFuture<'a, Result<Frozen, NotFrozen>> {
@@ -290,6 +300,7 @@ pub(super) async fn rig() -> Rig {
         on_freeze: Mutex::default(),
         on_chunk: Mutex::default(),
         hold_look: Mutex::default(),
+        hold_occupied: Mutex::default(),
     });
     Rig {
         worker: Worker::new(setup, store.clone(), Default::default()),
@@ -306,6 +317,7 @@ pub(super) fn limits() -> DiskLimits {
     DiskLimits {
         pace: ReadLimit::none(),
         freeze_again: Duration::ZERO,
+        send_again: Duration::ZERO,
         ask_every: Duration::from_millis(20),
         room: Arc::new(|_| {
             Ok(FsRoom {
