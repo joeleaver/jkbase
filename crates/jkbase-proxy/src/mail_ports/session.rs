@@ -56,12 +56,18 @@ async fn serve(
         MailLookup::Unknown => return Err("unknown mail name"),
     };
 
+    let who = peer.ip().into();
+    let now = tokio::time::Instant::now();
+    if shared.standings.known(&route.vm_id, who, now).is_err() {
+        return come_back_later(port, client, "too many wrong passwords").await;
+    }
+
     // The slot before the wake, so that the caps hold however many arrive at once and the VM can't
     // be put to sleep from here on.
     let limits = &shared.limits;
     let slot = match shared.sessions.open(
         &route.vm_id,
-        peer.ip().into(),
+        who,
         limits.open_per_address,
         limits.open_per_vm,
     ) {

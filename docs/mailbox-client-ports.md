@@ -93,6 +93,7 @@ First values, in `MailLimits` (`jkbase-proxy/src/mail_ports/mod.rs`). An IPv6 ad
 | Commands before `STARTTLS`; bytes in a line | 20; 512 | `421`; `500`, then closed |
 | Open connections per address and project | 100 | "try again later" |
 | Open connections per project | 500 | "try again later" |
+| Wrong passwords per address and project, those for calendars and contacts included | 20 in 10 minutes | "try again later" for 15 minutes |
 | Waking the VM; connecting to it | 60 s; 10 s | "try again later" |
 | Silence, both ways | 35 minutes | closed |
 | One side doesn't take the next bytes | 60 s | closed |
@@ -112,12 +113,20 @@ Calendars and contacts, in `DavLimits` (`jkbase-proxy/src/mail_dav/mod.rs`), per
 | Waking the VM; connecting to it | 60 s; 10 s | `503` |
 | Silence of whoever's turn it is | 60 s | `504`, or cut short |
 | Request and answer in all | 10 minutes | `504`, or cut short |
-| Wrong passwords per address and project | 20 in 10 minutes | `429` for 15 minutes |
+| Wrong passwords per address and project, those at the mail ports included | 20 in 10 minutes | `429` for 15 minutes |
 | Wakes by addresses not let in within 7 days, per project | 4 an hour | `503` until it is awake |
 
 256 is eight projects at their limit of 32: an office behind one address meets that limit first, unless it keeps more than eight
 projects busy at once. And it is a sixteenth of the total, so one address can't fill that.
 
 The last two are kept in memory: a restart of the server forgets them, and who was let in.
+
+Wrong passwords at the mail ports are heard from the VMs: every 2 s the server asks each running one
+for the addresses (`jkbase-server/src/mail_vm/wrong_passwords.rs`). So an address may get a few more
+tries before it is refused, within its 60 connections a minute. What isn't counted:
+
+- what a VM noted before the first time it is asked, after its cold start or the server's;
+- when a VM stops, what it hadn't been asked for yet. One that only sleeps keeps it;
+- beyond 512 between two questions, the oldest.
 
 Each connection is up to two file descriptors: 8,192 take 16,384 of the unit's 65,536.

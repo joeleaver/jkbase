@@ -295,11 +295,19 @@ At a server upgrade, silent sessions are cut almost at once. One with bytes movi
 | Time from accept to a finished TLS handshake | 10 s |
 | Wrong passwords per IP and project | 20 in 10 minutes, then refused for 15 |
 
-The last is not built yet; it comes with the VM's events (PR 18). It is counted from the VM's own `auth.failed` events, which name account and address. The VM isn't
+The last is one count over the mail ports, calendars and contacts. For calendars and contacts the host
+sees the VM's `401`. For the mail ports it goes by the VM's own `auth.failed` events: the agent reads
+them from the mail server's output and keeps the address alone, and the host asks for them every 2 s. The VM isn't
 trusted, so **what it reports can only affect its own project**: it may lock an address out of itself,
 never out of another project. Limits that cross projects use only what the host saw.
 
-The console shows failures per mailbox and the refused addresses, and can clear them.
+While an address is refused, nothing it does reaches or wakes the VM. Sessions it has open go on, as
+others may be behind it. Signing in doesn't reset the count, or guessing would be free for whoever has
+one mailbox. So a device that keeps trying an old password shuts out its own address for that project,
+again and again until it is corrected, and no other address.
+
+The console shows failures per mailbox and the refused addresses, and can clear them. That isn't built
+yet: it comes with the console's page (PR 11).
 
 ### 4.4 Passwords
 
@@ -1090,7 +1098,7 @@ else's.
 | 15 | **Source archive** and its URL | 3 | customers |
 | 16 | Holiday replies | 8b | later |
 | 17 | **Fork: deleted mail that isn't cleaned up yet counts** against its mailbox (§3.4) | 3 | customers |
-| 18 | **Wrong passwords per IP and project** (§4.3), counted from the VM's sign-in events, which nothing collects yet | 5b, 7 | customers |
+| 18 | **Wrong passwords per IP and project** (§4.3), counted from the VM's sign-in events | 5b, 7 | customers. Built, off; showing and clearing them comes with 11 |
 | 19 | **Fork: a message with a bare CR or LF is refused** on every listener others reach. Some mail programs end a line there, and would see a second `From` that the script of 5a can't | 3 | customers |
 
 **4 comes in parts:** first the jail for a runtime VM (`crates/jkbase-orch/src/vm/jailed.rs`; which nothing uses yet), then the role

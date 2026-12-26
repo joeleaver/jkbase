@@ -57,6 +57,7 @@ pub enum ControlEndpoint {
     Sync,
     ResyncClock,
     Logs,
+    WrongPasswords,
 }
 
 impl ControlEndpoint {
@@ -74,6 +75,7 @@ impl ControlEndpoint {
             "sync" => Self::Sync,
             "resync-clock" => Self::ResyncClock,
             "logs" => Self::Logs,
+            "wrong-passwords" => Self::WrongPasswords,
             _ => return None,
         })
     }

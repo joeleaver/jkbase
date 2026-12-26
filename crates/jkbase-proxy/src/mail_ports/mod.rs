@@ -5,8 +5,9 @@
 //! The peer is anyone on the internet and the VM is assumed hostile, so for each connection, in
 //! this order ([`session`]): the address and global limits ([`door`]) → TLS within a deadline, on
 //! 587 after a prologue the host speaks itself ([`prologue`]) → the server name, the ONLY thing
-//! that picks the project (P0-MBX-4) → a slot ([`sessions`]) → the wake → the VM, and that it is
-//! still the one ([`dial`]) → bytes both ways ([`relay`]). Nothing is woken for a name that isn't a
+//! that picks the project (P0-MBX-4) → not too many wrong passwords from there ([`standing`]) → a
+//! slot ([`sessions`]) → the wake → the VM, and that it is still the one ([`dial`]) → bytes both
+//! ways ([`relay`]). Nothing is woken for a name that isn't a
 //! mailbox plane's, and no byte of IMAP, nor of SMTP after TLS, is read for its meaning.
 
 pub(crate) mod dial;
@@ -16,12 +17,14 @@ pub(crate) mod proxy_v2;
 mod relay;
 mod session;
 pub mod sessions;
+pub mod standing;
 
 use crate::{ActivityTracker, WakeError};
 use anyhow::Result;
 use async_trait::async_trait;
 use door::Door;
 use sessions::MailSessions;
+use standing::Standings;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -146,6 +149,8 @@ pub struct MailPortsConfig {
     pub backend: Arc<dyn MailBackend>,
     /// Shared with whatever decides that a VM may sleep.
     pub sessions: Arc<MailSessions>,
+    /// Who has tried too many wrong passwords. Shared with whatever hears of them from the VMs.
+    pub standings: Arc<Standings>,
     pub activity: Option<ActivityTracker>,
     pub limits: MailLimits,
     pub vm_imap_port: u16,
@@ -162,6 +167,7 @@ struct Shared {
     smtp_tls: TlsAcceptor,
     backend: Arc<dyn MailBackend>,
     sessions: Arc<MailSessions>,
+    standings: Arc<Standings>,
     activity: Option<ActivityTracker>,
     limits: MailLimits,
     vm_imap_port: u16,
@@ -186,6 +192,7 @@ pub async fn serve(
         smtp_tls: TlsAcceptor::from(config.smtp_tls),
         backend: config.backend,
         sessions: config.sessions,
+        standings: config.standings,
         activity: config.activity,
         door: Door::new(config.limits.new_per_minute, config.limits.open_total),
         limits: config.limits,

@@ -5,7 +5,7 @@
 //! The client is anyone on the internet and the VM is assumed hostile. For each request, in this
 //! order: the path, of which only calendars and contacts pass ([`target`], P0-MBX-5) → the
 //! address's rate, and how many it has at once → the host name, the ONLY thing that picks the
-//! project (P0-MBX-4) → a password at all, and not too many wrong ones from there ([`standing`]) →
+//! project (P0-MBX-4) → a password at all, and not too many wrong ones from there ([`Standings`]) →
 //! a slot, which a revocation cuts → the wake → one connection for this request alone, told who the
 //! client is ([`exchange`]) → an answer with only the headers DAV needs ([`headers`]).
 //!
@@ -14,7 +14,6 @@
 
 mod exchange;
 mod headers;
-mod standing;
 mod target;
 
 use crate::ActivityTracker;
@@ -23,12 +22,12 @@ use crate::headers::ClientInfo;
 use crate::mail_ports::dial::dial;
 use crate::mail_ports::door::{Closed, Door};
 use crate::mail_ports::sessions::MailSessions;
+use crate::mail_ports::standing::Standings;
 use crate::mail_ports::{AddressKey, MAIL_ZONE_LABEL, MailBackend, MailLookup, MailRoute};
 use exchange::{Exchange, forgetful};
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
-use standing::Standings;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -125,6 +124,8 @@ pub struct MailDavConfig {
     pub backend: Arc<dyn MailBackend>,
     /// The same as the mail ports': one cut ends both kinds.
     pub sessions: Arc<MailSessions>,
+    /// The same as the mail ports': a wrong password counts wherever it was tried.
+    pub standings: Arc<Standings>,
     pub limits: DavLimits,
     pub vm_port: u16,
 }
@@ -135,7 +136,6 @@ pub(crate) struct MailDav {
     config: MailDavConfig,
     activity: Option<ActivityTracker>,
     door: Door,
-    standings: Standings,
 }
 
 /// Why a request ends here.
@@ -181,7 +181,6 @@ impl MailDav {
             activity,
             door: Door::new(config.limits.per_minute, config.limits.open_total)
                 .open_per_address(config.limits.open_per_address_total),
-            standings: Standings::new(&config.limits),
             config,
         }
     }
@@ -255,7 +254,10 @@ impl MailDav {
             .map_err(|status| refuse(status, "names another place"))?;
 
         let who = AddressKey::from(client);
-        let known = self.standings.known(&route.vm_id, who, Instant::now());
+        let known = self
+            .config
+            .standings
+            .known(&route.vm_id, who, Instant::now());
         let known = known.map_err(|left| {
             later(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -297,9 +299,11 @@ impl MailDav {
         let answered = async |status: StatusCode| {
             let now = Instant::now();
             if status == StatusCode::UNAUTHORIZED {
-                self.standings.wrong_password(&route.vm_id, who, now);
+                self.config
+                    .standings
+                    .wrong_passwords(&route.vm_id, who, 1, now);
             } else if status.is_success() && signs_in {
-                self.standings.signed_in(&route.vm_id, who, now);
+                self.config.standings.signed_in(&route.vm_id, who, now);
                 slot.hold();
                 self.stamp(&route.vm_id).await;
             }
@@ -332,7 +336,10 @@ impl MailDav {
         let limits = &self.config.limits;
         if !known
             && backend.running(vm_id).await.is_none()
-            && !self.standings.stranger_may_wake(vm_id, Instant::now())
+            && !self
+                .config
+                .standings
+                .stranger_may_wake(vm_id, Instant::now())
         {
             let one = 3600 / limits.stranger_wakes_per_hour.max(1);
             let after = Duration::from_secs(one.into());

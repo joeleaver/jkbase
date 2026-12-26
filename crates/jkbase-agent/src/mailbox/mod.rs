@@ -8,6 +8,7 @@ mod jmap;
 #[cfg(test)]
 mod process_test;
 mod settings;
+pub(crate) mod wrong_passwords;
 
 use crate::container_supervisor::{ServerManifest, VolumeMount};
 use jkbase_common::mailbox::{HTTP_PORT, IMAP_PORT, MailboxFacts, PREFIX};

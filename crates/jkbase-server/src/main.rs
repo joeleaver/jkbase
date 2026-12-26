@@ -413,13 +413,13 @@ async fn async_main() -> Result<()> {
         static_edge.clone(),
     )?;
     // The managed mailboxes' clients, on all their ports.
-    let mail_sessions = jkbase_proxy::mail_ports::sessions::MailSessions::new();
+    let mail_clients = boot::mailbox_ports::Clients::default();
     proxy_config.mail_dav = boot::mailbox_ports::dav(
         &args,
         &planes,
         &store,
         cert_manager.as_ref(),
-        &mail_sessions,
+        &mail_clients,
     );
     // Mail programs are told the servers' names only where those answer.
     proxy_config.mail_setup = proxy_config.mail_dav.is_some() && mail_vm::available();
@@ -468,7 +468,7 @@ async fn async_main() -> Result<()> {
         &store,
         &activity_tracker,
         cert_manager.as_ref(),
-        mail_sessions,
+        mail_clients,
         &proxy_shutdown,
     );
 
@@ -486,7 +486,9 @@ async fn async_main() -> Result<()> {
         mail_vm::deliver::Deliverer::new(mail_accounts.clone(), activity_tracker.clone());
     tokio::spawn(mail_vm::reconcile::run(mail_accounts));
     // Whether each of them takes mail at all.
-    tokio::spawn(mail_vm::probe::run(mail_vm::probe::Prober::new(mail_deliveries.clone())));
+    tokio::spawn(mail_vm::probe::run(mail_vm::probe::Prober::new(
+        mail_deliveries.clone(),
+    )));
 
     let (l4_registry, l4_plane) =
         boot::data_plane::spawn_data_plane(&store, &planes, &db_relay_registry).await;

@@ -186,6 +186,26 @@ impl MailboxFacts {
     }
 }
 
+/// The agent's answer to `GET /_jkbase/wrong-passwords?since=<seq>`: who gave the mail server a wrong
+/// password at its mail ports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrongPasswords {
+    /// As in [`crate::logs::LogsResponse`]: another one means that `seq` began anew.
+    pub boot_id: String,
+    pub rows: Vec<WrongPassword>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrongPassword {
+    pub seq: u64,
+    pub address: std::net::IpAddr,
+}
+
+impl WrongPasswords {
+    /// The agent keeps no more, and the host takes no more at a time.
+    pub const MAX_ROWS: usize = 512;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

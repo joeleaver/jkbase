@@ -78,6 +78,9 @@ pub struct LogSink {
     /// (the in-memory buffer survives the freeze), regenerated on cold boot — which
     /// is how the host shipper detects that the `seq` counter has reset.
     boot_id: String,
+    /// What a mail server's output says of wrong passwords, with a `seq` of its own: the host asks
+    /// for it apart.
+    pub wrong_passwords: crate::mailbox::wrong_passwords::Ring,
 }
 
 impl LogSink {
@@ -87,6 +90,7 @@ impl LogSink {
             egress: Mutex::new(EgressBuf::default()),
             seq: AtomicU64::new(0),
             boot_id: generate_boot_id(),
+            wrong_passwords: Default::default(),
         }
     }
 
