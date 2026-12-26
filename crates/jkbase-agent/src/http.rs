@@ -139,6 +139,9 @@ async fn control_endpoint(
         }
         ControlEndpoint::ResyncClock => box_full(resync_clock_response(req).await),
         ControlEndpoint::Logs => box_full(logs_response(&state, &req).await),
+        ControlEndpoint::WrongPasswords => {
+            box_full(wrong_passwords_response(&state.log_sink, req.uri()))
+        }
     })
 }
 
@@ -225,13 +228,7 @@ pub(crate) async fn logs_response(
     state: &AgentState,
     req: &Request<hyper::body::Incoming>,
 ) -> Response<Full<Bytes>> {
-    let query = req.uri().query().unwrap_or("");
-    let param = |key: &str| -> Option<u64> {
-        query
-            .split('&')
-            .find_map(|p| p.strip_prefix(key))
-            .and_then(|v| v.parse().ok())
-    };
+    let param = |key: &str| number_in_query(req.uri(), key);
 
     // `since` (incremental cursor) takes precedence over `limit` (tail). Read the
     // unified sink directly: it carries both server output and function egress
@@ -247,7 +244,25 @@ pub(crate) async fn logs_response(
         boot_id: state.log_sink.boot_id().to_string(),
         lines,
     };
-    let body = serde_json::to_vec(&resp).unwrap_or_default();
+    json_response(&resp)
+}
+
+/// Wrong passwords at the mail ports. Empty in a VM without a mail server.
+pub(crate) fn wrong_passwords_response(
+    sink: &crate::log_sink::LogSink,
+    uri: &hyper::Uri,
+) -> Response<Full<Bytes>> {
+    let since = number_in_query(uri, "since=").unwrap_or(0);
+    json_response(&sink.wrong_passwords.since(since, sink.boot_id()))
+}
+
+fn number_in_query(uri: &hyper::Uri, key: &str) -> Option<u64> {
+    let mut params = uri.query().unwrap_or("").split('&');
+    params.find_map(|p| p.strip_prefix(key))?.parse().ok()
+}
+
+fn json_response(body: &impl serde::Serialize) -> Response<Full<Bytes>> {
+    let body = serde_json::to_vec(body).unwrap_or_default();
     Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/json")
@@ -428,6 +443,7 @@ mod tests {
             "/_jkbase/health",
             "/_jkbase/logs?since=0",
             "/_jkbase/logs?limit=5",
+            "/_jkbase/wrong-passwords?since=0",
         ] {
             assert_eq!(
                 call(host, "GET", &format!("{base}{path}"), &[]).await,
@@ -458,6 +474,7 @@ mod tests {
             for (method, path) in [
                 ("GET", "/_jkbase/health"),
                 ("GET", "/_jkbase/logs?since=0"),
+                ("GET", "/_jkbase/wrong-passwords?since=0"),
                 ("POST", "/_jkbase/sync"),
                 ("POST", "/_jkbase/resync-clock"),
                 ("POST", "/_jkbase/db/query"),

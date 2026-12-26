@@ -11,12 +11,12 @@ use super::boot::{self, Platform};
 use super::pace::{Pace, Try};
 use super::room::Room;
 use super::watch::{self, Seen};
-use super::{available, places, stop};
+use super::{available, places, stop, upgrade};
 use crate::boot::Planes;
 use crate::cli::Args;
 use crate::layer_plan;
 use crate::log_shipper::LogShipper;
-use crate::platform::{PlatformState, VmLifecycle};
+use crate::platform::{PlatformState, VmLifecycle, unix_now};
 use crate::vm_identity::{VmRole, vm_id};
 use anyhow::Result;
 use jkbase_common::vm_paths;
@@ -65,6 +65,8 @@ enum Next {
     Remove,
     /// Prove its VM dead and give the memory back.
     Stop,
+    /// Whoever drove its upgrade is gone: put the version of before back, before anything else.
+    Undo,
     Boot,
     /// It failed: back to `starting`.
     Retry,
@@ -95,21 +97,25 @@ fn next(left: bool, plane: Option<&MailboxPlane>, differs: Differs) -> Next {
         return Next::Nothing;
     };
     match plane.state {
-        PlaneState::Starting => Next::Boot,
-        PlaneState::Failed => Next::Retry,
         PlaneState::Off | PlaneState::Revoked => {
             // Its memory is given back only by the step below, so held means not yet done.
             if plane.vm_recorded && plane.reserved_mem_mib > 0 {
                 Next::Stop
+            } else if upgrade::to_undo(plane) {
+                Next::Undo
             } else {
                 Next::Nothing
             }
         }
+        // Before any start: the disk may be the new version's.
+        _ if upgrade::to_undo(plane) => Next::Undo,
+        PlaneState::Starting => Next::Boot,
+        PlaneState::Failed => Next::Retry,
         PlaneState::On if differs.dead => Next::Revive,
         PlaneState::On if differs.disk_lost => Next::Lost,
         PlaneState::On if differs.disk_grows => Next::Again("a larger disk"),
         PlaneState::On if differs.facts => Next::Again("other facts"),
-        // An upgrade is driven by whoever began it (PR 12); a newer version's state isn't ours.
+        // One just begun, which no driver has yet; a newer version's state isn't ours.
         PlaneState::On | PlaneState::Upgrading | PlaneState::Unknown => Next::Nothing,
     }
 }
@@ -267,6 +273,12 @@ impl Keeper {
             true => None,
             false => store.mailbox_plane(project)?,
         };
+        if let Some(plane) = &plane
+            && let Err(e) = upgrade::expire(&store, &data_dir, plane, unix_now()).await
+        {
+            // It takes room, and holds up nothing.
+            warn!(%project, error = %format!("{e:#}"), "the disk kept from an upgrade can't be deleted");
+        }
         let differs = match &plane {
             Some(p) => self.differs(&store, &data_dir, p).await?,
             None => Differs::default(),
@@ -276,7 +288,7 @@ impl Keeper {
         let mbx_id = plane.as_ref().map_or("", |p| &p.mbx_id);
         let (slots, may) = match next {
             Next::Nothing => return Ok(()),
-            Next::Remove | Next::Stop | Next::Revive => {
+            Next::Remove | Next::Stop | Next::Undo | Next::Revive => {
                 (&self.ends, self.pace(|p| p.may_end(project)))
             }
             Next::Lost => (&self.ends, true),
@@ -307,6 +319,12 @@ impl Keeper {
                 stopped?;
                 store.mail_vm_stopped(&plane)?;
                 info!(%project, "mail VM stopped");
+            }
+            (Next::Undo, Some(plane)) => {
+                self.sessions.cut_vm(&id);
+                let undone = upgrade::undo(&self.platform, &plane).await;
+                self.pace(|p| p.ended(project, undone.is_ok()));
+                undone?;
             }
             (Next::Revive, Some(plane)) => {
                 error!(%project, "mail VM died or doesn't answer; starting it again from cold");
@@ -468,4 +486,4 @@ async fn tell_unknown(keeper: &Keeper) {
 
 #[cfg(test)]
 #[path = "keeper_tests.rs"]
-mod tests;
+pub(super) mod tests;

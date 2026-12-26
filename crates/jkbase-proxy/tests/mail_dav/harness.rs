@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use jkbase_proxy::mail_dav::{DavLimits, MailDavConfig};
 use jkbase_proxy::mail_ports::sessions::MailSessions;
+use jkbase_proxy::mail_ports::standing::Standings;
 use jkbase_proxy::mail_ports::{MailBackend, MailLookup, MailRoute, RunningVm};
 use jkbase_proxy::{
     ActivityTracker, DomainTarget, ProxyConfig, WakeError, new_domain_map, new_routing_table, serve,
@@ -104,6 +105,7 @@ pub struct Host {
     pub proxy: SocketAddr,
     pub plane: Arc<Plane>,
     pub sessions: Arc<MailSessions>,
+    pub standings: Arc<Standings>,
     pub activity: ActivityTracker,
     /// The VM's next answers, all the same; empty: it says nothing.
     pub answer: Arc<Mutex<String>>,
@@ -149,6 +151,7 @@ impl Host {
             proxy,
             plane: Arc::default(),
             sessions: MailSessions::new(),
+            standings: Arc::new(Standings::new(&limits.clone().unwrap_or_default())),
             activity: Arc::default(),
             answer: Arc::new(Mutex::new(OK.into())),
             seen: Arc::default(),
@@ -185,6 +188,7 @@ impl Host {
             mail_dav: limits.map(|limits| MailDavConfig {
                 backend: host.plane.clone(),
                 sessions: host.sessions.clone(),
+                standings: host.standings.clone(),
                 limits,
                 vm_port,
             }),

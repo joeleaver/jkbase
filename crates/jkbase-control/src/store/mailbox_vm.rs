@@ -103,7 +103,7 @@ pub(super) fn disk_mib_for(quotas: impl IntoIterator<Item = u64>) -> Option<u64>
 }
 
 /// Host-written, but it may quote a guest.
-fn short_reason(reason: &str) -> String {
+pub(super) fn short_reason(reason: &str) -> String {
     let plain = reason.chars().filter(|c| !c.is_control());
     plain.take(200).collect()
 }
@@ -157,10 +157,31 @@ impl MailboxPlane {
 impl Store {
     /// Every write of a plane's row. Its secret is made with it and stays for as long as `mbx_id`.
     pub(super) fn put_plane_in(txn: &redb::WriteTransaction, plane: &MailboxPlane) -> Result<()> {
+        Self::put_plane_as_in(txn, plane, false)
+    }
+
+    /// The old secret opens nothing once the VM has booted with the image that names this one.
+    pub(super) fn put_plane_with_new_secret_in(
+        txn: &redb::WriteTransaction,
+        plane: &MailboxPlane,
+    ) -> Result<()> {
+        Self::put_plane_as_in(txn, plane, true)
+    }
+
+    fn put_plane_as_in(
+        txn: &redb::WriteTransaction,
+        plane: &MailboxPlane,
+        new_secret: bool,
+    ) -> Result<()> {
         // Written back, a newer binary's state would be lost.
         ensure!(
             plane.state != PlaneState::Unknown,
             "the mailboxes of {} are a newer version's",
+            plane.project_id
+        );
+        ensure!(
+            plane.state != PlaneState::On || !plane.in_upgrade(),
+            "the mail server of {} is in the middle of an upgrade",
             plane.project_id
         );
         let mut planes = txn.open_table(MAILBOX_PLANE)?;
@@ -169,7 +190,7 @@ impl Store {
             None => None,
         };
         let secret = held
-            .filter(|h| h.mbx_id == plane.mbx_id)
+            .filter(|h| h.mbx_id == plane.mbx_id && !new_secret)
             .and_then(|h| h.management_secret)
             .unwrap_or_else(auth::generate_mail_management_secret);
         let row = PlaneRow {
@@ -200,7 +221,7 @@ impl Store {
         ))
     }
 
-    fn mail_vm_may_run_in(txn: &impl ReadTxn, project_id: &str) -> Result<MailboxPlane> {
+    pub(super) fn mail_vm_may_run_in(txn: &impl ReadTxn, project_id: &str) -> Result<MailboxPlane> {
         let plane = Self::plane_bound_in(txn, project_id)?
             .with_context(|| format!("{project_id} has no mailboxes"))?;
         match plane.state {
@@ -209,6 +230,7 @@ impl Store {
                 bail!("the mailboxes of {project_id} are {:?}", plane.state)
             }
         }
+        plane.upgrade_lets_run()?;
         ensure!(
             Self::mail_approved_in(
                 &txn.read_table(MAIL_APPROVALS)?,
@@ -258,7 +280,10 @@ impl Store {
     }
 
     /// The plane as `seen`, or `None` if it was deleted, replaced or changed since.
-    fn plane_as_seen_in(txn: &impl ReadTxn, seen: &MailboxPlane) -> Result<Option<MailboxPlane>> {
+    pub(super) fn plane_as_seen_in(
+        txn: &impl ReadTxn,
+        seen: &MailboxPlane,
+    ) -> Result<Option<MailboxPlane>> {
         let plane = Self::plane_bound_in(txn, &seen.project_id)?;
         Ok(plane.filter(|p| p.unchanged_since(seen)))
     }
@@ -271,10 +296,11 @@ impl Store {
         step: PlaneStep,
     ) -> Result<Option<MailboxPlane>> {
         use PlaneState as S;
-        let (to, from) = match step {
-            PlaneStep::On => (S::On, [S::Starting, S::Upgrading, S::Upgrading]),
-            PlaneStep::Starting => (S::Starting, [S::On, S::Upgrading, S::Failed]),
-            PlaneStep::Failed(_) => (S::Failed, [S::Starting, S::On, S::Upgrading]),
+        let (to, from): (_, &[S]) = match step {
+            // An upgrade ends by its own steps only ([`Store::step_mail_upgrade`]).
+            PlaneStep::On => (S::On, &[S::Starting]),
+            PlaneStep::Starting => (S::Starting, &[S::On, S::Failed]),
+            PlaneStep::Failed(_) => (S::Failed, &[S::Starting, S::On, S::Upgrading]),
         };
         ensure!(
             from.contains(&seen.state),

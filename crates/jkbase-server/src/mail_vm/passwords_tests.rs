@@ -70,7 +70,7 @@ impl Rig {
     }
 
     fn session(&self) -> MailSession {
-        let from = "192.0.2.77".parse::<IpAddr>().unwrap().into();
+        let from = "192.0.2.77:4000".parse().unwrap();
         let open = self.reconciler.sessions.open(ID, from, 9, 9);
         open.unwrap_or_else(|_| panic!("no slot"))
     }

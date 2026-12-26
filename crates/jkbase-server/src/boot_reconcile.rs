@@ -224,7 +224,8 @@ pub(crate) async fn reconcile_baselayers_on_boot(platform: &Arc<Mutex<PlatformSt
 /// `{id}.ext4` and a dedicated project's sibling DB VM's `{id}.db.ext4`. The DB image is the ONLY
 /// referrer of the `rhypedb` runtime layer for a dedicated project (its app VM is built `AppNoDb`),
 /// so skipping it reaped the old engine blob on the first host restart after a rhypedb layer swap
-/// — and the DB VM's next cold boot / restore then had no engine layer to attach.
+/// — and the DB VM's next cold boot / restore then had no engine layer to attach. The image a mail
+/// VM's upgrade goes back to counts for the same reason: nothing else names the old mail layer.
 pub(crate) fn baselayers_live_set(
     data_dir: &Path,
     registered: &[String],
@@ -563,7 +564,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("jkbase-blgc-{nanos}"));
         let blob = |c: char| format!("sha256-{}.erofs", c.to_string().repeat(64));
         let (base, new_db, old_db, app) = (blob('a'), blob('b'), blob('c'), blob('d'));
-        let mail = blob('e');
+        let (mail, mail_before) = (blob('e'), blob('f'));
         std::fs::create_dir_all(data.join("baselayers")).unwrap();
         std::fs::write(
             data.join("baselayers/platform.json"),
@@ -586,6 +587,11 @@ mod tests {
                 data.join("mail/content-images/p.mail.ext4"),
                 vec![PathBuf::from(&mail)],
             ),
+            // A mail VM in the middle of an upgrade goes back to these if it fails.
+            (
+                data.join("mail/content-images/p.mail.ext4.old"),
+                vec![PathBuf::from(&mail_before)],
+            ),
         ]);
         let registered = vec!["p".to_string(), "q".to_string()];
 
@@ -593,7 +599,7 @@ mod tests {
             Ok(pins.get(img).cloned().unwrap_or_default())
         })
         .expect("readable manifest + layer maps ⇒ a live set");
-        for f in [&base, &new_db, &old_db, &app, &mail] {
+        for f in [&base, &new_db, &old_db, &app, &mail, &mail_before] {
             assert!(live.contains(f), "{f} must be live: {live:?}");
         }
 

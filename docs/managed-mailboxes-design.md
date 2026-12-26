@@ -236,9 +236,18 @@ of the disk**, and the copy is only useful while nothing new has been accepted:
    **Bad, or no answer in 5 minutes:** put the copy back and boot the old layer. Nothing was accepted in
    between and nothing sent, so nothing is lost or doubled.
 
-The step reached is recorded in the control store before each move, so a server restart continues or
-undoes it. VMs are upgraded one at a time by an operator command, first the platform's own project,
-and a failure stops the run. Downtime is mostly the copy, so it grows with the disk [A].
+The step reached is recorded in the control store before each move (`store/mailbox_upgrade.rs`), so after a
+restart in the middle the next server undoes it. A plane with an unfinished record can't become `on`, and its
+VM runs for the upgrade only, also after a revocation and a new approval: first the old disk is put back. The
+copy's inode is on record: a disk that has it is the copy, already back in its place. If neither file is that
+copy, nothing boots and nothing is deleted: the plane is `failed`, and the operator has to find the disk. The
+metadata image of before is kept too, so that a server start in the middle keeps the old layers. Copy and image
+count as the project's storage. A file beside the disk says that its version passed the checks: such a disk is
+never replaced, even if a control store put back from a backup is of the middle of that upgrade
+(`mail_vm/upgrade.rs`). A second upgrade within
+the 7 days needs the operator's word that the earlier copy may go. VMs are upgraded one at a time by an
+operator command, first the platform's own project, and a failure stops the run. Downtime is mostly the copy,
+so it grows with the disk [A].
 
 ## 4. Client access
 
@@ -295,11 +304,19 @@ At a server upgrade, silent sessions are cut almost at once. One with bytes movi
 | Time from accept to a finished TLS handshake | 10 s |
 | Wrong passwords per IP and project | 20 in 10 minutes, then refused for 15 |
 
-The last is not built yet; it comes with the VM's events (PR 18). It is counted from the VM's own `auth.failed` events, which name account and address. The VM isn't
+The last is one count over the mail ports, calendars and contacts. For calendars and contacts the host
+sees the VM's `401`. For the mail ports it goes by the VM's own `auth.failed` events: the agent reads
+them from the mail server's log and keeps the client's address and port alone, and the host asks for them every 2 s. The VM isn't
 trusted, so **what it reports can only affect its own project**: it may lock an address out of itself,
 never out of another project. Limits that cross projects use only what the host saw.
 
-The console shows failures per mailbox and the refused addresses, and can clear them.
+While an address is refused, no new connection or request of its reaches or wakes the VM. Sessions it
+has open go on, as others may be behind it; one that gives another wrong password is ended. Signing in doesn't reset the count, or guessing would be free for whoever has
+one mailbox. So a device that keeps trying an old password shuts out its own address for that project,
+again and again until it is corrected, and no other address.
+
+The console shows failures per mailbox and the refused addresses, and can clear them. That isn't built
+yet: it comes with the console's page (PR 11).
 
 ### 4.4 Passwords
 
@@ -1090,7 +1107,7 @@ else's.
 | 15 | **Source archive** and its URL | 3 | customers |
 | 16 | Holiday replies | 8b | later |
 | 17 | **Fork: deleted mail that isn't cleaned up yet counts** against its mailbox (§3.4) | 3 | customers |
-| 18 | **Wrong passwords per IP and project** (§4.3), counted from the VM's sign-in events, which nothing collects yet | 5b, 7 | customers |
+| 18 | **Wrong passwords per IP and project** (§4.3), counted from the VM's sign-in events | 5b, 7 | customers. Built, off; showing and clearing them comes with 11 |
 | 19 | **Fork: a message with a bare CR or LF is refused** on every listener others reach. Some mail programs end a line there, and would see a second `From` that the script of 5a can't | 3 | customers |
 
 **4 comes in parts:** first the jail for a runtime VM (`crates/jkbase-orch/src/vm/jailed.rs`; which nothing uses yet), then the role
