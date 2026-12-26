@@ -54,7 +54,7 @@ pub struct State {
     /// Every change that was asked for, in order.
     pub asked: Vec<(String, Value)>,
     /// It says no to whatever is about this: a word in what is made or changed, or a call by name
-    /// (`Email/query`, `Email/set`).
+    /// (`Email/query`, `Email/get`, `Email/set`).
     pub refuses: Option<&'static str>,
     /// It says it destroyed an account or a letter, and didn't.
     pub lies: bool,
@@ -214,6 +214,17 @@ impl State {
             let own = self.letters.get(account).into_iter();
             let ids = own.flat_map(BTreeMap::keys).take(most);
             return json!({"ids": ids.collect::<Vec<_>>()});
+        }
+        if verb == "get" {
+            let own = self.letters.get(account).into_iter().flatten();
+            let own =
+                own.filter(|(id, _)| arguments["ids"].as_array().unwrap().contains(&json!(id)));
+            let named = own.map(|(id, text)| {
+                let name = text.lines().find_map(|l| l.strip_prefix("Message-ID: <"));
+                let name = name.and_then(|n| n.strip_suffix('>'));
+                json!({"id": id, "messageId": name.map(|n| [n])})
+            });
+            return json!({"list": named.collect::<Vec<_>>()});
         }
         self.asked.push(("Email/set".into(), arguments.clone()));
         let (mut gone, mut kept) = (Vec::new(), Map::new());

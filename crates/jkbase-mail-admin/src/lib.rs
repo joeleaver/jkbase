@@ -12,6 +12,7 @@
 mod client;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
+mod holds;
 mod in_use;
 mod lmtp;
 mod mark;
@@ -23,11 +24,12 @@ mod reconcile;
 mod tests;
 
 pub use client::{Client, Dial, Error};
+pub use holds::{Holds, holds};
 pub use in_use::{InUse, in_use};
 pub use lmtp::{
     AtOnce, BrokenOff, Delivery, Envelope, HDR_SENT_TO, Letter, Pieces, Step, Unsendable, deliver,
     deliver_pieces,
 };
 pub use passwords::{NewPassword, add_password, remove_password};
-pub use probe::{clear_probe, remake_probe};
+pub use probe::{clear_probe, probe_arrived, remake_probe};
 pub use reconcile::{Access, Report, Usage, Wanted, reconcile, vm_quota};

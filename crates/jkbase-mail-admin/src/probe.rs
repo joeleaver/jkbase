@@ -1,7 +1,7 @@
 //! The mailbox the host's own probes go to (docs/managed-mailboxes-design.md §5.4): emptied after
 //! each, and made anew when the VM refuses one.
 //!
-//! These two calls destroy mail without a mailbox's deletion being over (the rule in
+//! [`clear_probe`] and [`remake_probe`] destroy mail without a mailbox's deletion being over (the rule in
 //! [`crate::mark`]), so they work on one account only, looked up anew each time and held against all
 //! that tells it from a customer's.
 
@@ -56,6 +56,24 @@ pub async fn clear_probe<D: Dial>(client: &Client<D>) -> Result<(), Error> {
         }
     }
     Err(broken("the probe's mailbox still holds letters"))
+}
+
+/// Whether the letter with this `Message-ID`, given without its brackets, is in the probe's mailbox
+/// and can be read. To be asked of a mailbox that [`clear_probe`] emptied: of many letters only
+/// some are looked at.
+pub async fn probe_arrived<D: Dial>(client: &Client<D>, message_id: &str) -> Result<bool, Error> {
+    let (_, account) = find(client).await?;
+    let account = account.ok_or_else(|| Error::Refused("the probe has no account".into()))?;
+    let letters = client.call(Op::ProbeLetters(&account.id, LETTERS)).await?;
+    let letters = ids(&letters, LETTERS)?;
+    if letters.is_empty() {
+        return Ok(false);
+    }
+    let op = Op::ProbeLetterNames(&account.id, &letters);
+    let answer = client.call(op).await?;
+    let list = answer["list"].as_array().ok_or_else(|| broken("no list"))?;
+    let names = list.iter().filter_map(|l| l["messageId"].as_array());
+    Ok(names.flatten().any(|name| name == message_id))
 }
 
 /// Make the probe's account anew, whatever became of the old one: it takes letters as every mailbox
