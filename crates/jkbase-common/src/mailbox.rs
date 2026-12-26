@@ -37,7 +37,7 @@ pub const HOST_ROLE: &str = "jkbase host";
 
 /// What an app password may do, as a list that replaces the account's own: read and send mail,
 /// calendars, contacts. No JMAP (the management path), no sharing, rules, files or
-/// administration. A mailbox's role has these and receiving, so it can never be widened by one.
+/// administration. A mailbox's role has these, so it can never be widened by one.
 pub const APP_PASSWORD_PERMISSIONS: &[&str] = &[
     "authenticate",
     "emailSend",
@@ -100,6 +100,22 @@ pub const APP_PASSWORD_PERMISSIONS: &[&str] = &[
     "davCalQuery",
     "davCalMultiGet",
     "davCalFreeBusyQuery",
+];
+
+/// What the password of an export may do: read letters and folders over JMAP, and nothing else. No
+/// letter, folder or password can be made, changed or lost by it. `unlimitedRequests` because an
+/// export asks once per letter, and at 1000 a minute a large mailbox would take hours.
+///
+/// A mailbox's role has these too, since a password only gets what the role has as well. Nothing
+/// else can use them: [`APP_PASSWORD_PERMISSIONS`] doesn't name them, and nobody signs in without
+/// one of the two.
+pub const EXPORT_PERMISSIONS: &[&str] = &[
+    "authenticate",
+    "unlimitedRequests",
+    "jmapMailboxGet",
+    "jmapMailboxQuery",
+    "jmapEmailGet",
+    "jmapEmailQuery",
 ];
 
 /// What a mailbox's role has beyond [`APP_PASSWORD_PERMISSIONS`]: arriving mail is checked against

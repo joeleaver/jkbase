@@ -12,11 +12,13 @@ test-support = []
 jkbase-common = { workspace = true }
 anyhow = { workspace = true }
 base64 = { workspace = true }
+chrono = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tar = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]

@@ -1,6 +1,6 @@
 //! What the host asks of a project's mail server (docs/managed-mailboxes-design.md §8.2), and how
 //! it brings that server in line with the host's own tables (§8.1); and how a letter gets into a
-//! mailbox (§5.1).
+//! mailbox (§5.1), and all of a mailbox out of it (§8.5).
 //!
 //! **The guest is hostile.** Every answer is bounded in size and time and parsed into fixed types;
 //! an id it gave is checked before it goes into a request; nothing it says is quoted, for it knows
@@ -10,6 +10,7 @@
 //! lead. So the test against the real program runs the very code the server does.
 
 mod client;
+pub mod export;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
 mod holds;
@@ -30,6 +31,8 @@ pub use lmtp::{
     AtOnce, BrokenOff, Delivery, Envelope, HDR_SENT_TO, Letter, Pieces, Step, Unsendable, deliver,
     deliver_pieces,
 };
-pub use passwords::{NewPassword, add_password, remove_password};
+pub use passwords::{
+    EXPORT_LIFE, NewPassword, add_export_password, add_password, remove_password,
+};
 pub use probe::{clear_probe, probe_arrived, remake_probe};
 pub use reconcile::{Access, Report, Usage, Wanted, reconcile, vm_quota};

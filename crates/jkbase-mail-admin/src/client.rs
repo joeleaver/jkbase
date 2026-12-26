@@ -3,9 +3,9 @@
 use crate::ops::Op;
 use anyhow::anyhow;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::Request;
-use hyper::body::Bytes;
+use hyper::body::{Bytes, Incoming};
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderValue};
+use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use jkbase_common::mailbox::{HOST_ACCOUNT, HTTP_PORT, INTERNAL_DOMAIN};
 use serde_json::{Value, json};
@@ -19,7 +19,7 @@ pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_ANSWER: usize = 1 << 20;
 const MAX_HEAD: usize = 64 << 10;
 /// The host's end of the bridge: the only address the management account signs in from.
-const HOST_ADDRESS: Ipv4Addr = Ipv4Addr::new(172, 16, 0, 1);
+pub(crate) const HOST_ADDRESS: Ipv4Addr = Ipv4Addr::new(172, 16, 0, 1);
 
 /// Opens a connection to one port of one project's mail VM: [`HTTP_PORT`] for a [`Client`],
 /// [`LMTP_PORT`](jkbase_common::mailbox::LMTP_PORT) for [`deliver`](crate::deliver).
@@ -59,10 +59,11 @@ pub(crate) fn broken(why: impl std::fmt::Display) -> Error {
 pub struct Client<D> {
     dial: D,
     authorization: HeaderValue,
+    patience: Duration,
 }
 
 /// The connection's task ends with the call, however that ends.
-struct Ends(tokio::task::JoinHandle<()>);
+pub(crate) struct Ends(tokio::task::JoinHandle<()>);
 
 impl Drop for Ends {
     fn drop(&mut self) {
@@ -72,8 +73,14 @@ impl Drop for Ends {
 
 impl<D: Dial> Client<D> {
     pub fn new(dial: D, secret: &str) -> Self {
+        let host = format!("{HOST_ACCOUNT}@{INTERNAL_DOMAIN}");
+        Self::signed_in(dial, &host, secret, CALL_TIMEOUT)
+    }
+
+    /// As whoever `login` is, each call taking `patience` at most.
+    pub(crate) fn signed_in(dial: D, login: &str, secret: &str, patience: Duration) -> Self {
         use base64::Engine;
-        let login = format!("{HOST_ACCOUNT}@{INTERNAL_DOMAIN}:{secret}");
+        let login = format!("{login}:{secret}");
         let basic = base64::engine::general_purpose::STANDARD.encode(login);
         let mut authorization =
             HeaderValue::from_str(&format!("Basic {basic}")).expect("base64 is a header value");
@@ -81,6 +88,7 @@ impl<D: Dial> Client<D> {
         Self {
             dial,
             authorization,
+            patience,
         }
     }
 
@@ -92,8 +100,8 @@ impl<D: Dial> Client<D> {
     /// The same, and how many bytes the whole answer had.
     pub(crate) async fn sized(&self, op: Op<'_>) -> Result<(Value, usize), Error> {
         let (method, arguments) = op.wire();
-        let done = tokio::time::timeout(CALL_TIMEOUT, self.exchange(method, arguments)).await;
-        done.unwrap_or_else(|_| Err(broken(format_args!("no answer in {CALL_TIMEOUT:?}"))))
+        let done = tokio::time::timeout(self.patience, self.exchange(method, arguments)).await;
+        done.unwrap_or_else(|_| Err(broken(format_args!("no answer in {:?}", self.patience))))
             .map_err(|e| match e {
                 Error::Broken(e) => Error::Broken(e.context(format!("mail server call {method}"))),
                 Error::Refused(why) => Error::Refused(format!("{method}: {why}")),
@@ -109,29 +117,11 @@ impl<D: Dial> Client<D> {
             ],
             "methodCalls": [[method, arguments, "0"]],
         });
-        let mut stream = self.dial.dial().await.map_err(Error::Broken)?;
-        stream
-            .write_all(&proxy_header(HTTP_PORT))
-            .await
-            .map_err(broken)?;
-        let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
-            .max_buf_size(MAX_HEAD)
-            .handshake(TokioIo::new(stream))
-            .await
-            .map_err(broken)?;
-        let _ends = Ends(tokio::spawn(async move {
-            let _ = conn.await;
-        }));
         let req = Request::post("/jmap/")
-            .header(HOST, "localhost")
             .header(CONTENT_TYPE, "application/json")
-            .header(AUTHORIZATION, self.authorization.clone())
             .body(Full::new(Bytes::from(body.to_string())))
             .map_err(broken)?;
-        let response = sender
-            .send_request(req)
-            .await
-            .map_err(|_| broken("the exchange broke off"))?;
+        let (response, _ends) = self.send(req).await?;
         let status = response.status();
         if !status.is_success() {
             return Err(broken(format_args!("HTTP {}", status.as_u16())));
@@ -162,6 +152,34 @@ impl<D: Dial> Client<D> {
         }
         Ok((taken(&mut result, "/1"), size))
     }
+
+    /// `req` over a connection of its own, which ends with what is returned beside the answer.
+    pub(crate) async fn send(
+        &self,
+        mut req: Request<Full<Bytes>>,
+    ) -> Result<(Response<Incoming>, Ends), Error> {
+        let mut stream = self.dial.dial().await.map_err(Error::Broken)?;
+        stream
+            .write_all(&proxy_header(HTTP_PORT))
+            .await
+            .map_err(broken)?;
+        let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+            .max_buf_size(MAX_HEAD)
+            .handshake(TokioIo::new(stream))
+            .await
+            .map_err(broken)?;
+        let ends = Ends(tokio::spawn(async move {
+            let _ = conn.await;
+        }));
+        let headers = req.headers_mut();
+        headers.insert(HOST, HeaderValue::from_static("localhost"));
+        headers.insert(AUTHORIZATION, self.authorization.clone());
+        let response = sender
+            .send_request(req)
+            .await
+            .map_err(|_| broken("the exchange broke off"))?;
+        Ok((response, ends))
+    }
 }
 
 /// The part of an answer at `at`, `Null` if there is none. Indexing with `[]` to change something
@@ -181,8 +199,12 @@ pub(crate) fn proxy_header(port: u16) -> Vec<u8> {
     header
 }
 
+/// A page was asked for after a letter that isn't there any more.
+pub(crate) const ANCHOR_GONE: &str = "anchorNotFound";
+
 /// What the VM says of a refusal, as far as they are words of ours.
 const REASONS: &[&str] = &[
+    ANCHOR_GONE,
     "accountNotFound",
     "forbidden",
     "invalidArguments",

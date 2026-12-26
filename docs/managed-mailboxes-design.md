@@ -1112,7 +1112,7 @@ else's.
 | 11 | **Console** Mail section | 2, 5 | customers |
 | 12 | **Upgrade** with copy and way back | 4 | customers |
 | 13 | **Backups for `.mail`**: copy job, keeper's check, restore, rehearsal | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
-| 14 | **Export** | 5 | customers |
+| 14 | **Export**, in two PRs. 14a: one mailbox read into a tar archive (`jkbase-mail-admin/src/export/`). Built; nothing calls it. 14b: the job, its API and command, calendars and contacts | 5 | customers |
 | 15 | **Source archive** and its URL | 3 | customers |
 | 16 | Holiday replies | 8b | later |
 | 17 | **Fork: deleted mail that isn't cleaned up yet counts** against its mailbox (§3.4) | 3 | customers |

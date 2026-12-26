@@ -7,6 +7,10 @@ use crate::ops::{Op, Password, sound};
 use crate::reconcile::{Access, Run};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
+use std::time::Duration;
+
+/// How long the password of an export lets in, whatever becomes of the export.
+pub const EXPORT_LIFE: Duration = Duration::from_secs(60 * 60);
 
 /// More than any account has: the host allows a mailbox 20.
 const MAX_PASSWORDS: usize = 200;
@@ -15,6 +19,11 @@ const MAX_PASSWORDS: usize = 200;
 pub struct NewPassword(String);
 
 impl NewPassword {
+    #[cfg(test)]
+    pub(crate) fn for_test(secret: &str) -> Self {
+        Self(secret.into())
+    }
+
     pub fn expose(&self) -> &str {
         &self.0
     }
@@ -82,12 +91,35 @@ pub async fn add_password<D: Dial>(
     account: &str,
     tag: &str,
 ) -> Result<NewPassword, Error> {
+    add(client, mailbox, account, Op::AddPassword(account, tag)).await
+}
+
+/// The same for an export: it can only read, only from the host's address, and ends by itself after
+/// [`EXPORT_LIFE`]. The next [`crate::reconcile()`] that isn't told of its tag destroys it.
+pub async fn add_export_password<D: Dial>(
+    client: &Client<D>,
+    mailbox: &str,
+    account: &str,
+    tag: &str,
+) -> Result<NewPassword, Error> {
+    let until = chrono::Utc::now() + EXPORT_LIFE;
+    let op = Op::AddExportPassword(account, tag, until);
+    add(client, mailbox, account, op).await
+}
+
+/// `op` makes an app password for `account`.
+async fn add<D: Dial>(
+    client: &Client<D>,
+    mailbox: &str,
+    account: &str,
+    op: Op<'_>,
+) -> Result<NewPassword, Error> {
     // With the host's table put back from an older copy, that id may be another's by now.
     let is = client.account(account).await?;
     if !is.is_some_and(|a| a.belongs_to(mailbox)) {
         return Err(Error::Refused("the account isn't this mailbox's".into()));
     }
-    let mut answer = client.call(Op::AddPassword(account, tag)).await?;
+    let mut answer = client.call(op).await?;
     match taken(&mut answer, "/created/new/secret") {
         Value::String(s)
             if (16..=256).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic()) =>
