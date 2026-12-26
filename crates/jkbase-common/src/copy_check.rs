@@ -34,6 +34,8 @@ pub enum Kind {
     ControlStore,
     Files,
     Database,
+    /// An app's data disk, whose drive the guest may write.
+    Disk,
 }
 
 /// The head of the question drive; [`Self::parts`] entries of [`PART_LEN`] follow it, sorted.
@@ -55,6 +57,7 @@ impl Question {
             Kind::ControlStore => 1,
             Kind::Files => 2,
             Kind::Database => 3,
+            Kind::Disk => 4,
         };
         b[9] = self.index_seq.is_some() as u8;
         b[16..24].copy_from_slice(&self.len.to_le_bytes());
@@ -73,6 +76,7 @@ impl Question {
                 1 => Kind::ControlStore,
                 2 => Kind::Files,
                 3 => Kind::Database,
+                4 => Kind::Disk,
                 _ => return None,
             },
             len: n(16),
@@ -197,13 +201,18 @@ impl Answer {
 }
 
 /// The keeper to the starter: one JSON line, with four descriptors in this order: the copy and
-/// the question, read-only; the answer and the scratch disk, writable.
+/// the question, read-only; the answer and the scratch disk, writable. A disk's copy is writable
+/// too: replaying its journal changes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Order {
     pub mem_mib: u32,
     pub seconds: u64,
     /// Attach the database engine's layers.
     pub database: bool,
+    /// The copy is an app's data disk: let the guest write to its drive. A keeper older than its
+    /// starter doesn't say, and has no disks.
+    #[serde(default)]
+    pub disk: bool,
 }
 
 /// How the VM ended, not what it found.
@@ -236,7 +245,7 @@ mod tests {
     #[test]
     fn a_question_survives_the_trip() {
         for index_seq in [None, Some(0), Some(u64::MAX)] {
-            for kind in [Kind::ControlStore, Kind::Files, Kind::Database] {
+            for kind in [Kind::ControlStore, Kind::Files, Kind::Database, Kind::Disk] {
                 let q = Question {
                     kind,
                     len: 4097,
@@ -247,6 +256,13 @@ mod tests {
             }
         }
         assert_eq!(Question::decode(&[0; 512]), None);
+    }
+
+    #[test]
+    fn an_older_keepers_order_has_no_disk() {
+        let old = r#"{"mem_mib":512,"seconds":60,"database":true}"#;
+        let order: Order = serde_json::from_str(old).unwrap();
+        assert!(order.database && !order.disk);
     }
 
     #[test]

@@ -10,11 +10,12 @@
 //! of memory, a crash) still gets an answer: it says nothing about the copy.
 
 mod database;
+mod disk;
 mod engine;
 mod judge;
 mod overlay;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Error, Result, ensure};
 use jkbase_common::copy_check::{ANSWER_LEN, Answer, DEV_ANSWER, DEV_SCRATCH};
 use std::ffi::CString;
 use std::io::{Read, Write};
@@ -78,10 +79,10 @@ fn mount(what: &str, at: &str, kind: &str, flags: libc::c_ulong, data: &str) -> 
     let (w, a, k, d) = (c(what)?, c(at)?, c(kind)?, c(data)?);
     // SAFETY: four NUL-terminated strings that outlive the call.
     let r = unsafe { libc::mount(w.as_ptr(), a.as_ptr(), k.as_ptr(), flags, d.as_ptr().cast()) };
+    let e = std::io::Error::last_os_error();
     ensure!(
         r == 0,
-        "mounting {what} at {at}: {}",
-        std::io::Error::last_os_error()
+        Error::from(e).context(format!("mounting {what} at {at}"))
     );
     Ok(())
 }

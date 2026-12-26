@@ -130,7 +130,7 @@ fn engine_layers(dir: &Path) -> Result<[String; 2]> {
 fn vm(order: &Order, drives: &Drives) -> Result<Value> {
     let mut paths = vec![
         (IMAGE.to_string(), true),
-        (pass(&drives.copy)?, true),
+        (pass(&drives.copy)?, !order.disk),
         (pass(&drives.question)?, true),
         (pass(&drives.answer)?, false),
         (pass(&drives.scratch)?, false),
@@ -172,9 +172,13 @@ fn in_memory(bytes: &[u8]) -> Result<OwnedFd> {
 
 /// No file Firecracker writes may grow past what the keeper made it: the drives are open to
 /// it, and a guest that broke out could else fill the keeper's disk.
-fn largest(drives: &Drives) -> Result<u64> {
+fn largest(order: &Order, drives: &Drives) -> Result<u64> {
     let len = |fd: &OwnedFd| Ok::<_, std::io::Error>(File::from(fd.try_clone()?).metadata()?.len());
-    Ok(len(&drives.answer)?.max(len(&drives.scratch)?))
+    let own = len(&drives.answer)?.max(len(&drives.scratch)?);
+    Ok(match order.disk {
+        true => own.max(len(&drives.copy)?),
+        false => own,
+    })
 }
 
 fn limit_files(cmd: &mut Command, len: u64) {
@@ -216,7 +220,7 @@ fn run(keeper: &UnixStream, order: &Order, drives: &Drives) -> Result<(End, Stri
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out);
-    limit_files(&mut cmd, largest(drives)?);
+    limit_files(&mut cmd, largest(order, drives)?);
     let mut child = cmd.spawn().context(FIRECRACKER)?;
     // Ours of the pipe, else it never ends.
     drop(cmd);
@@ -345,7 +349,15 @@ mod tests {
             answer: of("answer", 4096),
             scratch: of("scratch", 8192),
         };
-        let max = largest(&drives).unwrap();
+        let mut order = Order {
+            mem_mib: 1,
+            seconds: 1,
+            database: false,
+            disk: true,
+        };
+        assert_eq!(largest(&order, &drives).unwrap(), 1 << 20);
+        order.disk = false;
+        let max = largest(&order, &drives).unwrap();
         assert_eq!(max, 8192);
         let write = |blocks: u32| {
             let mut cmd = Command::new("dd");
@@ -359,6 +371,32 @@ mod tests {
         assert!(!write(3));
         let len = std::fs::metadata(dir.path().join("scratch")).unwrap().len();
         assert_eq!(len, 8192);
+    }
+
+    #[test]
+    fn only_a_disks_copy_may_be_written() {
+        let null = || OwnedFd::from(File::open("/dev/null").unwrap());
+        let drives = Drives {
+            copy: null(),
+            question: null(),
+            answer: null(),
+            scratch: null(),
+        };
+        let read_only = |disk| {
+            let order = Order {
+                mem_mib: 1,
+                seconds: 1,
+                database: false,
+                disk,
+            };
+            let vm = vm(&order, &drives).unwrap();
+            let all = vm["drives"].as_array().unwrap().clone();
+            all.iter()
+                .map(|d| d["is_read_only"].as_bool().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read_only(false), [true, true, true, false, false]);
+        assert_eq!(read_only(true), [true, false, true, false, false]);
     }
 
     #[test]
