@@ -106,6 +106,23 @@ impl Mail {
         }
     }
 
+    /// A new event or contact at `path`, as a phone puts it there.
+    pub(super) fn put(&self, user: &User, path: &str, kind: &str, text: &str) {
+        let login = format!("{}:{}", user.address, user.password);
+        let login = base64::engine::general_purpose::STANDARD.encode(login);
+        let mut stream = dial(&self.ip, HTTP_PORT, [198, 51, 100, 7]).unwrap();
+        write!(
+            stream,
+            "PUT {path} HTTP/1.0\r\nhost: onbox.example\r\nauthorization: Basic {login}\r\n\
+             content-type: {kind}\r\ncontent-length: {}\r\n\r\n{text}",
+            text.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert_eq!(answer.split(' ').nth(1), Some("201"), "{answer}");
+    }
+
     /// `Err` with what it said.
     pub(super) fn signs_in(&self, user: &User) -> Result<(), String> {
         let stream = dial(&self.ip, IMAP_PORT, [198, 51, 100, 7]).unwrap();

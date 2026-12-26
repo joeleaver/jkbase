@@ -47,6 +47,8 @@ impl Default for Shelf {
     }
 }
 
+pub(super) const EVENT: &[u8] = b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
+
 pub(super) fn http(length: usize, body: &[u8]) -> Vec<u8> {
     let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n");
     [head.as_bytes(), body].concat()
@@ -139,6 +141,31 @@ where
     }
 }
 
+/// A calendar with one event, and no address book. `None` if it isn't asked for either.
+fn dav(head: &str, user: &str) -> Option<Vec<u8>> {
+    let mut words = head.split(' ');
+    let (method, path) = (words.next()?, words.next()?);
+    let home = |kind: &str| format!("/dav/{kind}/{}/", user.replace('@', "%40"));
+    let one = |href: &str, what: &str| {
+        format!(
+            "<D:response><D:href>{href}</D:href><D:propstat><D:prop><D:resourcetype>{what}\
+             </D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+        )
+    };
+    let collection = |href: &str| one(href, "<D:collection/>");
+    let (calendar, event) = (home("cal") + "default/", home("cal") + "default/1.ics");
+    let inside = match (method, path) {
+        ("GET", path) if path == event => return Some(http(EVENT.len(), EVENT)),
+        ("REPORT", path) if path == calendar => one(&event, ""),
+        ("PROPFIND", path) if path == home("cal") => collection(path) + &collection(&calendar),
+        ("PROPFIND", path) if path == home("card") => collection(path),
+        _ => return None,
+    };
+    let all = format!("<D:multistatus xmlns:D=\"DAV:\">{inside}</D:multistatus>");
+    let said = http(all.len(), all.as_bytes());
+    Some([b"HTTP/1.1 207".as_slice(), &said[12..]].concat())
+}
+
 /// The host's own calls go to the fake; a mailbox's are answered here.
 pub(super) async fn answer(
     vm: &'static Vm,
@@ -172,6 +199,9 @@ pub(super) async fn answer(
     if let Some(rest) = text.strip_prefix("GET /jmap/download/") {
         let blob = rest.split('/').nth(1).unwrap();
         return shelf.give(blob[1..].parse().unwrap(), &mut line).await.ok();
+    }
+    if let Some(said) = dav(&text, user) {
+        return line.write_all(&said).await.ok();
     }
     let body: Value = serde_json::from_slice(&body).unwrap();
     let call = &body["methodCalls"][0];

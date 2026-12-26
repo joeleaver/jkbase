@@ -3083,7 +3083,7 @@ dependencies = [
  "jkbase-routing",
  "jkbase-seal",
  "libc",
- "quick-xml",
+ "quick-xml 0.39.4",
  "redb",
  "reqwest",
  "rsa",
@@ -3201,8 +3201,11 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jkbase-common",
+ "percent-encoding",
+ "quick-xml 0.43.0",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tar",
  "tokio",
 ]
@@ -3333,7 +3336,7 @@ dependencies = [
  "jkbase-pace",
  "jkbase-sigv4",
  "md-5",
- "quick-xml",
+ "quick-xml 0.39.4",
  "reqwest",
  "sha2 0.10.9",
  "tempfile",
@@ -4025,7 +4028,7 @@ dependencies = [
  "md-5",
  "parking_lot",
  "percent-encoding",
- "quick-xml",
+ "quick-xml 0.39.4",
  "rand 0.10.1",
  "reqwest",
  "ring",
@@ -4636,6 +4639,15 @@ checksum = "cdcc8dd4e2f670d309a5f0e83fe36dfdc05af317008fea29144da1a2ac858e5e"
 dependencies = [
  "memchr",
  "serde",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

@@ -51,7 +51,7 @@ fn at(state: &str) -> Value {
 }
 
 #[tokio::test]
-async fn it_looks_on_to_the_end_and_says_what_is_left_out() {
+async fn it_looks_on_to_the_end_and_says_what_is_in_it() {
     let answers = ["waiting", "waiting", "running", "done"].map(|s| (200, Some(at(s))));
     let (end, said, asked) = run(Some("b"), answers.into()).await;
     assert_eq!(end, Ok(()));
@@ -63,6 +63,27 @@ async fn it_looks_on_to_the_end_and_says_what_is_left_out() {
         all.ends_with("running\ndone: 3 letters, 2.00 KiB, in b/k.tar"),
         "{all}"
     );
+    // From a server that has the others too.
+    let answers = ["waiting", "done"].map(|s| {
+        let mut e = at(s);
+        e["includes"] = json!(["letters", "calendars", "contacts"]);
+        (e["events"], e["contacts"]) = (json!(2), json!(0));
+        (200, Some(e))
+    });
+    for bucket in [Some("b"), None] {
+        let answers = answers[usize::from(bucket.is_none())..].to_vec();
+        let (end, said, _) = run(bucket, answers).await;
+        assert_eq!(end, Ok(()));
+        let all = said.join("\n");
+        assert!(
+            all.contains("letters, calendars and contacts. What others"),
+            "{all}"
+        );
+        assert!(
+            all.contains("done: 3 letters, 2 events, 0 contacts, 2.00 KiB, in b/k.tar"),
+            "{all}"
+        );
+    }
 }
 
 #[tokio::test]

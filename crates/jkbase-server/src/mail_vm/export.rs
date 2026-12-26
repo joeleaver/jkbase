@@ -1,4 +1,4 @@
-//! A mailbox's letters into the project's own bucket (docs/managed-mailboxes-design.md §8.5):
+//! A mailbox into the project's own bucket (docs/managed-mailboxes-design.md §8.5):
 //! [`jkbase_mail_admin::export`] reads them out of the mail VM, and
 //! [`HostUpload`](crate::objectstore_service::host_upload) puts the archive away.
 //!
@@ -46,7 +46,7 @@ const TURN_MOST: Duration = Duration::from_secs(360);
 const PASSWORD_MOST: Duration = Duration::from_secs(60);
 /// From before the password is made. Over before the password is.
 const READ_MOST: Duration = EXPORT_LIFE.saturating_sub(Duration::from_secs(60));
-/// About 40 MB in memory.
+/// With events and contacts: at most about 60 MB in memory.
 const LETTERS_MOST: usize = 1_000_000;
 /// For the store to end an upload. What it doesn't do then, its sweeper does within a day.
 const SETTLE_MOST: Duration = Duration::from_secs(60);
@@ -224,6 +224,7 @@ impl<C: Connect> Exporter<C> {
         self.step(row, |r| {
             r.letters = counts.letters;
             r.letter_bytes = counts.letter_bytes;
+            (r.events, r.contacts) = (counts.events, counts.contacts);
             r.archive_bytes = bytes;
             r.completing = true;
         })?;
@@ -296,7 +297,7 @@ impl<C: Connect> Exporter<C> {
         warn!(%project, mailbox = %row.mailbox_id, error = %e, "a mailbox can't be exported");
         match e {
             ExportError::Server(jkbase_mail_admin::Error::Refused(_)) => {
-                "the project's mail server refused to give the letters out. Its version may be too \
+                "the project's mail server refused to give the mailbox out. Its version may be too \
                  old for that: ask the operator to upgrade it"
             }
             ExportError::Server(_) => {
@@ -304,8 +305,8 @@ impl<C: Connect> Exporter<C> {
                  again later"
             }
             ExportError::Unsettled(_) => {
-                "the mailbox changes too fast, or one of its letters can't be read; try again when \
-                 less mail comes in"
+                "the mailbox changes too fast, or something in it can't be read; try again when \
+                 less happens in it"
             }
             ExportError::TooMuch(_) => "the mailbox is larger than one archive can be",
             ExportError::TimeUp => "it took over an hour, and an export may not take longer",

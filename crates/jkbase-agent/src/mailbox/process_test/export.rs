@@ -1,5 +1,7 @@
 //! A mailbox read into an archive (design §8.5), from the real program.
 
+mod dav;
+
 use super::harness::*;
 use super::management::*;
 use hyper::StatusCode;
@@ -128,7 +130,7 @@ impl Person {
     pub async fn everything_is_read_byte_for_byte(&self) {
         // Nothing but the folders every mailbox has.
         let (counts, _) = self.read(None).await.unwrap();
-        assert_eq!(counts.letters, 0);
+        assert_eq!((counts.letters, counts.events, counts.contacts), (0, 0, 0));
         assert!(counts.folders >= 5, "{counts:?}");
 
         let mut c = Line::imap_as(&self.ordinary).await;
@@ -247,11 +249,6 @@ impl Person {
         let (name, password) = self.login();
         let said = c.imap(&format!("LOGIN {name} {password}")).await;
         assert!(!said.contains("a1 OK"), "{said}");
-        let dav = "/dav/cal/lena%40g.example/";
-        for who in [HOST, CLIENT] {
-            let a = http(who, Some(self.login()), "PROPFIND", dav, &[], "").await;
-            assert!(a.status.is_client_error(), "{}", a.status);
-        }
         let (status, _) = jmap(CLIENT, Some(self.login()), "Email/query", query).await;
         assert_ne!(status, StatusCode::OK);
         // Another's mail.
@@ -261,6 +258,7 @@ impl Person {
             let (_, said) = jmap(HOST, Some(self.login()), method, theirs).await;
             assert_eq!(said["methodResponses"][0][0], "error", "{method}: {said}");
         }
+        self.its_password_changes_no_calendar(&other).await;
     }
 
     pub async fn an_app_password_gained_nothing(&self) {

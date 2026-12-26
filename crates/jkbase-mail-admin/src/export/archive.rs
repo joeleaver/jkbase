@@ -72,13 +72,13 @@ impl<'a, S: Sink> Archive<'a, S> {
 
     pub async fn body(&mut self, piece: Bytes) -> Result<(), ExportError> {
         let left = self.missing.checked_sub(piece.len() as u64);
-        self.missing = left.ok_or_else(|| broken("a letter is longer than announced"))?;
+        self.missing = left.ok_or_else(|| broken("a file is longer than announced"))?;
         self.put(piece).await
     }
 
     pub async fn end(&mut self) -> Result<(), ExportError> {
         if self.missing != 0 {
-            return Err(broken("a letter is shorter than announced").into());
+            return Err(broken("a file is shorter than announced").into());
         }
         let padding = Bytes::from_static(&[0; BLOCK as usize]).slice(..self.padding);
         match padding.is_empty() {

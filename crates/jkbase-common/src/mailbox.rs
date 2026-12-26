@@ -102,14 +102,15 @@ pub const APP_PASSWORD_PERMISSIONS: &[&str] = &[
     "davCalFreeBusyQuery",
 ];
 
-/// What the password of an export may do: read letters and folders over JMAP. No letter, folder or
-/// password can be made, changed or lost by it. (An upload needs no permission, so any password can
-/// store a blob for a while, within its quota; it is in no folder.) `unlimitedRequests` because an
+/// What the password of an export may do: read letters and folders over JMAP, calendars and contacts
+/// over WebDAV. Nothing in the mailbox, and no password, can be made, changed or lost
+/// by it. (An upload needs no permission, so any password can store a blob for a while, within its
+/// quota; it is in no folder.) `unlimitedRequests` because an
 /// export asks once per letter, and at 1000 a minute a large mailbox would take hours.
 ///
 /// A mailbox's role has these too, since a password only gets what the role has as well. Nothing
-/// else can use them: [`APP_PASSWORD_PERMISSIONS`] doesn't name them, and nobody signs in without
-/// one of the two.
+/// else can use those for JMAP: [`APP_PASSWORD_PERMISSIONS`] doesn't name them, and nobody signs in
+/// without one of the two.
 pub const EXPORT_PERMISSIONS: &[&str] = &[
     "authenticate",
     "unlimitedRequests",
@@ -117,6 +118,11 @@ pub const EXPORT_PERMISSIONS: &[&str] = &[
     "jmapMailboxQuery",
     "jmapEmailGet",
     "jmapEmailQuery",
+    "davSyncCollection",
+    "davCalPropFind",
+    "davCalGet",
+    "davCardPropFind",
+    "davCardGet",
 ];
 
 /// What a mailbox's role has beyond [`APP_PASSWORD_PERMISSIONS`]: arriving mail is checked against

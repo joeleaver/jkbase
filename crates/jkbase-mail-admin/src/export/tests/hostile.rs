@@ -154,7 +154,10 @@ async fn a_list_without_an_end_ends() {
             }
         });
         let why = why.await;
-        assert!(matches!(why, ExportError::TooMuch("letters")), "{why:?}");
+        assert!(
+            matches!(why, ExportError::TooMuch("letters, events and contacts")),
+            "{why:?}"
+        );
     }
     let mut n = 0;
     let why = fails("new folders", move |method, _, _| {
