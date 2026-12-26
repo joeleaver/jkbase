@@ -2,7 +2,8 @@
 # The backup keeper's check, in real microVMs under the real units (docs/keeper.md, "The check
 # VM"): a good and several damaged copies of every kind, an engine too old, and guests that hang,
 # flood, lie or leave. Also what can be seen from inside the unit, and that its disk cap and its
-# place in line for the kernel's out-of-memory killer hold. Made-up data only. Needs KVM, systemd, sudo, `gcc -static`, and what
+# place in line for the kernel's out-of-memory killer hold. Made-up data only. Needs KVM, systemd, sudo, `gcc -static`,
+# e2fsprogs 1.47 or later, and what
 # tools/dev provides (Firecracker, kernel, baselayers, the engine binary).
 #
 #   tools/keeper-check-onbox.sh             the cases
@@ -40,10 +41,53 @@ cleanup() {
     sudo systemctl stop "$ID-*.socket" "$ID-*.service" 2>/dev/null || true
     sudo rm -rf /run/systemd/system/"$ID"-*
     sudo systemctl daemon-reload
+    if mountpoint -q "$DIR/mnt"; then
+        sudo fsfreeze -u "$DIR/mnt" 2>/dev/null || true
+        sudo umount "$DIR/mnt" || sudo umount -l "$DIR/mnt"
+    fi
     # systemd made the places to mount on, as root.
     sudo rm -rf "$DIR" "$LIVE"
 }
 trap cleanup EXIT
+
+# Two disks as only a kernel leaves them, for vm_onbox_disks.rs: `grown` while mounted, by the call
+# the agent's grow_data_fs makes, and `orphan`, copied while a deleted file is open, which its
+# orphan file then lists. The host's kernel mounts them, as they are made here.
+mounted_disks() {
+    local d="$DIR/disks" mnt="$DIR/mnt" own
+    own="root_owner=$(id -u):$(id -g)"
+    mkdir "$d" "$mnt"
+    truncate -s 512M "$d/grown" "$d/live"
+    mkfs.ext4 -F -q -b 4096 -E "$own" "$d/grown"
+    mkfs.ext4 -F -q -b 4096 -E "$own" -O orphan_file "$d/live"
+
+    truncate -s 1G "$d/grown"
+    sudo mount -o loop "$d/grown" "$mnt"
+    sudo resize2fs "$(findmnt -n -o SOURCE "$mnt")"
+    head -c 8M /dev/urandom >"$mnt/f"
+    sudo umount "$mnt"
+    [[ "$(dumpe2fs -h "$d/grown" 2>/dev/null)" =~ Block\ count:\ +262144 ]] || {
+        echo "the disk didn't grow" >&2
+        return 1
+    }
+
+    sudo mount -o loop "$d/live" "$mnt"
+    exec 3>"$mnt/open"
+    head -c 1M /dev/urandom >&3
+    rm "$mnt/open"
+    # So that the copy is of one moment.
+    sudo fsfreeze -f "$mnt"
+    cp --sparse=always "$d/live" "$d/orphan"
+    sudo fsfreeze -u "$mnt"
+    exec 3>&-
+    sudo umount "$mnt"
+    rm "$d/live"
+    [[ "$(dumpe2fs -h "$d/orphan" 2>/dev/null)" == *orphan_present* ]] || {
+        echo "nothing in the orphan file" >&2
+        return 1
+    }
+}
+[ "$TEST" != copies_are_judged_in_a_real_vm ] || mounted_disks
 
 $CARGO build --release -p jkbase-copycheck --target x86_64-unknown-linux-musl
 MUSL_BIN="${MUSL_BIN:-$($CARGO metadata --format-version 1 --no-deps |

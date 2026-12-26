@@ -1,5 +1,6 @@
 //! App disks in the check VM. What e2fsck finds is tried without one (jkbase-copycheck, `disk`):
-//! left for here are the static e2fsck in the image, the drive that may be written and the kernel's mount.
+//! left for here are the static e2fsck in the image, the drive that may be written, the kernel's mount, and
+//! disks as only a kernel leaves them, which tools/keeper-check-onbox.sh makes in `disks/`.
 //!
 //! **What this could decide:** whether disk copies may be turned on. If a sound disk isn't good
 //! here, every app's copies would be told bad or unsure, and the keeper mustn't judge disks yet.
@@ -36,12 +37,29 @@ fn disk(dir: &Path) -> Sample {
     }
 }
 
+/// One that a kernel had mounted.
+fn mounted(dir: &Path, name: &str) -> Sample {
+    Sample {
+        kind: CopyKind::Item(ItemKind::Disk),
+        main: dir.join("disks").join(name),
+        parts: vec![],
+        seq: None,
+    }
+}
+
 pub async fn cases(b: &mut Bench) {
     use Want::*;
     let c = disk(&b.dir);
     // Each from a fresh duplicate, as a check changes its copy.
     let h = b.harmed(&c, |_| {});
     b.check("an app's disk", "real", &h, Good, DAY).await;
+    for (what, name) in [
+        ("  grown while mounted", "grown"),
+        ("  its orphan file in use", "orphan"),
+    ] {
+        let h = b.harmed(&mounted(&b.dir, name), |_| {});
+        b.check(what, "real", &h, Good, DAY).await;
+    }
     let h = b.harmed(&c, |p| {
         tool("debugfs", &["-w", "-R", "feature ^has_journal"], p)
     });
