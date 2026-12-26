@@ -243,10 +243,11 @@ VM runs for the upgrade only, also after a revocation and a new approval: first 
 copy's inode is on record: a disk that has it is the copy, already back in its place. If neither file is that
 copy, nothing boots and nothing is deleted: the plane is `failed`, and the operator has to find the disk. The
 metadata image of before is kept too, so that a server start in the middle keeps the old layers. Copy and image
-count in the project's storage quota and in the host's room, and an upgrade they don't fit in is refused before the
-old version's disk or image is touched; they are **not billed**, for the customer didn't ask for them. A file beside the disk says that its version passed the checks: such a disk is
-never replaced, even if a control store put back from a backup is of the middle of that upgrade
-(`mail_vm/upgrade.rs`). A second upgrade within
+count in the project's storage quota and in the host's room. An upgrade they don't fit in, or for which there is no
+newer layer, is refused before anything is changed: the old version isn't restarted, its clients keep their sessions,
+and the gate opens again. Copy and image are **not billed**, for the customer didn't ask for them. A file beside the
+disk says that its version passed the checks: such a disk is never replaced, even if a control store put back from a
+backup is of the middle of that upgrade (`mail_vm/upgrade.rs`). A second upgrade within
 the 7 days needs the operator's word that the earlier copy may go. VMs are upgraded one at a time by an
 operator command, first the platform's own project, and a failure stops the run. Downtime is mostly the copy,
 so it grows with the disk [A].

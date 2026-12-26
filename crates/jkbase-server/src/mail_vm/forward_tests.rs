@@ -27,6 +27,9 @@ struct Fake {
     /// The old version doesn't say what it holds; and its VM ends over it.
     silent: bool,
     dies: bool,
+    /// A client gets in when it was asked what it holds.
+    lets_in: bool,
+    late: SyncMutex<Option<jkbase_proxy::mail_ports::sessions::MailSession>>,
     /// The old version's disk is larger once it has started.
     grows_to: Option<u64>,
     /// The versions that were started, in turn.
@@ -83,6 +86,11 @@ impl Versions for Fake {
         assert_eq!(plane.state, PlaneState::Upgrading);
         if self.dies {
             k.platform.lock().await.vm_states.clear();
+        }
+        if self.lets_in {
+            let from = "192.0.2.78:4000".parse().unwrap();
+            let late = k.sessions.open("shop.mail", from, 9, 9).ok();
+            *self.late.lock().unwrap() = late;
         }
         ensure!(!self.silent && !self.dies, "it says nothing");
         Ok(Holds::default())
@@ -325,13 +333,57 @@ async fn killed_in_the_middle_of_a_file_it_goes_back() {
     }
 }
 
+async fn ends_by_itself(steps: &mut tokio::task::JoinSet<()>) {
+    let soon = tokio::time::timeout(2 * STILL_OURS, async {
+        while steps.join_next().await.is_some() {}
+    });
+    soon.await.expect("held up");
+}
+
+/// A client's session ends before the server is asked what it holds, and one that got in on the way
+/// before the VM is stopped.
+#[tokio::test]
+async fn no_client_is_there_while_it_is_upgraded() {
+    let from = "192.0.2.77:4000".parse().unwrap();
+    for (at, comes_first) in [(Reached::BaselineRead, true), (Reached::Stopped, false)] {
+        let (r, _, fake) = begun(Fake {
+            lets_in: !comes_first,
+            ..self::at(at)
+        })
+        .await;
+        let open = || {
+            r.keeper
+                .sessions
+                .open("shop.mail", from, 9, 9)
+                .ok()
+                .unwrap()
+        };
+        let first = open();
+        let mut steps = r.keeper.round(true).await;
+        fake.is_there.notified().await;
+        assert!(first.cut.is_cancelled(), "{at:?}");
+        if !comes_first {
+            assert!(
+                fake.late
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .cut
+                    .is_cancelled()
+            );
+        }
+        steps.shutdown().await;
+    }
+}
+
 /// Deleted or revoked in the middle: the step ends by itself, and the next one does as usual.
 #[tokio::test(start_paused = true)]
 async fn a_deletion_or_revocation_isnt_held_up() {
     for at in ALL {
         let (r, k, mut steps) = halted(at).await;
         r.store.delete_mailbox_plane("shop", 2).unwrap();
-        while steps.join_next().await.is_some() {}
+        ends_by_itself(&mut steps).await;
         r.round(true).await;
         for left in [&k.disk, &k.image, &k.copy, &k.part, &k.old_image, &k.proven] {
             assert!(!left.exists(), "{at:?}: {left:?}");
@@ -340,7 +392,7 @@ async fn a_deletion_or_revocation_isnt_held_up() {
 
         let (r, k, mut steps) = halted(at).await;
         r.store.revoke_mail("shop", "", 2).unwrap();
-        while steps.join_next().await.is_some() {}
+        ends_by_itself(&mut steps).await;
         r.round(true).await; // its memory
         r.round(true).await;
         assert_eq!(r.plane().state, PlaneState::Revoked, "{at:?}");
@@ -385,6 +437,9 @@ async fn it_is_refused_without_a_new_version_or_room() {
             std::fs::write(left, b"earlier").unwrap();
         }
         refuse(&r);
+        let from = "192.0.2.77:4000".parse().unwrap();
+        let session = r.keeper.sessions.open("shop.mail", from, 9, 9);
+        let session = session.ok().unwrap();
         let before = (inode(&k.disk).unwrap(), inode(&k.image).unwrap());
         let was_up = up(&r).await;
         r.round(true).await;
@@ -395,6 +450,7 @@ async fn it_is_refused_without_a_new_version_or_room() {
         assert_eq!(after, before);
         assert_eq!(up(&r).await, was_up, "{why}: the same start of its VM");
         assert!(k.proven.exists(), "{why}");
+        assert!(!session.cut.is_cancelled(), "{why}: its clients stay");
     }
 }
 
@@ -496,10 +552,11 @@ async fn nothing_is_copied_before_the_vm_is_proven_over() {
     assert!(r.store.mail_vm_may_run("shop").is_err());
 }
 
-/// Nobody waits for the copy any more, and its thread hasn't begun: the VM's lock is held until it is
-/// through, and then no whole copy is there.
-#[test]
-fn the_lock_is_held_until_the_last_write() {
+/// Runs `work` with the lock of `shop`'s VM. Nobody waits for it any more, and its work on files
+/// hasn't begun: the lock is held until that is through.
+pub(in crate::mail_vm) fn holds_the_lock_to_its_end(
+    work: impl AsyncFnOnce(&Rig, Arc<Kept>, VmGuard),
+) -> (Rig, Kept) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(1)
@@ -512,17 +569,44 @@ fn the_lock_is_held_until_the_last_write() {
         let busy = spawn_blocking(move || wait.recv());
         let vm = stop::lock(&r.keeper.platform, "shop").await.unwrap();
         let kept = Arc::new(Kept::of(r.dir.path(), "shop"));
-        let copying = copy(kept, vm);
-        let soon = tokio::time::timeout(Duration::from_millis(20), copying).await;
+        let working = work(&r, kept, vm);
+        let soon = tokio::time::timeout(Duration::from_millis(50), working).await;
         assert!(soon.is_err());
-        let lock = stop::lock(&r.keeper.platform, "shop");
-        tokio::pin!(lock);
-        let early = tokio::time::timeout(Duration::from_millis(20), &mut lock).await;
-        assert!(early.is_err(), "the copy may still write");
-        go.send(()).unwrap();
-        busy.await.unwrap().unwrap();
-        lock.await.unwrap();
-        assert!(!k.copy.exists());
-        assert_eq!(read(&k.disk), OLD);
+        {
+            let lock = stop::lock(&r.keeper.platform, "shop");
+            tokio::pin!(lock);
+            let early = tokio::time::timeout(Duration::from_millis(50), &mut lock).await;
+            assert!(early.is_err(), "it may still write");
+            go.send(()).unwrap();
+            busy.await.unwrap().unwrap();
+            lock.await.unwrap();
+        }
+        (r, k)
+    })
+}
+
+/// And then no whole copy is there.
+#[test]
+fn a_copy_nobody_waits_for_holds_the_lock_and_is_none() {
+    let (_r, k) = holds_the_lock_to_its_end(async |_, kept, vm| drop(copy(kept, vm).await));
+    assert!(!k.copy.exists());
+    assert_eq!(read(&k.disk), OLD);
+}
+
+#[test]
+fn a_disk_is_called_proven_under_the_lock() {
+    holds_the_lock_to_its_end(async |r, kept, vm| {
+        drop(prove(kept, r.dir.path(), &r.plane(), vm).await);
     });
+}
+
+/// Its project was deleted, and all of it removed, just before.
+#[tokio::test]
+async fn nothing_is_called_proven_that_is_gone() {
+    let (r, k, _) = begun(Fake::default()).await;
+    places::unclaim(r.dir.path(), "shop").unwrap();
+    let vm = stop::lock(&r.keeper.platform, "shop").await.unwrap();
+    let proven = k.proven.clone();
+    let said = prove(Arc::new(k), r.dir.path(), &r.plane(), vm).await;
+    assert!(said.is_err() && !proven.exists());
 }

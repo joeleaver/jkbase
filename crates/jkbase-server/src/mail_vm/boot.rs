@@ -68,7 +68,7 @@ async fn start(k: &Keeper, plane: &MailboxPlane, vm: VmGuard) -> Result<()> {
         let plat = k.platform.lock().await;
         plat.store.project_generation(&plane.project_id)?
     };
-    let _room = prepare(k, plane, vm.id()).await?;
+    let (vm, _room) = prepare(k, plane, vm).await?;
     let ip = wake_locked(k.planes(), vm, generation)
         .await
         .map_err(|e| anyhow!("the VM didn't start: {e:?}"))?;
@@ -102,8 +102,13 @@ async fn server_answers(platform: &Mutex<PlatformState>, project: &str, ip: &str
 }
 
 /// The VM is down. In this order: on record, the marker, then what the marker is about. Returns the
-/// room for a new disk, to be held until that is there.
-async fn prepare(k: &Keeper, plane: &MailboxPlane, id: &str) -> Result<Option<Reserved>> {
+/// room for a new disk, to be held until that is there. The lock is let go after the last write, also
+/// when nobody waits for this any more.
+async fn prepare(
+    k: &Keeper,
+    plane: &MailboxPlane,
+    vm: VmGuard,
+) -> Result<(VmGuard, Option<Reserved>)> {
     let (store, data_dir) = {
         let plat = k.platform.lock().await;
         (plat.store.clone(), plat.data_dir.clone())
@@ -120,18 +125,29 @@ async fn prepare(k: &Keeper, plane: &MailboxPlane, id: &str) -> Result<Option<Re
             Some(k.room.reserve(&data_dir, &plane.project_id, mib)?)
         }
     };
-    let image = vm_paths::metadata_image(&data_dir, id);
+    let image = vm_paths::metadata_image(&data_dir, vm.id());
     let layers = data_dir.join("baselayers");
-    tokio::task::spawn_blocking(move || layer_plan::write_mail_image(&layers, &facts, &image))
-        .await??;
-    k.platform.lock().await.allocate_vm(id)?;
-    Ok(room)
+    let vm = tokio::task::spawn_blocking(move || {
+        layer_plan::write_mail_image(&layers, &facts, &image).map(|()| vm)
+    })
+    .await??;
+    k.platform.lock().await.allocate_vm(vm.id())?;
+    Ok((vm, room))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mail_vm::forward::tests::holds_the_lock_to_its_end;
     use crate::platform::VmLifecycle;
+
+    /// A deletion that comes meanwhile would find no image yet, and leave one behind.
+    #[test]
+    fn the_image_is_written_under_the_lock_though_nobody_waits() {
+        holds_the_lock_to_its_end(async |r, _, vm| {
+            drop(prepare(&r.keeper, &r.plane(), vm).await);
+        });
+    }
 
     /// Put to sleep by the bandwidth cap, or stopped: five minutes for its server help nobody.
     #[tokio::test]

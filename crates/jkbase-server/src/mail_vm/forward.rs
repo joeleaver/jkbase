@@ -192,7 +192,8 @@ impl Driver<'_> {
         let checked = vm.check(k, &plane, &before).await;
         checked.context("the new version")?;
         vm.reached(Reached::Checked).await;
-        spawn_blocking(move || prove(&kept.proven)).await??;
+        let lock = stop::lock(&k.platform, &project).await?;
+        prove(kept, &self.dir, &plane, lock).await?;
         vm.reached(Reached::Proven).await;
         Ok(self.step(UpgradeMove::Proven { now: unix_now() })?)
     }
@@ -261,12 +262,19 @@ async fn copy(kept: Arc<Kept>, vm: VmGuard) -> Result<(VmGuard, u64)> {
     copied.await?
 }
 
-/// Say of the disk that its version passed its checks, for good.
-fn prove(proven: &Path) -> Result<()> {
-    std::fs::File::create(proven)?.sync_all()?;
-    sync_parent(proven)
+/// Say of the disk of `plane`, whose VM's lock `vm` is, that its version passed its checks, for good.
+async fn prove(kept: Arc<Kept>, dir: &Path, plane: &MailboxPlane, vm: VmGuard) -> Result<()> {
+    let (dir, plane) = (dir.to_path_buf(), plane.clone());
+    spawn_blocking(move || {
+        let _vm = vm;
+        // Or it was deleted before the lock was ours, and this would be left behind.
+        places::check(&dir, &plane)?;
+        std::fs::File::create(&kept.proven)?.sync_all()?;
+        sync_parent(&kept.proven)
+    })
+    .await?
 }
 
 #[cfg(test)]
 #[path = "forward_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -147,14 +147,7 @@ impl World {
         );
         copy(&input("JKB_KERNEL"), data.join("vmlinux"), 0o444);
         copy(&input("JKB_ROOTFS"), data.join("rootfs.ext4"), 0o444);
-        let store = input("JKB_BASELAYERS");
-        let manifest = std::fs::read_to_string(store.join("platform.json")).unwrap();
-        for layer in std::fs::read_dir(&store).unwrap().flatten() {
-            let name = layer.file_name().into_string().unwrap();
-            if name == "platform.json" || manifest.contains(&name) {
-                copy(&layer.path(), data.join("baselayers").join(&name), 0o444);
-            }
-        }
+        world.take_layers(&input("JKB_BASELAYERS"));
 
         run("ip link add jkbr0 type bridge");
         run("ip addr add 172.16.0.1/24 dev jkbr0");
@@ -173,6 +166,25 @@ impl World {
             run(&format!("iptables -w -I {rule}"));
         }
         world
+    }
+
+    /// The layers in `store` are the ones for new VMs from now on. Those of before stay: a VM may
+    /// have them.
+    pub(super) fn take_layers(&self, store: &Path) {
+        let ours = self.data.join("baselayers");
+        std::fs::create_dir_all(&ours).unwrap();
+        let manifest = std::fs::read_to_string(store.join("platform.json")).unwrap();
+        for layer in std::fs::read_dir(store).unwrap().flatten() {
+            let name = layer.file_name().into_string().unwrap();
+            let to = ours.join(&name);
+            if name != "platform.json" && manifest.contains(&name) && !to.exists() {
+                std::fs::copy(layer.path(), &to).unwrap();
+                std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o444)).unwrap();
+            }
+        }
+        let new = ours.join("platform.json.new");
+        std::fs::write(&new, manifest).unwrap();
+        std::fs::rename(new, ours.join("platform.json")).unwrap();
     }
 
     /// Whether a rule of the mail fence names the slot of `ip`.
