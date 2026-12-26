@@ -239,6 +239,7 @@ A planned restart waits for a pause in progress. It doesn't wait for a copy to b
 
 ### Going back to an older server
 
+- **Not to one from before project generations** (7bade8a5). It drops the generation from each project it writes, and the next start mints another: to everything that goes by it, all backups included, that is a new project of the same name, and a disk kept by `restore-disk` is deleted as a former project's.
 - **First of all, take the `offer_disk_backups` line out of the backup config**, if the older server is from before disk backups. It refuses a config with a setting it doesn't know, and doesn't start.
 
 - **From a server that runs:** stop or upgrade it in the usual way. If it logs `a disk copy's devices stay for the next server`, do as after a crash.
