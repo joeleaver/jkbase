@@ -39,7 +39,7 @@ mod writer;
 pub use flock_lease::FlockLease;
 pub use localfs_blob::LocalFsBlobStore;
 pub use localloop_disk::LocalLoop;
-pub use loops::release_image;
+pub use loops::{loops_using, release_image};
 pub use redb_control::RedbControlStore;
 
 // Cluster-grade R4 over any S3-compatible endpoint (optional, no cloud dep by default).
