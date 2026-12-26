@@ -1,10 +1,10 @@
 //! Off-host backups (docs/cold-storage-tier-design.md): managed databases after each local
-//! backup, and the control store at least nightly, sealed and sent to an S3 bucket the host
+//! backup, apps' data disks whose owners turned that on, and the control store at least nightly, sealed and sent to an S3 bucket the host
 //! can write but not delete from.
 //!
 //! The job runs on its own OS thread with its own single-threaded runtime, at the lowest CPU
-//! and I/O priority ([`priority`]), in three lanes side by side ([`lanes`]) that together read this
-//! server's disk no faster than one set rate ([`config`]): it never competes with tenants' requests
+//! and I/O priority ([`priority`]), in lanes side by side ([`lanes`]) that together read this
+//! server's disk no faster than one set rate ([`config`]), a frozen data disk apart: it never competes with tenants' requests
 //! for the server's runtime, and leaves the disk to them. Only what they may wait for, a store's
 //! commit above all, runs at normal priority ([`priority::Normal`]). Database copies reach it through a
 //! [`queue`] with one slot per project, newest wins, so no tenant can crowd out another's copies;
@@ -14,6 +14,11 @@ mod config;
 mod control_copy;
 mod copy_job;
 mod copy_turns;
+pub(crate) mod disk_copy;
+mod disk_read;
+mod disk_round;
+#[cfg(test)]
+mod disk_stand_in;
 mod files_copy;
 pub(crate) mod files_ledger;
 mod files_resolve;
@@ -58,6 +63,8 @@ pub(crate) struct Offsite {
     keys: Arc<BackupKeys>,
     files: FilesSource,
     board: Arc<BackupBoard>,
+    /// `None` unless the config offers disk backups.
+    disks: Option<Arc<disk_round::DiskSource>>,
 }
 
 /// The object-store service whose projects' files the job sends, once boot has built it (it
@@ -80,6 +87,21 @@ impl Offsite {
     /// Where the watch puts how the backups stand, for `AppState.backup_board`.
     pub(crate) fn board(&self) -> &Arc<BackupBoard> {
         &self.board
+    }
+
+    /// Start copying data disks, whose devices are `devices`, if the config offers that: the answer is
+    /// whether it does, and so whether owners may be shown it. To be called once the VMs of the run
+    /// before are adopted. Only the first call counts.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the devices themselves, `disk_copier`, come next")
+    )]
+    pub(crate) fn serve_disks(&self, devices: Arc<dyn disk_copy::Devices>) -> bool {
+        let Some(disks) = &self.disks else {
+            return false;
+        };
+        disks.set(devices);
+        true
     }
 
     /// Start sending `svc`'s projects' local files from the next round on. Only the first
@@ -116,6 +138,8 @@ fn assemble(mut setup: config::Setup, store: &Store) -> (worker::Worker, watch::
     let board = Arc::new(BackupBoard::new(reports.watch_token_sha256));
     let worker = worker::Worker::new(setup, store.clone(), files.clone());
     let queue = worker.queue().clone();
+    let offered = worker.setup.offer_disk_backups;
+    let disks = offered.then(|| worker.disk_source.clone());
     (
         worker,
         watch::Watch::new(reports, store.clone(), files.clone(), board.clone()),
@@ -124,6 +148,7 @@ fn assemble(mut setup: config::Setup, store: &Store) -> (worker::Worker, watch::
             keys,
             files,
             board,
+            disks,
         },
     )
 }
@@ -135,7 +160,7 @@ fn run(worker: worker::Worker) {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         // Each lane may hold one a while, waiting for the read limit, and two to seal a stream.
-        .max_blocking_threads(8)
+        .max_blocking_threads(10)
         .build()
     {
         Ok(rt) => rt,

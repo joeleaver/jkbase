@@ -1,0 +1,294 @@
+//! Whose turn it is, how long a failure waits, and the lane from boot to a copy.
+
+use super::*;
+use crate::offsite::disk_copy::NotFrozen;
+use crate::offsite::disk_stand_in::{Rig, limits, rig};
+use anyhow::anyhow;
+use jkbase_control::store::{CopyFile, SentObject};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const DAY: u64 = 24 * 60 * 60;
+
+fn state() -> DiskState {
+    DiskState {
+        limits: limits(),
+        ..DiskState::default()
+    }
+}
+
+async fn round(r: &Rig, state: &mut DiskState) -> DiskReport {
+    let report = r.worker.disks_round(&r.devices(), state).await.unwrap();
+    r.assert_nothing_left();
+    report
+}
+
+/// The projects `report` copied, in order.
+fn copied(report: &DiskReport) -> Vec<&str> {
+    let done = report.done.iter();
+    done.filter(|(_, o)| *o == Outcome::Copied)
+        .map(|(pid, _)| pid.as_str())
+        .collect()
+}
+
+/// A copy of `p`'s disk taken `age` seconds ago.
+fn copied_before(r: &Rig, p: &Project, age: u64) -> SentObject {
+    let generation = p.generation.as_deref().unwrap();
+    let item = r.store.disk_backup_item(&p.id, generation).unwrap();
+    let sent = SentObject {
+        name: format!("r/{age}"),
+        version_id: "1".into(),
+    };
+    let main = CopyFile {
+        file_id: "00".repeat(16),
+        version_id: "1".into(),
+        sealed_size: 1,
+        sealed_sha256: "00".repeat(32),
+        inner_size: 1,
+        encoding: "zstd".into(),
+        data_size: 512,
+        data_sha256: "00".repeat(32),
+    };
+    let taken = now_unix() - age;
+    r.store
+        .record_disk_copy(&item.unwrap(), sent.clone(), taken, main, 512)
+        .unwrap();
+    sent
+}
+
+/// Let what waits be tried now.
+fn waited(state: &mut DiskState) {
+    for w in state.waits.values_mut() {
+        w.until = Instant::now();
+    }
+}
+
+/// One owner's many disks cost another a turn each, not a turn a disk.
+#[tokio::test]
+async fn owners_take_turns_a_disk_at_a_time() {
+    let r = rig().await;
+    for id in ["a1", "a2", "a3", "a4"] {
+        r.project(id, "a");
+    }
+    r.project("b1", "b");
+    r.project("c1", "c");
+    let mut state = state();
+    let report = round(&r, &mut state).await;
+    assert_eq!(copied(&report), ["a1", "b1", "c1", "a2", "a3", "a4"]);
+    // None is due any more, and the control store that lists them is.
+    assert!(round(&r, &mut state).await.done.is_empty());
+    assert!(r.worker.dirty.get());
+}
+
+/// A disk that becomes due during a round is next after the turn under way, not after the round.
+#[tokio::test]
+async fn a_disk_turned_on_meanwhile_need_not_wait_for_the_round() {
+    let r = rig().await;
+    for id in ["a1", "a2", "a3"] {
+        r.project(id, "a");
+    }
+    let (b, _) = r.project("b1", "b");
+    Rig::turn_off(&r.store, &b);
+    let (store, generation) = (r.store.clone(), b.generation.unwrap());
+    let hook = move |_: &str| {
+        let price = jkbase_common::disk_backup::PRICING.micro_usd_per_gb_month;
+        (store.set_disk_backup("b1", &generation, Some(price))).unwrap();
+    };
+    *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(hook));
+    let report = round(&r, &mut state()).await;
+    assert_eq!(copied(&report), ["a1", "b1", "a2", "a3"]);
+}
+
+/// A disk that always fails is tried once and then waits: it takes neither its owner's turns nor
+/// anybody else's.
+#[tokio::test]
+async fn one_hostile_disk_delays_nobody() {
+    let r = rig().await;
+    r.project("a1", "a");
+    r.project("a2", "a");
+    r.project("b1", "b");
+    r.devices.said().broken.insert("a1".into());
+    let mut state = state();
+    let report = round(&r, &mut state).await;
+    assert_eq!(report.failed, [("a1".to_string(), 1)]);
+    assert_eq!(copied(&report), ["b1", "a2"]);
+    assert!(round(&r, &mut state).await.failed.is_empty(), "too soon");
+    waited(&mut state);
+    let report = round(&r, &mut state).await;
+    assert_eq!(report.failed, [("a1".to_string(), 2)]);
+}
+
+/// A turn that ran over is paid for in turns the others get, also while its disk waits to be tried
+/// again; nobody else waiting, it is forgiven.
+#[tokio::test]
+async fn a_turn_that_ran_over_is_paid_for() {
+    let r = rig().await;
+    for (id, tenant) in [("a1", "a"), ("b1", "b"), ("b2", "b"), ("b3", "b")] {
+        r.project(id, tenant);
+    }
+    r.devices.said().broken.insert("a1".into());
+    let mut state = state();
+    state
+        .turns
+        .charge(&Owner::Tenant("a".into()), TURN * 3, TURN);
+    let report = round(&r, &mut state).await;
+    // Two turns sat out.
+    assert_eq!(copied(&report), ["b1", "b2", "b3"]);
+    let log = r.log();
+    let frozen: Vec<&String> = log.iter().filter(|l| l.starts_with("freeze")).collect();
+    assert_eq!(
+        frozen,
+        ["freeze b1 0", "freeze b2 1", "freeze a1 2", "freeze b3 2"]
+    );
+
+    // Its failed disk waits, and so does the debt: `c` goes first, twice.
+    let a = Owner::Tenant("a".into());
+    state.turns.charge(&a, TURN * 3, TURN);
+    assert!(round(&r, &mut state).await.done.is_empty());
+    r.project("c1", "c");
+    r.project("c2", "c");
+    r.devices.said().broken.clear();
+    waited(&mut state);
+    assert_eq!(copied(&round(&r, &mut state).await), ["c1", "c2", "a1"]);
+
+    // Nothing left to try: forgiven.
+    state.turns.charge(&a, TURN * 3, TURN);
+    assert!(round(&r, &mut state).await.done.is_empty());
+    for (id, tenant) in [("a2", "a"), ("c3", "c"), ("c4", "c")] {
+        r.project(id, tenant);
+    }
+    assert_eq!(copied(&round(&r, &mut state).await), ["c3", "a2", "c4"]);
+}
+
+#[test]
+fn a_failure_waits_twice_as_long_each_time() {
+    let minutes: Vec<u64> = (1..=9).map(|n| retry_after(n).as_secs() / 60).collect();
+    assert_eq!(minutes, [5, 10, 20, 40, 80, 160, 320, 640, 720]);
+    assert_eq!(retry_after(u32::MAX), LAST_RETRY);
+}
+
+/// The wait follows the failures in a row; a success ends the row, a skip doesn't, and backups
+/// turned on again start anew.
+#[tokio::test]
+async fn retries_are_timed_by_failures_in_a_row() {
+    let r = rig().await;
+    let (p, item) = r.project("p", "t");
+    let mut state = state();
+    let left = |s: &DiskState| s.waits[&item].until - Instant::now();
+    for nth in 1..=3 {
+        let why = NotFrozen::Failed(anyhow!("no"));
+        r.devices.said().refuse.push_back(why);
+        waited(&mut state);
+        let report = round(&r, &mut state).await;
+        assert_eq!(report.failed, [("p".to_string(), nth)]);
+        let (left, all) = (left(&state), retry_after(nth));
+        assert!(left <= all && left > all - Duration::from_secs(60), "{nth}");
+        assert!(state.next_retry() <= all);
+    }
+    r.devices.said().refuse.push_back(NotFrozen::NoDisk);
+    waited(&mut state);
+    let report = round(&r, &mut state).await;
+    assert_eq!(
+        report.done,
+        [("p".to_string(), Outcome::Skipped(Skip::NoDisk))]
+    );
+    assert_eq!(state.waits[&item].failures, 3);
+    assert!(left(&state) <= r.worker.tick);
+    waited(&mut state);
+    assert_eq!(copied(&round(&r, &mut state).await), ["p"]);
+    assert!(state.waits.is_empty());
+
+    state.failed(item);
+    Rig::turn_off(&r.store, &p);
+    r.turn_on(&p);
+    assert_eq!(copied(&round(&r, &mut state).await), ["p"]);
+    assert!(state.waits.is_empty() && state.stamps.is_empty());
+}
+
+/// What waits and may be tried by now, but isn't due, is nothing to wake up for.
+#[tokio::test]
+async fn a_wait_that_is_over_does_not_wake_the_lane() {
+    let r = rig().await;
+    let (_, item) = r.project("p", "t");
+    let mut state = state();
+    state.put_off(item, Duration::ZERO);
+    assert_eq!(state.next_retry(), Duration::MAX);
+}
+
+/// Due a day after the last copy, or at once after one found bad.
+#[tokio::test]
+async fn a_disk_is_due_daily_or_after_a_bad_copy() {
+    let r = rig().await;
+    let (fresh, _) = r.project("fresh", "t");
+    let (old, _) = r.project("old", "t");
+    let (bad, _) = r.project("bad", "t");
+    copied_before(&r, &fresh, DAY - 3600);
+    copied_before(&r, &old, DAY);
+    let sent = copied_before(&r, &bad, 60);
+    r.store
+        .record_copy_verdict(&sent.name, &sent.version_id, false, now_unix())
+        .unwrap();
+    let report = round(&r, &mut state()).await;
+    assert_eq!(copied(&report), ["bad", "old"]);
+}
+
+/// A snapshot in the way: nobody's turn is used, and nothing counts as failed.
+#[tokio::test]
+async fn another_snapshot_makes_everybody_wait() {
+    let r = rig().await;
+    r.project("a1", "a");
+    r.project("b1", "b");
+    r.devices.said().occupied = true;
+    let mut state = state();
+    let report = round(&r, &mut state).await;
+    assert!(report.occupied && report.done.is_empty() && report.failed.is_empty());
+    assert!(state.waits.is_empty() && r.log().is_empty());
+    r.devices.said().occupied = false;
+    assert_eq!(copied(&round(&r, &mut state).await), ["a1", "b1"]);
+}
+
+/// The server going down ends the round, not only the copy.
+#[tokio::test]
+async fn a_server_going_down_begins_no_other_copy() {
+    let r = rig().await;
+    r.project("a1", "a");
+    r.project("b1", "b");
+    r.devices.said().refuse.push_back(NotFrozen::Stopping);
+    let report = round(&r, &mut state()).await;
+    assert_eq!(report.done.len(), 1);
+    assert_eq!(r.log(), ["freeze a1 0"]);
+}
+
+/// The lane waits for the devices, however late they come, and copies what is due then. Not
+/// offered, it never begins, and says so to who hands them over.
+#[tokio::test]
+async fn the_lane_begins_with_the_devices_and_only_if_offered() {
+    for offered in [true, false] {
+        let mut r = rig().await;
+        let (_, item) = r.project("p", "t");
+        r.worker.setup.offer_disk_backups = offered;
+        r.worker.tick = Duration::from_millis(50);
+        let (devices, source) = (r.devices(), r.worker.disk_source.clone());
+        let looked = Arc::new(AtomicUsize::new(0));
+        let counted = looked.clone();
+        let hook = move |_: &str| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        };
+        *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(hook));
+        let test = async {
+            sleep(Duration::from_millis(200)).await;
+            assert_eq!(looked.load(Ordering::SeqCst), 0, "copied without devices");
+            source.set(devices);
+            let end = Instant::now() + Duration::from_secs(if offered { 20 } else { 1 });
+            // Its control store goes by the copies lane, which it wakes.
+            while Instant::now() < end && (r.copies(&item).is_empty() || r.worker.dirty.get()) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            () = r.worker.run() => unreachable!(),
+            () = test => {}
+        }
+        assert_eq!(r.copies(&item).len(), usize::from(offered));
+        assert_eq!(looked.load(Ordering::SeqCst), usize::from(offered));
+    }
+}

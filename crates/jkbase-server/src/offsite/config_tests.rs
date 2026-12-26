@@ -179,6 +179,27 @@ fn the_file_charge_is_within_bounds() {
     }
 }
 
+/// Data disks are left alone unless the config offers their backups, and whoever hands over their
+/// devices is told which.
+#[test]
+fn disk_backups_are_offered_only_if_the_config_says_so() {
+    let f = fixture();
+    let store = jkbase_control::store::Store::open(&f.dir.path().join("ctl.redb")).unwrap();
+    for (line, offered) in [
+        ("", false),
+        ("offer_disk_backups = false", false),
+        ("offer_disk_backups = true", true),
+    ] {
+        let setup = f.load(&f.toml("https://s3.example.com", line)).unwrap();
+        assert_eq!(setup.offer_disk_backups, offered);
+        let (_, _, handle) = crate::offsite::assemble(setup, &store);
+        let devices = Arc::new(crate::offsite::disk_stand_in::NoDevices);
+        assert_eq!(handle.serve_disks(devices), offered);
+    }
+    let bad = f.load(&f.toml("https://s3.example.com", "offer_disk_backups = 1"));
+    assert!(bad.is_err());
+}
+
 #[test]
 fn a_config_or_secret_others_could_touch_is_refused() {
     let f = fixture();

@@ -164,6 +164,7 @@ async fn a_wrong_hourly_lock_stops_only_hourly_copies() {
     let setup = Setup {
         sender: r.sender,
         file_charge: 0,
+        offer_disk_backups: false,
         hourly,
         keys: r.keys.clone(),
         work_dir: work,

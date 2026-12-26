@@ -84,6 +84,7 @@ async fn the_backup_jobs_own_copies_restore() {
     let setup = Setup {
         sender: sender(&u.r.s3),
         file_charge: 0,
+        offer_disk_backups: false,
         hourly: Some(sender(&u.hourly_s3)),
         keys: u.r.keys.clone(),
         work_dir: u.work(),
