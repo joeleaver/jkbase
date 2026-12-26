@@ -227,17 +227,18 @@ impl Run<'_> {
         let status = resp.status();
         let body: Option<Value> = resp.json().await.ok();
         let error = body.as_ref().and_then(|b| b["error"].as_str());
+        let error = error.map(printable);
         match (status, body.as_ref(), error) {
             (s, Some(v), _) if s.is_success() => Answer::Is(s, v.clone()),
             (s, None, _) if s.is_success() => Answer::Lost(anyhow::anyhow!("an answer cut short")),
-            (StatusCode::SERVICE_UNAVAILABLE, _, Some(e)) => Answer::No(status, printable(e)),
+            (StatusCode::SERVICE_UNAVAILABLE, _, Some(e)) => Answer::No(status, e),
             (StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT, ..) => {
                 Answer::Lost(anyhow::anyhow!("the server answered {status}"))
             }
             (s, ..) if s.is_server_error() => {
                 Answer::Lost(anyhow::anyhow!("the server answered {status}"))
             }
-            (_, _, Some(e)) => Answer::No(status, printable(e)),
+            (_, _, Some(e)) => Answer::No(status, e),
             // What the operator's part of the API says to everybody else.
             (StatusCode::NOT_FOUND, _, None) => Answer::No(
                 status,
