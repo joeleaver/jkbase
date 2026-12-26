@@ -16,6 +16,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
+/// Its name, in the project's directory.
+pub(super) const MARK: &str = "restored.json";
+
 /// Which file it is, for as long as it exists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct FileIs {

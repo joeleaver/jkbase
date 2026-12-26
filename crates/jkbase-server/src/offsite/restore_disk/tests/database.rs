@@ -100,6 +100,7 @@ async fn it_is_passed_over_but_to_be_had() {
     let out = l.db(&["--all"]).await;
     assert!(out.contains(PASSED), "{out}");
     assert!(out.contains(&disk) && out.contains(&own), "{out}");
+    assert!(!out.contains("NEWER"), "{out}");
     assert_eq!((l.backups(P), l.backups(OTHER)), (0, 1));
 
     // What it says to run, but for what `command` adds itself.
@@ -208,6 +209,22 @@ async fn a_database_newer_than_the_disk_copy() {
     l.done(&NEWEST).await;
     let out = l.db(&["--all"]).await;
     assert!(out.contains(PLACED) && !out.contains(PASSED), "{out}");
+}
+
+/// It was copied again after the disk was: still passed over, but that is said.
+#[tokio::test]
+async fn a_database_copy_newer_than_the_disk_copy() {
+    let o = old().await;
+    copy_database(&o, P).await;
+    o.copy(P, 1).await;
+    next_second();
+    copy_database(&o, P).await;
+    let l = lose(o);
+    l.done(&NEWEST).await;
+    let out = l.db(&["--all"]).await;
+    assert!(out.contains(PASSED), "{out}");
+    let newer = "That copy is NEWER than the disk's, by 0 min: what the app wrote to its database";
+    assert!(out.contains(newer), "{out}");
 }
 
 /// The disk has the later of the two; which is wanted, only the operator knows.

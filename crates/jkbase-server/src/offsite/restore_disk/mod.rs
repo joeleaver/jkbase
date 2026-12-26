@@ -5,6 +5,7 @@
 //! 2. **Fetch** it into staging, checked against hashes that lead back to the catalogue
 //!    ([`super::restore::fetch`]), and only if there is room for the whole disk.
 //! 3. **Place** ([`place`]) it under the disk's name, with a mark beside it that says so ([`mark`]).
+//!    What is kept there of a disk it replaces is of one generation of the project ([`owner`]).
 //!
 //! A tenant's guest made every byte of it: the host never mounts it nor looks into it. What a freeze
 //! in the middle of its work left undone, the guest's own journal puts right at the first boot.
@@ -15,6 +16,7 @@
 pub(super) mod choose;
 pub(crate) mod cli;
 pub(crate) mod mark;
+pub(crate) mod owner;
 mod place;
 #[cfg(test)]
 mod tests;

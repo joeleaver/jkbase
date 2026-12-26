@@ -4,7 +4,7 @@
 //! **A former generation's copy goes nowhere, whoever owned it** (P0-RST-1, stricter than for a
 //! database): a disk isn't imported by the new project's app but becomes it, secrets and all.
 
-use super::super::restore::pick::{Picked, absent, owned, registered};
+use super::super::restore::pick::{Picked, absent, checked, owned, registered};
 use super::mark::{self, Mark};
 use super::place::{Here, Places};
 use anyhow::{Context, Result, bail, ensure};
@@ -49,6 +49,14 @@ impl Found {
     fn possible(&self) -> bool {
         let size = self.copy.main.as_ref().map_or(0, |m| m.data_size);
         size > 0 && size.is_multiple_of(SECTOR)
+    }
+
+    /// What is known of it, for one that is taken: [`checked`], or what is known of its file.
+    fn said(&self) -> &'static str {
+        match self.file {
+            Some(why) if !self.bad() && absent(&self.copy).is_none() => why,
+            _ => checked(&self.copy),
+        }
     }
 
     /// Why it isn't taken unasked, if it isn't.
@@ -160,7 +168,7 @@ pub(super) fn by_record(
     project: &str,
     record: &str,
     accept_bad: bool,
-) -> Result<Picked> {
+) -> Result<Newest> {
     let to = registered(control, project)?;
     let found = copies(control, project)?
         .into_iter()
@@ -184,12 +192,18 @@ pub(super) fn by_record(
         "that copy, or another of the same file, was checked and found BAD: choose another, or add \
          --accept-bad to try it anyway"
     );
-    owned(to, (found.id, found.item, found.copy))
+    Ok(Newest {
+        known: found.said(),
+        picked: owned(to, (found.id, found.item, found.copy))?,
+        passed_over: Vec::new(),
+    })
 }
 
-/// The newest copy to be had without a choice.
+/// The copy to put back: the newest to be had without a choice, or the one that was named.
 pub(super) struct Newest {
     pub(super) picked: Picked,
+    /// What is known of it.
+    pub(super) known: &'static str,
     /// The newer ones passed over, newest first: the record's name, and why.
     pub(super) passed_over: Vec<(String, &'static str)>,
 }
@@ -211,6 +225,7 @@ pub(super) fn newest(control: &Store, project: &str, now: u64) -> Result<Newest>
             Some(why) => passed_over.push((f.copy.record.name, why)),
             None => {
                 return Ok(Newest {
+                    known: f.said(),
                     picked: owned(to, (f.id, f.item, f.copy))?,
                     passed_over,
                 });

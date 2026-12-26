@@ -9,8 +9,9 @@ use super::super::restore::cli::{
 use super::super::restore::install::check_owner;
 use super::super::restore::interrupt::{self, Interrupt};
 use super::super::restore::pick::{Picked, checked, registered};
-use super::choose::{self, Newest, Stands, Whose};
+use super::choose::{self, Newest, Stands};
 use super::mark;
+use super::owner::{self, Whose};
 use super::place::{Here, Placed, Placer, Places, clear, not_placed};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
@@ -137,10 +138,7 @@ fn ready(
     c: &mut Console<'_>,
 ) -> Result<(Newest, Opened)> {
     let newest = match &args.record {
-        Some(record) => Newest {
-            picked: choose::by_record(control, project, record, args.accept_bad)?,
-            passed_over: Vec::new(),
-        },
+        Some(record) => choose::by_record(control, project, record, args.accept_bad)?,
         None => choose::newest(control, project, now)?,
     };
     // Before the question: the recovery key may come from where the answer does.
@@ -316,6 +314,7 @@ fn report(
     placer: &Placer<'_>,
     Newest {
         picked,
+        known,
         passed_over,
     }: &Newest,
     placed: &Placed,
@@ -336,16 +335,36 @@ fn report(
     }
     writeln!(
         out,
-        "  The copy was taken {}, {} ago ({}).",
+        "  The copy was taken {}, {} ago ({known}).",
         utc(copy.taken_unix),
         age(placer.now.saturating_sub(copy.taken_unix)),
-        checked(copy)
     )?;
     say_passed_over(out, project, passed_over)?;
-    say_kept(out, &Places::of(placer.data, project)?)
+    say_kept(out, placer.control, placer.data, project)
 }
 
-fn say_kept(out: &mut dyn Write, p: &Places) -> Result<()> {
+/// Name the disks that were replaced: only those of the project there is now.
+fn say_kept(out: &mut dyn Write, control: &Store, data: &Path, project: &str) -> Result<()> {
+    let p = Places::of(data, project)?;
+    let Some(generation) = control.project_generation(project)? else {
+        return Ok(());
+    };
+    match owner::whose(&p.own, project, &generation)? {
+        Whose::Nobodys => return Ok(()),
+        Whose::Theirs => {}
+        Whose::Formers => {
+            writeln!(
+                out,
+                "  What a deleted project of this name left is still here, and isn't this one's: the \
+                 server deletes it at its next start."
+            )?;
+            return Ok(());
+        }
+        Whose::Unknown => {
+            writeln!(out, "  {}.", owner::unknown(&p.own))?;
+            return Ok(());
+        }
+    }
     for k in p.kept()? {
         writeln!(
             out,
@@ -444,9 +463,9 @@ fn list(out: &mut dyn Write, control: &Store, data: &Path, project: &str, now: u
     for f in &found {
         let c = &f.copy;
         let whose = match f.whose {
-            Whose::Current => "of its disk",
-            Whose::Off => "of its disk, from before its backups were turned off",
-            Whose::Former => "of a deleted project of this name: always refused",
+            choose::Whose::Current => "of its disk",
+            choose::Whose::Off => "of its disk, from before its backups were turned off",
+            choose::Whose::Former => "of a deleted project of this name: always refused",
         };
         writeln!(
             out,
@@ -472,5 +491,5 @@ fn list(out: &mut dyn Write, control: &Store, data: &Path, project: &str, now: u
             "It has a disk here: --replace puts a copy in its place."
         )?,
     }
-    say_kept(out, &p)
+    say_kept(out, control, data, project)
 }

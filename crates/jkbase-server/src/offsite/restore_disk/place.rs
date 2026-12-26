@@ -1,12 +1,13 @@
 //! Fetching a copy and giving it the disk's name, whole or not at all.
 //!
 //! **Order.** The app's memory snapshot goes first: resumed on another disk, the guest would write
-//! what it remembers of the old one over it. Then a disk that is replaced gets a second name, in the
-//! project's own directory; then the mark is written, for the very file in staging; then that file
-//! gets the disk's name, in one step. So the name always leads to a whole disk, the old or the new,
-//! and the old one never loses its last name. Nothing has to be remembered for a rerun: what a run
-//! that was cut off left is a mark that doesn't hold ([`super::mark`]) or a second name of the disk
-//! still in use, and [`Places::tidy`] takes both away.
+//! what it remembers of the old one over it. Then the project's own directory says whose it is
+//! ([`super::owner`]); then a disk that is replaced gets a second name in it; then the mark is
+//! written, for the very file in staging; then that file gets the disk's name, in one step. So the
+//! name always leads to a whole disk, the old or the new, and the old one never loses its last name.
+//! Nothing has to be remembered for a rerun: what a run that was cut off left is a mark that doesn't
+//! hold ([`super::mark`]) or a second name of the disk still in use, and [`Places::tidy`] takes both
+//! away.
 //!
 //! **A replaced disk is kept, and nobody deletes it** but with its project: for a while it may be the
 //! only place that has what was written since the copy.
@@ -21,7 +22,8 @@ use super::super::restore::interrupt::Interrupt;
 use super::super::restore::pick::Picked;
 use super::super::restore::room::{Estimate, Free, Room};
 use super::super::restore_control::one_filesystem;
-use super::mark::{self, Mark};
+use super::mark::{self, MARK, Mark};
+use super::owner::{self, Whose};
 use crate::db_backup_store::private_dir;
 use crate::objectstore_service::is_valid_project_id;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -34,7 +36,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Of the data dir: a directory for each project, and staging.
-const ROOT: &str = "disk-restore";
+pub(super) const ROOT: &str = "disk-restore";
 /// No project id begins with a dot.
 const STAGING: &str = ".restore";
 const KEPT: &str = "replaced-";
@@ -52,6 +54,8 @@ pub(crate) enum Step {
     Fetched,
     /// The app's memory snapshot is gone.
     Forgot,
+    /// The project's directory says whose it is.
+    Owned,
     /// The disk to be replaced has a second name.
     Kept,
     /// The mark is there.
@@ -77,7 +81,7 @@ pub(super) struct Places {
     pub(super) live: PathBuf,
     legacy: PathBuf,
     /// The project's directory: it goes with the project.
-    own: PathBuf,
+    pub(super) own: PathBuf,
     pub(super) mark: PathBuf,
 }
 
@@ -89,7 +93,7 @@ impl Places {
         Ok(Self {
             live: disks.join(format!("{project}.img")),
             legacy: disks.join(format!("{project}.ext4")),
-            mark: own.join("restored.json"),
+            mark: own.join(MARK),
             own,
         })
     }
@@ -108,8 +112,25 @@ impl Places {
         })
     }
 
-    /// The disks replaced so far that are still there, oldest first.
+    /// The disks replaced so far that are still there, oldest first. Whose they are, only
+    /// [`super::owner`] says.
     pub(super) fn kept(&self) -> Result<Vec<PathBuf>> {
+        Ok(self
+            .names()?
+            .into_iter()
+            .filter(|(_, l)| !l)
+            .map(|(k, _)| k)
+            .collect())
+    }
+
+    /// All that was given a name to be kept, and whether it is the disk in use: a run that was cut
+    /// off leaves that.
+    fn names(&self) -> Result<Vec<(PathBuf, bool)>> {
+        let live = match self.live.symlink_metadata() {
+            Ok(md) => Some((md.dev(), md.ino())),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| self.live.display().to_string()),
+        };
         let entries = match std::fs::read_dir(&self.own) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             d => d.with_context(|| self.own.display().to_string())?,
@@ -118,7 +139,8 @@ impl Places {
         for e in entries {
             let e = e?;
             if e.file_name().to_string_lossy().starts_with(KEPT) {
-                out.push(e.path());
+                let md = e.path().symlink_metadata()?;
+                out.push((e.path(), live == Some((md.dev(), md.ino()))));
             }
         }
         out.sort();
@@ -142,24 +164,24 @@ impl Places {
     }
 
     /// Take away what a run that didn't finish left: second names of the disk in use, and a mark
-    /// that doesn't hold.
+    /// that doesn't hold. Nothing in a directory that isn't the project's.
     fn tidy(&self, data: &Path, control: &Store, project: &str) -> Result<()> {
-        if let Ok(live) = self.live.symlink_metadata() {
-            for k in self.kept()? {
-                let md = k.symlink_metadata()?;
-                if (md.dev(), md.ino()) == (live.dev(), live.ino()) {
-                    remove_file(&k)?;
-                }
-            }
+        let Some(generation) = control.project_generation(project)? else {
+            return Ok(());
+        };
+        match owner::whose(&self.own, project, &generation)? {
+            Whose::Nobodys | Whose::Theirs => {}
+            Whose::Formers | Whose::Unknown => return Ok(()),
+        }
+        for (name, _) in self.names()?.iter().filter(|(_, live)| *live) {
+            remove_file(name)?;
         }
         if mark::restored(data, control, project)?.is_none() {
             remove_file(&self.mark)?;
         }
         // A mark that was being written.
         remove_file(&self.mark.with_extension("tmp"))?;
-        // Unless there is something in it.
-        let _ = std::fs::remove_dir(&self.own);
-        Ok(())
+        owner::drop_if_bare(&self.own)
     }
 }
 
@@ -336,6 +358,8 @@ impl Placer<'_> {
             },
         }
         self.ensure_unused(&p.live)?;
+        let generation = &picked.project.generation;
+        owner::claim(&p.own, pid, generation)?;
         p.tidy(self.data, self.control, pid)?;
         let root = self.directories()?;
         let staging = staging(self.data);
@@ -353,6 +377,9 @@ impl Placer<'_> {
         done.forgot = self.forget_memory(pid)?;
         self.done(Step::Forgot)?;
         private_dir(&p.own)?;
+        owner::record(&p.own, pid, generation)?;
+        sync_dir(&root)?;
+        self.done(Step::Owned)?;
         if here == Here::Disk {
             p.keep(self.now)?;
             sync_dir(&p.own)?;
@@ -360,7 +387,7 @@ impl Placer<'_> {
         }
         let image = staged.metadata()?;
         let of = mark::Of {
-            generation: &picked.project.generation,
+            generation,
             item: picked.item.to_string(),
             record,
             taken_unix: picked.copy.taken_unix,

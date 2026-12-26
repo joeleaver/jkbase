@@ -31,7 +31,9 @@ async fn a_file_known_bad_by_another_copy() {
     let named = ["--project", P, "--record", "later", "--replace", "--yes"];
     let e = l.refused(&named).await;
     assert!(e.contains("found BAD") && e.contains("--accept-bad"), "{e}");
-    l.done(&[&named[..], &["--accept-bad"]].concat()).await;
+    let said = l.done(&[&named[..], &["--accept-bad"]].concat()).await;
+    let known = "ago (found BAD, as another copy of the same file).";
+    assert!(said.contains(known), "{said}");
     l.assert_placed(P, &b, &later);
 }
 

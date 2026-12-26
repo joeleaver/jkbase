@@ -6,9 +6,10 @@ use super::*;
 use anyhow::bail;
 use std::rc::Rc;
 
-const STEPS: [Step; 5] = [
+const STEPS: [Step; 6] = [
     Step::Fetched,
     Step::Forgot,
+    Step::Owned,
     Step::Kept,
     Step::Noted,
     Step::Placed,
@@ -80,25 +81,53 @@ async fn after_an_error() {
     }
 }
 
+/// Run it and crash at `at`. An error cleans up, so the disk is put back as it was at the step: by
+/// renames, which keep the files what they are.
+async fn crash(l: &New, args: &[&str], at: Step) {
+    let (data, left) = (l.data(), l.at("left"));
+    let to = left.clone();
+    let crash = Box::new(move |s| {
+        if s == at {
+            std::fs::rename(&data, &to)?;
+            std::fs::create_dir(&data)?;
+            bail!("crashed");
+        }
+        Ok(())
+    });
+    l.run_after(args, &Interrupt::default(), crash).await;
+    std::fs::remove_dir_all(l.data()).unwrap();
+    std::fs::rename(&left, l.data()).unwrap();
+}
+
+/// Whatever a crash left is known to be of the project it was, once somebody else has the id.
+#[tokio::test]
+async fn after_a_crash_somebody_else_takes_the_id() {
+    for (replace, at) in cases() {
+        let (l, _, args) = machine(replace).await;
+        crash(&l, args, at).await;
+        let what = format!("{replace} {at:?}");
+        l.start();
+        let kept = replace && matches!(at, Step::Kept | Step::Noted | Step::Placed);
+        assert_eq!(
+            l.places(P).own.join("owner.json").exists(),
+            !matches!(at, Step::Fetched | Step::Forgot),
+            "{what}"
+        );
+        l.register_again();
+        l.make_disk(P, b"the new project's");
+        assert_eq!(l.kept(P).len(), usize::from(kept), "{what}");
+        assert!(!l.names_kept().await, "{what}");
+        l.start();
+        assert!(!l.places(P).own.exists(), "{what}");
+        assert_eq!(std::fs::read(l.disk(P)).unwrap(), b"the new project's");
+    }
+}
+
 #[tokio::test]
 async fn after_a_crash_a_rerun_finishes() {
     for (replace, at) in cases() {
         let (l, p, args) = machine(replace).await;
-        // An error cleans up, so the disk is put back as it was at the step: by renames, which keep
-        // the files what they are.
-        let (data, left) = (l.data(), l.at("left"));
-        let to = left.clone();
-        let crash = Box::new(move |s| {
-            if s == at {
-                std::fs::rename(&data, &to)?;
-                std::fs::create_dir(&data)?;
-                bail!("crashed");
-            }
-            Ok(())
-        });
-        l.run_after(args, &Interrupt::default(), crash).await;
-        std::fs::remove_dir_all(l.data()).unwrap();
-        std::fs::rename(&left, l.data()).unwrap();
+        crash(&l, args, at).await;
         let what = format!("{replace} {at:?}");
         // The old or the new, whole, and never a new one with an app that remembers the old.
         let placed = at == Step::Placed;
@@ -110,8 +139,10 @@ async fn after_a_crash_a_rerun_finishes() {
         }
         assert_eq!(l.mark(P).is_some(), placed, "{what}");
         assert!(!placed || !l.remembers(P), "{what}");
-        // Whatever is run next, if only to look, the opened copy goes.
-        l.done(&["--project", P]).await;
+        // Whatever is run next, if only to look, the opened copy goes. A second name of the disk in
+        // use is no disk of before.
+        assert_eq!(l.names_kept().await, replace && placed, "{what}");
+        assert!(!l.staging().exists(), "{what}");
         // As a second signal says: without --replace first.
         let r = l.run(&NEWEST).await;
         if replace && !placed {

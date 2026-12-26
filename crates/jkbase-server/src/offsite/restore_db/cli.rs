@@ -252,6 +252,15 @@ fn say_back(
         checked(copy),
         command_for(copy, project, typed)
     )?;
+    if copy.taken_unix > disk.taken_unix {
+        writeln!(
+            out,
+            "  That copy is NEWER than the disk's, by {}: what the app wrote to its database in that \
+             time is only in it. If that matters more than having files and database of one moment, \
+             bring it back.",
+            age(copy.taken_unix - disk.taken_unix)
+        )?;
+    }
     Ok(())
 }
 
