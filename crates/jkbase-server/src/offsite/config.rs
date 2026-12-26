@@ -60,7 +60,9 @@
 //!   and the watch calls none of them late. A frozen
 //!   disk is read at 30 MB/s, outside `read_limit_mb_per_s`: its snapshot costs the app more than that
 //!   the longer it lives. A server from before this setting refuses a config that has it: take it out
-//!   before going back to one.
+//!   before going back to one. Before it is turned on the bucket must have its rule for unfinished
+//!   uploads, which the server can't check (docs/cold-storage-tier-design.md, "Setting up a backup
+//!   bucket").
 //! - **Never our own object store**: the endpoint may not be `storage.<domain>` (backing the
 //!   store up into itself is circular).
 //! - **The hourly bucket is another bucket with another key** (design, "The life of a
