@@ -184,7 +184,9 @@ async fn turned_off_meanwhile_it_ends_without_a_copy() {
         }
         r.worker.send_retire_notes().await.unwrap()
     });
-    let (copied, notes) = tokio::join!(copy(&r, &p, &limits), both);
+    let ended = async { tokio::join!(copy(&r, &p, &limits), both) };
+    let ended = tokio::time::timeout(Duration::from_secs(20), ended).await;
+    let (copied, notes) = ended.expect("nobody told the reading to stop");
     assert_eq!(copied.unwrap(), Outcome::Skipped(Skip::Off));
     assert_eq!(notes, 0, "a note went before the copy it is for had ended");
     assert_eq!(r.log(), ["freeze p 0", "end p 0"]);
