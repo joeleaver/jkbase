@@ -34,6 +34,13 @@ pub struct BackupSummary {
     pub files: Option<FilesWaiting>,
 }
 
+/// What an owner is told when the newest copy of an app's disk was found bad. The verdict doesn't
+/// say whether the copy was lost or altered after it was taken or the disk itself is damaged, so
+/// this holds for both. Never the check's own reason: it may quote the tenant's bytes.
+pub const BAD_DISK_COPY: &str = "The newest copy can't be used. The last good one, if there is \
+    one, is kept however old it gets. If this goes on, the app's DISK itself may be damaged: \
+    save its data elsewhere.";
+
 /// Something of the project's that is copied as one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackedUp {

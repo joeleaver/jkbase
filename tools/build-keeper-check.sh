@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Put together what the backup keeper's check VM is made of (docs/keeper.md, "The check VM"):
 #   start         the static helper its unit runs
-#   check.ext4    the guest: one static binary, and nothing else
+#   check.ext4    the guest: one static binary, and the e2fsck it runs on app disks
 #   firecracker   the pinned release
 #   vmlinux       the guest kernel
 # No root, no mounts. tools/install-keeper-check.sh installs the result.
@@ -34,10 +34,17 @@ for f in "$GUEST" "$START"; do
     }
 done
 
+E2FSCK="$FC_DIR/keeper-e2fsck"
+"$REPO_ROOT/tools/build-e2fsck.sh" "$E2FSCK" || {
+    echo "the check VM's e2fsck couldn't be built; docs/keeper.md, \"The check VM\", lists what that needs" >&2
+    exit 1
+}
+
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/keeper-check.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/root"/{dev,proc,scratch,base,engine,root} "$WORK/out"
 install -m0755 "$GUEST" "$WORK/root/init"
+install -m0755 "$E2FSCK" "$WORK/root/e2fsck"
 size_kib=$(($(du -sk "$WORK/root" | cut -f1) * 5 / 4 + 4096))
 truncate -s "${size_kib}K" "$WORK/out/check.ext4"
 mkfs.ext4 -F -q -O ^has_journal -E root_owner=0:0 -d "$WORK/root" "$WORK/out/check.ext4"

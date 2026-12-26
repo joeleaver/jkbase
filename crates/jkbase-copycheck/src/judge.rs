@@ -1,7 +1,7 @@
 //! Reads the question and opens the copy as what it claims to be.
 
-use crate::database;
 use crate::overlay::{DRIVE_FAILED, Overlay};
+use crate::{database, disk};
 use anyhow::{Context, Result, ensure};
 use jkbase_common::copy_check::{
     Answer, DEV_COPY, DEV_QUESTION, Kind, PART_LEN, Question, part_facts,
@@ -31,6 +31,7 @@ pub fn answer() -> Answer {
     let judged = question().map_err(Stop::from).and_then(|(q, parts)| {
         let copy = File::open(DEV_COPY).context(DEV_COPY)?;
         match q.kind {
+            Kind::Disk => disk::judge(Path::new(DEV_COPY), q.len, Path::new(crate::SCRATCH)),
             Kind::Database => database::judge(copy, q.len, Path::new(crate::SCRATCH)),
             _ => {
                 let top = scratch_file(&Path::new(crate::SCRATCH).join("top"))?;

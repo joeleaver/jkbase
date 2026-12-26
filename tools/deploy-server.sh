@@ -266,7 +266,7 @@ jkbase_restart_unlock
 if [ -x /usr/local/bin/jkbase-keeper ]; then
     echo "Updating the backup keeper and its check VM..."
     (cd "$HOME/jkbase" && FC_DIR="$HOME/.firecracker" ./tools/install-keeper-check.sh) ||
-        echo "WARNING: the backup keeper was not updated; run tools/install-keeper-check.sh by hand" >&2
+        echo "WARNING: the backup keeper and its check VM were not updated (why is above); the server was. Run tools/install-keeper-check.sh by hand" >&2
 fi
 
 # Deploy www and console if credentials exist
