@@ -390,11 +390,7 @@ impl VmInstance {
     /// Put the paused VM's data drive on `dev`, which a snapshot taken from here on names. An answered
     /// error leaves it where it was; without an answer it may be on either.
     pub async fn move_data_drive(&self, dev: &Path) -> Result<()> {
-        // A jailed one opens its disk by a path that is always the same.
-        let seen = match &self.jail {
-            Some(jail) => jail.replace_data_disk(dev)?,
-            None => dev.to_path_buf(),
-        };
+        let seen = self.data_drive().seen_as(dev)?;
         info!(self.id, dev = %dev.display(), "moving the data drive");
         let seen = seen.to_string_lossy();
         timeout(QUIET, self.client.patch_drive("data", &seen))

@@ -108,7 +108,7 @@ fn shared_files_must_be_readable_by_all_and_changeable_by_root_alone() {
 #[test]
 fn a_data_disk_that_is_not_a_device_is_refused() {
     let file = tempfile::NamedTempFile::new().unwrap();
-    let refused = jail(&config()).unwrap().data_disk(file.path());
+    let refused = jail(&config()).unwrap().data_drive().seen_as(file.path());
     assert!(format!("{:#}", refused.unwrap_err()).contains("is not a block device"));
 }
 
@@ -119,6 +119,19 @@ fn a_file_size_limit_counts_only_if_soft_and_hard_are_set() {
     assert!(!file_size_limited(&line("unlimited  unlimited")));
     assert!(!file_size_limited(&line("603979776  unlimited")));
     assert!(!file_size_limited(""));
+}
+
+/// Only the jail counts, so an adopted VM's Firecracker is told of a device as before.
+#[test]
+fn an_adopted_vm_opens_its_disk_by_the_path_in_its_jail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vm = VmInstance::adopt("x", dir.path(), 1, 1, None);
+    let null = Path::new("/dev/null");
+    assert_eq!(vm.data_drive().seen_as(null).unwrap(), null);
+    vm.jail = Some(Jail::new(&config(), Path::new("/bin/firecracker"), dir.path()).unwrap());
+    // Its own node is a block device's or none.
+    let refused = vm.data_drive().seen_as(null).unwrap_err();
+    assert!(refused.to_string().contains("is not a block device"));
 }
 
 /// P0-JAIL-4: its disk is freed only once this says that the VM is gone.
@@ -270,4 +283,12 @@ async fn a_stop_gives_up_on_a_process_that_doesnt_die() {
     tokio::time::resume();
     vm.stop().await.unwrap();
     assert!(vm.pid().is_none(), "a dead one's exit is collected");
+}
+
+/// A jailed Firecracker's socket is in a directory it could once write: a pause asks only that process.
+#[test]
+fn a_pause_keeps_the_clients_pin() {
+    let socket = Path::new("/s");
+    assert_eq!(FirecrackerClient::pinned(socket, 7).api().pid, Some(7));
+    assert_eq!(FirecrackerClient::new(socket).api().pid, None);
 }
