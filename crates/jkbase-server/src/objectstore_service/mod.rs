@@ -45,6 +45,7 @@ use tracing::warn;
 mod backup_state;
 mod bucket_cors;
 mod console;
+pub(crate) mod host_upload;
 mod quota;
 mod request;
 mod s3;
