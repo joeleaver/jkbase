@@ -1,10 +1,16 @@
 //! A move's pause against a stand-in for Firecracker, without devices.
 
 use super::*;
+use crate::disk_sweep::Running;
+use crate::ha_lease::DISK_LEASE_TTL;
+use crate::platform::PlatformState;
+use jkbase_control::store::Store;
+use jkbase_orch::vm::{JailConfig, VmInstance};
 use jkbase_substrate::SubstrateError;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Mutex};
+use tokio::runtime::Handle;
 
 struct NoRecords;
 
@@ -160,4 +166,32 @@ fn a_held_loop_is_known_by_its_kind_in_the_end() {
         e.downcast_ref(),
         Some(SubstrateError::LoopHeld { dev, .. }) if dev == "/dev/loop7"
     ));
+}
+
+/// A jailed VM must never be sent the host's path: what moves it has the drive of its jail.
+#[tokio::test]
+async fn a_jailed_vm_that_runs_is_moved_by_the_drive_of_its_jail() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("db.redb")).unwrap();
+    let mut plat = PlatformState::for_test(dir.path(), store);
+    let token = plat.lease.acquire("p", "test-host", DISK_LEASE_TTL).await;
+    plat.disk_tokens.insert("p".into(), token.unwrap());
+    let jail = JailConfig {
+        jailer_bin: "/bin/jailer".into(),
+        id: "p".into(),
+        uid: 200_002,
+        chroot_base: dir.path().join("jail"),
+        cgroup_mount: "/sys/fs/cgroup".into(),
+        parent_cgroup: "jkbase-mail".into(),
+        memory_max_bytes: 640 << 20,
+        cpu_max: "100000 100000".into(),
+        pids_max: 32,
+    };
+    let pid = std::process::id();
+    let vm = VmInstance::adopt_unchecked_jail("p", &jail, dir.path(), pid, 1).unwrap();
+    plat.vms.insert("p".into(), vm);
+    let running = Running::of(&plat, "p", dir.path().into(), Handle::current()).unwrap();
+    // Its own node is a block device's or none; the default drive hands any path on.
+    let refused = running.drive.seen_as(Path::new("/dev/null")).unwrap_err();
+    assert!(refused.to_string().contains("is not a block device"));
 }

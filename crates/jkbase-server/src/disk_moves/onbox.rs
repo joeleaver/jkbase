@@ -15,6 +15,7 @@ pub(crate) mod real_vm;
 use super::*;
 use crate::vm_lock::VmLocks;
 use guest::{Guest, MB};
+use jkbase_substrate::SubstrateError;
 use jkbase_substrate::disk_copy::{Cancel, Place, Prepared};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
@@ -162,12 +163,10 @@ fn rounds(default: usize) -> usize {
 /// Whether `m` gave its copy up because loop A, `from`, was still held after the pause's whole wait
 /// for it, as udev may do. By design that costs the copy only: the app runs on, on the new device.
 fn held_too_long(m: &Moved, from: &Path) -> bool {
-    let held = format!("also on the image: {}", from.display());
-    let waited = m.pause.is_some_and(|p| p >= Duration::from_millis(100));
-    waited
-        && m.error
-            .as_ref()
-            .is_some_and(|e| format!("{e:#}").ends_with(&held))
+    matches!(
+        m.error.as_ref().and_then(|e| e.downcast_ref()),
+        Some(SubstrateError::LoopHeld { dev, .. }) if Path::new(dev) == from
+    )
 }
 
 /// Round trips with nothing of ours in their way: every copy is the disk at its pause, block for

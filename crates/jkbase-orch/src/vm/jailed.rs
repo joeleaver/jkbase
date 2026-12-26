@@ -543,6 +543,23 @@ impl VmInstance {
     }
 }
 
+#[cfg(feature = "test-support")]
+impl VmInstance {
+    /// [`adopt`](Self::adopt) with a jail that nothing is checked against, for another crate's tests.
+    pub fn adopt_unchecked_jail(
+        id: &str,
+        jail: &JailConfig,
+        runtime_dir: &Path,
+        fc_pid: u32,
+        fc_starttime: u64,
+    ) -> Result<Self> {
+        let mut vm = Self::adopt(id, runtime_dir, fc_pid, fc_starttime, None);
+        let vm_dir = runtime_dir.join(id);
+        vm.jail = Some(Jail::new(jail, Path::new("/bin/firecracker"), &vm_dir)?);
+        Ok(vm)
+    }
+}
+
 /// Kill whatever runs in a jail nobody has a [`VmInstance`] for, and remove it. `Ok` once no
 /// process is left (or there was no such jail): only then may the VM's disk and address be freed.
 ///

@@ -284,3 +284,11 @@ async fn a_stop_gives_up_on_a_process_that_doesnt_die() {
     vm.stop().await.unwrap();
     assert!(vm.pid().is_none(), "a dead one's exit is collected");
 }
+
+/// A jailed Firecracker's socket is in a directory it could once write: a pause asks only that process.
+#[test]
+fn a_pause_keeps_the_clients_pin() {
+    let socket = Path::new("/s");
+    assert_eq!(FirecrackerClient::pinned(socket, 7).api().pid, Some(7));
+    assert_eq!(FirecrackerClient::new(socket).api().pid, None);
+}

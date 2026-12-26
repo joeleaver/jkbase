@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub(crate) struct Writing(Arc<Mutex<HashMap<String, usize>>>);
 
 /// One snapshot being written. Held by whoever may still write it, a thread that nobody waits for any
-/// more included; the id is out of the set when the last one has gone, a panic's unwinding too.
+/// more included; the id is out of the set when the last one has gone, a panic's unwinding too, though that
+/// leaves an adopted Firecracker alive, which may still be writing.
 #[derive(Clone)]
 pub(crate) struct Writer(#[allow(dead_code)] Arc<Entry>);
 

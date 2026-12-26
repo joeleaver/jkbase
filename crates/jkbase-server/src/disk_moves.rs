@@ -145,8 +145,9 @@ fn is_of(lock: &VmGuard, d: &CopyDevices) -> Result<()> {
 ///
 /// A jailed Firecracker's path is made to lead to `new` before the pause, as that may wait for a disk. It
 /// leads back if the VM stayed. If nobody knows, it is left: the request may still be carried out. A
-/// server that dies in between leaves it as it is, which harms nothing: only a move has it opened, and
-/// sets it first.
+/// server that dies before the pause leaves the jail's node naming `new` by a device number that may be
+/// reused, for another's disk too, and the VMM may be the attacker's. Jailed VMs aren't copied; this has
+/// to be settled before they are.
 fn pause_to_move(
     vm: &Vm<'_>,
     (old, new): (&Path, &Path),

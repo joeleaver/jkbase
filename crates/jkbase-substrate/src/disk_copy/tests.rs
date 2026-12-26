@@ -153,6 +153,16 @@ fn an_area_holds_a_small_disk_whole_and_is_capped() {
 }
 
 #[test]
+fn an_area_is_whole_chunks() {
+    let mut place = Place::new("/areas");
+    let chunk = CHUNK * 512;
+    // With its 2%, one chunk and a bit.
+    assert_eq!(place.area_bytes(chunk), 2 * chunk);
+    place.area_max = chunk + 1;
+    assert_eq!(place.area_bytes(1 << 30), 2 * chunk);
+}
+
+#[test]
 fn a_cancelled_preparation_leaves_nothing() {
     let dir = std::env::temp_dir().join(format!("{}cancel-{}", prefix(), std::process::id()));
     std::fs::create_dir(&dir).unwrap();
