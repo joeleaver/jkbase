@@ -5,7 +5,7 @@ use super::dkim::Selector;
 use super::provision::*;
 use super::provision_personal::RECHECK_VERIFIED_SECS;
 use super::tests_provision::{Recorder, approved, key, tmp};
-use crate::store::{MailProvisioned, PlaneEnable, Store};
+use crate::store::{MailProvisioned, PlaneEnable, PlaneStep, Store};
 use jkbase_common::mail_edge::Stream;
 use std::sync::atomic::Ordering::SeqCst;
 
@@ -48,6 +48,13 @@ impl T {
     fn enable(&self, p: &str, t: &str) {
         let r = self.store.enable_mailboxes(p, t, 1 << 20, 1).unwrap();
         assert!(matches!(r, PlaneEnable::Enabled(_)));
+    }
+
+    /// Its mail server doesn't come up.
+    fn broken(&self) {
+        let seen = self.store.mailbox_plane("a").unwrap().unwrap();
+        let step = PlaneStep::Failed("no disk");
+        self.store.step_mailbox_plane(&seen, step).unwrap().unwrap();
     }
 
     /// One pass of a build that runs mailboxes: the calls that went through.
@@ -301,34 +308,44 @@ async fn a_teardown_cut_short_leaves_nothing_ready() {
 /// The provider lost the tenant: made again, with every domain, and paused before it is used.
 #[tokio::test]
 async fn a_lost_tenant_is_made_again() {
-    let t = T::on().await;
-    t.pass(11).await;
-    let ps = t.ps();
-    t.store.pause_mail_outbound("a", PERSONAL, "", 12).unwrap();
-    t.gone(&format!("set_paused {ps}"));
-    assert_eq!(t.report(true, 13).await.failed, 1);
-    let row = t.row();
-    assert!(!row.streams.contains(&Stream::Personal) && !row.personal_ready(A));
-    let mut made = t.made();
-    made[1] = format!("set_paused {ps} true");
-    assert_eq!(t.pass(14).await, made);
+    for broken in [false, true] {
+        let t = T::on().await;
+        t.pass(11).await;
+        if broken {
+            t.broken();
+        }
+        let ps = t.ps();
+        t.store.pause_mail_outbound("a", PERSONAL, "", 12).unwrap();
+        t.gone(&format!("set_paused {ps}"));
+        assert_eq!(t.report(true, 13).await.failed, 1);
+        let row = t.row();
+        assert!(!row.streams.contains(&Stream::Personal) && !row.personal_ready(A));
+        let mut made = t.made();
+        made[1] = format!("set_paused {ps} true");
+        assert_eq!(t.pass(14).await, made);
+    }
 }
 
 /// The provider lost the identity: every stream gets it again.
 #[tokio::test]
 async fn a_lost_identity_is_made_again() {
-    let t = T::on().await;
-    t.pass(11).await;
-    t.gone("identity_verified");
-    let later = 11 + RECHECK_VERIFIED_SECS;
-    assert_eq!(t.report(true, later).await.failed, 1);
-    assert!(!t.row().identities.contains_key(A));
-    let calls = t.pass(later + 1).await;
-    for s in Stream::ALL {
-        let put = format!("associate {} {A}", t.tenant(s));
-        assert!(calls.contains(&put), "{put}: {calls:?}");
+    for broken in [false, true] {
+        let t = T::on().await;
+        t.pass(11).await;
+        if broken {
+            t.broken();
+        }
+        t.gone("identity_verified");
+        let later = 11 + RECHECK_VERIFIED_SECS;
+        assert_eq!(t.report(true, later).await.failed, 1);
+        assert!(!t.row().identities.contains_key(A));
+        let calls = t.pass(later + 1).await;
+        for s in Stream::ALL {
+            let put = format!("associate {} {A}", t.tenant(s));
+            assert!(calls.contains(&put), "{put}: {calls:?}");
+        }
+        assert!(t.row().personal_ready(A));
     }
-    assert!(t.row().personal_ready(A));
 }
 
 /// Mailboxes off again, for the project or in the build: letters accepted before may still go, a
@@ -365,13 +382,27 @@ async fn an_older_build_reads_and_rewrites_the_row() {
         identities: std::collections::BTreeMap<String, crate::store::ProvisionedIdentity>,
         provider_paused: std::collections::BTreeMap<Stream, bool>,
     }
+    for broken in [false, true] {
+        let t = T::on().await;
+        t.pass(11).await;
+        if broken {
+            t.broken();
+        }
+        let old: Older = serde_json::from_str(&serde_json::to_string(&t.row()).unwrap()).unwrap();
+        assert!(old.streams.contains(&Stream::Personal));
+        let row = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        t.store.put_mail_provisioned(&row).unwrap();
+        assert!(!t.row().personal_ready(A));
+        assert_eq!(t.pass(12).await, t.made()[2..]);
+        assert!(t.row().personal_ready(A));
+    }
+}
+
+/// A mail server that never came up has handed over no letter: nothing is made for it.
+#[tokio::test]
+async fn a_failed_plane_is_no_reason_to_begin() {
     let t = T::on().await;
-    t.pass(11).await;
-    let old: Older = serde_json::from_str(&serde_json::to_string(&t.row()).unwrap()).unwrap();
-    assert!(old.streams.contains(&Stream::Personal));
-    let row = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
-    t.store.put_mail_provisioned(&row).unwrap();
-    assert!(!t.row().personal_ready(A));
-    assert_eq!(t.pass(12).await, t.made()[2..]);
-    assert!(t.row().personal_ready(A));
+    t.broken();
+    assert!(t.pass(11).await.is_empty());
+    assert!(!names_personal(&t.row()));
 }

@@ -576,14 +576,15 @@ three per project instead of two: SES's default quota of 10,000 then holds about
 As built (8b, second part, `mail/provision_personal.rs`):
 
 - **Only a project with mailboxes has the tenant.** It is made once this build runs mailboxes and the project's are on, after
-  every project's app streams, whose own work never waits for it. Otherwise nothing of `personal` is made, called or written.
-- **It stays** while the project may send, also with its mailboxes off: accepted letters still go, and making it anew would lift
+  every project's app streams in the same pass. Otherwise nothing of `personal` is made, called or written.
+- **It stays** while the project may send, and is repaired also while its mail server fails: accepted letters still go, and making it anew would lift
   a pause of SES's own. A revoke or the project's deletion removes it, a half-made one too.
 - **Its pause is set before anything can go out on it.** The admin's `mail outbound pause --stream personal` works where there
   are mailboxes; only the admin lifts it. The status shows the stream to the same projects.
 - **A domain counts only once SES has verified it** (`GetEmailIdentity`: sending, DKIM and MAIL FROM), with the key it signs
   with now, and is asked about again every 6 hours. Before that SES refuses for good what it would take minutes later. No
   answer, a rotation or an older build's rewrite of the row means that letters wait; an answer that fails later changes nothing.
+  A build from before this doesn't ask: after a rollback it hands a letter that waits here to SES, whose refusal is then final.
 - **Should SES still say "not verified"** to a letter, it stays in the spool; to an app's message that is final, as before.
 
 ### 6.3 Bounces, complaints, suppression

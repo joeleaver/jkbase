@@ -1,8 +1,9 @@
 //! The `personal` stream at the provider (docs/managed-mailboxes-design.md §6): its tenant, for a
 //! project with mailboxes alone. A build that doesn't run mailboxes never makes one, and neither
 //! does a project whose mailboxes are off: a build from before the stream can't read a row that
-//! names it. Once made it stays as long as the project may send, also while its mailboxes are off:
-//! letters accepted before still go, and making it anew would lift a pause of the provider's own.
+//! names it. Once made it stays as long as the project may send, and is repaired whatever state its
+//! mailboxes are in: letters accepted before still go. Making it anew would lift a pause of the
+//! provider's own.
 //!
 //! An identity counts for letters only once the provider says it is verified. Before that the
 //! provider refuses for good what it would take minutes later, and a letter would come back to its
@@ -16,15 +17,23 @@ use jkbase_common::mail_edge::Stream;
 /// How often a verified identity is asked about again: its DNS may have gone meanwhile.
 pub const RECHECK_VERIFIED_SECS: u64 = 6 * 3600;
 
-/// Whether the project's mailboxes are on. One that can't be read makes nothing new.
-async fn has_mailboxes(store: &Store, project_id: &str, report: &mut ProvisionReport) -> bool {
+/// Whether the stream is to be made, and kept whole: for mailboxes that are on, and once `begun`
+/// for any there are, as a mail server that fails mustn't cost the letters it handed over. Without
+/// a plane there is no mailbox left whose letter could go. One that can't be read changes nothing.
+async fn wanted(
+    store: &Store,
+    project_id: &str,
+    begun: bool,
+    report: &mut ProvisionReport,
+) -> bool {
     let (s, id) = (store.clone(), project_id.to_string());
     match blocking(move || s.mailbox_plane(&id)).await {
         Ok(plane) => plane.is_some_and(|p| {
-            matches!(
-                p.state,
-                PlaneState::Starting | PlaneState::On | PlaneState::Upgrading
-            )
+            begun
+                || matches!(
+                    p.state,
+                    PlaneState::Starting | PlaneState::On | PlaneState::Upgrading
+                )
         }),
         Err(e) => {
             failed(report, "mailbox_plane", project_id, e);
@@ -43,10 +52,11 @@ pub(super) async fn converge_personal(
     now: u64,
     report: &mut ProvisionReport,
 ) -> Result<()> {
-    let on = mailboxes && has_mailboxes(store, &d.outbound.project_id, report).await;
+    let begun = row.personal.is_some() || row.streams.contains(&Stream::Personal);
+    let wanted = mailboxes && wanted(store, &d.outbound.project_id, begun, report).await;
     let tenant = provider_tenant_name(&row.mail_id, Stream::Personal);
     if !row.streams.contains(&Stream::Personal) {
-        if !on {
+        if !wanted {
             return Ok(());
         }
         // On record before it exists: a revoke after a call that failed halfway removes it.
@@ -75,7 +85,7 @@ pub(super) async fn converge_personal(
     {
         return Ok(());
     }
-    if on {
+    if wanted {
         associate(store, provider, &mut row, d, &tenant, report).await?;
     }
     if mailboxes {
