@@ -120,4 +120,16 @@ mod tests {
         assert_eq!(asked.get(), 3);
         assert!(copy(&dir.path().join("none"), &from, || true).is_err());
     }
+
+    #[test]
+    fn a_file_that_grows_meanwhile_isnt_called_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        image(&from, 16 << 20);
+        let grows = || {
+            let file = File::options().write(true).open(&from).unwrap();
+            file.set_len(17 << 20).is_ok()
+        };
+        assert!(copy(&from, &to, grows).is_err());
+    }
 }

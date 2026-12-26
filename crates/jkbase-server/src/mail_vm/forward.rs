@@ -253,7 +253,6 @@ async fn copy(kept: Arc<Kept>, vm: VmGuard) -> Result<(VmGuard, u64)> {
     let copied = spawn_blocking(move || {
         let go_on = || !off.load(Ordering::Relaxed);
         sparse::copy(&kept.disk, &kept.part, go_on).context("copy the mail disk")?;
-        ensure!(go_on(), "the copy was called off");
         std::fs::rename(&kept.part, &kept.copy)?;
         sync_parent(&kept.copy)?;
         let ino = inode(&kept.copy)?.context("the copy is gone")?;

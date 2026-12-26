@@ -47,8 +47,8 @@ pub(crate) struct Keeper {
     pub(super) room: Arc<Room>,
     pub(super) versions: Arc<dyn Versions>,
     notes: SyncMutex<Notes>,
-    boots: Semaphore,
-    ends: Semaphore,
+    pub(super) boots: Semaphore,
+    pub(super) ends: Semaphore,
     /// The store has no more than one begin; its copy may take long, and no boot waits for it.
     upgrades: Semaphore,
 }

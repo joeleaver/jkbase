@@ -516,6 +516,19 @@ async fn what_an_earlier_upgrade_left_is_gone_first() {
     steps.shutdown().await;
 }
 
+/// A copy may take long, and no other project's start or end waits for it.
+#[tokio::test]
+async fn it_takes_no_place_for_a_start_or_an_end() {
+    let free = |r: &Rig| {
+        let (boots, ends) = (&r.keeper.boots, &r.keeper.ends);
+        (boots.available_permits(), ends.available_permits())
+    };
+    let (idle, ..) = begun(Fake::default()).await;
+    let (r, _, mut steps) = halted(Reached::Stopped).await;
+    assert_eq!(free(&r), free(&idle));
+    steps.shutdown().await;
+}
+
 /// The host hears of the copy before its file is there.
 #[tokio::test]
 async fn its_room_is_held_until_the_copy_is_there() {

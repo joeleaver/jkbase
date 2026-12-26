@@ -2,7 +2,7 @@
 
 use super::super::keeper::tests::{Rig, rig};
 use super::*;
-use jkbase_mail_admin::fake::Vm;
+use jkbase_mail_admin::fake::{State, Vm};
 use std::net::IpAddr;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
@@ -14,6 +14,10 @@ enum Letters {
     /// Taken, and never seen again.
     Lost,
     NoAnswer,
+    /// Nor to anything else.
+    Hangs,
+    /// Each call gets its answer, just in time; the letter is lost.
+    Slow,
 }
 
 #[derive(Clone)]
@@ -22,6 +26,12 @@ struct Ports(&'static Vm, Letters);
 impl Connect for Ports {
     type Stream = DuplexStream;
     async fn connect(&self, _: IpAddr, port: u16) -> Result<DuplexStream> {
+        if self.1 == Letters::Hangs {
+            std::future::pending().await
+        }
+        if self.1 == Letters::Slow {
+            sleep(Duration::from_secs(9)).await;
+        }
         if port == HTTP_PORT {
             return self.0.dial_it().await;
         }
@@ -64,7 +74,7 @@ async fn takes(line: DuplexStream, vm: &'static Vm, letters: Letters) -> Option<
             match letters {
                 Letters::Arrive => drop(vm.state.lock().unwrap().letter(PROBE_ADDRESS, &text)),
                 Letters::NoAnswer => std::future::pending().await,
-                Letters::Lost | Letters::Refused => {}
+                Letters::Lost | Letters::Refused | Letters::Hangs | Letters::Slow => {}
             }
             line.write_all(b"250 ok\r\n").await.ok()?;
         }
@@ -104,9 +114,74 @@ async fn one_that_holds_the_same_and_takes_a_letter_passes() {
     let before = guest.holds(&r.keeper, &r.plane()).await.unwrap();
     guest.check(&r.keeper, &r.plane(), &before).await.unwrap();
     assert_eq!(left(vm), 0, "and the letter is deleted");
-    // What it held isn't there.
-    vm.state.lock().unwrap().domains.clear();
-    assert!(guest.check(&r.keeper, &r.plane(), &before).await.is_err());
+    // All else is well, but it holds something else.
+    let other = |state: &mut State| {
+        let mut domain = state.domains.values().next().unwrap().clone();
+        domain["id"] = "other".into();
+        domain["name"] = "other.example".into();
+        state.domains.insert("other".into(), domain);
+    };
+    other(&mut vm.state.lock().unwrap());
+    let said = guest.check(&r.keeper, &r.plane(), &before).await;
+    let said = said.unwrap_err().to_string();
+    assert!(said.contains("other domains"), "{said}");
+}
+
+/// More than are looked at, from probes nobody cleaned up after.
+#[tokio::test(start_paused = true)]
+async fn old_letters_of_the_probe_dont_hide_the_new_one() {
+    let (r, vm) = up().await;
+    for _ in 0..900 {
+        vm.state.lock().unwrap().letter(PROBE_ADDRESS, "old");
+    }
+    let guest = Guest(Ports(vm, Letters::Arrive));
+    let before = guest.holds(&r.keeper, &r.plane()).await.unwrap();
+    guest.check(&r.keeper, &r.plane(), &before).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_one_is_given_up_in_time_and_a_hung_one_with_its_vm() {
+    let (r, vm) = up().await;
+    let guest = Guest(Ports(vm, Letters::Slow));
+    let before = guest.holds(&r.keeper, &r.plane()).await.unwrap();
+    let begun = Instant::now();
+    let said = guest.check(&r.keeper, &r.plane(), &before).await;
+    let said = said.unwrap_err().to_string();
+    assert!(said.contains("too long"), "{said}");
+    assert!(begun.elapsed() <= ANSWERS_MOST + Duration::from_secs(1));
+
+    let guest = Guest(Ports(vm, Letters::Hangs));
+    let seen = r.plane();
+    let ends = async {
+        sleep(Duration::from_secs(1)).await;
+        r.keeper.platform.lock().await.vm_states.clear();
+    };
+    let (said, ()) = tokio::join!(guest.holds(&r.keeper, &seen), ends);
+    let said = said.unwrap_err().to_string();
+    assert!(said.contains("went away"), "{said}");
+}
+
+/// Customers' calls and letters are for a plane that is `on`, whatever they were told it is.
+#[tokio::test(start_paused = true)]
+async fn an_ordinary_door_is_shut_while_it_is_upgraded() {
+    let (r, vm) = up().await;
+    let (plane, ports) = (r.plane(), Ports(vm, Letters::Arrive));
+    let id = "shop.mail";
+    let up = incarnation(&*r.keeper.platform.lock().await, id).unwrap();
+    for (while_it_is, opens) in [(PlaneState::On, false), (PlaneState::Upgrading, true)] {
+        let door = Door {
+            platform: &r.keeper.platform,
+            store: &r.store,
+            plane: &plane,
+            while_it_is,
+            incarnation: up,
+            until: Instant::now() + ANSWERS_MOST,
+            port: HTTP_PORT,
+            connect: &ports,
+        };
+        let dialled = jkbase_mail_admin::Dial::dial(&door).await;
+        assert_eq!(dialled.is_ok(), opens, "{while_it_is:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

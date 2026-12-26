@@ -25,9 +25,10 @@ async fn all_accounts_and_their_mail_have_to_be_there() {
     let two = [(1, ann), (2, bo)].map(|(n, a)| wanted(n, a, &[], Access::Open));
     settle(vm, &two, &[]).await;
     used(vm, ann, 1000);
+    used(vm, PROBE_ADDRESS, 900);
     let before = ask(vm).await;
     assert_eq!(before.differs(&ask(vm).await), None);
-    // The probe's letter, and one that was on its way.
+    // The probe's letter is gone, and one was on its way.
     used(vm, PROBE_ADDRESS, 500);
     used(vm, bo, 300);
     assert_eq!(before.differs(&ask(vm).await), None);
