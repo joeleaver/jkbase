@@ -104,7 +104,11 @@ pub(crate) fn start(
     }
     info!("mail client ports on");
     // Calendars and contacts tell of theirs themselves.
-    let hears = crate::mail_vm::wrong_passwords::run(planes.platform.clone(), standings.clone());
+    let hears = crate::mail_vm::wrong_passwords::run(
+        planes.platform.clone(),
+        standings.clone(),
+        sessions.clone(),
+    );
     tokio::spawn(hears);
     let config = MailPortsConfig {
         domain: args.domain.clone(),

@@ -15,7 +15,7 @@ const MAX_LOG_LINE: u64 = 64 * 1024;
 /// next log write — hung, though alive. So bytes that aren't UTF-8 are shipped lossily (they used
 /// to end the reader), and a line with no newline is cut at [`MAX_LOG_LINE`] rather than buffered
 /// without bound.
-pub(super) async fn drain_lines<R: tokio::io::AsyncRead + Unpin>(
+pub(crate) async fn drain_lines<R: tokio::io::AsyncRead + Unpin>(
     pipe: R,
     sink: Arc<LogSink>,
     server: String,
@@ -24,7 +24,8 @@ pub(super) async fn drain_lines<R: tokio::io::AsyncRead + Unpin>(
     use tokio::io::{AsyncBufReadExt, AsyncReadExt};
     let mut reader = BufReader::new(pipe);
     let mut buf = Vec::new();
-    let from_mail = server == MAIL_SERVER_NAME && stream == "stdout";
+    // Its log is on standard error, though the setting for it is called `Stdout`.
+    let from_mail = server == MAIL_SERVER_NAME && stream == "stderr";
     let mut sign_ins = from_mail.then(Reader::default);
     loop {
         buf.clear();
@@ -36,7 +37,7 @@ pub(super) async fn drain_lines<R: tokio::io::AsyncRead + Unpin>(
             Ok(0) => return,
             Ok(_) => {
                 if let Some(sign_ins) = &mut sign_ins {
-                    sign_ins.read(&buf, |address| sink.wrong_passwords.push(address));
+                    sign_ins.read(&buf, |client| sink.wrong_passwords.push(client));
                 }
                 if buf.last() == Some(&b'\n') {
                     buf.pop();
@@ -84,11 +85,11 @@ mod tests {
     /// the same.
     #[tokio::test]
     async fn wrong_passwords_are_read_from_the_mail_server_alone() {
-        let line = b"t WARN w (auth.failed) listenerId = \"imap\", remoteIp = 192.0.2.7\n";
+        let line = b"t WARN w (auth.failed) listenerId = \"imap\", remoteIp = 192.0.2.7, remotePort = 4000\n";
         for (server, stream, want) in [
-            (MAIL_SERVER_NAME, "stdout", 1),
-            (MAIL_SERVER_NAME, "stderr", 0),
-            ("app", "stdout", 0),
+            (MAIL_SERVER_NAME, "stderr", 1),
+            (MAIL_SERVER_NAME, "stdout", 0),
+            ("app", "stderr", 0),
         ] {
             let sink = Arc::new(LogSink::new());
             drain_lines(&line[..], sink.clone(), server.into(), stream).await;

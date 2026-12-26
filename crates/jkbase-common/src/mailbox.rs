@@ -198,7 +198,8 @@ pub struct WrongPasswords {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WrongPassword {
     pub seq: u64,
-    pub address: std::net::IpAddr,
+    /// The client's end of its connection to the host, as the host told the mail server.
+    pub client: std::net::SocketAddr,
 }
 
 impl WrongPasswords {

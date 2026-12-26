@@ -13,7 +13,7 @@ use tracing::{error, info};
 
 /// No tenant server can have it: a `.` is not allowed in their names. The host may reach the mail
 /// server's ports; no route may.
-pub(super) const MAIL_SERVER_NAME: &str = "stalwart.mail";
+pub(crate) const MAIL_SERVER_NAME: &str = "stalwart.mail";
 
 /// Whether something is mounted at `path`, as opposed to a directory of the parent's filesystem.
 fn is_mount_point(path: &Path) -> bool {

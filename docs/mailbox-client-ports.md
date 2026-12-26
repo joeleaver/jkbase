@@ -122,10 +122,11 @@ projects busy at once. And it is a sixteenth of the total, so one address can't 
 The last two are kept in memory: a restart of the server forgets them, and who was let in.
 
 Wrong passwords at the mail ports are heard from the VMs: every 2 s the server asks each running one
-for the addresses (`jkbase-server/src/mail_vm/wrong_passwords.rs`). So an address may get a few more
-tries before it is refused, within its 60 connections a minute. What isn't counted:
+for the addresses (`jkbase-server/src/mail_vm/wrong_passwords.rs`). So an address gets the tries of up to 2 s
+more, on the connections it has and those it makes. A session that gives a wrong
+password while its address is refused is ended the same way. What isn't counted:
 
-- what a VM noted before the first time it is asked, after its cold start or the server's;
+- what a VM noted before the first time a started server asks it;
 - when a VM stops, what it hadn't been asked for yet. One that only sleeps keeps it;
 - beyond 512 between two questions, the oldest.
 

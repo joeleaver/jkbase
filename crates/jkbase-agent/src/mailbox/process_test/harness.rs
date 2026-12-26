@@ -30,7 +30,7 @@ pub const STRANGER: &str = "172.16.0.3";
 /// Where a mail program connects from: the host passes its connection on and says so.
 pub const CLIENT: &str = "198.51.100.7";
 
-const WAIT: Duration = Duration::from_secs(20);
+pub const WAIT: Duration = Duration::from_secs(20);
 
 pub struct Mail {
     dir: tempfile::TempDir,
@@ -178,19 +178,19 @@ impl Mail {
 
     pub fn launch(&self, m: &ServerManifest) -> Result<Child> {
         self.launches.set(self.launches.get() + 1);
-        let log = || {
+        let to = |stream: &str| {
             std::fs::File::options()
                 .create(true)
                 .append(true)
-                .open(self.dir.path().join("log"))
+                .open(self.dir.path().join(stream))
         };
         Ok(Command::new(&m.cmd[0])
             .args(&m.cmd[1..])
             .env_clear()
             .envs(&m.env)
             .stdin(Stdio::null())
-            .stdout(log()?)
-            .stderr(log()?)
+            .stdout(to("stdout")?)
+            .stderr(to("stderr")?)
             .kill_on_drop(true)
             .spawn()?)
     }
@@ -201,7 +201,12 @@ impl Mail {
 
     /// Everything the program has printed.
     pub fn log(&self) -> String {
-        std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
+        self.printed("stdout") + &self.printed("stderr")
+    }
+
+    /// What of it went to this stream.
+    pub fn printed(&self, stream: &str) -> String {
+        std::fs::read_to_string(self.dir.path().join(stream)).unwrap_or_default()
     }
 
     pub async fn serve(&mut self) {

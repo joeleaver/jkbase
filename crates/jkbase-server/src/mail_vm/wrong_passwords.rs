@@ -1,5 +1,6 @@
 //! Hears from the mail VMs who gave them a wrong password at the mail ports (design §4.3), for
-//! [`Standings`] to count. The host can't see it itself: it passes those sessions on unread.
+//! [`Standings`] to count, and ends the sessions of a refused address that go on trying: the mail
+//! server's own limit on a session starts anew when a client signs out in it. The host can't see it itself: it passes those sessions on unread.
 //!
 //! The VM isn't trusted. What it says is counted for the VM that was asked, by the host's own name
 //! for it, and only if it is still the one that runs there; it may shut addresses out of itself.
@@ -15,24 +16,29 @@ use crate::vm_identity::{VmRole, split_vm_id};
 use futures_util::future::join_all;
 use jkbase_common::mailbox::WrongPasswords;
 use jkbase_proxy::mail_ports::AddressKey;
+use jkbase_proxy::mail_ports::sessions::MailSessions;
 use jkbase_proxy::mail_ports::standing::Standings;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-/// An address may try a little more than it should in this time, but it can open only so many
-/// connections in it, and each ends after a few wrong ones.
+/// An address may try a little more than it should in this time.
 const EVERY: Duration = Duration::from_secs(2);
 /// The agent's are half as long.
 const LONGEST_BOOT_ID: usize = 64;
 
-pub(crate) async fn run(platform: Arc<Mutex<PlatformState>>, standings: Arc<Standings>) {
+pub(crate) async fn run(
+    platform: Arc<Mutex<PlatformState>>,
+    standings: Arc<Standings>,
+    sessions: Arc<MailSessions>,
+) {
     let mut heard = Heard::default();
     loop {
         tokio::time::sleep(EVERY).await;
-        heard.round(&platform, &standings).await;
+        heard.round(&platform, &standings, &sessions).await;
     }
 }
 
@@ -50,7 +56,12 @@ struct Mark {
 type Running = (String, String, u64);
 
 impl Heard {
-    async fn round(&mut self, platform: &Mutex<PlatformState>, standings: &Standings) {
+    async fn round(
+        &mut self,
+        platform: &Mutex<PlatformState>,
+        standings: &Standings,
+        sessions: &MailSessions,
+    ) {
         let running = {
             let plat = platform.lock().await;
             // One that sleeps keeps its mark: its agent goes on where it was.
@@ -74,16 +85,26 @@ impl Heard {
             if !same {
                 continue;
             }
-            for (who, times) in self.news(id, answer) {
-                standings.wrong_passwords(id, who, times, Instant::now());
+            let (now, clients) = (Instant::now(), self.news(id, answer));
+            let mut times = HashMap::<AddressKey, u32>::new();
+            for client in &clients {
+                *times.entry(client.ip().into()).or_default() += 1;
+            }
+            for (who, times) in times {
+                standings.wrong_passwords(id, who, times, now);
+            }
+            for client in clients {
+                if standings.known(id, client.ip().into(), now).is_err() {
+                    sessions.cut_client(id, client);
+                }
             }
         }
     }
 
-    /// What of `answer` is new, by address.
-    fn news(&mut self, id: &str, answer: WrongPasswords) -> HashMap<AddressKey, u32> {
+    /// Who is new in `answer`, once for each wrong password.
+    fn news(&mut self, id: &str, answer: WrongPasswords) -> Vec<SocketAddr> {
         let WrongPasswords { boot_id, mut rows } = answer;
-        let mut new = HashMap::new();
+        let mut new = Vec::new();
         if boot_id.len() > LONGEST_BOOT_ID {
             return new;
         }
@@ -91,9 +112,8 @@ impl Heard {
         let last = rows.iter().map(|r| r.seq).max().unwrap_or(0);
         match self.0.get_mut(id) {
             Some(mark) if mark.boot_id == boot_id => {
-                for row in rows.iter().filter(|r| r.seq > mark.seq) {
-                    *new.entry(row.address.into()).or_default() += 1;
-                }
+                let unheard = rows.iter().filter(|r| r.seq > mark.seq);
+                new.extend(unheard.map(|r| r.client));
                 mark.seq = mark.seq.max(last);
             }
             // It started anew and counts from 1: asked again in the next round, from there.
@@ -194,8 +214,8 @@ mod tests {
     }
 
     fn answer(boot_id: &str, seqs: impl IntoIterator<Item = u64>, address: &str) -> WrongPasswords {
-        let address = address.parse().unwrap();
-        let rows = seqs.into_iter().map(|seq| WrongPassword { seq, address });
+        let client = SocketAddr::new(address.parse().unwrap(), 4000);
+        let rows = seqs.into_iter().map(|seq| WrongPassword { seq, client });
         WrongPasswords {
             boot_id: boot_id.into(),
             rows: rows.collect(),
@@ -206,6 +226,7 @@ mod tests {
         _dir: tempfile::TempDir,
         plat: Mutex<PlatformState>,
         standings: Standings,
+        sessions: Arc<MailSessions>,
         heard: Heard,
     }
 
@@ -227,12 +248,14 @@ mod tests {
                 _dir: dir,
                 plat: Mutex::new(plat),
                 standings: Standings::new(&Default::default()),
+                sessions: MailSessions::new(),
                 heard: Heard::default(),
             }
         }
 
         async fn round(&mut self) {
-            self.heard.round(&self.plat, &self.standings).await;
+            let (standings, sessions) = (&self.standings, &self.sessions);
+            self.heard.round(&self.plat, standings, sessions).await;
         }
 
         async fn state(&self, id: &str, state: VmLifecycle) {
@@ -335,6 +358,31 @@ mod tests {
         assert!(w.heard.0.is_empty());
     }
 
+    /// A session can sign in, sign out and guess on, and the mail server never ends it.
+    #[tokio::test]
+    async fn a_session_that_goes_on_trying_ends_and_its_neighbours_stay() {
+        let shop = Agent::start().await;
+        let mut w = World::new(&[(SHOP, &shop)]);
+        let client = |port| SocketAddr::new(A.parse().unwrap(), port);
+        let guesses = w.sessions.open(SHOP, client(4000), 9, 9).unwrap();
+        let neighbour = w.sessions.open(SHOP, client(4001), 9, 9).unwrap();
+        let elsewhere = w.sessions.open(BLOG, client(4000), 9, 9).unwrap();
+        shop.says("b", [], A);
+        w.round().await;
+        shop.says("b", 1..=19, A);
+        w.round().await;
+        assert!(!guesses.cut.is_cancelled(), "not refused yet");
+        shop.says("b", 20..=20, A);
+        w.round().await;
+        assert!(guesses.cut.is_cancelled());
+        // One more of those open since before: a single try is enough now.
+        let late = w.sessions.open(SHOP, client(4000), 9, 9).unwrap();
+        shop.says("b", 21..=21, A);
+        w.round().await;
+        assert!(late.cut.is_cancelled());
+        assert!(!neighbour.cut.is_cancelled() && !elsewhere.cut.is_cancelled());
+    }
+
     /// The address may be another VM's by the time the answer is there.
     #[tokio::test]
     async fn the_answer_of_a_vm_that_was_replaced_is_dropped() {
@@ -353,7 +401,7 @@ mod tests {
             shop.says("b", 1..=20, A);
         };
         // The one asked gets its answer only now: the agent holds it until it is replaced.
-        tokio::join!(heard.round(plat, &w.standings), replace);
+        tokio::join!(heard.round(plat, &w.standings, &w.sessions), replace);
         assert_eq!(w.left(SHOP, A), 20);
     }
 
@@ -366,7 +414,7 @@ mod tests {
         w.round().await;
         blog.says("b", 1..=5, A);
         let huge = format!(
-            "{{\"boot_id\":\"b\",\"rows\":[{{\"seq\":9,\"address\":\"{A}\"}}],\"x\":\"{}\"}}",
+            "{{\"boot_id\":\"b\",\"rows\":[{{\"seq\":9,\"client\":\"{A}:4000\"}}],\"x\":\"{}\"}}",
             "x".repeat(70_000)
         );
         let lies = [None, Some(String::new()), Some("[]".into()), Some(huge)];
@@ -390,7 +438,7 @@ mod tests {
         assert!(heard.0.is_empty(), "not kept");
         assert!(heard.news(SHOP, answer("b", [], A)).is_empty());
         let news = heard.news(SHOP, answer("b", 1..=600, A));
-        assert_eq!(news.into_values().collect::<Vec<_>>(), [512]);
+        assert_eq!(news.len(), 512);
         // Going back doesn't make the old ones new.
         assert!(heard.news(SHOP, answer("b", [1], A)).is_empty());
         assert!(heard.news(SHOP, answer("b", [2, 512], A)).is_empty());
