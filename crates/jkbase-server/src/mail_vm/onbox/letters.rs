@@ -64,30 +64,32 @@ impl Pass<'_> {
 
     /// An upgrade with `out` in the VM's queue, due while the new version is tried. `fails`: that
     /// one hangs after it tried to send the letter.
-    fn upgrade(&mut self, out: &str, before: &str, meanwhile: &str, fails: bool) {
+    fn upgrade(&mut self, out: &str, ins: [&str; 2], fails: bool) {
         let had = self.count();
         // The port is shut, so the letter stays in the queue.
         self.server.does("edge out off");
         ports::sends(self.data, &self.host, self.ports[1], &self.jo, out);
-        std::thread::sleep(TRIES_AGAIN - Duration::from_secs(4));
+        // Due when the old version is stopped, after some 4 s, and the new one isn't proven yet.
+        std::thread::sleep(TRIES_AGAIN - Duration::from_secs(6));
         self.server.does("edge out on");
         let old = vmm();
         self.server.does("upgrade");
-        let refused = self.edge()["gate"].as_array().unwrap().len();
 
         // Both are taken from their senders, and nobody has them yet.
-        for letter in [before, meanwhile] {
+        for letter in ins {
             assert_eq!(self.server.ask(&format!("edge {letter}")), 250);
         }
         self.until("tried", LONG, |p| p.step() == "trying");
         wait_for("the new version's VM", || vmm().is_some() && vmm() != old);
         if fails {
+            // The old version, which was refused too if it tried, is gone.
+            let refused = self.edge()["gate"].as_array().unwrap().len();
             self.until("the new version tries to send", LONG, |p| {
+                assert_eq!(p.step(), "trying", "over before it tried");
                 let edge = p.edge();
                 let gate = edge["gate"].as_array().unwrap();
                 gate.len() > refused && gate[refused..].iter().all(|a| a == "refused")
             });
-            assert_eq!(self.step(), "trying");
             let stop = Command::new("kill")
                 .args(["-STOP", &vmm().unwrap().to_string()])
                 .status();
@@ -153,6 +155,6 @@ fn letters_wait_out_an_upgrade() {
     pass.until("a letter goes out", LONG, |p| p.sent("out-0") == 1);
 
     world.take_layers(&newer);
-    pass.upgrade("out-1", "in-1", "in-2", true);
-    pass.upgrade("out-2", "in-3", "in-4", false);
+    pass.upgrade("out-1", ["in-1", "in-2"], true);
+    pass.upgrade("out-2", ["in-3", "in-4"], false);
 }

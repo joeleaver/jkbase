@@ -303,7 +303,11 @@ impl Server {
     }
 
     fn ended(&mut self) {
-        let _ = self.child.wait();
+        let begun = Instant::now();
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(begun.elapsed() < Duration::from_secs(600), "still there");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn send(&mut self, command: &str) {

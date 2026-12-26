@@ -269,7 +269,8 @@ mod tests {
     }
 
     /// The attestation socket has the same gate: the edge uid is answered, any other uid's
-    /// connection is dropped before its descriptor is looked at.
+    /// connection is dropped before its descriptor is looked at. Bound as in production, so on a
+    /// kernel with `SO_PASSRIGHTS` (6.16+) it also shows that this socket is passed descriptors.
     #[tokio::test]
     async fn the_attest_socket_admits_only_the_edge_uid() {
         use std::os::fd::AsRawFd;
@@ -277,6 +278,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let store = jkbase_control::store::Store::open(&dir.path().join("c.redb")).unwrap();
         let edge = std::sync::Arc::new(jkbase_control::mail::edge::EdgeState::new(
             store,
@@ -285,7 +287,12 @@ mod tests {
         ));
         for (edge_uid, served) in [(me(), true), (me() + 1, false)] {
             let path = dir.path().join(format!("a-{edge_uid}.sock"));
-            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let listener = if served {
+                bind_attest(&path, edge_uid).unwrap()
+            } else {
+                // Only root could give it to another uid.
+                std::os::unix::net::UnixListener::bind(&path).unwrap()
+            };
             let task = tokio::spawn(serve_attest(listener, edge_uid, edge.clone()));
             let out = tokio::task::spawn_blocking(move || {
                 use std::io::Read;
