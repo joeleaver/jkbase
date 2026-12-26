@@ -48,6 +48,20 @@ impl std::fmt::Display for Hung {
 
 impl std::error::Error for Hung {}
 
+/// A write of the guest's that didn't get to the disk, as [`MemoryReader::flush_drives`] learned. The
+/// kernel tells that only once to whoever opens the device later; the guest hears of it through
+/// Firecracker's own descriptor, as long as that one stays open.
+#[derive(Debug)]
+pub struct WriteFailed(pub std::io::Error);
+
+impl std::fmt::Display for WriteFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a write of the guest's failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for WriteFailed {}
+
 /// RAM promised to snapshots in progress.
 static PROMISED: AtomicU64 = AtomicU64::new(0);
 
@@ -206,52 +220,71 @@ impl MemoryReader {
         Ok(())
     }
 
-    /// Writes out what the guest left in the host's cache of its loop-backed drives, which
-    /// Firecracker would otherwise do with the guest paused. Blocks. The device is let go within
-    /// one step of `stop` or the VM's death, as whoever attaches the disk next waits for that. One
-    /// drive's error doesn't keep the others from it.
-    pub fn flush_drives(&self, stop: &AtomicBool) -> Result<()> {
-        let mut failed = None;
+    /// Writes out what the guest left in the host's cache of its loop-backed drives, also of one under
+    /// a disk copy's live device, which would otherwise be done with the guest paused. Blocks. The
+    /// device is let go within one step of `stop` or the VM's death, as whoever attaches the disk next
+    /// waits for that. One drive's error doesn't keep the others from it. [`WriteFailed`] is told
+    /// before any other.
+    pub fn flush_drives(&self, stop: &dyn Fn() -> bool) -> Result<()> {
+        let mut failed: Option<anyhow::Error> = None;
+        let lost = |e: &anyhow::Error| e.is::<WriteFailed>();
+        let sys = Path::new("/sys");
         for fd in std::fs::read_dir(format!("/proc/{}/fd", self.pid))? {
             // By the device, not by its name: in a jail that is another.
             let Ok(open) = std::fs::metadata(fd?.path()) else {
                 continue;
             };
-            let Some(name) = loop_number(open.file_type().is_block_device(), open.rdev()) else {
+            let name = drive_name(sys, open.file_type().is_block_device(), open.rdev());
+            let Some(name) = name else {
                 continue;
             };
-            let dev = PathBuf::from(format!("/dev/loop{name}"));
-            if let Err(e) = self.flush_drive(&dev, name, stop) {
-                if stop.load(Ordering::Relaxed) || !proc_alive_at(self.pid, self.starttime) {
-                    return Err(e);
+            let dev = Path::new("/dev").join(&name);
+            if let Err(e) = self.flush_drive(&dev, &name, stop) {
+                if stop() || !proc_alive_at(self.pid, self.starttime) {
+                    return Err(failed.filter(lost).unwrap_or(e));
                 }
-                failed.get_or_insert(e.context(format!("flush {}", dev.display())));
+                if failed.is_none() || (lost(&e) && !failed.as_ref().is_some_and(lost)) {
+                    failed = Some(e.context(format!("flush {}", dev.display())));
+                }
             }
         }
         failed.map_or(Ok(()), Err)
     }
 
-    fn flush_drive(&self, dev: &Path, name: u32, stop: &AtomicBool) -> Result<()> {
+    fn flush_drive(&self, dev: &Path, name: &str, stop: &dyn Fn() -> bool) -> Result<()> {
         const STEP: u64 = 8 << 20;
-        let backing = format!("/sys/block/loop{name}/loop/backing_file");
-        let backing = std::fs::read_to_string(backing)?;
+        let file = file_under(Path::new("/sys/block"), name)?;
         {
             let mut dev = File::open(dev)?;
             let len = dev.seek(SeekFrom::End(0))?;
             for at in (0..len).step_by(STEP as usize) {
-                if stop.load(Ordering::Relaxed) {
+                if stop() {
                     bail!("stopped");
                 }
                 if !proc_alive_at(self.pid, self.starttime) {
                     bail!("the VM is gone");
                 }
-                write_out(&dev, at, STEP)?;
+                write_out(&dev, at, STEP).map_err(WriteFailed)?;
             }
         }
         // The loop device wrote into its file's cache. Holding that file is in nobody's way.
-        File::open(backing.trim_end_matches('\n'))?.sync_all()?;
+        File::open(file)?.sync_all().map_err(WriteFailed)?;
         Ok(())
     }
+}
+
+/// The block device a file is, if it is a loop or a device-mapper one. `sys` is `/sys`.
+fn drive_name(sys: &Path, block_device: bool, rdev: u64) -> Option<String> {
+    if let Some(n) = loop_number(block_device, rdev) {
+        return Some(format!("loop{n}"));
+    }
+    // Their major number is given out anew at each start of the host.
+    let of = format!("dev/block/{}:{}", libc::major(rdev), libc::minor(rdev));
+    let at = std::fs::read_link(sys.join(of))
+        .ok()
+        .filter(|_| block_device)?;
+    let name = at.file_name()?.to_str()?;
+    name.starts_with("dm-").then(|| name.to_string())
 }
 
 /// Which loop device a file is, if it is one.
@@ -260,15 +293,27 @@ fn loop_number(block_device: bool, rdev: u64) -> Option<u32> {
     (block_device && libc::major(rdev) == LOOP_MAJOR).then(|| libc::minor(rdev))
 }
 
+/// The file of the block device `name`: a loop, or a copy's live device, which has one loop under it.
+/// `sys` is `/sys/block`.
+fn file_under(sys: &Path, name: &str) -> Result<PathBuf> {
+    let mut dev = sys.join(name);
+    if name.starts_with("dm-") {
+        let mut under = std::fs::read_dir(dev.join("slaves"))?;
+        dev = under.next().context("nothing is under it")??.path();
+    }
+    let file = std::fs::read_to_string(dev.join("loop/backing_file"))?;
+    Ok(file.trim_end_matches('\n').into())
+}
+
 /// Write out the dirty pages in a part of `f`, and wait for them.
-fn write_out(f: &File, at: u64, len: u64) -> Result<()> {
+fn write_out(f: &File, at: u64, len: u64) -> std::io::Result<()> {
     let how = libc::SYNC_FILE_RANGE_WAIT_BEFORE
         | libc::SYNC_FILE_RANGE_WRITE
         | libc::SYNC_FILE_RANGE_WAIT_AFTER;
     // SAFETY: plain numbers, on a descriptor that `f` keeps open.
     let r = unsafe { libc::sync_file_range(f.as_raw_fd(), at as i64, len as i64, how) };
     if r != 0 {
-        return Err(std::io::Error::last_os_error()).context("sync_file_range");
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
@@ -340,6 +385,21 @@ impl VmInstance {
     pub async fn pause(&self) -> Result<()> {
         info!(self.id, "pausing VM for snapshot");
         self.vcpus(self.client.pause_vm(), "pause").await
+    }
+
+    /// Put the paused VM's data drive on `dev`, which a snapshot taken from here on names. An answered
+    /// error leaves it where it was; without an answer it may be on either.
+    pub async fn move_data_drive(&self, dev: &Path) -> Result<()> {
+        // A jailed one opens its disk by a path that is always the same.
+        let seen = match &self.jail {
+            Some(jail) => jail.replace_data_disk(dev)?,
+            None => dev.to_path_buf(),
+        };
+        info!(self.id, dev = %dev.display(), "moving the data drive");
+        let seen = seen.to_string_lossy();
+        timeout(QUIET, self.client.patch_drive("data", &seen))
+            .await
+            .map_err(|_| Hung("no answer to the drive's move".into()))?
     }
 
     /// Snapshot the paused VM into RAM.

@@ -6,6 +6,7 @@
 
 pub mod events;
 pub mod gateway;
+pub mod letters;
 pub mod marketing;
 pub mod smtp;
 
@@ -148,7 +149,9 @@ pub fn sns_notification_raw(notification_id: &str, message: &str) -> Vec<u8> {
 pub struct Edge {
     pub spool: Arc<Spool>,
     pub capture: Arc<CaptureBackend>,
+    /// Apps' mail, and letters.
     pub worker: Worker,
+    pub letters: Worker,
     pub app: Router,
     pub state: Arc<ApiState>,
     /// The SES event queue (redrive after [`MAX_RECEIVES`]) and its poller.
@@ -207,7 +210,8 @@ impl Harness {
         let sock = dir.path().join("edge.sock");
         let state = Arc::new(
             EdgeState::new(store.clone(), SUFFIX, Arc::new(tokio::sync::Notify::new()))
-                .with_mailto(true),
+                .with_mailto(true)
+                .with_mailboxes(true),
         );
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         let router = edge_router(state.clone());
@@ -276,16 +280,19 @@ impl Harness {
         let spool = Arc::new(Spool::open(self.spool_dir()).await.unwrap());
         let capture = Arc::new(CaptureBackend::new(self.dir.path().join("capture")).unwrap());
         let backend = backend.unwrap_or_else(|| capture.clone());
-        let worker = Worker::new(spool.clone(), policy.clone(), backend);
+        let worker = Worker::new(spool.clone(), policy.clone(), backend.clone());
+        let letters = Worker::letters(spool.clone(), policy.clone(), backend);
         let events = Arc::new(MemoryQueue::new(MAX_RECEIVES));
         let poller = Poller::new(events.clone(), Arc::new(verifier()), policy.clone());
-        let mut state = ApiState::new(policy, spool.clone(), worker.wake_handle());
+        let mut state = ApiState::new(policy, spool.clone(), worker.wake_handle())
+            .with_letters(letters.wake_handle());
         tune(&mut state);
         let state = Arc::new(state);
         Edge {
             spool,
             capture,
             worker,
+            letters,
             app: api::router(state.clone()),
             state,
             events,

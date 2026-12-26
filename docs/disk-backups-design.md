@@ -1,6 +1,6 @@
 # Disk backups: a nightly off-server copy of an app's data disk
 
-Status: **design, with a measured prototype** (2026-12-22). No product code yet. This is step 4 of the
+Status: **design, with a measured prototype** (2026-12-22). Built so far: [the keeper's check](#the-keepers-check). This is step 4 of the
 [slow-tier design's order of work](cold-storage-tier-design.md#order-of-work) and step 3 of
 [storage-scale-out-design.md](storage-scale-out-design.md). Everything after "a file is ready to seal" (sealing, copy records,
 locks, the keeper, retire notes) is that first document's and isn't repeated here.
@@ -131,8 +131,10 @@ Fencing stays as it is: `adopt_writer` still demands that Firecracker has exactl
 
 ### Apps that go to sleep or are asleep
 
-- **Hibernating during a copy:** in hibernation's own pause, push the origin down, `PATCH` to loop B, then take the memory snapshot and kill. So a memory snapshot always names a loop's path, as today, and the copy reads on. If that fails, no memory snapshot is
-  kept and the next wake is a cold boot.
+- **Hibernating during a copy:** in hibernation's own pause, push the origin down, `PATCH` to loop B, then take the memory snapshot and kill. So a memory snapshot always names a loop's path, as today, and the copy reads on.
+- **A hibernation that is called off or fails** lets the same VM run on. Before the `PATCH` it is still on the live device, and the copy goes on. After it, answered or not, the VM may write past the
+  snapshot from its first write on: **so the copy is void and the frozen view gone before the VM is resumed**, and if the view can't be dropped within 10 s the VM is killed and boots anew. It then runs on loop B, as after the way back.
+  Writing its last pages down may take 30 s of the pause; then it runs on and sleeps later. One whose guest is owed a write error can't change devices: it is synced, which tells the guest, and stopped.
 - **Waking during a copy:** attach returns the live dm device, and a wake already repoints `data` before it resumes. It takes over the copier's lease, and the empty-cache rule applies to that `PATCH` too. Tested with the copier still reading, 4 of 4 copies exact.
 - **Add a sync before hibernating**, for at most 3 s: hibernation doesn't flush the guest, so the disk of a sleeping app is as after a power cut. Everything the app had confirmed with `fsync` is there, but newer writes are only in its memory snapshot.
 - Copying only sleeping apps isn't enough. A busy app may never sleep, and it has the most to lose.
@@ -157,27 +159,47 @@ The reading step can't be split between turns, as the frozen view would have to 
 
 ## If something crashes
 
-**The new server's first act**, before it adopts, reaps or boots anything, for each VM with a handoff record:
+Four rules decide everything here:
 
-1. Firecracker says `Paused`: the old server died in a pause. **Resume it.** (Hibernation removes the handoff record before it pauses, so its VMs are never resumed by mistake.)
-2. Firecracker has the live dm device open, and its table is right: drop the snapshot and move to loop B. If that fails for 10 s, stop it, as after any failed adoption.
-3. Firecracker has a loop on this image open: write that one into the records, and adopt as today.
+- **An app without a device of a copy is started as if this feature didn't exist.** A copy pauses a VM only while its devices exist, so the names of the host's dm devices tell; nothing else is looked at, waited for or written.
+- **No app is stopped because a disk is slow.** Nothing is written before a VM is adopted. One is stopped only if it stays paused, or if it is on a live device that can't be recognised.
+- **Only a live device somebody has open can delay or fail a boot,** as that may be a writer. A frozen view, its reader or a failing table can't.
+- **No confirmed write is lost, no failed one hidden, there are never two writers,** and the sweep leaves no VM paused.
 
-Then remove every `jkbdisk-*` device whose table checks out and that nobody has open, its loops, and all areas and temp files. If the image was deleted, its path as the kernel still shows it for the loop (`… (deleted)`) must be this id's. Leftover devices are never used again.
+**The new server's first act**, before it adopts, reaps or boots anything, for each VM with a handoff record whose disk has such a device:
+
+1. If Firecracker says `Paused`, the old server died in a pause. **Resume it.** (Hibernation removes the handoff record before it pauses, so its VMs are never resumed by mistake.)
+2. If there is a live device and its table is right, make it known, as the server that made it knew it.
+
+Both are done side by side, so that neither waits for the other: a Firecracker that is slow to answer may well run again when it is adopted, and it is adopted on a live device only if that is known.
+
+The start waits at most 15 s for all of them together, and nothing in it writes to a disk. Then **adoption takes each VM where it is**: on the loop its record names, on another loop of this image if the server died in a move, or on the live device, whose loop B the record names. That one counts as a copy whose copier gave up.
+
+After that the **sweep** does the rest, in the background and again until it is done: it moves a VM off the live device on to loop B, as at the end of any copy, and removes every `jkbdisk-*` device whose table checks out, its loops, and all areas. If the image was deleted, its path as the kernel still shows it for the loop (`… (deleted)`) must be this id's. Leftover devices are never used for a copy again. A server killed inside a call can also leave a device without a table, or one with a table that waits to be swapped in; that table is checked in the same way. The sweep runs on while the server does, for a copy whose copier died without it. It holds only that app's lock, normally for less than a few seconds (writing the app's pages down stops after 2 s and goes on at the next try), and a boot of that app removes the same by itself. If a VM doesn't run after its way back, the sweep resumes it, or else kills it, and the app boots anew as after any crash.
+
+A frozen view that is dropped gets a table that fails, and its area is deleted at once. A reader that still has the device open holds nothing then: the device goes when the sweep finds it closed. Until then no new copy of that disk starts.
 
 | When | What happens |
 |---|---|
 | Server killed before, between or after the moves | As above. **Tested by killing it at eleven points**, from "devices built" to "on loop B": all eleven VMs ran on without a restart and were adopted, with nothing lost |
-| The same, and an **older server** starts | It can't adopt a paused VM or one that isn't on the recorded loop, so it stops and cold-boots it, as after any failed adoption. Nothing hangs. The leftover devices do nothing until a newer server removes them. Tested at the same points with today's `LocalLoop` code: nine cold boots, two adoptions, nothing lost |
+| The same, and an **older server** starts | It adopts a VM that is still on its own loop. It stops any other, and then **refuses to boot it**, and any app whose disk still has the devices: it waits 10 s for the loop under them, which never goes ("still in use by /dev/loopN"). Nothing is lost, but the app is down until the devices are removed, [see below](#going-back-to-an-older-server). Tested at each phase |
+| Server restarted or stopped in the planned way | It ends its copies first, 3 s at most: views dropped, VMs back on a loop, devices removed. An app whose turn hangs holds up no other's. The next server, older or not, finds no VM and no loop on them. Tested at each phase. A frozen device that a reader still has open may stay: it holds nothing, hinders no boot, and a newer server's sweep removes it |
 | Rolling back with no copy running | Nothing to do: VMs, records and memory snapshots are as today |
 | Firecracker killed at any point | The kernel writes a device's cache down when its last user closes it. The next boot uses the dm device if a copy is running, else a new loop. Tested at four points |
 | Firecracker killed, or a wake given up, just before a copy | No copy until its loop is gone. [Tested](#who-else-could-write-one-condition) |
+| Server gone while it writes a running app's pages down, for a move or before a sleep | A mark in `/run` stays, as if a write had failed: nobody can tell the two apart. The app runs and sleeps as ever, but has no copies until it boots anew. A planned exit waits up to 3 s for such a push to stop, and then none stays. A server's start deletes the marks of VMs that are gone |
 | Host crash or power cut | All dm and loop devices are gone. The image is the live disk, as today. The snapshot isn't persistent, so nothing can bring an old one back |
 | The way back keeps failing | The app runs on through the dm device, reported after an hour, and no new copy of it starts. We never restart it for this: its next sleep, deploy or stop ends it |
 | Snapshot area full or failing | The kernel marks the snapshot invalid, the reader gets `EIO`, the copy fails. Tested: the app ran on and its disk was intact |
 | The copy can't be sealed, uploaded or recorded | Snapshot dropped, retried with backoff, reported after two days as for any item |
 
-A planned restart waits for a pause in progress. It doesn't wait for a copy.
+A planned restart waits for a pause in progress. It doesn't wait for a copy to be read: it ends it.
+
+### Going back to an older server
+
+- **From a server that runs:** stop or upgrade it in the usual way. If it logs `a disk copy's devices stay for the next server`, do as after a crash.
+- **After a crash:** start the newer server once more, let it come up, and stop it in the usual way. Then start the older one.
+- **If the newer one doesn't come up, or the older one runs already:** for each name that `dmsetup ls` shows with `jkbdisk-`, the frozen ones first: `dmsetup remove --retry '<name>'`. A live device that is busy still has its app on it: the older server stops that app when it starts, and the device can go then. The app boots at its next request. Then delete what is left in `disk-areas`, next to `data-disks`. A newer server also does all this by itself when it starts.
 
 ## What was measured
 
@@ -247,7 +269,7 @@ space with zeros and delete the file, which also makes the copies smaller. Givin
 
 - **A project setting in the control store**, `disk_backup`, off by default. Not in `jkbase.toml`: it costs money, and a deploy token or an old branch mustn't change it.
 - **The project's owner sets it** (`jkbase backup disk on|off`, console). An admin can too. Each change is logged with who and when.
-- It covers the project's app disk. A dedicated database VM's disk isn't copied: managed databases have their own backups, always.
+- It covers the project's app disk. A dedicated database VM's disk isn't copied: managed databases have their own backups, always. Nor is a mail VM's: it stays on its own loop for as long as it runs, so it can't be moved to a copy's device.
 - **Off, or the disk deleted:** the job stops, then a retire note goes, so every copy is gone about 30 days later. On again starts a **new item** (`data-disk:<incarnation>`, as databases do), because
   copies arriving for a retired item raise an alert.
 - **Billed on the image's allocated bytes** at each nightly copy, averaged over the month. Not on compressed size, which the tenant can't predict. Retired copies aren't billed.
@@ -261,15 +283,29 @@ space with zeros and delete the file, which also makes the copies smaller. Givin
 
 ## The keeper's check
 
-In its throwaway microVM, on a scratch copy of the decrypted image:
+The host decrypts and decompresses the image into a sparse file, never longer than its record says, and only if there is room for all of it. It never looks inside.
+In the throwaway microVM (`crates/jkbase-copycheck/src/disk.rs`), on that scratch copy:
 
-1. `e2fsck -E journal_only`, as a real mount would do. A copy like this normally has a journal to replay.
-2. `e2fsck -fn`. Clean is good; anything it would repair is bad.
-3. Mount read-only and list the root.
+1. The first superblock must be there, with a right checksum: `e2fsck` would quietly take a backup of it, and a mount wouldn't.
+2. `e2fsck -E journal_only -p`, as a real mount would do. A copy like this normally has a journal to replay.
+3. `e2fsck -fn`. Clean is good; anything it would repair is bad.
+4. Mount read-only and list the root.
 
-Out of time or memory is `CouldNotTell`, never bad. The first copy is checked, then one a week, as designed for disks.
+**The exit codes aren't enough for the journal.** With a damaged one, `e2fsck` makes a new journal (exit 1) or gives up half-way (exit 0, and only its output says so), and step 3 then finds
+the rest clean. So exit 1 in step 2 is bad, and so are the few fixed phrases it has for a journal it gave up on. A replay, and files deleted while still open, exit 0. **What neither shows:** a journal whose newest
+entries are wiped out looks the same as one that ended there, to `e2fsck` and to the kernel. The SHA-256 in the record rules out that it happened to the copy.
 
-**A bad copy may mean a bad live disk.** If the live filesystem is damaged, every copy fails, the last good one is kept however old it is, and the owner is told that the *disk* needs attention. We don't open the tenant's own
+**Known limit: a noted error and a file deleted while open, together, are bad.** Each alone is good. But once the kernel has noted an error in the superblock, `e2fsck` no longer goes by the list of files
+that were deleted while still open, and what they hold is then left to repair. The data in such a copy could be restored all the same. We keep the stricter answer: it errs on the safe side,
+as the last good copy stays. An app that always holds a deleted file open gets no new good copy from then on, until its file system is repaired.
+
+**Each `e2fsck` gets a third of the VM's time** (`fsck_limit`), as some damage hangs it for good. One that is ended for it says nothing about the copy.
+
+Out of time, memory or space, `e2fsck` failing, a feature it doesn't know and a scratch drive that can't be read are `CouldNotTell`, never bad. The first copy is checked, then one a week, as designed for disks.
+
+**A bad copy may mean a bad live disk, or only a bad copy.** If the live filesystem is damaged, every copy fails, and the last good one is kept however old it is. A copy lost or altered at the provider is bad too, with the disk
+as sound as ever, and the verdict doesn't say which it was. So the owner is told, in fixed words true of both (`BAD_DISK_COPY`), that the newest copy can't be used, that the last good one is kept, and that the disk itself may be damaged if this goes on.
+The check's reason comes from a VM that read the tenant's bytes, and only we see it: it tells us which. We don't open the tenant's own
 databases: the check promises a sound filesystem as it was at one moment, no more.
 
 ## Restoring
@@ -316,10 +352,10 @@ A project that didn't opt in gets an empty disk and is listed.
 
 ## What the first version needs now
 
-**Nothing in the format.** `ItemKind::Disk` exists, `CopyRecord::validate` accepts a disk as exactly one `Main` file, uploads above the single-file limit go in parts, and the keeper's report names records, not kinds. An 8 GB image fits all of it. Two rules
-to confirm in the keeper before it ships (its deletion code wasn't written yet when this was, so neither is checked):
+**Nothing in the format.** `ItemKind::Disk` exists, `CopyRecord::validate` accepts a disk as exactly one `Main` file, uploads above the single-file limit go in parts, and the keeper's report names records, not kinds. An 8 GB image fits all of it. The keeper holds
+to two rules that this rests on (tests: `crates/jkbase-keeper/src/sim/disks.rs`):
 
-1. **A disk copy it can't check yet is `CouldNotTell`**, not good and not bad.
+1. **A disk copy it can't check is `CouldNotTell`**, not good and not bad.
 2. **A record it can't read or doesn't understand stops all deletion.** Otherwise a later record format, met by an older keeper, would leave its files looking unnamed, and they would be deleted once their locks ran out.
 
 If changed blocks ever come, the keeper is upgraded before the server.
@@ -334,7 +370,7 @@ Each PR gets the adversarial review that isolation changes get.
 | 2 | **The two moves**: devices, names and table checks, **the condition and its watch** with a test for each way to break it, push and empty, budget and watchdog, cancel, hibernate and wake during a copy, recovery at boot, sweep. A test that kills the server at every step, with this and the previous version starting after. **Passes the [limits](#what-was-measured) on production's disks** | 1 |
 | 3 | **The setting**, catalogue item, usage figures, API, CLI, console | – |
 | 4 | **The copy job**: owner turns, read cap, space check, seal, record, retire. Off unless the setting is on | 2, 3 |
-| 5 | **The keeper's disk check** | the keeper and its microVM |
+| 5 | **The keeper's disk check** (built) | the keeper and its microVM |
 | 6 | **Restore one app**: fetch, intent, exchange, undo. A test that kills the server at every step | 1, 4 |
 | 7 | **`restore-disk`** for a lost server, runbook, one full rehearsal | 4 |
 

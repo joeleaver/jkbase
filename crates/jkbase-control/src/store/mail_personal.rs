@@ -1,26 +1,30 @@
 //! Managed mailboxes: the gate of the `personal` stream, mail people write from their mailboxes
 //! (docs/managed-mailboxes-design.md §6).
 //!
-//! **Not asked by anything yet,** and it would refuse if it were: no project has the stream's
-//! tenant at the provider. This build only has to *read* what a later one writes: a send record, a
-//! day's counts, a pause or a provisioned row that names `personal` can't be read by a build from
-//! before the stream, so the reader ships first.
+//! **Off in every build:** the server names no mail VM to the edge while mailboxes are switched off
+//! (`mail/attest.rs`), and makes no project the stream's tenant at the provider
+//! (`mail/provision_personal.rs`), without which the gate refuses. A send record, a day's counts, a pause or a provisioned row that names `personal`
+//! can't be read by a build from before the stream, so nothing writes one before the switch.
 //!
 //! **Assume the mail VM is hostile** (P0-MBX-2). Its project comes from the server's own reading of
 //! its address, and it can write only as an address in the host's list of that project's mailboxes,
 //! within the host's caps. Aliases stay in that list when their domain is removed, so an address
-//! counts only while its domain is verified and bound, asked in the same transaction.
+//! counts only while its domain is verified and bound, asked in the same transaction
+//! (`mail_letter_sender.rs`).
 
 use super::mail_domains::unreadable_row;
+use super::mail_gateway::unauthorized;
+use super::mail_letter_sender::LetterSender;
 use super::mail_marketing::keys_with_prefix;
 use super::mail_sends::{canonical_recipients, decode, refuse, suppression_key};
-use super::mailbox_plane::under;
 use super::txn::ReadTxn;
 use super::*;
 use crate::mail::policy;
 use jkbase_common::mail_edge::{
-    Authorization, AuthorizeResponse, MAX_PERSONAL_MESSAGE_BYTES, RefusalCode, Stream,
+    Authorization, AuthorizeRequest, AuthorizeResponse, LetterRecipientResponse,
+    MAX_PERSONAL_MESSAGE_BYTES, RefusalCode, Stream,
 };
+use jkbase_common::vm_role::VmRole;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The `key_id` a mailbox's send records: it has no key. Real ones are `JKMK…`.
@@ -33,7 +37,7 @@ pub const PERSONAL_BOUNCE_WINDOW_SECS: u64 = 7 * 86_400;
 pub const PERSONAL_REFUSAL_SECS: u64 = 7 * 86_400;
 
 /// One message from a project's mail VM.
-pub struct PersonalSend<'a> {
+pub(crate) struct PersonalSend<'a> {
     /// Whose mail VM it is, from the server's own reading of its address, never from the VM.
     pub project_id: &'a str,
     pub tenant_id: &'a str,
@@ -84,52 +88,78 @@ impl Bounces {
 }
 
 impl Store {
-    /// The gate for one message of the `personal` stream, and its reservation, in one write
-    /// transaction. As [`Store::authorize_mail_send`], but the sender is a mailbox, the caps are
-    /// the stream's own, and another stream's suppressions don't count: what somebody thinks of a
-    /// newsletter isn't about letters.
-    pub fn authorize_personal_send(
+    /// One letter from a mail VM, `ctx.gateway`: whose it is comes from the address the server
+    /// attested, resolved again in the transaction that admits the letter, and never from `req`,
+    /// where a stream, key or list that isn't a letter's is refused. No other VM is let in.
+    pub fn authorize_letter(
+        &self,
+        req: &AuthorizeRequest,
+        ctx: AuthorizeCtx<'_>,
+    ) -> Result<AuthorizeResponse> {
+        let txn = self.db.begin_write()?;
+        let not_a_mail_vm = "letters are open only to a project's mail VM";
+        let Some(peer) = &ctx.gateway else {
+            return Ok(unauthorized(not_a_mail_vm));
+        };
+        let owner = match Self::peer_in(&txn, peer, ctx.host_id)? {
+            Ok(o) => o,
+            Err(refusal) => return Ok(refusal),
+        };
+        match owner.role {
+            VmRole::Mail => {}
+            VmRole::App | VmRole::Db => return Ok(unauthorized(not_a_mail_vm)),
+        }
+        // An edge from before letters asks for an app's stream, and would send a copy each.
+        if req.stream != Stream::Personal {
+            return Ok(refuse(
+                RefusalCode::StreamUnavailable,
+                "mail from a mailbox can't be taken yet; try again later",
+            ));
+        }
+        if req.key_secret.is_some() || req.list.is_some() {
+            return Ok(unauthorized("a mail VM has no mail key and no list"));
+        }
+        let send = PersonalSend {
+            project_id: &owner.project_id,
+            tenant_id: &owner.tenant_id,
+            // Without one, as for the null sender, nothing equals `From`.
+            mail_from: req.mail_from.as_deref().unwrap_or_default(),
+            from: &req.from,
+            sender: req.sender.as_deref(),
+            recipients: &req.recipients,
+            size: req.size,
+        };
+        Self::personal_gate(txn, &send, ctx.mail_suffix, ctx.burst, ctx.now)
+    }
+
+    /// The gate alone, for a sender named by the test.
+    #[cfg(test)]
+    pub(crate) fn authorize_personal_send(
         &self,
         send: &PersonalSend<'_>,
         mail_suffix: &str,
         burst: &mut dyn FnMut(&str) -> bool,
         now: u64,
     ) -> Result<AuthorizeResponse> {
+        Self::personal_gate(self.db.begin_write()?, send, mail_suffix, burst, now)
+    }
+
+    /// The gate for one message of the `personal` stream, and its reservation, in `txn`, which it
+    /// commits. As [`Store::authorize_mail_send`], but the sender is a mailbox, the caps are
+    /// the stream's own, and another stream's suppressions don't count: what somebody thinks of a
+    /// newsletter isn't about letters.
+    ///
+    /// What passes by itself (mailboxes being switched on or off, a stream the provider doesn't
+    /// have yet) is a refusal to try again after, so the mail server keeps the letter.
+    fn personal_gate(
+        txn: WriteTxn,
+        send: &PersonalSend<'_>,
+        mail_suffix: &str,
+        burst: &mut dyn FnMut(&str) -> bool,
+        now: u64,
+    ) -> Result<AuthorizeResponse> {
         const STREAM: Stream = Stream::Personal;
-        let txn = self.db.begin_write()?;
         let project_id = send.project_id;
-        let outbound = Self::outbound_bound_in(
-            &txn.open_table(MAIL_OUTBOUND)?,
-            &txn.open_table(PROJECTS)?,
-            &txn.open_table(MAIL_APPROVALS)?,
-            project_id,
-        )?;
-        let Some(mut outbound) = outbound.filter(|o| o.approved() && o.tenant_id == send.tenant_id)
-        else {
-            return Ok(refuse(
-                RefusalCode::NotApproved,
-                "outbound mail is not approved for this project",
-            ));
-        };
-        let on = Self::plane_bound_in(&txn, project_id)?.is_some_and(|p| {
-            matches!(
-                p.state,
-                PlaneState::Starting | PlaneState::On | PlaneState::Upgrading
-            )
-        });
-        if !on {
-            return Ok(refuse(
-                RefusalCode::NotApproved,
-                "this project's mailboxes are not on",
-            ));
-        }
-        if let Some(refusal) = Self::paused_in(&txn, &outbound, STREAM)? {
-            return Ok(refusal);
-        }
-        let provisioned = match Self::provisioned_in(&txn, &outbound, STREAM)? {
-            Ok(p) => p,
-            Err(refusal) => return Ok(refusal),
-        };
         // Who: one address in every place that names a sender, and a mailbox's.
         let from = policy::outbound_address(send.from);
         let others = std::iter::once(send.mail_from).chain(send.sender);
@@ -143,22 +173,33 @@ impl Store {
                 "From, Sender and the envelope sender must be the same address",
             ));
         };
-        let verified = Self::sendable_domains_in(&txn, project_id, Stream::Personal, &provisioned)?;
-        let mailbox = match policy::sending_domain(&from, &verified, mail_suffix) {
-            Some(_) => Self::mailbox_sender_in(&txn, project_id, &from, &verified)?,
-            None => None,
+        // Asked again before the letter goes, by the same rule.
+        let sender = Self::letter_sender_in(&txn, project_id, send.tenant_id, &from, mail_suffix)?;
+        let LetterSender {
+            mut outbound,
+            mailbox,
+        } = match sender {
+            Ok(s) => s,
+            Err(stop) => return Ok(stop.at_gate()),
         };
-        let Some(mailbox) = mailbox else {
+        // Not asked again: switching mailboxes off loses no letter already accepted.
+        let on = Self::plane_bound_in(&txn, project_id)?.is_some_and(|p| {
+            matches!(
+                p.state,
+                PlaneState::Starting | PlaneState::On | PlaneState::Upgrading
+            )
+        });
+        if !on {
             return Ok(refuse(
-                RefusalCode::FromNotAllowed,
-                format!("'{from}' is not an address of a mailbox that can send"),
+                RefusalCode::StreamUnavailable,
+                "this project's mailboxes are not on",
             ));
-        };
+        }
         let recipients = match canonical_recipients(send.recipients) {
             Ok(r) => r,
             Err(why) => return Ok(refuse(RefusalCode::BadRecipients, why)),
         };
-        // `RCPT` has refused these one by one ([`Self::personal_refusal`]). One that came to be
+        // `RCPT` has refused these one by one ([`Self::letter_recipient`]). One that came to be
         // refused since then refuses the message: nobody may think it went.
         for r in &recipients {
             if Self::personal_refusal_in(&txn, &outbound.mail_id, r, now)?.is_some() {
@@ -218,52 +259,36 @@ impl Store {
         }))
     }
 
-    /// The id of the project's mailbox that may write as `address` (canonical) now: an active one
-    /// that has exactly this address, no `+tag`, on one of `verified`, the domains that are
-    /// verified and bound in this transaction. A suspended one can't sign in, so it can't write.
-    ///
-    /// `Err` if it isn't found and a row can't be read: that one may be it.
-    pub(super) fn mailbox_sender_in(
-        txn: &impl ReadTxn,
-        project_id: &str,
+    /// The answer at `RCPT` to the mail VM `peer`: one recipient its project's letters can't go to
+    /// is refused by itself, and the rest go. Of any other project's bounces it learns nothing.
+    pub fn letter_recipient(
+        &self,
+        peer: &GatewayPeer,
+        host_id: &str,
         address: &str,
-        verified: &[String],
-    ) -> Result<Option<String>> {
-        // The domain itself: a mailbox is never on a name below it.
-        let ours = address
-            .rsplit_once('@')
-            .is_some_and(|(_, d)| verified.iter().any(|v| v == d));
-        let plane = match ours {
-            true => Self::plane_bound_in(txn, project_id)?,
-            false => None,
+        now: u64,
+    ) -> Result<LetterRecipientResponse> {
+        let owner = self.mail_gateway_owner(peer.ip, host_id)?;
+        let Some(owner) = owner.filter(|o| *o == peer.owner && o.role == VmRole::Mail) else {
+            return Ok(LetterRecipientResponse::Unknown);
         };
-        let Some(plane) = plane else {
-            return Ok(None);
+        let refused = |message: &str| LetterRecipientResponse::Refused {
+            message: message.into(),
         };
-        let (lo, hi) = under(&plane.mbx_id);
-        let mut unreadable = false;
-        for e in txn.read_table(MAILBOXES)?.range(lo.as_str()..hi.as_str())? {
-            let (k, v) = e?;
-            match decode::<Mailbox>(v.value()) {
-                Ok(m) if m.has(address) => {
-                    return Ok((m.state == MailboxState::Active).then_some(m.id));
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    unreadable_row("mailbox", k.value(), &e);
-                    unreadable = true;
-                }
-            }
+        if policy::outbound_address(address).is_none() {
+            return Ok(refused("not an address letters can go to"));
         }
-        anyhow::ensure!(
-            !unreadable,
-            "a mailbox of the sender's project can't be read"
-        );
-        Ok(None)
+        Ok(
+            match self.personal_refusal(&owner.project_id, address, now)? {
+                Some(_) => {
+                    refused("mail to this address has bounced too often; try again in a few days")
+                }
+                None => LetterRecipientResponse::Accepted,
+            },
+        )
     }
 
-    /// Until when `project_id`'s mailboxes can't write to `address`, for the answer at `RCPT`:
-    /// `550` for this recipient, and the rest go.
+    /// Until when `project_id`'s mailboxes can't write to `address`.
     pub fn personal_refusal(
         &self,
         project_id: &str,

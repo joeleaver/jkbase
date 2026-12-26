@@ -94,6 +94,20 @@ capped "disk-limits failed"
 install -m0755 "$KEEPER" "$DIR/built/jkbase-keeper"
 echo "ok   a cap outlives a failure to look at the disks"
 
+# A build that fails, here for want of a kernel; `cargo` does nothing.
+mkdir "$DIR/bin"
+printf '#!/bin/sh\n' >"$DIR/bin/cargo"
+chmod 0755 "$DIR/bin/cargo"
+rc=0
+PATH="$DIR/bin:$PATH" FC_DIR="$DIR/nothing" KEEPER_NAME="$ID" KEEPER_LIB="$DIR/lib" KEEPER_BIN="$DIR/keeper" \
+    tools/install-keeper-check.sh 2>"$DIR/said" || rc=$?
+[ "$rc" = 1 ] || fail "a failed build: exit $rc"
+grep -q "NEITHER was updated" "$DIR/said" && grep -q "go on working" "$DIR/said" ||
+    fail "a failed build: $(cat "$DIR/said")"
+installed first
+systemctl is-active --quiet "$ID-check.socket" || fail "a failed build: no socket"
+echo "ok   a failed build leaves the old set and says so"
+
 fill second
 sudo systemctl start "$ID.timer"
 sudo systemctl start --no-block "$ID.service"

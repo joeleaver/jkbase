@@ -181,6 +181,7 @@ impl Host {
             db_preauth_per_ip_max: 32,
             db_max_per_project: 64,
             static_edge: None,
+            mail_setup: false,
             mail_dav: limits.map(|limits| MailDavConfig {
                 backend: host.plane.clone(),
                 sessions: host.sessions.clone(),

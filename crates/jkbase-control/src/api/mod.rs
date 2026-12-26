@@ -51,6 +51,7 @@ pub(crate) mod git;
 mod l4;
 mod mail;
 mod mail_approval;
+mod mail_client_setup;
 mod mail_keys;
 mod mail_marketing;
 mod mail_outbound;
@@ -352,11 +353,19 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         .route("/git/{id}/info/refs", get(git_info_refs))
         .route("/git/{id}/git-receive-pack", post(git_receive_pack));
 
+    // Not there at all while mailboxes are off: every path answers as if this didn't exist.
+    let programs = if state.mailboxes {
+        mail_client_setup::routes()
+    } else {
+        Router::new()
+    };
+
     Router::new()
         .merge(authenticated)
         .merge(public)
         .merge(triggers)
         .merge(mailbox_setup::routes())
+        .merge(programs)
         .layer(cors)
         .with_state(state)
 }
@@ -379,6 +388,8 @@ mod hang_up_tests;
 mod push_queue_tests;
 #[cfg(test)]
 mod mail_approval_tests;
+#[cfg(test)]
+mod mail_client_setup_tests;
 #[cfg(test)]
 mod mail_outbound_tests;
 #[cfg(test)]

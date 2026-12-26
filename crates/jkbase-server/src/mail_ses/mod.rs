@@ -262,4 +262,12 @@ impl MailProvider for SesProvisioner {
         }
         gone_is_gone(self.api.set_tenant_sending(&arn, !paused).await)
     }
+
+    async fn identity_verified(&self, domain: &str) -> Result<bool> {
+        match self.api.identity_verified(domain).await {
+            Ok(verified) => Ok(verified),
+            Err(SesError::NotFound) => Err(ProviderGone.into()),
+            Err(e) => Err(e.into()),
+        }
+    }
 }

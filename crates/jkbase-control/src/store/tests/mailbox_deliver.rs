@@ -97,6 +97,10 @@ impl MailboxHost for Vms {
         self.now.fetch_sub(1, Ordering::SeqCst);
         (self.say)(copy)
     }
+
+    async fn notify(&self, _: &MailboxPlane, _: &Mailbox, _: &[u8], _: Times) -> Tried {
+        panic!("no letter failed")
+    }
 }
 
 /// An app that takes everything, at once.

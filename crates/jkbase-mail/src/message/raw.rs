@@ -123,13 +123,15 @@ pub(super) fn submission(
     rcpts: &[String],
     msg_id: &str,
     now_unix: u64,
+    max: u64,
+    read_directives: bool,
 ) -> Result<(Prepared, Directives), MessageError> {
-    if msg.len() as u64 > MAX_MESSAGE_BYTES {
+    if msg.len() as u64 > max {
         return Err(MessageError::TooLarge);
     }
     let to = parse_recipient_list("RCPT TO", rcpts)?;
     let recipients = envelope(to.iter().map(|m| m.addr.as_str()))?;
-    normalise(msg, recipients, msg_id, now_unix, true)
+    normalise(msg, recipients, msg_id, now_unix, read_directives)
 }
 
 fn normalise(

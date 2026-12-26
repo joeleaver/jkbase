@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use jkbase_common::mail_edge::*;
+use jkbase_common::vm_role::VmRole;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -69,6 +70,8 @@ pub struct EdgeState {
     /// Wakes the provisioner when the reputation gate pauses a stream.
     pub provision_kick: Arc<tokio::sync::Notify>,
     pub burst: Mutex<BurstLimiter>,
+    /// Whether this build's mailboxes are switched on. Off, no mail VM is named to the edge.
+    pub mailboxes: bool,
     /// Gateway submission tickets (`super::attest`): what a keyless send presents at `authorize`.
     pub tickets: Mutex<super::attest::TicketBook>,
     /// The clock (tests pin it).
@@ -83,6 +86,7 @@ impl EdgeState {
             web_host: default_web_host(mail_suffix),
             mailto: false,
             host_id: String::new(),
+            mailboxes: false,
             provision_kick,
             burst: Mutex::new(BurstLimiter::default()),
             tickets: Mutex::new(Default::default()),
@@ -93,7 +97,10 @@ impl EdgeState {
 
 /// `m.{domain}` → `mail.{domain}`, the host the proxy forwards to the edge.
 fn default_web_host(mail_suffix: &str) -> String {
-    format!("mail.{}", mail_suffix.strip_prefix("m.").unwrap_or(mail_suffix))
+    format!(
+        "mail.{}",
+        mail_suffix.strip_prefix("m.").unwrap_or(mail_suffix)
+    )
 }
 
 impl EdgeState {
@@ -104,6 +111,11 @@ impl EdgeState {
 
     pub fn with_mailto(mut self, mailto: bool) -> Self {
         self.mailto = mailto;
+        self
+    }
+
+    pub fn with_mailboxes(mut self, on: bool) -> Self {
+        self.mailboxes = on;
         self
     }
 
@@ -119,12 +131,14 @@ pub fn edge_router(state: Arc<EdgeState>) -> Router {
         .route(PATH_AUTHORIZE, post(authorize))
         .route(PATH_RELEASE, post(release))
         .route(PATH_CHECK, post(check))
+        .route(PATH_LETTER_RECIPIENT, post(letter_recipient))
         .route(PATH_SUBMITTED, post(submitted))
         .route(PATH_FAILED, post(failed))
         .route(PATH_EVENT, post(event))
         .route(PATH_HEALTH, post(health))
         .merge(super::edge_marketing::marketing_routes())
         .merge(super::mailbox_notices::notice_routes())
+        .merge(super::letter_ids::letter_id_routes())
         .layer(axum::extract::DefaultBodyLimit::max(MAX_EDGE_BODY))
         .with_state(state)
 }
@@ -202,21 +216,50 @@ async fn authorize(
                 .unwrap_or_else(|e| e.into_inner())
                 .admit(mail_id, now)
         };
-        s.store.authorize_mail_send(
-            &req,
-            AuthorizeCtx {
-                now,
-                mail_suffix: &s.mail_suffix,
-                web_host: &s.web_host,
-                mailto: s.mailto,
-                host_id: &s.host_id,
-                gateway,
-                burst: &mut burst,
-            },
-        )
+        // Which gate: the attested VM's role, never the request. Each refuses the other's VM.
+        let role = gateway.as_ref().map(|p| p.owner.role);
+        let ctx = AuthorizeCtx {
+            now,
+            mail_suffix: &s.mail_suffix,
+            web_host: &s.web_host,
+            mailto: s.mailto,
+            host_id: &s.host_id,
+            gateway,
+            burst: &mut burst,
+        };
+        match role {
+            Some(VmRole::Mail) => s.store.authorize_letter(&req, ctx),
+            None | Some(VmRole::App | VmRole::Db) => s.store.authorize_mail_send(&req, ctx),
+        }
     })
     .await;
     match res {
+        Ok(r) => Json(r).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// The ticket is used up by the question, as by a letter's.
+async fn letter_recipient(
+    State(st): State<Arc<EdgeState>>,
+    Json(req): Json<LetterRecipientRequest>,
+) -> Response {
+    let now = (st.now)();
+    let peer = st
+        .tickets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .redeem(&req.gateway_ticket, now);
+    let Some(peer) = peer else {
+        return Json(LetterRecipientResponse::Unknown).into_response();
+    };
+    let s = st.clone();
+    match blocking("letter recipient", move || {
+        s.store
+            .letter_recipient(&peer, &s.host_id, &req.recipient, now)
+    })
+    .await
+    {
         Ok(r) => Json(r).into_response(),
         Err(r) => r,
     }
@@ -250,12 +293,16 @@ async fn check(State(st): State<Arc<EdgeState>>, Json(req): Json<CheckRequest>) 
 async fn submitted(State(st): State<Arc<EdgeState>>, Json(req): Json<SubmittedReport>) -> Response {
     let s = st.clone();
     let res = blocking("submitted", move || {
-        s.store.submitted_mail_send(
-            &req.send_id,
-            &req.recipient,
-            &req.provider_message_id,
-            (s.now)(),
-        )
+        let (id, now) = (&req.provider_message_id, (s.now)());
+        if req.recipients.is_empty() {
+            return s
+                .store
+                .submitted_mail_send(&req.send_id, &req.recipient, id, now);
+        }
+        let to: Vec<&str> = req.recipients.iter().map(String::as_str).collect();
+        let written = req.message_id.as_deref();
+        s.store
+            .submitted_letter(&req.send_id, &to, id, written, now)
     })
     .await;
     match res {
@@ -307,7 +354,8 @@ async fn health(State(st): State<Arc<EdgeState>>, Json(_): Json<HealthRequest>) 
     }
 }
 
-/// Ledger retention (sends 30 days, day rows 8, replay keys 29: `SNS_SEEN_RETENTION_SECS`), hourly.
+/// Ledger retention (sends 30 days, day rows 8, replay keys 29: `SNS_SEEN_RETENTION_SECS`; letters'
+/// ids 400), hourly.
 pub async fn ledger_gc_loop(store: Store) {
     loop {
         let s = store.clone();
@@ -323,6 +371,7 @@ pub async fn ledger_gc_loop(store: Store) {
             Ok(Err(e)) => tracing::error!(error = %e, "mail ledger gc failed"),
             Err(e) => tracing::error!(error = %e, "mail ledger gc panicked"),
         }
+        super::letter_ids::sweep(&store, crate::auth::timestamp()).await;
         tokio::time::sleep(LEDGER_GC_EVERY).await;
     }
 }

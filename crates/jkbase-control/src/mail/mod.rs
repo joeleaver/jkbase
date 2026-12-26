@@ -5,12 +5,16 @@
 //! DNS credential and no DKIM private key (P0-MAIL-8).
 
 pub mod attest;
+pub mod client_setup;
 pub mod dkim;
 pub mod dns;
 pub mod edge;
 pub mod inbound;
+mod letter_notice_text;
+pub mod letter_notices;
 pub mod edge_marketing;
 mod deliver_body;
+mod letter_ids;
 pub mod mailbox_deliver;
 pub mod mailbox_notices;
 mod mailbox_places;
@@ -18,6 +22,7 @@ mod mailbox_inbound;
 pub mod peer;
 pub mod policy;
 pub mod provision;
+mod provision_personal;
 pub mod reconcile;
 pub mod release;
 
@@ -25,3 +30,5 @@ pub mod release;
 mod tests;
 #[cfg(test)]
 mod tests_provision;
+#[cfg(test)]
+mod tests_provision_personal;

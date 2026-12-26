@@ -15,6 +15,7 @@ mod forward;
 mod headers;
 mod host;
 mod listen;
+mod mail_setup;
 #[cfg(test)]
 mod tests;
 
@@ -186,6 +187,9 @@ pub struct ProxyConfig {
     /// Calendars and contacts of the managed mailboxes, at `<mbx_id>.mail.{domain}`. `None`: these
     /// are names nobody has.
     pub mail_dav: Option<mail_dav::MailDavConfig>,
+    /// Mail programs may ask `autoconfig.` and `autodiscover.{domain}` how to set themselves up; the
+    /// API at `api_addr` answers. `false`: these are names like any other.
+    pub mail_setup: bool,
 }
 
 struct SharedState {
@@ -206,6 +210,7 @@ struct SharedState {
     db_ingress: Option<Arc<db_ingress::DbIngress>>,
     static_edge: Option<edge::StaticEdge>,
     mail_dav: Option<mail_dav::MailDav>,
+    mail_setup: bool,
 }
 
 impl SharedState {
@@ -276,6 +281,7 @@ pub async fn serve(
         db_ingress,
         static_edge: config.static_edge,
         mail_dav,
+        mail_setup: config.mail_setup,
     });
 
     // [R-drain] A raw DB relay never EOFs on its own, so on shutdown force-close every live
@@ -429,6 +435,15 @@ async fn proxy_request(
         && dav.owns(hostname)
     {
         return Ok(dav.answer(hostname, client, req).await);
+    }
+
+    // Before the domain registry: a project that had one of these names from before they were
+    // reserved must not be the one to say where people's mail passwords go.
+    if shared.mail_setup
+        && let Some(which) = mail_setup::setup_host(hostname, &shared.domain)
+        && let Some(ref addr) = *shared.api_addr
+    {
+        return Ok(mail_setup::answer(&shared, addr, which, client, req).await);
     }
 
     // The platform's `/_jkbase/` control namespace is host→VM only: refuse it on EVERY tenant

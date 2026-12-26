@@ -61,6 +61,7 @@ fn event(n: &str, provider_id: &str, kind: ProviderEventKind) -> ProviderEvent {
         provider_message_id: provider_id.into(),
         kind,
         timestamp: NOW,
+        said: Default::default(),
     }
 }
 

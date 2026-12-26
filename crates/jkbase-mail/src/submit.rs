@@ -16,7 +16,7 @@ use crate::api::ApiState;
 use crate::message::Prepared;
 use crate::message::unsub::{body_hash, set_unsubscribe};
 use crate::policy::PolicyError;
-use crate::spool::SpoolError;
+use crate::spool::{Outgoing, SpoolError};
 
 /// One message to submit, with who sends it.
 pub struct Submission {
@@ -30,6 +30,8 @@ pub struct Submission {
     /// Our id; also the stamped Message-ID's left half where the tenant gave none.
     pub msg_id: String,
     pub prepared: Prepared,
+    /// The envelope sender of a letter from a mail VM, for the gate to hold against `From`.
+    pub mail_from: Option<String>,
     pub now: u64,
     /// Who the caller already charged for this message (a gateway session's sender, named at
     /// connect): one the gate now resolves differently is refused, not spooled.
@@ -72,6 +74,7 @@ pub async fn submit(st: &ApiState, sub: Submission) -> Result<Accepted, SubmitEr
         list,
         msg_id,
         mut prepared,
+        mail_from,
         now,
         sender,
     } = sub;
@@ -88,7 +91,8 @@ pub async fn submit(st: &ApiState, sub: Submission) -> Result<Accepted, SubmitEr
         recipients: prepared.recipients.clone(),
         size,
         list,
-        body_hash: (!marketing).then(|| body_hash(&prepared.bytes)),
+        body_hash: (stream == Stream::Transactional).then(|| body_hash(&prepared.bytes)),
+        mail_from,
     };
     let auth: Authorization = match st.policy.authorize(&areq).await {
         Ok(AuthorizeResponse::Authorized(a)) => a,
@@ -125,16 +129,22 @@ pub async fn submit(st: &ApiState, sub: Submission) -> Result<Accepted, SubmitEr
         .spool
         .accept(
             &auth,
-            &msg_id,
-            &prepared.from,
-            &prepared.recipients,
-            prepared.bytes,
+            Outgoing {
+                letter: stream == Stream::Personal,
+                msg_id: &msg_id,
+                from: &prepared.from,
+                recipients: &prepared.recipients,
+                body: prepared.bytes,
+            },
             now,
         )
         .await;
     match res {
         Ok(()) => {
-            st.wake.notify_one();
+            match stream {
+                Stream::Personal => st.letter_wake.notify_one(),
+                Stream::Transactional | Stream::Marketing => st.wake.notify_one(),
+            }
             tracing::info!(send_id = %auth.send_id, project = %auth.project_id, "mail spooled");
             Ok(Accepted {
                 send_id: auth.send_id,
@@ -181,7 +191,8 @@ pub(crate) fn message_id_of(bytes: &[u8]) -> Option<String> {
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .unwrap_or(bytes.len());
-    let head = std::str::from_utf8(&bytes[..head_end]).ok()?;
+    // Other headers may be in any 8-bit charset.
+    let head = String::from_utf8_lossy(&bytes[..head_end]);
     let mut lines = head.split("\r\n").peekable();
     while let Some(line) = lines.next() {
         let Some((name, value)) = line.split_once(':') else {
@@ -194,7 +205,8 @@ pub(crate) fn message_id_of(bytes: &[u8]) -> Option<String> {
         while let Some(next) = lines.next_if(|l| l.starts_with([' ', '\t'])) {
             v.push_str(next.trim());
         }
-        return Some(v.trim_start_matches('<').trim_end_matches('>').to_string());
+        let id = v.trim_start_matches('<').trim_end_matches('>');
+        return (!id.contains(char::REPLACEMENT_CHARACTER)).then(|| id.to_string());
     }
     None
 }
@@ -210,5 +222,8 @@ mod tests {
         let folded = b"message-id:\r\n <x@y>\r\n\r\n";
         assert_eq!(message_id_of(folded).as_deref(), Some("x@y"));
         assert_eq!(message_id_of(b"Subject: x\r\n\r\n"), None);
+        let latin1 = b"Subject: caf\xe9\r\nMessage-ID: <x@y>\r\n\r\n";
+        assert_eq!(message_id_of(latin1).as_deref(), Some("x@y"));
+        assert_eq!(message_id_of(b"Message-ID: <\xe9@y>\r\n\r\n"), None);
     }
 }

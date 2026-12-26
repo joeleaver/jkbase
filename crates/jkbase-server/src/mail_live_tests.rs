@@ -209,7 +209,7 @@ async fn live_ses_sandbox_round_trip() {
     // what they made, then the tenant's own records.
     eprintln!("-- teardown");
     let _ = store.delete_mail_outbound(PROJECT);
-    match provision_pass(&store, &ses, now()).await {
+    match provision_pass(&store, &ses, false, now()).await {
         Ok(r) => eprintln!("-- provider teardown: {r:?}"),
         Err(e) => eprintln!("!! provider teardown failed: {e:#}"),
     }
@@ -336,7 +336,7 @@ async fn run(
     let lookup = doh();
     let r = run_pass(store, Some(dns), &lookup, settings, now(), 100).await?;
     ensure!(r.created == 3, "published before approval: {r:?}");
-    let p = provision_pass(store, ses, now()).await?;
+    let p = provision_pass(store, ses, false, now()).await?;
     ensure!(
         p.tenants_created == 0 && p.identities_created == 1,
         "provisioned before approval: {p:?}"
@@ -346,7 +346,7 @@ async fn run(
     let r = run_pass(store, Some(dns), &lookup, settings, now(), 100).await?;
     eprintln!("-- DNS after approval: {r:?}");
     ensure!(r.created >= 3 && r.failed == 0, "DNS publish: {r:?}");
-    let p = provision_pass(store, ses, now()).await?;
+    let p = provision_pass(store, ses, false, now()).await?;
     eprintln!("-- provider after approval: {p:?}");
     ensure!(
         // -tx and -mk, and the project's domain.
@@ -370,7 +370,7 @@ async fn run(
         Duration::from_secs(300),
         Duration::from_secs(10),
         || async {
-            let p = provision_pass(store, ses, now()).await?;
+            let p = provision_pass(store, ses, false, now()).await?;
             ensure!(p.failed == 0, "provision: {p:?}");
             let row = store.get_mail_provisioned(&mail_id)?;
             Ok(row
@@ -552,7 +552,7 @@ async fn edge_round_trip(
 
     // The provider-side pause (belt-and-braces with our own gate) reaches SES and lifts again.
     store.pause_mail_outbound(PROJECT, None, "live proof", now())?;
-    let p = provision_pass(store, &ses_from_env()?, now()).await?;
+    let p = provision_pass(store, &ses_from_env()?, false, now()).await?;
     eprintln!("-- pause: {p:?}");
     ensure!(
         // Both of the project's tenants.
@@ -560,7 +560,7 @@ async fn edge_round_trip(
         "provider pause: {p:?}"
     );
     store.unpause_mail_outbound(PROJECT, None, now())?;
-    let p = provision_pass(store, &ses_from_env()?, now()).await?;
+    let p = provision_pass(store, &ses_from_env()?, false, now()).await?;
     ensure!(
         p.failed == 0 && p.pause_changes == 2,
         "provider unpause: {p:?}"

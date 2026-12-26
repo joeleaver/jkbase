@@ -69,6 +69,7 @@ pub(super) fn provision(store: &Store, p: &str, host: &str, dom_id: &str) {
             public_spki_b64: "pub".into(),
         },
     );
+    prov.set_personal_ready(host, NOW);
     store.put_mail_provisioned(&prov).unwrap();
 }
 
@@ -86,6 +87,7 @@ pub(super) fn req(secret: &str, from: &str, to: &[&str]) -> AuthorizeRequest {
         size: 1000,
         list: None,
         body_hash: None,
+        mail_from: None,
     }
 }
 
@@ -130,6 +132,7 @@ pub(super) fn event(n: &str, provider_id: &str, kind: ProviderEventKind) -> Prov
         provider_message_id: provider_id.into(),
         kind,
         timestamp: NOW,
+        said: Default::default(),
     }
 }
 

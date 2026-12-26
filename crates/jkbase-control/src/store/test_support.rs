@@ -3,6 +3,7 @@
 
 use jkbase_backup::ItemId;
 use jkbase_common::mail_edge::Stream;
+use jkbase_common::storage::StorageInUse;
 
 use super::*;
 use crate::mail::dkim::{DkimKey, Selector};
@@ -180,4 +181,25 @@ pub fn drop_mail_secret(store: &Store, project_id: &str) {
         t.insert(project_id, bytes.as_slice()).unwrap();
     }
     txn.commit().unwrap();
+}
+
+/// A mailbox `address` of project `p`, a [`mail_sender`] of tenant `t`: its mailboxes on, and the
+/// `personal` stream there to send on.
+pub fn mailbox(store: &Store, p: &str, t: &str, address: &str, now: u64) {
+    let _ = store.enable_mailboxes(p, t, 1 << 20, now).unwrap();
+    let free = StorageInUse {
+        mail_disk: 0,
+        elsewhere: 0,
+    };
+    store
+        .add_mailbox(p, by(t), address, None, free, now)
+        .unwrap()
+        .unwrap();
+    let id = store.get_mail_outbound(p).unwrap().unwrap().mail_id;
+    let mut prov = store.get_mail_provisioned(&id).unwrap().unwrap();
+    prov.streams = Stream::ALL.to_vec();
+    for domain in prov.identities.keys().cloned().collect::<Vec<_>>() {
+        prov.set_personal_ready(&domain, now);
+    }
+    store.put_mail_provisioned(&prov).unwrap();
 }

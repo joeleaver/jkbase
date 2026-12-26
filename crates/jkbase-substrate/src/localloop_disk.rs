@@ -14,6 +14,7 @@
 //! jkbase-server by the systemd cgroup, so "owner dead ⇒ writer dead" holds; the
 //! restore-path-fence card refines this to track the Firecracker PID directly.
 
+use crate::disk_copy::{Copies, Place, has_open};
 use crate::loops::{Closing, Loops, Pin};
 use crate::new_image;
 use crate::writer::{pid_holds, process_alive_with_identity, process_starttime};
@@ -35,8 +36,11 @@ pub struct LocalLoop {
     /// The attached loops, held open by disk id: until the VM has the disk open, or, with
     /// `keeps_pins`, until it is dead.
     pins: Mutex<HashMap<String, PinState>>,
+    /// Such a disk is never copied: the live device would keep the loop, not the pin.
     keeps_pins: bool,
     close_wait: Duration,
+    /// The copies being taken of these disks. They give way to everything below.
+    copies: Copies,
 }
 
 enum PinState {
@@ -64,7 +68,7 @@ struct Holder {
 }
 
 /// Ids become filenames; reject traversal so a disk id can't escape the dir.
-fn validate_id(id: &str) -> Result<()> {
+pub(crate) fn validate_id(id: &str) -> Result<()> {
     let ok = !id.is_empty()
         && id != "."
         && id != ".."
@@ -96,11 +100,19 @@ pub(crate) async fn run(cmd: &str, args: &[&str]) -> Result<String> {
 }
 
 impl LocalLoop {
-    /// Open (creating if absent) a data-disk provider rooted at `dir`.
+    /// Open (creating if absent) a data-disk provider rooted at `dir`. The areas of its disks' copies
+    /// are beside it.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        let areas = dir.as_ref().with_file_name("disk-areas");
+        Self::open_with(dir, Place::new(areas))
+    }
+
+    /// As [`open`](Self::open), its copies made at `place`.
+    pub fn open_with(dir: impl AsRef<Path>, place: Place) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
         Ok(Self {
+            copies: Copies::new(place, dir.clone()),
             dir,
             loops: Loops::new(),
             pins: Mutex::default(),
@@ -147,6 +159,18 @@ impl LocalLoop {
             pins.remove(id);
         }
         written
+    }
+
+    /// `work` on the copies, which blocks, off the async threads.
+    async fn on_copies<T: Send + 'static>(
+        &self,
+        id: &str,
+        work: impl FnOnce(&Copies, &str) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (copies, id) = (self.copies.clone(), id.to_string());
+        tokio::task::spawn_blocking(move || work(&copies, &id))
+            .await
+            .map_err(|e| SubstrateError::Backend(format!("a disk copy: {e}")))?
     }
 
     fn img_path(&self, id: &str) -> PathBuf {
@@ -220,6 +244,8 @@ impl DataDiskProvider for LocalLoop {
             if tokio::fs::metadata(&img).await?.len() >= size_bytes {
                 return Ok(Ensured::Unchanged);
             }
+            // A copy's devices have the old size. Its lease, if it had one, is the caller's by now.
+            self.on_copies(id, |c, id| c.end(id)).await?;
             let f = tokio::fs::OpenOptions::new().write(true).open(&img).await?;
             f.set_len(size_bytes).await?;
             f.sync_all().await?;
@@ -257,26 +283,34 @@ impl DataDiskProvider for LocalLoop {
         // Whatever the record says, a boot waits until the disk's last user has let go. That goes by
         // what the kernel has bound to the image.
         let _ = self.unpin(id).await;
-        self.loops.let_go(id, &img).await?;
+        let holder = |loop_dev: String| {
+            let pid = std::process::id();
+            Holder {
+                pid,
+                pid_starttime: process_starttime(pid).unwrap_or(0),
+                epoch: token.epoch,
+                source_id: token.source_id.clone(),
+                loop_dev,
+            }
+        };
+        // A new loop would pass by the view that is being read. The record names loop B, as the VM
+        // ends up there.
+        if let Some((path, b)) = self.on_copies(id, |c, id| c.attach(id)).await? {
+            self.write_holder(id, &holder(b.to_string_lossy().into_owned()))?;
+            return Ok(BlockDevice { path });
+        }
+        let pass = |dev: &str| self.copies.passed_over(id, dev);
+        self.loops.let_go(id, &img, &pass).await?;
         // Bind a fresh loop device read-write.
         let dev = run("losetup", &["--find", "--show", img.to_str().unwrap()])
             .await?
             .trim()
             .to_string();
         // Held open from here, and seen to be this image's, before anybody is told of it.
+        self.copies.attached(id, &dev);
         let pin = self.loops.pin(&dev, &img).await?;
         self.hold(id, pin);
-        let pid = std::process::id();
-        self.write_holder(
-            id,
-            &Holder {
-                pid,
-                pid_starttime: process_starttime(pid).unwrap_or(0),
-                epoch: token.epoch,
-                source_id: token.source_id.clone(),
-                loop_dev: dev.clone(),
-            },
-        )?;
+        self.write_holder(id, &holder(dev.clone()))?;
         Ok(BlockDevice {
             path: PathBuf::from(dev),
         })
@@ -305,6 +339,19 @@ impl DataDiskProvider for LocalLoop {
                     let _ = self.unpin(id).await;
                 }
                 Ok(())
+            }
+            _ => Err(SubstrateError::Fenced {
+                scope: id.to_string(),
+            }),
+        }
+    }
+
+    async fn set_writer_loop(&self, id: &str, token: &FenceToken, dev: &Path) -> Result<()> {
+        validate_id(id)?;
+        match self.read_holder(id) {
+            Some(h) if h.epoch == token.epoch && h.source_id == token.source_id => {
+                let loop_dev = dev.to_string_lossy().into_owned();
+                self.write_holder(id, &Holder { loop_dev, ..h })
             }
             _ => Err(SubstrateError::Fenced {
                 scope: id.to_string(),
@@ -353,8 +400,14 @@ impl DataDiskProvider for LocalLoop {
             self.hold(id, pin);
         }
         // (b) `fc_pid` must actually hold `loop_dev` open — proves it is the real writer,
-        // not merely a live process that happens to carry the right pid+starttime.
-        if !pid_holds(fc_pid, loop_dev) {
+        // not merely a live process that happens to carry the right pid+starttime. Or a copy's live
+        // device over that loop, which the server before left it on: the sweep brings it back.
+        let on_live = || {
+            self.copies.devices(id).is_some_and(|d| {
+                d.loop_dev() == Path::new(loop_dev) && has_open(fc_pid, d.node()).unwrap_or(false)
+            })
+        };
+        if !pid_holds(fc_pid, loop_dev) && !on_live() {
             return Err(SubstrateError::RwoUnsafe {
                 scope: id.to_string(),
             });
@@ -395,8 +448,13 @@ impl DataDiskProvider for LocalLoop {
         Ok(())
     }
 
+    fn copies(&self) -> Option<&Copies> {
+        Some(&self.copies)
+    }
+
     async fn destroy(&self, id: &str) -> Result<()> {
         validate_id(id)?;
+        self.on_copies(id, |c, id| c.end(id)).await?;
         self.detach(id).await?;
         // The image IS the tenant's data: a failed unlink must surface, so project teardown
         // keeps the id tombstoned (never re-registrable) until a retry removes it. Absent ⇒ done.

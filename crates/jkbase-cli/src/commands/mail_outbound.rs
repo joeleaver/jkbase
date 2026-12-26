@@ -109,8 +109,8 @@ pub enum SuppressionCommand {
 fn stream_arg(stream: Option<String>) -> anyhow::Result<Value> {
     match stream.as_deref() {
         None => Ok(Value::Null),
-        Some(s @ ("transactional" | "marketing")) => Ok(s.into()),
-        Some(s) => anyhow::bail!("unknown stream '{s}' (transactional or marketing)"),
+        Some(s @ ("transactional" | "marketing" | "personal")) => Ok(s.into()),
+        Some(s) => anyhow::bail!("unknown stream '{s}' (transactional, marketing or personal)"),
     }
 }
 
@@ -415,7 +415,16 @@ pub(super) async fn run_log(
 
 #[cfg(test)]
 mod tests {
-    use super::suppression_url;
+    use super::{stream_arg, suppression_url};
+
+    #[test]
+    fn every_stream_can_be_named() {
+        for s in ["transactional", "marketing", "personal"] {
+            assert_eq!(stream_arg(Some(s.into())).unwrap(), s);
+        }
+        assert!(stream_arg(None).unwrap().is_null());
+        assert!(stream_arg(Some("bulk".into())).is_err());
+    }
 
     /// `/`, `?` and `#` are legal in a local part: they stay inside the address's one segment.
     #[test]

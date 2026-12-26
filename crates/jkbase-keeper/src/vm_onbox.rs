@@ -11,6 +11,9 @@ use redb::{Database, TableDefinition};
 use std::net::TcpStream;
 use std::process::{Child, Stdio};
 
+#[path = "vm_onbox_disks.rs"]
+mod disks;
+
 struct Bench {
     dir: PathBuf,
     failed: Vec<String>,
@@ -59,7 +62,9 @@ impl Bench {
             if ok { "ok  " } else { "FAIL" },
             t.elapsed().as_secs_f64()
         );
-        let same = std::fs::read(&c.main).unwrap() == before;
+        // Only a disk's check writes to its copy.
+        let disk = c.kind == CopyKind::Item(ItemKind::Disk);
+        let same = disk || std::fs::read(&c.main).unwrap() == before;
         if !ok || !same {
             self.failed.push(format!(
                 "{what}: {got:?}, wanted {want:?}; unchanged: {same}"
@@ -526,6 +531,7 @@ async fn copies_are_judged_in_a_real_vm() {
     control_cases(&mut b).await;
     index_cases(&mut b).await;
     database_cases(&mut b).await;
+    disks::cases(&mut b).await;
     hostile_cases(&mut b).await;
     let left = std::fs::read_dir(b.dir.join("work")).unwrap();
     let left = left.filter(|e| e.as_ref().unwrap().path().is_dir()).count();

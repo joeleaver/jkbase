@@ -140,7 +140,7 @@ impl Store {
         txn.open_table(MAIL_SNS_SEEN)?
             .insert(ev.notification_id.as_str(), now.to_le_bytes().as_slice())?;
         if rec.stream == Stream::Personal {
-            return Self::apply_personal_event_in(txn, rec, &sent_to, &ev.kind, now);
+            return Self::apply_personal_event_in(txn, rec, &sent_to, ev, now);
         }
         let (tag, reason, recipients): (&str, Option<SuppressionReason>, &[String]) = match &ev.kind
         {
