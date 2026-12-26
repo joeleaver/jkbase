@@ -244,7 +244,7 @@ async fn retries_are_timed_by_failures_in_a_row() {
     assert_eq!(copied(&round(&r, &mut state).await), ["p"]);
     assert!(state.state.waits.borrow().is_empty());
 
-    state.state.failed(item, false);
+    state.state.failed(item, Duration::ZERO);
     Rig::turn_off(&r.store, &p);
     r.turn_on(&p);
     assert_eq!(copied(&round(&r, &mut state).await), ["p"]);
@@ -320,7 +320,7 @@ async fn a_failure_counts_in_its_own_lane() {
     let (_, item) = r.project("p", "t");
     let state = state().state;
     state.sizes.borrow_mut().insert(item, Size::Large);
-    state.failed(item, false);
+    state.failed(item, Duration::ZERO);
     assert!(state.any_failed(Size::Large) && !state.any_failed(Size::Small));
     assert!(state.next_retry(Size::Large) <= FIRST_RETRY);
     assert_eq!(state.next_retry(Size::Small), Duration::MAX);
@@ -351,10 +351,29 @@ async fn another_snapshot_makes_everybody_wait() {
     let mut state = state();
     let report = round(&r, &mut state).await;
     assert_eq!(report.in_the_way.as_deref(), Some("another"));
-    assert!(report.occupied && report.done.is_empty() && report.failed.is_empty());
+    assert!(report.done.is_empty() && report.failed.is_empty());
     assert!(state.state.waits.borrow().is_empty() && r.log().is_empty());
     r.devices.said().occupied = false;
     assert_eq!(copied(&round(&r, &mut state).await), ["a1", "b1"]);
+}
+
+/// One that comes between the round's look and the copy's own is named like one that was there.
+#[tokio::test]
+async fn a_snapshot_that_comes_during_a_turn_is_named_too() {
+    let r = rig().await;
+    r.project("a1", "a");
+    let (looked, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *r.devices.hold_look.lock().unwrap() = Some((looked.clone(), go_on.clone()));
+    let comes = async {
+        looked.notified().await;
+        r.devices.said().occupied = true;
+        go_on.notify_one();
+    };
+    let mut state = state();
+    let (report, ()) = tokio::join!(round(&r, &mut state), comes);
+    let occupied = Outcome::Skipped(Skip::Occupied);
+    assert_eq!(report.done, [("a1".to_string(), occupied)]);
+    assert_eq!(report.in_the_way.as_deref(), Some("another"));
 }
 
 /// A snapshot that stays in the way is said every hour, not at once, and no more once it is gone.
@@ -473,11 +492,30 @@ async fn the_owner_is_told_how_the_last_try_ended() {
     r.devices.said().refuse.extend((0..3).map(held));
     round(&r, &mut state).await;
     assert_eq!(last_try(&r, &item), Some(Some(InUse)));
+    let busy = NotFrozen::InUse(anyhow!("a deploy"));
+    r.devices.said().refuse.push_back(busy);
+    waited(&mut state);
+    round(&r, &mut state).await;
+    assert_eq!(last_try(&r, &item), Some(Some(InUse)));
     let failed = NotFrozen::Failed(anyhow!("no"));
     r.devices.said().refuse.push_back(failed);
     waited(&mut state);
     round(&r, &mut state).await;
-    assert_eq!(last_try(&r, &item), Some(Some(Unreadable)));
+    assert_eq!(last_try(&r, &item), Some(Some(Other)));
+    // The frozen view ends under its reader: by itself, or as the snapshot was given up.
+    let view = r.devices.dir.join("a1.view");
+    let cut = move |_: &str| {
+        let view = std::fs::File::options().write(true).open(&view);
+        view.unwrap().set_len(0).unwrap();
+    };
+    *r.devices.on_chunk.lock().unwrap() = Some(Arc::new(cut));
+    for (not_exact, told) in [(true, Other), (false, Unreadable)] {
+        r.devices.said().not_exact = not_exact;
+        waited(&mut state);
+        round(&r, &mut state).await;
+        assert_eq!(last_try(&r, &item), Some(Some(told)));
+    }
+    *r.devices.on_chunk.lock().unwrap() = None;
     // Nothing to copy is no try, and leaves what was said.
     r.devices.said().refuse.push_back(NotFrozen::NoDisk);
     waited(&mut state);
@@ -552,6 +590,11 @@ fn an_error_is_told_by_what_ended_it_or_where() {
     let at = |stage: Stage| why(&anyhow!("/var/x: secret").context(stage));
     assert_eq!(at(Stage::Read), Unreadable);
     assert_eq!(at(Stage::Send), Unsent);
+    assert_eq!(at(Stage::Held), InUse);
+    assert_eq!((at(Stage::Freeze), at(Stage::Exact)), (Other, Other));
+    let area = SubstrateError::Io(std::io::ErrorKind::StorageFull.into());
+    let area = anyhow::Error::new(area).context("its devices stay");
+    assert_eq!(why(&area.context(Stage::Freeze)), NoRoom);
     assert_eq!(why(&anyhow!("the store")), Other);
     for (ended, want) in [
         (Ended::TooBig, TooBig),

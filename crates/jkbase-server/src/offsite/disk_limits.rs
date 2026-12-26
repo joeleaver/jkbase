@@ -48,6 +48,10 @@ pub(crate) struct DiskLimits {
     pub(crate) ask_every: Duration,
     /// Between two tries at a freeze.
     pub(crate) freeze_again: Duration,
+    /// How long a disk waits after an upload that was begun and failed. It has only
+    /// [`DISK_COPIES_PER_DAY`](super::disk_copy::DISK_COPIES_PER_DAY): tried again within minutes,
+    /// one short outage at the provider would use up both, and with them the next night.
+    pub(crate) send_again: Duration,
     /// Bytes read between two looks at the room left.
     pub(crate) look_every: u64,
     /// Most bytes a disk has in use to be one of the small ones ([`super::disk_round`]).
@@ -66,6 +70,7 @@ impl Default for DiskLimits {
             others: Duration::from_secs(2 * 60),
             ask_every: Duration::from_secs(5),
             freeze_again: Duration::from_secs(2),
+            send_again: Duration::from_secs(4 * 60 * 60),
             look_every: 256 << 20,
             small: 2_000_000_000,
             turn: Duration::from_secs(15 * 60),

@@ -123,6 +123,12 @@ fn only_a_held_loop_is_worth_another_try_at_once() {
     };
     assert!(matches!(why_not(held(), false), NotFrozen::Briefly(_)));
     assert!(matches!(why_not(held(), true), NotFrozen::Stopping));
+    // Somebody who has it for longer: in no hurry, and the disk isn't at fault.
+    let lease = || SubstrateError::LeaseHeld { scope: ID.into() };
+    for e in [InUse("the VM is busy").into(), anyhow::Error::new(lease())] {
+        let e = why_not(e.context("the copy"), false);
+        assert!(matches!(e, NotFrozen::InUse(_)), "{e:?}");
+    }
     let other = SubstrateError::Backend("also on the image".into());
     let other = why_not(other.into(), false);
     assert!(matches!(other, NotFrozen::Failed(_)));
@@ -174,16 +180,20 @@ async fn a_disk_that_may_be_in_use_isnt_taken_for_a_sleeping_one() {
     let take = async || {
         let (c, lock) = (c.clone(), h.plat().await.vm_locks.try_lock(ID).unwrap());
         let taken = spawn_blocking(move || c.take(&lock)).await.unwrap();
-        format!("{:#}", taken.err().unwrap())
+        taken.err().unwrap()
+    };
+    let in_use = |e: anyhow::Error, says: &str| {
+        assert!(format!("{e:#}").contains(says), "{e:#}");
+        matches!(why_not(e, false), NotFrozen::InUse(_))
     };
     // Nothing was prepared.
-    assert!(take().await.contains("no copy of"));
+    assert!(!in_use(take().await, "no copy of"));
     let lease = h.plat().await.lease.clone();
     let token = lease.acquire(ID, "test-host", DISK_LEASE_TTL).await;
     let token = token.expect("the copier's was released");
-    assert!(take().await.contains("held"));
+    assert!(in_use(take().await, "held"));
     h.plat().await.disk_tokens.insert(ID.into(), token);
-    assert!(take().await.contains("may still write"));
+    assert!(in_use(take().await, "may still write"));
 }
 
 /// A copy never keeps an app awake: it waits for the lock without calling the sleep off.
@@ -196,7 +206,8 @@ async fn waiting_for_the_lock_calls_no_sleep_off() {
         let lock = plat.vm_locks.try_lock(ID).unwrap();
         (lock, plat.sleeps.begin(ID).unwrap())
     };
-    assert!(c.lock(ID, Duration::from_millis(250)).await.is_err());
+    let busy = c.lock(ID, Duration::from_millis(250)).await.err().unwrap();
+    assert!(matches!(why_not(busy, false), NotFrozen::InUse(_)));
     let called_off = tokio::time::timeout(Duration::from_millis(50), calls.wanted()).await;
     assert!(called_off.is_err());
     let waits = tokio::spawn({

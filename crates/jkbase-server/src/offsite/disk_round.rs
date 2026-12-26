@@ -24,17 +24,22 @@
 //! **When.** A disk is due a day after its last nightly copy, or at once if that was found bad or is
 //! gone. One that failed waits, five minutes and then twice as long each time ([`retry_after`]), so
 //! it can't take its owner's turns, or anybody's; it is an error in the log from the second in a row.
+//! After an upload that was begun and failed it is [`DiskLimits::send_again`] at least, as the day has
+//! only two: an outage of an hour or two costs a disk one of them, not both.
 //! One with more in use than can be read in time ([`DiskLimits::readable`]) is refused before it is
 //! frozen, an error at once, and looked at again after [`LAST_RETRY`]: it won't get smaller by itself.
 //! What is no failure (backups turned off, no disk, today's copies sent) is looked at again a
 //! [`TICK`] later. While a snapshot that is neither lane's is in place nothing is copied, and nobody is
 //! blamed; an error says so every hour that lasts ([`Stuck`]).
 //!
-//! In memory alone: after a restart all that is due is tried at once, in turn.
+//! In memory alone: after a restart all that is due is tried at once, in turn. Only an upload that
+//! came to nothing is still known then, by its row in the store: that wait goes on, from the upload's
+//! start, also if it was the restart that cut it off.
 //!
 //! [`TICK`]: super::TICK
 //! [`DiskLimits::small`]: super::disk_limits::DiskLimits::small
 //! [`DiskLimits::turn`]: super::disk_limits::DiskLimits::turn
+//! [`DiskLimits::send_again`]: super::disk_limits::DiskLimits::send_again
 //! [`DiskLimits::readable`]: super::disk_limits::DiskLimits::readable
 
 use super::copy_turns::{Owner, Turns};
@@ -47,6 +52,7 @@ use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::disk_backup::{DiskAttempt, DiskCopyFailure};
 use jkbase_control::store::{CopySchedule, Project};
 use jkbase_seal::SealError;
+use jkbase_substrate::SubstrateError;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
@@ -81,10 +87,19 @@ fn why(e: &anyhow::Error) -> DiskCopyFailure {
         (_, Some(Stage::Read)) => seal
             .and_then(unwritten)
             .unwrap_or(DiskCopyFailure::Unreadable),
-        (_, Some(Stage::Freeze)) => DiskCopyFailure::Unreadable,
+        // Nothing of the disk is read yet: it is our devices, or the app's move on to them.
+        (_, Some(Stage::Freeze)) if is_full(e) => DiskCopyFailure::NoRoom,
+        (_, Some(Stage::Freeze | Stage::Exact)) => DiskCopyFailure::Other,
         (_, Some(Stage::Send)) => DiskCopyFailure::Unsent,
         (_, None) => DiskCopyFailure::Other,
     }
+}
+
+/// Whether the snapshot's area found no room.
+fn is_full(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    matches!(e.downcast_ref(), Some(SubstrateError::Io(io))
+        if matches!(io.kind(), StorageFull | QuotaExceeded))
 }
 
 /// What to tell of a seal that failed with `e`, unless the disk is at fault: reading and writing the
@@ -171,9 +186,7 @@ pub(crate) struct DiskReport {
     pub(crate) done: Vec<(String, Outcome)>,
     /// With how many times in a row each has failed now.
     pub(crate) failed: Vec<(String, u32)>,
-    /// It ended because a snapshot is in the way, not the other lane's.
-    pub(crate) occupied: bool,
-    /// Whose, if it was there before a turn.
+    /// It ended because this project's snapshot is in the way, and that isn't the other lane's.
     pub(crate) in_the_way: Option<String>,
 }
 
@@ -200,7 +213,7 @@ impl Worker {
             let mut pause = self.tick;
             if self.check_locks().await {
                 let round = self.disks_round(devices, state, &mut lane).await;
-                let blocked = round.as_ref().map_or(true, |r| r.occupied);
+                let blocked = round.as_ref().map_or(true, |r| r.in_the_way.is_some());
                 if let Some(long) = state.stuck_for(blocked, Instant::now()) {
                     let minutes = long.as_secs() / 60;
                     match &round {
@@ -214,7 +227,7 @@ impl Worker {
                     }
                 }
                 match round {
-                    Ok(r) if r.occupied => pause = pause.min(OCCUPIED),
+                    Ok(r) if r.in_the_way.is_some() => pause = pause.min(OCCUPIED),
                     Ok(_) => pause = pause.min(state.next_retry(size)),
                     Err(e) => {
                         warn!(error = %format!("{e:#}"), "off-host disk copies: round failed; retried next round")
@@ -267,9 +280,8 @@ impl Worker {
                 let occupied = devices.occupied().await;
                 let occupied = occupied.context("looking for other snapshots")?;
                 report.in_the_way = occupied.filter(|_| !the_others());
-                report.occupied = report.in_the_way.is_some();
             }
-            if report.occupied {
+            if report.in_the_way.is_some() {
                 return Ok(());
             }
             let on = self.disks_on()?;
@@ -302,7 +314,7 @@ impl Worker {
                         }
                         Outcome::Skipped(Skip::Stopping) => return Ok(()),
                         Outcome::Skipped(Skip::Occupied) => {
-                            report.occupied = true;
+                            report.in_the_way = turn.in_the_way.take();
                             return Ok(());
                         }
                         Outcome::Skipped(Skip::Grown) => state.hand_over(item),
@@ -313,18 +325,24 @@ impl Worker {
                 }
                 Err(e) => {
                     let too_big = e.downcast_ref() == Some(&Ended::TooBig);
-                    let nth = state.failed(item, too_big);
+                    let at_least = match (too_big, turn.upload_begun.get()) {
+                        (true, _) => LAST_RETRY,
+                        (_, true) => state.shared.limits.send_again,
+                        _ => Duration::ZERO,
+                    };
+                    let (nth, wait) = state.failed(item, at_least);
+                    let minutes = wait.as_secs() / 60;
                     self.tried(&item, Some(why(&e)));
                     let error = format!("{e:#}");
                     if too_big {
                         error!(project = %pid, item = %item, in_a_row = nth, %error,
                             "off-host disk copy refused: the disk is too big for one; looked at again in half a day");
                     } else if nth > 1 {
-                        error!(project = %pid, item = %item, in_a_row = nth, %error,
+                        error!(project = %pid, item = %item, in_a_row = nth, %error, again_in_minutes = minutes,
                             "off-host disk copy failed again; retried later");
                     } else {
-                        warn!(project = %pid, item = %item, %error,
-                            "off-host disk copy failed; retried in a few minutes");
+                        warn!(project = %pid, item = %item, %error, again_in_minutes = minutes,
+                            "off-host disk copy failed; retried later");
                     }
                     report.failed.push((pid, nth));
                 }
@@ -432,11 +450,15 @@ impl Worker {
         }
         let now = now_unix();
         let last = (self.store).latest_backup_copy(item, Some(CopySchedule::Nightly), now)?;
-        if last.is_none_or(|c| now.saturating_sub(c.taken_unix) >= NIGHTLY_EVERY_SECS) {
-            return Ok(true);
-        }
+        let is_fresh = last.is_some_and(|c| now.saturating_sub(c.taken_unix) < NIGHTLY_EVERY_SECS);
         // One found bad, or gone, is none. That takes all the item's rows, so it is asked last.
-        Ok(self.store.fit_disk_copy(item, now)?.is_none())
+        if is_fresh && self.store.fit_disk_copy(item, now)?.is_some() {
+            return Ok(false);
+        }
+        // What `waits` forgot in a restart.
+        let begun = self.store.unrecorded_upload(item, now)?;
+        let wait = state.shared.limits.send_again.as_secs();
+        Ok(begun.is_none_or(|t| now.saturating_sub(t) >= wait))
     }
 }
 
@@ -481,17 +503,14 @@ impl DiskState {
         self.handed_over.notify_one();
     }
 
-    /// Count a failure; how many in a row that makes.
-    fn failed(&self, item: ItemId, too_big: bool) -> u32 {
+    /// Count a failure; how many in a row that makes, and how long the disk waits now.
+    fn failed(&self, item: ItemId, at_least: Duration) -> (u32, Duration) {
         let mut waits = self.waits.borrow_mut();
         let failures = waits.get(&item).map_or(0, |w| w.failures) + 1;
-        let wait = match too_big {
-            true => LAST_RETRY,
-            false => retry_after(failures),
-        };
+        let wait = retry_after(failures).max(at_least);
         let until = Instant::now() + wait;
         waits.insert(item, Wait { until, failures });
-        failures
+        (failures, wait)
     }
 
     /// Not a failure, nor the end of a row of them.

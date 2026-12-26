@@ -51,7 +51,8 @@ use tokio::time::{Instant, sleep, sleep_until};
 use tracing::{error, info, warn};
 
 /// Copies a day per disk (one nightly, one after a bad one), and per tenant that many per live one.
-/// Uploads begun count, so after two that failed a disk waits until the first is a day old.
+/// Uploads begun count, so after two that failed a disk waits until the first is a day old. The second
+/// is hours after the first ([`DiskLimits::send_again`]).
 pub(super) const DISK_COPIES_PER_DAY: usize = 2;
 /// Tries at a freeze that failed only because somebody held a device for a moment. Each is a pause
 /// of the app.
@@ -122,10 +123,12 @@ pub(crate) trait Hold: Send {
 /// Which part of a copy an error is of: the context it carries, for what its owner is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Stage {
-    /// A device was held, every time it was tried.
+    /// Somebody else had the disk or a device of it, for longer than was waited.
     Held,
     Freeze,
     Read,
+    /// The frozen view wasn't the disk at one moment any more. The disk isn't at fault.
+    Exact,
     /// The file or its record, on the way to the provider.
     Send,
 }
@@ -135,6 +138,7 @@ impl std::fmt::Display for Stage {
         f.write_str(match self {
             Self::Held | Self::Freeze => "freezing the disk",
             Self::Read => "reading the disk",
+            Self::Exact => "keeping the frozen view of the disk",
             Self::Send => "getting the copy off this server",
         })
     }
@@ -149,6 +153,8 @@ pub(crate) enum NotFrozen {
     Stopping,
     /// Somebody held a device for a moment (udev looks at every new one): worth another try now.
     Briefly(anyhow::Error),
+    /// Somebody else has the disk, or may have: a boot, a sleep, a deploy, a VM not proven dead.
+    InUse(anyhow::Error),
     Failed(anyhow::Error),
 }
 
@@ -207,6 +213,10 @@ pub(super) struct Turn {
     pub(super) most: Option<u64>,
     /// How long it waited for the other lane's snapshot: not the owner's doing.
     pub(super) waited: Cell<Duration>,
+    /// An upload was begun: a failure has used up one of the day's.
+    pub(super) upload_begun: Cell<bool>,
+    /// Whose snapshot it was, after [`Skip::Occupied`].
+    pub(super) in_the_way: RefCell<Option<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,14 +321,11 @@ impl Worker {
         }
         limits.check_size(&disk)?;
         of.disk = disk;
-        let (taken_unix, frozen) = match self.freeze(devices, limits, &of).await? {
+        let (taken_unix, frozen) = match self.freeze(devices, limits, &of, turn).await? {
             Ok(frozen) => frozen,
             Err(why) => return skip(why),
         };
-        let (sealed, stamp) = self
-            .read_frozen(devices, limits, &of, &key, frozen)
-            .await
-            .context(Stage::Read)?;
+        let (sealed, stamp) = self.read_frozen(devices, limits, &of, &key, frozen).await?;
         drop(one_snapshot);
         let name = sealed.id().to_hex();
         if !(self.store).begin_backup_upload(&item, &name, DISK_COPIES_PER_DAY)? {
@@ -328,6 +335,7 @@ impl Worker {
                 false => Skip::Off,
             });
         }
+        turn.upload_begun.set(true);
         let sent = self.upload_disk(limits, &item, &sealed).await;
         let Some(file) = sent.context(Stage::Send)? else {
             return skip(Skip::Off);
@@ -406,11 +414,13 @@ impl Worker {
         devices: &Arc<dyn Devices>,
         limits: &DiskLimits,
         of: &Of<'_>,
+        turn: &Turn,
     ) -> Result<Result<(u64, Frozen), Skip>> {
         let (pid, mut tries) = (of.pid, 1);
         loop {
             let occupied = devices.occupied().await;
-            if occupied.context("looking for other snapshots")?.is_some() {
+            if let Some(whose) = occupied.context("looking for other snapshots")? {
+                turn.in_the_way.replace(Some(whose));
                 return Ok(Err(Skip::Occupied));
             }
             check_room(&limits.room, &of.disk, &self.setup.work_dir)?;
@@ -424,7 +434,9 @@ impl Worker {
                     info!(project = %pid, error = %format!("{e:#}"),
                         "off-host disk copy: a device was held; trying again");
                 }
-                Err(NotFrozen::Briefly(e)) => return Err(e.context(Stage::Held)),
+                Err(NotFrozen::Briefly(e) | NotFrozen::InUse(e)) => {
+                    return Err(e.context(Stage::Held));
+                }
                 Err(NotFrozen::Failed(e)) => return Err(e.context(Stage::Freeze)),
             }
             tries += 1;
@@ -457,12 +469,25 @@ impl Worker {
             let now = Stamp::of(&after.metadata()?);
             Ok::<_, anyhow::Error>((sealed, asleep.filter(|before| *before == now)))
         };
-        let mut read = read.await;
-        if read.is_ok()
-            && let Err(e) = hold.still_exact().await
-        {
-            read = Err(e.context("what was read may not be the disk as it was at one moment"));
-        }
+        let read = read.await.map_err(|e| e.context(Stage::Read));
+        // A view that ended under its reader fails the read too, and then the disk is told apart by
+        // this. Not asked after any other error: a read that hangs still has the view open.
+        let failed_source = |e: &anyhow::Error| {
+            let sealing = e.downcast_ref::<jkbase_backup::Error>();
+            matches!(sealing, Some(jkbase_backup::Error::Source(_)))
+        };
+        let read = match read {
+            Err(e) if !failed_source(&e) => Err(e),
+            read => match (hold.still_exact().await, read) {
+                (Ok(()), read) => read,
+                (Err(not), Ok(_)) => Err(not
+                    .context("what was read may not be the disk as it was at one moment")
+                    .context(Stage::Exact)),
+                (Err(not), Err(e)) => Err(e
+                    .context(format!("its view had ended: {not:#}"))
+                    .context(Stage::Exact)),
+            },
+        };
         if let Err(e) = hold.end().await {
             error!(project = %of.pid, error = %format!("{e:#}"),
                 "off-host disk copy: its snapshot couldn't be ended; the sweeper goes on with it");

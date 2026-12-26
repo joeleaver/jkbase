@@ -118,7 +118,7 @@ async fn there_are_never_two_snapshots() {
     let (mut small, mut large) = (DiskLane::new(Size::Small), DiskLane::new(Size::Large));
     let (s, l) = tokio::join!(round(&r, &state, &mut small), round(&r, &state, &mut large));
     for (report, of) in [(s, "s"), (l, "b")] {
-        assert!(report.failed.is_empty() && !report.occupied);
+        assert!(report.failed.is_empty() && report.in_the_way.is_none());
         let copied = report
             .done
             .iter()
@@ -137,7 +137,26 @@ async fn a_round_does_not_wait_for_the_other_lanes_snapshot() {
     let _others = state.shared.snapshot.lock().await;
     r.devices.said().occupied = true;
     let report = round(&r, &state, &mut DiskLane::new(Size::Small)).await;
-    assert!(!report.occupied);
+    assert_eq!(report.in_the_way, None);
+}
+
+/// The other lane's snapshot begins while a round looks for one: that isn't in the way either.
+#[tokio::test]
+async fn the_other_lanes_snapshot_that_begins_meanwhile_is_not_in_the_way() {
+    let r = rig().await;
+    let state = state(limits());
+    let (looked, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *r.devices.hold_occupied.lock().unwrap() = Some((looked.clone(), go_on.clone()));
+    let other = async {
+        looked.notified().await;
+        let its_snapshot = state.shared.snapshot.lock().await;
+        r.devices.said().occupied = true;
+        go_on.notify_one();
+        its_snapshot
+    };
+    let mut lane = DiskLane::new(Size::Small);
+    let (report, _its_snapshot) = tokio::join!(round(&r, &state, &mut lane), other);
+    assert_eq!(report.in_the_way, None);
 }
 
 /// Tokio's clock stands still from here, however busy the machine: a blocking task keeps it from
