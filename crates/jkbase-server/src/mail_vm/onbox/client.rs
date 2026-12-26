@@ -69,6 +69,11 @@ impl Mail {
         json["methodResponses"][0][1].clone()
     }
 
+    /// Whether it takes the host's secret.
+    pub(super) fn is_the_hosts(&self) -> bool {
+        self.manage("x:Domain/query", json!({}))["ids"].is_array()
+    }
+
     /// A mailbox without a quota of its own, and an app password for it.
     pub(super) fn make_mailbox(&self, name: &str) -> User {
         let domain = self.domain.get_or_init(|| {

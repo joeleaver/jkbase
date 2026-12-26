@@ -230,8 +230,9 @@ of the disk**, and the copy is only useful while nothing new has been accepted:
    `172.16.0.1:587` answers this VM `451`. Without the last, the new version would send its queue during the
    checks, and the old one would send it again after a way back.
 2. Stop Stalwart cleanly, stop the VM, copy the image beside itself (sparse; space checked first).
-3. Boot the new layer with the gate still closed. Check: management answers, account and message counts
-   match the ones read before step 2, a probe message to an internal mailbox arrives and reads back.
+3. Boot the new layer with the gate still closed. Check: management answers, domains, accounts and the bytes each
+   holds match the ones read before step 2 (§8.2 has no message count), a probe message to an internal mailbox
+   arrives and reads back. An account may hold a little more, for what was on its way in when the gate closed.
 4. **Good:** open the gate; the copy is deleted after 7 days. From here only forward.
    **Bad, or no answer in 5 minutes:** put the copy back and boot the old layer. Nothing was accepted in
    between and nothing sent, so nothing is lost or doubled.
@@ -242,9 +243,11 @@ VM runs for the upgrade only, also after a revocation and a new approval: first 
 copy's inode is on record: a disk that has it is the copy, already back in its place. If neither file is that
 copy, nothing boots and nothing is deleted: the plane is `failed`, and the operator has to find the disk. The
 metadata image of before is kept too, so that a server start in the middle keeps the old layers. Copy and image
-count as the project's storage. A file beside the disk says that its version passed the checks: such a disk is
-never replaced, even if a control store put back from a backup is of the middle of that upgrade
-(`mail_vm/upgrade.rs`). A second upgrade within
+count in the project's storage quota and in the host's room. An upgrade they don't fit in, or for which there is no
+newer layer, is refused before anything is changed: the old version isn't restarted, its clients keep their sessions,
+and the gate opens again. Copy and image are **not billed**, for the customer didn't ask for them. A file beside the
+disk says that its version passed the checks: such a disk is never replaced, even if a control store put back from a
+backup is of the middle of that upgrade (`mail_vm/upgrade.rs`). A second upgrade within
 the 7 days needs the operator's word that the earlier copy may go. VMs are upgraded one at a time by an
 operator command, first the platform's own project, and a failure stops the run. Downtime is mostly the copy,
 so it grows with the disk [A].

@@ -4,7 +4,9 @@ use super::delivery::{ToLmtp, send};
 use super::harness::*;
 use super::management::Way;
 use jkbase_common::mailbox::*;
-use jkbase_mail_admin::{Delivery, Letter, Step, clear_probe, deliver, remake_probe};
+use jkbase_mail_admin::{
+    Delivery, Letter, Step, clear_probe, deliver, holds as asked, probe_arrived, remake_probe,
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -66,6 +68,45 @@ pub async fn emptied_and_nobody_elses_is(mail: &Mail, user: &Mailbox) {
     holds(mail, 3).await;
     clear(mail).await;
     assert_eq!(letters(user).await.len(), 1);
+}
+
+/// What an upgrade asks of a server (design §3.6): that a letter can be read back, and what it holds,
+/// which is the same after a restart.
+pub async fn read_back_and_all_is_there(mail: &mut Mail, user: &Mailbox) {
+    let way = Way::whole();
+    let arrived = async |mail: &Mail, n: usize| {
+        let name = format!("{n}@{INTERNAL_DOMAIN}");
+        probe_arrived(&way.client(mail), &name).await.unwrap()
+    };
+    clear(mail).await;
+    assert!(!arrived(mail, 30).await, "of an empty mailbox");
+    for n in [30, 31] {
+        assert_eq!(probe(n).await, Delivery::Stored);
+    }
+    holds(mail, 2).await;
+    assert!(arrived(mail, 30).await && arrived(mail, 31).await);
+    assert!(!arrived(mail, 3).await && !arrived(mail, 32).await);
+
+    let before = asked(&way.client(mail)).await.unwrap();
+    mail.stop().await;
+    mail.serve().await;
+    let after = asked(&way.client(mail)).await.unwrap();
+    assert_eq!(before.differs(&after), None, "{before:?}, {after:?}");
+    assert!(arrived(mail, 30).await);
+    clear(mail).await;
+    assert!(!arrived(mail, 30).await);
+    let after = asked(&way.client(mail)).await.unwrap();
+    assert_eq!(before.differs(&after), None, "the probe's own don't count");
+
+    // One letter more may have been on its way; one that is gone was lost.
+    let letter = "From: x@elsewhere.example\r\nSubject: another\r\n\r\nmore\r\n";
+    let said = send("x@elsewhere.example", &user.address, letter).await;
+    assert_eq!(said, Delivery::Stored);
+    mail.brings(user, "Subject: another\r\n").await;
+    let more = asked(&way.client(mail)).await.unwrap();
+    assert_eq!(before.differs(&more), None);
+    let lost = more.differs(&before).expect("a letter is missing");
+    assert!(lost.contains("bytes"), "{lost}");
 }
 
 pub async fn made_anew_it_takes_letters_again(mail: &mut Mail, user: &Mailbox) {

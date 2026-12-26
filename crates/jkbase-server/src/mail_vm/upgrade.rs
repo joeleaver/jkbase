@@ -2,12 +2,12 @@
 //! becomes of the disk it kept. Which step was reached is on record (`store/mailbox_upgrade.rs`),
 //! written before it was taken; the files tell the rest.
 //!
-//! **What whoever goes forward has to keep to**, for the way back to be right wherever it is killed:
+//! **What [`super::forward`] has to keep to**, for the way back to be right wherever it is killed:
 //! - it works in the keeper's own step for the project, from begin to end, so that nothing here runs
 //!   beside it. The next step finds a record past `Asked` only if it died. One still at `Asked` is
 //!   driven from there, by whichever server finds it;
-//! - before the VM goes down, all that an earlier upgrade left is deleted, for good: what it kept, and
-//!   [`vm_paths::proven`];
+//! - before `Copying` is on record, all that an earlier upgrade left is deleted, for good: what it kept
+//!   first of all, and [`vm_paths::proven`] last, for one that is refused leaves the disk as it is;
 //! - the copy is made as [`vm_paths::kept_part`] and becomes [`vm_paths::kept`] when it is whole and
 //!   on the disk for good. Only then is its inode put on record, and only then does anything touch the
 //!   disk itself;
@@ -108,18 +108,18 @@ enum Disk {
 }
 
 /// What an upgrade of `project`'s mail server keeps, or was making to keep.
-struct Kept {
-    disk: PathBuf,
-    copy: PathBuf,
-    part: PathBuf,
-    image: PathBuf,
-    old_image: PathBuf,
+pub(super) struct Kept {
+    pub(super) disk: PathBuf,
+    pub(super) copy: PathBuf,
+    pub(super) part: PathBuf,
+    pub(super) image: PathBuf,
+    pub(super) old_image: PathBuf,
     /// Not kept, but said of `disk`.
-    proven: PathBuf,
+    pub(super) proven: PathBuf,
 }
 
 impl Kept {
-    fn of(data_dir: &Path, project: &str) -> Self {
+    pub(super) fn of(data_dir: &Path, project: &str) -> Self {
         let disk = places::disk(data_dir, project);
         let image = vm_paths::metadata_image(data_dir, &vm_id(project, VmRole::Mail));
         Self {
@@ -133,8 +133,13 @@ impl Kept {
     }
 
     /// Delete it all, for good.
-    fn remove(&self) -> Result<()> {
+    pub(super) fn remove(&self) -> Result<()> {
         self.remove_these(&[&self.copy, &self.part, &self.old_image])
+    }
+
+    /// The disk is about to be a version's that has yet to be proven.
+    pub(super) fn forget_proven(&self) -> Result<()> {
+        self.remove_these(&[&self.proven])
     }
 
     fn remove_these(&self, these: &[&Path]) -> Result<()> {
@@ -214,10 +219,10 @@ pub(super) async fn expire(
 pub(super) fn remove_all(data_dir: &Path, project: &str) -> Result<()> {
     let kept = Kept::of(data_dir, project);
     kept.remove()?;
-    kept.remove_these(&[&kept.proven])
+    kept.forget_proven()
 }
 
-fn inode(path: &Path) -> Result<Option<u64>> {
+pub(super) fn inode(path: &Path) -> Result<Option<u64>> {
     match std::fs::symlink_metadata(path) {
         Ok(m) => Ok(Some(m.ino())),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -226,7 +231,7 @@ fn inode(path: &Path) -> Result<Option<u64>> {
 }
 
 /// A rename or deletion there is on the disk for good. No directory: nothing to lose in it.
-fn sync_parent(path: &Path) -> Result<()> {
+pub(super) fn sync_parent(path: &Path) -> Result<()> {
     let dir = path.parent().context("a file is in a directory")?;
     match std::fs::File::open(dir) {
         Ok(dir) => dir.sync_all().context("sync a directory of mail VMs"),

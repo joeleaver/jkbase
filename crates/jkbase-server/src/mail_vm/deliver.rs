@@ -24,7 +24,8 @@ use jkbase_common::mail_inbound::MailboxTarget;
 use jkbase_common::mailbox::{HTTP_PORT, LMTP_PORT};
 use jkbase_control::mail::mailbox_deliver::{MailboxHost, Message, Times, Tried};
 use jkbase_control::store::{
-    HeldWhy, Mailbox, MailboxDelivery, MailboxPlane, MailboxState, MailboxUse, ReadyCopy, Store,
+    HeldWhy, Mailbox, MailboxDelivery, MailboxPlane, MailboxState, MailboxUse, PlaneState,
+    ReadyCopy, Store,
 };
 use jkbase_mail_admin::{
     BrokenOff, Client, Delivery, Dial, Envelope, InUse, Letter, Pieces, Step, Unsendable,
@@ -71,7 +72,7 @@ impl Pieces for FromEdge<'_> {
 }
 
 /// Also when the mail server isn't listening yet, as after a cold start.
-pub(super) struct Patient<'a, C>(Door<'a, C>);
+pub(super) struct Patient<'a, C>(pub(super) Door<'a, C>);
 
 impl<C: Connect> Dial for Patient<'_, C> {
     type Stream = C::Stream;
@@ -182,6 +183,7 @@ impl<C: Connect> Deliverer<C> {
             platform: &self.reconciler.platform,
             store: &self.reconciler.store,
             plane,
+            while_it_is: PlaneState::On,
             incarnation,
             until,
             port,
@@ -394,7 +396,7 @@ fn noted(
 }
 
 /// Returns once the VM `id` isn't the one of this start any more.
-async fn gone(platform: &Mutex<PlatformState>, id: &str, was: u64) {
+pub(super) async fn gone(platform: &Mutex<PlatformState>, id: &str, was: u64) {
     loop {
         sleep(STILL_THERE).await;
         if incarnation(&*platform.lock().await, id) != Some(was) {

@@ -19,6 +19,9 @@
 //!   a sparse image — the guest disk has no discard — so an allocated-blocks cap would only
 //!   ratchet).
 //!
+//! And the copy of a mail disk that an upgrade of the mail VM keeps for some days, with its image:
+//! reserved, for the host has to hold it, but never billed.
+//!
 //! Known gaps, both bounded: build-cache images (`buildcache/{id}/*.img`) are also guest-fillable
 //! (by the build VM's fetch phase) but count by allocated blocks in both views — reserving each
 //! at its multi-GiB size would eat most default quotas (the HOST is bounded instead by the
@@ -169,12 +172,19 @@ fn disk_bytes(md: &std::fs::Metadata, view: DiskView) -> u64 {
     }
 }
 
+/// Whether an upgrade of a mail VM made or keeps `file`: the platform's doing, not the customer's.
+fn for_upgrade(file: &Path) -> bool {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    name.ends_with(".old") || name.ends_with(".old.part")
+}
+
 fn footprint(data_dir: &Path, project_id: &str, deployment_dir: &Path, view: DiskView) -> u64 {
     let mut total = 0u64;
 
     // Content images: plain files; logical length is fine. A dedicated DB VM's own metadata
     // image (`{id}.db.ext4`) is the project's too — billed here, not on the `{id}.db` usage row.
-    for image in vm_paths::metadata_images(data_dir, project_id) {
+    let billed_too = |file: &Path| matches!(view, DiskView::Reserved) || !for_upgrade(file);
+    for image in vm_paths::metadata_images(data_dir, project_id).filter(|i| billed_too(i)) {
         if let Ok(md) = std::fs::metadata(image) {
             total = total.saturating_add(md.len());
         }
@@ -184,7 +194,9 @@ fn footprint(data_dir: &Path, project_id: &str, deployment_dir: &Path, view: Dis
     // disk the project owns counts against the ONE cap — a dedicated DB's sibling `{id}.db.img`
     // included, or a dedicated project could fill its quota on each disk.
     for disk in data_disk_images(data_dir, project_id) {
-        if let Ok(md) = std::fs::metadata(&disk) {
+        if billed_too(&disk)
+            && let Ok(md) = std::fs::metadata(&disk)
+        {
             total = total.saturating_add(disk_bytes(&md, view));
         }
     }
@@ -526,6 +538,34 @@ mod tests {
         assert_eq!(deploy_exceeds_cap(&dd, pid, &deps.join("v3"), 500), None);
         // …a growing one does not.
         assert_eq!(deploy_exceeds_cap(&dd, pid, &deps.join("v2"), 500), Some(1200));
+        let _ = fs::remove_dir_all(&dd);
+    }
+
+    /// The customer didn't ask for it; the host's disk has to hold it.
+    #[test]
+    fn what_an_upgrade_keeps_counts_in_the_quota_and_isnt_billed() {
+        let dd = tmp("mail-kept");
+        let disk = data_disk_image(&dd, "p", VmRole::Mail);
+        let image = vm_paths::metadata_image(&dd, &vm_id("p", VmRole::Mail));
+        write(&disk, &[1; 8192]);
+        write(&image, &[1; 100]);
+        let billed = project_storage_bytes(&dd, "p");
+        let reserved = project_reserved_bytes(&dd, "p");
+        assert!(billed >= 8192 + 100, "the disk and image that serve are");
+        for (kept, size) in [
+            (vm_paths::kept(&disk), 8192),
+            (vm_paths::kept_part(&disk), 4096),
+            (vm_paths::kept(&image), 100),
+        ] {
+            let before = project_reserved_bytes(&dd, "p");
+            write(&kept, &vec![1; size]);
+            assert_eq!(project_storage_bytes(&dd, "p"), billed, "{kept:?}");
+            assert!(project_reserved_bytes(&dd, "p") >= before + size as u64);
+        }
+        assert!(reserved < project_reserved_bytes(&dd, "p"));
+        // A project may be called what it likes.
+        write(&data_disk_image(&dd, "p.old", VmRole::App), &[1; 8192]);
+        assert!(project_storage_bytes(&dd, "p.old") >= 8192);
         let _ = fs::remove_dir_all(&dd);
     }
 

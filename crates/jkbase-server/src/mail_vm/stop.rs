@@ -44,6 +44,19 @@ pub(super) async fn stop_locked(platform: &Mutex<PlatformState>, vm: &VmGuard) -
     end(platform, vm, None, Then::Down).await
 }
 
+/// [`stop_locked`], which goes on if whoever asked for it doesn't wait any more. The lock comes back.
+pub(super) async fn stop_held(
+    platform: &Arc<Mutex<PlatformState>>,
+    vm: VmGuard,
+) -> Result<VmGuard> {
+    let platform = platform.clone();
+    to_the_end(async move {
+        stop_locked(&platform, &vm).await?;
+        Ok(vm)
+    })
+    .await
+}
+
 /// A project's deletion, as far as it concerns its mail VM. The keeper finishes it: it cuts the
 /// client sessions and tells the store. Files the store doesn't call deleted stay, and hold up
 /// nobody: the next owner of the name can't claim them.

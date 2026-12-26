@@ -20,7 +20,9 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use jkbase_common::mailbox::HTTP_PORT;
 use jkbase_control::api::{MadePassword, MailAccess, PasswordError, PasswordRequest};
-use jkbase_control::store::{By, Mailbox, MailboxPlane, MailboxRefusal, NewAppPassword, Store};
+use jkbase_control::store::{
+    By, Mailbox, MailboxPlane, MailboxRefusal, NewAppPassword, PlaneState, Store,
+};
 use jkbase_mail_admin::{Client, add_password, remove_password};
 use std::time::Duration;
 use tokio::time::{Instant, timeout};
@@ -168,6 +170,7 @@ impl Reconciler {
                 platform: &self.platform,
                 store,
                 plane: &plane,
+                while_it_is: PlaneState::On,
                 incarnation,
                 until: Instant::now() + CALLS_MOST,
                 port: HTTP_PORT,
