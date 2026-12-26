@@ -239,7 +239,7 @@ fn provisioned(s: &Store, f: impl FnOnce(&mut MailProvisioned)) {
 }
 
 /// `field` of a row as a newer build may write it.
-fn newer(
+pub(super) fn newer(
     s: &Store,
     table: redb::TableDefinition<&'static str, &'static [u8]>,
     key: &str,

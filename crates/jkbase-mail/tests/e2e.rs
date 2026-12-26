@@ -404,6 +404,7 @@ async fn a_recipient_suppressed_while_queued_is_not_mailed() {
             recipients: vec!["gone@example.org".into()],
         },
         timestamp: now(),
+        said: Default::default(),
     };
     h.store.apply_mail_event(&bounce, now()).unwrap();
 

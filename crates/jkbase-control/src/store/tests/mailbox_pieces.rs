@@ -29,6 +29,10 @@ impl MailboxHost for Tells {
         }
         Tried::Stored
     }
+
+    async fn notify(&self, _: &MailboxPlane, _: &Mailbox, _: &[u8], _: Times) -> Tried {
+        panic!("no letter failed")
+    }
 }
 
 /// The edge sends each piece only once the VM has the one before: a server that read the whole letter

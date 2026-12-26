@@ -79,7 +79,7 @@ pub struct SendRecord {
     pub state: SendState,
     /// Per-recipient outcomes seen so far, `kind:address` (`delivery`, `bounce`, `complaint`):
     /// each (kind, recipient) is counted toward metering and the gate at most once, whatever the
-    /// provider re-sends.
+    /// provider re-sends. And [`LETTER_NOTICED`], which no provider said.
     #[serde(default)]
     pub outcomes: BTreeSet<String>,
     /// On the `personal` stream, the id of the mailbox that wrote it: an address can move to a
