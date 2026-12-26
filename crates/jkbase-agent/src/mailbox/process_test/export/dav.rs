@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Over a page of 500, and under the 1000 requests a minute that a client may make.
+/// Some pages, and under the 1000 requests a minute that a client may make.
 const EVENTS: usize = 510;
 const CAL: &str = "/dav/cal/lena%40g.example/";
 const CARD: &str = "/dav/card/lena%40g.example/";
@@ -57,7 +57,9 @@ impl Person {
         for n in 0..EVENTS {
             put.push((format!("{CAL}default/{n}.ics"), event(n)));
         }
-        put.push((format!("{trips}a%20%C3%9F%2C%26.ics"), event(EVENTS)));
+        // As long as a client likes.
+        let name = "%C3%BC".repeat(300);
+        put.push((format!("{trips}a%20%C3%9F%2C%26{name}.ics"), event(EVENTS)));
         for n in 0..3 {
             put.push((format!("{CARD}default/{n}.vcf"), contact(n)));
         }

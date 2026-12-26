@@ -103,8 +103,9 @@ pub const APP_PASSWORD_PERMISSIONS: &[&str] = &[
 ];
 
 /// What the password of an export may do: read letters and folders over JMAP, calendars and contacts
-/// over WebDAV. Nothing in the mailbox, and no password, can be made, changed or lost by it. (An upload needs no permission, so any password can
-/// store a blob for a while, within its quota; it is in no folder.) `unlimitedRequests` because an
+/// over WebDAV. Nothing in the mailbox, and no password, can be made, changed or lost
+/// by it. (An upload needs no permission, so any password can store a blob for a while, within its
+/// quota; it is in no folder.) `unlimitedRequests` because an
 /// export asks once per letter, and at 1000 a minute a large mailbox would take hours.
 ///
 /// A mailbox's role has these too, since a password only gets what the role has as well. Nothing

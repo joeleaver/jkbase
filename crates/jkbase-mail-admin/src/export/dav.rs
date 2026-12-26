@@ -7,11 +7,12 @@
 //! others that are listed beside them, because they are shared, are left out.
 //!
 //! An event has no id that stays when it is moved, so one may slip from a calendar that isn't read
-//! yet into one that was. Hence the end is a listing that brings nothing new.
+//! yet into one that was. Hence the end is a listing that brings nothing new, and never the first:
+//! where that finds nothing, something may have moved behind it.
 
 use super::archive::directory;
 use super::{
-    Dial, ExportError, LISTINGS, MAX_FOLDER_NAME, MAX_FOLDERS, MAX_LETTER, PAGE, Run, STALL, Sink,
+    Dial, ExportError, LISTINGS, MAX_FOLDER_NAME, MAX_FOLDERS, MAX_LETTER, Run, STALL, Sink,
 };
 use crate::client::{Error, MAX_ANSWER, broken};
 use crate::export::multistatus::{Multistatus, parse};
@@ -24,8 +25,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// One name in a path, encoded. Stalwart's have at most 255 bytes, each 3 characters at worst.
-const MAX_NAME: usize = 1024;
+/// One name in a path, encoded. Clients choose them, and Stalwart has no limit of its own.
+const MAX_NAME: usize = 4096;
+/// Events on a page: with two of the longest names each, it still fits into `MAX_ANSWER`.
+pub(super) const ITEMS_PAGE: usize = 100;
 const MAX_TOKEN: usize = 1024;
 /// All but what RFC 3986 calls unreserved.
 const RESERVED: &AsciiSet = &NON_ALPHANUMERIC
@@ -150,7 +153,7 @@ fn page_of(token: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:sync-collection xmlns:D=\"DAV:\">\
          <D:sync-token>{token}</D:sync-token><D:sync-level>1</D:sync-level>\
-         <D:limit><D:nresults>{PAGE}</D:nresults></D:limit>\
+         <D:limit><D:nresults>{ITEMS_PAGE}</D:nresults></D:limit>\
          <D:prop><D:resourcetype/></D:prop></D:sync-collection>"
     )
 }
@@ -168,7 +171,7 @@ impl<D: Dial, S: Sink> Run<'_, D, S> {
                 let into = (kind, name.as_str(), number, dir.as_str());
                 open += self.list_items(into, listing).await?;
             }
-            if open == 0 {
+            if open == 0 && listing > 1 {
                 return self.names(kind, known).await;
             }
         }

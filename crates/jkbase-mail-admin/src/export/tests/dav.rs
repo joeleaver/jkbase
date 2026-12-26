@@ -3,6 +3,7 @@
 
 use super::dav_server::*;
 use super::*;
+use crate::export::dav::ITEMS_PAGE;
 
 /// What the VM says that must be nowhere: in no request, no path, no error.
 const MARK: &str = "HOSTILE";
@@ -76,7 +77,7 @@ async fn all_calendars_and_contacts_are_in_the_archive() {
 
 #[tokio::test(start_paused = true)]
 async fn pages_of_a_calendar_join_without_a_gap() {
-    for events in [0, 1, PAGE - 1, PAGE, 2 * PAGE + 1] {
+    for events in [0, 1, ITEMS_PAGE - 1, ITEMS_PAGE, 2 * ITEMS_PAGE + 1] {
         let calendars = vec![Group::of("default", events)];
         let vm = Vm::plain(Mailbox {
             calendars: calendars.clone(),
@@ -148,6 +149,29 @@ async fn what_changes_meanwhile_isnt_left_out() {
             );
         }
     }
+}
+
+/// Nothing but one event, and it goes from the calendar that is read last into the one that was
+/// read: the first listing sees it nowhere.
+#[tokio::test(start_paused = true)]
+async fn the_only_event_isnt_lost_when_it_is_moved() {
+    let mailbox = Mailbox {
+        calendars: vec![Group::of("default", 0), Group::of("work", 1)],
+        ..Mailbox::default()
+    };
+    let mut reports = 0;
+    let vm = Vm::new(mailbox, move |asked, _, m| {
+        reports += usize::from(asked == "REPORT");
+        if asked == "REPORT" && reports == 2 {
+            let moved = m.calendars[1].items.remove(0);
+            m.calendars[0].items.push(moved);
+        }
+        None
+    });
+    let (counts, files) = whole(vm).await;
+    assert_eq!(counts.events, 1);
+    let now = vm.mailbox.lock().unwrap().calendars.clone();
+    assert_eq!(under(&files, "calendars/"), there(&now));
 }
 
 /// One that is listed each time and never comes, and a calendar that is.

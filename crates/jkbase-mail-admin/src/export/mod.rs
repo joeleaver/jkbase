@@ -9,7 +9,8 @@
 //! holds for them: one that is moved meanwhile may be in it twice.
 //!
 //! **The VM is hostile,** and can spoil its own archive only: letters, events and contacts are
-//! passed on without a look, each with the length that was announced; ids, pages, bytes and time are limited; the paths are ours.
+//! passed on without a look, each with the length that was announced; ids, pages, bytes
+//! and time are limited; the paths are ours.
 
 mod archive;
 mod dav;

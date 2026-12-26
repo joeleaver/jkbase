@@ -93,7 +93,9 @@ fn what_is_none_is_an_error() {
         ("a program's own", format!("<?php HOSTILE?>{fine}")),
         (
             "an element in an href",
-            list("<D:response><D:href>/a<x/></D:href></D:response>"),
+            list(&format!(
+                "<D:response><D:href>/a<x/></D:href>{FINE}</D:response>"
+            )),
         ),
         ("no href", list(&format!("<D:response>{FINE}</D:response>"))),
         (
@@ -126,9 +128,10 @@ fn what_is_none_is_an_error() {
     assert!(parse(b"<multistatus xmlns=\"DAV:\">\xff</multistatus>").is_err());
 }
 
-/// As much of the worst as an answer may have: it takes no time to speak of, and no stack.
+/// As much of the worst as an answer may have: it takes no stack, and what is slow to go through
+/// is refused.
 #[test]
-fn the_worst_answers_are_done_with_at_once() {
+fn the_worst_answers_come_to_an_end() {
     let most = crate::client::MAX_ANSWER;
     let filled = |piece: &dyn Fn(usize) -> String| {
         let mut all = String::new();
@@ -144,22 +147,20 @@ fn the_worst_answers_are_done_with_at_once() {
         .map(|n| format!(" xmlns:x{n}=\"u\""))
         .collect();
     let looked_up = format!("<x{declared}>") + &filled(&|_| "<D:a/>".into());
-    let begun = std::time::Instant::now();
-    for (what, inside) in [
-        ("deep", filled(&|_| "<x>".into())),
+    for (what, inside, fine) in [
+        ("deep", filled(&|_| "<x>".into()), false),
         (
             "attributes",
             format!("<x{}/>", filled(&|n| format!(" a{n}=\"\""))),
+            true,
         ),
         (
             "declarations",
             format!("<x{}/>", filled(&|n| format!(" xmlns:a{n}=\"u\""))),
+            false,
         ),
-        ("names to look up", looked_up),
+        ("names to look up", looked_up + "</x>", true),
     ] {
-        let _ = parse(list(&inside).as_bytes());
-        println!("{what}: {:?}", begun.elapsed());
+        assert_eq!(parse(list(&inside).as_bytes()).is_ok(), fine, "{what}");
     }
-    // Hundreds of times what it takes.
-    assert!(begun.elapsed().as_secs() < 60);
 }

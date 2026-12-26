@@ -41,7 +41,10 @@ pub fn arguments(method: &str, path: &str, head: &str, body: &[u8]) -> Value {
                 let rest = body.split_once(from).unwrap().1;
                 rest.split_once(to).unwrap().0.to_string()
             };
-            assert_eq!(between("<D:nresults>", "<"), super::PAGE.to_string());
+            assert_eq!(
+                between("<D:nresults>", "<"),
+                crate::export::dav::ITEMS_PAGE.to_string()
+            );
             json!({"path": path, "token": between("<D:sync-token>", "</D:sync-token>")})
         }
         other => panic!("an export asked {other} of {path}"),
@@ -129,7 +132,7 @@ impl Mailbox {
         let said = arguments["token"].as_str().unwrap();
         let from = said.strip_prefix("after&amp;").map(|n| n.parse().unwrap());
         let mut left = group.items.iter().filter(|i| from.is_none_or(|n| i.0 > n));
-        let most = super::PAGE - usize::from(from.is_none());
+        let most = crate::export::dav::ITEMS_PAGE - usize::from(from.is_none());
         let page: Vec<_> = left.by_ref().take(most).collect();
         let mut said = String::new();
         if from.is_none() {

@@ -1,5 +1,5 @@
-//! On-box: a mailbox with its letters, calendar and contacts from a real mail VM into a bucket, whole; and one cut in the middle by
-//! the VM's end, of which nothing is left. A few minutes; run as the whole life is (the header of
+//! On-box: a mailbox with its letters, calendar and contacts from a real mail VM into a bucket,
+//! whole; and one cut in the middle by the VM's end, of which nothing is left. A few minutes; run as the whole life is (the header of
 //! `onbox.rs`), by the name `mail_vm::onbox::export::a_mailbox_becomes_an_archive`.
 
 use super::access::{self, JO};
