@@ -10,8 +10,10 @@ VERSION=1.47.4
 SHA256=da274408bebbfd13a5a2fc3cfc66e3ffff17c48534673aa67f88d49b99123b96
 URL="https://www.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v$VERSION/e2fsprogs-$VERSION.tar.gz"
 
+# What it is made of and how: this script says both.
+STAMP="$(sha256sum <"$0" | cut -d' ' -f1)"
 OUT="$(realpath -m "${1:?where to put it}")"
-[ "$(cat "$OUT.version" 2>/dev/null)" = "$SHA256" ] && [ -x "$OUT" ] && exit 0
+[ "$(cat "$OUT.version" 2>/dev/null)" = "$STAMP" ] && [ -x "$OUT" ] && exit 0
 
 WORK="$(mktemp -d "${TMPDIR:-/var/tmp}/e2fsck.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
@@ -39,5 +41,5 @@ mkdir -p "$(dirname "$OUT")"
 rm -f "$OUT.version"
 install -m0755 e2fsck/e2fsck "$OUT.new"
 mv -f "$OUT.new" "$OUT"
-echo "$SHA256" >"$OUT.version"
+echo "$STAMP" >"$OUT.version"
 echo "[e2fsck] $VERSION at $OUT"

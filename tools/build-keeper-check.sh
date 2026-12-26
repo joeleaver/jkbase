@@ -35,7 +35,10 @@ for f in "$GUEST" "$START"; do
 done
 
 E2FSCK="$FC_DIR/keeper-e2fsck"
-"$REPO_ROOT/tools/build-e2fsck.sh" "$E2FSCK"
+"$REPO_ROOT/tools/build-e2fsck.sh" "$E2FSCK" || {
+    echo "the check VM's e2fsck couldn't be built; docs/keeper.md, \"The check VM\", lists what that needs" >&2
+    exit 1
+}
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/keeper-check.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
