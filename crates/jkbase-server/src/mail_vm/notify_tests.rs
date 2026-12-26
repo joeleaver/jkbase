@@ -53,3 +53,36 @@ async fn a_notice_that_isnt_taken_isnt_called_stored() {
     is_held(&tried, HeldWhy::Failed, "takes no mail");
     assert_eq!(m.letters().len(), heard);
 }
+
+/// Whose fault it is, by how far the talk came: the notice's own once the VM has taken the mailbox,
+/// so that the mailbox's others still go.
+#[tokio::test]
+async fn a_refusal_is_the_notices_or_the_mailboxs() {
+    const NO_BOX: Says = &["220 hi\r\n", "250 hi\r\n", "250 ok\r\n", "550 no\r\n"];
+    const NO_DATA: Says = &[NO_BOX[0], NO_BOX[1], NO_BOX[2], "250 ok\r\n", "451 no\r\n"];
+    const LATER: Says = &[
+        NO_BOX[0],
+        NO_BOX[1],
+        NO_BOX[2],
+        "250 ok\r\n",
+        "354 go\r\n",
+        "452 no\r\n",
+    ];
+    const NEVER: Says = &[
+        NO_BOX[0],
+        NO_BOX[1],
+        NO_BOX[2],
+        "250 ok\r\n",
+        "354 go\r\n",
+        "554 no\r\n",
+    ];
+    let m = mail().await;
+    is_held(&notify(&m, NO_BOX, NOTICE).await, HeldWhy::Refused, "550");
+    for (says, code) in [(NO_DATA, "451"), (LATER, "452"), (NEVER, "554")] {
+        let tried = notify(&m, says, NOTICE).await;
+        assert!(
+            matches!(&tried, Tried::NotThisOne(why) if why.contains(code)),
+            "{tried:?}"
+        );
+    }
+}

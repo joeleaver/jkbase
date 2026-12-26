@@ -49,9 +49,7 @@ fn each(why: LetterFailure, to: &[&str]) -> Vec<(String, LetterFailure)> {
 /// By the address of the mailbox each goes to.
 fn due(s: &Store) -> Vec<(String, usize)> {
     let w = s.letter_notices("a").unwrap().unwrap();
-    w.of.into_iter()
-        .map(|(m, n)| (m.address, n.len()))
-        .collect()
+    w.of.into_iter().map(|(m, n)| (m.address, n)).collect()
 }
 
 fn letter(s: &Store, to: &[&str], now: u64) -> String {
@@ -345,17 +343,25 @@ fn a_flood_is_counted() {
         all(&s).iter().filter(|n| n.more == 0).count(),
         LETTER_NOTICES_WAITING + 1
     );
-    // A part at a time, the oldest first; those counted while it was on its way are another letter.
-    assert_eq!(
-        s.letter_notices("a").unwrap().unwrap().of[0].1.len(),
-        LETTER_NOTICES_AT_ONCE
-    );
-    let told = s.close_letter_notice("a", &last).unwrap().unwrap();
+    // Those counted while it was on its way are another letter.
+    let (plane, jo) = (s.mailbox_plane("a").unwrap().unwrap(), mailbox(&s, JO).id);
+    let off = s.next_letter_notice(&plane, &jo, None).unwrap();
+    assert_eq!(off, None, "the mail server isn't on");
+    super::mail_letter_notice_loop::run(&s, "a");
+    let next = |after: &LetterNotice| {
+        let after = after.place();
+        let next = s.next_letter_notice(&plane, &jo, Some(&after)).unwrap();
+        next.map(|(_, n)| n)
+    };
+    let one_by_one = is[..LETTER_NOTICES_WAITING].last().unwrap();
+    let told = next(one_by_one).unwrap();
+    assert!(told.closed);
     assert_eq!((told.more, &told.id), (4, &last.id));
     fail(52..53, NOW + 2);
     // It has to go again: as the same letter, whatever failed since.
-    let again = s.close_letter_notice("a", &told).unwrap().unwrap();
-    assert_eq!(again, told);
+    assert_eq!(next(one_by_one).as_ref(), Some(&told));
+    // And while it waits, the next count isn't final: there are never more than two.
+    assert_eq!(next(&told).as_ref(), Some(&is[0]));
     assert_eq!(s.close_letter_notice("a", &last).unwrap(), None);
     let counts = || Vec::from_iter(all(&s).into_iter().filter(|n| n.more > 0));
     let left = counts().pop().unwrap();
@@ -365,7 +371,7 @@ fn a_flood_is_counted() {
     s.letter_notice_delivered("a", &told).unwrap();
     s.letter_notice_delivered("a", &told).unwrap();
     assert_eq!(counts(), std::slice::from_ref(&left));
-    let left = s.close_letter_notice("a", &left).unwrap().unwrap();
+    let left = next(one_by_one).unwrap();
     s.letter_notice_delivered("a", &left).unwrap();
     assert_eq!(counts(), []);
 }

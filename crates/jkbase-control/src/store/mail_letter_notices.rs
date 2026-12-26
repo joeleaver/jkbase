@@ -9,7 +9,8 @@
 //!   every build keeps, and is written with the notice. So whatever is reported again, or anew in
 //!   other words, makes no second one.
 //! - **A flood stays small.** [`LETTER_NOTICES_WAITING`] wait for a mailbox; more are counted in a last
-//!   one that says how many. Colleagues have their own.
+//!   one that says how many. While one with a final count still waits, that last one goes on counting,
+//!   so there are never more than two of them. Colleagues have their own.
 //! - They wait as long as the send log has the letter, and then are given up.
 //!
 //! The rows are in [`MAIL_GLOBAL`], which every build has and reads by key only: a table of their own
@@ -25,8 +26,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// That wait for one mailbox, beside the one that counts the rest.
 pub const LETTER_NOTICES_WAITING: usize = 100;
-/// Of one mailbox that are handed out together.
-pub const LETTER_NOTICES_AT_ONCE: usize = 25;
 /// Of the other side's words.
 pub const LETTER_NOTICE_SAID_MAX: usize = 300;
 
@@ -82,12 +81,12 @@ pub struct LetterNotice {
     pub closed: bool,
 }
 
-/// A project's notices that can go now.
+/// The mailboxes of a project that have notices and take mail.
 #[derive(Debug)]
 pub struct LetterNotices {
     pub plane: MailboxPlane,
-    /// The mailbox whose notice waited longest comes first; each one's are oldest first.
-    pub of: Vec<(Mailbox, Vec<LetterNotice>)>,
+    /// And how many each has. The one whose notice waited longest comes first.
+    pub of: Vec<(Mailbox, usize)>,
 }
 
 fn of_project(project_id: &str) -> (String, String) {
@@ -106,9 +105,16 @@ fn of_mailbox(project_id: &str, mailbox: &str) -> (String, String) {
 
 fn key(project_id: &str, n: &LetterNotice) -> String {
     let (lo, _) = of_mailbox(project_id, &n.mailbox);
-    match n.more > 0 && !n.closed {
-        true => format!("{lo}{REST}"),
-        false => format!("{lo}{:020}:{}", n.at_unix, n.id),
+    lo + &n.place()
+}
+
+impl LetterNotice {
+    /// Its place among those of its mailbox, for [`Store::next_letter_notice`].
+    pub fn place(&self) -> String {
+        match self.more > 0 && !self.closed {
+            true => REST.into(),
+            false => format!("{:020}:{}", self.at_unix, self.id),
+        }
     }
 }
 
@@ -242,14 +248,15 @@ impl Store {
         Ok(out)
     }
 
-    /// Those of a project that can go now. The notices of a mailbox that is gone for good go with it:
+    /// Who of a project can be told something now. The notices of a mailbox that is gone for good go with it:
     /// nobody else may have them. One that was deleted may come back, and its notices wait.
     pub fn letter_notices(&self, project_id: &str) -> Result<Option<LetterNotices>> {
         let txn = self.db.begin_read()?;
         let Some(plane) = Self::plane_bound_in(&txn, project_id)? else {
             return Ok(None);
         };
-        let mut by_mailbox: BTreeMap<String, Vec<LetterNotice>> = BTreeMap::new();
+        // When the oldest failed, and how many there are.
+        let mut by_mailbox: BTreeMap<String, (u64, usize)> = BTreeMap::new();
         let (lo, hi) = of_project(project_id);
         for e in txn
             .open_table(MAIL_GLOBAL)?
@@ -258,18 +265,17 @@ impl Store {
             let (k, v) = e?;
             match decode::<LetterNotice>(v.value()) {
                 Ok(n) => {
-                    let of = by_mailbox.entry(n.mailbox.clone()).or_default();
-                    if of.len() < LETTER_NOTICES_AT_ONCE {
-                        of.push(n);
-                    }
+                    let of = by_mailbox.entry(n.mailbox).or_insert((n.at_unix, 0));
+                    of.0 = of.0.min(n.at_unix);
+                    of.1 += 1;
                 }
                 Err(e) => unreadable_row("letter notice", k.value(), &e),
             }
         }
         let (mut of, mut gone) = (Vec::new(), Vec::new());
-        for (id, notices) in by_mailbox {
+        for (id, (oldest, count)) in by_mailbox {
             match Self::find_mailbox_in(&txn, &plane.mbx_id, |m| m.id == id)? {
-                (Some(m), _) if takes_mail(&m) => of.push((m, notices)),
+                (Some(m), _) if takes_mail(&m) => of.push((oldest, (m, count))),
                 (Some(_), _) | (None, true) => {}
                 (None, false) => gone.push(id),
             }
@@ -278,8 +284,60 @@ impl Store {
         for id in gone {
             self.drop_gone_letter_notices(&plane, &id)?;
         }
-        of.sort_by_key(|(_, n)| n.first().map(|n| n.at_unix));
+        of.sort_by_key(|(oldest, _)| *oldest);
+        let of = of.into_iter().map(|(_, m)| m).collect();
         Ok(Some(LetterNotices { plane, of }))
+    }
+
+    /// The notice of `mailbox` that comes after the [`LetterNotice::place`] `after`, else its first,
+    /// as it goes; and the mailbox as it is now. `None` if there is none, or if `plane` isn't the
+    /// project's any more or the mailbox takes no mail.
+    pub fn next_letter_notice(
+        &self,
+        plane: &MailboxPlane,
+        mailbox: &str,
+        after: Option<&str>,
+    ) -> Result<Option<(Mailbox, LetterNotice)>> {
+        let project = &plane.project_id;
+        let txn = self.db.begin_read()?;
+        let now = Self::plane_bound_in(&txn, project)?;
+        let same = |p: &MailboxPlane| p.mbx_id == plane.mbx_id && p.state == PlaneState::On;
+        if !now.is_some_and(|p| same(&p)) {
+            return Ok(None);
+        }
+        let (found, _) = Self::find_mailbox_in(&txn, &plane.mbx_id, |m| m.id == mailbox)?;
+        let Some(found) = found.filter(takes_mail) else {
+            return Ok(None);
+        };
+        let (mut first, mut next, mut counted) = (None, None, false);
+        let (lo, hi) = of_mailbox(project, mailbox);
+        let t = txn.open_table(MAIL_GLOBAL)?;
+        for e in t.range(lo.as_str()..hi.as_str())? {
+            let (k, v) = e?;
+            let n = match decode::<LetterNotice>(v.value()) {
+                Ok(n) => n,
+                Err(e) => {
+                    unreadable_row("letter notice", k.value(), &e);
+                    continue;
+                }
+            };
+            // The open one is the last there is.
+            if n.more > 0 && !n.closed && counted {
+                break;
+            }
+            counted |= n.closed;
+            if after.is_some_and(|a| &k.value()[lo.len()..] > a) {
+                next = Some(n);
+                break;
+            }
+            first = first.or(Some(n));
+        }
+        drop((t, txn));
+        let Some(n) = next.or(first) else {
+            return Ok(None);
+        };
+        let n = self.close_letter_notice(project, &n)?;
+        Ok(n.map(|n| (found, n)))
     }
 
     fn drop_gone_letter_notices(&self, plane: &MailboxPlane, mailbox: &str) -> Result<()> {
@@ -310,7 +368,7 @@ impl Store {
 
     /// Before a notice is offered to the VM: it as it goes, now and however often it has to go again.
     /// `None` if it isn't there any more.
-    pub fn close_letter_notice(
+    pub(super) fn close_letter_notice(
         &self,
         project_id: &str,
         n: &LetterNotice,
