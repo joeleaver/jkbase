@@ -10,8 +10,10 @@ use axum::extract::Request;
 use axum::middleware::{Next, from_fn};
 use jkbase_common::config::MailInboundConfig;
 use jkbase_common::mail_attest::{SUBMISSION_ADDR, attest_socket_path};
+use jkbase_control::mail::attest::serve_attest;
 use jkbase_control::mail::edge::{EdgeState, edge_router};
 use jkbase_control::mail::inbound::{AppOutcome, InboundEdge, InboundHost, inbound_router};
+use jkbase_control::mail::peer::PeerRules;
 use jkbase_control::mail::provision::{LocalProvider, provision_pass};
 use jkbase_control::store::Store;
 use jkbase_mail::api::ApiState;
@@ -36,8 +38,9 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 const SUFFIX: &str = "m.jkbase.test";
-/// Of the two sockets between the edge and the server, which are one process here.
-const UID: u32 = 0;
+/// Who owns the sockets between the edge and the server. Both are this process here, so nobody is
+/// asked who they are.
+const UID: u32 = 65534;
 
 struct NoApp;
 
@@ -143,7 +146,8 @@ impl Edge {
         tokio::spawn(crate::mail_edge::serve(listener, UID, router, |_| {
             Some(UID)
         }));
-        tokio::spawn(crate::mail_edge::serve_attest(attest, UID, edge));
+        let rules = PeerRules::submission();
+        tokio::spawn(serve_attest(attest, edge, rules, |_| true));
         let policy = Arc::new(UdsPolicyClient::new(sock));
         let out = Arc::new(Spool::open(dir.join("out")).await.unwrap());
         let provider = Arc::new(CaptureBackend::in_memory());

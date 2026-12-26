@@ -145,6 +145,25 @@ async fn server() {
                     "routes": keeper.routing.read().await.len(),
                 })
             }
+            // Of the record alone: `state` asks the VM too, and waits for one that is stopped.
+            "step" => json!({
+                "plane": plane().map(|p| p.state), "upgrade": plane().and_then(|p| p.upgrade),
+            }),
+            // Killed as soon as the record says so, for a step too short to be seen from outside.
+            step if step.starts_with("die at ") => {
+                let (store, step) = (store.clone(), step["die at ".len()..].to_string());
+                std::thread::spawn(move || {
+                    loop {
+                        let plane = store.mailbox_plane("shop").unwrap().unwrap();
+                        if json!(plane.upgrade)["step"] == *step {
+                            let me = std::process::id().to_string();
+                            Command::new("kill").args(["-KILL", &me]).status().unwrap();
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                });
+                Value::Null
+            }
             "hibernate" => {
                 let (routing, logs) = (&keeper.routing, &keeper.shipper);
                 let vm = super::unproven_tests::vm_of(&plat, ID).await;

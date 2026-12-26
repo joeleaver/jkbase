@@ -97,10 +97,13 @@ fn who_guesses_is_refused() {
         let mut wrongs = 0;
         let told = loop {
             let told = tries(from).expect_err("a wrong password");
-            if !told.starts_with(refusal) {
+            let answered = told.starts_with(refusal);
+            // The mail server takes its time to refuse one: shut out meanwhile, the session is cut.
+            let cut = told.starts_with("the connection ended");
+            wrongs += usize::from(answered || cut);
+            if !answered {
                 break told;
             }
-            wrongs += 1;
             assert!(wrongs <= *MAY.end(), "{name}: still asked");
         };
         println!(

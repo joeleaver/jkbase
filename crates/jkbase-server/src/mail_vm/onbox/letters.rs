@@ -4,7 +4,7 @@
 //! has tried to send it and is given up afterwards. Run as `upgrade.rs` is, by the name
 //! `mail_vm::onbox::letters::letters_wait_out_an_upgrade`. About 20 minutes.
 
-use super::access::{self, JO};
+use super::access;
 use super::client::{Imap, User};
 use super::world::World;
 use super::{ID, Server, input, ports, shop, vmm, wait_for};
@@ -55,7 +55,7 @@ impl Pass<'_> {
     }
 
     fn step(&mut self) -> Value {
-        self.server.ask("state")["upgrade"]["step"].clone()
+        self.server.ask("step")["upgrade"]["step"].clone()
     }
 
     /// An upgrade with `out` in the VM's queue, due while the new version is tried. `fails`: that
@@ -139,8 +139,12 @@ fn letters_wait_out_an_upgrade() {
 
     // Without an upgrade both ways work, so what follows says something.
     assert_eq!(pass.server.ask("edge hello"), 250);
-    pass.until("a letter arrives", LONG, |p| p.edge()["waiting"] == 0);
-    assert_eq!(pass.count(), 1, "{JO}");
+    pass.until("the edge has no letter", LONG, |p| p.edge()["waiting"] == 0);
+    // The mail server puts it there from a queue of its own, soon after it took it.
+    pass.until("it is in the mailbox", LONG, |p| {
+        std::thread::sleep(Duration::from_secs(1)); // the port takes 60 sign-ins a minute
+        p.count() == 1
+    });
     ports::sends(&data, &pass.host, pass.ports[1], &pass.jo, "out-0");
     pass.until("a letter goes out", LONG, |p| p.sent("out-0") == 1);
 

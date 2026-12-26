@@ -17,6 +17,7 @@ use super::{ID, Server, input, ports, shop, vmm, wait_for};
 use jkbase_common::vm_paths;
 use jkbase_control::store::{By, QuotaLimits, Store};
 use serde_json::Value;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -75,7 +76,7 @@ impl Pass<'_> {
     fn until_step(&mut self, step: &str) {
         let begun = Instant::now();
         loop {
-            let state = self.server.ask("state");
+            let state = self.server.ask("step");
             if state["upgrade"]["step"] == step {
                 return;
             }
@@ -245,14 +246,22 @@ fn an_upgrade_goes_forward_or_back() {
         let old = vmm();
         pass.begin();
         pass.until_step("trying");
-        wait_for("the new version's VM", || vmm().is_some() && vmm() != old);
+        if killed {
+            pass.server.does("die at back");
+        }
+        // Up, with its mail program still to start.
+        wait_for("the new version's VM", || {
+            let there = SocketAddr::from(([172, 16, 0, 2], crate::agent_client::AGENT_PORT));
+            let soon = Duration::from_millis(500);
+            vmm().is_some() && vmm() != old && TcpStream::connect_timeout(&there, soon).is_ok()
+        });
         let stop = Command::new("kill")
             .args(["-STOP", &vmm().unwrap().to_string()])
             .status();
         assert!(stop.unwrap().success());
         if killed {
-            pass.until_step("back");
-            pass.killed();
+            pass.server.ended();
+            pass.next_server();
         }
         pass.ends("a version that never answers", "went_back");
         assert_eq!(pass.layers(), first);
