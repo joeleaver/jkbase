@@ -212,6 +212,8 @@ pub(crate) struct DiskLimits {
     pub(crate) freeze_again: Duration,
     /// Bytes read between two looks at the room left.
     pub(crate) look_every: u64,
+    /// What a turn may take before it is charged for: as long as a disk may be read.
+    pub(crate) turn: Duration,
     pub(crate) room: Room,
 }
 
@@ -225,6 +227,7 @@ impl Default for DiskLimits {
             ask_every: Duration::from_secs(5),
             freeze_again: Duration::from_secs(2),
             look_every: 256 << 20,
+            turn: Duration::from_secs(15 * 60),
             room: Arc::new(room_at),
         }
     }

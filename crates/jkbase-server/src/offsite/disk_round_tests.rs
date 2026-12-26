@@ -8,6 +8,7 @@ use jkbase_control::store::{CopyFile, SentObject};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const DAY: u64 = 24 * 60 * 60;
+const TURN: Duration = Duration::from_secs(1);
 
 fn state() -> DiskState {
     DiskState {
@@ -157,6 +158,43 @@ async fn a_turn_that_ran_over_is_paid_for() {
         r.project(id, tenant);
     }
     assert_eq!(copied(&round(&r, &mut state).await), ["c3", "a2", "c4"]);
+}
+
+/// How long a turn really took is what counts.
+#[tokio::test]
+async fn a_slow_disk_costs_its_owner_turns() {
+    let r = rig().await;
+    for id in ["a1", "a2"] {
+        r.project(id, "a");
+    }
+    for id in ["b1", "b2", "b3"] {
+        r.project(id, "b");
+    }
+    let slow = |pid: &str| {
+        if pid == "a1" {
+            std::thread::sleep(TURN * 3);
+        }
+    };
+    *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(slow));
+    let mut state = state();
+    state.limits.turn = TURN;
+    let report = round(&r, &mut state).await;
+    assert_eq!(copied(&report), ["a1", "b1", "b2", "b3", "a2"]);
+}
+
+/// A disk that keeps becoming due comes after its owner's others, not before them each time.
+#[tokio::test]
+async fn an_owners_own_disks_take_turns_too() {
+    let r = rig().await;
+    let (_, item) = r.project("a1", "a");
+    let mut state = state();
+    assert_eq!(copied(&round(&r, &mut state).await), ["a1"]);
+    let bad = r.copies(&item)[0].record.clone();
+    r.store
+        .record_copy_verdict(&bad.name, &bad.version_id, false, now_unix())
+        .unwrap();
+    r.project("a2", "a");
+    assert_eq!(copied(&round(&r, &mut state).await), ["a2", "a1"]);
 }
 
 #[test]

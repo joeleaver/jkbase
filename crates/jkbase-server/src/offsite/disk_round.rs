@@ -6,9 +6,9 @@
 //!
 //! **Shared by owner first** ([`super::copy_turns`]): a turn is one disk of one owner's, and who is
 //! next is asked anew after each, so a disk that has just become due waits for at most one turn of
-//! each other owner's, however many disks those have. A turn that ran over [`TURN`] twice or more is
-//! paid for in turns sat out, whatever came of it: a tenant can make its disk slow to read and hard
-//! to compress.
+//! each other owner's, however many disks those have. A turn that took [`DiskLimits::turn`]
+//! twice or more is paid for in turns sat out, whatever came of it: a tenant can make its disk slow
+//! to read and hard to compress.
 //!
 //! **When.** A disk is due a day after its last nightly copy, or at once if that was found bad or is
 //! gone. One that failed waits, five minutes and then twice as long each time ([`retry_after`]), so
@@ -34,8 +34,6 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, sleep};
 use tracing::{error, info, warn};
 
-/// What a turn may take before it is charged for: as long as a disk may be read.
-const TURN: Duration = Duration::from_secs(15 * 60);
 /// How soon to look again whether the snapshot in the way has gone.
 const OCCUPIED: Duration = Duration::from_secs(60);
 const FIRST_RETRY: Duration = Duration::from_secs(5 * 60);
@@ -145,7 +143,9 @@ impl Worker {
             let copied = self
                 .copy_disk(devices, limits, &project, item, stamps)
                 .await;
-            state.turns.charge(&owner, start.elapsed(), TURN);
+            state
+                .turns
+                .charge(&owner, start.elapsed(), state.limits.turn);
             let pid = project.id;
             match copied {
                 Ok(outcome) => {

@@ -353,11 +353,13 @@ async fn a_hanging_read_does_not_hold_the_snapshot() {
         hanging: Duration::from_millis(50),
         ..limits()
     };
-    let e = copy(&r, &p, &limits).await.unwrap_err();
+    let ended = tokio::time::timeout(Duration::from_secs(20), copy(&r, &p, &limits)).await;
+    // Or a thread still waiting would keep a failed test from ending.
+    drop(go);
+    let e = ended.expect("it waits for the read").unwrap_err();
     assert!(format!("{e:#}").contains("hangs"), "{e:#}");
     assert_eq!(r.log(), ["freeze p 0", "end p 0"]);
     assert_eq!(r.devices.said().in_place, 0);
-    drop(go);
 }
 
 /// Refused before the freeze unless a fifth stays free: of one file system for both, or of each.
