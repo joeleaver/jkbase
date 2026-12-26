@@ -27,6 +27,7 @@ pub mod mail_inbound;
 pub mod mail_letter_ids;
 pub mod mail_marketing;
 pub mod mail_notice;
+pub mod mail_words;
 /// Managed mailboxes: what the server and a `.mail` VM's agent agree on.
 pub mod mailbox;
 pub mod needs;

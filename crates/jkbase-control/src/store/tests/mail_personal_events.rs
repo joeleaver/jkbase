@@ -11,32 +11,38 @@ use jkbase_common::mail_edge::{
 
 const Z: &str = "z@d.example";
 
-fn own(to: &[&str]) -> Vec<String> {
+pub(super) fn own(to: &[&str]) -> Vec<String> {
     to.iter().map(|r| r.to_string()).collect()
 }
 
-fn bounce(to: &[&str]) -> ProviderEventKind {
+pub(super) fn bounce(to: &[&str]) -> ProviderEventKind {
     ProviderEventKind::Bounce {
         permanent: true,
         recipients: own(to),
     }
 }
 
-fn complaint(to: &[&str]) -> ProviderEventKind {
+pub(super) fn complaint(to: &[&str]) -> ProviderEventKind {
     ProviderEventKind::Complaint {
         recipients: own(to),
     }
 }
 
 /// A letter from jo that the provider took under the id `pid`.
-fn sent(s: &Store, to: &[&str], pid: &str, now: u64) -> String {
+pub(super) fn sent(s: &Store, to: &[&str], pid: &str, now: u64) -> String {
     let id = ok(write(s, JO, to, now)).send_id;
     let r = s.submitted_personal_send(&id, to, pid, now).unwrap();
     assert_eq!(r, ReportOutcome::Applied);
     id
 }
 
-fn apply(s: &Store, n: &str, pid: &str, kind: ProviderEventKind, now: u64) -> EventApplied {
+pub(super) fn apply(
+    s: &Store,
+    n: &str,
+    pid: &str,
+    kind: ProviderEventKind,
+    now: u64,
+) -> EventApplied {
     s.apply_mail_event(&event(n, pid, kind), now).unwrap()
 }
 
@@ -133,7 +139,7 @@ fn an_event_counts_only_for_recipients_of_its_own_message() {
     apply(&s, "n6", "p1", delivered, NOW);
     assert_eq!(counts(&s, NOW), n(3, 2, 0));
     let r = s.get_mail_send(&id).unwrap().unwrap();
-    let seen: Vec<_> = r.outcomes.iter().map(String::as_str).collect();
+    let seen = provider_outcomes(r.outcomes);
     assert_eq!(
         seen,
         [

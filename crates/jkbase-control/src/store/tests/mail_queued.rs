@@ -55,6 +55,7 @@ fn recipients_suppressed_while_queued_are_dropped() {
             recipients: vec!["x@d.example".into(), "y@d.example".into()],
         },
         timestamp: NOW,
+        said: Default::default(),
     };
     store.apply_mail_event(&bounce, NOW).unwrap();
     let rec = store.get_mail_send(&id).unwrap().unwrap();

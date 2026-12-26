@@ -6,6 +6,7 @@
 //! recipient, and settles them together. Every report is idempotent, because the edge repeats one
 //! whose answer it lost.
 
+use super::mail_letter_notices::LetterFailure;
 use super::mail_sends::{MailDay, ReportOutcome, SendRecord, SendState, day_key, decode};
 use super::*;
 use crate::mail::policy::day_of;
@@ -52,7 +53,11 @@ impl Store {
 
     /// `recipient`'s copy will never go (the provider refused it), or with `None`, no copy still
     /// waiting will (expired, or dropped at the pre-submit check). Their reservation is returned:
-    /// the cap counts what reached the provider or may yet.
+    /// the cap counts what reached the provider or may yet. Who wrote a letter gets a notice, in the
+    /// same commit.
+    ///
+    /// A letter whose state only a newer build understands keeps it, but the edge gives it up all
+    /// the same: its writer hears that much.
     pub fn fail_mail_send(
         &self,
         send_id: &str,
@@ -87,9 +92,19 @@ impl Store {
             }
             None => rec.remaining(),
         };
+        if rec.state == SendState::Unknown {
+            let why = LetterFailure::Unsure;
+            if Self::note_letter_failed_in(&txn, &mut rec, &settled, why, |_| None, now)? {
+                Self::put_outcomes_in(&txn, &rec)?;
+                txn.commit()?;
+            }
+            return Ok(ReportOutcome::Rejected);
+        }
         if rec.state != SendState::Authorized {
             return Ok(ReportOutcome::Rejected);
         }
+        let (why, said) = (LetterFailure::NotSent, |_: &str| Some(reason.as_str()));
+        Self::note_letter_failed_in(&txn, &mut rec, &settled, why, said, now)?;
         Self::unreserve_in(&txn, &rec, settled.len() as u64)?;
         rec.unsent
             .extend(settled.into_iter().map(|r| (r, reason.clone())));

@@ -17,8 +17,8 @@ use super::deliver_body::Rest;
 pub use super::deliver_body::{Broken, Message};
 use super::inbound::{InboundEdge, blocking, retry, retry_soon};
 use crate::store::{
-    HeldWhy, InboundSettle, MailboxCopyEnd, MailboxCopyState, MailboxDelivery, MailboxState,
-    ReadyCopy,
+    HeldWhy, InboundSettle, Mailbox, MailboxCopyEnd, MailboxCopyState, MailboxDelivery,
+    MailboxPlane, MailboxState, ReadyCopy,
 };
 use axum::Json;
 use axum::response::{IntoResponse, Response};
@@ -33,7 +33,7 @@ pub(crate) const OVER_AFTER: Duration = Duration::from_secs(75);
 /// A letter not begun by now isn't begun: the VM gets the rest for the letter alone.
 pub(crate) const SEND_WITHIN: Duration = Duration::from_secs(40);
 /// For a place. Without one the edge tries again later, and no try has failed.
-const PLACE_WAIT: Duration = Duration::from_secs(5);
+pub(super) const PLACE_WAIT: Duration = Duration::from_secs(5);
 /// How far a try may go. The host keeps to it whatever the VM does.
 #[derive(Debug, Clone, Copy)]
 pub struct Times {
@@ -65,6 +65,16 @@ pub trait MailboxHost: Send + Sync {
     /// [`Tried::Stored`] only after `message` said that it was whole. If that breaks off, what is
     /// answered here doesn't matter.
     async fn deliver(&self, copy: &ReadyCopy, message: &mut Message, times: Times) -> Tried;
+
+    /// The same for a `notice` of the host's own ([`super::letter_notices`]): a whole message, for
+    /// `mailbox` and nobody else, and nobody is its sender. Never [`Tried::Answer`].
+    async fn notify(
+        &self,
+        plane: &MailboxPlane,
+        mailbox: &Mailbox,
+        notice: &[u8],
+        times: Times,
+    ) -> Tried;
 }
 
 /// What the store says of the copy now: it to be delivered, or the answer.

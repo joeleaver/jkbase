@@ -463,6 +463,7 @@ mod tests {
             provider_message_id: "p".into(),
             kind: ProviderEventKind::Reject,
             timestamp: 1,
+            said: Default::default(),
         };
         assert!(matches!(c.event(&ev).await, Err(PolicyError::Retryable(_))));
         let r = c

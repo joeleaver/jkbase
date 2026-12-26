@@ -13,6 +13,7 @@
 //! server checks `SO_PEERCRED`). Paths are [`PATH_AUTHORIZE`] &c.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The cheap bearer check the edge makes before it reads a send's body ([`KeyRequest`]).
 pub const PATH_KEY: &str = "/v1/key";
@@ -325,6 +326,11 @@ pub struct ProviderEvent {
     pub kind: ProviderEventKind,
     /// Event time (unix seconds) as the provider stated it.
     pub timestamp: u64,
+    /// By recipient, as the provider spells them: what their server said when it sent the mail back
+    /// ([`crate::mail_words`]), for a letter's failure notice. Nothing else reads it, and there may
+    /// be none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub said: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
