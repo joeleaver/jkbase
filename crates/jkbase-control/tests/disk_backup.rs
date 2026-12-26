@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use jkbase_common::backup::BackupSummary;
-use jkbase_common::disk_backup::{DiskBackup, PRICING};
+use jkbase_common::disk_backup::{DiskAttempt, DiskBackup, DiskCopyFailure, PRICING};
 use jkbase_control::api::{AppState, router};
 use jkbase_control::auth::{self, ApiToken};
 use jkbase_control::logstore::LogStore;
@@ -54,7 +54,6 @@ fn project(store: &Store, id: &str, tenant: &str) {
             vm_ip: None,
             domains: vec![],
             generation: None,
-            offsite_backup: false,
         })
         .unwrap();
 }
@@ -87,7 +86,7 @@ async fn serve(store: &Store, dir: &std::path::Path, offered: bool) -> std::net:
     let logs = LogStore::new(dir.join("logs"));
     let mut state = AppState::new(store.clone(), logs, dir.join("data/hosting"));
     state.admin_token = Some(ADMIN.into());
-    state.disk_backups_offered = offered;
+    state.disk_backups_offered = offered.into();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(Arc::new(state), "jkbase.app".into());
@@ -135,7 +134,7 @@ async fn not_offered_they_do_not_exist() {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(&dir.path().join("x.redb")).unwrap();
     let fresh = AppState::new(s, LogStore::new(dir.path().join("l")), dir.path().into());
-    assert!(!fresh.disk_backups_offered);
+    assert!(!fresh.disk_backups_offered.into_inner());
 
     let w = world(false).await;
     for admin in [false, true] {
@@ -271,4 +270,38 @@ async fn withdrawn_they_can_only_be_turned_off() {
     assert_eq!((d.enabled, d.since_unix), (false, None));
     assert!(!w.is_on("app") && w.get().await.get("disk").is_none());
     assert_eq!(w.post(&w.owner, false, "app", on()).await.0, 404);
+}
+
+/// How the last try at a copy ended is the owner's to see while they are on; turned off it is gone,
+/// and nothing is kept for the retired item.
+#[tokio::test]
+async fn the_last_try_is_shown_while_on() {
+    let w = world(true).await;
+    assert_eq!(w.post(&w.owner, false, "app", on()).await.0, 200);
+    let p = w.store.get_project("app").unwrap().unwrap();
+    // As a copy does, so that the item stays when retired.
+    let generation = p.generation.as_deref().unwrap();
+    let item = w.store.disk_backup_item("app", generation).unwrap().unwrap();
+    assert!(w.get().await["disk"].get("last_attempt").is_none());
+    let attempt = DiskAttempt {
+        at_unix: 7,
+        failed: Some(DiskCopyFailure::NoRoom),
+    };
+    w.store.note_disk_attempt(&item, attempt).unwrap();
+    let want = json!({ "at_unix": 7, "failed": "no-room" });
+    assert_eq!(w.get().await["disk"]["last_attempt"], want);
+
+    let off = json!({ "enabled": false });
+    let (status, body) = w.post(&w.owner, false, "app", off).await;
+    assert_eq!(status, 200);
+    assert!(!body.contains("last_attempt"), "{body}");
+    let late = DiskAttempt {
+        at_unix: 9,
+        failed: None,
+    };
+    w.store.note_disk_attempt(&item, late).unwrap();
+    let row = w.store.get_backup_item(&item).unwrap().unwrap();
+    assert_eq!(row.last_attempt, Some(attempt));
+    assert_eq!(w.post(&w.owner, false, "app", on()).await.0, 200);
+    assert!(w.get().await["disk"].get("last_attempt").is_none());
 }

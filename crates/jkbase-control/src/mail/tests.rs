@@ -262,7 +262,6 @@ fn verified(store: &Store, p: &str, host: &str) -> String {
                 vm_ip: None,
                 domains: vec![],
                 generation: None,
-                offsite_backup: false,
             })
             .unwrap();
         // D11 and MB2: records are published only for a project approved for mail and outbound.

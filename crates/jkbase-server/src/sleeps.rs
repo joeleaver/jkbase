@@ -36,6 +36,10 @@ use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+#[path = "sleeps_writing.rs"]
+mod writing;
+pub(crate) use writing::{Writer, Writing};
+
 /// How long a snapshot may take to get to the disk before the VM is let run on, to sleep later.
 const COPY_LIMIT: Duration = Duration::from_secs(600);
 /// The same for its memory to be read in beforehand.
@@ -105,6 +109,8 @@ struct Going {
 pub(crate) struct Sleeps {
     going: HashMap<String, Going>,
     closed: bool,
+    /// Also of the VMs that must stop, whose sleep can't be called off and isn't in `going`.
+    pub(crate) writing: Writing,
     /// Instead of the host's: whether there is room for a snapshot in RAM.
     #[cfg(test)]
     room_in_test: Option<bool>,
@@ -306,12 +312,16 @@ fn flush(doubt: Option<&Doubt>, drives: &dyn Fn() -> Result<()>) -> Result<bool>
 /// device of a copy: the snapshot names the drive's path of that moment. The VM stays as it is: paused, or
 /// after an error, also when it was called off, perhaps still running. The error [`Hung`] means that
 /// it isn't to be resumed, only stopped.
+///
+/// `writer` is kept until nobody here writes any more, however this ends. Firecracker may still write
+/// into `dir` after an error: the caller keeps one until the VM is resumed or dead.
 pub(crate) async fn take_snapshot(
     vm: &VmInstance,
     dir: &Path,
     room: Option<Room>,
     calls: &Calls,
     disk: Option<&Sleeper>,
+    writer: Writer,
 ) -> Result<()> {
     calls.check()?;
     tokio::fs::create_dir_all(dir).await?;
@@ -347,6 +357,7 @@ pub(crate) async fn take_snapshot(
             // By now perhaps nobody waits for this.
             let _ = std::fs::remove_dir_all(&to);
         }
+        drop(writer);
         r
     })?;
     let copied = async {

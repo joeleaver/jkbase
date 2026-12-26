@@ -13,7 +13,6 @@ pub(super) fn project(id: &str, tenant: Option<&str>) -> Project {
         vm_ip: None,
         domains: Vec::new(),
         generation: None,
-        offsite_backup: false,
     }
 }
 

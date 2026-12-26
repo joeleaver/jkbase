@@ -32,4 +32,6 @@ pub use names::{ItemId, OwnerId};
 pub use part_list::fetch_part_list;
 pub use record::{CopyRecord, CopySchedule, FileRef, FileRole, ItemKind, RetireNote};
 pub use sparse::fetch_disk_image;
-pub use transfer::{Sender, fetch_control_store, fetch_envelope, fetch_file, verify_file};
+pub use transfer::{
+    SealedFile, Sender, fetch_control_store, fetch_envelope, fetch_file, verify_file,
+};

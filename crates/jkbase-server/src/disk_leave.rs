@@ -40,7 +40,7 @@ pub(crate) async fn end_copies(platform: &Arc<Mutex<PlatformState>>) {
     };
     let sweep = |id: String| {
         let (platform, site) = (platform.clone(), site.clone());
-        async move { sweep_disk(&platform, &site, &id).await }
+        async move { sweep_disk(&platform, &site, &id).await.map(|_| ()) }
     };
     if let Err(e) = end_each(LAST, look, sweep).await {
         warn!(error = %format!("{e:#}"), "a disk copy's devices stay for the next server");

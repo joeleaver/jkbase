@@ -74,7 +74,6 @@ fn tenant_with_project(store: &Store, tenant: &str, project: &str) -> String {
             vm_ip: None,
             domains: vec![],
             generation: None,
-            offsite_backup: false,
         })
         .unwrap();
     raw

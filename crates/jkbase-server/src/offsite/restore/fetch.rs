@@ -20,8 +20,8 @@ use futures_util::stream::FuturesUnordered;
 use futures_util::{StreamExt, TryStreamExt};
 use jkbase_backup::record::open_record;
 use jkbase_backup::{
-    CopyRecord, Error as BackupError, FileRef, FileRole, fetch_envelope, fetch_file,
-    fetch_part_list,
+    CopyRecord, Error as BackupError, FileRef, FileRole, fetch_disk_image, fetch_envelope,
+    fetch_file, fetch_part_list,
 };
 use jkbase_control::store::{CopySchedule, DataKeyState, Store};
 use jkbase_objectstore::{
@@ -80,6 +80,12 @@ fn judge(e: BackupError) -> Failed {
         BackupError::BadRecord(why) => Failed::Lost(format!("damaged: {why}")),
         BackupError::Seal(SealError::Io(e)) => Failed::Abort(e.into()),
         BackupError::Seal(e) => Failed::Lost(format!("damaged: {e}")),
+        // Its text is the provider's, whatever it says: only what kind it is goes further.
+        BackupError::S3(jkbase_s3::Error::Api { status, code, .. }) => {
+            let known = code.len() <= 64 && code.bytes().all(|b| b.is_ascii_alphanumeric());
+            let code = if known { code.as_str() } else { "" };
+            Failed::Abort(anyhow::anyhow!("the provider answered {status} {code}"))
+        }
         e => Failed::Abort(e.into()),
     }
 }
@@ -199,9 +205,35 @@ pub(in crate::offsite) async fn fetch_main(
     room: Room<'_>,
     what: &str,
 ) -> Result<()> {
+    let fetch = || fetch_file(own, main, scratch, dst);
+    whole(main, room, what, fetch).await
+}
+
+/// As [`fetch_main`], for a disk image: its zeros become holes, but there must be room for all of it.
+pub(in crate::offsite) async fn fetch_disk(
+    own: &S3Client,
+    main: &FileRef,
+    scratch: &Path,
+    dst: &Path,
+    room: Room<'_>,
+) -> Result<()> {
+    let fetch = || fetch_disk_image(own, main, scratch, dst);
+    whole(main, room, "disk image", fetch).await
+}
+
+/// `fetch` the file `main`, `what` it is, while there is room for it.
+async fn whole<F>(
+    main: &FileRef,
+    room: Room<'_>,
+    what: &str,
+    fetch: impl FnMut() -> F,
+) -> Result<()>
+where
+    F: Future<Output = jkbase_backup::Result<()>>,
+{
     room.ensure(room.to_fetch(main.data_size, main.sealed_size))?;
     tokio::select! {
-        done = tries(|| fetch_file(own, main, scratch, dst)) => done.map_err(needed(what)),
+        done = tries(fetch) => done.map_err(needed(what)),
         low = room.watch() => Err(low),
     }
 }

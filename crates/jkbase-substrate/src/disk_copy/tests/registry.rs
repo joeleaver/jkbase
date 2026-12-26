@@ -205,6 +205,57 @@ fn prepared(dir: &Path, id: &str) -> Prepared {
     }
 }
 
+/// As if they had been made, and the view was frozen.
+fn built(p: Prepared) -> CopyDevices {
+    CopyDevices {
+        live_name: p.place.live(&p.id),
+        live: Device {
+            dev: 1,
+            target: Target::default(),
+        },
+        node: p.img.clone(),
+        frozen_name: p.place.frozen(&p.id),
+        frozen: Target::default(),
+        id: p.id,
+        img: p.img,
+        ino: p.ino,
+        b: p.b,
+        loops: Loops::new(),
+        watch: Some(p.watch),
+        stray: None,
+        removed: AtomicBool::new(false),
+        snapshot: Mutex::new(Some((Some(p.c), p.area))),
+        view: Mutex::new(View::Exact),
+    }
+}
+
+/// A boot after that ends the copy. A later copy of the disk is neither ended nor swept by the one
+/// before.
+#[test]
+fn a_copier_that_is_done_voids_its_own_view_alone() {
+    let dir = PathBuf::from("/var/tmp").join(format!("jkdm-done-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let copies = Copies::new(prepared(&dir, "x").place.clone(), dir.clone());
+    let d = Arc::new(built(prepared(&dir, "a")));
+    // The disk's copy before, whose end comes late.
+    let earlier = || copies.pretend_at_work("earlier", Cancel::default());
+    let mine = copies.pretend_built(d.clone(), token());
+    copies.done("a", earlier());
+    assert!(d.is_exact() && copies.is_at_work("a"), "another's");
+    copies.done("a", mine);
+    assert!(!d.is_exact() && !copies.is_at_work("a"));
+    assert!(copies.take_lease("a").is_some(), "the sweep's to release");
+
+    let c = Cancel::default();
+    let mine = copies.pretend_at_work("b", c.clone());
+    copies.done("b", earlier());
+    assert!(c.check().is_ok(), "another's");
+    copies.done("b", mine);
+    assert!(c.check().is_err());
+    drop((copies, d));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The server goes while devices are being made of a preparation: it isn't over until they are there
 /// to be seen, or never will be.
 #[test]

@@ -34,7 +34,7 @@ pub(crate) struct Rig {
     pub(crate) state: FilesState,
 }
 
-/// Register project `id` of `tenant`, not opted in to off-host backups.
+/// Register project `id` of `tenant`.
 fn add_project(control: &Store, id: &str, tenant: &str) {
     control
         .create_project(&Project {
@@ -46,13 +46,11 @@ fn add_project(control: &Store, id: &str, tenant: &str) {
             vm_ip: None,
             domains: Vec::new(),
             generation: None,
-            offsite_backup: false,
         })
         .unwrap();
 }
 
-/// A project (not opted in to off-host backups: its object store is sent regardless) with
-/// bucket `bkt`, its service, and a backup bucket.
+/// A project with bucket `bkt`, its service, and a backup bucket.
 pub(crate) async fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let control = Store::open(&dir.path().join("ctl.redb")).unwrap();
@@ -370,13 +368,10 @@ async fn a_round_sends_and_names_every_queued_version() {
     }
 }
 
-/// A project not opted in is still sent: the local object store is always backed up
-/// (`offsite_backup` gates only data disks).
+/// Nothing need be turned on: the local object store is always backed up.
 #[tokio::test]
-async fn a_project_not_opted_in_is_still_sent() {
+async fn files_are_sent_with_nothing_turned_on() {
     let mut r = rig().await;
-    let project = r.control.get_project(PROJECT).unwrap().unwrap();
-    assert!(!project.offsite_backup);
     r.confirm_key();
     r.put("a", b"alpha", StorageClass::Standard).await;
     let report = r.round().await;

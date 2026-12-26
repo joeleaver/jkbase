@@ -91,7 +91,6 @@ async fn spawn(blocks: Blocks) -> Harness {
             vm_ip: None,
             domains: vec![],
             generation: None,
-            offsite_backup: false,
         })
         .unwrap();
     store

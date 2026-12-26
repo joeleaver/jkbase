@@ -4,6 +4,7 @@ use super::*;
 use crate::fake_s3::{Provider, client};
 use crate::part_list::fetch_part_list;
 use bytes_stream::chunks;
+use std::sync::Arc;
 
 mod bytes_stream {
     /// `data` as an async reader yielding `chunk`-byte pieces, as an engine segment stream does.
@@ -484,4 +485,56 @@ fn a_lowered_threads_scratch_files_are_not_idle() {
         });
     };
     std::thread::spawn(lane).join().unwrap();
+}
+
+/// A sealed source is let go of before anything is sent, its temp file only when dropped, and sent
+/// twice it is two versions of one name, each opening to the source.
+#[tokio::test]
+async fn a_sealed_source_is_sent_apart_from_its_reading() {
+    struct Held(std::io::Cursor<Vec<u8>>, #[allow(dead_code)] Arc<()>);
+    impl Read for Held {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let (provider, url) = Provider::serve().await;
+    let (s, _) = sender(client(&url, "b"), StorageClass::Standard, &work);
+    let limit = ReadLimit::bytes_per_sec(1 << 40);
+    let s = s.with_read_limit(limit.clone());
+    let (key, data, held) = (DataKey::generate(), sample(300_000), Arc::new(()));
+    let src = Held(std::io::Cursor::new(data.clone()), held.clone());
+    let len = data.len() as u64;
+    let sealed = s.seal_source(&key, src, len, Encoding::Zstd).await.unwrap();
+    assert_eq!(Arc::strong_count(&held), 1, "the source is let go of");
+    assert_eq!(limit.taken(), 0, "the source's pace is its own");
+    assert!(provider.puts.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(&work).unwrap().count(), 1);
+
+    let first = s.send_sealed(&sealed, FileRole::Main).await.unwrap();
+    let again = s.send_sealed(&sealed, FileRole::Main).await.unwrap();
+    assert_eq!(first.id, again.id);
+    assert_ne!(first.version_id, again.version_id);
+    for (n, f) in [&first, &again].into_iter().enumerate() {
+        f.validate().unwrap();
+        assert_eq!(f.data_size, len);
+        let dst = dir.path().join(format!("back-{n}"));
+        fetch_file(&client(&url, "b"), f, &work, &dst)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(dst).unwrap(), data);
+    }
+    drop(sealed);
+    assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+
+    // One of another length is the source's fault, and leaves nothing.
+    for stated in [len - 1, len + 1] {
+        let src = std::io::Cursor::new(data.clone());
+        let r = s.seal_source(&key, src, stated, Encoding::Zstd).await;
+        assert!(matches!(r, Err(Error::Source(_))), "stated as {stated}");
+    }
+    assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+    assert_eq!(provider.puts.lock().unwrap().len(), 2);
 }

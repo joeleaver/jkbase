@@ -8,6 +8,37 @@ use std::io::ErrorKind;
 
 const SECTORS: u64 = 16 * MB as u64 / 512;
 
+/// Dead is dead, reaped or not and whoever has its pid now; one that merely can't be looked at isn't.
+#[test]
+fn a_dead_vm_has_nothing_open_and_a_hidden_one_is_an_error() {
+    use std::process::{Command, Stdio};
+    let null = Path::new("/dev/null");
+    let mut sleep = Command::new("sleep");
+    let mut vm = sleep.arg("600").stdin(Stdio::null()).spawn().unwrap();
+    let pid = vm.id();
+    let started = crate::writer::process_starttime(pid).unwrap();
+    assert!(has_open_still(pid, started, null).unwrap());
+    assert!(!has_open_still(pid, started, Path::new("/dev/zero")).unwrap());
+    assert!(!has_open_still(pid, started - 1, null).unwrap(), "reused");
+    assert!(has_open_still(pid, started, Path::new("/dev/no-such")).is_err());
+
+    vm.kill().unwrap();
+    let stat = format!("/proc/{pid}/stat");
+    while !std::fs::read_to_string(&stat).unwrap().contains(") Z ") {
+        std::thread::sleep(POLL);
+    }
+    assert!(!has_open_still(pid, started, null).unwrap(), "a zombie");
+    vm.wait().unwrap();
+    assert!(has_open(pid, null).is_err());
+    assert!(!has_open_still(pid, started, null).unwrap(), "reaped");
+
+    // Root can look at everybody.
+    if std::fs::read_dir("/proc/1/fd").is_err() {
+        let started = crate::writer::process_starttime(1).unwrap();
+        assert!(has_open_still(1, started, null).is_err());
+    }
+}
+
 /// An attach by a server that knows of no copy, then the VM's end.
 fn boot(lab: &Lab) -> Result<PathBuf> {
     let rt = tokio::runtime::Builder::new_multi_thread()

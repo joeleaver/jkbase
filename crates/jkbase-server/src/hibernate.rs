@@ -250,8 +250,15 @@ async fn fall_asleep(
     // fields back) maps the mem file at the identical geometry — an app VM at App sizing, a
     // dedicated DB VM at DB sizing.
     let size = vm_identity::vm_size_for(vm_identity::split_vm_id(project_id).1);
-    let room = platform.lock().await.sleeps.room(size.mem_size_mib);
-    let take = take_snapshot(&fc, &snapshot_dir, room, heard, disk.as_ref());
+    let (room, writer) = {
+        let sleeps = &platform.lock().await.sleeps;
+        (
+            sleeps.room(size.mem_size_mib),
+            sleeps.writing.begin(project_id),
+        )
+    };
+    let (snapshot, disk_of) = (&snapshot_dir, disk.as_ref());
+    let take = take_snapshot(&fc, snapshot, room, heard, disk_of, writer.clone());
     let taken = match &calls {
         Some(_) => take.await,
         // Bounded so one bad VM can't stall the drain of the rest.
@@ -296,6 +303,7 @@ async fn fall_asleep(
     }
     // From here on it sleeps: nothing calls this off any more. The snapshot is whole, on the disk
     // and nowhere recorded, so it can't be restored before the VM is dead.
+    drop(writer);
     let disks = platform.lock().await.data_disk.clone();
     let ended = async {
         fc.end_paused().await?;

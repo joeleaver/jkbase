@@ -19,6 +19,102 @@ mod copied_disk;
 
 const SOON: Duration = Duration::from_secs(8);
 
+/// Whose snapshot is being written, by [`Writing`].
+async fn writing(vm: &Vm) -> (Writing, Vec<String>) {
+    let all = vm.platform.lock().await.sleeps.writing.clone();
+    let now = all.now();
+    (all, now)
+}
+
+/// Until nobody writes: the thread may take a moment to hear that it is to stop.
+async fn nobody_writes(all: &Writing) {
+    let began = Instant::now();
+    while !all.now().is_empty() {
+        assert!(began.elapsed() < SOON, "{:?} stay", all.now());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Whether it can be called off or not, and however it ends.
+#[tokio::test]
+async fn an_id_is_among_the_writers_while_its_snapshot_is_written() {
+    for (id, must) in [("sleeps-wr-idle", false), ("sleeps-wr-must", true)] {
+        let vm = Vm::running(id, Makes::Endless).await;
+        assert!(writing(&vm).await.1.is_empty());
+        let sleep = vm.sleep(must);
+        vm.copying().await;
+        let (all, now) = writing(&vm).await;
+        assert_eq!(now, [id]);
+        if must {
+            // As a panic does: its future goes, and the thread is told.
+            sleep.abort();
+            assert!(sleep.await.is_err());
+        } else {
+            vm.visit().await.unwrap();
+            assert!(sleep.await.unwrap());
+        }
+        nobody_writes(&all).await;
+        // The thread removes what it wrote, here nobody else: so it was done.
+        assert!(!must || vm.snapshots().is_empty(), "it still writes");
+    }
+    for (id, makes, must) in [
+        ("sleeps-wr-whole", Makes::Small, false),
+        ("sleeps-wr-fails", Makes::Fails, false),
+        ("sleeps-wr-stop", Makes::Fails, true),
+    ] {
+        let vm = Vm::running(id, makes).await;
+        assert!(vm.sleep(must).await.unwrap());
+        assert!(writing(&vm).await.1.is_empty(), "{id}");
+    }
+}
+
+/// Nobody waits any more for a Firecracker that hangs in its snapshot or at the VM's way back, but until
+/// it is dead it may write.
+#[tokio::test]
+async fn a_firecracker_that_is_given_up_counts_as_a_writer_until_it_is_dead() {
+    for (id, makes) in [
+        ("sleeps-wr-hangs", Makes::Hangs),
+        ("sleeps-wr-up", Makes::ResumeHangs),
+    ] {
+        let vm = Vm::running(id, makes).await;
+        let (all, _) = writing(&vm).await;
+        let sleep = vm.sleep(false);
+        match makes {
+            Makes::Hangs => vm.asked_for("PUT /snapshot/create").await,
+            _ => vm.copying().await,
+        }
+        assert_eq!(all.now(), [id]);
+        vm.platform.lock().await.sleeps.call_off(id);
+        while vm.alive() {
+            // Asked first: it may die in between.
+            let now = all.now();
+            assert!(!now.is_empty() || !vm.alive(), "{id}: out before its death");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(sleep.await.unwrap());
+        assert!(all.now().is_empty());
+    }
+}
+
+/// The thread of a sleep that was called off holds its own, and the next sleep of the VM another.
+#[test]
+fn the_last_writer_takes_the_id_out() {
+    let all = Writing::default();
+    let (hibernation, other) = (all.begin("a"), all.begin("b"));
+    let thread = hibernation.clone();
+    drop((hibernation, other));
+    assert_eq!(all.now(), ["a"]);
+    let next = all.begin("a");
+    drop(thread);
+    assert_eq!(all.now(), ["a"]);
+    let panicked = std::thread::spawn(move || {
+        let _next = next;
+        panic!("on purpose");
+    });
+    assert!(panicked.join().is_err());
+    assert!(all.now().is_empty());
+}
+
 /// However slow the disk, a visitor has the app back at once, as it was.
 #[tokio::test]
 async fn a_visitor_ends_a_slow_sleep() {

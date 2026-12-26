@@ -125,7 +125,6 @@ fn control(dir: &Path) -> Sample {
             vm_ip: None,
             domains: vec![],
             generation: None,
-            offsite_backup: false,
         };
         store.create_project(&project).unwrap();
     }

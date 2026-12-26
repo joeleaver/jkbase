@@ -70,7 +70,6 @@ async fn reap_vm(vm: &VmGuard, platform: &Arc<Mutex<PlatformState>>) -> Result<V
     let (handle, data_dir) = {
         let mut plat = platform.lock().await;
         let handle = take_handle(&mut plat, vm);
-        lease_from_copy(&mut plat, id);
         (handle, plat.data_dir.clone())
     };
     if let Some(mut handle) = handle {
@@ -97,7 +96,8 @@ pub(crate) async fn free_vm(
 ) -> Vec<String> {
     let id = vm.id();
     let (dd, data_dir) = {
-        let plat = platform.lock().await;
+        let mut plat = platform.lock().await;
+        lease_from_copy(&mut plat, id);
         (plat.data_disk.clone(), plat.data_dir.clone())
     };
     // The lease goes last, so that nobody can attach a disk that is being destroyed.
@@ -329,9 +329,16 @@ pub(crate) async fn remove_project_artifacts(
     // `buildcache/{id}/` holds the per-(project,language) warm-cache images: purged so a
     // recreated same-name project can't inherit the prior tenant's cache (the project id IS
     // the slug). `git/{id}.git` is the push-to-deploy bare repo. `diagnostics/{id}/` holds the
-    // agent watchdog's reports, which quote the tenant's console output.
-    let mut dirs: Vec<PathBuf> = ["hosting", "builds", "buildcache", "diagnostics"]
-        .iter()
+    // agent watchdog's reports, which quote the tenant's console output. `disk-restore/{id}/`
+    // holds disks that `restore-disk` replaced.
+    let per_project = [
+        "hosting",
+        "builds",
+        "buildcache",
+        "diagnostics",
+        "disk-restore",
+    ];
+    let mut dirs: Vec<PathBuf> = (per_project.iter())
         .map(|d| data_dir.join(d).join(project_id))
         .collect();
     dirs.push(vm_paths::snapshots(data_dir, project_id));
@@ -542,6 +549,10 @@ mod tests {
         std::fs::create_dir_all(&disks).unwrap();
         std::fs::create_dir_all(dd.join("hosting").join("app").join("live")).unwrap();
         std::fs::write(disks.join("app.holder"), b"x").unwrap();
+        // A disk that `restore-disk` replaced.
+        let replaced = dd.join("disk-restore").join("app");
+        std::fs::create_dir_all(&replaced).unwrap();
+        std::fs::write(replaced.join("replaced-1.img"), b"x").unwrap();
         // Something `remove_file` can't remove where the data disk image should be.
         std::fs::create_dir_all(disks.join("app.img").join("x")).unwrap();
 
@@ -550,6 +561,7 @@ mod tests {
         // Every other path was still attempted.
         assert!(!disks.join("app.holder").exists());
         assert!(!dd.join("hosting").join("app").exists());
+        assert!(!replaced.exists());
 
         std::fs::remove_dir_all(disks.join("app.img")).unwrap();
         remove_project_artifacts(&dd, "app").await.unwrap();

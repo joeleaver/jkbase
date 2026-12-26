@@ -416,3 +416,53 @@ fn a_good_copy_really_missing_is_not_good_any_more() {
         }
     }
 }
+
+/// Several copies name one file: what one of them says of that file holds for the last too, however
+/// it was learned. That an older one is deleted when its time is over says nothing of the file.
+#[test]
+fn the_last_copy_is_fit_only_if_no_other_knows_its_file_to_be_bad() {
+    type Learn = fn(&Bench, &str);
+    let cases: [(&str, Learn, bool); 4] = [
+        ("nothing", |_, _| {}, true),
+        (
+            "the older is gone",
+            |b, _| {
+                let mut r = report(b.now);
+                r.gone_copies = vec![copy_name("r/1")];
+                b.take(&r);
+                assert_eq!(b.absent("r/1"), Some(Absence::Gone));
+            },
+            true,
+        ),
+        (
+            "the older is bad",
+            |b, _| {
+                let bad = b.s.record_copy_verdict("r/1", "v1", false, b.now);
+                bad.unwrap();
+            },
+            false,
+        ),
+        (
+            "the file wasn't there for the older",
+            |b, file| {
+                let mut r = report(b.now);
+                r.gone = FileIds::new([ObjectId::from_hex(file).unwrap()]);
+                b.take(&r);
+                assert_eq!(b.absent("r/1"), Some(Absence::FileMissing));
+            },
+            false,
+        ),
+    ];
+    let nightly = CopySchedule::Nightly;
+    for (what, learn, fit) in cases {
+        let b = bench();
+        let file = b.copy("r/1", 10, nightly).to_hex();
+        learn(&b, &file);
+        // Recorded since: nothing is known of this row itself.
+        b.with_main("r/2", 20, nightly, &file);
+        let last = || b.s.fit_disk_copy(&b.item, b.now).unwrap();
+        assert_eq!(last().is_some(), fit, "{what}");
+        b.copy("r/3", 30, nightly);
+        assert!(last().is_some(), "{what}: another file");
+    }
+}

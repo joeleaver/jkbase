@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9238b165845c894b67621c00baf3809d62145e3a1317ebcb7ac83e50b258d6fb # shrinks to copies = [Any { item: 0, hourly: false, misplaced: false, age: 0, good: None, ever: false, lock: 0, files: [], in_list: [4], damaged: None }, Any { item: 0, hourly: false, misplaced: false, age: 1, good: Some(false), ever: false, lock: 0, files: [], in_list: [4], damaged: None }], files = [(0, 0), (0, 0), (0, 0), (0, 0), (1, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)], notes = [], steps = [16, 8, 5]

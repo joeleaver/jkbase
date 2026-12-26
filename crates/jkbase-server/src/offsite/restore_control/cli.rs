@@ -276,11 +276,21 @@ fn report(out: &mut dyn Write, r: &Report, later: usize) -> Result<()> {
              A kept control store may have the only keys to it: keep each as long as them."
         )?;
     }
-    for (what, ids) in [
+    let by_record = "have copies of their app's disk that restore-disk takes only with --record, as \
+        their backups were turned off or none is known to be sound";
+    let mut lists = vec![(
+        "have a copy of their app's disk, for restore-disk",
+        &r.disks,
+    )];
+    if !r.disks_by_record.is_empty() {
+        lists.push((by_record, &r.disks_by_record));
+    }
+    lists.extend([
         ("lost a database that restore-db brings back", &r.databases),
         ("have copies of their files, for restore-files", &r.files),
         ("must be deployed again", &r.moved.to_redeploy),
-    ] {
+    ]);
+    for (what, ids) in lists {
         writeln!(out, "{} projects {what}:", ids.len())?;
         for id in ids {
             writeln!(out, "  {id}")?;
@@ -289,7 +299,7 @@ fn report(out: &mut dyn Write, r: &Report, later: usize) -> Result<()> {
     // The bucket can't fill the gap: its files are named by random ids, not by project.
     writeln!(
         out,
-        "That is what this control store knew when it was taken{}. Copies of databases and files \
+        "That is what this control store knew when it was taken{}. Copies of disks, databases and files \
          made later, and projects made later, are not in these lists: a project that is missing \
          may have copies all the same.",
         (r.facts.taken_unix).map_or_else(String::new, |t| format!(", {}", utc(t)))
@@ -306,10 +316,11 @@ fn report(out: &mut dyn Write, r: &Report, later: usize) -> Result<()> {
     // Which projects had a disk was known only from files on the lost machine.
     writeln!(
         out,
-        "Files that server apps wrote to their own disks are lost for good: no copy has them. An \
-         app that is deployed again starts with an empty disk, and restore-db brings back only a \
-         database, also one that shared the app's disk. Which projects had such files is not \
-         recorded: ask their owners."
+        "Run restore-disk before restore-db, which passes over a database that came back with its \
+         app's disk. Files that a server app wrote to its own disk are lost for good if no copy of \
+         the disk is known here: the app starts with an empty one, and restore-db brings back only a \
+         database, also one that shared the disk. Which projects without a copy had such files is \
+         not recorded: ask their owners."
     )?;
     writeln!(
         out,

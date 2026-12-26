@@ -459,8 +459,12 @@ impl Lab {
         };
         let fc = self.fc().unwrap();
         f(&Vm {
-            api: &run.join(&self.id).join("firecracker.sock"),
+            api: &Api {
+                socket: run.join(&self.id).join("firecracker.sock"),
+                pid: Some(fc.pid),
+            },
             drive_id: "data",
+            drive: &DataDrive::default(),
             records: &records,
             doubt: doubt(fc.pid, fc.starttime),
             budget: pause::BUDGET,

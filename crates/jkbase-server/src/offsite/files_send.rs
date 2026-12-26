@@ -2,8 +2,8 @@
 //! "The life of a copy"): each queued version's segments, one sealed file each, then naming
 //! the version in the engine. The index copies that make them restorable are
 //! [`super::files_copy`]'s; this only gets the bytes there, under the limit, crash-safe. Every
-//! project's local files are sent: the object store is always backed up, opted in or not
-//! (`offsite_backup` gates only the data disks).
+//! project's local files are sent: the object store is always backed up, whether or not the
+//! project's disk backups are on.
 //!
 //! Per project pass, under its write gate (`try_enter`: never waits, never enters while a
 //! delete drains or is queued, and lets go at once when one starts draining, at any step):

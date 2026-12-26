@@ -84,6 +84,7 @@ async fn the_backup_jobs_own_copies_restore() {
     let setup = Setup {
         sender: sender(&u.r.s3),
         file_charge: 0,
+        offer_disk_backups: false,
         hourly: Some(sender(&u.hourly_s3)),
         keys: u.r.keys.clone(),
         work_dir: u.work(),
@@ -132,7 +133,6 @@ async fn a_project_that_ran_can_be_deployed_again() {
         vm_ip: Some("172.16.0.2".into()),
         domains: vec!["plain.example.com".into()],
         generation: None,
-        offsite_backup: false,
     };
     u.r.control.create_project(&plain).unwrap();
     let slot = |n: u8| (format!("172.16.0.{n}"), "02::1".into(), format!("tap{n}"));

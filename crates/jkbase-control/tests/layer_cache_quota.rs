@@ -119,7 +119,6 @@ async fn spawn(tag: &str, capture_mib: u64, artifact_mib: u64) -> Harness {
             vm_ip: None,
             domains: vec![],
             generation: None,
-            offsite_backup: false,
         })
         .unwrap();
     store
