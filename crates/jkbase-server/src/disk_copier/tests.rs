@@ -48,10 +48,17 @@ async fn unchanged_is_a_disk_nobody_has_or_had() {
     let vm = h.run_vm(ID).await;
     let now = Stamp::of(&std::fs::metadata(h.image(ID)).unwrap());
     assert!(!c.unchanged(ID, now).await.unwrap(), "it runs");
-    let gone = h.plat().await.vms.remove(ID);
+    // Any one of the three is enough.
+    let token = h.plat().await.disk_tokens.remove(ID).unwrap();
+    assert!(!c.unchanged(ID, now).await.unwrap(), "it runs still");
+    let fc = h.plat().await.vms.remove(ID).unwrap().process().unwrap();
+    h.plat().await.disk_tokens.insert(ID.into(), token);
     assert!(!c.unchanged(ID, now).await.unwrap(), "its end isn't proven");
-    drop((gone, vm));
     h.plat().await.disk_tokens.remove(ID);
+    h.plat().await.fc_stopping.insert(ID.into(), fc);
+    assert!(!c.unchanged(ID, now).await.unwrap(), "it is being stopped");
+    h.plat().await.fc_stopping.remove(ID);
+    drop(vm);
     assert!(c.unchanged(ID, now).await.unwrap());
 
     std::thread::sleep(Duration::from_millis(20));
