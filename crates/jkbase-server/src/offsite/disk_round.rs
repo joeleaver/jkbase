@@ -8,7 +8,7 @@
 //! each with turns of its own, so that a small disk never waits for a big one's upload. They share one
 //! lock ([`Shared::snapshot`]) for as long as a snapshot is in place, so there are never two: each
 //! takes a disk's size of room and doubles the writes of its app. For that reading a small disk may
-//! wait.
+//! wait, once a turn.
 //!
 //! **A disk is in one lane at a time**: the first to find it due measures it, and it stays there until
 //! its copy is made, however it grows or shrinks, so it is copied once. Only one that has outgrown the
@@ -42,10 +42,10 @@ use super::disk_copy::{Devices, Outcome, Shared, Skip, Stage, Turn};
 use super::disk_read::Ended;
 use super::files_copy::NIGHTLY_EVERY_SECS;
 use super::worker::{Worker, now_unix};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::disk_backup::{DiskAttempt, DiskCopyFailure};
-use jkbase_control::store::Project;
+use jkbase_control::store::{CopySchedule, Project};
 use jkbase_seal::SealError;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -140,8 +140,8 @@ pub(crate) enum Size {
     Large,
 }
 
-/// Since when no disk could be copied, by either lane, as a snapshot was in the way or nobody could
-/// say whether one is.
+/// Since when no disk could be copied, by either lane, as a snapshot was in the way or the rounds
+/// failed.
 struct Stuck {
     since: Instant,
     said: Instant,
@@ -200,8 +200,15 @@ impl Worker {
                 let round = self.disks_round(devices, state, &mut lane).await;
                 let blocked = round.as_ref().map_or(true, |r| r.occupied);
                 if let Some(long) = state.stuck_for(blocked, Instant::now()) {
-                    error!(minutes = long.as_secs() / 60, error = ?round.as_ref().err(),
-                        "off-host disk copies: none could be made for that long: a snapshot stays in place, or whether one does can't be told");
+                    let minutes = long.as_secs() / 60;
+                    match &round {
+                        Ok(_) => error!(
+                            minutes,
+                            "off-host disk copies: none could be made for that long; a snapshot that is no copy's is in the way"
+                        ),
+                        Err(e) => error!(minutes, error = %format!("{e:#}"),
+                            "off-host disk copies: none could be made for that long; the last round failed"),
+                    }
                 }
                 match round {
                     Ok(r) if r.occupied => pause = pause.min(OCCUPIED),
@@ -249,11 +256,15 @@ impl Worker {
         report: &mut DiskReport,
     ) -> Result<()> {
         loop {
-            // Asked before a turn is given, or it would be lost on an owner who can't use it; and not
-            // while the other lane's is in place, which is only waited for.
-            let not_the_other = state.shared.snapshot.lock().await;
-            report.occupied = devices.occupied().await?;
-            drop(not_the_other);
+            // Asked before a turn is given, or it would be lost on an owner who can't use it. The other
+            // lane's own snapshot isn't in the way: the copy waits for that, and then asks. Waiting here
+            // too would let a second big disk in between.
+            let the_others = || state.shared.snapshot.try_lock().is_err();
+            if !the_others() {
+                let occupied = devices.occupied().await;
+                let occupied = occupied.context("looking for other snapshots")?;
+                report.occupied = occupied && !the_others();
+            }
             if report.occupied {
                 return Ok(());
             }
@@ -416,9 +427,12 @@ impl Worker {
             return Ok(false);
         }
         let now = now_unix();
-        // One found bad, or gone, is none.
-        let last = self.store.fit_disk_copy(item, now)?;
-        Ok(last.is_none_or(|c| now.saturating_sub(c.taken_unix) >= NIGHTLY_EVERY_SECS))
+        let last = (self.store).latest_backup_copy(item, Some(CopySchedule::Nightly), now)?;
+        if last.is_none_or(|c| now.saturating_sub(c.taken_unix) >= NIGHTLY_EVERY_SECS) {
+            return Ok(true);
+        }
+        // One found bad, or gone, is none. That takes all the item's rows, so it is asked last.
+        Ok(self.store.fit_disk_copy(item, now)?.is_none())
     }
 }
 

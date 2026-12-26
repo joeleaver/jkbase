@@ -1,7 +1,7 @@
 //! Whose turn it is, how long a failure waits, and the lane from boot to a copy.
 
 use super::*;
-use crate::offsite::disk_copy::NotFrozen;
+use crate::offsite::disk_copy::{DISK_COPIES_PER_DAY, NotFrozen};
 use crate::offsite::disk_stand_in::{Rig, limits, rig};
 use anyhow::anyhow;
 use jkbase_control::store::{CopyFile, SentObject};
@@ -279,6 +279,68 @@ async fn a_disk_is_due_daily_or_after_a_bad_copy() {
     assert_eq!(copied(&report), ["bad", "old"]);
 }
 
+/// Two copies of one file, both of today, and the older is what was found bad: due at once.
+#[tokio::test]
+async fn a_disk_is_due_if_any_copy_knows_its_file_to_be_bad() {
+    let r = rig().await;
+    let (p, item) = r.project("p", "t");
+    let older = copied_before(&r, &p, 7200);
+    copied_before(&r, &p, 3600);
+    let state = state().state;
+    assert!(!r.worker.is_due(&state, &item).unwrap());
+    r.store
+        .record_copy_verdict(&older.name, &older.version_id, false, now_unix())
+        .unwrap();
+    assert!(r.worker.is_due(&state, &item).unwrap());
+}
+
+/// Its copy made, a disk's size is asked anew the next time; until then it stays in its lane.
+#[tokio::test]
+async fn a_copied_disk_is_measured_again() {
+    let r = rig().await;
+    let (_, item) = r.project("p", "t");
+    let mut l = state();
+    let copy = |r: &Rig| r.copies(&item).last().unwrap().record.clone();
+    assert_eq!(copied(&round(&r, &mut l).await), ["p"]);
+    assert_eq!(l.state.size(&item), None);
+    // Due again, and big by now.
+    let bad = copy(&r);
+    r.store
+        .record_copy_verdict(&bad.name, &bad.version_id, false, now_unix())
+        .unwrap();
+    l.state.shared.limits.small = 1;
+    assert!(round(&r, &mut l).await.done.is_empty());
+    assert_eq!(l.state.size(&item), Some(Size::Large));
+}
+
+/// A failure is a matter of its own lane: neither the other's debts nor its sleep hang on it.
+#[tokio::test]
+async fn a_failure_counts_in_its_own_lane() {
+    let r = rig().await;
+    let (_, item) = r.project("p", "t");
+    let state = state().state;
+    state.sizes.borrow_mut().insert(item, Size::Large);
+    state.failed(item, false);
+    assert!(state.any_failed(Size::Large) && !state.any_failed(Size::Small));
+    assert!(state.next_retry(Size::Large) <= FIRST_RETRY);
+    assert_eq!(state.next_retry(Size::Small), Duration::MAX);
+}
+
+/// Turned off during its copy, a disk's retire note waited for that: the copies lane is told.
+#[tokio::test]
+async fn a_copy_called_off_lets_its_retire_note_go() {
+    let r = rig().await;
+    let (p, _) = r.project("p", "t");
+    let store = r.store.clone();
+    let hook = move |_: &str| Rig::turn_off(&store, &p);
+    *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(hook));
+    let report = round(&r, &mut state()).await;
+    let off = Outcome::Skipped(Skip::Off);
+    assert_eq!(report.done, [("p".to_string(), off)]);
+    let told = r.worker.copies_wanted.notified();
+    timeout(Duration::ZERO, told).await.expect("nobody is told");
+}
+
 /// A snapshot in the way: nobody's turn is used, and nothing counts as failed.
 #[tokio::test]
 async fn another_snapshot_makes_everybody_wait() {
@@ -439,18 +501,32 @@ async fn the_owner_is_told_how_the_last_try_ended() {
     round(&r, &mut state).await;
     assert_eq!(last_try(&r, &item), Some(Some(Other)));
     mode(0o700);
-    // The copy arrives, and our own catalogue refuses it.
-    let store = r.store.clone();
-    let noted = move |_: &str| store.set_backup_item_noted(&item, true).unwrap();
-    *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(noted));
-    waited(&mut state);
-    round(&r, &mut state).await;
-    assert_eq!(last_try(&r, &item), Some(Some(Other)));
-    r.store.set_backup_item_noted(&item, false).unwrap();
     *r.devices.on_freeze.lock().unwrap() = None;
     waited(&mut state);
     assert_eq!(copied(&round(&r, &mut state).await), ["a1"]);
     assert_eq!(last_try(&r, &item), Some(None));
+}
+
+/// Put off because the day has no upload left, a copy is no try: what was said before stays.
+#[tokio::test]
+async fn a_copy_our_catalogue_refuses_is_told_and_one_put_off_is_not() {
+    let r = rig().await;
+    let (_, item) = r.project("a1", "a");
+    let mut state = state();
+    // The copy arrives, and our own catalogue refuses it.
+    let store = r.store.clone();
+    let noted = move |_: &str| store.set_backup_item_noted(&item, true).unwrap();
+    *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(noted));
+    for _ in 0..DISK_COPIES_PER_DAY {
+        round(&r, &mut state).await;
+        assert_eq!(last_try(&r, &item), Some(Some(DiskCopyFailure::Other)));
+        waited(&mut state);
+    }
+    r.store.set_backup_item_noted(&item, false).unwrap();
+    *r.devices.on_freeze.lock().unwrap() = None;
+    let put_off = ("a1".to_string(), Outcome::Skipped(Skip::Allowance));
+    assert_eq!(round(&r, &mut state).await.done, [put_off]);
+    assert_eq!(last_try(&r, &item), Some(Some(DiskCopyFailure::Other)));
 }
 
 /// Turned off while it is frozen, the copy is called off: that is no failure.

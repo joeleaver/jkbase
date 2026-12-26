@@ -51,17 +51,22 @@ pub(super) struct Looked {
 #[derive(Clone, Copy)]
 pub(super) struct Expect<'a> {
     pub(super) aside: &'a SetAside,
-    /// Data disks are copied. Switched off, those with backups on get no more copies: that is no
-    /// lateness, and the copies there are are watched as before.
-    pub(super) disks: bool,
+    /// For how many seconds data disks have been copied. Switched off, those with backups on get no
+    /// more copies: that is no lateness, nor is it once they are on again, until a copy has had its
+    /// time. The copies there are are watched as before.
+    pub(super) disks_for: Option<u64>,
 }
 
 impl Expect<'_> {
     /// Whether `what` may be said of an item of `kind`.
     fn says(&self, kind: ItemKind, what: ProblemKind) -> bool {
         use ProblemKind::{NeverCopied, NoGoodCopy, NoNewCopy};
-        let late = matches!(what, NeverCopied | NoNewCopy | NoGoodCopy);
-        self.disks || kind != ItemKind::Disk || !late
+        let limit = match what {
+            NeverCopied | NoNewCopy => LATE_AFTER_SECS,
+            NoGoodCopy => NO_GOOD_AFTER_SECS,
+            _ => return true,
+        };
+        kind != ItemKind::Disk || self.disks_for.is_some_and(|on| on >= limit)
     }
 }
 

@@ -478,6 +478,18 @@ the newest copy again the next day. If a check comes to nothing, a second copy o
 The keeper alerts when an item has no new copy for two days, or no good one for ten.
 **A check isn't a restore:** mail's go-live still needs one full restore done by hand, using only the recovery key, and we repeat that twice a year.
 
+#### Setting up a backup bucket
+
+By hand, with the bucket owner's key, before a server is given the bucket:
+
+- **Its storage class and its lock**: Infrequent Access and 30 days for the nightly bucket, Standard and 2 days for the hourly one, in Compliance mode.
+- **A lifecycle rule that aborts unfinished uploads 7 days after they began**, for the whole bucket, and does nothing else: no expiry, of versions or of delete markers. In S3's terms `AbortIncompleteMultipartUpload` with
+  `DaysAfterInitiation` 7. It touches unfinished uploads only, never a stored file.
+  - A file over 1 GiB goes up in parts. If the server stops, crashes or gives the upload up halfway, the parts sent stay and are billed, in no listing of files or versions, so neither the server nor the keeper sees them.
+  - The server's key [may not abort an upload](#trial-results), and doesn't get that right: this rule is what ends them. Nor may it read the rule, so **the server can't check it**: read it back with the owner's key after setting it.
+  - Seven days is longer than any upload takes. Try the rule on a trial bucket first: that OVH acts on it isn't shown under [Trial results](#trial-results).
+- **The keys**, each with its own policy ([Trial results](#trial-results)).
+
 #### How a copy is opened
 
 Each copy gets a Firecracker microVM of its own (`crates/jkbase-copycheck`), which ends with the check. The VM has no network. It sees the decrypted copy

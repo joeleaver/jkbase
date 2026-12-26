@@ -128,6 +128,28 @@ async fn there_are_never_two_snapshots() {
     r.assert_nothing_left();
 }
 
+/// The other lane's snapshot is waited for by a copy alone: a round begins, and ends, beside it, and
+/// calls nothing occupied.
+#[tokio::test]
+async fn a_round_does_not_wait_for_the_other_lanes_snapshot() {
+    let r = rig().await;
+    let state = state(limits());
+    let _others = state.shared.snapshot.lock().await;
+    r.devices.said().occupied = true;
+    let report = round(&r, &state, &mut DiskLane::new(Size::Small)).await;
+    assert!(!report.occupied);
+}
+
+/// Tokio's clock stands still from here, however busy the machine: a blocking task keeps it from
+/// moving by itself while real files and sockets are waited for. Dropped, or after a minute, it goes
+/// on, so that what hangs still meets its timeout.
+fn stop_the_clock() -> std::sync::mpsc::Sender<()> {
+    let (stopped, dropped) = std::sync::mpsc::channel();
+    tokio::task::spawn_blocking(move || dropped.recv_timeout(Duration::from_secs(60)));
+    tokio::time::pause();
+    stopped
+}
+
 /// Waiting for the other lane's snapshot costs an owner nothing.
 #[tokio::test]
 async fn a_wait_for_the_other_lane_is_not_charged() {
@@ -141,7 +163,6 @@ async fn a_wait_for_the_other_lane_is_not_charged() {
     ] {
         r.project(id, tenant);
     }
-    // Two are free: far more than a copy takes on a busy machine, so only the wait can go past them.
     let turn = Duration::from_secs(3);
     let state = state(DiskLimits { turn, ..limits() });
     let mut lane = DiskLane::new(Size::Small);
@@ -154,11 +175,23 @@ async fn a_wait_for_the_other_lane_is_not_charged() {
             .is_ok()
     );
     r.s3.state().hold_put = Some((arrived.clone(), release.clone()));
+    let _stopped = stop_the_clock();
     let other = async {
         arrived.notified().await;
-        let _its_snapshot = state.shared.snapshot.lock().await;
+        let mut its_snapshot = state.shared.snapshot.lock().await;
         release.notify_one();
-        sleep(turn * 2 + turn / 5).await;
+        // Let go, the lock is `a1`'s at once if it waits for it. It learns that only after this task has
+        // moved the clock, so the wait is all the time there is.
+        loop {
+            drop(its_snapshot);
+            match state.shared.snapshot.try_lock() {
+                Ok(still_ours) => its_snapshot = still_ours,
+                Err(_) => break,
+            }
+            tokio::task::yield_now().await;
+        }
+        // Two turns are free.
+        tokio::time::advance(turn * 2 + turn / 5).await;
     };
     let (report, ()) = tokio::join!(round(&r, &state, &mut lane), other);
     let order: Vec<&str> = done(&report).iter().map(|(p, _)| *p).collect();
