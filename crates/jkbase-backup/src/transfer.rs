@@ -151,7 +151,7 @@ impl Sender {
         if sha256.is_some_and(|want| want != hex(&sealed.1.data_sha256)) {
             return Err(Error::Altered(src.display().to_string()));
         }
-        self.upload(id, key, encoding, role, sealed).await
+        self.upload(id, key, encoding, role, &sealed).await
     }
 
     /// As [`Sender::send_file`], from a byte source of exactly `len` bytes (an engine segment,
@@ -176,7 +176,43 @@ impl Sender {
     {
         let key = data_key.object_key(&id);
         let sealed = self.seal_stream(&key, id, src, len, encoding).await?;
-        self.upload(id, key, encoding, role, sealed).await
+        self.upload(id, key, encoding, role, &sealed).await
+    }
+
+    /// Seal exactly `len` bytes of `src` under a fresh id, to be sent by [`Sender::send_sealed`]: for
+    /// a source that must be let go of before the upload (a disk's snapshot). `src` is dropped when
+    /// this returns. **Its pace is its own**: this sender's read limit counts only what is read after.
+    /// Dropping the future doesn't end a seal already running: `src` must fail its next read then,
+    /// and the temp file goes with it. A source that fails, ends early or runs past `len` is an
+    /// [`Error::Source`].
+    pub async fn seal_source<R>(
+        &self,
+        data_key: &DataKey,
+        src: R,
+        len: u64,
+        encoding: Encoding,
+    ) -> Result<SealedFile>
+    where
+        R: Read + Send + 'static,
+    {
+        let id = ObjectId::random();
+        let key = data_key.object_key(&id);
+        let (work, k) = (self.work_dir.clone(), key.clone());
+        let sealed = blocking(move || seal_exactly(&k, &id, encoding, src, len, &work)).await?;
+        Ok(SealedFile {
+            id,
+            key,
+            encoding,
+            sealed,
+        })
+    }
+
+    /// Upload `file`. Sent again (the provider doesn't hold what it took), the same bytes go under
+    /// the same name as another version, and the [`FileRef`] names that one.
+    pub async fn send_sealed(&self, file: &SealedFile, role: FileRole) -> Result<FileRef> {
+        let (key, encoding) = (file.key.clone(), file.encoding);
+        self.upload(file.id, key, encoding, role, &file.sealed)
+            .await
     }
 
     async fn seal_stream<R>(
@@ -194,15 +230,7 @@ impl Sender {
         let (limit, _wanted) = self.limit.while_wanted();
         let input = limit.reader(tokio_util::io::SyncIoBridge::new(src));
         let (work, k) = (self.work_dir.clone(), key.clone());
-        blocking(move || {
-            let mut src = ExactReader::new(input, len);
-            let sealed = seal_reader(&k, &id, encoding, &mut src, &work);
-            sealed.map_err(|e| match e {
-                Error::Io(e) | Error::Seal(SealError::Io(e)) if src.failed() => Error::Source(e),
-                e => e,
-            })
-        })
-        .await
+        blocking(move || seal_exactly(&k, &id, encoding, input, len, &work)).await
     }
 
     /// The newest version the provider holds as `o/<id>`, if any. Names are never reused, so
@@ -277,7 +305,7 @@ impl Sender {
         let (work, k) = (self.work_dir.clone(), key.clone());
         let sealed =
             blocking(move || crate::part_list::seal_local(&k, &id, entries, &work)).await?;
-        self.upload(id, key, Encoding::Zstd, FileRole::PartList, sealed)
+        self.upload(id, key, Encoding::Zstd, FileRole::PartList, &sealed)
             .await
     }
 
@@ -288,7 +316,7 @@ impl Sender {
         key: ObjectKey,
         encoding: Encoding,
         role: FileRole,
-        (tmp, sealed): (TempFile, Sealed),
+        (tmp, sealed): &(TempFile, Sealed),
     ) -> Result<FileRef> {
         let info = &sealed.info;
         let name = names::object(&id);
@@ -299,7 +327,7 @@ impl Sender {
                 why: format!("sent {} bytes, provider took {}", info.sealed_len, put.size),
             });
         }
-        Ok(file_ref(id, key, put.version_id, encoding, role, &sealed))
+        Ok(file_ref(id, key, put.version_id, encoding, role, sealed))
     }
 
     /// The files of `files` the provider doesn't hold at exactly the named version and size,
@@ -457,6 +485,21 @@ pub async fn fetch_envelope(s3: &S3Client, name: &str, version_id: &str) -> Resu
 
 // The local halves of sending and fetching: no network, so they are tested on their own.
 
+/// A file sealed and not sent yet ([`Sender::seal_source`]). Dropped, its temp file goes.
+pub struct SealedFile {
+    id: ObjectId,
+    key: ObjectKey,
+    encoding: Encoding,
+    sealed: (TempFile, Sealed),
+}
+
+impl SealedFile {
+    /// What it will be named at the provider ([`names::object`]).
+    pub fn id(&self) -> ObjectId {
+        self.id
+    }
+}
+
 /// What sealing one file produced: the seal's own facts and the data's, read in one pass.
 pub(crate) struct Sealed {
     pub(crate) info: SealedInfo,
@@ -526,6 +569,23 @@ pub(crate) fn seal_reader(
             data_sha256,
         },
     ))
+}
+
+/// [`seal_reader`] of a source that must hold `len` bytes: its own failures are [`Error::Source`].
+fn seal_exactly(
+    key: &ObjectKey,
+    id: &ObjectId,
+    encoding: Encoding,
+    src: impl Read,
+    len: u64,
+    work: &Path,
+) -> Result<(TempFile, Sealed)> {
+    let mut src = ExactReader::new(src, len);
+    let sealed = seal_reader(key, id, encoding, &mut src, work);
+    sealed.map_err(|e| match e {
+        Error::Io(e) | Error::Seal(SealError::Io(e)) if src.failed() => Error::Source(e),
+        e => e,
+    })
 }
 
 /// A 0600 temp file beside `dst`, so persisting it is a same-filesystem link.

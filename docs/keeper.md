@@ -178,7 +178,7 @@ jkbase-keeper public-key --kind recovery ~/jkbase-recovery.key
 
 A keeper's key given as a recovery key, or the other way round, is refused.
 
-The same file is what `restore-control`, `restore-db` and `restore-files` take as `--recovery-key-file`.
+The same file is what `restore-control`, `restore-disk`, `restore-db` and `restore-files` take as `--recovery-key-file`.
 
 The server's host key is made the same way (`--kind host`), on the server. It has no public half.
 
@@ -302,6 +302,7 @@ keeper_report_key = "…"                                 # the line `new-key --
 # keeper_report_dir = "/var/lib/jkbase-keeper/reports"  # the default
 watch_token_sha256 = "…"                                # for the check outside the server, below
 # set_aside_items = []                                  # "Not in the catalogue", below
+# offer_disk_backups = false                            # apps' data disks; take it out before going back to a server that doesn't know it
 ```
 
 A server started before the keeper's first run alerts that the keeper's reports can't all be used, as there is no report

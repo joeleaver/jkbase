@@ -112,7 +112,6 @@ mod tests {
             vm_ip: None,
             domains: Vec::new(),
             generation: None,
-            offsite_backup: false,
         }
     }
 

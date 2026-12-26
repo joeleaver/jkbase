@@ -17,6 +17,7 @@
 //! watch_token_sha256 = "…"                         # optional: lets the outside check read the alerts
 //! read_limit_mb_per_s = 5                          # the default; 1 to 1000: see below
 //! file_charge_mb = 4                               # the default; 0 to 100: see below
+//! offer_disk_backups = false                       # the default: see below
 //! set_aside_items = []                             # `<item>@<time>`: docs/keeper.md, "Not in the catalogue"
 //!
 //! [hourly]                                         # optional: no section, no hourly copies
@@ -53,6 +54,15 @@
 //!   way: a quarter to a third of it, but half or more with scattered names. The two settings go
 //!   together: twice the read limit is also twice the files a second. Where the stores are on an
 //!   SSD, 0 turns it off.
+//! - **`offer_disk_backups` lets owners turn on backups of their apps' data disks**
+//!   ([`super::disk_round`]). Off, nobody is shown them and no disk is copied, one turned on before
+//!   included: its copies stay as they are and nothing is billed for the nights without one,
+//!   and the watch calls none of them late. A frozen
+//!   disk is read at 30 MB/s, outside `read_limit_mb_per_s`: its snapshot costs the app more than that
+//!   the longer it lives. A server from before this setting refuses a config that has it: take it out
+//!   before going back to one. Before it is turned on the bucket must have its rule for unfinished
+//!   uploads, which the server can't check (docs/cold-storage-tier-design.md, "Setting up a backup
+//!   bucket").
 //! - **Never our own object store**: the endpoint may not be `storage.<domain>` (backing the
 //!   store up into itself is circular).
 //! - **The hourly bucket is another bucket with another key** (design, "The life of a
@@ -106,6 +116,8 @@ struct ConfigFile {
     #[serde(default = "default_file_charge")]
     file_charge_mb: u64,
     #[serde(default)]
+    offer_disk_backups: bool,
+    #[serde(default)]
     set_aside_items: Vec<String>,
     #[serde(default)]
     hourly: Option<HourlyFile>,
@@ -134,6 +146,8 @@ pub(crate) struct Setup {
     pub(crate) sender: Sender,
     /// Bytes an object file sent alone counts against the read limit besides those read.
     pub(crate) file_charge: u64,
+    /// Whether data disks may be backed up at all.
+    pub(crate) offer_disk_backups: bool,
     /// The `[hourly]` bucket's, if configured: hourly index and control-store copies.
     pub(crate) hourly: Option<Sender>,
     /// Shared with the rest of the server ([`super::Offsite::keys`]): one load, one copy.
@@ -349,6 +363,7 @@ fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
     Ok(Setup {
         sender,
         file_charge,
+        offer_disk_backups: cfg.offer_disk_backups,
         hourly,
         keys: Arc::new(BackupKeys { host_key, recovery }),
         work_dir: cfg.work_dir,

@@ -286,7 +286,6 @@ async fn run(
         vm_ip: None,
         domains: vec![],
         generation: None,
-        offsite_backup: false,
     })?;
     ensure!(store.claim_domain(&DomainRecord {
         host: host.into(),

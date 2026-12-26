@@ -100,6 +100,47 @@ pub struct DiskCost {
     pub month_micro_usd: u64,
 }
 
+/// Why a copy wasn't made: these words and no others, as an error may name what isn't the owner's
+/// to see. A reason a client doesn't know is [`Self::Other`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiskCopyFailure {
+    NoRoom,
+    TooBig,
+    TooSlow,
+    InUse,
+    Unreadable,
+    Unsent,
+    #[serde(other)]
+    Other,
+}
+
+impl DiskCopyFailure {
+    /// The console has the same texts.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::NoRoom => "the server had no room to copy it",
+            Self::TooBig => "the disk holds more than can be copied",
+            Self::TooSlow => "it couldn't be read in time",
+            Self::InUse => "the disk was in use",
+            Self::Unreadable => "the disk couldn't be read",
+            Self::Unsent => "the copy couldn't be sent",
+            Self::Other => "the server couldn't make the copy",
+        }
+    }
+}
+
+/// The last time a copy of the disk was tried. One that was called off, or found nothing to do,
+/// is no try.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskAttempt {
+    /// When it ended.
+    pub at_unix: u64,
+    /// `None`: it worked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<DiskCopyFailure>,
+}
+
 /// How a project's disk backups stand. A server that doesn't offer them sends none of this.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskBackup {
@@ -120,6 +161,9 @@ pub struct DiskBackup {
     pub pricing: DiskPricing,
     /// [`KEPT_AFTER_OFF_DAYS`].
     pub kept_after_off_days: u64,
+    /// While on; `None` before the first try, and from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt: Option<DiskAttempt>,
 }
 
 /// `POST /projects/{id}/backup/disk`.
@@ -165,6 +209,29 @@ mod tests {
             from: from * DAY,
             until: until * DAY,
         }
+    }
+
+    /// Older servers send no attempt, and older clients read past one; a reason yet to come is
+    /// still a reason.
+    #[test]
+    fn an_attempt_reads_across_versions() {
+        let old = r#"{"offered":true,"enabled":true,"since_unix":1,"has_disk":true,
+            "bytes_in_use":1,"full_month_micro_usd":1,"cost":null,
+            "pricing":{"micro_usd_per_gb_month":1,"gb_bytes":1},"kept_after_off_days":30}"#;
+        let mut d: DiskBackup = serde_json::from_str(old).unwrap();
+        assert_eq!(d.last_attempt, None);
+        assert!(!serde_json::to_string(&d).unwrap().contains("last_attempt"));
+        d.last_attempt = Some(DiskAttempt {
+            at_unix: 5,
+            failed: Some(DiskCopyFailure::NoRoom),
+        });
+        let sent = serde_json::to_string(&d).unwrap();
+        assert!(sent.contains(r#""failed":"no-room""#), "{sent}");
+        assert_eq!(serde_json::from_str::<DiskBackup>(&sent).unwrap(), d);
+        let new = sent.replace("no-room", "not-yet-thought-of");
+        let read: DiskBackup = serde_json::from_str(&new).unwrap();
+        let failed = read.last_attempt.unwrap().failed;
+        assert_eq!(failed, Some(DiskCopyFailure::Other));
     }
 
     /// Only the part inside the month counts, each span at its own bytes and price; the rest of the

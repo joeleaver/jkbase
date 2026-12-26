@@ -1,5 +1,5 @@
 //! What the off-host backup job sends: database copies, local object-store files, index copies,
-//! retire notes, and the control store, side by side in three lanes ([`super::lanes`]).
+//! data disks, retire notes, and the control store, side by side in lanes ([`super::lanes`]).
 //! Design: docs/cold-storage-tier-design.md, "What is backed up" and "Encryption and keys".
 //!
 //! - **Order in each lane** (P0-OFF-1): files first, then a copy record naming exactly the
@@ -15,7 +15,7 @@
 //!   gets no item and no copy.
 //! - **A retire note follows the item's last record** (the keeper ignores, and alerts on, a note
 //!   with copies still arriving). Index copies and notes go one after the other in one lane; a
-//!   note for a database whose copy is on its way in another waits for the pass after it. A copy
+//!   note for a database or a disk whose copy is on its way in another waits for the pass after it. A copy
 //!   can't begin once its item is retired.
 //! - **Failures never touch local backups**: they are logged, and the next night's local
 //!   backup is offered again.
@@ -37,6 +37,7 @@
 
 use super::config::{HOURLY_LOCK_DAYS, NIGHTLY_LOCK_DAYS, Setup, check_lock};
 use super::copy_job::catalogue_file;
+use super::disk_round::DiskSource;
 use super::files_copy::{CopyCtx, CopyState, FIRST_WAITS_SECS, copy_round};
 use super::files_round::files_round;
 use super::files_send::{FilesCtx, FilesState, SendLimits};
@@ -48,9 +49,9 @@ use crate::slow_remote::keys::MoverKeys;
 use anyhow::{Context, Result, bail};
 use jkbase_backup::{CopyRecord, FileRole, ItemId, ItemKind, RetireNote};
 use jkbase_control::store::{DataKeyState, LimitLevel, LimitNotice, SentObject, Store};
-use jkbase_seal::Encoding;
+use jkbase_seal::{DataKey, Encoding};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -102,20 +103,22 @@ pub(crate) struct Worker {
     checking_locks: Mutex<()>,
     /// Database copies to send: one a project, newest wins. They wait here while none may go.
     queue: Arc<Queue>,
-    /// The item a database copy is on its way for.
-    in_flight: Cell<Option<ItemId>>,
+    /// The devices of disk copies, once there are any.
+    pub(super) disk_source: Arc<DiskSource>,
+    /// The items a database's and each size of disk's copy are on their way for.
+    in_flight: RefCell<HashSet<ItemId>>,
     /// Something the copies lane should look at now.
     pub(super) copies_wanted: Notify,
     /// [`TICK`], shorter in tests.
     pub(super) tick: Duration,
 }
 
-/// Names the item of the database copy on its way, until dropped.
-struct InFlight<'a>(&'a Cell<Option<ItemId>>);
+/// Names the item of a copy on its way, until dropped.
+pub(super) struct InFlight<'a>(&'a RefCell<HashSet<ItemId>>, ItemId);
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        self.0.set(None);
+        self.0.borrow_mut().remove(&self.1);
     }
 }
 
@@ -179,7 +182,8 @@ impl Worker {
             hourly_locked: Cell::default(),
             checking_locks: Mutex::default(),
             queue: Queue::new(),
-            in_flight: Cell::default(),
+            disk_source: Arc::default(),
+            in_flight: RefCell::default(),
             copies_wanted: Notify::new(),
             tick: TICK,
         }
@@ -399,16 +403,9 @@ impl Worker {
         }
     }
 
-    /// Copy one database backup. `Ok(false)` if it was skipped (over the daily allowance).
-    pub(crate) async fn send_db_copy(&self, job: &DbCopy) -> Result<bool> {
-        let (pid, generation) = (job.project_id.as_str(), job.generation.as_str());
-        // Cheap early refusal for a database dropped since: no key minted, nothing sent. The
-        // binding check is `db_backup_item`'s, in one transaction with making the item.
-        if !self.store.db_incarnation(pid)?.is_some_and(|i| {
-            i.project_generation == generation && i.incarnation == job.db_incarnation
-        }) {
-            bail!("the database was dropped or replaced since its data was taken");
-        }
+    /// The project's data key, once it is confirmed off-host: a pending one makes the control store
+    /// go first (P0-KEY-1).
+    pub(super) async fn sealing_key(&self, pid: &str, generation: &str) -> Result<DataKey> {
         let mut state = self.store.ensure_project_data_key(
             pid,
             generation,
@@ -426,12 +423,36 @@ impl Worker {
         let Some((_, key)) = state.confirmed() else {
             bail!("the project's data key is not confirmed off-host yet");
         };
+        Ok(key)
+    }
+
+    /// Hold back `item`'s retire note until this is dropped: its copy is on its way.
+    pub(super) fn in_flight(&self, item: ItemId) -> InFlight<'_> {
+        self.in_flight.borrow_mut().insert(item);
+        InFlight(&self.in_flight, item)
+    }
+
+    #[cfg(test)]
+    pub(super) fn nothing_in_flight(&self) -> bool {
+        self.in_flight.borrow().is_empty()
+    }
+
+    /// Copy one database backup. `Ok(false)` if it was skipped (over the daily allowance).
+    pub(crate) async fn send_db_copy(&self, job: &DbCopy) -> Result<bool> {
+        let (pid, generation) = (job.project_id.as_str(), job.generation.as_str());
+        // Cheap early refusal for a database dropped since: no key minted, nothing sent. The
+        // binding check is `db_backup_item`'s, in one transaction with making the item.
+        if !self.store.db_incarnation(pid)?.is_some_and(|i| {
+            i.project_generation == generation && i.incarnation == job.db_incarnation
+        }) {
+            bail!("the database was dropped or replaced since its data was taken");
+        }
+        let key = self.sealing_key(pid, generation).await?;
         let item = self
             .store
             .db_backup_item(pid, generation, &job.db_incarnation)?;
         // Live a moment ago: its retire note, if it is dropped now, waits for this copy.
-        self.in_flight.set(Some(item));
-        let _until_recorded = InFlight(&self.in_flight);
+        let _until_recorded = self.in_flight(item);
         if !self.store.may_send_backup_copy(&item, DB_COPIES_PER_DAY)? {
             info!(project = %pid, "off-host database copy skipped: today's copies already sent");
             return Ok(false);
@@ -489,7 +510,7 @@ impl Worker {
     pub(crate) async fn send_retire_notes(&self) -> Result<usize> {
         let mut sent = 0;
         for item in self.store.pending_retire_notes()? {
-            if self.in_flight.get() == Some(item) {
+            if self.in_flight.borrow().contains(&item) {
                 continue;
             }
             // One bad entry must not hold up every later note: log it and go on.

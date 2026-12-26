@@ -96,7 +96,6 @@ fn project(store: &Store, id: &str, tenant: &str) -> String {
         vm_ip: None,
         domains: Vec::new(),
         generation: None,
-        offsite_backup: false,
     };
     store.create_project(&p).unwrap();
     store.project_generation(id).unwrap().unwrap()

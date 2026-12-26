@@ -28,10 +28,9 @@ mod db_vm;
 mod deploy;
 mod deploy_gate;
 mod deploy_slots;
+mod disk_copier;
 mod disk_io_priority;
 mod disk_leave;
-// Not called yet: the copy job and the start of the server are its callers.
-#[allow(dead_code)]
 mod disk_moves;
 mod disk_recovery;
 mod disk_sleep;
@@ -154,6 +153,11 @@ async fn async_main() -> Result<()> {
     // `jkbase-server restore-db …`: managed databases' backups, from their off-host copies.
     if std::env::args().nth(1).as_deref() == Some("restore-db") {
         std::process::exit(offsite::restore_db::cli::run().await);
+    }
+
+    // `jkbase-server restore-disk …`: apps' data disks, from their off-host copies.
+    if std::env::args().nth(1).as_deref() == Some("restore-disk") {
+        std::process::exit(offsite::restore_disk::cli::run().await);
     }
 
     // `jkbase-server restore-control …`: the control store itself, onto a new machine.
@@ -437,6 +441,9 @@ async fn async_main() -> Result<()> {
     adopt_or_reap_runtime_vms(&platform, &routing_table, &domain_map).await;
     mail_vm::adopt::adopt_or_reap(&platform, &routing_table, &domain_map).await;
     tokio::spawn(disk_sweep::run(platform.clone()));
+    // Every VM is known now, and what is left of copies is the sweep's.
+    let offered = disk_copier::serve(db_backup_ctx.offsite.as_ref(), &platform).await;
+    (state.disk_backups_offered).store(offered, std::sync::atomic::Ordering::Relaxed);
     tokio::spawn(mail_vm::fence_loop::run(platform.clone()));
     // Adoption is complete — clear the upgrade flag so a later operator `stop`/`restart` without a
     // fresh flag drains/hibernates normally (and a crashed deploy's stale flag never lingers).

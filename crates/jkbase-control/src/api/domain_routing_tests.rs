@@ -125,7 +125,6 @@ async fn a_deleted_projects_vm_has_no_route_left() {
         vm_ip: None,
         domains: vec![],
         generation: None,
-        offsite_backup: false,
     };
     store.create_project(&project).unwrap();
     store.tombstone_project("app").unwrap().unwrap();

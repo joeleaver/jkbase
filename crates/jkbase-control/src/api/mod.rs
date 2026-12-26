@@ -61,7 +61,6 @@ mod mailbox_held;
 mod mailbox_setup;
 mod mailboxes;
 mod objectstore_hooks;
-mod offsite_backup;
 mod project_delete;
 mod projects;
 mod quota;
@@ -97,7 +96,6 @@ pub use objectstore_hooks::{
     FilesBackup, HookFuture, LoopStatus, ObjectStoreHooks, SlowTierLoops, SlowTierStats, SlowUsage,
     WaitingRefused,
 };
-use offsite_backup::set_project_offsite_backup;
 pub use project_delete::retry_pending_project_deletes;
 use project_delete::*;
 pub use projects::*;
@@ -233,10 +231,6 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         .route(
             "/projects/{id}/quota",
             get(get_project_quota).post(set_project_quota),
-        )
-        .route(
-            "/projects/{id}/offsite-backup",
-            axum::routing::put(set_project_offsite_backup),
         )
         .route(
             "/projects/{id}/l4/limits",

@@ -43,7 +43,6 @@ fn state(tag: &str) -> (Arc<AppState>, Cnames) {
                 vm_ip: None,
                 domains: vec![],
                 generation: None,
-                offsite_backup: false,
             })
             .unwrap();
         store.approve_mail(p, "", 0).unwrap();

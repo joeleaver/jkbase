@@ -11,7 +11,7 @@
 
 use crate::disk_moves::{LEAVING, doubt, may_move};
 use crate::platform::PlatformState;
-use crate::sleeps::{Calls, StopOnDrop, off_runtime};
+use crate::sleeps::{Calls, GRACE, StopOnDrop, off_runtime};
 use anyhow::{Context, Result, bail};
 use jkbase_orch::vm::{FcProcess, VmInstance};
 use jkbase_substrate::disk_copy::{Copies, Doubt, has_open};
@@ -22,8 +22,10 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout;
 
 /// How long the paused VM's last pages may take to be written down. It then runs on and sleeps later,
-/// with less left to write. Well within what a VM that must stop gets for all of its sleep.
-const LEAVE_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+/// with less left to write: most was written ahead of the pause. A visitor ends the wait at once; for
+/// anybody else who waits it ends before their [`GRACE`] does, so it alone never costs a VM its memory.
+const LEAVE_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+const _: () = assert!(LEAVE_WITHIN.as_secs() < GRACE.as_secs());
 /// How long the reads in flight may keep a VM that gets up from running. It is killed then.
 const VIEW_GOES_WITHIN: Duration = Duration::from_secs(10);
 

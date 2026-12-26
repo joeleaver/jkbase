@@ -76,6 +76,7 @@ toml = { workspace = true }
 jkbase-pace = { workspace = true, features = ["test-support"] }
 # Unlock these crates' test-only helpers for this crate's tests (never for its binary).
 jkbase-control = { workspace = true, features = ["test-support"] }
+jkbase-orch = { workspace = true, features = ["test-support"] }
 jkbase-objectstore = { workspace = true, features = ["test-support"] }
 jkbase-mail-admin = { workspace = true, features = ["test-support"] }
 rustls-pemfile = { workspace = true }

@@ -24,6 +24,7 @@ fn places(id: &str) -> Vec<String> {
         format!("data-disks/{id}.holder"),
         format!("data-disks/{id}.db.img"),
         format!("data-disks/{id}.ext4"),
+        format!("disk-restore/{id}/f"),
         format!("mail/run/{id}.mail/f"),
         format!("mail/snapshots/{id}.mail/f"),
         format!("mail/content-images/{id}.mail.ext4"),

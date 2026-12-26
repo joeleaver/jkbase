@@ -9,7 +9,7 @@ use crate::disk_recovery::tests::Fc;
 use crate::disk_recovery::{loop_of, settle};
 use crate::handoff;
 use jkbase_substrate::DataDiskProvider;
-use jkbase_substrate::disk_copy::{Cancel, Prepared};
+use jkbase_substrate::disk_copy::{Cancel, Prepared, has_open};
 use std::path::Path;
 use std::process::{Child, Command};
 
@@ -245,4 +245,43 @@ fn an_idle_reader_does_not_hold_up_a_planned_exit() {
     drop(reader);
     rt.block_on(sweep_disk(&platform, &site, &id)).unwrap();
     assert_eq!(place.devices().unwrap(), Vec::<String>::new());
+}
+
+/// An adopted VM that dies while it is copied, and is still in the server's books: its copy goes all
+/// the same, whether or not somebody has reaped it, and is in no other's way.
+#[test]
+#[ignore = "on-box: needs root, loops and device-mapper"]
+fn what_is_left_of_a_dead_vms_copy_goes() {
+    for reaped in [true, false] {
+        let fs = Fs::new("dead");
+        let m = fs.m();
+        let run = m.join("run");
+        let (id, _) = disk(&m, "dead");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let platform = server(&m);
+        let site = rt.block_on(Site::of(&platform)).unwrap();
+        let at_work = site.copies.prepare(&id).unwrap();
+        let d = site.copies.build(&id).unwrap().upgrade().unwrap();
+        let sock = run.join(&id).join("firecracker.sock");
+        let mut fc = Fc::start(&sock, d.node(), "Running", false);
+        let rec = record(&id, fc.pid, fc.starttime, d.loop_dev());
+        handoff::write(&run, &id, &rec).unwrap();
+        d.committed();
+        drop(d);
+        rt.block_on(adopt(&platform, &id));
+        let place = site.copies.place();
+        assert_eq!(place.with_area().unwrap(), Some(id.clone()));
+
+        // SAFETY: no pointers; the child is ours and not reaped yet.
+        assert_eq!(unsafe { libc::kill(fc.pid as i32, libc::SIGKILL) }, 0);
+        let stat = format!("/proc/{}/stat", fc.pid);
+        while !std::fs::read_to_string(&stat).unwrap().contains(") Z ") {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!reaped || !fc.runs());
+        site.copies.done(&id, at_work);
+        rt.block_on(sweep_disk(&platform, &site, &id)).unwrap();
+        assert!(site.copies.is_clear(&id).unwrap(), "reaped: {reaped}");
+        assert_eq!(place.with_area().unwrap(), None);
+    }
 }

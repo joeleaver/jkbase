@@ -60,7 +60,8 @@
 //! owners, each worth one share, and enough of them keep a very large project's copy from ever
 //! ending in time. `P` holds the rest of the lane's round
 //! ([`super::lanes`]): retire notes and the control store. Other lanes don't lengthen it but by the
-//! share of the read limit they take, which makes `L` and `t` up to three times as long.
+//! share of the read limit they take, which makes `L` and `t` up to three times as long,
+//! and five times while the disks' two lanes upload.
 //!
 //! **Changes under way.** [`Turns::begin`] drops whatever belongs to a project that is gone or
 //! now has another owner (a delete and a new registration: ownership never moves otherwise),

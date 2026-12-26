@@ -9,12 +9,18 @@ use jkbase_backup::report::CopyName;
 use jkbase_common::backup_status::BackupStatus;
 
 impl Bench {
-    /// `id`, opted in to disk backups, and its data disk.
-    fn with_disk(&self, id: &str) {
-        self.r.control.set_project_offsite_backup(id, true).unwrap();
-        let disks = self.r.data_dir().join("data-disks");
-        std::fs::create_dir_all(&disks).unwrap();
-        std::fs::write(disks.join(format!("{id}.img")), "").unwrap();
+    /// `id`'s disk backups on, on a server that copies disks.
+    fn with_disk(&mut self, id: &str) {
+        self.watch.disks = true;
+        self.disk_backups(id, true);
+    }
+
+    fn disk_backups(&self, id: &str, on: bool) {
+        let generation = self.r.control.project_generation(id).unwrap().unwrap();
+        let price = jkbase_common::disk_backup::PRICING.micro_usd_per_gb_month;
+        (self.r.control)
+            .set_disk_backup(id, &generation, on.then_some(price))
+            .unwrap();
     }
 
     /// The next look, `days` after the first, all copied until then but what the test is about.
@@ -30,6 +36,12 @@ impl Bench {
         r.alerts = alerts;
         self.leave(&r);
         self.look(self.now).await
+    }
+
+    fn on_since(&self, unix: Option<u64>) {
+        let mut state = self.r.control.keeper_state().unwrap();
+        state.disks_on_since = unix;
+        self.r.control.put_keeper_state(&state).unwrap();
     }
 
     fn known_of(&mut self, items: &[(ItemId, u64)]) {
@@ -80,27 +92,108 @@ async fn a_disk_opted_in_and_never_copied_is_said() {
     b.with_disk(PROJECT);
     b.r.add_project("out", TENANT);
     b.with_disk("out");
-    b.r.control
-        .set_project_offsite_backup("out", false)
-        .unwrap();
+    b.disk_backups("out", false);
     assert!(!never_copied_disk(&b.on_day(0).await, PROJECT));
     let s = b.on_day(3).await;
     assert!(never_copied_disk(&s, PROJECT), "{:?}", s.problems);
     assert!(!never_copied_disk(&s, "out"));
 }
 
-/// Make looking at the disks of whoever opted in fail, or work again.
-fn disks_fail(b: &Bench, fail: bool) {
-    let (disks, away) = (
-        b.r.data_dir().join("data-disks"),
-        b.r.data_dir().join("away"),
-    );
+/// With disk copies switched off on the server nobody's disk is late, by our list or the keeper's; a
+/// copy found bad is still said, and so is all of it once they are on.
+#[tokio::test]
+async fn a_disk_is_not_late_while_disks_are_not_copied() {
+    use ProblemKind::{BadCopy, CopiedAfterDelete, NeverCopied, NoGoodCopy, NoNewCopy};
+    for on in [false, true] {
+        let mut b = bench().await;
+        b.watch.disks = on;
+        let generation = b.r.control.project_generation(PROJECT).unwrap().unwrap();
+        let price = jkbase_common::disk_backup::PRICING.micro_usd_per_gb_month;
+        (b.r.control)
+            .set_disk_backup(PROJECT, &generation, Some(price))
+            .unwrap();
+        let item = b.r.control.disk_backup_item(PROJECT, &generation);
+        let item = item.unwrap().unwrap();
+        let of_disk = |s: &BackupStatus| {
+            let ours = s.problems.iter().filter(|p| p.kind == "disk");
+            ours.map(|p| p.what).collect::<Vec<_>>()
+        };
+        // As if on for long.
+        b.on_since(on.then_some(1));
+        let late: &[ProblemKind] = if on { &[NeverCopied] } else { &[] };
+        assert_eq!(of_disk(&b.on_day(3).await), late);
+        let alerts = each(Subject::Item(item)).map(|(_, a)| a);
+        let told = of_disk(&b.told(1, alerts.into()).await);
+        let all = [NoNewCopy, NoGoodCopy, BadCopy, CopiedAfterDelete];
+        assert_eq!(told, all[if on { 0 } else { 2 }..]);
+    }
+}
+
+/// Switched on again after days off, a disk isn't late until a copy has had its time from then on.
+#[tokio::test]
+async fn a_disk_has_its_time_from_when_copies_were_switched_on() {
+    use ProblemKind::{NeverCopied, NoGoodCopy, NoNewCopy};
+    let mut b = bench().await;
+    b.watch.disks = true;
+    let generation = b.r.control.project_generation(PROJECT).unwrap().unwrap();
+    let price = jkbase_common::disk_backup::PRICING.micro_usd_per_gb_month;
+    (b.r.control)
+        .set_disk_backup(PROJECT, &generation, Some(price))
+        .unwrap();
+    let mut late = Vec::new();
+    for (day, on) in [
+        (0, true),
+        (3, true),
+        (4, false),
+        (20, true),
+        (21, true),
+        (22, true),
+    ] {
+        b.watch.disks = on;
+        if never_copied_disk(&b.on_day(day).await, PROJECT) {
+            late.push(day);
+        }
+    }
+    assert_eq!(late, [3, 22]);
+    // A good copy takes longer, as anywhere.
+    let says = |days: u64, what| {
+        let expect = Expect {
+            aside: &SetAside::new(),
+            disks_for: Some(days * DAY),
+        };
+        expect.says(ItemKind::Disk, what)
+    };
+    assert!(says(2, NeverCopied) && says(2, NoNewCopy) && !says(9, NoGoodCopy));
+    assert!(says(10, NoGoodCopy));
+}
+
+/// Switched on while the clock was ahead: that date hides no late disk once the clock is right.
+#[tokio::test]
+async fn a_switch_on_still_to_come_counts_from_now() {
+    let mut b = bench().await;
+    b.with_disk(PROJECT);
+    b.on_since(Some(b.now + 30 * DAY));
+    assert!(!never_copied_disk(&b.on_day(0).await, PROJECT));
+    let kept = b.r.control.keeper_state().unwrap().disks_on_since;
+    assert_eq!(kept, Some(b.now));
+    assert!(never_copied_disk(&b.on_day(3).await, PROJECT));
+}
+
+/// A project with its disk's backups on whose look can be made to fail: it has no object store, and
+/// whether it has can't be told while its root is a link to itself.
+const UNSURE: &str = "unsure";
+
+fn unsure(b: &mut Bench) {
+    b.r.add_project(UNSURE, TENANT);
+    b.with_disk(UNSURE);
+}
+
+fn look_fails(b: &Bench, fail: bool) {
+    let root = b.r.data_dir().join("objectstore").join(UNSURE);
     if fail {
-        std::fs::rename(&disks, away).unwrap();
-        std::os::unix::fs::symlink(&disks, &disks).unwrap();
+        std::os::unix::fs::symlink(&root, &root).unwrap();
     } else {
-        std::fs::remove_file(&disks).unwrap();
-        std::fs::rename(away, disks).unwrap();
+        std::fs::remove_file(&root).unwrap();
     }
 }
 
@@ -108,52 +201,66 @@ fn disks_fail(b: &Bench, fail: bool) {
 #[tokio::test]
 async fn a_project_that_cannot_be_read_is_said_at_once() {
     let mut b = bench().await;
-    b.with_disk(PROJECT);
+    unsure(&mut b);
     b.r.add_project("other", TENANT);
     b.r.control.set_deployed_tier("other", "colocated").unwrap();
     b.on_day(0).await;
-    disks_fail(&b, true);
+    look_fails(&b, true);
     let s = b.on_day(3).await;
-    assert!(has(&s, ProblemKind::Unreadable, Some(PROJECT)));
+    assert!(has(&s, ProblemKind::Unreadable, Some(UNSURE)));
     assert!(!has(&s, ProblemKind::Unreadable, Some("other")));
     assert!(has(&s, ProblemKind::NeverCopied, Some("other")));
     assert!(says(&s, "can't tell how its backups stand"));
-    disks_fail(&b, false);
+    look_fails(&b, false);
     let s = b.on_day(3).await;
-    assert!(!has(&s, ProblemKind::Unreadable, Some(PROJECT)));
+    assert!(!has(&s, ProblemKind::Unreadable, Some(UNSURE)));
 }
 
-/// Since when a thing has no copy outlasts a look before boot has handed over the object stores.
+/// A disk's item says it is to be copied: that needs no object stores up.
 #[tokio::test]
-async fn two_days_go_on_while_the_object_stores_are_not_up() {
+async fn a_disk_is_watched_before_the_object_stores_are_up() {
     let mut b = bench().await;
     b.with_disk(PROJECT);
-    b.on_day(0).await;
     let up = std::mem::take(&mut b.watch.files);
     assert!(!never_copied_disk(&b.on_day(1).await, PROJECT));
+    assert!(never_copied_disk(&b.on_day(3).await, PROJECT));
     b.watch.files = up;
-    assert!(never_copied_disk(&b.on_day(2).await, PROJECT));
 }
 
-/// And one at which the project couldn't be read. But what was seen to be gone starts anew.
+/// Since when a thing without an item has no copy outlasts a look at which its project couldn't be
+/// read.
 #[tokio::test]
 async fn two_days_go_on_while_a_project_is_unread() {
     let mut b = bench().await;
-    b.with_disk(PROJECT);
+    b.r.add_project(UNSURE, TENANT);
+    b.r.control.set_deployed_tier(UNSURE, "colocated").unwrap();
+    let never = |s: &BackupStatus| has(s, ProblemKind::NeverCopied, Some(UNSURE));
     b.on_day(0).await;
-    disks_fail(&b, true);
+    look_fails(&b, true);
     b.on_day(1).await;
-    disks_fail(&b, false);
-    assert!(never_copied_disk(&b.on_day(2).await, PROJECT));
+    look_fails(&b, false);
+    assert!(never(&b.on_day(2).await));
+}
 
-    b.r.control
-        .set_project_offsite_backup(PROJECT, false)
+/// What wasn't seen is forgotten only by a look that saw everything: with the object stores up and
+/// every project read.
+#[tokio::test]
+async fn an_unseen_wait_is_forgotten_only_by_a_whole_look() {
+    let b = bench().await;
+    let control = &b.r.control;
+    let expect = Expect {
+        aside: &b.watch.set_aside,
+        disks_for: None,
+    };
+    let mut state = KeeperState::default();
+    state.uncopied.insert("unseen".into(), 5);
+    look(control, None, &mut state, expect, b.now)
+        .await
         .unwrap();
-    b.on_day(3).await;
-    b.r.control
-        .set_project_offsite_backup(PROJECT, true)
-        .unwrap();
-    assert!(!never_copied_disk(&b.on_day(4).await, PROJECT));
+    assert_eq!(state.uncopied.get("unseen"), Some(&5));
+    let svc = Some(&*b.r.svc);
+    look(control, svc, &mut state, expect, b.now).await.unwrap();
+    assert_eq!(state.uncopied.get("unseen"), None);
 }
 
 /// The two days don't start again when the item is made.

@@ -1,0 +1,197 @@
+//! A move's pause against a stand-in for Firecracker, without devices.
+
+use super::*;
+use crate::disk_sweep::Running;
+use crate::ha_lease::DISK_LEASE_TTL;
+use crate::platform::PlatformState;
+use jkbase_control::store::Store;
+use jkbase_orch::vm::{JailConfig, VmInstance};
+use jkbase_substrate::SubstrateError;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixListener;
+use std::sync::{Arc, Mutex};
+use tokio::runtime::Handle;
+
+struct NoRecords;
+
+impl Records for NoRecords {
+    fn name(&self, _: &Path) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A jailed Firecracker's path: what it leads to, and what it can't be made to.
+struct Node {
+    on: Mutex<PathBuf>,
+    refuses: Option<&'static str>,
+}
+
+impl Drive for Node {
+    fn seen_as(&self, dev: &Path) -> Result<PathBuf> {
+        if self.refuses.is_some_and(|r| Path::new(r) == dev) {
+            bail!("no node");
+        }
+        *self.on.lock().unwrap() = dev.into();
+        Ok("drives/data".into())
+    }
+}
+
+/// Answers the drive's move with `status`, or ends the connection for 0. All it was asked is in the list.
+fn firecracker(dir: &Path, status: u16) -> (Api, Arc<Mutex<Vec<String>>>) {
+    let socket = dir.join(format!("s{status}"));
+    let listener = UnixListener::bind(&socket).unwrap();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let heard = asked.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let mut conn = conn.unwrap();
+            let mut buf = [0; 4096];
+            // Each request comes in one write, after the answer to the last.
+            while let Ok(n @ 1..) = conn.read(&mut buf) {
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let moves = request.contains("/drives/");
+                heard.lock().unwrap().push(request);
+                let status = if moves { status } else { 204 };
+                if status == 0 {
+                    break;
+                }
+                let _ = write!(conn, "HTTP/1.1 {status} \r\nContent-Length: 0\r\n\r\n");
+            }
+        }
+    });
+    (Api { socket, pid: None }, asked)
+}
+
+fn moved(
+    api: &Api,
+    drive: &dyn Drive,
+    work: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+) -> Result<Outcome> {
+    let vm = Vm {
+        api,
+        drive_id: "data",
+        drive,
+        records: &NoRecords,
+        doubt: Doubt::new("/nonexistent/doubt", "none"),
+        budget: Duration::from_secs(5),
+        at: &|_| {},
+    };
+    pause_to_move(&vm, (Path::new("/dev/old"), Path::new("/dev/new")), work)
+}
+
+#[test]
+fn a_jailed_firecrackers_path_leads_to_where_the_vm_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = |refuses| Node {
+        on: Mutex::new("/dev/old".into()),
+        refuses,
+    };
+    let on = |n: &Node| n.on.lock().unwrap().to_str().unwrap().to_string();
+    let (yes, asked) = firecracker(dir.path(), 204);
+
+    let n = node(None);
+    let o = moved(&yes, &n, |go| go()).unwrap();
+    assert_eq!((o.drive, on(&n)), (pause::Drive::New, "/dev/new".into()));
+    let heard = asked.lock().unwrap().join("");
+    assert!(heard.contains(r#""path_on_host":"drives/data""#), "{heard}");
+
+    // Not jailed, it opens the device itself.
+    moved(&yes, &DataDrive::default(), |go| go()).unwrap();
+    let heard = asked.lock().unwrap().join("");
+    assert!(heard.contains(r#""path_on_host":"/dev/new""#), "{heard}");
+
+    // Moved, and something else went wrong after that.
+    let n = node(None);
+    let o = moved(&yes, &n, |go| go().and_then(|()| bail!("late"))).unwrap();
+    assert_eq!((o.drive, on(&n)), (pause::Drive::New, "/dev/new".into()));
+
+    // Refused; not asked for; not even paused.
+    let (no, _) = firecracker(dir.path(), 400);
+    let nobody = Api {
+        socket: dir.path().join("none"),
+        pid: None,
+    };
+    let n = node(None);
+    let o = moved(&no, &n, |go| go()).unwrap();
+    assert_eq!((o.drive, on(&n)), (pause::Drive::Old, "/dev/old".into()));
+    let n = node(None);
+    let o = moved(&yes, &n, |_| bail!("not ready")).unwrap();
+    assert_eq!((o.drive, on(&n)), (pause::Drive::Old, "/dev/old".into()));
+    let n = node(None);
+    assert!(moved(&nobody, &n, |go| go()).is_err());
+    assert_eq!(on(&n), "/dev/old");
+
+    // No answer: it may still open that path.
+    let (lost, _) = firecracker(dir.path(), 0);
+    let n = node(None);
+    let o = moved(&lost, &n, |go| go()).unwrap();
+    assert_eq!(
+        (o.drive, on(&n)),
+        (pause::Drive::Unknown, "/dev/new".into())
+    );
+}
+
+#[test]
+fn a_path_that_cant_be_set_costs_no_pause_and_one_that_cant_be_put_back_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (no, asked) = firecracker(dir.path(), 400);
+    let node = |refuses| Node {
+        on: Mutex::new("/dev/old".into()),
+        refuses: Some(refuses),
+    };
+    assert!(moved(&no, &node("/dev/new"), |go| go()).is_err());
+    assert!(asked.lock().unwrap().is_empty());
+    let o = moved(&no, &node("/dev/old"), |go| go()).unwrap();
+    let e = format!("{:#}", o.error.unwrap());
+    assert!(e.contains("still leads") && e.contains("400"), "{e}");
+}
+
+/// The copy job tells it from every other failure, whatever was said on top.
+#[test]
+fn a_held_loop_is_known_by_its_kind_in_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let (yes, _) = firecracker(dir.path(), 204);
+    let held = || SubstrateError::LoopHeld {
+        dev: "/dev/loop7".into(),
+        waited: Duration::from_millis(100),
+    };
+    let o = moved(&yes, &DataDrive::default(), |go| {
+        go()?;
+        Err(held().into())
+    });
+    let m = Moved::after(o.unwrap());
+    assert_eq!(m.on, On::New);
+    let e = m.error.unwrap().context("the records");
+    assert!(matches!(
+        e.downcast_ref(),
+        Some(SubstrateError::LoopHeld { dev, .. }) if dev == "/dev/loop7"
+    ));
+}
+
+/// A jailed VM must never be sent the host's path: what moves it has the drive of its jail.
+#[tokio::test]
+async fn a_jailed_vm_that_runs_is_moved_by_the_drive_of_its_jail() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("db.redb")).unwrap();
+    let mut plat = PlatformState::for_test(dir.path(), store);
+    let token = plat.lease.acquire("p", "test-host", DISK_LEASE_TTL).await;
+    plat.disk_tokens.insert("p".into(), token.unwrap());
+    let jail = JailConfig {
+        jailer_bin: "/bin/jailer".into(),
+        id: "p".into(),
+        uid: 200_002,
+        chroot_base: dir.path().join("jail"),
+        cgroup_mount: "/sys/fs/cgroup".into(),
+        parent_cgroup: "jkbase-mail".into(),
+        memory_max_bytes: 640 << 20,
+        cpu_max: "100000 100000".into(),
+        pids_max: 32,
+    };
+    let pid = std::process::id();
+    let vm = VmInstance::adopt_unchecked_jail("p", &jail, dir.path(), pid, 1).unwrap();
+    plat.vms.insert("p".into(), vm);
+    let running = Running::of(&plat, "p", dir.path().into(), Handle::current()).unwrap();
+    // Its own node is a block device's or none; the default drive hands any path on.
+    let refused = running.drive.seen_as(Path::new("/dev/null")).unwrap_err();
+    assert!(refused.to_string().contains("is not a block device"));
+}

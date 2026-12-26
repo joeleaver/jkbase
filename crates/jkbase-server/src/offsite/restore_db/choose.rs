@@ -4,10 +4,14 @@
 use super::super::files_send::Incarnation;
 use super::super::restore::cli::{age, utc};
 use super::super::restore::pick::{Picked, absent, owned, registered, same_owner};
+use super::super::restore_disk::choose::none_found_bad;
+use super::super::restore_disk::mark::{self, Mark};
 use anyhow::{Context, Result, bail, ensure};
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_control::store::{BackupCopy, BackupItem, Store, db_item_what, is_to_come};
 use std::collections::BTreeMap;
+use std::path::Path;
+use tracing::warn;
 
 /// What the database a copy was taken of is to the project registered under its name now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +112,68 @@ pub(in crate::offsite) fn lost_one(control: &Store, project: &str) -> Result<boo
     Ok(copies(control, project)?
         .iter()
         .any(|f| f.whose == Whose::Lost))
+}
+
+/// A lost database that is back: it was on the app's disk, which `restore-disk` put here.
+pub(super) struct Back {
+    pub(super) disk: Mark,
+    /// The database's own copies.
+    pub(super) item: ItemId,
+    /// The newest fit one of them, or else the newest.
+    pub(super) copy: BackupCopy,
+}
+
+/// The database `project` lost, if it surely came back with the app's disk. **Any doubt is `None`:**
+/// a backup that is placed for nothing changes nothing, one that is missing may be missed.
+pub(super) fn came_back(
+    control: &Store,
+    data: &Path,
+    project: &str,
+    now: u64,
+) -> Result<Option<Back>> {
+    let disk = match mark::restored(data, control, project) {
+        Ok(Some(m)) => m,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            warn!(project, error = %format!("{e:#}"), "can't tell whether restore-disk put its disk here");
+            return Ok(None);
+        }
+    };
+    // Else it had a disk of its own, which no copy is of.
+    if control.get_deployed_tier(project)?.as_deref() != Some("colocated")
+        || !none_found_bad(control, project, &disk.record)?
+    {
+        return Ok(None);
+    }
+    // On the disk was the database the project had when the copy was taken: the last one begun by
+    // then, whatever became of it since. An item begins with the first copy of its database, so
+    // that one was there. Two of one second can't be told apart.
+    let mut begun: Vec<_> = (control.list_backup_items(project)?.into_iter())
+        .filter(|(_, i)| i.kind == ItemKind::Database && i.created_unix <= disk.taken_unix)
+        .collect();
+    begun.sort_by_key(|(_, i)| i.created_unix);
+    let id = match &begun[..] {
+        [.., (_, a), (_, b)] if a.created_unix == b.created_unix => return Ok(None),
+        [.., (id, _)] => *id,
+        [] => return Ok(None),
+    };
+    let mut of = copies(control, project)?;
+    of.retain(|f| f.id == id && f.whose == Whose::Lost);
+    if let Some(n) = of.iter().rposition(|f| f.unfit(now).is_none()) {
+        of.truncate(n + 1);
+    }
+    Ok(of.pop().map(|f| Back {
+        disk,
+        item: id,
+        copy: f.copy,
+    }))
+}
+
+/// Whether `project` lost a database besides the one that is back.
+pub(super) fn lost_another(control: &Store, project: &str, back: &Back) -> Result<bool> {
+    Ok(copies(control, project)?
+        .iter()
+        .any(|f| f.whose == Whose::Lost && f.id != back.item))
 }
 
 /// The copy whose record is named `record`. One that a check found bad only with `accept_bad`.
@@ -215,26 +281,32 @@ pub(super) fn newest(
     )
 }
 
+/// What brings back `c`, with all it would be refused without.
+pub(super) fn command_for(c: &BackupCopy, project: &str, typed: &Typed) -> String {
+    let mut line = format!(
+        "{} --project {project} --record {}",
+        typed.line, c.record.name
+    );
+    if c.verdict.is_some_and(|v| !v.good) {
+        line += " --accept-bad";
+    }
+    if c.main.is_none() && !typed.recovery_key {
+        line += " --recovery-key-file RECOVERY_KEY_FILE";
+    }
+    line
+}
+
 /// The line that brings back `f`, and one to know it by.
 fn each_command(f: &Found, project: &str, now: u64, typed: &Typed) -> String {
     let c = &f.copy;
-    let mut options = String::new();
-    // What it would be refused without.
-    if f.bad() {
-        options += " --accept-bad";
-    }
-    if c.main.is_none() && !typed.recovery_key {
-        options += " --recovery-key-file RECOVERY_KEY_FILE";
-    }
     let size = c.main.as_ref().map_or_else(
         || "opens only with the recovery key".to_string(),
         |m| format!("{} bytes", m.data_size),
     );
     let unfit = f.unfit(now).map_or(String::new(), |why| format!(", {why}"));
     format!(
-        "\n{} --project {project} --record {}{options}\n  taken {}, {} ago, {size}{unfit}",
-        typed.line,
-        c.record.name,
+        "\n{}\n  taken {}, {} ago, {size}{unfit}",
+        command_for(c, project, typed),
         utc(c.taken_unix),
         age(now.saturating_sub(c.taken_unix)),
     )

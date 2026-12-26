@@ -91,7 +91,7 @@ use tracing::{error, info, warn};
 pub(crate) const FILES_ITEM: &str = "objects";
 /// A nightly copy is due this long after the last: a day, less a tick's slack so a copy
 /// taken a little late doesn't push every later one back a round.
-const NIGHTLY_EVERY_SECS: u64 = 24 * 60 * 60 - 30 * 60;
+pub(super) const NIGHTLY_EVERY_SECS: u64 = 24 * 60 * 60 - 30 * 60;
 /// An hourly copy is due this long after the last copy of either kind.
 const HOURLY_EVERY_SECS: u64 = 60 * 60 - 5 * 60;
 /// Longest a first copy waits for the project's files to have had their turn.

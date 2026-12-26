@@ -359,6 +359,7 @@ fn a_disk_the_server_tells_of_is_shown() {
         cost: None,
         pricing: jkbase_common::disk_backup::PRICING,
         kept_after_off_days: 30,
+        last_attempt: None,
     });
     assert!(text(&s).contains("Disk:       no data disk to back up"));
 }

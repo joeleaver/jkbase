@@ -18,7 +18,6 @@ fn project(store: &Store) {
         vm_ip: None,
         domains: Vec::new(),
         generation: None,
-        offsite_backup: false,
     };
     store.create_project(&project).unwrap();
 }

@@ -22,7 +22,8 @@
 //!   makes it a full item before anything is sent, so one cut off anywhere still gets its note.
 //! - **Copies are bounded per tenant** ([`Store::may_send_backup_copy`]), counted by when they
 //!   were sent: sent copies are locked for 30 days in Compliance mode, so an on-demand loop
-//!   would otherwise be cost nobody can undo.
+//!   would otherwise be cost nobody can undo. A disk's counts from the start of its upload
+//!   ([`Store::begin_backup_upload`]): its owner can have it given up halfway.
 //! - **A time still to come says nothing** ([`is_to_come`]): rows written while the clock was
 //!   ahead put off no copy and use up no allowance once it is right. A correction so buys at
 //!   most one more day's copies; counting those rows would stop all copies till their day came.
@@ -30,6 +31,7 @@
 use super::*;
 use jkbase_backup::{ItemId, ItemKind, OwnerId};
 use jkbase_common::backup::{LATE_AFTER_SECS, OutOfTime};
+use jkbase_common::disk_backup::DiskAttempt;
 
 /// A remote object, exactly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +68,10 @@ pub struct BackupItem {
     /// drops it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agreed_micro_usd_per_gb_month: Option<u64>,
+    /// A Disk item: its copy's last try ([`Store::note_disk_attempt`]). An older server's rewrite
+    /// drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt: Option<DiskAttempt>,
 }
 
 /// One copy sent: its record, exactly.
@@ -301,6 +307,7 @@ pub(super) fn find_or_make(
         noted,
         out_of_time: None,
         agreed_micro_usd_per_gb_month: None,
+        last_attempt: None,
     };
     txn.open_table(BACKUP_ITEMS)?
         .insert(id.to_hex().as_str(), serde_json::to_vec(&item)?.as_slice())?;
@@ -558,6 +565,9 @@ impl Store {
                 record.name
             );
             let sent_key = format!("{item}:{sent_unix:020}:{}", record.name);
+            if let Some(main) = &main {
+                copy_limit::upload_recorded(&txn, item, &main.file_id, sent_unix)?;
+            }
             by_record.insert(record.name.as_str(), key.as_bytes())?;
             let copy = BackupCopy {
                 item: *item,

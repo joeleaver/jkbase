@@ -14,7 +14,7 @@ use super::*;
 use anyhow::ensure;
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::backup::LATE_AFTER_SECS;
-use jkbase_common::disk_backup::{BilledSpan, FIRST_MICRO_USD_PER_GB_MONTH, PRICING};
+use jkbase_common::disk_backup::{BilledSpan, DiskAttempt, FIRST_MICRO_USD_PER_GB_MONTH, PRICING};
 
 /// How long the nightly bucket locks a copy.
 const LOCK_DAYS: u64 = 30;
@@ -35,6 +35,7 @@ pub struct DiskBackupOn {
     pub since_unix: u64,
     /// What the owner agreed to.
     pub micro_usd_per_gb_month: u64,
+    pub last_attempt: Option<DiskAttempt>,
 }
 
 fn live_in(
@@ -112,6 +113,7 @@ impl Store {
         Ok(disk.map(|(_, i)| DiskBackupOn {
             since_unix: i.created_unix,
             micro_usd_per_gb_month: i.disk_price(),
+            last_attempt: i.last_attempt,
         }))
     }
 
@@ -130,6 +132,23 @@ impl Store {
         Ok(Some(id))
     }
 
+    /// Keep how the last try at `item`'s copy ended. Nothing to keep once it is retired.
+    pub fn note_disk_attempt(&self, item: &ItemId, attempt: DiskAttempt) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut items = txn.open_table(BACKUP_ITEMS)?;
+            let row = backup_catalogue::read_item(&items, item)?;
+            let live = |r: &BackupItem| r.kind == ItemKind::Disk && r.retired_unix.is_none();
+            let Some(mut row) = row.filter(live) else {
+                return Ok(());
+            };
+            row.last_attempt = Some(attempt);
+            items.insert(item.to_hex().as_str(), serde_json::to_vec(&row)?.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
     /// As [`Self::record_backup_copy`], for a disk's copy: its image is the file `main`, and the
     /// disk took up `billed_bytes` by the host's file system.
     pub fn record_disk_copy(
@@ -142,6 +161,27 @@ impl Store {
     ) -> Result<()> {
         let (nightly, bytes) = (CopySchedule::Nightly, Some(billed_bytes));
         self.record_copy(item, record, taken_unix, None, nightly, Some(main), bytes)
+    }
+
+    /// `item`'s last copy, `None` if it can't be relied on: found bad, or not there, or another copy
+    /// of the item says so of the file it names. An unchanged disk has many copies of one file, and the
+    /// keeper checks one of them, by then maybe not the last. An older copy that itself is gone says
+    /// nothing of the file: that went on with the newer ones.
+    pub fn fit_disk_copy(&self, item: &ItemId, now: u64) -> Result<Option<BackupCopy>> {
+        let last = self.latest_backup_copy(item, Some(CopySchedule::Nightly), now)?;
+        let Some(last) = last.filter(|c| c.unfit_since().is_none()) else {
+            return Ok(None);
+        };
+        let Some(file) = last.main.as_ref().map(|m| &m.file_id) else {
+            return Ok(Some(last));
+        };
+        let unfit = |c: &BackupCopy| {
+            c.main.as_ref().is_some_and(|m| m.file_id == *file)
+                && (c.verdict.is_some_and(|v| !v.good)
+                    || c.absent.is_some_and(|a| a.why == Absence::FileMissing))
+        };
+        let known = self.list_backup_copies(item)?.iter().any(unfit);
+        Ok((!known).then_some(last))
     }
 
     /// What `project`'s disk backups are billed on, up to `now`: each copy's figure, at the price
