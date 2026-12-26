@@ -146,7 +146,8 @@ fn assemble(mut setup: config::Setup, store: &Store) -> (worker::Worker, watch::
     let disks = offered.then(|| worker.disk_source.clone());
     (
         worker,
-        watch::Watch::new(reports, store.clone(), files.clone(), board.clone()).with_disks(offered),
+        watch::Watch::new(reports, store.clone(), files.clone(), board.clone())
+            .with_disks(offered),
         Offsite {
             queue,
             keys,

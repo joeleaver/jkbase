@@ -45,7 +45,7 @@ async fn cleared(c: &DiskCopier, id: &str) {
         assert!(Instant::now() < until, "something is left of the copy");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(!c.occupied().await.unwrap());
+    assert_eq!(c.occupied().await.unwrap(), None);
 }
 
 /// A server that has adopted the VM, which `real` is.
@@ -100,7 +100,7 @@ fn a_running_apps_copy_is_its_disk_at_the_pause() {
         for way in ["ended", "dropped"] {
             let heard = confirmed(&real.log);
             let f = frozen(&c, &id).await;
-            assert!(f.asleep.is_none() && c.occupied().await.unwrap());
+            assert!(f.asleep.is_none() && c.occupied().await.unwrap().is_some());
             let copy = read(&f.view, len);
             wait_for(&real.log, confirmed(&real.log) + 5);
             assert!(read(&f.view, len) == copy, "{way}: it moved");
@@ -316,7 +316,7 @@ fn a_server_killed_during_a_copy_and_the_next() {
     real.rt.block_on(async {
         let (platform, fc) = adopted(&real.s.dir, &id).await;
         let c = DiskCopier::of(&platform).await.unwrap();
-        assert!(c.occupied().await.unwrap());
+        assert_eq!(c.occupied().await.unwrap(), Some(id.clone()));
         assert!(matches!(c.freeze(&id).await, Err(NotFrozen::Failed(_))));
         let sweeps = tokio::spawn(crate::disk_sweep::run(platform.clone()));
         cleared(&c, &id).await;

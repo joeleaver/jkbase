@@ -139,6 +139,8 @@ pub(crate) struct DiskReport {
     pub(crate) failed: Vec<(String, u32)>,
     /// It ended because a snapshot is in the way, not the other lane's.
     pub(crate) occupied: bool,
+    /// Whose, if it was there before a turn.
+    pub(crate) in_the_way: Option<String>,
 }
 
 /// A project whose disk's backups are on.
@@ -166,8 +168,9 @@ impl Worker {
                 let round = self.disks_round(devices, state, &mut lane).await;
                 let blocked = round.as_ref().map_or(true, |r| r.occupied);
                 if let Some(long) = state.stuck_for(blocked, Instant::now()) {
-                    error!(minutes = long.as_secs() / 60, error = ?round.as_ref().err(),
-                        "off-host disk copies: none could be made for that long: a snapshot stays in place, or whether one does can't be told");
+                    let project = round.as_ref().ok().and_then(|r| r.in_the_way.as_deref());
+                    error!(minutes = long.as_secs() / 60, project, error = ?round.as_ref().err(),
+                        "off-host disk copies: none could be made for that long: this project's snapshot stays in place, or whether one does can't be told");
                 }
                 match round {
                     Ok(r) if r.occupied => pause = pause.min(OCCUPIED),
@@ -218,7 +221,8 @@ impl Worker {
             // Asked before a turn is given, or it would be lost on an owner who can't use it; and not
             // while the other lane's is in place, which is only waited for.
             let not_the_other = state.shared.snapshot.lock().await;
-            report.occupied = devices.occupied().await?;
+            report.in_the_way = devices.occupied().await?;
+            report.occupied = report.in_the_way.is_some();
             drop(not_the_other);
             if report.occupied {
                 return Ok(());

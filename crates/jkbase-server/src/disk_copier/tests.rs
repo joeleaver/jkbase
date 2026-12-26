@@ -3,6 +3,7 @@
 use super::*;
 use crate::offsite::disk_copy::Hold;
 use crate::vm_test_host::Host;
+use jkbase_orch::vm::{JailConfig, VmInstance};
 use jkbase_substrate::FlockLease;
 use std::sync::mpsc;
 
@@ -73,12 +74,12 @@ async fn unchanged_is_a_disk_nobody_has_or_had() {
 async fn only_an_area_is_in_the_way() {
     let h = Host::new();
     let c = copier(&h).await;
-    assert!(!c.occupied().await.unwrap());
+    assert_eq!(c.occupied().await.unwrap(), None);
     let area = c.copies().place().area("another");
     std::fs::create_dir_all(area.parent().unwrap()).unwrap();
-    assert!(!c.occupied().await.unwrap());
+    assert_eq!(c.occupied().await.unwrap(), None);
     std::fs::write(&area, "").unwrap();
-    assert!(c.occupied().await.unwrap());
+    assert_eq!(c.occupied().await.unwrap().as_deref(), Some("another"));
 }
 
 #[tokio::test]
@@ -127,10 +128,40 @@ fn only_a_held_loop_is_worth_another_try_at_once() {
     assert!(matches!(other, NotFrozen::Failed(_)));
 }
 
-#[test]
-fn a_jailed_vm_is_refused() {
-    assert!(refuse_jailed(true).is_err());
-    refuse_jailed(false).unwrap();
+/// Before anything is prepared, and again under the lock, as it may have been booted in between.
+#[tokio::test]
+async fn a_jailed_vm_is_refused() {
+    let h = Host::new();
+    let c = copier(&h).await;
+    let vm = h.run_vm(ID).await;
+    let take = async || {
+        let (c, lock) = (c.clone(), h.plat().await.vm_locks.try_lock(ID).unwrap());
+        let taken = spawn_blocking(move || c.take(&lock)).await.unwrap();
+        format!("{:#}", taken.err().unwrap())
+    };
+    c.agent_of(ID).await.unwrap();
+    assert!(!take().await.contains("jailed"));
+
+    let jail = JailConfig {
+        jailer_bin: "/bin/jailer".into(),
+        id: ID.into(),
+        uid: 200_002,
+        chroot_base: h.dir.path().join("jail"),
+        cgroup_mount: "/sys/fs/cgroup".into(),
+        parent_cgroup: "jkbase-mail".into(),
+        memory_max_bytes: 640 << 20,
+        cpu_max: "100000 100000".into(),
+        pids_max: 32,
+    };
+    let run = h.dir.path().join("run");
+    let fc = h.plat().await.vms[ID].process().unwrap();
+    let jailed = VmInstance::adopt_unchecked_jail(ID, &jail, &run, fc.pid, fc.starttime);
+    h.plat().await.vms.insert(ID.into(), jailed.unwrap());
+    let refused = c.agent_of(ID).await.unwrap_err().to_string();
+    assert!(refused.contains("jailed"), "{refused}");
+    let refused = take().await;
+    assert!(refused.contains("jailed"), "{refused}");
+    drop(vm);
 }
 
 /// The platform's own look, under the lock: neither a disk whose last VM isn't proven dead nor one

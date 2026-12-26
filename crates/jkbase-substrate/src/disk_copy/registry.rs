@@ -3,7 +3,8 @@
 //! being bound. A boot waits, and fails, only for a live device that somebody has open, as that may be
 //! a writer; what else is left is the sweep's.
 //!
-//! All but [`Copies::prepare`], [`Copies::give_up`], [`Copies::void`] and the looks are called holding the VM's lock.
+//! All but [`Copies::prepare`], [`Copies::give_up`], [`Copies::done`], [`Copies::void`] and the looks are
+//! called holding the VM's lock.
 
 use super::*;
 use crate::FenceToken;
@@ -32,7 +33,7 @@ impl At {
 /// The copier's sign of life, held from before [`Copies::prepare`] to the copy's end. Without it the
 /// copy is the sweep's.
 #[must_use = "a copy without it is swept"]
-pub struct AtWork(#[allow(dead_code)] Arc<()>);
+pub struct AtWork(Arc<()>);
 
 /// What was left of one disk's copy, for whoever removes it. Until it is dropped no other is made.
 ///
@@ -250,6 +251,24 @@ impl Copies {
         }
     }
 
+    /// The copier is done, however it went: its preparation is given up, or its view void, so that a
+    /// boot before the sweep ends the copy rather than go on to the live device. Waits for nobody, and
+    /// touches no later copy of the disk.
+    pub fn done(&self, id: &str, at_work: AtWork) {
+        let copier = Arc::downgrade(&at_work.0);
+        let prepares = match self.map().get(id) {
+            Some(At::Preparing(_, c)) => c.ptr_eq(&copier),
+            Some(At::Built(b)) if b.copier.ptr_eq(&copier) => {
+                b.d.void("its copier is done");
+                false
+            }
+            _ => false,
+        };
+        if prepares {
+            self.give_up(id);
+        }
+    }
+
     /// Whether `dev` is the loop of a preparation given up: nobody ever wrote to it or will.
     pub(crate) fn passed_over(&self, id: &str, dev: &str) -> bool {
         match self.map().get(id) {
@@ -335,6 +354,11 @@ impl Copies {
         ids.dedup();
         ids.retain(|id| !map.get(id).is_some_and(At::is_at_work));
         Ok(ids)
+    }
+
+    /// Whether somebody works on a copy of `id`, so that its lease isn't for the sweep to take.
+    pub fn is_at_work(&self, id: &str) -> bool {
+        self.map().get(id).is_some_and(At::is_at_work)
     }
 
     /// Take over what is left of `id`'s copy, whether this server or one before made it. `None` if
@@ -448,6 +472,28 @@ impl Copies {
     pub(super) fn pretend_preparing(&self, id: &str, c: Cancel) {
         self.map()
             .insert(id.to_string(), At::Preparing(c, Weak::new()));
+    }
+
+    /// A preparation whose copier is at work.
+    pub(super) fn pretend_at_work(&self, id: &str, c: Cancel) -> AtWork {
+        let alive = Arc::new(());
+        let at = At::Preparing(c, Arc::downgrade(&alive));
+        self.map().insert(id.to_string(), at);
+        AtWork(alive)
+    }
+
+    /// The devices of one, for a disk no VM has.
+    pub(super) fn pretend_built(&self, d: Arc<CopyDevices>, lease: FenceToken) -> AtWork {
+        let alive = Arc::new(());
+        let (id, copier) = (d.id.clone(), Arc::downgrade(&alive));
+        let built = Built {
+            d,
+            copier,
+            lease: Some(lease),
+            on_loop: false,
+        };
+        self.map().insert(id, At::Built(built));
+        AtWork(alive)
     }
 
     /// That thread has ended.

@@ -287,6 +287,7 @@ async fn another_snapshot_makes_everybody_wait() {
     r.devices.said().occupied = true;
     let mut state = state();
     let report = round(&r, &mut state).await;
+    assert_eq!(report.in_the_way.as_deref(), Some("another"));
     assert!(report.occupied && report.done.is_empty() && report.failed.is_empty());
     assert!(state.state.waits.borrow().is_empty() && r.log().is_empty());
     r.devices.said().occupied = false;

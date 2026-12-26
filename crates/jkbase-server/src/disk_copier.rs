@@ -330,9 +330,8 @@ impl DiskCopier {
     /// End whatever there is of `pid`'s copy: the app is back on a plain loop and nothing is left. An
     /// error after [`CLEAR_WAIT`]: the sweeper goes on alone.
     async fn clear(&self, pid: &str, at_work: AtWork) -> Result<()> {
-        // One that got no further needs no lock to go.
-        self.copies().give_up(pid);
-        drop(at_work);
+        // A preparation that got no further needs no lock to go.
+        self.copies().done(pid, at_work);
         let until = Instant::now() + CLEAR_WAIT;
         let mut wait = CLEAR_POLL;
         loop {
@@ -423,8 +422,8 @@ impl Devices for DiskCopier {
         Box::pin(on_main(&self.runtime, LOOK_LIMIT, ask))
     }
 
-    fn occupied(&self) -> BoxFuture<'_, Result<bool>> {
-        self.look(|c| Ok(c.copies().place().has_area()?))
+    fn occupied(&self) -> BoxFuture<'_, Result<Option<String>>> {
+        self.look(|c| Ok(c.copies().place().with_area()?))
     }
 
     fn freeze<'a>(&'a self, pid: &'a str) -> BoxFuture<'a, Result<Frozen, NotFrozen>> {

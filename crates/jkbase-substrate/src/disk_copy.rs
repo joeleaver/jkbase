@@ -25,7 +25,7 @@ use crate::loop_dev::{self, backing};
 use crate::loops::{Loops, identity};
 use crate::{Result, SubstrateError};
 pub use doubt::Doubt;
-pub use leftovers::{Leftover, has_open, loop_open_by};
+pub use leftovers::{Leftover, has_open, has_open_still, loop_open_by};
 pub use registry::{AtWork, Copies, TakenOver};
 use removal::remove;
 use std::fs::File;
