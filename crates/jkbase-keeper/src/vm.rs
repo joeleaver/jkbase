@@ -16,7 +16,7 @@ use jkbase_common::copy_check::{
 use std::fs::{File, Permissions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -59,6 +59,7 @@ impl Checker for VmChecker {
             mem_mib: self.mem_mib,
             seconds: own.min(limit).as_secs().max(1),
             database: kind == Kind::Database,
+            disk: kind == Kind::Disk,
         };
         let socket = self.socket.clone();
         // It ends by itself: every read in there has a deadline.
@@ -71,21 +72,24 @@ impl Checker for VmChecker {
     }
 }
 
-/// Disks and mail are not in backups yet.
+/// Mail is not in backups yet.
 fn guest_kind(kind: CopyKind) -> Option<Kind> {
     match kind {
         CopyKind::ControlStore => Some(Kind::ControlStore),
         CopyKind::Item(ItemKind::Files) => Some(Kind::Files),
         CopyKind::Item(ItemKind::Database) => Some(Kind::Database),
-        CopyKind::Item(ItemKind::Disk | ItemKind::Mail) => None,
+        CopyKind::Item(ItemKind::Disk) => Some(Kind::Disk),
+        CopyKind::Item(ItemKind::Mail) => None,
     }
 }
 
 /// What the guest may write. A database is unpacked, restored from there into a second copy
-/// and compacted; an index only has its changed pages written.
+/// and compacted; an index only has its changed pages written. A disk is changed in place, and
+/// only needs somewhere to be mounted.
 fn scratch_size(kind: Kind, len: u64) -> u64 {
     let size = match kind {
         Kind::Database => len.saturating_mul(3).saturating_add(512 * MIB),
+        Kind::Disk => 16 * MIB,
         _ => 256 * MIB + len / 4,
     };
     size.next_multiple_of(MIB)
@@ -93,12 +97,13 @@ fn scratch_size(kind: Kind, len: u64) -> u64 {
 
 /// A copy that hangs its VM costs this, not the day. A database is read and written three times
 /// from end to end, which the unit's cap ([`crate::disk`]: 120 requests a second, of 128 KiB)
-/// leaves more than twice the time for. The
+/// leaves more than twice the time for. Of a disk only the
+/// file system's own tables are read, and all of it once more if they look damaged. The
 /// others are read a page at a time in no order the disk likes, 64 of them a second when it is
 /// an old and busy one, and are of the server's making, so less likely to hang.
 fn own_time(kind: Kind, len: u64) -> Duration {
     let per_sec = match kind {
-        Kind::Database => 2 * MIB,
+        Kind::Database | Kind::Disk => 2 * MIB,
         _ => MIB / 4,
     };
     Duration::from_secs(BASE_SECS + len / per_sec)
@@ -124,10 +129,17 @@ impl VmChecker {
         }
         let beside = c.main.parent().context("a copy without a directory")?;
         let size = scratch_size(kind, len);
+        let copy_mode = if kind == Kind::Disk { 0o666 } else { 0o444 };
+        // The guest may fill the holes of a disk's image.
+        let holes = match kind {
+            Kind::Disk => len.saturating_sub(std::fs::metadata(c.main)?.blocks() * 512),
+            _ => 0,
+        };
+        let need = size.saturating_add(holes);
         let free = free_bytes(beside)?;
         ensure!(
-            free.saturating_sub(self.keep_free) >= size,
-            "there is no room on disk for the {size} bytes its check needs"
+            free.saturating_sub(self.keep_free) >= need,
+            "there is no room on disk for the {need} bytes its check needs"
         );
         let dir = tempfile::TempDir::new_in(beside)?;
         let at = |name: &str| dir.path().join(name);
@@ -150,8 +162,12 @@ impl VmChecker {
         write_question(&at("question"), &q, c.parts)?;
         File::create_new(at("answer"))?.set_len(ANSWER_LEN as u64)?;
         make_scratch(&at("scratch"), size)?;
+        let copy = open_to(c.main, copy_mode)?;
+        if kind == Kind::Disk {
+            set_aside(&copy, len)?;
+        }
         Ok(Ok(Laid {
-            copy: open_to(c.main, 0o444)?,
+            copy,
             question: open_to(&at("question"), 0o444)?,
             answer: open_to(&at("answer"), 0o666)?,
             scratch: open_to(&at("scratch"), 0o666)?,
@@ -187,6 +203,12 @@ fn make_scratch(at: &Path, size: u64) -> Result<()> {
         let why = String::from_utf8_lossy(&out.stderr);
         bail!("mkfs.ext4: {}", why.trim());
     }
+    set_aside(&f, size)
+}
+
+/// Have the first `size` bytes of `f` on disk, what is in them unchanged: a disk that filled up
+/// under a running guest would look to it like a broken drive.
+fn set_aside(f: &File, size: u64) -> Result<()> {
     // SAFETY: a descriptor `f` keeps open; no memory is passed.
     let r = unsafe { libc::fallocate(f.as_raw_fd(), 0, 0, size as libc::off_t) };
     ensure!(

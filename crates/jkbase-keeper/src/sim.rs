@@ -6,6 +6,7 @@
 mod arrivals;
 mod daily;
 mod damage;
+mod disks;
 mod fair;
 mod faults;
 mod hostile;
@@ -210,6 +211,13 @@ impl World {
     /// A database copy: one main file, `text`.
     pub async fn database(&mut self, item: ItemId, text: &str) -> Sent {
         self.database_of(None, item, text).await
+    }
+
+    /// A copy of an app's disk: one main file, `text`.
+    pub async fn disk(&mut self, item: ItemId, text: &str) -> Sent {
+        let main = self.file(text, FileRole::Main).await;
+        let r = CopyRecord::new(item, ItemKind::Disk, self.now, vec![main]);
+        self.record(&r, &[], text.starts_with("good")).await
     }
 
     pub async fn database_of(&mut self, owner: Option<OwnerId>, item: ItemId, text: &str) -> Sent {

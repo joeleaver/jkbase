@@ -536,9 +536,12 @@ impl Job<'_> {
         self.room(f.sealed_size.saturating_add(f.data_size))?;
         let dir = self.scratch()?;
         let main = dir.path().join("main");
-        jkbase_backup::fetch_file(&self.s.nightly, f, dir.path(), &main)
-            .await
-            .map_err(judge)?;
+        let (s3, work) = (&self.s.nightly, dir.path());
+        match r.kind {
+            ItemKind::Disk => jkbase_backup::fetch_disk_image(s3, f, work, &main).await,
+            _ => jkbase_backup::fetch_file(s3, f, work, &main).await,
+        }
+        .map_err(judge)?;
         let parts: Vec<Part> = parts
             .iter()
             .map(|p| Part {
