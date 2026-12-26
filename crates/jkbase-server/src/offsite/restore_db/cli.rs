@@ -2,22 +2,21 @@
 //! the report goes to standard output, errors to standard error. It asks nothing: it replaces and
 //! deletes nothing.
 
-use super::super::restore::Opener;
+use super::super::now_unix;
+use super::super::restore::by_hand::{Opened, ended, quoted, say_passed_over};
 use super::super::restore::cli::{
-    Console, ONLY_KNOWN, age, clean, on_process, open_control, parsed, recovery_key, utc,
+    Console, ONLY_KNOWN, age, clean, on_process, open_control, parsed, utc,
 };
 use super::super::restore::install::check_owner;
 use super::super::restore::interrupt::{self, Interrupt};
 use super::super::restore::pick::{checked, registered};
 use super::super::restore::room::Free;
-use super::super::{config, now_unix};
 use super::choose::{self, Newest, Typed, Whose};
 use super::place::{Placed, Placer, backup_id, clear, discard, not_placed, restore_command};
 use crate::db_backup_store::BackupStore;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::Parser;
 use jkbase_control::store::{BackupStatus, DbBackup, Store};
-use jkbase_seal::HostKey;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -93,18 +92,6 @@ impl Args {
     }
 }
 
-/// `arg` as a shell takes it for one word.
-pub(super) fn quoted(arg: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+=:,@%".contains(c);
-    if !arg.is_empty() && arg.chars().all(plain) {
-        return arg.to_string();
-    }
-    format!("'{}'", arg.replace('\'', r"'\''"))
-}
-
-/// How many copies passed over are named.
-const NAMED: usize = 5;
-
 /// The command, from the process's arguments to its exit code.
 pub(crate) async fn run() -> i32 {
     let stop = Arc::new(Interrupt::default());
@@ -157,7 +144,7 @@ async fn command(args: &Args, c: &mut Console<'_>, stop: &Interrupt) -> Result<(
         Ok(d) => d,
         Err(e) => return Err(ended(c, &not_placed(project), e)),
     };
-    let placer = with.placer(&control, backups, stop, now);
+    let placer = placer(&with, &control, backups, stop, now);
     let (placed, done) = one(c, &placer, &newest).await;
     next(c.out, placed.as_slice())?;
     done
@@ -178,55 +165,34 @@ fn chosen(
         },
         None => choose::newest(control, project, false, now, &args.command())?,
     };
-    Ok((newest, Opened::new(args, c)?))
+    Ok((newest, open(args, c)?))
 }
 
-/// What opens the copies, and where they are.
-struct Opened {
-    setup: config::RestoreSetup,
-    opener: Opener,
+fn open(args: &Args, c: &mut Console<'_>) -> Result<Opened> {
+    let key = args.recovery_key_file.as_deref();
+    Opened::new(&args.backup_config, &args.domain, key, c)
 }
 
-impl Opened {
-    fn new(args: &Args, c: &mut Console<'_>) -> Result<Self> {
-        let setup = config::load_for_restore(&args.backup_config, &args.domain, c.allow_http)?;
-        let opener = match &args.recovery_key_file {
-            Some(p) => Opener::Recovery(recovery_key(p, c.input)?),
-            None => Opener::Host(
-                HostKey::load(&setup.host_key_file)
-                    .with_context(|| format!("host key {}", setup.host_key_file.display()))?,
-            ),
-        };
-        Ok(Self { setup, opener })
+/// Places on this machine what `with` opens.
+fn placer<'a>(
+    with: &'a Opened,
+    control: &'a Store,
+    backups: BackupStore,
+    interrupt: &'a Interrupt,
+    now: u64,
+) -> Placer<'a> {
+    Placer {
+        control,
+        backups,
+        // Databases go to no other bucket.
+        s3: &with.setup.nightly,
+        opener: &with.opener,
+        interrupt,
+        now,
+        disk: &Free::at,
+        #[cfg(test)]
+        after: &super::tests::after,
     }
-
-    fn placer<'a>(
-        &'a self,
-        control: &'a Store,
-        backups: BackupStore,
-        interrupt: &'a Interrupt,
-        now: u64,
-    ) -> Placer<'a> {
-        Placer {
-            control,
-            backups,
-            // Databases go to no other bucket.
-            s3: &self.setup.nightly,
-            opener: &self.opener,
-            interrupt,
-            now,
-            disk: &Free::at,
-            #[cfg(test)]
-            after: &super::tests::after,
-        }
-    }
-}
-
-/// Say how things stand, and hand on why.
-fn ended(c: &mut Console<'_>, ending: &str, cause: anyhow::Error) -> anyhow::Error {
-    // Nowhere left to say that this failed.
-    let _ = writeln!(c.err, "\n{ending}\n");
-    cause
 }
 
 /// Place one and say so; returns it if it is in place, whatever failed after that.
@@ -254,8 +220,8 @@ async fn all(
     projects: &[String],
 ) -> Result<()> {
     let now = now_unix();
-    let with = Opened::new(args, c)?;
-    let placer = with.placer(control, backups, stop, now);
+    let with = open(args, c)?;
+    let placer = placer(&with, control, backups, stop, now);
     let (mut placed, mut failed, mut untidy) = (Vec::new(), Vec::new(), Vec::new());
     let mut tried = 0;
     for project in projects {
@@ -354,24 +320,7 @@ fn report(
         age(now.saturating_sub(copy.taken_unix)),
         checked(copy)
     )?;
-    if !passed_over.is_empty() {
-        writeln!(
-            out,
-            "  NOT the newest: {} newer passed over:",
-            passed_over.len()
-        )?;
-        for (record, why) in passed_over.iter().take(NAMED) {
-            writeln!(out, "    {}  {why}", record.escape_debug())?;
-        }
-        if passed_over.len() > NAMED {
-            writeln!(
-                out,
-                "    and {} older ones: list them with --project {project}",
-                passed_over.len() - NAMED
-            )?;
-        }
-    }
-    Ok(())
+    say_passed_over(out, project, passed_over)
 }
 
 const GIB: u64 = 1024 * 1024 * 1024;

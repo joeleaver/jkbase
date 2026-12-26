@@ -260,10 +260,11 @@ impl Drop for StandInHold {
 
 /// A worker that offers disk backups, its provider, and disks to copy.
 pub(super) struct Rig {
-    dir: tempfile::TempDir,
+    pub(super) dir: tempfile::TempDir,
     pub(super) store: Store,
     pub(super) s3: FakeS3,
     keeper: Identity,
+    pub(super) recovery: Identity,
     pub(super) worker: Worker,
     pub(super) devices: Arc<StandIn>,
 }
@@ -276,11 +277,11 @@ pub(super) async fn rig() -> Rig {
     let store = Store::open(&dir.path().join("ctl.redb")).unwrap();
     let s3 = FakeS3::start("nightly").await;
     s3.state().lock_days = 30;
-    let (keeper, recovery) = (Identity::generate(), Identity::generate().to_public());
+    let (keeper, recovery) = (Identity::generate(), Identity::generate());
     let [work_dir, disks] = ["work", "disks"].map(|d| dir.path().join(d));
     std::fs::create_dir(&work_dir).unwrap();
     std::fs::create_dir(&disks).unwrap();
-    let to = vec![keeper.to_public(), recovery.clone()];
+    let to = vec![keeper.to_public(), recovery.to_public()];
     let setup = Setup {
         sender: Sender::new(s3.client(), to, StorageClass::Standard, work_dir.clone()).unwrap(),
         file_charge: 0,
@@ -288,7 +289,7 @@ pub(super) async fn rig() -> Rig {
         hourly: None,
         keys: Arc::new(BackupKeys {
             host_key: HostKey::create_file(&dir.path().join("host.key")).unwrap(),
-            recovery,
+            recovery: recovery.to_public(),
         }),
         work_dir,
         reports: Default::default(),
@@ -308,6 +309,7 @@ pub(super) async fn rig() -> Rig {
         store,
         s3,
         keeper,
+        recovery,
         devices,
     }
 }

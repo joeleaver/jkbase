@@ -37,6 +37,7 @@ mod queue;
 pub(crate) mod restore;
 pub(crate) mod restore_control;
 pub(crate) mod restore_db;
+pub(crate) mod restore_disk;
 mod send_group;
 mod send_pass;
 mod send_version;

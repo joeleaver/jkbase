@@ -47,6 +47,7 @@ use crate::objectstore_service::is_valid_project_id;
 use anyhow::{Context, Result, bail, ensure};
 use copies::ControlCopy;
 use disk::Stranger;
+pub(in crate::offsite) use disk::one_filesystem;
 use ending::Live;
 use fetch::{check_age, host_key};
 use jkbase_control::store::{
