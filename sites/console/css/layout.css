@@ -315,6 +315,7 @@
 
 .main-area {
   flex: 1;
+  min-width: 0; /* a wide code line scrolls in its box, not the page */
   margin-left: var(--sidebar-w);
   min-height: 100vh;
   display: flex;

@@ -1,5 +1,24 @@
 use super::*;
 
+/// A month ends at the first second of the next, whatever its length and the year's.
+#[test]
+fn a_month_ends_where_the_next_begins() {
+    let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp() as u64;
+    for (start, next, days) in [
+        ("2027-02-01T00:00:00Z", "2027-03-01T00:00:00Z", 28),
+        ("2028-02-01T00:00:00Z", "2028-03-01T00:00:00Z", 29),
+        ("2026-04-01T00:00:00Z", "2026-05-01T00:00:00Z", 30),
+        ("2026-12-01T00:00:00Z", "2027-01-01T00:00:00Z", 31),
+    ] {
+        let (start, next) = (at(start), at(next));
+        assert_eq!(next - start, days * 86_400);
+        for now in [start, start + 86_400, next - 1] {
+            assert_eq!(month_bounds(now), (start, next));
+        }
+        assert_eq!(month_bounds(next).0, next);
+    }
+}
+
 #[test]
 fn build_usage_accumulates_and_sums_month_to_date() {
     let (store, _p) = tmp_db();

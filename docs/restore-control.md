@@ -274,6 +274,9 @@ something of it moved to the slow tier: a project of which nothing did gets none
 **Lost, or to know about:**
 
 - Everything changed after the copy was taken. **Keys and tokens revoked since then work again:** revoke them again.
+- **Disk backups turned off since then are on again, and billed;** those turned on since are off. As the operator, look at `disk`
+  in `GET /projects/<id>/backup` for each restored project (it is left out where they are off and not offered), and ask the owners
+  of those that are on whether they still want them.
 - **Files that server apps wrote to their own disks: lost for good.** No copy has them, a deploy gives an empty disk, and
   `restore-db` brings back only the database, also where it shared the app's disk. The control store doesn't say which projects
   had such files, so the report can't: tell the owners.

@@ -1,6 +1,7 @@
 import { api } from "./api.js";
 import { loadDbBackups, loadDbKeys, loadDbSchema } from "./db-api.js";
 import { loadDeployments, loadUsage } from "./deployments-api.js";
+import { loadDiskBackup } from "./disk-backup-api.js";
 import { loadDomains } from "./domains-api.js";
 import { loadHeldMail, loadMailboxesOn, resetHeldMail } from "./held-mail-api.js";
 import { loadLogs } from "./logs.js";
@@ -57,6 +58,10 @@ export function openProject(project) {
   // Never show the previous project's slow tier while this one's loads.
   state.slowTier = null;
   state.slowTierError = null;
+  state.diskBackup = null;
+  state.diskBackupConfirm = null;
+  state.diskBackupBusy = false;
+  state.diskBackupError = null;
   resetHeldMail();
   render();
   // Fetch all data in parallel
@@ -67,6 +72,7 @@ export function openProject(project) {
   loadAccessKeys(project.id);
   loadBuckets(project.id);
   loadSlowTier(project.id);
+  loadDiskBackup(project.id);
   loadMailboxesOn(project.id);
   loadDbKeys(project.id);
   loadDbBackups(project.id);
@@ -91,6 +97,8 @@ export function setProjectTab(tab) {
   state.restoreConfirm = null;
   state.dbError = null;
   state.dbNote = null;
+  state.diskBackupConfirm = null;
+  state.diskBackupError = null;
   state.heldNote = null;
   state.heldError = null;
   state.heldDeleteConfirm = null;
@@ -110,6 +118,7 @@ export function setProjectTab(tab) {
   if (tab === "storage" && state.currentProject) {
     loadBuckets(state.currentProject.id);
     loadSlowTier(state.currentProject.id);
+    loadDiskBackup(state.currentProject.id);
   }
   if (tab === "mail" && state.currentProject) {
     // They may have been switched off since the project was opened.

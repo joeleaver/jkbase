@@ -5,6 +5,7 @@ import { createAccessKey, revokeAccessKey } from "../project.js";
 import { render } from "../render.js";
 import { state } from "../state.js";
 import { renderSlowTierPanel } from "./slow-tier.js";
+import { renderDiskBackupPanel } from "./disk-backup.js";
 
 // Storage (object-store access keys)
 // Bucket/object browser card shown under the Storage tab. Two modes: a bucket
@@ -391,6 +392,7 @@ export function renderStorageView(project) {
     ),
 
     renderSlowTierPanel(project),
+    renderDiskBackupPanel(project),
 
     renderObjectBrowser(project)
   );
