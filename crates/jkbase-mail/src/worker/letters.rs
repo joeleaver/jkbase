@@ -93,7 +93,7 @@ impl Inner {
                 let env = self.report(env, r, clock.now()).await?;
                 Ok(self.settle(env).await)
             }
-            Err(SubmitError::Temporary(code)) => {
+            Err(SubmitError::Temporary(code) | SubmitError::NotVerified(code)) => {
                 env.attempts = env.attempts.saturating_add(1);
                 let next = schedule(&env, clock.now(), backoff(env.attempts));
                 tracing::warn!(send_id = %env.send_id, %code, attempts = env.attempts,

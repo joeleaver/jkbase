@@ -300,7 +300,6 @@ fn approval_owner_and_pauses() {
     ));
 }
 
-/// What keeps it off today: no build provisions the stream.
 #[test]
 fn nothing_is_sent_before_the_provider_has_the_stream() {
     let (_d, s, _) = ready();
@@ -309,6 +308,44 @@ fn nothing_is_sent_before_the_provider_has_the_stream() {
         code(write(&s, JO, &[X], NOW)),
         RefusalCode::StreamUnavailable
     );
+}
+
+/// Asked for and not yet verified, or verified with another key than it signs with now: the
+/// provider would refuse for good, so letters wait. App mail goes meanwhile.
+#[test]
+fn a_letter_waits_until_its_domain_is_verified() {
+    let (_d, s, key) = ready();
+    let queued = ok(write(&s, JO, &[X], NOW)).send_id;
+    let had = s.get_mail_provisioned(&mail_id(&s)).unwrap().unwrap();
+    type Change = fn(&mut MailProvisioned);
+    let changes: [(&str, Change); 4] = [
+        ("a row of a build from before", |p| p.personal = None),
+        ("not verified yet", |p| {
+            let id = p.personal.as_mut().unwrap().identities.get_mut("a.example");
+            id.unwrap().verified_spki_b64 = None;
+        }),
+        ("signs with another key now", |p| {
+            p.identities.get_mut("a.example").unwrap().public_spki_b64 = "next".into();
+        }),
+        ("the domain was removed and added again", |p| {
+            let id = p.personal.as_mut().unwrap().identities.get_mut("a.example");
+            id.unwrap().dom_id = "old".into();
+        }),
+    ];
+    for (what, change) in changes {
+        let mut p = had.clone();
+        change(&mut p);
+        s.put_mail_provisioned(&p).unwrap();
+        let r = code(write(&s, JO, &[X], NOW));
+        assert_eq!(r, RefusalCode::StreamUnavailable, "{what}");
+        assert!(
+            matches!(check(&s, &queued, NOW), CheckResponse::Hold { .. }),
+            "{what}"
+        );
+        ok(authorize(&s, &req(&key, "app@a.example", &[X])));
+    }
+    s.put_mail_provisioned(&had).unwrap();
+    ok(write(&s, JO, &[X], NOW));
 }
 
 /// An app can't get onto the stream, whatever it or the edge says.

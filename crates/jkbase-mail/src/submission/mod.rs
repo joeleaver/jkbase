@@ -59,7 +59,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use jkbase_common::mail_attest::{ATTEST_GATEWAY, ATTEST_TICKET, AttestResponse};
 use jkbase_common::mail_edge::{
-    KeyResponse, MAX_MESSAGE_BYTES, MAX_PERSONAL_MESSAGE_BYTES, RefusalCode, Stream,
+    KeyResponse, LetterRecipientResponse, MAX_MESSAGE_BYTES, MAX_PERSONAL_MESSAGE_BYTES,
+    RefusalCode, Stream,
 };
 use jkbase_common::vm_role::VmRole;
 
@@ -297,7 +298,16 @@ impl Handler for SubmissionHandler {
                 "a letter needs its writer's address in MAIL FROM",
             ));
         }
-        check_recipient(to).map_err(|e| Reply::new(553, "5.1.3", e.to_string()))
+        check_recipient(to).map_err(|e| Reply::new(553, "5.1.3", e.to_string()))?;
+        match conn.letters() {
+            true => self.letter_recipient(conn, to).await,
+            false => Ok(()),
+        }
+    }
+
+    /// A letter may well go to more people it can't reach than a stranger's session may err.
+    fn limits_errors(&self, conn: &Conn) -> bool {
+        !conn.letters()
     }
 
     fn message_limit(&self, conn: &Conn, _configured: u64) -> u64 {
@@ -406,6 +416,22 @@ impl Handler for SubmissionHandler {
 }
 
 impl SubmissionHandler {
+    /// This one recipient's own answer; no answer is "try again", for this one alone.
+    async fn letter_recipient(&self, conn: &Conn, to: &str) -> Result<(), Reply> {
+        let ticket = self.attest_ticket(conn).await?;
+        match self.st.policy.letter_recipient(&ticket, to).await {
+            Ok(LetterRecipientResponse::Accepted) => Ok(()),
+            Ok(LetterRecipientResponse::Refused { message }) => {
+                Err(Reply::new(550, "5.1.1", message))
+            }
+            Ok(LetterRecipientResponse::Unknown) => Err(unavailable()),
+            Err(e) => {
+                tracing::warn!(error = %e, "submission: recipient check failed");
+                Err(unavailable())
+            }
+        }
+    }
+
     async fn attest_ticket(&self, conn: &Conn) -> Result<String, Reply> {
         let Some(sock) = conn.sock.as_ref() else {
             return Err(unavailable());

@@ -244,6 +244,11 @@ pub trait Handler: Send + Sync + 'static {
         to: &str,
     ) -> Result<Self::Rcpt, Reply>;
 
+    /// Whether too many refused commands end the session. Its number of commands is bounded anyway.
+    fn limits_errors(&self, _conn: &Self::Conn) -> bool {
+        true
+    }
+
     /// The `SIZE` this peer is told, in place of the configured one.
     fn message_limit(&self, _conn: &Self::Conn, configured: u64) -> u64 {
         configured

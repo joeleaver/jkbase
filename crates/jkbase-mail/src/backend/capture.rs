@@ -28,6 +28,7 @@ pub struct Captured {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fail {
     Temporary,
+    NotVerified,
     Permanent,
 }
 
@@ -75,6 +76,7 @@ impl DeliveryBackend for CaptureBackend {
     async fn submit(&self, msg: &Submission<'_>) -> Result<String, SubmitError> {
         match self.failures.lock().unwrap().pop_front() {
             Some(Fail::Temporary) => return Err(SubmitError::Temporary("Injected".into())),
+            Some(Fail::NotVerified) => return Err(SubmitError::NotVerified("Injected".into())),
             Some(Fail::Permanent) => return Err(SubmitError::Permanent("Injected".into())),
             None => {}
         }

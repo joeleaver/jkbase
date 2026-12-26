@@ -81,6 +81,14 @@ pub trait PolicyClient: Send + Sync {
     }
     /// The policy gate and reservation (§4(d)). A refusal is an `Ok`: it's an answer, not a fault.
     async fn authorize(&self, req: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError>;
+    /// May a letter go to `recipient`, by itself? A client that can't say keeps it waiting.
+    async fn letter_recipient(
+        &self,
+        _gateway_ticket: &str,
+        _recipient: &str,
+    ) -> Result<LetterRecipientResponse, PolicyError> {
+        Err(PolicyError::Retryable("no answer".into()))
+    }
     /// Give back a reservation the edge couldn't spool.
     async fn release(&self, send_id: &str) -> Result<(), PolicyError>;
     /// May this spooled send's next copy go now, and to whom?
@@ -241,6 +249,18 @@ impl PolicyClient for UdsPolicyClient {
 
     async fn authorize(&self, req: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError> {
         self.call(PATH_AUTHORIZE, req).await
+    }
+
+    async fn letter_recipient(
+        &self,
+        gateway_ticket: &str,
+        recipient: &str,
+    ) -> Result<LetterRecipientResponse, PolicyError> {
+        let req = LetterRecipientRequest {
+            gateway_ticket: gateway_ticket.into(),
+            recipient: recipient.into(),
+        };
+        self.call(PATH_LETTER_RECIPIENT, &req).await
     }
 
     async fn release(&self, send_id: &str) -> Result<(), PolicyError> {

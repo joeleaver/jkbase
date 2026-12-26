@@ -2,8 +2,8 @@
 //! (docs/managed-mailboxes-design.md §6).
 //!
 //! **Off in every build:** the server names no mail VM to the edge while mailboxes are switched off
-//! (`mail/attest.rs`), and no project has the stream's tenant at the provider, without which the
-//! gate refuses. A send record, a day's counts, a pause or a provisioned row that names `personal`
+//! (`mail/attest.rs`), and makes no project the stream's tenant at the provider
+//! (`mail/provision_personal.rs`), without which the gate refuses. A send record, a day's counts, a pause or a provisioned row that names `personal`
 //! can't be read by a build from before the stream, so nothing writes one before the switch.
 //!
 //! **Assume the mail VM is hostile** (P0-MBX-2). Its project comes from the server's own reading of
@@ -21,8 +21,8 @@ use super::txn::ReadTxn;
 use super::*;
 use crate::mail::policy;
 use jkbase_common::mail_edge::{
-    Authorization, AuthorizeRequest, AuthorizeResponse, MAX_PERSONAL_MESSAGE_BYTES, RefusalCode,
-    Stream,
+    Authorization, AuthorizeRequest, AuthorizeResponse, LetterRecipientResponse,
+    MAX_PERSONAL_MESSAGE_BYTES, RefusalCode, Stream,
 };
 use jkbase_common::vm_role::VmRole;
 use std::collections::{BTreeMap, BTreeSet};
@@ -199,7 +199,7 @@ impl Store {
             Ok(r) => r,
             Err(why) => return Ok(refuse(RefusalCode::BadRecipients, why)),
         };
-        // `RCPT` has refused these one by one ([`Self::personal_refusal`]). One that came to be
+        // `RCPT` has refused these one by one ([`Self::letter_recipient`]). One that came to be
         // refused since then refuses the message: nobody may think it went.
         for r in &recipients {
             if Self::personal_refusal_in(&txn, &outbound.mail_id, r, now)?.is_some() {
@@ -259,8 +259,36 @@ impl Store {
         }))
     }
 
-    /// Until when `project_id`'s mailboxes can't write to `address`, for the answer at `RCPT`:
-    /// `550` for this recipient, and the rest go.
+    /// The answer at `RCPT` to the mail VM `peer`: one recipient its project's letters can't go to
+    /// is refused by itself, and the rest go. Of any other project's bounces it learns nothing.
+    pub fn letter_recipient(
+        &self,
+        peer: &GatewayPeer,
+        host_id: &str,
+        address: &str,
+        now: u64,
+    ) -> Result<LetterRecipientResponse> {
+        let owner = self.mail_gateway_owner(peer.ip, host_id)?;
+        let Some(owner) = owner.filter(|o| *o == peer.owner && o.role == VmRole::Mail) else {
+            return Ok(LetterRecipientResponse::Unknown);
+        };
+        let refused = |message: &str| LetterRecipientResponse::Refused {
+            message: message.into(),
+        };
+        if policy::outbound_address(address).is_none() {
+            return Ok(refused("not an address letters can go to"));
+        }
+        Ok(
+            match self.personal_refusal(&owner.project_id, address, now)? {
+                Some(_) => {
+                    refused("mail to this address has bounced too often; try again in a few days")
+                }
+                None => LetterRecipientResponse::Accepted,
+            },
+        )
+    }
+
+    /// Until when `project_id`'s mailboxes can't write to `address`.
     pub fn personal_refusal(
         &self,
         project_id: &str,

@@ -415,7 +415,7 @@ impl Inner {
                     "mail submit failed temporarily");
                 return Err(self.defer(env, next).await);
             }
-            Err(SubmitError::Permanent(code)) => {
+            Err(SubmitError::Permanent(code) | SubmitError::NotVerified(code)) => {
                 tracing::warn!(send_id = %env.send_id, %code, "mail refused by the provider");
                 Report::Refused {
                     recipient,

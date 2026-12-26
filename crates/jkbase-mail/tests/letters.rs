@@ -384,15 +384,16 @@ async fn a_letter_fails_and_retries_as_one() {
     }
 }
 
-/// Somebody whose address has bounced too often since is left off; the others still get the letter.
-#[tokio::test]
-async fn a_recipient_refused_since_is_left_off() {
-    let s = mailboxes().await;
+/// Three letters to `a@example.org`, gone out.
+async fn sent_thrice(s: &Setup) {
     for _ in 0..3 {
-        letter(&s, &["a@example.org"]).await;
+        letter(s, &["a@example.org"]).await;
         s.edge.letters.tick(now()).await.unwrap();
     }
-    let id = letter(&s, &["a@example.org", "bob@example.org"]).await;
+}
+
+/// Everything sent so far bounces for `a@example.org`: three refuse it from here on.
+async fn all_bounce(s: &Setup) {
     for (i, sent) in s.edge.capture.captured().iter().enumerate() {
         let bounce = serde_json::json!({"eventType": "Bounce",
             "mail": {"messageId": sent.provider_id, "timestamp": "2026-12-15T10:00:00.000Z"},
@@ -401,10 +402,92 @@ async fn a_recipient_refused_since_is_left_off() {
         let event = sns_notification(&format!("n{i}"), &bounce);
         s.edge.deliver_event(event).await;
     }
+}
+
+/// Whoever a letter can't go to is refused alone, however many they are, and everybody else gets
+/// it. Another project, and the project's own app, hear nothing of it.
+#[tokio::test]
+async fn one_refused_recipient_leaves_the_others_their_letter() {
+    let s = mailboxes().await;
+    sent_thrice(&s).await;
+    all_bounce(&s).await;
+    let mut c = connect(&s, MAIL).await;
+    assert_eq!(c.cmd(&format!("MAIL FROM:<{JO}>")).await, 250);
+    assert_eq!(c.cmd("RCPT TO:<bob@example.org>").await, 250);
+    for _ in 0..12 {
+        assert_eq!(c.cmd("RCPT TO:<A@Example.org>").await, 550);
+    }
+    assert_eq!(c.cmd("RCPT TO:<cat@example.org>").await, 250);
+    assert_eq!(c.cmd("DATA").await, 354);
+    c.send(format!("{}.\r\n", message(JO, "")).as_bytes()).await;
+    queued(c.reply().await.expect("closed"));
+    s.edge.letters.tick(now()).await.unwrap();
+    let got = s.edge.capture.captured();
+    assert_eq!(got[3].recipients, ["bob@example.org", "cat@example.org"]);
+
+    for (ip, from) in [(OTHER_MAIL, EVE), (APP, JO)] {
+        let mut c = connect(&s, ip).await;
+        queued(write(&mut c, from, &["a@example.org"], &message(from, "")).await);
+    }
+}
+
+/// No answer about somebody: that one is tried again later, and the others get their letter now.
+#[tokio::test]
+async fn no_answer_about_a_recipient_is_no_refusal() {
+    let mut flaky = None;
+    let s = mailboxes_with(|st| {
+        let f = Flaky::new(st.policy.clone(), false, None);
+        *f.silent_on.lock().unwrap() = Some("ann@example.org".into());
+        st.policy = f.clone();
+        flaky = Some(f);
+    })
+    .await;
+    let mut c = connect(&s, MAIL).await;
+    assert_eq!(c.cmd(&format!("MAIL FROM:<{JO}>")).await, 250);
+    assert_eq!(c.cmd("RCPT TO:<ann@example.org>").await, 451);
+    assert_eq!(c.cmd("RCPT TO:<bob@example.org>").await, 250);
+    assert_eq!(c.cmd("RSET").await, 250);
+    // An app's recipients are not asked about.
+    let mut app = connect(&s, APP).await;
+    queued(write(&mut app, JO, &["ann@example.org"], &message(JO, "")).await);
+    *flaky.unwrap().silent_on.lock().unwrap() = None;
+    let to = ["ann@example.org", "bob@example.org"];
+    queued(write(&mut c, JO, &to, &message(JO, "")).await);
+}
+
+/// Somebody whose address has bounced too often since is left off; the others still get the letter.
+#[tokio::test]
+async fn a_recipient_refused_since_is_left_off() {
+    let s = mailboxes().await;
+    sent_thrice(&s).await;
+    let id = letter(&s, &["a@example.org", "bob@example.org"]).await;
+    all_bounce(&s).await;
     assert_eq!(s.edge.letters.tick(now()).await.unwrap().settled, 1);
     assert_eq!(s.edge.capture.captured()[3].recipients, ["bob@example.org"]);
     let rec = send_record(&s.h.store, &id);
     assert_eq!(rec.sent.keys().collect::<Vec<_>>(), ["bob@example.org"]);
+}
+
+/// The provider lost a domain's verification: its letters wait, and an app hears of it at once, as
+/// ever.
+#[tokio::test]
+async fn an_unverified_sender_keeps_letters_but_not_app_mail() {
+    let s = mailboxes().await;
+    let id = letter(&s, &["x@example.org"]).await;
+    s.edge.capture.fail_next(1, Fail::NotVerified);
+    let t = now();
+    assert_eq!(s.edge.letters.tick(t).await.unwrap().deferred, 1);
+    assert_eq!(send_record(&s.h.store, &id).state, SendState::Authorized);
+    let later = t + 2 * BACKOFF_BASE_SECS;
+    assert_eq!(s.edge.letters.tick(later).await.unwrap().settled, 1);
+    assert_eq!(s.edge.capture.captured().len(), 1);
+
+    let mut app = connect(&s, APP).await;
+    let id = queued(write(&mut app, JO, &["x@example.org"], &message(JO, "")).await);
+    s.edge.capture.fail_next(1, Fail::NotVerified);
+    assert_eq!(s.edge.worker.tick(now()).await.unwrap().settled, 1);
+    let rec = send_record(&s.h.store, &id);
+    assert!(matches!(rec.state, SendState::Failed { .. }), "{rec:?}");
 }
 
 /// The id is on disk before the server hears of it: a letter whose report failed, or that a crash

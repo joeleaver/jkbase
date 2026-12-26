@@ -170,16 +170,77 @@ async fn owner_routes_are_owner_scoped() {
     assert_eq!(v.as_array().unwrap().len(), 1);
 }
 
-/// Its pause would be a row that a build from before the stream can't read.
 #[test]
-fn personal_cannot_be_paused_by_name_yet() {
+fn every_stream_can_be_paused_by_name() {
     let body = |j: &str| serde_json::from_str::<PauseBody>(j).map(|b| b.stream);
     let asked = |s: &str| body(&format!(r#"{{"stream":"{s}","note":""}}"#));
     assert_eq!(asked("marketing").unwrap(), Some(Stream::Marketing));
     assert_eq!(asked("transactional").unwrap(), Some(Stream::Transactional));
     assert_eq!(body(r#"{"stream":null}"#).unwrap(), None);
     assert_eq!(body("{}").unwrap(), None);
-    assert!(asked("personal").is_err() && asked("bulk").is_err());
+    assert_eq!(asked("personal").unwrap(), Some(Stream::Personal));
+    assert!(asked("bulk").is_err());
+}
+
+/// Letters are paused and shown only where a project has mailboxes: without, their pause would be a
+/// row that a build from before the stream can't read. A pause that is there can always be lifted,
+/// and only by the admin.
+#[tokio::test]
+async fn personal_is_paused_where_there_are_mailboxes() {
+    for (build, plane) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut st = Arc::into_inner(state(&format!("personal-{build}-{plane}"))).unwrap();
+        st.mailboxes = build;
+        let st = Arc::new(st);
+        crate::store::test_support::mail_sender(&st.store, "a", "t1", "a.example", true, 1);
+        if plane {
+            let r = st.store.enable_mailboxes("a", "t1", 1 << 20, 1).unwrap();
+            assert!(matches!(r, crate::store::PlaneEnable::Enabled(_)), "{r:?}");
+        }
+        let body = || {
+            Json(PauseBody {
+                stream: Some(Stream::Personal),
+                note: "looks off".into(),
+            })
+        };
+        let pause = async |st: &Arc<AppState>, h: HeaderMap| {
+            let r = admin_pause_mail_outbound(State(st.clone()), Path("a".into()), h, body());
+            json(r.await).await
+        };
+        let unpause = async |st: &Arc<AppState>, h: HeaderMap| {
+            let r = admin_unpause_mail_outbound(State(st.clone()), Path("a".into()), h, body());
+            json(r.await).await
+        };
+        assert_eq!(pause(&st, HeaderMap::new()).await.0, StatusCode::NOT_FOUND);
+        let (s, v) = pause(&st, admin()).await;
+        let row = st.store.get_mail_outbound("a").unwrap().unwrap();
+        let paused = row.stream_paused.contains_key(&Stream::Personal);
+        assert_eq!(paused, build && plane);
+        if !paused {
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+            let r = get_mail_outbound(State(st.clone()), tenant("t1"), Path("a".into()));
+            let (_, v) = json(r.await).await;
+            assert_eq!(v["streams"].as_array().unwrap().len(), 2, "{v}");
+            continue;
+        }
+        assert_eq!(v["streams"][2]["stream"], "personal");
+        assert_eq!(v["streams"][2]["paused"]["cause"], "admin");
+        assert!(v["streams"][0]["paused"].is_null());
+        // The same store under a build without mailboxes.
+        let mut off = AppState::new(
+            st.store.clone(),
+            LogStore::new(std::env::temp_dir()),
+            std::env::temp_dir(),
+        );
+        off.admin_token = Some("adm".into());
+        let off = Arc::new(off);
+        assert_eq!(
+            unpause(&off, HeaderMap::new()).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(unpause(&off, admin()).await.0, StatusCode::OK);
+        let row = st.store.get_mail_outbound("a").unwrap().unwrap();
+        assert!(row.stream_paused.is_empty());
+    }
 }
 
 #[tokio::test]

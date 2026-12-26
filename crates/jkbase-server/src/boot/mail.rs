@@ -171,8 +171,9 @@ pub(crate) fn spawn(
     let notices = boot.mail_provider.clone();
     let (store, provider) = (state.store.clone(), boot.mail_provider);
     let (kick, dns_kick) = (mail.provision_kick.clone(), mail.kick.clone());
+    let mailboxes = state.mailboxes;
     spawn_supervised("mail provision", move || {
-        provision_loop(store.clone(), provider.clone(), kick.clone(), dns_kick.clone())
+        provision_loop(store.clone(), provider.clone(), mailboxes, kick.clone(), dns_kick.clone())
     });
     if state.mailboxes {
         let store = state.store.clone();

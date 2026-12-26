@@ -451,7 +451,8 @@ impl Store {
             .map(|p| paused(pause_message(stream, p))))
     }
 
-    /// What the provider has for the project, `stream`'s tenant included.
+    /// What the provider has for the project, `stream`'s tenant included. For `personal`, only the
+    /// identities it takes letters from.
     pub(super) fn provisioned_in(
         txn: &redb::WriteTransaction,
         outbound: &MailOutbound,
@@ -466,6 +467,15 @@ impl Store {
         };
         Ok(row
             .filter(|p| p.project_id == outbound.project_id && p.streams.contains(&stream))
+            .map(|mut p| {
+                if stream == Stream::Personal {
+                    let ready = |d: &String| p.personal_ready(d);
+                    let waiting: Vec<_> =
+                        p.identities.keys().filter(|d| !ready(d)).cloned().collect();
+                    waiting.iter().for_each(|d| p.forget_identity(d));
+                }
+                p
+            })
             .ok_or_else(|| {
                 refuse(
                     RefusalCode::NotApproved,
