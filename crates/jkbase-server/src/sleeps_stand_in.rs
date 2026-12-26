@@ -484,7 +484,7 @@ impl Vm {
         }
     }
 
-    fn snapshots(&self) -> Vec<std::path::PathBuf> {
+    pub(super) fn snapshots(&self) -> Vec<std::path::PathBuf> {
         let root = self.dir.path().join("snapshots").join(self.id);
         let found = std::fs::read_dir(root).into_iter().flatten();
         found.map(|e| e.unwrap().path()).collect()
