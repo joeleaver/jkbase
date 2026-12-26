@@ -292,7 +292,10 @@ pub type CertRemove = Arc<dyn Fn(String) + Send + Sync>;
 /// resolver outage against a tenant's give-up budget). Pluggable so the verification +
 /// conflict logic is testable offline; defaults to DoH ([`doh_lookup`]).
 pub type DnsLookup = Arc<
-    dyn Fn(String, &'static str) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<String>>> + Send>>
+    dyn Fn(
+            String,
+            &'static str,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<String>>> + Send>>
         + Send
         + Sync,
 >;
@@ -383,6 +386,10 @@ pub struct AppState {
     /// How all off-host backups stand, for the operator and the check outside the server. `None`
     /// ⇒ no `--backup-config`.
     pub backup_board: Option<Arc<BackupBoard>>,
+    /// Disk backups are on offer: the one switch that the API, and by its answers the CLI, the
+    /// console and the estimates, go by. Only whoever runs the job that copies disks may set it:
+    /// without one, nobody may turn them on, be charged, or be told that their disk is copied.
+    pub disk_backups_offered: bool,
     /// Managed mailboxes are on: this build can take mail for them (its `mailboxes` capability,
     /// docs/start-check.md). `false` ⇒ nobody can enable or add any.
     pub mailboxes: bool,
@@ -454,6 +461,7 @@ impl AppState {
             db_drop_callback: None,
             backup_keys: None,
             backup_board: None,
+            disk_backups_offered: false,
             mail_access: Default::default(),
             setup_limits: Default::default(),
             mailboxes: false,

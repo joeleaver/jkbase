@@ -37,7 +37,7 @@ fn an_item_is_made_once_per_thing_and_only_for_its_incarnation() {
         a
     );
     assert_ne!(
-        s.backup_item("alpha", &g, ItemKind::Disk, "mail").unwrap(),
+        s.backup_item("alpha", &g, ItemKind::Files, "mail").unwrap(),
         a
     );
     assert_ne!(
@@ -66,7 +66,7 @@ fn a_delete_retires_every_item_in_the_same_transaction() {
     project(&s, "beta", "t");
     let g = generation(&s, "alpha");
     let a = s.backup_item("alpha", &g, ItemKind::Mail, "mail").unwrap();
-    let b = s.backup_item("alpha", &g, ItemKind::Disk, "data").unwrap();
+    let b = s.backup_item("alpha", &g, ItemKind::Mail, "other").unwrap();
     let other = s
         .backup_item("beta", &generation(&s, "beta"), ItemKind::Mail, "mail")
         .unwrap();

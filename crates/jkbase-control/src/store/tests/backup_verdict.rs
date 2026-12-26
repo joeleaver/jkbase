@@ -175,7 +175,7 @@ fn copies_from_before_the_verdict_fields_read_back_and_are_indexed_at_open() {
     let g = s.project_generation("alpha").unwrap().unwrap();
     let item = s.backup_item("alpha", &g, ItemKind::Database, "x");
     assert!(item.is_err(), "databases go through db_backup_item");
-    let item = s.backup_item("alpha", &g, ItemKind::Disk, "data").unwrap();
+    let item = s.backup_item("alpha", &g, ItemKind::Mail, "mail").unwrap();
     // A row as an older binary wrote it, with no by-record entry.
     let old = serde_json::json!({
         "item": item,

@@ -121,7 +121,9 @@ pub fn data_disks_reserved_bytes(data_dir: &Path, project_id: &str) -> u64 {
     data_disk_images(data_dir, project_id)
         .iter()
         .filter_map(|p| std::fs::metadata(p).ok())
-        .fold(0, |acc, md| acc.saturating_add(disk_bytes(&md, DiskView::Reserved)))
+        .fold(0, |acc, md| {
+            acc.saturating_add(disk_bytes(&md, DiskView::Reserved))
+        })
 }
 
 /// Host-wide: what every tenant data disk (mail VMs' included) may still claim from the data-dir
@@ -225,6 +227,21 @@ fn footprint(data_dir: &Path, project_id: &str, deployment_dir: &Path, view: Dis
     total = total.saturating_add(dir_bytes(deployment_dir));
 
     total
+}
+
+/// What the app VM's data disk takes up here, by allocated blocks; `None` without one. The disks of
+/// the project's other VMs aren't the app's. From the host's file system alone: nothing in the image,
+/// which the guest writes, is read.
+pub fn app_disk_bytes(data_dir: &Path, project_id: &str) -> std::io::Result<Option<u64>> {
+    for name in [format!("{project_id}.img"), format!("{project_id}.ext4")] {
+        match std::fs::symlink_metadata(data_dir.join("data-disks").join(name)) {
+            Ok(md) if md.is_file() => return Ok(Some(disk_bytes(&md, DiskView::Billed))),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
 }
 
 /// The project's data-disk images, one per VM that has one ([`data_disk_image`]; existing files
@@ -334,15 +351,46 @@ mod tests {
         fs::write(path, bytes).unwrap();
     }
 
+    /// The app's own disk, by blocks in use and under either name; never the database VM's.
+    #[test]
+    fn the_app_disk_is_the_apps_alone_and_by_blocks_in_use() {
+        let t = tmp("app-disk");
+        let disks = t.join("data-disks");
+        assert_eq!(app_disk_bytes(&t, "p").unwrap(), None);
+        std::fs::create_dir(&disks).unwrap();
+        std::fs::write(disks.join("p.db.img"), vec![1u8; 1 << 20]).unwrap();
+        assert_eq!(app_disk_bytes(&t, "p").unwrap(), None);
+        let sparse = |name: &str, used: usize| {
+            use std::io::Write;
+            let mut f = std::fs::File::create(disks.join(name)).unwrap();
+            f.write_all(&vec![1u8; used]).unwrap();
+            f.set_len(1 << 30).unwrap();
+            f.sync_all().unwrap();
+        };
+        sparse("p.ext4", 1 << 20);
+        let used = app_disk_bytes(&t, "p").unwrap().unwrap();
+        assert!((1 << 20..1 << 24).contains(&used), "{used}");
+        sparse("p.img", 32 << 20);
+        assert!(app_disk_bytes(&t, "p").unwrap().unwrap() >= 32 << 20);
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
     #[test]
     fn unallocated_data_disk_bytes_sum_every_disks_unclaimed_remainder() {
         let dd = tmp("unallocated");
-        assert_eq!(data_disks_unallocated_bytes(&dd).unwrap(), 0, "no data-disks dir");
+        assert_eq!(
+            data_disks_unallocated_bytes(&dd).unwrap(),
+            0,
+            "no data-disks dir"
+        );
         let disks = dd.join("data-disks");
         fs::create_dir_all(&disks).unwrap();
         // Two sparse disks (any project, an orphan included) and one fully written one.
         for (name, len) in [("a.img", 64u64 << 20), ("gone.db.img", 32 << 20)] {
-            fs::File::create(disks.join(name)).unwrap().set_len(len).unwrap();
+            fs::File::create(disks.join(name))
+                .unwrap()
+                .set_len(len)
+                .unwrap();
         }
         write(&disks.join("full.img"), &[1u8; 8192]);
         // Not disks: a directory and a symlink claim nothing.
@@ -396,10 +444,18 @@ mod tests {
         let dep = dd.join("hosting").join(pid).join("deployments").join("v1");
         write(&dep.join("_layers").join("blob"), &[7u8; 8192]);
         std::os::unix::fs::symlink(&dep, dd.join("hosting").join(pid).join("live")).unwrap();
-        let entries = dd.join("buildcache").join(pid).join("targets").join("server-api");
+        let entries = dd
+            .join("buildcache")
+            .join(pid)
+            .join("targets")
+            .join("server-api");
         // Shared with the live deployment (a hard link): billed once, via the deployment.
         fs::create_dir_all(entries.join("k1")).unwrap();
-        fs::hard_link(dep.join("_layers").join("blob"), entries.join("k1").join("app.erofs")).unwrap();
+        fs::hard_link(
+            dep.join("_layers").join("blob"),
+            entries.join("k1").join("app.erofs"),
+        )
+        .unwrap();
         let with_shared = project_storage_bytes(&dd, pid);
         assert_eq!(with_shared, 8192, "a shared cache file is not billed twice");
         // An entry whose deployment is gone: its own blocks are billed…
@@ -407,9 +463,17 @@ mod tests {
         assert_eq!(project_storage_bytes(&dd, pid), with_shared + 8192);
         // …and a second entry sharing THAT inode adds nothing, but doesn't hide it either
         // (link count > 1 with no billed deployment behind it).
-        let other = dd.join("buildcache").join(pid).join("targets").join("server-web");
+        let other = dd
+            .join("buildcache")
+            .join(pid)
+            .join("targets")
+            .join("server-web");
         fs::create_dir_all(&other).unwrap();
-        fs::hard_link(entries.join("k0").join("app.erofs"), other.join("app.erofs")).unwrap();
+        fs::hard_link(
+            entries.join("k0").join("app.erofs"),
+            other.join("app.erofs"),
+        )
+        .unwrap();
         assert_eq!(project_storage_bytes(&dd, pid), with_shared + 8192);
         let _ = fs::remove_dir_all(&dd);
     }
@@ -436,7 +500,10 @@ mod tests {
         fs::create_dir_all(&disks).unwrap();
         // Sparse: logical 64 MiB, nothing allocated → bills ~0, not the logical size.
         let sparse = |name: &str| {
-            fs::File::create(disks.join(name)).unwrap().set_len(64 << 20).unwrap();
+            fs::File::create(disks.join(name))
+                .unwrap()
+                .set_len(64 << 20)
+                .unwrap();
         };
         sparse("proj.img");
         sparse("proj.db.img");
@@ -451,7 +518,10 @@ mod tests {
             })
             .collect();
         let base = project_storage_bytes(&dd, pid);
-        assert!(base < (1 << 20), "sparse disks bill allocated blocks, got {base}");
+        assert!(
+            base < (1 << 20),
+            "sparse disks bill allocated blocks, got {base}"
+        );
         // Real blocks written to the DB disk count against the SAME cap as the app disk.
         write(&disks.join("proj.db.img"), &noise);
         assert!(project_storage_bytes(&dd, pid) >= base + (1 << 20));
@@ -481,20 +551,35 @@ mod tests {
         fs::create_dir_all(&disks).unwrap();
         write(&dd.join("content-images").join("proj.ext4"), &[0u8; 100]);
         let sparse = |name: &str, len: u64| {
-            fs::File::create(disks.join(name)).unwrap().set_len(len).unwrap();
+            fs::File::create(disks.join(name))
+                .unwrap()
+                .set_len(len)
+                .unwrap();
         };
         sparse("proj.img", 64 << 20);
         sparse("proj.db.img", 256 << 20);
         // Reserved: the content image + both disks at full size, though nothing is allocated.
-        assert_eq!(project_reserved_bytes(&dd, pid), 100 + (64 << 20) + (256 << 20));
-        assert_eq!(data_disks_reserved_bytes(&dd, pid), (64 << 20) + (256 << 20));
+        assert_eq!(
+            project_reserved_bytes(&dd, pid),
+            100 + (64 << 20) + (256 << 20)
+        );
+        assert_eq!(
+            data_disks_reserved_bytes(&dd, pid),
+            (64 << 20) + (256 << 20)
+        );
         // Billed: allocated blocks only — a small fraction of the reservation.
         assert!(project_storage_bytes(&dd, pid) < 100 + (1 << 20));
         // Filling a disk inside its size does not move the reservation (no ratchet to lock on).
-        let f = fs::OpenOptions::new().write(true).open(disks.join("proj.db.img")).unwrap();
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(disks.join("proj.db.img"))
+            .unwrap();
         std::os::unix::fs::FileExt::write_all_at(&f, &[7u8; 4096], 1 << 20).unwrap();
         f.sync_all().unwrap();
-        assert_eq!(project_reserved_bytes(&dd, pid), 100 + (64 << 20) + (256 << 20));
+        assert_eq!(
+            project_reserved_bytes(&dd, pid),
+            100 + (64 << 20) + (256 << 20)
+        );
         // A deployment dir counts in both views.
         let dep = dd.join("hosting").join(pid).join("deployments").join("v1");
         write(&dep.join("index.html"), &[0u8; 50]);
@@ -512,20 +597,29 @@ mod tests {
         let disks = dd.join("data-disks");
         fs::create_dir_all(&disks).unwrap();
         // A 1000-byte DB disk (logical; nothing written) + a live 100-byte version.
-        fs::File::create(disks.join("proj.db.img")).unwrap().set_len(1000).unwrap();
+        fs::File::create(disks.join("proj.db.img"))
+            .unwrap()
+            .set_len(1000)
+            .unwrap();
         let deps = dd.join("hosting").join(pid).join("deployments");
         write(&deps.join("v1").join("f"), &[0u8; 100]);
         std::os::unix::fs::symlink(deps.join("v1"), dd.join("hosting").join(pid).join("live"))
             .unwrap();
         write(&deps.join("v2").join("f"), &[0u8; 200]);
         // The disk counts at full size: 1000 + 200 > 1100 though barely any block is allocated.
-        assert_eq!(deploy_exceeds_cap(&dd, pid, &deps.join("v2"), 1100), Some(1200));
+        assert_eq!(
+            deploy_exceeds_cap(&dd, pid, &deps.join("v2"), 1100),
+            Some(1200)
+        );
         assert_eq!(deploy_exceeds_cap(&dd, pid, &deps.join("v2"), 1200), None);
         // Already over the cap (1100 live > 500): a same-size or smaller deploy still ships…
         write(&deps.join("v3").join("f"), &[0u8; 100]);
         assert_eq!(deploy_exceeds_cap(&dd, pid, &deps.join("v3"), 500), None);
         // …a growing one does not.
-        assert_eq!(deploy_exceeds_cap(&dd, pid, &deps.join("v2"), 500), Some(1200));
+        assert_eq!(
+            deploy_exceeds_cap(&dd, pid, &deps.join("v2"), 500),
+            Some(1200)
+        );
         let _ = fs::remove_dir_all(&dd);
     }
 

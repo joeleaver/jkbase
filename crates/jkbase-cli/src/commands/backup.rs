@@ -65,7 +65,10 @@ pub(super) async fn run_backup(
     Ok(())
 }
 
-async fn fetch(req: reqwest::RequestBuilder, project_id: &str) -> anyhow::Result<Vec<u8>> {
+pub(super) async fn fetch(
+    req: reqwest::RequestBuilder,
+    project_id: &str,
+) -> anyhow::Result<Vec<u8>> {
     let resp = req.send().await?;
     match resp.status() {
         reqwest::StatusCode::NOT_FOUND => anyhow::bail!(
@@ -115,7 +118,7 @@ fn files(n: u64) -> String {
 }
 
 /// Under a label's text.
-const INDENT: &str = "              ";
+pub(super) const INDENT: &str = "              ";
 
 /// The lines `jkbase backup` prints. Pure, so the tests pin the wording.
 fn render(s: &BackupSummary, now: u64) -> Vec<String> {
@@ -151,6 +154,9 @@ fn render(s: &BackupSummary, now: u64) -> Vec<String> {
             "  NOT copied: {}: if the project has any, they are in no backup off this server",
             kinds.collect::<Vec<_>>().join(", ")
         ));
+    }
+    if let Some(d) = &s.disk {
+        out.extend(super::backup_disk::section(d, now));
     }
     if let Some(l) = &s.limit {
         let why = s.files.as_ref().and_then(|f| f.why);

@@ -42,6 +42,7 @@ mod backup;
 mod backup_status;
 mod builds;
 mod deploy;
+mod disk_backup;
 mod dns;
 mod domain_routing;
 mod domains;
@@ -221,6 +222,10 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
             get(slow_tier_usage::get_project_slow_tier),
         )
         .route("/projects/{id}/backup", get(backup::get_project_backup))
+        .route(
+            "/projects/{id}/backup/disk",
+            post(disk_backup::set_project_disk_backup),
+        )
         .route(
             "/projects/{id}/backup/waiting",
             get(backup::get_project_backup_waiting),

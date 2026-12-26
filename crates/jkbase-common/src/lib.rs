@@ -10,6 +10,7 @@ pub mod copy_check;
 /// so client and server can never drift on a security seam.
 pub mod db_preamble;
 /// The cap on low-priority work's disk I/O, and the device it is set on (Linux sysfs).
+pub mod disk_backup;
 #[cfg(unix)]
 pub mod disk_limits;
 pub mod egress;

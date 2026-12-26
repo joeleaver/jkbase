@@ -32,6 +32,9 @@ pub struct BackupSummary {
     /// Its object store's files. `None` while `on`: the figures couldn't be read, which is not
     /// "none waiting".
     pub files: Option<FilesWaiting>,
+    /// The app's data disk. Left out by a server that doesn't offer to back it up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<crate::disk_backup::DiskBackup>,
 }
 
 /// What an owner is told when the newest copy of an app's disk was found bad. The verdict doesn't
