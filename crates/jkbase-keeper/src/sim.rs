@@ -11,6 +11,7 @@ mod faults;
 mod hostile;
 mod reread;
 mod returned;
+mod same_file;
 mod telling;
 mod unsure;
 
