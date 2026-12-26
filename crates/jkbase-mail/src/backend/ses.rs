@@ -23,7 +23,8 @@ use aws_sdk_sesv2::types::{Destination, EmailContent, RawMessage};
 
 use super::{DeliveryBackend, Submission, SubmitError};
 
-/// One `SendEmail` call, end to end. Raw messages are at most 10 MiB.
+/// One `SendEmail` call, end to end. Raw messages are at most 10 MiB, and letters
+/// 25 MiB (a third more as sent).
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 

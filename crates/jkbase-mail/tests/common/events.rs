@@ -43,7 +43,8 @@ pub fn elapse(q: &MemoryQueue, p: &Poller, d: Duration) {
 
 pub type EventHook = Box<dyn Fn(usize) + Send + Sync>;
 
-/// The real server, but `event` fails retryably while `down` (and `health` too), or always for
+/// The real server, but `event` fails retryably while `down` (and `health` and
+/// `submitted_letter` too), or always for
 /// provider ids starting with `fails_for` (the server up, those events failing): our side
 /// failing, not the message.
 pub struct Flaky {
@@ -52,6 +53,11 @@ pub struct Flaky {
     /// Answer `Unknown` (no send has the id yet) without asking the server.
     pub unknown: std::sync::atomic::AtomicBool,
     pub fails_for: Option<String>,
+    /// `submitted_letter` never returns; `reporting` is told when it is called.
+    pub hangs: std::sync::atomic::AtomicBool,
+    pub reporting: tokio::sync::Notify,
+    /// The server knows none of the tickets it issued, as after a restart.
+    pub loses_tickets: std::sync::atomic::AtomicBool,
     pub events: std::sync::atomic::AtomicUsize,
     pub healths: std::sync::atomic::AtomicUsize,
     /// Called on every `event`, with the call's number (from 1).
@@ -65,6 +71,9 @@ impl Flaky {
             down: down.into(),
             unknown: false.into(),
             fails_for,
+            hangs: false.into(),
+            reporting: Default::default(),
+            loses_tickets: false.into(),
             events: 0.into(),
             healths: 0.into(),
             on_event: Mutex::new(None),
@@ -86,14 +95,40 @@ impl PolicyClient for Flaky {
     async fn key(&self, k: &str) -> Result<KeyResponse, PolicyError> {
         self.inner.key(k).await
     }
+    async fn attest(
+        &self,
+        op: u8,
+        sock: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<jkbase_common::mail_attest::AttestResponse, PolicyError> {
+        self.inner.attest(op, sock).await
+    }
     async fn authorize(&self, r: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError> {
-        self.inner.authorize(r).await
+        let mut r = r.clone();
+        if self.loses_tickets.load(std::sync::atomic::Ordering::SeqCst) {
+            r.gateway_ticket = Some("lost".into());
+        }
+        self.inner.authorize(&r).await
     }
     async fn release(&self, id: &str) -> Result<(), PolicyError> {
         self.inner.release(id).await
     }
     async fn check(&self, id: &str) -> Result<CheckResponse, PolicyError> {
         self.inner.check(id).await
+    }
+    async fn submitted_letter(
+        &self,
+        id: &str,
+        to: &[String],
+        pid: &str,
+    ) -> Result<(), PolicyError> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(PolicyError::Retryable("HTTP 503".into()));
+        }
+        if self.hangs.load(std::sync::atomic::Ordering::SeqCst) {
+            self.reporting.notify_one();
+            std::future::pending::<()>().await;
+        }
+        self.inner.submitted_letter(id, to, pid).await
     }
     async fn submitted(&self, id: &str, to: &str, pid: &str) -> Result<(), PolicyError> {
         self.inner.submitted(id, to, pid).await

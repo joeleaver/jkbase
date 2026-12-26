@@ -7,7 +7,7 @@ use super::mail_send::{NOW, SUFFIX, WEB_HOST, ok, req, sender};
 use super::*;
 use jkbase_common::mail_edge::{AuthorizeRequest, AuthorizeResponse, CheckResponse, RefusalCode};
 
-fn alloc(store: &Store, vm_id: &str, ip: &str, host_id: &str) {
+pub(super) fn alloc(store: &Store, vm_id: &str, ip: &str, host_id: &str) {
     store
         .save_vm_allocation(&VmAllocation {
             project_id: vm_id.into(),
@@ -42,6 +42,7 @@ fn gw_as(ip: &str, key: Option<&str>, tenant: &str, project: &str) -> Gw {
             owner: GatewayOwner {
                 tenant_id: tenant.into(),
                 project_id: project.into(),
+                role: jkbase_common::vm_role::VmRole::App,
                 held_since: None,
             },
         }),

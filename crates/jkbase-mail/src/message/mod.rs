@@ -21,7 +21,9 @@ pub mod unsub;
 use std::collections::{BTreeMap, HashSet};
 
 use jkbase_common::mail_address::canonical_address;
-use jkbase_common::mail_edge::{MAX_MESSAGE_BYTES, MAX_RECIPIENTS, address_domain};
+use jkbase_common::mail_edge::{
+    MAX_MESSAGE_BYTES, MAX_PERSONAL_MESSAGE_BYTES, MAX_RECIPIENTS, address_domain,
+};
 
 use address::{Names, is_dot_atom_text, parse_mailbox};
 pub use raw::Directives;
@@ -106,11 +108,42 @@ pub fn prepare_submission(
     msg_id: &str,
     now_unix: u64,
 ) -> Result<(Prepared, Directives), MessageError> {
+    smtp_message(
+        message,
+        recipients,
+        msg_id,
+        now_unix,
+        MAX_MESSAGE_BYTES,
+        true,
+    )
+}
+
+/// A letter from a mail VM: [`prepare_submission`]'s strict parse, up to the `personal` stream's
+/// size. Its `Jkbase-*` fields are stripped unread: a person has no stream or list to name.
+pub fn prepare_letter(
+    message: &[u8],
+    recipients: &[String],
+    msg_id: &str,
+    now_unix: u64,
+) -> Result<Prepared, MessageError> {
+    let max = MAX_PERSONAL_MESSAGE_BYTES;
+    smtp_message(message, recipients, msg_id, now_unix, max, false).map(|(p, _)| p)
+}
+
+fn smtp_message(
+    message: &[u8],
+    recipients: &[String],
+    msg_id: &str,
+    now_unix: u64,
+    max: u64,
+    directives: bool,
+) -> Result<(Prepared, Directives), MessageError> {
     if !is_dot_atom_text(msg_id) {
         return Err(invalid("internal: message id is malformed"));
     }
-    let (prepared, directives) = raw::submission(message, recipients, msg_id, now_unix)?;
-    if prepared.bytes.len() as u64 > MAX_MESSAGE_BYTES {
+    let (prepared, directives) =
+        raw::submission(message, recipients, msg_id, now_unix, max, directives)?;
+    if prepared.bytes.len() as u64 > max {
         return Err(MessageError::TooLarge);
     }
     Ok((prepared, directives))

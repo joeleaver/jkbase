@@ -15,6 +15,7 @@
 //! its body ends, so every keyless send is backed by a connection that had just heard from the
 //! address's current holder.
 
+use crate::vm_role::VmRole;
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -48,23 +49,58 @@ pub fn attest_socket_path(edge: &Path) -> PathBuf {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum AttestResponse {
-    /// The socket is a live submission connection from an app VM of `project_id`, which can send
-    /// now. `ticket` on an [`ATTEST_TICKET`] ask only.
+    /// The socket is a live submission connection from `project_id`'s VM of `role`: its app VM,
+    /// if the project can send now, or its mail VM. `ticket` on an [`ATTEST_TICKET`] ask only.
     Known {
         tenant_id: String,
         project_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ticket: Option<String>,
+        /// Which of the project's VMs, and so which stream. Left out for the app VM. An edge
+        /// that doesn't know the field takes a mail VM for an app's; `authorize` then refuses.
+        #[serde(default, skip_serializing_if = "is_app")]
+        role: VmRole,
     },
-    /// Not a live submission connection, not an app VM, or its project can't send now.
+    /// Not a live submission connection, not a VM that may submit, or an app VM whose project
+    /// can't send now.
     Unknown,
     /// Ours (the store, the ticket book full): try again.
     Unavailable,
 }
 
+fn is_app(role: &VmRole) -> bool {
+    match role {
+        VmRole::App => true,
+        VmRole::Db | VmRole::Mail => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// App mail is byte for byte what it was, whichever side is older.
+    #[test]
+    fn an_app_vms_answer_is_unchanged() {
+        let known = |role| AttestResponse::Known {
+            tenant_id: "t".into(),
+            project_id: "a".into(),
+            ticket: None,
+            role,
+        };
+        let old = r#"{"result":"known","tenant_id":"t","project_id":"a"}"#;
+        assert_eq!(serde_json::to_string(&known(VmRole::App)).unwrap(), old);
+        assert_eq!(
+            serde_json::from_str::<AttestResponse>(old).unwrap(),
+            known(VmRole::App)
+        );
+        let mail = serde_json::to_string(&known(VmRole::Mail)).unwrap();
+        assert!(mail.contains(r#""role":"mail""#), "{mail}");
+        assert_eq!(
+            serde_json::from_str::<AttestResponse>(&mail).unwrap(),
+            known(VmRole::Mail)
+        );
+    }
 
     #[test]
     fn the_attest_socket_sits_beside_the_edge_socket() {

@@ -92,6 +92,13 @@ pub trait PolicyClient: Send + Sync {
         recipient: &str,
         provider_message_id: &str,
     ) -> Result<(), PolicyError>;
+    /// The provider accepted a letter, for all of `recipients` at once, under this id.
+    async fn submitted_letter(
+        &self,
+        send_id: &str,
+        recipients: &[String],
+        provider_message_id: &str,
+    ) -> Result<(), PolicyError>;
     /// `recipient`'s copy will never go; `None` for every copy still to be sent.
     async fn failed(
         &self,
@@ -260,6 +267,22 @@ impl PolicyClient for UdsPolicyClient {
             send_id: send_id.into(),
             recipient: recipient.into(),
             provider_message_id: provider_message_id.into(),
+            recipients: Vec::new(),
+        };
+        self.report(PATH_SUBMITTED, &req).await
+    }
+
+    async fn submitted_letter(
+        &self,
+        send_id: &str,
+        recipients: &[String],
+        provider_message_id: &str,
+    ) -> Result<(), PolicyError> {
+        let req = SubmittedReport {
+            send_id: send_id.into(),
+            recipient: recipients.first().cloned().unwrap_or_default(),
+            provider_message_id: provider_message_id.into(),
+            recipients: recipients.to_vec(),
         };
         self.report(PATH_SUBMITTED, &req).await
     }
@@ -411,6 +434,7 @@ mod tests {
                 size: 1,
                 list: None,
                 body_hash: None,
+                mail_from: None,
             })
             .await
             .unwrap();

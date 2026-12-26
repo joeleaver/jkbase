@@ -195,6 +195,7 @@ async fn accept(
         list,
         msg_id,
         prepared,
+        mail_from: None,
         now,
         sender: None,
     };

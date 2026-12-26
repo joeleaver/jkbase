@@ -164,7 +164,11 @@ fn an_address_counts_only_while_its_domain_is_verified_and_bound() {
     let two = "jo@two.example";
     crate::store::test_support::mail_sender(&s, "a", "t1", "two.example", false, NOW);
     change(&s, JO, alias(&[two], &[]));
-    assert_eq!(code(write(&s, two, &[X], NOW)), DENIED, "no identity yet");
+    assert_eq!(
+        code(write(&s, two, &[X], NOW)),
+        RefusalCode::StreamUnavailable,
+        "no identity yet"
+    );
     let md = s.get_mail_domain("two.example").unwrap().unwrap();
     provision(&s, "a", "two.example", &md.dom_id);
     streams(&s, &Stream::ALL);
@@ -216,7 +220,7 @@ fn only_an_active_mailbox_of_a_plane_that_is_on() {
         ok(plane(on));
     }
     for off in [PlaneState::Off, PlaneState::Revoked, PlaneState::Failed] {
-        assert_eq!(code(plane(off)), RefusalCode::NotApproved, "{off:?}");
+        assert_eq!(code(plane(off)), RefusalCode::StreamUnavailable, "{off:?}");
         assert!(proceeds(&s, &accepted), "a letter once accepted goes");
     }
 }
@@ -301,7 +305,10 @@ fn approval_owner_and_pauses() {
 fn nothing_is_sent_before_the_provider_has_the_stream() {
     let (_d, s, _) = ready();
     streams(&s, &crate::mail::provision::PROVISIONED_STREAMS);
-    assert_eq!(code(write(&s, JO, &[X], NOW)), RefusalCode::NotApproved);
+    assert_eq!(
+        code(write(&s, JO, &[X], NOW)),
+        RefusalCode::StreamUnavailable
+    );
 }
 
 /// An app can't get onto the stream, whatever it or the edge says.

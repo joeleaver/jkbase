@@ -520,20 +520,50 @@ For each message the edge requires:
 - the project is approved for outbound. Without that, mailboxes receive and write to each other only, and
   the console says so. `mail approval approve --with-outbound` grants both at once.
 
-What waits in the spool is asked again before it goes: approval, pauses, address, mailbox and domain. Not whether the
-mailboxes are on: switching them off, or a mail server that fails, doesn't lose a letter already accepted. The record names the mailbox, so an address that moved to a colleague
-in the meantime takes no mail along.
+What waits in the spool is asked again before it goes, by **the same rule** (`store/mail_letter_sender.rs`), so that the gate
+takes nothing the edge would then throw away. It has three answers:
+
+| Whether this address may send now | New letter | Letter already accepted |
+|---|---|---|
+| Yes | `250` | goes |
+| Not now: paused; the stream or exactly this domain isn't at the provider (yet, or lost and being made again); a row only a newer server understands | `451`, the VM keeps it | held, asked again every 5 minutes; after 24 hours failed, `expired` |
+| No: approval, domain, mailbox or alias gone, or the mailbox suspended | `550`, the VM tells the writer | failed, with that reason |
+
+What only one side asks, on purpose:
+
+- **Only the gate:** whether mailboxes are on, caps, burst and size. An accepted letter was counted then, and goes: switching
+  mailboxes off, or a mail server that fails, doesn't lose it.
+- **Only before it goes:** whether the address is still the same mailbox's (one that moved to a colleague takes no mail along)
+  and the approval the same one.
+- **A recipient refused for bounces** refuses a new letter; from an accepted one it is taken off, and the rest go (§6.3).
+
+An accepted letter can also fail at the provider (refused for good) or with the edge's disk (its body lost). Until §6.3's failure notices
+exist, each of these ends is in the project's send log, among the failures, with its reason and mailbox; nothing tells the writer yet,
+so **mailboxes aren't switched on before the notices**. If the record itself is gone (the project was deleted, or the control
+store restored to before the letter), or is still in a state only a newer server understands after the 24 hours, only the edge's
+log has it.
 
 Mail between two mailboxes of one project never leaves the VM, so there the Sieve script of §3.3 checks the header [M, but for
 a bare CR: PR 19 of §13]. A hostile VM can skip it, but that only fools its own project.
 
 So a VM that is wholly taken over can write as its own project's mailboxes, within its caps, and nothing else.
 
+As built (8b, first part): the attestation names the VM's role with its project (`mail_attest.rs`), and
+`Store::authorize_letter` is the mail VM's gate, `authorize_mail_send` the app VM's; each refuses the other's. A mail VM is
+let in even while its project can't send, so a pause is a `451` its server waits out, not a `554` it would bounce waiting
+letters on. "Not on yet" and "not provisioned yet" are `451` too. Its mail key is of no use there, and an empty
+`MAIL FROM` is refused. A letter may be 25 MiB. Letters share no room with app mail: they have their own read
+and parse pool (`api::LETTER_POOL`, per project), a quarter of the spool at most (an eighth of that a project), and their own
+worker (`worker/letters.rs`), one letter a project in each round. The server names no mail VM while mailboxes are switched off.
+
 ### 6.2 One message, one submission
 
 Phase 1 sends one copy per recipient. For a person writing to six colleagues that shows each of them a
 message that arrived alone, and costs six times the upload. `personal` calls SES once with all envelope
 recipients (SES allows 50).
+
+Stalwart hands a letter over once for each recipient *domain*, so a letter to people at three domains is three
+submissions with three provider ids, each for everybody at its domain. `To` and `Cc` name everybody in all of them.
 
 The send record therefore has one provider id and many recipients. Bounce and complaint events name the
 recipients they are about; those are matched to the record's, and one that isn't in it is ignored
