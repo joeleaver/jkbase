@@ -652,12 +652,36 @@ with the send report.
   recipient's client threads our user's follow-ups too.
 
 Only those two headers, only ids in this project's table, at most 50 a message. A lost pair costs a broken
-thread, nothing more. Pairs live 400 days, about 200 bytes each.
+thread, nothing more. Pairs live 400 days.
 
 Not chosen: rewriting the Sent copy (the client wrote it and will not look again), saving Sent on the server
 instead (clients then file two), or sending `personal` from our own addresses, which gives up the reason for SES.
 
 A missing `Message-ID` is added at submission.
+
+As built (8b, fourth part; `mail_letter_ids.rs` in the store, `letter_ids.rs` in the edge):
+
+- **One id of the client's has several of SES's:** its server submits a letter once per recipient domain. A
+  follow-up names the one whose recipients share a domain with its own, else the newest.
+- **Whose pairs:** they are filed under the project's `mail_id`, which is random and never reused, and the server
+  finds that by the send's record or the mailbox. The edge only says which ids a message names.
+- **Signatures:** SES signs what the edge has rewritten; a signature by the client is taken off before that
+  anyway, and PGP or S/MIME cover the body, which is not touched. On inbound mail the sender's DKIM or ARC may no
+  longer verify. The edge verified it before, the VM checks nothing, and a user who checks by hand sees it.
+- **A known limit:** if a letter reaches a colleague by way of an outside list, their copy has SES's id. A reply to it
+  gets the writer's id in every mailbox of the project, so it threads for the writer and not for that colleague.
+- **Never in the way:** the server is asked once, for 5 seconds at most. After any failure, and for ids it doesn't
+  know, the letter goes as it is. A replacement that would make a line longer than 998 bytes, or a message larger
+  than the server takes, isn't made.
+- **A damaged spool file** is still found out: a message gets a new hash only if its file has the old one.
+- **A crash** after SES took a letter and before the spool noted it: the letter goes again, as for all mail, and
+  only the second one has a pair. From the spool's note on, the pair is written with the report, in one commit.
+- **Bounds:** 20,000 pairs a project (about 500 bytes each, the oldest go first), 400 days, removed 500 at a time.
+  A project that is gone loses its pairs within the hour.
+- The rows are in the table `mail_global`, so an older server starts on the store and copies it.
+- **To be confirmed with a real letter before this is switched on:** that SES's ids are
+  `{its message id}@{region}.amazonses.com` (`email.` in us-east-1). AWS doesn't document it. If they aren't,
+  ids go unchanged on inbound mail and follow-ups name an unknown id, so threads break as they would without this.
 
 ### 6.5 Caps, automatic replies, forwarding
 

@@ -451,8 +451,10 @@ impl Inner {
             Report::SubmittedLetter {
                 recipients,
                 provider_message_id: pid,
+                message_id,
             } => {
-                let told = self.policy.submitted_letter(id, recipients, pid);
+                let written = message_id.as_deref();
+                let told = self.policy.submitted_letter(id, recipients, pid, written);
                 (Some(recipients.as_slice()), told.await)
             }
             Report::Refused { recipient, reason } => {

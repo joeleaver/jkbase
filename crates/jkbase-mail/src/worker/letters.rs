@@ -13,7 +13,11 @@
 
 use std::collections::HashMap;
 
+use jkbase_common::mail_letter_ids::{LetterIdsFor, LetterIdsRequest, is_letter_id};
+
 use super::*;
+use crate::letter_ids::{Named, answer, head_len};
+use crate::submit::message_id_of;
 
 /// Uploads at once.
 const CONCURRENCY: usize = 4;
@@ -57,6 +61,34 @@ impl Inner {
         }
     }
 
+    /// The letter as its recipients can follow it: earlier ones that it names are known to them by the
+    /// provider's ids ([`crate::letter_ids`]). The provider signs what it gets, so no signature is
+    /// touched.
+    async fn with_provider_ids(&self, env: &Envelope, body: Vec<u8>) -> Vec<u8> {
+        let Some(n) = head_len(&body) else {
+            return body;
+        };
+        let named = Named::find(&body[..n], |id| Some(id.to_string()));
+        if named.ids.is_empty() {
+            return body;
+        }
+        let req = LetterIdsRequest {
+            of: LetterIdsFor::Letter {
+                send_id: env.send_id.clone(),
+            },
+            ids: named.ids.clone(),
+        };
+        let ids = answer(&env.send_id, self.policy.letter_ids(&req)).await;
+        let theirs = |id: &str| self.backend.message_id(ids.get(id)?);
+        match named.replaced(&body[..n], theirs) {
+            Some(mut new) => {
+                new.extend_from_slice(&body[n..]);
+                new
+            }
+            None => body,
+        }
+    }
+
     async fn send_letter(&self, mut env: Envelope, clock: Clock) -> Result<Outcome, Outcome> {
         let now = clock.now();
         if let Some(r) = env.pending.take() {
@@ -71,6 +103,7 @@ impl Inner {
         // Who it still goes to: those refused since it was accepted are off it.
         let env = self.check(env, now).await?;
         let (mut env, body) = self.read_body(env, now).await?;
+        let body = self.with_provider_ids(&env, body).await;
         if self.stopping() {
             return Err(self.defer(env, now).await);
         }
@@ -88,6 +121,7 @@ impl Inner {
                 let r = Report::SubmittedLetter {
                     recipients: env.recipients.clone(),
                     provider_message_id: id,
+                    message_id: message_id_of(&body).filter(|i| is_letter_id(i)),
                 };
                 self.record(&mut env, &r).await;
                 let env = self.report(env, r, clock.now()).await?;

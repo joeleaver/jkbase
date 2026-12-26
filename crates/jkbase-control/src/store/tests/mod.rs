@@ -33,6 +33,7 @@ mod mail_inbound_gate;
 mod mail_key_sender;
 mod mail_marketing;
 mod mail_marketing_load;
+mod mail_letter_ids;
 mod mail_letter_notice_loop;
 mod mail_letter_notices;
 mod mail_letters;

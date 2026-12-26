@@ -22,6 +22,7 @@ use aws_sdk_sesv2::primitives::Blob;
 use aws_sdk_sesv2::types::{Destination, EmailContent, RawMessage};
 
 use super::{DeliveryBackend, Submission, SubmitError};
+use crate::letter_ids::provider_host;
 
 /// One `SendEmail` call, end to end. Raw messages are at most 10 MiB, and letters
 /// 25 MiB (a third more as sent).
@@ -77,6 +78,8 @@ fn parse_credentials(text: &str) -> anyhow::Result<Credentials> {
 
 pub struct SesBackend {
     client: aws_sdk_sesv2::Client,
+    /// Of the `Message-ID`s it gives.
+    host: String,
 }
 
 impl SesBackend {
@@ -95,6 +98,7 @@ impl SesBackend {
             .build();
         Self {
             client: aws_sdk_sesv2::Client::from_conf(conf),
+            host: provider_host(region),
         }
     }
 }
@@ -208,6 +212,10 @@ impl DeliveryBackend for SesBackend {
                 .ok_or_else(|| SubmitError::Temporary("NoMessageId".into())),
             Err(e) => Err(classify(&e)),
         }
+    }
+
+    fn message_id(&self, provider_id: &str) -> Option<String> {
+        Some(format!("{provider_id}@{}", self.host))
     }
 }
 

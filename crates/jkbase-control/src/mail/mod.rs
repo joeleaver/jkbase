@@ -14,6 +14,7 @@ mod letter_notice_text;
 pub mod letter_notices;
 pub mod edge_marketing;
 mod deliver_body;
+mod letter_ids;
 pub mod mailbox_deliver;
 pub mod mailbox_notices;
 mod mailbox_places;

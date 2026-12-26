@@ -13,8 +13,11 @@ use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
 use hyper::body::{Body, Frame, SizeHint};
+use sha2::{Digest, Sha256};
 use tokio::fs::File;
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+
+use crate::inbound::auth::{MAX_HEADER_BYTES, PREPEND_ROOM};
 
 /// Read at a time, and all that is held of a message besides what the connection buffers.
 const PIECE: usize = 64 << 10;
@@ -32,8 +35,12 @@ impl Trouble {
 
 /// A spooled message, open, and as long as it should be.
 pub struct Spooled {
+    /// To be read from where it stands.
     file: File,
+    /// What there is to read of it.
     size: u64,
+    /// Goes before that: another header block than the file's ([`Self::with_head`]).
+    front: Vec<u8>,
     trouble: Trouble,
 }
 
@@ -53,8 +60,65 @@ impl Spooled {
         Ok(Self {
             file,
             size,
+            front: Vec::new(),
             trouble: Trouble::default(),
         })
+    }
+
+    /// The header block, without the empty line after it; `None` if it has no end where one of ours
+    /// must. Then this can only go on to [`Self::with_head`].
+    pub(super) async fn head(&mut self) -> io::Result<Option<Vec<u8>>> {
+        let most = (MAX_HEADER_BYTES + PREPEND_ROOM) as u64;
+        let mut head = Vec::new();
+        (&mut self.file).take(most).read_to_end(&mut head).await?;
+        Ok(crate::letter_ids::head_len(&head).map(|n| {
+            head.truncate(n);
+            head
+        }))
+    }
+
+    /// The message with `new` in place of its first `old` bytes, and the hash of the whole. `None` if
+    /// the file hasn't the bytes that `sha256` names.
+    pub(super) async fn with_head(
+        self,
+        old: usize,
+        new: Vec<u8>,
+        sha256: &str,
+    ) -> io::Result<Option<(Self, String)>> {
+        let mut file = self.file.into_std().await;
+        let read = move || {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            let (mut was, mut is) = (Sha256::new(), Sha256::new());
+            is.update(&new);
+            file.seek(SeekFrom::Start(0))?;
+            let (mut skip, mut buf) = (old, vec![0; PIECE]);
+            loop {
+                let n = match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
+                was.update(&buf[..n]);
+                is.update(&buf[skip.min(n)..n]);
+                skip -= skip.min(n);
+            }
+            file.seek(SeekFrom::Start(old as u64))?;
+            io::Result::Ok((file, new, was, is))
+        };
+        let (file, front, was, is) = tokio::task::spawn_blocking(read).await??;
+        if format!("{:x}", was.finalize()) != sha256 {
+            return Ok(None);
+        }
+        let mut file = File::from_std(file);
+        file.set_max_buf_size(PIECE);
+        let whole = Self {
+            file,
+            size: self.size - old as u64,
+            front,
+            trouble: self.trouble,
+        };
+        Ok(Some((whole, format!("{:x}", is.finalize()))))
     }
 
     pub fn trouble(&self) -> Trouble {
@@ -62,7 +126,8 @@ impl Spooled {
     }
 
     /// `head`, then the message.
-    pub fn upload(self, head: Vec<u8>) -> Upload {
+    pub fn upload(self, mut head: Vec<u8>) -> Upload {
+        head.extend_from_slice(&self.front);
         Upload {
             head: Some(Bytes::from(head)).filter(|h| !h.is_empty()),
             file: self.file,

@@ -251,8 +251,9 @@ impl PolicyClient for FlakyReports {
         id: &str,
         to: &[String],
         pid: &str,
+        message_id: Option<&str>,
     ) -> Result<(), PolicyError> {
-        self.inner.submitted_letter(id, to, pid).await
+        self.inner.submitted_letter(id, to, pid, message_id).await
     }
     async fn submitted(&self, s: &str, to: &str, p: &str) -> Result<(), PolicyError> {
         if self.down.load(Ordering::SeqCst) {

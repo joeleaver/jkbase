@@ -191,7 +191,8 @@ pub(crate) fn message_id_of(bytes: &[u8]) -> Option<String> {
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .unwrap_or(bytes.len());
-    let head = std::str::from_utf8(&bytes[..head_end]).ok()?;
+    // Other headers may be in any 8-bit charset.
+    let head = String::from_utf8_lossy(&bytes[..head_end]);
     let mut lines = head.split("\r\n").peekable();
     while let Some(line) = lines.next() {
         let Some((name, value)) = line.split_once(':') else {
@@ -204,7 +205,8 @@ pub(crate) fn message_id_of(bytes: &[u8]) -> Option<String> {
         while let Some(next) = lines.next_if(|l| l.starts_with([' ', '\t'])) {
             v.push_str(next.trim());
         }
-        return Some(v.trim_start_matches('<').trim_end_matches('>').to_string());
+        let id = v.trim_start_matches('<').trim_end_matches('>');
+        return (!id.contains(char::REPLACEMENT_CHARACTER)).then(|| id.to_string());
     }
     None
 }
@@ -220,5 +222,8 @@ mod tests {
         let folded = b"message-id:\r\n <x@y>\r\n\r\n";
         assert_eq!(message_id_of(folded).as_deref(), Some("x@y"));
         assert_eq!(message_id_of(b"Subject: x\r\n\r\n"), None);
+        let latin1 = b"Subject: caf\xe9\r\nMessage-ID: <x@y>\r\n\r\n";
+        assert_eq!(message_id_of(latin1).as_deref(), Some("x@y"));
+        assert_eq!(message_id_of(b"Message-ID: <\xe9@y>\r\n\r\n"), None);
     }
 }

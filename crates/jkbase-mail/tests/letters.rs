@@ -10,64 +10,15 @@ use std::sync::atomic::Ordering::SeqCst;
 use async_trait::async_trait;
 use common::events::Flaky;
 use common::gateway::*;
-use common::smtp::Client;
+use common::letters::*;
 use common::*;
 use jkbase_common::mail_edge::*;
 use jkbase_control::store::*;
-use jkbase_mail::api::{ApiState, Pool, PoolLimits};
+use jkbase_mail::api::{Pool, PoolLimits};
 use jkbase_mail::backend::capture::Fail;
 use jkbase_mail::backend::{DeliveryBackend, Submission, SubmitError};
 use jkbase_mail::worker::{BACKOFF_BASE_SECS, HORIZON_SECS, Worker};
-use tokio::net::TcpStream;
 use tokio::sync::Notify;
-
-/// The mail VMs of the harness project and of another tenant's.
-const MAIL: &str = "127.0.0.8";
-const OTHER_MAIL: &str = "127.0.0.9";
-const JO: &str = "jo@acme.example";
-const EVE: &str = "eve@other.example";
-
-async fn mailboxes() -> Setup {
-    mailboxes_with(|_| {}).await
-}
-
-async fn mailboxes_with(tune: impl FnOnce(&mut ApiState)) -> Setup {
-    let s = setup_with(8, tune).await;
-    test_support::mailbox(&s.h.store, PROJECT, TENANT, JO, now());
-    test_support::mailbox(&s.h.store, "p3", "t2", EVE, now());
-    alloc(&s.h.store, &format!("{PROJECT}.mail"), MAIL);
-    alloc(&s.h.store, "p3.mail", OTHER_MAIL);
-    s
-}
-
-async fn connect(s: &Setup, ip: &str) -> Client<TcpStream> {
-    let mut c = from(ip, s.addr).await;
-    c.hello().await;
-    c
-}
-
-/// One transaction; the final reply.
-async fn write(c: &mut Client<TcpStream>, from: &str, to: &[&str], msg: &str) -> (u16, String) {
-    assert_eq!(c.cmd(&format!("MAIL FROM:<{from}>")).await, 250);
-    for t in to {
-        assert_eq!(c.cmd(&format!("RCPT TO:<{t}>")).await, 250);
-    }
-    assert_eq!(c.cmd("DATA").await, 354);
-    c.send(format!("{msg}.\r\n").as_bytes()).await;
-    c.reply().await.expect("closed")
-}
-
-fn queued((code, text): (u16, String)) -> String {
-    assert_eq!(code, 250, "{text}");
-    let id = text.strip_prefix("2.0.0 queued as ").unwrap();
-    id.split_whitespace().next().unwrap().to_string()
-}
-
-/// A letter from jo to `to`, queued.
-async fn letter(s: &Setup, to: &[&str]) -> String {
-    let mut c = connect(s, MAIL).await;
-    queued(write(&mut c, JO, to, &message(JO, "")).await)
-}
 
 /// Everybody a letter is for gets it in one submission, under one id, and it goes on the
 /// `personal` stream whatever its own headers say.

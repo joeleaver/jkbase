@@ -8,6 +8,7 @@
 //! envelope spooled and tries again later. Getting that backwards either loses mail
 //! or retries forever.
 
+use std::collections::BTreeMap;
 use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -22,6 +23,7 @@ use hyper_util::rt::TokioIo;
 use jkbase_common::mail_attest::{ATTEST_GATEWAY, ATTEST_TICKET};
 use jkbase_common::mail_attest::{AttestResponse, attest_socket_path};
 use jkbase_common::mail_edge::*;
+use jkbase_common::mail_letter_ids::{LetterIdsRequest, LetterIdsResponse, PATH_LETTER_IDS};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::task::JoinSet;
@@ -101,12 +103,21 @@ pub trait PolicyClient: Send + Sync {
         provider_message_id: &str,
     ) -> Result<(), PolicyError>;
     /// The provider accepted a letter, for all of `recipients` at once, under this id.
+    /// `message_id`: what its writer called it.
     async fn submitted_letter(
         &self,
         send_id: &str,
         recipients: &[String],
         provider_message_id: &str,
+        message_id: Option<&str>,
     ) -> Result<(), PolicyError>;
+    /// The provider's ids of the letters that one on its way out names by its writer's.
+    async fn letter_ids(
+        &self,
+        _req: &LetterIdsRequest,
+    ) -> Result<BTreeMap<String, String>, PolicyError> {
+        Err(PolicyError::Retryable("no answer".into()))
+    }
     /// `recipient`'s copy will never go; `None` for every copy still to be sent.
     async fn failed(
         &self,
@@ -288,6 +299,7 @@ impl PolicyClient for UdsPolicyClient {
             recipient: recipient.into(),
             provider_message_id: provider_message_id.into(),
             recipients: Vec::new(),
+            message_id: None,
         };
         self.report(PATH_SUBMITTED, &req).await
     }
@@ -297,14 +309,24 @@ impl PolicyClient for UdsPolicyClient {
         send_id: &str,
         recipients: &[String],
         provider_message_id: &str,
+        message_id: Option<&str>,
     ) -> Result<(), PolicyError> {
         let req = SubmittedReport {
             send_id: send_id.into(),
             recipient: recipients.first().cloned().unwrap_or_default(),
             provider_message_id: provider_message_id.into(),
             recipients: recipients.to_vec(),
+            message_id: message_id.map(Into::into),
         };
         self.report(PATH_SUBMITTED, &req).await
+    }
+
+    async fn letter_ids(
+        &self,
+        req: &LetterIdsRequest,
+    ) -> Result<BTreeMap<String, String>, PolicyError> {
+        let r: LetterIdsResponse = self.call(PATH_LETTER_IDS, req).await?;
+        Ok(r.ids)
     }
 
     async fn failed(

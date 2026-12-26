@@ -60,10 +60,19 @@ pub struct Flaky {
     pub loses_tickets: std::sync::atomic::AtomicBool,
     /// Gives no answer about this recipient of a letter.
     pub silent_on: Mutex<Option<String>>,
+    pub ids: Mutex<Ids>,
     pub events: std::sync::atomic::AtomicUsize,
     pub healths: std::sync::atomic::AtomicUsize,
     /// Called on every `event`, with the call's number (from 1).
     pub on_event: Mutex<Option<EventHook>>,
+}
+
+/// What a question about letters' ids meets.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Ids {
+    Asked,
+    Refused,
+    Hang,
 }
 
 impl Flaky {
@@ -77,6 +86,7 @@ impl Flaky {
             reporting: Default::default(),
             loses_tickets: false.into(),
             silent_on: Mutex::new(None),
+            ids: Mutex::new(Ids::Asked),
             events: 0.into(),
             healths: 0.into(),
             on_event: Mutex::new(None),
@@ -133,6 +143,7 @@ impl PolicyClient for Flaky {
         id: &str,
         to: &[String],
         pid: &str,
+        message_id: Option<&str>,
     ) -> Result<(), PolicyError> {
         if self.down.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(PolicyError::Retryable("HTTP 503".into()));
@@ -141,7 +152,18 @@ impl PolicyClient for Flaky {
             self.reporting.notify_one();
             std::future::pending::<()>().await;
         }
-        self.inner.submitted_letter(id, to, pid).await
+        self.inner.submitted_letter(id, to, pid, message_id).await
+    }
+    async fn letter_ids(
+        &self,
+        r: &jkbase_common::mail_letter_ids::LetterIdsRequest,
+    ) -> Result<std::collections::BTreeMap<String, String>, PolicyError> {
+        let meets = *self.ids.lock().unwrap();
+        match meets {
+            Ids::Asked => self.inner.letter_ids(r).await,
+            Ids::Refused => Err(PolicyError::Final(400)),
+            Ids::Hang => std::future::pending().await,
+        }
     }
     async fn submitted(&self, id: &str, to: &str, pid: &str) -> Result<(), PolicyError> {
         self.inner.submitted(id, to, pid).await

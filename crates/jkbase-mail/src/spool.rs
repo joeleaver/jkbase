@@ -106,6 +106,9 @@ pub enum Report {
     SubmittedLetter {
         recipients: Vec<String>,
         provider_message_id: String,
+        /// What its writer called it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
     },
     /// The provider refused this recipient's copy for good, for this content-free reason.
     Refused { recipient: String, reason: String },

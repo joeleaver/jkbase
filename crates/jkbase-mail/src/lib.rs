@@ -19,6 +19,7 @@ pub mod attest;
 pub mod backend;
 pub mod events;
 pub mod inbound;
+mod letter_ids;
 pub mod marketing;
 pub mod message;
 pub mod notices;

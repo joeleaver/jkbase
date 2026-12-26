@@ -17,7 +17,7 @@ const OURS: [&str; 4] = [
 const OUR_PREFIX: &str = "x-jkbase-";
 
 /// A field's name as RFC 5322 has it: printable ASCII, then perhaps blanks, then the colon.
-fn name(field: &[u8]) -> Option<&[u8]> {
+pub(crate) fn name(field: &[u8]) -> Option<&[u8]> {
     let colon = field.iter().position(|&b| b == b':')?;
     let name = field[..colon].trim_ascii_end();
     let blanks = &field[name.len()..colon];

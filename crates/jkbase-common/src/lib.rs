@@ -24,6 +24,7 @@ pub mod mail_attest;
 pub mod mail_edge;
 /// Inbound mail (M4): the MX's edge ⇄ server calls and the app's signed POST.
 pub mod mail_inbound;
+pub mod mail_letter_ids;
 pub mod mail_marketing;
 pub mod mail_notice;
 pub mod mail_words;
