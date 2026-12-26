@@ -4,17 +4,22 @@
 use super::*;
 use jkbase_backup::ItemId;
 
-/// Copies of `item` sent in the day before `now`, none that [`is_to_come`].
-fn copies_today(txn: &impl ReadTxn, item: &ItemId, now: u64) -> Result<usize> {
-    let table = txn.read_table(BACKUP_COPIES_SENT)?;
+/// The keys in `BACKUP_COPIES_SENT` of `item`'s day before `now`, none that [`is_to_come`].
+fn today(item: &ItemId, now: u64) -> (String, String) {
     let (since, until) = (
         now.saturating_sub(DAY_SECS),
         now.saturating_add(CLOCK_SLACK_SECS),
     );
-    let (lo, hi) = (
+    (
         format!("{item}:{since:020}"),
         format!("{item}:{until:020};"),
-    );
+    )
+}
+
+/// Copies of `item` sent in the day before `now`.
+fn copies_today(txn: &impl ReadTxn, item: &ItemId, now: u64) -> Result<usize> {
+    let table = txn.read_table(BACKUP_COPIES_SENT)?;
+    let (lo, hi) = today(item, now);
     Ok(table.range(lo.as_str()..hi.as_str())?.count())
 }
 
@@ -40,6 +45,13 @@ pub(super) fn upload_recorded(
     let ours = format!(":o/{file_id}");
     table.retain_in(lo.as_str()..hi.as_str(), |k, _| !k.ends_with(&ours))?;
     Ok(())
+}
+
+/// When the upload was begun whose [`upload_key`] this is; `None` for a copy's row.
+fn begun_unix(key: &str) -> Option<u64> {
+    let (_, rest) = key.split_once(':')?;
+    let (unix, name) = rest.split_once(':')?;
+    name.starts_with("o/").then(|| unix.parse().ok())?
 }
 
 fn may_send(txn: &impl ReadTxn, item: &ItemId, per_item_per_day: usize, now: u64) -> Result<bool> {
@@ -92,5 +104,18 @@ impl Store {
             .insert(upload_key(item, now, file_id).as_str(), &[][..])?;
         txn.commit()?;
         Ok(true)
+    }
+
+    /// When the last upload for `item` was begun that no copy was recorded of, in the day before `now`:
+    /// it failed, was cut off, or is still under way.
+    pub fn unrecorded_upload(&self, item: &ItemId, now: u64) -> Result<Option<u64>> {
+        let table = self.db.begin_read()?.open_table(BACKUP_COPIES_SENT)?;
+        let (lo, hi) = today(item, now);
+        for row in table.range(lo.as_str()..hi.as_str())?.rev() {
+            if let Some(unix) = begun_unix(row?.0.value()) {
+                return Ok(Some(unix));
+            }
+        }
+        Ok(None)
     }
 }
