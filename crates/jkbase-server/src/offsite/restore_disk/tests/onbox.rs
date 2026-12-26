@@ -6,6 +6,7 @@ use crate::disk_copier::DiskCopier;
 use crate::disk_copier::onbox::{adopted, cleared, no_harm_done, write_record};
 use crate::disk_moves::onbox::losetup;
 use crate::disk_moves::onbox::real_vm::{boot, check_found, confirmed, start, wait_for};
+use jkbase_common::vm_role::VmRole;
 use std::sync::Arc;
 
 /// The loop of a restored disk; it goes with the test, after the VM on it.
@@ -36,6 +37,10 @@ fn a_running_apps_disk_comes_back_on_an_empty_machine() {
     };
     write_record(&real);
     let (id, dir) = (real.s.id.clone(), real.s.dir.clone());
+    // The lab's disk isn't where a server keeps it, and that is where the job looks for one.
+    let disks = vm_paths::data_disks(&dir, VmRole::App);
+    std::fs::create_dir_all(&disks).unwrap();
+    std::fs::hard_link(&real.s.img, disks.join(format!("{id}.img"))).unwrap();
     let (heard, o) = real.rt.block_on(async {
         let (platform, _) = adopted(&dir, &id).await;
         let copier = DiskCopier::of(&platform).await.unwrap();
