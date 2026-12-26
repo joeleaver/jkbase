@@ -36,6 +36,7 @@ webpki-roots = { workspace = true }
 hickory-resolver = { workspace = true }
 
 [dev-dependencies]
+chrono = { workspace = true }
 async-trait = { workspace = true }
 jkbase-mail-admin = { workspace = true }
 jkbase-proxy = { workspace = true }

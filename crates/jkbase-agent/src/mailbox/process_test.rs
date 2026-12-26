@@ -6,6 +6,7 @@
 mod access;
 mod dav;
 mod delivery;
+mod export;
 mod harness;
 mod junk;
 mod lifecycle;
@@ -101,6 +102,22 @@ async fn the_host_brings_the_real_program_in_line() {
     passwords::the_hosts_app_passwords_begin_and_end_when_it_says(&mut mail).await;
     passwords::a_cut_run_never_calls_a_way_in_shut_that_is_open(&mail).await;
     passwords::one_made_by_halves_is_gone_after_the_next_run(&mail).await;
+    mail.stop().await;
+}
+
+/// A whole mailbox, read as the host's export does (design §8.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn an_export_reads_everything_and_can_do_nothing_else() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    let person = export::Person::new(&mail).await;
+    person.everything_is_read_byte_for_byte().await;
+    person.what_changes_meanwhile_isnt_left_out().await;
+    person.its_password_only_reads(&mail).await;
+    person.an_app_password_gained_nothing().await;
+    person.its_password_ends(&mail).await;
     mail.stop().await;
 }
 

@@ -1,8 +1,11 @@
 //! Everything the host can ask, and nothing else: no caller names a method, a filter or an object
 //! (§8.2). What comes back is parsed into the types here.
 
-use crate::client::{Client, Dial, Error, broken, taken};
-use jkbase_common::mailbox::{APP_PASSWORD_PERMISSIONS, INTERNAL_DOMAIN, PROBE_ACCOUNT};
+use crate::client::{Client, Dial, Error, HOST_ADDRESS, broken, taken};
+use chrono::{DateTime, SecondsFormat, Utc};
+use jkbase_common::mailbox::{
+    APP_PASSWORD_PERMISSIONS, EXPORT_PERMISSIONS, INTERNAL_DOMAIN, PROBE_ACCOUNT,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -35,17 +38,27 @@ pub(crate) enum Op<'a> {
     Passwords(&'a str),
     /// For an account, with this tag. The answer holds the secret, once.
     AddPassword(&'a str, &'a str),
+    /// The same for an export, until then.
+    AddExportPassword(&'a str, &'a str, DateTime<Utc>),
     RemovePassword(&'a str, &'a str),
     /// The ids of the domain the host's own accounts are in.
     InternalDomain,
     /// The ids of the accounts named as the probe's is, in this domain.
     ProbeAccounts(&'a str),
     /// The ids of up to so many letters, whichever folder they are in. **For the probe's account
-    /// only**, as are the next two: customers' mail is never the host's to list or destroy.
+    /// only**, as are the next two.
     ProbeLetters(&'a str, usize),
     /// The `Message-ID`s of these letters.
     ProbeLetterNames(&'a str, &'a [String]),
     RemoveProbeLetters(&'a str, &'a [String]),
+    /// The next ids of an account's folders. **This and the next three are an export's,** which signs
+    /// in as the mailbox: customers' mail is never the host's to list.
+    FolderIds(&'a str, usize),
+    Folders(&'a str, &'a [String]),
+    /// The ids of up to so many letters in the order they arrived, after this one. By position, one
+    /// that goes meanwhile would make the next be left out.
+    LetterIds(&'a str, usize, Option<&'a str>),
+    Letters(&'a str, &'a [String]),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,6 +317,9 @@ impl Op<'_> {
         const ACCOUNT: &str = "x:Account/set";
         const PASSWORD: &str = "x:AppPassword/set";
         let manual = || json!({"@type": "Manual"});
+        let may = |list: &[&str]| -> Map<String, Value> {
+            list.iter().map(|p| (p.to_string(), true.into())).collect()
+        };
         match self {
             Op::Ids(kind, from) => {
                 let method = match kind {
@@ -358,12 +374,22 @@ impl Op<'_> {
                 ("x:AppPassword/get", all)
             }
             Op::AddPassword(account, tag) => {
-                let may = APP_PASSWORD_PERMISSIONS.iter();
-                let may: Map<_, _> = may.map(|p| (p.to_string(), true.into())).collect();
                 // Replacing: with the role's own it could make another and outlive itself (§4.4).
                 let new = json!({
                     "description": tag,
-                    "permissions": {"@type": "Replace", "permissions": may},
+                    "permissions": {"@type": "Replace", "permissions": may(APP_PASSWORD_PERMISSIONS)},
+                });
+                (
+                    PASSWORD,
+                    json!({"accountId": account, "create": {"new": new}}),
+                )
+            }
+            Op::AddExportPassword(account, tag, until) => {
+                let new = json!({
+                    "description": tag,
+                    "permissions": {"@type": "Replace", "permissions": may(EXPORT_PERMISSIONS)},
+                    "expiresAt": until.to_rfc3339_opts(SecondsFormat::Secs, true),
+                    "allowedIps": {HOST_ADDRESS.to_string(): true},
                 });
                 (
                     PASSWORD,
@@ -391,6 +417,36 @@ impl Op<'_> {
             }
             Op::RemoveProbeLetters(account, ids) => {
                 ("Email/set", json!({"accountId": account, "destroy": ids}))
+            }
+            Op::FolderIds(account, from) => (
+                "Mailbox/query",
+                json!({"accountId": account, "position": from}),
+            ),
+            Op::Folders(account, ids) => {
+                let what = ["id", "name", "parentId", "role"];
+                let these = json!({"accountId": account, "ids": ids, "properties": what});
+                ("Mailbox/get", these)
+            }
+            Op::LetterIds(account, most, after) => {
+                let sort = json!([{"property": "receivedAt", "isAscending": true}]);
+                let mut page = json!({"accountId": account, "sort": sort, "limit": most});
+                if let Some(after) = after {
+                    page["anchor"] = (*after).into();
+                    page["anchorOffset"] = 1.into();
+                }
+                ("Email/query", page)
+            }
+            Op::Letters(account, ids) => {
+                let what = [
+                    "id",
+                    "blobId",
+                    "size",
+                    "mailboxIds",
+                    "keywords",
+                    "receivedAt",
+                ];
+                let these = json!({"accountId": account, "ids": ids, "properties": what});
+                ("Email/get", these)
             }
         }
     }

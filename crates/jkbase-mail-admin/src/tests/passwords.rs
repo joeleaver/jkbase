@@ -3,8 +3,11 @@
 use super::logic::{account, mailbox_id, once, settle, vm, wanted};
 use crate::client::{Client, Error};
 use crate::fake::{Cut, SECRET, Vm};
-use crate::passwords::{NewPassword, add_password, remove_password};
+use crate::passwords::{
+    EXPORT_LIFE, NewPassword, add_export_password, add_password, remove_password,
+};
 use crate::reconcile::{Access, Wanted};
+use jkbase_common::mailbox::{APP_PASSWORD_PERMISSIONS, EXPORT_PERMISSIONS};
 use serde_json::json;
 use std::sync::atomic::Ordering;
 
@@ -156,4 +159,44 @@ async fn one_without_a_tag_is_destroyed() {
     made.unwrap();
     settle(vm, &table(Access::Open, &["pw-1", "pw-2"]), &[]).await;
     assert_eq!(vm.state.lock().unwrap().tags(), ["pw-1", "pw-2"]);
+}
+
+/// Each kind may do its own list and no more, and an export's ends by itself and works from the
+/// host alone.
+#[tokio::test]
+async fn what_a_new_password_may_do() {
+    let vm = vm();
+    settle(vm, &table(Access::Open, &[]), &[]).await;
+    let (client, account) = (Client::new(vm, SECRET), id_of(vm, 1));
+    let before = chrono::Utc::now();
+    made(vm, 1, "a phone's").await.unwrap();
+    let export = add_export_password(&client, &mailbox_id(1), &account, "an export's").await;
+    export.unwrap();
+    let after = chrono::Utc::now();
+    // Another's account gets none.
+    let wrong = add_export_password(&client, &mailbox_id(2), &account, "no").await;
+    assert!(matches!(wrong, Err(Error::Refused(_))));
+
+    let state = vm.state.lock().unwrap();
+    assert_eq!(state.passwords[&account].len(), 2);
+    let tagged = |tag: &str| {
+        let mut own = state.passwords[&account].values();
+        own.find(|p| p["description"] == tag).unwrap()
+    };
+    for (tag, list) in [
+        ("a phone's", APP_PASSWORD_PERMISSIONS),
+        ("an export's", EXPORT_PERMISSIONS),
+    ] {
+        let may: serde_json::Map<_, _> =
+            list.iter().map(|p| (p.to_string(), true.into())).collect();
+        let expected = json!({"@type": "Replace", "permissions": may});
+        assert_eq!(tagged(tag)["permissions"], expected, "{tag}");
+    }
+    let export = tagged("an export's");
+    assert_eq!(export["allowedIps"], json!({"172.16.0.1": true}));
+    let until = export["expiresAt"].as_str().unwrap();
+    let until = chrono::DateTime::parse_from_rfc3339(until).unwrap();
+    // To the second, cut off.
+    let second = chrono::TimeDelta::seconds(1);
+    assert!(until > before + EXPORT_LIFE - second && until <= after + EXPORT_LIFE);
 }

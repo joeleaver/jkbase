@@ -125,6 +125,21 @@ Not connected yet: no mailbox address is accepted. `jkbase-mail-admin/src/lmtp.r
 mailbox. Only a `250` to the whole letter counts as stored; every other end says at which step it came, as that decides who has to
 wait (design §5.4). The program says `250` for a full mailbox too and keeps the letter in its queue, so the host has to know the room itself.
 
+## A mailbox on its way out
+
+**Nothing calls this yet**; the job, its API and its command come next (design §8.5). `jkbase-mail-admin/src/export/` reads one
+mailbox's letters into a tar, streamed. Calendars and contacts aren't in it yet.
+
+- It signs in as the mailbox, with a password of its own that ends after an hour, works from the host's address only and can change no
+  letter, folder or password. The mailbox role has the same rights to read, or the password couldn't; an ordinary app password doesn't
+  get them.
+- `mail/<number>-<folder>/<number>.eml` is a letter, byte for byte. A letter in several folders is there once, under the first of them.
+  `flags/*.json` names each letter's folders, flags and date; `folders.json` has the folders' true names.
+- **`complete.json` comes last, with the counts. An archive without it is broken off.** A letter that was listed and couldn't be read
+  is tried again, and if it still can't be after 5 listings the export fails and says so. Letters that come or go meanwhile may be in
+  it or not, and one whose conversation was joined with another may be in it twice.
+- Limits: letters, bytes and time by the caller, 1000 folders, 48 MiB a letter, 30 s without a byte.
+
 ## When one fails
 
 1. The reason in `/admin/mail/planes`, then the log: `journalctl -u jkbase | grep -i 'mail'`.

@@ -327,12 +327,25 @@ mod tests {
             p.sort();
             p
         };
-        let mut mailbox: Vec<&str> = [APP_PASSWORD_PERMISSIONS, RECEIVING_PERMISSIONS].concat();
+        let mut mailbox: Vec<&str> = [
+            APP_PASSWORD_PERMISSIONS,
+            RECEIVING_PERMISSIONS,
+            EXPORT_PERMISSIONS,
+        ]
+        .concat();
         mailbox.sort();
+        mailbox.dedup();
         assert_eq!(permissions(MAILBOX_ROLE), mailbox);
         assert_eq!(roles.len(), 2);
         assert!(!permissions(HOST_ROLE).is_empty());
-        // Nothing that manages, reads by JMAP, forwards or shares is in a mailbox's reach.
+        // An export reads, and an app password can't do what only an export may.
+        for p in EXPORT_PERMISSIONS {
+            let reads = p.starts_with("jmap") && (p.ends_with("Get") || p.ends_with("Query"));
+            let signs_in = *p == "authenticate";
+            assert!(reads || signs_in || *p == "unlimitedRequests", "{p}");
+            assert!(signs_in || !APP_PASSWORD_PERMISSIONS.contains(p), "{p}");
+        }
+        // Nothing that manages, reads by JMAP, forwards or shares is in an app password's reach.
         for p in APP_PASSWORD_PERMISSIONS {
             let bad = ["sys", "jmap", "sieve", "pop3", "action", "task", "davFile"];
             assert!(!bad.iter().any(|b| p.starts_with(b)), "{p}");

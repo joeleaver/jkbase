@@ -500,7 +500,8 @@ pub async fn jmap(
     arguments: Value,
 ) -> (StatusCode, Value) {
     let body = json!({
-        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:stalwart:jmap"],
+        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail",
+            "urn:ietf:params:jmap:submission", "urn:stalwart:jmap"],
         "methodCalls": [[method, arguments, "0"]],
     });
     let headers = [("content-type", "application/json")];
