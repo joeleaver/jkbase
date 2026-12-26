@@ -15,13 +15,25 @@ const WIDE: usize = 72;
 /// The same each time, by its `Message-ID` too: the mail program drops the second of a notice that
 /// comes twice.
 pub(super) fn message(n: &LetterNotice, to: &str) -> Option<Vec<u8>> {
-    let (_, domain) = to.rsplit_once('@')?;
-    let (to, domain) = (plain(to), plain(domain));
-    let date = chrono::DateTime::from_timestamp(n.at_unix.try_into().ok()?, 0)?.to_rfc2822();
     let (subject, paragraphs) = match n.more {
         0 => one(n),
         _ => rest(n),
     };
+    letter(&n.id, n.at_unix, to, &subject, &paragraphs)
+}
+
+/// A letter of ours to the mailbox `to`, in plain words and nobody else's. `id` makes it the same
+/// one each time.
+pub(super) fn letter(
+    id: &str,
+    at_unix: u64,
+    to: &str,
+    subject: &str,
+    paragraphs: &[String],
+) -> Option<Vec<u8>> {
+    let (_, domain) = to.rsplit_once('@')?;
+    let (to, domain) = (plain(to), plain(domain));
+    let date = chrono::DateTime::from_timestamp(at_unix.try_into().ok()?, 0)?.to_rfc2822();
     let mut out = format!(
         "X-Jkbase-Auth: pass\r\n\
          Date: {date}\r\n\
@@ -33,11 +45,11 @@ pub(super) fn message(n: &LetterNotice, to: &str) -> Option<Vec<u8>> {
          MIME-Version: 1.0\r\n\
          Content-Type: text/plain; charset=us-ascii\r\n\
          Content-Transfer-Encoding: 7bit\r\n",
-        plain(&n.id)
+        plain(id)
     );
     for p in paragraphs {
         out.push_str("\r\n");
-        for line in wrapped(&p) {
+        for line in wrapped(p) {
             out.push_str(&line);
             out.push_str("\r\n");
         }
@@ -129,7 +141,7 @@ fn not_sent(why: Option<&str>) -> String {
     }
 }
 
-fn day(unix: u64) -> String {
+pub(super) fn day(unix: u64) -> String {
     let t = i64::try_from(unix).ok();
     let t = t.and_then(|t| chrono::DateTime::from_timestamp(t, 0));
     t.map_or("an unknown day".into(), |t| {
@@ -138,7 +150,7 @@ fn day(unix: u64) -> String {
 }
 
 /// An address has nothing else in it, unless it is in a script of its own.
-fn plain(s: &str) -> String {
+pub(super) fn plain(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             ' ' | '!'..='~' => c,
@@ -147,7 +159,7 @@ fn plain(s: &str) -> String {
         .collect()
 }
 
-fn wrapped(text: &str) -> Vec<String> {
+pub(super) fn wrapped(text: &str) -> Vec<String> {
     let mut lines = vec![String::new()];
     for word in text.split(' ').filter(|w| !w.is_empty()) {
         let line = lines.last_mut().expect("never empty");

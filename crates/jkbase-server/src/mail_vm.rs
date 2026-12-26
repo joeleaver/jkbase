@@ -11,6 +11,7 @@ pub(crate) mod adopt;
 mod boot;
 pub(crate) mod deliver;
 mod end;
+pub(crate) mod export;
 pub(crate) mod fence_loop;
 mod forward;
 pub(crate) mod keeper;

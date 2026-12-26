@@ -127,8 +127,10 @@ wait (design §5.4). The program says `250` for a full mailbox too and keeps the
 
 ## A mailbox on its way out
 
-**Nothing calls this yet**; the job, its API and its command come next (design §8.5). `jkbase-mail-admin/src/export/` reads one
-mailbox's letters into a tar, streamed. Calendars and contacts aren't in it yet.
+`jkbase mail mailbox export <address> --bucket <bucket>` puts a mailbox's letters into a bucket of the project's own, as
+`mailbox-exports/<address>/<time>-<id>.tar`, and `jkbase mail mailbox export <address>` tells how it goes. **Calendars and contacts
+aren't in the archive yet.** Whoever may make the mailbox's passwords may export it. The job is `jkbase-server/src/mail_vm/export.rs`;
+`jkbase-mail-admin/src/export/` reads the letters into a tar, streamed.
 
 - It signs in as the mailbox, with a password of its own that ends after an hour, works from the host's address only and can change no
   letter, folder or password. The mailbox role has the same rights to read, or the password couldn't; an ordinary app password doesn't
@@ -138,7 +140,19 @@ mailbox's letters into a tar, streamed. Calendars and contacts aren't in it yet.
 - **`complete.json` comes last, with the counts. An archive without it is broken off.** A letter that was listed and couldn't be read
   is tried again, and if it still can't be after 5 listings the export fails and says so. Letters that come or go meanwhile may be in
   it or not, and one whose conversation was joined with another may be in it twice.
-- Limits: letters, bytes and time by the caller, 1000 folders, 48 MiB a letter, 30 s without a byte.
+- Limits: an hour, 80 GB, a million letters, 1000 folders, 48 MiB a letter, 30 s without a byte. Over one, the export fails and says so.
+- **The object is there only once the archive is whole.** Until then it is an unfinished upload, which counts against the project's
+  storage quota like any other. However else the export ends, the upload is dropped.
+- It ends within seconds, and says why, when the mailbox is suspended or deleted, the VM is upgraded, sleeps, starts again or is
+  deleted, or the project's approval is taken away. It holds nothing that these wait for. While it runs the VM doesn't count as idle.
+- One runs at a time on the host. A mailbox has one at a time, and a project has one waiting.
+- The reconciler leaves the password of a running export alone, and removes it in the next round after its end; after a restart of the
+  server it removes it as one that the store doesn't list.
+- A restart of the server ends an export as failed, unless its object was already complete. It has to be started again.
+  While the project's object store can't tell which it is, the export stays as it is and the server asks again every minute.
+- Then the mailbox gets a letter that says when it was exported. While the VM isn't up that is tried three times; the state says if it didn't arrive.
+
+In the log: `an export failed`, with the reason the customer was given, and before it what the operator needs to know beyond that.
 
 ## When one fails
 
@@ -165,5 +179,5 @@ mailbox's letters into a tar, streamed. Calendars and contacts aren't in it yet.
 `crates/jkbase-server/src/mail_vm/onbox.rs`: the whole life of a mail VM. Its header has the commands. It
 refuses a machine with a jkbase on it. `mail_vm/onbox/access.rs` beside it: app passwords revoked while the VM runs, while
 it sleeps, and right before it is killed; `upgrade.rs`: upgrades, forward and back, and how long the copy takes;
-`letters.rs`: letters on their way meanwhile; `guesses.rs`: who guesses passwords is refused. `crates/jkbase-server/src/tap/mail_fence_onbox.rs`: the fence alone. Run them through
-`tools/onbox-ns.sh`, which gives them a network and mounts of their own, so that the machine's rules stay as they are.
+`letters.rs`: letters on their way meanwhile; `guesses.rs`: who guesses passwords is refused; `export.rs`: a mailbox read
+into a bucket. `crates/jkbase-server/src/tap/mail_fence_onbox.rs`: the fence alone. Run them through `tools/onbox-ns.sh`, which gives them a network and mounts of their own, so that the machine's rules stay as they are.

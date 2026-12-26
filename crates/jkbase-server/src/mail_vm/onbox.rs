@@ -30,7 +30,7 @@
 //!
 //! `access.rs` has a second, shorter one: app passwords revoked, with the host's reconciler;
 //! `upgrade.rs` a third: the mail server's upgrades, forward and back; `letters.rs` letters on their way
-//! meanwhile; `guesses.rs` wrong passwords at the ports.
+//! meanwhile; `guesses.rs` wrong passwords at the ports; `export.rs` a mailbox read into a bucket.
 //!
 //! Not covered: a client on another machine, space that comes back by
 //! Stalwart's own hourly cleanup, a power cut, a Firecracker upgrade.
@@ -52,6 +52,7 @@ mod access;
 mod client;
 mod edge;
 mod escaped;
+mod export;
 mod guesses;
 mod letters;
 mod ports;
@@ -119,6 +120,7 @@ async fn server() {
     tokio::spawn(super::keeper::run(keeper.clone()));
     let mut accounts = access::Accounts::new(&keeper, store.clone());
     let mut edge = None;
+    let mut exports = None;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
@@ -227,7 +229,13 @@ async fn server() {
                 edge = Some(edge::Edge::new(&keeper, store, &data, accounts).await);
                 Value::Null
             }
+            "exports on" => {
+                let accounts = accounts.reconciler().clone();
+                exports = Some(export::Exports::new(store.clone(), &data, accounts).await);
+                Value::Null
+            }
             other => match (other.split_once(' '), &mut edge) {
+                (Some(("export", what)), _) => exports.as_ref().unwrap().does(what).await,
                 (Some(("edge", what)), Some(edge)) => edge.does(what).await,
                 // Its address, once it is up.
                 (Some(("address", project)), _) => {

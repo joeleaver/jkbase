@@ -138,7 +138,7 @@ pub(super) fn is_on(plane: &MailboxPlane) -> bool {
     plane.state == PlaneState::On
 }
 
-fn same(a: &MailboxPlane, b: &MailboxPlane) -> bool {
+pub(super) fn same(a: &MailboxPlane, b: &MailboxPlane) -> bool {
     a.mbx_id == b.mbx_id && a.state_seq == b.state_seq
 }
 
@@ -212,6 +212,8 @@ pub(super) struct Notes {
     pub(super) wakes: HashMap<String, (u32, Instant)>,
     /// How many are waiting for an app password of a plane.
     pub(super) asking: HashMap<String, usize>,
+    /// The export passwords in use, by mailbox: no row lists them, and a run must leave them alone.
+    pub(super) exports: HashMap<String, String>,
 }
 
 pub(crate) struct Reconciler {
@@ -429,7 +431,9 @@ impl Reconciler {
             connect,
         };
         let client = Client::new(door, secret.expose());
-        let wanted: Vec<Wanted> = rows.iter().map(|m| wanted(m, now)).collect();
+        let mut wanted: Vec<Wanted> = rows.iter().map(|m| wanted(m, now)).collect();
+        // Made in a turn of their own, so none is on its way now.
+        self.keep_exports(&mut wanted);
         // In doubt it wasn't: then its mail stays.
         let purged = |id: &str| store.purged_deletion(&plane.mbx_id, id).ok().flatten();
         let report = reconcile(&client, &wanted, purged).await;
@@ -438,6 +442,29 @@ impl Reconciler {
         // Nobody new can have, since the row says so.
         let cut = || self.cut(&plane.project_id);
         enter(store, &plane.mbx_id, rows, report, now, cut)
+    }
+}
+
+impl Reconciler {
+    /// `tag` is about to be made for the export of a mailbox. Call it in the plane's turn.
+    pub(super) fn note_export(&self, mailbox_id: &str, tag: String) {
+        let mut notes = self.notes.lock().unwrap();
+        notes.exports.insert(mailbox_id.into(), tag);
+    }
+
+    /// The export of a mailbox is over: the next round removes its password.
+    pub(super) fn forget_export(&self, mbx_id: &str, mailbox_id: &str) {
+        let had = self.notes.lock().unwrap().exports.remove(mailbox_id);
+        if had.is_some() {
+            self.ask(mbx_id);
+        }
+    }
+
+    fn keep_exports(&self, wanted: &mut [Wanted]) {
+        let notes = self.notes.lock().unwrap();
+        for w in wanted.iter_mut().filter(|w| w.access == Access::Open) {
+            w.passwords.extend(notes.exports.get(&w.id).cloned());
+        }
     }
 }
 

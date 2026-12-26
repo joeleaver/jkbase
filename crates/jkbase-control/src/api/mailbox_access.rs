@@ -115,7 +115,7 @@ fn settings_of(state: &AppState, mbx_id: &str) -> ClientSettings {
 }
 
 /// The project's plane and the mailbox at `address`, for its owner.
-fn mailbox_at(
+pub(super) fn mailbox_at(
     state: &AppState,
     tenant: &Tenant,
     id: &str,

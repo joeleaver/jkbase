@@ -57,6 +57,7 @@ mod mail_marketing;
 mod mail_outbound;
 mod mail_platform_domain;
 mod mailbox_access;
+mod mailbox_export;
 mod mailbox_held;
 mod mailbox_setup;
 mod mailbox_upgrade;
@@ -88,6 +89,7 @@ pub use errors::*;
 use git::*;
 use l4::*;
 use mail::*;
+pub use mailbox_export::{ExportNotBegun, ExportRequest, ExportStatus, MailExport};
 pub use mail::{MailDomainResponse, MailVerifyResponse, TenantDnsRecord};
 use mail_approval::*;
 use mail_keys::*;
@@ -391,6 +393,8 @@ mod mail_outbound_tests;
 mod mail_tests;
 #[cfg(test)]
 mod mailbox_access_tests;
+#[cfg(test)]
+mod mailbox_export_tests;
 #[cfg(test)]
 mod mailbox_held_tests;
 #[cfg(test)]

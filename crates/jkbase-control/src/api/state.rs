@@ -407,6 +407,8 @@ pub struct AppState {
     pub mail_access: std::sync::OnceLock<Arc<dyn MailAccess>>,
     /// Set once whoever upgrades the mail servers is there. Not set ⇒ no upgrade can begin (503).
     pub mail_versions: std::sync::OnceLock<Arc<dyn MailVersions>>,
+    /// Set once whoever exports mailboxes is there. Not set ⇒ no export can begin (503).
+    pub mail_exports: std::sync::OnceLock<Arc<dyn super::MailExport>>,
     /// How often setup links may be tried.
     pub(super) setup_limits: super::mailbox_setup::Limits,
     /// The host's memory for mail VMs, in MiB (jkbase-server `--mail-vm-budget-mib`): each plane
@@ -475,6 +477,7 @@ impl AppState {
             disk_backups_offered: AtomicBool::new(false),
             mail_access: Default::default(),
             mail_versions: Default::default(),
+            mail_exports: Default::default(),
             setup_limits: Default::default(),
             mailboxes: false,
             mail_vm_budget_mib: 0,

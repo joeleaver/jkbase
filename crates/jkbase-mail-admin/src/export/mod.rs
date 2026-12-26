@@ -1,5 +1,5 @@
 //! One mailbox, read into an archive (docs/managed-mailboxes-design.md §8.5). It signs in as the
-//! mailbox, with a password that can only read ([`crate::add_export_password`]). Nothing calls it yet.
+//! mailbox, with a password that can only read ([`crate::add_export_password`]).
 //!
 //! **No letter is left out without a word.** What was listed and couldn't be read is asked for again
 //! in the next listing, and only a listing that ends with nothing missing makes the archive whole:

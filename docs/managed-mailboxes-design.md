@@ -851,7 +851,7 @@ All under the project's usual authorisation; "admin" is the project's.
 | `PATCH`, `DELETE mailboxes/{addr}` · `POST …/restore` | `mailbox set`, `suspend`, `rm`, `undelete` | admin |
 | `GET`, `POST`, `DELETE mailboxes/{addr}/passwords` | `mailbox password add <address> --name <name>`, `list <address>`, `rm <address> <tag>` | admin |
 | `GET`, `POST`, `DELETE mailboxes/{addr}/setup-link` | `mailbox invite <address> [--cancel]`; an open one is shown by `password list` | admin |
-| `POST mailboxes/{addr}/export` | `mailbox export` | admin |
+| `GET`, `POST mailboxes/{addr}/export` | `mailbox export <address> --bucket <bucket>`; without a bucket, the state of the last one | admin |
 | `GET held?mailbox=&after=&limit=` · `POST held/deliver`, `held/delete` (ids) | `mailbox held list [<address>]`, `deliver`, `rm` (ids, or `--all <address>`) | admin |
 | `GET client-settings` | `mailbox settings` | admin |
 | `/admin/mail/planes` …, `/admin/mail/budget` | `mail admin planes`, `limits`, `upgrade`, `platform-domain`, `grant-platform-domain`, `withdraw-platform-domain` | jkbase admin, by token |
@@ -890,7 +890,7 @@ operator. It must be before the first other user.
 
 `mailbox export` starts a job in the server. It makes a 1-hour, read-only app password and reads the mailbox over the VM's
 JMAP: messages byte for byte as `.eml` in folders, with flags in a small JSON file, calendars as `.ics`, contacts as
-`.vcf`. The archive goes to the project's own bucket or a one-day link. The host copies bodies without parsing them. IMAP
+`.vcf` (letters are built, calendars and contacts aren't). The archive goes to the project's own bucket. The host copies bodies without parsing them. IMAP
 tools work too, at any time, which is why it isn't a condition for the first release; the job is.
 
 ### 8.6 DNS for a customer's domain
@@ -1115,7 +1115,7 @@ else's.
 | 11 | **Console** Mail section | 2, 5 | customers |
 | 12 | **Upgrade** with copy and way back | 4 | customers |
 | 13 | **Backups for `.mail`**: copy job, keeper's check, restore, rehearsal | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
-| 14 | **Export**, in two PRs. 14a: one mailbox read into a tar archive (`jkbase-mail-admin/src/export/`). Built; nothing calls it. 14b: the job, its API and command, calendars and contacts | 5 | customers |
+| 14 | **Export**, in three PRs. 14a: one mailbox read into a tar archive (`jkbase-mail-admin/src/export/`). Built. 14b: the job, its API and command. Built, off. 14c: calendars and contacts | 5 | customers |
 | 15 | **Source archive** and its URL | 3 | customers |
 | 16 | Holiday replies | 8b | later |
 | 17 | **Fork: deleted mail that isn't cleaned up yet counts** against its mailbox (§3.4) | 3 | customers |

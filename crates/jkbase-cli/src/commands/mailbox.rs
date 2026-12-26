@@ -5,6 +5,7 @@ use jkbase_common::backup::printable;
 use serde_json::{Value, json};
 
 use super::mailbox_access::{PasswordCommand, run_invite, run_password, run_settings};
+use super::mailbox_export::run_export;
 use super::mailbox_held::{HeldCommand, run_held};
 use super::mailbox_upgrade::{Which, last_upgrade, run_upgrade};
 use super::mail_outbound::{admin_post, project_segment};
@@ -127,6 +128,16 @@ pub enum MailboxCommand {
         /// End the open link instead: nobody gets a password with it any more
         #[arg(long)]
         cancel: bool,
+        #[command(flatten)]
+        at: At,
+    },
+    /// Copy a mailbox's letters into a bucket of this project, as one tar archive. Its calendars and
+    /// contacts are not in it. The mailbox gets a letter that says it was exported
+    Export {
+        address: String,
+        /// Without it: how far the last export is
+        #[arg(long)]
+        bucket: Option<String>,
         #[command(flatten)]
         at: At,
     },
@@ -291,6 +302,9 @@ pub(super) async fn run_mailbox(cmd: MailboxCommand) -> anyhow::Result<()> {
         }
         MailboxCommand::Password(c) => return run_password(c).await,
         MailboxCommand::Invite { address, cancel, at } => return run_invite(&address, cancel, at).await,
+        MailboxCommand::Export { address, bucket, at } => {
+            return run_export(&address, bucket, at).await;
+        }
         MailboxCommand::Held(c) => return run_held(c).await,
         MailboxCommand::Settings { at } => return run_settings(at).await,
         MailboxCommand::Log { limit, at } => {

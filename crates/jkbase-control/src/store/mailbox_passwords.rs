@@ -69,17 +69,19 @@ impl Mailbox {
         self.setup.as_ref().filter(|l| now < l.expires_unix)
     }
 
+    /// Whether anybody can be let into it now.
+    pub(super) fn lets_in(&self) -> Refusable<()> {
+        match self.state {
+            MailboxState::Active if self.known() => Ok(()),
+            MailboxState::Suspended => Err(MailboxRefusal::Suspended),
+            MailboxState::Deleted => Err(MailboxRefusal::Deleted),
+            MailboxState::Active | MailboxState::Unknown => Err(MailboxRefusal::Unknown),
+        }
+    }
+
     /// Whether it can be given an app password now.
     pub fn can_have_password(&self) -> Refusable<()> {
-        match self.state {
-            MailboxState::Active => {}
-            MailboxState::Suspended => return Err(MailboxRefusal::Suspended),
-            MailboxState::Deleted => return Err(MailboxRefusal::Deleted),
-            MailboxState::Unknown => return Err(MailboxRefusal::Unknown),
-        }
-        if !self.known() {
-            return Err(MailboxRefusal::Unknown);
-        }
+        self.lets_in()?;
         if self.active_passwords().count() >= Store::MAX_APP_PASSWORDS {
             return Err(MailboxRefusal::TooManyPasswords);
         }
