@@ -42,13 +42,19 @@ pub(super) async fn open(keeper: &Keeper, store: Store, data: &Path) -> Vec<u16>
         keeper.domains.clone(),
         keeper.shipper.clone(),
     );
+    let standings = Arc::new(Standings::new(&Default::default()));
+    tokio::spawn(crate::mail_vm::wrong_passwords::run(
+        keeper.platform.clone(),
+        standings.clone(),
+        keeper.sessions.clone(),
+    ));
     let config = MailPortsConfig {
         domain: keeper.about.domain.clone(),
         imap_tls: tls("imap"),
         smtp_tls: tls("smtp"),
         backend: backend(store, keeper.platform.clone(), wake),
         sessions: keeper.sessions.clone(),
-        standings: Arc::new(Standings::new(&Default::default())),
+        standings,
         activity: None,
         limits: MailLimits::default(),
         vm_imap_port: IMAP_PORT,
@@ -67,7 +73,21 @@ pub(super) async fn open(keeper: &Keeper, store: Store, data: &Path) -> Vec<u16>
 pub(super) type Tls = StreamOwned<ClientConnection, TcpStream>;
 
 pub(super) fn dial(port: u16) -> TcpStream {
-    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    dial_from(1, port)
+}
+
+/// A client whose address is 127.0.0.`host`.
+pub(super) fn dial_from(host: u8, port: u16) -> TcpStream {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build();
+    let stream = rt.unwrap().block_on(async {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(([127, 0, 0, host], 0).into()).unwrap();
+        let stream = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+        stream.into_std().unwrap()
+    });
+    stream.set_nonblocking(false).unwrap();
     let wait = Some(Duration::from_secs(60));
     stream.set_read_timeout(wait).unwrap();
     stream.set_write_timeout(wait).unwrap();
@@ -105,6 +125,51 @@ fn say<S: Read + Write>(smtp: &mut BufReader<S>, line: &str, code: &str) -> Stri
     write!(smtp.get_mut(), "{line}\r\n").unwrap();
     smtp.get_mut().flush().unwrap();
     answer(smtp, code)
+}
+
+/// Signs in at the submission port and leaves; `Err` with what it is told instead of a welcome, or
+/// the answer to its password.
+pub(super) fn may_submit(stream: Tls, user: &User) -> Result<(), String> {
+    let mut smtp = BufReader::new(stream);
+    let mut hears = |line: Option<&str>| {
+        if let Some(line) = line {
+            write!(smtp.get_mut(), "{line}\r\n").map_err(|e| e.to_string())?;
+        }
+        loop {
+            let mut said = String::new();
+            match smtp.read_line(&mut said) {
+                Ok(n) if n > 0 && said.as_bytes().get(3) == Some(&b'-') => {}
+                Ok(n) if n > 0 && said.starts_with('2') => return Ok(()),
+                Ok(n) if n > 0 => return Err(said),
+                other => return Err(format!("the connection ended: {other:?}")),
+            }
+        }
+    };
+    hears(None)?;
+    hears(Some("EHLO phone.example"))?;
+    let login = format!("\0{}\0{}", user.address, user.password);
+    let login = base64::engine::general_purpose::STANDARD.encode(login);
+    hears(Some(&format!("AUTH PLAIN {login}")))
+}
+
+/// `user` sends a letter called `subject` to somebody outside, at the submission port.
+pub(super) fn sends(data: &Path, name: &str, port: u16, user: &User, subject: &str) {
+    let mut smtp = BufReader::new(tls(data, name, dial(port)));
+    answer(&mut smtp, "220");
+    say(&mut smtp, "EHLO phone.example", "250");
+    let login = format!("\0{}\0{}", user.address, user.password);
+    let login = base64::engine::general_purpose::STANDARD.encode(login);
+    say(&mut smtp, &format!("AUTH PLAIN {login}"), "235");
+    let from = &user.address;
+    say(&mut smtp, &format!("MAIL FROM:<{from}>"), "250");
+    say(&mut smtp, "RCPT TO:<ann@else.example>", "250");
+    say(&mut smtp, "DATA", "354");
+    let letter = format!(
+        "From: {from}\r\nTo: ann@else.example\r\nSubject: {subject}\r\n\
+         Message-ID: <{subject}@shop.example>\r\n\r\nhi\r\n."
+    );
+    say(&mut smtp, &letter, "250");
+    say(&mut smtp, "QUIT", "221");
 }
 
 /// Logs in; the VM's own greeting is `smtp`'s first line unless `greeted`.

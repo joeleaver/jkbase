@@ -29,9 +29,10 @@
 //! directly under the root all the same, so it can't sit inside a slice.
 //!
 //! `access.rs` has a second, shorter one: app passwords revoked, with the host's reconciler;
-//! `upgrade.rs` a third: the mail server's upgrades, forward and back.
+//! `upgrade.rs` a third: the mail server's upgrades, forward and back; `letters.rs` letters on their way
+//! meanwhile; `guesses.rs` wrong passwords at the ports.
 //!
-//! Not covered: a message a client submits, a client on another machine, space that comes back by
+//! Not covered: a client on another machine, space that comes back by
 //! Stalwart's own hourly cleanup, a power cut, a Firecracker upgrade.
 
 use super::boot::Platform;
@@ -49,7 +50,10 @@ use tokio::sync::Mutex;
 
 mod access;
 mod client;
+mod edge;
 mod escaped;
+mod guesses;
+mod letters;
 mod ports;
 mod probe;
 mod upgrade;
@@ -114,6 +118,7 @@ async fn server() {
     tokio::spawn(super::fence_loop::run(plat.clone()));
     tokio::spawn(super::keeper::run(keeper.clone()));
     let mut accounts = access::Accounts::new(&keeper, store.clone());
+    let mut edge = None;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
@@ -139,6 +144,25 @@ async fn server() {
                     "left": store.mail_vms_to_remove().unwrap().len(),
                     "routes": keeper.routing.read().await.len(),
                 })
+            }
+            // Of the record alone: `state` asks the VM too, and waits for one that is stopped.
+            "step" => json!({
+                "plane": plane().map(|p| p.state), "upgrade": plane().and_then(|p| p.upgrade),
+            }),
+            // Killed as soon as the record says so, for a step too short to be seen from outside.
+            step if step.starts_with("die at ") => {
+                let (store, step) = (store.clone(), step["die at ".len()..].to_string());
+                std::thread::spawn(move || {
+                    loop {
+                        let plane = store.mailbox_plane("shop").unwrap().unwrap();
+                        if json!(plane.upgrade)["step"] == *step {
+                            let me = std::process::id().to_string();
+                            Command::new("kill").args(["-KILL", &me]).status().unwrap();
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                });
+                Value::Null
             }
             "hibernate" => {
                 let (routing, logs) = (&keeper.routing, &keeper.shipper);
@@ -198,7 +222,24 @@ async fn server() {
                 store.delete_mailbox_plane("shop", 9).unwrap();
                 Value::Null
             }
-            other => accounts.does(other).await,
+            "edge on" => {
+                let (store, accounts) = (store.clone(), accounts.reconciler().clone());
+                edge = Some(edge::Edge::new(&keeper, store, &data, accounts).await);
+                Value::Null
+            }
+            other => match (other.split_once(' '), &mut edge) {
+                (Some(("edge", what)), Some(edge)) => edge.does(what).await,
+                // Its address, once it is up.
+                (Some(("address", project)), _) => {
+                    let on = store.mailbox_plane(project).unwrap();
+                    let slot = store.get_vm_allocation(&format!("{project}.mail")).unwrap();
+                    match (on.map(|p| p.state), slot) {
+                        (Some(jkbase_control::store::PlaneState::On), Some(slot)) => json!(slot.ip),
+                        _ => Value::Null,
+                    }
+                }
+                _ => accounts.does(other).await,
+            },
         };
         println!("\n@@{answer}");
     }
@@ -262,7 +303,11 @@ impl Server {
     }
 
     fn ended(&mut self) {
-        let _ = self.child.wait();
+        let begun = Instant::now();
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(begun.elapsed() < Duration::from_secs(600), "still there");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn send(&mut self, command: &str) {
@@ -542,16 +587,23 @@ fn a_mail_vms_whole_life() {
 
 /// The project, its domain and its mailboxes, just enabled.
 fn shop(data: &Path) -> MailboxPlane {
+    enabled(data, "shop", 1)
+}
+
+/// `nth`: how many projects have mailboxes then.
+fn enabled(data: &Path, project: &str, nth: u64) -> MailboxPlane {
     let store = Store::open(&data.join("control.redb")).unwrap();
     jkbase_control::store::test_support::mail_sender(
         &store,
-        "shop",
+        project,
         "t1",
-        "shop.example",
-        false,
+        &format!("{project}.example"),
+        true,
         1,
     );
     let share = u64::from(jkbase_common::mailbox::MAIL_VM_SHARE_MIB);
-    store.enable_mailboxes("shop", "t1", share, 1).unwrap();
-    store.mailbox_plane("shop").unwrap().unwrap()
+    store
+        .enable_mailboxes(project, "t1", nth * share, 1)
+        .unwrap();
+    store.mailbox_plane(project).unwrap().unwrap()
 }
