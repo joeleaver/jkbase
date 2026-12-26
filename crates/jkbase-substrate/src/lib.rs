@@ -128,6 +128,10 @@ pub enum SubstrateError {
         dev: String,
         waited: std::time::Duration,
     },
+    /// A copy of the disk was called off before it was made: whoever starts, stops or attaches the disk
+    /// comes first, and so does a server that goes down.
+    #[error("the copy gave way")]
+    CopyGaveWay,
     /// The lease for `scope` is currently held by a live holder (not expired).
     #[error("lease for '{scope}' is held by another holder")]
     LeaseHeld { scope: String },

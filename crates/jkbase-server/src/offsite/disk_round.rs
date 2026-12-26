@@ -82,11 +82,9 @@ fn why(e: &anyhow::Error) -> DiskCopyFailure {
         (Some(Ended::TooBig), _) => DiskCopyFailure::TooBig,
         (Some(Ended::TooLong), _) => DiskCopyFailure::TooSlow,
         (Some(Ended::NoRoom), _) => DiskCopyFailure::NoRoom,
-        (Some(Ended::Unwritten), _) => DiskCopyFailure::Other,
+        (Some(Ended::Unwritten | Ended::Unsure), _) => DiskCopyFailure::Other,
         (_, Some(Stage::Held)) => DiskCopyFailure::InUse,
-        (_, Some(Stage::Read)) => seal
-            .and_then(unwritten)
-            .unwrap_or(DiskCopyFailure::Unreadable),
+        (_, Some(Stage::Read)) => seal.map_or(DiskCopyFailure::Other, of_seal),
         // Nothing of the disk is read yet: it is our devices, or the app's move on to them.
         (_, Some(Stage::Freeze)) if is_full(e) => DiskCopyFailure::NoRoom,
         (_, Some(Stage::Freeze | Stage::Exact)) => DiskCopyFailure::Other,
@@ -102,17 +100,17 @@ fn is_full(e: &anyhow::Error) -> bool {
         if matches!(io.kind(), StorageFull | QuotaExceeded))
 }
 
-/// What to tell of a seal that failed with `e`, unless the disk is at fault: reading and writing the
-/// sealed file are one step, and only a failed source is the disk's.
-fn unwritten(e: &jkbase_backup::Error) -> Option<DiskCopyFailure> {
+/// What to tell of a seal that failed with `e`: reading the disk and writing the sealed file are one
+/// step, and only a failed source is the disk's fault.
+fn of_seal(e: &jkbase_backup::Error) -> DiskCopyFailure {
     use jkbase_backup::Error::{Io, Seal, Source};
     use std::io::ErrorKind::{QuotaExceeded, StorageFull};
     match e {
-        Source(_) => None,
+        Source(_) => DiskCopyFailure::Unreadable,
         Io(io) | Seal(SealError::Io(io)) if matches!(io.kind(), StorageFull | QuotaExceeded) => {
-            Some(DiskCopyFailure::NoRoom)
+            DiskCopyFailure::NoRoom
         }
-        _ => Some(DiskCopyFailure::Other),
+        _ => DiskCopyFailure::Other,
     }
 }
 

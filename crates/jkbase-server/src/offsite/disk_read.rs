@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::time::Instant;
+use tracing::warn;
 
 /// What `O_DIRECT` wants offsets, lengths and memory to be multiples of, on any disk here.
 const ALIGN: usize = 4096;
@@ -45,6 +46,8 @@ pub(crate) enum Ended {
     /// It could have been read in time, and wasn't.
     TooLong,
     NoRoom,
+    /// How much room is left couldn't be told.
+    Unsure,
     /// The disk was read as fast as the sealed file was taken from us, and that was too slow.
     Unwritten,
 }
@@ -56,6 +59,7 @@ impl std::fmt::Display for Ended {
             Self::TooBig => "the disk has more in use than can be read in the time a copy may take",
             Self::TooLong => "reading the disk took longer than a copy may take",
             Self::NoRoom => "this server's disk is too full for the copy",
+            Self::Unsure => "how full this server's disk is can't be told",
             Self::Unwritten => {
                 "the sealed file isn't written in time: the work dir's disk is too slow"
             }
@@ -263,7 +267,11 @@ impl<V: FileExt> DiskReader<V> {
         }
         self.since_look = 0;
         for place in &self.places {
-            let fs = (self.room)(place)?;
+            let fs = (self.room)(place).map_err(|e| {
+                warn!(project = %self.pid, place = %place.display(), error = %e,
+                    "off-host disk copy: the room left can't be told");
+                io::Error::other(Ended::Unsure)
+            })?;
             if fs.free < fs.total / 10 {
                 return Err(io::Error::other(Ended::NoRoom));
             }

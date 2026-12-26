@@ -186,8 +186,8 @@ async fn a_disk_that_may_be_in_use_isnt_taken_for_a_sleeping_one() {
         assert!(format!("{e:#}").contains(says), "{e:#}");
         matches!(why_not(e, false), NotFrozen::InUse(_))
     };
-    // Nothing was prepared.
-    assert!(!in_use(take().await, "no copy of"));
+    // Given up by a boot that is over again: nothing is prepared any more.
+    assert!(in_use(take().await, "gave way"));
     let lease = h.plat().await.lease.clone();
     let token = lease.acquire(ID, "test-host", DISK_LEASE_TTL).await;
     let token = token.expect("the copier's was released");

@@ -588,7 +588,8 @@ async fn a_copy_called_off_is_no_try() {
 fn an_error_is_told_by_what_ended_it_or_where() {
     use DiskCopyFailure::*;
     let at = |stage: Stage| why(&anyhow!("/var/x: secret").context(stage));
-    assert_eq!(at(Stage::Read), Unreadable);
+    // Before the disk was asked for a byte, or by none of its errors.
+    assert_eq!(at(Stage::Read), Other);
     assert_eq!(at(Stage::Send), Unsent);
     assert_eq!(at(Stage::Held), InUse);
     assert_eq!((at(Stage::Freeze), at(Stage::Exact)), (Other, Other));
@@ -600,6 +601,7 @@ fn an_error_is_told_by_what_ended_it_or_where() {
         (Ended::TooBig, TooBig),
         (Ended::TooLong, TooSlow),
         (Ended::NoRoom, NoRoom),
+        (Ended::Unsure, Other),
     ] {
         let e = anyhow::Error::new(ended).context("details");
         assert_eq!(why(&e.context(Stage::Read)), want);

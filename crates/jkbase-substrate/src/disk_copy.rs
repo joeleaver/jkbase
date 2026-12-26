@@ -174,7 +174,7 @@ impl Cancel {
 
     fn check(&self) -> Result<()> {
         if self.is_cancelled() {
-            return err("the copy was cancelled while it was prepared");
+            return Err(SubstrateError::CopyGaveWay);
         }
         Ok(())
     }

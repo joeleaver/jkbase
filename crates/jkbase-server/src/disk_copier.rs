@@ -279,7 +279,7 @@ impl DiskCopier {
         refuse_jailed(r.drive.is_jailed())?;
         let from = loop_open_by(r.fc.pid, &img)?.context("the VM is on no loop of its disk")?;
         let devices = self.copies().build(id)?;
-        let d = devices.upgrade().context("the copy gave way")?;
+        let d = devices.upgrade().ok_or(SubstrateError::CopyGaveWay)?;
         let vm = Vm {
             api: &r.api,
             drive_id: "data",
@@ -313,7 +313,7 @@ impl DiskCopier {
         // never an unchanged one.
         let stamp = Stamp::of(&image.metadata()?);
         let devices = self.copies().build(id)?;
-        let d = devices.upgrade().context("the copy gave way")?;
+        let d = devices.upgrade().ok_or(SubstrateError::CopyGaveWay)?;
         d.freeze_asleep()?;
         Ok(Taken {
             image,
@@ -400,7 +400,8 @@ fn why_not(e: anyhow::Error, stopping: bool) -> NotFrozen {
     }
     match e.downcast_ref() {
         Some(SubstrateError::LoopHeld { .. }) => NotFrozen::Briefly(e),
-        Some(SubstrateError::LeaseHeld { .. }) => NotFrozen::InUse(e),
+        // It gave way to a boot or a deploy, over again before our turn at the lock.
+        Some(SubstrateError::LeaseHeld { .. } | SubstrateError::CopyGaveWay) => NotFrozen::InUse(e),
         _ => NotFrozen::Failed(e),
     }
 }

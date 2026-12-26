@@ -378,7 +378,7 @@ A project that didn't opt in gets an empty disk and is listed.
 - Each copy is the whole disk at one moment, **as after a power cut**. SQLite and other databases recover from that; an app that writes files without care might not.
 - The app pauses twice each night, usually for some milliseconds, never for over half a second.
 - A disk with more than 27 GB in use can't be backed up.
-- Normally up to a day's changes can be lost, and up to two days' if copies fail. Deleted files can stay in copies.
+- Normally up to a day's changes can be lost. If copies fail it is more: two days' when it is one night's, and as long as it lasts when it goes on, which the backup's state then says. Deleted files can stay in copies.
 - Never the keeper's raw reason text, which may quote other bytes.
 
 **The last attempt** is kept on the disk's item when the disk lane ends one (`DiskAttempt`: when, and if it failed why), so it outlives a restart and goes with the item when backups are turned off. The reason is one of a few fixed words, never an error's own text, which can name paths and devices: no room, too big, too slow to read, disk in use (being started, stopped or deployed, too), couldn't be read, couldn't be sent, or the server couldn't make the copy. **"Couldn't be read" is said only if the disk was at fault**: a freeze that failed, or a snapshot that ended under its reader, is the server's. A client that doesn't know a word shows the last of these. A copy that was called off, or found nothing to do, is no attempt; one that works clears the reason. Keeping it is a single write after the copy is over: if it fails, that is logged and nothing else changes. Older servers send no attempt, older clients ignore it, and an older server's rewrite of the item drops it.
