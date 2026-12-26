@@ -20,6 +20,7 @@ pub(crate) mod probe;
 pub(crate) mod reconcile;
 mod room;
 mod stop;
+mod upgrade;
 mod watch;
 pub(crate) mod wrong_passwords;
 pub(crate) use end::{force_stop, self_fence};

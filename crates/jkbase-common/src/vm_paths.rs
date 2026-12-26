@@ -49,11 +49,31 @@ pub fn metadata_image(data_dir: &Path, vm_id: &str) -> PathBuf {
         .join(format!("{vm_id}.ext4"))
 }
 
-/// The metadata image of each VM a project may have, whether or not there is one.
+/// The metadata image of each VM a project may have, whether or not there is one, and the one its mail
+/// VM goes back to if an upgrade fails: it names the layers of the version before.
 pub fn metadata_images(data_dir: &Path, project_id: &str) -> impl Iterator<Item = PathBuf> {
+    let mail = metadata_image(data_dir, &vm_id(project_id, VmRole::Mail));
     VmRole::ALL
         .iter()
         .map(move |role| metadata_image(data_dir, &vm_id(project_id, *role)))
+        .chain([kept(&mail)])
+}
+
+/// Where the mail VM's disk or image `of` from before an upgrade is kept, beside it
+/// (docs/managed-mailboxes-design.md §3.6).
+pub fn kept(of: &Path) -> PathBuf {
+    with_suffix(of, ".old")
+}
+
+/// The same while it is being made.
+pub fn kept_part(of: &Path) -> PathBuf {
+    with_suffix(of, ".old.part")
+}
+
+fn with_suffix(of: &Path, suffix: &str) -> PathBuf {
+    let mut path = of.as_os_str().to_owned();
+    path.push(suffix);
+    path.into()
 }
 
 /// The chroots of the mail VMs, and of nothing else.
@@ -81,6 +101,8 @@ mod tests {
         // A project may be called `mail`.
         assert_eq!(run(d, "mail"), Path::new("/d/run"));
         assert_eq!(roots(d), [PathBuf::from("/d"), "/d/mail".into()]);
-        assert_eq!(metadata_images(d, "shop").count(), VmRole::ALL.len());
+        assert_eq!(metadata_images(d, "shop").count(), VmRole::ALL.len() + 1);
+        let kept = Path::new("/d/mail/content-images/shop.mail.ext4.old");
+        assert!(metadata_images(d, "shop").any(|i| i == kept));
     }
 }

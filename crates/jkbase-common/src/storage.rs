@@ -228,11 +228,13 @@ fn footprint(data_dir: &Path, project_id: &str, deployment_dir: &Path, view: Dis
 }
 
 /// The project's data-disk images, one per VM that has one ([`data_disk_image`]; existing files
-/// only). Shared by billing and the host's project-wide disk-size cap so both see the same disks.
+/// only), and the copy of its mail disk that an upgrade keeps, whole or in part. Shared by billing and the host's project-wide disk-size cap so both see the same disks.
 pub fn data_disk_images(data_dir: &Path, project_id: &str) -> Vec<PathBuf> {
+    let mail = data_disk_image(data_dir, project_id, VmRole::Mail);
     VmRole::ALL
         .iter()
         .map(|role| data_disk_image(data_dir, project_id, *role))
+        .chain([vm_paths::kept(&mail), vm_paths::kept_part(&mail)])
         .filter(|p| p.is_file())
         .collect()
 }
@@ -524,6 +526,26 @@ mod tests {
         assert_eq!(deploy_exceeds_cap(&dd, pid, &deps.join("v3"), 500), None);
         // …a growing one does not.
         assert_eq!(deploy_exceeds_cap(&dd, pid, &deps.join("v2"), 500), Some(1200));
+        let _ = fs::remove_dir_all(&dd);
+    }
+
+    /// Its guest can't fill it, but the host's disk has to hold it.
+    #[test]
+    fn the_copy_of_a_mail_disk_counts_as_the_projects() {
+        let dd = tmp("mail-copy");
+        let disk = data_disk_image(&dd, "p", VmRole::Mail);
+        fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        let mut mib = 0;
+        for (path, size) in [
+            (disk.clone(), 4),
+            (vm_paths::kept(&disk), 8),
+            (vm_paths::kept_part(&disk), 16),
+        ] {
+            fs::File::create(path).unwrap().set_len(size << 20).unwrap();
+            mib += size;
+            assert_eq!(data_disks_reserved_bytes(&dd, "p"), mib << 20);
+        }
+        assert_eq!(data_disks_reserved_bytes(&dd, "p2"), 0);
         let _ = fs::remove_dir_all(&dd);
     }
 

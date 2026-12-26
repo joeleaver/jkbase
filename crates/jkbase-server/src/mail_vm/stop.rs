@@ -2,7 +2,7 @@
 //! VM's lock and runs to its end, whoever asked for it.
 
 use super::end::{Then, end};
-use super::places;
+use super::{places, upgrade};
 use crate::agent_client::sync_agent;
 use crate::deploy::LAST_SYNC;
 use crate::platform::{PlatformState, VmLifecycle};
@@ -88,6 +88,7 @@ pub(super) async fn remove(
         };
         places::may_delete(&data_dir, &project, &left)?;
         end(&platform, &vm, None, Then::Removed).await?;
+        upgrade::remove_kept(&data_dir, &project)?;
         places::unclaim(&data_dir, &project)?;
         for l in left.iter().filter(|l| l.project_id == project) {
             store.mail_vm_removed(&l.mbx_id)?;
