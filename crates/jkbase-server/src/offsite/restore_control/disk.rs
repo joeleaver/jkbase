@@ -40,8 +40,18 @@ const PER_PROJECT: &[(&str, &[&str])] = &[
     // The mail VMs' (`jkbase_common::vm_paths`).
     ("mail/run", &[""]),
     ("mail/snapshots", &[""]),
-    ("mail/content-images", &[".ext4"]),
-    ("mail/data-disks", &[".img", ".holder", ".mbx"]),
+    ("mail/content-images", &[".ext4", ".ext4.old"]),
+    (
+        "mail/data-disks",
+        &[
+            ".img",
+            ".holder",
+            ".mbx",
+            ".img.old",
+            ".img.old.part",
+            ".img.proven",
+        ],
+    ),
 ];
 /// A directory of things set aside, in the data dir: this and when.
 pub(super) const ASIDE: &str = "set-aside-";

@@ -3,14 +3,14 @@ use crate::mail_vm::unproven_tests::vm_of;
 use jkbase_control::store::PlaneEnable;
 use serde_json::json;
 
-struct Rig {
-    dir: tempfile::TempDir,
-    store: Store,
-    keeper: Arc<Keeper>,
+pub(in crate::mail_vm) struct Rig {
+    pub(in crate::mail_vm) dir: tempfile::TempDir,
+    pub(in crate::mail_vm) store: Store,
+    pub(in crate::mail_vm) keeper: Arc<Keeper>,
 }
 
 /// A project `shop` whose mailboxes were just enabled. No mail layer, so no boot can succeed.
-fn rig() -> Rig {
+pub(in crate::mail_vm) fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("s.redb")).unwrap();
     let project = json!({"id": "shop", "name": "shop", "tenant_id": "t1", "created_at": 1});
@@ -29,7 +29,7 @@ fn rig() -> Rig {
     Rig { dir, store, keeper }
 }
 
-fn enable(store: &Store) -> MailboxPlane {
+pub(in crate::mail_vm) fn enable(store: &Store) -> MailboxPlane {
     let share = u64::from(jkbase_common::mailbox::MAIL_VM_SHARE_MIB);
     match store.enable_mailboxes("shop", "t1", share, 1).unwrap() {
         PlaneEnable::Enabled(p) => p,
@@ -38,18 +38,18 @@ fn enable(store: &Store) -> MailboxPlane {
 }
 
 impl Rig {
-    fn plane(&self) -> MailboxPlane {
+    pub(in crate::mail_vm) fn plane(&self) -> MailboxPlane {
         self.store.mailbox_plane("shop").unwrap().unwrap()
     }
-    async fn round(&self, available: bool) {
+    pub(in crate::mail_vm) async fn round(&self, available: bool) {
         let mut steps = self.keeper.round(available).await;
         while steps.join_next().await.is_some() {}
     }
-    fn disk(&self) -> std::path::PathBuf {
+    pub(in crate::mail_vm) fn disk(&self) -> std::path::PathBuf {
         vm_paths::data_disks(self.dir.path(), VmRole::Mail).join("shop.mail.img")
     }
     /// As after a first boot that went well.
-    async fn on(&self) {
+    pub(in crate::mail_vm) async fn on(&self) {
         let plane = self.store.record_mail_vm(&self.plane()).unwrap().plane;
         places::claim(self.dir.path(), &plane, true).unwrap();
         let size = self.store.mail_disk_mib("shop").unwrap() << 20;
@@ -62,15 +62,19 @@ impl Rig {
         plat.vm_states
             .insert("shop.mail".into(), VmLifecycle::Running);
     }
-    async fn vm(&self) -> Option<VmLifecycle> {
+    pub(in crate::mail_vm) async fn vm(&self) -> Option<VmLifecycle> {
         let plat = self.keeper.platform.lock().await;
         plat.vm_states.get("shop.mail").copied()
     }
-    fn block(&self, bandwidth_blocked: bool) {
+    pub(in crate::mail_vm) fn block(&self, bandwidth_blocked: bool) {
         let status = json!({"project_id": "shop", "bandwidth_blocked": bandwidth_blocked,
             "blocked_reason": null, "blocked_at": 1, "blocked_month": 1});
         let status = serde_json::from_value(status).unwrap();
         self.store.save_quota_status(&status).unwrap();
+    }
+    /// What waits for its next try may have it now.
+    pub(in crate::mail_vm) fn no_pause(&self) {
+        self.keeper.pace(|p| *p = Pace::default());
     }
 }
 
