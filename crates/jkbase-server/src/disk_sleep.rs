@@ -24,6 +24,7 @@ use tokio::time::timeout;
 /// How long the paused VM's last pages may take to be written down. It then runs on and sleeps later,
 /// with less left to write: most was written ahead of the pause. A visitor ends the wait at once; for
 /// anybody else who waits it ends before their [`GRACE`] does, so it alone never costs a VM its memory.
+/// But one that must stop is killed instead, and boots cold with all its confirmed writes.
 const LEAVE_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 const _: () = assert!(LEAVE_WITHIN.as_secs() < GRACE.as_secs());
 /// How long the reads in flight may keep a VM that gets up from running. It is killed then.
