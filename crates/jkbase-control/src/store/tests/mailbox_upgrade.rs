@@ -91,6 +91,24 @@ fn a_good_upgrade_opens_only_at_its_end() {
     assert!(go(&s, Back("late")).is_err() && go(&s, IsBack).is_err());
 }
 
+/// Down for a larger disk, days after: an undo would put a disk without the mail since in its place.
+#[test]
+fn an_upgrade_that_is_over_is_never_undone() {
+    for steps in [&[Copy, TRY, DONE][..], &[Copy, TRY, Back("x"), IsBack]] {
+        let (_d, s) = at(steps);
+        let seen = plane(&s, "a");
+        if seen.state == PlaneState::On {
+            s.step_mailbox_plane(&seen, PlaneStep::Starting).unwrap();
+        }
+        let before = plane(&s, "a");
+        assert_eq!(before.state, PlaneState::Starting);
+        for to in [Copy, TRY, DONE, Back("x"), IsBack] {
+            assert!(go(&s, to).is_err(), "{steps:?}, {to:?}");
+        }
+        assert_eq!(plane(&s, "a"), before);
+    }
+}
+
 #[test]
 fn wherever_it_is_killed_it_can_only_be_undone_and_never_serves_unproven() {
     for (steps, runs) in UNFINISHED {
@@ -225,6 +243,20 @@ fn one_at_a_time_and_only_one_that_serves() {
         go(&s, to).unwrap();
     }
     assert!(matches!(begin(&s, "b"), UpgradeBegin::Begun(_)));
+    // Failed or revoked in the middle, it still has to be put back.
+    let failed = PlaneStep::Failed("x");
+    s.step_mailbox_plane(&plane(&s, "b"), failed).unwrap();
+    let again = || s.begin_mail_upgrade("a", true, NOW).unwrap();
+    assert_eq!(again(), UpgradeBegin::Busy("b".into()));
+    s.revoke_mail("b", "", NOW).unwrap();
+    assert_eq!(again(), UpgradeBegin::Busy("b".into()));
+    for to in [Back("x"), IsBack] {
+        s.step_mail_upgrade(&plane(&s, "b"), to).unwrap().unwrap();
+    }
+    assert!(matches!(again(), UpgradeBegin::Begun(_)));
+    for to in [Copy, TRY, DONE] {
+        go(&s, to).unwrap();
+    }
     // A row nobody can read may be of one that is at it.
     let txn = s.db.begin_write().unwrap();
     let mut t = txn.open_table(MAILBOX_PLANE).unwrap();
@@ -258,4 +290,25 @@ fn a_kept_copy_goes_only_when_it_is_given_up_or_deleted() {
         (UpgradeStep::Asked, NOW + 1)
     );
     assert_eq!((record.copy_ino, record.kept_until_unix), (None, None));
+}
+
+#[test]
+fn a_step_of_a_newer_build_runs_nothing_and_is_kept() {
+    let (_d, s) = at(&[Copy, TRY]);
+    let mut row = serde_json::to_value(plane(&s, "a")).unwrap();
+    row["upgrade"]["step"] = "moving".into();
+    let row = row.to_string();
+    let txn = s.db.begin_write().unwrap();
+    let mut t = txn.open_table(MAILBOX_PLANE).unwrap();
+    t.insert("a", row.as_bytes()).unwrap();
+    drop(t);
+    txn.commit().unwrap();
+    assert!(!may(&s) && s.begin_mail_upgrade("b", false, NOW).is_err());
+    s.revoke_mail("a", "", NOW).unwrap();
+    let t =
+        s.db.begin_read()
+            .unwrap()
+            .open_table(MAILBOX_PLANE)
+            .unwrap();
+    assert_eq!(t.get("a").unwrap().unwrap().value(), row.as_bytes());
 }

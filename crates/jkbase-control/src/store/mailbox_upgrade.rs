@@ -78,7 +78,7 @@ pub enum UpgradeBegin {
     NoPlane,
     /// Only one that serves is upgraded.
     NotOn(PlaneState),
-    /// This project's is at it.
+    /// This project's isn't over, whatever its plane's state is.
     Busy(String),
     /// The copy of the upgrade before is kept until then, and wasn't given up.
     CopyKept(u64),
@@ -96,7 +96,8 @@ pub enum UpgradeMove<'a> {
     Proven { now: u64 },
     /// Undo it, whatever the plane's state is by now.
     Back(&'a str),
-    /// The old version's disk is in its place, and nothing else of the upgrade is left.
+    /// The old version's disk is in its place, its layers are in the metadata image, and nothing else
+    /// of the upgrade is left. Said too early, the new version boots on the old disk, without a copy.
     IsBack,
 }
 
@@ -160,17 +161,21 @@ impl Store {
         Ok(UpgradeBegin::Begun(Box::new(plane)))
     }
 
-    /// The project whose mail server is being upgraded. A row that can't be read may be the one.
+    /// The project whose upgrade isn't over: a plane that failed or was revoked in the middle still
+    /// has to be put back. A row that can't be read may be the one.
     fn mail_upgrade_at_work_in(txn: &impl ReadTxn) -> Result<Option<String>> {
         #[derive(Deserialize)]
-        struct State {
+        struct Progress {
             state: PlaneState,
+            #[serde(default)]
+            upgrade: Option<Upgrade>,
         }
         for e in txn.read_table(MAILBOX_PLANE)?.iter()? {
             let (project, row) = e?;
-            let row: State = decode(row.value())
+            let row: Progress = decode(row.value())
                 .with_context(|| format!("the mailbox plane of {}", project.value()))?;
-            if row.state == PlaneState::Upgrading {
+            let unfinished = row.upgrade.is_some_and(|u| u.unfinished());
+            if unfinished || row.state == PlaneState::Upgrading {
                 return Ok(Some(project.value().to_string()));
             }
         }
@@ -179,7 +184,7 @@ impl Store {
 
     /// Write the next step of the upgrade of the plane seen as `seen`, before it is taken. `None`:
     /// the plane was deleted, revoked or otherwise changed since, and nothing was written; whoever
-    /// drives the upgrade takes no further step.
+    /// drives the upgrade takes no further step on what it knew, and reads the plane anew to undo it.
     pub fn step_mail_upgrade(
         &self,
         seen: &MailboxPlane,

@@ -184,8 +184,9 @@ impl Store {
         };
         // Not in an upgrade: a version put back would send the letter a second time (§3.6).
         // Not asked again: switching mailboxes off loses no letter already accepted.
-        let on = Self::plane_bound_in(&txn, project_id)?
-            .is_some_and(|p| matches!(p.state, PlaneState::Starting | PlaneState::On));
+        let on = Self::plane_bound_in(&txn, project_id)?.is_some_and(|p| {
+            !p.in_upgrade() && matches!(p.state, PlaneState::Starting | PlaneState::On)
+        });
         if !on {
             return Ok(refuse(
                 RefusalCode::StreamUnavailable,

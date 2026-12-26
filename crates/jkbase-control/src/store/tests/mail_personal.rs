@@ -203,16 +203,19 @@ fn only_an_active_mailbox_of_a_plane_that_is_on() {
     assert!(!proceeds(&s, &queued));
     ok(write(&s, "al@a.example", &[X], NOW));
 
-    let plane = |state| {
-        let mut p = s.mailbox_plane("a").unwrap().unwrap();
-        p.state = state;
+    let put = |p: &MailboxPlane| {
         let txn = s.db.begin_write().unwrap();
-        let row = serde_json::to_vec(&p).unwrap();
+        let row = serde_json::to_vec(p).unwrap();
         txn.open_table(MAILBOX_PLANE)
             .unwrap()
             .insert("a", row.as_slice())
             .unwrap();
         txn.commit().unwrap();
+    };
+    let plane = |state| {
+        let mut p = s.mailbox_plane("a").unwrap().unwrap();
+        p.state = state;
+        put(&p);
         write(&s, "al@a.example", &[X], NOW)
     };
     let accepted = ok(plane(PlaneState::On)).send_id;
@@ -226,6 +229,19 @@ fn only_an_active_mailbox_of_a_plane_that_is_on() {
     ] {
         assert_eq!(code(plane(off)), RefusalCode::StreamUnavailable, "{off:?}");
         assert!(proceeds(&s, &accepted), "a letter once accepted goes");
+    }
+    // Failed or revoked in the middle of an upgrade and started again: the unproven version may run
+    // until it is stopped.
+    let mut p = s.mailbox_plane("a").unwrap().unwrap();
+    for (step, takes) in [("trying", false), ("back", false), ("went_back", true)] {
+        let upgrade = serde_json::json!({"step": step, "begun_unix": NOW});
+        p.upgrade = Some(serde_json::from_value(upgrade).unwrap());
+        put(&p);
+        let wrote = plane(PlaneState::Starting);
+        match takes {
+            true => drop(ok(wrote)),
+            false => assert_eq!(code(wrote), RefusalCode::StreamUnavailable, "{step}"),
+        }
     }
 }
 
