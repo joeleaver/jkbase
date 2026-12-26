@@ -12,7 +12,7 @@
 //! The control store stays open throughout: its lock is what proves that no server runs. VMs may
 //! all the same, as they outlive their server, so a disk that a loop is on is never touched.
 
-mod choose;
+pub(super) mod choose;
 pub(crate) mod cli;
 pub(crate) mod mark;
 mod place;

@@ -11,7 +11,7 @@ use super::super::restore::install::check_owner;
 use super::super::restore::interrupt::{self, Interrupt};
 use super::super::restore::pick::{checked, registered};
 use super::super::restore::room::Free;
-use super::choose::{self, Newest, Typed, Whose};
+use super::choose::{self, Back, Newest, Typed, Whose, command_for};
 use super::place::{Placed, Placer, backup_id, clear, discard, not_placed, restore_command};
 use crate::db_backup_store::BackupStore;
 use anyhow::{Result, bail};
@@ -52,7 +52,8 @@ struct Args {
     #[arg(long, requires = "project")]
     record: Option<String>,
 
-    /// Bring back the newest such copy for every project that lost its database.
+    /// Bring back the newest such copy for every project that lost its database, but not of one
+    /// that came back with its app's disk (restore-disk).
     #[arg(long, conflicts_with_all = ["project", "newest", "record"])]
     all: bool,
 
@@ -106,7 +107,7 @@ pub(crate) async fn run() -> i32 {
     .await
 }
 
-pub(super) async fn run_with(
+pub(in crate::offsite) async fn run_with(
     argv: impl Iterator<Item = OsString>,
     c: &mut Console<'_>,
     stop: &Interrupt,
@@ -123,12 +124,12 @@ async fn command(args: &Args, c: &mut Console<'_>, stop: &Interrupt) -> Result<(
     if args.all {
         let projects = choose::that_lost_one(&control)?;
         if projects.is_empty() {
-            return lost(c.out, &projects);
+            return lost(c.out, args, &control, &projects);
         }
-        return all(args, c, stop, &control, backups, &projects).await;
+        return all(args, c, stop, &control, backups, projects).await;
     }
     let Some(project) = args.project.as_deref() else {
-        return lost(c.out, &choose::that_lost_one(&control)?);
+        return lost(c.out, args, &control, &choose::that_lost_one(&control)?);
     };
     if let Some(id) = &args.discard {
         discard(&control, &backups, project, id).await?;
@@ -136,7 +137,7 @@ async fn command(args: &Args, c: &mut Console<'_>, stop: &Interrupt) -> Result<(
         return Ok(());
     }
     if !args.newest && args.record.is_none() {
-        return list(c.out, &control, &backups, project);
+        return list(c.out, args, &control, &backups, project);
     }
     let now = now_unix();
     stop.idle(not_placed(project));
@@ -144,6 +145,10 @@ async fn command(args: &Args, c: &mut Console<'_>, stop: &Interrupt) -> Result<(
         Ok(d) => d,
         Err(e) => return Err(ended(c, &not_placed(project), e)),
     };
+    let back = choose::came_back(&control, &args.data_dir, project, now)?;
+    if let Some(back) = back.filter(|b| b.item == newest.picked.item) {
+        warn_back(c.out, project, &back, newest.picked.copy.taken_unix)?;
+    }
     let placer = placer(&with, &control, backups, stop, now);
     let (placed, done) = one(c, &placer, &newest).await;
     next(c.out, placed.as_slice())?;
@@ -210,21 +215,81 @@ async fn one(
     }
 }
 
-/// Every one of `projects`, whatever becomes of the others.
+/// The database is here already, on the app's disk: said before a copy of it is placed all the same.
+fn warn_back(out: &mut dyn Write, project: &str, back: &Back, taken: u64) -> Result<()> {
+    writeln!(
+        out,
+        "WARNING: project {project}'s database came back with its app's disk, which restore-disk \
+         put here {}: as it was {}. This copy of it was taken {}. Restoring it replaces what is on \
+         the disk: only if that database doesn't work, or isn't the one that is wanted.",
+        utc(back.disk.restored_unix),
+        utc(back.disk.taken_unix),
+        utc(taken)
+    )?;
+    Ok(())
+}
+
+/// The same, for a project `--all` passes over.
+fn say_back(
+    out: &mut dyn Write,
+    project: &str,
+    back: &Back,
+    typed: &Typed,
+    now: u64,
+) -> Result<()> {
+    let (disk, copy) = (&back.disk, &back.copy);
+    writeln!(
+        out,
+        "Project {project}: passed over, its database came back with its app's disk, which \
+         restore-disk put here {}: as it was {}, {} ago.\n  \
+         Its own newest copy was taken {}, {} ago ({}). If the database on the disk doesn't work, \
+         bring that back all the same, within 30 days of its upload, as it may be gone after that:\n  {}",
+        utc(disk.restored_unix),
+        utc(disk.taken_unix),
+        age(now.saturating_sub(disk.taken_unix)),
+        utc(copy.taken_unix),
+        age(now.saturating_sub(copy.taken_unix)),
+        checked(copy),
+        command_for(copy, project, typed)
+    )?;
+    Ok(())
+}
+
+/// Every one of `projects` whose database didn't come back with its app's disk, whatever becomes of
+/// the others.
 async fn all(
     args: &Args,
     c: &mut Console<'_>,
     stop: &Interrupt,
     control: &Store,
     backups: BackupStore,
-    projects: &[String],
+    mut projects: Vec<String>,
 ) -> Result<()> {
     let now = now_unix();
+    let mut on_disk = Vec::new();
+    for project in &projects {
+        let back = choose::came_back(control, &args.data_dir, project, now)?;
+        // One that lost another too is for the operator to choose for, as `newest` says.
+        if let Some(back) = back
+            && !choose::lost_another(control, project, &back)?
+        {
+            say_back(c.out, project, &back, &args.command(), now)?;
+            on_disk.push(project.clone());
+        }
+    }
+    projects.retain(|p| !on_disk.contains(p));
+    if projects.is_empty() {
+        writeln!(
+            c.out,
+            "No other project lost a database there are copies of."
+        )?;
+        return Ok(());
+    }
     let with = open(args, c)?;
     let placer = placer(&with, control, backups, stop, now);
     let (mut placed, mut failed, mut untidy) = (Vec::new(), Vec::new(), Vec::new());
     let mut tried = 0;
-    for project in projects {
+    for project in &projects {
         tried += 1;
         stop.idle(not_placed(project));
         let (row, done) = match choose::newest(control, project, true, now, &args.command()) {
@@ -372,7 +437,7 @@ pub(super) fn next(out: &mut dyn Write, placed: &[DbBackup]) -> Result<()> {
     Ok(())
 }
 
-fn lost(out: &mut dyn Write, projects: &[String]) -> Result<()> {
+fn lost(out: &mut dyn Write, args: &Args, control: &Store, projects: &[String]) -> Result<()> {
     if projects.is_empty() {
         writeln!(
             out,
@@ -385,8 +450,16 @@ fn lost(out: &mut dyn Write, projects: &[String]) -> Result<()> {
         "{} projects lost a database there are copies of:",
         projects.len()
     )?;
+    let now = now_unix();
     for p in projects {
-        writeln!(out, "  {p}")?;
+        match choose::came_back(control, &args.data_dir, p, now)? {
+            Some(back) if !choose::lost_another(control, p, &back)? => writeln!(
+                out,
+                "  {p}  (back with its app's disk, as it was {}: --all passes over it)",
+                utc(back.disk.taken_unix)
+            )?,
+            _ => writeln!(out, "  {p}")?,
+        }
     }
     writeln!(
         out,
@@ -395,7 +468,13 @@ fn lost(out: &mut dyn Write, projects: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn list(out: &mut dyn Write, control: &Store, backups: &BackupStore, project: &str) -> Result<()> {
+fn list(
+    out: &mut dyn Write,
+    args: &Args,
+    control: &Store,
+    backups: &BackupStore,
+    project: &str,
+) -> Result<()> {
     let now = now_unix();
     registered(control, project)?;
     let found = choose::copies(control, project)?;
@@ -405,6 +484,7 @@ fn list(out: &mut dyn Write, control: &Store, backups: &BackupStore, project: &s
             "No copies of a database of project {project} in the catalogue. {ONLY_KNOWN}"
         )?;
     }
+    let back = choose::came_back(control, &args.data_dir, project, now)?;
     for f in &found {
         let c = &f.copy;
         let size = c.main.as_ref().map_or_else(
@@ -444,6 +524,15 @@ fn list(out: &mut dyn Write, control: &Store, backups: &BackupStore, project: &s
             utc(c.taken_unix),
             age(now.saturating_sub(c.taken_unix)),
             checked(c)
+        )?;
+    }
+    if let Some(back) = back {
+        writeln!(
+            out,
+            "The database it LOST is back with its app's disk, which restore-disk put here {}: as it \
+             was {}. A copy of it is still to be had with --newest or --record.",
+            utc(back.disk.restored_unix),
+            utc(back.disk.taken_unix)
         )?;
     }
     Ok(())

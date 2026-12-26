@@ -41,6 +41,11 @@ impl Found {
         self.copy.verdict.is_some_and(|v| !v.good)
     }
 
+    /// It, or another copy of the same file.
+    fn known_bad(&self) -> bool {
+        self.bad() || self.file == Some(FILE_BAD)
+    }
+
     fn possible(&self) -> bool {
         let size = self.copy.main.as_ref().map_or(0, |m| m.data_size);
         size > 0 && size.is_multiple_of(SECTOR)
@@ -114,6 +119,41 @@ pub(super) fn copies(control: &Store, project: &str) -> Result<Vec<Found>> {
     Ok(out)
 }
 
+/// Whether the copy of `project`'s disk whose record is named `record` is in the catalogue with
+/// nothing found wrong with what it holds. One that is gone since still held it.
+pub(in crate::offsite) fn none_found_bad(
+    control: &Store,
+    project: &str,
+    record: &str,
+) -> Result<bool> {
+    let found = copies(control, project)?;
+    let mut of = found.iter().filter(|f| f.copy.record.name == record);
+    Ok(of.next().is_some_and(|f| !f.known_bad()))
+}
+
+/// What there is to put back of a disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::offsite) enum Offer {
+    /// What `--all` takes, if the disk isn't here.
+    Unasked,
+    /// Only what the operator names with `--record`.
+    ByRecord,
+    Nothing,
+}
+
+pub(in crate::offsite) fn offer(control: &Store, project: &str, now: u64) -> Result<Offer> {
+    let mut found = copies(control, project)?;
+    found.retain(|f| f.whose != Whose::Former && f.possible());
+    let unasked = |f: &Found| f.whose == Whose::Current && f.unfit(now).is_none();
+    Ok(if found.iter().any(unasked) {
+        Offer::Unasked
+    } else if found.is_empty() {
+        Offer::Nothing
+    } else {
+        Offer::ByRecord
+    })
+}
+
 /// The copy whose record is named `record`. One known bad only with `accept_bad`.
 pub(super) fn by_record(
     control: &Store,
@@ -140,7 +180,7 @@ pub(super) fn by_record(
         "that copy is of no size a disk can have: choose another"
     );
     ensure!(
-        accept_bad || !(found.bad() || found.file == Some(FILE_BAD)),
+        accept_bad || !found.known_bad(),
         "that copy, or another of the same file, was checked and found BAD: choose another, or add \
          --accept-bad to try it anyway"
     );

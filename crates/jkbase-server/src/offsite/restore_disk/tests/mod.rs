@@ -3,6 +3,8 @@
 
 mod choose;
 mod crash;
+mod database;
+mod onbox;
 mod place;
 mod refuse;
 
@@ -13,6 +15,7 @@ use super::super::restore::cli::Console;
 use super::super::restore::interrupt::Interrupt;
 use super::super::restore::room::Free;
 use super::super::restore::tests::command::{Logs, private};
+use super::super::restore_db;
 use super::cli::run_with;
 use super::mark::{self, Mark};
 use super::place::{Places, Step};
@@ -41,6 +44,8 @@ thread_local! {
     static AFTER: RefCell<Option<After>> = const { RefCell::new(None) };
     /// The loops on any disk.
     static LOOPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Ask the kernel for them after all: on-box only.
+    static REAL_LOOPS: Cell<bool> = const { Cell::new(false) };
     /// The images they were asked for.
     static ASKED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     /// Bytes free, if not what there really are.
@@ -52,6 +57,9 @@ pub(super) fn after(s: Step) -> anyhow::Result<()> {
 }
 
 pub(super) fn loops_on(image: &Path) -> anyhow::Result<Vec<String>> {
+    if REAL_LOOPS.get() {
+        return Ok(jkbase_substrate::loops_using(image)?);
+    }
     ASKED.with_borrow_mut(|a| a.push(image.into()));
     Ok(LOOPS.with_borrow(Clone::clone))
 }
@@ -152,6 +160,10 @@ impl Old {
 
     /// Lose the machine, disks and all; its control store and keys are on a new one.
     fn lose(self) -> New {
+        self.lose_to(tempfile::tempdir().unwrap())
+    }
+
+    fn lose_to(self, dir: tempfile::TempDir) -> New {
         let Rig {
             dir: was,
             store,
@@ -162,7 +174,6 @@ impl Old {
             ..
         } = self.r;
         drop((worker, store, devices));
-        let dir = tempfile::tempdir().unwrap();
         let l = New { dir, s3, recovery };
         std::fs::create_dir(l.data()).unwrap();
         let copy = |from: &str, to: PathBuf| std::fs::copy(was.path().join(from), to).unwrap();
@@ -305,6 +316,16 @@ impl New {
 
     /// Run it as typed, `answer` being what somebody at the terminal answers. No run may print a key.
     async fn typed(&self, more: &[&str], answer: Option<&str>, stop: &Interrupt) -> Ran {
+        self.command("restore-disk", more, answer, stop).await
+    }
+
+    async fn command(
+        &self,
+        command: &str,
+        more: &[&str],
+        answer: Option<&str>,
+        stop: &Interrupt,
+    ) -> Ran {
         let logs = Logs::default();
         let to = logs.clone();
         let sub = tracing_subscriber::fmt()
@@ -314,7 +335,7 @@ impl New {
         let _logging = tracing::subscriber::set_default(sub);
         let (data, config) = (self.data(), self.at("backup.toml"));
         let own = [
-            "restore-disk",
+            command,
             "--data-dir",
             data.to_str().unwrap(),
             "--backup-config",
@@ -329,7 +350,10 @@ impl New {
             terminal: answer.is_some(),
             allow_http: true,
         };
-        let code = run_with(argv, &mut console, stop).await;
+        let code = match command {
+            "restore-db" => restore_db::cli::run_with(argv, &mut console, stop).await,
+            _ => run_with(argv, &mut console, stop).await,
+        };
         let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
         let (out, err) = (text(out), text(err));
         let said = format!("{out}{err}{}", text(logs.0.lock().unwrap().clone()));

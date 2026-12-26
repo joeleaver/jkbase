@@ -39,7 +39,7 @@ fn read(view: &File, len: usize) -> Vec<u8> {
 }
 
 /// Wait until nothing is left of `id`'s copy.
-async fn cleared(c: &DiskCopier, id: &str) {
+pub(crate) async fn cleared(c: &DiskCopier, id: &str) {
     let until = Instant::now() + SOON;
     while !c.copies().is_clear(id).unwrap() {
         assert!(Instant::now() < until, "something is left of the copy");
@@ -49,7 +49,7 @@ async fn cleared(c: &DiskCopier, id: &str) {
 }
 
 /// A server that has adopted the VM, which `real` is.
-async fn adopted(dir: &Path, id: &str) -> (Arc<Mutex<PlatformState>>, FcProcess) {
+pub(crate) async fn adopted(dir: &Path, id: &str) -> (Arc<Mutex<PlatformState>>, FcProcess) {
     let platform = server(dir);
     settle(&platform).await;
     let fc = adopt(&platform, id).await;
@@ -60,7 +60,7 @@ async fn adopted(dir: &Path, id: &str) -> (Arc<Mutex<PlatformState>>, FcProcess)
     (platform, fc)
 }
 
-fn write_record(real: &Real) {
+pub(crate) fn write_record(real: &Real) {
     let fc = real.vm.process().unwrap();
     let rec = record(&real.s.id, fc.pid, fc.starttime, &real.on);
     handoff::write(&real.s.dir.join("run"), &real.s.id, &rec).unwrap();
@@ -78,7 +78,7 @@ async fn frozen(c: &DiskCopier, id: &str) -> Frozen {
     panic!("never frozen");
 }
 
-fn no_harm_done(log: &Path) {
+pub(crate) fn no_harm_done(log: &Path) {
     let log = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
     for bad in ["GUEST stale", "GUEST error", "I/O error", "EXT4-fs error"] {
         assert!(!log.contains(bad), "{bad}");
