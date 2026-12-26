@@ -75,6 +75,10 @@ pub struct MailboxPlane {
     /// The host's probes hear nothing of it ([`super::mailbox_probe`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silent: Option<Silent>,
+    /// The last upgrade of its mail server ([`super::mailbox_upgrade`]). Its unfinished one outlives
+    /// every change of `state`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<Upgrade>,
     pub max_mailboxes: usize,
     pub created_unix: u64,
 }
@@ -304,6 +308,7 @@ impl Store {
                     reserved_mem_mib: 0,
                     shut: false,
                     silent: None,
+                    upgrade: None,
                     max_mailboxes: Self::DEFAULT_MAX_MAILBOXES,
                     created_unix: now,
                 }

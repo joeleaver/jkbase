@@ -296,6 +296,7 @@ mod tests {
             reserved_mem_mib: 0,
             shut: true,
             silent: None,
+            upgrade: None,
             max_mailboxes: 1,
             created_unix: 0,
         }

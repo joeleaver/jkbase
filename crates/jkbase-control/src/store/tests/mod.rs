@@ -52,6 +52,7 @@ mod mailbox_names;
 mod mailbox_passwords;
 mod mailbox_rcpt;
 mod mailbox_use;
+mod mailbox_upgrade;
 mod mailbox_vm;
 mod mailboxes;
 mod needs;

@@ -216,10 +216,14 @@ fn only_an_active_mailbox_of_a_plane_that_is_on() {
         write(&s, "al@a.example", &[X], NOW)
     };
     let accepted = ok(plane(PlaneState::On)).send_id;
-    for on in [PlaneState::On, PlaneState::Upgrading] {
-        ok(plane(on));
-    }
-    for off in [PlaneState::Off, PlaneState::Revoked, PlaneState::Failed] {
+    ok(plane(PlaneState::Starting));
+    // `Upgrading` too: a version put back would send the letter again.
+    for off in [
+        PlaneState::Off,
+        PlaneState::Revoked,
+        PlaneState::Failed,
+        PlaneState::Upgrading,
+    ] {
         assert_eq!(code(plane(off)), RefusalCode::StreamUnavailable, "{off:?}");
         assert!(proceeds(&s, &accepted), "a letter once accepted goes");
     }
