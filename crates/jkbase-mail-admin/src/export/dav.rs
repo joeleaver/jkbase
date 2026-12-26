@@ -27,7 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// One name in a path, encoded. Clients choose them, and Stalwart has no limit of its own.
 const MAX_NAME: usize = 4096;
-/// Events on a page: with two of the longest names each, it still fits into `MAX_ANSWER`.
+/// Events on a page: with two of the longest names each, and little to escape, it still fits into
+/// `MAX_ANSWER`.
 pub(super) const ITEMS_PAGE: usize = 100;
 const MAX_TOKEN: usize = 1024;
 /// All but what RFC 3986 calls unreserved.
