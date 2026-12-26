@@ -16,6 +16,7 @@ use jkbase_common::mailbox::{HTTP_PORT, IMAP_PORT, SUBMISSION_PORT};
 use jkbase_control::store::{MailboxPlane, PlaneState, Store};
 use jkbase_proxy::mail_dav::{DavLimits, MailDavConfig};
 use jkbase_proxy::mail_ports::sessions::MailSessions;
+use jkbase_proxy::mail_ports::standing::Standings;
 use jkbase_proxy::mail_ports::{
     MailBackend, MailLimits, MailLookup, MailPort, MailPortsConfig, MailRoute, RunningVm, serve,
 };
@@ -43,15 +44,35 @@ pub(crate) struct MailboxPorts {
     pub(crate) serving: JoinHandle<()>,
 }
 
+/// What the ports, calendars and contacts know of their clients together: a cut ends the sessions of
+/// both, and wrong passwords at either are one count.
+pub(crate) struct Clients {
+    sessions: Arc<MailSessions>,
+    standings: Arc<Standings>,
+}
+
+impl Default for Clients {
+    fn default() -> Self {
+        Clients {
+            sessions: MailSessions::new(),
+            standings: Arc::new(Standings::new(&DavLimits::default())),
+        }
+    }
+}
+
 pub(crate) fn start(
     args: &Args,
     planes: &Planes,
     store: &Store,
     activity: &ActivityTracker,
     certs: Option<&Arc<CertManager>>,
-    sessions: Arc<MailSessions>,
+    clients: Clients,
     shutdown: &CancellationToken,
 ) -> MailboxPorts {
+    let Clients {
+        sessions,
+        standings,
+    } = clients;
     let closed = |sessions| MailboxPorts {
         sessions,
         serving: tokio::spawn(async {}),
@@ -82,12 +103,20 @@ pub(crate) fn start(
         return closed(sessions);
     }
     info!("mail client ports on");
+    // Calendars and contacts tell of theirs themselves.
+    let hears = crate::mail_vm::wrong_passwords::run(
+        planes.platform.clone(),
+        standings.clone(),
+        sessions.clone(),
+    );
+    tokio::spawn(hears);
     let config = MailPortsConfig {
         domain: args.domain.clone(),
         imap_tls: certs.mail_server_config(b"imap"),
         smtp_tls: certs.mail_server_config(b"smtp"),
         backend: planes_backend(planes, store),
         sessions: sessions.clone(),
+        standings,
         activity: Some(activity.clone()),
         limits: MailLimits::default(),
         vm_imap_port: IMAP_PORT,
@@ -105,12 +134,13 @@ pub(crate) fn dav(
     planes: &Planes,
     store: &Store,
     certs: Option<&Arc<CertManager>>,
-    sessions: &Arc<MailSessions>,
+    clients: &Clients,
 ) -> Option<MailDavConfig> {
     // Without TLS the passwords would cross the internet as they are.
     (args.mailbox_ports && certs.is_some()).then(|| MailDavConfig {
         backend: planes_backend(planes, store),
-        sessions: sessions.clone(),
+        sessions: clients.sessions.clone(),
+        standings: clients.standings.clone(),
         limits: DavLimits::default(),
         vm_port: HTTP_PORT,
     })

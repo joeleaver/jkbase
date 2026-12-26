@@ -197,9 +197,14 @@ async fn who_was_let_in_wakes_it_whenever_they_like() {
 async fn wrong_passwords_shut_out_their_address_and_nobody_else() {
     let host = Host::start(Some(quick())).await;
     host.says(WRONG);
-    for n in 0..20 {
+    // Some of them at the mail ports: it is one count.
+    let who = std::net::IpAddr::from([127, 0, 0, 1]).into();
+    let now = tokio::time::Instant::now();
+    host.standings.wrong_passwords(VM, who, 8, now);
+    for n in 8..20 {
         assert_eq!(host.status(1, "GET /dav/cal/", LOGIN).await, 401, "{n}");
     }
+    assert!(host.standings.known(VM, who, now).is_err());
     host.says(OK);
     let dialled = host.dialled();
     let answer = host.ask(1, "GET /dav/cal/", LOGIN).await;

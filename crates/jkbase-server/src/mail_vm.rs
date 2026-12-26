@@ -21,6 +21,7 @@ pub(crate) mod reconcile;
 mod room;
 mod stop;
 mod watch;
+pub(crate) mod wrong_passwords;
 pub(crate) use end::{force_stop, self_fence};
 pub(crate) use stop::teardown;
 

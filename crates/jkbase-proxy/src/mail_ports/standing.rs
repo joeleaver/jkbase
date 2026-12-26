@@ -1,9 +1,12 @@
-//! What each VM's DAV clients have shown so far, by address: who has signed in, and who keeps
-//! failing. The host can't check a password itself, so it goes by the VM's answers. The VM isn't
-//! trusted: what it says counts for its own project and is kept apart from every other's.
+//! What each mail VM's clients have shown so far, by address: who has signed in, and who keeps
+//! failing. One count over the mail ports, calendars and contacts (design §4.3).
+//!
+//! The host can't check a password itself, so it goes by the VM's word: the status of its answers to
+//! calendar requests, and for the mail ports what it reports ([`Standings::wrong_passwords`]). The VM
+//! isn't trusted: what it says counts for its own project and is kept apart from every other's.
 
-use super::DavLimits;
-use crate::mail_ports::AddressKey;
+use super::AddressKey;
+use crate::mail_dav::DavLimits;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -14,7 +17,8 @@ use tokio::time::Instant;
 const MAX_ADDRESSES: usize = 2_000;
 const SWEEP_EVERY: Duration = Duration::from_secs(600);
 
-pub(super) struct Standings {
+/// In memory alone: a restart of the server forgets it all.
+pub struct Standings {
     limits: DavLimits,
     max_addresses: usize,
     inner: Mutex<Inner>,
@@ -65,7 +69,7 @@ impl Vm {
 }
 
 impl Standings {
-    pub(super) fn new(limits: &DavLimits) -> Self {
+    pub fn new(limits: &DavLimits) -> Self {
         Self {
             limits: limits.clone(),
             max_addresses: MAX_ADDRESSES,
@@ -75,12 +79,7 @@ impl Standings {
 
     /// Whether `who` has signed in to `vm_id` lately. `Err`: too many wrong passwords, and how long
     /// it stays shut out.
-    pub(super) fn known(
-        &self,
-        vm_id: &str,
-        who: AddressKey,
-        now: Instant,
-    ) -> Result<bool, Duration> {
+    pub fn known(&self, vm_id: &str, who: AddressKey, now: Instant) -> Result<bool, Duration> {
         let inner = self.inner.lock().unwrap();
         let Some(s) = inner.by_vm.get(vm_id).and_then(|v| v.by_address.get(&who)) else {
             return Ok(false);
@@ -95,7 +94,7 @@ impl Standings {
 
     /// Whether somebody who hasn't signed in may wake the VM. Those who come while it wakes for one
     /// of them do so on the same leave.
-    pub(super) fn stranger_may_wake(&self, vm_id: &str, now: Instant) -> bool {
+    pub(crate) fn stranger_may_wake(&self, vm_id: &str, now: Instant) -> bool {
         let mut inner = self.inner.lock().unwrap();
         let vm = inner.vm(vm_id, &self.limits, now);
         let under_way = |at| now.saturating_duration_since(at) < self.limits.wake;
@@ -110,11 +109,13 @@ impl Standings {
         true
     }
 
-    pub(super) fn signed_in(&self, vm_id: &str, who: AddressKey, now: Instant) {
+    pub(crate) fn signed_in(&self, vm_id: &str, who: AddressKey, now: Instant) {
         self.note(vm_id, who, now, |s| s.signed_in = Some(now));
     }
 
-    pub(super) fn wrong_password(&self, vm_id: &str, who: AddressKey, now: Instant) {
+    /// `vm_id` refused `times` passwords from `who`. The name must be one the host itself has for
+    /// the VM that said so, never one the VM gave.
+    pub fn wrong_passwords(&self, vm_id: &str, who: AddressKey, times: u32, now: Instant) {
         self.note(vm_id, who, now, |s| {
             if now.saturating_duration_since(s.wrong_since) >= self.limits.wrong_within {
                 s.wrong = 0;
@@ -122,7 +123,7 @@ impl Standings {
             if s.wrong == 0 {
                 s.wrong_since = now;
             }
-            s.wrong += 1;
+            s.wrong = s.wrong.saturating_add(times);
             if s.wrong >= self.limits.wrong_passwords {
                 s.wrong = 0;
                 s.shut_until = Some(now + self.limits.wrong_shut);
@@ -195,18 +196,18 @@ mod tests {
         let (a, b) = (at("192.0.2.1"), at("192.0.2.2"));
         s.signed_in("shop.mail", a, now);
         for _ in 0..19 {
-            s.wrong_password("shop.mail", a, now);
+            s.wrong_passwords("shop.mail", a, 1, now);
         }
         assert_eq!(s.known("shop.mail", a, now), Ok(true));
         // The window is over: they start again from none.
         let later = now + limits.wrong_within;
         for _ in 0..19 {
-            s.wrong_password("shop.mail", a, later);
+            s.wrong_passwords("shop.mail", a, 1, later);
         }
         assert_eq!(s.known("shop.mail", a, later), Ok(true));
         // Signing in between doesn't make guessing free.
         s.signed_in("shop.mail", a, later);
-        s.wrong_password("shop.mail", a, later);
+        s.wrong_passwords("shop.mail", a, 1, later);
         assert_eq!(s.known("shop.mail", a, later), Err(limits.wrong_shut));
         assert_eq!(s.known("shop.mail", b, later), Ok(false));
         assert_eq!(s.known("blog.mail", a, later), Ok(false));
@@ -239,7 +240,7 @@ mod tests {
         s.signed_in("shop.mail", friend, now);
         for i in 2..50 {
             let who = at(&format!("192.0.2.{i}"));
-            s.wrong_password("shop.mail", who, now + i * SECOND);
+            s.wrong_passwords("shop.mail", who, 1, now + i * SECOND);
         }
         let count = |s: &Standings| {
             let inner = s.inner.lock().unwrap();
@@ -253,7 +254,7 @@ mod tests {
         assert_eq!(s.known("shop.mail", friend, now + 60 * SECOND), Ok(true));
         let long = now + limits.known_for;
         assert_eq!(s.known("shop.mail", friend, long), Ok(false));
-        s.wrong_password("blog.mail", friend, long);
+        s.wrong_passwords("blog.mail", friend, 1, long);
         assert_eq!((count(&s), s.inner.lock().unwrap().by_vm.len()), (1, 1));
     }
 }

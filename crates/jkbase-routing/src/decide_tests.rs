@@ -184,6 +184,7 @@ fn the_platform_namespace() {
         ("/_jkbase/sync", "platform:Sync"),
         ("/_jkbase/resync-clock", "platform:ResyncClock"),
         ("/_jkbase/logs", "platform:Logs"),
+        ("/_jkbase/wrong-passwords", "platform:WrongPasswords"),
         ("/_jkbase/mail", "server:mail"),
         ("/_jkbase/health/", "site:root:/_jkbase/health/"),
         ("/_jkbase/Health", "site:root:/_jkbase/Health"),

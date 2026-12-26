@@ -6,6 +6,7 @@ use crate::boot::mailbox_ports::backend;
 use base64::Engine;
 use jkbase_common::mailbox::{IMAP_PORT, SUBMISSION_PORT};
 use jkbase_control::store::Store;
+use jkbase_proxy::mail_ports::standing::Standings;
 use jkbase_proxy::mail_ports::{MailLimits, MailPort, MailPortsConfig, serve};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, StreamOwned};
@@ -47,6 +48,7 @@ pub(super) async fn open(keeper: &Keeper, store: Store, data: &Path) -> Vec<u16>
         smtp_tls: tls("smtp"),
         backend: backend(store, keeper.platform.clone(), wake),
         sessions: keeper.sessions.clone(),
+        standings: Arc::new(Standings::new(&Default::default())),
         activity: None,
         limits: MailLimits::default(),
         vm_imap_port: IMAP_PORT,

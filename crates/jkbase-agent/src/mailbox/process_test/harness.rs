@@ -15,7 +15,7 @@ use jkbase_common::mailbox::*;
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -30,7 +30,7 @@ pub const STRANGER: &str = "172.16.0.3";
 /// Where a mail program connects from: the host passes its connection on and says so.
 pub const CLIENT: &str = "198.51.100.7";
 
-const WAIT: Duration = Duration::from_secs(20);
+pub const WAIT: Duration = Duration::from_secs(20);
 
 pub struct Mail {
     dir: tempfile::TempDir,
@@ -178,19 +178,19 @@ impl Mail {
 
     pub fn launch(&self, m: &ServerManifest) -> Result<Child> {
         self.launches.set(self.launches.get() + 1);
-        let log = || {
+        let to = |stream: &str| {
             std::fs::File::options()
                 .create(true)
                 .append(true)
-                .open(self.dir.path().join("log"))
+                .open(self.dir.path().join(stream))
         };
         Ok(Command::new(&m.cmd[0])
             .args(&m.cmd[1..])
             .env_clear()
             .envs(&m.env)
             .stdin(Stdio::null())
-            .stdout(log()?)
-            .stderr(log()?)
+            .stdout(to("stdout")?)
+            .stderr(to("stderr")?)
             .kill_on_drop(true)
             .spawn()?)
     }
@@ -201,7 +201,12 @@ impl Mail {
 
     /// Everything the program has printed.
     pub fn log(&self) -> String {
-        std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
+        self.printed("stdout") + &self.printed("stderr")
+    }
+
+    /// What of it went to this stream.
+    pub fn printed(&self, stream: &str) -> String {
+        std::fs::read_to_string(self.dir.path().join(stream)).unwrap_or_default()
     }
 
     pub async fn serve(&mut self) {
@@ -388,20 +393,30 @@ pub async fn connect(from: &str, port: u16) -> std::io::Result<TcpStream> {
     tokio::time::timeout(WAIT, socket.connect(to)).await?
 }
 
-/// A PROXY v2 header: a TCP over IPv4 connection from `client`.
+/// A PROXY v2 header: a TCP connection from `client`.
 pub fn proxy_header(client: &str) -> Vec<u8> {
-    let mut header = b"\r\n\r\n\x00\r\nQUIT\n\x21\x11\x00\x0c".to_vec();
-    header.extend(client.parse::<Ipv4Addr>().unwrap().octets());
-    header.extend([203, 0, 113, 1]);
+    let mut header = b"\r\n\r\n\x00\r\nQUIT\n\x21".to_vec();
+    match client.parse().unwrap() {
+        IpAddr::V4(client) => {
+            header.extend(b"\x11\x00\x0c");
+            header.extend(client.octets());
+            header.extend([203, 0, 113, 1]);
+        }
+        IpAddr::V6(client) => {
+            header.extend(b"\x21\x00\x24");
+            header.extend(client.octets());
+            header.extend("2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
+        }
+    }
     header.extend(50000u16.to_be_bytes());
     header.extend(993u16.to_be_bytes());
     header
 }
 
 /// A connection by `who`, as the program gets it: the host's own and a client's both come from the
-/// host, which names one of the two; another VM's comes as it is.
+/// host, which names the one it is for; another VM's comes as it is.
 async fn dial(who: &str, port: u16) -> std::io::Result<TcpStream> {
-    if who != HOST && who != CLIENT {
+    if who == STRANGER {
         return connect(who, port).await;
     }
     let mut stream = connect(HOST, port).await?;

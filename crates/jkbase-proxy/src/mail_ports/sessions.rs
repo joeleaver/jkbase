@@ -5,6 +5,7 @@
 
 use super::AddressKey;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
@@ -21,6 +22,8 @@ struct Inner {
 
 struct Entry {
     from: AddressKey,
+    /// The client's end of the connection; none for a request.
+    client: Option<SocketAddr>,
     kind: Kind,
     /// It keeps the VM awake.
     holds: bool,
@@ -55,10 +58,11 @@ impl MailSessions {
     pub fn open(
         self: &Arc<Self>,
         vm_id: &str,
-        from: AddressKey,
+        client: SocketAddr,
         per_address: usize,
         per_vm: usize,
     ) -> Result<MailSession, NoSlot> {
+        let from = (client.ip().into(), Some(canonical(client)));
         self.take(vm_id, from, Kind::Session, (per_address, per_vm), true)
     }
 
@@ -72,13 +76,19 @@ impl MailSessions {
         per_vm: usize,
         holds: bool,
     ) -> Result<MailSession, NoSlot> {
-        self.take(vm_id, from, Kind::Request, (per_address, per_vm), holds)
+        self.take(
+            vm_id,
+            (from, None),
+            Kind::Request,
+            (per_address, per_vm),
+            holds,
+        )
     }
 
     fn take(
         self: &Arc<Self>,
         vm_id: &str,
-        from: AddressKey,
+        (from, client): (AddressKey, Option<SocketAddr>),
         kind: Kind,
         (per_address, per_vm): (usize, usize),
         holds: bool,
@@ -100,6 +110,7 @@ impl MailSessions {
             id,
             Entry {
                 from,
+                client,
                 kind,
                 holds,
                 cut: cut.clone(),
@@ -131,6 +142,19 @@ impl MailSessions {
         live.values().for_each(|e| e.cut.cancel());
         live.len()
     }
+
+    /// End the VM's session with this client alone; others may be behind its address.
+    pub fn cut_client(&self, vm_id: &str, client: SocketAddr) {
+        let inner = self.inner.lock().unwrap();
+        let live = inner.by_vm.get(vm_id).into_iter().flat_map(HashMap::values);
+        live.filter(|e| e.client == Some(canonical(client)))
+            .for_each(|e| e.cut.cancel());
+    }
+}
+
+/// An IPv4 client may have come to an IPv6 socket.
+fn canonical(client: SocketAddr) -> SocketAddr {
+    SocketAddr::new(client.ip().to_canonical(), client.port())
 }
 
 /// One session's slot, given back on drop.
@@ -169,8 +193,8 @@ impl Drop for MailSession {
 mod tests {
     use super::*;
 
-    fn from(s: &str) -> AddressKey {
-        s.parse::<std::net::IpAddr>().unwrap().into()
+    fn from(s: &str) -> SocketAddr {
+        SocketAddr::new(s.parse().unwrap(), 4000)
     }
 
     #[test]
@@ -196,8 +220,8 @@ mod tests {
     #[test]
     fn requests_have_caps_of_their_own_and_hold_the_vm_once_let_in() {
         let r = MailSessions::new();
-        let a = from("192.0.2.1");
-        let _session = r.open("shop.mail", a, 1, 1).unwrap();
+        let _session = r.open("shop.mail", from("192.0.2.1"), 1, 1).unwrap();
+        let a = from("192.0.2.1").ip().into();
         let stranger = r.open_request("shop.mail", a, 2, 9, false).unwrap();
         let _known = r.open_request("shop.mail", a, 2, 9, true).unwrap();
         let third = r.open_request("shop.mail", a, 2, 9, true);
@@ -220,5 +244,24 @@ mod tests {
         assert!(one.cut.is_cancelled() && !two.cut.is_cancelled());
         drop((one, two));
         assert!(r.inner.lock().unwrap().by_vm.is_empty());
+    }
+
+    #[test]
+    fn one_client_can_be_cut_from_among_those_at_its_address() {
+        let r = MailSessions::new();
+        let client = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let open = |vm: &str, s: &str| r.open(vm, client(s), 9, 9).unwrap();
+        let one = open("shop.mail", "[::ffff:192.0.2.1]:4000");
+        let others = [
+            open("shop.mail", "192.0.2.1:4001"),
+            open("shop.mail", "192.0.2.2:4000"),
+            open("blog.mail", "192.0.2.1:4000"),
+        ];
+        let from = client("192.0.2.1:4000").ip().into();
+        let request = r.open_request("shop.mail", from, 9, 9, true).unwrap();
+        r.cut_client("shop.mail", client("192.0.2.1:4000"));
+        r.cut_client("none.mail", client("192.0.2.1:4000"));
+        assert!(one.cut.is_cancelled() && !request.cut.is_cancelled());
+        assert!(others.iter().all(|o| !o.cut.is_cancelled()));
     }
 }

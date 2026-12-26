@@ -96,8 +96,8 @@ mod tests {
     #[test]
     fn a_mail_session_holds_exactly_the_vm_it_is_on() {
         let mail = MailSessions::new();
-        let from: std::net::IpAddr = "192.0.2.1".parse().unwrap();
-        let session = mail.open("shop.mail", from.into(), 9, 9).unwrap();
+        let from: std::net::SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let session = mail.open("shop.mail", from, 9, 9).unwrap();
         let held = |id| held_awake(id, None, None, Some(&mail));
         assert!(held("shop.mail"));
         for other in ["shop", "shop.db", "blog.mail"] {

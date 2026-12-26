@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use jkbase_common::mailbox::HTTP_PORT;
 use jkbase_proxy::mail_dav::{DavLimits, MailDavConfig};
 use jkbase_proxy::mail_ports::sessions::MailSessions;
+use jkbase_proxy::mail_ports::standing::Standings;
 use jkbase_proxy::mail_ports::{MailBackend, MailLookup, MailRoute, RunningVm};
 use jkbase_proxy::{ProxyConfig, WakeError, new_routing_table, serve};
 use serde_json::json;
@@ -111,6 +112,7 @@ impl Host {
             mail_dav: Some(MailDavConfig {
                 backend: Arc::new(Awake),
                 sessions: MailSessions::new(),
+                standings: Arc::new(Standings::new(&DavLimits::default())),
                 limits: DavLimits::default(),
                 vm_port: HTTP_PORT,
             }),
