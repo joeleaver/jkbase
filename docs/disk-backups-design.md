@@ -424,7 +424,7 @@ Each PR gets the adversarial review that isolation changes get.
 | 6 | **Restore one app**: fetch, intent, exchange, undo. A test that kills the server at every step | 1, 4 |
 | 7 | **`restore-disk`** for a lost server, runbook, one full rehearsal | 4 |
 
-**Written:** 1 to 5, and 7. The limits on production's disks are still to be passed, and so is 7's rehearsal on real devices (`offsite/restore_disk/tests/onbox.rs`): a running app's disk, copied, put onto an empty machine, and booted.
+**Written:** 1 to 5, and 7, whose rehearsal on real devices has passed (`offsite/restore_disk/tests/onbox.rs`): a running app's disk, copied, put onto an empty machine, and booted. It leaves open whether a managed database's engine opens on such a disk. The limits on production's disks are still to be passed.
 
 PRs 1 and 3 can start at once. PR 5 needs no other PR here. **Turn it on after 4, 5 and 7**: a backup nobody has restored isn't one yet. **And only once the bucket has its
 [rule for unfinished uploads](cold-storage-tier-design.md#setting-up-a-backup-bucket)**, read back with the owner's key: the server can't check it, and without it [parts of uploads given up](#unfinished-uploads) stay for good. PR 6 can follow: until it lands, restoring one app
