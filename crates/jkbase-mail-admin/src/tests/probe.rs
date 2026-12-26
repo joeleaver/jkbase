@@ -5,7 +5,7 @@ use super::logic::{settle, vm, wanted};
 use crate::client::{Client, Error};
 use crate::fake::{Cut, SECRET, Vm};
 use crate::ops::MAX_LISTED;
-use crate::probe::{clear_probe, remake_probe};
+use crate::probe::{clear_probe, probe_arrived, remake_probe};
 use crate::reconcile::Access;
 use crate::{Letter, lmtp};
 use jkbase_common::mailbox::{HOST_ACCOUNT, INTERNAL_DOMAIN, PROBE_ACCOUNT, PROBE_ADDRESS};
@@ -325,4 +325,27 @@ fn a_probe_can_be_sent() {
     Letter::new("", PROBE_ADDRESS, PROBE_ADDRESS, message).unwrap();
     let at_probe = lmtp::Letter::new(PROBE_ADDRESS, "", "", message);
     assert!(at_probe.is_err(), "a mailbox is always named");
+}
+
+/// By its name, in the probe's mailbox and no other.
+#[tokio::test]
+async fn the_letter_that_arrived_is_known_by_its_name() {
+    let vm = with_ann().await;
+    let client = Client::new(vm, SECRET);
+    let text = "Message-ID: <one@internal>\r\n\r\nprobe\r\n";
+    assert!(!probe_arrived(&client, "one@internal").await.unwrap());
+    vm.state.lock().unwrap().letter(ANN, text).unwrap();
+    assert!(!probe_arrived(&client, "one@internal").await.unwrap());
+    put(vm, PROBE_ADDRESS, 2);
+    vm.state.lock().unwrap().letter(PROBE_ADDRESS, text);
+    assert!(probe_arrived(&client, "one@internal").await.unwrap());
+    assert!(!probe_arrived(&client, "two@internal").await.unwrap());
+}
+
+#[tokio::test]
+async fn an_answer_that_names_no_letter_is_no_arrival() {
+    let vm = with_ann().await;
+    put(vm, PROBE_ADDRESS, 1);
+    vm.state.lock().unwrap().refuses = Some("get");
+    assert!(probe_arrived(&Client::new(vm, SECRET), "x").await.is_err());
 }

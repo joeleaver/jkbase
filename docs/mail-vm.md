@@ -149,5 +149,6 @@ wait (design §5.4). The program says `250` for a full mailbox too and keeps the
 
 `crates/jkbase-server/src/mail_vm/onbox.rs`: the whole life of a mail VM. Its header has the commands. It
 refuses a machine with a jkbase on it. `mail_vm/onbox/access.rs` beside it: app passwords revoked while the VM runs, while
-it sleeps, and right before it is killed. `crates/jkbase-server/src/tap/mail_fence_onbox.rs`: the fence alone. Run both through
+it sleeps, and right before it is killed; `upgrade.rs`: upgrades, forward and back, and how long the copy takes;
+`letters.rs`: letters on their way meanwhile; `guesses.rs`: who guesses passwords is refused. `crates/jkbase-server/src/tap/mail_fence_onbox.rs`: the fence alone. Run them through
 `tools/onbox-ns.sh`, which gives them a network and mounts of their own, so that the machine's rules stay as they are.

@@ -70,14 +70,23 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
 /// where the kernel can ([`refuse_passed_fds`]). Called before serving so a misconfiguration fails
 /// boot.
 pub(crate) fn bind(path: &Path, edge_uid: u32) -> Result<UnixListener> {
-    let listener = bind_std(path, edge_uid)?;
+    let listener = bind_private(path, edge_uid, false)?;
     listener.set_nonblocking(true)?;
     Ok(UnixListener::from_std(listener)?)
 }
 
-/// [`bind`], unregistered: the attestation socket's, which accepts without the runtime ever owning
-/// a connection (`jkbase_control::mail::attest`).
-pub(crate) fn bind_std(path: &Path, edge_uid: u32) -> Result<std::os::unix::net::UnixListener> {
+/// [`bind`] for the attestation socket. It takes descriptors: one is what it is asked about, so
+/// `SO_PASSRIGHTS` stays on. Unregistered, as it accepts without the runtime ever owning a
+/// connection, and releases what it is passed (`jkbase_control::mail::attest`).
+pub(crate) fn bind_attest(path: &Path, edge_uid: u32) -> Result<std::os::unix::net::UnixListener> {
+    bind_private(path, edge_uid, true)
+}
+
+fn bind_private(
+    path: &Path,
+    edge_uid: u32,
+    takes_fds: bool,
+) -> Result<std::os::unix::net::UnixListener> {
     if edge_uid == 0 {
         bail!("--mail-edge-uid must be the jkbase-mail user, never root");
     }
@@ -98,7 +107,10 @@ pub(crate) fn bind_std(path: &Path, edge_uid: u32) -> Result<std::os::unix::net:
     }
     let listener = std::os::unix::net::UnixListener::bind(path)
         .with_context(|| format!("binding mail edge socket {}", path.display()))?;
-    if !refuse_passed_fds(listener.as_raw_fd()).context("SO_PASSRIGHTS on the mail edge socket")? {
+    if !takes_fds
+        && !refuse_passed_fds(listener.as_raw_fd())
+            .context("SO_PASSRIGHTS on the mail edge socket")?
+    {
         tracing::info!(
             "mail edge socket: no SO_PASSRIGHTS on this kernel; passed fds are released"
         );
@@ -257,7 +269,8 @@ mod tests {
     }
 
     /// The attestation socket has the same gate: the edge uid is answered, any other uid's
-    /// connection is dropped before its descriptor is looked at.
+    /// connection is dropped before its descriptor is looked at. Bound as in production, so on a
+    /// kernel with `SO_PASSRIGHTS` (6.16+) it also shows that this socket is passed descriptors.
     #[tokio::test]
     async fn the_attest_socket_admits_only_the_edge_uid() {
         use std::os::fd::AsRawFd;
@@ -265,6 +278,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let store = jkbase_control::store::Store::open(&dir.path().join("c.redb")).unwrap();
         let edge = std::sync::Arc::new(jkbase_control::mail::edge::EdgeState::new(
             store,
@@ -273,7 +287,12 @@ mod tests {
         ));
         for (edge_uid, served) in [(me(), true), (me() + 1, false)] {
             let path = dir.path().join(format!("a-{edge_uid}.sock"));
-            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let listener = if served {
+                bind_attest(&path, edge_uid).unwrap()
+            } else {
+                // Only root could give it to another uid.
+                std::os::unix::net::UnixListener::bind(&path).unwrap()
+            };
             let task = tokio::spawn(serve_attest(listener, edge_uid, edge.clone()));
             let out = tokio::task::spawn_blocking(move || {
                 use std::io::Read;

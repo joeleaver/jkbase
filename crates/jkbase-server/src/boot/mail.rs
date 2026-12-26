@@ -101,7 +101,7 @@ fn edge_socket(args: &Args) -> anyhow::Result<Option<EdgeSockets>> {
         (Some(path), Some(uid)) => {
             let attest = jkbase_common::mail_attest::attest_socket_path(path);
             let policy = crate::mail_edge::bind(path, uid)?;
-            Ok(Some(EdgeSockets { policy, attest: crate::mail_edge::bind_std(&attest, uid)?, uid }))
+            Ok(Some(EdgeSockets { policy, attest: crate::mail_edge::bind_attest(&attest, uid)?, uid }))
         }
         (None, None) => Ok(None),
         _ => anyhow::bail!("--mail-socket and --mail-edge-uid must be set together"),

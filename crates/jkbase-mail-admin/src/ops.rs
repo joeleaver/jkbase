@@ -41,8 +41,10 @@ pub(crate) enum Op<'a> {
     /// The ids of the accounts named as the probe's is, in this domain.
     ProbeAccounts(&'a str),
     /// The ids of up to so many letters, whichever folder they are in. **For the probe's account
-    /// only**, as is the next one: customers' mail is never the host's to list or destroy.
+    /// only**, as are the next two: customers' mail is never the host's to list or destroy.
     ProbeLetters(&'a str, usize),
+    /// The `Message-ID`s of these letters.
+    ProbeLetterNames(&'a str, &'a [String]),
     RemoveProbeLetters(&'a str, &'a [String]),
 }
 
@@ -382,6 +384,10 @@ impl Op<'_> {
             Op::ProbeLetters(account, most) => {
                 let some = json!({"accountId": account, "position": 0, "limit": most});
                 ("Email/query", some)
+            }
+            Op::ProbeLetterNames(account, ids) => {
+                let names = json!({"accountId": account, "ids": ids, "properties": ["messageId"]});
+                ("Email/get", names)
             }
             Op::RemoveProbeLetters(account, ids) => {
                 ("Email/set", json!({"accountId": account, "destroy": ids}))

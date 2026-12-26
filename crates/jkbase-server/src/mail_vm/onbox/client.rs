@@ -69,6 +69,11 @@ impl Mail {
         json["methodResponses"][0][1].clone()
     }
 
+    /// Whether it takes the host's secret.
+    pub(super) fn is_the_hosts(&self) -> bool {
+        self.manage("x:Domain/query", json!({}))["ids"].is_array()
+    }
+
     /// A mailbox without a quota of its own, and an app password for it.
     pub(super) fn make_mailbox(&self, name: &str) -> User {
         let domain = self.domain.get_or_init(|| {
@@ -156,7 +161,11 @@ impl<S: Read + Write> Imap<S> {
     }
 
     pub(super) fn count(&mut self) -> usize {
-        let said = self.say("STATUS INBOX (MESSAGES)").unwrap();
+        self.count_in("INBOX")
+    }
+
+    pub(super) fn count_in(&mut self, folder: &str) -> usize {
+        let said = self.say(&format!("STATUS {folder} (MESSAGES)")).unwrap();
         let (_, n) = said.split_once("MESSAGES ").expect("a count");
         n.split(')').next().unwrap().trim().parse().unwrap()
     }

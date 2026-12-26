@@ -82,7 +82,7 @@ fn tls_state(state: &AppState, r: &DomainRecord) -> (Option<String>, Option<Stri
     }
 }
 
-fn fmt_unix(t: u64) -> String {
+pub(super) fn fmt_unix(t: u64) -> String {
     use chrono::{TimeZone, Utc};
     Utc.timestamp_opt(t as i64, 0)
         .single()
