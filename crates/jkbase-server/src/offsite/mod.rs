@@ -14,6 +14,8 @@ mod config;
 mod control_copy;
 mod copy_job;
 mod copy_turns;
+#[cfg(test)]
+mod disk_allowance_tests;
 pub(crate) mod disk_copy;
 #[cfg(test)]
 mod disk_lanes_tests;

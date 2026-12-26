@@ -212,6 +212,7 @@ impl Watch {
                 on_since: now,
                 emails: state.emails,
                 uncopied: state.uncopied,
+                disks_on_since: state.disks_on_since,
                 ..KeeperState::default()
             };
         }
@@ -229,9 +230,11 @@ impl Watch {
         }
         let svc = self.files.get().cloned();
         let svc = svc.as_deref();
+        let since = state.disks_on_since.filter(|t| !is_to_come(*t, now));
+        state.disks_on_since = self.disks.then(|| since.unwrap_or(now));
         let expect = items::Expect {
             aside: &self.set_aside,
-            disks: self.disks,
+            disks_for: state.disks_on_since.map(|t| now.saturating_sub(t)),
         };
         let looked = items::look(&self.store, svc, &mut state, expect, now).await?;
         // Kept for as long as the same one may come again.

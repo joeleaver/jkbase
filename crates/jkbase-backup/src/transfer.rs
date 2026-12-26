@@ -486,6 +486,13 @@ pub struct SealedFile {
     sealed: (TempFile, Sealed),
 }
 
+impl SealedFile {
+    /// What it will be named at the provider ([`names::object`]).
+    pub fn id(&self) -> ObjectId {
+        self.id
+    }
+}
+
 /// What sealing one file produced: the seal's own facts and the data's, read in one pass.
 pub(crate) struct Sealed {
     pub(crate) info: SealedInfo,

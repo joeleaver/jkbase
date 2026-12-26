@@ -15,7 +15,8 @@
 //!    exact, and end the snapshot. **Only then upload**: the snapshot lives for the reading, never
 //!    for the network.
 //! 5. The provider must hold the file, or it is sent once more; then the record, then its row, with
-//!    what the disk takes up, which it is billed on.
+//!    what the disk takes up, which it is billed on. **The upload counts against the allowance from its
+//!    start**, whatever comes of it: turning backups off and on would else buy any number of them.
 //!
 //! - **Whatever stops it, nothing is left**: the snapshot is ended before anything else is decided,
 //!   the temp file goes when dropped, and without a record there is no copy. Dropped at an await it
@@ -50,7 +51,8 @@ use tokio::time::{Instant, sleep, sleep_until};
 use tracing::{error, info, warn};
 
 /// Copies a day per disk (one nightly, one after a bad one), and per tenant that many per live one.
-const DISK_COPIES_PER_DAY: usize = 2;
+/// Uploads begun count, so after two that failed a disk waits until the first is a day old.
+pub(super) const DISK_COPIES_PER_DAY: usize = 2;
 /// Tries at a freeze that failed only because somebody held a device for a moment. Each is a pause
 /// of the app.
 const FREEZE_TRIES: usize = 3;
@@ -181,7 +183,7 @@ pub(super) struct Shared {
     pub(super) limits: DiskLimits,
     pub(super) stamps: RefCell<Stamps>,
     /// Held from the look for other snapshots until this one has ended, never while sending: a small
-    /// disk waits for a big one's reading at most.
+    /// disk waits for a big one's reading at most, and once a turn.
     pub(super) snapshot: Mutex<()>,
 }
 
@@ -305,6 +307,14 @@ impl Worker {
             .await
             .context("reading the disk")?;
         drop(one_snapshot);
+        let name = sealed.id().to_hex();
+        if !(self.store).begin_backup_upload(&item, &name, DISK_COPIES_PER_DAY)? {
+            // One turned off has none either.
+            return skip(match self.is_on(&item)? {
+                true => Skip::Allowance,
+                false => Skip::Off,
+            });
+        }
         let Some(file) = self.upload_disk(limits, &item, &sealed).await? else {
             return skip(Skip::Off);
         };
@@ -492,8 +502,10 @@ impl Worker {
 
     /// Send the sealed disk until the provider holds that exact version: once more if it doesn't, and
     /// then no more. `None` once backups are off, asked all the while: what is sent is locked for a
-    /// month, and with no record nobody is billed for it or counts it. A file sent in parts is then left
-    /// unfinished, which the bucket's own rule clears away, as when the server stops.
+    /// month, and with no record nobody is billed for it. A file sent in parts is then left unfinished, as
+    /// when the server stops. This server's key can't end it: its parts stay until the rule for
+    /// unfinished uploads that the bucket must have does, a week after it began
+    /// (docs/cold-storage-tier-design.md, "Setting up a backup bucket"). The allowance bounds how many.
     async fn upload_disk(
         &self,
         limits: &DiskLimits,

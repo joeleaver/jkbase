@@ -156,7 +156,7 @@ Fencing stays as it is: `adopt_writer` still demands that Firecracker has exactl
 | Hold up other owners' copies | A disk copy uses its owner's turn in the existing rota ([copy turns](cold-storage-tier-design.md#the-life-of-a-copy)), one disk a turn, and an owner that overruns sits out turns. Reading ends after 15 minutes at the latest. [Small disks don't wait for big ones' uploads](#two-lanes) |
 | Pick an id that clashes with another's devices | [Names](#names) can't collide, and tables are checked |
 | Attack the host through the disk's contents | The host treats it as bytes: never mounts it, never runs `fsck` or `debugfs` on it. Only the keeper's throwaway microVM opens it |
-| Fill the bucket | One copy a night and one on demand per tenant per day, as for databases |
+| Fill the bucket | Two uploads a day per disk, and per owner two for each disk whose backups are on now. **An upload counts from its start**, whatever comes of it, so turning backups off and on buys none ([below](#unfinished-uploads)) |
 
 The reading step can't be split between turns, as the frozen view would have to stay. So `L` in that document's delay bounds becomes at least 4.5 minutes when somebody has 8 GB in use.
 
@@ -164,10 +164,19 @@ The reading step can't be split between turns, as the frozen view would have to 
 
 A turn is one disk's reading **and** its upload, which for a big disk takes hours at the job's read limit. So disks are copied in two lanes, each with its own owner turns: those with up to 2 GB in use, and larger ones.
 
-- **One lock for both**, from the look for other snapshots and the space check until the snapshot has ended. So there are never two, and a small disk waits for a big one's reading at most (15 minutes), never for its upload.
+- **One lock for both**, from the look for other snapshots and the space check until the snapshot has ended. So there are never two, and a small disk waits for one reading of a big one a turn at most (15 minutes), never for its upload.
   That wait isn't charged to its owner.
 - **A disk stays in the lane that first found it due** until it is copied, however its size changes, so it is copied once. Only one that has grown past 2 GB by its freeze is handed to the other lane, and never back.
 - **Space:** the other lane's sealed file is complete by the time the lock is free, so the space check sees it as used.
+
+### Unfinished uploads
+
+A sealed file over 1 GiB goes up in parts. The upload is given up when backups are turned off or the project is deleted, and cut off when the server stops. The parts already sent then stay at the provider, paid for by us, until the bucket's
+[rule for unfinished uploads](cold-storage-tier-design.md#setting-up-a-backup-bucket) ends them 7 days after the upload began. Until then no listing of files shows them.
+
+- **What an owner can cause is bounded by the allowance**: two uploads begun a day per disk, given up or not, so parts of about 14 of them at a time.
+- **The price of that:** a disk whose upload failed twice in a day isn't tried again until the first of the two is a day old, also when the provider was to blame.
+- A smaller file goes in one piece, and cut off it leaves nothing. If it lands as backups are turned off, it is locked for its 30 days with no record, counted all the same, and then the keeper deletes it.
 
 ## If something crashes
 
@@ -373,7 +382,8 @@ Each PR gets the adversarial review that isolation changes get.
 | 6 | **Restore one app**: fetch, intent, exchange, undo. A test that kills the server at every step | 1, 4 |
 | 7 | **`restore-disk`** for a lost server, runbook, one full rehearsal | 4 |
 
-PRs 1 and 3 can start at once. PR 5 needs no other PR here. **Turn it on after 4, 5 and 7**: a backup nobody has restored isn't one yet. PR 6 can follow: until it lands, restoring one app
+PRs 1 and 3 can start at once. PR 5 needs no other PR here. **Turn it on after 4, 5 and 7**: a backup nobody has restored isn't one yet. **And only once the bucket has its
+[rule for unfinished uploads](cold-storage-tier-design.md#setting-up-a-backup-bucket)**, read back with the owner's key: the server can't check it, and without it [parts of uploads given up](#unfinished-uploads) stay for good. PR 6 can follow: until it lands, restoring one app
 means `restore-disk` for that project alone, with jkbase-server stopped.
 
 ## Decisions for the owner

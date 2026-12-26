@@ -128,6 +128,18 @@ async fn there_are_never_two_snapshots() {
     r.assert_nothing_left();
 }
 
+/// The other lane's snapshot is waited for by a copy alone: a round begins, and ends, beside it, and
+/// calls nothing occupied.
+#[tokio::test]
+async fn a_round_does_not_wait_for_the_other_lanes_snapshot() {
+    let r = rig().await;
+    let state = state(limits());
+    let _others = state.shared.snapshot.lock().await;
+    r.devices.said().occupied = true;
+    let report = round(&r, &state, &mut DiskLane::new(Size::Small)).await;
+    assert!(!report.occupied);
+}
+
 /// Waiting for the other lane's snapshot costs an owner nothing.
 #[tokio::test]
 async fn a_wait_for_the_other_lane_is_not_charged() {
