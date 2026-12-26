@@ -34,7 +34,11 @@ pub enum SubmitError {
     /// Throttled, a 5xx, a network failure: retry with backoff.
     #[error("temporary: {0}")]
     Temporary(String),
-    /// The provider will never take this message (bad request, identity not verified, paused).
+    /// The provider doesn't have the sender's domain verified (yet, or for the moment). An app is
+    /// told like any refusal; a letter waits, as its writer can do nothing about it.
+    #[error("sender not verified: {0}")]
+    NotVerified(String),
+    /// The provider will never take this message (bad request, message refused).
     /// The string is an error code, never message content (P0-MAIL-10).
     #[error("permanent: {0}")]
     Permanent(String),

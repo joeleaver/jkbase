@@ -737,7 +737,9 @@ better one):**
   the trusted server, which holds the DKIM keys and approval state. The sandboxed edge only
   `submit`s (`jkbase-mail/src/backend/`), so its credential can only send and it never sees a
   private key (P0-MAIL-8). Two IAM users: `jkbase-mail-send` (SendEmail, only with a `prj-*` tenant)
-  and `jkbase-mail-control` (tenants, configuration sets, identities, pause; can't send).
+  and `jkbase-mail-control` (tenants, configuration sets, identities, pause; can't send). Projects
+  with mailboxes also need it to have `ses:GetEmailIdentity`
+  (docs/managed-mailboxes-design.md §6.2).
 - **Provider names use a random `mail_id`**, minted when outbound is requested: tenant and
   configuration set are both `prj-<mail_id>-tx`. Counters and suppressions are keyed by it, so a
   re-created slug (new owner, new `mail_id`) starts clean, and teardown works from the provisioned

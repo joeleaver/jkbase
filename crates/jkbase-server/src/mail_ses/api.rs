@@ -9,8 +9,8 @@ use aws_sdk_sesv2::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_sesv2::operation::get_email_identity::GetEmailIdentityOutput;
 use aws_sdk_sesv2::types::{
     BehaviorOnMxFailure, DkimSigningAttributes, DkimSigningAttributesOrigin, DkimStatus,
-    EventDestinationDefinition, EventType, MailFromDomainStatus, ReputationEntityType, SendingStatus, SnsDestination,
-    SuppressionOptions,
+    EventDestinationDefinition, EventType, MailFromDomainStatus, ReputationEntityType,
+    SendingStatus, SnsDestination, SuppressionOptions,
 };
 
 /// Every SES event jkbase-mail consumes (design §4(e)); opens and clicks are never tracked.
@@ -161,8 +161,7 @@ fn verified(r: &GetEmailIdentityOutput) -> bool {
             dkim,
             Some(DkimStatus::Success | DkimStatus::TemporaryFailure)
         )
-        && mail_from
-            .is_some_and(|m| *m.mail_from_domain_status() == MailFromDomainStatus::Success)
+        && mail_from.is_some_and(|m| *m.mail_from_domain_status() == MailFromDomainStatus::Success)
 }
 
 /// The live SES v2 client.

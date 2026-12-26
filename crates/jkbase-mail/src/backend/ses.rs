@@ -110,10 +110,15 @@ fn classify_service(e: &SendEmailError, status: u16) -> SubmitError {
         E::LimitExceededException(_) => SubmitError::Temporary("LimitExceeded".into()),
         E::SendingPausedException(_) => SubmitError::Temporary("SendingPaused".into()),
         E::AccountSuspendedException(_) => SubmitError::Temporary("AccountSuspended".into()),
-        // This message (or its identity) will never be taken.
+        // SES's words for an identity it hasn't verified have no code of their own. Only ever
+        // read here.
+        E::MessageRejected(m) if m.message().is_some_and(|m| m.contains("not verified")) => {
+            SubmitError::NotVerified("MessageRejected".into())
+        }
+        // This message will never be taken.
         E::MessageRejected(_) => SubmitError::Permanent("MessageRejected".into()),
         E::MailFromDomainNotVerifiedException(_) => {
-            SubmitError::Permanent("MailFromDomainNotVerified".into())
+            SubmitError::NotVerified("MailFromDomainNotVerified".into())
         }
         // The configuration set or provider tenant we named is missing: ours, not the message's,
         // so a 202'd message waits (to the 24 h horizon, where it fails visibly) like the platform
@@ -210,7 +215,8 @@ impl DeliveryBackend for SesBackend {
 mod tests {
     use super::*;
     use aws_sdk_sesv2::types::error::{
-        MessageRejected, NotFoundException, TooManyRequestsException,
+        MailFromDomainNotVerifiedException, MessageRejected, NotFoundException,
+        TooManyRequestsException,
     };
 
     #[test]
@@ -260,6 +266,22 @@ mod tests {
         assert!(matches!(
             classify_service(&rejected, 400),
             SubmitError::Permanent(c) if c == "MessageRejected"
+        ));
+        let unverified = SendEmailError::MessageRejected(
+            MessageRejected::builder()
+                .message(
+                    "Email address is not verified. The following identities failed: a.example",
+                )
+                .build(),
+        );
+        assert!(matches!(
+            classify_service(&unverified, 400),
+            SubmitError::NotVerified(c) if c == "MessageRejected"
+        ));
+        let mail_from = MailFromDomainNotVerifiedException::builder().build();
+        assert!(matches!(
+            classify_service(&SendEmailError::MailFromDomainNotVerifiedException(mail_from), 400),
+            SubmitError::NotVerified(c) if c == "MailFromDomainNotVerified"
         ));
         // Our configuration set or tenant missing: keep the mail.
         let missing = SendEmailError::NotFoundException(NotFoundException::builder().build());

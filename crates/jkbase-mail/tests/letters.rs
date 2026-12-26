@@ -468,6 +468,28 @@ async fn a_recipient_refused_since_is_left_off() {
     assert_eq!(rec.sent.keys().collect::<Vec<_>>(), ["bob@example.org"]);
 }
 
+/// The provider lost a domain's verification: its letters wait, and an app hears of it at once, as
+/// ever.
+#[tokio::test]
+async fn an_unverified_sender_keeps_letters_but_not_app_mail() {
+    let s = mailboxes().await;
+    let id = letter(&s, &["x@example.org"]).await;
+    s.edge.capture.fail_next(1, Fail::NotVerified);
+    let t = now();
+    assert_eq!(s.edge.letters.tick(t).await.unwrap().deferred, 1);
+    assert_eq!(send_record(&s.h.store, &id).state, SendState::Authorized);
+    let later = t + 2 * BACKOFF_BASE_SECS;
+    assert_eq!(s.edge.letters.tick(later).await.unwrap().settled, 1);
+    assert_eq!(s.edge.capture.captured().len(), 1);
+
+    let mut app = connect(&s, APP).await;
+    let id = queued(write(&mut app, JO, &["x@example.org"], &message(JO, "")).await);
+    s.edge.capture.fail_next(1, Fail::NotVerified);
+    assert_eq!(s.edge.worker.tick(now()).await.unwrap().settled, 1);
+    let rec = send_record(&s.h.store, &id);
+    assert!(matches!(rec.state, SendState::Failed { .. }), "{rec:?}");
+}
+
 /// The id is on disk before the server hears of it: a letter whose report failed, or that a crash
 /// cut off there, is reported again and never sent again.
 #[tokio::test]

@@ -358,5 +358,7 @@ async fn identity_verified_is_one_read() {
     assert!(is_gone(p.identity_verified("a.example").await.unwrap_err()));
     let denied = "GetEmailIdentity: AccessDeniedException".to_string();
     fake.fail("GetEmailIdentity", SesError::Failed(denied));
-    assert!(!is_gone(p.identity_verified("a.example").await.unwrap_err()));
+    assert!(!is_gone(
+        p.identity_verified("a.example").await.unwrap_err()
+    ));
 }

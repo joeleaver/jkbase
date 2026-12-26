@@ -135,7 +135,7 @@ impl ConfirmWorker {
                 }
                 true
             }
-            Err(SubmitError::Permanent(code)) => {
+            Err(SubmitError::Permanent(code) | SubmitError::NotVerified(code)) => {
                 tracing::warn!(conf_id = %item.conf_id, code = %code, "confirmation refused by provider");
                 self.failed(&item.conf_id, true).await;
                 false
