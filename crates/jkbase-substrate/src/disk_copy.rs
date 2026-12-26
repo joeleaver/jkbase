@@ -54,6 +54,10 @@ fn err<T>(why: impl Into<String>) -> Result<T> {
     Err(SubstrateError::Backend(why.into()))
 }
 
+fn also_on<T>(others: &[String]) -> Result<T> {
+    err(format!("also on the image: {}", others.join(", ")))
+}
+
 /// Where snapshot areas live (one directory per id, outside the data disks) and how devices are named.
 #[derive(Debug, Clone)]
 pub struct Place {
@@ -89,6 +93,14 @@ impl Place {
 
     pub fn area(&self, id: &str) -> PathBuf {
         self.areas.join(id).join("area")
+    }
+
+    /// The room that the area of a disk of `disk` bytes takes, all of it from the start: the disk and
+    /// 2%, so that a small one can't overflow it, up to the most.
+    pub fn area_bytes(&self, disk: u64) -> u64 {
+        (disk + disk / 50)
+            .min(self.area_max)
+            .next_multiple_of(CHUNK * 512)
     }
 }
 
@@ -204,11 +216,6 @@ struct Area {
 }
 
 impl Area {
-    /// The disk and 2%, so that a small one can't overflow it.
-    fn bytes(disk: u64, max: u64) -> u64 {
-        (disk + disk / 50).min(max).next_multiple_of(CHUNK * 512)
-    }
-
     fn make(path: PathBuf, bytes: u64, cancel: &Cancel) -> Result<(Self, File)> {
         let dir = path.parent().expect("an area is in its id's directory");
         std::fs::create_dir_all(dir)?;
@@ -284,8 +291,7 @@ impl Prepared {
         if !m.is_file() || m.len() == 0 || m.len() % 4096 != 0 {
             return err(format!("{} is not a disk image", img.display()));
         }
-        let (area, area_file) =
-            Area::make(place.area(id), Area::bytes(m.len(), place.area_max), cancel)?;
+        let (area, area_file) = Area::make(place.area(id), place.area_bytes(m.len()), cancel)?;
         // Before the first look at who has the image, so that nothing falls between the two.
         let watch = Watch::new(&file)?;
         let bind = |f: &File, name: &Path| -> Result<Loop> {
@@ -492,7 +498,7 @@ impl CopyDevices {
         if others.is_empty() {
             return Ok(());
         }
-        err(format!("also on the image: {}", others.join(", ")))
+        also_on(&others)
     }
 
     /// The live device is the one made here, over loop B.

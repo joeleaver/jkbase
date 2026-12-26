@@ -154,8 +154,9 @@ fn real_vm_moves_there_and_back() {
         let told = Told::default();
         let d = s.devices();
         let to = Vm {
-            api: vm.socket_path(),
+            api: &vm.api(),
             drive_id: "data",
+            drive: &vm.data_drive(),
             records: &told,
             doubt: Doubt::new(s.dir.join("doubt"), "real"),
             budget: pause::BUDGET,

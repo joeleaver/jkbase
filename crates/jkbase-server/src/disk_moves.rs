@@ -14,9 +14,10 @@ pub(crate) mod records;
 use crate::adoption::proc_alive_at;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
-use jkbase_orch::pause::{self, Drive, Outcome, Resumed};
+use jkbase_orch::pause::{self, Api, Outcome, Resumed};
+use jkbase_orch::vm::DataDrive;
 use jkbase_substrate::disk_copy::{CopyDevices, Doubt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
 use std::time::Duration;
@@ -26,11 +27,23 @@ pub(crate) trait Records {
     fn name(&self, loop_dev: &Path) -> Result<()>;
 }
 
+/// How the VM's Firecracker is told of a device.
+pub(crate) trait Drive {
+    /// [`DataDrive::seen_as`].
+    fn seen_as(&self, dev: &Path) -> Result<PathBuf>;
+}
+
+impl Drive for DataDrive {
+    fn seen_as(&self, dev: &Path) -> Result<PathBuf> {
+        DataDrive::seen_as(self, dev)
+    }
+}
+
 /// The running VM and how to move it.
 pub(crate) struct Vm<'a> {
-    /// Firecracker's API socket.
-    pub api: &'a Path,
+    pub api: &'a Api,
     pub drive_id: &'a str,
+    pub drive: &'a dyn Drive,
     pub records: &'a dyn Records,
     /// Whether a write of this VM failed that its guest hasn't heard of ([`doubt`]).
     pub doubt: Doubt,
@@ -67,7 +80,8 @@ pub(crate) struct Moved {
     pub on: On,
     /// `None` if the VM wasn't paused.
     pub pause: Option<Duration>,
-    /// Why it isn't what was asked for. Going there, any error means that there is no copy.
+    /// Why it isn't what was asked for. Going there, any error means that there is no copy; if it is a
+    /// [`SubstrateError::LoopHeld`](jkbase_substrate::SubstrateError::LoopHeld), another try may do.
     pub error: Option<anyhow::Error>,
 }
 
@@ -83,8 +97,8 @@ impl Moved {
     fn after(o: Outcome) -> Self {
         Self {
             on: match (o.resumed, o.drive) {
-                (Resumed::Yes, Drive::Old) => On::Old,
-                (Resumed::Yes, Drive::New) => On::New,
+                (Resumed::Yes, pause::Drive::Old) => On::Old,
+                (Resumed::Yes, pause::Drive::New) => On::New,
                 _ => On::Lost,
             },
             pause: Some(o.length),
@@ -127,6 +141,37 @@ fn is_of(lock: &VmGuard, d: &CopyDevices) -> Result<()> {
     Ok(())
 }
 
+/// One pause for the move from `old` to `new`, which `work` makes with what it is given.
+///
+/// A jailed Firecracker's path is made to lead to `new` before the pause, as that may wait for a disk. It
+/// leads back if the VM stayed. If nobody knows, it is left: the request may still be carried out. A
+/// server that dies before the pause leaves the jail's node naming `new` by a device number that may be
+/// reused, for another's disk too, and the VMM may be the attacker's. Jailed VMs aren't copied; this has
+/// to be settled before they are.
+fn pause_to_move(
+    vm: &Vm<'_>,
+    (old, new): (&Path, &Path),
+    work: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+) -> Result<Outcome> {
+    let name = |dev| vm.drive.seen_as(dev).context("Firecracker's path");
+    let seen = name(new)?;
+    let mut paused = pause::paused(vm.api, vm.budget, |p| {
+        work(&mut || p.move_drive(vm.drive_id, &seen))
+    });
+    let stayed = match &paused {
+        Ok(o) => o.drive == pause::Drive::Old,
+        Err(_) => true,
+    };
+    if stayed && let Err(n) = name(old) {
+        let why = format!("and its path still leads to the new device: {n:#}");
+        match &mut paused {
+            Ok(o) => o.error = o.error.take().map(|e| e.context(why)),
+            Err(_) => paused = paused.context(why),
+        }
+    }
+    paused
+}
+
 /// Move the VM from `from`, its loop, to the live device. If there is no error, the frozen device
 /// shows the disk as it was in the pause, and may be read without the lock.
 pub(crate) fn there(lock: &VmGuard, d: &CopyDevices, from: &Path, vm: &Vm<'_>) -> Moved {
@@ -146,11 +191,11 @@ pub(crate) fn there(lock: &VmGuard, d: &CopyDevices, from: &Path, vm: &Vm<'_>) -
         Err(e) => Moved::not(e),
         Ok(()) => {
             (vm.at)(Step::Recorded);
-            let paused = pause::paused(vm.api, vm.budget, |p| {
+            let paused = pause_to_move(vm, (from, d.node()), |go| {
                 (vm.at)(Step::Paused);
                 step.ready()?;
                 (vm.at)(Step::Ready);
-                p.move_drive(vm.drive_id, d.node())?;
+                go()?;
                 (vm.at)(Step::Moved);
                 step.left()?;
                 (vm.at)(Step::Alone);
@@ -192,11 +237,11 @@ pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
         Ok(s) => s,
         Err(e) => return Moved::not(e),
     };
-    let paused = pause::paused(vm.api, vm.budget, |p| {
+    let paused = pause_to_move(vm, (d.node(), d.loop_dev()), |go| {
         (vm.at)(Step::Paused);
         step.ready()?;
         (vm.at)(Step::Ready);
-        p.move_drive(vm.drive_id, d.loop_dev())?;
+        go()?;
         (vm.at)(Step::Moved);
         Ok(())
     });
@@ -237,6 +282,10 @@ pub(crate) async fn no_more_pauses() {
 
 #[cfg(test)]
 pub(crate) mod onbox;
+
+#[cfg(test)]
+#[path = "disk_moves_tests.rs"]
+mod pauses;
 
 #[cfg(test)]
 mod tests {

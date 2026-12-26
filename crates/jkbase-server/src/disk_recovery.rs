@@ -17,7 +17,7 @@ use crate::vm_lock::VmGuard;
 use crate::{handoff, rootfs_cas};
 use anyhow::{Context, Result, bail};
 use futures_util::future::join_all;
-use jkbase_orch::pause;
+use jkbase_orch::pause::{self, Api};
 use jkbase_substrate::DataDiskProvider;
 use jkbase_substrate::disk_copy::Copies;
 use std::panic::resume_unwind;
@@ -120,11 +120,15 @@ fn settle_vm(lock: &VmGuard, site: &Site, pid: u32, sock: &Path) -> Result<()> {
     if !ours {
         return Ok(());
     }
+    let api = Api {
+        socket: sock.to_path_buf(),
+        pid: Some(pid),
+    };
     let (known, resumed) = side_by_side(
         // Let go of at once, it stays registered if there is a live device: a VM's adoption,
         // hibernation and boot have to know what it is on.
         || site.copies.take_over(id).map(drop),
-        || pause::resume_if_paused(sock),
+        || pause::resume_if_paused(&api),
     );
     match resumed {
         Ok(true) => {

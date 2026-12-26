@@ -29,7 +29,8 @@ struct State {
 pub(super) struct Guest {
     state: Arc<Mutex<State>>,
     refuse: Arc<AtomicBool>,
-    api: PathBuf,
+    api: Api,
+    drive: DataDrive,
     writer: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -75,7 +76,11 @@ impl Guest {
         let g = Self {
             state,
             refuse,
-            api,
+            api: Api {
+                socket: api,
+                pid: None,
+            },
+            drive: DataDrive::default(),
             writer: Some(writer),
         };
         g.run_for(200);
@@ -91,8 +96,9 @@ impl Guest {
         Vm {
             api: &self.api,
             drive_id: "data",
+            drive: &self.drive,
             records,
-            doubt: Doubt::new(self.api.with_extension("doubt"), "stand-in"),
+            doubt: Doubt::new(self.api.socket.with_extension("doubt"), "stand-in"),
             budget,
             at,
         }

@@ -121,6 +121,13 @@ pub enum SubstrateError {
     /// Somebody writes the VM's pages down already ([`disk_copy::Doubt::marked`]).
     #[error("the VM's pages are being written down already")]
     PushGoesOn,
+    /// The loop a VM was moved off is held by somebody without business there, as udev, so the copy is
+    /// void. The VM runs on, and the next try may well do.
+    #[error("{dev}, which the VM left, is still held after {waited:?}")]
+    LoopHeld {
+        dev: String,
+        waited: std::time::Duration,
+    },
     /// The lease for `scope` is currently held by a live holder (not expired).
     #[error("lease for '{scope}' is held by another holder")]
     LeaseHeld { scope: String },
