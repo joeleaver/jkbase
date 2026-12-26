@@ -88,7 +88,7 @@ pub(super) async fn remove(
         };
         places::may_delete(&data_dir, &project, &left)?;
         end(&platform, &vm, None, Then::Removed).await?;
-        upgrade::remove_kept(&data_dir, &project)?;
+        upgrade::remove_all(&data_dir, &project)?;
         places::unclaim(&data_dir, &project)?;
         for l in left.iter().filter(|l| l.project_id == project) {
             store.mail_vm_removed(&l.mbx_id)?;

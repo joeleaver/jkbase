@@ -40,11 +40,10 @@ enum Killed {
     Back,
     DiskBack,
     ImageBack,
-    AllBack,
 }
 use Killed as K;
 
-const ALL: [Killed; 10] = [
+const ALL: [Killed; 9] = [
     K::Copying,
     K::CopyInPart,
     K::CopyWhole,
@@ -54,7 +53,6 @@ const ALL: [Killed; 10] = [
     K::Back,
     K::DiskBack,
     K::ImageBack,
-    K::AllBack,
 ];
 
 /// The files and the record as a driver killed at `at` leaves them.
@@ -182,14 +180,48 @@ async fn a_failed_one_and_one_never_driven_are_put_back() {
 async fn deleted_in_the_middle_nothing_is_left() {
     for at in ALL {
         let (r, k) = killed(at).await;
+        std::fs::write(&k.proven, b"").unwrap();
         r.store.delete_mailbox_plane("shop", 2).unwrap();
         r.round(true).await;
-        for file in [&k.disk, &k.image, &k.copy, &k.part, &k.old_image] {
+        for file in [&k.disk, &k.image, &k.copy, &k.part, &k.old_image, &k.proven] {
             assert!(!file.exists(), "{at:?}: {file:?}");
         }
         assert!(r.store.mail_vms_to_remove().unwrap().is_empty(), "{at:?}");
         assert!(places::unknown(r.dir.path(), |_| false).is_empty());
     }
+}
+
+/// The new version passed its checks, and may have served: the control store was put back from a
+/// backup made in the middle, or the driver was killed before it opened the plane.
+#[tokio::test]
+async fn a_proven_disk_is_never_replaced() {
+    for at in [K::NewVersionRan, K::Back] {
+        for copy_expired in [false, true] {
+            let (r, k) = killed(at).await;
+            std::fs::write(&k.proven, b"").unwrap();
+            if copy_expired {
+                k.remove().unwrap();
+            }
+            r.round(true).await;
+            assert_eq!(std::fs::read(&k.disk).unwrap(), NEW, "{at:?}");
+            assert_eq!(std::fs::read(&k.image).unwrap(), NEW, "{at:?}");
+            assert!(!k.copy.exists() && !k.old_image.exists() && k.proven.exists());
+            assert_eq!(r.plane().state, PlaneState::Starting, "{at:?}");
+            let why = record(&r).why.unwrap();
+            assert_eq!(why.contains("stays"), at < K::Back, "{why}");
+            assert!(r.store.mail_vm_may_run("shop").is_ok());
+        }
+    }
+}
+
+/// A newer version's state: its files are that version's to move.
+#[tokio::test]
+async fn a_state_this_build_doesnt_know_is_left_alone() {
+    let (r, _k) = killed(K::Back).await;
+    let mut plane = r.plane();
+    assert!(to_undo(&plane));
+    plane.state = PlaneState::Unknown;
+    assert!(!to_undo(&plane));
 }
 
 /// An image kept by an earlier upgrade, which this one hadn't deleted yet, names older layers still.
@@ -285,6 +317,7 @@ async fn a_late_undo_does_nothing() {
 /// `shop` serves with the new version since `now` = 1, and has kept the old one's disk.
 async fn kept() -> (Rig, Kept) {
     let (r, k) = killed(K::NewVersionRan).await;
+    std::fs::write(&k.proven, b"").unwrap();
     step(&r, UpgradeMove::Proven { now: 1 });
     (r, k)
 }
@@ -305,6 +338,7 @@ async fn the_kept_disk_goes_after_its_time_and_the_new_one_stays() {
     std::fs::rename(&aside, &k.disk).unwrap();
     expire(last).await.unwrap();
     assert!(!k.copy.exists() && !k.old_image.exists());
+    assert!(k.proven.exists(), "it says so of the disk that stays");
     assert_eq!(std::fs::read(&k.disk).unwrap(), NEW);
     assert_eq!(std::fs::read(&k.image).unwrap(), NEW);
     assert_eq!(r.plane().upgrade, None);

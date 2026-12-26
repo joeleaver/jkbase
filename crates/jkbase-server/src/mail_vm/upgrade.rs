@@ -3,15 +3,21 @@
 //! written before it was taken; the files tell the rest.
 //!
 //! **What whoever goes forward has to keep to**, for the way back to be right wherever it is killed:
+//! - it works in the keeper's own step for the project, from begin to end, so that nothing here runs
+//!   beside it. The next step finds a record past `Asked` only if it died. One still at `Asked` is
+//!   driven from there, by whichever server finds it;
+//! - before the VM goes down, all that an earlier upgrade left is deleted, for good: what it kept, and
+//!   [`vm_paths::proven`];
 //! - the copy is made as [`vm_paths::kept_part`] and becomes [`vm_paths::kept`] when it is whole and
 //!   on the disk for good. Only then is its inode put on record, and only then does anything touch the
 //!   disk itself;
-//! - the image of before is kept, whole at once, after that inode is on record and before the image
-//!   is replaced;
-//! - what an earlier upgrade kept is deleted, for good, before the VM goes down.
+//! - the image of before is kept as a hard link, after that inode is on record, and the link is on the
+//!   disk for good before the image is replaced;
+//! - when all checks have passed, `proven` is made, for good, and only then is the plane opened.
 //!
 //! So without an inode on record disk and image are the old version's, and an image that is kept
-//! isn't back yet.
+//! isn't back yet. **A disk that is `proven` is never replaced**: a control store put back from a
+//! backup may be of the middle of an upgrade that went well long ago.
 
 use super::{places, stop};
 use crate::platform::PlatformState;
@@ -33,11 +39,12 @@ pub(super) fn to_undo(plane: &MailboxPlane) -> bool {
     let step = plane.upgrade.as_ref().map(|u| u.step);
     // Just begun, it has yet to be driven.
     let begun = step == Some(UpgradeStep::Asked) && plane.state == PlaneState::Upgrading;
-    plane.in_upgrade() && !begun
+    // A newer version's state isn't ours.
+    plane.in_upgrade() && !begun && plane.state != PlaneState::Unknown
 }
 
-/// Put the old version's disk and layers back, with the VM proven dead. After an `Ok` the plane is as
-/// if never upgraded, or it changed meanwhile and the next round looks again. May be done again from
+/// Put the old version's disk and layers back, with the VM proven dead; or end the upgrade with the new
+/// version, if that is proven. After an `Ok` the upgrade is over, or the plane changed meanwhile and the next round looks again. May be done again from
 /// wherever it was killed.
 pub(super) async fn undo(platform: &Arc<Mutex<PlatformState>>, plane: &MailboxPlane) -> Result<()> {
     let (platform, plane) = (platform.clone(), plane.clone());
@@ -49,7 +56,8 @@ pub(super) async fn undo(platform: &Arc<Mutex<PlatformState>>, plane: &MailboxPl
             let plat = platform.lock().await;
             (plat.store.clone(), plat.data_dir.clone())
         };
-        let Some(plane) = going_back(&store, &plane)? else {
+        let proven = Kept::of(&data_dir, &project).proven.try_exists()?;
+        let Some(plane) = going_back(&store, &plane, proven)? else {
             return Ok(());
         };
         stop::stop_locked(&platform, &vm).await?;
@@ -68,7 +76,7 @@ pub(super) async fn undo(platform: &Arc<Mutex<PlatformState>>, plane: &MailboxPl
             .is_some()
         {
             let why = plane.upgrade.and_then(|u| u.why);
-            error!(%project, why, "mail server's upgrade undone; it has its old version and disk");
+            error!(%project, why, "mail server's upgrade was interrupted and is ended");
         }
         Ok(())
     })
@@ -77,10 +85,14 @@ pub(super) async fn undo(platform: &Arc<Mutex<PlatformState>>, plane: &MailboxPl
 
 /// The plane with step `Back` on record, from which on its VM may not run. `None`: it isn't as `seen`
 /// any more.
-fn going_back(store: &Store, seen: &MailboxPlane) -> Result<Option<MailboxPlane>> {
+fn going_back(store: &Store, seen: &MailboxPlane, proven: bool) -> Result<Option<MailboxPlane>> {
     let step = seen.upgrade.as_ref().map(|u| u.step);
     if step != Some(UpgradeStep::Back) {
-        let why = format!("interrupted at step {step:?}, {:?}", seen.state);
+        let end = match proven {
+            true => "; the new version had passed its checks and stays",
+            false => "",
+        };
+        let why = format!("interrupted at step {step:?}, {:?}{end}", seen.state);
         return store.step_mail_upgrade(seen, UpgradeMove::Back(&why));
     }
     let now = store.mailbox_plane(&seen.project_id)?;
@@ -89,6 +101,7 @@ fn going_back(store: &Store, seen: &MailboxPlane) -> Result<Option<MailboxPlane>
 
 #[derive(Debug, PartialEq, Eq)]
 enum Disk {
+    /// The one to boot, with its layers: the old version's, or a proven new one.
     InPlace,
     /// Neither file is the old version's disk, for this reason. Nothing was touched.
     Lost(&'static str),
@@ -101,6 +114,8 @@ struct Kept {
     part: PathBuf,
     image: PathBuf,
     old_image: PathBuf,
+    /// Not kept, but said of `disk`.
+    proven: PathBuf,
 }
 
 impl Kept {
@@ -111,6 +126,7 @@ impl Kept {
             copy: vm_paths::kept(&disk),
             part: vm_paths::kept_part(&disk),
             old_image: vm_paths::kept(&image),
+            proven: vm_paths::proven(&disk),
             disk,
             image,
         }
@@ -118,7 +134,11 @@ impl Kept {
 
     /// Delete it all, for good.
     fn remove(&self) -> Result<()> {
-        for path in [&self.copy, &self.part, &self.old_image] {
+        self.remove_these(&[&self.copy, &self.part, &self.old_image])
+    }
+
+    fn remove_these(&self, these: &[&Path]) -> Result<()> {
+        for path in these {
             match std::fs::remove_file(path) {
                 Err(e) if e.kind() != ErrorKind::NotFound => {
                     return Err(e).with_context(|| format!("remove {}", path.display()));
@@ -138,6 +158,11 @@ fn put_back(data_dir: &Path, plane: &MailboxPlane) -> Result<Disk> {
         return Ok(Disk::Lost("the mail disk is another plane's"));
     }
     let recorded = plane.upgrade.as_ref().and_then(|u| u.copy_ino);
+    // As if it had never been touched.
+    let recorded = match kept.proven.try_exists()? {
+        true => None,
+        false => recorded,
+    };
     match (recorded, inode(&kept.disk)?, inode(&kept.copy)?) {
         // Never touched; the copy may not even be whole.
         (None, Some(_), _) => {}
@@ -176,7 +201,7 @@ pub(super) async fn expire(
     tokio::task::spawn_blocking(move || {
         // Without its disk the copy is the last there is of the mail.
         places::check(&dir, &p)?;
-        remove_kept(&dir, &p.project_id)
+        Kept::of(&dir, &p.project_id).remove()
     })
     .await??;
     if store.mail_upgrade_copy_gone(plane)? {
@@ -185,9 +210,11 @@ pub(super) async fn expire(
     Ok(())
 }
 
-/// Delete what an upgrade of `project`'s mail server left, whatever came of it.
-pub(super) fn remove_kept(data_dir: &Path, project: &str) -> Result<()> {
-    Kept::of(data_dir, project).remove()
+/// Delete all that upgrades of `project`'s mail server left, whatever came of them.
+pub(super) fn remove_all(data_dir: &Path, project: &str) -> Result<()> {
+    let kept = Kept::of(data_dir, project);
+    kept.remove()?;
+    kept.remove_these(&[&kept.proven])
 }
 
 fn inode(path: &Path) -> Result<Option<u64>> {

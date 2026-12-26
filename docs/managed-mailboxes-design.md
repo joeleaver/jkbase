@@ -239,7 +239,12 @@ of the disk**, and the copy is only useful while nothing new has been accepted:
 The step reached is recorded in the control store before each move (`store/mailbox_upgrade.rs`), so after a
 restart in the middle the next server undoes it. A plane with an unfinished record can't become `on`, and its
 VM runs for the upgrade only, also after a revocation and a new approval: first the old disk is put back. The
-copy's inode is on record: a disk that has it is the copy, already back in its place. A second upgrade within
+copy's inode is on record: a disk that has it is the copy, already back in its place. If neither file is that
+copy, nothing boots and nothing is deleted: the plane is `failed`, and the operator has to find the disk. The
+metadata image of before is kept too, so that a server start in the middle keeps the old layers. Copy and image
+count as the project's storage. A file beside the disk says that its version passed the checks: such a disk is
+never replaced, even if a control store put back from a backup is of the middle of that upgrade
+(`mail_vm/upgrade.rs`). A second upgrade within
 the 7 days needs the operator's word that the earlier copy may go. VMs are upgraded one at a time by an
 operator command, first the platform's own project, and a failure stops the run. Downtime is mostly the copy,
 so it grows with the disk [A].

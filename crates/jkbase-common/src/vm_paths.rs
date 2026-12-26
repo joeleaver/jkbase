@@ -70,6 +70,12 @@ pub fn kept_part(of: &Path) -> PathBuf {
     with_suffix(of, ".old.part")
 }
 
+/// Beside the mail VM's `disk`: it is a version's that passed its checks, so nothing may be put back
+/// over it, whatever a control store restored from a backup says.
+pub fn proven(disk: &Path) -> PathBuf {
+    with_suffix(disk, ".proven")
+}
+
 fn with_suffix(of: &Path, suffix: &str) -> PathBuf {
     let mut path = of.as_os_str().to_owned();
     path.push(suffix);
