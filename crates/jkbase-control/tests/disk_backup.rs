@@ -87,7 +87,7 @@ async fn serve(store: &Store, dir: &std::path::Path, offered: bool) -> std::net:
     let logs = LogStore::new(dir.join("logs"));
     let mut state = AppState::new(store.clone(), logs, dir.join("data/hosting"));
     state.admin_token = Some(ADMIN.into());
-    state.disk_backups_offered = offered;
+    state.disk_backups_offered = offered.into();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(Arc::new(state), "jkbase.app".into());
@@ -135,7 +135,7 @@ async fn not_offered_they_do_not_exist() {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(&dir.path().join("x.redb")).unwrap();
     let fresh = AppState::new(s, LogStore::new(dir.path().join("l")), dir.path().into());
-    assert!(!fresh.disk_backups_offered);
+    assert!(!fresh.disk_backups_offered.into_inner());
 
     let w = world(false).await;
     for admin in [false, true] {

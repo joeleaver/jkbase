@@ -13,6 +13,7 @@ use jkbase_common::disk_backup::{
     self as common, BilledSpan, DiskBackup, DiskPricing, KEPT_AFTER_OFF_DAYS, PRICING,
     SetDiskBackup,
 };
+use std::sync::atomic::Ordering;
 
 pub(super) async fn set_project_disk_backup(
     State(state): State<Arc<AppState>>,
@@ -119,7 +120,7 @@ pub(super) async fn view(
     project: &Project,
     now: u64,
 ) -> anyhow::Result<Option<DiskBackup>> {
-    let offered = state.disk_backups_offered;
+    let offered = state.disk_backups_offered.load(Ordering::Relaxed);
     let on = state.store.disk_backup_on(project)?;
     if !offered && on.is_none() {
         return Ok(None);

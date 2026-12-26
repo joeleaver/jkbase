@@ -25,7 +25,7 @@ use crate::loop_dev::{self, backing};
 use crate::loops::{Loops, identity};
 use crate::{Result, SubstrateError};
 pub use doubt::Doubt;
-pub use leftovers::{Leftover, has_open, loop_open_by};
+pub use leftovers::{Leftover, has_open, has_open_still, loop_open_by};
 pub use registry::{AtWork, Copies, TakenOver};
 use removal::remove;
 use std::fs::File;
@@ -33,7 +33,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 pub use steps::{Back, There};
 use watch::Watch;
@@ -558,13 +558,23 @@ impl CopyDevices {
     /// Asked when the reading has ended and before anything read is used: was it the disk as it was at
     /// the one moment? Nobody else can have written since, and the snapshot lost nothing.
     pub fn still_exact(&self) -> Result<()> {
-        let checked = (|| {
+        self.exact_and_alone()?;
+        std::thread::sleep(SETTLE);
+        self.undisturbed()
+    }
+
+    /// The kernel takes a loop off its list a moment before it closes the file, so one that had just
+    /// gone at this look is given [`SETTLE`] to show at the next. One that comes from here on is too
+    /// late to matter: the reading has ended.
+    fn exact_and_alone(&self) -> Result<()> {
+        self.or_void(|| {
             self.check_exact()?;
-            self.alone()?;
-            // The kernel takes a loop off its list a moment before it closes the file, so one that
-            // had just gone when we looked is given time to show. One that comes from here on is
-            // too late to matter: the reading has ended.
-            std::thread::sleep(SETTLE);
+            self.alone()
+        })
+    }
+
+    fn undisturbed(&self) -> Result<()> {
+        self.or_void(|| {
             if self.closed()? != 0 {
                 return err("somebody else had the image open for writing");
             }
@@ -577,12 +587,28 @@ impl CopyDevices {
             }
             // Dropping the view voids it first, so one dropped meanwhile shows here.
             self.check_exact()
-        })();
+        })
+    }
+
+    fn or_void(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
+        let checked = check();
         if let Err(e) = &checked {
             self.void(e.to_string());
         }
         checked
     }
+}
+
+/// [`CopyDevices::still_exact`] for a copier, which has no share in the devices while it waits: a boot
+/// that ends the copy meanwhile would find loop B kept.
+pub fn still_exact(copy: &Weak<CopyDevices>) -> Result<()> {
+    let there = || {
+        let gone = || SubstrateError::Backend("the copy gave way".into());
+        copy.upgrade().ok_or_else(gone)
+    };
+    there()?.exact_and_alone()?;
+    std::thread::sleep(SETTLE);
+    there()?.undisturbed()
 }
 
 #[cfg(test)]

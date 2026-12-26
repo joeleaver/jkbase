@@ -2,6 +2,7 @@
 //! deploy lock.
 
 use super::*;
+use std::sync::atomic::AtomicBool;
 
 /// Boot the project's runtime on the tree just swapped live: called with
 /// `(project_id, version, commit)` by deploy, build, rollback and restart. The callback calls
@@ -388,8 +389,9 @@ pub struct AppState {
     pub backup_board: Option<Arc<BackupBoard>>,
     /// Disk backups are on offer: the one switch that the API, and by its answers the CLI, the
     /// console and the estimates, go by. Only whoever runs the job that copies disks may set it:
-    /// without one, nobody may turn them on, be charged, or be told that their disk is copied.
-    pub disk_backups_offered: bool,
+    /// without one, nobody may turn them on, be charged, or be told that their disk is copied. That job
+    /// starts only once the VMs of the server before are adopted, hence set in place.
+    pub disk_backups_offered: AtomicBool,
     /// Managed mailboxes are on: this build can take mail for them (its `mailboxes` capability,
     /// docs/start-check.md). `false` ⇒ nobody can enable or add any.
     pub mailboxes: bool,
@@ -461,7 +463,7 @@ impl AppState {
             db_drop_callback: None,
             backup_keys: None,
             backup_board: None,
-            disk_backups_offered: false,
+            disk_backups_offered: AtomicBool::new(false),
             mail_access: Default::default(),
             setup_limits: Default::default(),
             mailboxes: false,

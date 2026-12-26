@@ -13,7 +13,7 @@ use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use jkbase_orch::pause::{self, Api};
 use jkbase_orch::vm::{DataDrive, FcProcess};
-use jkbase_substrate::disk_copy::{CopyDevices, has_open};
+use jkbase_substrate::disk_copy::{CopyDevices, has_open_still};
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -220,6 +220,10 @@ async fn leased(
     let (id, runtime) = (id.to_string(), Handle::current());
     // A lease is files, on a disk that may be slow: off the async threads, too.
     let all = tokio::task::spawn_blocking(move || {
+        // The lease is that copy's, and there is nothing to sweep.
+        if copies.as_ref().is_some_and(|c| c.is_at_work(&id)) {
+            return Ok(());
+        }
         let token = match (held, copies.and_then(|c| c.take_lease(&id))) {
             (true, by_copy) => by_copy,
             (false, Some(by_copy)) => Some(by_copy),
@@ -238,11 +242,13 @@ async fn leased(
 
 /// Move the VM off the live device on to loop B, if it is there.
 fn come_back(lock: &VmGuard, d: &CopyDevices, r: &Running) -> Result<()> {
-    if !has_open(r.fc.pid, d.node())? {
+    // First, whatever becomes of the VM: its area is in the way of every other disk's copy. If it stays
+    // only because a reader has it open, that is in nobody's way. Else `back` refuses.
+    let _ = d.drop_frozen();
+    let on_it = has_open_still(r.fc.pid, r.fc.starttime, d.node());
+    if !on_it.context("whether the VM is on the live device")? {
         return Ok(());
     }
-    // If it stays only because a reader has it open, that is in nobody's way. Else `back` refuses.
-    let _ = d.drop_frozen();
     let vm = Vm {
         api: &r.api,
         drive_id: "data",
