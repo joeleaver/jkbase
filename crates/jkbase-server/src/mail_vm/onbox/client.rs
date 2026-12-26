@@ -161,7 +161,11 @@ impl<S: Read + Write> Imap<S> {
     }
 
     pub(super) fn count(&mut self) -> usize {
-        let said = self.say("STATUS INBOX (MESSAGES)").unwrap();
+        self.count_in("INBOX")
+    }
+
+    pub(super) fn count_in(&mut self, folder: &str) -> usize {
+        let said = self.say(&format!("STATUS {folder} (MESSAGES)")).unwrap();
         let (_, n) = said.split_once("MESSAGES ").expect("a count");
         n.split(')').next().unwrap().trim().parse().unwrap()
     }

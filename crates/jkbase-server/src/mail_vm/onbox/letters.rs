@@ -27,9 +27,13 @@ struct Pass<'a> {
 }
 
 impl Pass<'_> {
+    /// The letters jo has. Which folder one goes to is for the mail server's own filter.
     fn count(&self) -> usize {
         let stream = ports::tls(self.data, &self.host, ports::dial(self.ports[0]));
-        Imap::signs_in(stream, &self.jo).unwrap().count()
+        let mut imap = Imap::signs_in(stream, &self.jo).unwrap();
+        let folders = ["INBOX", "\"Junk Mail\""].map(|f| imap.count_in(f));
+        println!("inbox and junk: {folders:?}");
+        folders.iter().sum()
     }
 
     fn edge(&mut self) -> Value {
@@ -141,7 +145,7 @@ fn letters_wait_out_an_upgrade() {
     assert_eq!(pass.server.ask("edge hello"), 250);
     pass.until("the edge has no letter", LONG, |p| p.edge()["waiting"] == 0);
     // The mail server puts it there from a queue of its own, soon after it took it.
-    pass.until("it is in the mailbox", LONG, |p| {
+    pass.until("it is in the mailbox", Duration::from_secs(60), |p| {
         std::thread::sleep(Duration::from_secs(1)); // the port takes 60 sign-ins a minute
         p.count() == 1
     });
