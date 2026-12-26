@@ -50,6 +50,8 @@ const READ_MOST: Duration = EXPORT_LIFE.saturating_sub(Duration::from_secs(60));
 const LETTERS_MOST: usize = 1_000_000;
 /// For the store to end an upload. What it doesn't do then, its sweeper does within a day.
 const SETTLE_MOST: Duration = Duration::from_secs(60);
+/// Between two looks whether the object is there, while the store can't tell.
+const SETTLE_AGAIN: Duration = Duration::from_secs(60);
 const NOTICE_TRIES: u32 = 3;
 const NOTICE_AGAIN: Duration = Duration::from_secs(30);
 const NOTICE_MOST: Duration = Duration::from_secs(90);
@@ -107,12 +109,12 @@ impl<C: Connect> Exporter<C> {
     }
 
     async fn run(self: Arc<Self>, row: MailboxExport) {
-        let done = {
+        let made = {
             let slot = tokio::select! {
                 slot = self.slot.acquire() => slot.map_err(|_| "the server is stopping".into()),
                 why = self.unfit(&row, None) => Err(why),
             };
-            let made = match &slot {
+            match &slot {
                 Err(why) => Err(String::clone(why)),
                 Ok(_) => {
                     // Apart, so that a panic too is an end like any other.
@@ -123,9 +125,10 @@ impl<C: Connect> Exporter<C> {
                         Err("something went wrong on our side".into())
                     })
                 }
-            };
-            self.settle(&row, made).await
+            }
         };
+        // Without the slot: it may wait for a store that doesn't answer.
+        let done = self.settle(&row, made).await;
         self.tell(done).await;
     }
 
@@ -207,8 +210,12 @@ impl<C: Connect> Exporter<C> {
             warn!(%project, error = %e, "no export: its mail VM isn't up");
             "the project's mail server didn't start; try again later"
         })?;
+        // Not dropped halfway: `settle` has to find it.
+        let to = target(row);
+        let upload = HostUpload::begin(self.storage.clone(), to, "application/x-tar").await;
+        let upload = upload.map_err(|e| said(project, e))?;
         let (counts, upload) = tokio::select! {
-            read = self.read(row, &plane, start) => read?,
+            read = self.read(row, &plane, start, upload) => read?,
             why = self.unfit(row, Some((&plane, Some(start)))) => return Err(why),
         };
 
@@ -223,12 +230,13 @@ impl<C: Connect> Exporter<C> {
         upload.complete().await.map_err(|e| said(project, e))
     }
 
-    /// All of the mailbox, into an upload that is no object yet. May be dropped at any point.
+    /// All of the mailbox, into `upload`, which is no object yet. May be dropped at any point.
     async fn read(
         &self,
         row: &MailboxExport,
         plane: &MailboxPlane,
         start: u64,
+        upload: HostUpload,
     ) -> Result<(Counts, HostUpload), Why> {
         let at = &self.host.reconciler;
         let project = &row.project_id;
@@ -246,7 +254,9 @@ impl<C: Connect> Exporter<C> {
                     .door(plane, start, HTTP_PORT, began + PASSWORD_MOST)
             };
             // A cold start may take longer than a call.
-            door().dial().await.map_err(|e| {
+            let dialed = timeout(PASSWORD_MOST, door().dial()).await;
+            let dialed = dialed.map_err(anyhow::Error::from).and_then(|d| d);
+            dialed.map_err(|e| {
                 warn!(%project, error = %format!("{e:#}"), "no export: the mail VM doesn't answer");
                 "the project's mail server doesn't answer; try again later"
             })?;
@@ -259,9 +269,7 @@ impl<C: Connect> Exporter<C> {
             let password = made.map_err(|e| self.unread(row, e.into()))?;
             (account, password, began + READ_MOST)
         };
-        let to = target(row);
-        let upload = HostUpload::begin(self.storage.clone(), to, "application/x-tar").await;
-        let mut archive = Archive(upload.map_err(|e| said(project, e))?);
+        let mut archive = Archive(upload);
         let door = self.host.door(plane, start, HTTP_PORT, until);
         let reader = Reader::new(door, &row.address, &account, &password);
         let limits = Limits {
@@ -326,7 +334,7 @@ impl<C: Connect> Exporter<C> {
         let made = match made {
             Ok(()) => Ok(()),
             // Its last step may have been taken all the same.
-            Err(_) if self.is_whole(row).await => Ok(()),
+            Err(_) if self.whole(row).await => Ok(()),
             Err(why) => {
                 let to = target(row);
                 match timeout(SETTLE_MOST, self.storage.drop_uploads(&to)).await {
@@ -352,19 +360,33 @@ impl<C: Connect> Exporter<C> {
         ended.ok()
     }
 
+    /// [`Self::is_whole`], once that can be told: until then the export isn't over, and its row says so.
+    async fn whole(&self, row: &MailboxExport) -> bool {
+        loop {
+            match self.is_whole(row).await {
+                Ok(whole) => return whole,
+                Err(e) => {
+                    warn!(project = %row.project_id, error = %format!("{e:#}"),
+                        "nobody can tell yet whether an export's object is there")
+                }
+            }
+            sleep(SETTLE_AGAIN).await;
+        }
+    }
+
     /// Whether the object is there as the export was about to make it.
-    async fn is_whole(&self, row: &MailboxExport) -> bool {
+    async fn is_whole(&self, row: &MailboxExport) -> Result<bool> {
         let store = &self.host.reconciler.store;
-        let now = store.mailbox_export(&row.mbx_id, &row.mailbox_id);
-        let now = now
-            .ok()
-            .flatten()
-            .filter(|r| r.id == row.id && r.completing);
-        let Some(now) = now else {
-            return false;
+        let now = store.mailbox_export(&row.mbx_id, &row.mailbox_id)?;
+        let Some(now) = now.filter(|r| r.id == row.id && r.completing) else {
+            return Ok(false);
         };
-        let there = timeout(SETTLE_MOST, self.storage.size_of(&target(row))).await;
-        matches!(there, Ok(Ok(Some(size))) if size == now.archive_bytes)
+        match timeout(SETTLE_MOST, self.storage.size_of(&target(row))).await? {
+            Ok(size) => Ok(size == Some(now.archive_bytes)),
+            // The project is gone, and all it had.
+            Err(UploadError::Refused(_)) => Ok(false),
+            Err(UploadError::Broken(e)) => Err(e),
+        }
     }
 
     /// Say it to whoever reads the mailbox, and write down whether that went.
@@ -430,7 +452,11 @@ impl<C: Connect> MailExport for Exporter<C> {
         match self.storage.has_bucket(&to).await {
             Ok(true) => {}
             Ok(false) => return Err(ExportNotBegun::NoBucket),
-            Err(e) => return Err(ExportNotBegun::Failed(e.into())),
+            // Deleted since it was looked up.
+            Err(UploadError::Refused(_)) => {
+                return Err(ExportNotBegun::Refused(MailboxRefusal::ProjectGone.into()));
+            }
+            Err(UploadError::Broken(e)) => return Err(ExportNotBegun::Failed(e)),
         }
         let new = NewExport {
             project_id: &to.project_id,

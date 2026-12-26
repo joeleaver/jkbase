@@ -155,4 +155,7 @@ async fn dropping_ends_the_uploads_of_that_key_alone() {
     up.write(b"more").await.unwrap();
     assert!(refusal(up.flush().await).contains("ended its upload"));
     assert!(refusal(up.complete().await).contains("ended its upload"));
+    let entry = svc.project_entry("shop").await.unwrap();
+    let usage = entry.usage.lock().unwrap();
+    assert_eq!((usage.reserved_bytes, usage.reserved_objects), (0, 0));
 }

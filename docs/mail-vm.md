@@ -149,7 +149,8 @@ aren't in the archive yet.** Whoever may make the mailbox's passwords may export
 - The reconciler leaves the password of a running export alone, and removes it in the next round after its end; after a restart of the
   server it removes it as one that the store doesn't list.
 - A restart of the server ends an export as failed, unless its object was already complete. It has to be started again.
-- Then the mailbox gets a letter that says when it was exported. That is tried three times; the state says if it didn't arrive.
+  While the project's object store can't tell which it is, the export stays as it is and the server asks again every minute.
+- Then the mailbox gets a letter that says when it was exported. While the VM isn't up that is tried three times; the state says if it didn't arrive.
 
 In the log: `an export failed`, with the reason the customer was given, and before it what the operator needs to know beyond that.
 
