@@ -145,6 +145,11 @@ pub fn next_month_start_epoch(now: u64) -> u64 {
     month_start_epoch(month_start_epoch(now) + 32 * 86_400)
 }
 
+/// `[start, end)` of the UTC calendar month containing `now`.
+pub fn month_bounds(now: u64) -> (u64, u64) {
+    (month_start_epoch(now), next_month_start_epoch(now))
+}
+
 impl Store {
     // -- Usage (metering rollups) --
 
@@ -268,7 +273,11 @@ impl Store {
         let existing = table.get(key.as_str())?.map(|d| d.value().to_vec());
         let mut bucket: UsageBucket = match existing {
             Some(bytes) => serde_json::from_slice(&bytes)?,
-            None => UsageBucket { project_id: project_id.to_string(), hour_epoch, ..Default::default() },
+            None => UsageBucket {
+                project_id: project_id.to_string(),
+                hour_epoch,
+                ..Default::default()
+            },
         };
         bucket.mail_sent = bucket.mail_sent.saturating_add(sent);
         bucket.mail_bytes = bucket.mail_bytes.saturating_add(bytes);
@@ -290,7 +299,11 @@ impl Store {
         let existing = table.get(key.as_str())?.map(|d| d.value().to_vec());
         let mut bucket: UsageBucket = match existing {
             Some(bytes) => serde_json::from_slice(&bytes)?,
-            None => UsageBucket { project_id: project_id.to_string(), hour_epoch, ..Default::default() },
+            None => UsageBucket {
+                project_id: project_id.to_string(),
+                hour_epoch,
+                ..Default::default()
+            },
         };
         bucket.mail_received = bucket.mail_received.saturating_add(received);
         bucket.mail_received_bytes = bucket.mail_received_bytes.saturating_add(bytes);
@@ -309,7 +322,11 @@ impl Store {
             let existing = table.get(key.as_str())?.map(|d| d.value().to_vec());
             let mut bucket: UsageBucket = match existing {
                 Some(bytes) => serde_json::from_slice(&bytes)?,
-                None => UsageBucket { project_id: project_id.to_string(), hour_epoch, ..Default::default() },
+                None => UsageBucket {
+                    project_id: project_id.to_string(),
+                    hour_epoch,
+                    ..Default::default()
+                },
             };
             bucket.slow_read_bytes = bucket.slow_read_bytes.saturating_add(bytes);
             table.insert(key.as_str(), serde_json::to_vec(&bucket)?.as_slice())?;

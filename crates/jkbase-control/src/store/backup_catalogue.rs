@@ -62,6 +62,10 @@ pub struct BackupItem {
     /// Nightly copies dropped since the last finished one ([`Store::note_copy_out_of_time`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_of_time: Option<OutOfTime>,
+    /// A Disk item: the price its owner agreed to ([`Self::disk_price`]). An older server's rewrite
+    /// drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agreed_micro_usd_per_gb_month: Option<u64>,
 }
 
 /// One copy sent: its record, exactly.
@@ -94,6 +98,9 @@ pub struct BackupCopy {
     /// Since when, by the keeper's reports, it is not there whole, or may not be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub absent: Option<CopyAbsent>,
+    /// A Disk copy: what the disk took up then, which it is billed on ([`Store::disk_billed`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billed_bytes: Option<u64>,
 }
 
 /// One sealed off-host file, exactly, as its copy record names it but for its key, which is
@@ -153,7 +160,7 @@ pub fn is_to_come(unix: u64, now: u64) -> bool {
     unix > now.saturating_add(CLOCK_SLACK_SECS)
 }
 
-fn now_unix() -> u64 {
+pub(super) fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -200,7 +207,7 @@ pub(super) fn read_item(
 }
 
 /// The ids of `project_id`'s items, any incarnation.
-fn project_items(txn: &impl ReadTxn, project_id: &str) -> Result<Vec<ItemId>> {
+pub(super) fn project_items(txn: &impl ReadTxn, project_id: &str) -> Result<Vec<ItemId>> {
     let index = txn.read_table(BACKUP_ITEMS_BY_PROJECT)?;
     let (lo, hi) = (format!("{project_id}:"), format!("{project_id};"));
     let mut out = Vec::new();
@@ -209,20 +216,6 @@ fn project_items(txn: &impl ReadTxn, project_id: &str) -> Result<Vec<ItemId>> {
         out.push(ItemId::from_hex(std::str::from_utf8(v.value())?)?);
     }
     Ok(out)
-}
-
-/// Copies of `item` sent in the day before `now`, none that [`is_to_come`].
-fn copies_today(txn: &impl ReadTxn, item: &ItemId, now: u64) -> Result<usize> {
-    let table = txn.read_table(BACKUP_COPIES_SENT)?;
-    let (since, until) = (
-        now.saturating_sub(DAY_SECS),
-        now.saturating_add(CLOCK_SLACK_SECS),
-    );
-    let (lo, hi) = (
-        format!("{item}:{since:020}"),
-        format!("{item}:{until:020};"),
-    );
-    Ok(table.range(lo.as_str()..hi.as_str())?.count())
 }
 
 /// Retire `project_id`'s live items (only those of `kind`, if given) inside `txn`, queueing
@@ -265,7 +258,7 @@ pub(super) fn retire_in(
 /// `txn` if there is none. Refuses unless the project is registered under exactly that
 /// generation (P0-CAT-1). `noted`: only to note it ([`BackupItem::noted`]); otherwise a copy is
 /// about to start, and one found noted no longer is.
-fn find_or_make(
+pub(super) fn find_or_make(
     txn: &redb::WriteTransaction,
     project_id: &str,
     generation: &str,
@@ -307,6 +300,7 @@ fn find_or_make(
         retire_note: None,
         noted,
         out_of_time: None,
+        agreed_micro_usd_per_gb_month: None,
     };
     txn.open_table(BACKUP_ITEMS)?
         .insert(id.to_hex().as_str(), serde_json::to_vec(&item)?.as_slice())?;
@@ -317,11 +311,12 @@ fn find_or_make(
     Ok(id)
 }
 
-/// An item made for a database without its incarnation could be a dropped one's (P0-CAT-2).
-fn ensure_not_db(kind: ItemKind) -> Result<()> {
+/// An item made for a database without its incarnation could be a dropped one's (P0-CAT-2), and a
+/// disk's IS its owner's setting (`disk_backup`): made here, it would turn a paid backup on.
+fn ensure_plain(kind: ItemKind) -> Result<()> {
     anyhow::ensure!(
-        kind != ItemKind::Database,
-        "a database's item is made by db_backup_item, against its incarnation"
+        !matches!(kind, ItemKind::Database | ItemKind::Disk),
+        "a database's item is made by db_backup_item, a disk's by set_disk_backup"
     );
     Ok(())
 }
@@ -330,8 +325,8 @@ impl Store {
     /// The live item for `what` of `kind` in project `project_id`, incarnation `generation`,
     /// made if there is none. Refuses unless the project is registered under exactly that
     /// generation (P0-CAT-1): pass the generation read before the data was taken. Not for
-    /// databases: they go through [`Self::db_backup_item`]. Call it before anything is sent for
-    /// the item: from then on its delete queues a retire note.
+    /// databases ([`Self::db_backup_item`]) or disks ([`Self::set_disk_backup`]). Call it before
+    /// anything is sent for the item: from then on its delete queues a retire note.
     pub fn backup_item(
         &self,
         project_id: &str,
@@ -339,7 +334,7 @@ impl Store {
         kind: ItemKind,
         what: &str,
     ) -> Result<ItemId> {
-        ensure_not_db(kind)?;
+        ensure_plain(kind)?;
         let txn = self.db.begin_write()?;
         let id = find_or_make(&txn, project_id, generation, kind, what, false)?;
         txn.commit()?;
@@ -355,7 +350,7 @@ impl Store {
         kind: ItemKind,
         what: &str,
     ) -> Result<ItemId> {
-        ensure_not_db(kind)?;
+        ensure_plain(kind)?;
         let txn = self.db.begin_write()?;
         let id = find_or_make(&txn, project_id, generation, kind, what, true)?;
         txn.commit()?;
@@ -462,15 +457,24 @@ impl Store {
     }
 
     /// Record a copy whose record is off-host. Recording the same record twice is a no-op:
-    /// the first send time stands. Not for Files or databases, whose main file is kept
-    /// ([`Self::record_files_copy`], [`Self::record_db_copy`]).
+    /// the first send time stands. Not for Files, databases or disks, of which
+    /// more is kept ([`Self::record_files_copy`], [`Self::record_db_copy`],
+    /// [`Self::record_disk_copy`]).
     pub fn record_backup_copy(
         &self,
         item: &ItemId,
         record: SentObject,
         taken_unix: u64,
     ) -> Result<()> {
-        self.record_copy(item, record, taken_unix, None, CopySchedule::Nightly, None)
+        self.record_copy(
+            item,
+            record,
+            taken_unix,
+            None,
+            CopySchedule::Nightly,
+            None,
+            None,
+        )
     }
 
     /// As [`Self::record_backup_copy`], for a database's copy: its backup is the file `main`.
@@ -482,7 +486,7 @@ impl Store {
         main: CopyFile,
     ) -> Result<()> {
         let nightly = CopySchedule::Nightly;
-        self.record_copy(item, record, taken_unix, None, nightly, Some(main))
+        self.record_copy(item, record, taken_unix, None, nightly, Some(main), None)
     }
 
     /// Record a Files copy holding object-index sequence `index_seq`, sent by `schedule`, its
@@ -497,10 +501,19 @@ impl Store {
         schedule: CopySchedule,
         main: Option<CopyFile>,
     ) -> Result<()> {
-        self.record_copy(item, record, taken_unix, Some(index_seq), schedule, main)
+        self.record_copy(
+            item,
+            record,
+            taken_unix,
+            Some(index_seq),
+            schedule,
+            main,
+            None,
+        )
     }
 
-    fn record_copy(
+    #[allow(clippy::too_many_arguments)] // one flat row; its three callers each name their kind's
+    pub(super) fn record_copy(
         &self,
         item: &ItemId,
         record: SentObject,
@@ -508,6 +521,7 @@ impl Store {
         index_seq: Option<u64>,
         schedule: CopySchedule,
         main: Option<CopyFile>,
+        billed_bytes: Option<u64>,
     ) -> Result<()> {
         let sent_unix = now_unix();
         let txn = self.db.begin_write()?;
@@ -527,6 +541,10 @@ impl Store {
             anyhow::ensure!(
                 kind == ItemKind::Files || schedule == CopySchedule::Nightly,
                 "only Files copies are sent hourly"
+            );
+            anyhow::ensure!(
+                (kind == ItemKind::Disk) == billed_bytes.is_some(),
+                "a Disk copy carries what it is billed on, and only a Disk copy does"
             );
             let key = copy_key(item, taken_unix, &record.name);
             let mut copies = txn.open_table(BACKUP_COPIES)?;
@@ -552,6 +570,7 @@ impl Store {
                 verdict: None,
                 doubt_unix: None,
                 absent: None,
+                billed_bytes,
             };
             copies.insert(key.as_str(), serde_json::to_vec(&copy)?.as_slice())?;
             txn.open_table(BACKUP_COPIES_SENT)?
@@ -642,34 +661,5 @@ impl Store {
             }
         }
         Ok(None)
-    }
-
-    /// Whether another copy of `item` may be sent now: at most `per_item_per_day` copies of it
-    /// sent in the last 24 h (whenever their data was taken), and its tenant at most that many per live item of the same kind across
-    /// all its projects — retired items' copies still count, so deleting and recreating a
-    /// project (or database) buys no extra copies. A retired item gets none.
-    pub fn may_send_backup_copy(&self, item: &ItemId, per_item_per_day: usize) -> Result<bool> {
-        let now = now_unix();
-        let txn = self.db.begin_read()?;
-        let items = txn.open_table(BACKUP_ITEMS)?;
-        let Some(this) = read_item(&items, item)? else {
-            return Ok(false);
-        };
-        if this.retired_unix.is_some() || copies_today(&txn, item, now)? >= per_item_per_day {
-            return Ok(false);
-        }
-        let (mut live, mut sent) = (0usize, 0usize);
-        for entry in items.iter()? {
-            let (k, v) = entry?;
-            let other: BackupItem = serde_json::from_slice(v.value())?;
-            if other.tenant_id != this.tenant_id || other.kind != this.kind {
-                continue;
-            }
-            if other.retired_unix.is_none() {
-                live += 1;
-            }
-            sent += copies_today(&txn, &ItemId::from_hex(k.value())?, now)?;
-        }
-        Ok(sent < live.saturating_mul(per_item_per_day))
     }
 }

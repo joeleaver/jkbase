@@ -22,7 +22,9 @@ export function api(method, path, body) {
     }
     return res.json().then(function(data) {
       if (!res.ok) {
-        throw new Error(data.error || data.message || "Request failed (" + res.status + ")");
+        var err = new Error(data.error || data.message || "Request failed (" + res.status + ")");
+        err.status = res.status;
+        throw err;
       }
       return data;
     });

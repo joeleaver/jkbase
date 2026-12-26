@@ -51,8 +51,7 @@ async fn summary(
 ) -> anyhow::Result<SlowTierSummary> {
     let id = project.id.as_str();
     let limits = state.store.get_quota(id)?;
-    let month_start = crate::store::month_start_epoch(now);
-    let month_end = crate::store::next_month_start_epoch(now);
+    let (month_start, month_end) = crate::store::month_bounds(now);
     let read_bytes = state
         .store
         .sum_month_to_date(id, month_start)?

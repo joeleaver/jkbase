@@ -67,7 +67,7 @@ pub(super) async fn get_project_backup_waiting(
 }
 
 /// `id`, if the caller may read its backup state now (module docs).
-fn readable(
+pub(super) fn readable(
     state: &AppState,
     tenant: &Tenant,
     id: &str,
@@ -144,6 +144,7 @@ async fn summary(state: &AppState, project: &Project, now: u64) -> anyhow::Resul
         });
     }
     items.sort_by(|a, b| a.kind.cmp(&b.kind));
+    let disk = disk_backup::view(state, project, now).await?;
     Ok(BackupSummary {
         project_id: id.to_string(),
         on,
@@ -156,6 +157,7 @@ async fn summary(state: &AppState, project: &Project, now: u64) -> anyhow::Resul
         items,
         limit,
         files: files.map(|f| f.files),
+        disk,
     })
 }
 

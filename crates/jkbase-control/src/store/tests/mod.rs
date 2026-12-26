@@ -17,6 +17,8 @@ mod db_backups;
 mod db_incarnation;
 mod db_restores;
 mod deployments;
+mod disk_backup;
+mod disk_billed;
 mod domain_claims;
 mod domains;
 mod hosts;
