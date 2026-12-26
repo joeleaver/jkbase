@@ -155,12 +155,12 @@ fn what_no_vm_is_needed_for() {
         (CopyKind::ControlStore, true),
         (CopyKind::Item(ItemKind::Files), true),
         (CopyKind::Item(ItemKind::Database), true),
-        (CopyKind::Item(ItemKind::Disk), false),
+        (CopyKind::Item(ItemKind::Disk), true),
         (CopyKind::Item(ItemKind::Mail), false),
     ] {
         assert_eq!(rig.checker.knows(kind), knows);
     }
-    unsure(&rig.check(CopyKind::Item(ItemKind::Disk), &[], 60), "kind");
+    unsure(&rig.check(CopyKind::Item(ItemKind::Mail), &[], 60), "kind");
     rig.checker.keep_free = u64::MAX;
     unsure(&rig.files(), "no room");
     for len in [0, 1000] {
@@ -175,4 +175,42 @@ fn a_large_index_gets_the_time_a_slow_disk_needs() {
     assert_eq!(own_time(Kind::Files, 0), Duration::from_secs(600));
     assert_eq!(hours(Kind::Files, 4), 4);
     assert_eq!(hours(Kind::Database, 40), 5);
+    assert_eq!(hours(Kind::Disk, 40), 5);
+}
+
+/// The guest writes to a disk's image, so the room for all of it is set aside first and what is
+/// in it stays as it was. No other copy may be written.
+#[test]
+fn only_a_disk_is_handed_over_to_be_written() {
+    for (kind, disk) in [(ItemKind::Disk, true), (ItemKind::Files, false)] {
+        let rig = Rig::new(move |laid, order| {
+            let main = std::fs::metadata(laid.with_file_name("main")).unwrap();
+            let whole = main.blocks() * 512 >= main.len();
+            let writable = main.permissions().mode() & 0o222 == 0o222;
+            let ok = (order.disk, writable, whole) == (disk, disk, disk);
+            let answer = Answer::Bad(format!("{ok}")).encode();
+            std::fs::write(laid.join("answer"), answer).unwrap();
+            reply(End::Exited)
+        });
+        let main = File::create(rig.dir.path().join("main")).unwrap();
+        main.set_len(4 << 20).unwrap();
+        (&main).write_all(b"start").unwrap();
+        let said = rig.check(CopyKind::Item(kind), &[], 60);
+        assert_eq!(said, Outcome::Bad("true".into()), "{kind:?}");
+        let after = std::fs::read(rig.dir.path().join("main")).unwrap();
+        assert!(after.starts_with(b"start\0") && after.len() == 4 << 20);
+    }
+}
+
+/// Too little room for what the guest may write is no verdict, and no VM is started.
+#[test]
+fn a_disk_without_room_for_its_holes_is_not_judged() {
+    let mut rig = Rig::new(|_, _| panic!("no VM is asked for"));
+    let main = File::create(rig.dir.path().join("main")).unwrap();
+    main.set_len(4 << 30).unwrap();
+    let free = free_bytes(rig.dir.path()).unwrap();
+    // Room for the scratch disk and 1 GiB.
+    rig.checker.keep_free = free.saturating_sub(1 << 30);
+    let disk = CopyKind::Item(ItemKind::Disk);
+    unsure(&rig.check(disk, &[], 60), "no room");
 }

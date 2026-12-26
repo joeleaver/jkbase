@@ -374,6 +374,20 @@ impl Sender {
     }
 }
 
+/// The sealed bytes of `f`, not yet checked, in a directory of `work_dir` that goes with the first
+/// of the two.
+pub(crate) async fn download(
+    s3: &S3Client,
+    f: &FileRef,
+    work_dir: &Path,
+) -> Result<(DropAtNormal<tempfile::TempDir>, PathBuf)> {
+    let scratch = scratch::temp(|| tempfile::TempDir::new_in(work_dir))?;
+    let sealed = scratch.path().join("sealed");
+    s3.get_to_file(&names::object(&f.id), &f.version_id, &sealed, f.sealed_size)
+        .await?;
+    Ok((scratch, sealed))
+}
+
 /// Download one file of a record, check it is exactly what the record says (size, SHA-256),
 /// open it with the record's key and, for `Zstd`, decompress it, never writing more than the
 /// record's `data_size`. The plaintext appears at `dst` (mode 0600, never replacing a file,
@@ -383,11 +397,7 @@ impl Sender {
 /// may be on different filesystems. Dropping the future doesn't stop an open already running:
 /// `dst` may still appear, but only ever fully checked.
 pub async fn fetch_file(s3: &S3Client, f: &FileRef, work_dir: &Path, dst: &Path) -> Result<()> {
-    let name = names::object(&f.id);
-    let scratch = scratch::temp(|| tempfile::TempDir::new_in(work_dir))?;
-    let sealed = scratch.path().join("sealed");
-    s3.get_to_file(&name, &f.version_id, &sealed, f.sealed_size)
-        .await?;
+    let (scratch, sealed) = download(s3, f, work_dir).await?;
     let (f, dst) = (f.clone(), dst.to_path_buf());
     blocking(move || {
         open_local(&f, &sealed, &dst)?;
@@ -400,10 +410,7 @@ pub async fn fetch_file(s3: &S3Client, f: &FileRef, work_dir: &Path, dst: &Path)
 /// [`fetch_file`] for a file nobody needs the plaintext of (a part the keeper reads back):
 /// everything is checked, and only sealed bytes ever reach the disk.
 pub async fn verify_file(s3: &S3Client, f: &FileRef, work_dir: &Path) -> Result<()> {
-    let scratch = scratch::temp(|| tempfile::TempDir::new_in(work_dir))?;
-    let sealed = scratch.path().join("sealed");
-    s3.get_to_file(&names::object(&f.id), &f.version_id, &sealed, f.sealed_size)
-        .await?;
+    let (scratch, sealed) = download(s3, f, work_dir).await?;
     let f = f.clone();
     blocking(move || {
         open_into(&f, &sealed, std::io::sink())?;
@@ -522,7 +529,7 @@ pub(crate) fn seal_reader(
 }
 
 /// A 0600 temp file beside `dst`, so persisting it is a same-filesystem link.
-fn temp_beside(dst: &Path) -> Result<tempfile::NamedTempFile> {
+pub(crate) fn temp_beside(dst: &Path) -> Result<tempfile::NamedTempFile> {
     let dir = dst.parent().filter(|p| !p.as_os_str().is_empty());
     Ok(tempfile::NamedTempFile::new_in(
         dir.unwrap_or(Path::new(".")),
@@ -532,7 +539,7 @@ fn temp_beside(dst: &Path) -> Result<tempfile::NamedTempFile> {
 /// Sync `out`, link it at `dst` (never replacing a file) and sync the directory, so a
 /// restore reported done survives a crash. If only the directory sync fails, `dst` exists
 /// (fully checked) yet this errs: a retry then meets "exists", which is the safe outcome.
-fn land(out: tempfile::NamedTempFile, dst: &Path) -> Result<()> {
+pub(crate) fn land(out: tempfile::NamedTempFile, dst: &Path) -> Result<()> {
     out.as_file().sync_all()?;
     out.persist_noclobber(dst).map_err(|e| Error::Io(e.error))?;
     let dir = dst.parent().filter(|p| !p.as_os_str().is_empty());

@@ -39,8 +39,8 @@ pub struct Part {
     pub facts: [u8; 32],
 }
 
-/// A decrypted copy on local disk. The files are the checker's to read, never to write; the
-/// keeper removes them once it answers.
+/// A decrypted copy on local disk. The files are the checker's to read, never to write, but for a
+/// disk's image, which its check changes; the keeper removes them once it answers.
 #[derive(Debug, Clone, Copy)]
 pub struct CopyFiles<'a> {
     pub kind: CopyKind,
