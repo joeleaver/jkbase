@@ -43,10 +43,12 @@ use super::restore::pick::{copies as files_copies, highest_seq};
 use super::restore::room::{Free, Room};
 use super::restore::slow;
 use super::restore_db::choose::lost_one;
+use super::restore_disk::choose::{Offer, offer};
 use crate::objectstore_service::is_valid_project_id;
 use anyhow::{Context, Result, bail, ensure};
 use copies::ControlCopy;
 use disk::Stranger;
+pub(in crate::offsite) use disk::one_filesystem;
 use ending::Live;
 use fetch::{check_age, host_key};
 use jkbase_control::store::{
@@ -115,6 +117,10 @@ pub(crate) struct Report {
     /// Projects whose managed database `restore-db --all` brings back, and with a copy of their files.
     pub(crate) databases: Vec<String>,
     pub(crate) files: Vec<String>,
+    /// Projects with a copy of their app's disk that `restore-disk --all` puts back, and those of
+    /// whose copies it takes one only by name.
+    pub(crate) disks: Vec<String>,
+    pub(crate) disks_by_record: Vec<String>,
     /// Where the control store that was here is now.
     pub(crate) replaced: Option<PathBuf>,
     /// That one and those that earlier runs replaced. After a run that was cut off, the server's
@@ -205,12 +211,18 @@ pub(crate) async fn restore(
     info!(keys = checked, "every data key opens with this host's key");
 
     let (mut databases, mut files) = (Vec::new(), Vec::new());
+    let (mut disks, mut disks_by_record) = (Vec::new(), Vec::new());
     for p in &projects {
         if lost_one(&store, &p.id)? {
             databases.push(p.id.clone());
         }
         if !files_copies(&store, &p.id)?.is_empty() {
             files.push(p.id.clone());
+        }
+        match offer(&store, &p.id, req.now)? {
+            Offer::Unasked => disks.push(p.id.clone()),
+            Offer::ByRecord => disks_by_record.push(p.id.clone()),
+            Offer::Nothing => {}
         }
     }
     let ids: Vec<&str> = projects.iter().map(|p| p.id.as_str()).collect();
@@ -245,6 +257,8 @@ pub(crate) async fn restore(
         host_key_made,
         databases,
         files,
+        disks,
+        disks_by_record,
         replaced: m.kept.clone(),
         kept: install::all_kept(data)?,
         set_aside: disk::set_aside(data)?,

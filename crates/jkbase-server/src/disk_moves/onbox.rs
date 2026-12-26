@@ -97,7 +97,7 @@ impl Drop for Scratch {
     }
 }
 
-pub(super) fn losetup(img: &Path) -> PathBuf {
+pub(crate) fn losetup(img: &Path) -> PathBuf {
     let out = std::process::Command::new("losetup")
         .args(["--find", "--show"])
         .arg(img)

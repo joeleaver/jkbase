@@ -6,6 +6,9 @@ use super::super::super::restore::tests::command::{Logs, private};
 use super::super::cli::run_with;
 use super::super::ending::UNTOUCHED;
 use super::*;
+use jkbase_backup::ItemKind;
+use jkbase_common::disk_backup::PRICING;
+use jkbase_control::store::SentObject;
 use std::io::ErrorKind;
 
 const SECRETS: [&str; 2] = ["nightly-secret-5b1d", "hourly-secret-9c7e"];
@@ -264,14 +267,70 @@ async fn the_report_says_that_files_on_app_disks_are_lost() {
     assert_eq!(r.code, 0, "{}", r.err);
     let lost = r
         .out
-        .find("Files that server apps wrote to their own disks are lost for good");
+        .find("Files that a server app wrote to its own disk are lost for good if no copy");
     let lists = r.out.find("must be deployed again");
     assert!(lists.is_some() && lists < lost, "{}", r.out);
     // Not known, so not claimed of any one, nor denied.
     assert!(
         r.out
-            .contains("Which projects had such files is not recorded")
+            .contains("Which projects without a copy had such files is not recorded")
     );
+    let none = "0 projects have a copy of their app's disk, for restore-disk:\n";
+    assert!(r.out.contains(none), "{}", r.out);
+    assert!(!r.out.contains("only with --record"), "{}", r.out);
+}
+
+/// Which disks can come back, unasked or not; and that they go first.
+#[tokio::test]
+async fn the_report_names_the_projects_with_disk_copies() {
+    let (u, want, files) = before().await;
+    let control = &u.r.control;
+    for id in ["copied", "found-bad", "turned-off", "none-yet"] {
+        u.r.add_project(id, "tenant");
+        let p = control.get_project(id).unwrap().unwrap();
+        let generation = p.generation.clone().unwrap();
+        let price = Some(PRICING.micro_usd_per_gb_month);
+        control.set_disk_backup(id, &generation, price).unwrap();
+        if id == "none-yet" {
+            continue;
+        }
+        let items = control.live_backup_items(&p).unwrap();
+        let disk = items.iter().find(|(_, i)| i.kind == ItemKind::Disk);
+        let disk = disk.unwrap().0;
+        control.set_backup_item_noted(&disk, false).unwrap();
+        let record = SentObject {
+            name: format!("of-{id}"),
+            version_id: "1".into(),
+        };
+        let mut main = files.main.clone().unwrap();
+        (main.file_id, main.data_size) = (id.into(), 4096);
+        control
+            .record_disk_copy(&disk, record.clone(), now_unix(), main, 1)
+            .unwrap();
+        match id {
+            "found-bad" => control
+                .record_copy_verdict(&record.name, "1", false, now_unix())
+                .map(drop)
+                .unwrap(),
+            "turned-off" => control
+                .set_disk_backup(id, &generation, None)
+                .map(drop)
+                .unwrap(),
+            _ => {}
+        }
+    }
+    send(&u, &u.r.sender, Some(now_unix())).await;
+    let l = lose(u, want, files);
+    let key = key_file(&l, &l.recovery);
+    let args = ["--newest", "--yes", "--recovery-key-file", &key];
+    let r = run(&l, &args, "", false).await;
+    assert_eq!(r.code, 0, "{}", r.err);
+    let lists = "1 projects have a copy of their app's disk, for restore-disk:\n  copied\n\
+        2 projects have copies of their app's disk that restore-disk takes only with --record, as \
+        their backups were turned off or none is known to be sound:\n  found-bad\n  turned-off\n";
+    assert!(r.out.contains(lists), "{}", r.out);
+    let order = "Run restore-disk before restore-db";
+    assert!(r.out.contains(order), "{}", r.out);
 }
 
 /// An old copy knows of no later one's projects or copies: that it lists none proves nothing.

@@ -37,6 +37,7 @@ const PER_PROJECT: &[(&str, &[&str])] = &[
     ("git", &[".git"]),
     ("content-images", &[".ext4"]),
     ("data-disks", &[".img", ".holder", ".ext4"]),
+    ("disk-restore", &[""]),
     // The mail VMs' (`jkbase_common::vm_paths`).
     ("mail/run", &[""]),
     ("mail/snapshots", &[""]),
@@ -85,14 +86,14 @@ pub(super) fn without_their_key(
 }
 
 /// Whether a rename can move things between directories `a` and `b`.
-pub(super) fn one_filesystem(a: &Path, b: &Path) -> Result<bool> {
+pub(in crate::offsite) fn one_filesystem(a: &Path, b: &Path) -> Result<bool> {
     let dev = |p: &Path| p.metadata().with_context(|| p.display().to_string());
     if dev(a)?.dev() != dev(b)?.dev() {
         return Ok(false);
     }
     // A bind mount is the same device, yet no rename crosses it. The kernel says so before it
     // looks for the name, so none is needed.
-    let nothing = "restore-control-no-such-file";
+    let nothing = "restore-no-such-file";
     let r = std::fs::rename(a.join(nothing), b.join(nothing));
     Ok(!r.is_err_and(|e| e.kind() == ErrorKind::CrossesDevices))
 }

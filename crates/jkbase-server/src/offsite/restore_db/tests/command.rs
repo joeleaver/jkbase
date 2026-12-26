@@ -1,6 +1,7 @@
 //! What is listed, what may be asked together, and deleting a placed backup.
 
-use super::super::cli::{next, quoted};
+use super::super::super::restore::by_hand::quoted;
+use super::super::cli::next;
 use super::*;
 use jkbase_control::store::SentObject;
 

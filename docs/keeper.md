@@ -178,7 +178,7 @@ jkbase-keeper public-key --kind recovery ~/jkbase-recovery.key
 
 A keeper's key given as a recovery key, or the other way round, is refused.
 
-The same file is what `restore-control`, `restore-db` and `restore-files` take as `--recovery-key-file`.
+The same file is what `restore-control`, `restore-disk`, `restore-db` and `restore-files` take as `--recovery-key-file`.
 
 The server's host key is made the same way (`--kind host`), on the server. It has no public half.
 

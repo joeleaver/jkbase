@@ -12,6 +12,7 @@ const INIT: &str = r#"#!/bin/busybox sh
 /bin/busybox mount -t devtmpfs dev /dev
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t ext4 /dev/vdb /data && echo "GUEST mounted"
+for f in /data/f*; do [ -f $f ] && echo "GUEST found ${f#/data/f} "$(/bin/busybox uniq $f); done
 noise() { while :; do /bin/busybox dd if=/dev/urandom of=/data/noise$1 bs=64k count=160 2>/dev/null; done; }
 noise 1 & noise 2 &
 n=1
@@ -66,7 +67,25 @@ pub(crate) fn check(img: &Path, n: usize) {
         // One number throughout, or the file was being written.
         sh(&cmd).trim().parse::<usize>().ok()
     };
-    let files: Vec<_> = (0..FILES).map(has).collect();
+    whole((0..FILES).map(has).collect(), n);
+}
+
+/// The same of a disk that a guest was started on: what it found there, before it wrote.
+pub(crate) fn check_found(log: &Path, n: usize) {
+    let log = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
+    let mut files = vec![None; FILES];
+    for l in log.lines() {
+        let Some(l) = l.trim().strip_prefix("GUEST found ") else {
+            continue;
+        };
+        let (slot, has) = l.split_once(' ').unwrap_or((l, ""));
+        files[slot.parse::<usize>().unwrap()] = has.trim().parse().ok();
+    }
+    whole(files, n);
+}
+
+/// `files`, by slot, are all that was confirmed by `n`.
+fn whole(files: Vec<Option<usize>>, n: usize) {
     let last = files.iter().flatten().max().copied().unwrap_or(0);
     assert!(last >= n, "{n} was confirmed, the disk has {last}");
     // All before it were synced; only the one after it may be half written.
@@ -88,11 +107,13 @@ pub(crate) struct Real {
 
 /// `None` where the variables aren't set.
 pub(crate) fn boot(tag: &str) -> Option<Real> {
-    let var = |k: &str| std::env::var(k).ok().map(PathBuf::from);
-    let (Some(fc_data), Some(fc_release)) = (var("JKB_DATA"), var("JKB_FC_RELEASE")) else {
+    if ["JKB_DATA", "JKB_FC_RELEASE"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_none())
+    {
         eprintln!("skip: set JKB_DATA, JKB_FC_RELEASE");
         return None;
-    };
+    }
     let s = Scratch::new(tag);
     let (root, rootfs) = (s.dir.join("guest"), s.dir.join("rootfs.ext4"));
     for d in ["bin", "sbin", "dev", "data", "proc"] {
@@ -107,13 +128,23 @@ pub(crate) fn boot(tag: &str) -> Option<Real> {
     ));
     assert!(made.contains("made"), "{made}");
     let on = losetup(&s.img);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let vm = rt.block_on(start(&s, &on, "run"));
+    let log = vm.log_path().to_path_buf();
+    wait_for(&log, FILES + 5);
+    Some(Real { vm, s, on, log, rt })
+}
+
+/// Start the guest that [`boot`] made on the disk at `on`, with its own files in `run`.
+pub(crate) async fn start(s: &Scratch, on: &Path, run: &str) -> VmInstance {
+    let var = |k: &str| PathBuf::from(std::env::var(k).unwrap());
     let config = VmConfig {
-        firecracker_bin: fc_release.join("firecracker-v1.15.1-x86_64"),
-        kernel_path: fc_data.join("vmlinux.bin"),
-        rootfs_path: rootfs,
+        firecracker_bin: var("JKB_FC_RELEASE").join("firecracker-v1.15.1-x86_64"),
+        kernel_path: var("JKB_DATA").join("vmlinux.bin"),
+        rootfs_path: s.dir.join("rootfs.ext4"),
         metadata_image_path: None,
         layer_paths: Vec::new(),
-        data_disk_path: Some(on.clone()),
+        data_disk_path: Some(on.into()),
         vcpu_count: 1,
         mem_size_mib: 256,
         tap_device: None,
@@ -123,13 +154,8 @@ pub(crate) fn boot(tag: &str) -> Option<Real> {
         vsock_cid: None,
         runtime_cgroup_parent: None,
     };
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let vm = rt
-        .block_on(VmInstance::start(&s.id, &config, &s.dir.join("run")))
-        .unwrap();
-    let log = vm.log_path().to_path_buf();
-    wait_for(&log, FILES + 5);
-    Some(Real { vm, s, on, log, rt })
+    let started = VmInstance::start(&s.id, &config, &s.dir.join(run)).await;
+    started.unwrap()
 }
 
 #[test]

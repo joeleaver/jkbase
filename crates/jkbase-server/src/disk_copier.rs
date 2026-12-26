@@ -460,6 +460,6 @@ impl Devices for DiskCopier {
 }
 
 #[cfg(test)]
-mod onbox;
+pub(crate) mod onbox;
 #[cfg(test)]
 mod tests;

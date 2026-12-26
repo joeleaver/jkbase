@@ -9,16 +9,18 @@ only the recovery key; the lost machine's host key is not needed.
 
 1. **Shut the old machine out** (step 1 below), even if it looks dead.
 2. **The control store**, with this guide. Everything else is found through it.
-3. **Databases**, all at once, with `restore-db`: it puts their backups on this machine (step 6 and "Databases" below).
-4. **Files**, one project at a time, with `restore-files` (step 6 and `docs/restore-files.md`).
-5. Move DNS, start the server, and have projects deployed again.
-6. **Each project's owner** then restores its database from the backup that waits for it (step 11).
+3. **Apps' disks**, all at once, with `restore-disk`, for the projects whose disks are backed up (step 6 and "Disks" below). **Before the
+   databases:** one that shared its app's disk comes back with it.
+4. **Databases**, all at once, with `restore-db`: it puts the others' backups on this machine (step 6 and "Databases" below).
+5. **Files**, one project at a time, with `restore-files` (step 6 and `docs/restore-files.md`).
+6. Move DNS, start the server, and have projects deployed again.
+7. **Each project's owner** then restores its database from the backup that waits for it (step 11).
 
 **Restore the files before the server starts if you can.** Once it runs, it backs up the empty stores too, and
 the old copies age out: files can be restored for 30 days from their last nightly copy, 2 days for an hourly
 one. If you must start sooner, stop it again for each `restore-files`.
 
-**Databases: count on 30 days from a copy's upload,** so a little under 30 from the loss. Until then the provider deletes it for
+**Disks and databases: count on 30 days from a copy's upload,** so a little under 30 from the loss. Until then the provider deletes it for
 nobody; after that it may be gone. A backup that `restore-db` has put on this machine has no such limit, but **may then be the
 only copy**, on one disk ("If an owner can't be reached" below).
 
@@ -38,11 +40,12 @@ only copy**, on one disk ("If an owner can't be reached" below).
   readable only by its owner.
 - A `jkbase-server` **at least as new as** the server that sent the copies. The records of newer copies say whose
   they are, and an older build refuses such a record as one it can't read. The copy is fine: use a newer build.
-  This goes for `restore-db` and `restore-files`.
+  This goes for `restore-disk`, `restore-db` and `restore-files`.
 - What the server needs to run projects, which no copy has and any new server gets: `base-rootfs.ext4`, `baselayers/` and
   `toolchains/` in the data directory, and the kernel and Firecracker in `--fc-dir`.
 - The data directory on one filesystem, `objectstore/` in it included: things are put in place by renames.
-- More than 1 GiB free where the data directory is, plus a few times the size of the control store.
+- More than 1 GiB free where the data directory is, plus a few times the size of the control store; and room for every disk
+  at its full size ("Disks").
 - **What no copy has, kept elsewhere or made again by hand:**
   - The server's environment (`/var/jkbase/.env` and any other `EnvironmentFile`: DNS provider token, ACME email, admin token,
     mail settings) and its unit drop-ins (`/etc/systemd/system/jkbase*.service.d/`).
@@ -56,7 +59,7 @@ Run every command as the server's user (root in production).
 
 1. **Shut the old machine out, for good.** At the provider, make new credentials for this machine, for the backup
    buckets and the slow tier's, and put them in the files the configs name. Then **revoke the old machine's**. Keep
-   the old machine off: cancel it, or at least disable its `jkbase` services before it can start.
+   the old machine off: cancel it, or at least keep its server from starting, as step 1 of ["One app's disk"](#disks) does.
 
    Why: once a day the server deletes slow-tier objects that no index on *its* disk names and that are more than
    24 hours old. If the old machine comes back with working credentials, the files this one has moved to the slow
@@ -74,7 +77,7 @@ Run every command as the server's user (root in production).
 4. Restore the newest, or another by the version id in the list. **Don't take one uploaded after the server was
    lost:** the server didn't make it.
 
-   **An older one knows less:** projects, and copies of databases and files, made after it was taken are not in it. The report may
+   **An older one knows less:** projects, and copies of disks, databases and files, made after it was taken are not in it. The report may
    then say "0 projects have copies of their files" although there are some at the provider, and `restore-files` and
    `restore-db` don't list them either. The names in the bucket don't say whose a file is, so only a control store uploaded
    later can tell. If one is there, the report says so: restore it with `--replace` before going on. Not if
@@ -94,12 +97,18 @@ Run every command as the server's user (root in production).
    **Go on only if it printed "Restored the control store".** Whatever else happens, it says which control store the
    machine has now and what to do next; see also "If it stops halfway". Don't start the server meanwhile: on an
    empty control store it deletes the project files it finds.
-5. Keep the report: it lists the projects that lost a database, those with files to restore, and those that
-   must be deployed again, as far as the restored control store knows (step 4).
-6. With the server still stopped, bring back the databases' backups and the files. The new host key opens the
+5. Keep the report: it lists the projects with a copy of their app's disk, those that lost a database, those with files to
+   restore, and those that must be deployed again, as far as the restored control store knows (step 4).
+6. With the server still stopped, bring back the disks, the databases' backups and the files, in this order. The new host key opens the
    copies: no recovery key. Pass `--data-dir` and `--domain` as before if the server's aren't the defaults.
 
-   **Databases**, all of them. Keep what it prints: the last part has one command per project, for step 11.
+   **Disks**, all of them. If it says that one failed, see "Disks" below, and run it again.
+
+   ```bash
+   jkbase-server restore-disk --backup-config <file> --all
+   ```
+
+   **Databases**, all of them but those that came back with a disk, which it names and passes over. Keep what it prints: the last part has one command per project, for step 11.
 
    ```bash
    jkbase-server restore-db --backup-config <file> --all
@@ -166,7 +175,7 @@ Run every command as the server's user (root in production).
     machine's: an older one can lose mail that the restored store promises, and the check refuses it (`docs/start-check.md`).
     Start the server: `sudo systemctl start jkbase` (its sockets start with it).
 10. Have the listed projects deployed again. Their built images were on the lost disk. A database starts **empty**, and so does
-    the disk of an app.
+    the disk of an app, unless `restore-disk` put it back: then the app starts as after a power cut when the copy was taken.
 
     Tenants who deploy by `git push` just push again, with the same token: the push makes the repository anew and builds. It
     sends the whole history, though, and more than 256 MiB of it is refused; then they use `jkbase deploy`.
@@ -277,9 +286,10 @@ something of it moved to the slow tier: a project of which nothing did gets none
 - **Disk backups turned off since then are on again, and billed;** those turned on since are off. As the operator, look at `disk`
   in `GET /projects/<id>/backup` for each restored project (it is left out where they are off and not offered), and ask the owners
   of those that are on whether they still want them.
-- **Files that server apps wrote to their own disks: lost for good.** No copy has them, a deploy gives an empty disk, and
-  `restore-db` brings back only the database, also where it shared the app's disk. The control store doesn't say which projects
-  had such files, so the report can't: tell the owners.
+- **Files that server apps wrote to their own disks, where disk backups were off: lost for good.** No copy has them, a deploy gives
+  an empty disk, and `restore-db` brings back only the database, also where it shared the app's disk. The control store doesn't say
+  which of these projects had such files, so the report can't: tell the owners.
+- What an app with disk backups wrote to its disk after the last copy, normally up to a day's.
 - Mail that was waiting to be sent on the lost machine.
 - **Restored files count twice against their owner's backup limit for up to 30 days:** once as the lost index's
   copies, still locked off-host, and once as the new one's. New backups of an owner near the limit may wait until
@@ -287,6 +297,76 @@ something of it moved to the slow tier: a project of which nothing did gets none
 - What is only on the server's disk: TLS certificates (requested again, which takes time with many
   domains: step 8), git repositories of push-to-deploy (tenants push again: step 10), logs, build caches, and the server's
   configuration and mirror CA ("What you need").
+
+## Disks
+
+`jkbase-server restore-disk` puts an app's data disk back from its off-host copy, for projects whose owner turned disk backups on.
+It checks the copy against its hashes, and never opens the file system on it: that is the tenant's. The server must be stopped, also to
+list the copies.
+
+```bash
+jkbase-server restore-disk --backup-config <file>                                  # how each project's disk stands
+jkbase-server restore-disk --backup-config <file> --all                            # the newest copy of each lost disk
+jkbase-server restore-disk --backup-config <file> --project <id>                   # one project's copies
+jkbase-server restore-disk --backup-config <file> --project <id> --newest
+jkbase-server restore-disk --backup-config <file> --project <id> --record <name>   # that one
+```
+
+- **`--all` leaves alone** every project that has a disk here, and says so. It also names those with no disk and no copy to take, and why.
+- **`--newest` and `--all` pass over** copies known to be bad or gone, and say so if a newer one was. A copy that only turns out to be
+  damaged or gone when it is fetched is an error for that disk, never a silent step to an older one: choose that with `--record`.
+- **Only with `--record`:** a copy from before the owner turned backups off, and, with `--accept-bad` too, one found BAD.
+  A deleted project's copy is always refused, also for the same owner.
+- **Room:** all disks together at their **full** size, since their apps may fill them. If that doesn't fit, nothing is placed: make room, or
+  put the most needed back one by one with `--project`.
+- **Every app starts anew,** as after a power cut when the copy was taken: a memory snapshot that is here is deleted. After
+  `restore-control` the app needs a deploy first (step 10).
+- **A database that shared the app's disk is back with it,** of the same moment as the files. `restore-db --all` passes over it, and gives
+  both times and the command to bring its own copy back all the same: for a database on the disk that doesn't open. The owner's
+  `jkbase db restore` then replaces what the disk has. If there is any doubt that the disk holds it, `restore-db` places the backup,
+  which changes nothing by itself.
+
+**One app's disk, on a server that works** (say the app destroyed its data). This stops every project's app:
+
+1. Stop the server, and keep it from starting by taking its unit away:
+
+   ```bash
+   sudo systemctl stop 'jkbase-proxy-*.socket' 'jkbase-mailbox-*.socket' jkbase.service
+   sudo mv /etc/systemd/system/jkbase.service /etc/systemd/system/jkbase.service.off
+   sudo systemctl daemon-reload
+   ```
+
+   `disable` isn't enough: the mail edge's unit and the mailbox ports' sockets would start it at the reboot. And `systemctl mask`
+   refuses a unit whose file is in `/etc/systemd/system`, where `tools/provision.sh` puts it. Until step 4 those sockets fail
+   to start, which is as it should be.
+2. **Restart the machine.** Stopping the server leaves the VMs running, and one that runs still writes to its disk. The command refuses a disk
+   that is in use, and says so.
+3. List the copies, choose, and replace. It asks for the project's id (`--yes` skips that). A database that shares the disk goes back
+   with it.
+
+   ```bash
+   jkbase-server restore-disk --backup-config <file> --project <id>
+   jkbase-server restore-disk --backup-config <file> --project <id> --newest --replace
+   ```
+4. Put the unit back, and start the server. That starts its sockets too, the mailbox ports' as well:
+
+   ```bash
+   sudo mv /etc/systemd/system/jkbase.service.off /etc/systemd/system/jkbase.service
+   sudo systemctl daemon-reload
+   sudo systemctl start jkbase
+   ```
+
+**The replaced disk is kept** as `<data-dir>/disk-restore/<id>/replaced-<time>.img`, and the command says where: it alone has what was written since the
+copy. Only the project's deletion removes it, so delete it yourself once nobody needs it.
+
+`owner.json` beside it says which project it is of, not only by its name: if the id is registered again, the server deletes what the former
+project left at its next start, and the command never names it. **"No record that can be read of whose it is":** no run leaves a disk
+without one, so somebody changed the directory, or the disk is failing. It may be a former tenant's: move the directory away, give it to nobody.
+
+**If it stops halfway:** run the same command again, without `--replace`; if it then says that a disk is here, that is the one from before:
+add `--replace`. The disk's name leads to a whole disk at every moment, the old or the copy. While it fetches, the opened copy is
+in `<data-dir>/disk-restore/.restore`, a tenant's whole disk. Every run deletes that first, also one that only lists; if you won't run it
+again, delete it yourself.
 
 ## Databases
 
@@ -296,7 +376,7 @@ asks no question. The server must be stopped, also to list the copies: the comma
 
 ```bash
 jkbase-server restore-db --backup-config <file>                                  # projects that lost a database
-jkbase-server restore-db --backup-config <file> --all                            # the newest copy of each
+jkbase-server restore-db --backup-config <file> --all                            # the newest copy of each, but see "Disks"
 jkbase-server restore-db --backup-config <file> --project <id>                   # one project's copies
 jkbase-server restore-db --backup-config <file> --project <id> --newest
 jkbase-server restore-db --backup-config <file> --project <id> --record <name>   # that one
@@ -353,6 +433,7 @@ any, stays in use; that step is one rename or link, so it is the old one or the 
   was started here and made an empty one. Don't guess: run it again with `--replace` and the same copy
   (`--version <id>`). Both end in the restored store with a new report. That is safe after some files are restored,
   too. But if a server has run on the restored store since, what it recorded is then only in the store that is kept.
+- **`restore-disk`, `restore-db` and `restore-files`** each say how they stand: "Disks", "Databases" and `docs/restore-files.md`.
 - **Leave `.new-host-hold` where it is.** It is there from the first run on, so a server started by mistake deletes nothing
   from the slow tier. Remove it before step 7 only if you give up on the restore to go on with the control store that
   was there, that store is this server's real one, and its projects' files are all in place (next point).

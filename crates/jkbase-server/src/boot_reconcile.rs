@@ -111,22 +111,7 @@ pub(crate) async fn reconcile_orphans_on_boot(platform: &Arc<Mutex<PlatformState
     // `objectstore/{id}` first hands its slow-tier segments to the remote-delete queue (its
     // index is their only list) and is KEPT if it can't: see `reap_orphan_roots`.
     crate::objectstore_service::reap_orphan_roots(&store, &data_dir, is_registered).await;
-    for sub in ["hosting", "run", "snapshots", "db-backups", "buildcache"] {
-        let Ok(entries) = std::fs::read_dir(data_dir.join(sub)) else {
-            continue;
-        };
-        let entries: Vec<_> = entries.flatten().collect();
-        for entry in entries {
-            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                continue;
-            }
-            let id = entry.file_name().to_string_lossy().to_string();
-            if !is_registered(&id) {
-                let _ = std::fs::remove_dir_all(entry.path());
-                info!(project = %id, artifact = %sub, "reaped orphaned dir");
-            }
-        }
-    }
+    reap_orphan_dirs(&data_dir, is_registered, |id| store.project_generation(id));
     // git bare repos (build·D push-to-deploy): `git/{id}.git` dirs. Reaps the
     // bare repo (and its credential's pushed objects) when a delete-time cleanup
     // was missed, so a recreated slug can't inherit them.
@@ -142,6 +127,41 @@ pub(crate) async fn reconcile_orphans_on_boot(platform: &Arc<Mutex<PlatformState
             }
         }
     }
+}
+
+/// Remove the directories that are a project's by name where no such project is registered.
+/// `disk-restore/{id}` holds disks that `restore-disk` replaced; its staging, `.restore`, is no
+/// project's either and goes too, and so do those of a former project of a registered one's name:
+/// a server from before `restore-disk` deletes a project without them.
+fn reap_orphan_dirs(
+    data_dir: &Path,
+    is_registered: impl Fn(&str) -> bool,
+    generation_of: impl Fn(&str) -> Result<Option<String>>,
+) {
+    for sub in [
+        "hosting",
+        "run",
+        "snapshots",
+        "db-backups",
+        "buildcache",
+        "disk-restore",
+    ] {
+        let Ok(entries) = std::fs::read_dir(data_dir.join(sub)) else {
+            continue;
+        };
+        let entries: Vec<_> = entries.flatten().collect();
+        for entry in entries {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().to_string();
+            if !is_registered(&id) {
+                let _ = std::fs::remove_dir_all(entry.path());
+                info!(project = %id, artifact = %sub, "reaped orphaned dir");
+            }
+        }
+    }
+    crate::offsite::restore_disk::owner::reap_former(data_dir, generation_of);
 }
 
 /// Boot-time GC of the shared layer store (`baselayers/`). Base + per-language
@@ -444,6 +464,40 @@ mod tests {
     use super::*;
     use jkbase_control::store::{SnapshotMeta, Store};
     use std::collections::HashMap;
+
+    #[test]
+    fn a_directory_goes_with_its_project() {
+        let data = tempfile::tempdir().unwrap();
+        let file = |of: &str| {
+            let dir = data.path().join("disk-restore").join(of);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir.join("replaced-1.img")
+        };
+        let [theirs, gone, staging] = ["p", "gone", ".restore"].map(file);
+        for f in [&theirs, &gone, &staging] {
+            std::fs::write(f, b"a disk").unwrap();
+        }
+        reap_orphan_dirs(data.path(), |id| id == "p", |_| Ok(None));
+        assert!(theirs.exists());
+        assert!(!gone.parent().unwrap().exists() && !staging.parent().unwrap().exists());
+    }
+
+    /// Its id was registered again.
+    #[test]
+    fn a_former_projects_disks_go() {
+        let data = tempfile::tempdir().unwrap();
+        for id in ["again", "same"] {
+            let dir = data.path().join("disk-restore").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let owner = format!("{{\"project\":\"{id}\",\"generation\":\"one\"}}");
+            std::fs::write(dir.join("owner.json"), owner).unwrap();
+            std::fs::write(dir.join("replaced-1.img"), b"a disk").unwrap();
+        }
+        let now = |id: &str| Ok(Some(if id == "again" { "two" } else { "one" }.to_string()));
+        reap_orphan_dirs(data.path(), |_| true, now);
+        let left = |id: &str| data.path().join("disk-restore").join(id).exists();
+        assert!(!left("again") && left("same"));
+    }
 
     #[test]
     fn project_can_wake_requires_content_or_restorable_snapshot() {
