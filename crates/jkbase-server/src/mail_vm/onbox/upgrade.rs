@@ -3,19 +3,19 @@
 //! `mail_vm::onbox::upgrade::an_upgrade_goes_forward_or_back`, and with
 //! - `JKB_NEWER_BASELAYERS`: a second layer store, whose mail layer is another build with the same
 //!   schema of its store: the pass goes from one to the other and back again
-//! - `JKB_FILL_MIB`: how much mail there is, 64 if not set; more than fits in 512 MiB fails. The time
-//!   the mail server is away is mostly the copy of that.
+//! - `JKB_FILL_MIB`: how much mail there is, 64 if not set. The disk is made big enough for it.
 //!
 //! About 20 minutes, of which a version that never answers takes five.
 //!
-//! Not covered: a letter that waits at the edge or in the VM's queue meanwhile (the tests of
-//! `deliver.rs` and `mail_personal.rs` say what the closed gate answers), and a power cut.
+//! `mail_vm::onbox::upgrade::how_long_a_copy_takes` is one good upgrade of as much mail, with its times.
+//!
+//! Letters on their way meanwhile: `letters.rs`. Not covered: a power cut.
 
 use super::client::{Imap, Mail, User};
 use super::world::World;
 use super::{ID, Server, input, ports, shop, vmm, wait_for};
 use jkbase_common::vm_paths;
-use jkbase_control::store::{QuotaLimits, Store};
+use jkbase_control::store::{By, QuotaLimits, Store};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -126,6 +126,85 @@ fn imap_port(server: &mut Server) -> u16 {
     numbers[0]
 }
 
+/// Room in the project's quota for a disk, its copy and their images.
+pub(super) fn room_for_copies(data: &Path, bytes: u64) {
+    let store = Store::open(&data.join("control.redb")).unwrap();
+    let limits = QuotaLimits {
+        storage_bytes_max: bytes,
+        ..store.get_quota("shop").unwrap()
+    };
+    store.set_quota("shop", &limits).unwrap();
+}
+
+/// A project with as much mail as `JKB_FILL_MIB` says, in letters of 8 MiB.
+fn filled(world: &World) -> Pass<'_> {
+    let data = &world.data;
+    let fill: usize = match std::env::var("JKB_FILL_MIB") {
+        Ok(mib) => mib.parse().expect("JKB_FILL_MIB"),
+        Err(_) => 64,
+    };
+    shop(data);
+    let bytes = (fill as u64) << 20;
+    room_for_copies(data, (8 << 30) + 4 * bytes);
+    if fill > 256 {
+        // The disk goes by what is promised to the mailboxes. Nobody makes this one in the VM.
+        let store = Store::open(&data.join("control.redb")).unwrap();
+        let by = By {
+            tenant_id: "t1",
+            platform_domain: "onbox.example",
+            operator: false,
+        };
+        let free = Default::default();
+        let made = store.add_mailbox("shop", by, "big@shop.example", Some(bytes), free, 5);
+        made.unwrap().unwrap();
+    }
+    let mut server = Server::start(SOURCE);
+    let ip = server.on("first boot", None);
+    let facts = crate::layer_plan::mail_facts_of(&vm_paths::metadata_image(data, ID));
+    let mail = Mail::new(&ip, &facts.unwrap().unwrap().admin_secret);
+    let user = mail.make_mailbox("jo");
+    let letters = (fill / 8).max(1);
+    for n in 0..letters {
+        mail.append(&user, n as u64, 8 << 20).unwrap();
+    }
+    let imap = imap_port(&mut server);
+    Pass {
+        world,
+        data,
+        server,
+        user,
+        imap,
+        letters,
+    }
+}
+
+#[test]
+#[ignore = "on-box: root, KVM and a machine for tests; see the file's header"]
+fn how_long_a_copy_takes() {
+    let data = input("JKB_DATA");
+    if std::env::var_os("JKB_ONBOX_CLEAN").is_some() {
+        return super::world::clean(&data);
+    }
+    let newer = input("JKB_NEWER_BASELAYERS");
+    let world = World::new(&data);
+    let mut pass = filled(&world);
+    world.take_layers(&newer);
+    let begun = Instant::now();
+    pass.begin();
+    for step in ["copying", "trying"] {
+        pass.until_step(step);
+        println!("{step}: {:.1?} after the start", begun.elapsed());
+    }
+    pass.ends("upgraded", "kept");
+    println!("away for {:.1?} in all", begun.elapsed());
+    let disk = std::fs::metadata(data.join("mail/data-disks/shop.mail.img")).unwrap();
+    let on_disk = std::os::unix::fs::MetadataExt::blocks(&disk) >> 11;
+    println!(
+        "the disk: {} MiB, {on_disk} of them written",
+        disk.len() >> 20
+    );
+}
+
 #[test]
 #[ignore = "on-box: root, KVM and a machine for tests; see the file's header"]
 fn an_upgrade_goes_forward_or_back() {
@@ -134,39 +213,8 @@ fn an_upgrade_goes_forward_or_back() {
         return super::world::clean(&data);
     }
     let newer = input("JKB_NEWER_BASELAYERS");
-    let fill: usize = match std::env::var("JKB_FILL_MIB") {
-        Ok(mib) => mib.parse().expect("JKB_FILL_MIB"),
-        Err(_) => 64,
-    };
     let world = World::new(&data);
-    shop(&data);
-    {
-        // The disk, its copy, and their images.
-        let store = Store::open(&data.join("control.redb")).unwrap();
-        let limits = QuotaLimits {
-            storage_bytes_max: 8 << 30,
-            ..store.get_quota("shop").unwrap()
-        };
-        store.set_quota("shop", &limits).unwrap();
-    }
-    let mut server = Server::start(SOURCE);
-    let ip = server.on("first boot", None);
-    let facts = crate::layer_plan::mail_facts_of(&vm_paths::metadata_image(&data, ID));
-    let mail = Mail::new(&ip, &facts.unwrap().unwrap().admin_secret);
-    let user = mail.make_mailbox("jo");
-    let letters = (fill / 8).max(1);
-    for n in 0..letters {
-        mail.append(&user, n as u64, 8 << 20).unwrap();
-    }
-    let imap = imap_port(&mut server);
-    let mut pass = Pass {
-        world: &world,
-        data: &data,
-        server,
-        user,
-        imap,
-        letters,
-    };
+    let mut pass = filled(&world);
     let first = pass.layers();
 
     // Nothing newer: its VM isn't even restarted.

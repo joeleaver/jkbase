@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
-const JO: &str = "jo@shop.example";
+pub(super) const JO: &str = "jo@shop.example";
 
 fn by() -> By<'static> {
     By {
@@ -52,7 +52,7 @@ impl Accounts {
         }
     }
 
-    fn reconciler(&self) -> &Arc<Reconciler> {
+    pub(super) fn reconciler(&self) -> &Arc<Reconciler> {
         &self.running.as_ref().expect("accounts on").0
     }
 
@@ -116,6 +116,32 @@ impl Accounts {
     }
 }
 
+/// Jo's mailbox, once the VM has it: its id.
+pub(super) fn mailbox(server: &mut Server) -> String {
+    server.does(&format!("mailbox {JO}"));
+    let begun = Instant::now();
+    loop {
+        let row = server.ask(&format!("row {JO}"));
+        if row["there"] == true {
+            return row["id"].as_str().unwrap().into();
+        }
+        assert!(begun.elapsed() < Duration::from_secs(120), "{row}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A new app password for jo's mailbox, and its tag.
+pub(super) fn password(server: &mut Server, mailbox: &str) -> (String, User) {
+    let made = server.ask(&format!("password {mailbox}"));
+    let of = |key: &str| made[key].as_str().unwrap_or_else(|| panic!("{made}"));
+    assert_eq!(of("address"), JO);
+    let user = User {
+        address: JO.into(),
+        password: of("secret").into(),
+    };
+    (of("tag").into(), user)
+}
+
 struct Password {
     tag: String,
     user: User,
@@ -152,17 +178,8 @@ struct Pass<'a> {
 
 impl Pass<'_> {
     fn password(&mut self) -> Password {
-        let jo = self.jo.clone();
-        let made = self.server.ask(&format!("password {jo}"));
-        let of = |key: &str| made[key].as_str().unwrap_or_else(|| panic!("{made}"));
-        assert_eq!(of("address"), JO);
-        Password {
-            tag: of("tag").into(),
-            user: User {
-                address: JO.into(),
-                password: of("secret").into(),
-            },
-        }
+        let (tag, user) = password(&mut self.server, &self.jo);
+        Password { tag, user }
     }
 
     fn at_the_ports(&self, p: &Password) -> Gets {
@@ -208,16 +225,7 @@ fn who_loses_a_way_in_is_out() {
     let ip = server.on("first boot", None);
     server.does("accounts on");
     // While the VM runs.
-    server.does(&format!("mailbox {JO}"));
-    let begun = Instant::now();
-    let row = loop {
-        let row = server.ask(&format!("row {JO}"));
-        if row["there"] == true {
-            break row;
-        }
-        assert!(begun.elapsed() < Duration::from_secs(120), "{row}");
-        std::thread::sleep(Duration::from_millis(100));
-    };
+    let jo = mailbox(&mut server);
     let numbers: Vec<u16> = serde_json::from_value(server.ask("ports")).unwrap();
     let image = jkbase_common::vm_paths::metadata_image(&data, ID);
     let facts = crate::layer_plan::mail_facts_of(&image).unwrap().unwrap();
@@ -226,7 +234,7 @@ fn who_loses_a_way_in_is_out() {
         data: &data,
         host: facts.hostname.clone(),
         imap: numbers[0],
-        jo: row["id"].as_str().unwrap().into(),
+        jo,
     };
 
     let (kept, one) = (pass.password(), pass.password());
