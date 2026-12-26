@@ -59,7 +59,7 @@ Run every command as the server's user (root in production).
 
 1. **Shut the old machine out, for good.** At the provider, make new credentials for this machine, for the backup
    buckets and the slow tier's, and put them in the files the configs name. Then **revoke the old machine's**. Keep
-   the old machine off: cancel it, or at least disable its `jkbase` services before it can start.
+   the old machine off: cancel it, or at least keep its server from starting, as step 1 of ["One app's disk"](#disks) does.
 
    Why: once a day the server deletes slow-tier objects that no index on *its* disk names and that are more than
    24 hours old. If the old machine comes back with working credentials, the files this one has moved to the slow
@@ -328,8 +328,17 @@ jkbase-server restore-disk --backup-config <file> --project <id> --record <name>
 
 **One app's disk, on a server that works** (say the app destroyed its data). This stops every project's app:
 
-1. Stop the server, and keep it from starting: `sudo systemctl disable jkbase-proxy-http.socket jkbase-proxy-https.socket jkbase.service`,
-   then `stop` with the same names.
+1. Stop the server, and keep it from starting by taking its unit away:
+
+   ```bash
+   sudo systemctl stop 'jkbase-proxy-*.socket' 'jkbase-mailbox-*.socket' jkbase.service
+   sudo mv /etc/systemd/system/jkbase.service /etc/systemd/system/jkbase.service.off
+   sudo systemctl daemon-reload
+   ```
+
+   `disable` isn't enough: the mail edge's unit and the mailbox ports' sockets would start it at the reboot. And `systemctl mask`
+   refuses a unit whose file is in `/etc/systemd/system`, where `tools/provision.sh` puts it. Until step 4 those sockets fail
+   to start, which is as it should be.
 2. **Restart the machine.** Stopping the server leaves the VMs running, and one that runs still writes to its disk. The command refuses a disk
    that is in use, and says so.
 3. List the copies, choose, and replace. It asks for the project's id (`--yes` skips that). A database that shares the disk goes back
@@ -339,10 +348,20 @@ jkbase-server restore-disk --backup-config <file> --project <id> --record <name>
    jkbase-server restore-disk --backup-config <file> --project <id>
    jkbase-server restore-disk --backup-config <file> --project <id> --newest --replace
    ```
-4. `enable` the same units, and start the server: `sudo systemctl start jkbase`.
+4. Put the unit back, and start the server. That starts its sockets too, the mailbox ports' as well:
+
+   ```bash
+   sudo mv /etc/systemd/system/jkbase.service.off /etc/systemd/system/jkbase.service
+   sudo systemctl daemon-reload
+   sudo systemctl start jkbase
+   ```
 
 **The replaced disk is kept** as `<data-dir>/disk-restore/<id>/replaced-<time>.img`, and the command says where: it alone has what was written since the
 copy. Only the project's deletion removes it, so delete it yourself once nobody needs it.
+
+`owner.json` beside it says which project it is of, not only by its name: if the id is registered again, the server deletes what the former
+project left at its next start, and the command never names it. **"No record that can be read of whose it is":** no run leaves a disk
+without one, so somebody changed the directory, or the disk is failing. It may be a former tenant's: move the directory away, give it to nobody.
 
 **If it stops halfway:** run the same command again, without `--replace`; if it then says that a disk is here, that is the one from before:
 add `--replace`. The disk's name leads to a whole disk at every moment, the old or the copy. While it fetches, the opened copy is

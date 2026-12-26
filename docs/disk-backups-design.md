@@ -369,7 +369,7 @@ databases: the check promises a sound filesystem as it was at one moment, no mor
 **After a crash**, a server that finds an intent file looks at the live image's inode. It is the new one: the exchange happened, so do step 5. It isn't: nothing happened, so drop the intent and report that the restore must be asked for again. **It never exchanges at boot**, as an older
 server may have run the app on the old disk since. An older server ignores `disk-restore/` and boots whichever disk has the live name, whole either way.
 
-The app is down for steps 2 to 5: a stop, a rename and a boot. The replaced disk is kept for 7 days. `disk-restore/<id>/` is deleted with the project, and at boot if the project is gone or its generation is another, so a reused id never meets a former tenant's disk. The app's *code* isn't
+The app is down for steps 2 to 5: a stop, a rename and a boot. The replaced disk is kept for 7 days. `disk-restore/<id>/` is deleted with the project, and at boot if the project is gone or its generation is another, so a reused id never meets a former tenant's disk. `owner.json` in it says the generation, written before the first disk is kept; a disk without a record that can be read is neither deleted nor offered to anybody. The app's *code* isn't
 rolled back, so the command names the deploy that was live when the copy was taken.
 
 ### The whole server
