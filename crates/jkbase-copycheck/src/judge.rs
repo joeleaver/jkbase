@@ -31,7 +31,7 @@ pub fn answer() -> Answer {
     let judged = question().map_err(Stop::from).and_then(|(q, parts)| {
         let copy = File::open(DEV_COPY).context(DEV_COPY)?;
         match q.kind {
-            Kind::Disk => disk::judge(Path::new(DEV_COPY), Path::new(crate::SCRATCH)),
+            Kind::Disk => disk::judge(Path::new(DEV_COPY), q.len, Path::new(crate::SCRATCH)),
             Kind::Database => database::judge(copy, q.len, Path::new(crate::SCRATCH)),
             _ => {
                 let top = scratch_file(&Path::new(crate::SCRATCH).join("top"))?;

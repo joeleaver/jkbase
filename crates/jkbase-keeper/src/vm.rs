@@ -11,7 +11,8 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use jkbase_backup::ItemKind;
 use jkbase_common::copy_check::{
-    ANSWER_LEN, Answer, End, Kind, Order, Question, REPLY_MAX, Reply, SECTOR, encode_part,
+    ANSWER_LEN, Answer, End, Kind, Order, Question, REPLY_MAX, Reply, SECTOR, disk_secs,
+    encode_part,
 };
 use std::fs::{File, Permissions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -103,7 +104,8 @@ fn scratch_size(kind: Kind, len: u64) -> u64 {
 /// an old and busy one, and are of the server's making, so less likely to hang.
 fn own_time(kind: Kind, len: u64) -> Duration {
     let per_sec = match kind {
-        Kind::Database | Kind::Disk => 2 * MIB,
+        Kind::Disk => return Duration::from_secs(disk_secs(len)),
+        Kind::Database => 2 * MIB,
         _ => MIB / 4,
     };
     Duration::from_secs(BASE_SECS + len / per_sec)

@@ -17,8 +17,12 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+#[path = "../reap.rs"]
+mod reap;
+use reap::reap;
 
 /// Where the unit puts them.
 const FIRECRACKER: &str = "/check/firecracker";
@@ -193,21 +197,6 @@ fn limit_files(cmd: &mut Command, len: u64) {
             _ => Err(std::io::Error::last_os_error()),
         });
     }
-}
-
-/// Reap `child`, killing it if it is still there after `wait` (`None`): a process can close its
-/// console and stay.
-fn reap(child: &mut Child, wait: Duration) -> Result<Option<ExitStatus>> {
-    let end = Instant::now() + wait;
-    while Instant::now() < end {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(status));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let _ = child.kill();
-    child.wait()?;
-    Ok(None)
 }
 
 fn run(keeper: &UnixStream, order: &Order, drives: &Drives) -> Result<(End, String)> {

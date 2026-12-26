@@ -28,6 +28,7 @@ use jkbase_backup::{RetireNote, Sender, names};
 use jkbase_s3::StorageClass;
 use jkbase_seal::{DataKey, Encoding, Identity, Recipient};
 use std::collections::BTreeSet;
+use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,6 +36,8 @@ use std::time::Duration;
 #[derive(Default)]
 pub struct Reader {
     pub seen: Mutex<Vec<(CopyKind, usize, Option<u64>)>>,
+    /// The room the last one's main file took on disk.
+    pub took: Mutex<u64>,
     /// A kind it can't check.
     pub unknown: Option<CopyKind>,
     /// Kinds whose checks all come to nothing for now, whatever is in the copy.
@@ -56,6 +59,7 @@ impl Checker for Reader {
     async fn check(&self, c: CopyFiles<'_>, limit: Duration) -> Answer {
         let seen = (c.kind, c.parts.len(), c.index_seq);
         self.seen.lock().unwrap().push(seen);
+        *self.took.lock().unwrap() = std::fs::metadata(c.main).unwrap().blocks() * 512;
         let main = std::fs::read(c.main).unwrap();
         let late = self.moody.is_some_and(|m| main.starts_with(m.as_bytes()));
         if self.down.contains(&c.kind) {

@@ -14,6 +14,7 @@ mod disk;
 mod engine;
 mod judge;
 mod overlay;
+mod reap;
 
 use anyhow::{Context, Error, Result, ensure};
 use jkbase_common::copy_check::{ANSWER_LEN, Answer, DEV_ANSWER, DEV_SCRATCH};

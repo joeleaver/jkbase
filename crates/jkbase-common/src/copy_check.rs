@@ -200,6 +200,12 @@ impl Answer {
     }
 }
 
+/// The seconds a check of a disk of `len` bytes may take in all. The guest goes by them too, to end
+/// an e2fsck that hangs before the VM's own time is up.
+pub const fn disk_secs(len: u64) -> u64 {
+    600 + len / (2 << 20)
+}
+
 /// The keeper to the starter: one JSON line, with four descriptors in this order: the copy and
 /// the question, read-only; the answer and the scratch disk, writable. A disk's copy is writable
 /// too: replaying its journal changes it.

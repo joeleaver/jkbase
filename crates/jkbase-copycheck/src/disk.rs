@@ -11,12 +11,15 @@
 
 use crate::judge::Stop;
 use crate::mount;
+use crate::reap::reap;
 use anyhow::{Context, Result};
+use jkbase_common::copy_check::disk_secs;
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// In the VM's image: tools/build-e2fsck.sh.
 const E2FSCK: &str = "/e2fsck";
@@ -27,9 +30,14 @@ const LEFT_UNREPAIRED: i32 = 4;
 const NOT_FINISHED: i32 = 8;
 const ALL: i32 = 15;
 
-pub fn judge(image: &Path, scratch: &Path) -> Result<(), Stop> {
-    let judged = fsck(image, Path::new(E2FSCK)).and_then(|()| mounts(image, &scratch.join("disk")));
-    match judged {
+/// `len`: the image's, which the VM's own time goes by.
+pub fn judge(image: &Path, len: u64, scratch: &Path) -> Result<(), Stop> {
+    judge_with(Path::new(E2FSCK), image, len, scratch)
+}
+
+fn judge_with(e2fsck: &Path, image: &Path, len: u64, scratch: &Path) -> Result<(), Stop> {
+    let judged = fsck(image, e2fsck, fsck_limit(len));
+    match judged.and_then(|()| mounts(image, &scratch.join("disk"))) {
         // A drive that can't be read looks like damage too.
         Err(Stop::Bad(why)) => {
             read_whole(image)?;
@@ -44,21 +52,29 @@ fn bad(why: &str) -> Stop {
     Stop::Bad(why.into())
 }
 
+/// What one e2fsck may take: some damage hangs it for good. Two of them leave the VM a third of its
+/// time, for all else and to say so.
+fn fsck_limit(len: u64) -> Duration {
+    Duration::from_secs(disk_secs(len) / 3)
+}
+
 /// Replay the journal, then look for anything to repair.
-fn fsck(image: &Path, e2fsck: &Path) -> Result<(), Stop> {
+fn fsck(image: &Path, e2fsck: &Path, limit: Duration) -> Result<(), Stop> {
     Superblock::read(image)?;
     // `-p` and not `-y`: nothing that needs a person's yes is mended.
-    let replay = Ran::of(e2fsck, &["-E", "journal_only", "-p"], image)?;
+    let replay = Ran::of(e2fsck, &["-E", "journal_only", "-p"], image, limit)?;
     replay.finished("replaying its journal")?;
     // 1 is "mended something": a replay, or cleaning up after deleted files, isn't that.
     if replay.journal_damaged || replay.code == Some(MENDED) {
-        return Err(bad("its journal is damaged and can't be replayed"));
+        return Err(bad(
+            "its journal can't be replayed, or more than that had to be mended",
+        ));
     }
     if Superblock::read(image)?.needs_replay() {
         let why = "e2fsck left its journal as it was";
         return Err(Stop::CouldNotTell(why.into()));
     }
-    Ran::of(e2fsck, &["-f", "-n"], image)?.finished("checking its file system")
+    Ran::of(e2fsck, &["-f", "-n"], image, limit)?.finished("checking its file system")
 }
 
 struct Superblock([u8; 1024]);
@@ -107,6 +123,7 @@ fn crc32c(bytes: &[u8]) -> u32 {
 struct Ran {
     /// `None`: a signal.
     code: Option<i32>,
+    timed_out: bool,
     /// It gave up on the journal, and calls that a success.
     journal_damaged: bool,
     /// It couldn't replay the journal for a reason of its own, and went on.
@@ -115,7 +132,7 @@ struct Ran {
 }
 
 impl Ran {
-    fn of(e2fsck: &Path, args: &[&str], image: &Path) -> Result<Self> {
+    fn of(e2fsck: &Path, args: &[&str], image: &Path, limit: Duration) -> Result<Self> {
         let (mut said, out) = std::io::pipe()?;
         let mut cmd = Command::new(e2fsck);
         cmd.args(args)
@@ -127,20 +144,21 @@ impl Ran {
         let mut child = cmd.spawn().context("starting e2fsck")?;
         // Ours of the pipe, else it never ends.
         drop(cmd);
-        let found = find(
-            &mut said,
-            [
-                "replay was aborted",
-                "Journal checksum error",
-                "Journal corrupted in",
-                "while recovering journal",
-                "emory",
-            ],
-        );
-        let code = child.wait()?.code();
+        let words = [
+            "replay was aborted",
+            "Journal checksum error",
+            "Journal corrupted in",
+            "while recovering journal",
+            "emory",
+        ];
+        // Read meanwhile: it would wait for a full pipe.
+        let reader = std::thread::spawn(move || find(&mut said, words));
+        let status = reap(&mut child, limit)?;
+        let found = reader.join().expect("no panic in a search");
         let [aborted, checksum, corrupted, replay_failed, out_of_memory] = found?;
         Ok(Self {
-            code,
+            code: status.and_then(|s| s.code()),
+            timed_out: status.is_none(),
             journal_damaged: aborted || checksum || corrupted,
             replay_failed,
             out_of_memory,
@@ -151,6 +169,7 @@ impl Ran {
     fn finished(&self, doing: &str) -> Result<(), Stop> {
         let unsure = |why: &str| Err(Stop::CouldNotTell(format!("{doing}: {why}")));
         match self.code {
+            _ if self.timed_out => unsure("e2fsck didn't end in time"),
             None => unsure("e2fsck was killed, perhaps for want of memory"),
             _ if self.replay_failed => unsure("e2fsck failed"),
             // Both bits: it stopped at the damage it found, or for want of memory.

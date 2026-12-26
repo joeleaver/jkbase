@@ -1,11 +1,11 @@
 //! With a real e2fsck, on images made here; only the kernel's mount needs the VM.
 
 use super::*;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::time::Instant;
 
 const BLOCK: u64 = 4096;
+const LONG: Duration = Duration::from_secs(60);
 
 struct Disk {
     dir: tempfile::TempDir,
@@ -66,6 +66,15 @@ impl Disk {
         f
     }
 
+    fn deleted_while_open(&self) {
+        let stat = self.debugfs("stat f");
+        let inode = stat.split("Inode: ").nth(1).unwrap();
+        let inode = inode.split_whitespace().next().unwrap();
+        self.debugfs(&format!(
+            "unlink f\nset_inode_field <{inode}> links_count 0\nset_super_value last_orphan {inode}"
+        ));
+    }
+
     fn byte(&self, at: u64) -> u8 {
         let mut b = [0];
         let f = File::open(&self.image).unwrap();
@@ -79,12 +88,26 @@ impl Disk {
     }
 
     fn judged(&self) -> Result<(), String> {
-        match fsck(&self.image, &e2fsck()) {
-            Ok(()) => Ok(()),
-            Err(Stop::Bad(why)) => Err(format!("bad: {why}")),
-            Err(Stop::CouldNotTell(why)) => Err(format!("unsure: {why}")),
-        }
+        said(fsck(&self.image, &e2fsck(), LONG))
     }
+
+    /// Stands in for e2fsck: does `script`. Written by another process, as one of ours that is
+    /// open for writing while another test forks can't be run.
+    fn stand_in(&self, script: &str) -> PathBuf {
+        let at = self.dir.path().join("e2fsck");
+        let write = r#"printf '#!/bin/sh\n%s\n' "$1" >"$0" && chmod 755 "$0""#;
+        let mut c = tool("sh");
+        let made = c.args(["-c", write]).arg(&at).arg(script).status();
+        assert!(made.unwrap().success());
+        at
+    }
+}
+
+fn said(judged: Result<(), Stop>) -> Result<(), String> {
+    judged.map_err(|stop| match stop {
+        Stop::Bad(why) => format!("bad: {why}"),
+        Stop::CouldNotTell(why) => format!("unsure: {why}"),
+    })
 }
 
 fn is(judged: Result<(), String>, want: &str) {
@@ -108,14 +131,19 @@ fn a_sound_disk_is_good_and_its_journal_replayed() {
 #[test]
 fn what_a_running_app_leaves_is_no_damage() {
     let d = Disk::new();
-    let stat = d.debugfs("stat f");
-    let inode = stat.split("Inode: ").nth(1).unwrap();
-    let inode = inode.split_whitespace().next().unwrap();
-    d.debugfs(&format!(
-        "unlink f\nset_inode_field <{inode}> links_count 0\nset_super_value last_orphan {inode}\n\
-         feature needs_recovery"
-    ));
+    d.deleted_while_open();
+    d.debugfs("feature needs_recovery");
     assert_eq!(d.judged(), Ok(()));
+}
+
+/// A known limit (docs/disk-backups-design.md): with an error noted, neither e2fsck nor a mount
+/// goes by the list of such files, so what they hold is left to repair.
+#[test]
+fn a_file_deleted_while_open_is_bad_beside_a_noted_error() {
+    let d = Disk::new();
+    d.deleted_while_open();
+    d.debugfs("set_super_value state 3");
+    is(d.judged(), "bad: its file system needs repair");
 }
 
 /// e2fsck itself calls each of these clean once it "replayed" the journal.
@@ -183,16 +211,10 @@ fn an_unknown_feature_is_not_judged() {
     is(d.judged(), "unsure: ");
 }
 
-/// Stands in for e2fsck: does `script`, and leaves the disk as it is.
+/// What is made of an e2fsck that does `script`.
 fn scripted(script: &str) -> Result<(), Stop> {
     let d = Disk::new();
-    let at = d.dir.path().join("e2fsck");
-    let mut f = File::create(&at).unwrap();
-    write!(f, "#!/bin/sh\n{script}\n").unwrap();
-    f.set_permissions(std::fs::Permissions::from_mode(0o755))
-        .unwrap();
-    drop(f);
-    let ran = Ran::of(&at, &["-n"], &d.image)?;
+    let ran = Ran::of(&d.stand_in(script), &["-n"], &d.image, LONG)?;
     ran.finished("a test")
 }
 
@@ -219,6 +241,44 @@ fn only_an_e2fsck_that_came_to_its_end_says_anything() {
         panic!("a flood is judged");
     };
     assert!(!why.contains("tenant"), "{why}");
+}
+
+/// Whatever it said before it hung.
+#[test]
+fn an_e2fsck_that_hangs_is_ended_and_says_nothing() {
+    let d = Disk::new();
+    let hangs = d.stand_in("echo 'replay was aborted'; exec sleep 600");
+    let began = Instant::now();
+    let judged = said(fsck(&d.image, &hangs, Duration::from_millis(200)));
+    is(judged, "unsure: replaying its journal: e2fsck didn't end");
+    assert!(began.elapsed() < LONG);
+    for len in [0, 1 << 30, 1 << 40] {
+        assert!(fsck_limit(len) * 3 <= Duration::from_secs(disk_secs(len)));
+    }
+}
+
+#[test]
+fn a_journal_left_as_it_was_is_not_judged() {
+    let d = Disk::new();
+    d.journaled();
+    let idle = d.stand_in("exit 0");
+    is(said(fsck(&d.image, &idle, LONG)), "unsure: e2fsck left");
+}
+
+/// Damage found on a drive that can't be read to its end is the drive's.
+#[test]
+fn a_drive_is_read_again_before_its_disk_is_called_bad() {
+    let judged = |then: &str| {
+        let d = Disk::new();
+        // `$3` is the image where `-f -n` stand before it. A directory opens, and can't be read.
+        let e2fsck = d.stand_in(&format!("case $1 in -E) exit 0 ;; esac\n{then}\nexit 4"));
+        said(judge_with(&e2fsck, &d.image, 64 << 20, d.dir.path()))
+    };
+    is(judged(""), "bad: its file system needs repair");
+    is(
+        judged("rm \"$3\"; mkdir \"$3\""),
+        "unsure: reading the disk's drive",
+    );
 }
 
 #[test]

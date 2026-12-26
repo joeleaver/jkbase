@@ -44,6 +44,56 @@ async fn while_every_copy_is_bad_the_last_good_one_stays() {
     assert_eq!(r.deletion, Deletion::On);
 }
 
+/// A bad verdict on a disk's newest copy says nothing yet about the disk: it is the same for one
+/// lost or altered at the provider, which no VM ever opens, as for a copy of a damaged disk.
+#[tokio::test]
+async fn a_lost_copy_and_a_damaged_disk_get_the_same_verdict() {
+    #[derive(Debug, PartialEq)]
+    enum Harm {
+        Lost,
+        Altered,
+        Disk,
+    }
+    for harm in [Harm::Lost, Harm::Altered, Harm::Disk] {
+        let mut w = World::new().await;
+        let disk = ItemId::random();
+        let last = w.disk(disk, "good 1").await;
+        w.keep().await;
+        w.tick(7 * DAY);
+        let text = if harm == Harm::Disk { "bad" } else { "good 2" };
+        let newest = w.disk(disk, text).await;
+        let key = newest.files[0].0.clone();
+        match harm {
+            Harm::Lost => w.provider.lock().objects.retain(|o| o.key != key),
+            Harm::Altered => {
+                let mut s = w.provider.lock();
+                let o = s.objects.iter_mut().find(|o| o.key == key).unwrap();
+                *o.body.last_mut().unwrap() ^= 1;
+            }
+            Harm::Disk => {}
+        }
+        let r = w.go().await.unwrap().report;
+        let good = |c: &Sent| r.verdicts.iter().find(|v| v.copy == c.name).unwrap().good;
+        assert!(good(&last) && !good(&newest), "{harm:?}");
+        let opened = w.reader.seen.lock().unwrap().len();
+        // The last good one twice, as it is looked at again once a newer one is bad.
+        assert_eq!(opened, 2 + (harm == Harm::Disk) as usize, "{harm:?}");
+        assert!(w.whole(&last), "{harm:?}");
+    }
+}
+
+/// Or each check would write out an app's whole disk.
+#[tokio::test]
+async fn a_disks_empty_space_is_not_written_out() {
+    let mut w = World::new().await;
+    let text = format!("good{}", "\0".repeat(8 << 20));
+    w.disk(ItemId::random(), &text).await;
+    w.keep().await;
+    assert_eq!(w.reader.seen.lock().unwrap().len(), 1);
+    let took = *w.reader.took.lock().unwrap();
+    assert!(took < 1 << 20, "{took} bytes");
+}
+
 /// Rule 1: a copy whose check comes to nothing is neither good nor bad. It is kept, a person
 /// hears of it, and once the check works it is judged.
 #[tokio::test]
