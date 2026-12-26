@@ -18,7 +18,8 @@ use jkbase_common::mail_edge::Stream;
 pub const RECHECK_VERIFIED_SECS: u64 = 6 * 3600;
 
 /// Whether the stream is to be made, and kept whole: for mailboxes that are on, and once `begun`
-/// for any there are, as a mail server that fails mustn't cost the letters it handed over. Without
+/// for any there are, as a mail server that fails mustn't cost the letters it handed over. (A first
+/// making that failed counts as begun too: on record it looks like a tenant that was lost.) Without
 /// a plane there is no mailbox left whose letter could go. One that can't be read changes nothing.
 async fn wanted(
     store: &Store,

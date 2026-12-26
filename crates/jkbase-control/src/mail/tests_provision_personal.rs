@@ -348,7 +348,7 @@ async fn a_lost_identity_is_made_again() {
     }
 }
 
-/// Mailboxes off again, for the project or in the build: letters accepted before may still go, a
+/// The project's plane gone, or mailboxes off in the build: what was made stays until a teardown, a
 /// pause still reaches the provider, and nothing new is made.
 #[tokio::test]
 async fn what_was_made_is_kept_and_can_be_paused() {
