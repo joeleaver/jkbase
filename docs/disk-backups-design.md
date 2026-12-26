@@ -380,6 +380,6 @@ means `restore-disk` for that project alone, with jkbase-server stopped.
 ## Decisions for the owner
 
 1. **Two short pauses a night for opted-in apps**, usually milliseconds, each cut off at half a second. Recommended: yes. Without a pause, copies lose confirmed data.
-2. **The price.** One copy costs about $0.14 per GB in use a month, two would cost $0.29. Recommended: **$0.30 per GB in use a month**, which covers a second copy later.
-3. **Turning disk backups off deletes the copies after about 30 days**, the last good one too. Recommended: yes, stated when turning it off. Keeping them would mean storing data nobody pays for.
+2. **The price.** One copy costs about $0.14 per GB in use a month, two would cost $0.29. **Decided (2026-12-26): $0.30 per GB in use a month**, which covers a second copy later.
+3. **Turning disk backups off deletes the copies after about 30 days**, the last good one too. **Decided (2026-12-26): yes**, stated when turning it off. Keeping them would mean storing data nobody pays for.
 4. **A replaced disk is kept for 7 days after a restore**, not counted against the tenant's quota, one per app. Recommended: yes.
