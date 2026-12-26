@@ -148,12 +148,12 @@ async fn all_of_a_mailbox_is_in_the_archive() {
     assert_eq!(entries[9]["file"], "mail/0000/000000010.eml");
 
     let folders = parsed(&files, "folders.json");
-    let folder = |n: usize, dir: &str, name: &str, parent: Value| json!({"folder": n, "directory": dir, "name": name, "parent": parent, "role": null});
+    let folder = |n: usize, dir: &str, name: &str, parent: Option<usize>, role: Option<&str>| json!({"folder": n, "directory": dir, "name": name, "parent": parent, "role": role});
     let expected = json!([
-        folder(1, "0001-Inbox", "Inbox", Value::Null),
-        folder(2, "0002-_Pr_jects_", "../Prøjects/", Value::Null),
-        folder(3, "0003-x__quoted_", "x\n\"quoted\"", json!(2)),
-        folder(4, "0004-Inbox", "Inbox", Value::Null),
+        folder(1, "0001-Inbox", "Inbox", None, Some("inbox")),
+        folder(2, "0002-_Pr_jects_", "../Prøjects/", None, None),
+        folder(3, "0003-x__quoted_", "x\n\"quoted\"", Some(2), None),
+        folder(4, "0004-Inbox", "Inbox", None, None),
     ]);
     assert_eq!(folders, expected);
     let (last, _) = files.last().unwrap();

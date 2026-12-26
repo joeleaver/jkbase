@@ -827,13 +827,16 @@ through to the VM.
 | Queue length, oldest entry, recipients | `x:QueuedMessage/query`, `/get`: no contents |
 | Cancel queued mail to outside addresses, only after a restore with the gate closed | `x:QueuedMessage/set` update, taking out those recipients |
 | Read back and delete the host's probe (§3.6, §5.4) | `Email/query`, `/get`, `/set` destroy, for the internal mailbox's id only |
+| Make an export's password: reads letters and folders, from the host's address, for an hour (§8.5) | `x:AppPassword/set` create |
+| Read a mailbox for its export, signed in as the mailbox with that password, never as the host | `Mailbox/query`, `/get`, `Email/query`, `/get`, and the download of a letter |
 | Holiday reply (later) | `VacationResponse/set` |
 | Apply settings (first boot, new version) | from the layer's file, by the agent, on loopback |
 
 - **There is no weaker management credential in Stalwart that would do** [R]: this one can read all of the project's
   mail. It is random per VM, held only in the control store and the metadata image, tied to the host's address, and
   replaced on every upgrade. The public proxy never passes the path it works on (§4.5).
-- Answers come from a VM we don't trust: at most 1 MiB, 10 s, parsed into fixed types, never shown raw.
+- Answers come from a VM we don't trust: at most 1 MiB, 10 s (an export's 30 s), parsed into fixed types, never shown raw. A
+  letter in an export is passed on unread, with the length it was announced with.
 - **Stalwart's own admin page is reachable by nobody**: the web admin isn't in the layer. This narrows §12.5, which
   left it to jkbase admins. Debugging uses the list above and the VM's log.
 

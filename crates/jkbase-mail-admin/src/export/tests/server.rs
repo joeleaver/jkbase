@@ -48,6 +48,13 @@ impl Mailbox {
             let ids = arguments["ids"].as_array().unwrap();
             ids.iter().any(|i| i == id)
         };
+        // As the real one: an object has what was asked for, and no more.
+        let shown = |mut object: Value| {
+            let names = arguments["properties"].as_array().unwrap();
+            let fields = object.as_object_mut().unwrap();
+            fields.retain(|name, _| names.iter().any(|n| n == name));
+            object
+        };
         match method {
             "Mailbox/query" => {
                 let from = arguments["position"].as_u64().unwrap() as usize;
@@ -57,12 +64,14 @@ impl Mailbox {
             "Mailbox/get" => {
                 let list = self.folders.iter().filter(|f| asked(f.0));
                 let list = list.map(|(id, name, parent)| {
-                    json!({"id": id, "name": name, "parentId": parent, "role": null})
+                    let role = (*id == "in").then_some("inbox");
+                    shown(json!({"id": id, "name": name, "parentId": parent, "role": role}))
                 });
                 json!({"list": list.collect::<Vec<_>>()})
             }
             "Email/query" => {
-                assert_eq!(arguments["sort"][0]["property"], "receivedAt");
+                let order = json!([{"property": "receivedAt", "isAscending": true}]);
+                assert_eq!(arguments["sort"], order);
                 let from = match arguments["anchor"].as_str() {
                     None => 0,
                     Some(anchor) => match self.letters.iter().position(|l| l.id == anchor) {
@@ -76,10 +85,11 @@ impl Mailbox {
             }
             "Email/get" => {
                 let list = self.letters.iter().filter(|l| asked(&l.id)).map(|l| {
-                    let folders: BTreeMap<_, _> = l.folders.iter().map(|f| (f, true)).collect();
-                    json!({"id": l.id, "blobId": l.blob, "size": l.text.len(),
+                    let is_in = l.folders.iter().map(|f| (*f, true));
+                    let folders: BTreeMap<_, _> = is_in.chain([("not in", false)]).collect();
+                    shown(json!({"id": l.id, "blobId": l.blob, "size": l.text.len(),
                         "mailboxIds": folders, "keywords": {"$seen": true, "$draft": false},
-                        "receivedAt": "2026-12-26T10:00:00Z"})
+                        "receivedAt": "2026-12-26T10:00:00Z"}))
                 });
                 json!({"list": list.collect::<Vec<_>>()})
             }

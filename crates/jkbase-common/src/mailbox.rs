@@ -102,8 +102,9 @@ pub const APP_PASSWORD_PERMISSIONS: &[&str] = &[
     "davCalFreeBusyQuery",
 ];
 
-/// What the password of an export may do: read letters and folders over JMAP, and nothing else. No
-/// letter, folder or password can be made, changed or lost by it. `unlimitedRequests` because an
+/// What the password of an export may do: read letters and folders over JMAP. No letter, folder or
+/// password can be made, changed or lost by it. (An upload needs no permission, so any password can
+/// store a blob for a while, within its quota; it is in no folder.) `unlimitedRequests` because an
 /// export asks once per letter, and at 1000 a minute a large mailbox would take hours.
 ///
 /// A mailbox's role has these too, since a password only gets what the role has as well. Nothing
