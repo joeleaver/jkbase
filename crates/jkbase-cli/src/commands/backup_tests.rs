@@ -206,6 +206,18 @@ fn sent_is_not_said_to_be_backed_up() {
     }
 }
 
+/// A bad copy of a disk is about the disk; of anything else it isn't.
+#[test]
+fn a_bad_disk_copy_says_that_the_disk_needs_attention() {
+    let mut s = summary();
+    s.items[0].kind = "disk".into();
+    assert!(!text(&s).contains("DISK"));
+    s.items[0].newer_copy_bad = true;
+    assert!(text(&s).contains(DISK_NEEDS_ATTENTION));
+    s.items[0].kind = "database".into();
+    assert!(!text(&s).contains("DISK"));
+}
+
 /// What was never copied, is late or was found bad is said, and so are figures that couldn't
 /// be read; a project with nothing to copy isn't told that something is missing.
 #[test]

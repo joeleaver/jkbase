@@ -9,8 +9,8 @@
 
 use super::resolve_project_id;
 use jkbase_common::backup::{
-    BackedUp, BackupLimit, BackupSummary, CopyTimes, FilesWaiting, LastCopy, WaitingFilesPage,
-    WaitingWhy, printable,
+    BackedUp, BackupLimit, BackupSummary, CopyTimes, DISK_NEEDS_ATTENTION, FilesWaiting, LastCopy,
+    WaitingFilesPage, WaitingWhy, printable,
 };
 use jkbase_common::slow_tier::fmt_decimal_bytes as b;
 
@@ -241,6 +241,9 @@ fn copies(item: &BackedUp, on: bool, now: u64, out: &mut Vec<String>) {
         line.push_str("; a NEWER copy was checked and found bad");
     }
     out.push(format!("  {label:<11} {line}"));
+    if item.newer_copy_bad && item.kind == "disk" {
+        out.push(format!("{INDENT}{DISK_NEEDS_ATTENTION}"));
+    }
     if on && item.late {
         out.push(format!(
             "{INDENT}LATE: no nightly copy was finished in the last two days"

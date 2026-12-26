@@ -34,6 +34,13 @@ pub struct BackupSummary {
     pub files: Option<FilesWaiting>,
 }
 
+/// What an owner is told when a newer copy of an app's disk was found bad: such a copy is the disk
+/// as it was, so the disk itself is likely damaged and the next copy won't be better. Never the
+/// check's own reason, which comes from a VM that read the tenant's bytes.
+pub const DISK_NEEDS_ATTENTION: &str = "The DISK needs attention: its file system looks damaged, \
+    so new copies of it are too. The last good copy, if there is one, is \
+    kept however old it gets.";
+
 /// Something of the project's that is copied as one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackedUp {
