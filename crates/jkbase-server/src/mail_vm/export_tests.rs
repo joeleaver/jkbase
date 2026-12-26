@@ -6,7 +6,9 @@ use crate::mail_vm::export::Exporter;
 use crate::objectstore_service::ObjectStoreService;
 use crate::objectstore_service::host_upload::{HostUpload, Target};
 use jkbase_control::api::{ExportNotBegun, MailExport};
-use jkbase_control::store::{ExportRefusal, ExportState, MailboxExport, PlaneState};
+use jkbase_control::store::{
+    ExportRefusal, ExportState, MailboxExport, MailboxRefusal, PlaneState,
+};
 use jkbase_objectstore::ObjectStore;
 use rig::*;
 
@@ -217,7 +219,10 @@ async fn only_into_a_bucket_of_the_project() {
     }
     let mut theirs = x.request("shop", "jo", BUCKET);
     theirs.tenant_id = "t2".into();
-    assert!(x.exporter.clone().begin(theirs).await.is_err());
+    let Err(ExportNotBegun::Refused(why)) = x.exporter.clone().begin(theirs).await else {
+        panic!("begun, or refused in another way")
+    };
+    assert_eq!(why, MailboxRefusal::ProjectGone.into());
     assert!(x.m.r.store.unsettled_mailbox_exports().unwrap().is_empty());
 }
 
