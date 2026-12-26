@@ -93,7 +93,7 @@ async fn up() -> (Rig, &'static Vm) {
         .await
         .vm_incarnations
         .commit("shop.mail");
-    r.store.begin_mail_upgrade("shop", false, 1).unwrap();
+    r.store.begin_mail_upgrade(&r.plane(), false, 1).unwrap();
     (r, Box::leak(Box::default()))
 }
 

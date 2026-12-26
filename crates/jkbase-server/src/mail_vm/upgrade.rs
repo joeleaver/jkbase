@@ -71,10 +71,11 @@ pub(super) async fn undo(platform: &Arc<Mutex<PlatformState>>, plane: &MailboxPl
             }
             bail!("the upgrade can't be undone: {why}");
         }
-        if store
-            .step_mail_upgrade(&plane, UpgradeMove::IsBack)?
-            .is_some()
-        {
+        let over = match proven {
+            true => UpgradeMove::Stays,
+            false => UpgradeMove::IsBack,
+        };
+        if store.step_mail_upgrade(&plane, over)?.is_some() {
             let why = plane.upgrade.and_then(|u| u.why);
             error!(%project, why, "mail server's upgrade was interrupted and is ended");
         }

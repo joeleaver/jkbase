@@ -58,6 +58,7 @@ mod mail_platform_domain;
 mod mailbox_access;
 mod mailbox_held;
 mod mailbox_setup;
+mod mailbox_upgrade;
 mod mailboxes;
 mod objectstore_hooks;
 mod offsite_backup;
@@ -393,6 +394,8 @@ mod mail_tests;
 mod mailbox_access_tests;
 #[cfg(test)]
 mod mailbox_held_tests;
+#[cfg(test)]
+mod mailbox_upgrade_tests;
 #[cfg(test)]
 mod mailboxes_tests;
 #[cfg(test)]

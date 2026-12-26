@@ -18,7 +18,7 @@ async fn begun() -> (Rig, Kept) {
     std::fs::create_dir_all(k.image.parent().unwrap()).unwrap();
     std::fs::write(&k.disk, OLD).unwrap();
     std::fs::write(&k.image, OLD).unwrap();
-    r.store.begin_mail_upgrade("shop", false, 1).unwrap();
+    r.store.begin_mail_upgrade(&r.plane(), false, 1).unwrap();
     (r, k)
 }
 
@@ -196,6 +196,10 @@ async fn a_proven_disk_is_never_replaced() {
             assert_eq!(std::fs::read(&k.image).unwrap(), NEW, "{at:?}");
             assert!(!k.copy.exists() && !k.old_image.exists() && k.proven.exists());
             assert_eq!(r.plane().state, PlaneState::Starting, "{at:?}");
+            assert!(
+                record(&r).new_stays,
+                "{at:?}: nobody is told that the old one is back"
+            );
             let why = record(&r).why.unwrap();
             assert_eq!(why.contains("stays"), at < K::Back, "{why}");
             assert!(r.store.mail_vm_may_run("shop").is_ok());

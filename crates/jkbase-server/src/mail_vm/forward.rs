@@ -105,6 +105,17 @@ pub(super) async fn go(k: &Keeper, plane: &MailboxPlane) -> Result<()> {
     }
 }
 
+#[async_trait::async_trait]
+impl jkbase_control::api::MailVersions for Keeper {
+    async fn has_newest(&self, project_id: &str) -> Result<bool> {
+        let (_, dir) = self.store_and_dir().await;
+        let image = Kept::of(&dir, project_id).image;
+        let layers = dir.join("baselayers");
+        let new = spawn_blocking(move || layer_plan::newer_mail_layers(&layers, &image));
+        Ok(new.await??.is_none())
+    }
+}
+
 impl Driver<'_> {
     fn plane(&self) -> MailboxPlane {
         self.seen.lock().unwrap().clone()
