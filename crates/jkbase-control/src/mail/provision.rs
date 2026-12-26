@@ -16,6 +16,7 @@
 //! may still deny.
 
 use super::dkim::DkimKey;
+use super::provision_personal::converge_personal;
 use crate::store::{
     DkimState, MailOutbound, MailProvisioned, PlatformMailIdentity, ProvisionedIdentity,
     PublishableMailDomain, Store, provider_tenant_name,
@@ -29,8 +30,7 @@ use std::time::Duration;
 /// Every project gets both streams' tenants (§4(l)): marketing is opt-in per message, so its
 /// tenant exists from approval on and a first marketing send never waits for a pass.
 ///
-/// `personal` isn't among them yet. A provisioned row naming it can't be read by a build from before
-/// that stream, so this build only reads such a row (and tears it down), and a later one writes it.
+/// `personal` isn't among them: only a project with mailboxes has it ([`super::provision_personal`]).
 pub const PROVISIONED_STREAMS: [Stream; 2] = [Stream::Transactional, Stream::Marketing];
 /// Periodic sweep (kicks run a pass sooner).
 pub const PROVISION_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -56,11 +56,14 @@ pub trait MailProvider: Send + Sync {
     /// Pause or resume the tenant's sending at the provider (belt and braces with our own gate).
     /// [`ProviderGone`] if the tenant is missing.
     async fn set_paused(&self, tenant: &str, paused: bool) -> Result<()>;
+    /// Whether the provider has verified the identity, its key and its MAIL FROM, so that it takes
+    /// mail from it. [`ProviderGone`] if the identity is missing. Asked only for `personal`.
+    async fn identity_verified(&self, domain: &str) -> Result<bool>;
 }
 
 /// A provider call found the resource it acts on missing (deleted by hand, or lost at the
 /// provider): what we recorded as existing doesn't. Returned (as the error's source) by
-/// `set_signing_key` for the identity and `set_paused` for the tenant; the pass then drops the
+/// `set_signing_key` and `identity_verified` for the identity and `set_paused` for the tenant; the pass then drops the
 /// record so it is re-created, instead of retrying against a dead resource forever.
 #[derive(Debug)]
 pub struct ProviderGone;
@@ -73,7 +76,7 @@ impl std::fmt::Display for ProviderGone {
 
 impl std::error::Error for ProviderGone {}
 
-fn is_gone(e: &anyhow::Error) -> bool {
+pub(super) fn is_gone(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<ProviderGone>())
 }
 
@@ -107,6 +110,9 @@ impl MailProvider for LocalProvider {
     async fn set_paused(&self, _: &str, _: bool) -> Result<()> {
         Ok(())
     }
+    async fn identity_verified(&self, _: &str) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -117,17 +123,21 @@ pub struct ProvisionReport {
     pub identities_removed: usize,
     pub keys_switched: usize,
     pub pause_changes: usize,
+    /// Identities `personal` may send from since this pass, or no longer.
+    pub personal_changes: usize,
     pub failed: usize,
 }
 
 /// What one approved project should have at the provider.
-struct Desired<'a> {
-    outbound: &'a MailOutbound,
+pub(super) struct Desired<'a> {
+    pub(super) outbound: &'a MailOutbound,
     /// domain → its row's `dom_id` and DKIM state (verified, bound, with a key).
-    domains: BTreeMap<&'a str, (&'a str, &'a DkimState)>,
+    pub(super) domains: BTreeMap<&'a str, (&'a str, &'a DkimState)>,
     /// Which of them is the platform's own.
     apex: Option<&'a str>,
     paused: BTreeMap<Stream, bool>,
+    /// Whether `personal` is paused. Apart from the others: most projects don't have it.
+    pub(super) personal_paused: bool,
     /// jkbase's confirmation identity, once the provider has it (joins the marketing tenant).
     platform: Option<&'a PlatformMailIdentity>,
     /// Some mail row couldn't be read this pass: remove no identity.
@@ -135,10 +145,10 @@ struct Desired<'a> {
 }
 
 impl Desired<'_> {
-    /// Whether `stream`'s tenant may send as `domain`. Behind the send gate's own check: the
-    /// provider refuses an app mail as the platform's own domain too.
-    fn sends(&self, stream: Stream, domain: &str) -> bool {
-        stream == Stream::Personal || self.apex != Some(domain)
+    /// Whether the app streams' tenants may send as `domain`. Behind the send gate's own check:
+    /// the provider refuses an app mail as the platform's own domain too.
+    fn app_sends(&self, domain: &str) -> bool {
+        self.apex != Some(domain)
     }
 }
 
@@ -158,15 +168,18 @@ pub fn signing_key_now(state: &DkimState, now: u64) -> &DkimKey {
     }
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+pub(super) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     tokio::task::spawn_blocking(f).await?
 }
 
 /// One provisioning pass. Store errors abort it; a failed provider call is logged, counted, and
-/// retried next pass (the steps already done are recorded).
+/// retried next pass (the steps already done are recorded). `mailboxes`: this build runs them.
 pub async fn provision_pass(
     store: &Store,
     provider: &dyn MailProvider,
+    mailboxes: bool,
     now: u64,
 ) -> Result<ProvisionReport> {
     let mut report = ProvisionReport::default();
@@ -237,6 +250,7 @@ pub async fn provision_pass(
         .await?;
     }
     // 2. Approved projects.
+    let mut converged = Vec::new();
     for (mail_id, d) in &desired {
         let row = rows
             .iter()
@@ -247,7 +261,12 @@ pub async fn provision_pass(
                 project_id: d.outbound.project_id.clone(),
                 ..Default::default()
             });
-        converge(store, provider, row, d, &wanted, now, &mut report).await?;
+        let row = converge(store, provider, row, d, &wanted, now, &mut report).await?;
+        converged.push((row, d));
+    }
+    // 3. Then their `personal` streams, so that nothing about one holds up any app's mail.
+    for (row, d) in converged {
+        converge_personal(store, provider, row, d, mailboxes, now, &mut report).await?;
     }
     Ok(report)
 }
@@ -286,6 +305,7 @@ fn build_desired<'a>(
                     domains,
                     apex,
                     paused,
+                    personal_paused: global_paused || o.pause_for(Stream::Personal).is_some(),
                     platform,
                     hold_removals,
                 },
@@ -294,52 +314,58 @@ fn build_desired<'a>(
         .collect()
 }
 
-/// Record `row` (or drop it, when `delete`).
-async fn save(store: &Store, row: &MailProvisioned) -> Result<()> {
+/// Record `row`.
+pub(super) async fn save(store: &Store, row: &MailProvisioned) -> Result<()> {
     let (s, r) = (store.clone(), row.clone());
     blocking(move || s.put_mail_provisioned(&r)).await
 }
 
-fn failed(report: &mut ProvisionReport, what: &str, target: &str, e: anyhow::Error) {
+pub(super) fn failed(report: &mut ProvisionReport, what: &str, target: &str, e: anyhow::Error) {
     report.failed += 1;
     tracing::error!(error = %e, what, target, "mail provisioning step failed");
 }
 
 /// Take `domain` off every one of the row's tenants. `false` = a call failed (logged, counted).
+/// `personal` stops counting on it first, so a pass that ends halfway leaves letters waiting.
 async fn dissociate_all(
+    store: &Store,
     provider: &dyn MailProvider,
-    row: &MailProvisioned,
+    row: &mut MailProvisioned,
     domain: &str,
     report: &mut ProvisionReport,
-) -> bool {
-    for stream in &row.streams {
-        let tenant = provider_tenant_name(&row.mail_id, *stream);
+) -> Result<bool> {
+    if row.forget_personal(domain) {
+        save(store, row).await?;
+    }
+    for stream in row.streams_to_remove() {
+        let tenant = provider_tenant_name(&row.mail_id, stream);
         if let Err(e) = provider.dissociate(&tenant, domain).await {
             failed(report, "dissociate", domain, e);
-            return false;
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 async fn remove_identity(
+    store: &Store,
     provider: &dyn MailProvider,
-    row: &MailProvisioned,
+    row: &mut MailProvisioned,
     domain: &str,
     wanted: &BTreeSet<&str>,
     report: &mut ProvisionReport,
-) -> bool {
-    if !dissociate_all(provider, row, domain, report).await {
-        return false;
+) -> Result<bool> {
+    if !dissociate_all(store, provider, row, domain, report).await? {
+        return Ok(false);
     }
     if !wanted.contains(domain)
         && let Err(e) = provider.delete_identity(domain).await
     {
         failed(report, "delete_identity", domain, e);
-        return false;
+        return Ok(false);
     }
     report.identities_removed += 1;
-    true
+    Ok(true)
 }
 
 async fn teardown(
@@ -356,20 +382,20 @@ async fn teardown(
         // identity now: this row's tenants let go of every identity, but nothing is deleted, and
         // the row (identities and tenants) stays for a pass that reads every row to finish.
         for domain in &domains {
-            if !dissociate_all(provider, &row, domain, report).await {
+            if !dissociate_all(store, provider, &mut row, domain, report).await? {
                 break;
             }
         }
         return Ok(());
     }
     for domain in domains {
-        if !remove_identity(provider, &row, &domain, wanted, report).await {
+        if !remove_identity(store, provider, &mut row, &domain, wanted, report).await? {
             return Ok(());
         }
         row.identities.remove(&domain);
         save(store, &row).await?;
     }
-    for stream in row.streams.clone() {
+    for stream in row.streams_to_remove() {
         let tenant = provider_tenant_name(&row.mail_id, stream);
         if let Err(e) = provider.delete_tenant(&tenant).await {
             failed(report, "delete_tenant", &tenant, e);
@@ -378,6 +404,9 @@ async fn teardown(
         report.tenants_deleted += 1;
         if stream == Stream::Marketing {
             row.confirm_identity = None;
+        }
+        if stream == Stream::Personal {
+            row.personal = None;
         }
         row.streams.retain(|s| *s != stream);
         row.provider_paused.remove(&stream);
@@ -395,7 +424,7 @@ async fn converge(
     wanted: &BTreeSet<&str>,
     now: u64,
     report: &mut ProvisionReport,
-) -> Result<()> {
+) -> Result<MailProvisioned> {
     // Tenants first: identities are associated with them. A stream added to a project that already
     // has identities (M2b's marketing tenant) gets every one of them before it counts as there, so
     // a send on it never names an identity its tenant lacks.
@@ -410,7 +439,7 @@ async fn converge(
             failed(report, "ensure_tenant", &tenant, e);
             continue;
         }
-        for domain in row.identities.keys().filter(|name| d.sends(stream, name)) {
+        for domain in row.identities.keys().filter(|name| d.app_sends(name)) {
             if let Err(e) = provider.associate(&tenant, domain).await {
                 failed(report, "associate", domain, e);
                 continue 'streams;
@@ -448,7 +477,7 @@ async fn converge(
         .collect();
     for domain in stale {
         // A re-added domain (new dom_id) is still wanted: dissociate only, then re-create below.
-        if !remove_identity(provider, &row, &domain, wanted, report).await {
+        if !remove_identity(store, provider, &mut row, &domain, wanted, report).await? {
             continue;
         }
         row.identities.remove(&domain);
@@ -468,7 +497,7 @@ async fn converge(
                 // key it should sign with now), rather than retry a switch on nothing forever.
                 Err(e) if is_gone(&e) => {
                     failed(report, "set_signing_key", domain, e);
-                    row.identities.remove(*domain);
+                    row.forget_identity(domain);
                     save(store, &row).await?;
                     create = true;
                 }
@@ -484,7 +513,9 @@ async fn converge(
                 continue;
             }
             let mut ok = true;
-            for stream in row.streams.iter().filter(|s| d.sends(**s, domain)) {
+            // `personal` takes it up later: its trouble must not keep the apps from sending.
+            let app = |s: &&Stream| **s != Stream::Personal && d.app_sends(domain);
+            for stream in row.streams.iter().filter(app) {
                 if let Err(e) = provider
                     .associate(&provider_tenant_name(&row.mail_id, *stream), domain)
                     .await
@@ -538,7 +569,7 @@ async fn converge(
         row.provider_paused.insert(*stream, *paused);
         save(store, &row).await?;
     }
-    Ok(())
+    Ok(row)
 }
 
 /// Run passes forever: immediately, then on a kick (at most one per
@@ -547,12 +578,20 @@ async fn converge(
 pub async fn provision_loop(
     store: Store,
     provider: Arc<dyn MailProvider>,
+    mailboxes: bool,
     kick: Arc<tokio::sync::Notify>,
     dns_kick: Arc<tokio::sync::Notify>,
 ) {
     loop {
         let started = tokio::time::Instant::now();
-        match provision_pass(&store, provider.as_ref(), crate::auth::timestamp()).await {
+        match provision_pass(
+            &store,
+            provider.as_ref(),
+            mailboxes,
+            crate::auth::timestamp(),
+        )
+        .await
+        {
             Ok(r) => {
                 if r.keys_switched > 0 {
                     dns_kick.notify_one();

@@ -569,11 +569,24 @@ The send record therefore has one provider id and many recipients. Bounce and co
 recipients they are about; those are matched to the record's, and one that isn't in it is ignored
 (P0-MAIL-9 holds). `Stream` gets a third value everywhere it is matched: `mail_edge.rs:49`,
 `mail/provision.rs`, `store/mail_sends.rs`, `mail_outbound.rs`, `mail_events.rs`, the edge's `submit.rs`. An older
-binary can't read a record with it, so the reader ships one release before the writer. Until then (8a) nothing writes it: the
-stream isn't provisioned, and the pause command refuses its name. The day's traffic counts every recipient, and the bytes once.
+binary can't read a record with it, so the reader (8a) ships one release before the writer (8b). The day's traffic counts every recipient, and the bytes once.
 
 `personal` has its own SES tenant and configuration set, so its gate can't be tripped by marketing. That makes
 three per project instead of two: SES's default quota of 10,000 then holds about 3,300 projects.
+
+As built (8b, second part, `mail/provision_personal.rs`):
+
+- **Only a project with mailboxes has the tenant.** It is made once this build runs mailboxes and the project's are on, after
+  every project's app streams in the same pass. Otherwise nothing of `personal` is made, called or written.
+- **It stays** while the project may send, and is repaired also while its mail server fails: accepted letters still go, and making it anew would lift
+  a pause of SES's own. A revoke or the project's deletion removes it, a half-made one too.
+- **Its pause is set before anything can go out on it.** The admin's `mail outbound pause --stream personal` works where there
+  are mailboxes; only the admin lifts it. The status shows the stream to the same projects.
+- **A domain counts only once SES has verified it** (`GetEmailIdentity`: sending, DKIM and MAIL FROM), with the key it signs
+  with now, and is asked about again every 6 hours. Before that SES refuses for good what it would take minutes later. No
+  answer, a rotation or an older build's rewrite of the row means that letters wait; an answer that fails later changes nothing.
+  A build from before this doesn't ask: after a rollback it hands a letter that waits here to SES, whose refusal is then final.
+- **Should SES still say "not verified"** to a letter, it stays in the spool; to an app's message that is final, as before.
 
 ### 6.3 Bounces, complaints, suppression
 
@@ -582,7 +595,7 @@ three per project instead of two: SES's default quota of 10,000 then holds about
 | Address suppressed by another stream | Send. That person's choice about newsletters isn't about letters |
 | Hard bounce | Count it in the gate. No suppression for the first two; a third in 7 days refuses that address for 7 days. People mistype, then correct |
 | Complaint | Count it **once per message** in the gate. Suppress nobody: with several recipients at one provider it may not be clear who, and blocking a colleague for good is worse than one more letter |
-| Refused recipient | `550` for that recipient only, at `RCPT`; the rest go |
+| Refused recipient | `550` for that recipient only, at `RCPT` (`Store::letter_recipient`); the rest go. No answer: `451`, for that one |
 
 The gate pauses only `personal`, on the same rates as transactional but never on fewer than 5 events, as
 small numbers prove nothing: hard bounces and complaints each need their own 5.

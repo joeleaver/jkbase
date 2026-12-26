@@ -58,6 +58,8 @@ pub struct Flaky {
     pub reporting: tokio::sync::Notify,
     /// The server knows none of the tickets it issued, as after a restart.
     pub loses_tickets: std::sync::atomic::AtomicBool,
+    /// Gives no answer about this recipient of a letter.
+    pub silent_on: Mutex<Option<String>>,
     pub events: std::sync::atomic::AtomicUsize,
     pub healths: std::sync::atomic::AtomicUsize,
     /// Called on every `event`, with the call's number (from 1).
@@ -74,6 +76,7 @@ impl Flaky {
             hangs: false.into(),
             reporting: Default::default(),
             loses_tickets: false.into(),
+            silent_on: Mutex::new(None),
             events: 0.into(),
             healths: 0.into(),
             on_event: Mutex::new(None),
@@ -108,6 +111,16 @@ impl PolicyClient for Flaky {
             r.gateway_ticket = Some("lost".into());
         }
         self.inner.authorize(&r).await
+    }
+    async fn letter_recipient(
+        &self,
+        ticket: &str,
+        to: &str,
+    ) -> Result<LetterRecipientResponse, PolicyError> {
+        if self.silent_on.lock().unwrap().as_deref() == Some(to) {
+            return Err(PolicyError::Retryable("HTTP 503".into()));
+        }
+        self.inner.letter_recipient(ticket, to).await
     }
     async fn release(&self, id: &str) -> Result<(), PolicyError> {
         self.inner.release(id).await

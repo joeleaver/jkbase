@@ -204,7 +204,7 @@ impl NoticeWorker {
                     }
                 }
             }
-            Err(SubmitError::Permanent(code)) => {
+            Err(SubmitError::Permanent(code) | SubmitError::NotVerified(code)) => {
                 tracing::warn!(notice = %i.notice_id, %code, "notice refused by provider");
                 self.failed(i, true).await;
             }

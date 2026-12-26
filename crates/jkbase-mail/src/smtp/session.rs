@@ -153,7 +153,8 @@ impl<H: Handler> Session<H> {
                     if !self.reply(&r).await {
                         return End::Closed;
                     }
-                    if self.errors >= self.cfg.max_errors {
+                    if self.errors >= self.cfg.max_errors && self.handler.limits_errors(&self.conn)
+                    {
                         self.reply(&Reply::new(421, "4.7.0", "too many errors"))
                             .await;
                         return End::Dropped("error limit");

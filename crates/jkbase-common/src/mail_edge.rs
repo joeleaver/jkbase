@@ -24,6 +24,8 @@ pub const PATH_EVENT: &str = "/v1/event";
 /// Asked by the delivery worker before each submission attempt, so a pause (admin, gate or global)
 /// stops mail already in the spool, not only new sends.
 pub const PATH_CHECK: &str = "/v1/check";
+/// Asked at each `RCPT` of a letter ([`LetterRecipientRequest`]).
+pub const PATH_LETTER_RECIPIENT: &str = "/v1/letter-recipient";
 /// Asked by the event poller when several projects' events fail at once, to tell an outage of
 /// ours (hold everything) from those projects' events failing (keep receiving everyone else's).
 /// 200 when the server's store takes a write.
@@ -237,6 +239,27 @@ impl RefusalCode {
 pub enum AuthorizeResponse {
     Authorized(Authorization),
     Refused(Refusal),
+}
+
+/// May a letter go to this one address? The gate refuses a letter whole, so whoever it can never
+/// go to is told apart at `RCPT`, and everybody else still gets it. Reserves nothing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LetterRecipientRequest {
+    /// As [`AuthorizeRequest::gateway_ticket`]: only this says whose letter it is.
+    pub gateway_ticket: String,
+    pub recipient: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum LetterRecipientResponse {
+    Accepted,
+    /// Not this one, for the reason in `message`, which the letter's writer may read.
+    Refused {
+        message: String,
+    },
+    /// The ticket names no mail VM of a project (any more): no answer about the address.
+    Unknown,
 }
 
 /// The edge couldn't spool an authorized message (disk, spool ceiling): give the reservation back.

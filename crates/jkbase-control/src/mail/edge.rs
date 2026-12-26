@@ -131,6 +131,7 @@ pub fn edge_router(state: Arc<EdgeState>) -> Router {
         .route(PATH_AUTHORIZE, post(authorize))
         .route(PATH_RELEASE, post(release))
         .route(PATH_CHECK, post(check))
+        .route(PATH_LETTER_RECIPIENT, post(letter_recipient))
         .route(PATH_SUBMITTED, post(submitted))
         .route(PATH_FAILED, post(failed))
         .route(PATH_EVENT, post(event))
@@ -232,6 +233,32 @@ async fn authorize(
     })
     .await;
     match res {
+        Ok(r) => Json(r).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// The ticket is used up by the question, as by a letter's.
+async fn letter_recipient(
+    State(st): State<Arc<EdgeState>>,
+    Json(req): Json<LetterRecipientRequest>,
+) -> Response {
+    let now = (st.now)();
+    let peer = st
+        .tickets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .redeem(&req.gateway_ticket, now);
+    let Some(peer) = peer else {
+        return Json(LetterRecipientResponse::Unknown).into_response();
+    };
+    let s = st.clone();
+    match blocking("letter recipient", move || {
+        s.store
+            .letter_recipient(&peer, &s.host_id, &req.recipient, now)
+    })
+    .await
+    {
         Ok(r) => Json(r).into_response(),
         Err(r) => r,
     }

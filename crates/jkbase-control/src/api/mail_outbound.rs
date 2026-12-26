@@ -67,11 +67,35 @@ fn state_name(o: &MailOutbound) -> &'static str {
     }
 }
 
+/// Whether the project has the `personal` stream, to be shown and paused by name: with mailboxes,
+/// or what they left at the provider. Without them a pause of it would only be an outbound row
+/// that a build from before the stream can't read. One that is there is always shown.
+fn has_personal(state: &AppState, o: &MailOutbound) -> anyhow::Result<bool> {
+    if o.stream_paused.contains_key(&Stream::Personal) {
+        return Ok(true);
+    }
+    if !state.mailboxes {
+        return Ok(false);
+    }
+    let at_provider = state.store.get_mail_provisioned(&o.mail_id)?;
+    Ok(
+        at_provider.is_some_and(|p| p.streams.contains(&Stream::Personal))
+            || state.store.mailbox_plane(&o.project_id)?.is_some(),
+    )
+}
+
 fn status_of(state: &AppState, o: MailOutbound) -> anyhow::Result<OutboundStatus> {
     let now = crate::auth::timestamp();
     let ceiling = state.store.get_quota(&o.project_id)?.mail_sent_per_day;
     let mut streams = Vec::new();
-    for stream in crate::mail::provision::PROVISIONED_STREAMS {
+    let mut shown = crate::mail::provision::PROVISIONED_STREAMS.to_vec();
+    match has_personal(state, &o) {
+        Ok(true) => shown.push(Stream::Personal),
+        Ok(false) => {}
+        // What the apps send is told all the same.
+        Err(e) => tracing::error!(error = %e, project = %o.project_id, "mailboxes unreadable"),
+    }
+    for stream in shown {
         let (c, reserved_today) = state.store.mail_window_counts(&o.mail_id, stream, now)?;
         streams.push(StreamStatus {
             stream,
@@ -390,13 +414,14 @@ pub(super) async fn admin_lift_mail_suppression(
     }
 }
 
-/// The streams that can be paused by name: those a project has. A pause of `personal` would be
-/// written into its outbound row, which a build from before that stream then couldn't read.
+/// The streams that can be paused by name: a sender's, and `personal`, which no sender may name.
 fn pausable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Stream>, D::Error> {
     let Some(s) = Option::<String>::deserialize(d)? else {
         return Ok(None);
     };
+    let personal = (s == Stream::Personal.as_str()).then_some(Stream::Personal);
     Stream::parse(&s)
+        .or(personal)
         .map(Some)
         .ok_or_else(|| serde::de::Error::custom(format!("unknown stream {s:?}")))
 }
@@ -423,6 +448,22 @@ pub(super) async fn admin_pause_mail_outbound(
     let Some(note) = clean_note(&body.note) else {
         return bad_note();
     };
+    if body.stream == Some(Stream::Personal) {
+        let has = match state.store.get_mail_outbound(&id) {
+            Ok(Some(o)) => has_personal(&state, &o),
+            Ok(None) => return not_requested(&id),
+            Err(e) => Err(e),
+        };
+        match has {
+            Ok(true) => {}
+            Ok(false) => {
+                return bad_request(format!(
+                    "project '{id}' has no mailboxes, so no personal stream to pause"
+                ));
+            }
+            Err(e) => return internal_error(e),
+        }
+    }
     let now = crate::auth::timestamp();
     match state
         .store

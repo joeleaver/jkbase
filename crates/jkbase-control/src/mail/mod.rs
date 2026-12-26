@@ -19,6 +19,7 @@ mod mailbox_inbound;
 pub mod peer;
 pub mod policy;
 pub mod provision;
+mod provision_personal;
 pub mod reconcile;
 pub mod release;
 
@@ -26,3 +27,5 @@ pub mod release;
 mod tests;
 #[cfg(test)]
 mod tests_provision;
+#[cfg(test)]
+mod tests_provision_personal;
