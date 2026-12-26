@@ -70,14 +70,23 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
 /// where the kernel can ([`refuse_passed_fds`]). Called before serving so a misconfiguration fails
 /// boot.
 pub(crate) fn bind(path: &Path, edge_uid: u32) -> Result<UnixListener> {
-    let listener = bind_std(path, edge_uid)?;
+    let listener = bind_private(path, edge_uid, false)?;
     listener.set_nonblocking(true)?;
     Ok(UnixListener::from_std(listener)?)
 }
 
-/// [`bind`], unregistered: the attestation socket's, which accepts without the runtime ever owning
-/// a connection (`jkbase_control::mail::attest`).
-pub(crate) fn bind_std(path: &Path, edge_uid: u32) -> Result<std::os::unix::net::UnixListener> {
+/// [`bind`] for the attestation socket. It takes descriptors: one is what it is asked about, so
+/// `SO_PASSRIGHTS` stays on. Unregistered, as it accepts without the runtime ever owning a
+/// connection, and releases what it is passed (`jkbase_control::mail::attest`).
+pub(crate) fn bind_attest(path: &Path, edge_uid: u32) -> Result<std::os::unix::net::UnixListener> {
+    bind_private(path, edge_uid, true)
+}
+
+fn bind_private(
+    path: &Path,
+    edge_uid: u32,
+    takes_fds: bool,
+) -> Result<std::os::unix::net::UnixListener> {
     if edge_uid == 0 {
         bail!("--mail-edge-uid must be the jkbase-mail user, never root");
     }
@@ -98,7 +107,10 @@ pub(crate) fn bind_std(path: &Path, edge_uid: u32) -> Result<std::os::unix::net:
     }
     let listener = std::os::unix::net::UnixListener::bind(path)
         .with_context(|| format!("binding mail edge socket {}", path.display()))?;
-    if !refuse_passed_fds(listener.as_raw_fd()).context("SO_PASSRIGHTS on the mail edge socket")? {
+    if !takes_fds
+        && !refuse_passed_fds(listener.as_raw_fd())
+            .context("SO_PASSRIGHTS on the mail edge socket")?
+    {
         tracing::info!(
             "mail edge socket: no SO_PASSRIGHTS on this kernel; passed fds are released"
         );

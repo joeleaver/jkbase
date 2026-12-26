@@ -246,6 +246,24 @@ async fn bind_refuses_passed_fds_where_the_kernel_can() {
     drop(listener);
 }
 
+/// The attestation socket is asked about a descriptor, so it must get it, whatever the kernel.
+#[test]
+fn bind_attest_takes_a_passed_fd() {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    if uid == 0 {
+        return; // bind_attest refuses a root edge uid
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.path().join("edge.sock.attest");
+    let _listener = bind_attest(&path, uid).unwrap();
+    let s = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    let devnull = std::fs::File::open("/dev/null").unwrap();
+    let sent = send_with_fds(s.as_raw_fd(), b"g", &[devnull.as_raw_fd()], 0);
+    assert_eq!(sent, 1, "{}", std::io::Error::last_os_error());
+}
+
 /// Whether this kernel takes `MSG_OOB` on a Unix stream (`CONFIG_AF_UNIX_OOB`; Ubuntu's is on).
 fn unix_oob_supported() -> bool {
     let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();

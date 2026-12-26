@@ -138,7 +138,7 @@ impl Edge {
         let edge = Arc::new(edge);
         let sock = dir.join("out.sock");
         let listener = crate::mail_edge::bind(&sock, UID).unwrap();
-        let attest = crate::mail_edge::bind_std(&attest_socket_path(&sock), UID).unwrap();
+        let attest = crate::mail_edge::bind_attest(&attest_socket_path(&sock), UID).unwrap();
         let gate = Arc::new(Mutex::new(Vec::new()));
         let heard = gate.clone();
         let router =
