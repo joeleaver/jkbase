@@ -289,10 +289,17 @@ In the throwaway microVM (`crates/jkbase-copycheck/src/disk.rs`), on that scratc
 the rest clean. So exit 1 in step 2 is bad, and so are the few fixed phrases it has for a journal it gave up on. A replay, and files deleted while still open, exit 0. **What neither shows:** a journal whose newest
 entries are wiped out looks the same as one that ended there, to `e2fsck` and to the kernel. The SHA-256 in the record rules out that it happened to the copy.
 
+**Known limit: a noted error and a file deleted while open, together, are bad.** Each alone is good. But once the kernel has noted an error in the superblock, `e2fsck` no longer goes by the list of files
+that were deleted while still open, and what they hold is then left to repair. The data in such a copy could be restored all the same. We keep the stricter answer: it errs on the safe side,
+as the last good copy stays. An app that always holds a deleted file open gets no new good copy from then on, until its file system is repaired.
+
+**Each `e2fsck` gets a third of the VM's time** (`fsck_limit`), as some damage hangs it for good. One that is ended for it says nothing about the copy.
+
 Out of time, memory or space, `e2fsck` failing, a feature it doesn't know and a scratch drive that can't be read are `CouldNotTell`, never bad. The first copy is checked, then one a week, as designed for disks.
 
-**A bad copy may mean a bad live disk.** If the live filesystem is damaged, every copy fails, the last good one is kept however old it is, and the owner is told that the *disk* needs attention, in fixed words (`DISK_NEEDS_ATTENTION`):
-the check's reason comes from a VM that read the tenant's bytes, and only we see it. We don't open the tenant's own
+**A bad copy may mean a bad live disk, or only a bad copy.** If the live filesystem is damaged, every copy fails, and the last good one is kept however old it is. A copy lost or altered at the provider is bad too, with the disk
+as sound as ever, and the verdict doesn't say which it was. So the owner is told, in fixed words true of both (`BAD_DISK_COPY`), that the newest copy can't be used, that the last good one is kept, and that the disk itself may be damaged if this goes on.
+The check's reason comes from a VM that read the tenant's bytes, and only we see it: it tells us which. We don't open the tenant's own
 databases: the check promises a sound filesystem as it was at one moment, no more.
 
 ## Restoring

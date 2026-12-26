@@ -261,7 +261,9 @@ Each copy is opened in a Firecracker microVM of its own, which has no network an
 `/usr/local/lib/jkbase-keeper-check` holds all it is made of, owned by root: `start` (the helper the unit runs), `check.ext4`
 (the guest: one static binary, and the `e2fsck` it runs on disks), `firecracker` and `vmlinux`. A database is opened by the engine in
 `/var/jkbase/baselayers`, the one a restore on this machine would use, so shipping a new engine needs nothing here.
-`tools/build-e2fsck.sh` builds that `e2fsck` from the pinned upstream release, once: it needs the network, a C compiler and glibc's static library.
+`tools/build-e2fsck.sh` builds that `e2fsck` from the pinned upstream release, and again only when that script changes. It needs the network, `curl`, `tar` with gzip, a C compiler,
+`make`, `strip` (binutils), `file` and glibc's static library (`libc.a`); on Debian and Ubuntu: `curl build-essential file`.
+If a build fails, nothing is replaced: the script says so, and the keeper and check VM installed before go on working.
 
 **After every update of jkbase, run `tools/install-keeper-check.sh` again:** the guest only knows the index layouts and control-store
 tables of the version it was built from, and answers "could not tell" about newer ones. `tools/deploy-server.sh` does it by itself on a
@@ -280,8 +282,9 @@ of work and, on a spinning disk, within the cap above. Under that cap a database
 second. On a development machine with a fast disk, starting and ending the VM took about 0.4 s, a 64 MiB index
 1.2 s and a 550 MiB database 7 s, nearly all of it processor time. With 256 MiB of memory instead of 2048, a 130 MiB index took 5 s and the same database 10 s.
 
-**A disk found bad** probably means that the app's live disk is damaged: a copy is the disk as it was at one moment. Its new copies will be bad too, and
-the last good one stays. `jkbase backup` tells the owner that the disk needs attention, never the reason in the report.
+**A disk found bad:** the reason in the report says which it is. If files are missing or their bytes are wrong, only this copy was damaged, after it was taken.
+If its file system or journal is, the app's live disk probably is too, as a copy is the disk as it was at one moment: its new copies will be bad as well.
+Either way the last good one stays. `jkbase backup` tells the owner that the newest copy can't be used, and that the disk may be damaged if that goes on, never the reason.
 
 **Memory running out on the host:** the kernel ends the check VM first, then the keeper, before any tenant's VM. The copy is
 tried again the next day.
