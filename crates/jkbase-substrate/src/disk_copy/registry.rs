@@ -3,12 +3,11 @@
 //! being bound. A boot waits, and fails, only for a live device that somebody has open, as that may be
 //! a writer; what else is left is the sweep's.
 //!
-//! All but [`Copies::prepare`], [`Copies::void`] and the looks are called holding the VM's lock.
+//! All but [`Copies::prepare`], [`Copies::give_up`], [`Copies::void`] and the looks are called holding the VM's lock.
 
 use super::*;
 use crate::FenceToken;
 use std::collections::HashMap;
-use std::sync::Weak;
 
 enum At {
     /// No device yet. Once cancelled it stays until its thread is done, and is passed over.
@@ -219,8 +218,23 @@ impl Copies {
         }
     }
 
-    /// Give up a preparation, without waiting for it.
-    fn give_up(&self, id: &str) {
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Whether nothing is left of any copy of `id`, so that another can be prepared.
+    pub fn is_clear(&self, id: &str) -> Result<bool> {
+        // Whoever ends one forgets it last.
+        Ok(!self.map().contains_key(id) && !self.place.has(id)?)
+    }
+
+    /// Whether any loop is on the disk: a VM's, a copy's, or one whose last user isn't gone yet.
+    pub fn has_loop(&self, id: &str) -> Result<bool> {
+        Ok(!Loops::new().bound_to(&self.img(id))?.is_empty())
+    }
+
+    /// Give up a preparation, without waiting for it. Whatever else there is of a copy stays.
+    pub fn give_up(&self, id: &str) {
         let cancel = match self.map().get(id) {
             Some(At::Preparing(c, _)) => c.clone(),
             _ => return,

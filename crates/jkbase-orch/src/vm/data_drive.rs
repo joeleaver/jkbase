@@ -33,6 +33,10 @@ impl DataDrive {
         }))
     }
 
+    pub fn is_jailed(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Have the VM's Firecracker find `dev`, and say by which path. What it has open stays, so nothing
     /// changes for the VM before it is told to open that path. After an error the path leads where it
     /// did.
@@ -89,6 +93,8 @@ mod tests {
     fn a_vm_without_a_jail_sees_the_device_itself() {
         let dev = Path::new("/dev/mapper/some:device");
         assert_eq!(DataDrive::default().seen_as(dev).unwrap(), dev);
+        assert!(!DataDrive::default().is_jailed());
+        assert!(DataDrive::jailed(Path::new("/jail"), 200_002).is_jailed());
     }
 
     #[test]

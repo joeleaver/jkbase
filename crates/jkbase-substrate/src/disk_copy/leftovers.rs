@@ -67,6 +67,21 @@ impl Place {
         }
     }
 
+    /// Whether there is a snapshot's area, of whichever disk. A VM that can't leave its live device has
+    /// none any more, so it is in no other disk's way.
+    pub fn has_area(&self) -> Result<bool> {
+        let dirs = match std::fs::read_dir(&self.areas) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            dirs => dirs?,
+        };
+        for dir in dirs {
+            if dir?.path().join("area").try_exists()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether anything is there by `id`'s names, whoever's it is. Asks the kernel's device-mapper
     /// nothing, as most ids never had a copy.
     pub fn has(&self, id: &str) -> Result<bool> {
