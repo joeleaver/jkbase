@@ -153,8 +153,10 @@ install -m0755 "$ENGINE" "$DIR/engine"
     env | grep -E '^KEEPER_ONBOX_(MEM|OBJECTS|POSTS)=' || true
 } >"$DIR/env"
 : >"$DIR/log"
-# The keeper's side runs in the keeper's own sandbox too: the real unit, but for who and where.
-sed -e "s|=jkbase-keeper\$|=$(id -un)|" -e '/^StateDirectory/d' \
+# The keeper's side runs in the keeper's own sandbox too: the real unit, but for who and where, and
+# not in the idle I/O class: the test makes its copies in there, and a live object store refuses to
+# write as idle (a debug assertion). The check VM's unit keeps its class.
+sed -e "s|=jkbase-keeper\$|=$(id -un)|" -e '/^StateDirectory/d' -e '/^IOSchedulingClass=/d' \
     -e "s|^ReadWritePaths=.*|BindPaths=$DIR $LIVE|" -e "s|^MemoryMax=.*|MemoryMax=$KEEPER_MEM|" \
     -e "s|^ExecStart=.*|ExecStart=$DIR/keeper-test $TEST --ignored --nocapture|" \
     -e "s|^\[Service\]|&\nStandardOutput=append:$DIR/log\nStandardError=append:$DIR/log\nEnvironmentFile=$DIR/env|" \
