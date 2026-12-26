@@ -51,6 +51,9 @@ they agree. The snapshot doesn't see writes through loop A, so it can be ready l
 - **Holes are skipped** by walking the image with `SEEK_DATA` after the move. That is safe because nothing punches holes: a hole
   seen later was a hole at the freeze. If discard is ever offered to guests, the walk must move inside the pause. It reads the host's own file map, not the guest's filesystem.
 - **Reading has a rate cap, 30 MB/s to start with.** The I/O priority of the copier's thread probably doesn't help: the loop driver's workers do the disk I/O. 8 GB takes about 4.5 minutes.
+- **A disk with more than 27 GB in use can't be copied.** That is what 30 MB/s reads in the 15 minutes a snapshot may live, and it follows from those two settings (`DiskLimits::readable`).
+  A bigger one is refused before its freeze, so its app never pays for a copy that can't end. The operator gets an error at once, its owner is to be told in fixed words, and it is looked at again after 12 hours.
+  Allocated bytes count, and an image never gives any back: deleting files in the app doesn't help.
 
 ### Who else could write: one condition
 
@@ -147,15 +150,24 @@ Fencing stays as it is: `adopt_writer` still demands that Firecracker has exactl
 | Lie about, stall or refuse the sync | Nothing depends on it. 3 s deadline |
 | Dirty its cache to stretch the pause | The hard budget. Its own copy is void and it is tried again later |
 | Write flat out to fill the snapshot area | The area is preallocated: the disk's size plus 2%, at most 2 GiB. A disk up to about 2 GB can't overflow it. A bigger one that does loses **its copy**; its app runs on |
-| Fill the server | One snapshot at a time on the whole server. No copy starts unless the area and the sealed file fit with 20% of the server's disk still free |
+| Fill the server | One snapshot at a time on the whole server, and at most two sealed disks waiting to be sent. No copy starts unless the area and the sealed file fit with 20% of the server's disk still free |
 | Slow the server with copy-on-write | At most 2 GiB of extra reads and writes, once a night |
 | Saturate the disks so that nobody is copied | **No copy is skipped because the host is busy.** Each disk is tried, and its pause covers only its own few unwritten pages. A void or refused move is tried again after 5 minutes, then at doubling intervals, all night, in its own owner's turns. Sleeping disks need no pause |
-| Hold up other owners' copies | A disk copy uses its owner's turn in the existing rota ([copy turns](cold-storage-tier-design.md#the-life-of-a-copy)), one disk a turn, and an owner that overruns sits out turns. Reading ends after 15 minutes at the latest |
+| Hold up other owners' copies | A disk copy uses its owner's turn in the existing rota ([copy turns](cold-storage-tier-design.md#the-life-of-a-copy)), one disk a turn, and an owner that overruns sits out turns. Reading ends after 15 minutes at the latest. [Small disks don't wait for big ones' uploads](#two-lanes) |
 | Pick an id that clashes with another's devices | [Names](#names) can't collide, and tables are checked |
 | Attack the host through the disk's contents | The host treats it as bytes: never mounts it, never runs `fsck` or `debugfs` on it. Only the keeper's throwaway microVM opens it |
 | Fill the bucket | One copy a night and one on demand per tenant per day, as for databases |
 
 The reading step can't be split between turns, as the frozen view would have to stay. So `L` in that document's delay bounds becomes at least 4.5 minutes when somebody has 8 GB in use.
+
+### Two lanes
+
+A turn is one disk's reading **and** its upload, which for a big disk takes hours at the job's read limit. So disks are copied in two lanes, each with its own owner turns: those with up to 2 GB in use, and larger ones.
+
+- **One lock for both**, from the look for other snapshots and the space check until the snapshot has ended. So there are never two, and a small disk waits for a big one's reading at most (15 minutes), never for its upload.
+  That wait isn't charged to its owner.
+- **A disk stays in the lane that first found it due** until it is copied, however its size changes, so it is copied once. Only one that has grown past 2 GB by its freeze is handed to the other lane, and never back.
+- **Space:** the other lane's sealed file is complete by the time the lock is free, so the space check sees it as used.
 
 ## If something crashes
 
@@ -333,6 +345,7 @@ A project that didn't opt in gets an empty disk and is listed.
 
 - Each copy is the whole disk at one moment, **as after a power cut**. SQLite and other databases recover from that; an app that writes files without care might not.
 - The app pauses twice each night, usually for some milliseconds, never for over half a second.
+- A disk with more than 27 GB in use can't be backed up.
 - Up to a day's changes can be lost. Deleted files can stay in copies.
 - Never the keeper's raw reason text, which may quote other bytes.
 
