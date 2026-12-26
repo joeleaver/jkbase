@@ -554,6 +554,7 @@ async fn a_run_that_took_too_long_opens_nothing_more() {
         platform: &r.platform,
         store: &r.store,
         plane: &plane,
+        while_it_is: PlaneState::On,
         incarnation: (r.platform.lock().await.vm_incarnations)
             .current("shop.mail")
             .unwrap(),

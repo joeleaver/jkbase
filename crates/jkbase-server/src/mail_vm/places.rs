@@ -112,7 +112,18 @@ pub(super) fn unclaim(data_dir: &Path, project: &str) -> Result<()> {
 
 /// How large the disk is, in MiB; `None` if there is none.
 pub(super) fn disk_mib(data_dir: &Path, project: &str) -> Result<Option<u64>> {
-    match std::fs::metadata(disk(data_dir, project)) {
+    mib(&disk(data_dir, project))
+}
+
+/// The same of the copy an upgrade makes of it, whole or in part.
+pub(super) fn copy_mib(data_dir: &Path, project: &str) -> Result<Option<u64>> {
+    let disk = disk(data_dir, project);
+    let whole = mib(&vm_paths::kept(&disk))?;
+    Ok(whole.or(mib(&vm_paths::kept_part(&disk))?))
+}
+
+fn mib(file: &Path) -> Result<Option<u64>> {
+    match std::fs::metadata(file) {
         Ok(m) => Ok(Some(m.len() >> 20)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),

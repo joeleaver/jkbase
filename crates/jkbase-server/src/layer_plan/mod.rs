@@ -457,7 +457,9 @@ mod mail;
 mod metadata;
 #[cfg(test)]
 pub(crate) use mail::tests::store as mail_layer_store;
-pub(crate) use mail::{mail_facts_of, sweep_mail_temp, write_mail_image};
+pub(crate) use mail::{
+    mail_facts_of, newer_mail_layers, sweep_mail_temp, write_mail_image, write_new_mail_image,
+};
 #[cfg(test)]
 pub use metadata::build_metadata_image;
 pub(crate) use metadata::try_read_layer_paths;

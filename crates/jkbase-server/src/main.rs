@@ -80,6 +80,7 @@ mod slot_release;
 mod slow_remote;
 mod snapshot_single_use;
 mod socket_activation;
+mod sparse;
 mod tap;
 mod teardown;
 mod vm_identity;

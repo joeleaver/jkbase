@@ -9,9 +9,11 @@
 
 use super::boot::{self, Platform};
 use super::pace::{Pace, Try};
+use super::reconcile::Tcp;
 use super::room::Room;
+use super::versions::{Guest, Versions};
 use super::watch::{self, Seen};
-use super::{available, places, stop, upgrade};
+use super::{available, forward, places, stop, upgrade};
 use crate::boot::Planes;
 use crate::cli::Args;
 use crate::layer_plan;
@@ -20,7 +22,7 @@ use crate::platform::{PlatformState, VmLifecycle, unix_now};
 use crate::vm_identity::{VmRole, vm_id};
 use anyhow::Result;
 use jkbase_common::vm_paths;
-use jkbase_control::store::{MailboxPlane, PlaneState, PlaneStep, Store};
+use jkbase_control::store::{MailboxPlane, PlaneState, PlaneStep, Store, UpgradeStep};
 use jkbase_proxy::DomainMap;
 use jkbase_proxy::mail_ports::sessions::MailSessions;
 use std::collections::{BTreeSet, HashSet};
@@ -43,9 +45,12 @@ pub(crate) struct Keeper {
     pub(super) sessions: Arc<MailSessions>,
     pub(super) about: Platform,
     pub(super) room: Arc<Room>,
+    pub(super) versions: Arc<dyn Versions>,
     notes: SyncMutex<Notes>,
     boots: Semaphore,
     ends: Semaphore,
+    /// The store has no more than one begin; its copy may take long, and no boot waits for it.
+    upgrades: Semaphore,
 }
 
 #[derive(Default)]
@@ -65,6 +70,8 @@ enum Next {
     Remove,
     /// Prove its VM dead and give the memory back.
     Stop,
+    /// Its upgrade was begun: from the first step to the last, here.
+    Upgrade,
     /// Whoever drove its upgrade is gone: put the version of before back, before anything else.
     Undo,
     Boot,
@@ -86,6 +93,11 @@ struct Differs {
     disk_lost: bool,
     disk_grows: bool,
     facts: bool,
+}
+
+fn just_begun(plane: &MailboxPlane) -> bool {
+    let step = plane.upgrade.as_ref().map(|u| u.step);
+    step == Some(UpgradeStep::Asked)
 }
 
 fn next(left: bool, plane: Option<&MailboxPlane>, differs: Differs) -> Next {
@@ -115,7 +127,8 @@ fn next(left: bool, plane: Option<&MailboxPlane>, differs: Differs) -> Next {
         PlaneState::On if differs.disk_lost => Next::Lost,
         PlaneState::On if differs.disk_grows => Next::Again("a larger disk"),
         PlaneState::On if differs.facts => Next::Again("other facts"),
-        // One just begun, which no driver has yet; a newer version's state isn't ours.
+        PlaneState::Upgrading if just_begun(plane) => Next::Upgrade,
+        // A newer version's state isn't ours.
         PlaneState::On | PlaneState::Upgrading | PlaneState::Unknown => Next::Nothing,
     }
 }
@@ -143,9 +156,11 @@ impl Keeper {
                 source_url: args.mail_source_url.clone(),
             },
             room: Arc::default(),
+            versions: Arc::new(Guest(Tcp)),
             notes: SyncMutex::default(),
             boots: Semaphore::new(AT_ONCE),
             ends: Semaphore::new(AT_ONCE),
+            upgrades: Semaphore::new(1),
         })
     }
 
@@ -165,13 +180,15 @@ impl Keeper {
             sessions: MailSessions::new(),
             about,
             room: Arc::default(),
+            versions: Arc::new(Guest(Tcp)),
             notes: SyncMutex::default(),
             boots: Semaphore::new(AT_ONCE),
             ends: Semaphore::new(AT_ONCE),
+            upgrades: Semaphore::new(1),
         })
     }
 
-    async fn store_and_dir(&self) -> (Store, std::path::PathBuf) {
+    pub(super) async fn store_and_dir(&self) -> (Store, std::path::PathBuf) {
         let plat = self.platform.lock().await;
         (plat.store.clone(), plat.data_dir.clone())
     }
@@ -291,6 +308,7 @@ impl Keeper {
             Next::Remove | Next::Stop | Next::Undo | Next::Revive => {
                 (&self.ends, self.pace(|p| p.may_end(project)))
             }
+            Next::Upgrade => (&self.upgrades, self.pace(|p| p.may_end(project))),
             Next::Lost => (&self.ends, true),
             Next::Boot | Next::Retry => (&self.boots, self.pace(|p| p.may(mbx_id, Try::Boot))),
             Next::Again(_) => (&self.boots, self.pace(|p| p.may(mbx_id, Try::Again))),
@@ -319,6 +337,11 @@ impl Keeper {
                 stopped?;
                 store.mail_vm_stopped(&plane)?;
                 info!(%project, "mail VM stopped");
+            }
+            (Next::Upgrade, Some(plane)) => {
+                let went = forward::go(self, &plane).await;
+                self.pace(|p| p.ended(project, went.is_ok()));
+                went?;
             }
             (Next::Undo, Some(plane)) => {
                 self.sessions.cut_vm(&id);
@@ -410,7 +433,7 @@ impl Keeper {
     }
 
     /// One round: a step begun for every project that isn't at one.
-    async fn round(self: &Arc<Self>, available: bool) -> tokio::task::JoinSet<()> {
+    pub(super) async fn round(self: &Arc<Self>, available: bool) -> tokio::task::JoinSet<()> {
         let mut steps = tokio::task::JoinSet::new();
         if !available {
             return steps;

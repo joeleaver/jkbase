@@ -95,6 +95,8 @@ pub(super) struct Door<'a, C> {
     pub(super) platform: &'a Mutex<PlatformState>,
     pub(super) store: &'a Store,
     pub(super) plane: &'a MailboxPlane,
+    /// `On`; and only for an upgrade's own calls, `Upgrading`.
+    pub(super) while_it_is: PlaneState,
     pub(super) incarnation: u64,
     /// No connection is begun later than this.
     pub(super) until: Instant,
@@ -106,7 +108,10 @@ impl<C: Connect> Door<'_, C> {
     async fn address(&self) -> Result<IpAddr> {
         let project = &self.plane.project_id;
         let now = self.store.mail_vm_may_run(project)?;
-        ensure!(is_on(&now) && same(&now, self.plane), "its plane changed");
+        ensure!(
+            now.state == self.while_it_is && same(&now, self.plane),
+            "its plane changed"
+        );
         let id = vm_id(project, VmRole::Mail);
         let slot = {
             let plat = self.platform.lock().await;
@@ -417,6 +422,7 @@ impl Reconciler {
             platform: &self.platform,
             store,
             plane,
+            while_it_is: PlaneState::On,
             incarnation,
             until: Instant::now() + RUN_MOST,
             port: HTTP_PORT,

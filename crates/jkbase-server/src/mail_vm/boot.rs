@@ -52,7 +52,7 @@ pub(super) async fn boot(k: &Keeper, plane: &MailboxPlane) -> Result<()> {
     let project = &plane.project_id;
     k.sessions.cut_vm(&vm_id(project, VmRole::Mail));
     let vm = stop::lock(&k.platform, project).await?;
-    stop::stop_locked(&k.platform, &vm).await?;
+    let vm = stop::stop_held(&k.platform, vm).await?;
     let up = start(k, plane, vm).await;
     let Err(why) = up else { return Ok(()) };
     match stop::stop(&k.platform, project).await {

@@ -22,6 +22,7 @@ use super::lineage::{CacheMeta, Stale};
 use sha2::{Digest, Sha256};
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use crate::sparse::seek;
 use std::path::{Path, PathBuf};
 
 /// Logical size of a Dockerfile layer-cache image (sparse; billed by allocated blocks). The
@@ -169,22 +170,6 @@ pub(crate) fn extent_hash(path: &Path) -> io::Result<String> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect())
-}
-
-/// `lseek(fd, from, whence)` for `SEEK_DATA`/`SEEK_HOLE`: `None` past the last data (`ENXIO`).
-fn seek(fd: std::os::fd::RawFd, from: u64, whence: libc::c_int) -> io::Result<Option<u64>> {
-    let from = libc::off_t::try_from(from).map_err(io::Error::other)?;
-    // SAFETY: lseek on a file descriptor this function's caller owns for the call's duration.
-    let r = unsafe { libc::lseek(fd, from, whence) };
-    if r < 0 {
-        let e = io::Error::last_os_error();
-        return if e.raw_os_error() == Some(libc::ENXIO) {
-            Ok(None)
-        } else {
-            Err(e)
-        };
-    }
-    Ok(Some(r as u64))
 }
 
 /// The storage-quota check at promotion (§6.4): would keeping the capture put the project over

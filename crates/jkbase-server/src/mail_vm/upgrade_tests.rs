@@ -4,7 +4,6 @@
 use super::super::keeper::tests::{Rig, enable, rig};
 use super::*;
 use crate::mail_vm::unproven_tests::Disk as CountedDisk;
-use crate::platform::VmLifecycle;
 use jkbase_control::store::{UPGRADE_COPY_KEPT_SECS, Upgrade};
 use std::sync::atomic::Ordering;
 
@@ -115,16 +114,6 @@ async fn wherever_it_was_killed_the_old_version_is_put_back() {
         let why = record(&r).why.unwrap();
         assert_eq!(why.contains("interrupted"), at < K::Back, "{at:?}: {why}");
     }
-}
-
-#[tokio::test]
-async fn one_just_begun_is_left_to_its_driver() {
-    let (r, k) = begun().await;
-    let before = r.plane();
-    r.round(true).await;
-    assert_eq!(r.plane(), before);
-    assert_eq!(r.vm().await, Some(VmLifecycle::Running));
-    old_version_only(&k, "begun");
 }
 
 /// A revocation in the middle, and then an approval: the new version's disk is never booted.
