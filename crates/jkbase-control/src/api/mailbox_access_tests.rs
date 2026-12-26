@@ -16,7 +16,7 @@ const OF_JO: &str = "/projects/a/mail/mailboxes/jo@a.example/passwords";
 const LINK: &str = "/projects/a/mail/mailboxes/jo@a.example/setup-link";
 
 /// Mail servers that make a password when they are up.
-struct Servers {
+pub(super) struct Servers {
     store: Store,
     down: AtomicBool,
     made: AtomicU32,
@@ -62,13 +62,13 @@ fn made(st: &AppState) {
     done.unwrap();
 }
 
-async fn with_jo(tag: &str) -> (Arc<AppState>, Arc<Servers>) {
+pub(super) async fn with_jo(tag: &str) -> (Arc<AppState>, Arc<Servers>) {
     let (st, servers) = with_jo_not_made(tag).await;
     made(&st);
     (st, servers)
 }
 
-async fn with_jo_not_made(tag: &str) -> (Arc<AppState>, Arc<Servers>) {
+pub(super) async fn with_jo_not_made(tag: &str) -> (Arc<AppState>, Arc<Servers>) {
     let st = ready(tag, true);
     call(&st, "t1", "POST", "/projects/a/mail/plane", j!({})).await;
     let new = j!({"address": "jo@a.example"});

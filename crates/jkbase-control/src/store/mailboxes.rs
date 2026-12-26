@@ -529,6 +529,7 @@ impl Store {
             ..Default::default()
         };
         Self::note_purged_in(&txn, &format!("{mbx_id}|{mailbox_id}"), &purged)?;
+        Self::drop_exports_in(&txn, mbx_id, Some(mailbox_id))?;
         let waited = Self::drop_copies_in(&txn, mbx_id, Some(mailbox_id))?;
         if waited > 0 {
             // Letters of their own, so that they stay in the sum of deleted ones.

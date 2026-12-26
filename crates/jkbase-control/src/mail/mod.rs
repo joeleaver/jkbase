@@ -10,6 +10,7 @@ pub mod dkim;
 pub mod dns;
 pub mod edge;
 pub mod inbound;
+pub mod export_notice;
 mod letter_notice_text;
 pub mod letter_notices;
 pub mod edge_marketing;

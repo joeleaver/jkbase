@@ -44,6 +44,7 @@ mod mail_queued;
 mod mail_send;
 mod mailbox_deletion;
 mod mailbox_deliver;
+mod mailbox_export;
 mod mailbox_held;
 mod mailbox_waits;
 mod mailbox_beside_app;

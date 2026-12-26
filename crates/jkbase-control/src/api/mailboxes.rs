@@ -264,6 +264,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             post(restore_mailbox),
         )
         .merge(super::mailbox_access::routes())
+        .merge(super::mailbox_export::routes())
         .merge(super::mailbox_held::routes())
         .merge(super::mailbox_upgrade::routes())
         .route("/projects/{id}/mail/changes", get(list_mailbox_changes))

@@ -5,26 +5,26 @@ use super::mailboxes::{FREE, NOW, mbx, two};
 use super::*;
 use crate::store::test_support::by;
 
-const JO: &str = "jo@a.example";
+pub(super) const JO: &str = "jo@a.example";
 
 fn step(s: &Store, step: PlaneStep) {
     let seen = s.mailbox_plane("a").unwrap().unwrap();
     s.step_mailbox_plane(&seen, step).unwrap().unwrap();
 }
 
-fn turned_on(s: &Store) -> String {
+pub(super) fn turned_on(s: &Store) -> String {
     let seen = s.mailbox_plane("a").unwrap().unwrap();
     s.record_mail_vm(&seen).unwrap();
     step(s, PlaneStep::On);
     mbx(s, "a")
 }
 
-fn jo(s: &Store) -> Mailbox {
+pub(super) fn jo(s: &Store) -> Mailbox {
     let rows = s.list_mailboxes("a").unwrap().unwrap();
     rows.into_iter().find(|m| m.address == JO).unwrap()
 }
 
-fn with_jo() -> (tempfile::TempDir, Store, String) {
+pub(super) fn with_jo() -> (tempfile::TempDir, Store, String) {
     let (d, s) = two();
     s.add_mailbox("a", by("t1"), JO, None, FREE, NOW)
         .unwrap()
@@ -47,7 +47,7 @@ fn revoke(s: &Store, tag: &str) -> Result<Mailbox, MailboxRefusal> {
     s.revoke_app_password("a", by("t1"), JO, tag, NOW).unwrap()
 }
 
-fn suspend(s: &Store, suspended: bool) {
+pub(super) fn suspend(s: &Store, suspended: bool) {
     let c = MailboxChange {
         suspended: Some(suspended),
         ..Default::default()
