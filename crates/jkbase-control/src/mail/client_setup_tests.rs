@@ -8,16 +8,16 @@ fn read(xml: &str) -> Vec<(String, String)> {
     let (mut path, mut out) = (Vec::<String>::new(), Vec::new());
     loop {
         match reader.read_event().unwrap() {
-            Event::Start(e) => path.push(String::from_utf8(e.name().as_ref().to_vec()).unwrap()),
+            Event::Start(e) => path.push(e.name().as_ref().to_owned()),
             Event::Empty(e) => {
-                let name = String::from_utf8(e.name().as_ref().to_vec()).unwrap();
+                let name = e.name().as_ref().to_owned();
                 out.push((path.join("/"), name));
             }
             Event::End(_) => {
                 path.pop();
             }
-            Event::Text(t) if !t.decode().unwrap().trim().is_empty() => {
-                out.push((path.join("/"), t.decode().unwrap().into_owned()));
+            Event::Text(t) if !t.trim().is_empty() => {
+                out.push((path.join("/"), t.to_string()));
             }
             Event::Eof => break,
             _ => {}
@@ -91,6 +91,31 @@ fn the_question_is_read_as_outlook_and_others_write_it() {
     let prefixed = "<x:Autodiscover xmlns:x='u'><x:Request><x:EMailAddress>jo@a.example\
                     </x:EMailAddress></x:Request></x:Autodiscover>";
     assert_eq!(asks(prefixed), jo);
+}
+
+#[test]
+fn an_address_in_cdata_or_across_line_ends_is_read() {
+    let jo = Some("jo@a.example".to_string());
+    assert_eq!(asks(&question("<![CDATA[jo@a.example]]>")), jo);
+    assert_eq!(asks(&question("\r\n\tjo@a.example\r\n")), jo);
+}
+
+#[test]
+fn a_broken_entity_or_reference_refuses_the_question() {
+    for text in [
+        "&",
+        "&amp",
+        "&;",
+        "&nope;",
+        "&#0;",
+        "&#xFFFE;",
+        "&#65535;",
+        "&#x110000;",
+    ] {
+        let q =
+            question("jo@a.example").replacen("<Request>", &format!("<a>{text}</a><Request>"), 1);
+        assert_eq!(asks(&q), None, "{text}");
+    }
 }
 
 #[test]

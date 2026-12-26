@@ -108,14 +108,14 @@ pub fn autodiscover(address: &str, host: &str) -> String {
 /// characters by number are known.
 pub fn autodiscover_address(body: &[u8]) -> Option<String> {
     let mut reader = Reader::from_str(std::str::from_utf8(body).ok()?);
-    let (mut path, mut address, mut schema) = (Vec::<Vec<u8>>::new(), None, None);
+    let (mut path, mut address, mut schema) = (Vec::<String>::new(), None, None);
     loop {
         let more = match reader.read_event().ok()? {
             Event::Start(e) => {
                 if path.len() == MAX_DEPTH {
                     return None;
                 }
-                path.push(e.local_name().as_ref().to_vec());
+                path.push(e.local_name().as_ref().to_owned());
                 if let Some(field) = field(&path, &mut address, &mut schema)
                     && field.replace(String::new()).is_some()
                 {
@@ -127,11 +127,11 @@ pub fn autodiscover_address(body: &[u8]) -> Option<String> {
                 path.pop();
                 continue;
             }
-            Event::Text(t) => t.decode().ok()?.into_owned(),
-            Event::CData(t) => t.decode().ok()?.into_owned(),
+            Event::Text(t) => t.to_string(),
+            Event::CData(t) => t.to_string(),
             Event::GeneralRef(r) => match r.resolve_char_ref().ok()? {
                 Some(c) => c.to_string(),
-                None => resolve_predefined_entity(&r.decode().ok()?)?.to_string(),
+                None => resolve_predefined_entity(&r)?.to_string(),
             },
             Event::DocType(_) | Event::PI(_) => return None,
             Event::Decl(_) | Event::Comment(_) | Event::Empty(_) => continue,
@@ -149,16 +149,16 @@ pub fn autodiscover_address(body: &[u8]) -> Option<String> {
 
 /// Where the text at `path` belongs, if anywhere.
 fn field<'a>(
-    path: &[Vec<u8>],
+    path: &[String],
     address: &'a mut Option<String>,
     schema: &'a mut Option<String>,
 ) -> Option<&'a mut Option<String>> {
     let [root, request, leaf] = path else {
         return None;
     };
-    match (root.as_slice(), request.as_slice(), leaf.as_slice()) {
-        (b"Autodiscover", b"Request", b"EMailAddress") => Some(address),
-        (b"Autodiscover", b"Request", b"AcceptableResponseSchema") => Some(schema),
+    match (root.as_str(), request.as_str(), leaf.as_str()) {
+        ("Autodiscover", "Request", "EMailAddress") => Some(address),
+        ("Autodiscover", "Request", "AcceptableResponseSchema") => Some(schema),
         _ => None,
     }
 }

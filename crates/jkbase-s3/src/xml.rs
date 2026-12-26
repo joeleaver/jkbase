@@ -13,17 +13,17 @@ pub(crate) fn first_text(xml: &str, name: &str) -> Option<String> {
     let mut text = String::new();
     loop {
         match r.read_event().ok()? {
-            Event::Start(e) if e.local_name().as_ref() == name.as_bytes() => {
+            Event::Start(e) if e.local_name().as_ref() == name => {
                 inside = true;
                 text.clear();
             }
-            Event::Text(t) if inside => text.push_str(&t.decode().ok()?),
-            Event::GeneralRef(g) if inside => text.push_str(&resolve(&g.decode().ok()?)?),
-            Event::CData(c) if inside => text.push_str(&String::from_utf8_lossy(&c)),
-            Event::End(e) if inside && e.local_name().as_ref() == name.as_bytes() => {
+            Event::Text(t) if inside => text.push_str(&t),
+            Event::GeneralRef(g) if inside => text.push_str(&resolve(&g)?),
+            Event::CData(c) if inside => text.push_str(&c),
+            Event::End(e) if inside && e.local_name().as_ref() == name => {
                 return Some(text);
             }
-            Event::Empty(e) if e.local_name().as_ref() == name.as_bytes() => {
+            Event::Empty(e) if e.local_name().as_ref() == name => {
                 return Some(String::new());
             }
             Event::Eof => return None,
@@ -56,7 +56,7 @@ pub(crate) fn whole_document(xml: &str, root: &str) -> Result<(), String> {
     loop {
         match r.read_event().map_err(|e| format!("bad xml: {e}"))? {
             Event::Start(e) => {
-                if depth == 0 && (seen || e.local_name().as_ref() != root.as_bytes()) {
+                if depth == 0 && (seen || e.local_name().as_ref() != root) {
                     return Err(format!("not a {root} document"));
                 }
                 seen = true;
@@ -64,7 +64,7 @@ pub(crate) fn whole_document(xml: &str, root: &str) -> Result<(), String> {
             }
             Event::End(_) => depth = depth.saturating_sub(1),
             Event::Empty(_) if depth == 0 => return Err(format!("not a {root} document")),
-            Event::Text(t) if depth == 0 && !t.iter().all(u8::is_ascii_whitespace) => {
+            Event::Text(t) if depth == 0 && !t.bytes().all(|b| b.is_ascii_whitespace()) => {
                 return Err(format!("text outside the {root} document"));
             }
             Event::Eof if seen && depth == 0 => return Ok(()),
@@ -100,7 +100,7 @@ pub(crate) fn records(xml: &str, names: &[&str]) -> Result<Vec<Record>, String> 
         let ev = r.read_event().map_err(|e| format!("bad xml: {e}"))?;
         match ev {
             Event::Start(e) => {
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let local = e.local_name().as_ref().to_owned();
                 match cur {
                     None if names.contains(&local.as_str()) => {
                         cur = Some(Record {
@@ -121,18 +121,15 @@ pub(crate) fn records(xml: &str, names: &[&str]) -> Result<Vec<Record>, String> 
             }
             Event::Empty(e) => {
                 if let Some(rec) = cur.as_mut().filter(|_| depth == 0) {
-                    let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                    let local = e.local_name().as_ref().to_owned();
                     rec.fields.insert(local, String::new());
                 }
             }
-            Event::Text(t) if field.is_some() => {
-                text.push_str(&t.decode().map_err(|e| format!("bad xml text: {e}"))?)
-            }
+            Event::Text(t) if field.is_some() => text.push_str(&t),
             Event::GeneralRef(g) if field.is_some() => {
-                let name = g.decode().map_err(|e| format!("bad xml entity: {e}"))?;
-                text.push_str(&resolve(&name).ok_or_else(|| format!("unknown entity &{name};"))?)
+                text.push_str(&resolve(&g).ok_or_else(|| format!("unknown entity &{};", &*g))?)
             }
-            Event::CData(c) if field.is_some() => text.push_str(&String::from_utf8_lossy(&c)),
+            Event::CData(c) if field.is_some() => text.push_str(&c),
             Event::End(_) => match (&mut cur, depth) {
                 (Some(_), 0) => out.push(cur.take().expect("checked")),
                 (Some(rec), d) => {
@@ -213,5 +210,46 @@ mod tests {
         assert_eq!(first_text(x, "Code").as_deref(), Some("AccessDenied"));
         assert_eq!(first_text(x, "Message").as_deref(), Some("no <way>"));
         assert_eq!(escape("a<&>"), "a&lt;&amp;&gt;");
+        // A bare `\r` would be read back as `\n`.
+        assert_eq!(escape("a\r\n"), "a&#13;\n");
+    }
+
+    /// A key is its bytes: nothing is trimmed and no line end is rewritten, in text or CDATA.
+    #[test]
+    fn text_and_cdata_come_through_as_sent() {
+        let x = "<R><V><Key> a\r\nb\r </Key></V><V><Key><![CDATA[ <&\r\n> ]]></Key></V></R>";
+        let recs = records(x, &["V"]).unwrap();
+        assert_eq!(recs[0].get("Key"), Some(" a\r\nb\r "));
+        assert_eq!(recs[1].get("Key"), Some(" <&\r\n> "));
+        assert_eq!(first_text(x, "Key").as_deref(), Some(" a\r\nb\r "));
+        whole_document("<R></R>\r\n", "R").unwrap();
+    }
+
+    #[test]
+    fn a_broken_or_unknown_entity_is_refused() {
+        for text in ["&", "&amp", "a & b", "&;", "&nope;", "&#;", "&#x110000;"] {
+            let x = format!("<R><V><Key>{text}</Key></V></R>");
+            assert!(records(&x, &["V"]).is_err(), "{text}");
+            assert_eq!(first_text(&x, "Key"), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_etag_is_read_however_its_quotes_are_written() {
+        for etag in [
+            "&quot;abc-2&quot;",
+            "&#34;abc-2&#34;",
+            "&#x22;abc-2&#x22;",
+            "<![CDATA[\"abc-2\"]]>",
+        ] {
+            let x = format!("<R><V><ETag>{etag}</ETag></V></R>");
+            let recs = records(&x, &["V"]).unwrap();
+            assert_eq!(recs[0].get("ETag"), Some("\"abc-2\""), "{etag}");
+            assert_eq!(
+                first_text(&x, "ETag").as_deref(),
+                Some("\"abc-2\""),
+                "{etag}"
+            );
+        }
     }
 }
