@@ -52,7 +52,8 @@ pub const MAX_LINE: usize = 1000;
 pub struct SmtpConfig {
     /// Our name in the banner, EHLO and `Received:` (`mx.{domain}`).
     pub hostname: String,
-    /// The `SIZE` we advertise; a [`Handler`] may lower it per transaction.
+    /// The `SIZE` we advertise; a [`Handler`] may set it per peer and lower it per
+    /// transaction.
     pub max_message: u64,
     pub max_recipients: usize,
     /// Messages one session may send before it's told to reconnect.
@@ -242,6 +243,16 @@ pub trait Handler: Send + Sync + 'static {
         txn: &Envelope<Self::Rcpt>,
         to: &str,
     ) -> Result<Self::Rcpt, Reply>;
+
+    /// Whether too many refused commands end the session. Its number of commands is bounded anyway.
+    fn limits_errors(&self, _conn: &Self::Conn) -> bool {
+        true
+    }
+
+    /// The `SIZE` this peer is told, in place of the configured one.
+    fn message_limit(&self, _conn: &Self::Conn, configured: u64) -> u64 {
+        configured
+    }
 
     /// The largest message this transaction takes (at most the advertised `SIZE`).
     fn max_size(&self, _conn: &Self::Conn, _txn: &Envelope<Self::Rcpt>, advertised: u64) -> u64 {

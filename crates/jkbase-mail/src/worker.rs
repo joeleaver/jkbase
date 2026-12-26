@@ -1,5 +1,6 @@
 //! The delivery worker (§4(d) "Queue"): due envelopes → server check → backend → report, one copy
-//! per recipient.
+//! per recipient. Letters from mailboxes go in one submission each, by a worker of their own
+//! ([`letters`]), so neither kind waits for the other.
 //!
 //! One copy each, because SES reports a complaint against everyone the message went to at the
 //! complainer's domain: with one recipient per provider id, only the person who complained can be
@@ -19,6 +20,8 @@
 //!   creation is reported `failed "expired"`;
 //! - a server that is down or answers 5xx never costs mail: the envelope stays and the report is
 //!   retried. A 4xx (409: "this can never apply") is final.
+
+mod letters;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -80,7 +83,16 @@ pub struct TickStats {
     pub releases: usize,
 }
 
+/// Which envelopes a worker sends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    /// Apps' mail, and the releases of every kind.
+    Apps,
+    Letters,
+}
+
 struct Inner {
+    lane: Lane,
     spool: Arc<Spool>,
     policy: Arc<dyn PolicyClient>,
     backend: Arc<dyn DeliveryBackend>,
@@ -108,12 +120,23 @@ impl Worker {
         policy: Arc<dyn PolicyClient>,
         backend: Arc<dyn DeliveryBackend>,
     ) -> Self {
+        Self::on(Lane::Apps, DEFAULT_CONCURRENCY, spool, policy, backend)
+    }
+
+    fn on(
+        lane: Lane,
+        concurrency: usize,
+        spool: Arc<Spool>,
+        policy: Arc<dyn PolicyClient>,
+        backend: Arc<dyn DeliveryBackend>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
+                lane,
                 spool,
                 policy,
                 backend,
-                concurrency: DEFAULT_CONCURRENCY,
+                concurrency,
                 turn_max: TURN_MAX,
                 stopping: AtomicBool::new(false),
             }),
@@ -162,11 +185,16 @@ impl Worker {
             start_unix: now,
             started: Instant::now(),
         };
-        let mut stats = TickStats {
-            releases: self.releases().await?,
-            ..TickStats::default()
-        };
-        let due = self.inner.spool.due(now).await?;
+        let mut stats = TickStats::default();
+        let mut due = self.inner.spool.due(now).await?;
+        let mut waiting = 0;
+        match self.inner.lane {
+            Lane::Apps => {
+                stats.releases = self.releases().await?;
+                due.retain(|e| !e.letter);
+            }
+            Lane::Letters => (due, waiting) = letters::round(due),
+        }
         let sem = Arc::new(Semaphore::new(self.inner.concurrency.max(1)));
         let mut set = JoinSet::new();
         for env in due {
@@ -177,7 +205,10 @@ impl Worker {
             }
             set.spawn(async move {
                 let _permit = permit;
-                inner.process(env, clock).await
+                match inner.lane {
+                    Lane::Apps => inner.process(env, clock).await,
+                    Lane::Letters => inner.letter(env, clock).await,
+                }
             });
         }
         while let Some(r) = set.join_next().await {
@@ -190,6 +221,11 @@ impl Worker {
                     stats.deferred += 1;
                 }
             }
+        }
+        // The next round at once, but only if this one got something out of the way: a spool that
+        // can't be written leaves everything due.
+        if stats.settled > 0 {
+            stats.unfinished += waiting;
         }
         Ok(stats)
     }
@@ -262,18 +298,11 @@ impl Inner {
             env = self.check(env, now).await?;
             let body = match &body {
                 Some(b) => b,
-                None => match self.spool.read_body(&env.send_id).await {
-                    Ok(b) => body.insert(b),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        tracing::error!(send_id = %env.send_id, "mail body missing from the spool");
-                        return self.fail_rest(env, "spool_body_lost", now).await;
-                    }
-                    Err(e) => {
-                        tracing::error!(send_id = %env.send_id, error = %e, "mail body unreadable");
-                        let next = schedule(&env, now, SERVER_RETRY_SECS);
-                        return Err(self.defer(env, next).await);
-                    }
-                },
+                None => {
+                    let read;
+                    (env, read) = self.read_body(env, now).await?;
+                    body.insert(read)
+                }
             };
             // `check` can take a while too, and a copy started now might outlast the stop's grace.
             if self.stopping() {
@@ -287,6 +316,24 @@ impl Inner {
             self.defer(env, now).await;
             Outcome::Unfinished
         })
+    }
+
+    /// `Err` if there is none to send, and the envelope is dealt with.
+    async fn read_body(&self, env: Envelope, now: u64) -> Result<(Envelope, Vec<u8>), Outcome> {
+        match self.spool.read_body(&env.send_id).await {
+            Ok(b) => Ok((env, b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::error!(send_id = %env.send_id, "mail body missing from the spool");
+                Err(match self.fail_rest(env, "spool_body_lost", now).await {
+                    Ok(o) | Err(o) => o,
+                })
+            }
+            Err(e) => {
+                tracing::error!(send_id = %env.send_id, error = %e, "mail body unreadable");
+                let next = schedule(&env, now, SERVER_RETRY_SECS);
+                Err(self.defer(env, next).await)
+            }
+        }
     }
 
     /// May the next copy go? Leaves `env.recipients` as those the server still allows.
@@ -307,8 +354,16 @@ impl Inner {
                 HOLD_SECS
             }
             Ok(CheckResponse::Drop { reason }) => {
-                tracing::info!(send_id = %env.send_id, %reason, "mail dropped by the server");
-                return Err(match self.fail_rest(env, "dropped", now).await {
+                // A person wrote a letter, and its record is what can tell them why it failed. If
+                // the server has no record of it any more, this line is all there is.
+                let why = if env.letter {
+                    tracing::warn!(send_id = %env.send_id, %reason, "letter dropped by the server");
+                    reason.as_str()
+                } else {
+                    tracing::info!(send_id = %env.send_id, %reason, "mail dropped by the server");
+                    "dropped"
+                };
+                return Err(match self.fail_rest(env, why, now).await {
                     Ok(o) | Err(o) => o,
                 });
             }
@@ -346,12 +401,7 @@ impl Inner {
                     recipient,
                     provider_message_id: id,
                 };
-                // Record the id before reporting: from here on this copy is never resubmitted.
-                env.pending = Some(r.clone());
-                if let Err(e) = self.spool.update(&env).await {
-                    tracing::error!(send_id = %env.send_id, error = %e,
-                        "mail: couldn't record the provider id; a crash now would resend");
-                }
+                self.record(&mut env, &r).await;
                 r
             }
             Err(SubmitError::Temporary(code)) => {
@@ -365,7 +415,7 @@ impl Inner {
                     "mail submit failed temporarily");
                 return Err(self.defer(env, next).await);
             }
-            Err(SubmitError::Permanent(code)) => {
+            Err(SubmitError::Permanent(code) | SubmitError::NotVerified(code)) => {
                 tracing::warn!(send_id = %env.send_id, %code, "mail refused by the provider");
                 Report::Refused {
                     recipient,
@@ -377,21 +427,39 @@ impl Inner {
         self.report(env, outcome, clock.now()).await
     }
 
+    /// Keep an accepted submission's id before reporting it: from here on it's never repeated.
+    async fn record(&self, env: &mut Envelope, r: &Report) {
+        env.pending = Some(r.clone());
+        if let Err(e) = self.spool.update(env).await {
+            tracing::error!(send_id = %env.send_id, error = %e,
+                "mail: couldn't record the provider id; a crash now would resend");
+        }
+    }
+
     /// Tell the server `r`, and take the copies it settles off the envelope. `Err` when the server
     /// couldn't be told: `r` stays in the envelope and nothing more is sent until it lands.
     async fn report(&self, mut env: Envelope, r: Report, now: u64) -> Result<Envelope, Outcome> {
         let id = env.send_id.as_str();
-        let (recipient, told) = match &r {
+        let (settled, told) = match &r {
             Report::Submitted {
                 recipient,
                 provider_message_id,
             } => {
                 let told = self.policy.submitted(id, recipient, provider_message_id);
-                (Some(recipient), told.await)
+                (Some(std::slice::from_ref(recipient)), told.await)
+            }
+            Report::SubmittedLetter {
+                recipients,
+                provider_message_id: pid,
+                message_id,
+            } => {
+                let written = message_id.as_deref();
+                let told = self.policy.submitted_letter(id, recipients, pid, written);
+                (Some(recipients.as_slice()), told.await)
             }
             Report::Refused { recipient, reason } => {
                 let told = self.policy.failed(id, Some(recipient), reason);
-                (Some(recipient), told.await)
+                (Some(std::slice::from_ref(recipient)), told.await)
             }
             Report::Failed { reason } => (None, self.policy.failed(id, None, reason).await),
         };
@@ -402,8 +470,13 @@ impl Inner {
             // change that, and resubmitting would double-send. (With a duplicate, which SES
             // never issues, the server's record goes on waiting for this copy: accepted.)
             Err(PolicyError::Final(status)) => {
-                if matches!(r, Report::Submitted { .. }) {
+                if matches!(r, Report::Submitted { .. } | Report::SubmittedLetter { .. }) {
                     tracing::error!(send_id = %id, status, "mail submitted report refused");
+                }
+                // The send log won't say how this letter ended, so this line does.
+                if let (true, Report::Failed { reason }) = (env.letter, &r) {
+                    tracing::warn!(send_id = %id, status, %reason,
+                        "letter failed, and the server's record can't show it");
                 }
             }
             Err(e) => {
@@ -412,8 +485,8 @@ impl Inner {
                 return Err(self.defer(env, now + SERVER_RETRY_SECS).await);
             }
         }
-        match recipient {
-            Some(to) => env.recipients.retain(|r| r != to),
+        match settled {
+            Some(to) => env.recipients.retain(|r| !to.contains(r)),
             None => env.recipients.clear(),
         }
         env.pending = None;
@@ -475,6 +548,7 @@ mod tests {
             attempts: 0,
             next_attempt_unix: created,
             pending: None,
+            letter: false,
         }
     }
 

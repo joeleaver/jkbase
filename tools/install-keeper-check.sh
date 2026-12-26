@@ -94,12 +94,23 @@ inactive | failed) ;;
 *) busy ;;
 esac
 
+# Nothing is replaced until all of it is built.
+not_built() {
+    echo "WARNING: building the keeper and its check VM failed (above), so NEITHER was updated." >&2
+    if [ -x "$BIN" ] && [ -d "$LIB" ]; then
+        echo "  Those installed before are untouched and go on working: backups are still checked. Of a copy" \
+            "in a layout or of a kind newer than they are, they say \"could not tell\" and keep it." >&2
+    fi
+}
+
 if [ -z "$BUILT" ]; then
+    trap not_built EXIT
     cargo build --release -p jkbase-keeper
     cargo build --release -p jkbase-copycheck --target x86_64-unknown-linux-musl
     BUILT="${FC_DIR:-$REPO_ROOT/.firecracker}/keeper-check"
     OUT="$BUILT" tools/build-keeper-check.sh
     install -m 0755 target/release/jkbase-keeper "$BUILT/"
+    trap - EXIT
 fi
 
 # A timer that comes due meanwhile isn't lost: it is Persistent=, so starting it runs the keeper.

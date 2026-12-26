@@ -50,6 +50,23 @@ const PLANE: &str = "/projects/a/mail/plane";
 const ALL: &str = "/projects/a/mail/mailboxes";
 const JO: &str = "/projects/a/mail/mailboxes/jo@a.example";
 
+/// Switching them on wakes the provisioner, once: letters wait for their stream at the provider.
+#[tokio::test]
+async fn switching_mailboxes_on_wakes_the_provisioner() {
+    let st = ready("mbx-kick", true);
+    let woken = async || {
+        tokio::select! {
+            biased;
+            _ = st.mail.provision_kick.notified() => true,
+            _ = std::future::ready(()) => false,
+        }
+    };
+    for first in [true, false] {
+        let (s, _) = call(&st, "t1", "POST", PLANE, j!({})).await;
+        assert_eq!((s, woken().await), (StatusCode::OK, first));
+    }
+}
+
 #[tokio::test]
 async fn a_mailbox_from_first_to_last() {
     let st = ready("mbx-flow", true);

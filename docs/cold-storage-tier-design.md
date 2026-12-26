@@ -493,7 +493,7 @@ By hand, with the bucket owner's key, before a server is given the bucket:
 #### How a copy is opened
 
 Each copy gets a Firecracker microVM of its own (`crates/jkbase-copycheck`), which ends with the check. The VM has no network. It sees the decrypted copy
-and the list of its parts, both read-only, an empty scratch disk, and a 4 KiB drive for its answer: good, bad or "could not tell", and why.
+and the list of its parts, both read-only (but for an app's disk, whose journal has to be replayed: the drive is the keeper's own scratch copy), an empty scratch disk, and a 4 KiB drive for its answer: good, bad or "could not tell", and why.
 
 **systemd is the jailer.** The keeper connects to a socket only it can open; systemd starts one instance of `jkbase-keeper-check@.service` for it, as a user
 that exists only that long, with `/dev/kvm`, no capability, no network, and an empty root directory into which only the VM's own files are mounted. The keeper passes the
@@ -510,7 +510,8 @@ a person is told every day until a check comes to an end. Until the item has a g
 | Files index, layouts 4 to 6 | The database passes its integrity check (a checksum on every page), every rule a restore holds it to is kept, and the index and the part lists say the same of every part: file, version, sizes, checksums and encoding, compared as a restore compares them. |
 | Control store | The same integrity check, every table is one we know and every row is read, projects, keys, secrets, domains and the like parse, the store opens, and it moves to a new host by the restore's own code, all but opening the data keys. |
 | Managed database | The engine this host would restore it with restores it, exports all of it, and still has the whole log and the last version the backup lists. |
-| Disk, mail | Not in backups yet, so the keeper has no check for them. |
+| An app's disk | Its journal replays whole, `e2fsck` then finds nothing to repair, and the kernel mounts it read-only and lists its root ([design](disk-backups-design.md#the-keepers-check)). What its files hold isn't looked at. |
+| Mail | Not in backups yet, so the keeper has no check for it. |
 
 The control store and the indexes are written by the server, but go through the VM too. They are full of names tenants chose, and anyone who can upload
 to the bucket can make one up.

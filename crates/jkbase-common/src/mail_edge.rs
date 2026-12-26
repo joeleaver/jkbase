@@ -13,6 +13,7 @@
 //! server checks `SO_PEERCRED`). Paths are [`PATH_AUTHORIZE`] &c.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The cheap bearer check the edge makes before it reads a send's body ([`KeyRequest`]).
 pub const PATH_KEY: &str = "/v1/key";
@@ -24,6 +25,8 @@ pub const PATH_EVENT: &str = "/v1/event";
 /// Asked by the delivery worker before each submission attempt, so a pause (admin, gate or global)
 /// stops mail already in the spool, not only new sends.
 pub const PATH_CHECK: &str = "/v1/check";
+/// Asked at each `RCPT` of a letter ([`LetterRecipientRequest`]).
+pub const PATH_LETTER_RECIPIENT: &str = "/v1/letter-recipient";
 /// Asked by the event poller when several projects' events fail at once, to tell an outage of
 /// ours (hold everything) from those projects' events failing (keep receiving everyone else's).
 /// 200 when the server's store takes a write.
@@ -136,6 +139,10 @@ pub struct AuthorizeRequest {
     /// The `Sender` addr-spec, if the message has one.
     #[serde(default)]
     pub sender: Option<String>,
+    /// The envelope sender, from a mail VM only: there it must be the header `From` too. An app's
+    /// is never used (the bounce domain is forced), so it isn't sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_from: Option<String>,
     /// Envelope recipients (addr-specs), already deduplicated case-insensitively.
     pub recipients: Vec<String>,
     /// Size of the normalised message the edge will spool, plus [`UNSUB_HEADER_ROOM`] on a
@@ -235,6 +242,27 @@ pub enum AuthorizeResponse {
     Refused(Refusal),
 }
 
+/// May a letter go to this one address? The gate refuses a letter whole, so whoever it can never
+/// go to is told apart at `RCPT`, and everybody else still gets it. Reserves nothing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LetterRecipientRequest {
+    /// As [`AuthorizeRequest::gateway_ticket`]: only this says whose letter it is.
+    pub gateway_ticket: String,
+    pub recipient: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum LetterRecipientResponse {
+    Accepted,
+    /// Not this one, for the reason in `message`, which the letter's writer may read.
+    Refused {
+        message: String,
+    },
+    /// The ticket names no mail VM of a project (any more): no answer about the address.
+    Unknown,
+}
+
 /// The edge couldn't spool an authorized message (disk, spool ceiling): give the reservation back.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseRequest {
@@ -261,12 +289,20 @@ pub enum CheckResponse {
     Drop { reason: String },
 }
 
-/// The provider accepted one recipient's copy. `provider_message_id` is what its events will name.
+/// The provider accepted one recipient's copy, or on `personal` one letter for all of
+/// `recipients`. `provider_message_id` is what its events will name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmittedReport {
     pub send_id: String,
     pub recipient: String,
     pub provider_message_id: String,
+    /// A letter's recipients, `recipient` (the first) included; empty for an app's copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipients: Vec<String>,
+    /// The `Message-ID` a letter was written with, which the provider replaces
+    /// ([`crate::mail_letter_ids`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
 }
 
 /// A copy will never be delivered: a permanent provider refusal, or the retry window ran out.
@@ -290,6 +326,11 @@ pub struct ProviderEvent {
     pub kind: ProviderEventKind,
     /// Event time (unix seconds) as the provider stated it.
     pub timestamp: u64,
+    /// By recipient, as the provider spells them: what their server said when it sent the mail back
+    /// ([`crate::mail_words`]), for a letter's failure notice. Nothing else reads it, and there may
+    /// be none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub said: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

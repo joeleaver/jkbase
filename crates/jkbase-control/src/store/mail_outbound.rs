@@ -147,6 +147,81 @@ pub struct MailProvisioned {
     /// tenant, so re-subscribe confirmations can go out on it (§4(l)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_identity: Option<String>,
+    /// The `personal` stream, from before its tenant is asked for, so a teardown takes a half-made
+    /// one along. A build that doesn't know the field drops it when it rewrites the row: letters
+    /// then wait until a later build has asked the provider again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal: Option<PersonalProvisioned>,
+}
+
+/// What the `personal` stream needs beyond [`MailProvisioned::streams`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersonalProvisioned {
+    /// The identities associated with its tenant, by domain.
+    #[serde(default)]
+    pub identities: BTreeMap<String, PersonalIdentity>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersonalIdentity {
+    pub dom_id: String,
+    /// The public key the provider had verified when last asked. `None` = it hasn't yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_spki_b64: Option<String>,
+    #[serde(default)]
+    pub checked_unix: u64,
+}
+
+impl MailProvisioned {
+    /// Whether the provider takes a letter from `domain`: its identity is in the `personal` tenant
+    /// and verified with the key it signs with now. Before that the provider refuses for good what
+    /// it would take minutes later, so until then letters wait.
+    pub fn personal_ready(&self, domain: &str) -> bool {
+        let personal = self
+            .personal
+            .as_ref()
+            .and_then(|p| p.identities.get(domain));
+        self.identities
+            .get(domain)
+            .zip(personal)
+            .is_some_and(|(id, p)| {
+                p.dom_id == id.dom_id && p.verified_spki_b64.as_ref() == Some(&id.public_spki_b64)
+            })
+    }
+
+    /// The provider has `domain` verified, in every tenant of the row.
+    pub fn set_personal_ready(&mut self, domain: &str, now: u64) {
+        if let Some(id) = self.identities.get(domain) {
+            let ready = PersonalIdentity {
+                dom_id: id.dom_id.clone(),
+                verified_spki_b64: Some(id.public_spki_b64.clone()),
+                checked_unix: now,
+            };
+            let personal = self.personal.get_or_insert_default();
+            personal.identities.insert(domain.to_string(), ready);
+        }
+    }
+
+    /// `domain`'s identity is gone at the provider, and its place in every tenant with it.
+    pub fn forget_identity(&mut self, domain: &str) {
+        self.identities.remove(domain);
+        self.forget_personal(domain);
+    }
+
+    /// `domain` is leaving the `personal` tenant. `true` if it was in it.
+    pub fn forget_personal(&mut self, domain: &str) -> bool {
+        let personal = self.personal.as_mut();
+        personal.is_some_and(|p| p.identities.remove(domain).is_some())
+    }
+
+    /// Every stream whose tenant may exist, a half-made `personal` one included.
+    pub fn streams_to_remove(&self) -> Vec<Stream> {
+        let mut streams = self.streams.clone();
+        if self.personal.is_some() && !streams.contains(&Stream::Personal) {
+            streams.push(Stream::Personal);
+        }
+        streams
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

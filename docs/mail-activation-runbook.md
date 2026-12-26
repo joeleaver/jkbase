@@ -110,7 +110,8 @@ AWS (account 315720995216, `ca-central-1`), all as §4(f) "As built in M2" lists
   matches `~/.jkbase/mail/ses-send.env` on Joe's machine.
 - IAM `jkbase-mail-control`: one inline policy (tenants, configuration sets and identities, all
   `prj-*` / `identity/*`; can't send). One active key, which matches
-  `~/.jkbase/mail/ses-control.env`.
+  `~/.jkbase/mail/ses-control.env`. Before mailboxes are switched on it must also allow
+  `ses:GetEmailIdentity` on `identity/*`; without it every letter waits.
 - SES: no tenants, identities or configuration sets (the sandbox proofs were cleaned up).
   Production access was DENIED (above).
 - CloudWatch: no alarms in the region.

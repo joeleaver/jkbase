@@ -1,12 +1,13 @@
 //! A scripted server for the tests of this module.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use http_body_util::BodyExt;
 use jkbase_common::mail_inbound::*;
+use jkbase_common::mail_letter_ids::{LetterIdsFor, LetterIdsRequest};
 use jkbase_common::mail_marketing::UnsubResponse;
 use tokio::time::Instant;
 
@@ -29,6 +30,20 @@ pub enum Meets {
     Hangs(Duration),
 }
 
+/// What a question about ids meets.
+pub enum Ids {
+    /// `(mbx_id, the provider's, the writer's)`.
+    Known(Vec<(String, String, String)>),
+    Fails(PolicyError),
+    Hangs,
+}
+
+impl Default for Ids {
+    fn default() -> Self {
+        Self::Known(Vec::new())
+    }
+}
+
 #[derive(Default)]
 pub struct Script {
     /// By mailbox id; `Delivered` where there's nothing.
@@ -42,6 +57,9 @@ pub struct Script {
     /// A file that is cut to nothing once its upload has begun.
     pub cuts: Mutex<Option<std::path::PathBuf>>,
 
+    pub ids: Mutex<Ids>,
+
+    pub asked: Mutex<Vec<LetterIdsRequest>>,
     pub offered: Mutex<Vec<(DeliverMeta, Vec<u8>, Instant)>>,
     pub reported: Mutex<Vec<AcceptedReport>>,
     pub reserved: Mutex<Vec<InboundReserveRequest>>,
@@ -118,6 +136,25 @@ impl InboundPolicy for Script {
             Ok(b) => self.deliver(m, &b.to_bytes()).await,
             Err(e) => Err(PolicyError::Retryable(e.to_string())),
         }
+    }
+    async fn letter_ids(&self, r: &LetterIdsRequest) -> Answer<BTreeMap<String, String>> {
+        self.asked.lock().unwrap().push(r.clone());
+        let LetterIdsFor::Mailbox(m) = &r.of else {
+            panic!("not a letter's")
+        };
+        let known = match &*self.ids.lock().unwrap() {
+            Ids::Known(known) => Some(known.clone()),
+            Ids::Fails(PolicyError::Final(c)) => return Err(PolicyError::Final(*c)),
+            Ids::Fails(_) => return Err(PolicyError::Retryable("down".into())),
+            Ids::Hangs => None,
+        };
+        let Some(known) = known else {
+            return std::future::pending().await;
+        };
+        let ours = known
+            .into_iter()
+            .filter(|(mbx, id, _)| *mbx == m.mbx_id && r.ids.contains(id));
+        Ok(ours.map(|(_, id, own)| (id, own)).collect())
     }
     async fn failed(&self, _: &InboundFailedReport) -> Answer<()> {
         panic!("a mailbox's copy never fails for good")

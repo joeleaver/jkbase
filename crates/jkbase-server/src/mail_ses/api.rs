@@ -6,10 +6,11 @@
 
 use aws_sdk_sesv2::Client;
 use aws_sdk_sesv2::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_sesv2::operation::get_email_identity::GetEmailIdentityOutput;
 use aws_sdk_sesv2::types::{
-    BehaviorOnMxFailure, DkimSigningAttributes, DkimSigningAttributesOrigin,
-    EventDestinationDefinition, EventType, ReputationEntityType, SendingStatus, SnsDestination,
-    SuppressionOptions,
+    BehaviorOnMxFailure, DkimSigningAttributes, DkimSigningAttributesOrigin, DkimStatus,
+    EventDestinationDefinition, EventType, MailFromDomainStatus, ReputationEntityType,
+    SendingStatus, SnsDestination, SuppressionOptions,
 };
 
 /// Every SES event jkbase-mail consumes (design §4(e)); opens and clicks are never tracked.
@@ -90,6 +91,8 @@ pub(crate) trait SesApi: Send + Sync {
     /// PutEmailIdentityMailFromAttributes, behaviour on MX failure RejectMessage.
     async fn put_mail_from(&self, domain: &str, mail_from: &str) -> SesResult<()>;
     async fn delete_email_identity(&self, domain: &str) -> SesResult<()>;
+    /// GetEmailIdentity: see [`verified`].
+    async fn identity_verified(&self, domain: &str) -> SesResult<bool>;
     /// UpdateReputationEntityCustomerManagedStatus on the tenant (a RESOURCE entity).
     async fn set_tenant_sending(&self, tenant_arn: &str, enabled: bool) -> SesResult<()>;
 }
@@ -145,6 +148,20 @@ fn suppression_off() -> SuppressionOptions {
     SuppressionOptions::builder()
         .set_suppressed_reasons(Some(Vec::new()))
         .build()
+}
+
+/// SES takes mail from an identity once it may send at all, its key is found in DNS and so is its
+/// MAIL FROM domain (we have SES reject mail without one). A key that can't be looked up right now
+/// was found before.
+fn verified(r: &GetEmailIdentityOutput) -> bool {
+    let dkim = r.dkim_attributes().and_then(|d| d.status());
+    let mail_from = r.mail_from_attributes();
+    r.verified_for_sending_status()
+        && matches!(
+            dkim,
+            Some(DkimStatus::Success | DkimStatus::TemporaryFailure)
+        )
+        && mail_from.is_some_and(|m| *m.mail_from_domain_status() == MailFromDomainStatus::Success)
 }
 
 /// The live SES v2 client.
@@ -308,6 +325,11 @@ impl SesApi for SdkSes {
             .await;
         r.map(drop).map_err(|e| classify("DeleteEmailIdentity", e))
     }
+    async fn identity_verified(&self, domain: &str) -> SesResult<bool> {
+        let r = self.0.get_email_identity().email_identity(domain).send();
+        let r = r.await.map_err(|e| classify("GetEmailIdentity", e))?;
+        Ok(verified(&r))
+    }
     async fn set_tenant_sending(&self, tenant_arn: &str, enabled: bool) -> SesResult<()> {
         let status = if enabled {
             SendingStatus::Enabled
@@ -324,5 +346,37 @@ impl SesApi for SdkSes {
             .await;
         r.map(drop)
             .map_err(|e| classify("UpdateReputationEntityCustomerManagedStatus", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_sdk_sesv2::types::{DkimAttributes, MailFromAttributes};
+
+    #[test]
+    fn verified_takes_all_three() {
+        use {DkimStatus as D, MailFromDomainStatus as M};
+        let says = |sending: bool, dkim: D, from: M| {
+            let from = MailFromAttributes::builder()
+                .mail_from_domain("bounce.a.example")
+                .mail_from_domain_status(from)
+                .behavior_on_mx_failure(BehaviorOnMxFailure::RejectMessage);
+            verified(
+                &GetEmailIdentityOutput::builder()
+                    .verified_for_sending_status(sending)
+                    .dkim_attributes(DkimAttributes::builder().status(dkim).build())
+                    .mail_from_attributes(from.build().unwrap())
+                    .build(),
+            )
+        };
+        assert!(says(true, D::Success, M::Success));
+        assert!(says(true, D::TemporaryFailure, M::Success));
+        assert!(!says(false, D::Success, M::Success));
+        assert!(!says(true, D::Pending, M::Success));
+        assert!(!says(true, D::Failed, M::Success));
+        assert!(!says(true, D::Success, M::Pending));
+        assert!(!says(true, D::Success, M::Failed));
+        assert!(!verified(&GetEmailIdentityOutput::builder().build()));
     }
 }

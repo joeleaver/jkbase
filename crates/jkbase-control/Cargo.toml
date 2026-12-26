@@ -33,6 +33,7 @@ http-body-util = { workspace = true }
 reqwest = { workspace = true }
 cron = { workspace = true }
 chrono = { workspace = true }
+futures-util = { workspace = true }
 # Submission peer attestation (`mail::peer`): SCM_RIGHTS, getsockopt, getpeername.
 libc = "0.2"
 

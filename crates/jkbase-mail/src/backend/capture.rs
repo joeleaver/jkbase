@@ -28,6 +28,7 @@ pub struct Captured {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fail {
     Temporary,
+    NotVerified,
     Permanent,
 }
 
@@ -75,6 +76,7 @@ impl DeliveryBackend for CaptureBackend {
     async fn submit(&self, msg: &Submission<'_>) -> Result<String, SubmitError> {
         match self.failures.lock().unwrap().pop_front() {
             Some(Fail::Temporary) => return Err(SubmitError::Temporary("Injected".into())),
+            Some(Fail::NotVerified) => return Err(SubmitError::NotVerified("Injected".into())),
             Some(Fail::Permanent) => return Err(SubmitError::Permanent("Injected".into())),
             None => {}
         }
@@ -98,6 +100,12 @@ impl DeliveryBackend for CaptureBackend {
         let id = c.provider_id.clone();
         self.captured.lock().unwrap().push(c);
         Ok(id)
+    }
+
+    /// As SES names its own.
+    fn message_id(&self, provider_id: &str) -> Option<String> {
+        let host = crate::letter_ids::provider_host("ca-central-1");
+        Some(format!("{provider_id}@{host}"))
     }
 }
 

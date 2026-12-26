@@ -10,6 +10,8 @@
 //! open for longer than a call is, so the VM is watched, and the line cut once it is gone: what the
 //! kernel still had to send would go to whoever gets the address next.
 //!
+//! A notice of the host's own goes the same way (`notify`).
+//!
 //! The guest is hostile: whatever waits for it here has an end, and no lock is held meanwhile. Nor is
 //! the letter: it comes from the edge as fast as the VM takes it.
 
@@ -22,11 +24,11 @@ use jkbase_common::mail_inbound::MailboxTarget;
 use jkbase_common::mailbox::{HTTP_PORT, LMTP_PORT};
 use jkbase_control::mail::mailbox_deliver::{MailboxHost, Message, Times, Tried};
 use jkbase_control::store::{
-    HeldWhy, MailboxDelivery, MailboxPlane, MailboxState, MailboxUse, ReadyCopy, Store,
+    HeldWhy, Mailbox, MailboxDelivery, MailboxPlane, MailboxState, MailboxUse, ReadyCopy, Store,
 };
 use jkbase_mail_admin::{
-    BrokenOff, Client, Delivery, Dial, Envelope, InUse, Pieces, Step, Unsendable, deliver_pieces,
-    in_use,
+    BrokenOff, Client, Delivery, Dial, Envelope, InUse, Letter, Pieces, Step, Unsendable,
+    deliver_pieces, in_use,
 };
 use jkbase_proxy::ActivityTracker;
 use std::io::ErrorKind;
@@ -117,6 +119,33 @@ impl<C: Connect> MailboxHost for Deliverer<C> {
         self.stamp(&copy.plane).await;
         tried
     }
+
+    async fn notify(
+        &self,
+        plane: &MailboxPlane,
+        mailbox: &Mailbox,
+        notice: &[u8],
+        times: Times,
+    ) -> Tried {
+        let main = &mailbox.address;
+        let letter = match Letter::new("", main, main, notice) {
+            Ok(letter) => letter,
+            Err(why) => return Tried::NotThisOne(why.to_string()),
+        };
+        let size = notice.len() as u64;
+        let ready = self.ready_for_notice(plane, mailbox, size, times.send_by);
+        let vm = match timeout_at(times.send_by, ready).await {
+            Ok(Ok(incarnation)) => incarnation,
+            Ok(Err(tried)) => return tried,
+            Err(_) => return no_vm("its VM isn't ready in time"),
+        };
+        self.stamp(plane).await;
+        let (envelope, mut message) = letter.parts();
+        let by = times.over_by;
+        let said = self.offer(plane, envelope, &mut message, vm, by).await;
+        self.stamp(plane).await;
+        self.tried(plane, said)
+    }
 }
 
 fn unsendable(copy: &ReadyCopy, why: Unsendable) -> Unsendable {
@@ -172,11 +201,14 @@ impl<C: Connect> Deliverer<C> {
         up.ok_or_else(|| "its VM is down".into())
     }
 
-    /// Wake the VM, and see that the mailbox is there and has room for `size`: then it is the VM of
-    /// this start that the letter is for. May wait for the VM
-    /// for as long as it likes: the caller sets the limit.
-    async fn ready(&self, copy: &ReadyCopy, size: u64, by: Instant) -> Result<u64, Tried> {
-        let (plane, mailbox) = (&copy.plane, &copy.mailbox);
+    /// Wake the VM, and see that the mailbox is there: this start of the VM's, and what the mailbox
+    /// holds. May wait for the VM for as long as it likes: the caller sets the limit.
+    async fn holds(
+        &self,
+        plane: &MailboxPlane,
+        mailbox: &Mailbox,
+        by: Instant,
+    ) -> Result<(u64, MailboxUse), Tried> {
         let project = &plane.project_id;
         if !is_on(plane) {
             return Err(no_vm("its mail server isn't on"));
@@ -220,13 +252,21 @@ impl<C: Connect> Deliverer<C> {
             used_bytes,
             queued_bytes,
         };
+        Ok((incarnation, said))
+    }
+
+    /// [`Self::holds`], and it has room for `size`: then it is the VM of this start that the letter
+    /// is for.
+    async fn ready(&self, copy: &ReadyCopy, size: u64, by: Instant) -> Result<u64, Tried> {
+        let (plane, mailbox) = (&copy.plane, &copy.mailbox);
+        let (incarnation, said) = self.holds(plane, mailbox, by).await?;
         // By the store's own numbers, with what else changed there while the VM woke.
         let target = MailboxTarget {
             mbx_id: plane.mbx_id.clone(),
             mailbox_id: mailbox.id.clone(),
         };
         let now = (self.reconciler.clock)();
-        let (store, in_id) = (store.clone(), copy.copy.in_id.clone());
+        let (store, in_id) = (self.reconciler.store.clone(), copy.copy.in_id.clone());
         let again = tokio::task::spawn_blocking(move || noted(&store, &target, &in_id, said, now));
         let again = again.await.context("stopped").and_then(|again| again);
         match again.map_err(|e| no_vm(format_args!("{e:#}")))? {
@@ -238,6 +278,33 @@ impl<C: Connect> Deliverer<C> {
                 Tried::Held(HeldWhy::NoRoom, "no room in the mailbox".into()),
             ),
             MailboxDelivery::Ready(_) => Ok(incarnation),
+        }
+    }
+
+    /// As [`Self::ready`], for what isn't a copy of the edge's.
+    async fn ready_for_notice(
+        &self,
+        plane: &MailboxPlane,
+        mailbox: &Mailbox,
+        size: u64,
+        by: Instant,
+    ) -> Result<u64, Tried> {
+        let (incarnation, said) = self.holds(plane, mailbox, by).await?;
+        let now = (self.reconciler.clock)();
+        let (store, mbx_id) = (self.reconciler.store.clone(), plane.mbx_id.clone());
+        let room = tokio::task::spawn_blocking(move || {
+            let id = said.mailbox_id.clone();
+            store.note_mailbox_use(&mbx_id, &[said], now)?;
+            store.mailbox_room(&mbx_id, &id)
+        });
+        let room = room.await.context("stopped").and_then(|room| room);
+        match room.map_err(|e| no_vm(format_args!("{e:#}")))? {
+            None => Err(failed("the mailbox takes no mail")),
+            Some(room) if size.saturating_add(HEADERS) > room => Err(Tried::Held(
+                HeldWhy::NoRoom,
+                "no room in the mailbox".into(),
+            )),
+            Some(_) => Ok(incarnation),
         }
     }
 
@@ -272,6 +339,14 @@ impl<C: Connect> Deliverer<C> {
         let plane = &copy.plane;
         let message = &mut FromEdge(message);
         let said = self.offer(plane, envelope, message, incarnation, by).await;
+        if let Some(Delivery::Unsendable(why)) = said {
+            unsendable(copy, why);
+        }
+        self.tried(plane, said)
+    }
+
+    /// What a VM's answer means; `None`: it went away.
+    fn tried(&self, plane: &MailboxPlane, said: Option<Delivery>) -> Tried {
         // It may be this very letter that ended the VM.
         let Some(said) = said else {
             return failed("its VM went away");
@@ -291,7 +366,7 @@ impl<C: Connect> Deliverer<C> {
             }
             Delivery::Silent { at, why } => not_stored(at, format!("at {at:?}: {why}")),
             Delivery::BrokenOff => failed("the message broke off"),
-            Delivery::Unsendable(why) => Tried::NotThisOne(unsendable(copy, why).to_string()),
+            Delivery::Unsendable(why) => Tried::NotThisOne(why.to_string()),
         }
     }
 }

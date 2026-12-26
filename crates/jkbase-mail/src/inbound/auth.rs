@@ -176,7 +176,7 @@ pub fn author_domain(msg: &AuthenticatedMessage<'_>) -> Option<String> {
 }
 
 /// The header fields, each its line plus continuation lines, and what follows the header block.
-pub(super) fn split_fields(message: &[u8]) -> (Vec<&[u8]>, &[u8]) {
+pub(crate) fn split_fields(message: &[u8]) -> (Vec<&[u8]>, &[u8]) {
     let (head, rest) = message.split_at(header_block(message).len());
     let mut fields: Vec<&[u8]> = Vec::new();
     let mut start = 0;
