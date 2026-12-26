@@ -167,6 +167,18 @@ async fn a_disk_has_its_time_from_when_copies_were_switched_on() {
     assert!(says(10, NoGoodCopy));
 }
 
+/// Switched on while the clock was ahead: that date hides no late disk once the clock is right.
+#[tokio::test]
+async fn a_switch_on_still_to_come_counts_from_now() {
+    let mut b = bench().await;
+    b.with_disk(PROJECT);
+    b.on_since(Some(b.now + 30 * DAY));
+    assert!(!never_copied_disk(&b.on_day(0).await, PROJECT));
+    let kept = b.r.control.keeper_state().unwrap().disks_on_since;
+    assert_eq!(kept, Some(b.now));
+    assert!(never_copied_disk(&b.on_day(3).await, PROJECT));
+}
+
 /// A project with its disk's backups on whose look can be made to fail: it has no object store, and
 /// whether it has can't be told while its root is a link to itself.
 const UNSURE: &str = "unsure";
