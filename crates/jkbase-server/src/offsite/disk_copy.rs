@@ -119,10 +119,6 @@ pub(crate) trait Hold: Send {
 
 /// Why a disk couldn't be frozen.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the devices themselves, `disk_copier`, come next")
-)]
 pub(crate) enum NotFrozen {
     /// There is no such disk any more.
     NoDisk,
@@ -134,10 +130,6 @@ pub(crate) enum NotFrozen {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the devices themselves, `disk_copier`, come next")
-)]
 pub(crate) enum Whose {
     Own,
     Others,

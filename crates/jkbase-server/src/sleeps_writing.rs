@@ -29,8 +29,6 @@ impl Writing {
     }
 
     /// The ids of those VMs.
-    // The copy job is its caller, once it is there: this then says that it can go.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn now(&self) -> Vec<String> {
         self.ids().keys().cloned().collect()
     }
