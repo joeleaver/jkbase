@@ -71,7 +71,7 @@ pub(super) async fn undo(platform: &Arc<Mutex<PlatformState>>, plane: &MailboxPl
             }
             bail!("the upgrade can't be undone: {why}");
         }
-        let over = match proven {
+        let over = match new_is_proven(&plane, proven) {
             true => UpgradeMove::Stays,
             false => UpgradeMove::IsBack,
         };
@@ -84,12 +84,18 @@ pub(super) async fn undo(platform: &Arc<Mutex<PlatformState>>, plane: &MailboxPl
     .await
 }
 
+/// Whether the disk that is said to be `proven` is the new version's. One of before the copy may be
+/// from an earlier upgrade.
+fn new_is_proven(plane: &MailboxPlane, proven: bool) -> bool {
+    proven && plane.upgrade.as_ref().is_some_and(|u| u.copied)
+}
+
 /// The plane with step `Back` on record, from which on its VM may not run. `None`: it isn't as `seen`
 /// any more.
 fn going_back(store: &Store, seen: &MailboxPlane, proven: bool) -> Result<Option<MailboxPlane>> {
     let step = seen.upgrade.as_ref().map(|u| u.step);
     if step != Some(UpgradeStep::Back) {
-        let end = match proven {
+        let end = match new_is_proven(seen, proven) {
             true => "; the new version had passed its checks and stays",
             false => "",
         };

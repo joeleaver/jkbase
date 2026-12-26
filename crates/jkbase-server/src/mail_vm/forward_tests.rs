@@ -489,6 +489,31 @@ async fn one_that_doesnt_say_what_it_holds_isnt_upgraded() {
     }
 }
 
+/// The disk is said to be proven by the upgrade before: this one, which ended before its copy, isn't
+/// told as one whose new version stays.
+#[tokio::test]
+async fn what_an_earlier_upgrade_proved_isnt_this_ones() {
+    let dies = Fake {
+        dies: true,
+        ..Fake::default()
+    };
+    let (r, k, _) = begun(dies).await;
+    std::fs::write(&k.proven, b"").unwrap();
+    runs(&r.keeper).await;
+    r.round(true).await;
+    let revoked = begun(Fake::default()).await;
+    std::fs::write(&revoked.1.proven, b"").unwrap();
+    revoked.0.store.revoke_mail("shop", "", 2).unwrap();
+    revoked.0.round(true).await;
+    revoked.0.round(true).await;
+    for (r, k) in [(r, k), (revoked.0, revoked.1)] {
+        let record = r.plane().upgrade.unwrap();
+        assert_eq!(record.step, UpgradeStep::WentBack);
+        assert!(!record.new_stays && !record.why.unwrap().contains("stays"));
+        assert!(!is_new(&r, &k) && k.proven.exists());
+    }
+}
+
 /// Its disk grew at the start that the upgrade itself had to make.
 #[tokio::test]
 async fn the_room_is_asked_for_the_disk_that_is_copied() {

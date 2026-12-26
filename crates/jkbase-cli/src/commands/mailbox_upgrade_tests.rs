@@ -232,6 +232,16 @@ fn each_end_by_its_name() {
     ] {
         assert!(matches!(look(&plane), Look::Runs(_)), "{plane}");
     }
+    assert!(
+        last_upgrade(&back("starting"))
+            .unwrap()
+            .contains("the old version: no answer")
+    );
+    assert!(
+        last_upgrade(&stays("starting"))
+            .unwrap()
+            .contains("the new version stays")
+    );
     // None, and a server from before.
     assert_eq!(last_upgrade(&never("a")), None);
     assert_eq!(last_upgrade(&json!({"project_id": "a"})), None);
@@ -406,10 +416,45 @@ async fn a_lost_server_hides_no_upgrade() {
         assert!(end.contains(why) && end.contains("Not begun"), "{end}");
         assert_eq!(ran.asked.len(), 1, "b isn't begun: {end}");
     }
-    let lost = vec![list(&[never("a")]), ("POST a", vec![GONE])];
+    let broken = (500, json!({"error": "a row can't be read"}));
+    let lost = vec![list(&[never("a")]), ("POST a", vec![broken])];
     let ran = run(None, false, lost).await;
-    assert!(ran.end.unwrap_err().contains("goes on without"));
+    let end = ran.end.unwrap_err();
+    assert!(
+        end.contains("goes on without") && end.contains("a row can't be read"),
+        "{end}"
+    );
     assert_eq!(ran.asked.len(), 3);
+}
+
+/// The lost answer may have been that it is begun.
+#[tokio::test]
+async fn a_refusal_after_a_lost_answer_doesnt_say_none_was_begun() {
+    let off = (503, json!({"error": "not available"}));
+    let answers = vec![list(&[never("a")]), ("POST a", vec![GONE, off])];
+    let end = run(None, false, answers).await.end.unwrap_err();
+    assert!(
+        end.contains("not available") && end.contains("was lost"),
+        "{end}"
+    );
+    assert!(!end.contains("no upgrade was begun"), "{end}");
+}
+
+/// Begun by somebody else, or by this command before it was ended.
+#[tokio::test]
+async fn one_at_work_is_looked_at_to_its_end() {
+    let answers = vec![
+        list(&[at("a", "upgrading", 5, "copying")]),
+        ("POST a", vec![(202, at("a", "upgrading", 5, "copying"))]),
+        ("GET a", vec![kept("a")]),
+    ];
+    let ran = run(None, false, answers).await;
+    assert_eq!(ran.end, Ok(()));
+    assert!(
+        ran.said.contains("at work already") && !ran.said.contains("is begun"),
+        "{}",
+        ran.said
+    );
 }
 
 #[tokio::test]

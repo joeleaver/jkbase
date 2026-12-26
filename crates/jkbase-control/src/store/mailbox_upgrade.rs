@@ -56,6 +56,10 @@ pub struct Upgrade {
     /// Why it went back. The operator's to know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// It came as far as [`UpgradeStep::Copying`], before which the disk is no longer said to be
+    /// proven: if it is said again, it is of this upgrade's version.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copied: bool,
     /// It ended before anything was changed ([`UpgradeMove::Refused`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
@@ -171,6 +175,7 @@ impl Store {
             copy_ino: None,
             kept_until_unix: None,
             why: None,
+            copied: false,
             refused: false,
             new_stays: false,
         });
@@ -241,7 +246,10 @@ impl Store {
                 record.refused = true;
                 state = PlaneState::On;
             }
-            UpgradeMove::Copy => record.step = S::Copying,
+            UpgradeMove::Copy => {
+                record.step = S::Copying;
+                record.copied = true;
+            }
             UpgradeMove::Try { copy_ino } => {
                 record.step = S::Trying;
                 record.copy_ino = Some(copy_ino);

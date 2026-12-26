@@ -127,7 +127,12 @@ fn look(plane: &Value) -> Look {
             "refused before anything was changed: {why}. Now {}",
             is_now("old")
         )),
-        "went_back" if state == "starting" => runs("it is over, and the mail server starts"),
+        "went_back" if state == "starting" => Look::Runs(match upgrade["new_stays"] == true {
+            true => {
+                "the new version stays, though it was interrupted; the mail server starts".into()
+            }
+            false => format!("put back to the old version: {why}. The mail server starts"),
+        }),
         "went_back" if upgrade["new_stays"] == true => {
             let how = format!(
                 "done, though it was interrupted; no mail disk from before is kept. Now {}",
@@ -232,11 +237,15 @@ impl Run<'_> {
             (s, Some(v), _) if s.is_success() => Answer::Is(s, v.clone()),
             (s, None, _) if s.is_success() => Answer::Lost(anyhow::anyhow!("an answer cut short")),
             (StatusCode::SERVICE_UNAVAILABLE, _, Some(e)) => Answer::No(status, e),
-            (StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT, ..) => {
-                Answer::Lost(anyhow::anyhow!("the server answered {status}"))
-            }
-            (s, ..) if s.is_server_error() => {
-                Answer::Lost(anyhow::anyhow!("the server answered {status}"))
+            (s, _, e)
+                if s.is_server_error()
+                    || matches!(
+                        s,
+                        StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+                    ) =>
+            {
+                let e = e.unwrap_or_default();
+                Answer::Lost(anyhow::anyhow!("the server answered {status} {e}"))
             }
             (_, _, Some(e)) => Answer::No(status, e),
             // What the operator's part of the API says to everybody else.
@@ -248,7 +257,8 @@ impl Run<'_> {
         }
     }
 
-    /// Ask until there is an answer. Only what may be asked twice.
+    /// Ask until there is an answer. Only what may be asked twice. A refusal after a lost answer says
+    /// nothing of what the lost one was about.
     async fn ask_on(
         &mut self,
         project: &str,
@@ -258,6 +268,9 @@ impl Run<'_> {
         loop {
             match self.ask(req(self)).await {
                 Answer::Is(s, v) => return Ok(Ok((s, v))),
+                Answer::No(_, e) if failures > 0 => {
+                    bail!("{e}. An earlier answer was lost; {GOES_ON}");
+                }
                 Answer::No(s, e) => return Ok(Err((s, e))),
                 Answer::Lost(e) => {
                     if failures == 0 {
@@ -265,7 +278,7 @@ impl Run<'_> {
                     }
                     failures += 1;
                     if failures > self.patience.failures {
-                        return Err(e.context(format!("the server can't be reached; {GOES_ON}")));
+                        return Err(e.context(format!("no answer from the server; {GOES_ON}")));
                     }
                 }
             }
