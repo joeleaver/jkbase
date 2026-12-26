@@ -1,7 +1,7 @@
 # Disk backups: a nightly off-server copy of an app's data disk
 
 Status: **the server's side is written, and off** (2026-12-25): nothing of it runs until the backup config says `offer_disk_backups = true`, and the figures below are the prototype's. [The keeper's check](#the-keepers-check) is written too.
-What is still to come is in the [order of work](#order-of-work). This is step 4 of the
+So is [`restore-disk`](#the-whole-server) for a lost server. What is still to come is in the [order of work](#order-of-work). This is step 4 of the
 [slow-tier design's order of work](cold-storage-tier-design.md#order-of-work) and step 3 of
 [storage-scale-out-design.md](storage-scale-out-design.md). Everything after "a file is ready to seal" (sealing, copy records,
 locks, the keeper, retire notes) is that first document's and isn't repeated here.
@@ -374,13 +374,15 @@ rolled back, so the command names the deploy that was live when the copy was tak
 
 ### The whole server
 
-[restore-control.md](restore-control.md) first. Then `restore-disk`, like `restore-db`: server stopped, choose the newest good copy per disk, check the total size, place each image, report what is missing. Memory snapshots died with the old server, so every app cold-boots.
+[restore-control.md](restore-control.md) first. Then `restore-disk` (runbook: its "Disks" section), like `restore-db`: server stopped, choose the newest good copy per disk, check the total size, place each image, report what is missing. Memory snapshots died with the old server, so every app cold-boots.
+An existing disk is replaced only with `--replace` and kept beside; a former project's copy goes to nobody. A mark beside the placed disk says which copy it is, and holds only for that very file: it is how `restore-db` knows.
 A project that didn't opt in gets an empty disk and is listed.
 
 ### Apps whose managed database is on the same disk
 
 - **The disk copy already holds the database, frozen at the same moment as the files.** Restoring the disk restores both, in step. The database's own nightly copy is **not** applied on top.
 - `restore-disk` therefore runs before `restore-db`, and `restore-db` passes over a database that came back with its disk, and says so. Its copy stays available if the engine won't open.
+  Surely, that is: the mark holds, the database shares the app's disk, the copy isn't known to be bad, and that database was the last one begun when it was taken. In any doubt the backup is placed, which changes nothing by itself.
 - Restoring only the database afterwards is allowed, with a warning that gives both times.
 - **A dedicated database is on another VM's disk**, so the two copies are never from the same moment. We take the disk copy right after the database's in the same turn, and the restore suggests the pair closest in time and shows the gap.
 - Without disk backups, the database comes back alone, as today.
@@ -421,7 +423,7 @@ Each PR gets the adversarial review that isolation changes get.
 | 6 | **Restore one app**: fetch, intent, exchange, undo. A test that kills the server at every step | 1, 4 |
 | 7 | **`restore-disk`** for a lost server, runbook, one full rehearsal | 4 |
 
-**Written:** 1 to 5. The real devices' on-box tests (`disk_copier/onbox.rs`) and the limits on production's disks are still to be passed.
+**Written:** 1 to 5, and 7. The limits on production's disks are still to be passed, and so is 7's rehearsal on real devices (`offsite/restore_disk/tests/onbox.rs`): a running app's disk, copied, put onto an empty machine, and booted.
 
 PRs 1 and 3 can start at once. PR 5 needs no other PR here. **Turn it on after 4, 5 and 7**: a backup nobody has restored isn't one yet. **And only once the bucket has its
 [rule for unfinished uploads](cold-storage-tier-design.md#setting-up-a-backup-bucket)**, read back with the owner's key: the server can't check it, and without it [parts of uploads given up](#unfinished-uploads) stay for good. PR 6 can follow: until it lands, restoring one app
