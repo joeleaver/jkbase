@@ -30,6 +30,7 @@
 use super::*;
 use jkbase_backup::{ItemId, ItemKind, OwnerId};
 use jkbase_common::backup::{LATE_AFTER_SECS, OutOfTime};
+use jkbase_common::disk_backup::DiskAttempt;
 
 /// A remote object, exactly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +67,10 @@ pub struct BackupItem {
     /// drops it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agreed_micro_usd_per_gb_month: Option<u64>,
+    /// A Disk item: its copy's last try ([`Store::note_disk_attempt`]). An older server's rewrite
+    /// drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt: Option<DiskAttempt>,
 }
 
 /// One copy sent: its record, exactly.
@@ -301,6 +306,7 @@ pub(super) fn find_or_make(
         noted,
         out_of_time: None,
         agreed_micro_usd_per_gb_month: None,
+        last_attempt: None,
     };
     txn.open_table(BACKUP_ITEMS)?
         .insert(id.to_hex().as_str(), serde_json::to_vec(&item)?.as_slice())?;

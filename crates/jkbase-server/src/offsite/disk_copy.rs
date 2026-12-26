@@ -117,6 +117,27 @@ pub(crate) trait Hold: Send {
     fn end(self: Box<Self>) -> BoxFuture<'static, Result<()>>;
 }
 
+/// Which part of a copy an error is of: the context it carries, for what its owner is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stage {
+    /// A device was held, every time it was tried.
+    Held,
+    Freeze,
+    Read,
+    /// The file or its record.
+    Send,
+}
+
+impl std::fmt::Display for Stage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Held | Self::Freeze => "freezing the disk",
+            Self::Read => "reading the disk",
+            Self::Send => "getting the copy off this server",
+        })
+    }
+}
+
 /// Why a disk couldn't be frozen.
 #[derive(Debug)]
 #[cfg_attr(
@@ -303,14 +324,16 @@ impl Worker {
         let (sealed, stamp) = self
             .read_frozen(devices, limits, &of, &key, frozen)
             .await
-            .context("reading the disk")?;
+            .context(Stage::Read)?;
         drop(one_snapshot);
-        let Some(file) = self.upload_disk(limits, &item, &sealed).await? else {
+        let sent = self.upload_disk(limits, &item, &sealed).await;
+        let Some(file) = sent.context(Stage::Send)? else {
             return skip(Skip::Off);
         };
         drop(sealed);
         let file_id = file.id.to_hex();
-        if !self.record_disk(&of, taken_unix, file).await? {
+        let recorded = self.record_disk(&of, taken_unix, file).await;
+        if !recorded.context(Stage::Send)? {
             return skip(Skip::Off);
         }
         let mut stamps = shared.stamps.borrow_mut();
@@ -364,12 +387,13 @@ impl Worker {
             list: None,
         };
         let file = file_ref(key, &sent, FileRole::Main)?;
-        if !self.holds(&file).await? {
+        if !self.holds(&file).await.context(Stage::Send)? {
             warn!(project = %of.pid, item = %of.item,
                 "off-host disk copy: the provider doesn't hold the last copy's file; copied whole");
             return Ok(None);
         }
-        Ok(Some(match self.record_disk(of, now, file).await? {
+        let recorded = self.record_disk(of, now, file).await;
+        Ok(Some(match recorded.context(Stage::Send)? {
             true => Outcome::Repeated,
             false => Outcome::Skipped(Skip::Off),
         }))
@@ -400,9 +424,8 @@ impl Worker {
                     info!(project = %pid, error = %format!("{e:#}"),
                         "off-host disk copy: a device was held; trying again");
                 }
-                Err(NotFrozen::Briefly(e) | NotFrozen::Failed(e)) => {
-                    return Err(e.context("freezing the disk"));
-                }
+                Err(NotFrozen::Briefly(e)) => return Err(e.context(Stage::Held)),
+                Err(NotFrozen::Failed(e)) => return Err(e.context(Stage::Freeze)),
             }
             tries += 1;
             sleep(limits.freeze_again).await;

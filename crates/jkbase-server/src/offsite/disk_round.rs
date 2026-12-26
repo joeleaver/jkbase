@@ -38,12 +38,13 @@
 //! [`DiskLimits::readable`]: super::disk_limits::DiskLimits::readable
 
 use super::copy_turns::{Owner, Turns};
-use super::disk_copy::{Devices, Outcome, Shared, Skip, Turn};
+use super::disk_copy::{Devices, Outcome, Shared, Skip, Stage, Turn};
 use super::disk_read::Ended;
 use super::files_copy::NIGHTLY_EVERY_SECS;
 use super::worker::{Worker, now_unix};
 use anyhow::Result;
 use jkbase_backup::{ItemId, ItemKind};
+use jkbase_common::disk_backup::{DiskAttempt, DiskCopyFailure};
 use jkbase_control::store::Project;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -65,6 +66,19 @@ const STUCK: Duration = Duration::from_secs(60 * 60);
 fn retry_after(nth: u32) -> Duration {
     let doubled = 2u32.saturating_pow(nth.saturating_sub(1));
     FIRST_RETRY.saturating_mul(doubled).min(LAST_RETRY)
+}
+
+/// What the owner is told of a copy that failed with `e`.
+fn why(e: &anyhow::Error) -> DiskCopyFailure {
+    match (e.downcast_ref::<Ended>(), e.downcast_ref::<Stage>()) {
+        (Some(Ended::TooBig), _) => DiskCopyFailure::TooBig,
+        (Some(Ended::TooLong), _) => DiskCopyFailure::TooSlow,
+        (Some(Ended::NoRoom), _) => DiskCopyFailure::NoRoom,
+        (_, Some(Stage::Held)) => DiskCopyFailure::InUse,
+        (_, Some(Stage::Freeze | Stage::Read)) => DiskCopyFailure::Unreadable,
+        (_, Some(Stage::Send)) => DiskCopyFailure::Unsent,
+        (_, None) => DiskCopyFailure::Other,
+    }
 }
 
 /// The devices, once boot has built them: the lane waits for that.
@@ -247,6 +261,7 @@ impl Worker {
                     match outcome {
                         Outcome::Copied | Outcome::Repeated => {
                             info!(project = %pid, item = %item, ?outcome, "disk copied off-host");
+                            self.tried(&item, None);
                             state.copied(&item);
                             self.dirty.set(true);
                         }
@@ -264,6 +279,7 @@ impl Worker {
                 Err(e) => {
                     let too_big = e.downcast_ref() == Some(&Ended::TooBig);
                     let nth = state.failed(item, too_big);
+                    self.tried(&item, Some(why(&e)));
                     let error = format!("{e:#}");
                     if too_big {
                         error!(project = %pid, item = %item, in_a_row = nth, %error,
@@ -278,6 +294,18 @@ impl Worker {
                     report.failed.push((pid, nth));
                 }
             }
+        }
+    }
+
+    /// Keep for the owner how a try ended. The copy is done with: not being able to is only logged.
+    fn tried(&self, item: &ItemId, failed: Option<DiskCopyFailure>) {
+        let attempt = DiskAttempt {
+            at_unix: now_unix(),
+            failed,
+        };
+        if let Err(e) = self.store.note_disk_attempt(item, attempt) {
+            warn!(item = %item, error = %format!("{e:#}"),
+                "off-host disk copy: how it ended couldn't be kept");
         }
     }
 

@@ -14,6 +14,22 @@ var WHAT_A_COPY_IS = [
   "Up to a day's changes can be lost. Deleted files can stay in copies.",
 ];
 
+// Why a try failed, by the server's word for it: DiskCopyFailure's texts.
+var WHY = {
+  "no-room": "the server had no room to copy it",
+  "too-big": "the disk holds more than can be copied",
+  "too-slow": "it couldn't be read in time",
+  "in-use": "the disk was in use",
+  "unreadable": "the disk couldn't be read",
+  "unsent": "the copy couldn't be sent",
+};
+
+export function attemptRow(last) {
+  if (!last.failed) return row("Last try", humanAge(last.at_unix));
+  var why = Object.hasOwn(WHY, last.failed) ? WHY[last.failed] : "the server couldn't make the copy";
+  return row("Last try", humanAge(last.at_unix), "It failed: " + why + ".");
+}
+
 // The price to the last micro-dollar: what is agreed to is never a rounded one.
 function fmtPrice(p) {
   var micro = p.micro_usd_per_gb_month;
@@ -72,6 +88,7 @@ function facts(d, answer) {
       "This server no longer offers disk backups: you can only turn them off."));
   }
   parts = parts.concat(copyRows(d, answer));
+  if (d.enabled && d.last_attempt) parts.push(attemptRow(d.last_attempt));
   if (!d.has_disk) {
     parts.push(row("Data disk", "This project has no data disk to back up."));
   } else {

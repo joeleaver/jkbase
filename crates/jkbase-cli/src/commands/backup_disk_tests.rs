@@ -20,6 +20,7 @@ fn disk() -> DiskBackup {
         cost: None,
         pricing: PRICING,
         kept_after_off_days: 30,
+        last_attempt: None,
     }
 }
 
@@ -333,4 +334,28 @@ fn hidden_from_help_but_there() {
         "{help}"
     );
     assert!(!help.contains("COMMAND"), "{help}");
+}
+
+/// When the last copy was tried, and if it failed why, in the common words. Off, none is said.
+#[test]
+fn the_last_try_is_said() {
+    use jkbase_common::disk_backup::{DiskAttempt, DiskCopyFailure};
+    let with = |enabled, failed| {
+        let last = DiskAttempt {
+            at_unix: NOW - 7_200,
+            failed,
+        };
+        let d = DiskBackup {
+            last_attempt: Some(last),
+            ..if enabled { on() } else { disk() }
+        };
+        section(&d, NOW).join("\n")
+    };
+    let worked = with(true, None);
+    assert!(worked.contains("Last tried 2 hours ago"), "{worked}");
+    let failed = with(true, Some(DiskCopyFailure::NoRoom));
+    let want = "The last try, 2 hours ago, failed: the server had no room to copy it";
+    assert!(failed.contains(want), "{failed}");
+    assert!(!with(false, None).contains("Last tr"));
+    assert!(!section(&on(), NOW).join("\n").contains("Last tr"));
 }

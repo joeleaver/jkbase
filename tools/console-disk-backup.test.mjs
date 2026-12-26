@@ -35,6 +35,7 @@ const js = "../sites/console/js/";
 const { state } = await import(js + "state.js");
 const { loadDiskBackup, setDiskBackup } = await import(js + "disk-backup-api.js");
 const { openProject } = await import(js + "project.js");
+const { renderDiskBackupPanel } = await import(js + "views/disk-backup.js");
 
 const settle = () => new Promise((done) => setImmediate(done));
 
@@ -158,4 +159,34 @@ test("a project left during the reload gets nothing of the change", async () => 
   await settle();
   assert.equal(state.diskBackup.project_id, "beta");
   assert.equal(state.diskBackupBusy, true);
+});
+
+// The panel's words, from elements that keep what is put in them.
+function panelText(d) {
+  const node = (text) => ({ text, kids: [], appendChild(k) { this.kids.push(k); },
+    setAttribute() {}, addEventListener() {} });
+  const was = [document.createElement, document.createTextNode];
+  [document.createElement, document.createTextNode] = [() => node(""), node];
+  try {
+    state.diskBackup = summary("alpha", d);
+    const read = (n) => n.text + " " + n.kids.map(read).join(" ");
+    return read(renderDiskBackupPanel({ id: "alpha", name: "alpha" })).replace(/\s+/g, " ");
+  } finally {
+    [document.createElement, document.createTextNode] = was;
+  }
+}
+
+test("the last try is shown with why it failed, in our words only", () => {
+  state.diskBackupConfirm = null;
+  const at = Math.floor(Date.now() / 1000) - 7200;
+  const tried = (failed, enabled = true) =>
+    panelText({ ...disk(enabled), last_attempt: { at_unix: at, failed } });
+  assert.match(tried(undefined), /Last try 2h ago/);
+  assert.doesNotMatch(tried(undefined), /failed/);
+  assert.match(tried("too-big"), /Last try 2h ago It failed: the disk holds more than can be copied\./);
+  for (const unknown of ["not-yet-thought-of", "toString"]) {
+    assert.match(tried(unknown), /It failed: the server couldn't make the copy\./);
+  }
+  assert.doesNotMatch(tried("too-big", false), /Last try/);
+  assert.doesNotMatch(panelText(disk(true)), /Last try/);
 });
