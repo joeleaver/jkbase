@@ -221,7 +221,7 @@ impl From<SendRecord> for LogEntry {
             size: r.size,
             created_unix: r.created_unix,
             state: r.state,
-            outcomes: r.outcomes.into_iter().collect(),
+            outcomes: crate::store::provider_outcomes(r.outcomes),
         }
     }
 }

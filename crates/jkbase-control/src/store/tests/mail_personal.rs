@@ -66,12 +66,12 @@ pub(super) fn write(s: &Store, from: &str, to: &[&str], now: u64) -> AuthorizeRe
     gate(s, &message(from, &to), now)
 }
 
-fn change(s: &Store, address: &str, c: MailboxChange) {
+pub(super) fn change(s: &Store, address: &str, c: MailboxChange) {
     let r = s.change_mailbox("a", by("t1"), address, &c, FREE, NOW);
     r.unwrap().unwrap();
 }
 
-fn alias(add: &[&str], remove: &[&str]) -> MailboxChange {
+pub(super) fn alias(add: &[&str], remove: &[&str]) -> MailboxChange {
     let own = |v: &[&str]| v.iter().map(|a| a.to_string()).collect();
     MailboxChange {
         add_aliases: own(add),
@@ -80,7 +80,7 @@ fn alias(add: &[&str], remove: &[&str]) -> MailboxChange {
     }
 }
 
-fn suspend(on: bool) -> MailboxChange {
+pub(super) fn suspend(on: bool) -> MailboxChange {
     MailboxChange {
         suspended: Some(on),
         ..Default::default()

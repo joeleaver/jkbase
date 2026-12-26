@@ -537,11 +537,11 @@ What only one side asks, on purpose:
   and the approval the same one.
 - **A recipient refused for bounces** refuses a new letter; from an accepted one it is taken off, and the rest go (§6.3).
 
-An accepted letter can also fail at the provider (refused for good) or with the edge's disk (its body lost). Until §6.3's failure notices
-exist, each of these ends is in the project's send log, among the failures, with its reason and mailbox; nothing tells the writer yet,
-so **mailboxes aren't switched on before the notices**. If the record itself is gone (the project was deleted, or the control
-store restored to before the letter), or is still in a state only a newer server understands after the 24 hours, only the edge's
-log has it.
+An accepted letter can also fail at the provider (refused for good) or with the edge's disk (its body lost). Each of these ends is in
+the project's send log, among the failures, with its reason and mailbox, and the writer gets a notice (§6.3). So does the writer of
+one that is still in a state only a newer server understands after the 24 hours: that record stays as it is, and the notice says
+that we can't tell. If the record itself is gone (the project was deleted, or the control store restored to before the letter), nobody
+knows whose it was, and only the edge's log has it.
 
 Mail between two mailboxes of one project never leaves the VM, so there the Sieve script of §3.3 checks the header [M, but for
 a bare CR: PR 19 of §13]. A hostile VM can skip it, but that only fools its own project.
@@ -595,6 +595,31 @@ goes to the project's event outbox, which is for its app; the send log shows its
 **The writer must learn of failures.** Stalwart reports a refusal at `RCPT` itself, inside the VM. For a bounce
 that comes later the host delivers a failure notice over LMTP to the mailbox that sent it, and to no
 one else. It goes to an authenticated sender, so it isn't backscatter (P0-MAIL-3).
+
+As built (8b, third part; `store/mail_letter_notices.rs`, `mail/letter_notices.rs`): plain text from `postmaster@` the domain of the
+writer's main address, **one for each letter and recipient**, whatever is reported later or again. It is made in the transaction that
+records the failure, and kept until the VM has it.
+
+| What happened | Notice |
+|---|---|
+| Expired, stopped by the rule of §6.1, body lost, refused by the provider at once | not sent, with the reason |
+| Hard bounce | refused, with what the recipient's server said |
+| Other bounce | probably not delivered; it may be an automatic reply |
+| Rejected by the provider after it took it | not sent |
+| Recipient taken off while it waited | not sent; letters to that address keep coming back |
+| Complaint, delay, delivery | none |
+
+- **Whose it is** is the mailbox id in the send record, never an address: an alias that moved to a colleague takes no notice along.
+  The envelope sender is empty and a notice is no letter, so none is ever about a notice.
+- **Mailbox suspended:** delivered. **Deleted:** it waits, as the mailbox may come back. **Purged,** or the project's mailboxes made
+  anew: the notices are dropped. **Full, or mailboxes off:** it waits. After 30 days, as long as the send log has the letter, it is
+  given up.
+- **What the other server said** is a stranger's text: one line of at most 300 printable ASCII characters, no links, marked as theirs
+  and only in the body.
+- **Limits:** 100 wait for a mailbox; more are counted in one last notice. One project's VM is asked at most once in ten minutes, less
+  often if it doesn't wake (up to an hour); a mailbox that takes nothing is tried alone after up to six hours.
+- **Twice is once:** if the server stops after the VM took a notice and before that is written down, it goes again with the same
+  `Message-ID`, and the mail program drops the second.
 
 ### 6.4 `Message-ID` and the Sent copy
 

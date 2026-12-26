@@ -15,6 +15,8 @@ use tokio::time::sleep;
 
 #[path = "edge_tests.rs"]
 mod edge;
+#[path = "notify_tests.rs"]
+mod notify;
 #[path = "probe_tests.rs"]
 mod probe;
 

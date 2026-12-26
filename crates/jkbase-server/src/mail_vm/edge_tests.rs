@@ -63,6 +63,10 @@ impl MailboxHost for Moody {
         let host = if ill { &self.when_ill } else { &self.when_well };
         host.deliver(copy, message, times).await
     }
+
+    async fn notify(&self, plane: &MailboxPlane, to: &Mailbox, text: &[u8], times: Times) -> Tried {
+        self.when_well.notify(plane, to, text, times).await
+    }
 }
 
 fn anybody(_: &tokio::net::UnixStream) -> Option<u32> {

@@ -3,6 +3,7 @@
 //! §4(j)).
 
 use super::mail_events::SNS_SEEN_RETENTION_SECS;
+use super::mail_letter_notices::LetterFailure;
 use super::mail_sends::{SendRecord, SendState, decode, pause_message};
 use super::*;
 use crate::mail::policy::{self, GATE_WINDOW_DAYS, day_of};
@@ -17,7 +18,7 @@ impl Store {
     /// that is already settled, is dropped. The edge asks before every copy, and the answer names
     /// only the recipients whose copy hasn't gone. Those suppressed since the gate are taken off
     /// the send for good, in the same commit as their reservation, so lifting a suppression can't
-    /// put one back on half-sent mail.
+    /// put one back on half-sent mail; a letter's writer gets a notice about them.
     pub fn check_mail_send(
         &self,
         send_id: &str,
@@ -74,6 +75,8 @@ impl Store {
         if !gone.is_empty() {
             rec.recipients.retain(|r| !gone.contains(r));
             Self::unreserve_in(&txn, &rec, gone.len() as u64)?;
+            let why = LetterFailure::TakenOff;
+            Self::note_letter_failed_in(&txn, &mut rec, &gone, why, |_| None, now)?;
             rec.suppressed.append(&mut gone);
             Self::put_send_in(&txn, &rec)?;
             txn.commit()?;
@@ -198,8 +201,7 @@ impl Store {
     }
 
     /// The owner's delivery log, newest first (envelope metadata only). `failed_only` keeps the
-    /// sends where any recipient's copy failed; of letters, also where a recipient was taken off,
-    /// as nothing else tells the writer.
+    /// sends where any recipient's copy failed; of letters, also where a recipient was taken off.
     pub fn list_mail_sends(
         &self,
         project_id: &str,
@@ -233,7 +235,8 @@ impl Store {
         Ok(out)
     }
 
-    /// Drop every send of a project (teardown), with their provider-id entries.
+    /// Drop every send of a project (teardown), with their provider-id entries and the notices about
+    /// letters.
     pub(super) fn drop_sends_for_project_in(
         txn: &redb::WriteTransaction,
         project_id: &str,
@@ -255,7 +258,7 @@ impl Store {
             Self::drop_send_in(txn, &id)?;
             txn.open_table(MAIL_SENDS_BY_PROJECT)?.remove(k.as_str())?;
         }
-        Ok(())
+        Self::drop_letter_notices_in(txn, project_id)
     }
 
     pub(super) fn drop_send_in(txn: &redb::WriteTransaction, send_id: &str) -> Result<()> {
@@ -274,7 +277,7 @@ impl Store {
 
     /// Retention sweep (§4(j)): sends past 30 days, day rows past the gate window, notification
     /// ids past their horizon, suppressions of `mail_id`s no outbound row holds any more, the
-    /// `personal` stream's bounces once they count for nothing, and the
+    /// `personal` stream's bounces once they count for nothing, notices nobody could be given, and the
     /// marketing tables' own retention (`mail_marketing.rs`).
     /// Returns the number of rows removed.
     pub fn gc_mail_ledger(&self, now: u64) -> Result<usize> {
@@ -359,6 +362,7 @@ impl Store {
             removed += 1;
         }
         removed += Self::gc_personal_bounces_in(&txn, now)?;
+        removed += Self::gc_letter_notices_in(&txn, now)?;
         removed += Self::gc_marketing_in(&txn, now)?;
         txn.commit()?;
         Ok(removed)

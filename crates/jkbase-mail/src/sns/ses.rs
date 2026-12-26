@@ -22,7 +22,9 @@
 //! have the same shape.
 
 use jkbase_common::mail_edge::{ProviderEvent, ProviderEventKind};
+use jkbase_common::mail_words::plain_words;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 use super::SnsError;
 use super::checks::parse_rfc3339;
@@ -30,6 +32,10 @@ use super::checks::parse_rfc3339;
 /// Recipients kept per event; the rest are ignored. SES allows 50 per message, so a longer list is
 /// already strange — bound the work instead of trusting the count.
 pub const MAX_EVENT_RECIPIENTS: usize = 100;
+/// Of what a recipient's server said, and of all of it together with whose words they are: the event
+/// must fit into a request to the server beside its recipients.
+const MAX_SAID: usize = 300;
+const MAX_ALL_SAID: usize = 16 << 10;
 /// RFC 5321's path limit; a longer "address" isn't one.
 const MAX_ADDR: usize = 320;
 const MAX_ID: usize = 256;
@@ -80,6 +86,7 @@ pub fn parse_ses_event(
         .and_then(|t| u64::try_from(t).ok())
         .ok_or_else(|| bad("mail.timestamp"))?;
 
+    let mut said = BTreeMap::new();
     let kind = match ty {
         "Delivery" => ProviderEventKind::Delivery {
             recipients: plain_list(section(obj, "delivery")?, "recipients")?,
@@ -90,6 +97,7 @@ pub fn parse_ses_event(
                 Some(t) => t == "Permanent",
                 None => return Err(bad("bounce.bounceType")),
             };
+            said = what_was_said(b);
             ProviderEventKind::Bounce {
                 permanent,
                 recipients: object_list(b, "bouncedRecipients")?,
@@ -131,6 +139,7 @@ pub fn parse_ses_event(
         provider_message_id,
         kind,
         timestamp,
+        said,
     }))
 }
 
@@ -176,6 +185,31 @@ fn object_list(sec: &serde_json::Map<String, Value>, key: &str) -> Result<Vec<St
         .collect()
 }
 
+/// What each recipient's server said, or its status code alone. Any of it may be missing: that takes
+/// nothing from the bounce.
+fn what_was_said(bounce: &serde_json::Map<String, Value>) -> BTreeMap<String, String> {
+    let mut said = BTreeMap::new();
+    let mut left = MAX_ALL_SAID;
+    let all = bounce.get("bouncedRecipients").and_then(Value::as_array);
+    for r in all.into_iter().flatten().take(MAX_EVENT_RECIPIENTS) {
+        let words = ["diagnosticCode", "status"]
+            .iter()
+            .filter_map(|k| r.get(k)?.as_str())
+            .map(|s| plain_words(s, MAX_SAID))
+            .find(|s| !s.is_empty());
+        let (Ok(whose), Some(words)) = (addr(r.get("emailAddress"), "emailAddress"), words) else {
+            continue;
+        };
+        // An address may double in JSON.
+        let Some(rest) = left.checked_sub(2 * whose.len() + words.len() + 8) else {
+            break;
+        };
+        left = rest;
+        said.entry(whose).or_insert(words);
+    }
+    said
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,6 +248,49 @@ mod tests {
 
     fn ev(msg: &str) -> ProviderEvent {
         parse_ses_event("n-1", msg).unwrap().unwrap()
+    }
+
+    /// Whose words they are, made plain; and however much a server says, the event stays small enough
+    /// to be passed on.
+    #[test]
+    fn what_a_server_said_goes_along() {
+        let bounce = |recipients: Value| {
+            let m = serde_json::json!({
+                "eventType": "Bounce",
+                "mail": {"timestamp": "2025-12-15T10:00:00Z", "messageId": "m"},
+                "bounce": {"bounceType": "Permanent", "bouncedRecipients": recipients},
+            });
+            ev(&m.to_string())
+        };
+        let e = bounce(serde_json::json!([
+            {"emailAddress": "a@x.example", "status": "5.1.1",
+             "diagnosticCode": "smtp; 550 no\r\nBcc: v@x.example"},
+            {"emailAddress": "b@x.example", "status": "5.2.2"},
+            {"emailAddress": "c@x.example", "diagnosticCode": 7},
+            {"emailAddress": "d@x.example", "diagnosticCode": " \n", "status": "4.0.0"},
+        ]));
+        let said: Vec<_> = e.said.iter().map(|(r, s)| (&r[..1], &s[..])).collect();
+        let should = [
+            ("a", "smtp; 550 no Bcc: v@x.example"),
+            ("b", "5.2.2"),
+            ("d", "4.0.0"),
+        ];
+        assert_eq!(said, should);
+
+        let long = "\"\\\u{fc}".repeat(5000);
+        let many: Vec<Value> = (0..200)
+            .map(|i| {
+                let who = format!("{i}{}@x.example", "a".repeat(240));
+                serde_json::json!({"emailAddress": who, "diagnosticCode": long})
+            })
+            .collect();
+        let e = bounce(many.into());
+        let ProviderEventKind::Bounce { recipients, .. } = &e.kind else {
+            panic!()
+        };
+        assert_eq!(recipients.len(), MAX_EVENT_RECIPIENTS);
+        assert!(!e.said.is_empty());
+        assert!(serde_json::to_vec(&e).unwrap().len() < 60 << 10);
     }
 
     #[test]
@@ -255,6 +332,10 @@ mod tests {
                 permanent: true,
                 recipients: vec!["recipient@example.com".into()]
             }
+        );
+        assert_eq!(
+            e.said["recipient@example.com"],
+            "smtp; 550 5.1.1 user unknown"
         );
         let transient = msg.replace("\"Permanent\"", "\"Transient\"");
         assert!(matches!(

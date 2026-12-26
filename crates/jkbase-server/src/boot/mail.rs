@@ -10,6 +10,7 @@ use jkbase_control::api::AppState;
 use jkbase_control::mail::dns::DnsProvider;
 use jkbase_control::mail::edge::{EdgeState, edge_router, ledger_gc_loop};
 use jkbase_control::mail::inbound::{InboundEdge, inbound_router};
+use jkbase_control::mail::letter_notices::letter_notice_loop;
 use jkbase_control::mail::mailbox_deliver::MailboxHost;
 use jkbase_control::mail::mailbox_notices::mailbox_age_loop;
 use jkbase_control::mail::edge_marketing::digest_loop;
@@ -214,7 +215,13 @@ pub(crate) fn spawn(
             inbound.mailboxes = state.mailboxes;
             inbound.mailbox_host = Some(mailbox_host);
             let edge = Arc::new(edge);
-            let router = edge_router(edge.clone()).merge(inbound_router(Arc::new(inbound)));
+            let inbound = Arc::new(inbound);
+            if state.mailboxes {
+                // Beside the mail from outside: both share the VMs' places.
+                let inbound = inbound.clone();
+                spawn_supervised("letter failure notices", move || letter_notice_loop(inbound.clone()));
+            }
+            let router = edge_router(edge.clone()).merge(inbound_router(inbound));
             tracing::info!(edge_uid = uid, "mail edge socket: serving");
             tokio::spawn(crate::mail_edge::serve(listener, uid, router, crate::mail_edge::so_peercred_uid));
             // Submission peers (M3): the accepted socket itself, read here, never an address.
