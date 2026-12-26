@@ -6,6 +6,7 @@
 
 pub mod events;
 pub mod gateway;
+pub mod letters;
 pub mod marketing;
 pub mod smtp;
 

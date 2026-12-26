@@ -49,4 +49,9 @@ pub trait DeliveryBackend: Send + Sync {
     /// Hand off one message. `Ok` = accepted by the provider (not delivered), with the provider's
     /// message id, which its events will name.
     async fn submit(&self, msg: &Submission<'_>) -> Result<String, SubmitError>;
+    /// The `Message-ID` (without brackets) that recipients see on the message with this id, if the
+    /// provider replaces the sender's.
+    fn message_id(&self, _provider_id: &str) -> Option<String> {
+        None
+    }
 }

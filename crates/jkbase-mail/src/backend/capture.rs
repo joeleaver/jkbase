@@ -101,6 +101,12 @@ impl DeliveryBackend for CaptureBackend {
         self.captured.lock().unwrap().push(c);
         Ok(id)
     }
+
+    /// As SES names its own.
+    fn message_id(&self, provider_id: &str) -> Option<String> {
+        let host = crate::letter_ids::provider_host("ca-central-1");
+        Some(format!("{provider_id}@{host}"))
+    }
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 //! server decides. Same socket and status semantics as [`crate::policy`] (2xx done, 4xx final,
 //! anything else retry), on the same client.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use async_trait::async_trait;
 use hyper::StatusCode;
 use jkbase_common::mail_inbound::*;
 
+use jkbase_common::mail_letter_ids::{LetterIdsRequest, LetterIdsResponse, PATH_LETTER_IDS};
 use jkbase_common::mail_marketing::UnsubResponse;
 
 use super::mailbox::upload::Spooled;
@@ -49,6 +51,13 @@ pub trait InboundPolicy: Send + Sync {
     ) -> Result<DeliverResponse, PolicyError> {
         let _ = (meta, message);
         Err(PolicyError::Retryable("mailboxes not supported".into()))
+    }
+    /// The writers' ids of the letters that a mailbox's mail names by the provider's.
+    async fn letter_ids(
+        &self,
+        _req: &LetterIdsRequest,
+    ) -> Result<BTreeMap<String, String>, PolicyError> {
+        Err(PolicyError::Retryable("no answer".into()))
     }
     /// The copy's retry window ran out.
     async fn failed(&self, report: &InboundFailedReport) -> Result<(), PolicyError>;
@@ -139,6 +148,14 @@ impl InboundPolicy for UdsInboundPolicy {
     ) -> Result<DeliverResponse, PolicyError> {
         let body = message.upload(deliver_head(meta));
         deliver_answer(self.long.post_body(PATH_INBOUND_DELIVER, body).await?)
+    }
+
+    async fn letter_ids(
+        &self,
+        req: &LetterIdsRequest,
+    ) -> Result<BTreeMap<String, String>, PolicyError> {
+        let r: LetterIdsResponse = self.short.call(PATH_LETTER_IDS, req).await?;
+        Ok(r.ids)
     }
 
     async fn failed(&self, report: &InboundFailedReport) -> Result<(), PolicyError> {

@@ -116,6 +116,17 @@ impl MailboxDispatcher {
         message: Option<Spooled>,
     ) -> (Done, Server) {
         let lost = message.is_none();
+        let mut sha256 = env.sha256.clone();
+        let message = match message {
+            None => None,
+            Some(as_spooled) => match self.with_own_ids(env, c).await {
+                None => Some(as_spooled),
+                Some((message, its)) => {
+                    sha256 = its;
+                    Some(message)
+                }
+            },
+        };
         let meta = DeliverMeta {
             in_id: env.in_id.clone(),
             project_id: c.project_id.clone(),
@@ -123,7 +134,7 @@ impl MailboxDispatcher {
             envelope_from: env.envelope_from.clone(),
             auth_results: env.auth_results.clone(),
             remote_ip: env.remote_ip.clone(),
-            body_sha256: env.sha256.clone(),
+            body_sha256: sha256,
             mailbox: Some(c.mailbox.clone()),
             body_lost: lost,
         };
