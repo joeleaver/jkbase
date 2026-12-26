@@ -46,6 +46,7 @@ use anyhow::Result;
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::disk_backup::{DiskAttempt, DiskCopyFailure};
 use jkbase_control::store::Project;
+use jkbase_seal::SealError;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
@@ -70,14 +71,33 @@ fn retry_after(nth: u32) -> Duration {
 
 /// What the owner is told of a copy that failed with `e`.
 fn why(e: &anyhow::Error) -> DiskCopyFailure {
+    let seal = e.downcast_ref::<jkbase_backup::Error>();
     match (e.downcast_ref::<Ended>(), e.downcast_ref::<Stage>()) {
         (Some(Ended::TooBig), _) => DiskCopyFailure::TooBig,
         (Some(Ended::TooLong), _) => DiskCopyFailure::TooSlow,
         (Some(Ended::NoRoom), _) => DiskCopyFailure::NoRoom,
+        (Some(Ended::Unwritten), _) => DiskCopyFailure::Other,
         (_, Some(Stage::Held)) => DiskCopyFailure::InUse,
-        (_, Some(Stage::Freeze | Stage::Read)) => DiskCopyFailure::Unreadable,
+        (_, Some(Stage::Read)) => seal
+            .and_then(unwritten)
+            .unwrap_or(DiskCopyFailure::Unreadable),
+        (_, Some(Stage::Freeze)) => DiskCopyFailure::Unreadable,
         (_, Some(Stage::Send)) => DiskCopyFailure::Unsent,
         (_, None) => DiskCopyFailure::Other,
+    }
+}
+
+/// What to tell of a seal that failed with `e`, unless the disk is at fault: reading and writing the
+/// sealed file are one step, and only a failed source is the disk's.
+fn unwritten(e: &jkbase_backup::Error) -> Option<DiskCopyFailure> {
+    use jkbase_backup::Error::{Io, Seal, Source};
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    match e {
+        Source(_) => None,
+        Io(io) | Seal(SealError::Io(io)) if matches!(io.kind(), StorageFull | QuotaExceeded) => {
+            Some(DiskCopyFailure::NoRoom)
+        }
+        _ => Some(DiskCopyFailure::Other),
     }
 }
 

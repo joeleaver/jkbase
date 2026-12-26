@@ -352,10 +352,13 @@ fn the_last_try_is_said() {
         section(&d, NOW).join("\n")
     };
     let worked = with(true, None);
-    assert!(worked.contains("Last tried 2 hours ago"), "{worked}");
+    assert!(
+        worked.contains("The last try, 2 hours ago, worked"),
+        "{worked}"
+    );
     let failed = with(true, Some(DiskCopyFailure::NoRoom));
     let want = "The last try, 2 hours ago, failed: the server had no room to copy it";
     assert!(failed.contains(want), "{failed}");
-    assert!(!with(false, None).contains("Last tr"));
-    assert!(!section(&on(), NOW).join("\n").contains("Last tr"));
+    assert!(!with(false, None).contains("last try"));
+    assert!(!section(&on(), NOW).join("\n").contains("last try"));
 }

@@ -45,6 +45,8 @@ pub(crate) enum Ended {
     /// It could have been read in time, and wasn't.
     TooLong,
     NoRoom,
+    /// The disk was read as fast as the sealed file was taken from us, and that was too slow.
+    Unwritten,
 }
 
 impl std::fmt::Display for Ended {
@@ -54,6 +56,9 @@ impl std::fmt::Display for Ended {
             Self::TooBig => "the disk has more in use than can be read in the time a copy may take",
             Self::TooLong => "reading the disk took longer than a copy may take",
             Self::NoRoom => "this server's disk is too full for the copy",
+            Self::Unwritten => {
+                "the sealed file isn't written in time: the work dir's disk is too slow"
+            }
         })
     }
 }

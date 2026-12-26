@@ -124,7 +124,7 @@ pub(super) enum Stage {
     Held,
     Freeze,
     Read,
-    /// The file or its record.
+    /// The file or its record, on the way to the provider.
     Send,
 }
 
@@ -332,8 +332,7 @@ impl Worker {
         };
         drop(sealed);
         let file_id = file.id.to_hex();
-        let recorded = self.record_disk(&of, taken_unix, file).await;
-        if !recorded.context(Stage::Send)? {
+        if !self.record_disk(&of, taken_unix, file).await? {
             return skip(Skip::Off);
         }
         let mut stamps = shared.stamps.borrow_mut();
@@ -392,8 +391,7 @@ impl Worker {
                 "off-host disk copy: the provider doesn't hold the last copy's file; copied whole");
             return Ok(None);
         }
-        let recorded = self.record_disk(of, now, file).await;
-        Ok(Some(match recorded.context(Stage::Send)? {
+        Ok(Some(match self.record_disk(of, now, file).await? {
             true => Outcome::Repeated,
             false => Outcome::Skipped(Skip::Off),
         }))
@@ -495,7 +493,7 @@ impl Worker {
                 }
                 () = sleep_until(hangs) => match wanted.is_reading() {
                     true => bail!("a read of the frozen device hangs"),
-                    false => bail!("the sealed file isn't written in time: the work dir's disk is too slow"),
+                    false => return Err(Ended::Unwritten.into()),
                 },
                 () = sleep(limits.ask_every) => {
                     // Can't tell: asked again before anything is sent.
@@ -557,13 +555,16 @@ impl Worker {
         let main = catalogue_file(&file);
         let record = CopyRecord::new(of.item, ItemKind::Disk, taken_unix, vec![file])
             .owned_by(self.store.backup_item_owner(&of.item)?);
-        let (name, put) = self.setup.sender.send_record(&record).await?;
+        let sent = self.setup.sender.send_record(&record).await;
+        let (name, put) = sent.context(Stage::Send)?;
         let sent = SentObject {
             name,
             version_id: put.version_id,
         };
+        // Not `Stage::Send`: the copy is off this server, and it is our own store that failed.
         self.store
-            .record_disk_copy(&of.item, sent, taken_unix, main, of.disk.allocated)?;
+            .record_disk_copy(&of.item, sent, taken_unix, main, of.disk.allocated)
+            .context("keeping the copy in the catalogue")?;
         Ok(true)
     }
 }

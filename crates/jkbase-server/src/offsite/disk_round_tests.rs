@@ -5,6 +5,7 @@ use crate::offsite::disk_copy::NotFrozen;
 use crate::offsite::disk_stand_in::{Rig, limits, rig};
 use anyhow::anyhow;
 use jkbase_control::store::{CopyFile, SentObject};
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::time::sleep;
 
@@ -401,7 +402,7 @@ fn last_try(r: &Rig, item: &ItemId) -> Option<Option<DiskCopyFailure>> {
 /// What went wrong is told in the fixed words, and a later copy clears it.
 #[tokio::test]
 async fn the_owner_is_told_how_the_last_try_ended() {
-    use DiskCopyFailure::{InUse, Unreadable, Unsent};
+    use DiskCopyFailure::{InUse, Other, Unreadable, Unsent};
     let r = rig().await;
     let (_, item) = r.project("a1", "a");
     let mut state = state();
@@ -425,8 +426,28 @@ async fn the_owner_is_told_how_the_last_try_ended() {
     waited(&mut state);
     round(&r, &mut state).await;
     assert_eq!(last_try(&r, &item), Some(Some(Unsent)));
-    *r.devices.on_freeze.lock().unwrap() = None;
     r.s3.state().refuse_puts = false;
+    // The disk is read, and the sealed file may not be written.
+    let work = r.worker.setup.work_dir.clone();
+    let mode = |m| std::fs::set_permissions(&work, std::fs::Permissions::from_mode(m)).unwrap();
+    let dir = work.clone();
+    let shut = move |_: &str| {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap()
+    };
+    *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(shut));
+    waited(&mut state);
+    round(&r, &mut state).await;
+    assert_eq!(last_try(&r, &item), Some(Some(Other)));
+    mode(0o700);
+    // The copy arrives, and our own catalogue refuses it.
+    let store = r.store.clone();
+    let noted = move |_: &str| store.set_backup_item_noted(&item, true).unwrap();
+    *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(noted));
+    waited(&mut state);
+    round(&r, &mut state).await;
+    assert_eq!(last_try(&r, &item), Some(Some(Other)));
+    r.store.set_backup_item_noted(&item, false).unwrap();
+    *r.devices.on_freeze.lock().unwrap() = None;
     waited(&mut state);
     assert_eq!(copied(&round(&r, &mut state).await), ["a1"]);
     assert_eq!(last_try(&r, &item), Some(None));
@@ -463,4 +484,18 @@ fn an_error_is_told_by_what_ended_it_or_where() {
         let e = anyhow::Error::new(ended).context("details");
         assert_eq!(why(&e.context(Stage::Read)), want);
     }
+    assert_eq!(why(&Ended::Unwritten.into()), Other);
+    // Sealing reads the disk and writes our file: whose failure it was is told apart.
+    use jkbase_backup::Error as Sealing;
+    use std::io::{Error as Io, ErrorKind};
+    let of = |e: Sealing| why(&anyhow::Error::new(e).context(Stage::Read));
+    let full = || Io::from(ErrorKind::StorageFull);
+    let quota = Io::from(ErrorKind::QuotaExceeded);
+    assert_eq!(of(Sealing::Io(full())), NoRoom);
+    assert_eq!(of(Sealing::Seal(SealError::Io(quota))), NoRoom);
+    assert_eq!(
+        of(Sealing::Io(Io::from(ErrorKind::PermissionDenied))),
+        Other
+    );
+    assert_eq!(of(Sealing::Source(full())), Unreadable);
 }

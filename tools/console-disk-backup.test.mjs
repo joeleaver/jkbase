@@ -181,8 +181,9 @@ test("the last try is shown with why it failed, in our words only", () => {
   const at = Math.floor(Date.now() / 1000) - 7200;
   const tried = (failed, enabled = true) =>
     panelText({ ...disk(enabled), last_attempt: { at_unix: at, failed } });
-  assert.match(tried(undefined), /Last try 2h ago/);
+  assert.match(tried(undefined), /Last try 2h ago It worked\./);
   assert.doesNotMatch(tried(undefined), /failed/);
+  assert.doesNotMatch(tried("too-big"), /worked/);
   assert.match(tried("too-big"), /Last try 2h ago It failed: the disk holds more than can be copied\./);
   for (const unknown of ["not-yet-thought-of", "toString"]) {
     assert.match(tried(unknown), /It failed: the server couldn't make the copy\./);

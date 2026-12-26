@@ -184,6 +184,27 @@ async fn two_days_go_on_while_a_project_is_unread() {
     assert!(never(&b.on_day(2).await));
 }
 
+/// What wasn't seen is forgotten only by a look that saw everything: with the object stores up and
+/// every project read.
+#[tokio::test]
+async fn an_unseen_wait_is_forgotten_only_by_a_whole_look() {
+    let b = bench().await;
+    let control = &b.r.control;
+    let expect = Expect {
+        aside: &b.watch.set_aside,
+        disks: false,
+    };
+    let mut state = KeeperState::default();
+    state.uncopied.insert("unseen".into(), 5);
+    look(control, None, &mut state, expect, b.now)
+        .await
+        .unwrap();
+    assert_eq!(state.uncopied.get("unseen"), Some(&5));
+    let svc = Some(&*b.r.svc);
+    look(control, svc, &mut state, expect, b.now).await.unwrap();
+    assert_eq!(state.uncopied.get("unseen"), None);
+}
+
 /// The two days don't start again when the item is made.
 #[tokio::test]
 async fn a_thing_has_one_key_before_and_after_its_item_is_made() {

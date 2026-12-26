@@ -245,7 +245,7 @@ pub(super) fn section(d: &DiskBackup, now: u64) -> Vec<String> {
     if let Some(last) = d.last_attempt.filter(|_| d.enabled) {
         let when = ago(last.at_unix, now);
         line(match last.failed {
-            None => format!("Last tried {when}"),
+            None => format!("The last try, {when}, worked"),
             Some(why) => format!("The last try, {when}, failed: {}", why.text()),
         });
     }

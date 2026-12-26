@@ -25,7 +25,7 @@ var WHY = {
 };
 
 export function attemptRow(last) {
-  if (!last.failed) return row("Last try", humanAge(last.at_unix));
+  if (!last.failed) return row("Last try", humanAge(last.at_unix), "It worked.");
   var why = Object.hasOwn(WHY, last.failed) ? WHY[last.failed] : "the server couldn't make the copy";
   return row("Last try", humanAge(last.at_unix), "It failed: " + why + ".");
 }
