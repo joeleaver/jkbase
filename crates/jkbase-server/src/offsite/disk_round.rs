@@ -173,6 +173,8 @@ pub(crate) struct DiskReport {
     pub(crate) failed: Vec<(String, u32)>,
     /// It ended because a snapshot is in the way, not the other lane's.
     pub(crate) occupied: bool,
+    /// Whose, if it was there before a turn.
+    pub(crate) in_the_way: Option<String>,
 }
 
 /// A project whose disk's backups are on.
@@ -202,8 +204,9 @@ impl Worker {
                 if let Some(long) = state.stuck_for(blocked, Instant::now()) {
                     let minutes = long.as_secs() / 60;
                     match &round {
-                        Ok(_) => error!(
+                        Ok(r) => error!(
                             minutes,
+                            project = r.in_the_way.as_deref(),
                             "off-host disk copies: none could be made for that long; a snapshot that is no copy's is in the way"
                         ),
                         Err(e) => error!(minutes, error = %format!("{e:#}"),
@@ -263,7 +266,8 @@ impl Worker {
             if !the_others() {
                 let occupied = devices.occupied().await;
                 let occupied = occupied.context("looking for other snapshots")?;
-                report.occupied = occupied && !the_others();
+                report.in_the_way = occupied.filter(|_| !the_others());
+                report.occupied = report.in_the_way.is_some();
             }
             if report.occupied {
                 return Ok(());

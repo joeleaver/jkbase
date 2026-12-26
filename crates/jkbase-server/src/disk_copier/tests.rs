@@ -1,0 +1,338 @@
+//! What needs no root: no loop is bound here and no device made, so a freeze can only fail.
+
+use super::*;
+use crate::offsite::disk_copy::Hold;
+use crate::vm_test_host::Host;
+use jkbase_orch::vm::{JailConfig, VmInstance};
+use jkbase_substrate::FlockLease;
+use std::sync::mpsc;
+
+const ID: &str = "vmops-a";
+const SOON: Duration = Duration::from_secs(10);
+
+async fn copier(h: &Host) -> DiskCopier {
+    DiskCopier::of(&h.planes.platform).await.unwrap()
+}
+
+/// `ID` sleeps, with this on its disk.
+fn asleep(h: &Host, disk: &[u8]) -> Stamp {
+    std::fs::write(h.image(ID), disk).unwrap();
+    Stamp::of(&std::fs::metadata(h.image(ID)).unwrap())
+}
+
+#[tokio::test]
+async fn a_disk_is_told_by_its_image_alone() {
+    let h = Host::new();
+    let c = copier(&h).await;
+    assert_eq!(c.disk(ID).await.unwrap(), None);
+    asleep(&h, &[1; 1 << 20]);
+    let disk = c.disk(ID).await.unwrap().unwrap();
+    let billed = app_disk_bytes(h.dir.path(), ID).unwrap().unwrap();
+    assert_eq!(disk.allocated, billed);
+    // The disk and 2%, in whole chunks.
+    assert_eq!(disk.area_bytes, (17 << 16));
+    assert_eq!(disk.areas, c.copies().place().areas);
+}
+
+/// Every reason to copy a disk whole again, and the one not to.
+#[tokio::test]
+async fn unchanged_is_a_disk_nobody_has_or_had() {
+    let h = Host::new();
+    let c = copier(&h).await;
+    let stamp = asleep(&h, b"disk");
+    assert!(c.unchanged(ID, stamp).await.unwrap());
+
+    let lock = h.plat().await.vm_locks.try_lock(ID).unwrap();
+    assert!(!c.unchanged(ID, stamp).await.unwrap(), "somebody has it");
+    drop(lock);
+
+    let vm = h.run_vm(ID).await;
+    let now = Stamp::of(&std::fs::metadata(h.image(ID)).unwrap());
+    assert!(!c.unchanged(ID, now).await.unwrap(), "it runs");
+    // Any one of the three is enough.
+    let token = h.plat().await.disk_tokens.remove(ID).unwrap();
+    assert!(!c.unchanged(ID, now).await.unwrap(), "it runs still");
+    let fc = h.plat().await.vms.remove(ID).unwrap().process().unwrap();
+    h.plat().await.disk_tokens.insert(ID.into(), token);
+    assert!(!c.unchanged(ID, now).await.unwrap(), "its end isn't proven");
+    h.plat().await.disk_tokens.remove(ID);
+    h.plat().await.fc_stopping.insert(ID.into(), fc);
+    assert!(!c.unchanged(ID, now).await.unwrap(), "it is being stopped");
+    h.plat().await.fc_stopping.remove(ID);
+    drop(vm);
+    assert!(c.unchanged(ID, now).await.unwrap());
+
+    std::thread::sleep(Duration::from_millis(20));
+    let later = asleep(&h, b"Disk");
+    assert!(!c.unchanged(ID, now).await.unwrap(), "written to");
+    std::fs::remove_file(h.image(ID)).unwrap();
+    assert!(!c.unchanged(ID, later).await.unwrap(), "deleted");
+}
+
+/// Any snapshot's area is, a disk's empty directory isn't.
+#[tokio::test]
+async fn only_an_area_is_in_the_way() {
+    let h = Host::new();
+    let c = copier(&h).await;
+    assert_eq!(c.occupied().await.unwrap(), None);
+    let area = c.copies().place().area("another");
+    std::fs::create_dir_all(area.parent().unwrap()).unwrap();
+    assert_eq!(c.occupied().await.unwrap(), None);
+    std::fs::write(&area, "").unwrap();
+    assert_eq!(c.occupied().await.unwrap().as_deref(), Some("another"));
+}
+
+#[tokio::test]
+async fn an_apps_own_memory_snapshot_goes_before_others() {
+    let h = Host::new();
+    let c = copier(&h).await;
+    let writing = h.plat().await.sleeps.writing.clone();
+    assert_eq!(c.memory_snapshot(ID), None);
+    let other = writing.begin("vmops-b");
+    assert_eq!(c.memory_snapshot(ID), Some(Whose::Others));
+    let own = writing.begin(ID);
+    assert_eq!(c.memory_snapshot(ID), Some(Whose::Own));
+    drop((other, own));
+    assert_eq!(c.memory_snapshot(ID), None);
+}
+
+/// Four bytes are no disk, so its freeze fails with or without the rights to make devices.
+#[tokio::test]
+async fn a_freeze_that_cant_be_says_why_and_leaves_nothing() {
+    let h = Host::new();
+    let c = copier(&h).await;
+    assert!(matches!(c.freeze(ID).await, Err(NotFrozen::NoDisk)));
+    asleep(&h, b"disk");
+    assert!(matches!(c.freeze(ID).await, Err(NotFrozen::Failed(_))));
+    assert!(!c.copies().place().areas.join(ID).exists());
+    assert!(h.plat().await.vm_locks.try_lock(ID).is_some());
+    c.copies().close();
+    assert!(matches!(c.freeze(ID).await, Err(NotFrozen::Stopping)));
+}
+
+#[test]
+fn only_a_held_loop_is_worth_another_try_at_once() {
+    let held = || {
+        let e = SubstrateError::LoopHeld {
+            dev: "/dev/loop7".into(),
+            waited: Duration::from_millis(100),
+        };
+        // As `there` and the copier pass it on.
+        let e = anyhow::Error::new(e).context("records");
+        e.context("moving the app")
+    };
+    assert!(matches!(why_not(held(), false), NotFrozen::Briefly(_)));
+    assert!(matches!(why_not(held(), true), NotFrozen::Stopping));
+    let other = SubstrateError::Backend("also on the image".into());
+    let other = why_not(other.into(), false);
+    assert!(matches!(other, NotFrozen::Failed(_)));
+}
+
+/// Before anything is prepared, and again under the lock, as it may have been booted in between.
+#[tokio::test]
+async fn a_jailed_vm_is_refused() {
+    let h = Host::new();
+    let c = copier(&h).await;
+    let vm = h.run_vm(ID).await;
+    let take = async || {
+        let (c, lock) = (c.clone(), h.plat().await.vm_locks.try_lock(ID).unwrap());
+        let taken = spawn_blocking(move || c.take(&lock)).await.unwrap();
+        format!("{:#}", taken.err().unwrap())
+    };
+    c.agent_of(ID).await.unwrap();
+    assert!(!take().await.contains("jailed"));
+
+    let jail = JailConfig {
+        jailer_bin: "/bin/jailer".into(),
+        id: ID.into(),
+        uid: 200_002,
+        chroot_base: h.dir.path().join("jail"),
+        cgroup_mount: "/sys/fs/cgroup".into(),
+        parent_cgroup: "jkbase-mail".into(),
+        memory_max_bytes: 640 << 20,
+        cpu_max: "100000 100000".into(),
+        pids_max: 32,
+    };
+    let run = h.dir.path().join("run");
+    let fc = h.plat().await.vms[ID].process().unwrap();
+    let jailed = VmInstance::adopt_unchecked_jail(ID, &jail, &run, fc.pid, fc.starttime);
+    h.plat().await.vms.insert(ID.into(), jailed.unwrap());
+    let refused = c.agent_of(ID).await.unwrap_err().to_string();
+    assert!(refused.contains("jailed"), "{refused}");
+    let refused = take().await;
+    assert!(refused.contains("jailed"), "{refused}");
+    drop(vm);
+}
+
+/// The platform's own look, under the lock: neither a disk whose last VM isn't proven dead nor one
+/// that failed to freeze costs anybody the lease.
+#[tokio::test]
+async fn a_disk_that_may_be_in_use_isnt_taken_for_a_sleeping_one() {
+    let h = Host::new();
+    let c = copier(&h).await;
+    asleep(&h, b"disk");
+    let take = async || {
+        let (c, lock) = (c.clone(), h.plat().await.vm_locks.try_lock(ID).unwrap());
+        let taken = spawn_blocking(move || c.take(&lock)).await.unwrap();
+        format!("{:#}", taken.err().unwrap())
+    };
+    // Nothing was prepared.
+    assert!(take().await.contains("no copy of"));
+    let lease = h.plat().await.lease.clone();
+    let token = lease.acquire(ID, "test-host", DISK_LEASE_TTL).await;
+    let token = token.expect("the copier's was released");
+    assert!(take().await.contains("held"));
+    h.plat().await.disk_tokens.insert(ID.into(), token);
+    assert!(take().await.contains("may still write"));
+}
+
+/// A copy never keeps an app awake: it waits for the lock without calling the sleep off.
+#[tokio::test]
+async fn waiting_for_the_lock_calls_no_sleep_off() {
+    let h = Host::new();
+    let c = copier(&h).await;
+    let (lock, calls) = {
+        let mut plat = h.plat().await;
+        let lock = plat.vm_locks.try_lock(ID).unwrap();
+        (lock, plat.sleeps.begin(ID).unwrap())
+    };
+    assert!(c.lock(ID, Duration::from_millis(250)).await.is_err());
+    let called_off = tokio::time::timeout(Duration::from_millis(50), calls.wanted()).await;
+    assert!(called_off.is_err());
+    let waits = tokio::spawn({
+        let c = c.clone();
+        async move { c.lock(ID, SOON).await.is_ok() }
+    });
+    drop(lock);
+    assert!(waits.await.unwrap());
+    // A server that goes waits for nobody.
+    let lock = h.plat().await.vm_locks.try_lock(ID);
+    c.copies().close();
+    let asked = Instant::now();
+    assert!(c.lock(ID, SOON).await.is_err());
+    assert!(asked.elapsed() < SOON / 2);
+    drop(lock);
+}
+
+/// The lease stays taken only if a copy that goes on has it.
+#[test]
+fn a_lease_is_never_left_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let lease = FlockLease::open(dir.path(), "host").unwrap();
+    let is_free = || {
+        let token = rt.block_on(lease.acquire(ID, "host", DISK_LEASE_TTL));
+        let token = token.expect("released");
+        rt.block_on(lease.release(&token)).unwrap();
+    };
+    let on = (rt.handle(), &lease as &dyn Lease);
+    let run = |keep: fn(FenceToken) -> Option<FenceToken>, work: fn() -> Result<u8>| {
+        leased(on, (ID, "host"), keep, work)
+    };
+    assert!(run(|_| panic!("kept"), || bail!("no")).is_err());
+    is_free();
+    assert!(run(|_| panic!("kept"), || panic!("in the work")).is_err());
+    is_free();
+    assert!(run(Some, || Ok(1)).is_err(), "the copy didn't take it");
+    is_free();
+    assert_eq!(run(|_| None, || Ok(1)).unwrap(), 1);
+    assert!(run(|_| None, || Ok(1)).is_err(), "the copy has it");
+}
+
+fn main_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("the-main-runtime")
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+fn is_on_main() -> bool {
+    std::thread::current().name() == Some("the-main-runtime")
+}
+
+/// A holding that says on `ended` that its end came to its end, on the right threads.
+fn holding(main: &tokio::runtime::Runtime) -> (Box<Holding>, mpsc::Receiver<bool>) {
+    let (say, ended) = mpsc::channel();
+    let end = async move {
+        let here = is_on_main();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        say.send(here)?;
+        Ok(())
+    };
+    let exact = || match is_on_main() {
+        true => Ok(()),
+        false => bail!("on the job's thread"),
+    };
+    (Box::new(Holding::new(main.handle(), ID, exact, end)), ended)
+}
+
+/// Ended, dropped, or its end not waited for: it ends once, on the main runtime.
+#[test]
+fn a_snapshot_ends_once_whatever_becomes_of_the_copy() {
+    let (main, job) = (main_runtime(), tokio::runtime::Runtime::new().unwrap());
+    let once = |ended: mpsc::Receiver<bool>, how: &str| {
+        assert_eq!(ended.recv_timeout(SOON), Ok(true), "{how}");
+        assert!(ended.recv_timeout(SOON).is_err(), "{how}: twice");
+    };
+    let (hold, ended) = holding(&main);
+    job.block_on(async {
+        hold.still_exact().await.unwrap();
+        hold.end().await.unwrap();
+    });
+    once(ended, "ended");
+
+    let (hold, ended) = holding(&main);
+    drop(hold);
+    once(ended, "dropped");
+
+    let (hold, ended) = holding(&main);
+    drop(hold.end());
+    once(ended, "its end never polled");
+
+    let (hold, ended) = holding(&main);
+    let panicked = job.block_on(job.spawn(async move {
+        let _hold = hold;
+        panic!("the copy");
+    }));
+    assert!(panicked.is_err());
+    once(ended, "panicked");
+}
+
+/// What a caller that is gone, or tired of waiting, asked for is made all the same and then dropped,
+/// which ends it.
+#[test]
+fn what_is_made_for_nobody_is_ended() {
+    let (main, job) = (main_runtime(), tokio::runtime::Runtime::new().unwrap());
+    for within in [None, Some(Duration::from_millis(20))] {
+        let (hold, ended) = holding(&main);
+        let (go, may_go) = tokio::sync::oneshot::channel::<()>();
+        let freeze = async move {
+            let _ = may_go.await;
+            Ok(hold)
+        };
+        let asked = on_main(main.handle(), within.unwrap_or(SOON), freeze);
+        match within {
+            None => drop(asked),
+            Some(_) => assert!(job.block_on(asked).is_err()),
+        }
+        assert!(ended.recv_timeout(Duration::from_millis(100)).is_err());
+        go.send(()).unwrap();
+        assert_eq!(ended.recv_timeout(SOON), Ok(true), "{within:?}");
+    }
+}
+
+#[test]
+fn a_panic_is_an_error_to_the_job() {
+    let (main, job) = (main_runtime(), tokio::runtime::Runtime::new().unwrap());
+    let work = async { panic!("in a call") };
+    let asked = on_main::<()>(main.handle(), SOON, work);
+    assert!(job.block_on(asked).is_err());
+}
+
+#[tokio::test]
+async fn without_off_host_backups_nothing_is_offered() {
+    let h = Host::new();
+    assert!(!serve(None, &h.planes.platform).await);
+}

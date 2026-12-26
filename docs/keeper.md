@@ -294,6 +294,7 @@ keeper_report_key = "…"                                 # the line `new-key --
 # keeper_report_dir = "/var/lib/jkbase-keeper/reports"  # the default
 watch_token_sha256 = "…"                                # for the check outside the server, below
 # set_aside_items = []                                  # "Not in the catalogue", below
+# offer_disk_backups = false                            # apps' data disks; take it out before going back to a server that doesn't know it
 ```
 
 A server started before the keeper's first run alerts that the keeper's reports can't all be used, as there is no report

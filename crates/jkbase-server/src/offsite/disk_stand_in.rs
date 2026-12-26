@@ -151,10 +151,10 @@ impl Devices for StandIn {
         async move { Ok(same) }.boxed()
     }
 
-    fn occupied(&self) -> BoxFuture<'_, Result<bool>> {
+    fn occupied(&self) -> BoxFuture<'_, Result<Option<String>>> {
         let said = self.said();
         let occupied = said.occupied || said.in_place > 0;
-        async move { Ok(occupied) }.boxed()
+        async move { Ok(occupied.then(|| "another".to_string())) }.boxed()
     }
 
     fn freeze<'a>(&'a self, pid: &'a str) -> BoxFuture<'a, Result<Frozen, NotFrozen>> {
@@ -187,8 +187,8 @@ impl Devices for NoDevices {
         async { Ok(false) }.boxed()
     }
 
-    fn occupied(&self) -> BoxFuture<'_, Result<bool>> {
-        async { Ok(false) }.boxed()
+    fn occupied(&self) -> BoxFuture<'_, Result<Option<String>>> {
+        async { Ok(None) }.boxed()
     }
 
     fn freeze<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Frozen, NotFrozen>> {

@@ -208,6 +208,7 @@ async fn disk_backups_are_offered_only_if_the_config_says_so() {
         assert_eq!(setup.offer_disk_backups, offered);
         let (_, mut watch, handle) = crate::offsite::assemble(setup, &store);
         let devices = Arc::new(crate::offsite::disk_stand_in::NoDevices);
+        assert_eq!(handle.offers_disks(), offered);
         assert_eq!(handle.serve_disks(devices), offered);
         let now = crate::offsite::now_unix();
         for days in [0, 3] {

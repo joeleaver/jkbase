@@ -71,8 +71,8 @@ pub(crate) trait Devices: Send + Sync + 'static {
     /// and its [`Stamp`] is the same. `false` for a running app.
     fn unchanged<'a>(&'a self, pid: &'a str, stamp: Stamp) -> BoxFuture<'a, Result<bool>>;
 
-    /// Whether any snapshot is in place, of whichever app, left over ones included.
-    fn occupied(&self) -> BoxFuture<'_, Result<bool>>;
+    /// The project whose snapshot is in place, if any is, left over ones included.
+    fn occupied(&self) -> BoxFuture<'_, Result<Option<String>>>;
 
     /// Freeze `pid`'s disk as it is at one moment, and let the app run on. Refused, all is as before:
     /// the VM writes to its disk as it did, nothing is left of the snapshot, or the sweeper has it.
@@ -142,10 +142,6 @@ impl std::fmt::Display for Stage {
 
 /// Why a disk couldn't be frozen.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the devices themselves, `disk_copier`, come next")
-)]
 pub(crate) enum NotFrozen {
     /// There is no such disk any more.
     NoDisk,
@@ -157,10 +153,6 @@ pub(crate) enum NotFrozen {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the devices themselves, `disk_copier`, come next")
-)]
 pub(crate) enum Whose {
     Own,
     Others,
@@ -418,7 +410,7 @@ impl Worker {
         let (pid, mut tries) = (of.pid, 1);
         loop {
             let occupied = devices.occupied().await;
-            if occupied.context("looking for other snapshots")? {
+            if occupied.context("looking for other snapshots")?.is_some() {
                 return Ok(Err(Skip::Occupied));
             }
             check_room(&limits.room, &of.disk, &self.setup.work_dir)?;

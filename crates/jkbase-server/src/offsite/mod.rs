@@ -94,13 +94,14 @@ impl Offsite {
         &self.board
     }
 
+    /// Whether the config offers backups of data disks.
+    pub(crate) fn offers_disks(&self) -> bool {
+        self.disks.is_some()
+    }
+
     /// Start copying data disks, whose devices are `devices`, if the config offers that: the answer is
     /// whether it does, and so whether owners may be shown it. To be called once the VMs of the run
     /// before are adopted. Only the first call counts.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the devices themselves, `disk_copier`, come next")
-    )]
     pub(crate) fn serve_disks(&self, devices: Arc<dyn disk_copy::Devices>) -> bool {
         let Some(disks) = &self.disks else {
             return false;
