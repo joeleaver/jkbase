@@ -1,6 +1,7 @@
 # Disk backups: a nightly off-server copy of an app's data disk
 
-Status: **design, with a measured prototype** (2026-12-22). No product code yet. This is step 4 of the
+Status: **the server's side is written, and off** (2026-12-25): nothing of it runs until the backup config says `offer_disk_backups = true`, and the figures below are the prototype's.
+What is still to come is in the [order of work](#order-of-work). This is step 4 of the
 [slow-tier design's order of work](cold-storage-tier-design.md#order-of-work) and step 3 of
 [storage-scale-out-design.md](storage-scale-out-design.md). Everything after "a file is ready to seal" (sealing, copy records,
 locks, the keeper, retire notes) is that first document's and isn't repeated here.
@@ -54,6 +55,17 @@ they agree. The snapshot doesn't see writes through loop A, so it can be ready l
 - **A disk with more than 27 GB in use can't be copied.** That is what 30 MB/s reads in the 15 minutes a snapshot may live, and it follows from those two settings (`DiskLimits::readable`).
   A bigger one is refused before its freeze, so its app never pays for a copy that can't end. The operator gets an error at once, its owner is to be told in fixed words, and it is looked at again after 12 hours.
   Allocated bytes count, and an image never gives any back: deleting files in the app doesn't help.
+
+**Where it runs.** What is done to disks and VMs (`disk_copier.rs`) runs on the server's main runtime, never on the off-host job's thread: that has the lowest priority, and a pause would last as long as the host is busy.
+The job asks for a frozen disk and gets the image, the view and a hold on the snapshot. Each such call has a deadline and goes to its end even if the job no longer waits. **The snapshot ends with the hold**, whether that is ended, dropped, or lost in a panic:
+the app goes back to loop B and the devices go, by the same steps as [the sweep](#if-something-crashes), which goes on alone if that takes over a minute.
+
+**What isn't copied now:**
+
+- A disk whose VM is busy (being started, stopped or deployed) for 30 s, or whose last VM isn't proven dead.
+- **The disk of a jailed VM.** A server that starts after a crash couldn't find such a VM if it was left paused. No app's VM is jailed today.
+- Any disk, while another's snapshot is in place, also one that a crash or a failed way back left.
+- If a foreign loop holds the image for a moment, the job tries again twice, 2 s apart. For anything else it waits for the usual retry.
 
 ### Who else could write: one condition
 
@@ -125,7 +137,8 @@ Whoever gets it looks at the VM's state and incarnation again.
 
 - **A wake runs in its own task**, which keeps the lock until the VM runs or its Firecracker is dead. A client that hangs up only stops waiting. Attaching a disk also waits until no loop is left on the image, 10 s at most, and then fails with an error rather than go ahead.
 - **The lock is taken once, at the outermost call.** Inner functions, such as the deploy inside a wake, get the held guard as an argument and never lock.
-- **Reading a copy doesn't hold it, nor does binding loop B for a running app**, which can take a minute on a busy disk. Whoever then takes the lock to stop or attach cancels that preparation. For a sleeping app loop B is bound under the lock, and a wake waits for it as for its own.
+- **Reading a copy doesn't hold it, nor does binding loop B for a running app**, which can take a minute on a busy disk. Whoever then takes the lock to stop or attach cancels that preparation. The same goes for a sleeping app: a wake doesn't wait for it.
+- **A copy tries for the lock, it never queues.** Queueing would call off a sleep, and a copy is no reason to keep an app awake.
 - **While the devices exist, attaching the disk returns the live dm device**, never a new loop, so no write can pass by a snapshot.
 - Delete, restore and growing the disk **cancel the copy**: swap the snapshot's table for `error`, the reader gets `EIO`, remove. That took 0.3 s. Then they go on.
 - The platform lock is never held during a pause, so one slow disk doesn't stall other apps.
@@ -208,6 +221,8 @@ A frozen view that is dropped gets a table that fails, and its area is deleted a
 A planned restart waits for a pause in progress. It doesn't wait for a copy to be read: it ends it.
 
 ### Going back to an older server
+
+- **First of all, take the `offer_disk_backups` line out of the backup config**, if the older server is from before disk backups. It refuses a config with a setting it doesn't know, and doesn't start.
 
 - **From a server that runs:** stop or upgrade it in the usual way. If it logs `a disk copy's devices stay for the next server`, do as after a crash.
 - **After a crash:** start the newer server once more, let it come up, and stop it in the usual way. Then start the older one.
@@ -372,6 +387,8 @@ Each PR gets the adversarial review that isolation changes get.
 | 5 | **The keeper's disk check** | the keeper and its microVM |
 | 6 | **Restore one app**: fetch, intent, exchange, undo. A test that kills the server at every step | 1, 4 |
 | 7 | **`restore-disk`** for a lost server, runbook, one full rehearsal | 4 |
+
+**Written:** 1 to 4. The real devices' on-box tests (`disk_copier/onbox.rs`) and the limits on production's disks are still to be passed.
 
 PRs 1 and 3 can start at once. PR 5 needs no other PR here. **Turn it on after 4, 5 and 7**: a backup nobody has restored isn't one yet. PR 6 can follow: until it lands, restoring one app
 means `restore-disk` for that project alone, with jkbase-server stopped.
