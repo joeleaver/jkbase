@@ -54,6 +54,10 @@ pub struct MailboxExport {
     #[serde(default)]
     pub letter_bytes: u64,
     #[serde(default)]
+    pub events: u64,
+    #[serde(default)]
+    pub contacts: u64,
+    #[serde(default)]
     pub archive_bytes: u64,
     /// The archive was whole, with the numbers above, and was about to be made an object.
     #[serde(default)]
@@ -180,6 +184,8 @@ impl Store {
             why: None,
             letters: 0,
             letter_bytes: 0,
+            events: 0,
+            contacts: 0,
             archive_bytes: 0,
             completing: false,
             noticed: None,

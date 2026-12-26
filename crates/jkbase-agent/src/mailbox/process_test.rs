@@ -115,6 +115,8 @@ async fn an_export_reads_everything_and_can_do_nothing_else() {
     let person = export::Person::new(&mail).await;
     person.everything_is_read_byte_for_byte().await;
     person.what_changes_meanwhile_isnt_left_out().await;
+    let dav = person.calendars_and_contacts_are_read_as_a_client_gets_them();
+    dav.await;
     person.its_password_only_reads(&mail).await;
     person.an_app_password_gained_nothing().await;
     person.its_password_ends(&mail).await;

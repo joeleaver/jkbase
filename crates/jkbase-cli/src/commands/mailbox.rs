@@ -131,8 +131,8 @@ pub enum MailboxCommand {
         #[command(flatten)]
         at: At,
     },
-    /// Copy a mailbox's letters into a bucket of this project, as one tar archive. Its calendars and
-    /// contacts are not in it. The mailbox gets a letter that says it was exported
+    /// Copy a mailbox's letters, calendars and contacts into a bucket of this project, as one tar
+    /// archive. The mailbox gets a letter that says it was exported
     Export {
         address: String,
         /// Without it: how far the last export is

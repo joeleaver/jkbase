@@ -1,4 +1,4 @@
-//! `jkbase mail mailbox export`: a mailbox's letters into a bucket of the project
+//! `jkbase mail mailbox export`: a mailbox into a bucket of the project
 //! (docs/managed-mailboxes-design.md §8.5). The server does it by itself: this begins it and looks on,
 //! so that stopping this stops no export.
 //!
@@ -13,7 +13,20 @@ use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-const LEFT_OUT: &str = "Calendars and contacts aren't in the archive: it holds letters only.";
+/// What the archive has in it, by what the server says.
+fn holds(e: &Value) -> &'static str {
+    let has = |what: &str| {
+        let all = e["includes"].as_array();
+        all.is_some_and(|all| all.iter().any(|i| i == what))
+    };
+    match has("calendars") && has("contacts") {
+        true => {
+            "The archive holds the mailbox's letters, calendars and contacts. What others share with \
+             it is left out."
+        }
+        false => "Calendars and contacts aren't in the archive: it holds letters only.",
+    }
+}
 
 /// How an export is waited for.
 struct Patience {
@@ -43,7 +56,12 @@ fn look(e: &Value) -> Look {
         "done" => {
             let letters = e["letters"].as_u64().unwrap_or(0);
             let size = fmt_bytes(e["archive_bytes"].as_u64().unwrap_or(0));
-            let mut done = format!("done: {letters} letters, {size}, in {place}");
+            let count = |what: &str| match e[what].as_u64() {
+                Some(n) => format!("{n} {what}, "),
+                None => String::new(),
+            };
+            let others = count("events") + &count("contacts");
+            let mut done = format!("done: {letters} letters, {others}{size}, in {place}");
             if e["noticed"] == false {
                 done.push_str("\nThe mailbox couldn't be sent a letter that says so.");
             }
@@ -121,7 +139,7 @@ async fn show(
     let (Look::Goes(how) | Look::Done(how) | Look::Failed(how)) = look(&last);
     let asked = date(&last["asked_unix"]).unwrap_or_default();
     say(&format!("Export of {asked}: {how}"));
-    say(LEFT_OUT);
+    say(holds(&last));
     Ok(())
 }
 
@@ -136,7 +154,7 @@ async fn follow(
     let begun = ask(client.post(url).json(&json!({ "bucket": bucket }))).await?;
     let mut now = begun.context("not known to have begun; without --bucket this command tells")?;
     let id = text(&now, "id").to_string();
-    say(LEFT_OUT);
+    say(holds(&now));
     say("The server goes on by itself: you can stop this, and ask later without --bucket.");
     let (mut said, mut failures) = (String::new(), 0);
     loop {

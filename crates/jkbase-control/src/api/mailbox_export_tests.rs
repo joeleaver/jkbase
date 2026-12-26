@@ -53,17 +53,23 @@ async fn an_export_is_begun_and_its_state_told() {
     let (code, begun) = ask(&st, "t1", "POST", j!({"bucket": "b"})).await;
     assert_eq!((code, &begun["state"]), (202, &j!("waiting")));
     assert_eq!(begun["key"], "jo@a.example.tar");
-    assert_eq!(begun["includes"], j!(["letters"]));
-    assert_eq!(begun["letters"], Value::Null, "nothing is there yet");
+    assert_eq!(begun["includes"], j!(["letters", "calendars", "contacts"]));
+    for count in ["letters", "events", "contacts"] {
+        assert_eq!(begun[count], Value::Null, "nothing is there yet");
+    }
     assert_eq!(ask(&st, "t1", "GET", j!({})).await, (200, begun));
     let (code, again) = ask(&st, "t1", "POST", j!({"bucket": "b"})).await;
     assert_eq!(code, 409);
     assert!(says(&again).contains("waiting already"), "{again}");
     let row = st.store.unsettled_mailbox_exports().unwrap().remove(0);
-    let done = |r: &mut MailboxExport| (r.state, r.letters) = (ExportState::Done, 3);
+    let done = |r: &mut MailboxExport| {
+        r.state = ExportState::Done;
+        (r.letters, r.events, r.contacts) = (3, 2, 1);
+    };
     st.store.step_mailbox_export(&row, done).unwrap();
     let (_, now) = ask(&st, "t1", "GET", j!({})).await;
     assert_eq!((&now["state"], &now["letters"]), (&j!("done"), &j!(3)));
+    assert_eq!((&now["events"], &now["contacts"]), (&j!(2), &j!(1)));
 }
 
 #[tokio::test]

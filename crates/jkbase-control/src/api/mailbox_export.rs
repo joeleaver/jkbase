@@ -1,4 +1,4 @@
-//! A mailbox's letters into the project's own bucket (docs/managed-mailboxes-design.md §8.5). Here an
+//! A mailbox into the project's own bucket (docs/managed-mailboxes-design.md §8.5). Here an
 //! export is asked for, and its state read; the server does the work (`mail_vm/export.rs`), and
 //! whoever asked may go.
 //!
@@ -31,8 +31,11 @@ pub struct ExportStatus {
     pub why: Option<String>,
     /// In the archive, once it is `done`.
     pub letters: Option<u64>,
+    /// Of all its calendars, tasks included.
+    pub events: Option<u64>,
+    pub contacts: Option<u64>,
     pub archive_bytes: Option<u64>,
-    /// What of the mailbox is in it. Not its calendars or contacts.
+    /// What of the mailbox is in it.
     pub includes: &'static [&'static str],
     /// Whether the mailbox got a letter that says so; `null` until that was tried.
     pub noticed: Option<bool>,
@@ -51,8 +54,10 @@ impl From<MailboxExport> for ExportStatus {
             ended_unix: e.ended_unix,
             why: e.why,
             letters: done.then_some(e.letters),
+            events: done.then_some(e.events),
+            contacts: done.then_some(e.contacts),
             archive_bytes: done.then_some(e.archive_bytes),
-            includes: &["letters"],
+            includes: &["letters", "calendars", "contacts"],
             noticed: e.noticed,
         }
     }

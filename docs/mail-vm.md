@@ -127,20 +127,24 @@ wait (design §5.4). The program says `250` for a full mailbox too and keeps the
 
 ## A mailbox on its way out
 
-`jkbase mail mailbox export <address> --bucket <bucket>` puts a mailbox's letters into a bucket of the project's own, as
-`mailbox-exports/<address>/<time>-<id>.tar`, and `jkbase mail mailbox export <address>` tells how it goes. **Calendars and contacts
-aren't in the archive yet.** Whoever may make the mailbox's passwords may export it. The job is `jkbase-server/src/mail_vm/export.rs`;
-`jkbase-mail-admin/src/export/` reads the letters into a tar, streamed.
+`jkbase mail mailbox export <address> --bucket <bucket>` puts a mailbox's letters, calendars and contacts into a bucket of the project's own, as
+`mailbox-exports/<address>/<time>-<id>.tar`, and `jkbase mail mailbox export <address>` tells how it goes. Whoever may make the mailbox's passwords may export it. The job is `jkbase-server/src/mail_vm/export.rs`;
+`jkbase-mail-admin/src/export/` reads the mailbox into a tar, streamed.
 
-- It signs in as the mailbox, with a password of its own that ends after an hour, works from the host's address only and can change no
-  letter, folder or password. The mailbox role has the same rights to read, or the password couldn't; an ordinary app password doesn't
-  get them.
+- It signs in as the mailbox, with a password of its own that ends after an hour, works from the host's address only and can change
+  nothing in the mailbox, and no password. The mailbox role has the same rights to read, or the password couldn't; an ordinary app
+  password doesn't get those for JMAP.
 - `mail/<number>-<folder>/<number>.eml` is a letter, byte for byte. A letter in several folders is there once, under the first of them.
   `flags/*.json` names each letter's folders, flags and date; `folders.json` has the folders' true names.
+- `calendars/<number>-<calendar>/<number>.ics` is an event with all its repetitions, or a task, and
+  `contacts/<number>-<address book>/<number>.vcf` a contact, as the program gives them to any CalDAV or CardDAV client.
+  `calendars.json` and `contacts.json` have the true names of the calendars and address books. Only the mailbox's own are in it:
+  what others share with it, or it only subscribes to, is left out.
 - **`complete.json` comes last, with the counts. An archive without it is broken off.** A letter that was listed and couldn't be read
   is tried again, and if it still can't be after 5 listings the export fails and says so. Letters that come or go meanwhile may be in
-  it or not, and one whose conversation was joined with another may be in it twice.
-- Limits: an hour, 80 GB, a million letters, 1000 folders, 48 MiB a letter, 30 s without a byte. Over one, the export fails and says so.
+  it or not, and one whose conversation was joined with another may be in it twice. The same goes for events and contacts: they are listed until a
+  listing brings nothing new, and one that is moved meanwhile may be in it twice.
+- Limits: an hour, 80 GB, a million letters, events and contacts together, 1000 each of folders, calendars and address books, 48 MiB a letter, 30 s without a byte. Over one, the export fails and says so.
 - **The object is there only once the archive is whole.** Until then it is an unfinished upload, which counts against the project's
   storage quota like any other. However else the export ends, the upload is dropped.
 - It ends within seconds, and says why, when the mailbox is suspended or deleted, the VM is upgraded, sleeps, starts again or is

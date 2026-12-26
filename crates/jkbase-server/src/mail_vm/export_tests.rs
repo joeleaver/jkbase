@@ -35,6 +35,8 @@ async fn a_whole_mailbox_becomes_an_object_and_the_mailbox_is_told() {
     for letter in x.shelf.letters.lock().unwrap().iter() {
         assert!(has(&archive, letter));
     }
+    assert_eq!((row.events, row.contacts), (1, 0));
+    assert!(has(&archive, rig::EVENT));
     assert!(tar::Archive::new(&archive[..]).entries().unwrap().count() >= 3);
     eventually("a notice", async || x.row(&e).noticed == Some(true)).await;
     let letters = x.m.letters();

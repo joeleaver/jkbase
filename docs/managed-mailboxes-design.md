@@ -827,8 +827,8 @@ through to the VM.
 | Queue length, oldest entry, recipients | `x:QueuedMessage/query`, `/get`: no contents |
 | Cancel queued mail to outside addresses, only after a restore with the gate closed | `x:QueuedMessage/set` update, taking out those recipients |
 | Read back and delete the host's probe (§3.6, §5.4) | `Email/query`, `/get`, `/set` destroy, for the internal mailbox's id only |
-| Make an export's password: reads letters and folders, from the host's address, for an hour (§8.5) | `x:AppPassword/set` create |
-| Read a mailbox for its export, signed in as the mailbox with that password, never as the host | `Mailbox/query`, `/get`, `Email/query`, `/get`, and the download of a letter |
+| Make an export's password: reads letters, folders, calendars and contacts, from the host's address, for an hour (§8.5) | `x:AppPassword/set` create |
+| Read a mailbox for its export, signed in as the mailbox with that password, never as the host | `Mailbox/query`, `/get`, `Email/query`, `/get`, and the download of a letter; CalDAV and CardDAV `PROPFIND`, `REPORT sync-collection`, `GET` |
 | Holiday reply (later) | `VacationResponse/set` |
 | Apply settings (first boot, new version) | from the layer's file, by the agent, on loopback |
 
@@ -836,7 +836,7 @@ through to the VM.
   mail. It is random per VM, held only in the control store and the metadata image, tied to the host's address, and
   replaced on every upgrade. The public proxy never passes the path it works on (§4.5).
 - Answers come from a VM we don't trust: at most 1 MiB, 10 s (an export's 30 s), parsed into fixed types, never shown raw. A
-  letter in an export is passed on unread, with the length it was announced with.
+  letter, event or contact in an export is passed on unread, with the length it was announced with.
 - **Stalwart's own admin page is reachable by nobody**: the web admin isn't in the layer. This narrows §12.5, which
   left it to jkbase admins. Debugging uses the list above and the VM's log.
 
@@ -889,8 +889,8 @@ operator. It must be before the first other user.
 ### 8.5 Export
 
 `mailbox export` starts a job in the server. It makes a 1-hour, read-only app password and reads the mailbox over the VM's
-JMAP: messages byte for byte as `.eml` in folders, with flags in a small JSON file, calendars as `.ics`, contacts as
-`.vcf` (letters are built, calendars and contacts aren't). The archive goes to the project's own bucket. The host copies bodies without parsing them. IMAP
+JMAP: messages byte for byte as `.eml` in folders, with flags in a small JSON file; and over CalDAV and CardDAV its own
+calendars as `.ics` and contacts as `.vcf`. The archive goes to the project's own bucket. The host copies bodies without parsing them. IMAP
 tools work too, at any time, which is why it isn't a condition for the first release; the job is.
 
 ### 8.6 DNS for a customer's domain
@@ -1115,7 +1115,7 @@ else's.
 | 11 | **Console** Mail section | 2, 5 | customers |
 | 12 | **Upgrade** with copy and way back | 4 | customers |
 | 13 | **Backups for `.mail`**: copy job, keeper's check, restore, rehearsal | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
-| 14 | **Export**, in three PRs. 14a: one mailbox read into a tar archive (`jkbase-mail-admin/src/export/`). Built. 14b: the job, its API and command. Built, off. 14c: calendars and contacts | 5 | customers |
+| 14 | **Export**, in three PRs. 14a: one mailbox read into a tar archive (`jkbase-mail-admin/src/export/`). Built. 14b: the job, its API and command. Built, off. 14c: calendars and contacts in it. Built, off | 5 | customers |
 | 15 | **Source archive** and its URL | 3 | customers |
 | 16 | Holiday replies | 8b | later |
 | 17 | **Fork: deleted mail that isn't cleaned up yet counts** against its mailbox (§3.4) | 3 | customers |

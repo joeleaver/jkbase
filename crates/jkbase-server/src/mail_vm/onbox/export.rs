@@ -1,4 +1,4 @@
-//! On-box: a mailbox's letters from a real mail VM into a bucket, whole; and one cut in the middle by
+//! On-box: a mailbox with its letters, calendar and contacts from a real mail VM into a bucket, whole; and one cut in the middle by
 //! the VM's end, of which nothing is left. A few minutes; run as the whole life is (the header of
 //! `onbox.rs`), by the name `mail_vm::onbox::export::a_mailbox_becomes_an_archive`.
 
@@ -77,7 +77,8 @@ impl Exports {
                 let store = self.storage.store_of("shop").await;
                 let uploads = store.list_multipart_uploads(BUCKET).await.unwrap();
                 json!({
-                    "state": e.state, "why": e.why, "letters": e.letters, "told": e.noticed,
+                    "state": e.state, "why": e.why, "letters": e.letters,
+                    "events": e.events, "contacts": e.contacts, "told": e.noticed,
                     "objects": store.usage_counts().await.unwrap().1, "uploads": uploads.len(),
                 })
             }
@@ -134,6 +135,14 @@ fn a_mailbox_becomes_an_archive() {
         mail.append(&jo, n, size).unwrap();
     }
 
+    let home = |kind: &str| format!("/dav/{kind}/{}/default/", JO.replace('@', "%40"));
+    let event = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\nBEGIN:VEVENT\r\nUID:one\r\n\
+                 DTSTAMP:20260101T000000Z\r\nDTSTART:20990101T100000Z\r\nSUMMARY:an event\r\n\
+                 END:VEVENT\r\nEND:VCALENDAR\r\n";
+    let contact = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:one\r\nFN:a contact\r\nEND:VCARD\r\n";
+    mail.put(&jo, &(home("cal") + "one.ics"), "text/calendar", event);
+    mail.put(&jo, &(home("card") + "one.vcf"), "text/vcard", contact);
+
     server.does("exports on");
     // From a VM that sleeps.
     server.sleeps();
@@ -144,11 +153,12 @@ fn a_mailbox_becomes_an_archive() {
         (&json!("done"), &json!(true))
     );
     assert_eq!(done["letters"], sizes.len());
+    assert_eq!((&done["events"], &done["contacts"]), (&json!(1), &json!(1)));
     assert_eq!((&done["objects"], &done["uploads"]), (&json!(1), &json!(0)));
     server.does("export fetch");
     let file = std::fs::File::open(data.join("export.tar")).unwrap();
     let mut archive = tar::Archive::new(file);
-    let (mut letters, mut last) = (Vec::new(), String::new());
+    let (mut letters, mut others, mut last) = (Vec::new(), Vec::new(), String::new());
     for entry in archive.entries().unwrap() {
         let mut entry = entry.unwrap();
         last = entry.path().unwrap().to_str().unwrap().into();
@@ -156,9 +166,15 @@ fn a_mailbox_becomes_an_archive() {
             let mut text = String::new();
             entry.read_to_string(&mut text).unwrap();
             letters.push(text);
+        } else if last.ends_with(".ics") || last.ends_with(".vcf") {
+            let mut text = String::new();
+            entry.read_to_string(&mut text).unwrap();
+            others.push(text);
         }
     }
     assert_eq!(last, "complete.json");
+    assert_eq!(others.len(), 2);
+    assert!(others[0].contains("SUMMARY:an event") && others[1].contains("FN:a contact"));
     for (n, size) in (1..=3).zip(sizes) {
         let is = |l: &&String| l.contains(&format!("Subject: {n}\r\n"));
         let letter = letters.iter().find(is).unwrap();
