@@ -161,7 +161,6 @@ async fn it_is_cut_when_what_it_goes_by_changes() {
     x.failed(&e, "suspended").await;
 }
 
-/// It is given letters all the time, and still ends.
 /// The door sees it at the next letter, before anybody looks again; the customer hears why all the same.
 #[tokio::test(start_paused = true)]
 async fn an_upgrade_is_the_reason_also_when_the_door_sees_it_first() {
@@ -180,6 +179,7 @@ async fn an_upgrade_is_the_reason_also_when_the_door_sees_it_first() {
     );
 }
 
+/// It is given letters all the time, and still ends.
 #[tokio::test(start_paused = true)]
 async fn an_export_ends_after_an_hour() {
     let x = exports().await;
