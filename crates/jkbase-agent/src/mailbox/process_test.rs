@@ -6,6 +6,7 @@
 mod access;
 mod dav;
 mod delivery;
+mod downloads;
 mod export;
 mod harness;
 mod junk;
@@ -13,9 +14,11 @@ mod lifecycle;
 mod management;
 mod memory;
 mod own_address;
+mod passing;
 mod passwords;
 mod probe;
 mod sign_ins;
+mod uploads;
 
 use harness::Mail;
 
@@ -167,6 +170,35 @@ async fn letters_keep_the_real_program_to_its_memory() {
     mail.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn uploads_at_once_keep_the_real_program_to_its_memory() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    uploads::many_at_once_keep_to_the_memory(&mail).await;
+    uploads::commands_that_wait_keep_to_the_memory(&mail).await;
+    uploads::hundreds_of_slow_connections_keep_to_the_memory(&mail).await;
+    mail.stop().await;
+}
+
+/// Who sends letters over IMAP, in whatever way, keeps nobody else from it, and no part of a letter
+/// that isn't stored is taken for anything else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn uploads_leave_the_others_alone() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    uploads::who_never_ends_a_letter_keeps_nobody_out(&mail).await;
+    uploads::silent_and_slow_ones_keep_nobody_out(&mail).await;
+    uploads::nothing_of_a_refused_letter_is_a_command(&mail).await;
+    uploads::a_full_mailbox_is_the_only_one_that_is_full(&mail).await;
+    uploads::a_letter_that_waits_gives_up_its_room(&mail).await;
+    uploads::a_crash_leaves_nothing_of_a_letter(&mut mail).await;
+    mail.stop().await;
+}
+
 /// To measure by hand: one load of letters, as `LOAD_LETTERS` and the others in
 /// process_test/memory.rs say. Does nothing without it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -179,5 +211,88 @@ async fn how_much_memory_letters_take() {
     mail.prepare().await.unwrap();
     mail.serve().await;
     memory::measured(&mut mail).await;
+    mail.stop().await;
+}
+
+/// Hundreds of connections that read nothing of what they ask for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn unread_answers_keep_the_real_program_to_its_memory() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    downloads::unread_answers_keep_to_the_memory(&mut mail, 60).await;
+    mail.stop().await;
+}
+
+/// Whoever asks for letters, and however they read them, gets them right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn letters_come_whole_and_right() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    downloads::letters_come_byte_for_byte(&mail).await;
+    downloads::a_letter_that_goes_is_never_sent_wrong(&mail).await;
+    downloads::slow_ones_get_it_all_and_cut_ones_keep_nothing(&mail).await;
+    mail.stop().await;
+}
+
+/// Calendars that are asked for many times over, and not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn unread_calendars_keep_the_real_program_to_its_memory() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    downloads::unread_calendars_keep_to_the_memory(&mut mail).await;
+    mail.stop().await;
+}
+
+/// To measure by hand: how long a mail program takes for a whole mailbox. Does nothing without
+/// `LOAD_SYNC`, the number of small letters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn how_long_a_whole_mailbox_takes() {
+    if std::env::var_os("LOAD_SYNC").is_none() {
+        return;
+    }
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    downloads::sync(&mail).await;
+    mail.stop().await;
+}
+
+/// Requests about calendars whose bodies come slowly, at their largest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn request_bodies_keep_the_real_program_to_its_memory() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    passing::bodies_that_come_slowly_keep_to_the_memory(&mail).await;
+    mail.stop().await;
+}
+
+/// Letters that mailboxes send, large ones and ones that never end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn submissions_leave_the_others_alone() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    passing::submissions_keep_nobody_out(&mail).await;
+    mail.stop().await;
+}
+
+/// A large calendar over a slow connection, while others hold the room for answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn a_slow_reader_gets_all_of_a_calendar() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    passing::a_slow_reader_gets_a_large_calendar(&mut mail).await;
     mail.stop().await;
 }

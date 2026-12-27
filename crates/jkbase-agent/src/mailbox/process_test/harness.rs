@@ -30,7 +30,8 @@ pub const STRANGER: &str = "172.16.0.3";
 /// Where a mail program connects from: the host passes its connection on and says so.
 pub const CLIENT: &str = "198.51.100.7";
 
-pub const WAIT: Duration = Duration::from_secs(20);
+/// A letter may have to wait until those before it are stored.
+pub const WAIT: Duration = Duration::from_secs(45);
 
 /// The CPU this thread is on, alone. The mail VM has one, and how many threads the program starts and
 /// how much memory it keeps for them follow from that.
@@ -56,6 +57,7 @@ pub struct Mail {
     pub launches: Cell<usize>,
 }
 
+#[derive(Clone)]
 pub struct Mailbox {
     pub address: String,
     pub account_id: String,
@@ -266,6 +268,16 @@ impl Mail {
     pub async fn stop(&mut self) {
         let mut child = self.child.take().expect("running");
         first_boot::stop(&mut child).await.unwrap();
+    }
+
+    /// Ends it as a crash does.
+    pub async fn kill(&mut self) {
+        self.child.take().expect("running").kill().await.unwrap();
+    }
+
+    /// Where it keeps all it has.
+    pub fn data(&self) -> &std::path::Path {
+        std::path::Path::new(&self.paths.data)
     }
 
     /// All settings as the program has them, read as a recovery administrator.
@@ -574,6 +586,14 @@ impl Line {
         }
     }
 
+    /// It is open, and nothing has come since what was read last.
+    pub async fn is_silent(&mut self) -> bool {
+        let soon = Duration::from_millis(5);
+        tokio::time::timeout(soon, self.stream.fill_buf())
+            .await
+            .is_err()
+    }
+
     pub async fn send(&mut self, text: &str) {
         self.said = text.into();
         self.send_bytes(format!("{text}\r\n").as_bytes()).await;
@@ -582,6 +602,17 @@ impl Line {
     pub async fn send_bytes(&mut self, bytes: &[u8]) {
         // A closed connection shows in the next line read.
         let _ = self.stream.write_all(bytes).await;
+    }
+
+    /// What has come, as it is; nothing once the server has closed the connection.
+    pub async fn read_some(&mut self) -> Vec<u8> {
+        let read = tokio::time::timeout(WAIT, self.stream.fill_buf()).await;
+        let bytes = match read.expect("something comes") {
+            Ok(bytes) => bytes.to_vec(),
+            Err(_) => Vec::new(),
+        };
+        self.stream.consume(bytes.len());
+        bytes
     }
 
     /// An SMTP command and its whole answer.

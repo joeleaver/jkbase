@@ -132,6 +132,16 @@ impl Watch {
         watch
     }
 
+    /// How many connections the program has.
+    pub fn connections(&self) -> usize {
+        let files = std::fs::read_dir(format!("/proc/{}/fd", self.pid)).expect("the program runs");
+        files
+            .flatten()
+            .filter_map(|file| std::fs::read_link(file.path()).ok())
+            .filter(|to| to.to_string_lossy().starts_with("socket:"))
+            .count()
+    }
+
     /// The most since the last call, and what it is now, in MiB.
     pub fn most(&self) -> (usize, usize) {
         let now = held(self.pid).expect("the program runs");
@@ -337,7 +347,7 @@ pub async fn many_words_keep_to_it(mail: &mut Mail) {
     keeps_to_it(&watch, "deleted");
 }
 
-fn keeps_to_it(watch: &Watch, what: &str) {
+pub fn keeps_to_it(watch: &Watch, what: &str) {
     let (most, now) = watch.most();
     println!("{what}: at most {most} MiB, now {now}");
     assert!(most <= MOST, "{what}: {most} MiB");

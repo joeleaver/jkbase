@@ -201,6 +201,10 @@ impl<S: Read + Write> Imap<S> {
     }
 
     /// So that letters can be [read](Self::read).
+    pub(super) fn select_in(&mut self, folder: &str) {
+        self.say(&format!("SELECT {folder}")).unwrap();
+    }
+
     pub(super) fn select(&mut self) {
         self.select_in("INBOX");
     }
