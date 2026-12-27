@@ -31,7 +31,8 @@
 //! `access.rs` has a second, shorter one: app passwords revoked, with the host's reconciler;
 //! `upgrade.rs` a third: the mail server's upgrades, forward and back; `letters.rs` letters on their way
 //! meanwhile; `guesses.rs` wrong passwords at the ports; `export.rs` a mailbox read into a bucket,
-//! `export_cut.rs` what cuts that short.
+//! `export_cut.rs` what cuts that short; `memory.rs` letters full of new words, which the search
+//! index takes in steps.
 //!
 //! Not covered: a client on another machine, space that comes back by
 //! Stalwart's own hourly cleanup, a power cut, a Firecracker upgrade.
@@ -57,6 +58,7 @@ mod export;
 mod export_cut;
 mod guesses;
 mod letters;
+mod memory;
 mod ports;
 mod probe;
 mod upgrade;

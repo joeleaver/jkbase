@@ -167,6 +167,14 @@ how it goes. Whoever may make the mailbox's passwords may export it. The job is 
 In the log: `an export failed`, with the reason the customer was given, and before it what the operator needs to know
 beyond that.
 
+## Letters and search
+
+A letter can be found by its words some time after it is stored: the mail server puts it into its search index in the
+background, in steps that keep to the VM's memory. 400 letters of 1 MiB of ordinary text take half a minute, and as many
+of nothing but random characters over two minutes. What isn't indexed yet when the VM ends is indexed after its next
+start. A letter has at most 1 MiB in the index: of one with very much text, the words that come
+after that aren't found.
+
 ## When one fails
 
 1. The reason in `/admin/mail/planes`, then the log: `journalctl -u jkbase | grep -i 'mail'`.
@@ -193,5 +201,6 @@ beyond that.
 refuses a machine with a jkbase on it. `mail_vm/onbox/access.rs` beside it: app passwords revoked while the VM runs, while
 it sleeps, and right before it is killed; `upgrade.rs`: upgrades, forward and back, and how long the copy takes;
 `letters.rs`: letters on their way meanwhile; `guesses.rs`: who guesses passwords is refused; `export.rs`: a mailbox read
-into a bucket; `export_cut.rs`: exports cut in the middle, one of a mailbox in use, and how long a large one takes.
+into a bucket; `export_cut.rs`: exports cut in the middle, one of a mailbox in use, and how long a large one takes;
+`memory.rs`: letters full of new words, and a VM that is killed before they are indexed.
 `crates/jkbase-server/src/tap/mail_fence_onbox.rs`: the fence alone. Run them through `tools/onbox-ns.sh`, which gives them a network and mounts of their own, so that the machine's rules stay as they are.
