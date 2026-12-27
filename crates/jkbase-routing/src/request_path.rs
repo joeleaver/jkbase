@@ -85,7 +85,7 @@ impl SitePath {
 
 /// Strict RFC 3986 percent-decoding to raw bytes: `%` must be followed by two hex digits.
 /// `+` is NOT a space in a path. Bytes need not be UTF-8 (Linux file names are bytes).
-fn percent_decode(s: &str) -> Result<Vec<u8>, PathError> {
+pub(crate) fn percent_decode(s: &str) -> Result<Vec<u8>, PathError> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

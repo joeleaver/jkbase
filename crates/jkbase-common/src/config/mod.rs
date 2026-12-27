@@ -5,6 +5,7 @@
 mod database;
 mod facts;
 mod function;
+mod headers;
 mod l4;
 mod mail;
 mod server;
@@ -17,6 +18,7 @@ pub use facts::{
     PlatformEgress,
 };
 pub use function::{EgressPolicy, FunctionConfig, ResolvedEgress, resolve_egress};
+pub use headers::{HeaderSetting, HeadersConfig};
 pub use l4::{L4PortConfig, L4Proto};
 pub use mail::{MailConfig, MailEventsConfig, MailInboundConfig, fold_local, is_local_char};
 pub use server::{Builder, HealthCheckConfig, ServerConfig, VolumeConfig, rel_within};
@@ -148,6 +150,7 @@ impl ProjectConfig {
                 spa: site.spa.unwrap_or(false),
                 prefix: site.prefix.clone().unwrap_or_else(|| "/".to_string()),
                 domain: site.domain.clone(),
+                headers: site.headers.clone(),
                 // A built site's served content comes from the build output, not a
                 // committed `public` dir. Carry the flag so assemble_sites skips the
                 // committed-copy and the static build fills the slot instead.
@@ -180,6 +183,11 @@ impl ProjectConfig {
                     spa,
                     prefix: "/".to_string(),
                     domain: None,
+                    headers: self
+                        .hosting
+                        .as_ref()
+                        .map(|h| h.headers.clone())
+                        .unwrap_or_default(),
                     built: false,
                 });
             }
@@ -207,9 +215,13 @@ impl ProjectConfig {
     }
 
     /// `_sites.json` sidecar (multi-site routing). Emitted only when the manifest
-    /// declares explicit `[sites.*]` — the synthesized default site is implicit.
+    /// declares explicit `[sites.*]` — the synthesized default site is implicit — or
+    /// `[hosting.headers]`, which need the table to travel in. That `default` entry has no
+    /// `_site_default/` folder (its files are the deployment root), so an agent that predates
+    /// the headers drops it and serves the root as ever.
     pub fn sites_json(&self) -> Option<String> {
-        if self.sites.is_empty() {
+        let headers = self.hosting.as_ref().is_some_and(|h| !h.headers.is_empty());
+        if self.sites.is_empty() && !headers {
             return None;
         }
         serde_json::to_string_pretty(&self.resolved_sites()).ok()

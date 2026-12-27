@@ -14,6 +14,8 @@
 //! as lenient as it was before these limits existed, so a deployment that went live before
 //! intake enforced them keeps serving after the agent upgrades.
 
+use crate::headers::HeaderRules;
+use jkbase_common::config::ResolvedSite;
 use std::collections::HashMap;
 
 /// Largest `_routes.json` / `_sites.json` accepted. A real one is a few hundred bytes per entry.
@@ -50,6 +52,8 @@ pub struct SiteEntry {
     pub spa: bool,
     /// The host this site is bound to, as declared (`[sites.x] domain`), if any.
     pub domain: Option<String>,
+    /// The site's own response headers.
+    pub headers: HeaderRules,
 }
 
 impl SiteEntry {
@@ -70,6 +74,8 @@ pub enum TableError {
     TooManyEntries { found: usize, max: usize },
     /// A site name that is not one plain path component.
     BadSiteName(String),
+    /// A site's `headers` break a rule of [`crate::headers`].
+    BadHeaders { site: String, why: String },
 }
 
 impl std::fmt::Display for TableError {
@@ -84,6 +90,7 @@ impl std::fmt::Display for TableError {
                 f,
                 "invalid site name {n:?}: must be 1-{MAX_SITE_NAME} chars of [A-Za-z0-9_-]"
             ),
+            Self::BadHeaders { site, why } => write!(f, "site {site:?} headers: {why}"),
         }
     }
 }
@@ -111,7 +118,8 @@ pub fn parse_sites(bytes: &[u8]) -> Result<Vec<SiteEntry>, TableError> {
     if bytes.len() > MAX_TABLE_BYTES {
         return Err(TableError::TooLarge);
     }
-    let sites = sites_json(bytes)?;
+    let sites: Vec<ResolvedSite> =
+        serde_json::from_slice(bytes).map_err(|_| TableError::Malformed)?;
     if sites.len() > MAX_SITES {
         return Err(TableError::TooManyEntries {
             found: sites.len(),
@@ -121,7 +129,13 @@ pub fn parse_sites(bytes: &[u8]) -> Result<Vec<SiteEntry>, TableError> {
     if let Some(bad) = sites.iter().find(|s| !site_name_ok(&s.name)) {
         return Err(TableError::BadSiteName(bad.name.clone()));
     }
-    Ok(sites)
+    sites
+        .into_iter()
+        .map(|s| match HeaderRules::new(&s.headers) {
+            Ok(headers) => Ok(site_entry(s, headers)),
+            Err(why) => Err(TableError::BadHeaders { site: s.name, why }),
+        })
+        .collect()
 }
 
 /// Parse `_sites.json` as the in-VM agent always has: no size or count limit, and any site
@@ -131,22 +145,38 @@ pub fn parse_sites(bytes: &[u8]) -> Result<Vec<SiteEntry>, TableError> {
 /// one tenant whose deployment this is (a raw upload writes all of them), so a name that is not
 /// one plain component can only reach that tenant's own guest filesystem — never the host's or
 /// another tenant's. The strict rules exist for the HOST, which never uses this parser.
+///
+/// `headers` that break the rules are the one thing not taken as written: that site is served
+/// without them, never dropped for them (a table from before they had a meaning may say anything).
 pub fn parse_sites_in_vm(bytes: &[u8]) -> Result<Vec<SiteEntry>, TableError> {
-    sites_json(bytes)
-}
-
-fn sites_json(bytes: &[u8]) -> Result<Vec<SiteEntry>, TableError> {
-    let sites: Vec<jkbase_common::config::ResolvedSite> =
-        serde_json::from_slice(bytes).map_err(|_| TableError::Malformed)?;
+    let sites: Vec<ResolvedSite> = serde_json::from_slice(bytes)
+        .or_else(|_| {
+            let mut sites: Vec<serde_json::Value> = serde_json::from_slice(bytes)?;
+            for site in &mut sites {
+                if let Some(site) = site.as_object_mut() {
+                    site.remove("headers");
+                }
+            }
+            serde_json::from_value(sites.into())
+        })
+        .map_err(|_| TableError::Malformed)?;
     Ok(sites
         .into_iter()
-        .map(|s| SiteEntry {
-            name: s.name,
-            prefix: s.prefix,
-            spa: s.spa,
-            domain: s.domain,
+        .map(|s| {
+            let headers = HeaderRules::new(&s.headers).unwrap_or_default();
+            site_entry(s, headers)
         })
         .collect())
+}
+
+fn site_entry(s: ResolvedSite, headers: HeaderRules) -> SiteEntry {
+    SiteEntry {
+        name: s.name,
+        prefix: s.prefix,
+        spa: s.spa,
+        domain: s.domain,
+        headers,
+    }
 }
 
 /// Parse `_routes.json` strictly (the intake and host-edge rules), most specific prefix first.
@@ -212,9 +242,31 @@ fn typed_routes(routes: HashMap<String, jkbase_common::config::RouteTarget>) -> 
 pub struct Tables {
     pub routes: Vec<RouteEntry>,
     pub sites: Vec<SiteEntry>,
+    /// Headers for the deployment root's own files. See [`Self::retain_sites`].
+    pub root_headers: HeaderRules,
 }
 
+/// The site whose files are the deployment root when it is the only one: what `[hosting]`
+/// becomes, and a lone `[sites.default]`.
+const ROOT_SITE: &str = "default";
+
 impl Tables {
+    /// Drop every site whose folder the deployment doesn't have. When that is the default site,
+    /// its files are the deployment root, so the root answers with its headers.
+    pub fn retain_sites<E>(
+        &mut self,
+        mut has_folder: impl FnMut(&SiteEntry) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        for site in std::mem::take(&mut self.sites) {
+            if has_folder(&site)? {
+                self.sites.push(site);
+            } else if site.name == ROOT_SITE {
+                self.root_headers = site.headers;
+            }
+        }
+        Ok(())
+    }
+
     /// Both tables, strictly — `None` for a table the deployment does not have.
     ///
     /// `Err` is a REFUSED deployment, not an empty one: deploy intake refuses it outright, and
@@ -224,6 +276,7 @@ impl Tables {
         Ok(Self {
             routes: routes.map(parse_routes).transpose()?.unwrap_or_default(),
             sites: sites.map(parse_sites).transpose()?.unwrap_or_default(),
+            root_headers: HeaderRules::default(),
         })
     }
 }
