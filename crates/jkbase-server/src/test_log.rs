@@ -3,14 +3,17 @@
 use std::sync::OnceLock;
 use tracing::Dispatch;
 use tracing::subscriber::DefaultGuard;
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::{layer::SubscriberExt, registry};
 
 /// Send what this thread logs to `sub` until the guard is dropped. Use this, not `set_default`:
 /// while a process has a single subscriber, tracing asks only the thread that reaches a log line
 /// first whether anybody wants it. If that is another test's, which has none, the line is off for
-/// all. A second subscriber, kept for good, has it ask them all.
+/// all. A second subscriber, kept for good, has it ask them all. It wants nothing, so that no line is
+/// looked at, and settled for good, before `sub` is there.
 pub(crate) fn capture(sub: impl Into<Dispatch>) -> DefaultGuard {
     static SECOND: OnceLock<Dispatch> = OnceLock::new();
-    SECOND.get_or_init(|| Dispatch::new(tracing_subscriber::registry()));
+    SECOND.get_or_init(|| Dispatch::new(registry().with(LevelFilter::OFF)));
     tracing::dispatcher::set_default(&sub.into())
 }
 

@@ -16,6 +16,8 @@ use jkbase_mail::events::{
 };
 use jkbase_mail::policy::PolicyClient;
 use serde_json::{Value, json};
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::{layer::SubscriberExt, registry};
 
 fn stats(received: usize, deleted: usize, retried: usize, poisoned: usize) -> PassStats {
     PassStats {
@@ -61,8 +63,9 @@ fn capture_logs() -> (Captured, tracing::subscriber::DefaultGuard) {
         .finish();
     // While a process has a single subscriber, tracing asks only the thread that reaches a log line
     // first whether anybody wants it, and another test's says no for all. With two it asks both.
+    // The second wants nothing, so that no line is settled before `sub` is there.
     static SECOND: OnceLock<tracing::Dispatch> = OnceLock::new();
-    SECOND.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+    SECOND.get_or_init(|| tracing::Dispatch::new(registry().with(LevelFilter::OFF)));
     (c.clone(), tracing::subscriber::set_default(sub))
 }
 

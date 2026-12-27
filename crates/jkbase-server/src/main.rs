@@ -82,14 +82,14 @@ mod socket_activation;
 mod sparse;
 mod tap;
 mod teardown;
+#[cfg(test)]
+mod test_log;
 mod vm_identity;
 mod vm_launch;
 mod vm_lock;
 mod vm_ops;
 mod vm_retire;
 mod vm_runtime;
-#[cfg(test)]
-mod test_log;
 #[cfg(test)]
 mod vm_test_host;
 mod wake;
