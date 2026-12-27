@@ -5,7 +5,7 @@
 mod common;
 
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use common::events::*;
@@ -59,6 +59,10 @@ fn capture_logs() -> (Captured, tracing::subscriber::DefaultGuard) {
         .with_writer(move || w.clone())
         .with_ansi(false)
         .finish();
+    // While a process has a single subscriber, tracing asks only the thread that reaches a log line
+    // first whether anybody wants it, and another test's says no for all. With two it asks both.
+    static SECOND: OnceLock<tracing::Dispatch> = OnceLock::new();
+    SECOND.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
     (c.clone(), tracing::subscriber::set_default(sub))
 }
 

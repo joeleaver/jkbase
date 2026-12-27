@@ -89,6 +89,8 @@ mod vm_ops;
 mod vm_retire;
 mod vm_runtime;
 #[cfg(test)]
+mod test_log;
+#[cfg(test)]
 mod vm_test_host;
 mod wake;
 mod wake_commit;

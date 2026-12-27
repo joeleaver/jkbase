@@ -104,10 +104,10 @@ mod tests {
             .with_writer(OneLine(move || k.clone()))
             .finish();
         let evil = "x\n\u{1b}[2m2026-01-01T00:00:00Z\u{1b}[0m forged\r\0y\n";
-        tracing::subscriber::with_default(sub, || {
-            tracing::info!(project = %evil, error = ?evil, "failed: {evil}");
-            tracing::info!(target: "jkbase_x", project = %"p", "VM awake");
-        });
+        let log = crate::test_log::capture(sub);
+        tracing::info!(project = %evil, error = ?evil, "failed: {evil}");
+        tracing::info!(target: "jkbase_x", project = %"p", "VM awake");
+        drop(log);
         let out = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
         let lines: Vec<&str> = out.split('\n').collect();
         assert_eq!(lines.len(), 3, "two events, two lines: {out:?}");
@@ -127,7 +127,7 @@ mod tests {
         let sub = tracing_subscriber::fmt()
             .with_writer(OneLine(move || k.clone()))
             .finish();
-        let _on = tracing::subscriber::set_default(sub);
+        let _on = crate::test_log::capture(sub);
         let two_more = SIGN_OF_LIFE * 2 + Duration::from_secs(1);
         assert!(
             tokio::time::timeout(two_more, sign_of_life())

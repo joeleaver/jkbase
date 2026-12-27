@@ -126,7 +126,7 @@ impl Host {
             .with_max_level(tracing::Level::TRACE)
             .with_writer(to)
             .finish();
-        let _logging = tracing::subscriber::set_default(sub);
+        let _logging = crate::test_log::capture(sub);
         let (data, config) = (self.data.to_str().unwrap(), self.config.to_str().unwrap());
         let own = [
             "restore-files",
@@ -305,7 +305,11 @@ async fn no_store_to_replace_is_no_warning() {
     let r = h.run(&h.args(&["--yes"]), "", false).await;
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(!r.log.contains("WARN"), "{}", r.log);
-    assert!(r.log.contains("no store with an index was here"));
+    assert!(
+        r.log.contains("no store with an index was here"),
+        "{}",
+        r.log
+    );
     assert!(!r.out.contains("The replaced store"), "{}", r.out);
     assert_eq!(contents(&h.live()).await, h.want);
 }

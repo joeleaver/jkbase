@@ -243,7 +243,7 @@ impl New {
             .with_max_level(tracing::Level::TRACE)
             .with_writer(move || to.clone())
             .finish();
-        let _logging = tracing::subscriber::set_default(sub);
+        let _logging = crate::test_log::capture(sub);
         let (data, config) = (self.data(), self.dir.path().join("backup.toml"));
         let own = [
             command,

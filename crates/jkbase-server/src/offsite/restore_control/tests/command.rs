@@ -77,7 +77,7 @@ async fn run_to(
         .with_max_level(tracing::Level::TRACE)
         .with_writer(move || to.clone())
         .finish();
-    let _logging = tracing::subscriber::set_default(sub);
+    let _logging = crate::test_log::capture(sub);
     let data = l.data();
     let own = [
         "restore-control",

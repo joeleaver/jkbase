@@ -166,7 +166,7 @@ mod tests {
                 .with_ansi(false)
                 .with_writer(to)
                 .finish();
-            let _logging = tracing::subscriber::set_default(sub);
+            let _logging = crate::test_log::capture(sub);
             wire_db_callbacks(&mut state, &planes, dir.path(), None);
         }
         let log = std::fs::read_to_string(log).unwrap();

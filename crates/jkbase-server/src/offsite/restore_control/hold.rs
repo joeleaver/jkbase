@@ -103,7 +103,9 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || to.clone())
             .finish();
-        let up = tracing::subscriber::with_default(sub, || remind(dir.path()));
+        let log = crate::test_log::capture(sub);
+        let up = remind(dir.path());
+        drop(log);
         assert_eq!(up, age.is_some());
         String::from_utf8(logs.0.lock().unwrap().clone()).unwrap()
     }
