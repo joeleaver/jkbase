@@ -188,6 +188,9 @@ fn paths_are_plain_and_unique() {
     for date in ["\"/a\" = 1979-05-27", "X-A = 1979-05-27"] {
         assert!(rules(date).unwrap_err().contains("a date"), "{date}");
     }
+    let whole = "[sites.s]\npublic = \"p\"\nheaders = 1979-05-27";
+    let why = ProjectConfig::parse(whole).unwrap_err().to_string();
+    assert!(why.contains("a date"), "{why}");
 }
 
 #[test]
@@ -231,4 +234,35 @@ fn number_and_size_are_bounded_over_the_whole_site() {
             .unwrap_err()
             .contains("bytes in all")
     );
+}
+
+/// Reading stops at the first header or path too many: what follows here isn't JSON, which only
+/// a reader that went on would notice. Repeated keys can't hide any from the count.
+#[test]
+fn reading_stops_at_the_first_too_many_or_repeated() {
+    let read = |json: &str| {
+        serde_json::from_str::<HeadersConfig>(json)
+            .unwrap_err()
+            .to_string()
+    };
+    let headers: String = (0..=MAX_HEADERS)
+        .map(|i| format!(r#""X-{i}":"1","#))
+        .collect();
+    for json in [format!("{{{headers} !"), format!(r#"{{"/a":{{{headers} !"#)] {
+        let why = read(&json);
+        assert!(why.contains("64 headers"), "{why}");
+    }
+    let paths: String = (0..=MAX_HEADER_PATHS)
+        .map(|i| format!(r#""/{i}":{{}},"#))
+        .collect();
+    let why = read(&format!("{{{paths} !"));
+    assert!(why.contains("32 paths"), "{why}");
+    for json in [
+        r#"{"X-A":"1","X-A":"1", !"#,
+        r#"{"/a":{"X-A":"1","X-A":"1", !"#,
+        r#"{"/a":{"X-A":"1"},"/a":{"X-A":"1"}, !"#,
+    ] {
+        let why = read(json);
+        assert!(why.contains("given twice"), "{json}: {why}");
+    }
 }

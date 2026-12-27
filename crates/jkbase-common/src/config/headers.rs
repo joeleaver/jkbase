@@ -5,7 +5,7 @@
 
 use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt;
 
 /// Most header lines one site may declare, over all its paths. Below hyper's 100 headers per
@@ -21,7 +21,8 @@ const TOML_DATE: &str = "$__toml_private_datetime";
 /// of it. A header name can't contain `/`, so a key is never both.
 ///
 /// TENANT input that the shared proxy parses per request: the only way to a non-empty one is
-/// `Deserialize`, which stops at the first entry over [`MAX_HEADERS`] / [`MAX_HEADER_PATHS`].
+/// `Deserialize`, which stops at the first entry over [`MAX_HEADERS`] / [`MAX_HEADER_PATHS`] and
+/// at a repeated key (JSON allows them), so [`Self::count`] is what was really there to parse.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct HeadersConfig(BTreeMap<String, HeaderSetting>);
@@ -57,6 +58,25 @@ impl HeaderSetting {
     }
 }
 
+/// Put one entry in: refused when its key is there already, or is `toml`'s stand-in for a date.
+fn add<T, E: Error>(map: &mut BTreeMap<String, T>, key: String, value: T) -> Result<(), E> {
+    if key == TOML_DATE {
+        return Err(E::custom(
+            "a date is not a header value or a table of headers: quote it",
+        ));
+    }
+    match map.entry(key) {
+        Entry::Vacant(e) => {
+            e.insert(value);
+            Ok(())
+        }
+        Entry::Occupied(e) => {
+            let key: String = e.key().chars().take(80).collect();
+            Err(E::custom(format_args!("{key:?} is given twice")))
+        }
+    }
+}
+
 fn too_many_headers<E: Error>() -> E {
     E::custom(format_args!(
         "more than the {MAX_HEADERS} headers allowed for one site"
@@ -85,7 +105,7 @@ impl<'de> Deserialize<'de> for HeadersConfig {
                             "more than the {MAX_HEADER_PATHS} paths with headers allowed for one site"
                         )));
                     }
-                    out.insert(key, setting);
+                    add(&mut out, key, setting)?;
                 }
                 Ok(HeadersConfig(out))
             }
@@ -109,16 +129,11 @@ impl<'de> Deserialize<'de> for HeaderSetting {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut headers = BTreeMap::new();
-                let mut seen = 0;
                 while let Some((name, value)) = map.next_entry::<String, String>()? {
-                    if name == TOML_DATE {
-                        return Err(A::Error::custom("a date is not a header value: quote it"));
-                    }
-                    seen += 1;
-                    if seen > MAX_HEADERS {
+                    add(&mut headers, name, value)?;
+                    if headers.len() > MAX_HEADERS {
                         return Err(too_many_headers());
                     }
-                    headers.insert(name, value);
                 }
                 Ok(HeaderSetting::Path(headers))
             }

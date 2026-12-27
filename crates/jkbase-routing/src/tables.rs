@@ -161,6 +161,7 @@ pub fn parse_sites(bytes: &[u8]) -> Result<Vec<SiteEntry>, TableError> {
 ///
 /// `headers` that break the rules are the one thing not taken as written: that site is served
 /// without them, never dropped for them (a table from before they had a meaning may say anything).
+/// Ones that don't even parse (the wrong shape, a repeated key, too many) cost every site its own.
 pub fn parse_sites_in_vm(bytes: &[u8]) -> Result<Vec<SiteEntry>, TableError> {
     let sites: Vec<ResolvedSite> = serde_json::from_slice(bytes)
         .or_else(|_| {
