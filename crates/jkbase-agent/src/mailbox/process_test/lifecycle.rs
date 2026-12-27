@@ -40,6 +40,39 @@ pub async fn first_boot_survives_being_cut_short_and_is_done_once(mail: &mut Mai
     assert_same(&once, &mail.dump().await);
 }
 
+/// The recovery administrator's password is random, so its beginning may be that of a hash.
+pub async fn any_recovery_password_lets_in(mail: &mut Mail) {
+    for start in [
+        "_",
+        "-",
+        "$",
+        "$1$",
+        "$6$",
+        "$argon2id$",
+        "{",
+        "{SHA}",
+        "{PLAIN}",
+    ] {
+        let password = format!("{start}0123456789-0123456789");
+        assert!(!mail.dump_as(&password).await["x:Role"].is_null());
+    }
+}
+
+/// A start that can't work says so at once, and the next one isn't held back by it.
+pub async fn a_refused_recovery_administrator_is_an_error_at_once(mail: &mut Mail) {
+    let began = std::time::Instant::now();
+    let refused = crate::mailbox::first_boot::prepare(&mail.facts, &mail.paths, |m| {
+        let mut m = m.clone();
+        m.env
+            .insert("STALWART_RECOVERY_ADMIN".into(), "admin:another".into());
+        mail.launch(&m)
+    });
+    let e = format!("{:#}", refused.await.expect_err("not its administrator"));
+    assert!(e.contains("refuses its recovery administrator"), "{e}");
+    assert!(began.elapsed() < WAIT, "{:?}", began.elapsed());
+    mail.prepare().await.unwrap();
+}
+
 fn assert_same(before: &BTreeMap<String, Value>, after: &BTreeMap<String, Value>) {
     let mut changed = String::new();
     for (kind, was) in before {

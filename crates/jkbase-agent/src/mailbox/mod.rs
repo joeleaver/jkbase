@@ -93,9 +93,11 @@ pub(crate) fn manifest(run: &Run, facts: &MailboxFacts, paths: &Paths) -> Server
             env.insert("STALWART_RECOVERY_MODE_OFFLINE".into(), "1".into());
             env.insert("STALWART_RECOVERY_MODE_PORT".into(), HTTP_PORT.to_string());
             env.insert("STALWART_RECOVERY_MODE_LOG_LEVEL".into(), "warn".into());
+            // Said to be the password itself. Without that, Stalwart goes by how it begins, and one
+            // with a `_` in front (1 in 64 of ours) is to it the hash of some other password.
             env.insert(
                 "STALWART_RECOVERY_ADMIN".into(),
-                format!("{}:{admin_password}", first_boot::RECOVERY_ADMIN),
+                format!("{}:{{PLAIN}}{admin_password}", first_boot::RECOVERY_ADMIN),
             );
             HTTP_PORT
         }
@@ -162,6 +164,19 @@ mod tests {
         }
         let restore = manifest(&Run::AfterRestore { at: 7 }, &facts(), &paths);
         assert_eq!(restore.cmd[3..], ["--after-restore=7"]);
+    }
+
+    /// That the real program then takes any is in process_test/lifecycle.rs.
+    #[test]
+    fn the_recovery_password_is_said_to_be_one_and_not_a_hash() {
+        let run = Run::Recovery {
+            admin_password: "_begins-as-a-hash-does".into(),
+        };
+        let m = manifest(&run, &facts(), &Paths::in_vm(Path::new("/layer")));
+        assert_eq!(
+            m.env["STALWART_RECOVERY_ADMIN"],
+            "admin:{PLAIN}_begins-as-a-hash-does"
+        );
     }
 
     #[test]
