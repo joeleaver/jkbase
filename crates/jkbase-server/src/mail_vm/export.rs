@@ -215,7 +215,14 @@ impl<C: Connect> Exporter<C> {
         let upload = HostUpload::begin(self.storage.clone(), to, "application/x-tar").await;
         let upload = upload.map_err(|e| said(project, e))?;
         let (counts, upload) = tokio::select! {
-            read = self.read(row, &plane, start, upload) => read?,
+            read = self.read(row, &plane, start, upload) => match read {
+                Ok(read) => read,
+                // A change is seen at the door too, where it is an error like any other.
+                Err(why) => {
+                    let changed = self.fit(row, Some((&plane, Some(start)))).await.err();
+                    return Err(changed.unwrap_or(why));
+                }
+            },
             why = self.unfit(row, Some((&plane, Some(start)))) => return Err(why),
         };
 
