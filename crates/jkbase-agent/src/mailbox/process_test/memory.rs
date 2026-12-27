@@ -290,7 +290,7 @@ pub async fn measured(mail: &mut Mail) {
 const MOST: usize = 300;
 
 /// Letters full of new words, many times what one write to the index may hold, for two mailboxes,
-/// from mail programs and from outside, with a restart while some aren't indexed yet.
+/// from mail programs and from outside, with a restart while most of a mailbox isn't indexed yet.
 pub async fn many_words_keep_to_it(mail: &mut Mail) {
     let by_program = Load {
         text: Text::Distinct,
@@ -316,7 +316,11 @@ pub async fn many_words_keep_to_it(mail: &mut Mail) {
     let mut c = Line::imap_as(&ann).await;
     assert!(c.imap("SELECT INBOX").await.contains("a1 OK"));
     let indexed = c.search(ALL).await;
-    assert!(indexed < by_program.letters, "nothing is left to index");
+    println!(
+        "indexed before the restart: {indexed} of {}",
+        by_program.letters
+    );
+    assert!(indexed <= by_program.letters / 2, "little is left to index");
     drop(c);
     mail.stop().await;
     mail.serve().await;

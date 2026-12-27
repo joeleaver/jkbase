@@ -32,19 +32,17 @@ pub const CLIENT: &str = "198.51.100.7";
 
 pub const WAIT: Duration = Duration::from_secs(20);
 
-/// The first CPU this process may use. The mail VM has one, and how many threads the program starts
-/// and how much memory it keeps for them follow from that.
+/// The CPU this thread is on, alone. The mail VM has one, and how many threads the program starts and
+/// how much memory it keeps for them follow from that.
 fn one_cpu() -> std::io::Result<libc::cpu_set_t> {
-    // SAFETY: plain syscalls and macros on sets of the right size, for which zeros are valid.
+    // SAFETY: a plain syscall, and a set for which zeros are valid.
     unsafe {
-        let mut may: libc::cpu_set_t = std::mem::zeroed();
-        if libc::sched_getaffinity(0, size_of_val(&may), &mut may) != 0 {
+        let cpu = libc::sched_getcpu();
+        if cpu < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let cpus = 0..libc::CPU_SETSIZE as usize;
-        let first = cpus.into_iter().find(|n| libc::CPU_ISSET(*n, &may));
         let mut one: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_SET(first.expect("a CPU"), &mut one);
+        libc::CPU_SET(cpu as usize, &mut one);
         Ok(one)
     }
 }

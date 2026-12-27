@@ -1,7 +1,7 @@
 //! On-box: letters of nothing but new words in a real mail VM. The mail server writes its search index
 //! in steps of a bounded size, so it goes on running however many come, and each letter is found by
 //! its words afterwards. Run as the whole life is (the header of `onbox.rs`), by the name
-//! `mail_vm::onbox::memory::letters_full_of_words_fit`; about 2 minutes. `JKB_LETTERS`,
+//! `mail_vm::onbox::memory::letters_full_of_words_fit`; about 3 minutes. `JKB_LETTERS`,
 //! `JKB_LETTER_BYTES` and `JKB_ORDINARY=1`, for text such as people write, make it another load;
 //! `JKB_LOOKED_FOR` is how many of the letters are looked for.
 //!
@@ -95,7 +95,7 @@ fn letters_full_of_words_fit() {
     for n in all.iter().step_by(step) {
         found(from_mut(&mut imap), own_word(&make(*n, size)), begun);
     }
-    // Each is written whole, and the last ones come last.
+    // The last ones come last.
     found(
         from_mut(&mut imap),
         own_word(&make(letters as u64 - 1, size)),
@@ -141,6 +141,8 @@ fn letters_from_outside_and_after_a_death_fit() {
         );
     };
 
+    // Open from the start: it breaks if the mail server ends.
+    let mut imap = pass.mail.imap(&pass.jo);
     let begun = Instant::now();
     let outside = 0..number("JKB_LETTERS", 150) as u64;
     for n in outside.clone() {
@@ -150,7 +152,6 @@ fn letters_from_outside_and_after_a_death_fit() {
             std::thread::sleep(Duration::from_millis(500));
         }
     }
-    let mut imap = pass.mail.imap(&pass.jo);
     let come = |imap: &mut Imap| FOLDERS.map(|f| imap.count_in(f)).iter().sum::<usize>();
     while come(&mut imap) < outside.end as usize {
         assert!(begun.elapsed() < INDEXED, "letters from outside don't come");

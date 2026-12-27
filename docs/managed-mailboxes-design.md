@@ -200,7 +200,7 @@ plan with. Whether 384 MiB would do hasn't been tried.
 **What the search index takes is bounded, whatever the letters hold** [M]. It is written in steps of at most about
 64,000 words and one letter more, and 12 MiB of what was there before; text for it is collected up to 8 MiB and one
 letter more. In the VM, 400 letters of 1 MiB of nothing but new words, stored as fast as one connection takes them, bring
-the program to 118 to 132 MiB of its own memory, in four runs; ordinary text to 53.
+the program to 118 to 132 MiB of its own memory, read in the VM every 20 ms, in four runs; ordinary text to 53.
 
 A first boot takes 8 to 9 s until clients are served, a wake from a snapshot 0.4 s [M].
 

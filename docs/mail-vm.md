@@ -172,7 +172,8 @@ beyond that.
 A letter can be found by its words some time after it is stored: the mail server puts it into its search index in the
 background, in steps that keep to the VM's memory. 400 letters of 1 MiB of ordinary text take half a minute, and as many
 of nothing but random characters over two minutes. What isn't indexed yet when the VM ends is indexed after its next
-start.
+start. A letter has at most 1 MiB in the index: of one with very much text, the words that come
+after that aren't found.
 
 ## When one fails
 
