@@ -374,3 +374,40 @@ fn hosting_headers_apply_to_the_root_and_bad_ones_leave_it_to_the_vm() {
         );
     }
 }
+
+/// As the agent's own test of the same table (`http/tests/site_headers.rs`).
+#[test]
+fn on_a_bound_host_paths_are_below_each_sites_mount() {
+    let h = Hosting::new("bound-headers");
+    let t = h.tree("app", 1);
+    for site in ["play", "studio", "docs"] {
+        write(&t.join(format!("_site_{site}/index.html")), site.as_bytes());
+    }
+    write(
+        &t.join("_sites.json"),
+        br#"[{"name":"play","public":"p","spa":true,"prefix":"/play","domain":"app","headers":{
+               "X-Site":"play","/embed/*":{"X-Embed":"1"}}},
+            {"name":"studio","public":"s","spa":true,"prefix":"/","domain":"app","headers":{
+               "X-Site":"studio","/embed/*":{"X-Embed":"2"},"/play/embed/*":{"X-Embed":"never"}}},
+            {"name":"docs","public":"d","spa":true,"prefix":"/docs","domain":"docs.example.com",
+               "headers":{"X-Site":"docs","/embed/*":{"X-Embed":"3"}}}]"#,
+    );
+    for (host_site, path, site, embed) in [
+        ("studio", "/play/embed/x", "play", Some("1")),
+        ("studio", "/play/", "play", None),
+        ("studio", "/embed/x", "studio", Some("2")),
+        ("studio", "/docs/embed/x", "studio", None), // docs isn't on this host
+        ("docs", "/embed/x", "docs", Some("3")),     // and is the root of its own
+        ("docs", "/docs/embed/x", "docs", None),
+    ] {
+        let a = answer(run(
+            &h,
+            "app",
+            1,
+            &request("GET", path, &[], Some(host_site)),
+        ));
+        assert_eq!(a.headers["x-site"], site, "{host_site} {path}");
+        let got = a.headers.get("x-embed").map(|v| v.to_str().unwrap());
+        assert_eq!(got, embed, "{host_site} {path}");
+    }
+}

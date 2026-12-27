@@ -337,8 +337,14 @@ async fn digest(
     }
 }
 
+/// Most differing headers one log line names.
+const MAX_NAMED: usize = 8;
+
 /// The fields in which the two answers differ. A VM 304 confirms a 200 the edge would send, and
 /// repeats all its headers: then only the status and the headers are compared.
+///
+/// A site names its own headers, so only the first [`MAX_NAMED`] are named: a VM that withholds
+/// them all can't fill the log.
 fn differences(vm: &Observed, edge: &Observed) -> Vec<String> {
     let mut out = Vec::new();
     let mut differs = |field: &str| out.push(field.to_string());
@@ -359,10 +365,13 @@ fn differences(vm: &Observed, edge: &Observed) -> Vec<String> {
             differs("content");
         }
     }
-    for name in edge.headers.keys() {
-        if vm.headers.get(name) != edge.headers.get(name) {
-            differs(name.as_str());
-        }
+    let mut names = (edge.headers.keys()).filter(|n| vm.headers.get(*n) != edge.headers.get(*n));
+    for name in names.by_ref().take(MAX_NAMED) {
+        differs(name.as_str());
+    }
+    let more = names.count();
+    if more > 0 {
+        differs(&format!("{more} more headers"));
     }
     // Not by name: only a VM can put one here, and these go to the log.
     if vm.headers.keys().any(|n| !edge.headers.contains_key(n)) {
@@ -509,6 +518,14 @@ mod tests {
                 ["a header only the VM sends"]
             );
         }
+        let mut many = with(200, None);
+        for i in 0..64 {
+            let name: header::HeaderName = format!("x-{i}").parse().unwrap();
+            many.headers.insert(name, HeaderValue::from_static("1"));
+        }
+        let named = differences(&with(200, None), &many);
+        assert_eq!(named.len(), MAX_NAMED + 1);
+        assert_eq!(named[MAX_NAMED], "56 more headers");
         let mut h = HeaderMap::new();
         for name in ["etag", "last-modified", "date", "content-length", coop] {
             h.insert(name, HeaderValue::from_static("1"));

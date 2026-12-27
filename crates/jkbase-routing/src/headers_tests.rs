@@ -1,5 +1,5 @@
 use super::*;
-use jkbase_common::config::ProjectConfig;
+use jkbase_common::config::{MAX_HEADER_PATHS, MAX_HEADERS, ProjectConfig};
 
 const COOP: &str = "cross-origin-opener-policy";
 const COEP: &str = "cross-origin-embedder-policy";
@@ -185,6 +185,9 @@ fn paths_are_plain_and_unique() {
             .unwrap_err()
             .contains("a header value (a string)")
     );
+    for date in ["\"/a\" = 1979-05-27", "X-A = 1979-05-27"] {
+        assert!(rules(date).unwrap_err().contains("a date"), "{date}");
+    }
 }
 
 #[test]
@@ -201,11 +204,13 @@ fn number_and_size_are_bounded_over_the_whole_site() {
     assert!(
         rules(&many(MAX_HEADERS + 1))
             .unwrap_err()
-            .contains("65 headers")
+            .contains("more than the 64 headers")
     );
     // One in the site's table and the rest under a path still add up.
     let split = format!("Y = \"1\"\n[sites.s.headers.\"/a\"]\n{}", many(MAX_HEADERS));
-    assert!(rules(&split).is_err());
+    assert!(rules(&split).unwrap_err().contains("64 headers"));
+    let under_a_path = format!("[sites.s.headers.\"/a\"]\n{}", many(MAX_HEADERS + 1));
+    assert!(rules(&under_a_path).unwrap_err().contains("64 headers"));
 
     let paths = |n: usize| {
         (0..n)
@@ -216,7 +221,7 @@ fn number_and_size_are_bounded_over_the_whole_site() {
     assert!(
         rules(&paths(MAX_HEADER_PATHS + 1))
             .unwrap_err()
-            .contains("33 paths")
+            .contains("more than the 32 paths")
     );
 
     let sized = |n: usize| format!("X-A = \"{}\"", "v".repeat(n - 3));

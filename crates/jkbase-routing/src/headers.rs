@@ -12,12 +12,8 @@
 use crate::request_path::percent_decode;
 use jkbase_common::config::{HeaderSetting, HeadersConfig};
 
-/// Most header lines one site may declare, over all its paths. Below hyper's 100 headers per
-/// message with room for the platform's own.
-pub const MAX_HEADERS: usize = 64;
-/// Most paths with headers of their own.
-pub const MAX_HEADER_PATHS: usize = 32;
-/// Most bytes of names, values and paths together, per site.
+/// Most bytes of names, values and paths together, per site. (How many there may be is
+/// [`HeadersConfig`]'s to refuse, before they are all read.)
 pub const MAX_HEADER_BYTES: usize = 8 * 1024;
 
 /// Headers a site can't set, lowercase, and why.
@@ -153,8 +149,8 @@ impl HeaderRules {
     pub fn new(config: &HeadersConfig) -> Result<Self, String> {
         let mut site = Vec::new();
         let mut rules = Vec::new();
-        let (mut count, mut bytes) = (0, 0);
-        for (key, setting) in &config.0 {
+        let mut bytes = 0;
+        for (key, setting) in config.iter() {
             match setting {
                 HeaderSetting::Value(value) => {
                     if key.starts_with('/') {
@@ -163,7 +159,6 @@ impl HeaderRules {
                             shown(key)
                         ));
                     }
-                    count += 1;
                     bytes += key.len() + value.len();
                     site.push(header(key, value)?);
                 }
@@ -174,10 +169,9 @@ impl HeaderRules {
                             shown(key)
                         ));
                     }
-                    let mut set = Vec::with_capacity(headers.len().min(MAX_HEADERS));
+                    let mut set = Vec::with_capacity(headers.len());
                     bytes += key.len();
                     for (name, value) in headers {
-                        count += 1;
                         bytes += name.len() + value.len();
                         set.push(header(name, value)?);
                     }
@@ -187,17 +181,6 @@ impl HeaderRules {
                     });
                 }
             }
-        }
-        if count > MAX_HEADERS {
-            return Err(format!(
-                "{count} headers, more than the {MAX_HEADERS} allowed"
-            ));
-        }
-        if rules.len() > MAX_HEADER_PATHS {
-            return Err(format!(
-                "{} paths, more than the {MAX_HEADER_PATHS} allowed",
-                rules.len()
-            ));
         }
         if bytes > MAX_HEADER_BYTES {
             return Err(format!(

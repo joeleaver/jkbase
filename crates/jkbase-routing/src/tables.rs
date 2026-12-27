@@ -22,6 +22,9 @@ use std::collections::HashMap;
 pub const MAX_TABLE_BYTES: usize = 1 << 20;
 /// Most sites in `_sites.json`. A manifest declares a handful.
 pub const MAX_SITES: usize = 256;
+/// Most header lines in `_sites.json`, over all sites: what parsing it may cost the edge, which
+/// does so per request.
+pub const MAX_TABLE_HEADERS: usize = 1024;
 /// Most routes in `_routes.json`.
 pub const MAX_ROUTES: usize = 1024;
 /// Longest site name: the server's own intake limit (`validate_manifest`'s `name_ok`).
@@ -74,6 +77,8 @@ pub enum TableError {
     TooManyEntries { found: usize, max: usize },
     /// A site name that is not one plain path component.
     BadSiteName(String),
+    /// Over [`MAX_TABLE_HEADERS`] lines in all.
+    TooManyHeaders(usize),
     /// A site's `headers` break a rule of [`crate::headers`].
     BadHeaders { site: String, why: String },
 }
@@ -89,6 +94,10 @@ impl std::fmt::Display for TableError {
             Self::BadSiteName(n) => write!(
                 f,
                 "invalid site name {n:?}: must be 1-{MAX_SITE_NAME} chars of [A-Za-z0-9_-]"
+            ),
+            Self::TooManyHeaders(found) => write!(
+                f,
+                "{found} headers over all sites, more than the {MAX_TABLE_HEADERS} allowed"
             ),
             Self::BadHeaders { site, why } => write!(f, "site {site:?} headers: {why}"),
         }
@@ -129,6 +138,10 @@ pub fn parse_sites(bytes: &[u8]) -> Result<Vec<SiteEntry>, TableError> {
     if let Some(bad) = sites.iter().find(|s| !site_name_ok(&s.name)) {
         return Err(TableError::BadSiteName(bad.name.clone()));
     }
+    let headers = sites.iter().map(|s| s.headers.count()).sum();
+    if headers > MAX_TABLE_HEADERS {
+        return Err(TableError::TooManyHeaders(headers));
+    }
     sites
         .into_iter()
         .map(|s| match HeaderRules::new(&s.headers) {
@@ -151,15 +164,10 @@ pub fn parse_sites(bytes: &[u8]) -> Result<Vec<SiteEntry>, TableError> {
 pub fn parse_sites_in_vm(bytes: &[u8]) -> Result<Vec<SiteEntry>, TableError> {
     let sites: Vec<ResolvedSite> = serde_json::from_slice(bytes)
         .or_else(|_| {
-            let mut sites: Vec<serde_json::Value> = serde_json::from_slice(bytes)?;
-            for site in &mut sites {
-                if let Some(site) = site.as_object_mut() {
-                    site.remove("headers");
-                }
-            }
-            serde_json::from_value(sites.into())
+            let sites: Vec<SiteWithoutHeaders> = serde_json::from_slice(bytes)?;
+            Ok(sites.into_iter().map(ResolvedSite::from).collect())
         })
-        .map_err(|_| TableError::Malformed)?;
+        .map_err(|_: serde_json::Error| TableError::Malformed)?;
     Ok(sites
         .into_iter()
         .map(|s| {
@@ -167,6 +175,32 @@ pub fn parse_sites_in_vm(bytes: &[u8]) -> Result<Vec<SiteEntry>, TableError> {
             site_entry(s, headers)
         })
         .collect())
+}
+
+/// A site read past `headers` that aren't even the right shape. As strict as [`ResolvedSite`]
+/// about the rest.
+#[derive(serde::Deserialize)]
+struct SiteWithoutHeaders {
+    name: String,
+    public: String,
+    spa: bool,
+    prefix: String,
+    #[serde(default)]
+    domain: Option<String>,
+}
+
+impl From<SiteWithoutHeaders> for ResolvedSite {
+    fn from(s: SiteWithoutHeaders) -> Self {
+        Self {
+            name: s.name,
+            public: s.public,
+            spa: s.spa,
+            prefix: s.prefix,
+            domain: s.domain,
+            headers: Default::default(),
+            built: false,
+        }
+    }
 }
 
 fn site_entry(s: ResolvedSite, headers: HeaderRules) -> SiteEntry {

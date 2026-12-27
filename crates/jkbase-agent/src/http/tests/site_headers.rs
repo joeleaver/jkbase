@@ -120,3 +120,39 @@ async fn hosting_headers_apply_to_the_root() {
     }
     assert_eq!(fetch(addr, "/_sites.json", &[]).await.0, 404);
 }
+
+/// On a bound host the root site's paths are the whole address, and a site mounted beside it
+/// keeps its prefix. As the edge's own test of the same table (`edge/tests/resolve_tests.rs`).
+#[tokio::test]
+async fn on_a_bound_host_paths_are_below_each_sites_mount() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    for site in ["play", "studio", "docs"] {
+        std::fs::create_dir(dir.join(format!("_site_{site}"))).unwrap();
+        std::fs::write(dir.join(format!("_site_{site}/index.html")), site).unwrap();
+    }
+    std::fs::write(
+        dir.join("_sites.json"),
+        r#"[{"name":"play","public":"p","spa":true,"prefix":"/play","domain":"app","headers":{
+               "X-Site":"play","/embed/*":{"X-Embed":"1"}}},
+            {"name":"studio","public":"s","spa":true,"prefix":"/","domain":"app","headers":{
+               "X-Site":"studio","/embed/*":{"X-Embed":"2"},"/play/embed/*":{"X-Embed":"never"}}},
+            {"name":"docs","public":"d","spa":true,"prefix":"/docs","domain":"docs.example.com",
+               "headers":{"X-Site":"docs","/embed/*":{"X-Embed":"3"}}}]"#,
+    )
+    .unwrap();
+    let addr = serve_agent(dir).await;
+    for (host_site, path, site, embed) in [
+        ("studio", "/play/embed/x", "play", Some("1")),
+        ("studio", "/play/", "play", None),
+        ("studio", "/embed/x", "studio", Some("2")),
+        ("studio", "/docs/embed/x", "studio", None), // docs isn't on this host
+        ("docs", "/embed/x", "docs", Some("3")),     // and is the root of its own
+        ("docs", "/docs/embed/x", "docs", None),
+    ] {
+        let (_, h) = fetch(addr, path, &[("x-jkbase-site", host_site)]).await;
+        assert_eq!(h["x-site"], site, "{host_site} {path}");
+        let got = h.get("x-embed").map(|v| v.to_str().unwrap());
+        assert_eq!(got, embed, "{host_site} {path}");
+    }
+}

@@ -182,8 +182,9 @@ With the `[hosting]` shortcut the tables are `[hosting.headers]` and `[hosting.h
 don't allow it and cut its link to sign-in popups, so no site gets them unless it asks.)
 
 - **Paths** are matched against the address the visitor asked for, *below the site's `prefix`*: for a
-  site at `/play`, `"/embed/*"` covers `/play/embed/…`. On the host a site is bound to with
-  `domain`, that is the whole path. `"/"` is only the site's own address, not `/index.html`. Write a
+  site at `/play`, `"/embed/*"` covers `/play/embed/…`. On a host bound with
+  `domain`, the site bound to it (with several, the one with the shortest `prefix`) is the root, so
+  its paths are the whole address; the others keep their `prefix` there. `"/"` is only the site's own address, not `/index.html`. Write a
   path as the file is named (`"/my file.js"`, no `%20`); a trailing `/` makes no difference; `*` is
   only allowed as the last part.
 - **Which rule wins:** all rules that match apply together. When several set the same header, the most
@@ -196,7 +197,8 @@ don't allow it and cut its link to sign-in popups, so no site gets them unless i
   `ETag`, `Last-Modified`, `Expires`, `Pragma`, `Age`, `Vary`, `Cache-Status`, `Cache-Tag`, `CDN-*`,
   `Surrogate-*`), `Set-Cookie`, `Clear-Site-Data`, `Strict-Transport-Security`, `Alt-Svc`, connection
   headers (`Connection`, `Upgrade`, `Proxy-*`, …) and `X-Jkbase-*`.
-- **Limits** per site: 64 headers, 32 paths, 8 KiB in all; values are plain ASCII on one line.
+- **Limits** per site: 64 headers, 32 paths, 8 KiB in all; 1024 headers over all sites of a project.
+  Values are plain ASCII on one line.
 
 > A browser keeps a file with a fingerprinted name (`app-3f9c2b1a.js`) for a year, together with the
 > headers it came with. If you add headers such as `Cross-Origin-Embedder-Policy` to a site people

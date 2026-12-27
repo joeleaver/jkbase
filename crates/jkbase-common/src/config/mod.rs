@@ -18,7 +18,7 @@ pub use facts::{
     PlatformEgress,
 };
 pub use function::{EgressPolicy, FunctionConfig, ResolvedEgress, resolve_egress};
-pub use headers::{HeaderSetting, HeadersConfig};
+pub use headers::{HeaderSetting, HeadersConfig, MAX_HEADER_PATHS, MAX_HEADERS};
 pub use l4::{L4PortConfig, L4Proto};
 pub use mail::{MailConfig, MailEventsConfig, MailInboundConfig, fold_local, is_local_char};
 pub use server::{Builder, HealthCheckConfig, ServerConfig, VolumeConfig, rel_within};

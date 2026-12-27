@@ -328,3 +328,45 @@ fn bad_headers_are_refused_by_the_host_and_left_out_in_the_vm() {
     let why = parse_sites(table.as_bytes()).unwrap_err().to_string();
     assert!(why.contains("\"b\"") && why.contains("ETag"), "{why}");
 }
+
+/// Reading past bad headers forgives nothing else: a table that was malformed before stays so.
+#[test]
+fn only_headers_are_forgiven_in_the_vm() {
+    for site in [
+        r#"{"name":"a","name":"b","public":".","spa":true,"prefix":"/","headers":7}"#,
+        r#"{"name":"a","spa":true,"prefix":"/","headers":7}"#,
+        r#"{"name":"a","public":".","spa":"yes","prefix":"/","headers":7}"#,
+    ] {
+        assert_eq!(
+            parse_sites_in_vm(format!("[{site}]").as_bytes()).unwrap_err(),
+            TableError::Malformed,
+            "{site}"
+        );
+    }
+}
+
+/// The edge parses the table per request, so all sites together are bounded too.
+#[test]
+fn headers_are_bounded_over_the_whole_table() {
+    let table = |sites: usize| {
+        let headers: Vec<String> = (0..64).map(|i| format!(r#""X-{i}":"1""#)).collect();
+        let headers = headers.join(",");
+        let sites: Vec<String> = (0..sites)
+            .map(|i| {
+                format!(
+                    r#"{{"name":"s{i}","public":".","spa":true,"prefix":"/{i}","headers":{{{headers}}}}}"#
+                )
+            })
+            .collect();
+        format!("[{}]", sites.join(","))
+    };
+    let most = MAX_TABLE_HEADERS / 64;
+    assert_eq!(parse_sites(table(most).as_bytes()).unwrap().len(), most);
+    let over = table(most + 1);
+    assert_eq!(
+        parse_sites(over.as_bytes()).unwrap_err(),
+        TableError::TooManyHeaders(MAX_TABLE_HEADERS + 64)
+    );
+    // Only the shared host needs that bound.
+    assert_eq!(parse_sites_in_vm(over.as_bytes()).unwrap().len(), most + 1);
+}
