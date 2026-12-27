@@ -270,7 +270,11 @@ impl Mail {
 
     /// All settings as the program has them, read as a recovery administrator.
     pub async fn dump(&mut self) -> BTreeMap<String, Value> {
-        let password = "dump-0123456789-0123456789";
+        self.dump_as("dump-0123456789-0123456789").await
+    }
+
+    /// The same, with this password for the recovery administrator.
+    pub async fn dump_as(&mut self, password: &str) -> BTreeMap<String, Value> {
         let run = Run::Recovery {
             admin_password: password.into(),
         };

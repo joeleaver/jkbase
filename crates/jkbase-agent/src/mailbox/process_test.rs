@@ -45,6 +45,15 @@ async fn the_layers_settings_on_the_real_program() {
     lifecycle::a_restore_makes_clients_start_over_once(&mut mail, &user).await;
 }
 
+/// The one administrator of the first boot, whatever its random password is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn the_recovery_administrator_of_the_real_program() {
+    let mut mail = Mail::new();
+    lifecycle::a_refused_recovery_administrator_is_an_error_at_once(&mut mail).await;
+    lifecycle::any_recovery_password_lets_in(&mut mail).await;
+}
+
 /// Mail on its way in, by the host's own LMTP client.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]

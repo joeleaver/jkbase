@@ -9,11 +9,12 @@
 //! Each step is recorded once done, and can be repeated if it wasn't. Any failure is an `Err`, on
 //! which nothing may be served: a mail server with half its settings has open doors.
 
-use super::jmap::Client;
+use super::jmap::{Client, HttpStatus};
 use super::settings::{self, Ids, Settings};
 use super::{Paths, Run, manifest};
 use crate::container_supervisor::ServerManifest;
 use anyhow::{Context, Result, bail};
+use hyper::StatusCode;
 use jkbase_common::mailbox::{
     HOST_ACCOUNT, HOST_ROLE, HTTP_PORT, INTERNAL_DOMAIN, MAILBOX_ROLE, MailboxFacts, PROBE_ACCOUNT,
 };
@@ -187,18 +188,28 @@ async fn apply(
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, HTTP_PORT));
     let client = Client::new(addr, RECOVERY_ADMIN, admin_password);
 
+    until_it_answers(child, &client).await?;
+    let ids = settings::apply(settings, &client, facts, paths).await?;
+    accounts(&client, &ids, facts).await
+}
+
+async fn until_it_answers(child: &mut Child, client: &Client) -> Result<()> {
     let deadline = Instant::now() + START_TIMEOUT;
     while let Err(e) = client.list("x:Role").await {
         if let Some(status) = child.try_wait()? {
             bail!("the mail server ended in recovery mode: {status}");
+        }
+        // It has its administrator before it listens, so asking again gets the same answer.
+        let status = e.downcast_ref::<HttpStatus>();
+        if status.is_some_and(|s| s.0 == StatusCode::UNAUTHORIZED) {
+            return Err(e).context("the mail server refuses its recovery administrator");
         }
         if Instant::now() >= deadline {
             return Err(e).context("the mail server didn't answer in recovery mode");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let ids = settings::apply(settings, &client, facts, paths).await?;
-    accounts(&client, &ids, facts).await
+    Ok(())
 }
 
 /// The two accounts that are ours. Not in the settings file, because of their passwords.
@@ -298,6 +309,8 @@ fn random_secret() -> Result<String> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn facts() -> MailboxFacts {
         MailboxFacts {
@@ -411,6 +424,52 @@ mod tests {
         let runs = fake.0.borrow();
         assert_eq!(runs.len(), 1, "once per restore, after the failed one");
         assert_eq!(runs[0].cmd.last().unwrap(), "--after-restore=7");
+    }
+
+    /// Answers each connection with the next of these statuses, and says how many it has answered.
+    async fn answering(statuses: &'static [&'static str]) -> (Client, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = Client::new(listener.local_addr().unwrap(), RECOVERY_ADMIN, "secret");
+        let answered = Arc::new(AtomicUsize::new(0));
+        let count = answered.clone();
+        tokio::spawn(async move {
+            for status in statuses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                // All of it, or closing would reset the connection before the answer is read.
+                let mut asked = Vec::new();
+                while !asked.ends_with(b"}") {
+                    assert_ne!(stream.read_buf(&mut asked).await.unwrap(), 0);
+                }
+                let body = r#"{"methodResponses":[["x:Role/get",{"list":[]},"0"]]}"#;
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                count.fetch_add(1, Ordering::SeqCst);
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        (client, answered)
+    }
+
+    #[tokio::test]
+    async fn a_refused_administrator_ends_the_wait_and_a_server_not_ready_does_not() {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (client, answered) = answering(&["503 Service Unavailable", "200 OK"]).await;
+        until_it_answers(&mut child, &client).await.unwrap();
+        assert_eq!(answered.load(Ordering::SeqCst), 2);
+
+        let (client, answered) = answering(&["401 Unauthorized", "200 OK"]).await;
+        let e = until_it_answers(&mut child, &client).await.unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("refuses its recovery administrator"), "{e}");
+        assert!(e.contains("401"), "{e}");
+        assert_eq!(answered.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -3,9 +3,9 @@
 
 use anyhow::{Context, Result, bail};
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::Request;
 use hyper::body::Bytes;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Map, Value, json};
 use std::net::SocketAddr;
@@ -19,6 +19,18 @@ const MAX_ANSWER: usize = 8 * 1024 * 1024;
 /// The most objects Stalwart puts in one answer (its `maxObjectsInGet`; more are left out without
 /// a word).
 const MAX_OBJECTS: usize = 500;
+
+/// An answer other than success. Found in an error by `downcast_ref`.
+#[derive(Debug)]
+pub(super) struct HttpStatus(pub StatusCode);
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
 
 pub(super) struct Client {
     addr: SocketAddr,
@@ -71,7 +83,7 @@ impl Client {
             .to_bytes();
         conn.abort();
         if !status.is_success() {
-            bail!("HTTP {status}");
+            return Err(HttpStatus(status).into());
         }
         let mut answer: Value = serde_json::from_slice(&answer).context("answer is not JSON")?;
         let result = answer["methodResponses"][0].take();

@@ -129,7 +129,8 @@ Stalwart's file holds only where its store is. Everything else is objects in the
 [R]. So first boot is:
 
 1. The agent starts Stalwart in recovery mode, bound to loopback, with a random administrator that
-   exists only in that process's environment.
+   exists only in that process's environment. Its password is passed as `{PLAIN}<password>`: without
+   that, Stalwart takes one that begins as a hash does (`_`, `$`, `{`) for a hash, and refuses it.
 2. It applies the settings file from the layer, sets the host's management account to the secret in the
    metadata image, writes `settings version N` and a hash naming that secret, and stops it.
 3. It starts it normally, **without** the recovery administrator, which would otherwise be a full
