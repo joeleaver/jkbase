@@ -6,12 +6,12 @@
 use anyhow::Result;
 use http_body_util::Full;
 use hyper::body::Bytes;
-use hyper::header::HeaderValue;
+use hyper::header::{HeaderName, HeaderValue};
 use hyper::{HeaderMap, Request, Response, StatusCode, Uri};
 use jkbase_routing::policy::{
     Conditionals, RangeOutcome, cache_control, guess_mime, not_modified, parse_range, range_applies,
 };
-use jkbase_routing::{Found, StaticAnswer, StaticWalk, Step, folder_location};
+use jkbase_routing::{Found, StaticAnswer, StaticTarget, StaticWalk, Step, folder_location};
 use std::fs::Metadata;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -75,6 +75,20 @@ pub async fn handle_static_with_path(
     conds: &ReqConds,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     serve_static(root, path, client, spa, false, conds).await
+}
+
+/// Add the site's own headers to its answer, whatever the status ([`StaticTarget::headers`]).
+pub fn add_headers<B>(mut resp: Response<B>, target: &StaticTarget<'_, '_>) -> Response<B> {
+    for (name, value) in target.headers() {
+        // Checked when the table was parsed; one hyper refuses anyway is left out.
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            resp.headers_mut().insert(name, value);
+        }
+    }
+    resp
 }
 
 async fn serve_static(

@@ -183,6 +183,13 @@ On the Overboard card's figures, Playweft's engine drops from 37.8 MB to 9.1 MB 
   pinning a hand-named file for a year, so a site should declare it. Use the planned header settings (card
   `cmr2j82ne00l3k4f31g1sivl7`), which also brings COOP/COEP.
 
+- A site's own headers (`[sites.<name>.headers]`, `[hosting.headers]`; README, "Response headers") travel
+  in `_sites.json` and are checked and matched by `jkbase_routing::headers` for the VM and the edge alike,
+  and the compare mode compares them. Caching headers are refused there; declaring long caching is still to
+  come. `[hosting]` has no site folder, so its headers sit in a `default` entry whose folder is missing:
+  `Tables::retain_sites` gives them to the deployment root. An agent older than this drops that entry
+  and sends no headers.
+
 ### Metering, quota and waking
 
 - Count the bytes sent, after compression, per project, and add them to the same monthly bandwidth total.

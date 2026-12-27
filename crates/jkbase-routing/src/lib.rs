@@ -20,12 +20,14 @@
 //!
 //! - [`policy`] decides a resolved file's headers (Content-Type, Cache-Control, ranges and
 //!   conditionals) from its name and the request alone, so both answer with the same headers.
+//! - [`headers`] checks the response headers a site declares and picks a path's.
 //!
 //! [`Caller::Edge`] is the proxy's view: anything it cannot answer with certainty — the
 //! `/_jkbase/` namespace, an upgrade, a method other than GET/HEAD, a route, a probe it is
 //! unsure of — is [`Decision::Vm`], so the VM stays the correct fallback for everything.
 
 mod decide;
+pub mod headers;
 pub mod policy;
 mod request_path;
 mod select;

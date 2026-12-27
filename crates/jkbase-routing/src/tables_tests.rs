@@ -238,3 +238,150 @@ fn a_refused_table_is_not_an_empty_one() {
         TableError::Malformed
     );
 }
+
+const BARE: &str = r#"{"name":"a","public":".","spa":true,"prefix":"/a"}"#;
+
+/// Headers as a manifest writes them arrive whole, whether the site is a `[sites.*]` or
+/// `[hosting]`; a manifest without any writes the table it always has.
+#[test]
+fn a_manifests_headers_reach_the_tables() {
+    let json = |toml: &str| {
+        jkbase_common::config::ProjectConfig::parse(toml)
+            .unwrap()
+            .sites_json()
+    };
+    let headers = r#""X-A" = "1""#;
+    let site = json(&format!(
+        "[sites.a]\npublic = \"p\"\n[sites.a.headers]\n{headers}"
+    ))
+    .unwrap();
+    let sites = parse_sites(site.as_bytes()).unwrap();
+    assert_eq!(sites[0].headers.for_path("/x"), [("x-a", "1")]);
+    assert_eq!(parse_sites_in_vm(site.as_bytes()).unwrap(), sites);
+
+    let hosting = json(&format!(
+        "[hosting]\npublic = \"p\"\n[hosting.headers]\n{headers}"
+    ))
+    .unwrap();
+    let mut tables = Tables::parse(None, Some(hosting.as_bytes())).unwrap();
+    // Its files are the root, not `_site_default/`.
+    tables.retain_sites(|_| Ok::<_, ()>(false)).unwrap();
+    assert!(tables.sites.is_empty());
+    assert_eq!(tables.root_headers.for_path("/x"), [("x-a", "1")]);
+
+    assert_eq!(json("[hosting]\npublic = \"p\"\n"), None);
+    assert!(
+        !json("[sites.a]\npublic = \"p\"\n")
+            .unwrap()
+            .contains("headers")
+    );
+}
+
+/// Only the default site lends its headers to the root, and only without a folder of its own.
+#[test]
+fn a_dropped_sites_headers_reach_the_root_only_from_the_default_site() {
+    let table = r#"[
+        {"name":"default","public":".","spa":true,"prefix":"/","headers":{"X-A":"default"}},
+        {"name":"other","public":".","spa":true,"prefix":"/o","headers":{"X-A":"other"}}]"#;
+    let load = |has: &[&str]| {
+        let mut t = Tables::parse(None, Some(table.as_bytes())).unwrap();
+        t.retain_sites(|s| Ok::<_, ()>(has.contains(&s.name.as_str())))
+            .unwrap();
+        t
+    };
+    assert_eq!(load(&[]).root_headers.for_path("/"), [("x-a", "default")]);
+    assert_eq!(
+        load(&["other"]).root_headers.for_path("/"),
+        [("x-a", "default")]
+    );
+    assert!(load(&["default"]).root_headers.for_path("/").is_empty());
+}
+
+/// The host refuses a table whose headers break the rules; the agent serves the site without
+/// them, and the other sites untouched.
+#[test]
+fn bad_headers_are_refused_by_the_host_and_left_out_in_the_vm() {
+    for bad in [
+        r#"{"Set-Cookie":"a=b"}"#,
+        r#"{"X-A":"a\r\nX-B: c"}"#,
+        r#"{"X-A":1}"#,
+        r#"{"/a":{"X-A":["x"]}}"#,
+        r#"["X-A"]"#,
+        "7",
+        "null",
+    ] {
+        let table = format!(
+            r#"[{{"name":"b","public":".","spa":false,"prefix":"/b","headers":{bad}}},{BARE}]"#
+        );
+        assert!(
+            matches!(
+                parse_sites(table.as_bytes()),
+                Err(TableError::BadHeaders { .. } | TableError::Malformed)
+            ),
+            "{bad}"
+        );
+        let sites = parse_sites_in_vm(table.as_bytes()).unwrap();
+        assert_eq!(sites.len(), 2, "{bad}");
+        assert!(sites.iter().all(|s| s.headers == HeaderRules::default()));
+    }
+    let table = r#"[{"name":"b","public":".","spa":false,"prefix":"/b","headers":{"ETag":"x"}}]"#;
+    let why = parse_sites(table.as_bytes()).unwrap_err().to_string();
+    assert!(why.contains("\"b\"") && why.contains("ETag"), "{why}");
+}
+
+/// Reading past bad headers forgives nothing else: a table that was malformed before stays so.
+#[test]
+fn only_headers_are_forgiven_in_the_vm() {
+    for site in [
+        r#"{"name":"a","name":"b","public":".","spa":true,"prefix":"/","headers":7}"#,
+        r#"{"name":"a","spa":true,"prefix":"/","headers":7}"#,
+        r#"{"name":"a","public":".","spa":"yes","prefix":"/","headers":7}"#,
+    ] {
+        assert_eq!(
+            parse_sites_in_vm(format!("[{site}]").as_bytes()).unwrap_err(),
+            TableError::Malformed,
+            "{site}"
+        );
+    }
+}
+
+/// The edge parses the table per request, so all sites together are bounded too, whatever the
+/// headers are made of.
+#[test]
+fn headers_are_bounded_over_the_whole_table() {
+    let table = |sites: usize, headers: &str| {
+        let sites: Vec<String> = (0..sites)
+            .map(|i| {
+                format!(
+                    r#"{{"name":"s{i}","public":".","spa":true,"prefix":"/{i}","headers":{{{headers}}}}}"#
+                )
+            })
+            .collect();
+        format!("[{}]", sites.join(","))
+    };
+    let list =
+        |n: usize, entry: &dyn Fn(usize) -> String| (0..n).map(entry).collect::<Vec<_>>().join(",");
+    let deep = "/a".repeat(2000);
+    for (headers, entries, bytes) in [
+        (list(64, &|i| format!(r#""X-{i:02}":"1""#)), 64, 64 * 5),
+        // Paths cost as much as headers, with any in them or not.
+        (list(32, &|i| format!(r#""/{i:02}":{{}}"#)), 32, 32 * 3),
+        (format!(r#""{deep}":{{}}"#), 1, 4000),
+        (format!(r#""{deep}":{{"X-A":"1"}}"#), 2, 4004),
+        (format!(r#""X-A":"{}""#, "v".repeat(4000)), 1, 4003),
+    ] {
+        let most = (MAX_TABLE_HEADERS / entries).min(MAX_TABLE_HEADER_BYTES / bytes);
+        let sites = parse_sites(table(most, &headers).as_bytes()).unwrap();
+        assert_eq!(sites.len(), most);
+        let over = table(most + 1, &headers);
+        assert_eq!(
+            parse_sites(over.as_bytes()).unwrap_err(),
+            TableError::TooManyHeaders {
+                entries: entries * (most + 1),
+                bytes: bytes * (most + 1)
+            }
+        );
+        // Only the shared host needs that bound.
+        assert_eq!(parse_sites_in_vm(over.as_bytes()).unwrap().len(), most + 1);
+    }
+}

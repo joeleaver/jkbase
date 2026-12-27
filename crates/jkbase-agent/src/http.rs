@@ -83,7 +83,7 @@ pub(crate) async fn handle_request(
                     &static_server::ReqConds::from_headers(req.headers()),
                 )
                 .await
-                .map(box_full),
+                .map(|r| box_full(static_server::add_headers(r, &target))),
                 // The deployment root, which holds the host-internal `_`-prefixed control
                 // files (`_servers/*.json` carries the app env, plus `_routes`/`_sites`/
                 // `_layers`/`_layerpaths`/`_functions`) — so `handle_static` refuses any
@@ -92,7 +92,7 @@ pub(crate) async fn handle_request(
                 // where `_`-prefixed framework dirs like `_next/` remain legitimate.)
                 StaticRoot::Image => static_server::handle_static(&state.serve_dir, req)
                     .await
-                    .map(box_full),
+                    .map(|r| box_full(static_server::add_headers(r, &target))),
             },
             // Only `Caller::Edge` is ever sent to the VM; this IS the VM.
             Decision::Vm(reason) => {
@@ -285,6 +285,8 @@ mod tests {
     use std::net::SocketAddr;
     use std::path::Path;
     use tokio::net::TcpListener;
+
+    mod site_headers;
 
     /// Serve `serve_dir` through the agent's real request handler on a loopback port.
     async fn serve_agent(serve_dir: &Path) -> SocketAddr {

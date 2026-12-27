@@ -11,7 +11,7 @@ use super::beneath::{self, Entry};
 use super::disk::TenantFile;
 use super::request::EdgeRequest;
 use hyper::StatusCode;
-use hyper::header::{self, HeaderMap, HeaderValue};
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use jkbase_common::served_deployment::ServedDeployment;
 use jkbase_routing::policy::{
     Conditionals, RangeOutcome, cache_control, guess_mime, not_modified, parse_range, range_applies,
@@ -128,7 +128,20 @@ pub(crate) fn resolve(
         label: &label,
         req,
     };
-    walk(site_dir, target.walk(), target.block_internal(), &ctx)
+    let mut resolved = walk(site_dir, target.walk(), target.block_internal(), &ctx);
+    if let Resolved::Answer(answer) = &mut resolved {
+        // The site's own headers, on every status, as the agent adds them. Checked when the
+        // table was parsed; one hyper refuses anyway is left out.
+        for (name, value) in target.headers() {
+            if let (Ok(name), Ok(value)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
+                answer.headers.insert(name, value);
+            }
+        }
+    }
+    resolved
 }
 
 /// Both routing tables, strictly, minus the sites whose folder the tree doesn't have (as the
@@ -137,15 +150,15 @@ fn load_tables(root: BorrowedFd<'_>) -> Option<Tables> {
     let routes = beneath::read_small(root, "_routes.json", MAX_TABLE_BYTES).ok()?;
     let sites = beneath::read_small(root, "_sites.json", MAX_TABLE_BYTES).ok()?;
     let mut tables = Tables::parse(routes.as_deref(), sites.as_deref()).ok()?;
-    let mut kept = Vec::with_capacity(tables.sites.len());
-    for site in tables.sites {
-        match beneath::lookup(root, [OsStr::new(&site.dir_name())]) {
-            Entry::Dir(_) => kept.push(site),
-            Entry::Missing => {}
-            Entry::File(..) | Entry::Unsure => return None,
-        }
-    }
-    tables.sites = kept;
+    tables
+        .retain_sites(
+            |site| match beneath::lookup(root, [OsStr::new(&site.dir_name())]) {
+                Entry::Dir(_) => Ok(true),
+                Entry::Missing => Ok(false),
+                Entry::File(..) | Entry::Unsure => Err(()),
+            },
+        )
+        .ok()?;
     Some(tables)
 }
 
@@ -255,7 +268,7 @@ fn file_response(
     let activated = ctx.served.activated_at;
     let name = path.under(Path::new(""));
     let mut headers = HeaderMap::new();
-    let set = |h: &mut HeaderMap, k: header::HeaderName, v: &str| {
+    let set = |h: &mut HeaderMap, k: HeaderName, v: &str| {
         if let Ok(v) = HeaderValue::from_str(v) {
             h.insert(k, v);
         }

@@ -5,6 +5,7 @@ fn tables(routes: &str, sites: &str) -> Tables {
     Tables {
         routes: parse_routes(routes.as_bytes()).unwrap(),
         sites: parse_sites(sites.as_bytes()).unwrap(),
+        ..Tables::default()
     }
 }
 

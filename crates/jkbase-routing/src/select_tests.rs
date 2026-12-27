@@ -6,6 +6,7 @@ fn site(name: &str, prefix: &str, domain: Option<&str>) -> SiteEntry {
         prefix: prefix.into(),
         spa: true,
         domain: domain.map(Into::into),
+        headers: Default::default(),
     }
 }
 

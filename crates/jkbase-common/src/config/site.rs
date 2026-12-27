@@ -4,7 +4,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use super::{EgressPolicy, rel_within};
+use super::{EgressPolicy, HeadersConfig, rel_within};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HostingConfig {
@@ -15,6 +15,9 @@ pub struct HostingConfig {
     /// widen past it (see [`resolve_egress`](super::resolve_egress)).
     #[serde(default)]
     pub function_egress: Option<EgressPolicy>,
+    /// `[hosting.headers]`: as [`SiteConfig::headers`], for the default site.
+    #[serde(default, skip_serializing_if = "HeadersConfig::is_empty")]
+    pub headers: HeadersConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +64,10 @@ pub struct SiteConfig {
     /// committed `public` dirs and `jkbase.toml`).
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// `[sites.<name>.headers]`: response headers for this site's files, and per path within
+    /// it. Checked by `jkbase_routing::headers`, at deploy and again where they are served.
+    #[serde(default, skip_serializing_if = "HeadersConfig::is_empty")]
+    pub headers: HeadersConfig,
 }
 
 /// Resolved build strategy for a `[sites.*]` target. `None` (committed content) is
@@ -112,6 +119,9 @@ pub struct ResolvedSite {
     pub prefix: String,
     #[serde(default)]
     pub domain: Option<String>,
+    /// Left out when empty, so a site without headers writes the table it always has.
+    #[serde(default, skip_serializing_if = "HeadersConfig::is_empty")]
+    pub headers: HeadersConfig,
     /// True when this site's content is BUILT server-side (a `[sites.<name>]` with
     /// `build = "..."`) rather than copied from a committed `public` dir. The build
     /// orchestrator fills the served slot from the build output; `assemble_sites`
