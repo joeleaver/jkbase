@@ -96,7 +96,7 @@ async fn db_ops_reach_a_vm_their_wake_deployed_onbox() {
         eprintln!("skip: set JKB_DATA, JKB_FC_RELEASE, JKB_BASELAYERS, JKB_ROOTFS");
         return;
     };
-    let _trace = tracing::subscriber::set_default(
+    let _trace = crate::test_log::capture(
         tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(std::io::stderr)

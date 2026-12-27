@@ -82,6 +82,8 @@ mod socket_activation;
 mod sparse;
 mod tap;
 mod teardown;
+#[cfg(test)]
+mod test_log;
 mod vm_identity;
 mod vm_launch;
 mod vm_lock;
