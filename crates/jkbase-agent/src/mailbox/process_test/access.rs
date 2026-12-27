@@ -84,8 +84,13 @@ pub async fn only_the_host_reaches_management(mail: &Mail, user: &Mailbox) {
     let mut c = Line::on(connect(STRANGER, IMAP_PORT).await.unwrap());
     c.send_bytes(&proxy_header(CLIENT)).await;
     c.send("").await;
+    // The greeting, and what is said to the noise. What came in the same read as a command that
+    // can't be read isn't looked at, so the next one waits for that answer.
     c.line().await;
-    c.imap("LOGIN stranger@customer.example guess").await;
+    let said = c.line().await;
+    assert!(said.contains("BAD"), "{said}");
+    let said = c.imap("LOGIN stranger@customer.example guess").await;
+    assert!(said.contains("a1 NO"), "{said}");
     tokio::time::sleep(Duration::from_millis(500)).await;
     let log = mail.log();
     let line = log
