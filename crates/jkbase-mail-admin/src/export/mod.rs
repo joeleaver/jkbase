@@ -27,14 +27,18 @@ use archive::{Archive, directory};
 use dav::{Item, Kind};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Bytes, Incoming};
-use hyper::{Request, StatusCode};
+use hyper::{Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// For an answer, and between two pieces of a letter: a disk may be slow, but not this slow.
 const STALL: Duration = Duration::from_secs(30);
+/// Before the VM is asked again when it had no memory to read something for us, and for how long.
+const BUSY: Duration = Duration::from_secs(1);
+const BUSY_MOST: Duration = Duration::from_secs(120);
 /// How often the letters are listed. The first reads nearly all, so the others take no time.
 const LISTINGS: u8 = 5;
 /// Ids on a page. Beyond 5000 Stalwart cuts it without a word.
@@ -434,9 +438,7 @@ impl<D: Dial, S: Sink> Run<'_, D, S> {
         let file = format!("mail/{folders_dir}/{:09}.eml", self.counts.letters + 1);
         let folders = folders.iter().map(|f| f.number).collect();
 
-        let opened = tokio::time::timeout(STALL, self.open(&said)).await;
-        let opened = opened.unwrap_or_else(|_| Err(broken("no answer about a letter")))?;
-        let Some((body, _ends)) = opened else {
+        let Some((body, _ends)) = self.open(&said).await? else {
             return Ok(None);
         };
         self.pour(&file, said.size, body).await?;
@@ -467,11 +469,32 @@ impl<D: Dial, S: Sink> Run<'_, D, S> {
         self.archive.end().await
     }
 
+    /// The answer to `request`, which only reads, about `what`. The VM says 503 while the large
+    /// letters that others read and send take all the memory it has for them: soon there is some again.
+    async fn ask(
+        &self,
+        request: Request<Full<Bytes>>,
+        what: &str,
+    ) -> Result<(Response<Incoming>, Ends), Error> {
+        let until = Instant::now() + BUSY_MOST;
+        loop {
+            let answer =
+                tokio::time::timeout(STALL, self.reader.client.send(request.clone())).await;
+            let (response, ends) =
+                answer.map_err(|_| broken(format_args!("no answer about {what} in time")))??;
+            if response.status() != StatusCode::SERVICE_UNAVAILABLE || Instant::now() >= until {
+                return Ok((response, ends));
+            }
+            drop((response, ends));
+            tokio::time::sleep(BUSY).await;
+        }
+    }
+
     /// The letter's bytes, announced with the length it has; `None` if it isn't there.
     async fn open(&self, said: &LetterSaid) -> Result<Option<(Incoming, Ends)>, Error> {
         let path = format!("/jmap/download/{}/{}/l", self.reader.account, said.blob_id);
         let req = Request::get(path).body(Full::new(Bytes::new()));
-        let (response, ends) = self.reader.client.send(req.map_err(broken)?).await?;
+        let (response, ends) = self.ask(req.map_err(broken)?, "a letter").await?;
         match response.status() {
             StatusCode::OK => {}
             StatusCode::NOT_FOUND => return Ok(None),

@@ -271,6 +271,35 @@ async fn a_letter_that_cant_be_read_is_not_left_out_silently() {
     }
 }
 
+/// It says so while others read large letters, and then there is memory again: or never.
+#[tokio::test(start_paused = true)]
+async fn a_server_without_memory_for_now_is_asked_again() {
+    for method in ["download", "GET", "PROPFIND", "REPORT"] {
+        let with_events = || Mailbox {
+            calendars: vec![dav_server::Group::of("one", 1)],
+            ..Mailbox::of(2)
+        };
+        let mut busy = 3;
+        let vm = Vm::new(with_events(), move |asked, _, _| {
+            let now = asked == method && busy > 0;
+            busy -= u8::from(now);
+            now.then(|| status(503))
+        });
+        let (counts, files) = whole(vm).await;
+        assert_eq!((counts.letters, counts.events), (2, 1), "{method}");
+        assert_eq!(texts(&files).len(), 2, "{method}");
+
+        let vm = Vm::new(with_events(), move |asked, _, _| {
+            (asked == method).then(|| status(503))
+        });
+        let begun = tokio::time::Instant::now();
+        let (done, _) = try_with(vm, LIMITS).await;
+        let why = format!("{:?}", done.unwrap_err());
+        assert!(why.contains("HTTP 503"), "{method}: {why}");
+        assert!(begun.elapsed() < 2 * BUSY_MOST, "{method}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_archive_over_its_limits_or_that_cant_be_put_away_ends() {
     let vm = Vm::plain(Mailbox::of(20));
