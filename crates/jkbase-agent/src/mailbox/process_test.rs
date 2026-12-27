@@ -18,6 +18,7 @@ mod own_address;
 mod passing;
 mod passwords;
 mod probe;
+mod requests;
 mod sign_ins;
 mod uploads;
 
@@ -308,6 +309,66 @@ async fn a_slow_reader_gets_all_of_a_calendar() {
 async fn everything_at_once_keeps_the_real_program_to_its_memory() {
     on_the_real_program(12, async |mail| {
         mix::everything_at_once_keeps_to_the_memory(mail).await;
+    })
+    .await;
+}
+
+/// Requests that ask for as much as they can, each from several mailboxes at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn what_a_request_may_find_out() {
+    on_the_real_program(8, async |mail| {
+        requests::propfind(mail).await;
+    })
+    .await;
+}
+
+/// And those that change properties, make calendars and lock them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn what_a_request_may_change() {
+    on_the_real_program(8, async |mail| {
+        requests::changes(mail).await;
+    })
+    .await;
+}
+
+/// And those that ask for events and cards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn what_a_report_may_ask_for() {
+    on_the_real_program(12, async |mail| {
+        requests::reports(mail).await;
+    })
+    .await;
+}
+
+/// And those that store events and cards, or ask when people are busy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn what_a_request_may_store() {
+    on_the_real_program(10, async |mail| {
+        requests::stored(mail).await;
+    })
+    .await;
+}
+
+/// And those that copy, move and delete large calendars.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn what_a_request_may_copy() {
+    on_the_real_program(10, async |mail| {
+        requests::copies(mail).await;
+    })
+    .await;
+}
+
+/// A large calendar and address book, as the usual programs read them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn large_calendars_are_synced_whole() {
+    on_the_real_program(12, async |mail| {
+        requests::a_large_calendar_and_address_book_are_synced(mail).await;
     })
     .await;
 }

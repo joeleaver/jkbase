@@ -142,6 +142,11 @@ impl Watch {
             .count()
     }
 
+    /// The most since the last call of [`Self::most`], in MiB.
+    pub fn so_far(&self) -> usize {
+        self.most.load(Ordering::Relaxed)
+    }
+
     /// The most since the last call, and what it is now, in MiB.
     pub fn most(&self) -> (usize, usize) {
         let now = held(self.pid).expect("the program runs");

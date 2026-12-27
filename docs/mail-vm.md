@@ -197,9 +197,13 @@ Letters that are read wait in the same line:
 - **All that waits for clients has 48 MiB together.** Beyond that the mailbox with the most waiting loses the connection
   with the most. A connection is also closed, in the middle of a letter, if that letter is gone meanwhile.
 - Calendars and contacts are made in turns too. Beyond 16 MiB in one answer, the rest of the events or contacts is
-  listed with a 507, to be asked for again. A request may name up to 1024 properties. While other mailboxes have answers waiting, an answer is made no larger than
+  listed with a 507, to be asked for again. While other mailboxes have answers waiting, an answer is made no larger than
   this mailbox's share of the 48 MiB. So a slow client whose large answer was cut gets a smaller one when it asks again,
   and the rest after that.
+- What one of these requests takes in memory is counted, all of it: what it says, what it looks at and its answer. A
+  `PROPFIND`, a `REPORT` or a body over 1 MiB may take 96 MiB and is made alone; others may take 48 MiB, two at a time.
+  Beyond that, or for an answer over 24 MiB, the client gets a 507 and the log says `limit.memory-budget`. A copy or
+  deletion of a whole calendar goes in steps, and those done by then stay done.
 
 What a mailbox sends that isn't stored as it is comes in to a nameless file too, beyond 32 KiB: a letter over submission,
 and the body of a request about calendars or contacts, which may have 1 MiB.

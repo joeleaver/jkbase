@@ -45,7 +45,7 @@ pub fn dav(user: &Mailbox, method: &str, file: &str, more: &str, body: &str) -> 
 
 /// The status, and all that comes until the connection ends. Reads no more than `pace` bytes, if
 /// that isn't 0, every 10 ms.
-async fn said(c: &mut Line, pace: usize) -> (String, String) {
+pub async fn said(c: &mut Line, pace: usize) -> (String, String) {
     let status = c.line().await;
     let (mut got, mut free) = (Vec::new(), 0);
     loop {
@@ -125,22 +125,14 @@ pub async fn bodies_that_come_slowly_keep_to_the_memory(mail: &Mail) {
     let names = |many: usize, len: usize| -> String {
         (0..many).map(|n| format!("<p{n:0len$}/>")).collect()
     };
-    let parts = "<C:prop name=\"UID\"/>".repeat(40_000);
-    for (asked, code) in [
-        (names(90_000, 1), " 403 "),
-        (names(1000, 900), " 507 "),
-        (
-            format!("<C:calendar-data>{parts}</C:calendar-data>"),
-            " 403 ",
-        ),
-    ] {
+    for asked in [names(90_000, 1), names(1000, 900)] {
         let many = format!(
             "<D:propfind xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
              <D:prop>{asked}</D:prop></D:propfind>"
         );
         assert!(many.len() < MOST);
         let (status, _) = ask(&dav(&users[0], "PROPFIND", "", XML, &many)).await;
-        assert!(status.contains(code), "{status}");
+        assert!(status.contains(" 507 "), "{status}");
     }
     keeps_to_it(&watch, "very many properties");
 }
