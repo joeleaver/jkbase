@@ -231,7 +231,8 @@ async fn how_much_memory_letters_take() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
 async fn unread_answers_keep_the_real_program_to_its_memory() {
-    on_the_real_program(6, async |mail| {
+    // Ten of its loads wait a minute first, for the server to take as many commands again.
+    on_the_real_program(40, async |mail| {
         downloads::unread_answers_keep_to_the_memory(mail, 60).await;
     })
     .await;
