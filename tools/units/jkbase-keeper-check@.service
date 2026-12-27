@@ -80,7 +80,9 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
-SystemCallFilter=@system-service
+# seccomp: Firecracker and its threads narrow themselves further with it, and panic if they can't.
+# Newer systemds let it through by default; 255 (Ubuntu 24.04) doesn't.
+SystemCallFilter=@system-service seccomp
 SystemCallFilter=~@privileged
 SystemCallErrorNumber=EPERM
 KeyringMode=private
