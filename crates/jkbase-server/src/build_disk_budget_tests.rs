@@ -117,7 +117,7 @@ fn host_reserve_is_the_floor_plus_every_data_disks_unallocated_remainder() {
 #[tokio::test]
 async fn an_unreadable_disk_refuses_builds_and_admits_no_waiter() {
     let probe = Movable::new(100 * GIB, 0);
-    // No tick of its own while this runs: only the waiter's enqueue and the release sample.
+    // The waiter never ticks while this runs: only its enqueue and the release dispatch.
     let b = Arc::new(BuildDiskBudget::with_resample(
         probe.clone(),
         Duration::from_secs(3600),
@@ -142,6 +142,7 @@ async fn an_unreadable_disk_refuses_builds_and_admits_no_waiter() {
     assert!(!waiter.is_finished());
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!waiter.is_finished(), "fail closed: nobody admitted blind");
+    assert!(!b.budget.misfit_seen(), "unreadable is not a full disk");
     assert_eq!(b.budget.held(), 0);
     waiter.abort();
 }
