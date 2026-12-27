@@ -14,25 +14,30 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 
 /// The program has 460 MiB. Requests leave a third of that for the rest.
-const PEAK: usize = 300;
+pub(super) const PEAK: usize = 300;
 /// As many mailboxes ask at once.
 const ASK: usize = 4;
 const NS: &str = "xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\" \
                   xmlns:B=\"urn:ietf:params:xml:ns:carddav\"";
-const XML: &str = "Content-Type: application/xml\r\n";
+pub(super) const XML: &str = "Content-Type: application/xml\r\n";
 const ICS: &str = "Content-Type: text/calendar\r\n";
 const VCF: &str = "Content-Type: text/vcard\r\n";
 
 /// `{me}` in all of it is the mailbox, as paths name it.
-struct Request {
-    what: &'static str,
-    method: &'static str,
-    path: &'static str,
-    headers: String,
-    body: String,
+pub(super) struct Request {
+    pub(super) what: &'static str,
+    pub(super) method: &'static str,
+    pub(super) path: &'static str,
+    pub(super) headers: String,
+    pub(super) body: String,
 }
 
-fn request(what: &'static str, line: &'static str, headers: &str, body: String) -> Request {
+pub(super) fn request(
+    what: &'static str,
+    line: &'static str,
+    headers: &str,
+    body: String,
+) -> Request {
     let (method, path) = line.split_once(' ').unwrap();
     assert!(body.len() <= MOST, "{what}: {}", body.len());
     let headers = headers.to_string();
@@ -46,7 +51,7 @@ fn request(what: &'static str, line: &'static str, headers: &str, body: String) 
 }
 
 impl Request {
-    async fn ask(&self, user: &Mailbox) -> (String, String) {
+    pub(super) async fn ask(&self, user: &Mailbox) -> (String, String) {
         let (name, password) = user.login();
         let login = base64::engine::general_purpose::STANDARD.encode(format!("{name}:{password}"));
         let me = |text: &str| {
@@ -71,7 +76,7 @@ impl Request {
     }
 
     /// Waits whenever the mailbox has asked too often.
-    async fn answer(&self, user: &Mailbox) -> (String, String) {
+    pub(super) async fn answer(&self, user: &Mailbox) -> (String, String) {
         loop {
             let said = self.ask(user).await;
             if !said.0.contains(" 429 ") {
@@ -81,7 +86,7 @@ impl Request {
         }
     }
 
-    async fn done(&self, user: &Mailbox) -> String {
+    pub(super) async fn done(&self, user: &Mailbox) -> String {
         let (status, body) = self.answer(user).await;
         assert!(
             status.contains(" 20"),
@@ -144,7 +149,7 @@ fn long_name(len: usize) -> String {
     format!("urn:{}", "n".repeat(len))
 }
 
-fn xml(root: &str, inside: String) -> String {
+pub(super) fn xml(root: &str, inside: String) -> String {
     format!(
         "<{root} {NS}>{inside}</{}>",
         root.split(' ').next().unwrap()
@@ -155,18 +160,18 @@ fn calendar(inside: &str) -> String {
     format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\n{inside}END:VCALENDAR\r\n")
 }
 
-fn event(uid: &str, more: &str) -> String {
+pub(super) fn event(uid: &str, more: &str) -> String {
     calendar(&format!(
         "BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260101T000000Z\r\n\
          DTEND:20260101T010000Z\r\nSUMMARY:{uid}\r\n{more}END:VEVENT\r\n"
     ))
 }
 
-fn card(uid: &str, more: &str) -> String {
+pub(super) fn card(uid: &str, more: &str) -> String {
     format!("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:{uid}\r\nFN:{uid}\r\n{more}END:VCARD\r\n")
 }
 
-fn put(path: &'static str, body: String) -> Request {
+pub(super) fn put(path: &'static str, body: String) -> Request {
     let kind = if path.ends_with(".ics") { ICS } else { VCF };
     request("put", path, kind, body)
 }
@@ -250,7 +255,7 @@ pub async fn propfind(mail: &Mail) {
     worst(mail, before, requests).await;
 }
 
-fn filler(size: usize) -> String {
+pub(super) fn filler(size: usize) -> String {
     let line = "COMMENT:some words of no use at all\r\n";
     line.repeat(size / line.len())
 }
