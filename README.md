@@ -197,8 +197,8 @@ don't allow it and cut its link to sign-in popups, so no site gets them unless i
   `ETag`, `Last-Modified`, `Expires`, `Pragma`, `Age`, `Vary`, `Cache-Status`, `Cache-Tag`, `CDN-*`,
   `Surrogate-*`), `Set-Cookie`, `Clear-Site-Data`, `Strict-Transport-Security`, `Alt-Svc`, connection
   headers (`Connection`, `Upgrade`, `Proxy-*`, …) and `X-Jkbase-*`.
-- **Limits** per site: 64 headers, 32 paths, 8 KiB in all; 1024 headers over all sites of a project.
-  Values are plain ASCII on one line.
+- **Limits** per site: 64 headers, 32 paths, 8 KiB in all; 1024 headers and paths, 64 KiB, over all
+  sites of a project. Values are plain ASCII on one line.
 
 > A browser keeps a file with a fingerprinted name (`app-3f9c2b1a.js`) for a year, together with the
 > headers it came with. If you add headers such as `Cross-Origin-Embedder-Policy` to a site people

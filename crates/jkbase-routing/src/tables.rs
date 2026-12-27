@@ -22,9 +22,11 @@ use std::collections::HashMap;
 pub const MAX_TABLE_BYTES: usize = 1 << 20;
 /// Most sites in `_sites.json`. A manifest declares a handful.
 pub const MAX_SITES: usize = 256;
-/// Most header lines in `_sites.json`, over all sites: what parsing it may cost the edge, which
-/// does so per request.
+/// Most headers and paths with headers in `_sites.json`, over all sites. The edge parses the
+/// table per request, so this and [`MAX_TABLE_HEADER_BYTES`] bound what headers add to that.
 pub const MAX_TABLE_HEADERS: usize = 1024;
+/// Most bytes of header names, values and paths, over all sites.
+pub const MAX_TABLE_HEADER_BYTES: usize = 64 * 1024;
 /// Most routes in `_routes.json`.
 pub const MAX_ROUTES: usize = 1024;
 /// Longest site name: the server's own intake limit (`validate_manifest`'s `name_ok`).
@@ -77,8 +79,8 @@ pub enum TableError {
     TooManyEntries { found: usize, max: usize },
     /// A site name that is not one plain path component.
     BadSiteName(String),
-    /// Over [`MAX_TABLE_HEADERS`] lines in all.
-    TooManyHeaders(usize),
+    /// Over [`MAX_TABLE_HEADERS`] or [`MAX_TABLE_HEADER_BYTES`].
+    TooManyHeaders { entries: usize, bytes: usize },
     /// A site's `headers` break a rule of [`crate::headers`].
     BadHeaders { site: String, why: String },
 }
@@ -95,9 +97,10 @@ impl std::fmt::Display for TableError {
                 f,
                 "invalid site name {n:?}: must be 1-{MAX_SITE_NAME} chars of [A-Za-z0-9_-]"
             ),
-            Self::TooManyHeaders(found) => write!(
+            Self::TooManyHeaders { entries, bytes } => write!(
                 f,
-                "{found} headers over all sites, more than the {MAX_TABLE_HEADERS} allowed"
+                "{entries} headers and paths of {bytes} bytes over all sites, more than the \
+                 {MAX_TABLE_HEADERS} and {MAX_TABLE_HEADER_BYTES} bytes allowed"
             ),
             Self::BadHeaders { site, why } => write!(f, "site {site:?} headers: {why}"),
         }
@@ -138,9 +141,11 @@ pub fn parse_sites(bytes: &[u8]) -> Result<Vec<SiteEntry>, TableError> {
     if let Some(bad) = sites.iter().find(|s| !site_name_ok(&s.name)) {
         return Err(TableError::BadSiteName(bad.name.clone()));
     }
-    let headers = sites.iter().map(|s| s.headers.count()).sum();
-    if headers > MAX_TABLE_HEADERS {
-        return Err(TableError::TooManyHeaders(headers));
+    // Before any site's rules are made.
+    let (entries, bytes) = (sites.iter().map(|s| s.headers.size()))
+        .fold((0, 0), |(e, b), (entries, bytes)| (e + entries, b + bytes));
+    if entries > MAX_TABLE_HEADERS || bytes > MAX_TABLE_HEADER_BYTES {
+        return Err(TableError::TooManyHeaders { entries, bytes });
     }
     sites
         .into_iter()

@@ -22,7 +22,7 @@ const TOML_DATE: &str = "$__toml_private_datetime";
 ///
 /// TENANT input that the shared proxy parses per request: the only way to a non-empty one is
 /// `Deserialize`, which stops at the first entry over [`MAX_HEADERS`] / [`MAX_HEADER_PATHS`] and
-/// at a repeated key (JSON allows them), so [`Self::count`] is what was really there to parse.
+/// at a repeated key (JSON allows them), so [`Self::size`] misses nothing that was there to parse.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct HeadersConfig(BTreeMap<String, HeaderSetting>);
@@ -36,9 +36,25 @@ impl HeadersConfig {
         self.0.iter()
     }
 
-    /// Header lines, over all paths.
-    pub fn count(&self) -> usize {
-        self.0.values().map(HeaderSetting::count).sum()
+    /// How many headers and paths there are, and the bytes of all their names, values and paths:
+    /// what reading them costs whoever serves the site.
+    pub fn size(&self) -> (usize, usize) {
+        let (mut entries, mut bytes) = (0, 0);
+        for (key, setting) in &self.0 {
+            entries += 1;
+            bytes += key.len();
+            match setting {
+                HeaderSetting::Value(value) => bytes += value.len(),
+                HeaderSetting::Path(headers) => {
+                    entries += headers.len();
+                    bytes += headers
+                        .iter()
+                        .map(|(n, v)| n.len() + v.len())
+                        .sum::<usize>();
+                }
+            }
+        }
+        (entries, bytes)
     }
 }
 

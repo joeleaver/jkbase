@@ -96,7 +96,8 @@ enum Scope {
     Path {
         depth: usize,
         exact: bool,
-        segments: Vec<String>,
+        /// `a/b`, whole: a tenant's path may have thousands of parts.
+        path: String,
     },
 }
 
@@ -114,31 +115,29 @@ impl Scope {
         if folder.contains('*') {
             return refuse("may only have a `*` as its last part, as in \"/folder/*\"");
         }
-        let segments: Vec<String> = match folder.strip_prefix('/') {
-            Some(rest) => rest.split('/').map(str::to_string).collect(),
-            // `/` and `/*`.
-            None => Vec::new(),
-        };
-        if segments.iter().any(|s| matches!(&**s, "" | "." | "..")) {
-            return refuse("has an empty, `.` or `..` part");
+        // `/` and `/*` have no parts.
+        let mut depth = 0;
+        let parts = folder.strip_prefix('/');
+        for part in parts.into_iter().flat_map(|p| p.split('/')) {
+            if matches!(part, "" | "." | "..") {
+                return refuse("has an empty, `.` or `..` part");
+            }
+            depth += 1;
         }
         Ok(Self::Path {
-            depth: segments.len(),
+            depth,
             exact,
-            segments,
+            path: parts.unwrap_or_default().to_string(),
         })
     }
 
-    fn covers(&self, path: &[Vec<u8>]) -> bool {
+    fn covers(&self, request: &[Vec<u8>]) -> bool {
         match self {
             Self::Site => true,
-            Self::Path {
-                depth,
-                exact,
-                segments,
-            } => {
-                (path.len() == *depth || (!exact && path.len() > *depth))
-                    && segments.iter().zip(path).all(|(s, p)| s.as_bytes() == p)
+            Self::Path { depth, exact, path } => {
+                // (With no parts, `split` still gives one: `take` drops it.)
+                (request.len() == *depth || (!exact && request.len() > *depth))
+                    && (path.split('/').take(*depth).zip(request)).all(|(s, r)| s.as_bytes() == r)
             }
         }
     }
@@ -149,7 +148,12 @@ impl HeaderRules {
     pub fn new(config: &HeadersConfig) -> Result<Self, String> {
         let mut site = Vec::new();
         let mut rules = Vec::new();
-        let mut bytes = 0;
+        let (_, bytes) = config.size();
+        if bytes > MAX_HEADER_BYTES {
+            return Err(format!(
+                "{bytes} bytes in all, more than the {MAX_HEADER_BYTES} allowed"
+            ));
+        }
         for (key, setting) in config.iter() {
             match setting {
                 HeaderSetting::Value(value) => {
@@ -159,7 +163,6 @@ impl HeaderRules {
                             shown(key)
                         ));
                     }
-                    bytes += key.len() + value.len();
                     site.push(header(key, value)?);
                 }
                 HeaderSetting::Path(headers) => {
@@ -170,9 +173,7 @@ impl HeaderRules {
                         ));
                     }
                     let mut set = Vec::with_capacity(headers.len());
-                    bytes += key.len();
                     for (name, value) in headers {
-                        bytes += name.len() + value.len();
                         set.push(header(name, value)?);
                     }
                     rules.push(Rule {
@@ -181,11 +182,6 @@ impl HeaderRules {
                     });
                 }
             }
-        }
-        if bytes > MAX_HEADER_BYTES {
-            return Err(format!(
-                "{bytes} bytes in all, more than the {MAX_HEADER_BYTES} allowed"
-            ));
         }
         if !site.is_empty() {
             rules.push(Rule {

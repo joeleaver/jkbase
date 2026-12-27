@@ -345,12 +345,11 @@ fn only_headers_are_forgiven_in_the_vm() {
     }
 }
 
-/// The edge parses the table per request, so all sites together are bounded too.
+/// The edge parses the table per request, so all sites together are bounded too, whatever the
+/// headers are made of.
 #[test]
 fn headers_are_bounded_over_the_whole_table() {
-    let table = |sites: usize| {
-        let headers: Vec<String> = (0..64).map(|i| format!(r#""X-{i}":"1""#)).collect();
-        let headers = headers.join(",");
+    let table = |sites: usize, headers: &str| {
         let sites: Vec<String> = (0..sites)
             .map(|i| {
                 format!(
@@ -360,13 +359,29 @@ fn headers_are_bounded_over_the_whole_table() {
             .collect();
         format!("[{}]", sites.join(","))
     };
-    let most = MAX_TABLE_HEADERS / 64;
-    assert_eq!(parse_sites(table(most).as_bytes()).unwrap().len(), most);
-    let over = table(most + 1);
-    assert_eq!(
-        parse_sites(over.as_bytes()).unwrap_err(),
-        TableError::TooManyHeaders(MAX_TABLE_HEADERS + 64)
-    );
-    // Only the shared host needs that bound.
-    assert_eq!(parse_sites_in_vm(over.as_bytes()).unwrap().len(), most + 1);
+    let list =
+        |n: usize, entry: &dyn Fn(usize) -> String| (0..n).map(entry).collect::<Vec<_>>().join(",");
+    let deep = "/a".repeat(2000);
+    for (headers, entries, bytes) in [
+        (list(64, &|i| format!(r#""X-{i:02}":"1""#)), 64, 64 * 5),
+        // Paths cost as much as headers, with any in them or not.
+        (list(32, &|i| format!(r#""/{i:02}":{{}}"#)), 32, 32 * 3),
+        (format!(r#""{deep}":{{}}"#), 1, 4000),
+        (format!(r#""{deep}":{{"X-A":"1"}}"#), 2, 4004),
+        (format!(r#""X-A":"{}""#, "v".repeat(4000)), 1, 4003),
+    ] {
+        let most = (MAX_TABLE_HEADERS / entries).min(MAX_TABLE_HEADER_BYTES / bytes);
+        let sites = parse_sites(table(most, &headers).as_bytes()).unwrap();
+        assert_eq!(sites.len(), most);
+        let over = table(most + 1, &headers);
+        assert_eq!(
+            parse_sites(over.as_bytes()).unwrap_err(),
+            TableError::TooManyHeaders {
+                entries: entries * (most + 1),
+                bytes: bytes * (most + 1)
+            }
+        );
+        // Only the shared host needs that bound.
+        assert_eq!(parse_sites_in_vm(over.as_bytes()).unwrap().len(), most + 1);
+    }
 }
