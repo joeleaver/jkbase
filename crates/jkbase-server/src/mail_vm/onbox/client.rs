@@ -201,10 +201,6 @@ impl<S: Read + Write> Imap<S> {
     }
 
     /// So that letters can be [read](Self::read).
-    pub(super) fn select_in(&mut self, folder: &str) {
-        self.say(&format!("SELECT {folder}")).unwrap();
-    }
-
     pub(super) fn select(&mut self) {
         self.select_in("INBOX");
     }
@@ -253,6 +249,12 @@ impl<S: Read + Write> Imap<S> {
         self.say("EXPUNGE").map(drop)
     }
 
+    /// Deletes the `nth` letter of the selected folder.
+    pub(super) fn delete(&mut self, nth: usize) -> Result<(), String> {
+        self.say(&format!("STORE {nth} +FLAGS.SILENT (\\Deleted)"))?;
+        self.say("EXPUNGE").map(drop)
+    }
+
     fn line(&mut self) -> Result<String, String> {
         let mut line = String::new();
         match self.0.read_line(&mut line) {
@@ -275,6 +277,20 @@ impl<S: Read + Write> Imap<S> {
                 return Err(said);
             }
         }
+    }
+}
+
+impl Imap {
+    /// All but the last byte of a letter to be stored, and what the server says to it within `soon`.
+    pub(super) fn begin_append(&mut self, n: u64, size: usize, soon: Duration) -> Option<String> {
+        let text = letter(n, size);
+        let command = format!("a APPEND INBOX {{{}+}}\r\n", text.len());
+        let stream = self.0.get_mut();
+        stream.write_all(command.as_bytes()).unwrap();
+        // One that was refused may be closed, and then its answer is still there to read.
+        let _ = stream.write_all(&text.as_bytes()[..text.len() - 1]);
+        stream.set_read_timeout(Some(soon)).unwrap();
+        self.line().ok()
     }
 }
 

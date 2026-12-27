@@ -197,7 +197,7 @@ Letters that are read wait in the same line:
 - **All that waits for clients has 48 MiB together.** Beyond that the mailbox with the most waiting loses the connection
   with the most. A connection is also closed, in the middle of a letter, if that letter is gone meanwhile.
 - Calendars and contacts are made in turns too. Beyond 16 MiB in one answer, the rest of the events or contacts is
-  listed with a 507, to be asked for again. While other mailboxes have answers waiting, an answer is made no larger than
+  listed with a 507, to be asked for again. A request may name up to 1024 properties. While other mailboxes have answers waiting, an answer is made no larger than
   this mailbox's share of the 48 MiB. So a slow client whose large answer was cut gets a smaller one when it asks again,
   and the rest after that.
 

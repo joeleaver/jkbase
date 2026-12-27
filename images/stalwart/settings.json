@@ -21,7 +21,7 @@
       }
     },
     {
-      "why": "Naming any listener stops the public default set. The host has ended TLS; only it may name a client address, and on these ports it must. What waits in the kernel for clients to read takes the VM's memory too, up to 4 MB each by default; the host is near, so little does.",
+      "why": "Naming any listener stops the public default set. The host has ended TLS; only it may name a client address, and on these ports it must. What waits in the kernel for a client to read takes the VM's memory too, so a connection has 64 KiB for it; the host is near and needs no more.",
       "only": "x:NetworkListener",
       "key": "name",
       "objects": [

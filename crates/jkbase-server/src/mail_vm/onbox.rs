@@ -32,7 +32,7 @@
 //! `upgrade.rs` a third: the mail server's upgrades, forward and back; `letters.rs` letters on their way
 //! meanwhile; `guesses.rs` wrong passwords at the ports; `export.rs` a mailbox read into a bucket,
 //! `export_cut.rs` what cuts that short; `memory.rs` letters full of new words, which the search
-//! index takes in steps.
+//! index takes in steps; `uploads.rs` large letters at once, a full disk and a VM that dies.
 //!
 //! Not covered: a client on another machine, space that comes back by
 //! Stalwart's own hourly cleanup, a power cut, a Firecracker upgrade.
@@ -62,6 +62,7 @@ mod memory;
 mod ports;
 mod probe;
 mod upgrade;
+mod uploads;
 pub(crate) mod world;
 
 use client::Mail;

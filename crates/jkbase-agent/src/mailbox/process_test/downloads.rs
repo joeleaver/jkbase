@@ -77,7 +77,7 @@ impl Bait {
     }
 
     /// `each` connections of every mailbox that ask, and take nothing of the answer.
-    async fn taken(&self, each: usize, folder: &str, ask: &str, compressed: bool) -> Vec<Line> {
+    pub async fn taken(&self, each: usize, folder: &str, ask: &str, compressed: bool) -> Vec<Line> {
         let mut open = JoinSet::new();
         for user in &self.users {
             let (user, ask) = (user.clone(), format!("{ask}\r\n"));
@@ -206,7 +206,7 @@ fn contains(all: &[u8], part: &[u8]) -> bool {
 
 /// Of 430 KB each.
 const EVENTS: usize = 45;
-const FULL: &str = "a FETCH 1:* BODY.PEEK[]";
+pub const FULL: &str = "a FETCH 1:* BODY.PEEK[]";
 
 /// Hundreds of connections that ask for all there is and read none of it. That others get their
 /// letters fails without the turns. The loads from "mixed" to "folders" stay under the limit without

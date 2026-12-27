@@ -12,13 +12,13 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 use tokio::task::JoinSet;
 
-const XML: &str = "Depth: 1\r\nContent-Type: application/xml\r\n";
+pub const XML: &str = "Depth: 1\r\nContent-Type: application/xml\r\n";
 const ICAL: &str = "Content-Type: text/calendar\r\n";
 /// The most a request may have (images/stalwart/settings.json).
-const MOST: usize = 1024 * 1024;
+pub const MOST: usize = 1024 * 1024;
 const LARGE: usize = 24_000_000;
 
-async fn mailboxes(mail: &Mail, name: &str, many: usize) -> Vec<Mailbox> {
+pub async fn mailboxes(mail: &Mail, name: &str, many: usize) -> Vec<Mailbox> {
     let mut users = Vec::new();
     for n in 0..many {
         let name = format!("{name}{n}");
@@ -28,11 +28,11 @@ async fn mailboxes(mail: &Mail, name: &str, many: usize) -> Vec<Mailbox> {
     users
 }
 
-fn home(user: &Mailbox) -> String {
+pub fn home(user: &Mailbox) -> String {
     format!("/dav/cal/{}/default", user.login().0.replace('@', "%40"))
 }
 
-fn dav(user: &Mailbox, method: &str, file: &str, more: &str, body: &str) -> String {
+pub fn dav(user: &Mailbox, method: &str, file: &str, more: &str, body: &str) -> String {
     let (name, password) = user.login();
     let login = base64::engine::general_purpose::STANDARD.encode(format!("{name}:{password}"));
     format!(
@@ -78,7 +78,7 @@ fn event(uid: usize, size: usize) -> String {
     )
 }
 
-async fn put(user: &Mailbox, events: usize, size: usize) {
+pub async fn put(user: &Mailbox, events: usize, size: usize) {
     for n in 0..events {
         let request = dav(user, "PUT", &format!("{n}.ics"), ICAL, &event(n, size));
         let (status, _) = ask(&request).await;
@@ -122,11 +122,26 @@ pub async fn bodies_that_come_slowly_keep_to_the_memory(mail: &Mail) {
     assert!(status.contains(" 413 "), "{status}");
     // One that asks for very much of each event gets nothing.
     put(&users[0], 60, 100).await;
-    let names: String = (0..90_000).map(|n| format!("<p{n}/>")).collect();
-    let many = format!("<D:propfind xmlns:D=\"DAV:\"><D:prop>{names}</D:prop></D:propfind>");
-    assert!(many.len() < MOST);
-    let (status, _) = ask(&dav(&users[0], "PROPFIND", "", XML, &many)).await;
-    assert!(status.contains(" 507 "), "{status}");
+    let names = |many: usize, len: usize| -> String {
+        (0..many).map(|n| format!("<p{n:0len$}/>")).collect()
+    };
+    let parts = "<C:prop name=\"UID\"/>".repeat(40_000);
+    for (asked, code) in [
+        (names(90_000, 1), " 403 "),
+        (names(1000, 900), " 507 "),
+        (
+            format!("<C:calendar-data>{parts}</C:calendar-data>"),
+            " 403 ",
+        ),
+    ] {
+        let many = format!(
+            "<D:propfind xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
+             <D:prop>{asked}</D:prop></D:propfind>"
+        );
+        assert!(many.len() < MOST);
+        let (status, _) = ask(&dav(&users[0], "PROPFIND", "", XML, &many)).await;
+        assert!(status.contains(code), "{status}");
+    }
     keeps_to_it(&watch, "very many properties");
 }
 
@@ -137,8 +152,8 @@ pub async fn submissions_keep_nobody_out(mail: &Mail) {
     let bob = bob(mail).await;
     let watch = Watch::new(mail);
     let mut open = JoinSet::new();
-    for user in users.iter().cycle().take(80).cloned() {
-        let to = bob.address.clone();
+    for user in users.iter().cycle().take(80) {
+        let (user, to) = (user.clone(), bob.address.clone());
         open.spawn(async move {
             let mut c = begun(&user, &to).await;
             let text = own_letter(&user, 1, 8_000_000);
@@ -154,6 +169,7 @@ pub async fn submissions_keep_nobody_out(mail: &Mail) {
     assert!(said.starts_with("250"), "{said}");
     keeps_to_it(&watch, "submissions that don't end");
     drop(open);
+    ends_come_in_pieces(&bob).await;
     none_nameless(mail).await;
 
     let mut sent = JoinSet::new();
@@ -171,7 +187,7 @@ pub async fn submissions_keep_nobody_out(mail: &Mail) {
     others_go_on(&bob, "while they are delivered").await;
     let mut c = Line::imap_as(&bob).await;
     // What comes from outside may be taken for junk.
-    let expected = 1 + 2 * 2 + 1 + 16;
+    let expected = 1 + 2 * 2 + 1 + ENDS + 16;
     let begun = std::time::Instant::now();
     loop {
         let mut there = 0;
@@ -193,12 +209,38 @@ pub async fn submissions_keep_nobody_out(mail: &Mail) {
     keeps_to_it(&watch, "and delivered");
 }
 
-fn own_letter(user: &Mailbox, n: usize, size: usize) -> String {
+const ENDS: usize = 4;
+/// The server puts a letter away whenever 32 KiB of it are there, so also after eight or nine of
+/// these, whichever it takes: with the last of so many, which is where the end is split.
+const PIECE: usize = 4096;
+const PIECES: usize = 72;
+
+/// The end of a letter is one, wherever the network splits it.
+async fn ends_come_in_pieces(user: &Mailbox) {
+    for at in 1..=ENDS {
+        let mut c = begun(user, &user.address).await;
+        let (first, rest) = "\r\n.\r\n".split_at(at);
+        let mut text = own_letter(user, 100 + at, 300_000);
+        text.truncate(PIECES * PIECE - at);
+        text.truncate(text.trim_end().len());
+        text.push_str(&"x".repeat(PIECES * PIECE - at - text.len()));
+        for piece in format!("{text}{first}").as_bytes().chunks(PIECE) {
+            c.send_bytes(piece).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        c.send_bytes(rest.as_bytes()).await;
+        let said = c.smtp_answer().await;
+        assert!(said.starts_with("250"), "split at {at}: {said}");
+    }
+}
+
+pub fn own_letter(user: &Mailbox, n: usize, size: usize) -> String {
     letter(Text::Ordinary, n, size).replacen("a@elsewhere.example", &user.address, 1)
 }
 
 /// A submission to which the server has said that the letter may come.
-async fn begun(user: &Mailbox, to: &str) -> Line {
+pub async fn begun(user: &Mailbox, to: &str) -> Line {
     let mut c = Line::submission_as(user).await;
     for (command, code) in [
         (format!("MAIL FROM:<{}>", user.address), "250"),
@@ -212,7 +254,9 @@ async fn begun(user: &Mailbox, to: &str) -> Line {
 }
 
 /// Somebody with a slow connection and a large calendar gets all of it, while others hold all the
-/// room for answers: if not at once, then by asking for what is missing.
+/// room for answers: if not at once, then by asking for what is missing. Whether anybody is cut
+/// depends on the pace of the machine, so this shows that they get through, not why. The server's
+/// own unit tests show that an answer that keeps to its share isn't cut.
 pub async fn a_slow_reader_gets_a_large_calendar(mail: &mut Mail) {
     const EVENTS: usize = 45;
     let users = mailboxes(mail, "cal", 5).await;
@@ -259,6 +303,5 @@ pub async fn a_slow_reader_gets_a_large_calendar(mail: &mut Mail) {
         println!("try {tries}: {} events are missing", left.len());
     }
     println!("all after {tries} tries, of which {cut} were cut");
-    assert!(cut > 0, "nobody was in the way");
     keeps_to_it(&watch, "a slow reader among others");
 }

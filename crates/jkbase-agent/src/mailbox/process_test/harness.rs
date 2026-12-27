@@ -135,6 +135,7 @@ const KINDS: &[&str] = &[
     "x:SystemSettings",
     "x:TlsReportSettings",
     "x:Tracer",
+    "x:WebDav",
     "x:WebHook",
 ];
 
