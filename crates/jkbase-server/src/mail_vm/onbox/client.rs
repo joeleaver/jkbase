@@ -196,9 +196,13 @@ impl<S: Read + Write> Imap<S> {
         n.split(')').next().unwrap().trim().parse().unwrap()
     }
 
+    pub(super) fn select_in(&mut self, folder: &str) {
+        self.say(&format!("SELECT {folder}")).unwrap();
+    }
+
     /// So that letters can be [read](Self::read).
     pub(super) fn select(&mut self) {
-        self.say("SELECT INBOX").unwrap();
+        self.select_in("INBOX");
     }
 
     /// The whole of the `nth` letter in the inbox.
@@ -218,12 +222,31 @@ impl<S: Read + Write> Imap<S> {
         &mut self,
         letters: impl IntoIterator<Item = (u64, usize)>,
     ) -> Result<(), String> {
+        self.append_texts(letters.into_iter().map(|(n, size)| letter(n, size)))
+    }
+
+    pub(super) fn append_texts(
+        &mut self,
+        letters: impl IntoIterator<Item = String>,
+    ) -> Result<(), String> {
         let mut command = String::from("APPEND INBOX");
-        for (n, size) in letters {
-            let text = letter(n, size);
+        for text in letters {
             command += &format!(" {{{}+}}\r\n{text}", text.len());
         }
         self.say(&command).map(drop)
+    }
+
+    /// How many letters of the selected folder have this word in their text.
+    pub(super) fn search(&mut self, word: &str) -> Result<usize, String> {
+        let said = self.say(&format!("SEARCH BODY {word}"))?;
+        let hits = said.lines().find_map(|l| l.strip_prefix("* SEARCH"));
+        Ok(hits.unwrap_or_default().split_whitespace().count())
+    }
+
+    /// Deletes all letters of the selected folder.
+    pub(super) fn empty(&mut self) -> Result<(), String> {
+        self.say("STORE 1:* +FLAGS.SILENT (\\Deleted)")?;
+        self.say("EXPUNGE").map(drop)
     }
 
     fn line(&mut self) -> Result<String, String> {

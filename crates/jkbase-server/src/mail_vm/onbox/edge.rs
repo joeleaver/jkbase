@@ -231,9 +231,18 @@ impl Edge {
             Err(no) => return no.code,
         };
         envelope.recipients.push((to.into(), rcpt));
+        // "words-<n>-<size>": the text of that letter of `client.rs`.
+        let mut said = subject.split('-').skip(1).map(str::parse);
+        let text = match (subject.starts_with("words-"), said.next(), said.next()) {
+            (true, Some(Ok(n)), Some(Ok(size))) => {
+                let letter = super::client::letter(n, size as usize);
+                letter.split_once("\r\n\r\n").unwrap().1.to_string()
+            }
+            _ => "hi\r\n".into(),
+        };
         let letter = format!(
             "From: ann@else.example\r\nTo: {to}\r\nSubject: {subject}\r\n\
-             Message-ID: <{subject}@else.example>\r\n\r\nhi\r\n"
+             Message-ID: <{subject}@else.example>\r\n\r\n{text}"
         );
         let letter = letter.into_bytes();
         let said = self.handler.data(&mut (), &info, envelope, letter).await;

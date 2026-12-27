@@ -11,6 +11,7 @@ mod harness;
 mod junk;
 mod lifecycle;
 mod management;
+mod memory;
 mod own_address;
 mod passwords;
 mod probe;
@@ -144,4 +145,30 @@ async fn calendars_and_contacts_through_the_proxy() {
 #[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
 async fn a_check_of_a_message_that_breaks_off_refuses_it() {
     own_address::a_check_that_breaks_off_refuses().await;
+}
+
+/// Letters that are all new words, by mail programs and from outside, with a restart in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn letters_keep_the_real_program_to_its_memory() {
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    memory::many_words_keep_to_it(&mut mail).await;
+    mail.stop().await;
+}
+
+/// To measure by hand: one load of letters, as `LOAD_LETTERS` and the others in
+/// process_test/memory.rs say. Does nothing without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn how_much_memory_letters_take() {
+    if std::env::var_os("LOAD_LETTERS").is_none() {
+        return;
+    }
+    let mut mail = Mail::new();
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    memory::measured(&mut mail).await;
+    mail.stop().await;
 }

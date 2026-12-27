@@ -32,6 +32,23 @@ pub const CLIENT: &str = "198.51.100.7";
 
 pub const WAIT: Duration = Duration::from_secs(20);
 
+/// The first CPU this process may use. The mail VM has one, and how many threads the program starts
+/// and how much memory it keeps for them follow from that.
+fn one_cpu() -> std::io::Result<libc::cpu_set_t> {
+    // SAFETY: plain syscalls and macros on sets of the right size, for which zeros are valid.
+    unsafe {
+        let mut may: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, size_of_val(&may), &mut may) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let cpus = 0..libc::CPU_SETSIZE as usize;
+        let first = cpus.into_iter().find(|n| libc::CPU_ISSET(*n, &may));
+        let mut one: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(first.expect("a CPU"), &mut one);
+        Ok(one)
+    }
+}
+
 pub struct Mail {
     dir: tempfile::TempDir,
     pub(super) paths: Paths,
@@ -184,15 +201,26 @@ impl Mail {
                 .append(true)
                 .open(self.dir.path().join(stream))
         };
-        Ok(Command::new(&m.cmd[0])
+        let mut program = Command::new(&m.cmd[0]);
+        program
             .args(&m.cmd[1..])
             .env_clear()
             .envs(&m.env)
             .stdin(Stdio::null())
             .stdout(to("stdout")?)
             .stderr(to("stderr")?)
-            .kill_on_drop(true)
-            .spawn()?)
+            .kill_on_drop(true);
+        let cpu = one_cpu()?;
+        // SAFETY: one plain syscall between fork and exec, on a set made before.
+        unsafe {
+            program.pre_exec(
+                move || match libc::sched_setaffinity(0, size_of_val(&cpu), &cpu) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                },
+            );
+        }
+        Ok(program.spawn()?)
     }
 
     pub async fn prepare(&self) -> Result<()> {
@@ -230,6 +258,11 @@ impl Mail {
         };
         tokio::time::timeout(WAIT, up).await.expect("listening");
         self.child = Some(child);
+    }
+
+    /// The process that serves.
+    pub fn pid(&self) -> u32 {
+        self.child.as_ref().and_then(Child::id).expect("running")
     }
 
     pub async fn stop(&mut self) {
