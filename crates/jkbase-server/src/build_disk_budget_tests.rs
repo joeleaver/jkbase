@@ -38,6 +38,19 @@ fn budget(probe: Arc<dyn DiskProbe>, wait: Duration) -> Arc<BuildDiskBudget> {
     Arc::new(BuildDiskBudget::with_resample(probe, wait, EVERY))
 }
 
+/// Until `seen` holds. A test that moves the probe under a waiter waits for the waiter's own
+/// dispatch first (`pinned`), not just for it to be queued: that dispatch samples outside the
+/// lock, and could otherwise admit on the old sample after the move.
+async fn until(what: &str, seen: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !seen() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never happened: {what}"));
+}
+
 async fn not_admitted(b: &BuildDiskBudget, tenant: &str, bytes: u64) -> bool {
     tokio::time::timeout(
         Duration::from_millis(50),
@@ -104,15 +117,18 @@ fn host_reserve_is_the_floor_plus_every_data_disks_unallocated_remainder() {
 #[tokio::test]
 async fn an_unreadable_disk_refuses_builds_and_admits_no_waiter() {
     let probe = Movable::new(100 * GIB, 0);
-    let b = budget(probe.clone(), Duration::from_secs(5));
-    let held = b.reserve("t1", Want::exact(100 * GIB)).await.unwrap();
+    // No tick of its own while this runs: only the waiter's enqueue and the release sample.
+    let b = Arc::new(BuildDiskBudget::with_resample(
+        probe.clone(),
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+    ));
+    let held = b.reserve("t1", Want::exact(60 * GIB)).await.unwrap();
     let waiter = {
         let b = b.clone();
         tokio::spawn(async move { b.reserve("t2", Want::exact(50 * GIB)).await })
     };
-    while b.budget.queued() < 1 {
-        tokio::task::yield_now().await;
-    }
+    until("the waiter is pinned", || b.budget.pinned()).await;
     probe.set(Err(std::io::ErrorKind::Other.into()));
     // A new build is refused at once, with a neutral message.
     let err = b
@@ -346,25 +362,26 @@ async fn a_momentary_dip_does_not_refuse_a_queued_build() {
     let probe = Movable::new(100 * GIB, 0);
     let b = Arc::new(BuildDiskBudget::with_resample(
         probe.clone(),
-        Duration::from_secs(5),
-        Duration::from_millis(300),
+        Duration::from_secs(3600),
+        Duration::from_secs(1),
     ));
     let holder = b.reserve("busy", Want::exact(50 * GIB)).await.unwrap();
     let waiter = {
         let b = b.clone();
         tokio::spawn(async move { b.reserve("big", Want::exact(60 * GIB)).await })
     };
-    while b.budget.queued() < 1 {
-        tokio::task::yield_now().await;
-    }
+    until("the waiter is pinned", || b.budget.pinned()).await;
     // A dip: 5 GiB free, so 60 > 5 + 50 held reads as "can never fit"…
     probe.set(Ok(sample(5 * GIB, 0)));
     drop(holder);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    until("the dip is seen", || {
+        b.budget.misfit_seen() || waiter.is_finished()
+    })
+    .await;
     assert!(!waiter.is_finished(), "one misfit sample is not a refusal");
     // …but the disk recovers before the next sample.
     probe.set(Ok(sample(100 * GIB, 0)));
-    let r = tokio::time::timeout(Duration::from_secs(2), waiter)
+    let r = tokio::time::timeout(Duration::from_secs(10), waiter)
         .await
         .expect("admitted at the next sample")
         .unwrap()

@@ -551,6 +551,22 @@ impl FairBudget {
             .sum::<usize>()
     }
 
+    /// Whether a waiter is pinned as the head: a dispatch has looked at it and it didn't fit.
+    #[cfg(test)]
+    pub fn pinned(&self) -> bool {
+        self.inner.lock().pinned.is_some()
+    }
+
+    /// Whether the last dispatch to look at some waiter found it can never fit.
+    #[cfg(test)]
+    pub fn misfit_seen(&self) -> bool {
+        let st = self.inner.lock();
+        st.queues
+            .values()
+            .flatten()
+            .any(|w| w.misfit_since.is_some())
+    }
+
     /// Tenants holding anything right now.
     #[cfg(test)]
     pub fn holders(&self) -> usize {
