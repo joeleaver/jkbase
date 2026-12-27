@@ -161,6 +161,24 @@ async fn it_is_cut_when_what_it_goes_by_changes() {
     x.failed(&e, "suspended").await;
 }
 
+/// The door sees it at the next letter, before anybody looks again; the customer hears why all the same.
+#[tokio::test(start_paused = true)]
+async fn an_upgrade_is_the_reason_also_when_the_door_sees_it_first() {
+    let x = exports().await;
+    let e = x.in_the_middle().await;
+    // Between two looks.
+    sleep(std::time::Duration::from_millis(500)).await;
+    let plane = x.m.r.plane("shop");
+    x.m.r.store.begin_mail_upgrade(&plane, false, 1).unwrap();
+    x.shelf.go.add_permits(1);
+    let row = x.ended(&e).await;
+    assert_eq!(row.state, ExportState::Failed);
+    assert!(
+        row.why.as_ref().unwrap().contains("is being upgraded"),
+        "{row:?}"
+    );
+}
+
 /// It is given letters all the time, and still ends.
 #[tokio::test(start_paused = true)]
 async fn an_export_ends_after_an_hour() {

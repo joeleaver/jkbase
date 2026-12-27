@@ -5,15 +5,15 @@ use jkbase_common::mailbox::{
     APP_PASSWORD_PERMISSIONS, HOST_ACCOUNT, HTTP_PORT, IMAP_PORT, INTERNAL_DOMAIN,
 };
 use serde_json::{Map, Value, json};
-use std::cell::OnceCell;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub(super) struct Mail {
     ip: String,
     secret: String,
-    domain: OnceCell<String>,
+    domain: OnceLock<String>,
 }
 
 pub(super) struct User {
@@ -41,7 +41,7 @@ impl Mail {
         Self {
             ip: ip.into(),
             secret: secret.into(),
-            domain: OnceCell::new(),
+            domain: OnceLock::new(),
         }
     }
 
@@ -123,13 +123,22 @@ impl Mail {
         assert_eq!(answer.split(' ').nth(1), Some("201"), "{answer}");
     }
 
+    /// The tags of the app passwords `account` has.
+    pub(super) fn passwords(&self, account: &str) -> Vec<String> {
+        let what = json!({"accountId": account, "ids": null, "properties": ["description"]});
+        let all = self.manage("x:AppPassword/get", what);
+        let all = all["list"].as_array().expect("a list").iter();
+        all.map(|p| p["description"].as_str().unwrap().into())
+            .collect()
+    }
+
     /// `Err` with what it said.
     pub(super) fn signs_in(&self, user: &User) -> Result<(), String> {
         let stream = dial(&self.ip, IMAP_PORT, [198, 51, 100, 7]).unwrap();
         Imap::signs_in(stream, user).map(drop)
     }
 
-    fn imap(&self, user: &User) -> Imap {
+    pub(super) fn imap(&self, user: &User) -> Imap {
         Imap::login(dial(&self.ip, IMAP_PORT, [198, 51, 100, 7]).unwrap(), user)
     }
 
@@ -187,21 +196,34 @@ impl<S: Read + Write> Imap<S> {
         n.split(')').next().unwrap().trim().parse().unwrap()
     }
 
-    /// Message `n`, of `size` bytes nothing can compress or share with another's.
+    /// So that letters can be [read](Self::read).
+    pub(super) fn select(&mut self) {
+        self.say("SELECT INBOX").unwrap();
+    }
+
+    /// The whole of the `nth` letter in the inbox.
+    pub(super) fn read(&mut self, nth: usize) -> Result<String, String> {
+        let said = self.say(&format!("FETCH {nth} BODY.PEEK[]"))?;
+        let (_, text) = said.split_once("}\r\n").expect("a literal");
+        let (text, _) = text.rsplit_once(")\r\n").expect("its end");
+        Ok(text.into())
+    }
+
     pub(super) fn append(&mut self, n: u64, size: usize) -> Result<(), String> {
-        let mut x = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        let mut text = format!("From: a@shop.example\r\nSubject: {n}\r\n\r\n");
-        while text.len() < size {
-            for _ in 0..5 {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                text += &base64::engine::general_purpose::STANDARD_NO_PAD.encode(x.to_le_bytes());
-            }
-            text += "\r\n";
+        self.append_all([(n, size)])
+    }
+
+    /// In one command: the mail server limits how many a minute an account may give.
+    pub(super) fn append_all(
+        &mut self,
+        letters: impl IntoIterator<Item = (u64, usize)>,
+    ) -> Result<(), String> {
+        let mut command = String::from("APPEND INBOX");
+        for (n, size) in letters {
+            let text = letter(n, size);
+            command += &format!(" {{{}+}}\r\n{text}", text.len());
         }
-        self.say(&format!("APPEND INBOX {{{}+}}\r\n{text}", text.len()))
-            .map(drop)
+        self.say(&command).map(drop)
     }
 
     fn line(&mut self) -> Result<String, String> {
@@ -227,4 +249,20 @@ impl<S: Read + Write> Imap<S> {
             }
         }
     }
+}
+
+/// Letter `n`, of `size` bytes nothing can compress or share with another's.
+pub(super) fn letter(n: u64, size: usize) -> String {
+    let mut x = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut text = format!("From: a@shop.example\r\nSubject: {n}\r\n\r\n");
+    while text.len() < size {
+        for _ in 0..5 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            text += &base64::engine::general_purpose::STANDARD_NO_PAD.encode(x.to_le_bytes());
+        }
+        text += "\r\n";
+    }
+    text
 }

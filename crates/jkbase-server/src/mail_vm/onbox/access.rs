@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 
 pub(super) const JO: &str = "jo@shop.example";
 
-fn by() -> By<'static> {
+pub(super) fn by() -> By<'static> {
     By {
         tenant_id: "t1",
         platform_domain: "onbox.example",
@@ -83,6 +83,7 @@ impl Accounts {
                 let m = rows.iter().find(|m| m.address == address).unwrap();
                 json!({
                     "id": m.id, "there": m.vm_account_id.is_some(), "revision": m.revision,
+                    "account": m.vm_account_id,
                     "shut": self.store.mail_sign_in_shut(&plane.mbx_id).unwrap(),
                 })
             }
@@ -119,6 +120,11 @@ impl Accounts {
 /// Jo's mailbox, once the VM has it: its id.
 pub(super) fn mailbox(server: &mut Server) -> String {
     server.does(&format!("mailbox {JO}"));
+    known(server)
+}
+
+/// Its id, once the VM has jo's mailbox, which is in the store.
+pub(super) fn known(server: &mut Server) -> String {
     let begun = Instant::now();
     loop {
         let row = server.ask(&format!("row {JO}"));

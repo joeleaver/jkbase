@@ -148,6 +148,9 @@ how it goes. Whoever may make the mailbox's passwords may export it. The job is 
   may be in it twice.
 - Limits: an hour, 80 GB, a million letters, events and contacts together, 1000 each of folders, calendars and address
   books, 48 MiB a letter, 30 s without a byte. Over one, the export fails and says so.
+- The mail server has 64 MiB for what is being read, `maxBufferedMemory`, and answers 503 when large letters take it all. The
+  export then asks for the same thing again each second for 2 minutes, and fails after that. A mail program that
+  reads a large letter meanwhile can be told `[UNAVAILABLE]`, and has to try again itself.
 - **The object is there only once the archive is whole.** Until then it is an unfinished upload, which counts against
   the project's storage quota like any other. However else the export ends, the upload is dropped.
 - It ends within seconds, and says why, when the mailbox is suspended or deleted, the VM is upgraded, sleeps, starts
@@ -190,4 +193,5 @@ beyond that.
 refuses a machine with a jkbase on it. `mail_vm/onbox/access.rs` beside it: app passwords revoked while the VM runs, while
 it sleeps, and right before it is killed; `upgrade.rs`: upgrades, forward and back, and how long the copy takes;
 `letters.rs`: letters on their way meanwhile; `guesses.rs`: who guesses passwords is refused; `export.rs`: a mailbox read
-into a bucket. `crates/jkbase-server/src/tap/mail_fence_onbox.rs`: the fence alone. Run them through `tools/onbox-ns.sh`, which gives them a network and mounts of their own, so that the machine's rules stay as they are.
+into a bucket; `export_cut.rs`: exports cut in the middle, one of a mailbox in use, and how long a large one takes.
+`crates/jkbase-server/src/tap/mail_fence_onbox.rs`: the fence alone. Run them through `tools/onbox-ns.sh`, which gives them a network and mounts of their own, so that the machine's rules stay as they are.

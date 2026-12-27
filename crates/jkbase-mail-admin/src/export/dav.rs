@@ -320,10 +320,8 @@ impl<D: Dial, S: Sink> Run<'_, D, S> {
     /// Put one event or contact into the archive. `false` if it is gone.
     async fn item(&mut self, kind: Kind, dir: &str, path: &str) -> Result<bool, ExportError> {
         let request = Request::get(path).body(Full::new(Bytes::new()));
-        let answer = self.reader.client.send(request.map_err(broken)?);
-        let answer = tokio::time::timeout(STALL, answer).await;
-        let (response, _ends) =
-            answer.map_err(|_| broken("no answer about an event or contact"))??;
+        let answer = self.ask(request.map_err(broken)?, "an event or contact");
+        let (response, _ends) = answer.await?;
         match response.status() {
             StatusCode::OK => {}
             StatusCode::NOT_FOUND => return Ok(false),
@@ -364,21 +362,18 @@ impl<D: Dial, S: Sink> Run<'_, D, S> {
             .header("depth", if method == "PROPFIND" { "1" } else { "0" })
             .body(Full::new(Bytes::from(body)))
             .map_err(broken)?;
-        let answer = async {
-            let (response, _ends) = self.reader.client.send(request).await?;
-            match response.status() {
-                StatusCode::MULTI_STATUS => {}
-                StatusCode::NOT_FOUND => return Ok(None),
-                other => return Err(refused(other)),
-            }
-            let answer = Limited::new(response.into_body(), MAX_ANSWER)
-                .collect()
-                .await;
-            let answer = answer.map_err(|_| broken("a list that broke off or is too large"))?;
-            parse(&answer.to_bytes()).map(Some)
-        };
+        let what = "a list of calendars or contacts";
+        let (response, _ends) = self.ask(request, what).await?;
+        match response.status() {
+            StatusCode::MULTI_STATUS => {}
+            StatusCode::NOT_FOUND => return Ok(None),
+            other => return Err(refused(other)),
+        }
+        let answer = Limited::new(response.into_body(), MAX_ANSWER).collect();
         let answer = tokio::time::timeout(STALL, answer).await;
-        answer.unwrap_or_else(|_| Err(broken("no list of calendars or contacts in time")))
+        let answer = answer.map_err(|_| broken(format_args!("{what} that didn't end in time")))?;
+        let answer = answer.map_err(|_| broken("a list that broke off or is too large"))?;
+        parse(&answer.to_bytes()).map(Some)
     }
 }
 
