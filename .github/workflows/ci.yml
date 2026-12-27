@@ -253,6 +253,9 @@ jobs:
       - name: backup watcher, armed (systemd)
         if: needs.tools.outputs.docs_only != 'true'
         run: sudo tools/install-backup-watch.test.sh --systemd
+      - name: the keeper's check VM may set its own seccomp filters (systemd)
+        if: needs.tools.outputs.docs_only != 'true'
+        run: sudo tools/keeper-check-seccomp.test.sh
 
   # Per landing: marks the commit as promotable. Runs only for a push to `develop`, and only when
   # every job above succeeded (the implicit `success()` of `needs`: a failed, cancelled or skipped
