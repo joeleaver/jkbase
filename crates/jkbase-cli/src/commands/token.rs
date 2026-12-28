@@ -77,16 +77,14 @@ async fn replace_saved(api: &str, path: &Path) -> anyhow::Result<String> {
     let _lock = credentials::lock(path);
     let old = credentials::saved_token(path)?.context("not authenticated")?;
     let new = ask(api, &old, "/me/token/replace").await?;
+    unless_changed(path, &old)?;
     credentials::save_token_to(path, &new)
         .context("couldn't save the new token; your old one still works")?;
     match first_use(api, &new).await {
         Ok(()) => Ok("Token replaced and saved; the old one no longer works".to_string()),
         // Another machine with the old token asked for a replacement after this did.
         Err(e) if e.status() == Some(StatusCode::UNAUTHORIZED) => {
-            // Where nothing could be locked, another command may have saved its own since.
-            if credentials::saved_token(path)?.as_ref() != Some(&new) {
-                anyhow::bail!("the token was replaced by another command, which saved its own");
-            }
+            unless_changed(path, &new)?;
             credentials::save_token_to(path, &old)?;
             match first_use(api, &old).await {
                 Err(e) if e.status() == Some(StatusCode::UNAUTHORIZED) => anyhow::bail!(
@@ -105,6 +103,15 @@ async fn replace_saved(api: &str, path: &Path) -> anyhow::Result<String> {
             e.without_url()
         )),
     }
+}
+
+/// Fails if `path` no longer holds `token`: where nothing could be locked, another command may have
+/// saved its own, which stays. One that can't be read is left for the write to report.
+fn unless_changed(path: &Path, token: &str) -> anyhow::Result<()> {
+    if credentials::saved_token(path).is_ok_and(|now| now.as_deref() != Some(token)) {
+        anyhow::bail!("the saved token was changed by another command meanwhile, and stays so");
+    }
+    Ok(())
 }
 
 async fn first_use(api: &str, token: &str) -> reqwest::Result<()> {
@@ -211,6 +218,26 @@ mod tests {
         assert!(e.to_string().contains("old one still works"), "{e}");
         assert_eq!(uses.load(Ordering::SeqCst), 0);
         drop(dir);
+    }
+
+    /// As where nothing can be locked.
+    #[tokio::test]
+    async fn a_sign_in_during_the_request_stays() {
+        let (_dir, path) = saved();
+        let uses = Arc::new(AtomicUsize::new(0));
+        let (count, at) = (uses.clone(), path.clone());
+        let ask = move || async move {
+            credentials::save_token_to(&at, "theirs").unwrap();
+            Json(serde_json::json!({ "token": "new" }))
+        };
+        let me = move || async move { count.fetch_add(1, Ordering::SeqCst).to_string() };
+        let app = Router::new()
+            .route("/me/token/replace", post(ask))
+            .route("/me", get(me));
+        let e = replace_saved(&serve(app).await, &path).await.unwrap_err();
+        assert!(e.to_string().contains("changed by another"), "{e}");
+        assert_eq!(uses.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
     }
 
     /// Tokens as the server keeps them: the one that works, and the one waiting to replace it.

@@ -36,7 +36,7 @@ globalThis.fetch = async (url, opts = {}) => {
 
 const js = "../sites/console/js/";
 const { TOKEN_KEY, EMAIL_KEY, state } = await import(js + "state.js");
-const { api } = await import(js + "api.js");
+const { api, logout, verifyToken } = await import(js + "api.js");
 const { newToken, replaceToken } = await import(js + "account-api.js");
 const { downloadObject, objApi, uploadObject } = await import(js + "objects-api.js");
 
@@ -126,6 +126,58 @@ test("it signs out if the stored one is no good, or another account's", async ()
   stored.set(EMAIL_KEY, "b@example.com");
   await assert.rejects(api("GET", "/projects"), /sign in again/);
   assert.deepEqual(calls, ["GET /projects old"]);
+  assert.deepEqual([stored.get(TOKEN_KEY), stored.get(EMAIL_KEY)], ["theirs", "b@example.com"]);
+  assert.deepEqual([state.token, state.view], [null, "auth"]);
+});
+
+test("a tab that loads with a refused token leaves another account's sign-in", async () => {
+  answer = () => {
+    stored.set(TOKEN_KEY, "theirs");
+    stored.set(EMAIL_KEY, "b@example.com");
+    return [401, {}];
+  };
+  verifyToken();
+  await settle();
+  assert.deepEqual([stored.get(TOKEN_KEY), state.token, state.view], ["theirs", null, "auth"]);
+});
+
+test("signing out takes the token another tab stored too", () => {
+  stored.set(TOKEN_KEY, "new");
+  logout();
+  assert.deepEqual([state.token, stored.size], [null, 0]);
+});
+
+test("a refused request isn't repeated as someone who signed in since", async () => {
+  answer = () => {
+    signInAsB();
+    return [401, {}];
+  };
+  await assert.rejects(api("POST", "/projects", { name: "x" }), /sign-in changed/);
+  assert.deepEqual(calls, ["POST /projects old"]);
+  assert.deepEqual([state.token, stored.get(TOKEN_KEY)], ["b", "b"]);
+});
+
+test("a replace that waited doesn't replace the token of someone who signed in since", async () => {
+  let release;
+  held = new Promise((done) => (release = done));
+  answer = () => [200, { token: "new" }];
+  replaceToken();
+  signInAsB();
+  release();
+  await settle();
+  assert.deepEqual(calls, []);
+  assert.deepEqual([state.token, stored.get(TOKEN_KEY)], ["b", "b"]);
+  assert.match(state.accountError, /not replaced/);
+});
+
+test("another token isn't shown to someone who signed in since", async () => {
+  answer = () => {
+    signInAsB();
+    return [200, { token: "ci" }];
+  };
+  newToken();
+  await settle();
+  assert.deepEqual([state.token, state.revealedToken], ["b", null]);
 });
 
 test("a replace that waited for another tab's replaces that tab's token", async () => {

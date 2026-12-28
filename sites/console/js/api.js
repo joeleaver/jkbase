@@ -7,12 +7,16 @@ import { API, EMAIL_KEY, TOKEN_KEY, state } from "./state.js";
 // them treat a refused token alike.
 export function signedFetch(url, opts) {
   var token = state.token;
+  var email = state.email;
   var headers = Object.assign({}, opts.headers);
   if (token) headers["Authorization"] = "Bearer " + token;
   return fetch(url, Object.assign({}, opts, { headers: headers })).then(function(res) {
     if (res.status !== 401) return res;
+    // Not to be repeated as whoever signed in since, nor a reason to sign them out.
+    if (state.email !== email) throw new Error("This browser's sign-in changed meanwhile.");
     if (adoptStoredToken(token)) return signedFetch(url, opts);
-    logout();
+    forgetToken(token);
+    signOutTab();
     throw new Error("Session expired. Please sign in again.");
   });
 }
@@ -50,10 +54,21 @@ export function adoptStoredToken(sent) {
 // --- Auth ---
 
 export function logout() {
-  state.token = null;
-  state.email = null;
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(EMAIL_KEY);
+  signOutTab();
+}
+
+// Take `token`, which is no good, out of the browser. Another one there is another tab's sign-in.
+function forgetToken(token) {
+  if (localStorage.getItem(TOKEN_KEY) !== token) return;
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(EMAIL_KEY);
+}
+
+function signOutTab() {
+  state.token = null;
+  state.email = null;
   state.view = "auth";
   state.projects = [];
   state.currentProject = null;
@@ -72,8 +87,8 @@ export function verifyToken() {
     render();
     loadProjects();
   }).catch(function() {
+    forgetToken(state.token);
     state.token = null;
-    localStorage.removeItem(TOKEN_KEY);
     state.view = "auth";
     render();
   });
