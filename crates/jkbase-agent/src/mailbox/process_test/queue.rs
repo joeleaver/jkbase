@@ -191,22 +191,11 @@ async fn arrives(user: &Mailbox, subject: &str) {
     panic!("no {subject}");
 }
 
-/// The settings with a role that sends nothing, for [`serve_held`].
-fn with_a_role(mail: &Mail) {
-    let path = mail.paths.layer_seen.join("settings.json");
-    let settings = std::fs::read_to_string(&path).unwrap();
-    let mut settings: Value = serde_json::from_str(&settings).unwrap();
-    let step = json!({"why": "a test", "only": "x:ClusterRole", "key": "name", "objects": [{
-        "name": "queue-held", "listeners": {"@type": "EnableAll"},
-        "tasks": {"@type": "DisableSome", "taskTypes": {"outboundMta": true}}}]});
-    settings["steps"].as_array_mut().unwrap().push(step);
-    std::fs::write(&path, settings.to_string()).unwrap();
-}
-
 /// Serving, with nothing leaving the queue: neither out nor into a mailbox.
 async fn serve_held(mail: &Mail) -> tokio::process::Child {
-    let mut m = manifest(&Run::Serve, &mail.facts, &mail.paths);
-    m.env.insert("STALWART_ROLE".into(), "queue-held".into());
+    let mut facts = mail.facts.clone();
+    facts.hold_queue = true;
+    let m = manifest(&Run::Serve, &facts, &mail.paths);
     let child = mail.launch(&m).unwrap();
     for _ in 0..400 {
         if connect(HOST, HTTP_PORT).await.is_ok() {
@@ -268,7 +257,6 @@ async fn cancel_at(
 
 pub async fn a_restored_queue_is_cancelled_in_silence() {
     let mut mail = Mail::new();
-    with_a_role(&mail);
     mail.prepare().await.unwrap();
     mail.serve().await;
     let alice = mail.make_mailbox("alice", "customer.example").await;
@@ -332,8 +320,6 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     write_many(&wide.collect::<Vec<_>>()).await;
     let out = (0..MANY).map(|n| (&carol, format!("out {n}"), &[FRIEND][..]));
     write_many(&out.collect::<Vec<_>>()).await;
-    mail.manage("x:Account/set", json!({"destroy": [gone.account_id]}))
-        .await;
     let copied = waiting(&mail).await.len();
     assert_eq!(copied, MANY + WIDE + 6);
     // As old as a restored one is: past its end.
@@ -345,6 +331,9 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     // the relay within two seconds, before the host could have asked: shown at the end.
     let relay = Relay::open().await;
     let mut held = serve_held(&mail).await;
+    // Only now: a try after it would fail for good.
+    mail.manage("x:Account/set", json!({"destroy": [gone.account_id]}))
+        .await;
     change(
         &mail,
         &old,
@@ -366,7 +355,10 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     ];
     let all = AllMailboxes::of_rows(table.into_iter().map(anyhow::Ok)).unwrap();
     let outside = for_outside(&waiting(&mail).await, &ours);
-    let bobs_own = waits_for(&mail, &[BOB]).await["id"].clone();
+    // Among the first due, however often it was tried while the others were written.
+    let bobs_own = waits_for(&mail, &[BOB]).await;
+    bob_is_due(&mail, std::slice::from_ref(&bobs_own), due).await;
+    let bobs_own = bobs_own["id"].clone();
     let bobs_own = bobs_own.as_str().unwrap();
     assert!(!outside.contains(bobs_own) && outside.len() == copied - 1);
     let due_first = waiting_ids(&mail).await.into_iter().take(QUEUE_PORTION);
@@ -461,6 +453,8 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
         bob == "Scheduled" || bob == "TemporaryFailure"
     });
     assert_eq!(bobs.count(), ours.len(), "none of ours is cancelled");
+    // All are tried at once when it opens, and none at a time of its own.
+    bob_is_due(&mail, &ours, due).await;
     // Not before the others.
     let hidden = waits_for(&mail, &[BOB, GONE]).await;
     let later = "2150-01-01T00:00:00Z";

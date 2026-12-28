@@ -145,6 +145,9 @@ pub struct ServerStatus {
     /// Startup phase of the current process (`starting` / `ready` / `start_timed_out` /
     /// `exited`) — diagnostic, on `/_jkbase/health`.
     pub phase: Phase,
+    /// The mail server alone, in a restore's hold ([`jkbase_common::mailbox::QUEUE_HELD_STATUS`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub queue_held: bool,
 }
 
 impl ContainerSupervisor {
@@ -272,6 +275,8 @@ impl ContainerSupervisor {
                     running,
                     healthy: s.healthy,
                     phase: s.readiness.phase(),
+                    queue_held: s.name == mail::MAIL_SERVER_NAME
+                        && crate::mailbox::holds_queue(&s.manifest),
                 }
             })
             .collect()

@@ -884,8 +884,53 @@ first check of each four weeks and in any after a bad one.
     writer's own.
   - **Sending must be held back from the program's start.** Its queue begins to work a second after that: a letter past its three days fails and
     its writer is told, before the host could ask anything. A role without `outboundMta` (`x:ClusterRole`, named by `STALWART_ROLE`) holds
-    everything, and the queue can be read and changed meanwhile. Neither the settings nor the agent has it yet: it comes with
-    what drives the restore.
+    everything, and the queue can be read and changed meanwhile. The settings have it from version 5 (`queue-held`), and the agent starts the
+    server in it while the host's facts say `hold_queue`: for as long as the plane's row has a restore that isn't through. That is a fact of
+    its own, as `restored_at` stays.
+  - **The hold ends with a start of the VM**, with an image that doesn't say `hold_queue`: the keeper sees other facts and does it. Not chosen: a
+    call to the running agent. It would be a second way to say the same, to be repeated after every crash, and the program reads its role only
+    at its start. That start never waits for room to grow the disk: without room it is on the disk as it is.
+  - **What can't hold isn't started.** The agent refuses a layer whose settings lack the role: the program would log an error and send. An
+    agent from before the hold would read past an unknown fact, so the facts of a hold are in a file of another name (`_mailbox-held.json`): it finds
+    none, and starts no mail server. The plane fails after the wait, and the operator installs the base image. A VM that isn't held has
+    `_mailbox.json` as ever, for any agent. Not chosen: only looking for `queue_held` in the health answer, which is there once the queue has
+    worked for a while, and again at every retry; it stays as a second line. It says how the server was started. One that can't
+    read its roles at that very moment logs so and sends, and has no way to be asked; for what goes outside there is still the relay, which refuses in a hold.
+  - **A host that is rolled back in a hold** to a version from before it can't read the facts of a held image either: it leaves a VM that runs
+    as it is, held, and fails to boot one that is down. That is so only once the held image is written. Between the row's hold and that, the
+    image still has the facts of before, and such a host would boot the restored disk to send. So the driver writes the held image before
+    the plane can boot at all.
+  - **Only the queue is held.** The server's other tasks run, and an invitation among them queues a letter of the copy's time. So the cancelling
+    is done again right before the end of the hold, until it finds nothing. Not chosen: holding the tasks too. They would run after the
+    release, when nobody cancels any more.
+  - **That second pass can't hit a letter somebody wrote in the hold, as nobody can hand one in.** The host refuses, by the plane's row and whatever
+    the VM says: it is `starting`, and the store writes no `on` before the hold is through. So nothing has to be told apart by times the
+    VM names. What is there is the copy's, or made by the server from the copy's calendar tasks. Each way in, and its test:
+
+    | Way in | Refused by | Test |
+    |---|---|---|
+    | IMAP, submission, calendars and contacts | `Backend::find` (`boot/mailbox_ports.rs`) | `hold_tests.rs` |
+    | A connection accepted just before the hold | `Backend::wake` and `running`, asked again before it is handed on | `hold_tests.rs`, and `mail_ports`' own |
+    | Letters from the edge, notices, probes, the host's calls | `is_on`, `wants_probe`, and `Door`, before and after it connects | `hold_tests.rs` |
+    | New app passwords, setup links, exports | the store and `Reconciler::password` | `hold_tests.rs`, `export_tests.rs` |
+    | JMAP | never passed on from outside | `jkbase-proxy/tests/mail_dav` |
+    | The project's app, other VMs | the fence of the mail VM's slot | `tap/mail_fence_tests.rs` |
+
+    Automatic replies need a delivery, and there is none in a hold; forwarding is off (§6.5). A start of the VM
+    changes nothing in the row.
+
+    **No session from before the restore lives on in the hold.** `boot` ends every session of the VM first, then the VM itself, with proof
+    (`hold_tests.rs`). And a session is one connection to one VM: when that ends, by the cut or with the VM, the client's ends too, is never
+    connected to the VM that comes after, and what the client still sends is lost with it (`jkbase-proxy/tests/mail_ports`). Placing the copy
+    needs the server stopped besides, and its sessions end with it.
+  - **What the driver has to keep to:** it calls the VM only while the plane is `starting`, by a door of its own that asks for that; cancels a last time;
+    then `mail_restore_through`; and never cancels after it, as people write again from then on. The store lists nothing for a plane that is
+    through, and what can't be listed isn't cancelled.
+  - **Letters to our own mailboxes get three days from the end of the hold** if they have less (`renew_inside`, after the cancelling and before
+    the end): a letter's time counts from the day it was written, and would have run out in the copy or in the hold. The notice that a letter is
+    late moves as far: the program sends it before it tries the letter, so any that is older than a day would bring its writer one. Whose writer
+    has had the last notice gets no other. It goes through the queue as the cancelling does, whatever its length, and only through what is due
+    within the three days: the parked are not in it.
 - *One mailbox:* start the copy in a throwaway mail VM, export (§8.5) and import into a folder `Restored`. After
   the first release; until then an operator does it by hand.
 
@@ -934,6 +979,7 @@ through to the VM.
 | Queue length, oldest entry, recipients | `x:QueuedMessage/query`, `/get`: no contents |
 | List queued mail to outside addresses, only after a restore with the gate closed | `x:QueuedMessage/query`, `/get`: envelope and dates, no contents |
 | Cancel it (§7) | `x:QueuedMessage/set` update, taking out those recipients, or putting off their next try, notice and end for good |
+| Give letters to the project's own mailboxes more time, at the end of the hold (§7) | `x:QueuedMessage/set` update of their end and next notice |
 | Read back and delete the host's probe (§3.6, §5.4) | `Email/query`, `/get`, `/set` destroy, for the internal mailbox's id only |
 | Make an export's password: reads letters, folders, calendars and contacts, from the host's address, for an hour (§8.5) | `x:AppPassword/set` create |
 | Read a mailbox for its export, signed in as the mailbox with that password, never as the host | `Mailbox/query`, `/get`, `Email/query`, `/get`, and the download of a letter; CalDAV and CardDAV `PROPFIND`, `REPORT sync-collection`, `GET` |

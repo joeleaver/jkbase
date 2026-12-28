@@ -27,8 +27,15 @@ struct Long {
     /// By date and letter; one of [`Whose::Both`] gets its second place when it is parked.
     index: BTreeSet<(i64, usize)>,
     cancelled: BTreeSet<usize>,
+    /// The cancelling is over.
+    renewing: bool,
+    renewed: BTreeSet<usize>,
     calls: usize,
 }
+
+/// The renewal's three days from here.
+const AFTER: i64 = 1_798_000_000;
+const UNTIL: i64 = AFTER + 3 * 86_400;
 
 fn unix(at: &Value) -> Option<i64> {
     let at = DateTime::parse_from_rfc3339(at.as_str()?).unwrap();
@@ -54,6 +61,12 @@ impl Long {
                 .to_rfc3339()
                 .into();
             r["notifyDue"] = r["retryDue"].clone();
+        }
+        if self.renewed.contains(&n) {
+            let r = &mut l["recipients"][ALICE];
+            let until = DateTime::from_timestamp(UNTIL, 0).unwrap().to_rfc3339();
+            r["notifyDue"] = until.clone().into();
+            r["expires"]["expiresAt"] = until.into();
         }
         if cancelled {
             // As it was told to.
@@ -88,6 +101,19 @@ impl Long {
                 let list = ids.filter_map(|id| self.letter(id.as_str().unwrap()));
                 json!({"list": list.collect::<Vec<_>>()})
             }
+            _ if self.renewing => {
+                for (id, patch) in a["update"].as_object().unwrap() {
+                    let n = id.parse().unwrap();
+                    let changed: Vec<_> = patch.as_object().unwrap().keys().collect();
+                    let ours = ["expires", "notifyDue"].map(|f| format!("recipients/{ALICE}/{f}"));
+                    assert!(changed.iter().all(|at| ours.contains(at)), "{changed:?}");
+                    assert_eq!(changed.len(), 2);
+                    assert!(self.renewed.insert(n), "{n} twice");
+                    // It is due by the next try still.
+                    assert!(self.index.contains(&(self.mix.0(n).1, n)));
+                }
+                json!({"updated": a["update"]})
+            }
             _ => {
                 for id in a["update"].as_object().unwrap().keys() {
                     let n = id.parse().unwrap();
@@ -114,18 +140,22 @@ async fn a_long_queue_with_nobody_parked_is_said_to_be_so() {
         mix,
         index: (0..letters).map(|n| (mix.0(n).1, n)).collect(),
         cancelled: BTreeSet::new(),
+        renewing: false,
+        renewed: BTreeSet::new(),
         calls: 0,
     });
     let client = says(move |m, a| result(m, long.lock().unwrap().answer(m, a)));
     assert_eq!(clear_parked(&client).await.unwrap(), 0);
 }
 
-/// The calls it took.
-async fn cancelled(letters: usize, mix: Mix) -> usize {
+/// The calls the cancelling took, and the renewal after it.
+async fn both(letters: usize, mix: Mix) -> (usize, usize) {
     let long = Arc::new(Mutex::new(Long {
         mix,
         index: (0..letters).map(|n| (mix.0(n).1, n)).collect(),
         cancelled: BTreeSet::new(),
+        renewing: false,
+        renewed: BTreeSet::new(),
         calls: 0,
     }));
     let this = long.clone();
@@ -135,9 +165,23 @@ async fn cancelled(letters: usize, mix: Mix) -> usize {
     let count = |is: Whose| (0..letters).filter(|n| mix.0(*n).0 == is).count();
     let (outside, both) = (count(Whose::Outside), count(Whose::Both));
     assert_eq!((done.letters, done.parked), (outside + both, both));
+    let cancelling = {
+        let mut long = long.lock().unwrap();
+        long.renewing = true;
+        std::mem::take(&mut long.calls)
+    };
+    let now = DateTime::from_timestamp(AFTER, 0).unwrap();
+    let renewed = renew_inside(&client, &all(), now).await.unwrap();
+    assert_eq!(renewed, letters - outside, "each of ours, once");
     let long = long.lock().unwrap();
-    println!("{letters} letters: {} calls", long.calls);
-    long.calls
+    assert_eq!(long.renewed.len(), renewed);
+    println!("{letters} letters: {cancelling} calls, then {}", long.calls);
+    (cancelling, long.calls)
+}
+
+/// The calls it took.
+async fn cancelled(letters: usize, mix: Mix) -> usize {
+    both(letters, mix).await.0
 }
 
 /// Ten times what the settings let wait, as notices aren't counted. More of them are parked, and so in
@@ -148,9 +192,26 @@ async fn a_queue_of_any_length_comes_to_its_end() {
         let whose = [Whose::Ours, Whose::Outside, Whose::Both][n % 3];
         (whose, 1_796_083_200 + n as i64 / 7)
     });
-    let calls = cancelled(100_000, thirds).await;
+    let (cancelling, renewal) = both(100_000, thirds).await;
     let most = 90_000;
-    assert!(calls <= most, "{calls}: the time is reckoned with so many");
+    for calls in [cancelling, renewal] {
+        assert!(calls <= most, "{calls}: the time is reckoned with so many");
+    }
+}
+
+/// All in one second, and many of ours before each to outside.
+#[tokio::test]
+async fn a_long_queue_of_ours_is_renewed_at_the_same_cost() {
+    let mostly_ours = Mix(|n| {
+        let whose = match n % 100 {
+            99 => Whose::Both,
+            98 => Whose::Outside,
+            _ => Whose::Ours,
+        };
+        (whose, 1_796_083_200)
+    });
+    let (cancelling, renewal) = both(100_000, mostly_ours).await;
+    assert!(cancelling.max(renewal) <= 90_000);
 }
 
 /// Whatever is due first: letters that stay aren't read again for each one behind them.

@@ -15,7 +15,7 @@
 use super::Paths;
 use super::jmap::Client;
 use anyhow::{Context, Result, bail};
-use jkbase_common::mailbox::{INTERNAL_DOMAIN, MailboxFacts};
+use jkbase_common::mailbox::{INTERNAL_DOMAIN, MailboxFacts, QUEUE_HELD_ROLE};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -63,6 +63,18 @@ impl Step {
             | Step::Ensure { why, .. }
             | Step::Create { why, .. } => why,
         }
+    }
+}
+
+impl Settings {
+    /// Whether they make the role a restored disk's server is held by.
+    pub fn can_hold_queue(&self) -> bool {
+        self.steps.iter().any(|s| match s {
+            Step::Only { only, objects, .. } if only == "x:ClusterRole" => {
+                objects.iter().any(|o| o["name"] == QUEUE_HELD_ROLE)
+            }
+            _ => false,
+        })
     }
 }
 
@@ -251,6 +263,7 @@ mod tests {
             source_url: "https://example.com/s".into(),
             admin_secret: "x".repeat(32),
             restored_at: None,
+            hold_queue: false,
         }
     }
 
@@ -288,6 +301,20 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no step for {kind}"))
+    }
+
+    /// In a hold the server serves the host as ever and lets nothing out.
+    #[test]
+    fn the_shipped_file_has_the_role_that_holds_the_queue() {
+        let s = shipped();
+        assert!(s.can_hold_queue());
+        let [role] = objects(&s, "x:ClusterRole") else {
+            panic!("one role")
+        };
+        assert_eq!(role["name"], QUEUE_HELD_ROLE);
+        assert_eq!(role["listeners"], json!({"@type": "EnableAll"}));
+        let tasks = json!({"@type": "DisableSome", "taskTypes": {"outboundMta": true}});
+        assert_eq!(role["tasks"], tasks);
     }
 
     /// The names and lists the settings share with the host's code are the same in both.
@@ -342,11 +369,20 @@ mod tests {
         for p in EXPORT_PERMISSIONS {
             let jmap = p.starts_with("jmap") && (p.ends_with("Get") || p.ends_with("Query"));
             // The last lists what is in a collection.
-            let dav = ["davCalPropFind", "davCalGet", "davCardPropFind", "davCardGet"].contains(p)
+            let dav = [
+                "davCalPropFind",
+                "davCalGet",
+                "davCardPropFind",
+                "davCardGet",
+            ]
+            .contains(p)
                 || *p == "davSyncCollection";
             let signs_in = *p == "authenticate";
             assert!(jmap || dav || signs_in || *p == "unlimitedRequests", "{p}");
-            assert!(signs_in || dav || !APP_PASSWORD_PERMISSIONS.contains(p), "{p}");
+            assert!(
+                signs_in || dav || !APP_PASSWORD_PERMISSIONS.contains(p),
+                "{p}"
+            );
         }
         // Nothing that manages, reads by JMAP, forwards or shares is in an app password's reach.
         for p in APP_PASSWORD_PERMISSIONS {
