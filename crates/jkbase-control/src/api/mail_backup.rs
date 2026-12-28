@@ -15,10 +15,8 @@ pub(super) fn view(state: &AppState, project: &Project, on: bool, now: u64) -> O
     let plane = state.store.mailbox_plane(&project.id);
     let read = plane.and_then(|plane| match plane.filter(MailboxPlane::had_disk) {
         Some(plane) => {
-            // By the row or by the mark beside the disk, as the copy job asks. One that can't be read holds.
-            let marked =
-                || mailbox_disks::marked(git::data_dir(state), &project.id).unwrap_or(true);
-            let held = plane.disk_in_between() || marked();
+            // By the row or by the files beside the disk, as the copy job asks.
+            let held = plane.disk_in_between() || mailbox_disks::on_hold(state, &plane);
             of_plane(&state.store, project, &plane, (on, held), now).map(Some)
         }
         None => Ok(None),

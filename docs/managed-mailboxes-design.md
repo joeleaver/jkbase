@@ -832,7 +832,9 @@ first check of each four weeks and in any after a bad one.
   - At the end of the hold `<vm id>.restored` says "through" and stays as long as the disk; then the row; then the mark goes. A store put
     back from the middle of the hold is told that it is over.
 - **No nightly copy while it isn't through** (P0-MBX-RESTORE): not by the row nor by the mark, asked before the freeze and after. The status says `on-hold`, with
-  the last copy as it was, and it is late two days after that one ([Mail disks](disk-backups-design.md#mail-disks)).
+  the last copy as it was, and it is late two days after that one ([Mail disks](disk-backups-design.md#mail-disks)). While mailboxes are off or revoked
+  nothing carries on a restore, so that lasts until they are on again. A mark left by a crash after the end holds up nothing: copy job and status ask the same
+  (`restore_mark::in_between`).
   Once it is through there are copies again, even before the VM started anew without `hold_queue`: that is in the VM's image, not on its data disk.
 - **Placing keeps every disk with mail**: the one that was here and the copy an upgrade made get another name before anything is marked. An unfinished upgrade
   isn't a reason to refuse, for its disk may be what is lost; its record goes, and the old layers come back.

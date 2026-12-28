@@ -1,6 +1,7 @@
 //! How a mail disk's copies stand, for its owner and for the operator.
 
 use super::mail_outbound_tests::{admin, json};
+use super::mailbox_disks::DiskOnHold;
 use super::mailboxes::admin_list_planes;
 use super::mailboxes_tests::{call, ready};
 use super::*;
@@ -53,6 +54,14 @@ fn copy(st: &AppState, mbx_id: &str, name: &str, taken: u64) {
         data_sha256: String::new(),
     };
     (st.store.record_mail_disk_copy(&item, sent, taken, main)).unwrap();
+}
+
+/// A restore's mark beside the disk, not to be understood.
+fn mark(st: &AppState, mbx_id: &str) {
+    let role = jkbase_common::vm_role::VmRole::Mail;
+    let disk = jkbase_common::storage::data_disk_image(git::data_dir(st), "a", role);
+    std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    std::fs::write(disk.with_extension("mbx"), format!("{mbx_id}\n{{")).unwrap();
 }
 
 /// When the last copy was made and, apart from that, how far one was checked: never more than the letters.
@@ -170,28 +179,46 @@ async fn an_unfinished_restore_is_on_hold_and_grows_late() {
         for sends in [true, false] {
             let (st, mbx_id) = world(&format!("mbx-backup-hold-{by_mark}-{sends}"), sends).await;
             let now = auth::timestamp();
-            copy(&st, &mbx_id, "r/1", now - 3 * DAY);
+            copy(&st, &mbx_id, "r/1", now);
             match by_mark {
                 false => {
                     st.store
                         .hold_restored_mail("a", &mbx_id, 7, 5, now)
                         .unwrap();
                 }
-                true => {
-                    let role = jkbase_common::vm_role::VmRole::Mail;
-                    let data = git::data_dir(&st);
-                    let disk = jkbase_common::storage::data_disk_image(data, "a", role);
-                    std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
-                    std::fs::write(disk.with_extension("mbx"), format!("{mbx_id}\n{{")).unwrap();
-                }
+                true => mark(&st, &mbx_id),
             }
             let owners = call(&st, "t1", "GET", BACKUP, j!({})).await.1["mail"].clone();
             for m in [operators(&st).await, owners] {
                 assert_eq!(m["state"], if sends { "on-hold" } else { "off" });
-                assert_eq!(m["last_copy"]["data_unix"], now - 3 * DAY);
-                assert_eq!(m["late"], true);
+                assert_eq!(m["last_copy"]["data_unix"], now);
+                assert_eq!(m["late"], false);
             }
+            let project = st.store.get_project("a").unwrap().unwrap();
+            let later = mail_backup::view(&st, &project, sends, now + 3 * DAY).unwrap();
+            assert!(later.late && later.last_copy.unwrap().data_unix == now);
         }
+    }
+}
+
+/// The status asks what the copy job asks: a mark left by a crash after its restore was through holds no
+/// copy, so it isn't said to. Where the job can't tell, any mark does.
+#[tokio::test]
+async fn a_mark_that_is_through_is_not_on_hold() {
+    let asks: [(Option<DiskOnHold>, &str); 4] = [
+        (Some(|_, _| Ok(false)), "copied"),
+        (Some(|_, _| Ok(true)), "on-hold"),
+        (Some(|_, _| anyhow::bail!("can't be told")), "on-hold"),
+        (None, "on-hold"),
+    ];
+    for (n, (asks, state)) in asks.into_iter().enumerate() {
+        let (st, mbx_id) = world(&format!("mbx-backup-through-{n}"), true).await;
+        copy(&st, &mbx_id, "r/1", auth::timestamp());
+        mark(&st, &mbx_id);
+        if let Some(asks) = asks {
+            st.disk_on_hold.set(asks).unwrap();
+        }
+        assert_eq!(operators(&st).await["state"], state, "{n}");
     }
 }
 
