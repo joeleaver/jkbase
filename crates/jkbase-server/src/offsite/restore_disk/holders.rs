@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use jkbase_common::vm_paths;
 use jkbase_common::vm_role::{VmRole, split_vm_id};
 use jkbase_substrate::disk_copy::Place;
-use jkbase_substrate::loops_on_only;
+use jkbase_substrate::{loops_on_only, release_only};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::ErrorKind;
@@ -134,7 +134,7 @@ impl Holders for Machine {
              starts: start it once, and stop it again"
         );
         let own = self.processes(vm)?;
-        for dev in on.loops() {
+        for dev in &on {
             unclaimed(Path::new(dev))?;
             let rdev = std::fs::metadata(dev)?.rdev();
             let others: Vec<_> = self
@@ -162,7 +162,7 @@ impl Holders for Machine {
     }
 
     async fn release(&self, image: &Path) -> Result<()> {
-        Ok(loops_on_only(image)?.release().await?)
+        Ok(release_only(image).await?)
     }
 }
 

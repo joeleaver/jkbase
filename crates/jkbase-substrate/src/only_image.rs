@@ -11,19 +11,25 @@ use std::time::Duration;
 
 const POLL: Duration = Duration::from_millis(10);
 
-/// The loops that are on an image, each seen to be on that very file.
-pub struct OnlyImage {
+/// An image by its name and by the file that has it.
+struct OnlyImage {
     loops: Loops,
     img: PathBuf,
     /// Device and inode number.
     is: (u64, u64),
-    on: Vec<String>,
 }
 
-/// The loops on `img`. An error if there is no such file, or if one is on another file that has or had
-/// its name. Changes nothing.
-pub fn loops_on_only(img: &Path) -> Result<OnlyImage> {
-    OnlyImage::look(Loops::new(), img)
+/// The loops on `img`, as `/dev/loopN`. An error if there is no such file, or if one is on another file
+/// that has or had its name. Changes nothing.
+pub fn loops_on_only(img: &Path) -> Result<Vec<String>> {
+    OnlyImage::new(Loops::new(), img)?.look()
+}
+
+/// Unbind every loop that is on `img`, and wait until there is none. An error, and that loop left as it
+/// is, if one is on any other file, whatever number or name it has. No look comes first: a loop that goes
+/// with its last user may be going just then, which would fail that.
+pub async fn release_only(img: &Path) -> Result<()> {
+    OnlyImage::new(Loops::new(), img)?.release().await
 }
 
 /// What became of a loop that was to be unbound.
@@ -34,26 +40,22 @@ enum Asked {
 }
 
 impl OnlyImage {
-    fn look(loops: Loops, img: &Path) -> Result<Self> {
-        let is = identity(img)?;
-        let on = loops.using(img)?;
+    fn new(loops: Loops, img: &Path) -> Result<Self> {
+        let (is, img) = (identity(img)?, img.to_path_buf());
+        Ok(Self { loops, img, is })
+    }
+
+    fn look(&self) -> Result<Vec<String>> {
+        let on = self.loops.using(&self.img)?;
         for dev in &on {
-            if loops.open(dev)?.backing()? != is {
-                return Err(another(dev, img));
+            if self.loops.open(dev)?.backing()? != self.is {
+                return Err(another(dev, &self.img));
             }
         }
-        let img = img.to_path_buf();
-        Ok(Self { loops, img, is, on })
+        Ok(on)
     }
 
-    /// As `/dev/loopN`.
-    pub fn loops(&self) -> &[String] {
-        &self.on
-    }
-
-    /// Unbind every loop that is on the image by now, and wait until there is none. An error, and that
-    /// loop left as it is, if one is on any other file, whatever number or name it has.
-    pub async fn release(&self) -> Result<()> {
+    async fn release(&self) -> Result<()> {
         let mut on = Vec::new();
         let gone = async {
             let mut asked: Vec<String> = Vec::new();
@@ -122,8 +124,8 @@ mod tests {
     async fn a_loop_on_the_very_image_goes_and_no_other() {
         let d = tempfile::tempdir().unwrap();
         let (l, fake, img) = moving(d.path(), false);
-        let on = OnlyImage::look(l, &img).unwrap();
-        assert_eq!(on.loops(), ["/dev/loop-n"]);
+        let on = OnlyImage::new(l, &img).unwrap();
+        assert_eq!(on.look().unwrap(), ["/dev/loop-n"]);
         assert!(!fake.autoclear.load(SeqCst), "a look changes nothing");
         on.release().await.unwrap();
         assert_ne!(*fake.bound.lock().unwrap(), Some(img));
@@ -134,7 +136,7 @@ mod tests {
     async fn a_number_that_moved_on_is_left() {
         let d = tempfile::tempdir().unwrap();
         let (l, fake, img) = moving(d.path(), true);
-        assert!(OnlyImage::look(l.clone(), &img).is_err());
+        assert!(OnlyImage::new(l.clone(), &img).unwrap().look().is_err());
         assert!(!fake.autoclear.load(SeqCst));
 
         fake.bind(Some(img.clone()));
@@ -163,9 +165,11 @@ mod tests {
             let what = format!("{there_is_a_new_one} {before}");
             if before {
                 replace();
-                assert!(OnlyImage::look(l, &img).is_err(), "{what}");
+                let on = OnlyImage::new(l, &img).and_then(|on| on.look());
+                assert!(on.is_err(), "{what}");
             } else {
-                let on = OnlyImage::look(l, &img).unwrap();
+                let on = OnlyImage::new(l, &img).unwrap();
+                on.look().unwrap();
                 replace();
                 assert!(on.release().await.is_err(), "{what}");
             }
@@ -179,11 +183,29 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (l, fake, img) = moving(d.path(), false);
         let user = l.open("/dev/loop-n").unwrap();
-        let on = OnlyImage::look(l, &img).unwrap();
+        let on = OnlyImage::new(l, &img).unwrap();
         let e = on.release().await.unwrap_err();
         assert!(matches!(e, SubstrateError::DiskInUse { .. }), "{e}");
         assert_eq!(*fake.bound.lock().unwrap(), Some(img));
         drop(user);
         on.release().await.unwrap();
+    }
+
+    /// One that went with its last user is still in the kernel's list for a moment, on nothing.
+    #[tokio::test]
+    async fn one_that_is_going_is_waited_for() {
+        let d = tempfile::tempdir().unwrap();
+        let (l, fake, img) = moving(d.path(), false);
+        *fake.bound.lock().unwrap() = None;
+        let on = OnlyImage::new(l, &img).unwrap();
+        assert!(on.look().is_err(), "before the VM's end that can't be told");
+        assert!(on.release().await.is_err(), "it never went");
+        let gone = async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            fake.bind(None);
+        };
+        let (released, ()) = tokio::join!(on.release(), gone);
+        released.unwrap();
+        assert!(!fake.autoclear.load(SeqCst));
     }
 }

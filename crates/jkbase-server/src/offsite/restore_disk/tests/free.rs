@@ -152,6 +152,24 @@ async fn a_mail_disk() {
     m.assert_placed(true, "in use");
 }
 
+/// What is on record of a mail disk is asked for once more when the copy is there, and can't be read:
+/// before its VM ends, not after.
+#[tokio::test]
+async fn a_mail_disk_nothing_can_be_told_of() {
+    let m = mail_machine(true).await;
+    busy(Host::VM);
+    std::fs::create_dir(m.at("data-disks/shop.mail.restored")).unwrap();
+    let r = m.l.run(&mail::REPLACE).await;
+    assert!(
+        r.code == 1 && !r.err.contains("was stopped"),
+        "{}{}",
+        r.out,
+        r.err
+    );
+    unharmed("its record can't be read");
+    assert_eq!(m.live().unwrap(), mail::OLD);
+}
+
 /// Nobody has it: no VM is looked for, nor ended.
 #[tokio::test]
 async fn a_disk_nobody_has() {

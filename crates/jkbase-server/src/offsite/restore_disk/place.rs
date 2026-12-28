@@ -328,7 +328,7 @@ impl Placer<'_> {
         } else {
             let stopped = match done.stopped {
                 true => {
-                    "The VM that ran on the disk was stopped for this: it runs again only once the server does.\n"
+                    "The VM that ran on the disk was stopped for this, or may yet be: it runs again only once the server does.\n"
                 }
                 false => "",
             };

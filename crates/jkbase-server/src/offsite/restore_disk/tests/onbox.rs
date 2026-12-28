@@ -9,11 +9,22 @@ use crate::disk_moves::onbox::real_vm::{Real, boot, check_found, confirmed, star
 use jkbase_common::vm_role::VmRole;
 use std::sync::Arc;
 
-/// The loop of a restored disk; it goes with the test, after the VM on it.
-pub(super) struct Attached(pub(super) PathBuf);
+/// The loop of a restored disk, and that disk; it goes with the test, after the VM on it.
+pub(super) struct Attached(pub(super) PathBuf, PathBuf);
+
+impl Attached {
+    pub(super) fn to(disk: &Path) -> Self {
+        Self(losetup(disk), disk.into())
+    }
+}
 
 impl Drop for Attached {
     fn drop(&mut self) {
+        // The command may have released it: its number can be anybody's by now.
+        let on = jkbase_substrate::loops_using(&self.1).unwrap_or_default();
+        if !on.iter().any(|l| Path::new(l) == self.0) {
+            return;
+        }
         let _ = std::process::Command::new("losetup")
             .arg("-d")
             .arg(&self.0)
@@ -38,7 +49,7 @@ fn a_running_apps_disk_comes_back_on_an_empty_machine() {
     let (l, heard) = restored(&mut real);
     let id = real.s.id.clone();
 
-    let on = Attached(losetup(&l.disk(&id)));
+    let on = Attached::to(&l.disk(&id));
     let mut vm = real.rt.block_on(start(&real.s, &on.0, "run-restored"));
     let log = vm.log_path().to_path_buf();
     wait_for(&log, 3);

@@ -519,7 +519,7 @@ impl Placer<'_> {
         // That can take hours.
         // Read again below, after what may change it. What can't be read is to be found out while the
         // VM still runs.
-        half_upgraded(&plane, &p.live)?;
+        self.before(&plane, &p.live, here)?;
         self.restored_at(&plane)?;
         self.free(&vm, &p.live, replace, HALFWAY, done).await?;
         done.forgot = self.forget_memory(&vm)?;
@@ -536,16 +536,7 @@ impl Placer<'_> {
             sync_dir(dir)?;
         }
         self.done(Step::Kept)?;
-        // A mark that is there told it already: since then a run may have taken away what proved it.
-        let told = unless_damaged(restore_mark::unfinished(self.data, &plane))?.is_some();
-        let half = half_upgraded(&plane, &p.live)?;
-        let (before, fit_before) = match here {
-            Here::Disk => (
-                FileIs::of(&p.live.symlink_metadata()?),
-                (told || !half) && restore_mark::fit_now(self.data, &plane)?,
-            ),
-            _ => (None, false),
-        };
+        let (half, before, fit_before) = self.before(&plane, &p.live, here)?;
         let mark = Mark {
             restored_at: self.restored_at(&plane)?,
             taken_unix: picked.copy.taken_unix,
@@ -578,6 +569,26 @@ impl Placer<'_> {
         Ok(Placed {
             bytes: image.len(),
             already: None,
+        })
+    }
+
+    /// Whether the disk that is here is half upgraded, which file it is, and whether it is fit to serve on.
+    fn before(
+        &self,
+        plane: &MailboxPlane,
+        live: &Path,
+        here: Here,
+    ) -> Result<(bool, Option<FileIs>, bool)> {
+        // A mark that is there told it already: since then a run may have taken away what proved it.
+        let told = unless_damaged(restore_mark::unfinished(self.data, plane))?.is_some();
+        let half = half_upgraded(plane, live)?;
+        Ok(match here {
+            Here::Disk => (
+                half,
+                FileIs::of(&live.symlink_metadata()?),
+                (told || !half) && restore_mark::fit_now(self.data, plane)?,
+            ),
+            _ => (half, None, false),
         })
     }
 

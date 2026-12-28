@@ -10,7 +10,6 @@ use super::onbox::{Attached, restored};
 use super::*;
 use crate::disk_copier::onbox::jailed::world::Jailed;
 use crate::disk_copier::onbox::no_harm_done;
-use crate::disk_moves::onbox::losetup;
 use crate::disk_moves::onbox::real_vm::{boot, check, check_found, confirmed, start, wait_for};
 use jkbase_substrate::loops_using;
 use std::time::Instant;
@@ -27,7 +26,7 @@ fn a_running_vms_disk_is_replaced_and_its_neighbour_runs_on() {
     // As the server starts it: with its socket in the data directory.
     let run = l.data().join("run");
     let run = run.to_str().unwrap();
-    let on = Attached(losetup(&disk));
+    let on = Attached::to(&disk);
     let vm = real.rt.block_on(start(&real.s, &on.0, run));
     let (log, fc) = (vm.log_path().to_path_buf(), vm.process().unwrap().pid);
     // More than the copy has, so that the two are told apart.
@@ -55,7 +54,7 @@ fn a_running_vms_disk_is_replaced_and_its_neighbour_runs_on() {
     no_harm_done(&next.log);
 
     drop(on);
-    let on = Attached(losetup(&disk));
+    let on = Attached::to(&disk);
     let mut vm = real.rt.block_on(start(&real.s, &on.0, "run-copy"));
     let log = vm.log_path().to_path_buf();
     wait_for(&log, 3);
