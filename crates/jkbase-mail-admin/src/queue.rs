@@ -121,6 +121,8 @@ struct Status {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct Expires {
+    #[serde(rename = "@type")]
+    kind: String,
     expires_at: Option<String>,
 }
 
@@ -163,8 +165,14 @@ impl Recipient {
         !matches!(&*self.status.kind, "Completed" | "PermanentFailure")
     }
 
-    /// Next try, next notice, end; without those that never come: once its writer had the last notice the VM has the greatest number
-    /// there is for the next one, last in its index, and tells it as a moment before 1970 or as no date.
+    /// Given up after a number of tries, whatever date stands beside that.
+    pub fn ends_by_tries(&self) -> bool {
+        self.expires.kind == "Attempts"
+    }
+
+    /// Next try, next notice, end; without those that never come: once its writer had the last notice
+    /// the VM has the greatest number there is for the next one, last in its index, and tells it as a
+    /// moment before 1970 or as no date.
     pub fn dates(&self) -> [Option<DateTime<Utc>>; 3] {
         let all = [&self.retry_due, &self.notify_due, &self.expires.expires_at];
         all.map(|at| time(at).filter(|at| at.timestamp() >= 0))
