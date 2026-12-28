@@ -13,7 +13,7 @@ export function signedFetch(url, opts) {
   return fetch(url, Object.assign({}, opts, { headers: headers })).then(function(res) {
     if (res.status !== 401) return res;
     // Not to be repeated as whoever signed in since, nor a reason to sign them out.
-    if (state.email !== email) throw new Error("This browser's sign-in changed meanwhile.");
+    if (state.email && state.email !== email) throw new Error("This browser's sign-in changed meanwhile.");
     if (adoptStoredToken(token)) return signedFetch(url, opts);
     forgetToken(token);
     signOutTab();

@@ -59,10 +59,15 @@ pub fn lock(path: &Path) -> Vec<std::fs::File> {
 }
 
 fn hold(file: &std::fs::File) -> bool {
-    if let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
-        eprintln!("Waiting for another jkbase command that is changing the saved token…");
+    match file.try_lock() {
+        // Not locked once more: on Windows that would wait for itself.
+        Ok(()) => true,
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!("Waiting for another jkbase command that is changing the saved token…");
+            file.lock().is_ok()
+        }
+        Err(std::fs::TryLockError::Error(_)) => false,
     }
-    file.lock().is_ok()
 }
 
 /// Save `token` at `path`, whole or not at all: stopped halfway, the one there before stays.

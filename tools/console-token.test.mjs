@@ -273,3 +273,10 @@ test("a browser without locks replaces too", async () => {
   navigator.locks = locks;
   assert.deepEqual([state.token, stored.get(TOKEN_KEY)], ["new", "new"]);
 });
+
+test("several requests refused at once say the session expired", async () => {
+  answer = () => [401, {}];
+  const said = await Promise.all([1, 2].map(() => api("GET", "/x").catch((e) => e.message)));
+  assert.deepEqual(said, Array(2).fill("Session expired. Please sign in again."));
+  assert.equal(stored.get(TOKEN_KEY), undefined);
+});

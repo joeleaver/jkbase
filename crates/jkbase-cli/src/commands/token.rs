@@ -240,6 +240,24 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
     }
 
+    /// As where nothing can be locked, and the new token was dropped for another's.
+    #[tokio::test]
+    async fn a_sign_in_during_the_first_use_stays() {
+        let (_dir, path) = saved();
+        let at = path.clone();
+        let ask = || async { Json(serde_json::json!({ "token": "new" })) };
+        let me = move || async move {
+            credentials::save_token_to(&at, "theirs").unwrap();
+            StatusCode::UNAUTHORIZED
+        };
+        let app = Router::new()
+            .route("/me/token/replace", post(ask))
+            .route("/me", get(me));
+        let e = replace_saved(&serve(app).await, &path).await.unwrap_err();
+        assert!(e.to_string().contains("changed by another"), "{e}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
+    }
+
     /// Tokens as the server keeps them: the one that works, and the one waiting to replace it.
     #[derive(Default)]
     struct Tokens {
