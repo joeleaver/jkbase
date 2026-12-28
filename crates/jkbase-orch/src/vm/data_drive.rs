@@ -2,7 +2,6 @@
 //! always the same.
 
 use super::VmInstance;
-use crate::jailer::chown_to;
 use anyhow::{Context, Result, ensure};
 use std::fs::File;
 use std::io::ErrorKind;
@@ -53,14 +52,14 @@ impl DataDrive {
             "{} is not a block device",
             dev.display()
         );
-        replace(&node.path, &own, |new| {
+        replace(&node.path, &own, node.uid, |new| {
             let c = std::ffi::CString::new(new.as_os_str().as_encoded_bytes())?;
             // SAFETY: `c` is a NUL-terminated path that outlives the call.
             if unsafe { libc::mknod(c.as_ptr(), libc::S_IFBLK | 0o600, meta.rdev()) } != 0 {
                 return Err(std::io::Error::last_os_error())
                     .with_context(|| format!("mknod {}", new.display()));
             }
-            chown_to(new, node.uid, node.uid)
+            Ok(())
         })?;
         Ok(INSIDE.into())
     }
@@ -87,10 +86,39 @@ fn take_away(path: &Path, own: Own) -> Result<()> {
     unlink(path, own)
 }
 
+/// For good: a node that can't be removed stays root's, as no VM needs it.
 fn unlink(path: &Path, own: Own) -> Result<()> {
-    disowned(path, own, || {
-        super::jailed::remove_if_there(path).context("the jail's data drive")
-    })
+    match look_at(path)? {
+        Some(node) => discard(&node, path, own),
+        None => Ok(()),
+    }
+}
+
+/// Remove `node`, whose name is `path`, once nobody but root can open it.
+fn discard(node: &File, path: &Path, own: Own) -> Result<()> {
+    shut(node, own)?;
+    super::jailed::remove_if_there(path).context("the jail's data drive")
+}
+
+/// The node at `path` itself, if there is one. A path descriptor: nothing opens the device.
+fn look_at(path: &Path) -> Result<Option<File>> {
+    let node = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path);
+    match node {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        node => Ok(Some(
+            node.with_context(|| format!("look at {}", path.display()))?,
+        )),
+    }
+}
+
+/// **The owner first, then the mode:** only the owner can change the mode, so from the first step on it
+/// stays what the second makes it. A mode of 0 shuts an ACL's entries too, as it is their mask.
+fn shut(node: &File, own: Own) -> Result<()> {
+    own(node, 0)?;
+    set_mode(node, 0)
 }
 
 /// Make `uid` the owner of what `file` is open on.
@@ -122,29 +150,17 @@ fn set_mode(file: &File, mode: u32) -> Result<()> {
 /// name isn't all that leads to it: a VMM that kept a hard link or a path descriptor would open it again
 /// by that, and as its owner may have let everybody. If `act` fails, the node is as before.
 ///
-/// **The owner first, then the mode:** only the owner can change the mode, so from the first step on it
-/// stays what the second makes it. A mode of 0 shuts an ACL's entries too, as it is their mask.
-///
 /// This stops opens to come. What the VMM has open already it keeps; that is a user of the device itself,
 /// whose number can't become another's before it closes.
 fn disowned(path: &Path, own: Own, act: impl FnOnce() -> Result<()>) -> Result<()> {
-    // A path descriptor: nothing opens the device.
-    let old = File::options()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-        .open(path);
-    let old = match old {
-        Err(e) if e.kind() == ErrorKind::NotFound => return act(),
-        old => old.with_context(|| format!("look at {}", path.display()))?,
+    let Some(old) = look_at(path)? else {
+        return act();
     };
     let was = old.metadata()?;
-    own(&old, 0)
-        .and_then(|()| set_mode(&old, 0))
-        .and_then(|()| act())
-        .inspect_err(|_| {
-            let _ = set_mode(&old, was.mode() & 0o7777);
-            let _ = own(&old, was.uid());
-        })
+    shut(&old, own).and_then(|()| act()).inspect_err(|_| {
+        let _ = set_mode(&old, was.mode() & 0o7777);
+        let _ = own(&old, was.uid());
+    })
 }
 
 /// Where the next node is made: in the VMM's sight, and its own just before it takes `path`'s place.
@@ -152,22 +168,26 @@ fn unfinished(path: &Path) -> PathBuf {
     path.with_extension("new")
 }
 
-/// Put what `make` makes in the place of `path`, whole or not at all.
-fn replace(path: &Path, own: Own, make: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+/// Put what `make` makes in the place of `path`, whole or not at all. It becomes `uid`'s only here.
+fn replace(path: &Path, own: Own, uid: u32, make: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let new = unfinished(path);
     // A server that died here left it.
     unlink(&new, own)?;
-    make(&new)
+    // Its name stays then, for the next try to take it away.
+    let also = |e: anyhow::Error, gone: Result<()>| match gone {
+        Ok(()) => e,
+        Err(left) => e.context(format!("and the new node is left: {left:#}")),
+    };
+    let node = make(&new).and_then(|()| look_at(&new)?.context("the new node is gone"));
+    let node = node.map_err(|e| also(e, unlink(&new, own)))?;
+    own(&node, uid)
         .and_then(|()| {
             disowned(path, own, || {
                 std::fs::rename(&new, path).with_context(|| format!("replace {}", path.display()))
             })
         })
-        .map_err(|e| match unlink(&new, own) {
-            Ok(()) => e,
-            // Its name stays, for the next try to take it away.
-            Err(left) => e.context(format!("and the new node is left: {left:#}")),
-        })
+        // By what is open already: a server that is short of descriptors takes it back all the same.
+        .map_err(|e| also(e, discard(&node, &new, own)))
 }
 
 impl VmInstance {
@@ -181,6 +201,8 @@ impl VmInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const VMM: u32 = 200_002;
 
     #[test]
     fn a_vm_without_a_jail_sees_the_device_itself() {
@@ -199,19 +221,19 @@ mod tests {
         // Only root can give a file away.
         let kept = |_: &File, _| Ok(());
         let is = |what| assert_eq!(std::fs::read_to_string(&path).unwrap(), what);
-        replace(&path, &kept, write("a")).unwrap();
+        replace(&path, &kept, VMM, write("a")).unwrap();
         is("a");
         std::fs::write(&new, "a dead server's").unwrap();
         // As `mknod` does, it refuses a path that is taken.
         let fresh = |p: &Path| std::fs::File::create_new(p).map(drop).map_err(Into::into);
-        replace(&path, &kept, fresh).unwrap();
+        replace(&path, &kept, VMM, fresh).unwrap();
         is("");
-        replace(&path, &kept, write("b")).unwrap();
+        replace(&path, &kept, VMM, write("b")).unwrap();
         let fails = |p: &Path| {
             std::fs::write(p, "half")?;
             anyhow::bail!("chown")
         };
-        assert!(replace(&path, &kept, fails).is_err());
+        assert!(replace(&path, &kept, VMM, fails).is_err());
         is("b");
         assert!(!new.exists());
     }
@@ -231,13 +253,14 @@ mod tests {
             Ok(())
         };
         let make = |p: &Path| Ok(std::fs::write(p, "b")?);
-        replace(&path, &own, make).unwrap();
-        assert_eq!(said.take(), [(0, true)]);
+        replace(&path, &own, VMM, make).unwrap();
+        // The next one is the VMM's before it has the name.
+        assert_eq!(said.take(), [(VMM, false), (0, true)]);
         assert!(disowned(&path, &own, || anyhow::bail!("rename")).is_err());
         assert_eq!(said.take(), [(0, true), (me, true)]);
         // One that can't be taken away keeps its name, and nothing takes its place.
         let refused = |_: &File, _| anyhow::bail!("chown");
-        assert!(replace(&path, &refused, |p| Ok(std::fs::write(p, "c")?)).is_err());
+        assert!(replace(&path, &refused, VMM, |p| Ok(std::fs::write(p, "c")?)).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "b");
         disowned(&path, &own, || Ok(std::fs::remove_file(&path)?)).unwrap();
         assert_eq!(said.take(), [(0, true)]);
@@ -261,8 +284,10 @@ mod tests {
         };
         // Only root can give a file away, so here it stays ours: the mode alone shuts it.
         let at = std::cell::RefCell::new(Vec::new());
-        let own = |f: &File, _| {
-            at.borrow_mut().push(f.metadata()?.mode() & 0o7777);
+        let own = |f: &File, uid| {
+            if uid != VMM {
+                at.borrow_mut().push((uid, f.metadata()?.mode() & 0o7777));
+            }
             Ok(())
         };
         let shut = |what| {
@@ -271,10 +296,10 @@ mod tests {
             if unsafe { libc::geteuid() } != 0 {
                 assert!(File::open(&kept).is_err(), "{what}");
             }
-            assert_eq!(at.take(), [0o666], "{what}: the owner first");
+            assert_eq!(at.take(), [(0, 0o666)], "{what}: the owner first");
         };
         open_to_all(&path);
-        replace(&path, &own, |p| Ok(std::fs::write(p, "b")?)).unwrap();
+        replace(&path, &own, VMM, |p| Ok(std::fs::write(p, "b")?)).unwrap();
         shut("replaced");
         assert_ne!(mode(&path), 0);
         std::fs::remove_file(&path).unwrap();
@@ -286,7 +311,7 @@ mod tests {
         take_away(&path, &own).unwrap();
         shut("unfinished");
         open_to_all(&new);
-        replace(&path, &own, |p| Ok(std::fs::write(p, "b")?)).unwrap();
+        replace(&path, &own, VMM, |p| Ok(std::fs::write(p, "b")?)).unwrap();
         shut("unfinished, at the next");
         assert!(!new.exists());
         // One whose making fails halfway.
@@ -294,11 +319,40 @@ mod tests {
             open_to_all(p);
             anyhow::bail!("chown")
         };
-        assert!(replace(&path, &own, fails).is_err());
+        assert!(replace(&path, &own, VMM, fails).is_err());
         shut("failed");
         open_to_all(&path);
         assert!(disowned(&path, &own, || anyhow::bail!("rename")).is_err());
         assert_eq!(mode(&path), 0o666);
+        // Back to its owner once the mode is: before that the owner could be the one to set it.
+        let me = std::fs::metadata(&path).unwrap().uid();
+        assert_eq!(at.take(), [(0, 0o666), (me, 0o666)]);
+    }
+
+    /// No VM needs a node that was never put in place: it isn't the VMM's again, whatever else fails.
+    #[test]
+    fn an_unfinished_node_is_never_given_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let [path, new] = ["data", "data.new"].map(|n| dir.path().join(n));
+        let owners = std::cell::RefCell::new(Vec::new());
+        let own = |_: &File, uid| {
+            owners.borrow_mut().push(uid);
+            Ok(())
+        };
+        // A directory can't be removed as a file.
+        std::fs::create_dir(&new).unwrap();
+        assert!(replace(&path, &own, VMM, |_| unreachable!()).is_err());
+        assert_eq!(owners.take(), [0]);
+        assert!(take_away(&path, &own).is_err());
+        assert_eq!(owners.take(), [0]);
+        std::fs::set_permissions(&new, PermissionsExt::from_mode(0o700)).unwrap();
+        std::fs::remove_dir(&new).unwrap();
+        // It can't take the place of a directory with something in it.
+        std::fs::create_dir_all(path.join("in")).unwrap();
+        let me = std::fs::metadata(&path).unwrap().uid();
+        assert!(replace(&path, &own, VMM, |p| Ok(std::fs::write(p, "")?)).is_err());
+        assert_eq!(owners.take(), [VMM, 0, me, 0]);
+        assert!(!new.exists());
     }
 
     #[test]

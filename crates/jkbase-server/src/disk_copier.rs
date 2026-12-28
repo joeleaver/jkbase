@@ -397,8 +397,7 @@ fn has_vm(plat: &PlatformState, id: &str) -> bool {
         || plat.fc_stopping.contains_key(id)
 }
 
-/// A server that starts after a crash finds no jailed VM that was left paused
-/// (`disk_recovery::settle`), so none is ever paused for a copy.
+/// Until the copies of such a disk have passed on a host with real VMs, none is made.
 fn refuse_jailed(jailed: bool) -> Result<()> {
     if jailed {
         bail!("the disk of a jailed VM isn't copied");
