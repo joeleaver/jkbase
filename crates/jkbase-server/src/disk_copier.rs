@@ -311,8 +311,6 @@ impl DiskCopier {
         if let Some(e) = moved.error {
             return Err(e.context("moving the app to the copy's device"));
         }
-        let ms = moved.pause.unwrap_or_default().as_millis();
-        info!(project = %id, ms, "paused an app to copy its disk");
         Ok(Taken {
             image: File::open(&img)?,
             view: d.open_frozen()?,

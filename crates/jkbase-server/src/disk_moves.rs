@@ -10,6 +10,7 @@
 //! [`VmGuard`], so that a caller that goes away can't release the lock during a move.
 
 pub(crate) mod held;
+mod pace;
 pub(crate) mod records;
 
 use crate::adoption::proc_alive_at;
@@ -19,6 +20,7 @@ use held::Held;
 use jkbase_orch::pause::{self, Api, Outcome, Resumed};
 use jkbase_orch::vm::DataDrive;
 use jkbase_substrate::disk_copy::{CopyDevices, Doubt};
+use pace::{Parts, fits};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
@@ -157,6 +159,7 @@ fn is_of(lock: &VmGuard, d: &CopyDevices) -> Result<()> {
 fn pause_to_move(
     vm: &Vm<'_>,
     (old, new): (&Path, &Path),
+    parts: &Parts,
     work: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
 ) -> Result<Outcome> {
     let name = |dev| vm.drive.seen_as(dev).context("Firecracker's path");
@@ -165,10 +168,14 @@ fn pause_to_move(
     let seen = name(new)?;
     let mut paused = pause::paused(vm.api, vm.budget, |p| {
         work(&mut || {
-            p.move_drive(vm.drive_id, &seen)?;
-            vm.held.only(new).context("let go of the old device")
+            parts.time("drive", || p.move_drive(vm.drive_id, &seen))?;
+            let let_go = parts.time("pins", || vm.held.only(new));
+            let_go.context("let go of the old device")
         })
     });
+    if let Ok(o) = &paused {
+        parts.ends(o);
+    }
     let stayed = match &paused {
         Ok(o) => o.drive == pause::Drive::Old,
         Err(_) => true,
@@ -201,18 +208,20 @@ pub(crate) fn there(lock: &VmGuard, d: &CopyDevices, from: &Path, vm: &Vm<'_>) -
     };
     // Before the move: a server that starts after a crash finds the VM on this loop or on the live
     // device over it, or it is still on the old one, which it then sees.
-    let named = vm.records.name(d.loop_dev()).context("records");
+    let parts = Parts::default();
+    let named = fits(vm.api, vm.budget, |until| Ok(step.ahead(until)?))
+        .and_then(|()| vm.records.name(d.loop_dev()).context("records"));
     let mut moved = match named {
         Err(e) => Moved::not(e),
         Ok(()) => {
             (vm.at)(Step::Recorded);
-            let paused = pause_to_move(vm, (from, d.node()), |go| {
+            let paused = pause_to_move(vm, (from, d.node()), &parts, |go| {
                 (vm.at)(Step::Paused);
-                step.ready()?;
+                parts.time("push", || step.ready())?;
                 (vm.at)(Step::Ready);
                 go()?;
                 (vm.at)(Step::Moved);
-                step.left()?;
+                parts.time("loop", || step.left())?;
                 (vm.at)(Step::Alone);
                 Ok(())
             });
@@ -237,6 +246,7 @@ pub(crate) fn there(lock: &VmGuard, d: &CopyDevices, from: &Path, vm: &Vm<'_>) -
                 .map(|e| e.context(format!("and the records still name the new loop: {r:#}")));
         }
     }
+    parts.log(d.id(), "there", &moved);
     moved
 }
 
@@ -252,18 +262,24 @@ pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
         Ok(s) => s,
         Err(e) => return Moved::not(e),
     };
-    let paused = pause_to_move(vm, (d.node(), d.loop_dev()), |go| {
+    if let Err(e) = fits(vm.api, vm.budget, |until| Ok(step.ahead(until)?)) {
+        return Moved::not(e);
+    }
+    let parts = Parts::default();
+    let paused = pause_to_move(vm, (d.node(), d.loop_dev()), &parts, |go| {
         (vm.at)(Step::Paused);
-        step.ready()?;
+        parts.time("push", || step.ready())?;
         (vm.at)(Step::Ready);
         go()?;
         (vm.at)(Step::Moved);
         Ok(())
     });
-    match paused {
+    let moved = match paused {
         Err(e) => Moved::not(e),
         Ok(o) => Moved::after(o),
-    }
+    };
+    parts.log(d.id(), "back", &moved);
+    moved
 }
 
 /// Held for reading by every move, a sleep's too, its push before the pause included, and by the flush

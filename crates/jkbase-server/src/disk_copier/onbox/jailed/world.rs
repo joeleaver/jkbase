@@ -182,6 +182,16 @@ impl Jailed {
 
     /// Its disk, and no VM yet. `tag` is short: a socket's path has 108 bytes at most.
     pub fn asleep(tag: &str) -> Option<Self> {
+        Self::asleep_on(tag, |_| {})
+    }
+
+    /// The same, after `mount` had its new directory.
+    pub fn asleep_on(tag: &str, mount: impl FnOnce(&Path)) -> Option<Self> {
+        // The parts of each pause.
+        let _ = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::io::stderr)
+            .try_init();
         let is_set = |k| std::env::var_os(k).is_some();
         if !is_set("JKB_DATA") || !is_set("JKB_FC_RELEASE") {
             eprintln!("skip: set JKB_DATA, JKB_FC_RELEASE");
@@ -193,6 +203,7 @@ impl Jailed {
         let id = format!("{project}.mail");
         let dir = PathBuf::from(format!("/var/tmp/{}{project}", prefix()));
         std::fs::create_dir(&dir).unwrap();
+        mount(&dir);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let platform = rt.block_on(server(&dir));
         let plat = platform.blocking_lock();
