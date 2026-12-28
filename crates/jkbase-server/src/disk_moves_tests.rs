@@ -1,5 +1,6 @@
 //! A move's pause against a stand-in for Firecracker, without devices.
 
+use super::held::{Held, NotHeld};
 use super::*;
 use crate::disk_sweep::Running;
 use crate::ha_lease::DISK_LEASE_TTL;
@@ -38,10 +39,29 @@ impl Drive for Node {
 
 /// Answers the drive's move with `status`, or ends the connection for 0. All it was asked is in the list.
 fn firecracker(dir: &Path, status: u16) -> (Api, Arc<Mutex<Vec<String>>>) {
-    let socket = dir.join(format!("s{status}"));
-    let listener = UnixListener::bind(&socket).unwrap();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let heard = asked.clone();
+    let hears = move |request| heard.lock().unwrap().push(request);
+    (listens(dir, status, hears), asked)
+}
+
+/// As [`firecracker`], noting in `did` what it is told to do.
+fn firecracker_tells(dir: &Path, status: u16, did: Arc<Mutex<Vec<String>>>) -> Api {
+    let known = [
+        ("/drives/", "move"),
+        ("Paused", "pause"),
+        ("Resumed", "resume"),
+    ];
+    listens(dir, status, move |request| {
+        if let Some((_, what)) = known.iter().find(|(in_it, _)| request.contains(in_it)) {
+            did.lock().unwrap().push(what.to_string());
+        }
+    })
+}
+
+fn listens(dir: &Path, status: u16, hears: impl Fn(String) + Send + 'static) -> Api {
+    let socket = dir.join(format!("s{status}"));
+    let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let mut conn = conn.unwrap();
@@ -50,7 +70,7 @@ fn firecracker(dir: &Path, status: u16) -> (Api, Arc<Mutex<Vec<String>>>) {
             while let Ok(n @ 1..) = conn.read(&mut buf) {
                 let request = String::from_utf8_lossy(&buf[..n]).into_owned();
                 let moves = request.contains("/drives/");
-                heard.lock().unwrap().push(request);
+                hears(request);
                 let status = if moves { status } else { 204 };
                 if status == 0 {
                     break;
@@ -59,7 +79,7 @@ fn firecracker(dir: &Path, status: u16) -> (Api, Arc<Mutex<Vec<String>>>) {
             }
         }
     });
-    (Api { socket, pid: None }, asked)
+    Api { socket, pid: None }
 }
 
 fn moved(
@@ -72,6 +92,7 @@ fn moved(
         drive_id: "data",
         drive,
         records: &NoRecords,
+        held: &NotHeld,
         doubt: Doubt::new("/nonexistent/doubt", "none"),
         budget: Duration::from_secs(5),
         at: &|_| {},
@@ -194,4 +215,96 @@ async fn a_jailed_vm_that_runs_is_moved_by_the_drive_of_its_jail() {
     // Its own node is a block device's or none; the default drive hands any path on.
     let refused = running.drive.seen_as(Path::new("/dev/null")).unwrap_err();
     assert!(refused.to_string().contains("is not a block device"));
+}
+
+/// What the node leads to, what is held and what Firecracker is asked, in the order it happens.
+struct Order {
+    did: Arc<Mutex<Vec<String>>>,
+    refuses: Option<&'static str>,
+}
+
+impl Order {
+    fn step(&self, what: &str, dev: &Path) -> Result<()> {
+        let step = format!("{what} {}", dev.display());
+        if self.refuses == Some(step.as_str()) {
+            bail!("no");
+        }
+        self.did.lock().unwrap().push(step);
+        Ok(())
+    }
+}
+
+impl Drive for Order {
+    fn seen_as(&self, dev: &Path) -> Result<PathBuf> {
+        self.step("name", dev).map(|()| "drives/data".into())
+    }
+}
+
+impl Held for Order {
+    fn also(&self, dev: &Path) -> Result<()> {
+        self.step("also", dev)
+    }
+
+    fn only(&self, dev: &Path) -> Result<()> {
+        self.step("only", dev)
+    }
+}
+
+/// At no step does the path lead to a device that isn't held, nor is the VM on one.
+#[test]
+fn what_the_path_leads_to_is_held_first_and_let_go_of_last() {
+    let (old, new) = (Path::new("old"), Path::new("new"));
+    // By how Firecracker answers the move, and what is refused here.
+    let run = |status: Option<u16>, refuses| {
+        let dir = tempfile::tempdir().unwrap();
+        let did = Arc::new(Mutex::new(Vec::new()));
+        let order = Order {
+            did: did.clone(),
+            refuses,
+        };
+        let api = match status {
+            Some(status) => firecracker_tells(dir.path(), status, did.clone()),
+            None => Api {
+                socket: dir.path().join("none"),
+                pid: None,
+            },
+        };
+        let vm = Vm {
+            api: &api,
+            drive_id: "data",
+            drive: &order,
+            records: &NoRecords,
+            held: &order,
+            doubt: Doubt::new("/nonexistent/doubt", "none"),
+            budget: Duration::from_secs(5),
+            at: &|_| {},
+        };
+        let o = pause_to_move(&vm, (old, new), |go| {
+            go()?;
+            order.step("left", old)
+        });
+        let failed = o.map_or(true, |o| o.error.is_some());
+        let did = did.lock().unwrap().join(", ");
+        (did, failed)
+    };
+    let is = |got: (String, bool), did: &str, failed| assert_eq!(got, (did.into(), failed));
+    // Let go of in the pause, while the copy's step still has it open.
+    let went = "also new, name new, pause, move, only new, left old, resume";
+    is(run(Some(204), None), went, false);
+    let stays = "also new, name new, pause, move, resume, name old, only old";
+    is(run(Some(400), None), stays, true);
+    is(
+        run(None, None),
+        "also new, name new, name old, only old",
+        true,
+    );
+    // Nobody knows: both stay held.
+    let (did, failed) = run(Some(0), None);
+    assert!(failed && !did.contains("only"), "{did}");
+    // It can't be led back.
+    let led = "also new, name new, pause, move, resume";
+    is(run(Some(400), Some("name old")), led, true);
+    // Neither named nor paused.
+    is(run(Some(204), Some("also new")), "", true);
+    is(run(Some(204), Some("name new")), "also new", true);
 }

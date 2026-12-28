@@ -184,6 +184,7 @@ fn real_vm_moves_there_and_back() {
             drive_id: "data",
             drive: &vm.data_drive(),
             records: &told,
+            held: &crate::disk_moves::held::NotHeld,
             doubt: Doubt::new(s.dir.join("doubt"), "real"),
             budget: pause::BUDGET,
             at: &|_| {},

@@ -75,7 +75,7 @@ impl CopyDevices {
     }
 
     /// Whether the live device is gone: no VM is on it, and nothing here is needed any more.
-    pub(super) fn is_removed(&self) -> bool {
+    pub fn is_removed(&self) -> bool {
         self.removed.load(Ordering::SeqCst)
     }
 }

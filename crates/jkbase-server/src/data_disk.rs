@@ -2,10 +2,12 @@
 //! [`DiskLeaseGuard`] that releases it, and the quota-capped disk sizing ([`sizing`]).
 
 use crate::ha_lease::DISK_LEASE_TTL;
+use crate::platform::PlatformState;
 use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_launch::Launcher;
+use crate::vm_lock::VmGuard;
 use crate::vm_runtime::reap_firecracker;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use jkbase_substrate::disk_copy::Copies;
 use jkbase_substrate::{DataDiskProvider, Ensured, FenceToken, Lease, SubstrateError};
 use std::path::{Path, PathBuf};
@@ -348,6 +350,32 @@ pub(crate) async fn release_data_disk(
         None => token,
     };
     let _ = lease.release(&token).await;
+}
+
+/// The VM `vm` is the lock of is down, and its image is about to be read as a whole or to be another
+/// file: end the copy that may read on, or the next boot would go on to that one's device, over the file
+/// of before. A copy that is only being prepared is given up, and refuses another file by itself.
+pub(crate) async fn end_copy_for_good(
+    platform: &tokio::sync::Mutex<PlatformState>,
+    vm: &VmGuard,
+) -> Result<()> {
+    let id = vm.id();
+    let (copies, lease) = {
+        let plat = platform.lock().await;
+        (plat.data_disk.copies_of(id).cloned(), plat.lease.clone())
+    };
+    let Some(copies) = copies else {
+        return Ok(());
+    };
+    // Whatever comes of the rest, no copy has it any more that could renew or release it.
+    let by_copy = copies.take_lease(id);
+    let vm = id.to_string();
+    let ended = tokio::task::spawn_blocking(move || copies.end(&vm)).await;
+    if let Some(token) = by_copy {
+        lease.release(&token).await?;
+    }
+    ended?.context("end the copy of its disk")?;
+    Ok(())
 }
 
 /// End the copy of a disk no VM has any more, so that nothing keeps a loop on it. A preparation goes on:

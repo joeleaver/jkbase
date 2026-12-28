@@ -4,11 +4,14 @@
 //! In the background from a server's start on. A try holds only that app's lock, and only briefly, so
 //! no boot waits for it; a boot that is first removes the same by itself (`Copies::attach`).
 
+use crate::disk_moves::held::Pinned;
 use crate::disk_moves::records::DiskRecords;
 use crate::disk_moves::{On, Vm, back, doubt};
 use crate::disk_recovery::Site;
+use crate::disk_sweep_jail::{JailOf, put_path_right, stay_bound};
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::PlatformState;
+use crate::vm_launch::Launcher;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use jkbase_orch::pause::{self, Api};
@@ -151,6 +154,7 @@ pub(crate) struct Running {
     pub api: Api,
     pub drive: DataDrive,
     pub records: DiskRecords,
+    pub held: Pinned,
 }
 
 impl Running {
@@ -172,6 +176,10 @@ impl Running {
                 runtime_dir,
                 id: id.to_string(),
                 runtime,
+            },
+            held: Pinned {
+                copies: plat.data_disk.copies_of(id)?.clone(),
+                id: id.to_string(),
             },
         })
     }
@@ -195,6 +203,7 @@ pub(crate) async fn sweep_disk(
         // Under the VM's lock, so that it is still so when it is used.
         let plat = vms.blocking_lock();
         let running = Running::of(&plat, lock.id(), runtime_dir, runtime);
+        let launcher = Launcher::of(&plat);
         drop(plat);
         if copies.is_clear(lock.id())? {
             return Ok(false);
@@ -208,7 +217,19 @@ pub(crate) async fn sweep_disk(
         if let Some(r) = &running {
             come_back(lock, d, r)?;
         }
-        d.remove_within(LOOK_WAIT)?;
+        let live = d.node().to_path_buf();
+        let on = put_path_right(&mut JailOf {
+            launcher,
+            live,
+            running: running.as_ref(),
+            copies: &copies,
+            id: lock.id(),
+        })?;
+        let removed = d.remove_within(LOOK_WAIT);
+        if let Some(on) = on.filter(|_| d.is_removed()) {
+            stay_bound(lock.id(), || copies.keep_bound(lock.id(), &on));
+        }
+        removed?;
         Ok(true)
     })
     .await
@@ -284,6 +305,7 @@ fn off_the_live_device(lock: &VmGuard, d: &CopyDevices, r: &Running) -> Result<(
         drive_id: "data",
         drive: &r.drive,
         records: &r.records,
+        held: &r.held,
         doubt: doubt(r.fc.pid, r.fc.starttime).until(Instant::now() + PUSH_WAIT),
         budget: pause::BUDGET,
         at: &|_| {},

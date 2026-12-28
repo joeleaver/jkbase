@@ -73,6 +73,8 @@ impl Copied for Devices {
         let doubt = doubt.unless(given_up).until(until);
         let begun = Instant::now();
         d.asleep(&doubt)?.ready()?;
+        // Before a jail's node names it. The live device is let go of by the sweep, or with the dead VM.
+        self.copies.pin_also(&self.id, d.loop_dev())?;
         // The VM is paused: this adds to how long its sleep takes.
         let ms = begun.elapsed().as_millis();
         tracing::info!(project = %self.id, ms, "going to sleep off a copy's live device");

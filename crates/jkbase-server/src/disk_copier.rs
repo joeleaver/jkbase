@@ -299,6 +299,7 @@ impl DiskCopier {
             drive_id: "data",
             drive: &r.drive,
             records: &r.records,
+            held: &r.held,
             doubt: doubt(r.fc.pid, r.fc.starttime).until(Instant::now() + PUSH_WAIT),
             budget: pause::BUDGET,
             at: &|_| {},

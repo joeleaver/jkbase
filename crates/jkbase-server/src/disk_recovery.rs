@@ -14,11 +14,13 @@ use crate::disk_moves::{MARKS, doubt, forget_the_gone};
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::PlatformState;
 use crate::vm_identity::{VmRole, vm_id};
+use crate::vm_launch::Launcher;
 use crate::vm_lock::VmGuard;
 use crate::{handoff, rootfs_cas};
 use anyhow::{Context, Result, bail};
 use futures_util::future::join_all;
 use jkbase_common::vm_paths;
+use jkbase_orch::jailer::API_SOCKET;
 use jkbase_orch::pause::{self, Api};
 use jkbase_substrate::DataDiskProvider;
 use jkbase_substrate::disk_copy::Copies;
@@ -83,25 +85,21 @@ pub(crate) async fn settle(platform: &Arc<Mutex<PlatformState>>) {
     if found.is_empty() {
         return;
     }
-    let (locks, lease, host) = {
+    let (locks, lease, host, launcher) = {
         let plat = platform.lock().await;
         (
             plat.vm_locks.clone(),
             plat.lease.clone(),
             plat.host_id.clone(),
+            Launcher::of(&plat),
         )
     };
     let runtime = tokio::runtime::Handle::current();
     let vms = found.iter().flat_map(|(site, ids)| {
-        let vms = rootfs_cas::list_runtime_firecrackers(&site.runtime_dir);
-        vms.into_iter()
-            .map(move |(pid, sock)| (site, ids, pid, sock))
+        let vms = left_running(&launcher, &site.runtime_dir, ids);
+        vms.into_iter().map(move |vm| (site, vm))
     });
-    let each = vms.filter_map(|(site, ids, pid, sock)| {
-        let id = sock.parent()?.file_name()?.to_string_lossy().into_owned();
-        if !ids.contains(&id) {
-            return None;
-        }
+    let each = vms.filter_map(|(site, LeftVm { id, pid, socks })| {
         let lock = locks.try_lock(&id)?;
         let (site, lease, host) = (site.clone(), lease.clone(), host.clone());
         let runtime = runtime.clone();
@@ -111,10 +109,46 @@ pub(crate) async fn settle(platform: &Arc<Mutex<PlatformState>>) {
             if runtime.block_on(is_held)? {
                 bail!("its disk is another live server's");
             }
-            settle_vm(&lock, &site, pid, &sock)
+            settle_vm(&lock, &site, pid, &socks)
         }))
     });
     join_all(each).await;
+}
+
+/// What may be a VM of the server before: that is seen to in [`settle_vm`].
+#[derive(Debug, PartialEq, Eq)]
+struct LeftVm {
+    id: String,
+    pid: u32,
+    /// Where its Firecracker may listen.
+    socks: Vec<PathBuf>,
+}
+
+/// Those of `ids`. A jailed Firecracker has no host path in its command line, so the record says which
+/// process it is, and its socket is in one of the jails it may be in. The VMM can put another's socket
+/// there: only one that `pid` itself answers at is used.
+fn left_running(launcher: &Launcher, runtime_dir: &Path, ids: &[String]) -> Vec<LeftVm> {
+    let listed = rootfs_cas::list_runtime_firecrackers(runtime_dir);
+    let plain = listed.into_iter().filter_map(|(pid, sock)| {
+        let id = sock.parent()?.file_name()?.to_string_lossy().into_owned();
+        let socks = vec![sock];
+        ids.contains(&id).then_some(LeftVm { id, pid, socks })
+    });
+    let jailed = ids.iter().filter(|id| Launcher::is_jailed(id));
+    let jailed = jailed.filter_map(|id| {
+        let pid = handoff::read_strict(runtime_dir, id)?.fc_pid;
+        let roots = match launcher.chroot_roots(id) {
+            Ok(roots) => roots,
+            Err(e) => {
+                error!(vm = %id, error = %e, "whether a disk copy left this VM paused can't be told");
+                return None;
+            }
+        };
+        let socks = roots.iter().map(|r| r.join(API_SOCKET)).collect();
+        let id = id.clone();
+        Some(LeftVm { id, pid, socks })
+    });
+    plain.chain(jailed).collect()
 }
 
 /// `work`, which blocks, on one VM. Not waited for beyond `wait`.
@@ -133,20 +167,18 @@ async fn settle_within(
     error!(project = %id, error = %e, "what a disk copy left of this VM can't be put right before adoption");
 }
 
-fn settle_vm(lock: &VmGuard, site: &Site, pid: u32, sock: &Path) -> Result<()> {
+fn settle_vm(lock: &VmGuard, site: &Site, pid: u32, socks: &[PathBuf]) -> Result<()> {
     let id = lock.id();
     // No record: it was being hibernated or stopped, and must not be resumed.
     let ours = handoff::read_strict(&site.runtime_dir, id).is_some_and(|rec| {
-        rec.loop_dev.is_some()
-            && rec.fc_pid == pid
-            && proc_alive_at(pid, rec.fc_starttime)
-            && socket_peer_pid(sock) == Some(pid)
+        rec.loop_dev.is_some() && rec.fc_pid == pid && proc_alive_at(pid, rec.fc_starttime)
     });
-    if !ours {
+    let own = |s: &&PathBuf| ours && socket_peer_pid(s) == Some(pid);
+    let Some(sock) = socks.iter().find(own) else {
         return Ok(());
-    }
+    };
     let api = Api {
-        socket: sock.to_path_buf(),
+        socket: sock.clone(),
         pid: Some(pid),
     };
     let (known, resumed) = side_by_side(

@@ -98,6 +98,7 @@ impl Guest {
             drive_id: "data",
             drive: &self.drive,
             records,
+            held: &crate::disk_moves::held::NotHeld,
             doubt: Doubt::new(self.api.socket.with_extension("doubt"), "stand-in"),
             budget,
             at,

@@ -9,11 +9,13 @@
 //! Both block, for up to 10 s and the devices' own waits if Firecracker hangs: call them on a blocking thread, which owns the
 //! [`VmGuard`], so that a caller that goes away can't release the lock during a move.
 
+pub(crate) mod held;
 pub(crate) mod records;
 
 use crate::adoption::proc_alive_at;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
+use held::Held;
 use jkbase_orch::pause::{self, Api, Outcome, Resumed};
 use jkbase_orch::vm::DataDrive;
 use jkbase_substrate::disk_copy::{CopyDevices, Doubt};
@@ -45,6 +47,7 @@ pub(crate) struct Vm<'a> {
     pub drive_id: &'a str,
     pub drive: &'a dyn Drive,
     pub records: &'a dyn Records,
+    pub held: &'a dyn Held,
     /// Whether a write of this VM failed that its guest hasn't heard of ([`doubt`]).
     pub doubt: Doubt,
     pub budget: Duration,
@@ -144,26 +147,38 @@ fn is_of(lock: &VmGuard, d: &CopyDevices) -> Result<()> {
 /// One pause for the move from `old` to `new`, which `work` makes with what it is given.
 ///
 /// A jailed Firecracker's path is made to lead to `new` before the pause, as that may wait for a disk. It
-/// leads back if the VM stayed. If nobody knows, it is left: the request may still be carried out. A
-/// server that dies before the pause leaves the jail's node naming `new` by a device number that may be
-/// reused, for another's disk too, and the VMM may be the attacker's. Jailed VMs aren't copied; this has
-/// to be settled before they are.
+/// leads back if the VM stayed. If nobody knows, it is left: the request may still be carried out.
+///
+/// The VMM may be the attacker's, and the path names a device by a number that another's disk could get.
+/// So at every instant this server holds what the path leads to, and what the VM is on: `new` from before
+/// it is named, `old` until the VM has left it, still in the pause, or `new` until the path leads back.
+/// Where that can't be told or done, both stay held. What a server that dies in between leaves is put
+/// right by the sweep, before it lets go of any device.
 fn pause_to_move(
     vm: &Vm<'_>,
     (old, new): (&Path, &Path),
     work: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
 ) -> Result<Outcome> {
     let name = |dev| vm.drive.seen_as(dev).context("Firecracker's path");
+    vm.held.also(new).context("hold the new device")?;
+    // If it fails, `new` stays held: a node half made may be left.
     let seen = name(new)?;
     let mut paused = pause::paused(vm.api, vm.budget, |p| {
-        work(&mut || p.move_drive(vm.drive_id, &seen))
+        work(&mut || {
+            p.move_drive(vm.drive_id, &seen)?;
+            vm.held.only(new).context("let go of the old device")
+        })
     });
     let stayed = match &paused {
         Ok(o) => o.drive == pause::Drive::Old,
         Err(_) => true,
     };
-    if stayed && let Err(n) = name(old) {
-        let why = format!("and its path still leads to the new device: {n:#}");
+    let back = || {
+        name(old).context("its path still leads to the new device")?;
+        vm.held.only(old).context("the new device stays held")
+    };
+    if stayed && let Err(n) = back() {
+        let why = format!("and {n:#}");
         match &mut paused {
             Ok(o) => o.error = o.error.take().map(|e| e.context(why)),
             Err(_) => paused = paused.context(why),

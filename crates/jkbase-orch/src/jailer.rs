@@ -94,6 +94,9 @@ impl JailerConfig {
     }
 }
 
+/// Firecracker's API socket, chroot-relative.
+pub const API_SOCKET: &str = "run/firecracker.socket";
+
 /// All paths jailer's chroot layout implies, derived purely from
 /// `(chroot_base, cgroup_mount, parent_cgroup, id)`. Host-side and guest-side
 /// (chroot-relative) paths **diverge** under the jailer, so they are computed in
@@ -136,8 +139,8 @@ impl JailerLayout {
         let chroot_id_dir = chroot_base.join(exec_basename).join(id);
         let chroot_root = chroot_id_dir.join("root");
         Self {
-            host_socket: chroot_root.join("run/firecracker.socket"),
-            api_sock_arg: "run/firecracker.socket",
+            host_socket: chroot_root.join(API_SOCKET),
+            api_sock_arg: API_SOCKET,
             host_vsock: chroot_root.join("v.sock"),
             vsock_arg: "v.sock",
             drives_dir: chroot_root.join("drives"),
