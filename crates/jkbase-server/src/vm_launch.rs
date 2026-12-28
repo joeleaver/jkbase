@@ -76,6 +76,11 @@ impl Launcher {
         }
     }
 
+    /// Whether the VM `id` runs in a jail whenever it runs.
+    pub(crate) fn is_jailed(id: &str) -> bool {
+        split_vm_id(id).1 == VmRole::Mail
+    }
+
     fn run(&self, id: &str) -> PathBuf {
         vm_paths::run(&self.data_dir, id)
     }
@@ -213,6 +218,20 @@ impl Launcher {
         Ok(())
     }
 
+    /// Where a jail of the mail VM `id` is or was, under every Firecracker release that ever ran. None
+    /// for any other VM.
+    pub(crate) fn chroot_roots(&self, id: &str) -> std::io::Result<Vec<PathBuf>> {
+        if !Self::is_jailed(id) {
+            return Ok(Vec::new());
+        }
+        let project = split_vm_id(id).0;
+        let chroots = vm_paths::mail_jails(&self.data_dir);
+        let releases = subdirs(&chroots)?.into_iter();
+        Ok(releases
+            .map(|r| chroots.join(r).join(project).join("root"))
+            .collect())
+    }
+
     /// The projects something is left of in a mail jail: a VM that outlived the last server, or
     /// what a crash left. By cgroup and by chroot, since either may be there without the other.
     pub(crate) fn mail_jails(&self) -> std::io::Result<Vec<String>> {
@@ -315,6 +334,22 @@ mod tests {
             std::fs::create_dir_all(dir.path().join(d)).unwrap();
         }
         assert_eq!(l.mail_jails().unwrap(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_mail_vms_chroots_are_found_under_every_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = launcher(dir.path());
+        assert!(l.chroot_roots("a.mail").unwrap().is_empty());
+        let jails = dir.path().join("data/mail/jail");
+        for d in ["old/a", "firecracker/a"] {
+            std::fs::create_dir_all(jails.join(d)).unwrap();
+        }
+        let mut roots = l.chroot_roots("a.mail").unwrap();
+        roots.sort();
+        let want = ["firecracker/a/root", "old/a/root"].map(|d| jails.join(d));
+        assert_eq!(roots, want);
+        assert!(l.chroot_roots("a").unwrap().is_empty(), "an app has none");
     }
 
     #[tokio::test]

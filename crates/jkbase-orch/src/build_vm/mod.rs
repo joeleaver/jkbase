@@ -318,6 +318,7 @@ impl BuildVm {
             cgroups,
             resource_limits,
             netns: config.netns.clone(),
+            log_level: None,
         }
     }
 

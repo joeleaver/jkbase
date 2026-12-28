@@ -134,6 +134,12 @@ fn gone(others: Result<Vec<String>>, closed: bool, a: &str, late: bool) -> Optio
 }
 
 impl There<'_> {
+    /// VM running: write down what came since [`CopyDevices::there`], until `until` at most.
+    pub fn ahead(&self, until: Instant) -> Result<()> {
+        let a = self.a.as_ref().expect("held until the VM left");
+        self.doubt.clone().until(until).push_ahead(a)
+    }
+
     /// VM paused, still on loop A.
     pub fn ready(&self) -> Result<()> {
         ready(
@@ -168,6 +174,11 @@ impl There<'_> {
 }
 
 impl Back<'_> {
+    /// VM running: write down what came since [`CopyDevices::back`], until `until` at most.
+    pub fn ahead(&self, until: Instant) -> Result<()> {
+        self.doubt.clone().until(until).push_ahead(&self.live)
+    }
+
     /// VM paused, still on the live device.
     pub fn ready(&self) -> Result<()> {
         ready(&self.live, &self.d.b.held, self.doubt)

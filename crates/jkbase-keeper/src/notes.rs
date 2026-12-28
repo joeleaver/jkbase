@@ -35,7 +35,11 @@ const FORMAT: u32 = 1;
 pub struct Checked {
     pub good: bool,
     pub unix: u64,
+    /// Of a good one: what was looked at, where that isn't everything.
     pub why: Option<String>,
+    /// As [`jkbase_backup::report::Verdict`] has it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub newest_may_be_missing: bool,
 }
 
 /// Checks of a copy that came to nothing, with none since that came to a verdict. Noted before each
@@ -47,6 +51,9 @@ pub struct Unsure {
     pub last: u64,
     /// Why the last did.
     pub why: String,
+    /// The last run in which reading everything took longer than a check may ([`crate::due::full`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub too_long: Option<u64>,
 }
 
 /// A copy a listing showed without something it needs ([`crate::losses`]).
@@ -181,8 +188,21 @@ impl Notes {
     pub fn unsure(&mut self, copy: &CopyName, now: u64, why: String) {
         let n = self.copies.entry(copy.clone()).or_default();
         let since = n.unsure.as_ref().map_or(now, |u| u.since);
-        let last = now;
-        n.unsure = Some(Unsure { since, last, why });
+        let too_long = n.unsure.as_ref().and_then(|u| u.too_long);
+        n.unsure = Some(Unsure {
+            since,
+            last: now,
+            why,
+            too_long,
+        });
+    }
+
+    /// What came to nothing just now was a check that read everything, for want of time.
+    pub fn too_long(&mut self, copy: &CopyName, now: u64) {
+        let n = self.copies.get_mut(copy);
+        if let Some(u) = n.and_then(|n| n.unsure.as_mut()) {
+            u.too_long = Some(now);
+        }
     }
 
     /// A check of `copy` begins: it came to nothing, until it ends otherwise. `returned`: it is

@@ -12,7 +12,11 @@
 mod database;
 mod disk;
 mod engine;
+mod guest_root;
+mod http;
 mod judge;
+mod mail;
+mod mail_log;
 mod overlay;
 mod reap;
 

@@ -1,6 +1,7 @@
 use super::*;
 use crate::database::tests::why;
-use std::net::TcpListener;
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
 
 fn export(lines: &[&str]) -> &'static str {
     why(whole_export(lines.join("\n").as_bytes())).0

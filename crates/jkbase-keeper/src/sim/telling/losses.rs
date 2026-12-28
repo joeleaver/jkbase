@@ -654,7 +654,7 @@ async fn a_loss_ends_only_by_a_later_check() {
     let due = |n: &crate::notes::Notes, now| {
         let items = rules::items(&inv, &n.verdicts());
         let next = losses::next(&inv, &items[&c.copy.item], n, now);
-        next.is_some_and(|(i, _)| inv.copies[i as usize].name == *name)
+        next.is_some_and(|i| inv.copies[i as usize].name == *name)
     };
     assert!(!due(&n, t));
     losses::seen(&mut n, name, t, "gone");
@@ -678,6 +678,7 @@ async fn a_loss_ends_only_by_a_later_check() {
                 good: true,
                 unix,
                 why,
+                newest_may_be_missing: false,
             },
         );
         let told = losses::as_listed(&n, &inv).copies[name]

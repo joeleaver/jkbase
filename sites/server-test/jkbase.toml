@@ -6,6 +6,7 @@ public = "public"
 spa = false
 
 [servers.api]
+builder = "dockerfile"
 dockerfile = "./Dockerfile"
 port = 8080
 

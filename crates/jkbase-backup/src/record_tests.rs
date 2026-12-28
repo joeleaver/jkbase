@@ -27,15 +27,17 @@ fn a_files_copy_round_trips_with_its_seq_and_schedule() {
         assert_eq!(back.schedule, schedule);
         assert_eq!(back.files[1].role, FileRole::PartList);
     }
-    // Mail may name part lists too.
+    // Only files' copies name lists or parts.
     let mut mail = CopyRecord::new(
         ItemId::random(),
         ItemKind::Mail,
         1,
         vec![main_file(dir.path()), list],
     );
-    mail.validate().unwrap();
-    mail.files.push(part);
+    assert!(mail.validate().is_err());
+    mail.files[1] = part;
+    assert!(mail.validate().is_err());
+    mail.files.pop();
     mail.validate().unwrap();
 }
 

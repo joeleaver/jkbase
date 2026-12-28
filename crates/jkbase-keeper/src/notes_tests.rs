@@ -19,6 +19,7 @@ fn some() -> Notes {
         good,
         unix: NOW,
         why: None,
+        newest_may_be_missing: false,
     };
     n.record(Subject::ControlStore, &copy(1), checked(true));
     n.record(Subject::ControlStore, &copy(2), checked(false));
@@ -81,6 +82,7 @@ fn a_verdict_replaces_the_last_but_once_good_is_remembered() {
         good: false,
         unix: NOW,
         why: Some("x".into()),
+        newest_may_be_missing: false,
     };
     n.record(Subject::ControlStore, &copy(1), bad);
     let known = n.verdicts()[&copy(1)];
@@ -157,13 +159,17 @@ fn a_check_without_a_verdict_is_remembered_until_one_comes() {
     };
     let mut n = Notes::lost();
     n.unsure(&copy, 100, "no room".into());
+    n.too_long(&copy, 100);
     n.unsure(&copy, 200, "no memory".into());
+    // It isn't forgotten for a later try that failed otherwise.
+    assert_eq!(n.copies[&copy].unsure.as_ref().unwrap().too_long, Some(100));
     let u = n.copies[&copy].unsure.clone().unwrap();
     assert_eq!((u.since, u.last, u.why.as_str()), (100, 200, "no memory"));
     let good = Checked {
         good: true,
         unix: 300,
         why: None,
+        newest_may_be_missing: false,
     };
     n.record(Subject::ControlStore, &copy, good.clone());
     assert_eq!(n.copies[&copy].unsure, None);
@@ -175,6 +181,10 @@ fn a_check_without_a_verdict_is_remembered_until_one_comes() {
     let old = r#"{"checked":null,"ever_good":false,"locked_until":7}"#;
     let old: CopyNote = serde_json::from_str(old).unwrap();
     assert_eq!((old.locked_until, old.unsure), (7, None));
+    let old: Checked = serde_json::from_str(r#"{"good":true,"unix":3,"why":null}"#).unwrap();
+    assert!(!old.newest_may_be_missing);
+    let old: Unsure = serde_json::from_str(r#"{"since":1,"last":2,"why":"x"}"#).unwrap();
+    assert_eq!(old.too_long, None);
 }
 
 #[test]

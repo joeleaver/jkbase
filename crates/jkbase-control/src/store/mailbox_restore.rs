@@ -299,7 +299,8 @@ impl Store {
     /// List a portion of the letters, **before** any of it is cancelled; the next one only when this
     /// one is gone from the queue. So after a kill the last portion alone can come again, in one or
     /// two, and each letter is in the list, with the `now` it first came, or counted in
-    /// `cancelled_more`, once. One that comes again for more people is listed for them too. `None`: the plane changed since `seen`; then cancel nothing.
+    /// `cancelled_more`, once. One that comes again for more people is listed for them too.
+    /// `None`: the plane changed since `seen`; then cancel nothing.
     pub fn list_cancelled_mail(
         &self,
         seen: &MailboxPlane,
