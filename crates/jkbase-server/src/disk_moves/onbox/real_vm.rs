@@ -16,6 +16,7 @@ for f in /data/f*; do [ -f $f ] && echo "GUEST found ${f#/data/f} "$(/bin/busybo
 noise() { while :; do /bin/busybox dd if=/dev/urandom of=/data/noise$1 bs=64k count=160 2>/dev/null; done; }
 noise 1 & noise 2 &
 if [ -f /data/hard ]; then
+  /bin/busybox mount -t sysfs sys /sys
   for i in 3 4 5 6 7 8; do noise $i & done
   # How long it stood still, by its own clock. With nothing of it on a disk, and no process started: that
   # would wait for memory, and so for a disk.
@@ -40,7 +41,9 @@ EOF
   while :; do
     now=$(/dev/busybox wc -l < /dev/still)
     /dev/busybox head -n $now /dev/still | /dev/busybox tail -n +$((said + 1)); said=$now
-    read now _ < /proc/uptime; echo "GUEST time $now"; /dev/busybox usleep 500000
+    read now _ < /proc/uptime; echo "GUEST time $now"
+    # The requests that its disk hasn't answered: reads, writes.
+    read r w < /sys/block/vdb/inflight; echo "GUEST waits $r $w"; /dev/busybox usleep 500000
   done &
   for d in vda vdb; do while :; do /bin/busybox dd if=/dev/$d of=/dev/null bs=64k iflag=direct 2>/dev/null; done & done
 fi
@@ -137,7 +140,7 @@ pub(crate) struct Real {
 /// The guest's rootfs in `dir`, which is returned, and its empty disk at `img`.
 pub(crate) fn make(dir: &Path, img: &Path) -> PathBuf {
     let (root, rootfs) = (dir.join("guest"), dir.join("rootfs.ext4"));
-    for d in ["bin", "sbin", "dev", "data", "proc"] {
+    for d in ["bin", "sbin", "dev", "data", "proc", "sys"] {
         std::fs::create_dir_all(root.join(d)).unwrap();
     }
     std::fs::copy("/usr/bin/busybox", root.join("bin/busybox")).unwrap();

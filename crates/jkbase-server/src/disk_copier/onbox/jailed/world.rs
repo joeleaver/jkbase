@@ -357,6 +357,53 @@ impl Jailed {
         Trip::of(&self.rt, self.platform(), &self.id).sweep_clear();
     }
 
+    /// Let the data drive do one request and no more, by a rate limiter, until writes wait in its queue.
+    /// For a guest that is [hard](Self::boot_hard).
+    pub fn hold_writes(&self, api: &pause::Api) {
+        // One request in an hour.
+        Self::limit(api, 1, 3_600_000);
+        // What the guest said last of its reads and writes that wait, and that all of it is said.
+        let waits = || {
+            let log = std::fs::read(&self.log).unwrap();
+            let log = String::from_utf8_lossy(&log).into_owned();
+            let said = log.lines().rev().find_map(|l| {
+                let (r, w) = l.trim().strip_prefix("GUEST waits ")?.split_once(' ')?;
+                Some((r.parse::<u32>().ok()?, w.parse::<u32>().ok()?))
+            });
+            (said.unwrap_or((0, 0)), confirmed(&self.log))
+        };
+        let until = Instant::now() + SOON;
+        loop {
+            let before = waits();
+            // It says so twice a second.
+            std::thread::sleep(Duration::from_secs(2));
+            let now = waits();
+            if now == before && now.0.1 > 0 {
+                eprintln!(
+                    "[jailed] held: {} reads and {} writes wait",
+                    now.0.0, now.0.1
+                );
+                return;
+            }
+            assert!(Instant::now() < until, "no write waits: {now:?}");
+        }
+    }
+
+    /// End that, also while the VM is paused.
+    pub fn hold_no_more(api: &pause::Api) {
+        // A size of 0 is no limiter.
+        Self::limit(api, 0, 0);
+    }
+
+    fn limit(api: &pause::Api, size: u64, refill_ms: u64) {
+        let said = sh(&format!(
+            r#"curl -sS -o /dev/null -w '%{{http_code}}' --unix-socket {} -X PATCH http://localhost/drives/data \
+               -d '{{"drive_id":"data","rate_limiter":{{"ops":{{"size":{size},"refill_time":{refill_ms}}}}}}}'"#,
+            api.socket.display()
+        ));
+        assert_eq!(said, "204");
+    }
+
     pub fn on_loop(&self) -> Option<PathBuf> {
         loop_open_by(self.pid, &self.img).unwrap()
     }

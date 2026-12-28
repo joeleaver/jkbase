@@ -150,7 +150,7 @@ Each pause leaves one line in the log with the time of each of its parts: `pause
 **What a jailed guest notices is more than the pause.** One with 8 writers, a syncing one and readers of both drives timed itself (28 December, 0 to 3,000 ms added to each request, 24 round trips begun):
 
 - The longest pause by the server's clock was 64 ms, and none was cut off. 3 moves weren't begun.
-- By the guest's own clock it stood still for up to 528 ms from a pause on, 711 ms in the comparison above. The first of these pauses took 52 ms by the server's. What held the guest for the rest wasn't looked into.
+- By the guest's own clock it stood still for up to 528 ms from a pause on, 711 ms in the comparison above. The first of these pauses took 52 ms by the server's. **The rest is likely the wait for its console,** as below: on a slow disk that thread was seen waiting for the file system's journal and for unwritten pages. The slow-disk test now measures how long it waits so, and takes that off the standstill, but never more than the longest such wait it saw before a move. What a move adds itself still counts.
 - It also stood still with no pause near: for up to 240 ms with nothing added, 1.1 s with 1 s added, and 3.5 s with 3 s added. **Its console is one cause:** Firecracker writes it to a file on the same disk, on the thread of the VM's only CPU. A pause asked for just then waits for that write. So a disk that hangs can hold such a guest for as long as it hangs, with or without a copy.
 - If Firecracker answers nothing for 10 s, the move is over and the VM is asked again as above.
 

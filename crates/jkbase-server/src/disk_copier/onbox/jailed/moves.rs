@@ -117,8 +117,8 @@ fn a_jailed_vm_boots_during_the_copy_of_its_disk() {
     j.end_and_check();
 }
 
-/// Decides whether a mail VM may sleep while it is copied, with requests waiting for its disk: the copy reads on, the lease is free when it
-/// is over, and the VM wakes on the right disk with all that it wrote.
+/// Decides whether a mail VM may sleep while it is copied, though it keeps its disk busy: the copy reads on,
+/// the lease is free when it is over, and the VM wakes on the right disk with all that it wrote.
 #[test]
 #[ignore = "on-box: needs KVM + root + a static busybox + a network of its own"]
 fn a_jailed_vm_sleeps_during_its_copy_and_wakes() {
@@ -186,7 +186,7 @@ fn a_jailed_vm_sleeps_during_its_copy_and_wakes() {
         panic!("not one snapshot: {made:?}");
     };
     j.start(Some(snapshot));
-    // It goes on counting where it was: the sync that it slept in has to end for that.
+    // It goes on counting where it was.
     wait_for(&j.log, slept + 3);
     j.assert_right("awake");
     j.reopen_in_the_jail();
@@ -194,12 +194,13 @@ fn a_jailed_vm_sleeps_during_its_copy_and_wakes() {
 }
 
 /// Decides whether a sleep during a copy may be called off, and whether a new Firecracker may be taken: the
-/// loop it left the live device for was held before the node named it. What waits in the guest's queue is
-/// written neither in the pause nor past the view, and then on that loop, where the VM runs on.
+/// loop it left the live device for was held before the node named it. Writes that wait in the guest's queue
+/// are done neither in the pause, though nothing but the pause keeps them, nor past the view, and then on that
+/// loop, where the VM runs on. A rate limiter of the test's own has them wait.
 #[test]
 #[ignore = "on-box: needs KVM + root + a static busybox + a network of its own"]
 fn a_jailed_vms_sleep_is_called_off_during_its_copy() {
-    // Many times what a request takes.
+    // Ten times what the limiter's timer takes to have the queue done once it is gone.
     const LONG: Duration = Duration::from_secs(1);
     let Some(j) = Jailed::boot_hard("c") else {
         return;
@@ -210,6 +211,8 @@ fn a_jailed_vms_sleep_is_called_off_during_its_copy() {
     // Through the page cache that Firecracker writes into.
     let on = |dev: &Path| read(&File::open(dev).unwrap(), LEN);
     let (live, b) = (d.node().to_path_buf(), d.loop_dev().to_path_buf());
+    let api = trip.running().api;
+    j.hold_writes(&api);
     let platform = j.platform().clone();
     let (vm, sleeper, calls) = j.rt.block_on(async {
         let mut plat = platform.lock().await;
@@ -219,6 +222,7 @@ fn a_jailed_vms_sleep_is_called_off_during_its_copy() {
     });
     j.rt.block_on(vm.pause()).unwrap();
     let still = on(&live);
+    Jailed::hold_no_more(&api);
     std::thread::sleep(LONG);
     assert!(on(&live) == still, "written in the pause");
     // Most is written ahead of a real sleep's pause: the switch gets a second here.
@@ -239,6 +243,7 @@ fn a_jailed_vms_sleep_is_called_off_during_its_copy() {
         plat.vms.insert(j.id.clone(), vm);
     });
     assert_eq!(j.on_loop(), Some(b.clone()));
+    // First of all the sync that waited: its writes are done now, on the new device.
     wait_for(&j.log, heard + 3);
     assert!(on(&b) != still, "nothing is written on the new device");
     trip.sweep_clear();

@@ -224,6 +224,8 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
     );
     // When each pause began, and how long each disk was how slow.
     let (mut paused, mut slow_times) = (vec![], vec![]);
+    // The part of the latter before any move.
+    let mut unmoved = vec![];
     for ms in DELAYS {
         let (mut there_ms, mut back_ms) = (vec![], vec![]);
         // Moves that weren't begun, and those cut off.
@@ -246,9 +248,10 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
             let trip = Trip::prepare(&j.rt, j.platform(), &j.id);
             let d = trip.build();
             slow.delay(ms);
-            // For what is unwritten to pile up.
+            // For what is unwritten to pile up, and to see how the guest stands still for the disk alone.
             let begun = Instant::now();
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_secs(2));
+            unmoved.push((ms, begun, Instant::now()));
             let at = Cell::new(None);
             let note = |s| {
                 if s == Step::Paused {
@@ -290,8 +293,16 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
     let still = clock.stood_still();
     let ms_of = |s: &(Instant, Instant)| (s.1 - s.0).as_millis();
     for delay in DELAYS {
+        // The longest that its CPU waited for a disk in one standstill with no move near. A move may make it
+        // wait too, by what it writes down: so no more than this is taken for the disk's.
+        let alone = unmoved.iter().filter(|u| u.0 == delay).flat_map(|u| {
+            let part = |s: &(Instant, Instant)| waits.within(s.0.max(u.1), s.1.min(u.2));
+            still.iter().map(part)
+        });
+        let alone = alone.max().unwrap_or_default().as_millis();
+        eprintln!("[jailed] {delay} ms: before a move it waited {alone} ms for a disk at worst");
         // A pause's own: from when Firecracker says that the VM stands still, and without what its CPU
-        // waited for a disk, as it does with no pause near too.
+        // waited for a disk, up to that.
         for (_, at, pause) in paused.iter().filter(|p| p.0 == delay) {
             let around = still
                 .iter()
@@ -304,8 +315,8 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
                 "[jailed] {delay} ms: a pause of {pause:?}: the guest stood still {all} ms, {after} from the pause on, {waited} of them for a disk"
             );
             assert!(
-                after.saturating_sub(waited) < budget.as_millis() + 100,
-                "{delay}: the guest stood still {after} ms, {waited} of them for a disk"
+                after - waited.min(alone).min(after) < budget.as_millis() + 100,
+                "{delay}: the guest stood still {after} ms, {waited} of them for a disk, {alone} without a move"
             );
         }
         let none = |s: &&(Instant, Instant)| {
