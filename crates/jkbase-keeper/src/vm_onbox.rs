@@ -55,7 +55,10 @@ impl Bench {
             mem_mib: env("KEEPER_ONBOX_MEM", 2048) as u32,
             keep_free: 0,
         };
-        let before = std::fs::read(&c.main).unwrap();
+        // Only a disk's check writes to its copy, which may be larger than there is memory for.
+        let disk = matches!(c.kind, CopyKind::Item(ItemKind::Disk | ItemKind::Mail));
+        let read = || (!disk).then(|| std::fs::read(&c.main).unwrap());
+        let before = read();
         let files = CopyFiles {
             full: self.full,
             kind: c.kind,
@@ -79,9 +82,7 @@ impl Bench {
             if ok { "ok  " } else { "FAIL" },
             t.elapsed().as_secs_f64()
         );
-        // Only a disk's check writes to its copy.
-        let disk = matches!(c.kind, CopyKind::Item(ItemKind::Disk | ItemKind::Mail));
-        let same = disk || std::fs::read(&c.main).unwrap() == before;
+        let same = read() == before;
         if !ok || !same {
             self.failed.push(format!(
                 "{what}: {got:?}, wanted {want:?}; unchanged: {same}"
