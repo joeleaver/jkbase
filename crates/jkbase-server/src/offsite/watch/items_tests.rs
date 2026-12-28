@@ -681,3 +681,17 @@ async fn the_keepers_alert_of_a_bad_row_is_kept() {
         assert!(s.problems.iter().any(|p| p.what == what), "{what:?}");
     }
 }
+
+/// Turned off, a disk's copies still cost its owner: that how much isn't known is said.
+#[tokio::test]
+async fn an_unknown_bill_is_said() {
+    let mut b = bench().await;
+    let store = b.r.control.clone();
+    b.with_disk(PROJECT);
+    let generation = store.project_generation(PROJECT).unwrap().unwrap();
+    let item = store.disk_backup_item(PROJECT, &generation);
+    b.disk_backups(PROJECT, false);
+    let _ = BadRow::Copy.plant(&store, &item.unwrap().unwrap());
+    let one = [("disk".to_string(), None)];
+    assert_eq!(unreadable_of(&b.on_day(0).await, PROJECT), one);
+}
