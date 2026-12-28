@@ -126,7 +126,7 @@ async fn worst(mail: &Mail, before: Vec<Request>, requests: Vec<(Request, &str)>
             let code = status.split(' ').nth(1).unwrap_or("none").to_string();
             let (status_due, reason) = expected.split_once(' ').unwrap_or((expected, ""));
             assert_eq!(code, status_due, "{what}: {status} {body:.300}");
-            // The server says 412 of what it can't parse too.
+            // The server says 412 of what it can't parse too, with `supported-calendar-data`.
             assert!(body.contains(reason), "{what}: {body:.600}");
             let why = body.split("<D:error").nth(1).unwrap_or_default();
             let why: String = why.chars().skip(60).take(200).collect();
@@ -412,7 +412,7 @@ pub async fn stored(mail: &Mail) {
         (
             "an event of commas",
             format!("CATEGORIES:{commas}\r\n"),
-            "412 Too many categories",
+            "412 <A:valid-calendar-data/>",
         ),
         ("an event of short lines", "A:\r\n".repeat(120_000), "201"),
         (
@@ -429,7 +429,7 @@ pub async fn stored(mail: &Mail) {
         (
             "many parts",
             "BEGIN:VALARM\r\nEND:VALARM\r\n".repeat(17_000),
-            "412 Too many alarms",
+            "412 <A:valid-calendar-data/>",
         ),
         (
             "as many categories as may be",
