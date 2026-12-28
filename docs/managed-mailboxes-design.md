@@ -776,11 +776,41 @@ hashed, 2000 at random weekly and all of them in the first check of each four we
 **Restoring.**
 
 - *Whole project:* the exchange of files in that design, then boot with the gate closed.
-- **What is built** is the hold on the plane's row (`store/mailbox_restore.rs`), which nothing sets yet: `restore-disk` doesn't
-  place mail disks, and the steps below aren't driven. While it lasts the plane is `starting` and only its end makes it `on`, `:587` refuses,
+- **What is built:** the hold on the plane's row (`store/mailbox_restore.rs`), the mark on the disk (`mail_vm/restore_mark.rs`) and placing a copy
+  (`restore-disk --mail`, runbook: [restore-control.md](restore-control.md), "Disks"). Nothing drives the steps below yet, so a disk that was put
+  back boots by nothing.
+- **The hold.** While it lasts the plane is `starting` and only its end makes it `on`, `:587` refuses,
   no mailbox is purged, a deleted one can come back whatever its age, and waiting mail doesn't age. A mailbox that is deleted when
   it ends is kept for 30 days from then: store and disk may both be from before an undelete, and neither would know. Both are read off
-  the plane's row (`MailboxPlane::purge_due`), which a server from before this drops when it writes: then a deletion counts from its own date again.
+  the plane's row (`MailboxPlane::purge_due`), which a server from before this drops when it writes: then a deletion counts from its own date again,
+  until the "through" beside the disk has told the row once more.
+- **The mark lies with the disk**, because the control store may itself be put back, from any time. It is the rest of the `.mbx` file, after the plane's
+  id: when the copy was taken, its record, the restore's name (`restored_at`) and the image it is about, by inode and birth time.
+  - **No boot before the steps are done.** A disk with a mark that isn't through, one that can't be read, or a row in a restore: the keeper, a wake, an
+    upgrade, adoption and the server's start all refuse (`restore_mark::may_boot`). The state isn't written of its own: "being placed" becomes "in place, steps
+    outstanding" by the very rename that places the image, so no crash lies between them.
+  - Only the driver of the steps gets past it: `restored::boot_for_steps` boots the VM for that very restore, `restored::finish` ends it. The permit is in
+    memory: after a restart of the server the VM is taken down and the steps begin anew. No option of an operator skips them. A server from before the mark refuses the disk.
+  - The keeper repeats what a crash or an older control store left: it holds the row again, or finishes an end that had begun. Off, revoked and deleted planes
+    aren't held up by it: deletion takes disk, mark and kept disks.
+  - It is written before the image has its name. If another image lies there, placing was cut short and nothing boots: that is
+    the disk from before, and the hold would cancel letters on it that nobody sent yet. The mark names that disk too. An image that is neither
+    (the data directory was copied, so every file is a new one) may be the copy: it stays down until another restore.
+  - **A file that can't be read just now says nothing.** Nothing starts on it, but the keeper doesn't stop what serves, and asks again at its next
+    round. A file that was read and is damaged says no, and the plane fails. When the server starts, adoption doesn't tell the two apart: the VM
+    is taken down, and the keeper starts it once the file can be read.
+  - At the end of the hold `<vm id>.restored` says "through" and stays as long as the disk; then the row; then the mark goes. A store put
+    back from the middle of the hold is told that it is over.
+- **Placing keeps every disk with mail**: the one that was here and the copy an upgrade made get another name before anything is marked. An unfinished upgrade
+  isn't a reason to refuse, for its disk may be what is lost; its record goes, and the old layers come back.
+  It runs with the server stopped, so no undo of an upgrade is under way.
+  Kept disks count in the project's quota and the host's space as an upgrade's copy does (`jkbase_common::kept_mail_disks`). The operator gives one up by name:
+  refused while the restore isn't through, while anything uses it, and if it is the live disk or the last there is.
+- **A restore that was cut short** ends by a run to its end, or, if the disk from before was fit to serve when it began (`Mark::fit_before`), by `--give-up`: row
+  first, then the mark, so nothing boots in between. The disk must be the very file the mark names as the one from before; in doubt it stays held. An
+  upgrade whose version had passed its checks, but not yet in the row, ends there as done: its copy is among the kept disks.
+- **Apps' disks don't wait for mail.** `restore-disk` without `--mail` looks at mailboxes in one place (`restore_disk::mail_left`), after its work and its
+  exit code are settled, and that place can't fail. With `--mail`, what is wrong with one project is said of that one, and the others get their disks.
 - **IMAP clients cache by number.** A restored mailbox would hand out numbers the client already used for other
   messages, and the client would show the wrong ones or none. The restore must change every folder's `UIDVALIDITY`
   before the gate opens. Stalwart draws it at random once per folder and keeps it [R], so this is a small
@@ -847,6 +877,8 @@ Two tables in the control store, bound to the project's owner like the approval,
 - `mailbox_plane`: `mbx_id`, state (`off`, `starting`, `on`, `upgrading`, `revoked`, `failed`), layer, settings version,
   reserved memory, why it failed, whether it may have a VM on the host, and the management secret, which no
   answer or log shows. The disk's size is computed from the mailboxes.
+  Of the last restore of its disk (§7): its name and time, when the copy was taken, whether it is through, the letters cancelled and the mailboxes made
+  again. The disk's own mark outranks it.
 - `mailboxes`: a random id of the host's own, never used twice (§5.4), domain, local part, aliases, quota, last known use, state (`active`, `suspended`, `deleted` + date), the last
   deletion undone (the account in the VM is marked with it: `docs/mail-vm.md`), its id in the VM, and for each app password its **tag** (§4.4), name and state (`active`, `revoked`, `lost`: §7). Never its number, which
   is used again, nor a secret.

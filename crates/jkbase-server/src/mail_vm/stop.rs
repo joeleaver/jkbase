@@ -5,6 +5,7 @@ use super::end::{Then, end};
 use super::{places, upgrade};
 use crate::agent_client::sync_agent;
 use crate::deploy::LAST_SYNC;
+use crate::offsite::restore_disk::mail::remove_kept;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::vm_identity::{VmRole, vm_id};
 use crate::vm_lock::{VmGuard, lock_vm};
@@ -104,6 +105,7 @@ pub(super) async fn remove(
         upgrade::remove_all(&data_dir, &project)?;
         places::unclaim(&data_dir, &project)?;
         for l in left.iter().filter(|l| l.project_id == project) {
+            remove_kept(&data_dir, &project, &l.mbx_id)?;
             store.mail_vm_removed(&l.mbx_id)?;
         }
         Ok(())

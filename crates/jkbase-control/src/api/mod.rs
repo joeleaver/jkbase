@@ -61,6 +61,7 @@ mod mailbox_access;
 mod mailbox_export;
 mod mailbox_held;
 mod mailbox_setup;
+mod mailbox_disks;
 mod mailbox_upgrade;
 mod mailboxes;
 mod objectstore_hooks;

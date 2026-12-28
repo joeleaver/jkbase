@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use super::mailbox_access::{PasswordCommand, run_invite, run_password, run_settings};
 use super::mailbox_export::run_export;
 use super::mailbox_held::{HeldCommand, run_held};
+use super::mailbox_disks::{give_up_disk, restore_lines};
 use super::mailbox_upgrade::{Which, last_upgrade, run_upgrade};
 use super::mail_outbound::{admin_post, project_segment};
 use super::usage::fmt_bytes;
@@ -184,6 +185,17 @@ pub enum MailAdminCommand {
     Upgrade {
         #[command(flatten)]
         which: Which,
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: String,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// Delete a mail disk that a restore replaced, or an upgrade's copy it kept: for good. All mail that
+    /// came between the restored copy and the restore is only there. `planes` shows the names
+    GiveUpDisk {
+        project: String,
+        /// Its name, as `planes` shows it
+        disk: String,
         #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
         admin_token: String,
         #[arg(long, default_value = "https://api.jkbase.app")]
@@ -385,6 +397,7 @@ fn admin_lines(p: &Value) -> String {
     if let Some(line) = last_upgrade(p) {
         out += &format!("\n    {line}");
     }
+    out += &restore_lines(p);
     out
 }
 
@@ -423,6 +436,9 @@ pub(super) async fn run_mail_admin(cmd: MailAdminCommand) -> anyhow::Result<()> 
             if resp.status() != reqwest::StatusCode::NOT_FOUND {
                 println!("{}", budget_line(&api_json(resp).await?));
             }
+        }
+        MailAdminCommand::GiveUpDisk { project, disk, admin_token, api } => {
+            println!("{}", give_up_disk(&api, &admin_token, &project, &disk).await?)
         }
         MailAdminCommand::Limits {
             project,

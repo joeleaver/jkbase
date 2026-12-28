@@ -106,6 +106,7 @@ Run every command as the server's user (root in production).
 
    ```bash
    jkbase-server restore-disk --backup-config <file> --all
+   jkbase-server restore-disk --backup-config <file> --mail --all   # the mail servers' disks
    ```
 
    **Databases**, all of them but those that came back with a disk, which it names and passes over. Keep what it prints: the last part has one command per project, for step 11.
@@ -362,6 +363,35 @@ copy. Only the project's deletion removes it, so delete it yourself once nobody 
 `owner.json` beside it says which project it is of, not only by its name: if the id is registered again, the server deletes what the former
 project left at its next start, and the command never names it. **"No record that can be read of whose it is":** no run leaves a disk
 without one, so somebody changed the directory, or the disk is failing. It may be a former tenant's: move the directory away, give it to nobody.
+
+**Mail disks: `--mail`.** With it every form of the command is about the disk of the project's mail server instead of its app's. What differs:
+
+- **The copy goes only to the very mailboxes it is of.** One of mailboxes that were deleted, and enabled again since, is refused.
+- **Its mail server doesn't start afterwards,** by anything, until the steps after a restore are done: letters that the copy still holds may
+  have been sent long ago and would go out again (`docs/managed-mailboxes-design.md` §7). This version of the server can't do those steps yet, and
+  no option skips them. Mail that arrives waits. The log, `jkbase mail admin planes` and the command say so. Deleting the mailboxes works as ever.
+- **Replaced disks are kept** as `disk-restore/<id>/mail-replaced-<mailboxes' id>-<time>.img`, and so is the copy an upgrade had made, with
+  `-upgrade` in its name. They count in the project's storage and are listed by `jkbase mail admin planes`. All mail that came since the copy is
+  only there. **They may put the project over its storage quota, and none can be given up before the restore is through.** Over it, deploys that
+  grow and new objects are refused. The command says so with the numbers; `jkbase quota --project <id> --set-storage-gib <GiB>`, with the
+  operator's token, raises the quota until then. Once nobody needs one, and the restore is through: `jkbase mail admin give-up-disk <project> <disk>` deletes it for good. The rest go when the
+  project's mailboxes or the project are deleted.
+- **An upgrade of the mail server that never ended is over:** its record goes, and the layers from before it come back.
+- **If it stops halfway, the mail server may not start,** not even on the disk from before, until the command is run again to its end: the list
+  without `--project` says `CUT SHORT`. This is so that the disk from before never passes for the copy. If no copy is to be had,
+  `restore-disk --mail --project <id> --give-up` lets the disk from before serve on. It is refused if there was none, or it was in the middle of an
+  upgrade or of an earlier restore, or if the disk isn't surely the very file that was here when the restore began.
+- **After the data directory was copied to another disk or machine while a restore was outstanding,** nobody can tell whether a mail disk is the
+  copy or the one from before, so it stays down and `--give-up` refuses. Put the copy back once more with `--newest --replace`: the disk that
+  is here is kept.
+- **`DAMAGED`** in the list is a file beside the disk that can't be understood. The mark: put a copy back with `--replace`. Only the record of the
+  last restore, `data-disks/<id>.mail.restored`: the message says so. Stop the server and move that file away; the disk then starts as any
+  other. What is lost with it: mailboxes that were deleted before that restore count their 30 days from the deletion again, not from its end.
+- **`--mail --all` passes over one that was cut short or has a damaged file,** names it and fails: only you know whether to replace its disk. It also
+  goes on past a project whose mail disk it can't find out about, names it at the end and fails.
+
+Without `--mail` the command is about the apps' disks alone. Nothing about mail stops it or changes its exit code. When it is done, it names the mail
+disks that are still missing or don't start, and the projects of which that couldn't be found out.
 
 **If it stops halfway:** run the same command again, without `--replace`; if it then says that a disk is here, that is the one from before:
 add `--replace`. The disk's name leads to a whole disk at every moment, the old or the copy. While it fetches, the opened copy is
