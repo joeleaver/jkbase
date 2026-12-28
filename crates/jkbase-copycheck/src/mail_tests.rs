@@ -265,7 +265,7 @@ fn a_good_copys_words_say_what_was_looked_at() {
     assert_eq!(
         looked.words(&Log::Cut(70)),
         "mail opened and listed, each of the letters read; 2 queue entries have no letter; \
-         the log's last 70 bytes, a write cut short, aren't in it"
+         the log's last 70 bytes are unreadable and aren't in it"
     );
 }
 

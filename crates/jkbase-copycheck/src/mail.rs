@@ -133,7 +133,7 @@ impl Looked {
         }
         // What the server serves without that end is as it was stored, no more.
         if let Log::Cut(n) = log {
-            s += &format!("; the log's last {n} bytes, a write cut short, aren't in it");
+            s += &format!("; the log's last {n} bytes are unreadable and aren't in it");
         }
         s
     }
@@ -150,17 +150,23 @@ fn open_file(path: &Path) -> std::io::Result<File> {
     }
 }
 
-/// The tables the store's own list has as live, if this is a whole list of the kind known here.
-/// Of one that isn't, the server says what is wrong.
-fn live(list: &str) -> Option<Vec<&str>> {
+/// The tables the store's own list has as live, if the list is whole: of one that isn't, the server
+/// says what is wrong. One of a later kind the server would call damaged.
+fn live(list: &str) -> Option<Result<Vec<&str>, Stop>> {
     let at = list.rfind("crc32 ")?;
     let sum = u32::from_str_radix(list[at..].strip_prefix("crc32 ")?.trim_end(), 16).ok()?;
     if crc32fast::hash(&list.as_bytes()[..at]) != sum {
         return None;
     }
     let mut lines = list[..at].lines();
-    let known = lines.next() == Some("rhypedb sst manifest 1");
-    known.then(|| lines.filter_map(|l| l.strip_prefix("live ")).collect())
+    Some(match lines.next() {
+        Some("rhypedb sst manifest 1") => {
+            Ok(lines.filter_map(|l| l.strip_prefix("live ")).collect())
+        }
+        _ => Err(unsure(
+            "its list of tables is of a kind this image doesn't know",
+        )),
+    })
 }
 
 /// The engine opens without a table that is gone if the store's `LOCK` doesn't fit the list, as a
@@ -172,7 +178,7 @@ fn all_tables_there(list: &Path, tables: &HashSet<OsString>) -> Result<(), Stop>
         Err(e) if e.kind() == ErrorKind::InvalidData => return Ok(()),
         r => r.context("reading the list of the store's tables")?,
     };
-    let live = live(&text).unwrap_or_default();
+    let live = live(&text).unwrap_or(Ok(Vec::new()))?;
     match live.iter().all(|t| tables.contains(OsStr::new(t))) {
         true => Ok(()),
         false => Err(bad("a table of its store is missing")),
