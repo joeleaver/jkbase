@@ -330,8 +330,8 @@ has open go on, as others may be behind it; one that gives another wrong passwor
 one mailbox. So a device that keeps trying an old password shuts out its own address for that project,
 again and again until it is corrected, and no other address.
 
-The console is to show failures per mailbox and the refused addresses, and clear them. That isn't built:
-no API gives them.
+The console is to show failures per mailbox and the refused addresses, and clear them. That isn't in the
+console yet, as no API gives them; the API is a piece of its own.
 
 ### 4.4 Passwords
 
@@ -872,9 +872,12 @@ button; mailboxes with use, quota, aliases, devices, held mail, invite, suspend,
 client settings; backups (last good copy); Phase 1's settings. A project not approved sees only the first.
 
 Built (PR 11), with these differences. Held mail is one list, not inside each mailbox. A DNS record's status shows
-after "Check records". A project whose approval was revoked also sees what is held, and can delete it. Not in the
-console: the last good backup and the blocked sign-ins (§4.3), which have no API, and the operator's approval,
-limits and upgrade, whose routes take the admin token that a browser can't send (use `jkbase mail`).
+after "Check records". A project whose approval was revoked also sees what is held, and can delete it.
+
+Not in the console yet: the last good backup and the blocked sign-ins (§4.3), because no API gives them; and the
+operator's approval, limits and upgrade, because the operator's token is kept out of browsers (they stay in
+`jkbase mail`). A project's members see the results: the approval's state, the mailbox and sending limits, and
+that an upgrade is running.
 
 **Approval** is MB2's row, unchanged. **Revoke** stops everything and deletes nothing: new mail gets `550`, client
 sessions are cut, submissions refused, the VM is stopped cleanly, disk and copies stay. Approving again starts it. A jkbase
@@ -1123,7 +1126,7 @@ else's.
 | 8 | **`personal`**, in two PRs. 8a: the stream's reader, records and rules. 8b: admission by VM role, one submission, failure notices, ids both ways | 8a: 2. 8b: 4, 6, 8a | test |
 | 9 | **Platform-domain grant** and reserved labels. The server can now do `platform-mail-domain` | 2, 8a | test |
 | 10 | 10a: **DAV through the proxy**. Built, off. 10b: SRV checks, autoconfig, autodiscover, Apple profile. Built, off; not tried with real programs | 4, 7 | 10a: test. 10b: customers |
-| 11 | **Console** Mail section (§8.3). Built, but for what §8.3 names as missing | 2, 5 | customers |
+| 11 | **Console** Mail section (§8.3). Built. Not yet: last good backup, blocked sign-ins (no API), operator actions (CLI only; §8.3) | 2, 5 | customers |
 | 12 | **Upgrade** with copy and way back | 4 | customers |
 | 13 | **Backups for `.mail`**: copy job, keeper's check, restore, rehearsal | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
 | 14 | **Export**, in three PRs. 14a: one mailbox read into a tar archive (`jkbase-mail-admin/src/export/`). Built. 14b: the job, its API and command. Built, off. 14c: calendars and contacts in it. Built, off | 5 | customers |
