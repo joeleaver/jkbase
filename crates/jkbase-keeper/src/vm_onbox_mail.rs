@@ -273,15 +273,21 @@ async fn whole_store_cases(b: &mut Bench) {
         d.put_log(&altered(&d.log(), collection, field));
         d.check(what, Bad("can't decode"), DAY).await;
     }
-    // Settings, which no listing here reads.
+    // The engine has no checksum on a table's blocks: a flipped bit may unpack into another value,
+    // told by the server's own checksum if that value has one. How a block is packed it does check.
     let table = said(b, "table");
     let d = Disk::of(b, "good");
     let mut bytes = d.read(&table);
-    let half = bytes.len() / 2;
-    bytes[half] ^= 1;
+    let version = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+    assert!(matches!(version, 8 | 10), "a table of version {version}");
+    bytes[8] = 0x7f;
     d.put(&table, &bytes);
-    d.check("  a flipped bit in a table", Bad("store damaged"), DAY)
-        .await;
+    d.check(
+        "  a table's block damaged",
+        Bad("finds its store damaged"),
+        DAY,
+    )
+    .await;
 }
 
 async fn log_cases(b: &mut Bench) {
