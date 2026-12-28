@@ -509,10 +509,10 @@ async fn a_bad_row_hides_nothing_else() {
         mend();
     }
 
-    // One that says nothing of itself.
+    // One that says nothing of itself, so it may be the disk's.
     plant_item_row(&w.store, &disk, b"{");
     let s = summary(&w, "app").await;
-    assert_eq!(s.unreadable, ["unknown"]);
+    assert_eq!(s.unreadable, ["disk", "unknown"]);
     assert!(kinds(&s).contains(&"files".to_string()));
 }
 

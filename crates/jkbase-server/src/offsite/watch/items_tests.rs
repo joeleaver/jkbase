@@ -8,7 +8,7 @@ use jkbase_backup::names;
 use jkbase_backup::report::CopyName;
 use jkbase_common::backup_status::BackupStatus;
 use jkbase_control::store::test_support::{
-    BadRow, plant_item_row, plant_project_row, queue_retire_note_raw,
+    BadRow, edit_backup_item, plant_item_row, plant_project_row, queue_retire_note_raw,
 };
 
 impl Bench {
@@ -690,8 +690,10 @@ async fn an_unknown_bill_is_said() {
     b.with_disk(PROJECT);
     let generation = store.project_generation(PROJECT).unwrap().unwrap();
     let item = store.disk_backup_item(PROJECT, &generation);
+    let item = item.unwrap().unwrap();
+    edit_backup_item(&store, &item, |i| i.created_unix -= 60);
     b.disk_backups(PROJECT, false);
-    let _ = BadRow::Copy.plant(&store, &item.unwrap().unwrap());
+    let _ = BadRow::Copy.plant(&store, &item);
     let one = [("disk".to_string(), None)];
     assert_eq!(unreadable_of(&b.on_day(0).await, PROJECT), one);
 }

@@ -247,8 +247,13 @@ async fn a_copy_cut_off_leaves_nothing_and_is_made_by_the_next_server() {
     }
     *r.devices.on_chunk.lock().unwrap() = None;
     let end = std::time::Instant::now() + Duration::from_secs(20);
-    while r.devices.said().in_place > 0 {
-        assert!(std::time::Instant::now() < end, "a snapshot is left");
+    // Its thread lets go of the snapshot first, then of its file in the work dir.
+    let files = || std::fs::read_dir(&r.worker.setup.work_dir).unwrap().count();
+    while r.devices.said().in_place > 0 || files() > 0 {
+        assert!(
+            std::time::Instant::now() < end,
+            "a snapshot or file is left"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     r.devices.said().may_hang = false;
