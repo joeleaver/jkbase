@@ -5,15 +5,14 @@
 
 use crate::database::{Manifest, bad, sha256, tables};
 use crate::judge::Stop;
-use crate::mount;
+use crate::{guest_root, http};
 use anyhow::{Context, Result};
-use jkbase_common::copy_check::{DEV_BASE, DEV_ENGINE};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -41,22 +40,9 @@ pub struct Engine {
 impl Engine {
     /// The layers over each other as a database VM has them, and the engine restoring in there.
     pub fn start(scratch: &Path) -> Result<Self> {
-        loopback_up()?;
-        mount(DEV_BASE, "/base", "erofs", libc::MS_RDONLY, "")?;
-        mount(DEV_ENGINE, "/engine", "erofs", libc::MS_RDONLY, "")?;
-        for d in ["upper", "work", "volumes/data"] {
-            std::fs::create_dir_all(scratch.join(d))?;
-        }
-        let s = scratch.display();
-        let layers = format!("lowerdir=/engine:/base,upperdir={s}/upper,workdir={s}/work");
-        mount("overlay", "/root", "overlay", 0, &layers)?;
-        for d in ["dev", "proc", "tmp", "volumes"] {
-            std::fs::create_dir_all(Path::new("/root").join(d))?;
-        }
-        let bind = |from: &str, to: &str| mount(from, to, "", libc::MS_BIND, "");
-        bind("/dev", "/root/dev")?;
-        bind("/proc", "/root/proc")?;
-        bind(&format!("{s}/volumes"), "/root/volumes")?;
+        std::fs::create_dir_all(scratch.join("volumes/data"))?;
+        guest_root::build(scratch)?;
+        guest_root::bind(&scratch.join("volumes"), "volumes")?;
         let log = scratch.join("engine.log");
         let out = File::create(&log)?;
         let mut cmd = Command::new("/opt/rhypedb/bin/rhypedb-server");
@@ -75,15 +61,7 @@ impl Engine {
             .stdin(Stdio::null())
             .stdout(out.try_clone()?)
             .stderr(out);
-        // SAFETY: chroot and chdir only, both async-signal-safe, on static strings.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::chroot(c"/root".as_ptr()) != 0 || libc::chdir(c"/".as_ptr()) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        guest_root::enter(&mut cmd);
         let child = cmd.spawn().context("starting the database engine")?;
         Ok(Self {
             child,
@@ -153,27 +131,10 @@ impl Engine {
         Err(bad("its log is damaged: the engine dropped the end of it"))
     }
 
-    /// One request, over HTTP/1.0 so that the body is simply what follows.
     fn ask(&self, method: &str, path: &str, body: &str) -> Result<(u16, BufReader<TcpStream>)> {
-        let mut s = TcpStream::connect(self.at)?;
-        write!(
-            s,
-            "{method} {path} HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )?;
-        let mut r = BufReader::with_capacity(1 << 20, s);
-        let mut line = String::new();
-        r.by_ref().take(1024).read_line(&mut line)?;
-        let code = line.split(' ').nth(1).and_then(|c| c.parse().ok());
-        loop {
-            let mut header = String::new();
-            let n = r.by_ref().take(64 << 10).read_line(&mut header)?;
-            if n == 0 || header.trim_end().is_empty() {
-                break;
-            }
-        }
-        Ok((code.context("not an HTTP answer")?, r))
+        let auth = format!("Bearer {TOKEN}");
+        let said = http::ask(self.at, &auth, method, path, body)?;
+        Ok((said.code, said.body))
     }
 
     fn alive(&mut self) -> Result<(), Stop> {
@@ -224,7 +185,7 @@ impl Engine {
 }
 
 /// How the engine refuses what a later one wrote.
-const NEWER: [&str; 5] = [
+pub const NEWER: [&str; 5] = [
     "unsupported version:",
     "is not supported by this binary",
     "uses record format version",
@@ -233,7 +194,7 @@ const NEWER: [&str; 5] = [
 ];
 
 /// Errors of the check VM and its drives, as the engine prints them.
-const MACHINE: [&str; 6] = [
+pub const MACHINE: [&str; 6] = [
     "(os error 4)",
     "(os error 5)",
     "(os error 11)",
@@ -319,24 +280,6 @@ fn whole_export(mut r: impl BufRead) -> Result<(), Stop> {
         let of = v["type"].as_str().unwrap_or("").to_string();
         counts.entry(of).or_default()[column] += 1;
     }
-}
-
-/// Bring `lo` up; there is no other interface.
-fn loopback_up() -> Result<()> {
-    // SAFETY: a zeroed ifreq is valid; the descriptor is ours and closed here.
-    unsafe {
-        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
-        anyhow::ensure!(fd >= 0, "no socket: {}", std::io::Error::last_os_error());
-        let mut r: libc::ifreq = std::mem::zeroed();
-        r.ifr_name[0] = b'l' as libc::c_char;
-        r.ifr_name[1] = b'o' as libc::c_char;
-        r.ifr_ifru.ifru_flags = (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
-        let done = libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &r);
-        let e = std::io::Error::last_os_error();
-        libc::close(fd);
-        anyhow::ensure!(done == 0, "no loopback: {e}");
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -4,11 +4,15 @@
 //! In the background from a server's start on. A try holds only that app's lock, and only briefly, so
 //! no boot waits for it; a boot that is first removes the same by itself (`Copies::attach`).
 
+use crate::disk_moves::held::Pinned;
+use crate::disk_moves::quiet::Quiet;
 use crate::disk_moves::records::DiskRecords;
 use crate::disk_moves::{On, Vm, back, doubt};
 use crate::disk_recovery::Site;
+use crate::disk_sweep_jail::{JailOf, only_live, put_path_right, stay_bound};
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::PlatformState;
+use crate::vm_launch::Launcher;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use jkbase_orch::pause::{self, Api};
@@ -151,6 +155,7 @@ pub(crate) struct Running {
     pub api: Api,
     pub drive: DataDrive,
     pub records: DiskRecords,
+    pub held: Pinned,
 }
 
 impl Running {
@@ -172,6 +177,10 @@ impl Running {
                 runtime_dir,
                 id: id.to_string(),
                 runtime,
+            },
+            held: Pinned {
+                copies: plat.data_disk.copies_of(id)?.clone(),
+                id: id.to_string(),
             },
         })
     }
@@ -195,6 +204,7 @@ pub(crate) async fn sweep_disk(
         // Under the VM's lock, so that it is still so when it is used.
         let plat = vms.blocking_lock();
         let running = Running::of(&plat, lock.id(), runtime_dir, runtime);
+        let launcher = Launcher::of(&plat);
         drop(plat);
         if copies.is_clear(lock.id())? {
             return Ok(false);
@@ -205,10 +215,22 @@ pub(crate) async fn sweep_disk(
         let Some(d) = &taken.devices else {
             return Ok(true);
         };
+        let mut jail = JailOf {
+            launcher,
+            live: d.node().to_path_buf(),
+            running: running.as_ref(),
+            copies: &copies,
+            id: lock.id(),
+        };
         if let Some(r) = &running {
-            come_back(lock, d, r)?;
+            come_back(lock, d, r, &mut jail)?;
         }
-        d.remove_within(LOOK_WAIT)?;
+        let on = put_path_right(&mut jail)?;
+        let removed = d.remove_within(LOOK_WAIT);
+        if let Some(on) = on.filter(|_| d.is_removed()) {
+            stay_bound(lock.id(), copies.keep_bound(lock.id(), &on));
+        }
+        removed?;
         Ok(true)
     })
     .await
@@ -255,11 +277,11 @@ async fn leased(
 }
 
 /// Move the VM off the live device on to loop B, if it is there.
-fn come_back(lock: &VmGuard, d: &CopyDevices, r: &Running) -> Result<()> {
+fn come_back(lock: &VmGuard, d: &CopyDevices, r: &Running, jail: &mut JailOf) -> Result<()> {
     // First, whatever becomes of the VM: its area is in the way of every other disk's copy. If it stays
     // only because a reader has it open, that is in nobody's way. Else `back` refuses.
     let dropped = d.drop_frozen();
-    let went = off_the_live_device(lock, d, r);
+    let went = off_the_live_device(lock, d, r, jail);
     also_the_view(went, dropped.map_err(Into::into))
 }
 
@@ -274,18 +296,26 @@ fn also_the_view(went: Result<()>, dropped: Result<()>) -> Result<()> {
     }
 }
 
-fn off_the_live_device(lock: &VmGuard, d: &CopyDevices, r: &Running) -> Result<()> {
+fn off_the_live_device(
+    lock: &VmGuard,
+    d: &CopyDevices,
+    r: &Running,
+    jail: &mut JailOf,
+) -> Result<()> {
     let on_it = has_open_still(r.fc.pid, r.fc.starttime, d.node());
     if !on_it.context("whether the VM is on the live device")? {
         return Ok(());
     }
+    only_live(jail, d.node())?;
     let vm = Vm {
         api: &r.api,
         drive_id: "data",
         drive: &r.drive,
         records: &r.records,
+        held: &r.held,
         doubt: doubt(r.fc.pid, r.fc.starttime).until(Instant::now() + PUSH_WAIT),
         budget: pause::BUDGET,
+        quiet: Quiet::of(&r.fc, r.drive.is_jailed()),
         at: &|_| {},
     };
     let moved = back(lock, d, &vm);
@@ -298,11 +328,47 @@ fn off_the_live_device(lock: &VmGuard, d: &CopyDevices, r: &Running) -> Result<(
     }
 }
 
+/// How long a jailed VM that waits for its disk may take to resume before it is killed. Killed it couldn't end
+/// sooner, and it would boot from the same disk.
+const SLOW_VM_WAIT: Duration = Duration::from_secs(120);
+
+/// Ask a jailed VM for as long as it is only `slow`, and an app's once.
+fn resumed_in_the_end(
+    is_jailed: bool,
+    mut ask: impl FnMut() -> Result<()>,
+    mut slow: impl FnMut() -> bool,
+) -> Result<()> {
+    loop {
+        match ask() {
+            Err(_) if is_jailed && slow() => {}
+            done => return done,
+        }
+    }
+}
+
+/// Whether a thread of `pid` is in the kernel's uninterruptible wait, at some moment of one second: between
+/// two requests it isn't.
+fn waits_for_a_disk(pid: u32) -> bool {
+    let waits = |task: std::io::Result<std::fs::DirEntry>| {
+        let stat = std::fs::read_to_string(task.ok()?.path().join("stat")).ok()?;
+        // The name before it may hold anything but ends at the last bracket.
+        Some(stat.rsplit_once(')')?.1.trim_start().starts_with('D'))
+    };
+    (0..50).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        let tasks = std::fs::read_dir(format!("/proc/{pid}/task"));
+        tasks.is_ok_and(|mut t| t.any(|t| waits(t) == Some(true)))
+    })
+}
+
 /// After [`On::Lost`], on either way. Resuming is safe at every instant of a move. A VM that can't be is
 /// killed: its app then boots anew as after any crash, which waits for its loops, so nothing written is
 /// lost.
 pub(crate) fn not_left_paused(id: &str, r: &Running) {
-    if let Err(e) = pause::resume_if_paused(&r.api) {
+    let begun = Instant::now();
+    let slow = || begun.elapsed() < SLOW_VM_WAIT && waits_for_a_disk(r.fc.pid);
+    let ask = || pause::resume_if_paused(&r.api).map(drop);
+    if let Err(e) = resumed_in_the_end(r.drive.is_jailed(), ask, slow) {
         error!(project = %id, error = %format!("{e:#}"), "a VM doesn't resume after its move off a disk copy: killed");
         r.fc.kill();
     }
@@ -320,6 +386,32 @@ mod said {
     use anyhow::anyhow;
 
     const ID: &str = "vmops-a";
+
+    /// Its disk answers late: killed, it would boot from the same one.
+    #[test]
+    fn a_jailed_vm_that_is_only_slow_is_waited_for() {
+        let asks = |is_jailed, ok_at: u32, slow_until: u32| {
+            let n = std::cell::Cell::new(0);
+            let ask = || {
+                n.set(n.get() + 1);
+                anyhow::ensure!(n.get() == ok_at, "no answer");
+                Ok(())
+            };
+            (
+                resumed_in_the_end(is_jailed, ask, || n.get() < slow_until).is_ok(),
+                n.get(),
+            )
+        };
+        assert_eq!(asks(true, 1, 0), (true, 1));
+        assert_eq!(asks(true, 5, 99), (true, 5));
+        // It hangs in something else, or for too long.
+        assert_eq!(asks(true, 5, 0), (false, 1));
+        assert_eq!(asks(true, 5, 3), (false, 3));
+        // An app's.
+        assert_eq!(asks(false, 1, 99), (true, 1));
+        assert_eq!(asks(false, 5, 99), (false, 1));
+        assert!(!waits_for_a_disk(u32::MAX));
+    }
 
     /// Neither beside a copy at work nor after somebody who was first is anything removed.
     #[tokio::test]

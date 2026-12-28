@@ -35,6 +35,7 @@ mod disk_moves;
 mod disk_recovery;
 mod disk_sleep;
 mod disk_sweep;
+mod disk_sweep_jail;
 mod dns_forwarder;
 mod egress;
 mod egress_peers;

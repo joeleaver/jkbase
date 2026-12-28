@@ -466,8 +466,10 @@ impl Lab {
             drive_id: "data",
             drive: &DataDrive::default(),
             records: &records,
+            held: &crate::disk_moves::held::NotHeld,
             doubt: doubt(fc.pid, fc.starttime),
             budget: pause::BUDGET,
+            quiet: None,
             at: &self.at,
         })
     }

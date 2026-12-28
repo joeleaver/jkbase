@@ -37,6 +37,8 @@ pub struct JailerConfig {
     pub resource_limits: Vec<(String, String)>,
     /// `--netns` path. `None` for now → the build VM has no network at all.
     pub netns: Option<PathBuf>,
+    /// Firecracker's `--level`; its default is `Info`.
+    pub log_level: Option<&'static str>,
 }
 
 impl JailerConfig {
@@ -90,9 +92,16 @@ impl JailerConfig {
         a.push("--api-sock".into());
         a.push(layout.api_sock_arg.into());
         a.push("--boot-timer".into());
+        if let Some(level) = self.log_level {
+            a.push("--level".into());
+            a.push(level.into());
+        }
         a
     }
 }
+
+/// Firecracker's API socket, chroot-relative.
+pub const API_SOCKET: &str = "run/firecracker.socket";
 
 /// All paths jailer's chroot layout implies, derived purely from
 /// `(chroot_base, cgroup_mount, parent_cgroup, id)`. Host-side and guest-side
@@ -136,8 +145,8 @@ impl JailerLayout {
         let chroot_id_dir = chroot_base.join(exec_basename).join(id);
         let chroot_root = chroot_id_dir.join("root");
         Self {
-            host_socket: chroot_root.join("run/firecracker.socket"),
-            api_sock_arg: "run/firecracker.socket",
+            host_socket: chroot_root.join(API_SOCKET),
+            api_sock_arg: API_SOCKET,
             host_vsock: chroot_root.join("v.sock"),
             vsock_arg: "v.sock",
             drives_dir: chroot_root.join("drives"),
@@ -291,6 +300,7 @@ mod tests {
             ],
             resource_limits: vec![],
             netns: None,
+            log_level: None,
         };
         let expected = os(&[
             "--id",
@@ -343,12 +353,14 @@ mod tests {
             cgroups: vec![],
             resource_limits: vec![("fsize".into(), "1024".into())],
             netns: Some(PathBuf::from("/var/run/netns/build")),
+            log_level: None,
         };
         let argv = cfg.argv(&layout);
         assert!(argv.contains(&OsString::from("--resource-limit")));
         assert!(argv.contains(&OsString::from("fsize=1024")));
         assert!(argv.contains(&OsString::from("--netns")));
         assert!(argv.contains(&OsString::from("/var/run/netns/build")));
+        assert!(!argv.contains(&OsString::from("--level")), "unasked");
     }
 
     #[test]

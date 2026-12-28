@@ -159,7 +159,7 @@ fn manifest(dir: &Path) -> Result<Manifest, Stop> {
     })
 }
 
-fn nearly_full(at: &Path) -> bool {
+pub fn nearly_full(at: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(path) = std::ffi::CString::new(at.as_os_str().as_bytes()) else {
         return true;

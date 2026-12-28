@@ -734,7 +734,8 @@ As built (8b, fourth part; `mail_letter_ids.rs` in the store, `letter_ids.rs` in
 ## 7. Backups and restore
 
 **The nightly whole-disk copy, as designed in [disk-backups-design.md](disk-backups-design.md), always on for
-`.mail` and not a setting.** The tree, its log and the message bodies are in one image, frozen at one moment.
+`.mail` and not a setting.** The tree, its log and the message bodies are in one image, taken block by block at one moment.
+The guest's file system isn't frozen, as that would need the guest.
 Restored, it is a disk after a power cut, which is what rhypedb's log and the fork's synced bodies are for.
 
 Not chosen, §12.1.1's earlier plan: a snapshot inside the VM (`LsmTree::snapshot_to`) and then the bodies.
@@ -748,9 +749,29 @@ Frequency and storage: nightly, 31 copies, sealed, off-site, about $0.14 a month
 document. **Up to a day of mail can be lost** if the server's disk is. Deleted mail stays in copies for about a
 month; the console says so.
 
-**The keeper's check** (a throwaway microVM) mounts the copy, then for mail also starts Stalwart on it with the
-gate closed: it opens, counts match those recorded, and every body the index names exists with the right
-hash, for a sample weekly and all of them monthly.
+**The keeper's check** (a throwaway microVM without a network) checks the copy's file system, judges the store's log,
+then starts Stalwart on it in a recovery run: every account and letter is listed, and the bodies are read and
+hashed, 2000 at random weekly and all of them in the first check of each four weeks and in any after a bad one.
+
+- **No count is compared.** It could only come from the mail VM, which isn't to be the one to say its backup is good.
+- **The log is judged by us**, as the server drops it from where it stops making sense without a word. The engine syncs
+  each group of commits before it writes the next, so a break with a whole commit after it that can't be of the same
+  group is damage: bad. An unreadable end, no longer than one group can be and with nothing whole behind the break, is
+  what a power cut leaves of the group in flight, of which nobody was told: good. **What good then promises:** all before
+  the break is there, and no more. A log that lost its end in the middle of a write looks the same, with any amount of
+  synced mail gone, as nothing in the store says how far its log must reach. So the verdict has a fact of its own,
+  `newest_may_be_missing`: "opened and read; the newest changes may be missing, amount unknown". With something whole behind the break the copy isn't told. The argument is in
+  `jkbase-copycheck`'s `mail_log.rs`.
+- **A table the store lists and doesn't have is bad.** The server itself may open without it, after no more than a note.
+- **A good copy's words say what was looked at:** "mail opened and listed, some (or each) of the letters read". An owner
+  is to be told no more than that. If the full reading takes longer than a check may, some letters are read, and it says so.
+- **The queue proves less.** It is listed by when letters are due, and such an entry may outlive its letter. One without a
+  letter is counted in the verdict and isn't bad, so a queued letter that was lost isn't found.
+- **The program is the one a restore on the keeper's machine would run.** A store it is too old for isn't told, never
+  bad; an older store it opens as an upgrade would, over a scratch disk.
+- **Not seen:** a log that lost its end exactly at the end of a commit; calendars, contacts and files, and any other part of the
+  store that listing mail doesn't read. To be closed by a reading of the whole store and a listing of those three.
+- **Not seen, and an item of its own:** damage only checksums of a table's blocks would show.
 
 **Restoring.**
 
@@ -819,9 +840,26 @@ hash, for a sample weekly and all of them monthly.
   tag it doesn't hold as active. Then mailboxes and their states, the same way.
 - **App passwords made since the copy are gone**, and can't be made again: jkbase never had the secret. A tag the host holds as active and the VM
   lacks is marked `lost`. The admin gets the list of devices that must be set up anew, with a setup link for each mailbox.
-- **What waits in the copy's queue for outside addresses is cancelled**, listed for the admin: it was sent long ago. Recipients inside the
-  project stay, as that mail may not have reached its mailbox yet. The gate on `:587` stays closed until then. That cancelling sends the writer no false failure
-  notice is [A: PR 13].
+- **What waits in the copy's queue for outside addresses is cancelled**, listed for the admin first: it was sent long ago. Recipients inside the
+  project stay, as that mail may not have reached its mailbox yet. The gate on `:587` stays closed until then. Built as
+  `cancel_outside` in `jkbase-mail-admin` (`queue.rs`); nothing calls it yet. On the real program:
+  - Inside is an address or alias of a mailbox the project has, suspended and deleted ones included. **An address on the project's domain that no
+    mailbox has counts as outside:** nobody waits for it, and trying it would send the writer a failure notice.
+  - Taking a recipient out marks it as failed. If nobody is left to deliver to, the letter goes with it and nobody is told. **If the letter stays,
+    its writer gets a failure notice** at its next turn. So where one of ours still waits, the outside recipients are *parked*: next try, next notice
+    and end are put at the year 2200 or after, at dates that name the restore. So what an earlier restore parked, and the copy still has, is listed for
+    the new one too. `clear_parked` removes the letter once ours has it, at any time after the restore.
+  - The program can be asked for letters by date only, and has one date for all of a letter's recipients on the project's domain: a parked one without a
+    mailbox is hidden by ours. So `clear_parked` says 0 only after reading the whole queue.
+  - A queue can be longer than its limit, as failure and delay notices don't count in it. So it is gone through in portions of 100 letters: list one,
+    on disk, then cancel it, and only when it is gone the next. After a kill the next run goes on there. 100,000 letters fit in the hour a run may
+    take if a call takes 40 ms on average (under 90,000 calls). It is read by spans of dates, so what stays isn't read again for what goes. A VM that lies, or whose queue never ends, gets an error by then.
+  - The project's list has the first 200 letters (16 KiB) with writer, when it was queued and when cancelled, and 10 of the addresses each; the rest are counted. No subject: that is the
+    writer's own.
+  - **Sending must be held back from the program's start.** Its queue begins to work a second after that: a letter past its three days fails and
+    its writer is told, before the host could ask anything. A role without `outboundMta` (`x:ClusterRole`, named by `STALWART_ROLE`) holds
+    everything, and the queue can be read and changed meanwhile. Neither the settings nor the agent has it yet: it comes with
+    what drives the restore.
 - *One mailbox:* start the copy in a throwaway mail VM, export (§8.5) and import into a folder `Restored`. After
   the first release; until then an operator does it by hand.
 
@@ -868,7 +906,8 @@ through to the VM.
 | Create, list, revoke an app password | `x:AppPassword/set`, `/get` without the secret |
 | Use per mailbox, counts | `x:Account/get`: `usedDiskQuota` |
 | Queue length, oldest entry, recipients | `x:QueuedMessage/query`, `/get`: no contents |
-| Cancel queued mail to outside addresses, only after a restore with the gate closed | `x:QueuedMessage/set` update, taking out those recipients |
+| List queued mail to outside addresses, only after a restore with the gate closed | `x:QueuedMessage/query`, `/get`: envelope and dates, no contents |
+| Cancel it (§7) | `x:QueuedMessage/set` update, taking out those recipients, or putting off their next try, notice and end for good |
 | Read back and delete the host's probe (§3.6, §5.4) | `Email/query`, `/get`, `/set` destroy, for the internal mailbox's id only |
 | Make an export's password: reads letters, folders, calendars and contacts, from the host's address, for an hour (§8.5) | `x:AppPassword/set` create |
 | Read a mailbox for its export, signed in as the mailbox with that password, never as the host | `Mailbox/query`, `/get`, `Email/query`, `/get`, and the download of a letter; CalDAV and CardDAV `PROPFIND`, `REPORT sync-collection`, `GET` |

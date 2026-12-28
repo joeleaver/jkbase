@@ -6,7 +6,8 @@
 //! send is refused. The work counts only if its thread turned `Frozen` into `Committed` under the same
 //! mutex, so of the two only one can happen.
 //!
-//! What it can't cut short is a request that hangs inside Firecracker: the resume queues behind it.
+//! What it can't cut short is a request that hangs inside Firecracker: the resume queues behind it, and
+//! behind the guest's I/O ([`io_hold`](crate::io_hold) keeps that away).
 //! After [`ANSWER_WAIT`] in all, from the pause on, the VM is reported as [`Resumed::No`], and the caller stops it.
 //!
 //! It blocks: not for an async thread.
@@ -71,6 +72,10 @@ pub struct Outcome {
     pub resumed: Resumed,
     /// From the pause request to the resume's answer, or to the resume if the watchdog sent it.
     pub length: Duration,
+    /// Of that, until the pause request was answered: it may wait for the guest's I/O, which runs on.
+    pub pausing: Duration,
+    /// From the resume to its answer, or to when the work was back to read it.
+    pub resuming: Duration,
     pub error: Option<anyhow::Error>,
 }
 
@@ -264,8 +269,11 @@ pub fn paused(
             until: begun + ANSWER_WAIT,
         };
         go.send(()).context("the watchdog is gone")?;
+        let mut pausing = None;
         let worked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pause.ask("PATCH", "/vm", PAUSE)?;
+            let answer = pause.ask("PATCH", "/vm", PAUSE);
+            pausing = Some(begun.elapsed());
+            answer?;
             work(&mut pause)
         }))
         .unwrap_or_else(|_| Err(anyhow!("the work of the pause panicked")));
@@ -293,6 +301,8 @@ pub fn paused(
                 State::Void => ended - begun,
                 _ => begun.elapsed(),
             },
+            pausing: pausing.unwrap_or_default(),
+            resuming: ended.elapsed(),
             error,
         })
     })
@@ -360,7 +370,7 @@ fn finish(api: &Api, pause: &mut Pause<'_>) -> Resumed {
 }
 
 /// One request over a connection of its own.
-fn once(api: &Api, method: &str, path: &str, body: &str, wait: Duration) -> Result<String> {
+pub(crate) fn once(api: &Api, method: &str, path: &str, body: &str, wait: Duration) -> Result<String> {
     let mut s = Sending {
         conn: connect(api)?,
         state: State::Frozen,
@@ -376,6 +386,12 @@ fn once(api: &Api, method: &str, path: &str, body: &str, wait: Duration) -> Resu
         (status, body) if status < 300 => Ok(body),
         (status, body) => bail!("{method} {path}: {status} {body}"),
     }
+}
+
+/// Whether Firecracker answers within `wait`, which changes nothing: its answers come from the thread that
+/// does its guest's I/O.
+pub fn answers(api: &Api, wait: Duration) -> Result<()> {
+    once(api, "GET", "/", "", wait).map(drop)
 }
 
 /// Resume the VM if a server died in its pause. Whether it was paused.

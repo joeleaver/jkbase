@@ -25,4 +25,7 @@ tar = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+# Only its store: what is cancelled must be in the list that is shown.
+jkbase-control = { workspace = true, features = ["test-support"] }
+tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
