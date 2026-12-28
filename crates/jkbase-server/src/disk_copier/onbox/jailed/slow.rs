@@ -8,6 +8,8 @@ use std::cell::Cell;
 /// What is added to each request, in ms. The last ones are far past a pause's budget.
 const DELAYS: [u32; 6] = [0, 10, 50, 200, 1000, 3000];
 const ROUNDS: usize = 4;
+/// How far the guest's clock and ours may be apart, and its tick.
+const JUST: Duration = Duration::from_millis(30);
 
 struct Slow {
     name: String,
@@ -165,8 +167,8 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
         known.is_some_and(|ms| (390..600).contains(&ms)),
         "{known:?} of 400 ms: {told:?}"
     );
-    // Each move, from before its hold to after it, and the times between on the same slow disk.
-    let (mut moves, mut between) = (vec![], vec![]);
+    // When each pause began, and how long each disk was how slow.
+    let (mut paused, mut slow_times) = (vec![], vec![]);
     for ms in DELAYS {
         let (mut there_ms, mut back_ms) = (vec![], vec![]);
         // Moves that weren't begun, and those cut off.
@@ -192,18 +194,21 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
             // For what is unwritten to pile up.
             let begun = Instant::now();
             std::thread::sleep(Duration::from_millis(500));
-            between.push((ms, begun, Instant::now()));
-            let begun = Instant::now();
-            let m = trip.there(&d, &|_| {});
-            moves.push((ms, begun, Instant::now(), m.pause));
+            let at = Cell::new(None);
+            let note = |s| {
+                if s == Step::Paused {
+                    at.set(Some(Instant::now()));
+                }
+            };
+            let m = trip.there(&d, &note);
+            paused.extend(at.take().map(|at| (ms, at, m.pause)));
             seen(&m, &mut there_ms);
             if m.on == On::New {
                 d.drop_frozen().unwrap();
                 assert_eq!(trip.copies.place().with_area().unwrap(), None, "{ms}");
                 for _ in 0..3 {
-                    let begun = Instant::now();
-                    let m = trip.back(&d, &|_| {});
-                    moves.push((ms, begun, Instant::now(), m.pause));
+                    let m = trip.back(&d, &note);
+                    paused.extend(at.take().map(|at| (ms, at, m.pause)));
                     seen(&m, &mut back_ms);
                     if m.on == On::New {
                         break;
@@ -212,6 +217,7 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
                 }
             }
             drop(d);
+            slow_times.push((ms, begun, Instant::now()));
             slow.delay(0);
             trip.sweep_clear();
             j.assert_right("quick again");
@@ -227,18 +233,46 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
     clock.look();
     clock.look();
     let still = clock.stood_still();
-    for (ms, from, to, pause) in moves {
-        let in_it = still.iter().filter(|s| s.0 < to && s.1 > from);
-        let seen: Vec<_> = in_it.map(|s| (s.1 - s.0).as_millis()).collect();
-        let took = (to - from).as_millis();
+    let ms_of = |s: &(Instant, Instant)| (s.1 - s.0).as_millis();
+    for delay in DELAYS {
+        // A pause's own, from when Firecracker says that the VM stands still. It may have stood before:
+        // its console's log is on the slow disk too, and a write there holds its only CPU.
+        for (_, at, pause) in paused.iter().filter(|p| p.0 == delay) {
+            let around = still
+                .iter()
+                .find(|s| s.0 <= *at + JUST && s.1 + JUST >= *at);
+            let (all, after) = around.map_or((0, 0), |s| {
+                (ms_of(s), s.1.saturating_duration_since(*at).as_millis())
+            });
+            eprintln!(
+                "[jailed] {delay} ms: a pause of {pause:?}: the guest stood still {all} ms, {after} from the pause on"
+            );
+            assert!(
+                after < budget.as_millis() + 100,
+                "{delay}: the guest stood still {after} ms"
+            );
+        }
+        let none = |s: &&(Instant, Instant)| {
+            !paused
+                .iter()
+                .any(|p| s.0 <= p.1 + JUST && s.1 + JUST >= p.1)
+        };
+        let within = |s: &&(Instant, Instant)| {
+            slow_times
+                .iter()
+                .any(|t| t.0 == delay && s.0 > t.1 && s.1 < t.2)
+        };
+        let own: Vec<_> = still
+            .iter()
+            .filter(none)
+            .filter(within)
+            .map(ms_of)
+            .collect();
+        let worst = own.iter().max();
         eprintln!(
-            "[jailed] {ms} ms: a move of {took} ms, pause {pause:?}, the guest stood still {seen:?}"
+            "[jailed] {delay} ms: without a pause it stood still {} times, worst {worst:?} ms",
+            own.len()
         );
-    }
-    for (ms, from, to) in between {
-        let in_it = still.iter().filter(|s| s.0 < to && s.1 > from);
-        let seen: Vec<_> = in_it.map(|s| (s.1 - s.0).as_millis()).collect();
-        eprintln!("[jailed] {ms} ms: no move, the guest stood still {seen:?}");
     }
     j.reopen_in_the_jail();
     j.end_and_check();
