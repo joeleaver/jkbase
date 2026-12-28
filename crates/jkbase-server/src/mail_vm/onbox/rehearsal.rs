@@ -170,6 +170,21 @@ impl<'a> Pass<'a> {
         )
     }
 
+    /// One more mailbox may want a larger disk, and so a restart: until that is over.
+    fn settled(&mut self, what: &str) {
+        let (begun, mut since) = (Instant::now(), Instant::now());
+        let mut was = None;
+        while since.elapsed() < Duration::from_secs(15) {
+            assert!(begun.elapsed() < LONG, "{what}: its VM doesn't settle");
+            let plane = self.server.ask("step")["plane"].clone();
+            let now = (plane == "on").then(vmm).flatten();
+            if now.is_none() || now != was {
+                (was, since) = (now, Instant::now());
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
     /// The subjects in `folder`, in order of arrival.
     fn subjects(&self, user: &User, folder: &str) -> Vec<String> {
         let mut imap = self.signs_in(user).unwrap();
@@ -284,6 +299,7 @@ fn mail_comes_back_from_its_nightly_copy() {
     let (_, jo) = access::password(&mut pass.server, &id);
     let (old_tag, old_phone) = access::password(&mut pass.server, &id);
     pass.server.does(&format!("mailbox {GONE}"));
+    pass.settled("a second mailbox");
     for letter in ["in-1", "in-2", "in-3"] {
         assert_eq!(pass.server.ask(&format!("edge {letter}")), 250);
     }
@@ -367,6 +383,7 @@ fn mail_comes_back_from_its_nightly_copy() {
     pass.until("a new mailbox", LONG, |p| {
         p.server.ask(&format!("row {LATER}"))["there"] == true
     });
+    pass.settled("a new mailbox");
     let copied = copies.larger_than(4 << 20).0;
     println!("STEP 3 passed: changes after the copy");
 
