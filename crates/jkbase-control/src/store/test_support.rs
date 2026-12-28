@@ -159,6 +159,11 @@ pub fn put_raw_mailbox_plane(store: &Store, project: &str, bytes: &[u8]) {
     put_raw(store, MAILBOX_PLANE, project, bytes);
 }
 
+/// The same of the mailbox `address` of the plane `mbx_id`.
+pub fn put_raw_mailbox(store: &Store, mbx_id: &str, address: &str, bytes: &[u8]) {
+    put_raw(store, MAILBOXES, &format!("{mbx_id}|{address}"), bytes);
+}
+
 /// The same of the backup item `item`.
 pub fn put_raw_backup_item(store: &Store, item: &ItemId, bytes: &[u8]) {
     put_raw(store, BACKUP_ITEMS, &item.to_hex(), bytes);

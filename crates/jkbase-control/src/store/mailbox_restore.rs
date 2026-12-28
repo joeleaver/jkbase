@@ -72,6 +72,22 @@ pub struct Restore {
     /// The mailboxes the copy didn't have, by id: made again, empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remade: Vec<String>,
+    /// While the hold lasts: why the steps didn't get through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<StepsFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_dropped: Option<QueueDropped>,
+    /// Since when no letter of the queue has a parked recipient. `None` once the hold is through: there
+    /// may be some. So also after an older server, which drops this field, and it is only asked again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_cleared_unix: Option<u64>,
+}
+
+impl Restore {
+    /// Whether letters may wait that nothing but the host's clearing removes.
+    pub fn may_have_parked(&self) -> bool {
+        self.through_unix.is_some() && self.parked_cleared_unix.is_none()
+    }
 }
 
 /// Outcome of [`Store::hold_restored_mail`].
@@ -84,14 +100,18 @@ pub enum RestoreHold {
     Through(MailboxPlane),
 }
 
-fn plain(said: &str) -> String {
+pub(super) fn plain(said: &str, most: usize) -> String {
     let plain = said.chars().filter(|c| !c.is_control());
-    plain.take(Store::RESTORE_WORD_MOST).collect()
+    plain.take(most).collect()
+}
+
+fn word(said: &str) -> String {
+    plain(said, Store::RESTORE_WORD_MOST)
 }
 
 /// Two ids never become one by being cut.
 fn plain_id(said: &str) -> String {
-    let id = plain(said);
+    let id = word(said);
     match id == said {
         true => id,
         false => format!("{id}~{}", &sha256_hex(said.as_bytes())[..16]),
@@ -168,7 +188,7 @@ impl Store {
     const CANCELLED_TO: usize = 10;
     /// Letters in one portion. As many as `jkbase_mail_admin::QUEUE_PORTION`.
     pub const CANCELLED_AT_ONCE: usize = 100;
-    const RESTORE_WORD_MOST: usize = 100;
+    pub(super) const RESTORE_WORD_MOST: usize = 100;
 
     /// The disk of the plane `mbx_id` is the one restored at `restored_at`, or is about to be, and
     /// isn't through. May be said again: nothing changes then, and one that is through is never held
@@ -202,6 +222,9 @@ impl Store {
             cancelled_more: 0,
             cancelled_marks: Vec::new(),
             remade: Vec::new(),
+            failure: None,
+            queue_dropped: None,
+            parked_cleared_unix: None,
         });
         plane.upgrade = plane.upgrade.take().and_then(|u| u.after_restore(now));
         // An empty disk must never take its place.
@@ -278,9 +301,9 @@ impl Store {
                 let cut = l.to.len().saturating_sub(Self::CANCELLED_TO) as u64;
                 let l = CancelledLetter {
                     id: id.clone(),
-                    to: to.map(|a| plain(a)).collect(),
+                    to: to.map(|a| word(a)).collect(),
                     to_more: l.to_more.saturating_add(cut),
-                    from: l.from.as_deref().map(plain),
+                    from: l.from.as_deref().map(word),
                     queued_unix: l.queued_unix,
                     cancelled_unix: Some(now),
                 };
@@ -315,7 +338,7 @@ impl Store {
     }
 
     /// Not a change of state: whoever works on the plane goes on.
-    fn note_restore(
+    pub(super) fn note_restore(
         &self,
         seen: &MailboxPlane,
         note: impl FnOnce(&mut Restore),
@@ -354,6 +377,7 @@ impl Store {
         if let Some(r) = plane.restore.as_mut() {
             r.through_unix = Some(now);
             r.cancelled_marks = Vec::new();
+            r.failure = None;
         }
         plane.go(PlaneState::On);
         Self::put_plane_in(&txn, &plane)?;

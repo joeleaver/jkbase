@@ -9,7 +9,7 @@ use crate::store::test_support::by;
 const JO: &str = "jo@a.example";
 const TAKEN: u64 = NOW - 100;
 
-fn plane(s: &Store) -> MailboxPlane {
+pub(super) fn plane(s: &Store) -> MailboxPlane {
     s.mailbox_plane("a").unwrap().unwrap()
 }
 
@@ -35,7 +35,7 @@ fn list(s: &Store, letters: &[CancelledLetter]) -> Restore {
 }
 
 /// `a` served, and its disk was then restored.
-fn held() -> (tempfile::TempDir, Store) {
+pub(super) fn held() -> (tempfile::TempDir, Store) {
     let (d, s) = two();
     let seen = s.record_mail_vm(&plane(&s)).unwrap().plane;
     s.step_mailbox_plane(&seen, PlaneStep::On).unwrap().unwrap();
@@ -51,7 +51,7 @@ fn letter(id: &str) -> CancelledLetter {
     }
 }
 
-fn restore(s: &Store) -> Restore {
+pub(super) fn restore(s: &Store) -> Restore {
     plane(s).restore.unwrap()
 }
 
