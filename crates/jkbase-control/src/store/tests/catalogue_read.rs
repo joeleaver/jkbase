@@ -21,7 +21,7 @@ fn now() -> u64 {
 fn db(s: &Store, id: &str) -> ItemId {
     s.set_deployed_tier(id, "colocated").unwrap();
     let item = db_item(s, id).unwrap();
-    s.record_files_copy(&item, sent("r/db"), 1, 1, CopySchedule::Nightly, None)
+    s.record_backup_copy(&item, sent(&format!("r/db-{id}")), 1)
         .unwrap();
     item
 }
@@ -131,7 +131,7 @@ fn a_disk_that_cant_be_read_is_neither_free_nor_billed_twice() {
     let (s, _d) = store();
     project(&s, "alpha", "t");
     let item = disk(&s, "alpha");
-    let billed = |s: &Store| s.disk_billed(&row(s, "alpha"), now());
+    let billed = |s: &Store| s.disk_billed(&row(s, "alpha"), now() + 3_600);
     let price = Some(jkbase_common::disk_backup::PRICING.micro_usd_per_gb_month);
     let on = |s: &Store| {
         let generation = row(s, "alpha").generation.unwrap();

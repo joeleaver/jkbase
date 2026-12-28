@@ -104,7 +104,8 @@ async fn off_is_said_with_and_without_a_copy() {
     }
 }
 
-/// The job never ran, so there is no item: the age of the mailboxes tells.
+/// The job never ran, so there is no item: the age of the disk tells, not that of mailboxes whose server
+/// came up long after; of a row from before that was kept, the mailboxes'.
 #[tokio::test]
 async fn late_without_the_job_ever_looking() {
     let (st, mbx_id) = world("mbx-backup-late", true).await;
@@ -116,12 +117,15 @@ async fn late_without_the_job_ever_looking() {
         // By a clock that was far ahead: it must not keep quiet until then.
         (now + 900 * DAY, true),
     ] {
-        let mut row = serde_json::to_value(&row).unwrap();
-        row["created_unix"] = made.into();
-        st.store
-            .plant_plane_row("a", Some(row.to_string().as_bytes()));
-        let m = operators(&st).await;
-        assert_eq!((&m["late"], &m["since_unix"]), (&late.into(), &made.into()));
+        for (disk, mailboxes) in [(Some(made), 1), (None, made)] {
+            let mut row = serde_json::to_value(&row).unwrap();
+            row["created_unix"] = mailboxes.into();
+            row["disk_made_unix"] = disk.into();
+            st.store
+                .plant_plane_row("a", Some(row.to_string().as_bytes()));
+            let m = operators(&st).await;
+            assert_eq!((&m["late"], &m["since_unix"]), (&late.into(), &made.into()));
+        }
     }
     copy(&st, &mbx_id, "r/1", now);
     assert_eq!(
