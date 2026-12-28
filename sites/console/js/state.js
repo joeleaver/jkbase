@@ -17,6 +17,7 @@ export var state = {
   showNewProjectModal: false,
   deleteConfirm: false,
   revealedToken: null,
+  revealedTokenReplaced: null, // this browser's old one: true ended, false ends at the next use, null not replaced
   // project detail
   currentProject: null,
   projectTab: "overview", // overview, hosting, functions, servers, secrets, settings
@@ -82,9 +83,10 @@ export var state = {
   objError: null,             // inline object-browser error
   uploadBusy: false,
   deleteObjectConfirm: null,  // object key awaiting delete confirm
-  // mail that waits for mailboxes (CONTROL API: /projects/{id}/mail/held)
-  mailboxesOn: false,         // the project has mailboxes; no Mail tab otherwise
-  mailboxesOff: false,        // it has, and the platform has them switched off
+  // Mail tab (CONTROL API: /projects/{id}/mail/...). Its shape is `resetMail` in mail-api.js.
+  mail: null,
+  // ...and of it, mail that waits for mailboxes (held-mail-api.js)
+  mailboxesOff: false,        // the platform has mailboxes switched off
   heldMail: null,             // the letters loaded so far, or null before the first page
   heldNext: null,             // where the next page begins (null = end)
   heldLoading: false,

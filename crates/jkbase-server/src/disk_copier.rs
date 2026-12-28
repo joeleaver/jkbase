@@ -29,11 +29,13 @@ use crate::offsite::Offsite;
 use crate::offsite::disk_copy::{Devices, Disk, Frozen, NotFrozen, Stamp, Whose};
 use crate::platform::PlatformState;
 use crate::sleeps::Writing;
+use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::future::BoxFuture;
 use hold::{Holding, on_main};
 use jkbase_common::storage::app_disk_bytes;
+use jkbase_common::vm_paths;
 use jkbase_orch::pause;
 use jkbase_substrate::disk_copy::{AtWork, Copies, CopyDevices, loop_open_by, still_exact};
 use jkbase_substrate::{FenceToken, Lease, SubstrateError};
@@ -103,7 +105,8 @@ impl std::error::Error for InUse {}
 #[derive(Clone)]
 pub(crate) struct DiskCopier {
     platform: Arc<Mutex<PlatformState>>,
-    site: Site,
+    /// One for each set of disks.
+    sites: Vec<Site>,
     writing: Writing,
     data_dir: PathBuf,
     runtime: Handle,
@@ -121,19 +124,28 @@ struct Taken {
 impl DiskCopier {
     /// To be called on the main runtime. `None` if this server's disks can't be copied.
     pub(crate) async fn of(platform: &Arc<Mutex<PlatformState>>) -> Option<Self> {
-        let site = Site::of(platform).await?;
+        let sites = Site::all(platform).await;
+        if sites.is_empty() {
+            return None;
+        }
         let plat = platform.lock().await;
         Some(Self {
             platform: platform.clone(),
-            site,
+            sites,
             writing: plat.sleeps.writing.clone(),
             data_dir: plat.data_dir.clone(),
             runtime: Handle::current(),
         })
     }
 
-    fn copies(&self) -> &Copies {
-        &self.site.copies
+    /// The one `id`'s disk belongs to. If to none, any: it has no such disk, and makes no copy of it.
+    fn site(&self, id: &str) -> &Site {
+        let own = self.sites.iter().find(|s| s.copies.place().is_of(id));
+        own.unwrap_or(&self.sites[0])
+    }
+
+    fn copies(&self, id: &str) -> &Copies {
+        &self.site(id).copies
     }
 
     /// `look`, which blocks, on the main runtime.
@@ -147,15 +159,16 @@ impl DiskCopier {
     }
 
     fn look_at_disk(&self, pid: &str) -> Result<Option<Disk>> {
-        let Some(allocated) = app_disk_bytes(&self.data_dir, pid)? else {
+        let root = vm_paths::root(&self.data_dir, split_vm_id(pid).1);
+        let Some(allocated) = app_disk_bytes(&root, pid)? else {
             return Ok(None);
         };
-        let len = match std::fs::metadata(self.copies().img(pid)) {
+        let len = match std::fs::metadata(self.copies(pid).img(pid)) {
             Ok(md) => md.len(),
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let place = self.copies().place();
+        let place = self.copies(pid).place();
         Ok(Some(Disk {
             allocated,
             area_bytes: place.area_bytes(len),
@@ -179,7 +192,7 @@ impl DiskCopier {
     }
 
     fn is_stopping(&self) -> bool {
-        self.copies().is_closed() || LEAVING.load(Ordering::SeqCst)
+        self.sites.iter().any(|s| s.copies.is_closed()) || LEAVING.load(Ordering::SeqCst)
     }
 
     async fn is_unchanged(&self, pid: String, stamp: Stamp) -> Result<bool> {
@@ -194,13 +207,13 @@ impl DiskCopier {
             if may_write {
                 return Ok(false);
             }
-            let same = match std::fs::metadata(this.copies().img(lock.id())) {
+            let same = match std::fs::metadata(this.copies(lock.id()).img(lock.id())) {
                 Ok(md) => Stamp::of(&md) == stamp,
                 Err(e) if e.kind() == ErrorKind::NotFound => false,
                 Err(e) => return Err(e.into()),
             };
             // Whoever still has a loop may have written what hasn't reached the image.
-            Ok(same && !this.copies().has_loop(lock.id())?)
+            Ok(same && !this.copies(lock.id()).has_loop(lock.id())?)
         })
         .await?
     }
@@ -209,7 +222,7 @@ impl DiskCopier {
         match self.try_freeze(pid).await {
             Ok(frozen) => Ok(frozen),
             // Deleted meanwhile, or there never was one: whatever failed, it did for that.
-            Err(_) if matches!(self.copies().img(pid).try_exists(), Ok(false)) => {
+            Err(_) if matches!(self.copies(pid).img(pid).try_exists(), Ok(false)) => {
                 Err(NotFrozen::NoDisk)
             }
             Err(e) => Err(why_not(e, self.is_stopping())),
@@ -217,8 +230,9 @@ impl DiskCopier {
     }
 
     async fn try_freeze(&self, pid: &str) -> Result<Frozen> {
+        refuse_jailed(split_vm_id(pid).1 == VmRole::Mail)?;
         let agent = self.agent_of(pid).await?;
-        let (copies, id) = (self.copies().clone(), pid.to_string());
+        let (copies, id) = (self.copies(pid).clone(), pid.to_string());
         let at_work = spawn_blocking(move || copies.prepare(&id)).await??;
         let taken = async {
             if let Some(ip) = agent {
@@ -255,7 +269,7 @@ impl DiskCopier {
         let id = lock.id();
         // Under the VM's lock, so that it is still so when it is used.
         let plat = self.platform.blocking_lock();
-        let runtime_dir = self.site.runtime_dir.clone();
+        let runtime_dir = self.site(id).runtime_dir.clone();
         if let Some(running) = Running::of(&plat, id, runtime_dir, self.runtime.clone()) {
             drop(plat);
             return self.take_running(lock, &running);
@@ -265,7 +279,7 @@ impl DiskCopier {
         }
         let (lease, host) = (plat.lease.clone(), plat.host_id.clone());
         drop(plat);
-        let copies = self.copies();
+        let copies = self.copies(id);
         leased(
             (&self.runtime, lease.as_ref()),
             (id, &host),
@@ -275,10 +289,10 @@ impl DiskCopier {
     }
 
     fn take_running(&self, lock: &VmGuard, r: &Running) -> Result<Taken> {
-        let (id, img) = (lock.id(), self.copies().img(lock.id()));
+        let (id, img) = (lock.id(), self.copies(lock.id()).img(lock.id()));
         refuse_jailed(r.drive.is_jailed())?;
         let from = loop_open_by(r.fc.pid, &img)?.context("the VM is on no loop of its disk")?;
-        let devices = self.copies().build(id)?;
+        let devices = self.copies(id).build(id)?;
         let d = devices.upgrade().ok_or(SubstrateError::CopyGaveWay)?;
         let vm = Vm {
             api: &r.api,
@@ -308,11 +322,11 @@ impl DiskCopier {
 
     /// Nobody has the disk, so there is no pause. The caller holds its lease.
     fn take_asleep(&self, id: &str) -> Result<Taken> {
-        let image = File::open(self.copies().img(id))?;
+        let image = File::open(self.copies(id).img(id))?;
         // Before the look at who else is on the image: a write in between makes the disk a changed one,
         // never an unchanged one.
         let stamp = Stamp::of(&image.metadata()?);
-        let devices = self.copies().build(id)?;
+        let devices = self.copies(id).build(id)?;
         let d = devices.upgrade().ok_or(SubstrateError::CopyGaveWay)?;
         d.freeze_asleep()?;
         Ok(Taken {
@@ -343,7 +357,7 @@ impl DiskCopier {
     /// error after [`CLEAR_WAIT`]: the sweeper goes on alone.
     async fn clear(&self, pid: &str, at_work: AtWork) -> Result<()> {
         // A preparation that got no further needs no lock to go.
-        self.copies().done(pid, at_work);
+        self.copies(pid).done(pid, at_work);
         let until = Instant::now() + CLEAR_WAIT;
         let mut wait = CLEAR_POLL;
         loop {
@@ -363,14 +377,14 @@ impl DiskCopier {
     /// One try. Whether nothing is left.
     async fn sweep(&self, pid: &str) -> Result<bool> {
         let is_clear = async || {
-            let (copies, id) = (self.copies().clone(), pid.to_string());
+            let (copies, id) = (self.copies(pid).clone(), pid.to_string());
             anyhow::Ok(spawn_blocking(move || copies.is_clear(&id)).await??)
         };
         // A boot, a deploy or the sweeper may have been first.
         if is_clear().await? {
             return Ok(true);
         }
-        sweep_disk(&self.platform, &self.site, pid).await?;
+        sweep_disk(&self.platform, self.site(pid), pid).await?;
         is_clear().await
     }
 }
@@ -440,7 +454,15 @@ impl Devices for DiskCopier {
     }
 
     fn occupied(&self) -> BoxFuture<'_, Result<Option<String>>> {
-        self.look(|c| Ok(c.copies().place().with_area()?))
+        // One snapshot at a time on the host, whosever disk it is of.
+        self.look(|c| {
+            for site in &c.sites {
+                if let Some(id) = site.copies.place().with_area()? {
+                    return Ok(Some(id));
+                }
+            }
+            Ok(None)
+        })
     }
 
     fn freeze<'a>(&'a self, pid: &'a str) -> BoxFuture<'a, Result<Frozen, NotFrozen>> {

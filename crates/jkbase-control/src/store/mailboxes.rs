@@ -108,12 +108,6 @@ impl Mailbox {
         self.applied < self.revision
     }
 
-    /// When a deleted mailbox may be purged, and can no longer come back.
-    pub fn purge_unix(&self) -> Option<u64> {
-        self.deleted_unix
-            .map(|t| t.saturating_add(Store::MAILBOX_KEPT_SECS))
-    }
-
     /// The number of the deletion that stands, or else of the last one undone; 0 without any.
     pub fn deletion(&self) -> u64 {
         self.deleted_unix.or(self.undeleted).unwrap_or(0)
@@ -306,7 +300,7 @@ impl Store {
         let before = Self::mailbox_rows(&txn.open_table(MAILBOXES)?, &plane.mbx_id)?;
         let mut book = Book {
             by,
-            max: plane.max_mailboxes,
+            plane: &plane,
             storage_max,
             storage,
             ready: Self::ready_mail_domains_in(&txn, project_id, tenant_id)?,
@@ -512,12 +506,13 @@ impl Store {
     /// destroyed the account: until then a new mailbox at the address could find the old mail.
     pub fn purge_mailbox(&self, mbx_id: &str, mailbox_id: &str, now: u64) -> Result<MailboxPurge> {
         let txn = self.db.begin_write()?;
+        let plane = Self::plane_by_id_in(&txn, mbx_id)?;
         let m = {
             let mut t = txn.open_table(MAILBOXES)?;
             let Some(m) = Self::mailbox_by_id_in(&t, mbx_id, mailbox_id)? else {
                 return Ok(MailboxPurge::NotFound);
             };
-            if m.state != MailboxState::Deleted || m.purge_unix().is_none_or(|due| now < due) {
+            if !plane.is_some_and(|p| p.purge_due(&m, now)) {
                 return Ok(MailboxPurge::NotDue);
             }
             t.remove(format!("{mbx_id}|{}", m.address).as_str())?;

@@ -169,7 +169,7 @@ fn free_l4_ports(plat: &PlatformState, project_id: &str, errors: &mut Vec<String
 
 /// A copy of a sleeping disk holds its lease, which whoever destroys the disk needs.
 fn lease_from_copy(plat: &mut PlatformState, id: &str) {
-    let token = plat.data_disk.copies().and_then(|c| c.take_lease(id));
+    let token = plat.data_disk.copies_of(id).and_then(|c| c.take_lease(id));
     plat.disk_tokens.extend(token.map(|t| (id.to_string(), t)));
 }
 
@@ -233,7 +233,7 @@ pub(crate) async fn reap_dedicated_db(
         }
         // A copy of the sleeping disk holds its lease. Neither that nor a running VM's token ⇒ take the
         // lease ourselves for the destroy, or stand down.
-        let copies = plat.data_disk.copies().cloned();
+        let copies = plat.data_disk.copies_of(db_id).cloned();
         let by_copy = copies.as_ref().and_then(|c| c.take_lease(db_id));
         let token = if by_copy.is_some() || plat.disk_tokens.contains_key(db_id) {
             by_copy

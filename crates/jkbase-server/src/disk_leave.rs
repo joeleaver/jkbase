@@ -22,29 +22,42 @@ const LAST_POLL: Duration = Duration::from_millis(20);
 /// would do the same, but it may be of an older version. That one boots no app whose disk has a loop
 /// bound, as a copy's devices keep one.
 pub(crate) async fn end_copies(platform: &Arc<Mutex<PlatformState>>) {
-    let Some(site) = Site::of(platform).await else {
-        return;
-    };
-    site.copies.close();
+    let sites = Site::all(platform).await;
+    // All of them before the first look: what one still began would not be waited for.
+    for site in &sites {
+        site.copies.close();
+    }
     let look = || {
-        let copies = site.copies.clone();
-        // By the devices, as a try of the sweep's may be at one.
-        let look = move || match copies.over()? {
-            true => Ok(None),
-            false => copies.left().map(Some),
-        };
+        let sites = sites.clone();
+        let look = move || left_by(&sites);
         async move {
             let left = tokio::task::spawn_blocking(look).await?;
             left.context("disk copies can't be listed")
         }
     };
     let sweep = |id: String| {
-        let (platform, site) = (platform.clone(), site.clone());
-        async move { sweep_disk(&platform, &site, &id).await.map(|_| ()) }
+        let platform = platform.clone();
+        async move {
+            let site = Site::of(&platform, &id).await.context("no copies")?;
+            sweep_disk(&platform, &site, &id).await.map(|_| ())
+        }
     };
     if let Err(e) = end_each(LAST, look, sweep).await {
         warn!(error = %format!("{e:#}"), "a disk copy's devices stay for the next server");
     }
+}
+
+/// `None` once no copy keeps a VM or a loop; else the disks something is left of. By the devices, as a
+/// try of the sweep's may be at one.
+fn left_by(sites: &[Site]) -> jkbase_substrate::Result<Option<Vec<String>>> {
+    let mut left = None;
+    for site in sites {
+        if !site.copies.over()? {
+            left.get_or_insert_with(Vec::new)
+                .extend(site.copies.left()?);
+        }
+    }
+    Ok(left)
 }
 
 /// Try `sweep` at each disk that `look` names, again and again, until `look` says `None`: nothing that

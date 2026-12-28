@@ -419,6 +419,7 @@ mod tests {
         assert_eq!(old.build_timeout_secs, None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn tar_source_preserves_symlinks() {
         let nanos = std::time::SystemTime::now()

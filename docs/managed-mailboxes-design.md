@@ -330,8 +330,8 @@ has open go on, as others may be behind it; one that gives another wrong passwor
 one mailbox. So a device that keeps trying an old password shuts out its own address for that project,
 again and again until it is corrected, and no other address.
 
-The console shows failures per mailbox and the refused addresses, and can clear them. That isn't built
-yet: it comes with the console's page (PR 11).
+The console is to show failures per mailbox and the refused addresses, and clear them. That isn't in the
+console yet, as no API gives them; the API is a piece of its own.
 
 ### 4.4 Passwords
 
@@ -520,7 +520,7 @@ mailbox's main address, which never changes; the address the sender used goes al
   count as untold. While none can be sent, all of it waits.
 - **A wrong clock deletes nothing.** The days are counted, not taken from dates: the server sums up its own running time, by the machine's
   monotonic clock (`store/mailbox_age.rs`). What passes while it is down doesn't count, so mail can only wait longer. The count
-  stands still, and begins anew after, while the mailbox is deleted or the project's mail is off.
+  stands still, and begins anew after, while the mailbox is deleted, the project's mail is off, or a restored disk isn't fit to serve yet (§7).
 - **Notices** go to the owner's sign-in address, on a provider tenant of the platform's own (`prj-platform`, from
   `notices@unsub.<suffix>`), never only into a mailbox of the project, which may be the one that is down. One tells of everything
   new in a project: held, set aside, lost, shut. At most one a day, or one in 6 hours if mail was lost or shut out; one a week to an
@@ -755,6 +755,11 @@ hash, for a sample weekly and all of them monthly.
 **Restoring.**
 
 - *Whole project:* the exchange of files in that design, then boot with the gate closed.
+- **What is built** is the hold on the plane's row (`store/mailbox_restore.rs`), which nothing sets yet: `restore-disk` doesn't
+  place mail disks, and the steps below aren't driven. While it lasts the plane is `starting` and only its end makes it `on`, `:587` refuses,
+  no mailbox is purged, a deleted one can come back whatever its age, and waiting mail doesn't age. A mailbox that is deleted when
+  it ends is kept for 30 days from then: store and disk may both be from before an undelete, and neither would know. Both are read off
+  the plane's row (`MailboxPlane::purge_due`), which a server from before this drops when it writes: then a deletion counts from its own date again.
 - **IMAP clients cache by number.** A restored mailbox would hand out numbers the client already used for other
   messages, and the client would show the wrong ones or none. The restore must change every folder's `UIDVALIDITY`
   before the gate opens. Stalwart draws it at random once per folder and keeps it [R], so this is a small
@@ -870,6 +875,14 @@ The console gets a **Mail** section per project (`sites/console/js/`: `shell.js`
 module). In order: approval state and a request button; domains with each DNS record, its live status and a copy
 button; mailboxes with use, quota, aliases, devices, held mail, invite, suspend, delete; sending (caps, use, recent failures);
 client settings; backups (last good copy); Phase 1's settings. A project not approved sees only the first.
+
+Built (PR 11), with these differences. Held mail is one list, not inside each mailbox. A DNS record's status shows
+after "Check records". A project whose approval was revoked also sees what is held, and can delete it.
+
+Not in the console yet: the last good backup and the blocked sign-ins (§4.3), because no API gives them; and the
+operator's approval, limits and upgrade, because the operator's token is kept out of browsers (they stay in
+`jkbase mail`). A project's members see the results: the approval's state, the mailbox and sending limits, and
+that an upgrade is running.
 
 **Approval** is MB2's row, unchanged. **Revoke** stops everything and deletes nothing: new mail gets `550`, client
 sessions are cut, submissions refused, the VM is stopped cleanly, disk and copies stay. Approving again starts it. A jkbase
@@ -1118,14 +1131,14 @@ else's.
 | 8 | **`personal`**, in two PRs. 8a: the stream's reader, records and rules. 8b: admission by VM role, one submission, failure notices, ids both ways | 8a: 2. 8b: 4, 6, 8a | test |
 | 9 | **Platform-domain grant** and reserved labels. The server can now do `platform-mail-domain` | 2, 8a | test |
 | 10 | 10a: **DAV through the proxy**. Built, off. 10b: SRV checks, autoconfig, autodiscover, Apple profile. Built, off; not tried with real programs | 4, 7 | 10a: test. 10b: customers |
-| 11 | **Console** Mail section | 2, 5 | customers |
+| 11 | **Console** Mail section (§8.3). Built. Not yet: last good backup, blocked sign-ins (no API), operator actions (CLI only; §8.3) | 2, 5 | customers |
 | 12 | **Upgrade** with copy and way back | 4 | customers |
 | 13 | **Backups for `.mail`**: copy job, keeper's check, restore, rehearsal | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
 | 14 | **Export**, in three PRs. 14a: one mailbox read into a tar archive (`jkbase-mail-admin/src/export/`). Built. 14b: the job, its API and command. Built, off. 14c: calendars and contacts in it. Built, off | 5 | customers |
 | 15 | **Source archive** and its URL | 3 | customers |
 | 16 | Holiday replies | 8b | later |
 | 17 | **Fork: deleted mail that isn't cleaned up yet counts** against its mailbox (§3.4) | 3 | customers |
-| 18 | **Wrong passwords per IP and project** (§4.3), counted from the VM's sign-in events | 5b, 7 | customers. Built, off; showing and clearing them comes with 11 |
+| 18 | **Wrong passwords per IP and project** (§4.3), counted from the VM's sign-in events | 5b, 7 | customers. Built, off; showing and clearing them needs an API first |
 | 19 | **Fork: a message with a bare CR or LF is refused** on every listener others reach. Some mail programs end a line there, and would see a second `From` that the script of 5a can't | 3 | customers |
 
 **4 comes in parts:** first the jail for a runtime VM (`crates/jkbase-orch/src/vm/jailed.rs`; which nothing uses yet), then the role

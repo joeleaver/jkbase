@@ -36,7 +36,9 @@ ssh-key = { version = "0.6.7", default-features = false, features = ["ed25519", 
 # (self-signed) to prove the client-side tls-exporter matches the server's and the
 # ALPN/SNI/preamble wire contract round-trips.
 rcgen = { workspace = true }
-# The operator commands against the control API's own router.
-jkbase-control = { workspace = true }
 axum = { workspace = true }
 tempfile = "3"
+
+# The operator commands against the control API's own router, which is for Unix only.
+[target.'cfg(unix)'.dev-dependencies]
+jkbase-control = { workspace = true }

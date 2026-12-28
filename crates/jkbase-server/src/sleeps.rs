@@ -230,7 +230,7 @@ pub(crate) async fn ready_to_sleep(platform: &Mutex<PlatformState>, id: &str) ->
         let plat = platform.lock().await;
         let vm = plat.vms.get(id);
         // Only a disk that can be copied ever leaves its device.
-        let fc = vm.filter(|_| plat.data_disk.copies().is_some());
+        let fc = vm.filter(|_| plat.data_disk.copies_of(id).is_some());
         let fc = fc.and_then(|vm| vm.process());
         (
             vm.and_then(|vm| vm.memory_reader()),

@@ -86,7 +86,7 @@ fn disk(m: &Path, tag: &str) -> (String, PathBuf) {
 /// A VM that is on the live device of a copy whose server died.
 fn on_live(m: &Path, tag: &str, state: &str, stuck: bool) -> (String, Fc) {
     let (id, img) = disk(m, tag);
-    let copies = disks(m).copies().unwrap().clone();
+    let copies = disks(m).copies_of("app").unwrap().clone();
     let d = Prepared::new(copies.place(), &id, &img, &Cancel::default()).unwrap();
     let d = d.build().unwrap();
     let run = m.join("run");
@@ -154,7 +154,7 @@ fn a_start_on_a_stalled_disk_stops_nobody() {
     rt.block_on(async {
         adopt(&platform, &plain).await;
         adopt(&platform, &copied).await;
-        let site = Site::of(&platform).await.unwrap();
+        let site = Site::of(&platform, "app").await.unwrap();
         sweep_disk(&platform, &site, &copied).await.unwrap();
         assert_eq!(site.copies.with_devices().unwrap(), Vec::<String>::new());
     });
@@ -173,7 +173,7 @@ fn a_vm_that_does_not_resume_after_its_way_back_is_not_left_paused() {
     rt.block_on(async {
         settle(&platform).await;
         adopt(&platform, &id).await;
-        let site = Site::of(&platform).await.unwrap();
+        let site = Site::of(&platform, "app").await.unwrap();
         // Whether it counts as done: the VM may be dead by then.
         let _ = sweep_disk(&platform, &site, &id).await;
     });
@@ -201,7 +201,7 @@ fn a_vm_that_answers_late_is_adopted_on_its_live_device() {
     assert!(took > pause::ANSWER_WAIT, "it did answer: {took:?}");
     rt.block_on(async {
         adopt(&platform, &id).await;
-        let site = Site::of(&platform).await.unwrap();
+        let site = Site::of(&platform, "app").await.unwrap();
         sweep_disk(&platform, &site, &id).await.unwrap();
         assert_eq!(site.copies.with_devices().unwrap(), Vec::<String>::new());
     });
@@ -219,7 +219,7 @@ fn an_idle_reader_does_not_hold_up_a_planned_exit() {
     let (id, img) = disk(&m, "leave");
     let rt = tokio::runtime::Runtime::new().unwrap();
     let platform = server(&m);
-    let site = rt.block_on(Site::of(&platform)).unwrap();
+    let site = rt.block_on(Site::of(&platform, "app")).unwrap();
     let _at_work = site.copies.prepare(&id).unwrap();
     let d = site.copies.build(&id).unwrap().upgrade().unwrap();
     let sock = run.join(&id).join("firecracker.sock");
@@ -259,7 +259,7 @@ fn what_is_left_of_a_dead_vms_copy_goes() {
         let (id, _) = disk(&m, "dead");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let platform = server(&m);
-        let site = rt.block_on(Site::of(&platform)).unwrap();
+        let site = rt.block_on(Site::of(&platform, "app")).unwrap();
         let at_work = site.copies.prepare(&id).unwrap();
         let d = site.copies.build(&id).unwrap().upgrade().unwrap();
         let sock = run.join(&id).join("firecracker.sock");
