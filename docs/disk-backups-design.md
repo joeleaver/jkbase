@@ -118,9 +118,15 @@ A pause may last **500 ms**. All requests of one pause go over one API connectio
 - **The copy counts only if its thread turned `FROZEN` into `COMMITTED`** under the same mutex, after the last check. Only one of the two can happen, so a thread that stalls and wakes late can't bless a torn copy.
 - A `PATCH` sent before the resume is carried out before it, in order. The VM then runs on the new device, which is as good a place as the old one, since step 2 was passed before the `PATCH` was sent.
 
-The watchdog doesn't wait for the copier: it resumes the VM even while a push-down hangs. **It can't cut short a `PATCH` that hangs inside Firecracker**, as the resume queues behind it. That `PATCH` only opens a ready device and closes one with nothing to write. If it
-takes 10 s all the same, the VM is stopped and cold-booted. In 45 round trips with stalls put in at random places around a 100 ms budget, no pause exceeded 102 ms, no void copy was
+The watchdog doesn't wait for the copier: it resumes the VM even while a push-down hangs. In 45 round trips with stalls put in at random places around a 100 ms budget, no pause exceeded 102 ms, no void copy was
 accepted and no accepted copy was wrong.
+
+**It can't cut short what Firecracker itself does.** Firecracker does its guest's I/O on the thread that answers requests, also what the guest had queued before the pause, and the `PATCH` and the resume wait behind that. On a very slow disk that takes long:
+with 1 s added to each request, one pause lasted 1,012 ms, 957 of them waiting for the resume's answer; with up to 200 ms added, 152 ms at worst. After 10 s without an answer, and 10 s more for another try, the VM is stopped and cold-booted.
+
+So a move first does outside the pause what the pause will wait for: it pushes down once more and asks Firecracker for an answer. If that takes over half the budget three times in a row, nothing is paused and the move is tried again later. This makes a long pause rarer; it doesn't rule one out.
+
+Each pause leaves one line in the log with the time of each of its parts.
 
 ### Names
 
