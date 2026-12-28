@@ -147,8 +147,7 @@ esac
 
 $CARGO build --release -p jkbase-copycheck --target x86_64-unknown-linux-musl
 MUSL_BIN="${MUSL_BIN:-$($CARGO metadata --format-version 1 --no-deps |
-    python3 -c 'import json,sys; m=json.load(sys.stdin); print(m.get("build_directory") or m["target_directory"])')/x86_64-unknown-linux-musl/release}"
-[ -x "$MUSL_BIN/jkbase-copycheck" ] || MUSL_BIN="$REPO_ROOT/target/x86_64-unknown-linux-musl/release"
+    python3 -c 'import json,sys; m=json.load(sys.stdin); print(m["target_directory"])')/x86_64-unknown-linux-musl/release}"
 FC_DIR="$FC_DIR" MUSL_BIN="$MUSL_BIN" OUT="$DIR/real.lib" tools/build-keeper-check.sh
 
 # unit <name> <lib dir> <layers dir>: the installed units, but for paths, names and the user.
@@ -202,6 +201,12 @@ for m in map(json.loads, sys.stdin):
     if m.get("executable") and m["target"]["name"] == "jkbase_keeper": print(m["executable"])')"
 install -m0755 "$BIN" "$DIR/keeper-test"
 install -m0755 "$ENGINE" "$DIR/engine"
+# By its whole path: one test's name ends another's, and two at once share the units and the memory.
+TEST_PATH="$("$DIR/keeper-test" --list --ignored | sed -n "s/^\(.*::$TEST\): test\$/\1/p")"
+[ -n "$TEST_PATH" ] || {
+    echo "no test $TEST" >&2
+    exit 1
+}
 {
     echo "KEEPER_ONBOX=$DIR"
     echo "KEEPER_ONBOX_LIVE=$LIVE"
@@ -214,7 +219,7 @@ install -m0755 "$ENGINE" "$DIR/engine"
 # write as idle (a debug assertion). The check VM's unit keeps its class.
 sed -e "s|=jkbase-keeper\$|=$(id -un)|" -e '/^StateDirectory/d' -e '/^IOSchedulingClass=/d' \
     -e "s|^ReadWritePaths=.*|BindPaths=$DIR $LIVE|" -e "s|^MemoryMax=.*|MemoryMax=$KEEPER_MEM|" \
-    -e "s|^ExecStart=.*|ExecStart=$DIR/keeper-test $TEST --ignored --nocapture|" \
+    -e "s|^ExecStart=.*|ExecStart=$DIR/keeper-test $TEST_PATH --exact --ignored --nocapture|" \
     -e "s|^\[Service\]|&\nStandardOutput=append:$DIR/log\nStandardError=append:$DIR/log\nEnvironmentFile=$DIR/env|" \
     tools/units/jkbase-keeper.service |
     sudo tee "/run/systemd/system/$ID-keeper.service" >/dev/null
