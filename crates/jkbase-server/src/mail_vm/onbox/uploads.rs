@@ -12,6 +12,7 @@ use super::upgrade::room_for_copies;
 use super::world::World;
 use super::{input, mib, shop, vmm};
 use jkbase_control::store::Store;
+use std::os::unix::fs::MetadataExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -36,10 +37,12 @@ fn what_comes_at_once_fits() {
     let _world = World::new(&data);
     shop(&data);
     room_for_copies(&data, 64 << 30);
-    // The disk goes by what is promised to the mailboxes. Nobody makes this one in the VM.
+    // The disk goes by what is promised to the mailboxes. Nothing comes for this one: it makes the
+    // disk so large that what the server has there itself, with letters deleted since its last
+    // hourly cleanup, stays well under a quarter.
     let store = Store::open(&data.join("control.redb")).unwrap();
     let free = Default::default();
-    let made = store.add_mailbox("shop", by(), "big@shop.example", Some(1 << 30), free, 5);
+    let made = store.add_mailbox("shop", by(), "big@shop.example", Some(3 << 30), free, 5);
     made.unwrap().unwrap();
     drop(store);
     let mut pass = Pass::new(&data);
@@ -88,14 +91,16 @@ fn what_comes_at_once_fits() {
     assert_eq!(vmm(), vm, "the VM was started again");
 
     // The disk is full of what doesn't end. Then the VM dies.
-    let disk = std::fs::metadata(data.join("mail/data-disks/shop.mail.img"));
-    let disk = disk.unwrap().len() as usize;
+    let image = std::fs::metadata(data.join("mail/data-disks/shop.mail.img")).unwrap();
+    let disk = image.len() as usize;
+    println!("the disk has had {} bytes written", image.blocks() * 512);
     let users = ["eve0", "eve1", "eve2", "eve3"].map(|name| pass.mail.make_mailbox(name));
     let first = filled(&pass, &users);
     let count = first.open.len();
     println!(
-        "{count} letters without an end, {} bytes, fill a disk of {disk}",
-        first.bytes
+        "{count} letters without an end, {} bytes, fill {}% of a disk of {disk}",
+        first.bytes,
+        first.bytes * 100 / disk
     );
     // Another failed write would say the same; only a full disk comes after so much.
     assert!(first.bytes > disk / 4 * 3);
@@ -120,7 +125,11 @@ fn what_comes_at_once_fits() {
         assert_eq!(pass.mail.count(user), 0);
     }
     let again = filled(&pass, &users);
-    println!("{} bytes fill it after the VM's death", again.bytes);
+    println!(
+        "{} bytes, {}%, fill it after the VM's death",
+        again.bytes,
+        again.bytes * 100 / disk
+    );
     // What the server has written meanwhile takes a little.
     assert!(
         again.bytes > first.bytes / 20 * 19,

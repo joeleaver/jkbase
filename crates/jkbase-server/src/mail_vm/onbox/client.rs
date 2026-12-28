@@ -74,19 +74,27 @@ impl Mail {
         self.manage("x:Domain/query", json!({}))["ids"].is_array()
     }
 
+    /// The id of shop.example, which the host has made already if it made a mailbox there.
+    fn domain(&self) -> String {
+        let named = json!({"filter": {"name": "shop.example"}, "position": 0});
+        let there = self.manage("x:Domain/query", named);
+        let ids = there["ids"].as_array();
+        if let Some(id) = ids.unwrap_or_else(|| panic!("{there}")).first() {
+            return id.as_str().unwrap_or_else(|| panic!("{there}")).into();
+        }
+        let domain = json!({"name": "shop.example", "dkimManagement": {"@type": "Manual"}});
+        let made = self.manage("x:Domain/set", json!({"create": {"d": domain}}));
+        let id = made["created"]["d"]["id"].as_str();
+        id.unwrap_or_else(|| panic!("no domain: {made}")).into()
+    }
+
     /// A mailbox without a quota of its own, and an app password for it.
     pub(super) fn make_mailbox(&self, name: &str) -> User {
-        let domain = self.domain.get_or_init(|| {
-            let domain = json!({"name": "shop.example", "dkimManagement": {"@type": "Manual"}});
-            let made = self.manage("x:Domain/set", json!({"create": {"d": domain}}));
-            made["created"]["d"]["id"]
-                .as_str()
-                .expect("a domain")
-                .into()
-        });
+        let domain = self.domain.get_or_init(|| self.domain());
         let account = json!({"@type": "User", "name": name, "domainId": domain, "credentials": {}});
         let made = self.manage("x:Account/set", json!({"create": {"a": account}}));
-        let account = made["created"]["a"]["id"].as_str().expect("an account");
+        let account = made["created"]["a"]["id"].as_str();
+        let account = account.unwrap_or_else(|| panic!("no account: {made}"));
         let permissions: Map<String, Value> = APP_PASSWORD_PERMISSIONS
             .iter()
             .map(|p| (p.to_string(), true.into()))
@@ -102,7 +110,9 @@ impl Mail {
         let password = made["created"]["p"]["secret"].as_str();
         User {
             address: format!("{name}@shop.example"),
-            password: password.expect("an app password").into(),
+            password: password
+                .unwrap_or_else(|| panic!("no app password: {made}"))
+                .into(),
         }
     }
 
