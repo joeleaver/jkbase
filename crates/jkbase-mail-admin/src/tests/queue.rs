@@ -186,11 +186,11 @@ async fn the_writer_hears_nothing_and_nothing_goes_out() {
     assert_eq!(vm.state.lock().unwrap().sent, [BOB]);
 }
 
-/// Far more than the settings let wait, as notices aren't counted: ours stay and stop nothing, each
+/// Ours stay and stop nothing, each
 /// portion is gone before the next is listed, and no more than one is held.
 #[tokio::test]
-async fn a_queue_of_any_length_is_gone_through_in_portions() {
-    const EACH: usize = 12_000;
+async fn a_mixed_queue_is_gone_through_in_portions() {
+    const EACH: usize = 1000;
     let queued = (0..EACH).flat_map(|n| {
         let ours = letter(&format!("a{n}"), FRIEND, &[ALICE]);
         let to: &[&str] = if n % 100 == 0 {
@@ -218,7 +218,55 @@ async fn a_queue_of_any_length_is_gone_through_in_portions() {
     assert_eq!((done.letters, done.parked), (EACH, EACH / 100));
     assert_eq!(waiting(vm).len(), EACH + EACH / 100);
     assert!((50..=QUEUE_PORTION).contains(&most), "{most}");
-    assert!(vm.calls.load(Ordering::Relaxed) < 20_000);
+    assert!(vm.calls.load(Ordering::Relaxed) < 2000);
+}
+
+/// Ten times what the settings let wait, as notices aren't counted; half of it is ours and stays.
+#[tokio::test]
+async fn a_queue_of_any_length_comes_to_its_end() {
+    const EACH: usize = 50_000;
+    let queue: Mutex<Vec<usize>> = Mutex::new((0..2 * EACH).collect());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    // Even numbers are ours.
+    let client = says(move |m, a| {
+        count.fetch_add(1, Ordering::Relaxed);
+        let mut queue = queue.lock().unwrap();
+        let said = match m {
+            "x:QueuedMessage/query" => {
+                let from = a["position"].as_u64().unwrap() as usize;
+                let page = queue.iter().skip(from).take(QUEUE_PORTION);
+                json!({"ids": page.map(|n| n.to_string()).collect::<Vec<_>>()})
+            }
+            "x:QueuedMessage/get" => {
+                let ids = a["ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| i.as_str().unwrap());
+                let to =
+                    |id: &str| [FRIEND, ALICE][usize::from(id.parse::<usize>().unwrap() % 2 == 0)];
+                json!({"list": ids.map(|id| letter(id, ALICE, &[to(id)])).collect::<Vec<_>>()})
+            }
+            _ => {
+                for id in a["update"].as_object().unwrap().keys() {
+                    let at = queue.binary_search(&id.parse().unwrap()).unwrap();
+                    queue.remove(at);
+                }
+                json!({"updated": a["update"]})
+            }
+        };
+        result(m, said)
+    });
+    let list = |_| std::future::ready(Ok(()));
+    let done = cancel_outside(&client, &all(), list).await.unwrap();
+    assert_eq!((done.letters, done.parked), (EACH, 0));
+    let calls = calls.load(Ordering::Relaxed);
+    assert!(
+        calls <= 90_000,
+        "{calls}: the time is reckoned with so many"
+    );
+    println!("{calls} calls");
 }
 
 /// By their place in the whole queue, one could be passed over while others leave it.
