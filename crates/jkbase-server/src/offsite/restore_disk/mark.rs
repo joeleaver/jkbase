@@ -21,14 +21,14 @@ pub(super) const MARK: &str = "restored.json";
 
 /// Which file it is, for as long as it exists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct FileIs {
+pub(crate) struct FileIs {
     inode: u64,
     born_unix_ns: u64,
 }
 
 impl FileIs {
     /// `None` on a file system that keeps no birth times: then no mark ever holds.
-    fn of(md: &Metadata) -> Option<Self> {
+    pub(crate) fn of(md: &Metadata) -> Option<Self> {
         let born = md.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
         Some(Self {
             inode: md.ino(),

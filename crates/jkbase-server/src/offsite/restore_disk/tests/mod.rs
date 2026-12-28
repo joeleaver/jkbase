@@ -4,6 +4,7 @@
 mod choose;
 mod crash;
 mod database;
+mod mail;
 mod onbox;
 mod owner;
 mod place;
@@ -17,6 +18,7 @@ use super::super::restore::interrupt::Interrupt;
 use super::super::restore::room::Free;
 use super::super::restore::tests::command::{Logs, private};
 use super::super::restore_db;
+use super::choose::Kind;
 use super::cli::run_with;
 use super::mark::{self, Mark};
 use super::place::{Places, Step};
@@ -262,7 +264,7 @@ impl New {
     }
 
     fn copies(&self, project: &str) -> Vec<BackupCopy> {
-        let all = super::choose::copies(&self.control(), project).unwrap();
+        let all = super::choose::copies(&self.control(), project, Kind::App).unwrap();
         all.into_iter().map(|f| f.copy).collect()
     }
 

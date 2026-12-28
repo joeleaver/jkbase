@@ -9,8 +9,8 @@ use super::super::restore::cli::{
 use super::super::restore::install::check_owner;
 use super::super::restore::interrupt::{self, Interrupt};
 use super::super::restore::pick::{Picked, checked, registered};
-use super::choose::{self, Newest, Stands};
-use super::mark;
+use super::choose::{self, Kind, Newest, Stands};
+use super::mail;
 use super::owner::{self, Whose};
 use super::place::{Here, Placed, Placer, Places, clear, not_placed};
 use anyhow::{Context, Result, bail, ensure};
@@ -21,7 +21,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Put apps' data disks back from their off-host copies. Stop jkbase-server first, and run this
+/// Put apps' data disks, or with --mail their mail disks, back from their off-host copies. Stop jkbase-server first, and run this
 /// after restore-control and before restore-db. A disk that is here is left alone, unless
 /// --replace is given.
 /// Without --newest, --record or --all, the copies are listed. See docs/restore-control.md.
@@ -38,6 +38,10 @@ struct Args {
     /// The server's --domain.
     #[arg(long, default_value = "jkbase.app")]
     domain: String,
+
+    /// The disk of the project's mail server instead of its app's: also with --all, and for the lists.
+    #[arg(long)]
+    mail: bool,
 
     /// Without it, the projects whose disk is lost are listed.
     #[arg(long)]
@@ -72,6 +76,15 @@ struct Args {
     /// host key.
     #[arg(long)]
     recovery_key_file: Option<PathBuf>,
+}
+
+impl Args {
+    fn kind(&self) -> Kind {
+        match self.mail {
+            true => Kind::Mail,
+            false => Kind::App,
+        }
+    }
 }
 
 /// The command, from the process's arguments to its exit code.
@@ -111,22 +124,31 @@ async fn command(args: &Args, c: &mut Console<'_>, stop: &Interrupt) -> Result<(
         return all(args, c, stop, &control, now).await;
     }
     let Some(project) = args.project.as_deref() else {
-        return lost(c.out, &control, &args.data_dir, now);
+        return lost(c.out, &control, &args.data_dir, args.kind(), now);
     };
     if !chosen {
-        return list(c.out, &control, &args.data_dir, project, now);
+        return list(c.out, &control, &args.data_dir, project, args.kind(), now);
     }
-    stop.idle(not_placed(project, false));
+    let before = nothing_yet(args, &control, project);
+    stop.idle(before.clone());
     let (newest, with) = match ready(args, project, &control, now, c) {
         Ok(d) => d,
-        Err(e) => return Err(ended(c, &not_placed(project, false), e)),
+        Err(e) => return Err(ended(c, &before, e)),
     };
     let placer = placer(args, &with, &control, stop, now);
     let (placed, done) = one(c, &placer, &newest, args.replace).await;
     if placed {
-        next(c.out, &[project.to_string()])?;
+        next(c.out, args.kind(), &[project.to_string()])?;
     }
     done
+}
+
+/// How things stand before anything was done.
+fn nothing_yet(args: &Args, control: &Store, project: &str) -> String {
+    match args.kind() {
+        Kind::App => not_placed(project, false),
+        Kind::Mail => mail::not_yet(control, &args.data_dir, project),
+    }
 }
 
 /// The copy asked for and what opens it, once the operator agreed to what goes for it.
@@ -138,20 +160,25 @@ fn ready(
     c: &mut Console<'_>,
 ) -> Result<(Newest, Opened)> {
     let newest = match &args.record {
-        Some(record) => choose::by_record(control, project, record, args.accept_bad)?,
-        None => choose::newest(control, project, now)?,
+        Some(record) => choose::by_record(control, project, args.kind(), record, args.accept_bad)?,
+        None => choose::newest(control, project, args.kind(), now)?,
     };
     // Before the question: the recovery key may come from where the answer does.
     let with = open(args, c)?;
-    let here = Places::of(&args.data_dir, project)?.here()?;
+    let here = choose::here(&args.data_dir, project, args.kind())?;
     if args.replace && !args.yes && here == Here::Disk {
         let taken = newest.picked.copy.taken_unix;
         writeln!(
             c.err,
-            "Project {project} has a disk here. A copy taken {}, {} ago, takes its place: what the \
-             app wrote since is then only on the disk that is here now, which is kept.",
+            "Project {project} has a {} here. A copy taken {}, {} ago, takes its place: what {} since \
+             is then only on the disk that is here now, which is kept.",
+            args.kind().disk(),
             utc(taken),
-            age(now.saturating_sub(taken))
+            age(now.saturating_sub(taken)),
+            match args.kind() {
+                Kind::App => "the app wrote",
+                Kind::Mail => "came or was written",
+            }
         )?;
         ensure!(
             typed(c, "the project's id", project)?,
@@ -179,6 +206,7 @@ fn placer<'a>(
     #[cfg(test)]
     let (disk, loops) = (&super::tests::free, &super::tests::loops_on);
     Placer {
+        kind: args.kind(),
         control,
         data: &args.data_dir,
         // Disks go to no other bucket.
@@ -219,12 +247,16 @@ async fn all(
     control: &Store,
     now: u64,
 ) -> Result<()> {
-    let standings = choose::standings(control, &args.data_dir)?;
+    let standings = choose::standings(control, &args.data_dir, args.kind())?;
     let mut chosen = Vec::new();
     for (project, stands) in &standings {
         match stands {
-            Stands::Lost => chosen.push((project, choose::newest(control, project, now))),
-            Stands::Here(_) | Stands::NoCopy(_) => say(c.out, project, stands, now)?,
+            Stands::Lost => {
+                chosen.push((project, choose::newest(control, project, args.kind(), now)))
+            }
+            Stands::Here(_) | Stands::CutShort | Stands::NoCopy(_) => {
+                say(c.out, project, stands, args.kind(), now)?
+            }
         }
     }
     if chosen.is_empty() {
@@ -251,10 +283,11 @@ async fn all(
     let mut tried = 0;
     for (project, newest) in chosen {
         tried += 1;
-        stop.idle(not_placed(project, false));
+        let before = nothing_yet(args, control, project);
+        stop.idle(before.clone());
         let (is_placed, done) = match newest {
             Ok(newest) => one(c, &placer, &newest, false).await,
-            Err(e) => (false, Err(ended(c, &not_placed(project, false), e))),
+            Err(e) => (false, Err(ended(c, &before, e))),
         };
         if let Err(e) = done {
             // Nowhere left to say that this failed.
@@ -272,7 +305,7 @@ async fn all(
             placed.push(project.clone());
             // A signal may end the run while the next is fetched.
             let mut so_far = Vec::new();
-            next(&mut so_far, &placed)?;
+            next(&mut so_far, args.kind(), &placed)?;
             stop.also(String::from_utf8(so_far)?);
         }
         if stop.asked() {
@@ -280,7 +313,7 @@ async fn all(
         }
     }
     if !placed.is_empty() {
-        next(c.out, &placed)?;
+        next(c.out, args.kind(), &placed)?;
     }
     let mut ended = Vec::new();
     // Told to stop during the last one, it did all there was to do.
@@ -323,13 +356,14 @@ fn report(
     match placed.already {
         Some(at) => writeln!(
             out,
-            "Project {project}: this copy is already its disk, put there {}. What the app wrote \
-             since is on it. To have it as it was copied once more, add --replace.",
+            "Project {project}: this copy is already its disk, put there {}. What was \
+             written since is on it. To have it as it was copied once more, add --replace.",
             utc(at)
         )?,
         None => writeln!(
             out,
-            "Project {project}: its disk is in place, {} bytes.",
+            "Project {project}: its {} is in place, {} bytes.",
+            placer.kind.disk(),
             placed.bytes
         )?,
     }
@@ -340,11 +374,17 @@ fn report(
         age(placer.now.saturating_sub(copy.taken_unix)),
     )?;
     say_passed_over(out, project, passed_over)?;
-    say_kept(out, placer.control, placer.data, project)
+    say_kept(out, placer.control, placer.data, project, placer.kind)
 }
 
 /// Name the disks that were replaced: only those of the project there is now.
-fn say_kept(out: &mut dyn Write, control: &Store, data: &Path, project: &str) -> Result<()> {
+fn say_kept(
+    out: &mut dyn Write,
+    control: &Store,
+    data: &Path,
+    project: &str,
+    kind: Kind,
+) -> Result<()> {
     let p = Places::of(data, project)?;
     let Some(generation) = control.project_generation(project)? else {
         return Ok(());
@@ -365,10 +405,17 @@ fn say_kept(out: &mut dyn Write, control: &Store, data: &Path, project: &str) ->
             return Ok(());
         }
     }
-    for k in p.kept()? {
+    let (kept, end) = match kind {
+        Kind::App => (p.kept()?, "the project's end"),
+        Kind::Mail => (
+            mail::kept(&p.own, None)?,
+            "the end of the project or its mailboxes",
+        ),
+    };
+    for k in kept {
         writeln!(
             out,
-            "  A disk it had before is kept: {}. Nothing deletes it but the project's end: do so \
+            "  A disk it had before is kept: {}. Nothing deletes it but {end}: do so \
              yourself once nobody needs it.",
             k.display()
         )?;
@@ -377,7 +424,17 @@ fn say_kept(out: &mut dyn Write, control: &Store, data: &Path, project: &str) ->
 }
 
 /// What to do once the disks of `placed` are in place.
-fn next(out: &mut dyn Write, placed: &[String]) -> Result<()> {
+fn next(out: &mut dyn Write, kind: Kind, placed: &[String]) -> Result<()> {
+    if kind == Kind::Mail {
+        writeln!(
+            out,
+            "\nIn place: {}.\n\
+             Their mailboxes are on hold: mail that arrives waits, and nobody can read or send any \
+             until the server has made the disk fit to serve.",
+            placed.join(", ")
+        )?;
+        return Ok(());
+    }
     writeln!(
         out,
         "\nIn place: {}.\n\
@@ -390,50 +447,60 @@ fn next(out: &mut dyn Write, placed: &[String]) -> Result<()> {
 }
 
 /// One project's line, for one whose disk this command would not put back unasked.
-fn say(out: &mut dyn Write, project: &str, stands: &Stands, now: u64) -> Result<()> {
+fn say(out: &mut dyn Write, project: &str, stands: &Stands, kind: Kind, now: u64) -> Result<()> {
+    let (disk, flag) = match kind {
+        Kind::App => (kind.disk(), ""),
+        Kind::Mail => (kind.disk(), " --mail"),
+    };
     match stands {
         Stands::Lost => {}
+        Stands::CutShort => writeln!(
+            out,
+            "Project {project}: passed over, putting its {disk} back was CUT SHORT, and its mail server \
+             doesn't start. Finish it: --project {project}{flag} --newest --replace."
+        )?,
         Stands::Here(Some(m)) => writeln!(
             out,
-            "Project {project}: passed over, its disk is back already, from a copy taken {}, {} ago.",
+            "Project {project}: passed over, its {disk} is back already, from a copy taken {}, {} ago.",
             utc(m.taken_unix),
             age(now.saturating_sub(m.taken_unix))
         )?,
         Stands::Here(None) => writeln!(
             out,
-            "Project {project}: passed over, it has a disk here. To put a copy in its place: \
-             --project {project} --newest --replace."
+            "Project {project}: passed over, it has a {disk} here. To put a copy in its place: \
+             --project {project}{flag} --newest --replace."
         )?,
         Stands::NoCopy(why) => writeln!(
             out,
-            "Project {project}: no disk here and none to put back: {why}."
+            "Project {project}: no {disk} here and none to put back: {why}."
         )?,
     }
     Ok(())
 }
 
-fn lost(out: &mut dyn Write, control: &Store, data: &Path, now: u64) -> Result<()> {
-    let standings = choose::standings(control, data)?;
+fn lost(out: &mut dyn Write, control: &Store, data: &Path, kind: Kind, now: u64) -> Result<()> {
+    let disk = kind.disk();
+    let standings = choose::standings(control, data, kind)?;
     let mut n = 0;
     for (project, stands) in &standings {
         if !matches!(stands, Stands::Lost) {
-            say(out, project, stands, now)?;
+            say(out, project, stands, kind, now)?;
             continue;
         }
         n += 1;
-        match choose::newest(control, project, now) {
+        match choose::newest(control, project, kind, now) {
             Ok(newest) => {
                 let c = &newest.picked.copy;
                 writeln!(
                     out,
-                    "Project {project}: LOST its disk; a copy was taken {}, {} ago, {} bytes, {}.",
+                    "Project {project}: LOST its {disk}; a copy was taken {}, {} ago, {} bytes, {}.",
                     utc(c.taken_unix),
                     age(now.saturating_sub(c.taken_unix)),
                     c.main.as_ref().map_or(0, |m| m.data_size),
                     checked(c)
                 )?;
             }
-            Err(e) => writeln!(out, "Project {project}: LOST its disk; {e:#}.")?,
+            Err(e) => writeln!(out, "Project {project}: LOST its {disk}; {e:#}.")?,
         }
     }
     if n == 0 {
@@ -451,13 +518,21 @@ fn lost(out: &mut dyn Write, control: &Store, data: &Path, now: u64) -> Result<(
     Ok(())
 }
 
-fn list(out: &mut dyn Write, control: &Store, data: &Path, project: &str, now: u64) -> Result<()> {
+fn list(
+    out: &mut dyn Write,
+    control: &Store,
+    data: &Path,
+    project: &str,
+    kind: Kind,
+    now: u64,
+) -> Result<()> {
+    let disk = kind.disk();
     registered(control, project)?;
-    let found = choose::copies(control, project)?;
+    let found = choose::copies(control, project, kind)?;
     if found.is_empty() {
         writeln!(
             out,
-            "No copies of a disk of project {project} in the catalogue. {ONLY_KNOWN}"
+            "No copies of a {disk} of project {project} in the catalogue. {ONLY_KNOWN}"
         )?;
     }
     for f in &found {
@@ -466,6 +541,7 @@ fn list(out: &mut dyn Write, control: &Store, data: &Path, project: &str, now: u
             choose::Whose::Current => "of its disk",
             choose::Whose::Off => "of its disk, from before its backups were turned off",
             choose::Whose::Former => "of a deleted project of this name: always refused",
+            choose::Whose::FormerMail => "of mailboxes that were deleted: always refused",
         };
         writeln!(
             out,
@@ -477,9 +553,9 @@ fn list(out: &mut dyn Write, control: &Store, data: &Path, project: &str, now: u
             f.unfit(now).unwrap_or_else(|| checked(c)),
         )?;
     }
-    let p = Places::of(data, project)?;
-    match (p.here()?, mark::restored(data, control, project)?) {
-        (Here::Nothing, _) => writeln!(out, "It has no disk here.")?,
+    let back = choose::back(control, data, project, kind)?;
+    match (choose::here(data, project, kind)?, back) {
+        (Here::Nothing, _) => writeln!(out, "It has no {disk} here.")?,
         (_, Some(m)) => writeln!(
             out,
             "Its disk here was put back {} from {}.",
@@ -488,8 +564,8 @@ fn list(out: &mut dyn Write, control: &Store, data: &Path, project: &str, now: u
         )?,
         _ => writeln!(
             out,
-            "It has a disk here: --replace puts a copy in its place."
+            "It has a {disk} here: --replace puts a copy in its place."
         )?,
     }
-    say_kept(out, control, data, project)
+    say_kept(out, control, data, project, kind)
 }

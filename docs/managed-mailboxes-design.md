@@ -755,10 +755,21 @@ hash, for a sample weekly and all of them monthly.
 **Restoring.**
 
 - *Whole project:* the exchange of files in that design, then boot with the gate closed.
-- **What is built** is the hold on the plane's row (`store/mailbox_restore.rs`), which nothing sets yet: `restore-disk` doesn't
-  place mail disks, and the steps below aren't driven. While it lasts the plane is `starting` and only its end makes it `on`, `:587` refuses,
+- **What is built:** the hold on the plane's row (`store/mailbox_restore.rs`), the mark on the disk (`mail_vm/restore_mark.rs`) and placing a copy
+  (`restore-disk --mail`, runbook: [restore-control.md](restore-control.md), "Disks"). The keeper doesn't drive the steps below yet, so a disk that was put
+  back stays on hold.
+- **The hold.** While it lasts the plane is `starting` and only its end makes it `on`, `:587` refuses,
   and no mailbox is purged. A mailbox that is deleted when it ends is kept for 30 days from then: store and disk may both
   be from before an undelete, and neither would know.
+- **The mark lies with the disk**, because the control store may itself be put back, from any time. It is the rest of the `.mbx` file, after the plane's
+  id: when the copy was taken, its record, the restore's name (`restored_at`) and the image it is about, by inode and birth time.
+  - A marked disk boots, wakes or is adopted only if the row holds that very restore. A server from before the mark refuses the disk.
+  - It is written before the image has its name. If another image lies there, placing was cut short and nothing boots: that is
+    the disk from before, and the hold would cancel letters on it that nobody sent yet.
+  - At the end of the hold `<vm id>.restored` says "through" and stays as long as the disk; then the row; then the mark goes. A store put
+    back from the middle of the hold is told that it is over.
+- **Placing keeps every disk with mail**: the one that was here and the copy an upgrade made get another name before anything is marked. An unfinished upgrade
+  isn't a reason to refuse, for its disk may be what is lost; its record goes, and the old layers come back.
 - **IMAP clients cache by number.** A restored mailbox would hand out numbers the client already used for other
   messages, and the client would show the wrong ones or none. The restore must change every folder's `UIDVALIDITY`
   before the gate opens. Stalwart draws it at random once per folder and keeps it [R], so this is a small
@@ -808,6 +819,8 @@ Two tables in the control store, bound to the project's owner like the approval,
 - `mailbox_plane`: `mbx_id`, state (`off`, `starting`, `on`, `upgrading`, `revoked`, `failed`), layer, settings version,
   reserved memory, why it failed, whether it may have a VM on the host, and the management secret, which no
   answer or log shows. The disk's size is computed from the mailboxes.
+  Of the last restore of its disk (§7): its name and time, when the copy was taken, whether it is through, the letters cancelled and the mailboxes made
+  again. The disk's own mark outranks it.
 - `mailboxes`: a random id of the host's own, never used twice (§5.4), domain, local part, aliases, quota, last known use, state (`active`, `suspended`, `deleted` + date), the last
   deletion undone (the account in the VM is marked with it: `docs/mail-vm.md`), its id in the VM, and for each app password its **tag** (§4.4), name and state (`active`, `revoked`, `lost`: §7). Never its number, which
   is used again, nor a secret.

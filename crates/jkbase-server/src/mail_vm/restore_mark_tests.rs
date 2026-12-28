@@ -1,0 +1,170 @@
+use super::super::places::{are_of, check, claim, may_delete, unclaim};
+use super::*;
+use jkbase_control::store::MailVmLeft;
+use serde_json::json;
+
+const AT: u64 = 1_790_000_000_000_000;
+
+fn plane(row: Option<(u64, bool)>) -> MailboxPlane {
+    let restore = row.map(|(at, through)| {
+        json!({"restored_at": at, "taken_unix": 5, "through_unix": through.then_some(9)})
+    });
+    serde_json::from_value(json!({
+        "mbx_id": "mbx1", "project_id": "shop", "tenant_id": "t", "generation": "g",
+        "state": "starting", "max_mailboxes": 1, "created_unix": 0, "vm_recorded": true,
+        "disk_made": true, "restore": restore,
+    }))
+    .unwrap()
+}
+
+/// A disk of the plane, and the mark of a restore at `AT` that put it there.
+fn marked() -> (tempfile::TempDir, Mark) {
+    let dir = tempfile::tempdir().unwrap();
+    claim(dir.path(), &plane(None), true).unwrap();
+    let disk = disk(dir.path(), "shop");
+    std::fs::write(&disk, b"copy").unwrap();
+    let mark = Mark {
+        restored_at: AT,
+        taken_unix: 5,
+        record: "r/1".into(),
+        file: FileIs::of(&disk.metadata().unwrap()).unwrap(),
+    };
+    put(dir.path(), &plane(None), &mark).unwrap();
+    (dir, mark)
+}
+
+fn another_image(d: &Path) {
+    let other = d.join("other");
+    std::fs::write(&other, b"the one from before").unwrap();
+    std::fs::rename(other, disk(d, "shop")).unwrap();
+}
+
+#[test]
+fn a_marked_disk_boots_only_if_the_store_holds_that_very_restore() {
+    let (dir, _) = marked();
+    let d = dir.path();
+    for row in [
+        None,
+        Some((AT, true)),
+        Some((AT - 1, false)),
+        Some((AT + 1, false)),
+    ] {
+        let e = check(d, &plane(row)).unwrap_err().to_string();
+        assert!(e.contains("doesn't hold it"), "{row:?}: {e}");
+        let again = Stands::HoldAgain {
+            restored_at: AT,
+            taken_unix: 5,
+        };
+        assert_eq!(stands(d, &plane(row)).unwrap(), again, "{row:?}");
+    }
+    let held = plane(Some((AT, false)));
+    check(d, &held).unwrap();
+    assert_eq!(stands(d, &held).unwrap(), Stands::Held);
+    claim(d, &held, false).expect("still the plane's");
+    assert!(unmark(d, &held).is_err(), "not through");
+}
+
+#[test]
+fn a_mark_whose_image_isnt_there_boots_nothing() {
+    for gone in [false, true] {
+        let (dir, _) = marked();
+        let d = dir.path();
+        match gone {
+            true => std::fs::remove_file(disk(d, "shop")).unwrap(),
+            false => another_image(d),
+        }
+        for row in [None, Some((AT, false)), Some((AT, true))] {
+            let e = check(d, &plane(row)).unwrap_err().to_string();
+            assert!(e.contains("cut short"), "{e}");
+            assert_eq!(stands(d, &plane(row)).unwrap(), Stands::CutShort);
+        }
+        assert!(say_through(d, &plane(Some((AT, false))), 9).is_err());
+    }
+}
+
+/// Killed after each step of the end, and then with a store of the middle of the hold.
+#[test]
+fn the_end_of_the_hold_step_by_step() {
+    let (dir, _) = marked();
+    let d = dir.path();
+    let (held, over) = (plane(Some((AT, false))), plane(Some((AT, true))));
+    say_through(d, &held, 9).unwrap();
+    assert_eq!(stands(d, &held).unwrap(), Stands::EndRow);
+    say_through(d, &held, 9).expect("again");
+    assert_eq!(stands(d, &over).unwrap(), Stands::Unmark);
+    check(d, &over).unwrap();
+    unmark(d, &over).unwrap();
+    unmark(d, &over).expect("again");
+    assert_eq!(stands(d, &over).unwrap(), Stands::No);
+    let plain = std::fs::read_to_string(marker(d, "shop")).unwrap();
+    assert_eq!(plain, "mbx1", "an older server may have it again");
+
+    // An upgrade that was undone gave the disk another inode.
+    another_image(d);
+    check(d, &over).unwrap();
+    assert_eq!(stands(d, &held).unwrap(), Stands::EndRow);
+    let earlier = plane(Some((AT - 1, false)));
+    assert_eq!(stands(d, &earlier).unwrap(), Stands::EndRow);
+    let later = plane(Some((AT + 1, false)));
+    assert_eq!(stands(d, &later).unwrap(), Stands::Held);
+    assert_eq!(stands(d, &plane(None)).unwrap(), Stands::No);
+}
+
+/// The same copy once more: what was said of the last restore says nothing of this one.
+#[test]
+fn a_later_restore_isnt_through() {
+    let (dir, mark) = marked();
+    let d = dir.path();
+    say_through(d, &plane(Some((AT, false))), 9).unwrap();
+    let later = Mark {
+        restored_at: AT + 1,
+        ..mark
+    };
+    put(d, &plane(None), &later).unwrap();
+    assert!(check(d, &plane(Some((AT, true)))).is_err());
+    let stand = stands(d, &plane(Some((AT, true)))).unwrap();
+    assert!(matches!(stand, Stands::HoldAgain { restored_at, .. } if restored_at == AT + 1));
+}
+
+#[test]
+fn a_mark_that_cant_be_read_boots_nothing() {
+    let (dir, _) = marked();
+    let held = plane(Some((AT, false)));
+    std::fs::write(marker(dir.path(), "shop"), "mbx1\n{\"restored_at\":").unwrap();
+    assert!(check(dir.path(), &held).is_err());
+    assert!(stands(dir.path(), &held).is_err());
+}
+
+/// The row's upgrade was of the disk before: putting that one's copy back would replace the restored.
+#[test]
+fn no_upgrade_is_undone_over_a_marked_disk() {
+    let (dir, _) = marked();
+    let held = plane(Some((AT, false)));
+    assert!(are_of(dir.path(), &held).is_err());
+    say_through(dir.path(), &held, 9).unwrap();
+    assert!(are_of(dir.path(), &held).unwrap());
+}
+
+#[test]
+fn it_all_goes_with_the_disk() {
+    let (dir, mark) = marked();
+    let d = dir.path();
+    say_through(d, &plane(Some((AT, false))), 9).unwrap();
+    let left = |id: &str| {
+        [MailVmLeft {
+            mbx_id: id.into(),
+            project_id: "shop".into(),
+            deleted_unix: 0,
+        }]
+    };
+    assert!(may_delete(d, "shop", &left("mbx2")).is_err());
+    may_delete(d, "shop", &left("mbx1")).expect("marked, it is still its plane's");
+    std::fs::remove_file(disk(d, "shop")).unwrap();
+    unclaim(d, "shop").unwrap();
+    let disks = vm_paths::data_disks(d, VmRole::Mail);
+    assert_eq!(std::fs::read_dir(disks).unwrap().count(), 0);
+    let mut next = plane(None);
+    next.mbx_id = "mbx2".into();
+    put(d, &next, &mark).unwrap();
+    assert!(put(d, &plane(None), &mark).is_err(), "another plane's");
+}

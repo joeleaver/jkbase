@@ -377,6 +377,8 @@ rolled back, so the command names the deploy that was live when the copy was tak
 
 [restore-control.md](restore-control.md) first. Then `restore-disk` (runbook: its "Disks" section), like `restore-db`: server stopped, choose the newest good copy per disk, check the total size, place each image, report what is missing. Memory snapshots died with the old server, so every app cold-boots.
 An existing disk is replaced only with `--replace` and kept beside; a former project's copy goes to nobody. A mark beside the placed disk says which copy it is, and holds only for that very file: it is how `restore-db` knows.
+With `--mail` it does the same for the disks of mail servers, but the mark is in the disk's own `.mbx` file, comes before the disk, and keeps it from
+booting unless the control store holds that restore ([managed-mailboxes-design.md](managed-mailboxes-design.md) §7).
 A project that didn't opt in gets an empty disk and is listed.
 
 ### Apps whose managed database is on the same disk
