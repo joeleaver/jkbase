@@ -219,11 +219,11 @@ pub async fn propfind(mail: &Mail) {
     let include = format!("<D:allprop/><D:include>{long}</D:include>");
     let times = |name: &str, many| format!("<D:prop>{}</D:prop>", name.repeat(many));
     let (data, zone) = ("<C:calendar-data/>", "<C:calendar-timezone/>");
-    // A request may name 1024.
+    // A request may name 1024 properties and 512 parts, and an event counts for 64 of these.
     for (what, asked, code) in [
         ("included names", include, "207"),
         ("events too many times", times(data, 50_000), "403"),
-        ("events many times", times(data, 1000), "207"),
+        ("events many times", times(data, 8), "207"),
         ("a time zone too many times", times(zone, 40_000), "403"),
         ("a time zone many times", times(zone, 1000), "507"),
     ] {
@@ -330,10 +330,10 @@ pub async fn reports(mail: &Mail) {
         "B:addressbook-multiget",
         format!("{card}{}", href.repeat(14_000)),
     );
-    // It may name 512 parts.
+    // A filter may have 256 elements.
     for (what, many, code) in [
         ("too many filters", 38_000, "403"),
-        ("many filters", 500, "207"),
+        ("many filters", 250, "207"),
     ] {
         let filters = "<B:prop-filter name=\"FN\"/>".repeat(many);
         let inside = format!("{card}<B:filter>{filters}</B:filter>");
@@ -341,7 +341,7 @@ pub async fn reports(mail: &Mail) {
     }
     for (what, many, code) in [
         ("too many filters of events", 30_000, "403"),
-        ("many filters of events", 500, "207"),
+        ("many filters of events", 250, "207"),
     ] {
         let filters = "<C:comp-filter name=\"VEVENT\"/>".repeat(many);
         let filter = format!("<C:comp-filter name=\"VCALENDAR\">{filters}</C:comp-filter>");
@@ -504,7 +504,8 @@ pub async fn copies(mail: &Mail) {
             to("five"),
             "201",
         ),
-        ("many deleted", "DELETE /dav/cal/{me}/five", none(), "204"),
+        // "five" is the default calendar now, and that one stays.
+        ("many deleted", "DELETE /dav/cal/{me}/four", none(), "204"),
     ];
     let requests =
         requests.map(|(what, line, headers, code)| (request(what, line, &headers, none()), code));
