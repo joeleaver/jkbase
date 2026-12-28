@@ -71,10 +71,12 @@ mod restart;
 mod rollback;
 mod secrets;
 mod served;
+mod signups;
 mod slow_tier_stats;
 mod slow_tier_usage;
 mod state;
 mod tenant_bucket;
+mod tenant_quota;
 
 pub use access_keys::*;
 pub use accounts::*;
@@ -112,6 +114,7 @@ use served::*;
 pub use served::{DeployCommit, rebuild_served_deployments};
 pub use state::*;
 pub use tenant_bucket::TenantBucket;
+pub use tenant_quota::*;
 
 pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
     let cors = CorsLayer::new()

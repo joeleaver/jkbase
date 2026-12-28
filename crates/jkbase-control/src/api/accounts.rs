@@ -2,6 +2,7 @@
 //! middleware.
 
 use super::*;
+use crate::store::SignupPace;
 
 #[derive(Deserialize)]
 pub struct InitRequest {
@@ -50,10 +51,22 @@ pub(super) async fn cli_version() -> impl IntoResponse {
     Json(jkbase_common::cli_version::CliVersionInfo::current())
 }
 
-pub(super) async fn get_me(Extension(tenant): Extension<Tenant>) -> impl IntoResponse {
+pub(super) async fn get_me(
+    State(state): State<Arc<AppState>>,
+    Extension(tenant): Extension<Tenant>,
+) -> impl IntoResponse {
+    // Clients check their sign-in here, so it answers even if the projects can't be counted.
+    let projects = match state.store.project_use(&tenant.id) {
+        Ok(used) => Some(used),
+        Err(e) => {
+            tracing::warn!(tenant_id = %tenant.id, error = %e, "projects not counted");
+            None
+        }
+    };
     Json(serde_json::json!({
         "id": tenant.id,
         "email": tenant.email,
+        "projects": projects,
     }))
 }
 
@@ -77,7 +90,7 @@ pub(super) async fn init_platform(
             .into_response();
     }
 
-    match create_tenant_and_token(&state.store, &req.email, None) {
+    match create_tenant_and_token(&state.store, &req.email, None, None) {
         Ok((tenant_id, raw_token)) => {
             info!(tenant_id = %tenant_id, email = %req.email, "platform initialized");
             (
@@ -101,6 +114,7 @@ pub(super) async fn init_platform(
 
 pub(super) async fn register(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
 ) -> impl IntoResponse {
     if req.email.is_empty() || !req.email.contains('@') {
@@ -133,38 +147,18 @@ pub(super) async fn register(
             .into_response();
     }
 
-    let password_hash = match auth::hash_password(&req.password) {
-        Ok(h) => h,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: e.to_string(),
-                }),
-            )
-                .into_response();
-        }
-    };
-
-    match create_tenant_and_token(&state.store, &req.email, Some(&password_hash)) {
-        Ok((tenant_id, raw_token)) => {
+    match signups::sign_up(&state, &headers, &req.email, || {
+        auth::hash_password(&req.password)
+    }) {
+        Ok((tenant_id, token)) => {
             info!(tenant_id = %tenant_id, email = %req.email, "new tenant registered");
             (
                 StatusCode::CREATED,
-                Json(RegisterResponse {
-                    tenant_id,
-                    token: raw_token,
-                }),
+                Json(RegisterResponse { tenant_id, token }),
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )
-            .into_response(),
+        Err(refusal) => *refusal,
     }
 }
 
@@ -257,10 +251,11 @@ pub(super) async fn login(
         .into_response()
 }
 
-fn create_tenant_and_token(
+pub(super) fn create_tenant_and_token(
     store: &Store,
     email: &str,
     password_hash: Option<&str>,
+    pace: Option<SignupPace>,
 ) -> anyhow::Result<(String, String)> {
     let tenant_id = auth::generate_id();
     let tenant = Tenant {
@@ -269,7 +264,6 @@ fn create_tenant_and_token(
         password_hash: password_hash.map(|h| h.to_string()),
         created_at: auth::timestamp(),
     };
-    store.create_tenant(&tenant)?;
 
     let raw_token = auth::generate_token();
     let token_hash = auth::hash_token(&raw_token)?;
@@ -280,7 +274,7 @@ fn create_tenant_and_token(
         token_hash,
         created_at: auth::timestamp(),
     };
-    store.save_api_token(&api_token)?;
+    store.sign_up(&tenant, &api_token, pace)?;
 
     Ok((tenant_id, raw_token))
 }
