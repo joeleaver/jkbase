@@ -282,7 +282,9 @@ of work and, on a spinning disk, within the cap above. Under that cap a database
 second. On a development machine with a fast disk, starting and ending the VM took about 0.4 s, a 64 MiB index
 1.2 s and a 550 MiB database 7 s, nearly all of it processor time. With 256 MiB of memory instead of 2048, a 130 MiB index took 5 s and the same database 10 s.
 
-**A mail VM's disk** gets the disk's time, 10 minutes for the mail server, and in the monthly full check a second for every 2 MiB. The
+**A mail VM's disk** gets the disk's time, 10 minutes for the mail server, and in the monthly full check a second for every 2 MiB. On a
+development machine a mailbox of 60,000 letters (722 MiB, on a disk of 8 GiB) took 21 s in full and 5 s in part, with 1024 MiB of memory as with 2048;
+one of 20,000 (258 MiB) took 41 s in full under the cap above. Its files lay in a row, which those of a mailbox in long use don't. The
 server is the one in `/var/jkbase/baselayers`. If the report says it is too old for a store, ship the current mail layer to this machine.
 A good copy's verdict says what was looked at, and "the newest changes may be missing, amount unknown" (in the report also
 `newest_may_be_missing`) if the end of the store's log is unreadable. A copy taken in the middle of a write is so, and is no fault; a log that lost its end
