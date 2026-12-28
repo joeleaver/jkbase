@@ -1,6 +1,7 @@
 //! A move's pause against a stand-in for Firecracker, without devices.
 
 use super::held::{Held, NotHeld};
+use super::pace::fits;
 use super::*;
 use crate::disk_sweep::Running;
 use crate::ha_lease::DISK_LEASE_TTL;
@@ -96,6 +97,7 @@ fn moved(
         held: &NotHeld,
         doubt: Doubt::new("/nonexistent/doubt", "none"),
         budget: Duration::from_secs(5),
+        quiet: None,
         at: &|_| {},
     };
     pause_to_move(
@@ -283,6 +285,7 @@ fn what_the_path_leads_to_is_held_first_and_let_go_of_last() {
             held: &order,
             doubt: Doubt::new("/nonexistent/doubt", "none"),
             budget: Duration::from_secs(5),
+            quiet: None,
             at: &|_| {},
         };
         let o = pause_to_move(&vm, (old, new), &Parts::default(), |go| {
@@ -370,6 +373,7 @@ fn each_part_of_a_pause_is_timed() {
         held: &NotHeld,
         doubt: Doubt::new("/nonexistent/doubt", "none"),
         budget: Duration::from_millis(100),
+        quiet: None,
         at: &|_| {},
     };
     let parts = Parts::default();

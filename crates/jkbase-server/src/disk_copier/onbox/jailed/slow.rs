@@ -93,6 +93,9 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
     };
     // Not moved: it goes after the VM that is on it.
     let slow = slow.as_ref().unwrap();
+    // The guest then has as many writers and readers as fill its queue.
+    let hard = format!("debugfs -w -R 'write /dev/null hard' {}", j.img.display());
+    eprint!("{}", sh(&hard));
     j.start(None);
     wait_for(&j.log, 45);
     let budget = pause::BUDGET + Duration::from_millis(50);

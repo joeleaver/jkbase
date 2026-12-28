@@ -15,6 +15,10 @@ const INIT: &str = r#"#!/bin/busybox sh
 for f in /data/f*; do [ -f $f ] && echo "GUEST found ${f#/data/f} "$(/bin/busybox uniq $f); done
 noise() { while :; do /bin/busybox dd if=/dev/urandom of=/data/noise$1 bs=64k count=160 2>/dev/null; done; }
 noise 1 & noise 2 &
+if [ -f /data/hard ]; then
+  for i in 3 4 5 6 7 8; do noise $i & done
+  for d in vda vdb; do while :; do /bin/busybox dd if=/dev/$d of=/dev/null bs=64k iflag=direct 2>/dev/null; done & done
+fi
 n=1
 while :; do
   /bin/busybox yes $(/bin/busybox printf %07d $n) | /bin/busybox head -c 262144 > /data/f$((n % 40)) && /bin/busybox sync && echo "GUEST ok $n" || echo "GUEST error"
@@ -193,6 +197,7 @@ fn real_vm_moves_there_and_back() {
             held: &crate::disk_moves::held::NotHeld,
             doubt: Doubt::new(s.dir.join("doubt"), "real"),
             budget: pause::BUDGET,
+            quiet: None,
             at: &|_| {},
         };
         let heard = confirmed(&log);
