@@ -337,3 +337,68 @@ fn a_jailed_vm_is_deleted_during_its_copy() {
     }
     j.rt.block_on(lease_is_free(&platform, &j.id));
 }
+
+/// Decides whether the refusal to copy a mail disk may go: the copier itself, as the job uses it, on one
+/// whose VM runs, ended and dropped, and on the same disk asleep.
+#[test]
+#[ignore = "on-box: needs KVM + root + a static busybox + a network of its own"]
+fn the_copier_copies_a_mail_disk() {
+    let Some(mut j) = Jailed::boot("w") else {
+        return;
+    };
+    let (platform, id) = (j.platform().clone(), j.id.clone());
+    let file = j.dir.join("copy.img");
+    let c = j.rt.block_on(DiskCopier::of(&platform)).unwrap();
+    for way in ["ended", "dropped"] {
+        let heard = confirmed(&j.log);
+        let f = j.rt.block_on(frozen(&c, &id));
+        assert!(f.asleep.is_none() && j.on_loop().is_none());
+        let copy = read(&f.view, LEN);
+        wait_for(&j.log, confirmed(&j.log) + 5);
+        assert!(read(&f.view, LEN) == copy, "{way}: it moved");
+        j.rt.block_on(async {
+            let Frozen {
+                image, view, hold, ..
+            } = f;
+            drop((image, view));
+            hold.still_exact().await.unwrap();
+            match way {
+                "ended" => hold.end().await.unwrap(),
+                _ => drop(hold),
+            }
+            cleared(&c, &id).await;
+        });
+        std::fs::write(&file, copy).unwrap();
+        check(&file, heard);
+        j.assert_right(way);
+        wait_for(&j.log, confirmed(&j.log) + 3);
+    }
+    j.reopen_in_the_jail();
+    // Its VM ends as in a crash, and lets its disk go.
+    j.rt.block_on(async {
+        j.launcher.reap(&id).await.unwrap();
+        let mut plat = platform.lock().await;
+        plat.vms.remove(&id);
+        let token = plat.disk_tokens.remove(&id).unwrap();
+        let (disks, lease) = (plat.data_disk.clone(), plat.lease.clone());
+        drop(plat);
+        crate::data_disk::release_data_disk(&disks, &lease, &id, token).await;
+    });
+    let heard = confirmed(&j.log);
+    j.rt.block_on(async {
+        let f = c.freeze(&id).await.unwrap();
+        let stamp = f.asleep.unwrap();
+        std::fs::write(&file, read(&f.view, LEN)).unwrap();
+        drop((f.image, f.view));
+        f.hold.still_exact().await.unwrap();
+        f.hold.end().await.unwrap();
+        cleared(&c, &id).await;
+        assert!(c.unchanged(&id, stamp).await.unwrap());
+        lease_is_free(&platform, &id).await;
+    });
+    check(&file, heard);
+    j.start(None);
+    wait_for(&j.log, 45);
+    j.assert_right("booted again");
+    j.end_and_check();
+}

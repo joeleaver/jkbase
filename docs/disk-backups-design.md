@@ -63,7 +63,6 @@ the app goes back to loop B and the devices go, by the same steps as [the sweep]
 **What isn't copied now:**
 
 - A disk whose VM is busy (being started, stopped or deployed) for 30 s, or whose last VM isn't proven dead.
-- **The disk of a jailed VM.** A server that starts after a crash couldn't find such a VM if it was left paused. No app's VM is jailed today.
 - Any disk, while another's snapshot is in place, also one that a crash or a failed way back left.
 - If a foreign loop holds the image for a moment, the job tries again twice, 2 s apart. For anything else it waits for the [usual retry](#when-a-copy-fails).
 
@@ -328,7 +327,7 @@ space with zeros and delete the file, which also makes the copies smaller. Givin
 
 - **A project setting in the control store**, `disk_backup`, off by default. Not in `jkbase.toml`: it costs money, and a deploy token or an old branch mustn't change it. The setting is the project's live disk item itself: on is one, off is none. The operator-only `offsite_backup` flag in the project's row, and `PUT /projects/{id}/offsite-backup`, came before it and are gone; a row that still has the flag loads, and the flag counts for nothing.
 - **The project's owner sets it** (`jkbase backup disk on|off`, console). An admin can too. Each change is logged with who and when.
-- It covers the project's app disk. A dedicated database VM's disk isn't copied: managed databases have their own backups, always. Nor is a mail VM's: it stays on its own loop for as long as it runs, so it can't be moved to a copy's device.
+- It covers the project's app disk. A dedicated database VM's disk isn't copied: managed databases have their own backups, always. Nor is a mail VM's yet: the copier can take one (a jailed VM's node, and what the server holds open for it, follow each move), but no job asks for it.
 - **Off, or the disk deleted:** the job stops, then a retire note goes, so every copy is gone about 30 days later. On again starts a **new item** (`data-disk:<incarnation>`, as databases do), because
   copies arriving for a retired item raise an alert.
 - **Billed on the image's allocated bytes** at each nightly copy, averaged over the month. Not on compressed size, which the tenant can't predict. Retired copies aren't billed.
