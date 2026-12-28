@@ -8,7 +8,7 @@ use crate::disk_moves::held::Pinned;
 use crate::disk_moves::records::DiskRecords;
 use crate::disk_moves::{On, Vm, back, doubt};
 use crate::disk_recovery::Site;
-use crate::disk_sweep_jail::{JailOf, put_path_right, stay_bound};
+use crate::disk_sweep_jail::{JailOf, only_live, put_path_right, stay_bound};
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::PlatformState;
 use crate::vm_launch::Launcher;
@@ -214,20 +214,20 @@ pub(crate) async fn sweep_disk(
         let Some(d) = &taken.devices else {
             return Ok(true);
         };
-        if let Some(r) = &running {
-            come_back(lock, d, r)?;
-        }
-        let live = d.node().to_path_buf();
-        let on = put_path_right(&mut JailOf {
+        let mut jail = JailOf {
             launcher,
-            live,
+            live: d.node().to_path_buf(),
             running: running.as_ref(),
             copies: &copies,
             id: lock.id(),
-        })?;
+        };
+        if let Some(r) = &running {
+            come_back(lock, d, r, &mut jail)?;
+        }
+        let on = put_path_right(&mut jail)?;
         let removed = d.remove_within(LOOK_WAIT);
         if let Some(on) = on.filter(|_| d.is_removed()) {
-            stay_bound(lock.id(), || copies.keep_bound(lock.id(), &on));
+            stay_bound(lock.id(), copies.keep_bound(lock.id(), &on));
         }
         removed?;
         Ok(true)
@@ -276,11 +276,11 @@ async fn leased(
 }
 
 /// Move the VM off the live device on to loop B, if it is there.
-fn come_back(lock: &VmGuard, d: &CopyDevices, r: &Running) -> Result<()> {
+fn come_back(lock: &VmGuard, d: &CopyDevices, r: &Running, jail: &mut JailOf) -> Result<()> {
     // First, whatever becomes of the VM: its area is in the way of every other disk's copy. If it stays
     // only because a reader has it open, that is in nobody's way. Else `back` refuses.
     let dropped = d.drop_frozen();
-    let went = off_the_live_device(lock, d, r);
+    let went = off_the_live_device(lock, d, r, jail);
     also_the_view(went, dropped.map_err(Into::into))
 }
 
@@ -295,11 +295,17 @@ fn also_the_view(went: Result<()>, dropped: Result<()>) -> Result<()> {
     }
 }
 
-fn off_the_live_device(lock: &VmGuard, d: &CopyDevices, r: &Running) -> Result<()> {
+fn off_the_live_device(
+    lock: &VmGuard,
+    d: &CopyDevices,
+    r: &Running,
+    jail: &mut JailOf,
+) -> Result<()> {
     let on_it = has_open_still(r.fc.pid, r.fc.starttime, d.node());
     if !on_it.context("whether the VM is on the live device")? {
         return Ok(());
     }
+    only_live(jail, d.node())?;
     let vm = Vm {
         api: &r.api,
         drive_id: "data",

@@ -1085,7 +1085,8 @@ guest_port   = 9987              # REQUIRED — the loopback port your service b
 | `jkbase rollback [--version N] [--force]` | Roll back to a previous deployment |
 | `jkbase deployments` | Show deployment history |
 | `jkbase logs [-f] [--service X] [-n N] [--json]` | Tail server logs (`-f` to follow) |
-| `jkbase usage` | Month-to-date metered usage (CPU, bandwidth, storage, build-minutes) |
+| `jkbase usage` | Month-to-date metered usage (CPU, bandwidth, storage, build-minutes), and your account's projects against its limit |
+| `jkbase account` | The account you are signed in to: email, id, and projects against its limit |
 | `jkbase slow-tier` | Slow storage tier: stored (and not yet moved), budget, reads, estimated cost |
 | `jkbase backup [--files [--after V] [--limit N]] [--json]` | Backups off the server: last copies and whether they have every file as it is now, files not sent yet and why, and share of the account's limit used |
 | `jkbase quota [--set-storage-gib N] [--set-bandwidth-gib N] [--set-build-minutes N]` | Show / restrict per-project quotas |
@@ -1124,6 +1125,13 @@ bigger VM queues instead of overcommitting the box. Once a deploy's build is adm
 `jkbase deploy` polls for the project's build timeout plus 5 minutes. (CLI 0.2.1 and older stop
 waiting after 12 minutes and say the build did not finish; it carries on, and goes live if it
 succeeds.)
+
+**Accounts.** An account may have **20 projects** by default. Every project counts: running, asleep,
+never deployed, or still being deleted. An account at or over its limit can't create another; the
+projects it has keep deploying, restarting and waking. With the admin token,
+`jkbase account --id ACCOUNT --set-max-projects N` raises or lowers it (the owner finds the id with
+`jkbase account`). New accounts are limited too: 10 an hour and 20 a day from one address, 30 an hour
+and 100 a day on the whole platform. Signing in to an existing account is not affected.
 
 ---
 

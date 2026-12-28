@@ -105,6 +105,23 @@ pub(crate) struct Real {
     pub rt: tokio::runtime::Runtime,
 }
 
+/// The guest's rootfs in `dir`, which is returned, and its empty disk at `img`.
+pub(crate) fn make(dir: &Path, img: &Path) -> PathBuf {
+    let (root, rootfs) = (dir.join("guest"), dir.join("rootfs.ext4"));
+    for d in ["bin", "sbin", "dev", "data", "proc"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::copy("/usr/bin/busybox", root.join("bin/busybox")).unwrap();
+    std::fs::write(root.join("sbin/init"), INIT).unwrap();
+    let (r, i) = (root.display(), img.display());
+    let made = sh(&format!(
+        "chmod 755 {r}/sbin/init && mkfs.ext4 -q -d {r} {} 32M && truncate -s 256M {i} && mkfs.ext4 -q -F {i} && echo made",
+        rootfs.display()
+    ));
+    assert!(made.contains("made"), "{made}");
+    rootfs
+}
+
 /// `None` where the variables aren't set.
 pub(crate) fn boot(tag: &str) -> Option<Real> {
     if ["JKB_DATA", "JKB_FC_RELEASE"]
@@ -115,18 +132,7 @@ pub(crate) fn boot(tag: &str) -> Option<Real> {
         return None;
     }
     let s = Scratch::new(tag);
-    let (root, rootfs) = (s.dir.join("guest"), s.dir.join("rootfs.ext4"));
-    for d in ["bin", "sbin", "dev", "data", "proc"] {
-        std::fs::create_dir_all(root.join(d)).unwrap();
-    }
-    std::fs::copy("/usr/bin/busybox", root.join("bin/busybox")).unwrap();
-    std::fs::write(root.join("sbin/init"), INIT).unwrap();
-    let (r, i) = (root.display(), s.img.display());
-    let made = sh(&format!(
-        "chmod 755 {r}/sbin/init && mkfs.ext4 -q -d {r} {} 32M && truncate -s 256M {i} && mkfs.ext4 -q -F {i} && echo made",
-        rootfs.display()
-    ));
-    assert!(made.contains("made"), "{made}");
+    make(&s.dir, &s.img);
     let on = losetup(&s.img);
     let rt = tokio::runtime::Runtime::new().unwrap();
     let vm = rt.block_on(start(&s, &on, "run"));

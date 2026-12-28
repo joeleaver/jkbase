@@ -212,6 +212,28 @@ mod tests {
         assert!(DataDrive::jailed(Path::new("/jail"), 200_002).is_jailed());
     }
 
+    /// As where there is no descriptor left to look at it with: the new node is the VMM's by then, and
+    /// is shut by the descriptor that made it so.
+    #[test]
+    fn a_new_node_that_cant_be_looked_at_again_is_shut() {
+        let dir = tempfile::tempdir().unwrap();
+        let (jail, away) = (dir.path().join("jail"), dir.path().join("away"));
+        std::fs::create_dir(&jail).unwrap();
+        let owners = std::cell::RefCell::new(Vec::new());
+        let own = |_: &File, uid| {
+            owners.borrow_mut().push(uid);
+            if uid == VMM {
+                std::fs::rename(&jail, &away)?;
+            }
+            Ok(())
+        };
+        let made = |p: &Path| Ok(std::fs::write(p, "new")?);
+        assert!(replace(&jail.join("data"), &own, VMM, made).is_err());
+        assert_eq!(*owners.borrow(), [VMM, 0]);
+        let left = std::fs::metadata(away.join("data.new")).unwrap();
+        assert_eq!(left.mode() & 0o777, 0);
+    }
+
     #[test]
     fn a_node_is_replaced_whole_or_not_at_all() {
         let dir = tempfile::tempdir().unwrap();

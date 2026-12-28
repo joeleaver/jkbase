@@ -181,7 +181,7 @@ impl Driver<'_> {
         k.sessions.cut_vm(&id);
         let lock = stop::stop_held(&k.platform, lock).await?;
         vm.reached(Reached::Stopped).await;
-        end_copy_for_good(&k.platform, &lock).await?;
+        let lock = end_copy_for_good(&k.platform, lock).await?;
         let (lock, copy_ino) = copy(kept.clone(), lock).await?;
         drop(room); // the file says it all now
         vm.reached(Reached::CopyWhole).await;

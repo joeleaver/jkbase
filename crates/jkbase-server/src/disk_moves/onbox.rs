@@ -125,7 +125,7 @@ impl Told {
 }
 
 /// The frozen device, read as the copier reads it.
-pub(super) fn read_frozen(d: &CopyDevices, bytes: usize) -> Vec<u8> {
+pub(crate) fn read_frozen(d: &CopyDevices, bytes: usize) -> Vec<u8> {
     let f = d.open_frozen().unwrap();
     let mut buf = vec![0u8; MB + 4096];
     let skip = buf.as_ptr().align_offset(4096);
@@ -139,7 +139,7 @@ pub(super) fn read_frozen(d: &CopyDevices, bytes: usize) -> Vec<u8> {
     all
 }
 
-pub(super) fn worst(name: &str, mut ms: Vec<f64>) {
+pub(crate) fn worst(name: &str, mut ms: Vec<f64>) {
     ms.sort_by(f64::total_cmp);
     let at = |p: f64| ms[((ms.len() - 1) as f64 * p) as usize];
     eprintln!(
@@ -151,7 +151,7 @@ pub(super) fn worst(name: &str, mut ms: Vec<f64>) {
     );
 }
 
-pub(super) fn ms(m: &Moved) -> f64 {
+pub(crate) fn ms(m: &Moved) -> f64 {
     m.pause.unwrap().as_secs_f64() * 1e3
 }
 

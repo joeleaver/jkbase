@@ -14,15 +14,16 @@ function reason(l) {
   return "The last try failed.";
 }
 
-function fate(l) {
-  if (state.mailboxesOff) return "We keep it, and don't try to deliver it now.";
+// Nothing is delivered while mailboxes are off, or the project's mail was stopped (`revoked`).
+function fate(l, stopped) {
+  if (stopped) return "We keep it, and don't try to deliver it now.";
   if (!l.set_aside) return "We keep trying.";
   if (l.deleted_in_secs == null) return "Set aside: we no longer try.";
   var days = Math.max(1, Math.ceil(l.deleted_in_secs / 86400));
   return "Set aside: we no longer try, and delete it in " + days + (days === 1 ? " day" : " days") + " or later.";
 }
 
-function actions(project, l) {
+function actions(project, l, stopped) {
   var busy = state.heldBusy || state.heldLoading ? "disabled" : null;
   if (state.heldDeleteConfirm === l.id) {
     return h("div", { className: "domain-actions" },
@@ -39,7 +40,7 @@ function actions(project, l) {
     );
   }
   return h("div", { className: "domain-actions" },
-    state.mailboxesOff ? null : h("button", {
+    stopped ? null : h("button", {
       className: "btn btn-secondary btn-sm",
       disabled: busy,
       onClick: function() { settleHeldMail(project.id, l.id, "deliver"); },
@@ -52,24 +53,25 @@ function actions(project, l) {
   );
 }
 
-function letter(project, l) {
+function letter(project, l, stopped) {
   return h("div", { className: "domain-item" },
     h("div", { className: "domain-head" },
       h("span", { className: "domain-host" }, l.mailbox || "Unknown mailbox"),
       h("span", { className: "badge " + (l.set_aside ? "badge-pending" : "badge-accent") },
         l.set_aside ? "set aside" : "waiting"),
       h("span", { className: "domain-spacer" }),
-      actions(project, l)
+      actions(project, l, stopped)
     ),
     h("div", { className: "domain-hint", style: "overflow-wrap: anywhere" },
       "From " + (l.from || "(no sender)") + " to " + l.to.join(", ") + " · " +
       formatDateTimeMs(l.received_unix * 1000) + " · " + fmtBytes(l.size)),
-    h("div", { className: "domain-hint" }, reason(l) + " " + fate(l))
+    h("div", { className: "domain-hint" }, reason(l) + " " + fate(l, stopped))
   );
 }
 
-export function renderHeldMailView(project) {
+export function renderHeldMail(project, revoked) {
   var letters = state.heldMail;
+  var stopped = revoked || state.mailboxesOff;
   var body;
   if (!letters) {
     body = state.heldError ? null
@@ -77,34 +79,35 @@ export function renderHeldMailView(project) {
   } else if (!letters.length) {
     body = h("div", { className: "empty-state" },
       h("div", { className: "empty-state-title" }, "No mail is waiting"),
-      state.mailboxesOff ? null
+      stopped ? null
         : h("div", { className: "empty-state-desc" }, "Letters show here when we can't deliver them at once.")
     );
   } else {
-    body = letters.map(function(l) { return letter(project, l); });
+    body = letters.map(function(l) { return letter(project, l, stopped); });
   }
   var again = state.heldError || (letters && state.heldNext);
   var more = state.heldError ? state.heldMore : true;
   var label = !state.heldError ? "Show more" : letters && !more ? "Reload" : "Try again";
-  return h("div", { className: "feature-content-inner" },
-    state.heldError ? h("div", { className: "error-banner" }, state.heldError) : null,
-    state.heldNote ? h("div", { className: "success-banner" }, state.heldNote) : null,
-    h("div", { className: "card" },
-      h("div", { className: "card-static" },
-        h("div", { className: "card-title", style: "margin-bottom: 6px" }, "Mail that is waiting"),
-        h("div", { className: "section-desc", style: "margin-bottom: 10px" },
-          state.mailboxesOff
+  return h("div", { className: "card" },
+    h("div", { className: "card-static" },
+      h("div", { className: "card-title", style: "margin-bottom: 6px" }, "Mail that is waiting"),
+      h("div", { className: "section-desc", style: "margin-bottom: 10px" },
+        revoked
+          ? "Letters accepted before mail was stopped. They aren't delivered. We keep them until mail " +
+            "is approved again; you can delete them."
+          : state.mailboxesOff
             ? "Mailboxes are switched off on this platform. New mail isn't accepted, and the letters " +
               "here aren't delivered. We keep them until mailboxes are on again; you can delete them."
             : "Letters we accepted for your mailboxes and couldn't deliver yet. After 14 days we set a " +
               "letter aside, and at least 30 days later we delete it. We write to you before each step."),
-        body,
-        again ? h("button", {
-          className: "btn btn-secondary btn-sm",
-          disabled: state.heldLoading ? "disabled" : null,
-          onClick: function() { loadHeldMail(project.id, more); },
-        }, state.heldLoading ? "Loading..." : label) : null
-      )
+      state.heldError ? h("div", { className: "error-banner" }, state.heldError) : null,
+      state.heldNote ? h("div", { className: "success-banner" }, state.heldNote) : null,
+      body,
+      again ? h("button", {
+        className: "btn btn-secondary btn-sm",
+        disabled: state.heldLoading ? "disabled" : null,
+        onClick: function() { loadHeldMail(project.id, more); },
+      }, state.heldLoading ? "Loading..." : label) : null
     )
   );
 }

@@ -160,6 +160,8 @@ async fn in_an_upgrade_there_is_no_copy_and_after_it_there_is() {
         assert_eq!(report.done, [(vm("shop"), skipped)], "{meanwhile}");
         assert!(report.failed.is_empty());
         r.assert_no_copy(&item);
+        let frozen = r.log().iter().any(|l| l.starts_with("freeze"));
+        assert_eq!(frozen, meanwhile, "a known upgrade's VM isn't even paused");
         *r.devices.on_freeze.lock().unwrap() = None;
         let plane = r.store.mailbox_plane("shop").unwrap().unwrap();
         let ended = UpgradeMove::Refused("why");

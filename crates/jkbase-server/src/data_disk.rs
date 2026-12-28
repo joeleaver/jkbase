@@ -6,6 +6,7 @@ use crate::platform::PlatformState;
 use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_launch::Launcher;
 use crate::vm_lock::VmGuard;
+use crate::vm_ops::to_the_end;
 use crate::vm_runtime::reap_firecracker;
 use anyhow::{Context, Result};
 use jkbase_substrate::disk_copy::Copies;
@@ -214,15 +215,17 @@ pub(crate) async fn fence_data_disk(
 ) -> Result<DiskLeaseGuard> {
     let asked = tokio::time::Instant::now();
     let token = loop {
-        // A copy of the sleeping disk has it.
-        if let Some(t) = data_disk
-            .copies_of(project_id)
-            .and_then(|c| c.take_lease(project_id))
+        // A copy of the sleeping disk has it, and keeps it until it is renewed: a caller dropped meanwhile
+        // loses nothing.
+        if let Some(copies) = data_disk.copies_of(project_id)
+            && let Some((_, t)) = copies.leases().into_iter().find(|(id, _)| id == project_id)
         {
-            if lease.renew(&t, DISK_LEASE_TTL).await.is_ok() {
-                break t;
+            let renewed = lease.renew(&t, DISK_LEASE_TTL).await.is_ok();
+            match copies.take_lease(project_id) {
+                Some(t) if renewed => break t,
+                Some(t) => drop(lease.release(&t).await),
+                None => {}
             }
-            let _ = lease.release(&t).await;
         }
         match lease.acquire(project_id, host_id, DISK_LEASE_TTL).await {
             Ok(t) => break t,
@@ -355,27 +358,33 @@ pub(crate) async fn release_data_disk(
 /// The VM `vm` is the lock of is down, and its image is about to be read as a whole or to be another
 /// file: end the copy that may read on, or the next boot would go on to that one's device, over the file
 /// of before. A copy that is only being prepared is given up, and refuses another file by itself.
+///
+/// Runs to its end, and keeps the lock until then, even if the caller is dropped: the lease is in nobody's
+/// hands but its own from the copy to the release, and lost with it no VM could have the disk.
 pub(crate) async fn end_copy_for_good(
-    platform: &tokio::sync::Mutex<PlatformState>,
-    vm: &VmGuard,
-) -> Result<()> {
-    let id = vm.id();
-    let (copies, lease) = {
-        let plat = platform.lock().await;
-        (plat.data_disk.copies_of(id).cloned(), plat.lease.clone())
-    };
-    let Some(copies) = copies else {
-        return Ok(());
-    };
-    // Whatever comes of the rest, no copy has it any more that could renew or release it.
-    let by_copy = copies.take_lease(id);
-    let vm = id.to_string();
-    let ended = tokio::task::spawn_blocking(move || copies.end(&vm)).await;
-    if let Some(token) = by_copy {
-        lease.release(&token).await?;
-    }
-    ended?.context("end the copy of its disk")?;
-    Ok(())
+    platform: &Arc<tokio::sync::Mutex<PlatformState>>,
+    vm: VmGuard,
+) -> Result<VmGuard> {
+    let platform = platform.clone();
+    to_the_end(async move {
+        let id = vm.id().to_string();
+        let (copies, lease) = {
+            let plat = platform.lock().await;
+            (plat.data_disk.copies_of(&id).cloned(), plat.lease.clone())
+        };
+        let Some(copies) = copies else {
+            return Ok(vm);
+        };
+        // Whatever comes of the rest, no copy has it any more that could renew or release it.
+        let by_copy = copies.take_lease(&id);
+        let ended = tokio::task::spawn_blocking(move || copies.end(&id)).await;
+        if let Some(token) = by_copy {
+            lease.release(&token).await?;
+        }
+        ended?.context("end the copy of its disk")?;
+        Ok(vm)
+    })
+    .await
 }
 
 /// End the copy of a disk no VM has any more, so that nothing keeps a loop on it. A preparation goes on:
