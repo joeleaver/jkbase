@@ -373,8 +373,6 @@ async fn how_its_backups_stand() {
         (&j!("mail"), &Value::Null)
     );
 
-    let unseen = mail().await.unwrap();
-    assert_eq!(unseen["nightly"], Value::Null, "before the job ever looked");
     let item = st.store.mail_disk_item("a", &seen.mbx_id).unwrap().unwrap();
     assert_eq!(mail().await.unwrap()["nightly"], Value::Null, "none yet");
     let copy = |name: &str, taken| {

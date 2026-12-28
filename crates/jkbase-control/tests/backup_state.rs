@@ -17,7 +17,7 @@ use jkbase_control::api::{
 use jkbase_control::auth::{self, ApiToken};
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::{
-    CopySchedule, DEFAULT_QUOTA, LedgerOwner, Project, ProjectState, SentObject, Store,
+    CopySchedule, DEFAULT_QUOTA, LedgerOwner, PlaneStep, Project, ProjectState, SentObject, Store,
     VerdictOutcome,
 };
 
@@ -411,6 +411,18 @@ async fn what_should_be_copied_is_listed_uncopied() {
     w.files.lock().unwrap().files.copy = LastCopy::NoStore;
     assert_eq!(kinds("app").await, ["database"]);
     assert!(kinds("sibling").await.is_empty());
+    // A mail server's disk, before the copy job ever looked.
+    let tenant = w.store.get_project("sibling").unwrap().unwrap().tenant_id;
+    w.store.approve_mail("sibling", "", 1).unwrap();
+    (w.store
+        .enable_mailboxes("sibling", &tenant.unwrap(), 1 << 20, 1))
+    .unwrap();
+    assert!(kinds("sibling").await.is_empty(), "no disk yet");
+    let plane = w.store.mailbox_plane("sibling").unwrap().unwrap();
+    let plane = w.store.record_mail_vm(&plane).unwrap().plane;
+    let on = w.store.step_mailbox_plane(&plane, PlaneStep::On);
+    on.unwrap().unwrap();
+    assert_eq!(kinds("sibling").await, ["mail"]);
 
     // Begun, it is listed once.
     let db = w.store.db_incarnation("app").unwrap().unwrap();
