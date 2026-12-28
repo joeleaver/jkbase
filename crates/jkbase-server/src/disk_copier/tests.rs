@@ -191,9 +191,9 @@ fn only_a_held_loop_is_worth_another_try_at_once() {
     assert!(matches!(other, NotFrozen::Failed(_)));
 }
 
-/// Before anything is prepared, and again under the lock, as it may have been booted in between.
+/// By the look before anything is prepared, and by the one under the lock: a jail changes neither.
 #[tokio::test]
-async fn a_jailed_vm_is_refused() {
+async fn a_jailed_vm_is_taken_on_as_any_other() {
     let h = Host::new();
     let c = copier(&h).await;
     let vm = h.run_vm(ID).await;
@@ -202,8 +202,7 @@ async fn a_jailed_vm_is_refused() {
         let taken = spawn_blocking(move || c.take(&lock)).await.unwrap();
         format!("{:#}", taken.err().unwrap())
     };
-    c.agent_of(ID).await.unwrap();
-    assert!(!take().await.contains("jailed"));
+    let (agent, plain) = (c.agent_of(ID).await.unwrap(), take().await);
 
     let jail = JailConfig {
         jailer_bin: "/bin/jailer".into(),
@@ -220,10 +219,8 @@ async fn a_jailed_vm_is_refused() {
     let fc = h.plat().await.vms[ID].process().unwrap();
     let jailed = VmInstance::adopt_unchecked_jail(ID, &jail, &run, fc.pid, fc.starttime);
     h.plat().await.vms.insert(ID.into(), jailed.unwrap());
-    let refused = c.agent_of(ID).await.unwrap_err().to_string();
-    assert!(refused.contains("jailed"), "{refused}");
-    let refused = take().await;
-    assert!(refused.contains("jailed"), "{refused}");
+    assert_eq!(c.agent_of(ID).await.unwrap(), agent);
+    assert_eq!(take().await, plain);
     drop(vm);
 }
 
