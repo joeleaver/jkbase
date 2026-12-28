@@ -91,7 +91,8 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
     let Some(mut j) = Jailed::asleep_on("w", |dir| slow = Some(Slow::mount(dir))) else {
         return;
     };
-    let slow = slow.unwrap();
+    // Not moved: it goes after the VM that is on it.
+    let slow = slow.as_ref().unwrap();
     j.start(None);
     wait_for(&j.log, 45);
     let budget = pause::BUDGET + Duration::from_millis(50);
