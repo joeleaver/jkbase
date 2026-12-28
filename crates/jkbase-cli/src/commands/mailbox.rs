@@ -8,6 +8,7 @@ use super::mailbox_access::{PasswordCommand, run_invite, run_password, run_setti
 use super::mailbox_export::run_export;
 use super::mailbox_held::{HeldCommand, run_held};
 use super::mailbox_disks::{give_up_disk, restore_lines};
+use super::mailbox_restored::{plane_state, run_admin_restored, run_drop_queue, run_restored};
 use super::mailbox_upgrade::{Which, last_upgrade, run_upgrade};
 use super::mail_outbound::{admin_post, project_segment};
 use super::usage::fmt_bytes;
@@ -58,6 +59,12 @@ pub enum MailboxesCommand {
     },
     /// Whether this project has mailboxes, and how many it can have
     Status {
+        #[command(flatten)]
+        at: At,
+    },
+    /// What the last restore of this project's mail from a copy changed: the waiting letters that were
+    /// cancelled, and the mailboxes that were made again
+    Restored {
         #[command(flatten)]
         at: At,
     },
@@ -201,6 +208,26 @@ pub enum MailAdminCommand {
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
     },
+    /// How the last restore of a project's mail stands: why it isn't through, and what it changed
+    Restored {
+        project: String,
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: String,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// Delete every letter that waits in the queue of a restored mail disk, also those to the project's own
+    /// mailboxes: for good. Only after the steps of the restore failed; the owner is shown it
+    DropRestoredQueue {
+        project: String,
+        /// Don't ask first
+        #[arg(short, long)]
+        yes: bool,
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: String,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
     /// Which project has mail on the platform's own domain, and its DNS records
     PlatformDomain {
         #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
@@ -283,7 +310,7 @@ fn mailbox_lines(m: &Value) -> String {
 }
 
 fn print_plane(v: &Value) {
-    println!("Mailboxes: {}, at most {}", text(v, "state"), v["max_mailboxes"]);
+    println!("Mailboxes: at most {}, {}", v["max_mailboxes"], plane_state(v));
 }
 
 pub(super) async fn run_mailboxes(cmd: MailboxesCommand) -> anyhow::Result<()> {
@@ -291,6 +318,7 @@ pub(super) async fn run_mailboxes(cmd: MailboxesCommand) -> anyhow::Result<()> {
     let req = match cmd {
         MailboxesCommand::Enable { at } => client.post(at.url("plane")?),
         MailboxesCommand::Status { at } => client.get(at.url("plane")?),
+        MailboxesCommand::Restored { at } => return run_restored(at).await,
     };
     print_plane(&api_json(req.send().await?).await?);
     Ok(())
@@ -439,6 +467,12 @@ pub(super) async fn run_mail_admin(cmd: MailAdminCommand) -> anyhow::Result<()> 
         }
         MailAdminCommand::GiveUpDisk { project, disk, admin_token, api } => {
             println!("{}", give_up_disk(&api, &admin_token, &project, &disk).await?)
+        }
+        MailAdminCommand::Restored { project, admin_token, api } => {
+            run_admin_restored(&api, &admin_token, &project).await?
+        }
+        MailAdminCommand::DropRestoredQueue { project, yes, admin_token, api } => {
+            run_drop_queue(&api, &admin_token, &project, yes).await?
         }
         MailAdminCommand::Limits {
             project,

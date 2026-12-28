@@ -179,6 +179,21 @@ async fn it_looks_on_to_the_end() {
     assert_eq!(ran.asked, [("POST a".to_string(), body)]);
 }
 
+/// The mail disk was restored from a copy meanwhile: that is no success, and there may be no copy.
+#[tokio::test]
+async fn one_cut_short_by_a_restore_isnt_called_done() {
+    let cut = with(at("a", "on", 5, "kept"), "why", json!("the disk was restored"));
+    let answers = vec![
+        list(&[never("a")]),
+        ("POST a", vec![begun("a")]),
+        ("GET a", vec![(200, cut)]),
+    ];
+    let ran = run(Some(&["a", "a"]), false, answers).await;
+    let how = ran.end.unwrap_err() + &ran.said;
+    assert!(how.contains("the disk was restored"), "{how}");
+    assert!(how.contains("If a mail disk from before") && !how.contains("done;"), "{how}");
+}
+
 fn still_running() -> String {
     "a: still running: the new version is started and checked. It goes on without this command; \
      run it again to look on"
