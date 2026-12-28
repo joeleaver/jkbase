@@ -1,5 +1,5 @@
 {
-  "version": 4,
+  "version": 5,
   "steps": [
     {
       "why": "Home of the host's own two accounts. Its DKIM and DNS are nobody's job.",
@@ -515,6 +515,14 @@
       "key": "@type",
       "objects": [
         {"@type": "Stdout", "enable": true, "level": "warn", "ansi": false, "multiline": false, "buffered": true, "lossy": false, "eventsPolicy": "exclude", "events": {}}
+      ]
+    },
+    {
+      "why": "A server on a restored disk runs in this role until the host is through with the disk: its queue is of the copy's time. Any other start names no role and does everything.",
+      "only": "x:ClusterRole",
+      "key": "name",
+      "objects": [
+        {"name": "queue-held", "listeners": {"@type": "EnableAll"}, "tasks": {"@type": "DisableSome", "taskTypes": {"outboundMta": true}}}
       ]
     },
     {

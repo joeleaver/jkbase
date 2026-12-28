@@ -7,7 +7,7 @@
 //! mutex, so of the two only one can happen.
 //!
 //! What it can't cut short is a request that hangs inside Firecracker: the resume queues behind it, and
-//! behind the guest's I/O ([`io_hold`](crate::io_hold) keeps that away).
+//! behind the guest's I/O, which it does on the thread that answers.
 //! After [`ANSWER_WAIT`] in all, from the pause on, the VM is reported as [`Resumed::No`], and the caller stops it.
 //!
 //! It blocks: not for an async thread.
@@ -370,7 +370,7 @@ fn finish(api: &Api, pause: &mut Pause<'_>) -> Resumed {
 }
 
 /// One request over a connection of its own.
-pub(crate) fn once(api: &Api, method: &str, path: &str, body: &str, wait: Duration) -> Result<String> {
+fn once(api: &Api, method: &str, path: &str, body: &str, wait: Duration) -> Result<String> {
     let mut s = Sending {
         conn: connect(api)?,
         state: State::Frozen,

@@ -21,7 +21,6 @@
 mod hold;
 
 use crate::agent_client::sync_agent;
-use crate::disk_moves::quiet::Quiet;
 use crate::disk_moves::{LEAVING, On, Vm, doubt, there};
 use crate::disk_recovery::Site;
 use crate::disk_sweep::{Running, not_left_paused, sweep_disk};
@@ -313,7 +312,7 @@ impl DiskCopier {
             held: &r.held,
             doubt: doubt(r.fc.pid, r.fc.starttime).until(Instant::now() + PUSH_WAIT),
             budget: pause::BUDGET,
-            quiet: Quiet::of(&r.fc, r.drive.is_jailed()),
+            is_jailed: r.drive.is_jailed(),
             at: &|_| {},
         };
         let moved = there(lock, &d, &from, &vm);

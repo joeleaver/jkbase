@@ -4,6 +4,7 @@
 use super::*;
 use crate::disk_moves::onbox::rounds;
 use std::cell::Cell;
+use std::sync::Mutex as StdMutex;
 
 /// What is added to each request, in ms. The last ones are far past a pause's budget.
 const DELAYS: [u32; 6] = [0, 10, 50, 200, 1000, 3000];
@@ -128,6 +129,53 @@ impl Clock<'_> {
     }
 }
 
+/// When the VM's only CPU waited for a disk itself, as Firecracker's thread for it. That is the guest's console:
+/// a file on the slow disk, written on that thread, which then waits for the file system's journal or for its
+/// unwritten pages. A paused CPU waits for a message, and so never like this.
+struct Waits(Arc<StdMutex<Vec<(Instant, Instant)>>>);
+
+impl Waits {
+    /// Looks until the VM is gone.
+    fn of(pid: u32) -> Self {
+        // Between two looks further apart nobody knows.
+        const NEAR: Duration = Duration::from_millis(20);
+        let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).unwrap();
+        let mut tasks = tasks.map(|t| t.unwrap().path());
+        let is_cpu = |t: &PathBuf| {
+            let name = std::fs::read_to_string(t.join("comm")).unwrap();
+            name.starts_with("fc_vcpu")
+        };
+        let stat = tasks.find(is_cpu).expect("the CPU's thread").join("stat");
+        let waits = Arc::new(StdMutex::new(Vec::<(Instant, Instant)>::new()));
+        let seen = waits.clone();
+        std::thread::spawn(move || {
+            let mut last = None;
+            while let Ok(stat) = std::fs::read_to_string(&stat) {
+                let now = Instant::now();
+                let state = stat.rsplit_once(')').unwrap().1.trim_start();
+                let is_waiting = state.starts_with('D');
+                if is_waiting && let Some(last) = last.filter(|l| now - *l < NEAR) {
+                    let mut seen = seen.lock().unwrap();
+                    match seen.last_mut() {
+                        Some(w) if w.1 == last => w.1 = now,
+                        _ => seen.push((last, now)),
+                    }
+                }
+                last = is_waiting.then_some(now);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        Self(waits)
+    }
+
+    /// How long of the time from `from` to `to`.
+    fn within(&self, from: Instant, to: Instant) -> Duration {
+        let waits = self.0.lock().unwrap();
+        let both = |w: &(Instant, Instant)| w.1.min(to).saturating_duration_since(w.0.max(from));
+        waits.iter().map(both).sum()
+    }
+}
+
 /// `12.34`, or `1234`: a line that another wrote into is none.
 fn hundredths(said: &str) -> Option<Duration> {
     let n: u64 = said.replace('.', "").parse().ok()?;
@@ -146,9 +194,7 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
     };
     // Not moved: it goes after the VM that is on it.
     let slow = slow.as_ref().unwrap();
-    // The guest then has as many writers and readers as fill its queue.
-    let hard = format!("debugfs -w -R 'write /dev/null hard' {}", j.img.display());
-    eprint!("{}", sh(&hard));
+    j.make_hard();
     j.start(None);
     wait_for(&j.log, 45);
     let budget = pause::BUDGET + Duration::from_millis(50);
@@ -156,7 +202,8 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
         log: &j.log,
         zero: None,
     };
-    // It tells of a pause, or its silence later says nothing.
+    let waits = Waits::of(j.pid);
+    // It tells of a pause, and that is no wait for a disk, or its silence later says nothing.
     clock.look();
     let api = j.platform().blocking_lock().vms[&j.id].api();
     let begun = Instant::now();
@@ -170,13 +217,15 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
     clock.look();
     let told = clock.stood_still();
     let known = told.iter().find(|s| s.0 < ended && s.1 > begun);
-    let known = known.map(|s| (s.1 - s.0).as_millis());
+    let known = known.map(|s| (s.1 - s.0 - waits.within(s.0, s.1)).as_millis());
     assert!(
         known.is_some_and(|ms| (390..600).contains(&ms)),
         "{known:?} of 400 ms: {told:?}"
     );
     // When each pause began, and how long each disk was how slow.
     let (mut paused, mut slow_times) = (vec![], vec![]);
+    // The part of the latter before any move.
+    let mut unmoved = vec![];
     for ms in DELAYS {
         let (mut there_ms, mut back_ms) = (vec![], vec![]);
         // Moves that weren't begun, and those cut off.
@@ -199,9 +248,10 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
             let trip = Trip::prepare(&j.rt, j.platform(), &j.id);
             let d = trip.build();
             slow.delay(ms);
-            // For what is unwritten to pile up.
+            // For what is unwritten to pile up, and to see how the guest stands still for the disk alone.
             let begun = Instant::now();
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_secs(2));
+            unmoved.push((ms, begun, Instant::now()));
             let at = Cell::new(None);
             let note = |s| {
                 if s == Step::Paused {
@@ -243,21 +293,30 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
     let still = clock.stood_still();
     let ms_of = |s: &(Instant, Instant)| (s.1 - s.0).as_millis();
     for delay in DELAYS {
-        // A pause's own, from when Firecracker says that the VM stands still. It may have stood before:
-        // its console's log is on the slow disk too, and a write there holds its only CPU.
+        // The longest that its CPU waited for a disk in one standstill with no move near. A move may make it
+        // wait too, by what it writes down: so no more than this is taken for the disk's.
+        let alone = unmoved.iter().filter(|u| u.0 == delay).flat_map(|u| {
+            let part = |s: &(Instant, Instant)| waits.within(s.0.max(u.1), s.1.min(u.2));
+            still.iter().map(part)
+        });
+        let alone = alone.max().unwrap_or_default().as_millis();
+        eprintln!("[jailed] {delay} ms: before a move it waited {alone} ms for a disk at worst");
+        // A pause's own: from when Firecracker says that the VM stands still, and without what its CPU
+        // waited for a disk, up to that.
         for (_, at, pause) in paused.iter().filter(|p| p.0 == delay) {
             let around = still
                 .iter()
                 .find(|s| s.0 <= *at + JUST && s.1 + JUST >= *at);
-            let (all, after) = around.map_or((0, 0), |s| {
-                (ms_of(s), s.1.saturating_duration_since(*at).as_millis())
+            let (all, after, waited) = around.map_or((0, 0, 0), |s| {
+                let after = s.1.saturating_duration_since(*at).as_millis();
+                (ms_of(s), after, waits.within(*at, s.1).as_millis())
             });
             eprintln!(
-                "[jailed] {delay} ms: a pause of {pause:?}: the guest stood still {all} ms, {after} from the pause on"
+                "[jailed] {delay} ms: a pause of {pause:?}: the guest stood still {all} ms, {after} from the pause on, {waited} of them for a disk"
             );
             assert!(
-                after < budget.as_millis() + 100,
-                "{delay}: the guest stood still {after} ms"
+                after - waited.min(alone).min(after) < budget.as_millis() + 100,
+                "{delay}: the guest stood still {after} ms, {waited} of them for a disk, {alone} without a move"
             );
         }
         let none = |s: &&(Instant, Instant)| {
@@ -274,11 +333,11 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
             .iter()
             .filter(none)
             .filter(within)
-            .map(ms_of)
+            .map(|s| (ms_of(s), waits.within(s.0, s.1).as_millis()))
             .collect();
         let worst = own.iter().max();
         eprintln!(
-            "[jailed] {delay} ms: without a pause it stood still {} times, worst {worst:?} ms",
+            "[jailed] {delay} ms: without a pause it stood still {} times, worst {worst:?} (ms, of them for a disk)",
             own.len()
         );
     }

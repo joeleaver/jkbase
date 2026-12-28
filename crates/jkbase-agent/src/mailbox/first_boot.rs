@@ -130,6 +130,11 @@ pub(crate) async fn prepare(
     launch: impl Fn(&ServerManifest) -> Result<Child>,
 ) -> Result<()> {
     let wanted = Wanted::read(facts, paths)?;
+    // The program would only log that it lacks the role, and send what the copy's queue has.
+    if facts.hold_queue && !wanted.settings.can_hold_queue() {
+        let version = wanted.settings.version;
+        bail!("this mail layer (settings {version}) can't hold a restored disk's queue");
+    }
     let mut state = State::read(&paths.state_dir);
 
     if state.applied.as_deref() != Some(&wanted.hash) {
@@ -318,6 +323,7 @@ mod tests {
             source_url: "https://example.com/s".into(),
             admin_secret: "0123456789abcdef0123456789abcdef".into(),
             restored_at: None,
+            hold_queue: false,
         }
     }
 
@@ -424,6 +430,36 @@ mod tests {
         let runs = fake.0.borrow();
         assert_eq!(runs.len(), 1, "once per restore, after the failed one");
         assert_eq!(runs[0].cmd.last().unwrap(), "--after-restore=7");
+    }
+
+    /// Refused before anything runs on the disk; and the hold is no other settings, or its end would
+    /// put them in once more.
+    #[tokio::test]
+    async fn a_layer_that_cannot_hold_the_queue_is_not_started_in_a_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut facts = facts();
+        facts.hold_queue = true;
+        let fake = Fake(Default::default(), "exit 0");
+        let e = prepare(&facts, &paths, |m| fake.launch(m)).await;
+        let e = format!("{:#}", e.unwrap_err());
+        assert!(e.contains("can't hold a restored disk's queue"), "{e}");
+        assert!(fake.0.borrow().is_empty());
+
+        let role =
+            r#"{"why":"","only":"x:ClusterRole","key":"name","objects":[{"name":"queue-held"}]}"#;
+        let settings = format!(r#"{{"version":5,"steps":[{role}]}}"#);
+        std::fs::write(dir.path().join("settings.json"), settings).unwrap();
+        let held = Wanted::read(&facts, &paths).unwrap().hash;
+        State {
+            applied: Some(held.clone()),
+            ..State::default()
+        }
+        .write(&paths.state_dir)
+        .unwrap();
+        prepare(&facts, &paths, |m| fake.launch(m)).await.unwrap();
+        facts.hold_queue = false;
+        assert_eq!(Wanted::read(&facts, &paths).unwrap().hash, held);
     }
 
     /// Answers each connection with the next of these statuses, and says how many it has answered.

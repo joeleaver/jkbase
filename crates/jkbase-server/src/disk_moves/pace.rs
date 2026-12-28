@@ -1,6 +1,5 @@
 //! A move's time: whether it fits its pause now, asked before it, and where it went.
 
-use super::quiet::Holding;
 use super::{Moved, On, Vm};
 use anyhow::{Context, Result, bail};
 use jkbase_orch::pause::{self, Api, Outcome};
@@ -12,26 +11,23 @@ use tracing::{info, warn};
 /// How often the pages that came meanwhile are written down again before a move is given up.
 const TRIES: u32 = 3;
 
-/// Before a jailed VM is paused, hold its I/O, and see that the pause [`fits`]. An app's is moved whatever
-/// this finds, as it always was: its copy may do on a disk that is slow just now, and doesn't fail for this.
-pub(super) fn make_ready<'a>(
-    vm: &'a Vm<'_>,
+/// See that a jailed VM's pause [`fits`]. An app's is moved whatever this finds, as it always was: its copy
+/// may do on a disk that is slow just now, and doesn't fail for this.
+pub(super) fn make_ready(
+    vm: &Vm<'_>,
     id: &str,
     push: impl FnMut(Instant) -> Result<()>,
-) -> Result<Option<Holding<'a>>> {
+) -> Result<()> {
+    if vm.is_jailed {
+        return fits(vm.api, vm.budget, push);
+    }
     let begun = Instant::now();
     let answered = pause::answers(vm.api, vm.budget);
-    let Some(quiet) = &vm.quiet else {
-        let (ms, slow) = (begun.elapsed().as_millis(), begun.elapsed() > vm.budget / 2);
-        if slow || answered.is_err() {
-            warn!(project = %id, ms, "Firecracker is slow to answer, so the pause for a disk copy may be long");
-        }
-        return Ok(None);
-    };
-    answered.context("ahead of the pause")?;
-    let holding = quiet.hold(vm.api)?;
-    fits(vm.api, vm.budget, push)?;
-    Ok(Some(holding))
+    let (ms, slow) = (begun.elapsed().as_millis(), begun.elapsed() > vm.budget / 2);
+    if slow || answered.is_err() {
+        warn!(project = %id, ms, "Firecracker is slow to answer, so the pause for a disk copy may be long");
+    }
+    Ok(())
 }
 
 /// Before anything is paused, do what the pause will wait for, and see that it is quick. `push` writes

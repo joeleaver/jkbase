@@ -451,3 +451,17 @@ async fn the_stores_refusals_come_through() {
     };
     assert_eq!(why, ExportRefusal::MailServer(PlaneState::Upgrading));
 }
+
+/// It makes a password of its own.
+#[tokio::test(start_paused = true)]
+async fn no_export_begins_in_a_hold() {
+    let x = exports().await;
+    x.m.r.hold(true).await;
+    let begun = x.exporter.clone().begin(x.request("shop", "jo", BUCKET));
+    assert!(matches!(
+        begun.await,
+        Err(ExportNotBegun::Refused(ExportRefusal::MailServer(
+            PlaneState::Starting
+        )))
+    ));
+}

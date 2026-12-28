@@ -38,6 +38,7 @@ use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_launch::Launcher;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, anyhow, ensure};
+use jkbase_common::mailbox::QUEUE_HELD_STATUS;
 use jkbase_common::needs::{MAILBOXES, SERVER_CAPABILITIES};
 use jkbase_common::vm_paths;
 use jkbase_control::store::Store;
@@ -223,6 +224,16 @@ fn mail_server_up(health: &serde_json::Value) -> bool {
     })
 }
 
+/// Whether the mail server that answers leaves its queue alone. The guest's word, and good for one
+/// thing: to tell an agent that doesn't know how. What a restored disk sends the relay refuses.
+fn holds_queue(health: &serde_json::Value) -> bool {
+    let servers = health["servers"].as_array();
+    servers.is_some_and(|servers| {
+        let mut mail = servers.iter().filter(|s| s["name"] == HEALTH_NAME);
+        mail.any(|s| s[QUEUE_HELD_STATUS] == true)
+    })
+}
+
 #[cfg(test)]
 mod end_tests;
 #[cfg(test)]
@@ -319,5 +330,16 @@ mod tests {
         assert!(!mail_server_up(&health("web", true, true)));
         assert!(!mail_server_up(&json!({"servers": []})));
         assert!(!mail_server_up(&json!(null)));
+    }
+
+    /// An older agent's answer hasn't got the word.
+    #[test]
+    fn only_a_mail_server_that_says_so_holds_its_queue() {
+        let health = |name: &str, held: serde_json::Value| json!({"servers": [{"name": name, "running": true, "healthy": true, "queue_held": held}]});
+        assert!(holds_queue(&health(HEALTH_NAME, json!(true))));
+        assert!(!holds_queue(&health(HEALTH_NAME, json!(false))));
+        assert!(!holds_queue(&health("web", json!(true))));
+        let older = json!({"servers": [{"name": HEALTH_NAME, "running": true, "healthy": true}]});
+        assert!(!holds_queue(&older) && !holds_queue(&json!(null)));
     }
 }

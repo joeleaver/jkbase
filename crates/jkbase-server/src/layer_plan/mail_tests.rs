@@ -29,6 +29,7 @@ fn facts(hostname: &str) -> MailboxFacts {
         source_url: "https://example.com/source".into(),
         admin_secret: "s".repeat(40),
         restored_at: None,
+        hold_queue: false,
     }
 }
 
@@ -74,6 +75,23 @@ fn an_image_keeps_its_layers_when_the_store_has_newer_ones() {
         .collect();
     assert_eq!(left.len(), 1);
     assert_eq!(std::fs::metadata(&image).unwrap().mode() & 0o077, 0);
+}
+
+/// An agent, or a server, from before the hold reads `_mailbox.json` alone, and starts no mail server
+/// without it. A VM that isn't held has the file it always had.
+#[test]
+fn an_image_of_a_hold_has_no_facts_for_one_that_doesnt_know_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (layers, image) = (dir.path().join("l"), dir.path().join("i/shop.mail.ext4"));
+    store(&layers, b"base", Some(b"mail"), true);
+    let mut wanted = facts("a.example.com");
+    for held in [false, true, false] {
+        wanted.hold_queue = held;
+        write_mail_image(&layers, &wanted, &image).unwrap();
+        let older = read_baked(&image, "_mailbox.json").unwrap();
+        assert_eq!(older.is_none(), held);
+        assert_eq!(mail_facts_of(&image).unwrap().as_ref(), Some(&wanted));
+    }
 }
 
 #[test]

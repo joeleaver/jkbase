@@ -184,6 +184,7 @@ impl Mail {
                 source_url: "https://source.example.test/stalwart/abc123".into(),
                 admin_secret: "first-secret-of-the-host-0123456789".into(),
                 restored_at: None,
+                hold_queue: false,
             },
             dir,
             child: None,

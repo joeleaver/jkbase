@@ -101,7 +101,7 @@ impl Guest {
             held: &crate::disk_moves::held::NotHeld,
             doubt: Doubt::new(self.api.socket.with_extension("doubt"), "stand-in"),
             budget,
-            quiet: None,
+            is_jailed: false,
             at,
         }
     }

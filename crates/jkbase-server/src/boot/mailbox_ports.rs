@@ -231,16 +231,17 @@ impl MailBackend for Backend {
 
     async fn wake(&self, vm_id: &str) -> Result<String, WakeError> {
         let ip = (self.wake)(vm_id.to_string()).await?;
-        // A cold start may have brought back what was taken away, and shut the ports for it
-        // (`Store::mail_vm_starts_cold`), after this session was let through.
+        // Since this session was let through, a cold start may have brought back what was taken away
+        // and shut the ports for it (`Store::mail_vm_starts_cold`), or the plane isn't on any more:
+        // a restored disk takes no letter before its hold is over.
         let plane = self.store.mailbox_plane(split_vm_id(vm_id).0);
-        let shut = plane.and_then(|p| match p {
-            Some(p) => self.store.mail_sign_in_shut(&p.mbx_id),
-            None => Ok(true),
+        let open = plane.and_then(|p| match p {
+            Some(p) if p.state == PlaneState::On => Ok(!self.store.mail_sign_in_shut(&p.mbx_id)?),
+            Some(_) | None => Ok(false),
         });
-        match shut {
-            Ok(false) => Ok(ip),
-            Ok(true) | Err(_) => Err(WakeError::Unavailable("mail is closed for now".into())),
+        match open {
+            Ok(true) => Ok(ip),
+            Ok(false) | Err(_) => Err(WakeError::Unavailable("mail is closed for now".into())),
         }
     }
 
@@ -248,6 +249,12 @@ impl MailBackend for Backend {
         // Not from the routing table: a mail VM is never in it (`vm_identity::proxy_routed`).
         let plat = self.platform.lock().await;
         if plat.vm_states.get(vm_id) != Some(&VmLifecycle::Running) {
+            return None;
+        }
+        // The last question before a connection is handed on (`mail_ports::dial`): one that was
+        // accepted while the plane was on must not end in a VM of the hold that began since.
+        let plane = plat.store.mailbox_plane(split_vm_id(vm_id).0).ok()??;
+        if plane.state != PlaneState::On {
             return None;
         }
         let alloc = plat.store.get_vm_allocation(vm_id).ok().flatten();

@@ -4,8 +4,10 @@
 //! lock is held from the stop to the wake's end: a deletion in between would remove what is prepared.
 
 use super::{
-    HEALTH_NAME, keeper::Keeper, may_run, may_snapshot, places, room::Reserved, stop, watch,
+    HEALTH_NAME, holds_queue, keeper::Keeper, mail_server_up, may_run, places, room::Reserved,
+    stop, watch,
 };
+use crate::agent_client::agent_health;
 use crate::layer_plan;
 use crate::platform::PlatformState;
 use crate::vm_identity::{VmRole, vm_id};
@@ -42,8 +44,9 @@ impl Platform {
             hostname: format!("{}.mail.{}", plane.mbx_id, self.domain),
             source_url,
             admin_secret: secret.expose().to_string(),
-            // Also once it is through: another image would mean another boot.
+            // Stays when the restore is through, or the VM would start once more for it.
             restored_at: plane.restore.as_ref().map(|r| r.restored_at),
+            hold_queue: plane.in_restore(),
         })
     }
 }
@@ -73,18 +76,34 @@ async fn start(k: &Keeper, plane: &MailboxPlane, vm: VmGuard) -> Result<()> {
     let ip = wake_locked(k.planes(), vm, generation)
         .await
         .map_err(|e| anyhow!("the VM didn't start: {e:?}"))?;
-    server_answers(&k.platform, &plane.project_id, &ip).await
+    server_answers(&k.platform, &plane.project_id, &ip, plane.in_restore()).await
 }
 
 /// Wait for the mail server of a VM that was just started. This holds one of the few places for a
 /// boot, so it ends with the VM.
-async fn server_answers(platform: &Mutex<PlatformState>, project: &str, ip: &str) -> Result<()> {
+async fn server_answers(
+    platform: &Mutex<PlatformState>,
+    project: &str,
+    ip: &str,
+    held: bool,
+) -> Result<()> {
     let id = vm_id(project, VmRole::Mail);
     let asked = Instant::now();
-    while !may_snapshot(&id, ip).await {
+    loop {
+        if let Some(health) = agent_health(ip).await
+            && is_up(&health, held)?
+        {
+            return Ok(());
+        }
         if asked.elapsed() > SERVER_WAIT {
+            let why = match held {
+                true => {
+                    "; in a hold only this server's base image and a mail layer with the role start it"
+                }
+                false => "",
+            };
             bail!(
-                "{HEALTH_NAME} didn't answer within {} s",
+                "{HEALTH_NAME} didn't answer within {} s{why}",
                 SERVER_WAIT.as_secs()
             );
         }
@@ -99,7 +118,18 @@ async fn server_answers(platform: &Mutex<PlatformState>, project: &str, ip: &str
         }
         tokio::time::sleep(SERVER_POLL).await;
     }
-    Ok(())
+}
+
+/// Whether the mail server answers. **In a restore's hold (`held`) one that doesn't hold its queue is
+/// an error**, and is stopped for it. A second line: an agent from before the hold finds no facts
+/// ([`MailboxFacts::HELD_FILE`]) and starts none.
+fn is_up(health: &serde_json::Value, held: bool) -> Result<bool> {
+    let up = mail_server_up(health);
+    ensure!(
+        !(up && held) || holds_queue(health),
+        "the VM's agent can't hold a restored disk's queue: install this server's base image"
+    );
+    Ok(up)
 }
 
 /// The VM is down. In this order: on record, the marker, then what the marker is about. Returns the
@@ -151,6 +181,24 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_server_that_sends_is_refused_in_a_hold_and_only_then() {
+        let health = |server: serde_json::Value| {
+            let mut s = serde_json::json!({"name": HEALTH_NAME, "running": true, "healthy": true});
+            s.as_object_mut()
+                .unwrap()
+                .extend(server.as_object().unwrap().clone());
+            serde_json::json!({ "servers": [s] })
+        };
+        let older = health(serde_json::json!({}));
+        let holds = health(serde_json::json!({"queue_held": true}));
+        let not_yet = health(serde_json::json!({"healthy": false}));
+        assert!(is_up(&older, false).unwrap());
+        assert!(is_up(&older, true).is_err());
+        assert!(is_up(&holds, true).unwrap());
+        assert!(!is_up(&not_yet, true).unwrap());
+    }
+
     /// Put to sleep by the bandwidth cap, or stopped: five minutes for its server help nobody.
     #[tokio::test]
     async fn the_wait_for_the_server_ends_with_the_vm() {
@@ -166,7 +214,7 @@ mod tests {
             plat.vm_states.insert("shop.mail".into(), state);
             drop(plat);
             // Nobody listens there.
-            let e = server_answers(&platform, "shop", "127.0.0.9").await;
+            let e = server_answers(&platform, "shop", "127.0.0.9", false).await;
             let e = e.unwrap_err().to_string();
             // One that is up may not run either, in a build without mailboxes.
             assert_eq!(e.contains("went down"), !up, "{state:?}: {e}");
