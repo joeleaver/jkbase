@@ -6,7 +6,9 @@ use super::harness::*;
 use super::management::{Cut, Way, wanted};
 use crate::mailbox::{Run, first_boot, manifest};
 use jkbase_common::mailbox::*;
-use jkbase_mail_admin::{Access, OutsideLetter, Wanted, cancel_outside, clear_parked};
+use jkbase_mail_admin::{
+    Access, AllMailboxes, OutsideLetter, QUEUE_PORTION, cancel_outside, clear_parked,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -20,8 +22,8 @@ const BOB: &str = "bob@customer.example";
 const GONE: &str = "gone@customer.example";
 /// As the notice says it.
 const FAILED: &str = "could not be delivered";
-/// More than the host looks at in an ordinary round.
-const MANY: usize = 1100;
+/// Many portions, and more than the host looks at in an ordinary round.
+const MANY: usize = 3000;
 
 /// The host's relay: counts who comes, and hangs up.
 struct Relay(Arc<AtomicUsize>, tokio::task::JoinHandle<()>);
@@ -137,18 +139,18 @@ async fn serve_held(mail: &Mail) -> tokio::process::Child {
     panic!("not listening\n{}", mail.log());
 }
 
-/// Runs [`cancel_outside`], and gives what it listed; every one of them waited untouched then.
+/// Runs [`cancel_outside`], and gives what it listed, by portion.
 async fn cancel(
     mail: &Mail,
     way: &Way,
-    table: &[Wanted],
-) -> (anyhow::Result<(usize, usize)>, Vec<OutsideLetter>) {
+    all: &AllMailboxes,
+) -> (anyhow::Result<(usize, usize)>, Vec<Vec<OutsideLetter>>) {
     let mut listed = Vec::new();
-    let list = |letters: Vec<OutsideLetter>| {
-        listed.extend(letters);
+    let list = |letters: Arc<Vec<OutsideLetter>>| {
+        listed.push(letters.to_vec());
         std::future::ready(Ok(()))
     };
-    let done = cancel_outside(&way.client(mail), table, list).await;
+    let done = cancel_outside(&way.client(mail), all, list).await;
     let done = done.map(|c| (c.letters, c.parked)).map_err(Into::into);
     (done, listed)
 }
@@ -216,27 +218,41 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!((relay.came(), waiting(&mail).await.len()), (0, copied));
 
-    // Cut off while it reads (some 110 calls at first) and while it changes; then to its end.
     let table = [
         wanted(1, "alice@customer.example", &[], Access::Open),
         wanted(2, BOB, &[], Access::Suspended),
         wanted(3, "carol@customer.example", &[], Access::Open),
     ];
-    let mut listed = Vec::new();
+    let all = AllMailboxes::of_rows(table.into_iter().map(anyhow::Ok)).unwrap();
+    let mut listed: Vec<OutsideLetter> = Vec::new();
+    // Killed between a list and what is cancelled of it, which is the 12th call: nothing is gone, and
+    // the same portion is listed again.
+    let (done, first) = cancel(&mail, &Way::cut(12, Cut::Unsent), &all).await;
+    assert!(done.is_err() && first.len() == 1 && first[0].len() == QUEUE_PORTION);
+    assert_eq!(waiting(&mail).await.len(), copied);
+    // In the middle of it, with ten letters gone; then while it reads, and some portions on.
     for (at, how) in [
-        (1, Cut::Unsent),
-        (50, Cut::Unheard),
-        (130, Cut::Unsent),
-        (130, Cut::Unheard),
-        (80, Cut::Unheard),
+        (12, Cut::Unheard),
+        (5, Cut::Unsent),
+        (15, Cut::Unheard),
+        (100, Cut::Unsent),
+        (100, Cut::Unheard),
     ] {
-        let (done, more) = cancel(&mail, &Way::cut(at, how), &table).await;
+        let (done, more) = cancel(&mail, &Way::cut(at, how), &all).await;
         assert!(done.is_err(), "{at} {how:?}");
-        listed.extend(more);
+        if at == 12 {
+            assert_eq!(more, first);
+        }
+        listed.extend(more.into_iter().flatten());
+        // Whatever is gone was listed.
+        let ids: BTreeSet<&str> = listed.iter().map(|l| &*l.id).collect();
+        assert!(ids.len() >= copied - waiting(&mail).await.len());
     }
     let began = std::time::Instant::now();
-    let (done, more) = cancel(&mail, &Way::whole(), &table).await;
-    println!("{:?} in {:?}", done, began.elapsed());
+    let (done, more) = cancel(&mail, &Way::whole(), &all).await;
+    println!("{done:?} in {} portions, {:?}", more.len(), began.elapsed());
+    assert!(more.len() > 10 && more.iter().all(|p| p.len() <= QUEUE_PORTION));
+    let more: Vec<_> = more.into_iter().flatten().collect();
     assert_eq!(done.unwrap(), (more.len(), 1));
     listed.extend(more);
     let ids: BTreeSet<&str> = listed.iter().map(|l| &*l.id).collect();
@@ -244,9 +260,9 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     let mixed = listed.iter().find(|l| l.to.len() == 2).unwrap();
     assert_eq!(mixed.to, [FRIEND, OTHER]);
     assert_eq!(mixed.from, carol.address);
-    assert!(mixed.queued_at.is_some());
+    assert!(mixed.queued_at.is_some() && mixed.stays);
     assert_eq!(waiting(&mail).await.len(), 2);
-    let (again, more) = cancel(&mail, &Way::whole(), &table).await;
+    let (again, more) = cancel(&mail, &Way::whole(), &all).await;
     assert_eq!((again.unwrap(), more.len()), ((0, 1), 0));
     first_boot::stop(&mut held).await.unwrap();
 

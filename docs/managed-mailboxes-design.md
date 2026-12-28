@@ -797,6 +797,11 @@ hash, for a sample weekly and all of them monthly.
   - Taking a recipient out marks it as failed. If nobody is left to deliver to, the letter goes with it and nobody is told. **If the letter stays,
     its writer gets a failure notice** at its next turn. So where one of ours still waits, the outside recipients are *parked*: next try, next notice
     and end are put at the year 2200. `clear_parked` removes the letter once ours has it, at any time after the restore.
+  - A queue can be longer than its limit, as failure and delay notices don't count in it. So it is gone through in portions of 100 letters: list one,
+    on disk, then cancel it, and only when it is gone the next. After a kill the next run goes on there. 100,000 letters fit in the hour a run may
+    take if a call takes 40 ms on average (some 90,000 calls for the worst mixture). A VM that lies, or whose queue never ends, gets an error by then.
+  - The project's list has the first 200 letters (16 KiB) with writer, time, and 10 of the addresses each; the rest are counted. No subject: that is the
+    writer's own.
   - **Sending must be held back from the program's start.** Its queue begins to work a second after that: a letter past its three days fails and
     its writer is told, before the host could ask anything. A role without `outboundMta` (`x:ClusterRole`, named by `STALWART_ROLE`) holds
     everything, and the queue can be read and changed meanwhile. Neither the settings nor the agent has it yet: it comes with

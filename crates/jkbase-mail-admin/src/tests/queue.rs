@@ -10,9 +10,9 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-const ALICE: &str = "alice@a.example";
-const BOB: &str = "bob@a.example";
-const FRIEND: &str = "friend@elsewhere.example";
+pub(super) const ALICE: &str = "alice@a.example";
+pub(super) const BOB: &str = "bob@a.example";
+pub(super) const FRIEND: &str = "friend@elsewhere.example";
 
 fn mailbox(n: u32, address: &str, aliases: &[&str], access: Access) -> Wanted {
     Wanted {
@@ -35,7 +35,11 @@ fn table() -> Vec<Wanted> {
     ]
 }
 
-fn vm(queued: Vec<Value>) -> &'static Vm {
+pub(super) fn all() -> AllMailboxes {
+    AllMailboxes::of_rows(table().into_iter().map(Ok::<_, ()>)).unwrap()
+}
+
+pub(super) fn vm(queued: Vec<Value>) -> &'static Vm {
     let vm = Vm::new();
     vm.state.lock().unwrap().queued = queued;
     Box::leak(Box::new(vm))
@@ -45,9 +49,9 @@ fn vm(queued: Vec<Value>) -> &'static Vm {
 async fn cancel(vm: &'static Vm) -> (Result<Cancelled, Error>, Vec<OutsideLetter>) {
     let listed = Mutex::new(Vec::new());
     let client = Client::new(vm, SECRET);
-    let list = |letters: Vec<OutsideLetter>| {
+    let list = |letters: Arc<Vec<OutsideLetter>>| {
         let state = vm.state.lock().unwrap();
-        for l in &letters {
+        for l in letters.iter() {
             let waits = state.queued.iter().find(|q| q["id"] == *l.id).unwrap();
             for to in &l.to {
                 let r = &waits["recipients"][to];
@@ -55,14 +59,14 @@ async fn cancel(vm: &'static Vm) -> (Result<Cancelled, Error>, Vec<OutsideLetter
                 assert_ne!(r["retryDue"], PARKED, "{to}");
             }
         }
-        listed.lock().unwrap().extend(letters);
+        listed.lock().unwrap().extend(letters.iter().cloned());
         std::future::ready(Ok(()))
     };
-    let done = cancel_outside(&client, &table(), list).await;
+    let done = cancel_outside(&client, &all(), list).await;
     (done, listed.into_inner().unwrap())
 }
 
-fn waiting(vm: &Vm) -> Vec<String> {
+pub(super) fn waiting(vm: &Vm) -> Vec<String> {
     let state = vm.state.lock().unwrap();
     let ids = state.queued.iter().map(|l| l["id"].as_str().unwrap());
     ids.map(str::to_string).collect()
@@ -101,22 +105,53 @@ async fn outside_is_cancelled_and_ours_stay() {
     assert_eq!(ids, should);
     assert_eq!(listed[0].to, ["a/b~c@elsewhere.example", FRIEND]);
     assert_eq!(listed[4].to, [FRIEND]);
+    assert!(listed.iter().all(|l| l.stays == (l.id == "mixed")));
     assert_eq!((&*listed[0].from, &*listed[5].from), (ALICE, "<>"));
     assert_eq!(listed[0].queued_at.unwrap().timestamp(), 1_796_083_200);
 
-    // Put off by its next notice alone: it would still go out.
-    let mut off = letter("off", ALICE, &[FRIEND, BOB]);
-    off["recipients"][FRIEND]["notifyDue"] = PARKED.into();
-    off["recipients"][BOB]["status"] = json!({"@type": "Completed"});
-    vm.state.lock().unwrap().queued = vec![late, off];
-    let list = |l: Vec<OutsideLetter>| {
-        assert!(l.iter().all(|l| l.to == [FRIEND]));
+    vm.state.lock().unwrap().queued = vec![late];
+    let list = |l: Arc<Vec<OutsideLetter>>| {
+        assert!(l.iter().all(|l| l.to == [FRIEND] && !l.stays));
         std::future::ready(Ok(()))
     };
     let client = Client::new(vm, SECRET);
-    let done = cancel_outside(&client, &table(), list).await.unwrap();
-    assert_eq!((done.letters, done.parked), (2, 0));
+    let done = cancel_outside(&client, &all(), list).await.unwrap();
+    assert_eq!((done.letters, done.parked), (1, 0));
     assert!(waiting(vm).is_empty());
+}
+
+/// Each of the three dates lets something out: the letter, a notice of delay, one of failure.
+#[tokio::test]
+async fn parked_is_only_who_has_all_three_dates_put_off() {
+    let end = json!({"@type": "Ttl", "expiresAt": PARKED});
+    let dates = [
+        ("retryDue", PARKED.into()),
+        ("notifyDue", PARKED.into()),
+        ("expires", end),
+    ];
+    for (without, _) in &dates {
+        let mut half = letter("half", ALICE, &[BOB, FRIEND]);
+        for (name, date) in dates.iter().filter(|(name, _)| name != without) {
+            half["recipients"][FRIEND][*name] = date.clone();
+        }
+        let vm = vm(vec![half]);
+        let list = |_| std::future::ready(Ok(()));
+        let client = Client::new(vm, SECRET);
+        let done = cancel_outside(&client, &all(), list).await.unwrap();
+        assert_eq!((done.letters, done.parked), (1, 1), "{without}");
+        let now = vm.state.lock().unwrap().queued[0]["recipients"][FRIEND].clone();
+        for (name, date) in &dates {
+            assert_eq!(now[*name], *date, "{without}");
+        }
+    }
+}
+
+/// A mailbox that isn't in it would lose the mail that waits for it.
+#[test]
+fn a_row_that_cant_be_read_refuses_the_whole() {
+    let mut rows: Vec<_> = table().into_iter().map(Ok).collect();
+    rows.push(Err("unreadable"));
+    assert_eq!(AllMailboxes::of_rows(rows).unwrap_err(), "unreadable");
 }
 
 /// Taking somebody out of a letter that stays would tell its writer that it failed.
@@ -151,21 +186,77 @@ async fn the_writer_hears_nothing_and_nothing_goes_out() {
     assert_eq!(vm.state.lock().unwrap().sent, [BOB]);
 }
 
+/// Far more than the settings let wait, as notices aren't counted: ours stay and stop nothing, each
+/// portion is gone before the next is listed, and no more than one is held.
 #[tokio::test]
-async fn a_long_queue_is_listed_at_once_and_gone_through_to_its_end() {
-    let ours = (0..1100).map(|n| letter(&format!("a{n}"), FRIEND, &[ALICE]));
-    let outside = (0..1100).map(|n| letter(&format!("b{n}"), ALICE, &[FRIEND]));
-    let vm = vm(ours.chain(outside).collect());
-    // The store's "so many more" is what one call brings.
-    let mut calls = Vec::new();
-    let list = |letters: Vec<OutsideLetter>| {
-        calls.push(letters.len());
+async fn a_queue_of_any_length_is_gone_through_in_portions() {
+    const EACH: usize = 12_000;
+    let queued = (0..EACH).flat_map(|n| {
+        let ours = letter(&format!("a{n}"), FRIEND, &[ALICE]);
+        let to: &[&str] = if n % 100 == 0 {
+            &[FRIEND, BOB]
+        } else {
+            &[FRIEND]
+        };
+        [ours, letter(&format!("b{n}"), ALICE, to)]
+    });
+    let vm = vm(queued.collect());
+    let (mut most, mut before) = (0, Vec::<OutsideLetter>::new());
+    let list = |letters: Arc<Vec<OutsideLetter>>| {
+        most = most.max(letters.len());
+        let state = vm.state.lock().unwrap();
+        for old in &before {
+            let there = state.queued.iter().find(|q| q["id"] == *old.id);
+            let parked = there.map(|q| q["recipients"][FRIEND]["retryDue"] == PARKED);
+            assert_eq!(parked, old.stays.then_some(true), "{}", old.id);
+        }
+        before = letters.to_vec();
         std::future::ready(Ok(()))
     };
     let client = Client::new(vm, SECRET);
-    let done = cancel_outside(&client, &table(), list).await.unwrap();
-    assert_eq!((done.letters, calls), (1100, vec![1100]));
-    assert_eq!(waiting(vm).len(), 1100);
+    let done = cancel_outside(&client, &all(), list).await.unwrap();
+    assert_eq!((done.letters, done.parked), (EACH, EACH / 100));
+    assert_eq!(waiting(vm).len(), EACH + EACH / 100);
+    assert!((50..=QUEUE_PORTION).contains(&most), "{most}");
+    assert!(vm.calls.load(Ordering::Relaxed) < 20_000);
+}
+
+/// By their place in the whole queue, one could be passed over while others leave it.
+#[tokio::test]
+async fn no_parked_letter_is_passed_over_in_a_busy_queue() {
+    let mixed = (0..150).map(|n| letter(&format!("m{n}"), ALICE, &[BOB, FRIEND]));
+    let vm = vm(mixed.collect());
+    assert_eq!(cancel(vm).await.0.unwrap().parked, 150);
+    {
+        let mut state = vm.state.lock().unwrap();
+        // Bob's room is enough for two of three.
+        for (n, l) in state.queued.iter_mut().enumerate() {
+            if n % 3 > 0 {
+                l["recipients"][BOB]["status"] = json!({"@type": "Completed"});
+            }
+        }
+        let new = |n| letter(&format!("n{n}"), ALICE, &[FRIEND]);
+        state.queued.splice(..0, (0..250).map(new));
+        state.busy = true;
+    }
+    let client = Client::new(vm, SECRET);
+    assert_eq!(clear_parked(&client).await.unwrap(), 50);
+    let left = waiting(vm);
+    assert_eq!(left.iter().filter(|id| id.starts_with('m')).count(), 50);
+    assert!(left.iter().filter(|id| id.starts_with('n')).count() > 200);
+}
+
+/// What a crash can leave: a place in the queue without a letter.
+#[tokio::test]
+async fn an_entry_without_a_letter_is_nothing() {
+    let client = says(|m, a| {
+        let there = a["position"] == 0;
+        let ids = json!({"ids": if there { vec!["ghost"] } else { vec![] }, "list": []});
+        result(m, ids)
+    });
+    let list = |_| std::future::ready(Ok(()));
+    let done = cancel_outside(&client, &all(), list).await.unwrap();
+    assert_eq!(done, Cancelled::default());
 }
 
 /// Cut at every call, both ways, and said again: each is listed before it is touched, and the end
@@ -202,7 +293,7 @@ async fn what_isnt_written_down_isnt_cancelled() {
     let vm = vm(vec![letter("out", ALICE, &[FRIEND])]);
     let client = Client::new(vm, SECRET);
     let no = |_| std::future::ready(Err(anyhow::anyhow!("the disk is full")));
-    is_broken(cancel_outside(&client, &table(), no).await, "disk is full");
+    is_broken(cancel_outside(&client, &all(), no).await, "disk is full");
     assert!(vm.state.lock().unwrap().asked.is_empty());
 }
 
@@ -216,7 +307,7 @@ async fn only_an_empty_queue_is_the_end() {
     vm.state.lock().unwrap().lies = true;
     let (done, listed) = cancel(vm).await;
     is_broken(done, "still wait");
-    assert_eq!(listed.len(), 2, "each once");
+    assert_eq!(listed.len(), 2 * 5, "each time");
     vm.state.lock().unwrap().lies = false;
     vm.state.lock().unwrap().refuses = Some("x");
     is_broken(cancel(vm).await.0, "still wait");
@@ -229,65 +320,56 @@ async fn only_an_empty_queue_is_the_end() {
 #[tokio::test(start_paused = true)]
 async fn a_liar_doesnt_keep_the_host() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let endless = |fresh: bool| {
+    // Always more, for ours or for others.
+    let endless = |to: &'static str| {
         let calls = calls.clone();
         calls.store(0, Ordering::Relaxed);
         says(move |m, a| {
             let n = calls.fetch_add(1, Ordering::Relaxed);
-            let from = a["position"].as_u64().unwrap_or(0) as usize;
-            result(
-                m,
-                match m {
-                    "x:QueuedMessage/query" if fresh && from > 0 => json!({"ids": []}),
-                    "x:QueuedMessage/query" if fresh => json!({"ids": [format!("n{n}")]}),
-                    "x:QueuedMessage/query" => {
-                        let ids: Vec<_> = (from..from + 5000).map(|i| format!("i{i}")).collect();
-                        json!({"ids": ids})
-                    }
-                    "x:QueuedMessage/get" => {
-                        let ids = a["ids"].as_array().unwrap().iter();
-                        let all = ids.map(|i| letter(i.as_str().unwrap(), ALICE, &[FRIEND]));
-                        json!({"list": all.collect::<Vec<_>>()})
-                    }
-                    _ => json!({"updated": a["update"]}),
-                },
-            )
+            let said = match m {
+                "x:QueuedMessage/query" => json!({"ids": [format!("n{n}")]}),
+                "x:QueuedMessage/get" => {
+                    json!({"list": [letter(a["ids"][0].as_str().unwrap(), ALICE, &[to])]})
+                }
+                _ => json!({"updated": a["update"]}),
+            };
+            result(m, said)
         })
     };
     let list = |_| std::future::ready(Ok(()));
-    let done = cancel_outside(&endless(false), &table(), list).await;
-    is_broken(done, "too many");
-    assert!(calls.load(Ordering::Relaxed) < 10);
-    let done = cancel_outside(&endless(true), &table(), list).await;
-    is_broken(done, "still wait");
-    assert!(calls.load(Ordering::Relaxed) < 50);
+    for to in [FRIEND, ALICE] {
+        let done = cancel_outside(&endless(to), &all(), list).await;
+        is_broken(done, "has no end");
+        assert!(calls.load(Ordering::Relaxed) <= 30_000);
+    }
 
-    // As much as an answer holds, again and again.
-    let huge = says(|m, a| {
-        let ids: Vec<_> = (0..2000).map(|i| format!("i{i}")).collect();
-        let first = a["position"].as_u64().unwrap_or(0) == 0;
-        let said = match m {
-            "x:QueuedMessage/query" => json!({"ids": if first { ids } else { vec![] }}),
-            _ => {
-                let to = format!("{}@elsewhere.example", "x".repeat(80_000));
-                let ids = a["ids"].as_array().unwrap().iter();
-                let all = ids.map(|i| letter(i.as_str().unwrap(), ALICE, &[&to]));
-                json!({"list": all.collect::<Vec<_>>()})
-            }
-        };
-        result(m, said)
-    });
-    is_broken(
-        cancel_outside(&huge, &table(), list).await,
-        "too much to keep",
-    );
-
-    // A list that never comes back stands for calls that all take their ten seconds.
+    // Slower than the clock, but every call in time.
     let never = |_| std::future::pending::<anyhow::Result<()>>();
     let began = tokio::time::Instant::now();
-    let done = cancel_outside(&endless(true), &table(), never).await;
+    let done = cancel_outside(&endless(FRIEND), &all(), never).await;
     is_broken(done, "the queue took over");
-    assert!(began.elapsed().as_secs() <= 20 * 60);
+    assert!(began.elapsed().as_secs() <= 3600);
+
+    let once = |to: Vec<String>| {
+        says(move |m, _| {
+            let to: Vec<&str> = to.iter().map(String::as_str).collect();
+            let list = json!({"ids": ["i1"], "list": [letter("i1", ALICE, &to)]});
+            result(m, list)
+        })
+    };
+    let to = |n: usize| (0..n).map(|n| format!("{n}@x")).collect();
+    let done = cancel_outside(&once(to(51)), &all(), list).await;
+    is_broken(done, "more than may be");
+    let done = cancel_outside(&once(to(50)), &all(), list).await;
+    is_broken(done, "still wait");
+    for ids in [vec!["i1"; 2], vec!["a b"]] {
+        let client = says(move |m, _| result(m, json!({"ids": ids})));
+        is_broken(cancel_outside(&client, &all(), list).await, "an id");
+    }
+    let many: Vec<_> = (0..101).map(|n| format!("i{n}")).collect();
+    let client = says(move |m, _| result(m, json!({"ids": many})));
+    let done = cancel_outside(&client, &all(), list).await;
+    is_broken(done, "more ids than asked for");
 
     for said in [
         json!({"id": "i1", "recipients": {FRIEND: {}}}),
@@ -298,6 +380,37 @@ async fn a_liar_doesnt_keep_the_host() {
             let list = json!({"ids": ["i1"], "list": [said.clone()]});
             result(m, list)
         });
-        assert!(cancel_outside(&client, &table(), list).await.is_err());
+        assert!(cancel_outside(&client, &all(), list).await.is_err());
+    }
+}
+
+/// What is kept of the guest's words at once, with what each costs beside its bytes: the longest
+/// strings, and the most of the shortest.
+#[tokio::test]
+async fn a_portion_is_bounded_whatever_it_is_made_of() {
+    for (long, count) in [(80_000, 1), (1, 50)] {
+        let huge = says(move |m, a| {
+            let ids: Vec<_> = (0..100).map(|i| format!("i{i}")).collect();
+            let to: Vec<_> = (0..count)
+                .map(|n| "x".repeat(long) + &format!("{n}@x"))
+                .collect();
+            let to: Vec<&str> = to.iter().map(String::as_str).collect();
+            let asked = a["ids"].as_array().into_iter().flatten();
+            let list = asked.map(|i| letter(i.as_str().unwrap(), ALICE, &to));
+            let list: Vec<_> = list.collect();
+            result(m, json!({"ids": ids, "list": list}))
+        });
+        let most = AtomicUsize::new(0);
+        let list = |letters: Arc<Vec<OutsideLetter>>| {
+            let to = letters.iter().flat_map(|l| &l.to);
+            let takes = to
+                .map(|a| a.capacity() + size_of::<String>())
+                .sum::<usize>();
+            most.fetch_max(takes, Ordering::Relaxed);
+            std::future::ready(Err(anyhow::anyhow!("enough")))
+        };
+        is_broken(cancel_outside(&huge, &all(), list).await, "enough");
+        let most = most.into_inner();
+        assert!(most <= 3 << 20, "{most} of {long}");
     }
 }

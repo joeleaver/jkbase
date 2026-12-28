@@ -45,7 +45,7 @@ fn letter(id: &str) -> CancelledLetter {
     CancelledLetter {
         id: id.into(),
         to: vec!["x@else.example".into()],
-        to_more: 0,
+        ..Default::default()
     }
 }
 
@@ -118,28 +118,74 @@ fn said_again_it_keeps_its_lists_and_another_restore_has_its_own() {
 #[test]
 fn what_a_guest_lists_is_bounded() {
     let (_d, s) = held();
-    let many = letters(Store::CANCELLED_LISTED + 5);
-    let r = list(&s, &many);
-    let all = (Store::CANCELLED_LISTED, 5);
-    assert_eq!((r.cancelled.len(), r.cancelled_more), all);
-    // Killed before they were cancelled, or in the middle of it.
-    assert_eq!(list(&s, &many), r);
-    assert_eq!(list(&s, &many[3..Store::CANCELLED_LISTED + 2]), r);
+    let many = letters(Store::CANCELLED_AT_ONCE + 1);
+    let seen = plane(&s);
+    assert!(s.list_cancelled_mail(&seen, &many).is_err(), "uncountable");
+    assert_eq!(plane(&s), seen);
 
-    hold(&s, 2);
     let long = |id: &str| CancelledLetter {
         id: id.into(),
         to: vec!["\"é\u{1b}".repeat(500); 50],
         to_more: 2,
+        from: Some("\"é\u{1b}".repeat(500)),
+        queued_unix: Some(u64::MAX),
     };
     let l = &list(&s, &[long("q1")]).cancelled[0];
     assert_eq!((l.to.len(), l.to_more), (10, 42));
     assert_eq!(l.to[0], "\"é".repeat(50));
-    let many: Vec<_> = (0..200).map(|n| long(&format!("r{n}"))).collect();
-    let r = list(&s, &many);
-    let bytes = serde_json::to_vec(&r.cancelled).unwrap().len();
-    assert!(bytes < 17 << 10, "{bytes} read at every RCPT");
-    assert_eq!(r.cancelled.len() as u64 + r.cancelled_more, 201);
+    assert_eq!(l.from, Some("\"é".repeat(50)));
+    assert_eq!(l.queued_unix, Some(u64::MAX));
+    let many: Vec<_> = (0..500).map(|n| long(&format!("r{n}"))).collect();
+    for portion in many.chunks(Store::CANCELLED_AT_ONCE) {
+        list(&s, portion);
+    }
+    let r = restore(&s);
+    let bytes = serde_json::to_vec(&r).unwrap().len();
+    assert!(bytes < 21 << 10, "{bytes} read at every RCPT");
+    assert_eq!(r.cancelled.len() as u64 + r.cancelled_more, 501);
+}
+
+/// In the list or counted, and once: killed after any portion was listed, with any of it cancelled,
+/// what is left comes again, divided anew.
+#[test]
+fn every_cancelled_letter_is_listed_or_counted_once() {
+    const AT_ONCE: usize = Store::CANCELLED_AT_ONCE;
+    let (_d, s) = held();
+    let mut queue = letters(4 * Store::CANCELLED_LISTED + 7);
+    let (all, mut portions) = (queue.len() as u64, 0);
+    while !queue.is_empty() {
+        portions += 1;
+        let first = queue.len().min(AT_ONCE);
+        list(&s, &queue[..first]);
+        // Killed: every third of them stays. The next portion is cut short, and the one after has
+        // the rest of this one.
+        let left: Vec<_> = queue.drain(..first).step_by(3).collect();
+        if left.len() > 1 {
+            let (one, two) = left.split_at(left.len() / 2);
+            list(&s, one);
+            queue.splice(..0, two.iter().cloned());
+        }
+    }
+    let r = restore(&s);
+    assert!(portions > 5);
+    assert_eq!(r.cancelled.len(), Store::CANCELLED_LISTED);
+    assert_eq!(r.cancelled.len() as u64 + r.cancelled_more, all);
+    let on = s.mail_restore_through(&plane(&s), NOW).unwrap().unwrap();
+    let r2 = on.restore.unwrap();
+    assert!(r2.cancelled_marks.is_empty() && !r.cancelled_marks.is_empty());
+    assert_eq!(
+        (r2.cancelled, r2.cancelled_more),
+        (r.cancelled, r.cancelled_more)
+    );
+}
+
+/// A list from before they were kept.
+#[test]
+fn a_letter_without_a_writer_is_still_read() {
+    let old = serde_json::json!({"id": "q1", "to": ["x@else.example"]});
+    let read: CancelledLetter = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(read, letter("q1"));
+    assert_eq!(serde_json::to_value(read).unwrap(), old);
 }
 
 #[test]
