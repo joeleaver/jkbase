@@ -97,7 +97,8 @@ fn what_comes_at_once_fits() {
         "{count} letters without an end, {} bytes, fill a disk of {disk}",
         first.bytes
     );
-    assert!(first.bytes > disk / 2);
+    // Another failed write would say the same; only a full disk comes after so much.
+    assert!(first.bytes > disk / 4 * 3);
     let mut imap = pass.mail.imap(&ann);
     imap.select();
     assert!(imap.read(1).unwrap() == letter(0, LARGE));
