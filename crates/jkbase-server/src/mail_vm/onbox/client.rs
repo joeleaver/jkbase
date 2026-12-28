@@ -5,7 +5,7 @@ use jkbase_common::mailbox::{
     APP_PASSWORD_PERMISSIONS, HOST_ACCOUNT, HTTP_PORT, IMAP_PORT, INTERNAL_DOMAIN,
 };
 use serde_json::{Map, Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -281,16 +281,30 @@ impl<S: Read + Write> Imap<S> {
 }
 
 impl Imap {
-    /// All but the last byte of a letter to be stored, and what the server says to it within `soon`.
-    pub(super) fn begin_append(&mut self, n: u64, size: usize, soon: Duration) -> Option<String> {
-        let text = letter(n, size);
+    /// All but the last byte of `text`, to be stored, and what the server [says](Self::hears) to it.
+    pub(super) fn begin_append(&mut self, text: &str, soon: Duration) -> Option<String> {
         let command = format!("a APPEND INBOX {{{}+}}\r\n", text.len());
         let stream = self.0.get_mut();
         stream.write_all(command.as_bytes()).unwrap();
         // One that was refused may be closed, and then its answer is still there to read.
         let _ = stream.write_all(&text.as_bytes()[..text.len() - 1]);
-        stream.set_read_timeout(Some(soon)).unwrap();
-        self.line().ok()
+        self.hears(soon)
+    }
+
+    /// What the server says within `soon`, and if it has ended the connection, that. `None`: the
+    /// connection is open and silent.
+    pub(super) fn hears(&mut self, soon: Duration) -> Option<String> {
+        let wait = |stream: &mut TcpStream, most| stream.set_read_timeout(Some(most)).unwrap();
+        wait(self.0.get_mut(), soon);
+        let mut line = String::new();
+        let read = self.0.read_line(&mut line);
+        wait(self.0.get_mut(), Duration::from_secs(120));
+        match read {
+            Ok(0) => Some("the connection ended".into()),
+            Ok(_) => Some(line),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => None,
+            Err(e) => Some(format!("the connection ended: {e}")),
+        }
     }
 }
 
