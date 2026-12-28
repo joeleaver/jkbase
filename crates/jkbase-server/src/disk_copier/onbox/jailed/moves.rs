@@ -186,7 +186,8 @@ fn a_jailed_vm_sleeps_during_its_copy_and_wakes() {
         panic!("not one snapshot: {made:?}");
     };
     j.start(Some(snapshot));
-    wait_for(&j.log, slept.max(1).min(confirmed(&j.log)) + 5);
+    // It goes on counting where it was.
+    wait_for(&j.log, slept + 3);
     j.assert_right("awake");
     j.reopen_in_the_jail();
     j.end_and_check();
