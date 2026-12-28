@@ -3,23 +3,39 @@ import { API, EMAIL_KEY, TOKEN_KEY, state } from "./state.js";
 
 // --- API helpers ---
 
+// `fetch` with this tab's token: every request that carries it goes through here, so that all of
+// them treat a refused token alike.
+export function signedFetch(url, opts) {
+  var token = state.token;
+  var email = state.email;
+  var headers = Object.assign({}, opts.headers);
+  if (token) headers["Authorization"] = "Bearer " + token;
+  return fetch(url, Object.assign({}, opts, { headers: headers })).then(function(res) {
+    if (res.status !== 401) return res;
+    // Not to be repeated as whoever signed in since, nor a reason to sign them out.
+    if (state.email && state.email !== email) throw new Error("This browser's sign-in changed meanwhile.");
+    if (adoptStoredToken(token)) return signedFetch(url, opts);
+    forgetToken(token);
+    signOutTab();
+    throw new Error("Session expired. Please sign in again.");
+  });
+}
+
 export function api(method, path, body) {
-  var headers = { "Content-Type": "application/json" };
-  if (state.token) {
-    headers["Authorization"] = "Bearer " + state.token;
-  }
-  var opts = { method: method, headers: headers };
+  var opts = { method: method, headers: { "Content-Type": "application/json" } };
   if (body) {
     opts.body = JSON.stringify(body);
   }
-  return fetch(API + path, opts).then(function(res) {
-    if (res.status === 401) {
-      logout();
-      throw new Error("Session expired. Please sign in again.");
-    }
+  return signedFetch(API + path, opts).then(function(res) {
     if (res.status === 204) {
       return null;
     }
+    // A gateway's or an older server's error page isn't JSON: the status still says what happened.
+    var unread = function() {
+      var err = new Error("Request failed (" + res.status + ")");
+      err.status = res.status;
+      throw err;
+    };
     return res.json().then(function(data) {
       if (!res.ok) {
         var err = new Error(data.error || data.message || "Request failed (" + res.status + ")");
@@ -27,20 +43,44 @@ export function api(method, path, body) {
         throw err;
       }
       return data;
-    });
+    }, unread);
   });
+}
+
+// Another tab replaced the token this one sent: go on with the stored one, if it is the same
+// account's. Without this, signing out here would throw the new token away for every tab.
+export function adoptStoredToken(sent) {
+  var stored = localStorage.getItem(TOKEN_KEY);
+  if (!sent || !stored || stored === sent) return false;
+  if (localStorage.getItem(EMAIL_KEY) !== state.email) return false;
+  state.token = stored;
+  return true;
 }
 
 // --- Auth ---
 
 export function logout() {
-  state.token = null;
-  state.email = null;
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(EMAIL_KEY);
+  signOutTab();
+}
+
+// Take `token`, which is no good, out of the browser. Another one there is another tab's sign-in.
+function forgetToken(token) {
+  if (localStorage.getItem(TOKEN_KEY) !== token) return;
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(EMAIL_KEY);
+}
+
+function signOutTab() {
+  state.token = null;
+  state.email = null;
   state.view = "auth";
   state.projects = [];
   state.currentProject = null;
+  // Another may sign in on this page: nothing of the mail stays, a secret least of all.
+  state.mail = null;
+  state.revealedToken = null;
   state.error = null;
   state.success = null;
   state.sidebarOpen = false;
@@ -56,8 +96,8 @@ export function verifyToken() {
     render();
     loadProjects();
   }).catch(function() {
+    forgetToken(state.token);
     state.token = null;
-    localStorage.removeItem(TOKEN_KEY);
     state.view = "auth";
     render();
   });

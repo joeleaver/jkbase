@@ -165,7 +165,7 @@ jobs:
           node-version: "22"
       - name: SDK SigV4 cross-validation, console tests
         if: steps.scope.outputs.docs_only != 'true'
-        run: node --test sdk/js/objectstore.test.mjs tools/console-disk-backup.test.mjs
+        run: node --test sdk/js/objectstore.test.mjs tools/console-disk-backup.test.mjs tools/console-mail.test.mjs tools/console-token.test.mjs
 
   # Ops tooling with its own tests: the rhypedb engine-downgrade guard that
   # tools/ship-rhypedb-layer.sh runs on the host before it swaps the engine layer, and the

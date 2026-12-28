@@ -330,8 +330,8 @@ has open go on, as others may be behind it; one that gives another wrong passwor
 one mailbox. So a device that keeps trying an old password shuts out its own address for that project,
 again and again until it is corrected, and no other address.
 
-The console shows failures per mailbox and the refused addresses, and can clear them. That isn't built
-yet: it comes with the console's page (PR 11).
+The console is to show failures per mailbox and the refused addresses, and clear them. That isn't in the
+console yet, as no API gives them; the API is a piece of its own.
 
 ### 4.4 Passwords
 
@@ -797,6 +797,11 @@ hash, for a sample weekly and all of them monthly.
   - Taking a recipient out marks it as failed. If nobody is left to deliver to, the letter goes with it and nobody is told. **If the letter stays,
     its writer gets a failure notice** at its next turn. So where one of ours still waits, the outside recipients are *parked*: next try, next notice
     and end are put at the year 2200. `clear_parked` removes the letter once ours has it, at any time after the restore.
+  - A queue can be longer than its limit, as failure and delay notices don't count in it. So it is gone through in portions of 100 letters: list one,
+    on disk, then cancel it, and only when it is gone the next. After a kill the next run goes on there. 100,000 letters fit in the hour a run may
+    take if a call takes 40 ms on average (some 90,000 calls for the worst mixture). A VM that lies, or whose queue never ends, gets an error by then.
+  - The project's list has the first 200 letters (16 KiB) with writer, time, and 10 of the addresses each; the rest are counted. No subject: that is the
+    writer's own.
   - **Sending must be held back from the program's start.** Its queue begins to work a second after that: a letter past its three days fails and
     its writer is told, before the host could ask anything. A role without `outboundMta` (`x:ClusterRole`, named by `STALWART_ROLE`) holds
     everything, and the queue can be read and changed meanwhile. The settings have it from version 5 (`queue-held`), and the agent starts the
@@ -804,14 +809,21 @@ hash, for a sample weekly and all of them monthly.
     its own, as `restored_at` stays.
   - **The hold ends with a start of the VM**, with an image that doesn't say `hold_queue`: the keeper sees other facts and does it. Not chosen: a
     call to the running agent. It would be a second way to say the same, to be repeated after every crash, and the program reads its role only
-    at its start.
-  - **What can't hold isn't used.** The agent refuses to start a layer whose settings lack the role: the program would log an error and send. An
-    agent from before the fact starts it as ever; the host sees that `queue_held` is missing in the health answer, stops the VM and fails the plane.
-    Not chosen: going on with a note. The restore is run by an operator, who can install the base image and place the same copy
-    again, and each start on the old one could tell more writers that their letters failed. The answer is the guest's word: it finds old
-    versions, not liars. Against those there is the relay, which refuses in a hold.
+    at its start. That start never waits for room to grow the disk: without room it is on the disk as it is.
+  - **What can't hold isn't started.** The agent refuses a layer whose settings lack the role: the program would log an error and send. An
+    agent from before the hold would read past an unknown fact, so the facts of a hold are in a file of another name (`_mailbox-held.json`): it finds
+    none, and starts no mail server. The plane fails after the wait, and the operator installs the base image. A VM that isn't held has
+    `_mailbox.json` as ever, for any agent. Not chosen: only looking for `queue_held` in the health answer, which is there once the queue has
+    worked for a while, and again at every retry; it stays as a second line. It says how the server was started. One that can't
+    read its roles at that very moment logs so and sends, and has no way to be asked; for what goes outside there is still the relay, which refuses in a hold.
+  - **A host that is rolled back in a hold** to a version from before it can't read the image's facts either: it leaves a VM that runs as it is, held, and
+    fails to boot one that is down.
+  - **Only the queue is held.** The server's other tasks run, and an invitation among them queues a letter of the copy's time. So the cancelling
+    is done again right before the end of the hold, until it finds nothing. Not chosen: holding the tasks too. They would run after the
+    release, when nobody cancels any more.
   - **Letters to our own mailboxes get three days from the end of the hold** if they have less (`renew_inside`, after the cancelling and before
-    the end): a letter's time counts from the day it was written, and would have run out in the copy or in the hold.
+    the end): a letter's time counts from the day it was written, and would have run out in the copy or in the hold. The notice that a letter is
+    late moves as far: the program sends it before it tries the letter, so any that is older than a day would bring its writer one.
 - *One mailbox:* start the copy in a throwaway mail VM, export (§8.5) and import into a folder `Restored`. After
   the first release; until then an operator does it by hand.
 
@@ -858,7 +870,7 @@ through to the VM.
 | Queue length, oldest entry, recipients | `x:QueuedMessage/query`, `/get`: no contents |
 | List queued mail to outside addresses, only after a restore with the gate closed | `x:QueuedMessage/query`, `/get`: envelope and dates, no contents |
 | Cancel it (§7) | `x:QueuedMessage/set` update, taking out those recipients, or putting off their next try, notice and end for good |
-| Give letters to the project's own mailboxes more time, at the end of the hold (§7) | `x:QueuedMessage/set` update of their end |
+| Give letters to the project's own mailboxes more time, at the end of the hold (§7) | `x:QueuedMessage/set` update of their end and next notice |
 | Read back and delete the host's probe (§3.6, §5.4) | `Email/query`, `/get`, `/set` destroy, for the internal mailbox's id only |
 | Make an export's password: reads letters, folders, calendars and contacts, from the host's address, for an hour (§8.5) | `x:AppPassword/set` create |
 | Read a mailbox for its export, signed in as the mailbox with that password, never as the host | `Mailbox/query`, `/get`, `Email/query`, `/get`, and the download of a letter; CalDAV and CardDAV `PROPFIND`, `REPORT sync-collection`, `GET` |
@@ -897,6 +909,14 @@ The console gets a **Mail** section per project (`sites/console/js/`: `shell.js`
 module). In order: approval state and a request button; domains with each DNS record, its live status and a copy
 button; mailboxes with use, quota, aliases, devices, held mail, invite, suspend, delete; sending (caps, use, recent failures);
 client settings; backups (last good copy); Phase 1's settings. A project not approved sees only the first.
+
+Built (PR 11), with these differences. Held mail is one list, not inside each mailbox. A DNS record's status shows
+after "Check records". A project whose approval was revoked also sees what is held, and can delete it.
+
+Not in the console yet: the last good backup and the blocked sign-ins (§4.3), because no API gives them; and the
+operator's approval, limits and upgrade, because the operator's token is kept out of browsers (they stay in
+`jkbase mail`). A project's members see the results: the approval's state, the mailbox and sending limits, and
+that an upgrade is running.
 
 **Approval** is MB2's row, unchanged. **Revoke** stops everything and deletes nothing: new mail gets `550`, client
 sessions are cut, submissions refused, the VM is stopped cleanly, disk and copies stay. Approving again starts it. A jkbase
@@ -1145,14 +1165,14 @@ else's.
 | 8 | **`personal`**, in two PRs. 8a: the stream's reader, records and rules. 8b: admission by VM role, one submission, failure notices, ids both ways | 8a: 2. 8b: 4, 6, 8a | test |
 | 9 | **Platform-domain grant** and reserved labels. The server can now do `platform-mail-domain` | 2, 8a | test |
 | 10 | 10a: **DAV through the proxy**. Built, off. 10b: SRV checks, autoconfig, autodiscover, Apple profile. Built, off; not tried with real programs | 4, 7 | 10a: test. 10b: customers |
-| 11 | **Console** Mail section | 2, 5 | customers |
+| 11 | **Console** Mail section (§8.3). Built. Not yet: last good backup, blocked sign-ins (no API), operator actions (CLI only; §8.3) | 2, 5 | customers |
 | 12 | **Upgrade** with copy and way back | 4 | customers |
 | 13 | **Backups for `.mail`**: copy job, keeper's check, restore, rehearsal | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
 | 14 | **Export**, in three PRs. 14a: one mailbox read into a tar archive (`jkbase-mail-admin/src/export/`). Built. 14b: the job, its API and command. Built, off. 14c: calendars and contacts in it. Built, off | 5 | customers |
 | 15 | **Source archive** and its URL | 3 | customers |
 | 16 | Holiday replies | 8b | later |
 | 17 | **Fork: deleted mail that isn't cleaned up yet counts** against its mailbox (§3.4) | 3 | customers |
-| 18 | **Wrong passwords per IP and project** (§4.3), counted from the VM's sign-in events | 5b, 7 | customers. Built, off; showing and clearing them comes with 11 |
+| 18 | **Wrong passwords per IP and project** (§4.3), counted from the VM's sign-in events | 5b, 7 | customers. Built, off; showing and clearing them needs an API first |
 | 19 | **Fork: a message with a bare CR or LF is refused** on every listener others reach. Some mail programs end a line there, and would see a second `From` that the script of 5a can't | 3 | customers |
 
 **4 comes in parts:** first the jail for a runtime VM (`crates/jkbase-orch/src/vm/jailed.rs`; which nothing uses yet), then the role

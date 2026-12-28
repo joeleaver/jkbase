@@ -21,8 +21,6 @@ pub(crate) const MAX_LISTED: usize = 4 << 20;
 const BATCH: usize = 50;
 /// Queue entries looked at in one round. A longer queue counts for less than it holds.
 const MAX_QUEUED: usize = 1000;
-/// Twice what the settings let wait: a queue that has to be gone through to its end.
-const MAX_WAITING: usize = 20_000;
 
 pub(crate) enum Op<'a> {
     Ids(Kind, usize),
@@ -33,6 +31,9 @@ pub(crate) enum Op<'a> {
     RemoveDomain(&'a str),
     AddAccount(&'a Fields),
     SetAccount(&'a str, &'a Fields),
+    /// The ids of up to so many waiting letters from this position on, the first due first; of those
+    /// alone that have somebody due at this time or later.
+    Waiting(usize, usize, Option<&'a str>),
     /// Changes to waiting letters by path, by id: recipients taken out or put off. Only
     /// [`crate::queue`] may, after a restore.
     ChangeWaiting(Map<String, Value>),
@@ -71,7 +72,7 @@ pub(crate) enum Kind {
     Domain,
     Account,
     Queued,
-    /// The same letters, for [`crate::queue`]: who they are for and when, and all of them.
+    /// The same letters, for [`crate::queue`]: whose they are, who they are for and when.
     Waiting,
 }
 
@@ -375,6 +376,14 @@ impl Op<'_> {
                 (ACCOUNT, json!({"create": {"new": new}}))
             }
             Op::SetAccount(id, fields) => (ACCOUNT, json!({"update": {*id: fields.wire()}})),
+            Op::Waiting(from, most, since) => {
+                let sort = json!([{"property": "due", "isAscending": true}]);
+                let mut page = json!({"position": from, "limit": most, "sort": sort});
+                if let Some(since) = since {
+                    page["filter"] = json!({"dueIsGreaterThanOrEqual": since});
+                }
+                ("x:QueuedMessage/query", page)
+            }
             Op::ChangeWaiting(changes) => ("x:QueuedMessage/set", json!({ "update": changes })),
             Op::RemoveAccount(id) => (ACCOUNT, json!({"destroy": [id]})),
             Op::Passwords(account) => {
@@ -467,7 +476,7 @@ pub(crate) fn sound(id: &str) -> bool {
 }
 
 impl<D: Dial> Client<D> {
-    pub(crate) async fn ids(&self, kind: Kind) -> Result<Vec<String>, Error> {
+    async fn ids(&self, kind: Kind) -> Result<Vec<String>, Error> {
         let (mut ids, mut seen) = (Vec::new(), BTreeSet::new());
         loop {
             let answer = self.call(Op::Ids(kind, ids.len())).await?;
@@ -487,11 +496,7 @@ impl<D: Dial> Client<D> {
                 ids.truncate(MAX_QUEUED);
                 return Ok(ids);
             }
-            let most = match kind {
-                Kind::Waiting => MAX_WAITING,
-                _ => MAX_OBJECTS,
-            };
-            if ids.len() > most {
+            if ids.len() > MAX_OBJECTS {
                 return Err(broken(format_args!("too many of {}", kind.name())));
             }
         }

@@ -51,6 +51,8 @@ pub struct State {
     pub queued: Vec<Value>,
     /// Addresses a letter was sent to by [`State::turn`], and writers told of a failure.
     pub sent: Vec<String>,
+    /// With each page of the queue it tells, the first letter nobody is parked in goes.
+    pub busy: bool,
     pub notices: Vec<String>,
     /// By account, then by number: what one app password's `/get` tells, and its secret.
     pub passwords: BTreeMap<String, BTreeMap<u32, Value>>,
@@ -99,6 +101,7 @@ impl State {
             accounts: BTreeMap::new(),
             queued: Vec::new(),
             sent: Vec::new(),
+            busy: false,
             notices: Vec::new(),
             passwords: BTreeMap::new(),
             letters: BTreeMap::new(),
@@ -364,6 +367,9 @@ impl State {
         }
         if verb == "set" {
             return self.set(method, arguments);
+        }
+        if method == "x:QueuedMessage/query" && arguments.get("sort").is_some() {
+            return self.waiting(arguments);
         }
         let objects: Vec<Value> = match kind {
             "x:Domain" => self.domains.values().rev().cloned().collect(),

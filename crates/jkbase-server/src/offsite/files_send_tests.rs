@@ -10,7 +10,7 @@ use jkbase_backup::FileRole;
 use jkbase_control::backup_keys::BackupKeys;
 use jkbase_control::project_gate::ProjectWriteGates;
 use jkbase_control::store::{
-    BackupUsage, DEFAULT_QUOTA, DataKeyState, Project, ProjectState, QuotaLimits,
+    BackupUsage, DEFAULT_QUOTA, DataKeyState, Project, ProjectState, QuotaLimits, TenantQuotaLimits,
 };
 use jkbase_objectstore::{PutOptions, StorageClass};
 use jkbase_s3::StorageClass as S3Class;
@@ -34,8 +34,13 @@ pub(crate) struct Rig {
     pub(crate) state: FilesState,
 }
 
-/// Register project `id` of `tenant`.
+/// Register project `id` of `tenant`, which may have any number.
 fn add_project(control: &Store, id: &str, tenant: &str) {
+    let many = |q| TenantQuotaLimits {
+        projects_max: u32::MAX,
+        ..q
+    };
+    control.update_tenant_quota(tenant, many).unwrap();
     control
         .create_project(&Project {
             id: id.into(),

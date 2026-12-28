@@ -13,10 +13,12 @@ use crate::adoption::{proc_alive_at, proc_starttime, socket_peer_pid};
 use crate::disk_moves::{MARKS, doubt, forget_the_gone};
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::PlatformState;
+use crate::vm_identity::{VmRole, vm_id};
 use crate::vm_lock::VmGuard;
 use crate::{handoff, rootfs_cas};
 use anyhow::{Context, Result, bail};
 use futures_util::future::join_all;
+use jkbase_common::vm_paths;
 use jkbase_orch::pause::{self, Api};
 use jkbase_substrate::DataDiskProvider;
 use jkbase_substrate::disk_copy::Copies;
@@ -31,7 +33,8 @@ use tracing::{error, warn};
 /// its thread and that VM's lock, and adoption goes on.
 const SETTLE_WAIT: Duration = Duration::from_secs(15);
 
-/// Where a server's copies are, and where one of before may have left its VMs.
+/// Where the copies of one set of a server's disks are, and where a server of before may have left the
+/// VMs of those.
 #[derive(Clone)]
 pub(crate) struct Site {
     pub copies: Copies,
@@ -39,13 +42,28 @@ pub(crate) struct Site {
 }
 
 impl Site {
-    /// `None` if this server's disks can't be copied, so that nothing can be left.
-    pub(crate) async fn of(platform: &Mutex<PlatformState>) -> Option<Self> {
+    /// The one `id`'s disk belongs to. `None` if that can't be copied, so that nothing can be left.
+    pub(crate) async fn of(platform: &Mutex<PlatformState>, id: &str) -> Option<Self> {
         let plat = platform.lock().await;
         Some(Self {
-            copies: plat.data_disk.copies()?.clone(),
-            runtime_dir: plat.data_dir.join("run"),
+            copies: plat.data_disk.copies_of(id)?.clone(),
+            runtime_dir: vm_paths::run(&plat.data_dir, id),
         })
+    }
+
+    pub(crate) async fn all(platform: &Mutex<PlatformState>) -> Vec<Self> {
+        let plat = platform.lock().await;
+        let all = plat.data_disk.all_copies().into_iter();
+        all.filter_map(|copies| {
+            // Of the roles whose disks these are, any says where: they share a directory.
+            let ids = VmRole::ALL.iter().map(|r| vm_id("any", *r));
+            let id = ids.into_iter().find(|id| copies.place().is_of(id))?;
+            Some(Self {
+                copies: copies.clone(),
+                runtime_dir: vm_paths::run(&plat.data_dir, &id),
+            })
+        })
+        .collect()
     }
 }
 
@@ -54,14 +72,17 @@ pub(crate) async fn settle(platform: &Arc<Mutex<PlatformState>>) {
     if let Err(e) = forget_the_gone(Path::new(MARKS)) {
         warn!(error = %e, "marks of VMs that are gone stay");
     }
-    let Some(site) = Site::of(platform).await else {
+    let mut found = Vec::new();
+    for site in Site::all(platform).await {
+        match site.copies.with_devices() {
+            Ok(ids) if ids.is_empty() => {}
+            Ok(ids) => found.push((site, ids)),
+            Err(e) => error!(error = %e, "devices of disk copies can't be listed"),
+        }
+    }
+    if found.is_empty() {
         return;
-    };
-    let ids = match site.copies.with_devices() {
-        Ok(ids) if ids.is_empty() => return,
-        Ok(ids) => ids,
-        Err(e) => return error!(error = %e, "devices of disk copies can't be listed"),
-    };
+    }
     let (locks, lease, host) = {
         let plat = platform.lock().await;
         (
@@ -71,8 +92,12 @@ pub(crate) async fn settle(platform: &Arc<Mutex<PlatformState>>) {
         )
     };
     let runtime = tokio::runtime::Handle::current();
-    let vms = rootfs_cas::list_runtime_firecrackers(&site.runtime_dir);
-    let each = vms.into_iter().filter_map(|(pid, sock)| {
+    let vms = found.iter().flat_map(|(site, ids)| {
+        let vms = rootfs_cas::list_runtime_firecrackers(&site.runtime_dir);
+        vms.into_iter()
+            .map(move |(pid, sock)| (site, ids, pid, sock))
+    });
+    let each = vms.filter_map(|(site, ids, pid, sock)| {
         let id = sock.parent()?.file_name()?.to_string_lossy().into_owned();
         if !ids.contains(&id) {
             return None;
@@ -167,7 +192,7 @@ fn side_by_side<K: Send, R>(look: impl Fn() -> K + Sync, ask: impl FnOnce() -> R
 /// whose move failed, can name another. Reads no disk if the record is right.
 pub(crate) fn loop_of(disks: &dyn DataDiskProvider, id: &str, pid: u32, recorded: &str) -> String {
     let on = disks
-        .copies()
+        .copies_of(id)
         .map(|c| c.loop_of(id, pid, Path::new(recorded)));
     match on {
         Some(Ok(Some(dev))) => dev.to_string_lossy().into_owned(),

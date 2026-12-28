@@ -20,7 +20,44 @@ pub fn letter(id: &str, from: &str, to: &[&str]) -> Value {
         "recipients": Value::Object(to.collect())})
 }
 
+/// When something is next due in each of its two queues, ours and the outside's.
+fn dues(letter: &Value) -> impl Iterator<Item = String> {
+    let mut dues = BTreeMap::new();
+    let all = letter["recipients"].as_object().unwrap().iter();
+    for (address, r) in all.filter(|(_, r)| pending(r)) {
+        let at = [&r["retryDue"], &r["notifyDue"], &r["expires"]["expiresAt"]];
+        let at = at.map(|at| at.as_str().unwrap()).into_iter().min().unwrap();
+        let due = dues
+            .entry(address.ends_with("@elsewhere.example"))
+            .or_insert(at.to_string());
+        *due = due.as_str().min(at).to_string();
+    }
+    dues.into_values()
+}
+
 impl State {
+    /// A page of the ids, by when they are first due.
+    pub(super) fn waiting(&mut self, arguments: &Value) -> Value {
+        let since = arguments["filter"]["dueIsGreaterThanOrEqual"].as_str();
+        let due = |l: &Value| dues(l).filter(|d| since.is_none_or(|s| &**d >= s)).min();
+        let mut found: Vec<_> = self
+            .queued
+            .iter()
+            .filter_map(|l| Some((due(l)?, l)))
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        let number = |name: &str| arguments[name].as_u64().unwrap() as usize;
+        let page = found.iter().skip(number("position")).take(number("limit"));
+        let ids: Vec<Value> = page.map(|(_, l)| l["id"].clone()).collect();
+        if self.busy {
+            let lives = |l: &Value| dues(l).all(|d| *d < *crate::queue::PARKED);
+            if let Some(at) = self.queued.iter().position(lives) {
+                self.queued.remove(at);
+            }
+        }
+        json!({"ids": ids})
+    }
+
     pub(super) fn change_queued(&mut self, arguments: &Value) -> Value {
         self.asked
             .push(("x:QueuedMessage/set".into(), arguments.clone()));
@@ -40,7 +77,9 @@ impl State {
             }
             let recipients = self.queued[at]["recipients"].as_object_mut().unwrap();
             for (path, to) in patch.as_object().unwrap() {
-                let mut path = path.split('/').map(|p| p.replace("~1", "/").replace("~0", "~"));
+                let mut path = path
+                    .split('/')
+                    .map(|p| p.replace("~1", "/").replace("~0", "~"));
                 assert_eq!(path.next().unwrap(), "recipients");
                 let recipient = recipients.get_mut(&path.next().unwrap()).unwrap();
                 match path.next() {

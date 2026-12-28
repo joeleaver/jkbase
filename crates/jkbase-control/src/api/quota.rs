@@ -1,5 +1,5 @@
-//! Usage and quotas: per-project limits (incl. the admin-only build limits) and
-//! per-tenant limits.
+//! Usage and quotas: per-project limits (incl. the admin-only build limits). Per-tenant limits:
+//! `tenant_quota`.
 
 use super::*;
 
@@ -330,22 +330,6 @@ fn build_override(requested: Option<u32>, current: Option<u32>) -> Option<u32> {
     }
 }
 
-#[derive(Serialize)]
-pub struct TenantQuotaResponse {
-    /// Max projects the tenant may hold warm simultaneously via managed-DB relays.
-    pub warm_vm_max: u32,
-    /// Max TOTAL live managed-DB relays the tenant may hold across all its projects.
-    pub warm_relay_max: u32,
-    /// True if this tenant has an override (vs the platform default).
-    pub overridden: bool,
-}
-
-#[derive(Deserialize)]
-pub struct SetTenantQuotaRequest {
-    pub warm_vm_max: u32,
-    pub warm_relay_max: u32,
-}
-
 /// Month-to-date metered usage for a project. Works while hibernated (store-only).
 pub(super) async fn get_project_usage(
     State(state): State<Arc<AppState>>,
@@ -540,105 +524,6 @@ pub(super) async fn set_project_quota(
     });
     match stored {
         Ok(status) => Json(QuotaResponse::new(&limits, true, status)).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )
-            .into_response(),
-    }
-}
-
-pub(super) async fn get_tenant_quota(
-    State(state): State<Arc<AppState>>,
-    Extension(tenant): Extension<Tenant>,
-    Path(tenant_id): Path<String>,
-    headers: axum::http::HeaderMap,
-) -> impl IntoResponse {
-    // A tenant may read only its OWN quota; a platform admin may read any tenant's.
-    if !state.is_admin_request(&headers) && tenant_id != tenant.id {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                error: format!("tenant '{tenant_id}' not found"),
-            }),
-        )
-            .into_response();
-    }
-    let limits = state
-        .store
-        .get_tenant_quota(&tenant_id)
-        .unwrap_or(crate::store::DEFAULT_TENANT_QUOTA);
-    let overridden = state
-        .store
-        .get_tenant_quota_override(&tenant_id)
-        .ok()
-        .flatten()
-        .is_some();
-    Json(TenantQuotaResponse {
-        warm_vm_max: limits.warm_vm_max,
-        warm_relay_max: limits.warm_relay_max,
-        overridden,
-    })
-    .into_response()
-}
-
-/// Set a per-tenant quota override. Owner-scoped and CLAMPED to the platform default
-/// for tenants: a tenant can only *lower* its own warm-VM cap, never raise it above
-/// [`DEFAULT_TENANT_QUOTA`] (untrusted-tenant threat model). A platform operator
-/// presenting a valid `X-Admin-Token` bypasses both the scoping and the clamp, so ops
-/// can grant a paying tenant a higher cap. No admin token configured ⇒ every set is
-/// clamped. Mirrors [`set_project_quota`].
-pub(super) async fn set_tenant_quota(
-    State(state): State<Arc<AppState>>,
-    Extension(tenant): Extension<Tenant>,
-    Path(tenant_id): Path<String>,
-    headers: axum::http::HeaderMap,
-    Json(req): Json<SetTenantQuotaRequest>,
-) -> impl IntoResponse {
-    let is_admin = state.is_admin_request(&headers);
-    if !is_admin && tenant_id != tenant.id {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                error: format!("tenant '{tenant_id}' not found"),
-            }),
-        )
-            .into_response();
-    }
-    // Tenants may only self-restrict; an admin may set any value (incl. 0 to disable).
-    // For a non-admin we clamp EACH cap to the tenant's CURRENT effective value (default
-    // or an admin-granted override) rather than the platform default, so re-saving the
-    // current value doesn't silently claw back an admin grant; and we floor at 1 so a
-    // tenant can't accidentally set 0 and lock itself out of the DB reach plane. Both
-    // caps are required in the request (symmetric); one shared read of the current quota
-    // drives both clamps.
-    let current = state
-        .store
-        .get_tenant_quota(&tenant_id)
-        .unwrap_or(crate::store::DEFAULT_TENANT_QUOTA);
-    let warm_vm_max = if is_admin {
-        req.warm_vm_max
-    } else {
-        req.warm_vm_max.min(current.warm_vm_max).max(1)
-    };
-    let warm_relay_max = if is_admin {
-        req.warm_relay_max
-    } else {
-        req.warm_relay_max.min(current.warm_relay_max).max(1)
-    };
-    let limits = crate::store::TenantQuotaLimits {
-        warm_vm_max,
-        warm_relay_max,
-    };
-    match state.store.set_tenant_quota(&tenant_id, &limits) {
-        Ok(()) => Json(TenantQuotaResponse {
-            warm_vm_max: limits.warm_vm_max,
-            warm_relay_max: limits.warm_relay_max,
-            overridden: true,
-        })
-        .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse {

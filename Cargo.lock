@@ -3201,12 +3201,14 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jkbase-common",
+ "jkbase-control",
  "percent-encoding",
  "quick-xml 0.43.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tar",
+ "tempfile",
  "tokio",
 ]
 

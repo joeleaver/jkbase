@@ -64,7 +64,7 @@ A changed settings file reaches a VM only in a layer: raise its `version`, bake 
 ## First boot
 
 The host writes `_mailbox.json` (`MailboxFacts`: host name, source address, management secret,
-time of a restore, and whether its hold lasts) into the metadata image and names the layer in `_layers.json` (`mail`). The agent
+time of a restore, and whether its hold lasts; in a hold the file is `_mailbox-held.json`, which an older agent doesn't find) into the metadata image and names the layer in `_layers.json` (`mail`). The agent
 then, before it serves: applies the settings in a run bound to loopback with a random administrator;
 makes the accounts `host` (management, from the host's address only) and `probe`; and after a restore
 runs the server once with `--after-restore`. `/mnt/data/mailbox-state/applied.json` says what has been

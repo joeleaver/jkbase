@@ -76,6 +76,9 @@ pub(super) async fn run_usage(project: Option<String>, api: String) -> anyhow::R
         build_seconds as f64 / 60.0
     );
     println!("  Slow tier: see `jkbase slow-tier` (stored, budget, reads, estimated cost)");
+    if let Some(line) = super::account::projects_line(&client, &api).await {
+        println!("{line}");
+    }
     Ok(())
 }
 

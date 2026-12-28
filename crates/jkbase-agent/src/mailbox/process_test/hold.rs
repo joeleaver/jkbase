@@ -3,7 +3,7 @@
 
 use super::harness::*;
 use super::management::{Way, settle, wanted};
-use jkbase_mail_admin::{Access, cancel_outside, renew_inside};
+use jkbase_mail_admin::{Access, AllMailboxes, OutsideLetter, cancel_outside, renew_inside};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -130,9 +130,10 @@ async fn nothing_leaves_a_restored_disk_until_the_host_says_so() {
         wanted(2, BOB, &[], Access::Open),
         wanted(3, "carol@customer.example", &[], Access::Open),
     ];
+    let table = AllMailboxes::of_rows(table.map(Ok::<_, ()>)).unwrap();
     let mut listed = Vec::new();
-    let list = |letters: Vec<_>| {
-        listed.extend(letters);
+    let list = |letters: Arc<Vec<OutsideLetter>>| {
+        listed.extend(letters.to_vec());
         std::future::ready(Ok(()))
     };
     let done = cancel_outside(&client, &table, list).await.unwrap();
@@ -140,6 +141,16 @@ async fn nothing_leaves_a_restored_disk_until_the_host_says_so() {
     let now = chrono::Utc::now();
     assert_eq!(renew_inside(&client, &table, now).await.unwrap(), 1);
     assert_eq!(renew_inside(&client, &table, now).await.unwrap(), 0);
+    // It is on the disk: the next start of a hold finds it so, and nothing is due in it.
+    let renewed = waits_for(&mail, BOB).await["recipients"][BOB].clone();
+    for ends in [&renewed["notifyDue"], &renewed["expires"]["expiresAt"]] {
+        let ends: chrono::DateTime<chrono::Utc> = ends.as_str().unwrap().parse().unwrap();
+        assert!(ends > now + chrono::Duration::days(2), "{renewed}");
+    }
+    mail.stop().await;
+    mail.prepare().await.unwrap();
+    mail.serve().await;
+    assert_eq!(waits_for(&mail, BOB).await["recipients"][BOB], renewed);
     send(&carol, "new", BOB).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(letters(&bob).await.is_empty(), "still held");

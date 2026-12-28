@@ -117,6 +117,13 @@ jobs:
           echo "$out"
           case "$out" in "jkbase "[0-9]*) ;; *) echo "::error::unexpected --version: $out"; exit 1 ;; esac
 
+      # File locks differ there, and no other workflow runs on Windows. A lock taken twice waits
+      # forever, hence the time limit.
+      - name: Saved token tests (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 15
+        run: cargo test -p jkbase-cli --bin jkbase --locked --target ${{ matrix.target }} -- token
+
       - name: Package
         run: |
           mkdir -p dist

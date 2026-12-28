@@ -92,12 +92,13 @@ impl DiskFence {
         let held: Vec<(String, FenceToken)> = {
             let plat = self.platform.lock().await;
             // Those of sleeping disks that are being copied too.
-            let copied = plat.data_disk.copies().map(|c| c.leases());
+            let copies = plat.data_disk.all_copies();
+            let copied: Vec<_> = copies.iter().flat_map(|c| c.leases()).collect();
             plat.disk_tokens
                 .iter()
                 .filter(|(k, _)| !self.killed.contains_key(*k))
                 .map(|(k, v)| (k.clone(), v.clone()))
-                .chain(copied.into_iter().flatten())
+                .chain(copied)
                 .collect()
         };
         let still_held: HashSet<String> = held.iter().map(|(p, _)| p.clone()).collect();
@@ -197,7 +198,7 @@ pub(crate) async fn self_fence_project(
     let mut plat = platform.lock().await;
     // Whoever has the disk next may write to it: what is read of it from here on is worth nothing.
     // Before the token's look, as a sleeping disk's copy holds the lease itself.
-    let copies = plat.data_disk.copies().cloned();
+    let copies = plat.data_disk.copies_of(project_id).cloned();
     if let Some(copies) = &copies {
         let by_copy = copies
             .leases()

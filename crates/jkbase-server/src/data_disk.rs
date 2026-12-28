@@ -91,7 +91,7 @@ impl DiskLeaseGuard {
     pub(crate) fn loop_dev(&self) -> PathBuf {
         let copy = self
             .data_disk
-            .copies()
+            .copies_of(&self.project_id)
             .and_then(|c| c.devices(&self.project_id));
         match copy {
             Some(d) if d.node() == self.device => d.loop_dev().into(),
@@ -213,7 +213,10 @@ pub(crate) async fn fence_data_disk(
     let asked = tokio::time::Instant::now();
     let token = loop {
         // A copy of the sleeping disk has it.
-        if let Some(t) = data_disk.copies().and_then(|c| c.take_lease(project_id)) {
+        if let Some(t) = data_disk
+            .copies_of(project_id)
+            .and_then(|c| c.take_lease(project_id))
+        {
             if lease.renew(&t, DISK_LEASE_TTL).await.is_ok() {
                 break t;
             }
@@ -333,7 +336,7 @@ pub(crate) async fn release_data_disk(
     token: FenceToken,
 ) {
     let _ = data_disk.detach(project_id).await;
-    let token = match data_disk.copies() {
+    let token = match data_disk.copies_of(project_id) {
         Some(copies) => match copies.keep(project_id, token) {
             // The copy reads on, and whoever ends it releases the lease.
             None => return,
