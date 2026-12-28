@@ -21,6 +21,8 @@ pub(crate) const MAX_LISTED: usize = 4 << 20;
 const BATCH: usize = 50;
 /// Queue entries looked at in one round. A longer queue counts for less than it holds.
 const MAX_QUEUED: usize = 1000;
+/// Twice what the settings let wait: a queue that has to be gone through to its end.
+const MAX_WAITING: usize = 20_000;
 
 pub(crate) enum Op<'a> {
     Ids(Kind, usize),
@@ -31,6 +33,9 @@ pub(crate) enum Op<'a> {
     RemoveDomain(&'a str),
     AddAccount(&'a Fields),
     SetAccount(&'a str, &'a Fields),
+    /// Changes to waiting letters by path, by id: recipients taken out or put off. Only
+    /// [`crate::queue`] may, after a restore.
+    ChangeWaiting(Map<String, Value>),
     /// Its mail with it: only `Run::destroy` may, by the rule in [`crate::mark`], and
     /// [`crate::remake_probe`], for the one account that is nobody's.
     RemoveAccount(&'a str),
@@ -66,6 +71,8 @@ pub(crate) enum Kind {
     Domain,
     Account,
     Queued,
+    /// The same letters, for [`crate::queue`]: who they are for and when, and all of them.
+    Waiting,
 }
 
 /// The fields of an account the host sets; `None` leaves one as it is.
@@ -275,11 +282,11 @@ impl Kind {
         match self {
             Self::Domain => "x:Domain",
             Self::Account => "x:Account",
-            Self::Queued => "x:QueuedMessage",
+            Self::Queued | Self::Waiting => "x:QueuedMessage",
         }
     }
 
-    /// Never credentials, nor anything of a letter but its size and recipients.
+    /// Never credentials, nor anything of a letter but its size and envelope.
     fn properties(self) -> &'static [&'static str] {
         match self {
             Self::Domain => &[
@@ -307,6 +314,7 @@ impl Kind {
                 "usedDiskQuota",
             ],
             Self::Queued => &["id", "size", "recipients"],
+            Self::Waiting => &["id", "returnPath", "createdAt", "recipients"],
         }
     }
 }
@@ -325,7 +333,7 @@ impl Op<'_> {
                 let method = match kind {
                     Kind::Domain => "x:Domain/query",
                     Kind::Account => "x:Account/query",
-                    Kind::Queued => "x:QueuedMessage/query",
+                    Kind::Queued | Kind::Waiting => "x:QueuedMessage/query",
                 };
                 (method, json!({ "position": from }))
             }
@@ -333,7 +341,7 @@ impl Op<'_> {
                 let method = match kind {
                     Kind::Domain => "x:Domain/get",
                     Kind::Account => "x:Account/get",
-                    Kind::Queued => "x:QueuedMessage/get",
+                    Kind::Queued | Kind::Waiting => "x:QueuedMessage/get",
                 };
                 (method, json!({"ids": ids, "properties": kind.properties()}))
             }
@@ -367,6 +375,7 @@ impl Op<'_> {
                 (ACCOUNT, json!({"create": {"new": new}}))
             }
             Op::SetAccount(id, fields) => (ACCOUNT, json!({"update": {*id: fields.wire()}})),
+            Op::ChangeWaiting(changes) => ("x:QueuedMessage/set", json!({ "update": changes })),
             Op::RemoveAccount(id) => (ACCOUNT, json!({"destroy": [id]})),
             Op::Passwords(account) => {
                 let what = ["id", "description"];
@@ -458,7 +467,7 @@ pub(crate) fn sound(id: &str) -> bool {
 }
 
 impl<D: Dial> Client<D> {
-    async fn ids(&self, kind: Kind) -> Result<Vec<String>, Error> {
+    pub(crate) async fn ids(&self, kind: Kind) -> Result<Vec<String>, Error> {
         let (mut ids, mut seen) = (Vec::new(), BTreeSet::new());
         loop {
             let answer = self.call(Op::Ids(kind, ids.len())).await?;
@@ -478,7 +487,11 @@ impl<D: Dial> Client<D> {
                 ids.truncate(MAX_QUEUED);
                 return Ok(ids);
             }
-            if ids.len() > MAX_OBJECTS {
+            let most = match kind {
+                Kind::Waiting => MAX_WAITING,
+                _ => MAX_OBJECTS,
+            };
+            if ids.len() > most {
                 return Err(broken(format_args!("too many of {}", kind.name())));
             }
         }

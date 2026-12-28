@@ -3,9 +3,10 @@
 //! behaves so is what the process test shows (`tools/stalwart/process-test.sh`).
 
 mod answers;
-mod lmtp;
 mod holds;
+mod lmtp;
 mod logic;
 mod older_store;
 mod passwords;
 mod probe;
+mod queue;

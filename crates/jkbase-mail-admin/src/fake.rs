@@ -10,6 +10,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
+pub mod queue;
+
 pub const SECRET: &str = "the-hosts-secret-0123456789";
 
 /// One request as it came: the PROXY header, the head, the body.
@@ -45,7 +47,11 @@ pub enum Cut {
 pub struct State {
     pub domains: BTreeMap<String, Value>,
     pub accounts: BTreeMap<String, Value>,
+    /// Letters in its queue, as `/get` tells them.
     pub queued: Vec<Value>,
+    /// Addresses a letter was sent to by [`State::turn`], and writers told of a failure.
+    pub sent: Vec<String>,
+    pub notices: Vec<String>,
     /// By account, then by number: what one app password's `/get` tells, and its secret.
     pub passwords: BTreeMap<String, BTreeMap<u32, Value>>,
     /// The letters of each account, by id; [`State::letter`] puts one in.
@@ -92,6 +98,8 @@ impl State {
             domains: BTreeMap::new(),
             accounts: BTreeMap::new(),
             queued: Vec::new(),
+            sent: Vec::new(),
+            notices: Vec::new(),
             passwords: BTreeMap::new(),
             letters: BTreeMap::new(),
             made: 0,
@@ -307,6 +315,9 @@ impl State {
     }
 
     fn set(&mut self, method: &str, arguments: &Value) -> Value {
+        if method == "x:QueuedMessage/set" {
+            return self.change_queued(arguments);
+        }
         self.asked.push((method.into(), arguments.clone()));
         let refuses = self.refuses;
         let refused = |what: &Value| match refuses {

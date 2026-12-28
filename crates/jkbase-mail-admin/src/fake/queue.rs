@@ -1,0 +1,86 @@
+//! Its queue, by the real one's rules: jkbase-agent's process_test/queue.rs shows those.
+
+use super::*;
+
+const PENDING: [&str; 2] = ["Scheduled", "TemporaryFailure"];
+
+fn pending(recipient: &Value) -> bool {
+    PENDING.contains(&recipient["status"]["@type"].as_str().unwrap())
+}
+
+/// A letter due since long ago.
+pub fn letter(id: &str, from: &str, to: &[&str]) -> Value {
+    let due = "2026-12-01T00:00:00Z";
+    let to = to.iter().map(|a| {
+        let r = json!({"status": {"@type": "Scheduled"}, "retryDue": due, "notifyDue": due,
+            "expires": {"@type": "Ttl", "expiresAt": "2026-12-04T00:00:00Z"}});
+        (a.to_string(), r)
+    });
+    json!({"id": id, "returnPath": from, "createdAt": due, "size": 100,
+        "recipients": Value::Object(to.collect())})
+}
+
+impl State {
+    pub(super) fn change_queued(&mut self, arguments: &Value) -> Value {
+        self.asked
+            .push(("x:QueuedMessage/set".into(), arguments.clone()));
+        let (mut done, mut not) = (Map::new(), Map::new());
+        for (id, patch) in arguments["update"].as_object().unwrap() {
+            if self.refuses.is_some_and(|word| id.contains(word)) {
+                not.insert(id.clone(), no("forbidden"));
+                continue;
+            }
+            let Some(at) = self.queued.iter().position(|l| l["id"] == **id) else {
+                not.insert(id.clone(), no("notFound"));
+                continue;
+            };
+            done.insert(id.clone(), Value::Null);
+            if self.lies {
+                continue;
+            }
+            let recipients = self.queued[at]["recipients"].as_object_mut().unwrap();
+            for (path, to) in patch.as_object().unwrap() {
+                let mut path = path.split('/').map(|p| p.replace("~1", "/").replace("~0", "~"));
+                assert_eq!(path.next().unwrap(), "recipients");
+                let recipient = recipients.get_mut(&path.next().unwrap()).unwrap();
+                match path.next() {
+                    Some(field) => recipient[field] = to.clone(),
+                    None => recipient["status"] = json!({"@type": "PermanentFailure"}),
+                }
+            }
+            // With nobody left it goes, and nobody is told.
+            if !recipients.values().any(pending) {
+                self.queued.remove(at);
+            }
+        }
+        json!({"updated": done, "notUpdated": not})
+    }
+
+    /// Every letter that is due has its turn: `full` ones stay, the rest arrive or are sent, and
+    /// the writer hears of who failed.
+    pub fn turn(&mut self, full: &[&str]) {
+        let now = "2026-12-28T00:00:00Z";
+        for letter in &mut self.queued {
+            let from = letter["returnPath"].as_str().unwrap().to_string();
+            for (address, r) in letter["recipients"].as_object_mut().unwrap() {
+                let past = |at: &Value| at.as_str().unwrap() <= now;
+                if r["status"]["@type"] == "PermanentFailure" && r["told"] != true {
+                    r["told"] = true.into();
+                    self.notices.push(from.clone());
+                }
+                if !pending(r) || full.contains(&&**address) {
+                    continue;
+                }
+                if past(&r["notifyDue"]) && past(&r["expires"]["expiresAt"]) {
+                    self.notices.push(from.clone());
+                }
+                if past(&r["retryDue"]) {
+                    r["status"] = json!({"@type": "Completed"});
+                    self.sent.push(address.clone());
+                }
+            }
+        }
+        let waits = |l: &Value| l["recipients"].as_object().unwrap().values().any(pending);
+        self.queued.retain(waits);
+    }
+}

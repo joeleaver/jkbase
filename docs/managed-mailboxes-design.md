@@ -788,9 +788,18 @@ hash, for a sample weekly and all of them monthly.
   tag it doesn't hold as active. Then mailboxes and their states, the same way.
 - **App passwords made since the copy are gone**, and can't be made again: jkbase never had the secret. A tag the host holds as active and the VM
   lacks is marked `lost`. The admin gets the list of devices that must be set up anew, with a setup link for each mailbox.
-- **What waits in the copy's queue for outside addresses is cancelled**, listed for the admin: it was sent long ago. Recipients inside the
-  project stay, as that mail may not have reached its mailbox yet. The gate on `:587` stays closed until then. That cancelling sends the writer no false failure
-  notice is [A: PR 13].
+- **What waits in the copy's queue for outside addresses is cancelled**, listed for the admin first: it was sent long ago. Recipients inside the
+  project stay, as that mail may not have reached its mailbox yet. The gate on `:587` stays closed until then. Built as
+  `cancel_outside` in `jkbase-mail-admin` (`queue.rs`); nothing calls it yet. On the real program:
+  - Inside is an address or alias of a mailbox the project has, suspended and deleted ones included. **An address on the project's domain that no
+    mailbox has counts as outside:** nobody waits for it, and trying it would send the writer a failure notice.
+  - Taking a recipient out marks it as failed. If nobody is left to deliver to, the letter goes with it and nobody is told. **If the letter stays,
+    its writer gets a failure notice** at its next turn. So where one of ours still waits, the outside recipients are *parked*: next try, next notice
+    and end are put at the year 2200. `clear_parked` removes the letter once ours has it, at any time after the restore.
+  - **Sending must be held back from the program's start.** Its queue begins to work a second after that: a letter past its three days fails and
+    its writer is told, before the host could ask anything. A role without `outboundMta` (`x:ClusterRole`, named by `STALWART_ROLE`) holds
+    everything, and the queue can be read and changed meanwhile. Neither the settings nor the agent has it yet: it comes with
+    what drives the restore.
 - *One mailbox:* start the copy in a throwaway mail VM, export (§8.5) and import into a folder `Restored`. After
   the first release; until then an operator does it by hand.
 
@@ -835,7 +844,8 @@ through to the VM.
 | Create, list, revoke an app password | `x:AppPassword/set`, `/get` without the secret |
 | Use per mailbox, counts | `x:Account/get`: `usedDiskQuota` |
 | Queue length, oldest entry, recipients | `x:QueuedMessage/query`, `/get`: no contents |
-| Cancel queued mail to outside addresses, only after a restore with the gate closed | `x:QueuedMessage/set` update, taking out those recipients |
+| List queued mail to outside addresses, only after a restore with the gate closed | `x:QueuedMessage/query`, `/get`: envelope and dates, no contents |
+| Cancel it (§7) | `x:QueuedMessage/set` update, taking out those recipients, or putting off their next try, notice and end for good |
 | Read back and delete the host's probe (§3.6, §5.4) | `Email/query`, `/get`, `/set` destroy, for the internal mailbox's id only |
 | Make an export's password: reads letters, folders, calendars and contacts, from the host's address, for an hour (§8.5) | `x:AppPassword/set` create |
 | Read a mailbox for its export, signed in as the mailbox with that password, never as the host | `Mailbox/query`, `/get`, `Email/query`, `/get`, and the download of a letter; CalDAV and CardDAV `PROPFIND`, `REPORT sync-collection`, `GET` |
