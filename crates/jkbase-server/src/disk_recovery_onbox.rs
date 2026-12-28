@@ -44,7 +44,7 @@ pub(crate) fn disks(dir: &Path) -> LocalLoop {
 
 fn site(dir: &Path) -> Site {
     Site {
-        copies: disks(dir).copies().unwrap().clone(),
+        copies: disks(dir).copies_of("app").unwrap().clone(),
         runtime_dir: dir.join("run"),
     }
 }
@@ -228,7 +228,7 @@ fn a_server_killed_at_any_step_leaves_a_vm_the_next_one_adopts() {
         // It stops no VM and moves none.
         rt.block_on(async {
             adopt(&platform, &s.id).await;
-            let site = Site::of(&platform).await.unwrap();
+            let site = Site::of(&platform, "app").await.unwrap();
             let copies = site.copies.clone();
             let mut sweeper = Sweeper::new(platform.clone(), site);
             assert!(
@@ -287,7 +287,7 @@ async fn swept(
 ) -> bool {
     let (copies, locks) = {
         let plat = platform.lock().await;
-        let copies = plat.data_disk.copies().unwrap().clone();
+        let copies = plat.data_disk.copies_of("app").unwrap().clone();
         (copies, plat.vm_locks.clone())
     };
     let until = Instant::now() + wait;
@@ -338,10 +338,10 @@ fn an_abandoned_copy_is_swept_while_the_server_runs() {
             id: s.id.clone(),
             runtime: rt.handle().clone(),
         };
-        let copies = plat.data_disk.copies().unwrap().clone();
+        let copies = plat.data_disk.copies_of("app").unwrap().clone();
         (copies, records, plat.vm_locks.clone())
     });
-    let site = rt.block_on(Site::of(&platform)).unwrap();
+    let site = rt.block_on(Site::of(&platform, "app")).unwrap();
     let mut sweeper = Sweeper::new(platform.clone(), site.clone());
     let to_vm = Vm {
         api: &api,
@@ -436,7 +436,7 @@ fn the_sweep_comes_back_until_a_slow_death_is_over() {
         }
         rt.block_on(async {
             let platform = server(&dir);
-            let of_server = Site::of(&platform).await.unwrap();
+            let of_server = Site::of(&platform, "app").await.unwrap();
             let mut sweeper = Sweeper::new(platform.clone(), of_server);
             let (slow, quick) = (id("slow"), id("quick"));
             assert!(!swept(&mut sweeper, &platform, &slow, Duration::from_secs(3)).await);

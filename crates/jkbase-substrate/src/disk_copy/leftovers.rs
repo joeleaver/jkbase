@@ -19,8 +19,17 @@ pub enum Leftover {
 }
 
 impl Place {
-    /// The id a device's name is for, if this place would name it so.
+    /// The id a device's name is for, if this place would name it so and it is one of its disks.
     pub fn id_of<'a>(&self, device: &'a str) -> Option<&'a str> {
+        self.readable(device).filter(|id| self.is_of(id))
+    }
+
+    /// Whether `id`'s disk is one of this place's.
+    pub fn is_of(&self, id: &str) -> bool {
+        (self.owns)(Some(id))
+    }
+
+    fn readable<'a>(&self, device: &'a str) -> Option<&'a str> {
         let rest = device.strip_prefix(self.prefix)?;
         let id = rest
             .strip_prefix("live:")
@@ -38,7 +47,7 @@ impl Place {
             Ok(dir) => {
                 for e in dir {
                     let name = e?.file_name().to_string_lossy().into_owned();
-                    ids.extend(validate_id(&name).is_ok().then_some(name));
+                    ids.extend((validate_id(&name).is_ok() && self.is_of(&name)).then_some(name));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -51,9 +60,16 @@ impl Place {
 
     /// The devices that keep a loop, and perhaps a VM.
     pub(super) fn holding(&self) -> Result<Vec<String>> {
-        let mut names = self.devices()?;
-        names.retain(|n| self.holds(n, &dm::lookup(n)));
-        Ok(names)
+        Ok(self.holding_of(self.devices()?, dm::lookup))
+    }
+
+    pub(super) fn holding_of(
+        &self,
+        mut names: Vec<String>,
+        look: impl Fn(&str) -> Result<Option<Device>>,
+    ) -> Vec<String> {
+        names.retain(|n| (self.owns)(self.readable(n)) && self.holds(n, &look(n)));
+        names
     }
 
     /// A frozen device whose table is the failing one holds nothing, whoever has it open. One that

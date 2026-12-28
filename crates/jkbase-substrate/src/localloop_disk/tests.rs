@@ -97,9 +97,16 @@ fn pinned(tag: &str, keeps: bool) -> (LocalLoop, std::sync::Arc<Fake>, PathBuf) 
     let d = crate::loops::tests::dir(tag);
     let (loops, fake, img) = moving(&d, false);
     let mut p = LocalLoop::open(&d).unwrap();
-    (p.loops, p.keeps_pins) = (loops, keeps);
+    p.loops = loops.clone();
+    let mut p = p.with_pins(Pins::new(loops, keeps));
     p.close_wait = Duration::from_millis(50);
     (p, fake, img)
+}
+
+async fn hold(p: &LocalLoop, img: &Path) {
+    let dev = "/dev/loop-n";
+    let pin = p.loops.pin(dev, img).await.unwrap();
+    p.pins.hold("a", Path::new(dev), pin).unwrap();
 }
 
 /// The VM has its disk open. A trusted one's descriptor is enough from then on; the other could
@@ -108,7 +115,7 @@ fn pinned(tag: &str, keeps: bool) -> (LocalLoop, std::sync::Arc<Fake>, PathBuf) 
 async fn a_pin_is_kept_while_the_vm_runs() {
     for keeps in [false, true] {
         let (p, fake, img) = pinned(&format!("kept-{keeps}"), keeps);
-        p.hold("a", p.loops.pin("/dev/loop-n", &img).await.unwrap());
+        hold(&p, &img).await;
         // Stands in for the device: what counts is that this process has it open.
         let dev = p.dir.join("dev");
         let _open = std::fs::File::create(&dev).unwrap();
@@ -141,7 +148,7 @@ async fn a_pin_is_kept_while_the_vm_runs() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pin_that_hangs_is_not_taken_for_closed() {
     let (p, fake, img) = pinned("hangs", true);
-    p.hold("a", p.loops.pin("/dev/loop-n", &img).await.unwrap());
+    hold(&p, &img).await;
     let (hangs, go) = std::sync::mpsc::channel();
     let slow = std::thread::spawn({
         let fake = fake.clone();
@@ -160,7 +167,7 @@ async fn a_pin_that_hangs_is_not_taken_for_closed() {
     assert_eq!(*fake.bound.lock().unwrap(), Some(img));
     slow.join().unwrap();
     p.unpin("a").await.unwrap();
-    assert!(p.pins.lock().unwrap().is_empty());
+    assert!(p.pins.is_empty());
     assert_eq!(fake.written.load(SeqCst), 1);
     fake.move_on();
     assert_eq!(*fake.bound.lock().unwrap(), Some(fake.other.clone()));
@@ -171,7 +178,7 @@ async fn a_pin_that_hangs_is_not_taken_for_closed() {
 #[tokio::test]
 async fn pages_that_cant_be_written_are_reported() {
     let (p, fake, img) = pinned("full", true);
-    p.hold("a", p.loops.pin("/dev/loop-n", &img).await.unwrap());
+    hold(&p, &img).await;
     fake.full.store(true, SeqCst);
     let e = p.close_pin("a").await.unwrap_err();
     assert!(matches!(e, SubstrateError::Backend(_)), "{e}");
