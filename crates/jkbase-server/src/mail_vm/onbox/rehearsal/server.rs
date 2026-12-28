@@ -2,6 +2,7 @@
 
 use super::ADMIN;
 use crate::mail_vm::keeper::Keeper;
+use crate::mail_vm::onbox::edge::Edge;
 use crate::offsite::{self, Offsite};
 use jkbase_control::api::{self, AppState};
 use jkbase_control::logstore::LogStore;
@@ -9,12 +10,35 @@ use jkbase_control::store::{CopySchedule, Store, test_support};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub(in crate::mail_vm::onbox) struct Backups {
     store: Store,
     api: u16,
     /// The job lives as long as this.
     _offsite: Offsite,
+}
+
+/// Killed once the letters of a restored queue are on record, about when they are cancelled: too short a
+/// moment to be seen from outside. What it saw last is one more answer.
+pub(in crate::mail_vm::onbox) fn dies_in_the_steps(store: &Store, edge: &Edge) {
+    let (store, outward) = (store.clone(), edge.outward());
+    std::thread::spawn(move || {
+        loop {
+            let plane = store.mailbox_plane("shop").unwrap().unwrap();
+            if let Some(restore) = plane.restore
+                && !restore.cancelled.is_empty()
+            {
+                let mut saw = outward();
+                saw["plane"] = json!(plane.state);
+                saw["through"] = json!(restore.through_unix);
+                println!("\n@@{saw}");
+                // SAFETY: a signal to this very process.
+                unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
 }
 
 impl Backups {

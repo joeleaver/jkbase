@@ -241,6 +241,10 @@ async fn server() {
                 exports = Some(export::Exports::new(store.clone(), &data, accounts).await);
                 Value::Null
             }
+            "die in the steps" => {
+                rehearsal::server::dies_in_the_steps(&store, edge.as_ref().unwrap());
+                Value::Null
+            }
             other => match (other.split_once(' '), &mut edge) {
                 (Some(("backup", what)), _) => backups.as_mut().unwrap().does(what),
                 (Some(("export", what)), _) => exports.as_ref().unwrap().does(what).await,

@@ -14,7 +14,7 @@
 
 use super::access::{self, JO};
 use super::client::{self, Imap, Mail, User};
-use super::world::World;
+use super::world::{self, World};
 use super::{ID, Server, input, ports, shop, vmm, wait_for};
 use base64::Engine;
 use jkbase_common::mailbox::HTTP_PORT;
@@ -27,6 +27,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 mod bucket;
+mod hold;
 pub(super) mod server;
 
 use bucket::Bucket;
@@ -48,16 +49,23 @@ struct Pass<'a> {
     api: u16,
 }
 
-/// Run a shipped program; what it printed.
-fn shipped(program: &str, args: &[&str]) -> String {
+/// Run a shipped program: whether it went well, and all it printed.
+fn ran(program: &str, args: &[impl AsRef<str>]) -> (bool, String) {
+    let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
     let out = Command::new(input("JKB_BIN").join(program))
-        .args(args)
+        .args(&args)
         .output()
         .unwrap();
-    let said = String::from_utf8_lossy(&out.stdout).into_owned();
-    let errors = String::from_utf8_lossy(&out.stderr);
-    println!("$ {program} {}\n{said}{errors}", args.join(" "));
-    assert!(out.status.success(), "{program} {args:?}: {}", out.status);
+    let said = [out.stdout, out.stderr].concat();
+    let said = String::from_utf8_lossy(&said).into_owned();
+    println!("$ {program} {}\n{said}", args.join(" "));
+    (out.status.success(), said)
+}
+
+/// What one printed that must go well.
+fn shipped(program: &str, args: &[impl AsRef<str>]) -> String {
+    let (ok, said) = ran(program, args);
+    assert!(ok, "{program} failed");
     said
 }
 
@@ -227,6 +235,36 @@ impl<'a> Pass<'a> {
         subjects.map(|s| s.trim().to_string()).collect()
     }
 
+    /// A new app password for the mailbox at `address`, once its VM can give it one.
+    fn way_in(&mut self, address: &str) -> User {
+        let begun = Instant::now();
+        loop {
+            let id = self.server.ask(&format!("row {address}"))["id"].clone();
+            let ask = format!("password {}", id.as_str().unwrap());
+            let made = self.server.ask(&ask);
+            if let Some(secret) = made["secret"].as_str() {
+                assert_eq!(made["address"], address);
+                return User {
+                    address: address.into(),
+                    password: secret.into(),
+                };
+            }
+            assert!(begun.elapsed() < LONG, "{address}: {made}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    /// The mail server's own no: a port that is shut says something else.
+    fn refuses(&self, user: &User) -> bool {
+        let said = self.signs_in(user).err();
+        said.is_some_and(|said| said.starts_with("a NO"))
+    }
+
+    /// What the owner is told of the last restore.
+    fn restored(&self) -> Value {
+        self.api("/projects/shop/mail/restore")["restore"].clone()
+    }
+
     fn edge(&mut self) -> Value {
         self.server.ask("edge state")
     }
@@ -309,9 +347,9 @@ fn home(kind: &str) -> String {
 fn mail_comes_back_from_its_nightly_copy() {
     let data = input("JKB_DATA");
     if std::env::var_os("JKB_ONBOX_CLEAN").is_some() {
-        return super::world::clean(&data);
+        return world::clean(&data);
     }
-    let world = World::new(&data);
+    let machine = World::new(&data);
     // The shipped commands know the store by this name.
     std::os::unix::fs::symlink("jkbase.redb", data.join("control.redb")).unwrap();
     let ca = data.join("ca.pem");
@@ -332,6 +370,11 @@ fn mail_comes_back_from_its_nightly_copy() {
     let (old_tag, old_phone) = access::password(&mut pass.server, &id);
     pass.server.does(&format!("mailbox {GONE}"));
     pass.settled("a second mailbox");
+    let gone = pass.way_in(GONE);
+    pass.until("the second mailbox opens", LONG, |p| {
+        p.signs_in(&gone).is_ok()
+    });
+    pass.signs_in(&gone).unwrap().append(1, 1 << 10).unwrap();
     for letter in ["in-1", "in-2", "in-3"] {
         assert_eq!(pass.server.ask(&format!("edge {letter}")), 250);
     }
@@ -401,7 +444,7 @@ fn mail_comes_back_from_its_nightly_copy() {
     pass.until("one more letter arrives", LONG, |p| all(p).len() == 3);
     pass.server.does(&format!("revoke {old_tag}"));
     pass.until("the revoked one is out", LONG, |p| {
-        p.signs_in(&old_phone).is_err() && p.signs_in(&jo).is_ok()
+        p.refuses(&old_phone) && p.signs_in(&jo).is_ok()
     });
     pass.server.does(&format!("mailbox {LATER}"));
     pass.until("a new mailbox", LONG, |p| {
@@ -410,23 +453,14 @@ fn mail_comes_back_from_its_nightly_copy() {
     pass.settled("a new mailbox");
     println!("STEP 3 passed: changes after the copy");
 
-    // 4. The disk is lost, and the machine was restarted.
+    // 4. The disk is lost, with the server and the VM.
     drop(pass);
     let lost = vmm().unwrap().to_string();
     let kill = Command::new("kill").args(["-KILL", &lost]).status();
     assert!(kill.unwrap().success());
     wait_for("the VM's end", || vmm().is_none());
-    // A restart takes the loop devices too; `restore-disk` refuses a disk that still has one.
-    let on = Command::new("losetup")
-        .arg("-j")
-        .arg(&disk)
-        .output()
-        .unwrap();
-    for line in String::from_utf8(on.stdout).unwrap().lines() {
-        let dev = line.split(':').next().unwrap();
-        let gone = Command::new("losetup").args(["-d", dev]).status();
-        assert!(gone.unwrap().success(), "{line}");
-    }
+    let own = world::loops_on(&disk);
+    assert_eq!(own.len(), 1, "{own:?}");
     std::fs::remove_file(&disk).unwrap();
     {
         // Deleted so long ago that it is due to be purged, if anything purged now.
@@ -436,14 +470,41 @@ fn mail_comes_back_from_its_nightly_copy() {
         gone.unwrap().unwrap();
     }
     let (config, dir) = (data.join(CONFIG), data.to_str().unwrap());
-    let restore = |more: &[&str]| {
+    let args = |more: &[&str]| -> Vec<String> {
         let config = config.to_str().unwrap();
         let first = ["restore-disk", "--data-dir", dir, "--domain"];
         let then = ["onbox.example", "--backup-config", config, "--mail"];
-        shipped("jkbase-server", &[&first[..], &then[..], more].concat())
+        let all = [&first[..], &then[..], more].concat();
+        all.into_iter().map(String::from).collect()
+    };
+    let restore = |more: &[&str]| shipped("jkbase-server", &args(more));
+    let refused = |more: &[&str]| {
+        let (ok, said) = ran("jkbase-server", &args(more));
+        assert!(!ok, "not refused: {said}");
+        said
     };
     assert!(restore(&[]).contains("shop"));
     restore(&["--project", "shop"]);
+    // The dead VM's loop device still has the lost disk: refused, and nothing is changed.
+    let marker = disk.with_extension("mbx");
+    let whose = std::fs::read_to_string(&marker).unwrap();
+    let no = refused(&["--project", "shop", "--newest"]);
+    assert!(
+        no.contains("the disk is in use") && no.contains(&own[0]),
+        "{no}"
+    );
+    assert!(no.contains("No mail disk was placed"), "{no}");
+    assert!(!disk.exists(), "placed all the same");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), whose);
+    // The machine can't restart in the middle of a test: what holds the disk is let go by hand.
+    world::run(&format!("losetup -d {}", own[0]));
+    wait_for("its loop device's end", || {
+        world::loops_on(&disk).is_empty()
+    });
+    println!(
+        "{} freed by hand with losetup -d, the machine was not restarted; the runbook asks for a restart",
+        own[0]
+    );
     let restoring = Instant::now();
     restore(&["--project", "shop", "--newest"]);
     println!("TIME restore-disk: {:.1?}", restoring.elapsed());
@@ -451,62 +512,15 @@ fn mail_comes_back_from_its_nightly_copy() {
     println!("STEP 4 passed: the copy is in place");
 
     // 5. The hold, with a server that dies in it.
-    let mut pass = Pass::start(&data);
-    pass.server.does("backup a day later");
-    let copied = pass.backup()["last_copy"].clone();
-    let closed = |p: &mut Pass, when: &str| {
-        let state = p.server.ask("step")["plane"].clone();
-        assert_eq!(state, "starting", "{when}: over before it was looked at");
-        assert!(p.signs_in(&jo).is_err(), "{when}: IMAP is open");
-        let smtp = ports::tls(p.data, &p.host, ports::dial(p.ports[1]));
-        assert!(
-            ports::may_submit(smtp, &jo).is_err(),
-            "{when}: submission is open"
-        );
-        let edge = p.edge();
-        assert_eq!(
-            (&edge["sent"], &edge["gate"]),
-            (&json!([]), &json!([])),
-            "{when}"
-        );
-        assert_eq!(p.backup()["state"], "on-hold", "{when}");
-        assert_eq!(p.backup()["last_copy"], copied, "{when}: a copy was made");
-        // The server dies of it if the row is gone.
-        p.server.ask(&format!("row {GONE}"));
-    };
-    assert_eq!(pass.server.ask("edge held"), 250);
-    closed(&mut pass, "before the steps");
-    assert_eq!(pass.edge()["waiting"], 1, "it went in");
-    wait_for("the held start", || vmm().is_some());
-    let first = vmm();
-    std::thread::sleep(Duration::from_secs(1));
-    // No more is asked here: the steps are short.
-    let edge = pass.edge();
-    assert_eq!((&edge["sent"], &edge["gate"]), (&json!([]), &json!([])));
-    assert_eq!(pass.server.ask("step")["plane"], "starting", "too late");
-    let mut pass = pass.next();
-    println!("the server was killed in the steps");
-    closed(&mut pass, "after the kill");
-    println!("the VM was {first:?}, is {:?}", vmm());
-    let restored = |p: &Pass| p.api("/projects/shop/mail/restore")["restore"].clone();
-    let begun = Instant::now();
-    loop {
-        let edge = pass.edge();
-        assert_eq!((&edge["sent"], &edge["gate"]), (&json!([]), &json!([])));
-        let now = restored(&pass);
-        if !now["through_unix"].is_null() {
-            break;
-        }
-        assert_eq!(pass.backup()["last_copy"], copied, "a copy in the hold");
-        assert!(begun.elapsed() < 3 * LONG, "the steps don't end: {now}");
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    println!("TIME steps after the kill: {:.1?}", begun.elapsed());
+    let mut pass = hold::until_through(Pass::start(&data), &jo);
     println!("STEP 5 passed: nothing in or out during the hold");
 
     // 6. All that was in the copy, and nothing else.
     pass.until("sign-in", LONG, |p| p.signs_in(&jo).is_ok());
     println!("TIME restore to sign-in: {:.1?}", restoring.elapsed());
+    // Its VM starts once more, now without the hold on its queue.
+    pass.until("the queue is let go", LONG, |p| !p.facts().hold_queue);
+    pass.settled("the start after the hold");
     let ip = pass.server.on("on again", None);
     pass.until("what waited arrives", LONG, |p| {
         all(p).iter().any(|s| s == "held")
@@ -524,8 +538,22 @@ fn mail_comes_back_from_its_nightly_copy() {
     assert!(event.contains("SUMMARY:an event"), "{event}");
     let contact = pass.dav(&ip, &jo, &(home("card") + "one.vcf"));
     assert!(contact.contains("FN:a contact"), "{contact}");
-    assert!(pass.signs_in(&old_phone).is_err(), "revoked, and in again");
-    let told = restored(&pass);
+    assert!(pass.refuses(&old_phone), "revoked, and in again");
+    assert!(pass.signs_in(&jo).is_ok());
+    // Made after the copy, and there again: not only on the list.
+    let later = pass.way_in(LATER);
+    pass.until("the later one signs in", LONG, |p| {
+        p.signs_in(&later).is_ok()
+    });
+    // Its deletion was due to be carried out all through the hold.
+    pass.server.does(&format!("undelete {GONE}"));
+    pass.settled("a mailbox undeleted");
+    let gone = pass.way_in(GONE);
+    pass.until("the undeleted one signs in", LONG, |p| {
+        p.signs_in(&gone).is_ok()
+    });
+    assert_eq!(pass.subjects(&gone, "INBOX"), ["1"], "purged");
+    let told = pass.restored();
     println!("owner: {told}");
     assert_eq!(told["cancelled"].as_array().unwrap().len(), 1);
     assert_eq!(told["cancelled"][0]["to"], json!(["ann@else.example"]));
@@ -537,9 +565,10 @@ fn mail_comes_back_from_its_nightly_copy() {
     });
     ports::sends(&data, &pass.host, pass.ports[1], &jo, "new-out");
     pass.until("new mail goes out", LONG, |p| p.sent("new-out") == 1);
-    assert_eq!(pass.sent("out-1"), 0, "sent again");
     pass.server.does("backup a day later");
     let last = pass.backup()["last_copy"].clone();
+    // The next server knows nothing of what this one sent.
+    assert_eq!(pass.sent("out-1"), 0, "sent again");
     let mut pass = pass.next();
     pass.until("the next copy", LONG, |p| {
         let now = p.backup();
@@ -553,5 +582,5 @@ fn mail_comes_back_from_its_nightly_copy() {
     pass.server
         .until("removed", |s| s["plane"].is_null() && s["left"] == 0);
     drop(pass);
-    drop(world);
+    drop(machine);
 }
