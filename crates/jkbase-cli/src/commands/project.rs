@@ -98,6 +98,9 @@ pub async fn run(command: ProjectCommand) -> Result<()> {
                     println!("  {} ({}) — {}", p.name, p.id, version);
                 }
             }
+            if let Some(line) = super::account::projects_line(&client, &api).await {
+                println!("{line}");
+            }
         }
         ProjectCommand::Delete {
             name,

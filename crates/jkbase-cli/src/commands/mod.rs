@@ -1,4 +1,5 @@
 mod access_key;
+mod account;
 mod auth;
 mod backup;
 mod backup_disk;
@@ -214,6 +215,8 @@ pub enum Command {
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
     },
+    /// Show the account you are signed in to, and how many projects it has and may have
+    Account(account::AccountArgs),
     /// Initialize the platform and create the first admin account
     Init {
         /// Your email address
@@ -369,6 +372,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             };
             quota::run_quota(project, set, admin_token, api).await
         }
+        Command::Account(args) => account::run(args).await,
         Command::Init { email, api } => {
             let client = reqwest::Client::new();
             let resp = client

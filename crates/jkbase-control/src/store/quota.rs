@@ -235,6 +235,11 @@ pub struct TenantQuotaLimits {
     /// with `warm_vm_max` when granting a bigger tenant more warm projects.
     #[serde(default = "default_warm_relay_max")]
     pub warm_relay_max: u32,
+    /// How many projects the tenant may have when it creates another ([`super::ProjectUse`]).
+    /// Checked at creation alone: a tenant over it keeps every project it has, and they go on
+    /// deploying and waking. Only an admin sets it, up or down.
+    #[serde(default = "default_projects_max")]
+    pub projects_max: u32,
 }
 
 const DEFAULT_WARM_VM_MAX: u32 = 16;
@@ -251,21 +256,40 @@ fn default_warm_relay_max() -> u32 {
     DEFAULT_WARM_RELAY_MAX
 }
 
+/// Every project holds a VM address slot on its host from its first deploy until it is deleted,
+/// asleep or not, and a host has a fixed number of them.
+const DEFAULT_PROJECTS_MAX: u32 = 20;
+fn default_projects_max() -> u32 {
+    DEFAULT_PROJECTS_MAX
+}
+
 pub const DEFAULT_TENANT_QUOTA: TenantQuotaLimits = TenantQuotaLimits {
     warm_vm_max: DEFAULT_WARM_VM_MAX,
     warm_relay_max: DEFAULT_WARM_RELAY_MAX,
+    projects_max: DEFAULT_PROJECTS_MAX,
 };
 
-/// `limits` as a JSON object without the fields equal to [`DEFAULT_QUOTA`]'s. Every field of
-/// [`QuotaLimits`] reads back a missing key as that default, so the round trip is exact today
-/// and follows the default tomorrow.
-fn sparse_override(limits: &QuotaLimits) -> Result<serde_json::Value> {
+/// `limits` as a JSON object without the fields equal to `defaults`'. Every field of
+/// [`QuotaLimits`] and [`TenantQuotaLimits`] reads back a missing key as its default, so the
+/// round trip is exact today and follows the default tomorrow.
+fn sparse_override<T: Serialize>(limits: &T, defaults: &T) -> Result<serde_json::Value> {
     let mut row = serde_json::to_value(limits)?;
-    let defaults = serde_json::to_value(DEFAULT_QUOTA)?;
+    let defaults = serde_json::to_value(defaults)?;
     if let (Some(row), Some(defaults)) = (row.as_object_mut(), defaults.as_object()) {
         row.retain(|key, value| defaults.get(key) != Some(value));
     }
     Ok(row)
+}
+
+/// The tenant's effective limits, read inside `txn`.
+pub(super) fn tenant_quota_in(
+    txn: &impl txn::ReadTxn,
+    tenant_id: &str,
+) -> Result<TenantQuotaLimits> {
+    match txn.read_table(TENANT_QUOTAS)?.get(tenant_id)? {
+        Some(data) => Ok(serde_json::from_slice(data.value())?),
+        None => Ok(DEFAULT_TENANT_QUOTA),
+    }
 }
 
 impl Store {
@@ -282,7 +306,7 @@ impl Store {
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(QUOTAS)?;
-            let data = serde_json::to_vec(&sparse_override(limits)?)?;
+            let data = serde_json::to_vec(&sparse_override(limits, &DEFAULT_QUOTA)?)?;
             table.insert(project_id, data.as_slice())?;
         }
         txn.commit()?;
@@ -353,17 +377,23 @@ impl Store {
         Ok(existed)
     }
 
-    // -- Per-tenant quotas (warm-VM cap) --
+    // -- Per-tenant quotas --
 
-    pub fn set_tenant_quota(&self, tenant_id: &str, limits: &TenantQuotaLimits) -> Result<()> {
+    /// Set the tenant's limits to `change` of its current ones, read in the same transaction: two
+    /// changes at once, each of its own limit, both hold. Stored sparse, as [`Self::set_quota`]
+    /// does: a limit left at the default follows it. Returns the new limits.
+    pub fn update_tenant_quota(
+        &self,
+        tenant_id: &str,
+        change: impl FnOnce(TenantQuotaLimits) -> TenantQuotaLimits,
+    ) -> Result<TenantQuotaLimits> {
         let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(TENANT_QUOTAS)?;
-            let data = serde_json::to_vec(limits)?;
-            table.insert(tenant_id, data.as_slice())?;
-        }
+        let limits = change(tenant_quota_in(&*txn, tenant_id)?);
+        let row = serde_json::to_vec(&sparse_override(&limits, &DEFAULT_TENANT_QUOTA)?)?;
+        txn.open_table(TENANT_QUOTAS)?
+            .insert(tenant_id, row.as_slice())?;
         txn.commit()?;
-        Ok(())
+        Ok(limits)
     }
 
     pub fn get_tenant_quota_override(&self, tenant_id: &str) -> Result<Option<TenantQuotaLimits>> {
