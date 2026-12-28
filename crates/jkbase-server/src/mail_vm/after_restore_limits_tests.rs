@@ -81,6 +81,23 @@ async fn the_next_steps_dont_wait_for_the_clearing() {
     assert!(!w.restore().may_have_parked());
 }
 
+/// Switched off during a clearing that hangs: the very next round takes its VM down.
+#[tokio::test]
+async fn a_plane_goes_down_during_its_clearing() {
+    let mut w = world(KIMS).await;
+    w.round().await;
+    let calls = w.vm.calls.load(Ordering::Relaxed);
+    w.with(|f| f.hangs_at = Some(calls + 1));
+    w.r.no_pause();
+    let _clearing = w.halted().await.expect("it is at the clearing");
+    assert_eq!(w.r.vm().await, Some(VmLifecycle::Running));
+    edit_mailbox_plane(&w.r.store, "shop", |p| {
+        (p.state, p.state_seq) = (PlaneState::Off, p.state_seq + 1);
+    });
+    w.r.round(true).await;
+    assert_ne!(w.r.vm().await, Some(VmLifecycle::Running));
+}
+
 /// A step that never ends, in the queue's part, whose single calls have limits of their own: the limit for
 /// all of them ends the try and its VM, and the reason is on record.
 #[tokio::test(start_paused = true)]
