@@ -78,8 +78,9 @@ async fn a_vm_that_changes_nothing_is_no_success() {
     let client = Client::new(vm, SECRET);
     let e = renew_inside(&client, &table(), now()).await.unwrap_err();
     assert!(e.to_string().contains("still run out"), "{e}");
-    let mut state = vm.state.lock().unwrap();
-    (state.lies, state.refuses) = (false, Some("ours"));
-    drop(state);
+    {
+        let mut state = vm.state.lock().unwrap();
+        (state.lies, state.refuses) = (false, Some("ours"));
+    }
     assert!(renew_inside(&client, &table(), now()).await.is_err());
 }
