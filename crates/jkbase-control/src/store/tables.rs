@@ -40,9 +40,8 @@ pub(super) const SCHEDULES: TableDefinition<&str, &[u8]> = TableDefinition::new(
 pub(super) const USAGE: TableDefinition<&str, &[u8]> = TableDefinition::new("usage");
 pub(super) const QUOTAS: TableDefinition<&str, &[u8]> = TableDefinition::new("quotas");
 pub(super) const QUOTA_STATUS: TableDefinition<&str, &[u8]> = TableDefinition::new("quota_status");
-/// Per-TENANT resource limits, keyed by `tenant_id`. The platform's first
-/// tenant-scoped quota (all others are per-project); today it holds only the
-/// warm-VM cap. Absent override -> [`DEFAULT_TENANT_QUOTA`].
+/// Per-TENANT resource limits, keyed by `tenant_id` (the others are per project): what its
+/// managed-DB relays may hold warm, and how many projects it may have. Absent override -> [`DEFAULT_TENANT_QUOTA`].
 pub(super) const TENANT_QUOTAS: TableDefinition<&str, &[u8]> = TableDefinition::new("tenant_quotas");
 /// Per-project L4 EGRESS limits, keyed by `project_id`. Absent override -> the platform defaults
 /// resolved from `L4PlaneLimits`. Platform-admin-set only: these numbers govern how much a project

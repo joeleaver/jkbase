@@ -196,19 +196,23 @@ impl Store {
     /// the id is taken: by a live row — an upsert would keep the old incarnation's generation
     /// and hand its build caches to whoever re-registered the slug — or by a delete tombstone
     /// whose cleanup hasn't finished (see `tombstones`), so the next owner can't inherit the
-    /// leftovers. A read-modify-write of an existing row goes
-    /// through [`Self::update_project`] instead. Both checks + the insert in one write txn: a
+    /// leftovers. Also refuses ([`ProjectLimitReached`]) when its tenant may have no more
+    /// (`project_limit`). A read-modify-write of an existing row goes
+    /// through [`Self::update_project`] instead. The checks + the insert in one write txn: a
     /// concurrent delete or registration can't slip between check and write.
     pub fn create_project(&self, project: &Project) -> Result<()> {
         let txn = self.db.begin_write()?;
         {
             let id = project.id.as_str();
             let tombstoned = txn.open_table(PROJECT_TOMBSTONES)?.get(id)?.is_some();
-            let mut table = txn.open_table(PROJECTS)?;
-            if tombstoned || table.get(id)?.is_some() {
+            if tombstoned || txn.open_table(PROJECTS)?.get(id)?.is_some() {
                 let id = project.id.clone();
                 return Err(ProjectExists { id }.into());
             }
+            if let Some(tenant) = &project.tenant_id {
+                project_limit::check_in(&txn, tenant)?;
+            }
+            let mut table = txn.open_table(PROJECTS)?;
             let mut row = project.clone();
             row.generation = Some(mint_generation());
             let data = serde_json::to_vec(&row)?;

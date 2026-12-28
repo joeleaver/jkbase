@@ -1,6 +1,7 @@
 //! Project creation, listing, lookup, deletion, status and logs.
 
 use super::*;
+use crate::store::ProjectLimitReached;
 
 #[derive(Deserialize)]
 pub struct CreateProjectRequest {
@@ -14,6 +15,17 @@ pub struct ProjectResponse {
     pub current_version: Option<u64>,
     pub url: Option<String>,
     pub domains: Vec<String>,
+}
+
+/// 402, as the other limits answer, with the figures beside the sentence.
+fn project_limit_reached(limit: &ProjectLimitReached) -> Response {
+    let body = serde_json::json!({
+        "error": limit.to_string(),
+        "code": "project_limit",
+        "projects": limit.used.count,
+        "projects_max": limit.used.max,
+    });
+    (StatusCode::PAYMENT_REQUIRED, Json(body)).into_response()
 }
 
 pub(super) async fn create_project(
@@ -55,6 +67,16 @@ pub(super) async fn create_project(
     match state.store.project_id_taken(&id) {
         Ok(false) => {}
         Ok(true) => return project_exists(&id),
+        Err(e) => return internal_error(e),
+    }
+
+    // Before anything is claimed or purged for it. The insert below checks again, for good.
+    match state.store.project_use(&tenant.id) {
+        Ok(used) if used.count >= used.max as usize => {
+            let tenant_id = tenant.id.clone();
+            return project_limit_reached(&ProjectLimitReached { tenant_id, used });
+        }
+        Ok(_) => {}
         Err(e) => return internal_error(e),
     }
 
@@ -128,6 +150,9 @@ pub(super) async fn create_project(
         // row keeps its own incarnation; only our claim is rolled back.
         if crate::store::is_project_exists(&e) {
             return project_exists(&id);
+        }
+        if let Some(limit) = e.downcast_ref::<ProjectLimitReached>() {
+            return project_limit_reached(limit);
         }
         return internal_error(e);
     }

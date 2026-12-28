@@ -70,7 +70,7 @@ impl Limits {
 
 /// The caller's address as our own proxy names it, which takes off what a client says: the API
 /// listens on loopback alone. Those without share one count.
-fn caller(headers: &HeaderMap) -> Option<IpAddr> {
+pub(super) fn caller(headers: &HeaderMap) -> Option<IpAddr> {
     let ip = headers.get("x-real-ip")?.to_str().ok()?.parse().ok()?;
     Some(match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {

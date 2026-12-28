@@ -11,13 +11,11 @@ fn tenant_quota_and_warm_usage_roundtrip() {
     assert!(store.get_tenant_quota_override("t1").unwrap().is_none());
     // An override persists and is isolated to that tenant.
     store
-        .set_tenant_quota(
-            "t1",
-            &TenantQuotaLimits {
-                warm_vm_max: 40,
-                warm_relay_max: 500,
-            },
-        )
+        .update_tenant_quota("t1", |q| TenantQuotaLimits {
+            warm_vm_max: 40,
+            warm_relay_max: 500,
+            ..q
+        })
         .unwrap();
     assert_eq!(store.get_tenant_quota("t1").unwrap().warm_vm_max, 40);
     assert_eq!(store.get_tenant_quota("t1").unwrap().warm_relay_max, 500);
