@@ -188,15 +188,16 @@ async fn an_unfinished_restore_is_on_hold_and_grows_late() {
                 }
                 true => mark(&st, &mbx_id),
             }
-            let owners = call(&st, "t1", "GET", BACKUP, j!({})).await.1["mail"].clone();
+            let project = st.store.get_project("a").unwrap().unwrap();
+            let at = |t| mail_backup::view(&st, &project, sends, t).unwrap();
+            // The page itself needs the object store's backups to be on.
+            let owners = j!(mail_backup::for_owner(at(now + 60)));
             for m in [operators(&st).await, owners] {
                 assert_eq!(m["state"], if sends { "on-hold" } else { "off" });
                 assert_eq!(m["last_copy"]["data_unix"], now);
                 assert_eq!(m["late"], false);
             }
-            let project = st.store.get_project("a").unwrap().unwrap();
             // From when it was sent, whatever the age of its data.
-            let at = |t| mail_backup::view(&st, &project, sends, t).unwrap();
             let sent = at(now + 60).last_copy.unwrap().finished_unix;
             for (t, late) in [(sent + 2 * DAY - 1, false), (sent + 2 * DAY, true)] {
                 let m = at(t);
