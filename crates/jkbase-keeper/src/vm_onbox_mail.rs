@@ -393,7 +393,8 @@ async fn hostile_cases(b: &mut Bench) {
     d.node(&log, "c 1 5");
     d.check("  a device", Unsure("log"), DAY).await;
     let d = Disk::of(b, "good");
-    d.link("volumes/mailbox", "/");
+    // debugfs removes no directory: it gets another name.
+    d.debugfs("link volumes/mailbox volumes/kept\nunlink volumes/mailbox\ncd volumes\nsymlink mailbox /\n");
     d.check(
         "its volume a link to the guest's root",
         Unsure("no mail store"),
@@ -431,4 +432,14 @@ pub async fn large(b: &mut Bench) {
         let d = Disk::of(b, "big");
         d.check(what, Good, DAY).await;
     }
+    // As on a disk that is slow and shared, and none of it in memory: what the time limit is to allow.
+    let d = Disk::of(b, "big");
+    let of = format!("of={}", d.sample.main.display());
+    let dropped = Command::new("dd")
+        .args(["if=/dev/null", &of, "count=0"])
+        .args(["conv=notrunc,fdatasync", "oflag=nocache"])
+        .status();
+    assert!(dropped.unwrap().success());
+    let what = "  all of it, under the disk's cap";
+    d.b.check(what, "capped", &d.sample, Good, DAY).await;
 }
