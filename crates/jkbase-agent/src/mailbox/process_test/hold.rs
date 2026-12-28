@@ -77,6 +77,23 @@ pub(super) async fn room(mail: &Mail, user: &Mailbox, bytes: u64) {
     mail.manage("x:Account/set", change).await;
 }
 
+/// The letter to these is due since long ago, as in a copy; with `ends`, it expired too.
+pub(super) async fn make_old(mail: &Mail, all: &[&str], ends: bool) {
+    let letter = waits_for(mail, all).await;
+    let mut patch = json!({});
+    for to in all {
+        let at = |field: &str| format!("recipients/{to}/{field}");
+        patch[at("retryDue")] = PAST.into();
+        patch[at("notifyDue")] = PAST.into();
+        if ends {
+            patch[at("expires")] = json!({"@type": "Ttl", "expiresAt": PAST});
+        }
+    }
+    let id = letter["id"].as_str().unwrap();
+    mail.manage("x:QueuedMessage/set", json!({"update": {id: patch}}))
+        .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
 async fn nothing_leaves_a_restored_disk_until_the_host_says_so() {
@@ -120,26 +137,13 @@ async fn nothing_leaves_a_restored_disk_until_the_host_says_so() {
     mail.serve().await;
     // As old as a copy's are. Room for Bob: nothing but the hold keeps his letter.
     room(&mail, &bob, 10 << 20).await;
-    let end = json!({"@type": "Ttl", "expiresAt": PAST});
     for (all, ends) in [
         (&[FRIEND][..], false),
         (&[LATE], true),
         (&[BOB], true),
         (&[BOB, OTHER], true),
     ] {
-        let letter = waits_for(&mail, all).await;
-        let mut patch = json!({});
-        for to in all {
-            let at = |field: &str| format!("recipients/{to}/{field}");
-            patch[at("retryDue")] = PAST.into();
-            patch[at("notifyDue")] = PAST.into();
-            if ends {
-                patch[at("expires")] = end.clone();
-            }
-        }
-        let id = letter["id"].as_str().unwrap();
-        mail.manage("x:QueuedMessage/set", json!({"update": {id: patch}}))
-            .await;
+        make_old(&mail, all, ends).await;
     }
     // Started again on that queue: this is the first moment of a restored one.
     mail.stop().await;

@@ -3,7 +3,7 @@
 //! That the host lets no client near the VM before the end is shown there, on that driver.
 
 use super::harness::*;
-use super::hold::{BOB, FRIEND, relay, room, send, waiting, waits_for};
+use super::hold::{BOB, FRIEND, make_old, relay, room, send, waiting, waits_for};
 use super::management::{Way, account_id, mailbox_id, signs_in, wanted};
 use jkbase_mail_admin::{
     Access, AllMailboxes, OutsideLetter, Wanted, add_password, cancel_outside, reconcile,
@@ -76,6 +76,13 @@ async fn the_whole_run_after_a_restore() {
     assert!(came > 0, "the relay was asked while nothing was held");
     mail.serve().await;
     assert!(signs_in(&stolen).await, "it came back with the copy");
+    // As old as a copy's are, and a held start finds them so.
+    for all in [FRIEND, BOB] {
+        make_old(&mail, &[all], true).await;
+    }
+    mail.stop().await;
+    mail.prepare().await.unwrap();
+    mail.serve().await;
 
     // The accounts.
     let client = way.client(&mail);
