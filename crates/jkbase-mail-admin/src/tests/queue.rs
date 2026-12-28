@@ -257,6 +257,7 @@ async fn a_liar_doesnt_keep_the_host() {
     let list = |_| std::future::ready(Ok(()));
     let done = cancel_outside(&endless(false), &table(), list).await;
     is_broken(done, "too many");
+    assert!(calls.load(Ordering::Relaxed) < 10);
     let done = cancel_outside(&endless(true), &table(), list).await;
     is_broken(done, "still wait");
     assert!(calls.load(Ordering::Relaxed) < 50);
@@ -283,8 +284,10 @@ async fn a_liar_doesnt_keep_the_host() {
 
     // A list that never comes back stands for calls that all take their ten seconds.
     let never = |_| std::future::pending::<anyhow::Result<()>>();
+    let began = tokio::time::Instant::now();
     let done = cancel_outside(&endless(true), &table(), never).await;
     is_broken(done, "the queue took over");
+    assert!(began.elapsed().as_secs() <= 20 * 60);
 
     for said in [
         json!({"id": "i1", "recipients": {FRIEND: {}}}),
