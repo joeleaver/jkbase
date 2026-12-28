@@ -1,4 +1,4 @@
-import { changePassword, generateToken } from "../account-api.js";
+import { changePassword, newToken, replaceToken } from "../account-api.js";
 import { h } from "../dom.js";
 import { navTo, renderProfileIcon, renderSidebar } from "../shell.js";
 import { state } from "../state.js";
@@ -38,7 +38,7 @@ export function renderAccountView() {
           h("div", { className: "card-static" },
             h("div", { className: "card-title", style: "margin-bottom: 14px" }, "API Token"),
             h("div", { className: "section-desc", style: "margin-bottom: 14px" },
-              "Generate a new API token. This will replace your current token."
+              "Replace the token this browser is signed in with: it stops working here and wherever you copied it, such as the CLI. Or create one more, for another device or CI: every other token keeps working."
             ),
             state.revealedToken
               ? h("div", null,
@@ -51,14 +51,24 @@ export function renderAccountView() {
                     setTimeout(function() { btn.textContent = "Copy"; }, 2000);
                   }}, "Copy"),
                   h("div", { className: "token-warning" },
-                    "This token provides full API access. Keep it safe. Your previous token is no longer valid."
+                    "This token provides full API access. Keep it safe; it is shown only now. " +
+                      (state.revealedTokenReplaced
+                        ? "The token it replaces no longer works."
+                        : "Your other tokens keep working.")
                   )
                 )
-              : h("button", {
-                  className: "btn btn-secondary",
-                  disabled: state.accountLoading ? "disabled" : null,
-                  onClick: generateToken,
-                }, state.accountLoading ? "Generating..." : "Generate New Token")
+              : h("div", { style: "display: flex; gap: 8px; flex-wrap: wrap" },
+                  h("button", {
+                    className: "btn btn-secondary",
+                    disabled: state.accountLoading ? "disabled" : null,
+                    onClick: replaceToken,
+                  }, "Replace This Token"),
+                  h("button", {
+                    className: "btn btn-secondary",
+                    disabled: state.accountLoading ? "disabled" : null,
+                    onClick: newToken,
+                  }, "Create Another Token")
+                )
           )
         ),
 

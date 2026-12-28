@@ -4,6 +4,7 @@ import { API, EMAIL_KEY, TOKEN_KEY, state } from "./state.js";
 // --- API helpers ---
 
 export function api(method, path, body) {
+  var token = state.token;
   var headers = { "Content-Type": "application/json" };
   if (state.token) {
     headers["Authorization"] = "Bearer " + state.token;
@@ -14,6 +15,7 @@ export function api(method, path, body) {
   }
   return fetch(API + path, opts).then(function(res) {
     if (res.status === 401) {
+      if (adoptStoredToken(token)) return api(method, path, body);
       logout();
       throw new Error("Session expired. Please sign in again.");
     }
@@ -29,6 +31,16 @@ export function api(method, path, body) {
       return data;
     });
   });
+}
+
+// Another tab replaced the token this one sent: go on with the stored one, if it is the same
+// account's. Without this, signing out here would throw the new token away for every tab.
+function adoptStoredToken(sent) {
+  var stored = localStorage.getItem(TOKEN_KEY);
+  if (!sent || !stored || stored === sent) return false;
+  if (localStorage.getItem(EMAIL_KEY) !== state.email) return false;
+  state.token = stored;
+  return true;
 }
 
 // --- Auth ---
