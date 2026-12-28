@@ -245,22 +245,44 @@ fn a_mail_disk_is_a_disk_and_a_server_beside_it() {
 #[test]
 fn the_order_of_a_mail_disk_says_that_it_is_one() {
     for (kind, mail) in [(ItemKind::Mail, true), (ItemKind::Disk, false)] {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let rig = Rig::new(move |laid, order| {
-            tx.send(order).unwrap();
-            let said = Answer::Good(Good {
-                what: "mail listed".into(),
-                newest_may_be_missing: true,
-            });
-            std::fs::write(laid.join("answer"), said.encode()).unwrap();
-            reply(End::Exited)
-        });
-        let said = rig.check(CopyKind::Item(kind), &[], 60);
-        let Outcome::Good(good) = said else {
-            panic!("{said:?}");
-        };
-        assert!(good.what == "mail listed" && good.newest_may_be_missing);
-        let order = rx.recv().unwrap();
+        let (said, order) = said_good(CopyKind::Item(kind), false);
+        assert!(matches!(said, Outcome::Good(_)), "{kind:?}: {said:?}");
         assert_eq!((order.mail, order.disk), (mail, true), "{kind:?}");
     }
+}
+
+/// A guest its copy took over says what it likes; an older server would refuse everyone's
+/// verdicts over it.
+#[test]
+fn only_a_mail_disks_check_can_say_that_the_newest_may_be_missing() {
+    let (said, _) = said_good(CopyKind::Item(ItemKind::Mail), true);
+    assert!(
+        matches!(&said, Outcome::Good(g) if g.newest_may_be_missing && g.what == "all of it"),
+        "{said:?}"
+    );
+    let others = [ItemKind::Disk, ItemKind::Database, ItemKind::Files].map(CopyKind::Item);
+    for kind in others.into_iter().chain([CopyKind::ControlStore]) {
+        let (said, _) = said_good(kind, true);
+        assert!(
+            matches!(said, Outcome::CouldNotTell(_)),
+            "{kind:?}: {said:?}"
+        );
+        let (said, _) = said_good(kind, false);
+        assert!(matches!(said, Outcome::Good(_)), "{kind:?}: {said:?}");
+    }
+}
+
+/// What is made of a guest that calls its copy good, and what the starter was asked for.
+fn said_good(kind: CopyKind, newest_may_be_missing: bool) -> (Outcome, Order) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rig = Rig::new(move |laid, order| {
+        tx.send(order).unwrap();
+        let said = Answer::Good(Good {
+            what: "all of it".into(),
+            newest_may_be_missing,
+        });
+        std::fs::write(laid.join("answer"), said.encode()).unwrap();
+        reply(End::Exited)
+    });
+    (rig.check(kind, &[], 60), rx.recv().unwrap())
 }

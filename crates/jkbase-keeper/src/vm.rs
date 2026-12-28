@@ -67,10 +67,22 @@ impl Checker for VmChecker {
         // It ends by itself: every read in there has a deadline.
         let asked = tokio::task::spawn_blocking(move || laid.ask(&socket, &order)).await;
         match asked {
-            Ok(Ok(outcome)) => outcome,
+            Ok(Ok(outcome)) => only_of_its_kind(kind, outcome),
             Ok(Err(e)) => Outcome::CouldNotTell(format!("{e:#}")),
             Err(e) => Outcome::CouldNotTell(e.to_string()),
         }
+    }
+}
+
+/// The guest is a stranger's once its copy took it over, and an older server refuses the whole
+/// report, every tenant's, over a fact it doesn't know. So what only a mail disk's check can find
+/// is taken from no other.
+fn only_of_its_kind(kind: Kind, said: Outcome) -> Outcome {
+    match said {
+        Outcome::Good(good) if good.newest_may_be_missing && !matches!(kind, Kind::Mail { .. }) => {
+            Outcome::CouldNotTell("its check answered what only a mail disk's can".into())
+        }
+        said => said,
     }
 }
 
