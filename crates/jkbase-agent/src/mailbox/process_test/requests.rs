@@ -99,7 +99,7 @@ impl Request {
 }
 
 /// Each of `requests`, from several mailboxes at once, once each has done what is `before` it.
-/// Every answer has the status beside its request: a load that is refused for another reason than
+/// Every answer has the status beside its request, and the reason if one is there: a load that is refused for another reason than
 /// expected, or that finds nothing there, is none.
 async fn worst(mail: &Mail, before: Vec<Request>, requests: Vec<(Request, &str)>) {
     let bob = bob(mail).await;
@@ -124,7 +124,10 @@ async fn worst(mail: &Mail, before: Vec<Request>, requests: Vec<(Request, &str)>
         };
         for (status, body) in answered {
             let code = status.split(' ').nth(1).unwrap_or("none").to_string();
-            assert_eq!(code, expected, "{what}: {status} {body:.300}");
+            let (status_due, reason) = expected.split_once(' ').unwrap_or((expected, ""));
+            assert_eq!(code, status_due, "{what}: {status} {body:.300}");
+            // The server says 412 of what it can't parse too.
+            assert!(body.contains(reason), "{what}: {body:.600}");
             let why = body.split("<D:error").nth(1).unwrap_or_default();
             let why: String = why.chars().skip(60).take(200).collect();
             said.insert((code, body.len() >> 10, why));
@@ -403,11 +406,13 @@ pub async fn stored(mail: &Mail) {
     let dates: String = (0..28_000)
         .map(|n| format!("RDATE:{}0101T{:06}Z\r\n", 1000 + n % 8000, n % 24 * 10_000))
         .collect();
+    // The most that one may have of each (the server's MAX_USER_*).
+    let categories: Vec<_> = (0..64).map(|n| format!("{n:0128}")).collect();
     for (what, more, code) in [
         (
             "an event of commas",
             format!("CATEGORIES:{commas}\r\n"),
-            "412",
+            "412 Too many categories",
         ),
         ("an event of short lines", "A:\r\n".repeat(120_000), "201"),
         (
@@ -424,7 +429,17 @@ pub async fn stored(mail: &Mail) {
         (
             "many parts",
             "BEGIN:VALARM\r\nEND:VALARM\r\n".repeat(17_000),
-            "412",
+            "412 Too many alarms",
+        ),
+        (
+            "as many categories as may be",
+            format!("CATEGORIES:{}\r\n", categories.join(",")),
+            "204",
+        ),
+        (
+            "as many alarms as may be",
+            "BEGIN:VALARM\r\nEND:VALARM\r\n".repeat(32),
+            "204",
         ),
     ] {
         let line = "PUT /dav/cal/{me}/default/x.ics";
