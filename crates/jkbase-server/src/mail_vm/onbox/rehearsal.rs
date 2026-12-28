@@ -416,6 +416,17 @@ fn mail_comes_back_from_its_nightly_copy() {
     let kill = Command::new("kill").args(["-KILL", &lost]).status();
     assert!(kill.unwrap().success());
     wait_for("the VM's end", || vmm().is_none());
+    // A restart takes the loop devices too; `restore-disk` refuses a disk that still has one.
+    let on = Command::new("losetup")
+        .arg("-j")
+        .arg(&disk)
+        .output()
+        .unwrap();
+    for line in String::from_utf8(on.stdout).unwrap().lines() {
+        let dev = line.split(':').next().unwrap();
+        let gone = Command::new("losetup").args(["-d", dev]).status();
+        assert!(gone.unwrap().success(), "{line}");
+    }
     std::fs::remove_file(&disk).unwrap();
     {
         // Deleted so long ago that it is due to be purged, if anything purged now.
