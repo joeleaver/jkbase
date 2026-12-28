@@ -40,6 +40,11 @@ impl Backups {
         state.platform_domain = domain.clone();
         state.backup_keys = Some(offsite.keys().clone());
         state.backup_board = Some(offsite.board().clone());
+        // Whether backups are on is asked of it.
+        let (gates, dir) = (Arc::default(), data.to_path_buf());
+        let files = crate::boot::services::storage_service(&domain, dir, store, gates, None, None);
+        offsite.serve_files(files.clone());
+        state.objectstore = Some(files);
         let _ = state.mail_restores.set(keeper.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

@@ -5,6 +5,7 @@
 //! `tools/mail-rehearsal.sh` builds what it needs and runs it. Beside what `onbox.rs` names, in:
 //! - `JKB_BIN`: the directory with `jkbase-server`, `jkbase-keeper` and `jkbase`, built to believe `SSL_CERT_FILE`
 //! - `JKB_CHECK_SOCKET`: where the keeper asks for its check VM
+//! - `JKB_KEEPER_UID`: whom the keeper runs as, who may ask there
 //!
 //! **What it could decide:** whether backups of mailboxes may be called done.
 //!
@@ -58,6 +59,26 @@ fn shipped(program: &str, args: &[&str]) -> String {
     println!("$ {program} {}\n{said}{errors}", args.join(" "));
     assert!(out.status.success(), "{program} {args:?}: {}", out.status);
     said
+}
+
+/// Never as root, so as the user whose files [`configs`] made its own.
+fn keeper_runs(config: &Path) {
+    let uid = std::env::var("JKB_KEEPER_UID").unwrap();
+    let out = Command::new("setpriv")
+        .args([&format!("--reuid={uid}"), &format!("--regid={uid}")])
+        .arg("--clear-groups")
+        .arg(input("JKB_BIN").join("jkbase-keeper"))
+        .args(["run", "--config"])
+        .arg(config)
+        .output()
+        .unwrap();
+    let of = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    println!(
+        "$ jkbase-keeper run\n{}{}",
+        of(&out.stdout),
+        of(&out.stderr)
+    );
+    assert!(out.status.success(), "{}", out.status);
 }
 
 /// The shop's owner, who may ask the API.
@@ -122,14 +143,22 @@ fn configs(data: &Path, endpoint: &str) -> PathBuf {
     std::fs::create_dir(&state).unwrap();
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
     let config = data.join("keeper.toml");
+    let login = data.join("keeper-s3.env");
+    std::fs::copy(data.join("s3.env"), &login).unwrap();
+    let theirs = both.replace("/s3.env", "/keeper-s3.env");
     private(
         &config,
         &format!(
-            "{both}identity_file = \"{d}/keeper.key\"\nsigning_key_file = \"{d}/signing.key\"\n\
+            "{theirs}identity_file = \"{d}/keeper.key\"\nsigning_key_file = \"{d}/signing.key\"\n\
              state_dir = \"{d}/keeper\"\nreport_dir = \"{d}/reports\"\ncheck_socket = \"{}\"\n",
             input("JKB_CHECK_SOCKET").display()
         ),
     );
+    let uid: u32 = std::env::var("JKB_KEEPER_UID").unwrap().parse().unwrap();
+    let keys = ["keeper.key", "signing.key"].map(|k| data.join(k));
+    for own in [&config, &login, &state, &reports].into_iter().chain(&keys) {
+        std::os::unix::fs::chown(own, Some(uid), Some(uid)).unwrap();
+    }
     config
 }
 
@@ -343,16 +372,9 @@ fn mail_comes_back_from_its_nightly_copy() {
     assert_eq!(vmm(), runs, "copied without a restart");
     assert_eq!(pass.server.ask("state")["vm"], "Some(Running)");
     assert_eq!(pass.sent("out-1"), 0, "it is in the copy's queue");
-    println!(
-        "copied: {:?} {}",
-        copies.larger_than(4 << 20),
-        pass.backup()
-    );
+    println!("in the store: {} bytes; {}", copies.bytes(), pass.backup());
     let begun = Instant::now();
-    shipped(
-        "jkbase-keeper",
-        &["run", "--config", keeper.to_str().unwrap()],
-    );
+    keeper_runs(&keeper);
     println!("TIME check: {:.1?}", begun.elapsed());
     // It looks for reports soon after a start, and then each quarter of an hour. The port to the outside
     // is open again from here on.
@@ -385,7 +407,6 @@ fn mail_comes_back_from_its_nightly_copy() {
         p.server.ask(&format!("row {LATER}"))["there"] == true
     });
     pass.settled("a new mailbox");
-    let copied = copies.larger_than(4 << 20).0;
     println!("STEP 3 passed: changes after the copy");
 
     // 4. The disk is lost, and the machine was restarted.
@@ -420,6 +441,7 @@ fn mail_comes_back_from_its_nightly_copy() {
     // 5. The hold, with a server that dies in it.
     let mut pass = Pass::start(&data);
     pass.server.does("backup a day later");
+    let copied = pass.backup()["last_copy"].clone();
     let closed = |p: &mut Pass, when: &str| {
         let state = p.server.ask("step")["plane"].clone();
         assert_eq!(state, "starting", "{when}: over before it was looked at");
@@ -436,11 +458,7 @@ fn mail_comes_back_from_its_nightly_copy() {
             "{when}"
         );
         assert_eq!(p.backup()["state"], "on-hold", "{when}");
-        assert_eq!(
-            copies.larger_than(4 << 20).0,
-            copied,
-            "{when}: a copy was made"
-        );
+        assert_eq!(p.backup()["last_copy"], copied, "{when}: a copy was made");
         // The server dies of it if the row is gone.
         p.server.ask(&format!("row {GONE}"));
     };
@@ -464,7 +482,7 @@ fn mail_comes_back_from_its_nightly_copy() {
         if !now["through_unix"].is_null() {
             break;
         }
-        assert_eq!(copies.larger_than(4 << 20).0, copied, "a copy in the hold");
+        assert_eq!(pass.backup()["last_copy"], copied, "a copy in the hold");
         assert!(begun.elapsed() < 3 * LONG, "the steps don't end: {now}");
         std::thread::sleep(Duration::from_millis(500));
     }

@@ -39,7 +39,7 @@ trap 'sudo systemctl stop "$U.socket" "$U@*" 2>/dev/null || true
     sudo rm -rf /run/systemd/system/"$U"*; sudo systemctl daemon-reload; sudo rm -rf "$D"' EXIT
 FC_DIR="$P" MUSL_BIN="$T/$musl/release" OUT="$D/lib" tools/build-keeper-check.sh
 sudo install -d -m 0755 "$D/lib.root"
-sed -e "s|/run/jkbase-keeper-check.sock|$D/check.sock|" -e "s|=jkbase-keeper\$|=root|" \
+sed -e "s|/run/jkbase-keeper-check.sock|$D/check.sock|" -e "s|=jkbase-keeper\$|=$(id -un)|" \
     tools/units/jkbase-keeper-check.socket | sudo tee "/run/systemd/system/$U.socket" >/dev/null
 sed -e "s|/usr/local/lib/jkbase-keeper-check|$D/lib|" -e "s|/var/jkbase/baselayers|$P/baselayers|" \
     tools/units/jkbase-keeper-check@.service | sudo tee "/run/systemd/system/$U@.service" >/dev/null
@@ -47,7 +47,8 @@ chmod 0711 "$D"
 sudo systemctl daemon-reload
 sudo systemctl start "$U.socket"
 pass=(tools/onbox-ns.sh env JKB_DATA="$D/data" JKB_FC="$FC/firecracker-v1.15.1-x86_64" JKB_KERNEL="$P/vmlinux.bin"
-    JKB_ROOTFS="$P/rootfs.ext4" JKB_BASELAYERS="$P/baselayers" JKB_BIN="$T/debug" JKB_CHECK_SOCKET="$D/check.sock")
+    JKB_ROOTFS="$P/rootfs.ext4" JKB_BASELAYERS="$P/baselayers" JKB_BIN="$T/debug" JKB_CHECK_SOCKET="$D/check.sock"
+    JKB_KEEPER_UID="$(id -u)")
 test=("$BIN" --ignored --exact --nocapture mail_vm::onbox::rehearsal::mail_comes_back_from_its_nightly_copy)
 # The world takes a machine without other VMs only.
 for _ in $(seq 720); do

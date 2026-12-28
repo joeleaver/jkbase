@@ -58,12 +58,10 @@ impl Bucket {
         }
     }
 
-    /// Objects larger than `bytes`, and all their bytes: a disk's copy is, and nothing else here.
-    pub(super) fn larger_than(&self, bytes: usize) -> (usize, usize) {
+    /// Of every version of every object.
+    pub(super) fn bytes(&self) -> usize {
         let s = self.s3.state();
         let all = s.objects.values().flatten();
-        let sizes = all.filter_map(|v| Some(v.data.as_ref()?.len()));
-        let large: Vec<_> = sizes.filter(|n| *n > bytes).collect();
-        (large.len(), large.iter().sum())
+        all.filter_map(|v| Some(v.data.as_ref()?.len())).sum()
     }
 }
