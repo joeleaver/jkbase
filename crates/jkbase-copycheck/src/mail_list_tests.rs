@@ -94,8 +94,14 @@ fn what_is_too_large_to_list_or_comes_at_once_is_not_told() {
     }
 }
 
-/// `n` things of one kind, of which a server gives `most` at once, and none of some.
-fn asked_for(n: usize, most: usize, large: fn(usize) -> bool) -> (usize, usize) {
+/// `n` things of one kind, of which a server gives `most` at once, and none of some, and of their
+/// ids `most_ids(limit)`, or refuses. How many questions it got, and how many were too large.
+fn asked_for(
+    n: usize,
+    most: usize,
+    large: fn(usize) -> bool,
+    most_ids: fn(usize) -> Option<usize>,
+) -> (usize, usize) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut r = run(Fake::default(), UP);
     r.server.at = l.local_addr().unwrap();
@@ -106,19 +112,18 @@ fn asked_for(n: usize, most: usize, large: fn(usize) -> bool) -> (usize, usize) 
             let mut s = s.unwrap();
             let v: Value = serde_json::from_slice(&request(&mut s).1).unwrap();
             let args = &v["methodCalls"][0][1];
+            *count.lock().unwrap() += 1;
             let said = match args["ids"].as_array() {
-                // A list of ids can be too long as well.
-                None if args["limit"].as_u64() > Some(1250) => {
-                    answered("error", json!({ "type": "requestTooLarge" }))
-                }
-                None => {
-                    let from = args["position"].as_u64().unwrap() as usize;
-                    let to = n.min(from + args["limit"].as_u64().unwrap() as usize);
-                    let ids: Vec<_> = (from..to).map(|i| i.to_string()).collect();
-                    answered("K/query", json!({ "ids": ids }))
-                }
+                None => match most_ids(args["limit"].as_u64().unwrap() as usize) {
+                    None => answered("error", json!({ "type": "requestTooLarge" })),
+                    Some(given) => {
+                        let from = args["position"].as_u64().unwrap() as usize;
+                        let to = n.min(from + given);
+                        let ids: Vec<_> = (from..to).map(|i| i.to_string()).collect();
+                        answered("K/query", json!({ "ids": ids }))
+                    }
+                },
                 Some(ids) => {
-                    *count.lock().unwrap() += 1;
                     let is = |id: &Value| large(id.as_str().unwrap().parse().unwrap());
                     if ids.len() > most || ids.iter().any(is) {
                         answered("error", json!({ "type": "requestTooLarge" }))
@@ -146,21 +151,34 @@ fn asked_for(n: usize, most: usize, large: fn(usize) -> bool) -> (usize, usize) 
 #[test]
 fn whatever_a_server_refuses_there_is_an_end_to_the_questions() {
     let n = 1200;
-    assert_eq!(asked_for(n, 500, |_| false), (3, 0));
-    for (most, large, too_large) in [
-        (500, (|_| true) as fn(usize) -> bool, n),
-        (500, |i| i % 2 == 0, n / 2),
-        (500, |i| i == 700, 1),
-        (1, |_| false, 0),
-        (3, |_| false, 0),
-        (130, |i| i % 100 == 99, n / 100),
-    ] {
-        let (asked, was) = asked_for(n, most, large);
-        assert_eq!(was, too_large);
-        assert!(asked <= 2 * n + 9, "{asked}");
+    let all = |limit| Some(limit);
+    // The ids, that there are no more, and three pages.
+    assert_eq!(asked_for(n, 500, |_| false, all), (5, 0));
+    let ids: [fn(usize) -> Option<usize>; 5] = [
+        all,
+        |limit| (limit <= 700).then_some(limit),
+        |limit| (limit <= 3).then_some(limit),
+        |limit| (limit == 1).then_some(1),
+        |_| Some(1),
+    ];
+    for most_ids in ids {
+        for (most, large, too_large) in [
+            (500, (|_| true) as fn(usize) -> bool, n),
+            (500, |i| i % 2 == 0, n / 2),
+            (500, |i| i == 700, 1),
+            (1, |_| false, 0),
+            (3, |_| false, 0),
+            (130, |i| i % 100 == 99, n / 100),
+        ] {
+            let (asked, was) = asked_for(n, most, large, most_ids);
+            assert_eq!(was, too_large);
+            assert!(asked <= 4 * n + 22, "{asked}");
+        }
     }
     // One large thing costs the way down to it and up again, no more.
-    assert!(asked_for(n, 500, |i| i == 700).0 < 40);
+    assert!(asked_for(n, 500, |i| i == 700, all).0 < 42);
+    // Of ids, the way down is gone once.
+    assert!(asked_for(n, 500, |_| false, |limit| (limit == 1).then_some(1)).0 <= 3 * n + 14);
 }
 
 /// Notices with the longest comments there can be, each byte of them six in JSON: 90 MiB in all.

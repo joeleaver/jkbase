@@ -3,10 +3,11 @@
 //! **An answer may be too large in three ways**, all met alike ([`Server::call_unless_large`]): the
 //! server says so of too many ids; it has no memory for the answer, which it calls "unavailable" as
 //! any fault of its own, so that its log must have why; or it gives more than [`MOST_SAID`]. Then
-//! half as many are asked for, down to one, and after each page given twice as many. So whatever a
-//! server answers, N things take at most 2N + 9 questions: each page given is one thing or more,
-//! and makes room for one refusal. No server ends the lists of ids for us: one that never does is
-//! ended by the host, with the VM, as is one that doesn't answer.
+//! half as many are asked for, down to one, and after each page given twice as many. Lists of ids
+//! are asked for in the same way. So whatever a server answers, a kind of which it lists N takes at
+//! most 4N + 22 questions, 2N + 14 of them for the ids: each page given is one thing or more, and
+//! makes room for one refusal. No server ends the lists of ids for us: one that never does is ended
+//! by the host, with the VM, as is one that doesn't answer.
 //!
 //! **One thing too large by itself** is there, was read with the whole store, and wasn't looked at.
 //! It is counted, the words say so, and the copy isn't said to be seen whole. It can't end the
@@ -31,7 +32,7 @@ use crate::http::Said;
 /// What one answer of the server may be.
 pub(super) const MOST_SAID: u64 = 64 << 20;
 /// The server's own limits on one page.
-const IDS: usize = 5000;
+pub(super) const IDS: usize = 5000;
 pub(super) const LETTERS: usize = 500;
 const NOTICES: usize = 100;
 /// What else a mailbox holds, each with something the server must decode the whole of it to answer,
@@ -72,9 +73,10 @@ impl Server {
         look: &mut dyn FnMut(&Value) -> Result<(), Stop>,
     ) -> Result<Listed, Stop> {
         let (mut place, mut page, mut listed) = (0, most, Listed::default());
+        let mut most_ids = IDS;
         let method = format!("{kind}/get");
         loop {
-            let ids = self.ids(&format!("{kind}/query"), of.clone(), place)?;
+            let ids = self.ids(&format!("{kind}/query"), of.clone(), place, &mut most_ids)?;
             if ids.is_empty() {
                 return Ok(listed);
             }
@@ -106,23 +108,25 @@ impl Server {
         }
     }
 
-    /// One page of a query's ids, from `place` on; none after the last.
+    /// One page of a query's ids, from `place` on; none after the last. `most` are asked for, and
+    /// it is left as what to ask for next.
     pub(super) fn ids(
         &self,
         method: &str,
         mut args: Value,
         place: usize,
+        most: &mut usize,
     ) -> Result<Vec<String>, Stop> {
         args["position"] = json!(place);
-        let mut most = IDS;
-        while most > 0 {
-            args["limit"] = json!(most);
+        while *most > 0 {
+            args["limit"] = json!(*most);
             if let Some(said) = self.call_unless_large(method, &args)? {
+                *most = (*most * 2).min(IDS);
                 let ids = said["ids"].as_array().ok_or_else(odd)?;
                 let id = |v: &Value| v.as_str().map(String::from).ok_or_else(odd);
                 return ids.iter().map(id).collect();
             }
-            most /= 2;
+            *most /= 2;
         }
         Err(unsure(TOO_LARGE))
     }

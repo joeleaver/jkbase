@@ -777,7 +777,7 @@ first check of each four weeks and in any after a bad one.
   for the answer (contacts with photos), or gives more than the check reads (64 MiB). It calls the second "unavailable", as
   any fault of its own, so its log decides: no memory halves the page; a wrong checksum is bad; a value whose checksum is
   right, or that has none, and that it still can't open may be of another version, and isn't told, as is a fault the log
-  doesn't explain. N things take at most 2N + 9 questions.
+  doesn't explain. N things of a kind take at most 4N + 22 questions, the lists of their ids included.
 - **One thing too large even alone** (an event of 512 KiB in nothing but tiny values, say, which anybody can send as an
   invitation) doesn't end the check, or it would keep a mailbox from ever being confirmed. It is counted in the words, and
   the verdict then has no `whole_store`. A letter, file or filter script never is, as only the name of its body is asked for;

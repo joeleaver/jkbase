@@ -330,9 +330,9 @@ impl Server {
                 kept: Vec::new(),
             },
         };
-        let (mut place, mut too_large) = (0, 0);
+        let (mut place, mut too_large, mut most) = (0, 0, list::IDS);
         loop {
-            let accounts = self.ids("x:Account/query", json!({}), place)?;
+            let accounts = self.ids("x:Account/query", json!({}), place, &mut most)?;
             place += accounts.len();
             for a in &accounts {
                 let of = json!({ "accountId": a });
