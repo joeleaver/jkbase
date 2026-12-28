@@ -280,8 +280,9 @@ fn a_jailed_vms_sleep_is_called_off_during_its_copy() {
     j.end_and_check();
 }
 
-/// Firecracker's socket behind one that loses the answer to the drive's move, and every one after it.
-fn losing_answers(j: &Jailed) -> pause::Api {
+/// Firecracker's socket behind one that loses the answer to the drive's move, and every one after it until
+/// it is told to answer again.
+fn losing_answers(j: &Jailed) -> (pause::Api, Arc<AtomicBool>) {
     let real = j.platform().blocking_lock().vms[&j.id]
         .socket_path()
         .to_path_buf();
@@ -289,6 +290,7 @@ fn losing_answers(j: &Jailed) -> pause::Api {
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).unwrap();
     let lost = Arc::new(AtomicBool::new(false));
+    let loses = lost.clone();
     std::thread::spawn(move || {
         for client in listener.incoming() {
             let (Ok(client), Ok(vmm)) = (client, UnixStream::connect(&real)) else {
@@ -298,7 +300,7 @@ fn losing_answers(j: &Jailed) -> pause::Api {
             std::thread::spawn(move || relay(client, vmm, &lost));
         }
     });
-    pause::Api { socket, pid: None }
+    (pause::Api { socket, pid: None }, loses)
 }
 
 /// Each request is one write, and each answer is short.
@@ -311,7 +313,9 @@ fn relay(mut client: UnixStream, mut vmm: UnixStream, lost: &AtomicBool) {
         if lost.load(Ordering::SeqCst) {
             return;
         }
-        let moves = buf[..n].starts_with(b"PATCH /drives");
+        // Not the hold's, which come before it: they name no path.
+        let request = String::from_utf8_lossy(&buf[..n]);
+        let moves = request.starts_with("PATCH /drives") && request.contains("path_on_host");
         vmm.write_all(&buf[..n]).unwrap();
         let Ok(n @ 1..) = vmm.read(&mut buf) else {
             return;
@@ -335,9 +339,12 @@ fn a_jailed_vm_whose_move_had_no_answer_is_swept_right() {
     let old = j.on_loop().unwrap();
     let trip = Trip::prepare(&j.rt, j.platform(), &j.id);
     let d = trip.build();
-    let m = trip.go(&d, Some(&losing_answers(&j)), &|_| {}, false);
+    let (api, lost) = losing_answers(&j);
+    let m = trip.go(&d, Some(&api), &|_| {}, false);
     assert_eq!(m.on, On::Lost, "{m:?}");
     crate::disk_sweep::not_left_paused(&j.id, &trip.running());
+    // The hold is lifted by whoever goes on asking.
+    lost.store(false, Ordering::SeqCst);
     assert!(has_open(j.pid, d.node()).unwrap() && j.on_loop().is_none());
     assert!(has_open(std::process::id(), &old).unwrap(), "held, or not");
     drop(d);
@@ -349,9 +356,12 @@ fn a_jailed_vm_whose_move_had_no_answer_is_swept_right() {
     // And back.
     let (trip, d, _) = j.copied();
     d.drop_frozen().unwrap();
-    let m = trip.go(&d, Some(&losing_answers(&j)), &|_| {}, true);
+    let (api, lost) = losing_answers(&j);
+    let m = trip.go(&d, Some(&api), &|_| {}, true);
     assert_eq!(m.on, On::Lost, "{m:?}");
     crate::disk_sweep::not_left_paused(&j.id, &trip.running());
+    // The hold is lifted by whoever goes on asking.
+    lost.store(false, Ordering::SeqCst);
     assert_eq!(j.on_loop().as_deref(), Some(d.loop_dev()));
     drop(d);
     wait_for(&j.log, confirmed(&j.log) + 3);

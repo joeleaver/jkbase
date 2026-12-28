@@ -9,7 +9,8 @@
 //! adapter keeps the event loop to itself from a pause until the resume (`ApiServerAdapter::process`), and
 //! timer and queue are served only from that loop. So a paused VM can change its drive with requests
 //! held: they go to the drive it resumes on, or into the snapshot, and to the drive it wakes on. The
-//! on-box test `what_is_held_waits_for_the_end_of_a_pause` asks each new Firecracker whether that still holds.
+//! on-box test `what_is_held_waits_for_the_end_of_a_pause` asks the Firecracker that the tests name: name the
+//! new one there, and run it, before another is taken.
 //!
 //! A new limiter lets one request per drive pass, as its bucket begins full: whoever needs a quiet VMM
 //! gives the guest a moment to use it up.

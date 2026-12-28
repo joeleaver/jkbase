@@ -95,7 +95,7 @@ impl Clock<'_> {
     /// Wait for its next line. Only while the disk is quick: the log may be on it.
     fn look(&mut self) {
         let last = || {
-            let log = String::from_utf8_lossy(&std::fs::read(self.log).unwrap()).into_owned();
+            let log = self.said();
             let mut said = log.lines().rev();
             said.find_map(|l| hundredths(l.trim().strip_prefix("GUEST time ")?))
         };
@@ -108,10 +108,18 @@ impl Clock<'_> {
         self.zero = Some(self.zero.map_or(zero, |z| z.min(zero)));
     }
 
+    /// What the guest said, but for a line it is still at: that comes a byte at a time, and its number
+    /// would be another.
+    fn said(&self) -> String {
+        let log = std::fs::read(self.log).unwrap();
+        let whole = log.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
+        String::from_utf8_lossy(&log[..whole]).into_owned()
+    }
+
     /// Each time that it stood still for 50 ms or more, by our clock.
     fn stood_still(&self) -> Vec<(Instant, Instant)> {
         let zero = self.zero.unwrap();
-        let log = String::from_utf8_lossy(&std::fs::read(self.log).unwrap()).into_owned();
+        let log = self.said();
         let still = log.lines().filter_map(|l| {
             let (from, to) = l.trim().strip_prefix("GUEST still ")?.split_once(' ')?;
             Some((zero + hundredths(from)?, zero + hundredths(to)?))
