@@ -139,6 +139,13 @@ async fn a_replaced_plane_is_removed_before_the_new_one_starts() {
     let image = vm_paths::metadata_image(r.dir.path(), "shop.mail");
     std::fs::create_dir_all(image.parent().unwrap()).unwrap();
     std::fs::write(&image, b"old").unwrap();
+    // Its disk of before a restore, and another plane's.
+    let own = r.dir.path().join("disk-restore/shop");
+    std::fs::create_dir_all(&own).unwrap();
+    let kept = |id: &str| own.join(format!("mail-replaced-{id}-5.img"));
+    for id in [old.mbx_id.as_str(), "mbx-another"] {
+        std::fs::write(kept(id), b"mail").unwrap();
+    }
     r.store.delete_mailbox_plane("shop", 2).unwrap();
     // Until what the old one left is gone nothing of the new one may be made; a budget for both.
     let share = u64::from(jkbase_common::mailbox::MAIL_VM_SHARE_MIB);
@@ -148,6 +155,7 @@ async fn a_replaced_plane_is_removed_before_the_new_one_starts() {
         .unwrap();
     assert!(matches!(on, PlaneEnable::Enabled(_)), "{on:?}");
     r.round(true).await;
+    assert!(!kept(&old.mbx_id).exists() && kept("mbx-another").exists());
     assert!(r.store.mail_vms_to_remove().unwrap().is_empty());
     assert!(!image.exists());
     assert_eq!(r.plane().state, PlaneState::Starting, "one step at a time");

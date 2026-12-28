@@ -1,4 +1,5 @@
 use super::*;
+use crate::checker::Good;
 use jkbase_seal::ObjectId;
 use std::os::unix::net::UnixListener;
 
@@ -43,6 +44,7 @@ impl Rig {
             main: &main,
             parts,
             index_seq: Some(9),
+            full: false,
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -82,8 +84,11 @@ fn unsure(o: &Outcome, why: &str) {
 
 #[test]
 fn an_answer_is_passed_on_and_nothing_else_is_one() {
-    let good = Answer::Good.encode().to_vec();
-    assert_eq!(answering(good.clone(), End::Exited), Outcome::Good);
+    let good = Answer::Good(Good::default()).encode().to_vec();
+    assert_eq!(
+        answering(good.clone(), End::Exited),
+        Outcome::Good(Good::default())
+    );
     let torn = Answer::Bad("torn".into()).encode().to_vec();
     assert_eq!(answering(torn, End::Exited), Outcome::Bad("torn".into()));
     let full = Answer::CouldNotTell("full".into()).encode().to_vec();
@@ -93,7 +98,11 @@ fn an_answer_is_passed_on_and_nothing_else_is_one() {
     unsure(&answering(vec![0xff; 4096], End::Exited), "no answer");
     unsure(&answering(b"good".to_vec(), End::Exited), "");
     // Written, and then the VM hung or fell over: that isn't how a check ends.
-    unsure(&answering(good.clone(), End::TimedOut), "ended");
+    let hung = answering(good.clone(), End::TimedOut);
+    assert!(
+        matches!(&hung, Outcome::TookTooLong(w) if w.contains("ended")),
+        "{hung:?}"
+    );
     unsure(&answering(good, End::Failed("no KVM".into())), "no KVM");
 }
 
@@ -115,10 +124,10 @@ fn a_busy_unit_is_asked_again() {
         if n < 3 {
             return Vec::new();
         }
-        std::fs::write(laid.join("answer"), Answer::Good.encode()).unwrap();
+        std::fs::write(laid.join("answer"), Answer::Good(Good::default()).encode()).unwrap();
         reply(End::Exited)
     });
-    assert_eq!(rig.files(), Outcome::Good);
+    assert_eq!(rig.files(), Outcome::Good(Good::default()));
 }
 
 #[test]
@@ -156,11 +165,10 @@ fn what_no_vm_is_needed_for() {
         (CopyKind::Item(ItemKind::Files), true),
         (CopyKind::Item(ItemKind::Database), true),
         (CopyKind::Item(ItemKind::Disk), true),
-        (CopyKind::Item(ItemKind::Mail), false),
+        (CopyKind::Item(ItemKind::Mail), true),
     ] {
         assert_eq!(rig.checker.knows(kind), knows);
     }
-    unsure(&rig.check(CopyKind::Item(ItemKind::Mail), &[], 60), "kind");
     rig.checker.keep_free = u64::MAX;
     unsure(&rig.files(), "no room");
     for len in [0, 1000] {
@@ -213,4 +221,68 @@ fn a_disk_without_room_for_its_holes_is_not_judged() {
     rig.checker.keep_free = free.saturating_sub(1 << 30);
     let disk = CopyKind::Item(ItemKind::Disk);
     unsure(&rig.check(disk, &[], 60), "no room");
+}
+
+/// Its starter knows it by the order, and it gets a disk's time besides the server's own.
+#[test]
+fn a_mail_disk_is_a_disk_and_a_server_beside_it() {
+    let some = Kind::Mail { every: false };
+    let every = Kind::Mail { every: true };
+    let gib = 1 << 30;
+    assert!(own_time(some, gib) >= own_time(Kind::Disk, gib) + Duration::from_secs(BASE_SECS));
+    assert_eq!(
+        own_time(every, gib),
+        own_time(some, gib) + Duration::from_secs(512)
+    );
+    assert_eq!(scratch_size(some, 4 * gib), 2 * gib);
+    assert_eq!(
+        guest_kind(CopyKind::Item(ItemKind::Mail), true),
+        Some(every)
+    );
+}
+
+/// The starter attaches the mail server's layers by it.
+#[test]
+fn the_order_of_a_mail_disk_says_that_it_is_one() {
+    for (kind, mail) in [(ItemKind::Mail, true), (ItemKind::Disk, false)] {
+        let (said, order) = said_good(CopyKind::Item(kind), false);
+        assert!(matches!(said, Outcome::Good(_)), "{kind:?}: {said:?}");
+        assert_eq!((order.mail, order.disk), (mail, true), "{kind:?}");
+    }
+}
+
+/// A guest its copy took over says what it likes; an older server would refuse everyone's
+/// verdicts over it.
+#[test]
+fn only_a_mail_disks_check_can_say_that_the_newest_may_be_missing() {
+    let (said, _) = said_good(CopyKind::Item(ItemKind::Mail), true);
+    assert!(
+        matches!(&said, Outcome::Good(g) if g.newest_may_be_missing && g.what == "all of it"),
+        "{said:?}"
+    );
+    let others = [ItemKind::Disk, ItemKind::Database, ItemKind::Files].map(CopyKind::Item);
+    for kind in others.into_iter().chain([CopyKind::ControlStore]) {
+        let (said, _) = said_good(kind, true);
+        assert!(
+            matches!(said, Outcome::CouldNotTell(_)),
+            "{kind:?}: {said:?}"
+        );
+        let (said, _) = said_good(kind, false);
+        assert!(matches!(said, Outcome::Good(_)), "{kind:?}: {said:?}");
+    }
+}
+
+/// What is made of a guest that calls its copy good, and what the starter was asked for.
+fn said_good(kind: CopyKind, newest_may_be_missing: bool) -> (Outcome, Order) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rig = Rig::new(move |laid, order| {
+        tx.send(order).unwrap();
+        let said = Answer::Good(Good {
+            what: "all of it".into(),
+            newest_may_be_missing,
+        });
+        std::fs::write(laid.join("answer"), said.encode()).unwrap();
+        reply(End::Exited)
+    });
+    (rig.check(kind, &[], 60), rx.recv().unwrap())
 }

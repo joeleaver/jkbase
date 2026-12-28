@@ -205,9 +205,11 @@ pub(super) async fn expire(
     plane: &MailboxPlane,
     now: u64,
 ) -> Result<()> {
-    let over = plane.upgrade.as_ref().is_some_and(|u| {
-        u.step == UpgradeStep::Kept && u.kept_until_unix.is_some_and(|until| until <= now)
-    });
+    // In a hold it may yet be wanted: nobody has seen the restored disk serve.
+    let over = !plane.in_restore()
+        && plane.upgrade.as_ref().is_some_and(|u| {
+            u.step == UpgradeStep::Kept && u.kept_until_unix.is_some_and(|until| until <= now)
+        });
     if !over {
         return Ok(());
     }

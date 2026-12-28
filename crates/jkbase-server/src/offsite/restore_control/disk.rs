@@ -48,6 +48,7 @@ const PER_PROJECT: &[(&str, &[&str])] = &[
             ".img",
             ".holder",
             ".mbx",
+            ".restored",
             ".img.old",
             ".img.old.part",
             ".img.proven",

@@ -13,9 +13,13 @@ use std::process::{Child, Stdio};
 
 #[path = "vm_onbox_disks.rs"]
 mod disks;
+#[path = "vm_onbox_mail.rs"]
+mod mail;
 
 struct Bench {
     dir: PathBuf,
+    /// Whether the checks asked for read everything.
+    full: bool,
     failed: Vec<String>,
 }
 
@@ -30,20 +34,33 @@ struct Sample {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Want {
     Good,
+    /// Good, in words with this among them.
+    Says(&'static str),
     Bad(&'static str),
     Unsure(&'static str),
 }
 
 impl Bench {
     /// Open `c` in the VM of unit `unit`, and compare.
-    async fn check(&mut self, what: &str, unit: &str, c: &Sample, want: Want, secs: u64) {
+    async fn check(
+        &mut self,
+        what: &str,
+        unit: &str,
+        c: &Sample,
+        want: Want,
+        secs: u64,
+    ) -> Outcome {
         let checker = VmChecker {
             socket: self.dir.join(format!("{unit}.sock")),
             mem_mib: env("KEEPER_ONBOX_MEM", 2048) as u32,
             keep_free: 0,
         };
-        let before = std::fs::read(&c.main).unwrap();
+        // Only a disk's check writes to its copy, which may be larger than there is memory for.
+        let disk = matches!(c.kind, CopyKind::Item(ItemKind::Disk | ItemKind::Mail));
+        let read = || (!disk).then(|| std::fs::read(&c.main).unwrap());
+        let before = read();
         let files = CopyFiles {
+            full: self.full,
             kind: c.kind,
             main: &c.main,
             parts: &c.parts,
@@ -52,9 +69,12 @@ impl Bench {
         let t = Instant::now();
         let got = checker.check(files, Duration::from_secs(secs)).await;
         let ok = match (&got, want) {
-            (Outcome::Good, Want::Good) => true,
+            (Outcome::Good(_), Want::Good) => true,
+            (Outcome::Good(g), Want::Says(what)) => g.what.contains(what),
             (Outcome::Bad(w), Want::Bad(why)) => w.contains(why),
-            (Outcome::CouldNotTell(w), Want::Unsure(why)) => w.contains(why),
+            (Outcome::CouldNotTell(w) | Outcome::TookTooLong(w), Want::Unsure(why)) => {
+                w.contains(why)
+            }
             _ => false,
         };
         println!(
@@ -62,14 +82,13 @@ impl Bench {
             if ok { "ok  " } else { "FAIL" },
             t.elapsed().as_secs_f64()
         );
-        // Only a disk's check writes to its copy.
-        let disk = c.kind == CopyKind::Item(ItemKind::Disk);
-        let same = disk || std::fs::read(&c.main).unwrap() == before;
+        let same = read() == before;
         if !ok || !same {
             self.failed.push(format!(
                 "{what}: {got:?}, wanted {want:?}; unchanged: {same}"
             ));
         }
+        got
     }
 
     /// A changed duplicate of `c`.
@@ -512,6 +531,7 @@ async fn copies_are_judged_in_a_real_vm() {
     std::fs::create_dir_all(dir.join("hostile/two/work")).unwrap();
     let mut b = Bench {
         dir,
+        full: true,
         failed: vec![],
     };
     let c = control(&b.dir.join("hostile"));
@@ -536,10 +556,41 @@ async fn copies_are_judged_in_a_real_vm() {
     index_cases(&mut b).await;
     database_cases(&mut b).await;
     disks::cases(&mut b).await;
+    mail::cases(&mut b).await;
     hostile_cases(&mut b).await;
     let left = std::fs::read_dir(b.dir.join("work")).unwrap();
     let left = left.filter(|e| e.as_ref().unwrap().path().is_dir()).count();
     assert_eq!(left, 0, "scratch left behind");
+    assert!(b.failed.is_empty(), "{:#?}", b.failed);
+}
+
+/// Only the mail VMs' disks, for work on their check.
+#[tokio::test]
+#[ignore = "tools/keeper-check-onbox.sh --mail runs it"]
+async fn mail_copies_are_judged_in_a_real_vm() {
+    let dir = PathBuf::from(std::env::var("KEEPER_ONBOX").unwrap());
+    std::fs::create_dir_all(dir.join("work")).unwrap();
+    let mut b = Bench {
+        dir,
+        full: true,
+        failed: vec![],
+    };
+    mail::cases(&mut b).await;
+    assert!(b.failed.is_empty(), "{:#?}", b.failed);
+}
+
+/// A large mailbox; `KEEPER_ONBOX_MEM` says in how much memory.
+#[tokio::test]
+#[ignore = "tools/keeper-check-onbox.sh --measure-mail runs it"]
+async fn what_a_large_mailbox_costs() {
+    let dir = PathBuf::from(std::env::var("KEEPER_ONBOX").unwrap());
+    std::fs::create_dir_all(dir.join("work")).unwrap();
+    let mut b = Bench {
+        dir,
+        full: true,
+        failed: vec![],
+    };
+    mail::large(&mut b).await;
     assert!(b.failed.is_empty(), "{:#?}", b.failed);
 }
 
@@ -553,6 +604,7 @@ async fn what_a_large_copy_costs() {
     let db = database(&dir, env("KEEPER_ONBOX_POSTS", 60_000), 8192);
     let mut b = Bench {
         dir,
+        full: true,
         failed: vec![],
     };
     for (what, c) in [("a large index", ix), ("a large database", db)] {

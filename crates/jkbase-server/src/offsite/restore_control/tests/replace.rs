@@ -33,6 +33,7 @@ fn places(id: &str) -> Vec<String> {
         format!("mail/data-disks/{id}.mail.img.old"),
         format!("mail/data-disks/{id}.mail.img.old.part"),
         format!("mail/data-disks/{id}.mail.img.proven"),
+        format!("mail/data-disks/{id}.mail.restored"),
         format!("mail/data-disks/{id}.mail.mbx"),
     ]
 }

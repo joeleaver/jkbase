@@ -168,10 +168,16 @@ pub struct Verdict {
     pub copy: CopyName,
     pub good: bool,
     pub checked_unix: u64,
-    /// Why it is bad: printable ASCII, at most [`MAX_WHY`]. It may quote a tenant's bytes, so
-    /// it is text for an operator's log, never a tenant's page and never parsed.
+    /// Why it is bad, or what was looked at in a good one: printable ASCII, at most [`MAX_WHY`].
+    /// It may quote a tenant's bytes, so it is text for an operator's log, never a tenant's page
+    /// and never parsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// Of a good mail copy: the newest changes may not be in it, and nothing tells how many. Left
+    /// out when false, as a server from before this refuses a report that has it. False doesn't
+    /// say that nothing is missing: a log cut at the end of a commit looks whole.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub newest_may_be_missing: bool,
 }
 
 /// Which backed-up thing an alert is about.

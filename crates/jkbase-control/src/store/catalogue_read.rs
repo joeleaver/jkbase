@@ -16,9 +16,9 @@
 //! One that says nothing at all may be the data disk's, which is paid for, so that waits. A database,
 //! files or a mail disk get an item anew: more is copied than need be, and nothing goes uncopied.
 //!
-//! All or nothing are a restore ([`Store::list_backup_items`]), whose operator must know what it
-//! can't see, and what sizes or cleans up the host by the list of projects
-//! ([`Store::list_projects`]).
+//! All or nothing are a restore ([`Store::list_backup_items`], or of the one kind it is about
+//! [`Store::list_backup_items_of`]), whose operator must know what it can't see, and what sizes or
+//! cleans up the host by the list of projects ([`Store::list_projects`]).
 
 use super::backup_catalogue::{db_item_what, now_unix, project_items, read_item, retire_one};
 use super::*;
@@ -220,6 +220,30 @@ impl Store {
     pub fn live_backup_items(&self, project: &Project) -> Result<Items> {
         let items = items_in(&self.db.begin_read()?, &project.id)?;
         Ok(items.live(project.generation.as_deref()))
+    }
+
+    /// As [`Self::list_backup_items`], those of `kind`. A row of another kind is no error though the rest of
+    /// it can't be read: what is wrong with a project's mail must not stop its app's disk.
+    pub fn list_backup_items_of(
+        &self,
+        project_id: &str,
+        kind: ItemKind,
+    ) -> Result<Vec<(ItemId, BackupItem)>> {
+        let wanted = serde_json::to_value(kind)?;
+        let txn = self.db.begin_read()?;
+        let items = txn.open_table(BACKUP_ITEMS)?;
+        let mut out = Vec::new();
+        for id in project_items(&txn, project_id)? {
+            let Some(row) = items.get(id.to_hex().as_str())? else {
+                continue;
+            };
+            let what = || format!("the backup item {id}");
+            let row: serde_json::Value = serde_json::from_slice(row.value()).with_context(what)?;
+            if row.get("kind").is_none_or(|k| *k == wanted) {
+                out.push((id, serde_json::from_value(row).with_context(what)?));
+            }
+        }
+        Ok(out)
     }
 
     /// Every project. For what goes over them to back them up: the rest needs all or none

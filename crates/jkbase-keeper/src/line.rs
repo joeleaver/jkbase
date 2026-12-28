@@ -83,7 +83,7 @@ pub fn up(
 ) -> VecDeque<Entry> {
     let mut spots: BTreeMap<Spot, Vec<(u64, Subject)>> = BTreeMap::new();
     for (subject, item) in items {
-        let Some((next, _)) = losses::next(inv, item, notes, now) else {
+        let Some(next) = losses::next(inv, item, notes, now) else {
             continue;
         };
         let owner = owner(inv, *subject, item);

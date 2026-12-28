@@ -22,7 +22,9 @@ use super::super::restore::interrupt::Interrupt;
 use super::super::restore::pick::Picked;
 use super::super::restore::room::{Estimate, Free, Room};
 use super::super::restore_control::one_filesystem;
-use super::mark::{self, MARK, Mark};
+use super::choose::Kind;
+use super::mail::mail_in_place_ending;
+use super::mark::{self, FileIs, MARK, Mark};
 use super::owner::{self, Whose};
 use crate::db_backup_store::private_dir;
 use crate::objectstore_service::is_valid_project_id;
@@ -31,6 +33,7 @@ use jkbase_common::vm_paths;
 use jkbase_common::vm_role::VmRole;
 use jkbase_control::store::Store;
 use jkbase_s3::S3Client;
+use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -60,6 +63,10 @@ pub(crate) enum Step {
     Kept,
     /// The mark is there.
     Noted,
+    /// Of a mail disk: what an upgrade left is gone.
+    Cleared,
+    /// Of a mail disk: the plane's row holds it.
+    Held,
     /// The copy has the disk's name.
     Placed,
 }
@@ -190,6 +197,8 @@ pub(super) type LoopsOn<'a> = &'a dyn Fn(&Path) -> Result<Vec<String>>;
 
 /// The machine to place disks on.
 pub(super) struct Placer<'a> {
+    /// What of a project it places.
+    pub(super) kind: Kind,
     pub(super) control: &'a Store,
     pub(super) data: &'a Path,
     pub(super) s3: &'a S3Client,
@@ -198,6 +207,8 @@ pub(super) struct Placer<'a> {
     pub(super) now: u64,
     pub(super) disk: &'a dyn Fn(&Path) -> Result<Free>,
     pub(super) loops: LoopsOn<'a>,
+    /// Which file it is, by its birth: of a mail disk's.
+    pub(super) born: &'a dyn Fn(&Metadata) -> Option<FileIs>,
     /// Called after each step: tests crash there.
     #[cfg(test)]
     pub(super) after: &'a dyn Fn(Step) -> Result<()>,
@@ -239,13 +250,13 @@ pub(super) fn clear(data: &Path) -> Result<()> {
 
 /// What placing one has done so far.
 #[derive(Default)]
-struct Done {
-    forgot: bool,
-    placed: bool,
+pub(super) struct Done {
+    pub(super) forgot: bool,
+    pub(super) placed: bool,
 }
 
 impl Placer<'_> {
-    fn done(&self, _step: Step) -> Result<()> {
+    pub(super) fn done(&self, _step: Step) -> Result<()> {
         #[cfg(test)]
         (self.after)(_step)?;
         Ok(())
@@ -264,10 +275,14 @@ impl Placer<'_> {
     }
 
     /// Make the directories, from one of which files are moved to the other; returns ours.
-    fn directories(&self) -> Result<PathBuf> {
+    pub(super) fn directories(&self) -> Result<PathBuf> {
         let root = self.data.join(ROOT);
         private_dir(&root)?;
-        let disks = vm_paths::data_disks(self.data, VmRole::App);
+        let role = match self.kind {
+            Kind::App => VmRole::App,
+            Kind::Mail => VmRole::Mail,
+        };
+        let disks = vm_paths::data_disks(self.data, role);
         std::fs::create_dir_all(&disks).with_context(|| format!("making {}", disks.display()))?;
         ensure!(
             one_filesystem(&root, &disks)?,
@@ -279,7 +294,7 @@ impl Placer<'_> {
     }
 
     /// Stopping the server leaves VMs running, for the next one to take over with their disks.
-    fn ensure_unused(&self, live: &Path) -> Result<()> {
+    pub(super) fn ensure_unused(&self, live: &Path) -> Result<()> {
         let on = (self.loops)(live).context("looking for loop devices on the disk")?;
         ensure!(
             on.is_empty(),
@@ -294,12 +309,14 @@ impl Placer<'_> {
     pub(super) async fn place(&self, picked: &Picked, replace: bool) -> Result<Placed, Failed> {
         let pid = &picked.project.id;
         let mut done = Done::default();
-        let placed = self.steps(picked, replace, &mut done).await;
+        let placed = match self.kind {
+            Kind::App => self.steps(picked, replace, &mut done).await,
+            Kind::Mail => self.mail_steps(picked, replace, &mut done).await,
+        };
         let mut problems = Vec::new();
         if placed.is_err()
             && !done.placed
-            && let Err(e) =
-                Places::of(self.data, pid).and_then(|p| p.tidy(self.data, self.control, pid))
+            && let Err(e) = self.tidy(pid)
         {
             problems.push(format!("{e:#}"));
         }
@@ -308,9 +325,12 @@ impl Placer<'_> {
         }
         let in_place = placed.is_ok() || done.placed;
         let mut ending = if in_place {
-            in_place_ending(pid)
+            match self.kind {
+                Kind::App => in_place_ending(pid),
+                Kind::Mail => mail_in_place_ending(pid),
+            }
         } else {
-            not_placed(pid, done.forgot)
+            self.nothing_placed(pid, done.forgot)
         };
         if !problems.is_empty() {
             ending += &format!("\nNot put right by this run: {}.", problems.join("; "));
@@ -326,6 +346,13 @@ impl Placer<'_> {
             ending,
             placed: in_place,
         })
+    }
+
+    fn tidy(&self, project: &str) -> Result<()> {
+        match self.kind {
+            Kind::App => Places::of(self.data, project)?.tidy(self.data, self.control, project),
+            Kind::Mail => self.mail_tidy(project),
+        }
     }
 
     async fn steps(&self, picked: &Picked, replace: bool, done: &mut Done) -> Result<Placed> {
@@ -419,11 +446,11 @@ impl Placer<'_> {
         sync_dir(self.data)
     }
 
-    /// Remove `project`'s memory snapshot, its row first: files without a row are never resumed.
+    /// Remove the memory snapshot of the VM `vm`, its row first: files without a row are never resumed.
     /// Whether there was one.
-    fn forget_memory(&self, project: &str) -> Result<bool> {
-        let row = self.control.remove_snapshot_meta(project)?;
-        let dir = vm_paths::snapshots(self.data, project);
+    pub(super) fn forget_memory(&self, vm: &str) -> Result<bool> {
+        let row = self.control.remove_snapshot_meta(vm)?;
+        let dir = vm_paths::snapshots(self.data, vm);
         let files = dir.symlink_metadata().is_ok();
         remove_tree(&dir)?;
         if files && let Some(all) = dir.parent() {

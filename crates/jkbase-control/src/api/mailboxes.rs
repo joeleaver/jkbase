@@ -50,6 +50,18 @@ pub struct AdminPlaneStatus {
     /// The last upgrade of its mail server. `null`, not left out: by that a command line knows a
     /// server that can begin one.
     pub upgrade: Option<UpgradeStatus>,
+    /// Its disk was put back from a copy, and the steps after that are outstanding: its mail server
+    /// doesn't start until they are done.
+    pub restore_unfinished: Option<RestoreStatus>,
+    /// The disks that restores replaced; `None` if they can't be listed.
+    pub kept_disks: Option<Vec<super::mailbox_disks::KeptDiskStatus>>,
+}
+
+#[derive(Serialize)]
+pub struct RestoreStatus {
+    pub restored_unix: u64,
+    /// When the copy was taken.
+    pub taken_unix: u64,
 }
 
 /// How far an upgrade is, or how it ended. By whom the disk is found again is the store's alone.
@@ -271,6 +283,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .merge(super::mailbox_export::routes())
         .merge(super::mailbox_held::routes())
         .merge(super::mailbox_upgrade::routes())
+        .merge(super::mailbox_disks::routes())
         .route("/projects/{id}/mail/changes", get(list_mailbox_changes))
         .route("/admin/mail/planes", get(admin_list_planes))
         .route("/admin/mail/budget", get(admin_mail_budget))
@@ -565,7 +578,20 @@ fn admin_status(state: &AppState, p: &MailboxPlane, own: Option<&str>) -> AdminP
             mail_backup::view(state, &p, state.backup_board.is_some(), auth::timestamp())
         }),
         upgrade: p.upgrade.as_ref().map(upgrade_status),
+        restore_unfinished: (p.restore.as_ref().filter(|_| p.in_restore())).map(|r| {
+            RestoreStatus {
+                restored_unix: r.restored_at / 1_000_000,
+                taken_unix: r.taken_unix,
+            }
+        }),
+        kept_disks: super::mailbox_disks::kept(state, &p.project_id),
     }
+}
+
+#[cfg(test)]
+pub(super) fn admin_status_for_test(state: &AppState, project: &str) -> AdminPlaneStatus {
+    let plane = state.store.mailbox_plane(project).unwrap().unwrap();
+    admin_status(state, &plane, None)
 }
 
 /// `GET /admin/mail/planes` (operator): every project with mailboxes.

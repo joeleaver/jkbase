@@ -734,7 +734,8 @@ As built (8b, fourth part; `mail_letter_ids.rs` in the store, `letter_ids.rs` in
 ## 7. Backups and restore
 
 **The nightly whole-disk copy, as designed in [disk-backups-design.md](disk-backups-design.md), always on for
-`.mail` and not a setting.** The tree, its log and the message bodies are in one image, frozen at one moment.
+`.mail` and not a setting.** The tree, its log and the message bodies are in one image, taken block by block at one moment.
+The guest's file system isn't frozen, as that would need the guest.
 Restored, it is a disk after a power cut, which is what rhypedb's log and the fork's synced bodies are for.
 
 Not chosen, §12.1.1's earlier plan: a snapshot inside the VM (`LsmTree::snapshot_to`) and then the bodies.
@@ -752,18 +753,68 @@ Frequency and storage: nightly, 31 copies, sealed, off-site, about $0.14 a month
 document. **All mail since the last copy is lost** if the server's disk is: up to a day's while copies are made, more if they are late, all of it before the first. Deleted mail stays in copies for about a
 month; `jkbase backup` says what would be lost now, and how far a copy was checked. A disk with more than about 27 GB in use isn't copied, and is said to be too big.
 
-**The keeper's check** (a throwaway microVM) mounts the copy, then for mail also starts Stalwart on it with the
-gate closed: it opens, counts match those recorded, and every body the index names exists with the right
-hash, for a sample weekly and all of them monthly.
+**The keeper's check** (a throwaway microVM without a network) checks the copy's file system, judges the store's log,
+then starts Stalwart on it in a recovery run: every account and letter is listed, and the bodies are read and
+hashed, 2000 at random weekly and all of them in the first check of each four weeks and in any after a bad one.
+
+- **No count is compared.** It could only come from the mail VM, which isn't to be the one to say its backup is good.
+- **The log is judged by us**, as the server drops it from where it stops making sense without a word. The engine syncs
+  each group of commits before it writes the next, so a break with a whole commit after it that can't be of the same
+  group is damage: bad. An unreadable end, no longer than one group can be and with nothing whole behind the break, is
+  what a power cut leaves of the group in flight, of which nobody was told: good. **What good then promises:** all before
+  the break is there, and no more. A log that lost its end in the middle of a write looks the same, with any amount of
+  synced mail gone, as nothing in the store says how far its log must reach. So the verdict has a fact of its own,
+  `newest_may_be_missing`: "opened and read; the newest changes may be missing, amount unknown". With something whole behind the break the copy isn't told. The argument is in
+  `jkbase-copycheck`'s `mail_log.rs`.
+- **A table the store lists and doesn't have is bad.** The server itself may open without it, after no more than a note.
+- **A good copy's words say what was looked at:** "mail opened and listed, some (or each) of the letters read". An owner
+  is to be told no more than that. If the full reading takes longer than a check may, some letters are read, and it says so.
+- **The queue proves less.** It is listed by when letters are due, and such an entry may outlive its letter. One without a
+  letter is counted in the verdict and isn't bad, so a queued letter that was lost isn't found.
+- **The program is the one a restore on the keeper's machine would run.** A store it is too old for isn't told, never
+  bad; an older store it opens as an upgrade would, over a scratch disk.
+- **Not seen:** a log that lost its end exactly at the end of a commit; calendars, contacts and files, and any other part of the
+  store that listing mail doesn't read. To be closed by a reading of the whole store and a listing of those three.
+- **Not seen, and an item of its own:** damage only checksums of a table's blocks would show.
 
 **Restoring.**
 
 - *Whole project:* the exchange of files in that design, then boot with the gate closed.
-- **What is built** is the hold on the plane's row (`store/mailbox_restore.rs`), which nothing sets yet: `restore-disk` doesn't
-  place mail disks, and the steps below aren't driven. While it lasts the plane is `starting` and only its end makes it `on`, `:587` refuses,
+- **What is built:** the hold on the plane's row (`store/mailbox_restore.rs`), the mark on the disk (`mail_vm/restore_mark.rs`) and placing a copy
+  (`restore-disk --mail`, runbook: [restore-control.md](restore-control.md), "Disks"). Nothing drives the steps below yet, so a disk that was put
+  back boots by nothing.
+- **The hold.** While it lasts the plane is `starting` and only its end makes it `on`, `:587` refuses,
   no mailbox is purged, a deleted one can come back whatever its age, and waiting mail doesn't age. A mailbox that is deleted when
   it ends is kept for 30 days from then: store and disk may both be from before an undelete, and neither would know. Both are read off
-  the plane's row (`MailboxPlane::purge_due`), which a server from before this drops when it writes: then a deletion counts from its own date again.
+  the plane's row (`MailboxPlane::purge_due`), which a server from before this drops when it writes: then a deletion counts from its own date again,
+  until the "through" beside the disk has told the row once more.
+- **The mark lies with the disk**, because the control store may itself be put back, from any time. It is the rest of the `.mbx` file, after the plane's
+  id: when the copy was taken, its record, the restore's name (`restored_at`) and the image it is about, by inode and birth time.
+  - **No boot before the steps are done.** A disk with a mark that isn't through, one that can't be read, or a row in a restore: the keeper, a wake, an
+    upgrade, adoption and the server's start all refuse (`restore_mark::may_boot`). The state isn't written of its own: "being placed" becomes "in place, steps
+    outstanding" by the very rename that places the image, so no crash lies between them.
+  - Only the driver of the steps gets past it: `restored::boot_for_steps` boots the VM for that very restore, `restored::finish` ends it. The permit is in
+    memory: after a restart of the server the VM is taken down and the steps begin anew. No option of an operator skips them. A server from before the mark refuses the disk.
+  - The keeper repeats what a crash or an older control store left: it holds the row again, or finishes an end that had begun. Off, revoked and deleted planes
+    aren't held up by it: deletion takes disk, mark and kept disks.
+  - It is written before the image has its name. If another image lies there, placing was cut short and nothing boots: that is
+    the disk from before, and the hold would cancel letters on it that nobody sent yet. The mark names that disk too. An image that is neither
+    (the data directory was copied, so every file is a new one) may be the copy: it stays down until another restore.
+  - **A file that can't be read just now says nothing.** Nothing starts on it, but the keeper doesn't stop what serves, and asks again at its next
+    round. A file that was read and is damaged says no, and the plane fails. When the server starts, adoption doesn't tell the two apart: the VM
+    is taken down, and the keeper starts it once the file can be read.
+  - At the end of the hold `<vm id>.restored` says "through" and stays as long as the disk; then the row; then the mark goes. A store put
+    back from the middle of the hold is told that it is over.
+- **Placing keeps every disk with mail**: the one that was here and the copy an upgrade made get another name before anything is marked. An unfinished upgrade
+  isn't a reason to refuse, for its disk may be what is lost; its record goes, and the old layers come back.
+  It runs with the server stopped, so no undo of an upgrade is under way.
+  Kept disks count in the project's quota and the host's space as an upgrade's copy does (`jkbase_common::kept_mail_disks`). The operator gives one up by name:
+  refused while the restore isn't through, while anything uses it, and if it is the live disk or the last there is.
+- **A restore that was cut short** ends by a run to its end, or, if the disk from before was fit to serve when it began (`Mark::fit_before`), by `--give-up`: row
+  first, then the mark, so nothing boots in between. The disk must be the very file the mark names as the one from before; in doubt it stays held. An
+  upgrade whose version had passed its checks, but not yet in the row, ends there as done: its copy is among the kept disks.
+- **Apps' disks don't wait for mail.** `restore-disk` without `--mail` looks at mailboxes in one place (`restore_disk::mail_left`), after its work and its
+  exit code are settled, and that place can't fail. With `--mail`, what is wrong with one project is said of that one, and the others get their disks.
 - **IMAP clients cache by number.** A restored mailbox would hand out numbers the client already used for other
   messages, and the client would show the wrong ones or none. The restore must change every folder's `UIDVALIDITY`
   before the gate opens. Stalwart draws it at random once per folder and keeps it [R], so this is a small
@@ -793,9 +844,26 @@ hash, for a sample weekly and all of them monthly.
   tag it doesn't hold as active. Then mailboxes and their states, the same way.
 - **App passwords made since the copy are gone**, and can't be made again: jkbase never had the secret. A tag the host holds as active and the VM
   lacks is marked `lost`. The admin gets the list of devices that must be set up anew, with a setup link for each mailbox.
-- **What waits in the copy's queue for outside addresses is cancelled**, listed for the admin: it was sent long ago. Recipients inside the
-  project stay, as that mail may not have reached its mailbox yet. The gate on `:587` stays closed until then. That cancelling sends the writer no false failure
-  notice is [A: PR 13].
+- **What waits in the copy's queue for outside addresses is cancelled**, listed for the admin first: it was sent long ago. Recipients inside the
+  project stay, as that mail may not have reached its mailbox yet. The gate on `:587` stays closed until then. Built as
+  `cancel_outside` in `jkbase-mail-admin` (`queue.rs`); nothing calls it yet. On the real program:
+  - Inside is an address or alias of a mailbox the project has, suspended and deleted ones included. **An address on the project's domain that no
+    mailbox has counts as outside:** nobody waits for it, and trying it would send the writer a failure notice.
+  - Taking a recipient out marks it as failed. If nobody is left to deliver to, the letter goes with it and nobody is told. **If the letter stays,
+    its writer gets a failure notice** at its next turn. So where one of ours still waits, the outside recipients are *parked*: next try, next notice
+    and end are put at the year 2200 or after, at dates that name the restore. So what an earlier restore parked, and the copy still has, is listed for
+    the new one too. `clear_parked` removes the letter once ours has it, at any time after the restore.
+  - The program can be asked for letters by date only, and has one date for all of a letter's recipients on the project's domain: a parked one without a
+    mailbox is hidden by ours. So `clear_parked` says 0 only after reading the whole queue.
+  - A queue can be longer than its limit, as failure and delay notices don't count in it. So it is gone through in portions of 100 letters: list one,
+    on disk, then cancel it, and only when it is gone the next. After a kill the next run goes on there. 100,000 letters fit in the hour a run may
+    take if a call takes 40 ms on average (under 90,000 calls). It is read by spans of dates, so what stays isn't read again for what goes. A VM that lies, or whose queue never ends, gets an error by then.
+  - The project's list has the first 200 letters (16 KiB) with writer, when it was queued and when cancelled, and 10 of the addresses each; the rest are counted. No subject: that is the
+    writer's own.
+  - **Sending must be held back from the program's start.** Its queue begins to work a second after that: a letter past its three days fails and
+    its writer is told, before the host could ask anything. A role without `outboundMta` (`x:ClusterRole`, named by `STALWART_ROLE`) holds
+    everything, and the queue can be read and changed meanwhile. Neither the settings nor the agent has it yet: it comes with
+    what drives the restore.
 - *One mailbox:* start the copy in a throwaway mail VM, export (§8.5) and import into a folder `Restored`. After
   the first release; until then an operator does it by hand.
 
@@ -813,6 +881,8 @@ Two tables in the control store, bound to the project's owner like the approval,
 - `mailbox_plane`: `mbx_id`, state (`off`, `starting`, `on`, `upgrading`, `revoked`, `failed`), layer, settings version,
   reserved memory, why it failed, whether it may have a VM on the host, and the management secret, which no
   answer or log shows. The disk's size is computed from the mailboxes.
+  Of the last restore of its disk (§7): its name and time, when the copy was taken, whether it is through, the letters cancelled and the mailboxes made
+  again. The disk's own mark outranks it.
 - `mailboxes`: a random id of the host's own, never used twice (§5.4), domain, local part, aliases, quota, last known use, state (`active`, `suspended`, `deleted` + date), the last
   deletion undone (the account in the VM is marked with it: `docs/mail-vm.md`), its id in the VM, and for each app password its **tag** (§4.4), name and state (`active`, `revoked`, `lost`: §7). Never its number, which
   is used again, nor a secret.
@@ -840,7 +910,8 @@ through to the VM.
 | Create, list, revoke an app password | `x:AppPassword/set`, `/get` without the secret |
 | Use per mailbox, counts | `x:Account/get`: `usedDiskQuota` |
 | Queue length, oldest entry, recipients | `x:QueuedMessage/query`, `/get`: no contents |
-| Cancel queued mail to outside addresses, only after a restore with the gate closed | `x:QueuedMessage/set` update, taking out those recipients |
+| List queued mail to outside addresses, only after a restore with the gate closed | `x:QueuedMessage/query`, `/get`: envelope and dates, no contents |
+| Cancel it (§7) | `x:QueuedMessage/set` update, taking out those recipients, or putting off their next try, notice and end for good |
 | Read back and delete the host's probe (§3.6, §5.4) | `Email/query`, `/get`, `/set` destroy, for the internal mailbox's id only |
 | Make an export's password: reads letters, folders, calendars and contacts, from the host's address, for an hour (§8.5) | `x:AppPassword/set` create |
 | Read a mailbox for its export, signed in as the mailbox with that password, never as the host | `Mailbox/query`, `/get`, `Email/query`, `/get`, and the download of a letter; CalDAV and CardDAV `PROPFIND`, `REPORT sync-collection`, `GET` |

@@ -42,7 +42,8 @@ impl Platform {
             hostname: format!("{}.mail.{}", plane.mbx_id, self.domain),
             source_url,
             admin_secret: secret.expose().to_string(),
-            restored_at: None, // a restore's to say
+            // Also once it is through: another image would mean another boot.
+            restored_at: plane.restore.as_ref().map(|r| r.restored_at),
         })
     }
 }
@@ -94,7 +95,7 @@ async fn server_answers(platform: &Mutex<PlatformState>, project: &str, ip: &str
                 "the VM went down before {HEALTH_NAME} answered"
             );
             // Its plane was ended meanwhile.
-            may_run(&plat.store, &plat.data_dir, project)?;
+            may_run(&plat, project)?;
         }
         tokio::time::sleep(SERVER_POLL).await;
     }
@@ -109,14 +110,15 @@ async fn prepare(
     plane: &MailboxPlane,
     vm: VmGuard,
 ) -> Result<(VmGuard, Option<Reserved>)> {
-    let (store, data_dir) = {
+    let (store, data_dir, steps) = {
         let plat = k.platform.lock().await;
-        (plat.store.clone(), plat.data_dir.clone())
+        let steps = plat.mail_steps.of(&plane.project_id);
+        (plat.store.clone(), plat.data_dir.clone(), steps)
     };
     let facts = k.about.facts(&store, plane)?;
     let recorded = store.record_mail_vm(plane)?;
     places::claim(&data_dir, &recorded.plane, recorded.first)?;
-    places::check(&data_dir, &recorded.plane)?;
+    places::check_for(&data_dir, &recorded.plane, steps)?;
     // One that is there boots at the size it has if need be ([`super::disk_mib`]).
     let room = match places::disk_mib(&data_dir, &plane.project_id)? {
         Some(_) => None,

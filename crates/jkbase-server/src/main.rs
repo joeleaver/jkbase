@@ -306,6 +306,7 @@ async fn async_main() -> Result<()> {
         vm_rootfs_hashes: HashMap::new(),
         wake_failures: HashMap::new(),
         vm_locks: Default::default(),
+        mail_steps: Default::default(),
         fc_stopping: HashMap::new(),
         closing: false,
         sleeps: Default::default(),
@@ -485,6 +486,7 @@ async fn async_main() -> Result<()> {
 
     // Makes, changes and removes the mail VMs; nothing while mailboxes are off in this build.
     let mail_keeper = mail_vm::keeper::Keeper::new(&planes, mailbox_ports.sessions.clone(), &args);
+    let _ = (state.disk_users).set(|image| Ok(jkbase_substrate::loops_using(image)?));
     let _ = state.mail_versions.set(mail_keeper.clone()); // set nowhere else
     tokio::spawn(mail_vm::keeper::run(mail_keeper));
     // And what is in them: the accounts follow the store's mailboxes.

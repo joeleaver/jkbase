@@ -83,7 +83,7 @@ async fn after_an_error() {
 
 /// Run it and crash at `at`. An error cleans up, so the disk is put back as it was at the step: by
 /// renames, which keep the files what they are.
-async fn crash(l: &New, args: &[&str], at: Step) {
+pub(super) async fn crash(l: &New, args: &[&str], at: Step) {
     let (data, left) = (l.data(), l.at("left"));
     let to = left.clone();
     let crash = Box::new(move |s| {

@@ -15,6 +15,7 @@ mod memory;
 mod own_address;
 mod passwords;
 mod probe;
+mod queue;
 mod sign_ins;
 
 use harness::Mail;
@@ -180,4 +181,11 @@ async fn how_much_memory_letters_take() {
     mail.serve().await;
     memory::measured(&mut mail).await;
     mail.stop().await;
+}
+
+/// Apart, as it changes the settings: a restored disk's queue (design §7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn a_restored_queue_is_cancelled_and_nobody_is_told() {
+    queue::a_restored_queue_is_cancelled_in_silence().await;
 }
