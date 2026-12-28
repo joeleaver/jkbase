@@ -51,6 +51,7 @@ pub(crate) mod git;
 mod l4;
 mod mail;
 mod mail_approval;
+mod mail_backup;
 mod mail_client_setup;
 mod mail_keys;
 mod mail_marketing;
@@ -388,6 +389,8 @@ mod hang_up_tests;
 mod push_queue_tests;
 #[cfg(test)]
 mod mail_approval_tests;
+#[cfg(test)]
+mod mail_backup_tests;
 #[cfg(test)]
 mod mail_client_setup_tests;
 #[cfg(test)]

@@ -749,8 +749,8 @@ restart or without room is the table under [Mail disks](disk-backups-design.md#m
 backups or mailboxes aren't configured.
 
 Frequency and storage: nightly, 31 copies, sealed, off-site, about $0.14 a month per GB in use, all as in that
-document. **Up to a day of mail can be lost** if the server's disk is. Deleted mail stays in copies for about a
-month; `jkbase backup` says the former, and how far a copy was checked.
+document. **All mail since the last copy is lost** if the server's disk is: up to a day's while copies are made, more if they are late, all of it before the first. Deleted mail stays in copies for about a
+month; `jkbase backup` says what would be lost now, and how far a copy was checked. A disk with more than about 27 GB in use isn't copied, and is said to be too big.
 
 **The keeper's check** (a throwaway microVM) mounts the copy, then for mail also starts Stalwart on it with the
 gate closed: it opens, counts match those recorded, and every body the index names exists with the right

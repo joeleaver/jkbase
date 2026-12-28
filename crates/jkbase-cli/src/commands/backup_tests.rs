@@ -22,7 +22,6 @@ fn summary() -> BackupSummary {
             newer_copy_bad: false,
             late: false,
             out_of_time: None,
-            last_checked: None,
         }],
         not_covered: vec!["mail".into(), "disk".into()],
         limit: Some(BackupLimit {
@@ -40,6 +39,7 @@ fn summary() -> BackupSummary {
             ..FilesWaiting::default()
         }),
         disk: None,
+        mail: None,
     }
 }
 
@@ -365,72 +365,34 @@ fn a_disk_the_server_tells_of_is_shown() {
     assert!(text(&s).contains("Disk:       no data disk to back up"));
 }
 
-/// Copied, checked and how far are told apart; what a check read is said in the words the server names.
+/// The mailboxes' lines stand among the rest, and "nothing to copy" isn't said beside them.
 #[test]
-fn a_mail_copy_is_never_just_good() {
-    let at = |data, checked_unix| CopyTimes {
-        data_unix: NOW - data,
-        finished_unix: NOW - data,
-        checked_unix,
-    };
-    let mut item = BackedUp {
-        kind: "mail".into(),
-        since_unix: Some(NOW - 90 * HOUR),
-        nightly: None,
-        hourly: None,
-        newer_copy_bad: false,
-        late: false,
-        out_of_time: None,
-        last_checked: None,
-    };
-    let said = |item: &BackedUp| {
-        let mut out = Vec::new();
-        copies(item, true, NOW, &mut out);
-        let said = out.join("\n");
-        assert!(said.contains("up to a day of mail is lost"), "{said}");
-        said
-    };
-    let none = said(&item);
-    assert!(none.contains("NO good copy yet"), "{none}");
-    assert!(!none.contains("Copied, but"), "{none}");
-
-    item.nightly = Some(at(5 * HOUR, None));
-    let copied = said(&item);
-    assert!(
-        copied.contains("as of 5 hours ago (not checked yet)"),
-        "{copied}"
-    );
-    assert!(copied.contains("no copy was checked yet"), "{copied}");
-
-    item.nightly = Some(at(5 * HOUR, Some(NOW - HOUR)));
-    item.last_checked = Some(jkbase_common::backup::CheckedCopy {
-        copy: at(5 * HOUR, Some(NOW - HOUR)),
-        read: vec!["mail".into()],
-        newest_may_be_missing: None,
+fn mailboxes_have_their_own_lines() {
+    use jkbase_common::mail_backup::{MailBackup, MailBackupState};
+    let mut s = summary();
+    s.items.clear();
+    assert!(text(&s).contains("Copies:     none"));
+    s.mail = Some(MailBackup {
+        state: MailBackupState::NoCopy,
+        ..MailBackup::default()
     });
-    let checked = said(&item);
-    assert!(!checked.contains("good"), "{checked}");
-    let how = "Checked 1 hour ago: the copy as of 5 hours ago. Opened and read in it: letters; \
-               not checked: calendars, contacts, files";
-    assert!(checked.contains(how), "{checked}");
-
-    assert!(checked.contains("isn't known"), "{checked}");
-    item.last_checked.as_mut().unwrap().newest_may_be_missing = Some(true);
-    let cut = said(&item);
+    let out = text(&s);
     assert!(
-        cut.contains("may be missing from it, amount unknown"),
-        "{cut}"
+        out.contains(
+            "  Mail:       NO copy yet\n              If the server's disk is lost, ALL mail"
+        ),
+        "{out}"
     );
-    item.last_checked.as_mut().unwrap().newest_may_be_missing = Some(false);
-    let whole = said(&item);
-    assert!(!whole.contains("newest changes"), "{whole}");
-
-    let read = &mut item.last_checked.as_mut().unwrap().read;
-    read.extend(["calendars", "contacts", "files", "tasks"].map(String::from));
-    let wider = said(&item);
-    assert!(
-        wider.contains("letters, calendars, contacts, files, tasks"),
-        "{wider}"
-    );
-    assert!(!wider.contains("not checked"), "{wider}");
+    assert!(!out.contains("Copies:"), "{out}");
+    // Off: an earlier copy of the mail is a copy "below" like any other.
+    (s.on, s.limit, s.files) = (false, None, None);
+    let mail = s.mail.as_mut().unwrap();
+    mail.state = MailBackupState::Off;
+    assert!(text(&s).contains("so is this project's data"));
+    s.mail.as_mut().unwrap().last_copy = Some(CopyTimes {
+        data_unix: NOW - HOUR,
+        finished_unix: NOW,
+        checked_unix: None,
+    });
+    assert!(text(&s).contains("changed since the copies below"));
 }

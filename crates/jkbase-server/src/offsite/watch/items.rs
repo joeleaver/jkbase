@@ -2,9 +2,9 @@
 //! knows of a thing only once a copy of it arrived, so one never copied is unknown to it.
 //!
 //! **What should be:** the control store, every managed database, every object store, every
-//! mail VM's disk, the data disk whose backups are on (that IS its item), and whatever else has an item. Since when a thing
-//! goes without any copy is remembered apart ([`KeeperState::uncopied`]): a database's item is
-//! made only when its first copy starts.
+//! mail VM's disk, the data disk whose backups are on (that IS its item), and whatever else has an
+//! item. Since when a thing goes without any copy is remembered apart ([`KeeperState::uncopied`]): a
+//! database's item is made only when its first copy starts.
 //!
 //! **A time still to come hides nothing** ([`is_to_come`]): such a thing is late at once.
 //!
@@ -103,8 +103,7 @@ pub(super) async fn look(
     for project in store.list_projects()? {
         let owner = owner(project.tenant_id.as_deref(), &project.id);
         let looked = async {
-            let things = things(store, svc, &project).await?;
-            let mut found = Vec::new();
+            let (things, mut found) = things(store, svc, &project).await?;
             for t in &things {
                 let all = problems(store, t, state, &mut uncopied, now)?;
                 found.extend(all.into_iter().filter(|p| expect.says(t.kind, p.what)));
@@ -114,20 +113,14 @@ pub(super) async fn look(
         match looked.await {
             Ok((n, found)) => {
                 count += n;
+                unread |= found.iter().any(|p| p.what == ProblemKind::Unreadable);
                 out.extend(found.into_iter().map(|p| (owner.clone(), p)));
             }
             Err(e) => {
                 unread = true;
                 error!(project = %project.id, error = %format!("{e:#}"),
                     "off-host backups: can't tell how the project's stand");
-                let p = Problem {
-                    what: ProblemKind::Unreadable,
-                    project_id: Some(project.id.clone()),
-                    kind: "unknown".into(),
-                    item: None,
-                    since_unix: None,
-                };
-                out.push((owner, p));
+                out.push((owner, unreadable(&project, "unknown")));
             }
         }
     }
@@ -146,6 +139,16 @@ pub(super) async fn look(
     })
 }
 
+fn unreadable(project: &Project, kind: &str) -> Problem {
+    Problem {
+        what: ProblemKind::Unreadable,
+        project_id: Some(project.id.clone()),
+        kind: kind.into(),
+        item: None,
+        since_unix: None,
+    }
+}
+
 fn owner(tenant: Option<&str>, project: &str) -> String {
     tenant.map_or_else(|| format!("p:{project}"), |t| format!("t:{t}"))
 }
@@ -159,11 +162,13 @@ fn kind_name(kind: ItemKind) -> &'static str {
     }
 }
 
+/// What of `project`'s should be backed up, and what of that can't be read: its mailboxes' row takes no
+/// other thing's alerts with it.
 async fn things<'a>(
     store: &Store,
     svc: Option<&ObjectStoreService>,
     project: &'a Project,
-) -> Result<Vec<Thing<'a>>> {
+) -> Result<(Vec<Thing<'a>>, Vec<Problem>)> {
     let generation = project.generation.as_deref().unwrap_or_default();
     let thing = |kind, what: &str, item| Thing {
         project,
@@ -181,12 +186,19 @@ async fn things<'a>(
         }
     }
     // Its item is made when the job first looks; without the job nothing else would say so.
-    if let Some(plane) = store.mailbox_plane(&project.id)?
-        && plane.had_disk()
-    {
-        let what = mail_disk_what(&plane.mbx_id);
-        if !live.iter().any(|(_, i)| i.what == what) {
-            out.push(thing(ItemKind::Mail, &what, None));
+    let mut unread = Vec::new();
+    match store.mailbox_plane(&project.id) {
+        Ok(plane) => {
+            let what = plane.filter(|p| p.had_disk());
+            let what = what.map(|p| mail_disk_what(&p.mbx_id));
+            if let Some(what) = what.filter(|w| !live.iter().any(|(_, i)| i.what == *w)) {
+                out.push(thing(ItemKind::Mail, &what, None));
+            }
+        }
+        Err(e) => {
+            error!(project = %project.id, error = %format!("{e:#}"),
+                "off-host backups: can't tell how the project's mailboxes stand");
+            unread.push(unreadable(project, kind_name(ItemKind::Mail)));
         }
     }
     if let Some(svc) = svc
@@ -199,7 +211,7 @@ async fn things<'a>(
         let what = row.what.clone();
         out.push(thing(row.kind, &what, Some((id, row))));
     }
-    Ok(out)
+    Ok((out, unread))
 }
 
 fn problems(

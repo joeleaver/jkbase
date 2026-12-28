@@ -10,6 +10,7 @@ use jkbase_common::backup::{
     BackupSummary, FilesWaiting, LATE_AFTER_SECS, LastCopy, WAITING_PAGE_DEFAULT, WAITING_PAGE_MAX,
     WaitingFilesPage, WaitingWhy,
 };
+use jkbase_common::mail_backup::MailBackupState;
 use jkbase_control::api::{
     AppState, FilesBackup, HookFuture, ObjectStoreHooks, SlowUsage, TenantBucket, WaitingRefused,
     router,
@@ -422,7 +423,11 @@ async fn what_should_be_copied_is_listed_uncopied() {
     let plane = w.store.record_mail_vm(&plane).unwrap().plane;
     let on = w.store.step_mailbox_plane(&plane, PlaneStep::On);
     on.unwrap().unwrap();
-    assert_eq!(kinds("sibling").await, ["mail"]);
+    // Apart from the rest, which a command line from before it would call "good" once checked.
+    assert!(kinds("sibling").await.is_empty());
+    let mail = summary(&w, "sibling").await.mail.unwrap();
+    assert_eq!(mail.state, MailBackupState::NoCopy);
+    assert!(mail.late, "its mailboxes are from 1970");
 
     // Begun, it is listed once.
     let db = w.store.db_incarnation("app").unwrap().unwrap();
@@ -453,6 +458,17 @@ fn late_is_two_days_without_a_nightly() {
     let late = |now| store.nightly_age(&id, &row, now).unwrap().late;
     assert!(!late(due) && !late(due + LATE_AFTER_SECS - 1));
     assert!(late(due + LATE_AFTER_SECS));
+}
+
+/// A mailboxes' row that can't be read, a newer server's say, is said to be; the rest of the page stays.
+#[tokio::test]
+async fn unreadable_mailboxes_hide_nothing_else() {
+    let w = serve(true).await;
+    w.store.plant_plane_row("app", Some(b"{"));
+    let s = summary(&w, "app").await;
+    assert_eq!(s.mail.unwrap().state, MailBackupState::Unreadable);
+    assert_eq!(s.items.len(), 1);
+    assert!(s.files.is_some() && s.limit.is_some());
 }
 
 /// Off is said, with no limit or files shown; figures that can't be read are not "none".

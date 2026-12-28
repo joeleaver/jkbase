@@ -45,8 +45,8 @@ pub struct AdminPlaneStatus {
     pub mailboxes: Option<usize>,
     /// It has mail on the platform's own domain, so it is upgraded before the others.
     pub platform_own: bool,
-    /// How the nightly copies of its disk stand; `None` before it has a disk, or if a row can't be read.
-    pub backup: Option<jkbase_common::backup::BackedUp>,
+    /// How the nightly copies of its disk stand, with why the last try failed; `None` before it has a disk.
+    pub backup: Option<jkbase_common::mail_backup::MailBackup>,
     /// The last upgrade of its mail server. `null`, not left out: by that a command line knows a
     /// server that can begin one.
     pub upgrade: Option<UpgradeStatus>,
@@ -536,6 +536,7 @@ fn admin_status(state: &AppState, p: &MailboxPlane, own: Option<&str>) -> AdminP
             .count()
     };
     let list = state.store.list_mailboxes(&p.project_id);
+    let project = state.store.get_project(&p.project_id).ok().flatten();
     AdminPlaneStatus {
         project_id: p.project_id.clone(),
         tenant_id: p.tenant_id.clone(),
@@ -547,12 +548,9 @@ fn admin_status(state: &AppState, p: &MailboxPlane, own: Option<&str>) -> AdminP
         disk_mib: state.store.mail_disk_mib(&p.project_id).ok(),
         mailboxes: list.ok().flatten().map(count),
         platform_own: own == Some(p.project_id.as_str()),
-        backup: state
-            .store
-            .get_project(&p.project_id)
-            .ok()
-            .flatten()
-            .and_then(|project| super::backup::mail_state(state, &project, auth::timestamp())),
+        backup: project.and_then(|p| {
+            mail_backup::view(state, &p, state.backup_board.is_some(), auth::timestamp())
+        }),
         upgrade: p.upgrade.as_ref().map(upgrade_status),
     }
 }

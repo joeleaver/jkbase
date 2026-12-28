@@ -129,7 +129,8 @@ fn render(s: &BackupSummary, now: u64) -> Vec<String> {
     } else {
         out.push(format!("Backups of '{id}' off the server: OFF."));
         let copied = |i: &BackedUp| i.nightly.is_some() || i.hourly.is_some();
-        let lost = match s.items.iter().any(copied) {
+        let mail = s.mail.as_ref().is_some_and(|m| m.last_copy.is_some());
+        let lost = match mail || s.items.iter().any(copied) {
             true => "what changed since the copies below is on its disks alone",
             false => "if its disks are lost, so is this project's data",
         };
@@ -141,7 +142,14 @@ fn render(s: &BackupSummary, now: u64) -> Vec<String> {
     for item in &s.items {
         copies(item, s.on, now, &mut out);
     }
-    if s.on && s.items.is_empty() {
+    if let Some(m) = &s.mail {
+        let lines = super::backup_mail::lines(m, now);
+        out.extend(lines.iter().enumerate().map(|(i, l)| match i {
+            0 => format!("  Mail:       {l}"),
+            _ => format!("{INDENT}{l}"),
+        }));
+    }
+    if s.on && s.items.is_empty() && s.mail.is_none() {
         out.push("  Copies:     none: the project has no object store or database to copy".into());
     }
     if s.on && !s.not_covered.is_empty() {
@@ -219,69 +227,15 @@ fn limit(l: &BackupLimit, held_back: bool, now: u64, out: &mut Vec<String>) {
     }
 }
 
-/// What of a mail copy was checked, and what no copy can save.
-fn mail(item: &BackedUp, now: u64, out: &mut Vec<String>) {
-    const PARTS: [(&str, &str); 4] = [
-        ("mail", "letters"),
-        ("calendars", "calendars"),
-        ("contacts", "contacts"),
-        ("files", "files"),
-    ];
-    match &item.last_checked {
-        Some(c) => {
-            let word = |code: &String| {
-                let known = PARTS.iter().find(|(p, _)| p == code);
-                known.map_or_else(|| printable(code), |(_, w)| w.to_string())
-            };
-            let read: Vec<_> = c.read.iter().map(word).collect();
-            let not = PARTS.iter().filter(|(p, _)| !c.read.iter().any(|r| r == p));
-            let not: Vec<_> = not.map(|(_, w)| *w).collect();
-            let when = c
-                .copy
-                .checked_unix
-                .map_or("".into(), |t| format!(" {}", ago(t, now)));
-            let mut line = format!(
-                "{INDENT}Checked{when}: the copy as of {}. Opened and read in it: {}",
-                ago(c.copy.data_unix, now),
-                read.join(", ")
-            );
-            if !not.is_empty() {
-                line.push_str(&format!("; not checked: {}", not.join(", ")));
-            }
-            out.push(line);
-            match c.newest_may_be_missing {
-                Some(true) => out.push(format!(
-                    "{INDENT}The newest changes may be missing from it, amount unknown: its log ends in the \
-                     middle of a write"
-                )),
-                Some(false) => {}
-                None => out.push(format!(
-                    "{INDENT}Whether the newest changes are all in it isn't known"
-                )),
-            }
-        }
-        None if item.nightly.is_some() => out.push(format!(
-            "{INDENT}Copied, but no copy was checked yet: whether one can be read isn't known"
-        )),
-        None => {}
-    }
-    out.push(format!(
-        "{INDENT}Copied once a day: if the server's disk is lost, up to a day of mail is lost with it"
-    ));
-}
-
 fn copies(item: &BackedUp, on: bool, now: u64, out: &mut Vec<String>) {
     let label = match item.kind.as_str() {
         "files" => "Files:".into(),
         "database" => "Database:".into(),
-        "mail" => "Mail:".into(),
         "disk" => "Data disk:".into(),
         other => format!("{}:", printable(other)),
     };
     let copy = |c: &CopyTimes| {
         let checked = match c.checked_unix {
-            // How far is said below, not "good".
-            Some(_) if item.kind == "mail" => "checked",
             Some(_) => "checked and good",
             None => "not checked yet",
         };
@@ -300,9 +254,6 @@ fn copies(item: &BackedUp, on: bool, now: u64, out: &mut Vec<String>) {
         line.push_str("; a NEWER copy was checked and found bad");
     }
     out.push(format!("  {label:<11} {line}"));
-    if item.kind == "mail" {
-        mail(item, now, out);
-    }
     if item.newer_copy_bad && item.kind == "disk" {
         out.push(format!("{INDENT}{BAD_DISK_COPY}"));
     }

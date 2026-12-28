@@ -3,6 +3,7 @@ mod account;
 mod auth;
 mod backup;
 mod backup_disk;
+mod backup_mail;
 mod backup_status;
 mod db;
 mod db_proxy;

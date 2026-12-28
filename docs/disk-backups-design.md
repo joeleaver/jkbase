@@ -338,22 +338,38 @@ The disk of every mail VM ([managed-mailboxes-design.md](managed-mailboxes-desig
 
 - **No setting.** Every project whose mail server came up once has an item, `ItemKind::Mail`, `mail-disk:<mbx_id>`, made and retired by the mailboxes' own life (`store/mail_disk_copy.rs`). `jkbase backup disk off` doesn't reach it, nor does `offer_disk_backups` in the server's config: with off-site backups configured at all, mail is copied. It isn't billed, and its copies count against no quota nor against the app disk's two a day; it has two a day of its own.
 - **Turns of its own.** A tenant's mail disks and its apps' disks take turns as if two owners had them. So a slow or broken app disk never delays its owner's mail, and mail delays an app by one turn at most.
+- **More than about 27 GB in use is never copied,** as with an app's disk (30 MB/s for 15 minutes). A state of its own, `too-big`, for owner and operator. A mail disk is 512 MiB and 1.25 times the sum of its mailboxes' sizes, and counts in full against the project's storage. So it gets there only if the operator raises that quota well above the default of 16 GiB. Lifting it takes a faster read or a snapshot that lives longer, with more room for what is written meanwhile and for the sealed file; or copying only what changed.
 - **The VM isn't asked.** It is told to flush for at most 3 seconds, as an app is, and nothing depends on the answer. A copy is there once the provider holds the file; whether it can be read, only the keeper says. The host never mounts the disk.
 
 | When | Then |
 |---|---|
-| The mail server is being upgraded | No copy is begun, and one frozen just as an upgrade began is thrown away: the disk may be half of one version and half of the next. No failure; asked again a quarter of an hour later. An upgrade that never ends is alerted as a late copy |
+| The mail server is being upgraded (`MailboxPlane::disk_in_between`, which any other state with a half-changed disk has to join) | No copy is begun, and one frozen just as an upgrade began is thrown away: the disk may be half of one version and half of the next. No failure; asked again a quarter of an hour later. An upgrade that never ends is alerted as a late copy |
 | The VM sleeps | The sleeping disk is copied, without waking it. Unchanged since the last copy: a new record of the same file, nothing uploaded. After a restart of the server each disk is copied whole once |
 | The VM hangs | Copied all the same. If the VM can't be moved to the copy's device, that is a failure: tried again after 5 minutes, then twice as long each time, up to 12 hours |
 | Mailboxes are off, or the approval is revoked | The disk stays, so its copies go on as for a sleeping VM |
 | The project's mailboxes, or the project, are deleted | The item is retired in the same transaction. A copy under way ends and isn't recorded. The keeper deletes the copies about 30 days later |
 | Mailboxes are made anew | Another `mbx_id`, so another item, without the old one's copies |
+| A server from before this deletes or remakes the mailboxes | It leaves the item. The next server that knows of them retires every item whose plane is gone or another, as it opens the store |
+| The row of the mailboxes, or of their copies, can't be read | That disk isn't copied, all others are. The owner's page says so of the mailboxes alone. A mailboxes' row is an alert of its own to the operator, kind `mail`, and hides none of the project's others; copies that can't be read are `unreadable` in the operator's list too |
 | The server restarts during a copy | That copy is gone; the VM is put back by the next server ([If something crashes](#if-something-crashes)), which tries again: at once, or 4 hours after the upload began if one had |
 | No room for the snapshot, or for the sealed file | A failure "no room" before anything is frozen; tried again as above |
 | Two rounds at once | The two lanes share one lock for the snapshot, and a disk is in one lane at a time: one copy |
-| No copy is ever finished | An alert to the operator, and `LATE` for the owner, after two days without one: `never-copied` or `no-new-copy`, kind `mail`. If copies arrive but none is found good, after ten |
+| No copy is ever finished | An alert to the operator, and `LATE` for the owner, after two days without one, counted from when the mailboxes were made if the job never looked at them: `never-copied` or `no-new-copy`, kind `mail`. If copies arrive but none is found good, after ten |
 
-**What is told.** `GET /projects/{id}/backup` has an item of kind `mail` as soon as there is a mail disk: `nightly` is the last copy made and not found bad, `null` for none yet; `last_checked` is the last copy the keeper passed, maybe an older one, with `read`, what the check opened. Today that is `mail`, the letters; calendars, contacts and files aren't named because they aren't checked. A wider check adds words to that list, and a verdict that doesn't say how far it went counts as letters only. `newest_may_be_missing` is `true` for a copy whose mail log ends in the middle of a write: it opens, and the newest changes may be missing, amount unknown; left out while the check doesn't tell. So a copy is never just called good. `jkbase backup` says the same in words, and that up to a day of mail can be lost. The operator has it per project under `backup` in `GET /admin/mail/planes`, and the alerts in the backup status.
+**What is told.** `GET /projects/{id}/backup` has `mail` as soon as there is a mail disk (`MailBackup`), apart from `items`: a `jkbase` from before it would call any checked copy in there "good", and ignores a field it doesn't know. The operator has the same per project under `backup` in `GET /admin/mail/planes`, and the alerts in the backup status.
+
+| `state` | Then | Lost with the server's disk |
+|---|---|---|
+| `copied` | There is a copy, and another when due | All mail since `last_copy` |
+| `no-copy` | None yet, or none that isn't known to be bad or gone | All mail |
+| `too-big` | No new copies | All mail since `last_copy`; without one, all |
+| `off` | This server sends no backups away | The same |
+| `unreadable` | The server can't read its own records of it | Not known |
+
+- `last_copy` is the last copy not known to be bad or gone, checked or not. `last_checked` is the last one the keeper passed, maybe an older one, with `read`, what the check opened. Today that is `mail`, the letters; calendars, contacts and files aren't named because they aren't checked. A wider check adds words to that list, and a verdict that doesn't say how far it went counts as letters only.
+- `newest_may_be_missing` is `true` for a copy whose mail log ends in the middle of a write: it opens, and the newest changes may be missing, amount unknown; left out while the check doesn't tell. So a copy is never just called good.
+- `late`, and `last_attempt`: how the last try ended. The operator reads why it failed; the owner reads `too-big`, or else only that the server couldn't make the copy.
+- `jkbase backup` and `jkbase mail admin planes` say what would be lost in the words of that table, with the last copy's own age, never as a fixed "up to a day".
 
 ## The keeper's check
 

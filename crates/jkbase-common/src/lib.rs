@@ -17,6 +17,8 @@ pub mod egress;
 pub mod l4_transit;
 pub mod layers;
 pub mod logs;
+/// How a project's mailboxes stand in the nightly copies.
+pub mod mail_backup;
 /// The canonical form of a mail address (suppression, events, inbound rows, dedup).
 pub mod mail_address;
 /// Submission peer attestation (M3): the accepted socket over `SCM_RIGHTS`, never an address.

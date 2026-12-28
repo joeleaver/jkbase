@@ -365,10 +365,11 @@ pub(super) async fn run_mailbox(cmd: MailboxCommand) -> anyhow::Result<()> {
 }
 
 fn print_admin(p: &Value) {
-    println!("{}", admin_lines(p));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    println!("{}", admin_lines(p, now.map_or(0, |d| d.as_secs())));
 }
 
-fn admin_lines(p: &Value) -> String {
+fn admin_lines(p: &Value, now: u64) -> String {
     let mut out = format!(
         "{}  [{}]  {} of {} mailboxes  owner {}  {}",
         text(p, "project_id"),
@@ -384,6 +385,12 @@ fn admin_lines(p: &Value) -> String {
     }
     if let Some(line) = last_upgrade(p) {
         out += &format!("\n    {line}");
+    }
+    // Left out by an older server, and before there is a disk.
+    if let Some(b) = p.get("backup").filter(|b| !b.is_null()) {
+        let lines = serde_json::from_value(b.clone()).map(|b| super::backup_mail::lines(&b, now));
+        let lines = lines.unwrap_or_else(|_| vec!["UNKNOWN: this program can't read the answer".into()]);
+        out += &format!("\n    copies: {}", lines.join("\n      "));
     }
     out
 }
@@ -513,11 +520,21 @@ mod tests {
             "tenant_id": "t1", "mbx_id": "m1", "failure": "no\u{1b}[2J disk",
         });
         let lines = "a  [failed]  1 of 5 mailboxes  owner t1  m1\n    failed: no\\u{1b}[2J disk";
-        assert_eq!(admin_lines(&p), lines);
+        assert_eq!(admin_lines(&p, 9), lines);
         p["upgrade"] = json!({"step": "went_back", "begun_unix": 0, "why": "no room", "refused": true});
-        let last = admin_lines(&p).replace(lines, "");
+        let last = admin_lines(&p, 9).replace(lines, "");
         assert!(last.starts_with("\n    upgrade of 1970-01-01"), "{last}");
         assert!(last.contains("no room") && last.lines().count() == 2, "{last}");
+        // Why a copy failed, and what is lost by it.
+        p["upgrade"] = Value::Null;
+        p["backup"] = json!({"state": "no-copy", "since_unix": 0, "last_copy": null, "last_checked": null,
+            "newer_copy_bad": false, "late": true, "last_attempt": {"at_unix": 0, "failed": "no-room"}});
+        let copies = admin_lines(&p, 7200);
+        for said in ["copies: NO good copy yet", "ALL mail is lost", "LATE", "2 hours ago, failed: the server had no room"] {
+            assert!(copies.contains(said), "{said}: {copies}");
+        }
+        p["backup"] = json!("else");
+        assert!(admin_lines(&p, 9).contains("copies: UNKNOWN"));
     }
 
     #[test]

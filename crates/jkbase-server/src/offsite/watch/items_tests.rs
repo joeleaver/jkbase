@@ -271,7 +271,11 @@ async fn a_thing_has_one_key_before_and_after_its_item_is_made() {
     let project = control.get_project(PROJECT).unwrap().unwrap();
     let files = || async {
         let all = things(control, Some(&b.r.svc), &project).await.unwrap();
-        let t = all.into_iter().find(|t| t.kind == ItemKind::Files).unwrap();
+        let t = all
+            .0
+            .into_iter()
+            .find(|t| t.kind == ItemKind::Files)
+            .unwrap();
         (t.item.is_some(), t.key)
     };
     let before = files().await;
@@ -537,4 +541,35 @@ async fn a_mail_disk_never_copied_is_said() {
     on.unwrap().unwrap();
     assert_eq!(said(&b.on_day(3).await), 0, "it has two days");
     assert_eq!(said(&b.on_day(5).await), 1);
+}
+
+/// Mailboxes whose row can't be read are one alert, and take none of the project's others with them; nor is
+/// what their item says lost.
+#[tokio::test]
+async fn unreadable_mailboxes_hide_no_other_alert() {
+    let mut b = bench().await;
+    b.with_disk(PROJECT);
+    let store = b.r.control.clone();
+    store.approve_mail(PROJECT, "", 1).unwrap();
+    (store.enable_mailboxes(PROJECT, TENANT, 1 << 20, 1)).unwrap();
+    let seen = store.mailbox_plane(PROJECT).unwrap().unwrap();
+    let seen = store.record_mail_vm(&seen).unwrap().plane;
+    let on = store.step_mailbox_plane(&seen, jkbase_control::store::PlaneStep::On);
+    on.unwrap().unwrap();
+    store
+        .mail_disk_item(PROJECT, &seen.mbx_id)
+        .unwrap()
+        .unwrap();
+    b.on_day(0).await;
+    store.plant_plane_row(PROJECT, Some(b"{"));
+    let s = b.on_day(5).await;
+    assert!(never_copied_disk(&s, PROJECT), "{:?}", s.problems);
+    let mail = |what| {
+        let its = |p: &&Problem| p.kind == "mail" && p.what == what;
+        s.problems.iter().filter(its).count()
+    };
+    assert_eq!(mail(ProblemKind::Unreadable), 1);
+    assert_eq!(mail(ProblemKind::NeverCopied), 1);
+    let unknown = s.problems.iter().filter(|p| p.kind == "unknown").count();
+    assert_eq!(unknown, 0);
 }

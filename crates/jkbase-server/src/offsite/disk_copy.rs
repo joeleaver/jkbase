@@ -246,8 +246,11 @@ pub(crate) enum Skip {
     Grown,
     /// The server is going down.
     Stopping,
-    /// Its mail server's upgrade is under way.
-    Upgrading,
+    /// A mail disk that is half of one state and half of the next ([`MailboxPlane::disk_in_between`]): its
+    /// server's upgrade is under way.
+    ///
+    /// [`MailboxPlane::disk_in_between`]: jkbase_control::store::MailboxPlane::disk_in_between
+    InBetween,
 }
 
 /// What one copy is of.
@@ -327,15 +330,15 @@ impl Worker {
         if !(self.store).may_send_backup_copy(&item, DISK_COPIES_PER_DAY)? {
             return skip(Skip::Allowance);
         }
-        let upgrading = || -> Result<bool> {
+        let in_between = || -> Result<bool> {
             let plane = match row.kind {
                 ItemKind::Mail => self.store.mailbox_plane(&project.id)?,
                 _ => None,
             };
-            Ok(plane.is_some_and(|p| p.in_upgrade()))
+            Ok(plane.is_some_and(|p| p.disk_in_between()))
         };
-        if upgrading()? {
-            return skip(Skip::Upgrading);
+        if in_between()? {
+            return skip(Skip::InBetween);
         }
         let mut of = Of {
             pid,
@@ -366,7 +369,7 @@ impl Worker {
             Ok(frozen) => frozen,
             Err(why) => return skip(why),
         };
-        if upgrading()? {
+        if in_between()? {
             let Frozen {
                 image, view, hold, ..
             } = frozen;
@@ -375,7 +378,7 @@ impl Worker {
                 error!(project = %pid, error = %format!("{e:#}"),
                     "off-host disk copy: its snapshot couldn't be ended; the sweeper goes on with it");
             }
-            return skip(Skip::Upgrading);
+            return skip(Skip::InBetween);
         }
         let (sealed, stamp) = self.read_frozen(devices, limits, &of, &key, frozen).await?;
         drop(one_snapshot);

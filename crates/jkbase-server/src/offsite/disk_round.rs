@@ -341,7 +341,7 @@ impl Worker {
                         }
                         Outcome::Skipped(Skip::Grown) => state.hand_over(item),
                         Outcome::Skipped(
-                            Skip::Off | Skip::NoDisk | Skip::Allowance | Skip::Upgrading,
+                            Skip::Off | Skip::NoDisk | Skip::Allowance | Skip::InBetween,
                         ) => {
                             state.put_off(item, self.tick);
                         }

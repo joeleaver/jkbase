@@ -36,6 +36,10 @@ pub struct BackupSummary {
     /// The app's data disk. Left out by a server that doesn't offer to back it up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<crate::disk_backup::DiskBackup>,
+    /// The mailboxes; left out if there are none, and by an older server. Apart from `items`: a command line
+    /// from before it calls any checked copy there "good", which one of mail never is without how far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<crate::mail_backup::MailBackup>,
 }
 
 /// What an owner is told when the newest copy of an app's disk was found bad. The verdict doesn't
@@ -48,7 +52,7 @@ pub const BAD_DISK_COPY: &str = "The newest copy can't be used. The last good on
 /// Something of the project's that is copied as one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackedUp {
-    /// `files`, `database`, `mail` or `disk`.
+    /// `files`, `database` or `disk`. Never `mail`, which is [`BackupSummary::mail`].
     pub kind: String,
     /// When it was first due a copy, or first had one (unix secs); `None` if neither was noted
     /// yet.
@@ -64,23 +68,6 @@ pub struct BackedUp {
     /// Nightly copies that ran out of time since, if any. An older server doesn't say.
     #[serde(default)]
     pub out_of_time: Option<OutOfTime>,
-    /// Of `mail`: the last copy that was checked and passed, maybe not the last one made. `None` for
-    /// every other kind, and from an older server.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_checked: Option<CheckedCopy>,
-}
-
-/// A copy, and how far its check went: never said to be good without that.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CheckedCopy {
-    pub copy: CopyTimes,
-    /// What was opened and read: `mail`, the letters. More may be named later (`calendars`,
-    /// `contacts`, `files`); what isn't named wasn't checked.
-    pub read: Vec<String>,
-    /// The mail server's log ends in the middle of a write, so the newest changes may be missing, nobody
-    /// can say how many. `None`: the check didn't say.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub newest_may_be_missing: Option<bool>,
 }
 
 /// Nightly copies begun since the last finished one, or ever, and dropped: they didn't finish in
@@ -98,8 +85,8 @@ pub struct CopyTimes {
     /// What a restore of it brings back: the data as it was then.
     pub data_unix: u64,
     pub finished_unix: u64,
-    /// When it was checked and found good; `None` if it wasn't checked yet. Of `mail`, see
-    /// [`CheckedCopy::read`].
+    /// When it was checked and found good; `None` if it wasn't checked yet. Of a mail copy, how far
+    /// is [`CheckedCopy::read`](crate::mail_backup::CheckedCopy::read).
     pub checked_unix: Option<u64>,
 }
 

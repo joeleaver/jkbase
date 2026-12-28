@@ -6,7 +6,11 @@ use jkbase_backup::{ItemId, ItemKind};
 
 /// `a`'s mail server came up, so it has a disk.
 fn on(s: &Store) {
-    let seen = s.mailbox_plane("a").unwrap().unwrap();
+    on_of(s, "a");
+}
+
+fn on_of(s: &Store, project: &str) {
+    let seen = s.mailbox_plane(project).unwrap().unwrap();
     let seen = s.record_mail_vm(&seen).unwrap().plane;
     s.step_mailbox_plane(&seen, PlaneStep::On).unwrap().unwrap();
 }
@@ -116,4 +120,127 @@ fn it_is_made_by_nothing_else_and_never_billed() {
     s.record_mail_disk_copy(&item, sent, 5, main).unwrap();
     assert_eq!(s.list_backup_copies(&item).unwrap()[0].billed_bytes, None);
     assert!(s.disk_billed(&p, u64::MAX / 2).unwrap().is_empty());
+}
+
+fn is_retired(s: &Store, item: &ItemId) -> bool {
+    let row = s.get_backup_item(item).unwrap().unwrap();
+    row.retired_unix.is_some()
+}
+
+/// Whether the plane's row or its item's can't be read: the others' disks are copied all the same.
+#[test]
+fn a_row_that_cant_be_read_keeps_no_other_from_its_copy() {
+    let (_d, s) = two();
+    for p in ["a", "b"] {
+        on_of(&s, p);
+    }
+    let both = s.mail_disks().unwrap();
+    assert_eq!(both.len(), 2);
+    let of = |p: &str| both.iter().find(|d| d.project.id == p).unwrap().item;
+    let txn = s.db.begin_write().unwrap();
+    (txn.open_table(BACKUP_ITEMS).unwrap())
+        .insert(of("a").to_string().as_str(), &b"{"[..])
+        .unwrap();
+    txn.commit().unwrap();
+    assert!(
+        s.live_backup_items(&s.get_project("a").unwrap().unwrap())
+            .is_err()
+    );
+    assert_eq!(items(&s), [of("b")], "the item's row");
+
+    let (_d, s) = two();
+    for p in ["a", "b"] {
+        on_of(&s, p);
+    }
+    let b = s.mail_disks().unwrap();
+    let b = b.iter().find(|d| d.project.id == "b").unwrap().item;
+    s.plant_plane_row("a", Some(b"{"));
+    assert_eq!(items(&s), [b], "the plane's");
+}
+
+/// An older server drops a plane and not its item, and may make another plane since.
+#[test]
+fn opened_again_it_retires_what_no_plane_owns() {
+    let (dir, mut s) = two();
+    for p in ["a", "b"] {
+        on_of(&s, p);
+    }
+    let all = s.mail_disks().unwrap();
+    let of = |p: &str| all.iter().find(|d| d.project.id == p).unwrap().item;
+    let (a, b) = (of("a"), of("b"));
+    // Sent for once, or a retired one is just deleted.
+    for p in ["a", "b"] {
+        s.mail_disk_item(p, &mbx(&s, p)).unwrap().unwrap();
+    }
+    let reopen = |s: Store| {
+        drop(s);
+        Store::open(&dir.path().join("c.redb")).unwrap()
+    };
+    // Its own plane's, on or unreadable, stays.
+    s = reopen(s);
+    assert!(!is_retired(&s, &a) && !is_retired(&s, &b));
+    let mbx_id = mbx(&s, "a");
+    let newer = format!(r#"{{"mbx_id":"{mbx_id}","state":"moving"}}"#);
+    for row in [b"{".as_slice(), newer.as_bytes()] {
+        s.plant_plane_row("a", Some(row));
+        s = reopen(s);
+        assert!(!is_retired(&s, &a));
+    }
+    s.plant_plane_row("a", None);
+    s.plant_plane_row("b", Some(br#"{"mbx_id":"another"}"#));
+    s = reopen(s);
+    assert!(is_retired(&s, &a), "no plane");
+    assert!(is_retired(&s, &b), "made anew");
+}
+
+/// Until then it is still not the new plane's.
+#[test]
+fn an_item_left_by_another_plane_is_not_this_ones() {
+    let (_d, s) = two();
+    on(&s);
+    assert_eq!(items(&s).len(), 1);
+    let p = s.get_project("a").unwrap().unwrap();
+    assert!(s.mail_disk_row(&p, &mbx(&s, "a")).unwrap().is_some());
+    assert!(s.mail_disk_row(&p, "another").unwrap().is_none());
+}
+
+/// An unchanged disk has many copies of one file, of which one is checked; and what is known of that
+/// file holds for all of them.
+#[test]
+fn a_copy_of_a_file_known_bad_is_not_relied_on() {
+    let (_d, s) = two();
+    on(&s);
+    let item = s.mail_disk_item("a", &mbx(&s, "a")).unwrap().unwrap();
+    let copy = |name: &str, taken, file: &str| {
+        let sent = SentObject {
+            name: name.into(),
+            version_id: "v".into(),
+        };
+        let main = CopyFile {
+            file_id: file.repeat(16),
+            version_id: "1".into(),
+            sealed_size: 1,
+            sealed_sha256: "00".repeat(32),
+            inner_size: 1,
+            encoding: "zstd".into(),
+            data_size: 512,
+            data_sha256: "00".repeat(32),
+        };
+        s.record_mail_disk_copy(&item, sent, taken, main).unwrap();
+    };
+    let fit = || {
+        let f = s.fit_mail_copies(&item, 100).unwrap();
+        let taken = |c: Option<BackupCopy>| c.map(|c| c.taken_unix);
+        (taken(f.last), taken(f.checked), f.newest_bad)
+    };
+    assert_eq!(fit(), (None, None, false));
+    copy("r/1", 10, "01");
+    s.record_copy_verdict("r/1", "v", true, 11).unwrap();
+    copy("r/2", 20, "02");
+    copy("r/3", 30, "02");
+    assert_eq!(fit(), (Some(30), Some(10), false));
+    s.record_copy_verdict("r/2", "v", false, 31).unwrap();
+    assert_eq!(fit(), (Some(10), Some(10), true), "3 is the same bad file");
+    copy("r/4", 40, "03");
+    assert_eq!(fit(), (Some(40), Some(10), false));
 }

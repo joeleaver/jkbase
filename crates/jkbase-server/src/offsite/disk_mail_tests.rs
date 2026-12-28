@@ -156,7 +156,7 @@ async fn in_an_upgrade_there_is_no_copy_and_after_it_there_is() {
         }
         let mut l = lane();
         let report = round(&r, &mut l).await;
-        let skipped = Outcome::Skipped(Skip::Upgrading);
+        let skipped = Outcome::Skipped(Skip::InBetween);
         assert_eq!(report.done, [(vm("shop"), skipped)], "{meanwhile}");
         assert!(report.failed.is_empty());
         r.assert_no_copy(&item);
