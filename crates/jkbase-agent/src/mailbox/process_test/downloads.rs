@@ -276,7 +276,7 @@ pub async fn unread_answers_keep_to_the_memory(mail: &mut Mail, each: usize) {
             let left = watch.connections();
             println!("{left} connections left");
             // Only what isn't a letter can take more than there is room for.
-            assert!(folder == "many" || left >= open.len(), "{what}");
+            assert!(folder == "many" || left == open.len(), "{what}");
             // Compressed, a list of changes mostly fits into the socket, and little waits.
             let is_cut = ask.contains("QRESYNC") && !compressed;
             assert!(!is_cut || left < open.len(), "{what}");
@@ -549,7 +549,7 @@ pub async fn unread_calendars_keep_to_the_memory(mail: &mut Mail) {
     // The server does four at once for a mailbox, and refuses more with a 400.
     let gets = others.iter().cycle().take(127).map(get).collect::<Vec<_>>();
     let reports = others[..8].iter().cycle().take(32).map(report).collect();
-    for (what, asks) in [("GET", gets), ("REPORT", reports)] {
+    for (what, asks, code) in [("GET", gets, "200"), ("REPORT", reports, "207")] {
         mail.stop().await;
         mail.serve().await;
         let watch = Watch::new(mail);
@@ -575,6 +575,8 @@ pub async fn unread_calendars_keep_to_the_memory(mail: &mut Mail) {
             *said.entry(line).or_insert(0) += 1;
         }
         println!("{said:?}");
+        let made = said.get(&format!("HTTP/1.1 {code}"));
+        assert_eq!(made, Some(&open.len()), "{what}: {said:?}");
     }
     // Events that have no room in an answer are named in it, and the others are there.
     let mut c = Line::open(CLIENT, HTTP_PORT).await;

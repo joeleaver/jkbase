@@ -5,8 +5,9 @@ use super::downloads::{Bait, FULL, bob, others_go_on};
 use super::harness::*;
 use super::memory::{Load, Text, Watch, keeps_to_it, letter};
 use super::passing::{MOST, XML, begun, dav, mailboxes, own_letter, put};
+use super::uploads::nameless;
 use jkbase_common::mailbox::HTTP_PORT;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
 /// Meanwhile somebody else gets letters, large ones are stored, and mail comes in from outside. All
@@ -63,6 +64,13 @@ pub async fn everything_at_once_keeps_to_the_memory(mail: &mut Mail) {
             std::future::pending::<()>().await;
         });
     }
+    // The bodies and the letters to be sent are there.
+    let waits = Instant::now();
+    while nameless(mail) < 100 + 40 {
+        let files = nameless(mail);
+        assert!(waits.elapsed() < Duration::from_secs(60), "{files} files");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     for user in users.iter().cycle().take(40) {
         let user = user.clone();
         never_end.spawn(async move {
@@ -108,6 +116,7 @@ pub async fn everything_at_once_keeps_to_the_memory(mail: &mut Mail) {
     );
     keeps_to_it(&watch, "everything at once");
     assert_eq!(never_end.len(), 80);
+    assert!(never_end.try_join_next().is_none(), "one has ended");
     never_end.shutdown().await;
     drop(dav_open);
     words.found(zoe, Duration::from_secs(300)).await;

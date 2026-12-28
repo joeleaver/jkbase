@@ -390,6 +390,7 @@ pub async fn commands_that_wait_keep_to_the_memory(mail: &Mail) {
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
     keeps_to_it(&watch, "60 with commands that wait");
+    assert_eq!(watch.connections(), open.len());
 }
 
 /// A letter that waits behind such an answer has no more right to its room than others, be it

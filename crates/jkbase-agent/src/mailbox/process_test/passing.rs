@@ -153,13 +153,16 @@ pub async fn submissions_keep_nobody_out(mail: &Mail) {
             c
         });
     }
-    let open = open.join_all().await;
+    let mut open = open.join_all().await;
     others_go_on(&bob, "submissions that don't end").await;
     let mut c = begun(&bob, &bob.address).await;
     let small = own_letter(&bob, 2, 1000);
     let said = c.smtp(&format!("{small}\r\n.")).await;
     assert!(said.starts_with("250"), "{said}");
     keeps_to_it(&watch, "submissions that don't end");
+    for c in &mut open {
+        assert!(c.is_silent().await, "refused: {}", c.line().await);
+    }
     drop(open);
     ends_come_in_pieces(&bob).await;
     none_nameless(mail).await;

@@ -99,7 +99,9 @@ impl Request {
 }
 
 /// Each of `requests`, from several mailboxes at once, once each has done what is `before` it.
-async fn worst(mail: &Mail, before: Vec<Request>, requests: Vec<Request>) {
+/// Every answer has the status beside its request: a load that is refused for another reason than
+/// expected, or that finds nothing there, is none.
+async fn worst(mail: &Mail, before: Vec<Request>, requests: Vec<(Request, &str)>) {
     let bob = bob(mail).await;
     let users = mailboxes(mail, "asks", ASK).await;
     for user in &users {
@@ -108,7 +110,7 @@ async fn worst(mail: &Mail, before: Vec<Request>, requests: Vec<Request>) {
         }
     }
     let watch = Watch::new(mail);
-    for request in requests {
+    for (request, expected) in requests {
         let (what, request) = (request.what, std::sync::Arc::new(request));
         let mut asked = JoinSet::new();
         for user in users.clone() {
@@ -122,7 +124,7 @@ async fn worst(mail: &Mail, before: Vec<Request>, requests: Vec<Request>) {
         };
         for (status, body) in answered {
             let code = status.split(' ').nth(1).unwrap_or("none").to_string();
-            assert!(code.as_str() < "500" || code == "507", "{what}: {status}");
+            assert_eq!(code, expected, "{what}: {status} {body:.300}");
             let why = body.split("<D:error").nth(1).unwrap_or_default();
             let why: String = why.chars().skip(60).take(200).collect();
             said.insert((code, body.len() >> 10, why));
@@ -211,32 +213,23 @@ pub async fn propfind(mail: &Mail) {
     let mut requests: Vec<_> = names()
         .into_iter()
         .map(|(what, props)| request(what, find, &depth, xml("D:propfind", props)))
+        .zip(["507", "403", "400", "207", "207"])
         .collect();
     let long: String = (0..1000).map(|n| format!("<p{n:0900}/>")).collect();
     let include = format!("<D:allprop/><D:include>{long}</D:include>");
-    let whole = format!("<D:prop>{}</D:prop>", "<C:calendar-data/>".repeat(50_000));
-    requests.push(request(
-        "included names",
-        find,
-        &depth,
-        xml("D:propfind", include),
-    ));
-    requests.push(request(
-        "events many times",
-        find,
-        &depth,
-        xml("D:propfind", whole),
-    ));
-    let zone = format!(
-        "<D:prop>{}</D:prop>",
-        "<C:calendar-timezone/>".repeat(40_000)
-    );
-    requests.push(request(
-        "a time zone many times",
-        find,
-        &depth,
-        xml("D:propfind", zone),
-    ));
+    let times = |name: &str, many| format!("<D:prop>{}</D:prop>", name.repeat(many));
+    let (data, zone) = ("<C:calendar-data/>", "<C:calendar-timezone/>");
+    // A request may name 1024.
+    for (what, asked, code) in [
+        ("included names", include, "207"),
+        ("events too many times", times(data, 50_000), "403"),
+        ("events many times", times(data, 1000), "207"),
+        ("a time zone too many times", times(zone, 40_000), "403"),
+        ("a time zone many times", times(zone, 1000), "507"),
+    ] {
+        let asks = request(what, find, &depth, xml("D:propfind", asked));
+        requests.push((asks, code));
+    }
     let set = format!(
         "<D:set><D:prop><C:calendar-timezone>{}</C:calendar-timezone></D:prop></D:set>",
         calendar(&format!(
@@ -262,34 +255,32 @@ pub(super) fn filler(size: usize) -> String {
 
 pub async fn changes(mail: &Mail) {
     let mut requests = Vec::new();
-    for (what, props) in names() {
+    let codes = [
+        ["507", "507", "507", "507"],
+        ["403", "403", "403", "413"],
+        ["207", "403", "403", "413"],
+        ["207", "403", "403", "413"],
+        ["507", "507", "507", "507"],
+    ];
+    for ((what, props), codes) in names().into_iter().zip(codes) {
         let set = format!("<D:set>{props}</D:set>");
         let owner = props.replace("D:prop", "D:owner");
         let scope = "<D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype>";
-        requests.push(request(
-            what,
-            "PROPPATCH /dav/cal/{me}/default",
-            XML,
-            xml("D:propertyupdate", set.clone()),
-        ));
-        requests.push(request(
-            what,
-            "MKCOL /dav/card/{me}/made",
-            XML,
-            xml("D:mkcol", set.clone()),
-        ));
-        requests.push(request(
-            what,
-            "MKCALENDAR /dav/cal/{me}/made",
-            XML,
-            xml("C:mkcalendar", set),
-        ));
-        requests.push(request(
-            what,
-            "LOCK /dav/cal/{me}/default",
-            XML,
-            xml("D:lockinfo", format!("{scope}{owner}")),
-        ));
+        let bodies = [
+            (
+                "PROPPATCH /dav/cal/{me}/default",
+                xml("D:propertyupdate", set.clone()),
+            ),
+            ("MKCOL /dav/card/{me}/made", xml("D:mkcol", set.clone())),
+            ("MKCALENDAR /dav/cal/{me}/made", xml("C:mkcalendar", set)),
+            (
+                "LOCK /dav/cal/{me}/default",
+                xml("D:lockinfo", format!("{scope}{owner}")),
+            ),
+        ];
+        for ((line, body), code) in bodies.into_iter().zip(codes) {
+            requests.push((request(what, line, XML, body), code));
+        }
     }
     worst(mail, Vec::new(), requests).await;
 }
@@ -301,13 +292,14 @@ pub async fn reports(mail: &Mail) {
         "REPORT /dav/card/{me}/default",
     );
     let mut requests = Vec::new();
-    let mut ask = |what, line, root: &str, inside: String| {
-        requests.push(request(what, line, &depth, xml(root, inside)));
+    let mut ask = |what, code, line, root: &str, inside: String| {
+        requests.push((request(what, line, &depth, xml(root, inside)), code));
     };
     let range = "start=\"20260101T000000Z\" end=\"20400101T000000Z\"";
     let filter = "<C:filter><C:comp-filter name=\"VCALENDAR\"/></C:filter>";
     ask(
         "every recurrence",
+        "507",
         cal,
         "C:calendar-query",
         format!("<D:prop><C:calendar-data><C:expand {range}/></C:calendar-data></D:prop>{filter}"),
@@ -316,6 +308,7 @@ pub async fn reports(mail: &Mail) {
     let data = "<D:prop><D:getetag/><C:calendar-data/></D:prop>";
     ask(
         "one event many times",
+        "207",
         cal,
         "C:calendar-multiget",
         format!("{data}{}", href.repeat(14_000)),
@@ -323,6 +316,7 @@ pub async fn reports(mail: &Mail) {
     let href = "<D:href>/x</D:href>";
     ask(
         "what isn't there",
+        "207",
         cal,
         "C:calendar-multiget",
         format!("{data}{}", href.repeat(50_000)),
@@ -331,48 +325,55 @@ pub async fn reports(mail: &Mail) {
     let card = "<D:prop><D:getetag/><B:address-data/></D:prop>";
     ask(
         "one card many times",
+        "207",
         book,
         "B:addressbook-multiget",
         format!("{card}{}", href.repeat(14_000)),
     );
-    let filters = "<B:prop-filter name=\"FN\"/>".repeat(38_000);
-    ask(
-        "many filters",
-        book,
-        "B:addressbook-query",
-        format!("{card}<B:filter>{filters}</B:filter>"),
-    );
-    let filters = "<C:comp-filter name=\"VEVENT\"/>".repeat(30_000);
-    ask(
-        "many filters of events",
-        cal,
-        "C:calendar-query",
-        format!(
-            "{data}<C:filter><C:comp-filter name=\"VCALENDAR\">{filters}</C:comp-filter></C:filter>"
-        ),
-    );
+    // It may name 512 parts.
+    for (what, many, code) in [
+        ("too many filters", 38_000, "403"),
+        ("many filters", 500, "207"),
+    ] {
+        let filters = "<B:prop-filter name=\"FN\"/>".repeat(many);
+        let inside = format!("{card}<B:filter>{filters}</B:filter>");
+        ask(what, code, book, "B:addressbook-query", inside);
+    }
+    for (what, many, code) in [
+        ("too many filters of events", 30_000, "403"),
+        ("many filters of events", 500, "207"),
+    ] {
+        let filters = "<C:comp-filter name=\"VEVENT\"/>".repeat(many);
+        let filter = format!("<C:comp-filter name=\"VCALENDAR\">{filters}</C:comp-filter>");
+        let inside = format!("{data}<C:filter>{filter}</C:filter>");
+        ask(what, code, cal, "C:calendar-query", inside);
+    }
     ask(
         "when is one busy",
+        "200",
         cal,
         "C:free-busy-query",
         format!("<C:time-range {range}/>"),
     );
     let property = "<D:property name=\"owner\"><D:property name=\"displayname\"/></D:property>";
-    ask(
-        "expanded",
-        cal,
-        "D:expand-property",
-        property.repeat(12_000),
-    );
-    for (what, props) in names() {
+    for (what, many, code) in [
+        ("expanded too far", 12_000, "403"),
+        ("expanded", 500, "207"),
+    ] {
+        ask(what, code, cal, "D:expand-property", property.repeat(many));
+    }
+    let codes = ["507", "403", "400", "207", "207"];
+    for ((what, props), code) in names().into_iter().zip(codes) {
         ask(
             what,
+            code,
             cal,
             "D:sync-collection",
             format!("<D:sync-token/><D:sync-level>1</D:sync-level>{props}"),
         );
         ask(
             what,
+            code,
             "REPORT /dav/pal/",
             "D:principal-match",
             format!("<D:self/>{props}"),
@@ -402,44 +403,48 @@ pub async fn stored(mail: &Mail) {
     let dates: String = (0..28_000)
         .map(|n| format!("RDATE:{}0101T{:06}Z\r\n", 1000 + n % 8000, n % 24 * 10_000))
         .collect();
-    for (what, more) in [
-        ("an event of commas", format!("CATEGORIES:{commas}\r\n")),
-        ("an event of short lines", "A:\r\n".repeat(120_000)),
+    for (what, more, code) in [
+        (
+            "an event of commas",
+            format!("CATEGORIES:{commas}\r\n"),
+            "412",
+        ),
+        ("an event of short lines", "A:\r\n".repeat(120_000), "201"),
         (
             "an event of parameters",
             format!("A{}:x\r\n", ";B=".repeat(150_000)),
+            "204",
         ),
-        ("an event with many people", people(12_000)),
+        ("an event with many people", people(12_000), "403"),
         (
             "an event with many dates",
             dates[..dates.len().min(500_000) / 25 * 25].into(),
+            "204",
         ),
         (
             "many parts",
             "BEGIN:VALARM\r\nEND:VALARM\r\n".repeat(17_000),
+            "412",
         ),
     ] {
-        requests.push(request(
-            what,
-            "PUT /dav/cal/{me}/default/x.ics",
-            ICS,
-            event("x", &more),
-        ));
+        let line = "PUT /dav/cal/{me}/default/x.ics";
+        requests.push((request(what, line, ICS, event("x", &more)), code));
     }
-    for (what, more) in [
-        ("a card of commas", format!("CATEGORIES:{commas}\r\n")),
-        ("a card of short lines", "A:\r\n".repeat(120_000)),
+    for (what, more, code) in [
+        (
+            "a card of commas",
+            format!("CATEGORIES:{commas}\r\n"),
+            "201",
+        ),
+        ("a card of short lines", "A:\r\n".repeat(120_000), "204"),
         (
             "a card of parameters",
             format!("A{}:x\r\n", ";B=".repeat(150_000)),
+            "204",
         ),
     ] {
-        requests.push(request(
-            what,
-            "PUT /dav/card/{me}/default/x.vcf",
-            VCF,
-            card("x", &more),
-        ));
+        let line = "PUT /dav/card/{me}/default/x.vcf";
+        requests.push((request(what, line, VCF, card("x", &more)), code));
     }
 
     let asked: String = (0..5_000)
@@ -448,9 +453,9 @@ pub async fn stored(mail: &Mail) {
     let tagged: String = (0..5_000)
         .map(|n| format!("ATTENDEE:mailto:asks0+{n}@customer.example\r\n"))
         .collect();
-    for (what, people) in [
-        ("one person many times", asked),
-        ("many names of one", tagged),
+    for (what, people, code) in [
+        ("one person many times", asked, "200"),
+        ("many names of one", tagged, "507"),
     ] {
         let busy = calendar(&format!(
             "METHOD:REQUEST\r\nBEGIN:VFREEBUSY\r\nUID:b\r\nDTSTAMP:20260101T000000Z\r\n\
@@ -458,7 +463,8 @@ pub async fn stored(mail: &Mail) {
              ORGANIZER;CN={}:mailto:{{address}}\r\n{people}END:VFREEBUSY\r\n",
             "o".repeat(200_000)
         ));
-        requests.push(request(what, "POST /dav/itip/{me}/outbox", ICS, busy));
+        let asks = request(what, "POST /dav/itip/{me}/outbox", ICS, busy);
+        requests.push((asks, code));
     }
     worst(mail, Vec::new(), requests).await;
 }
@@ -482,31 +488,30 @@ pub async fn copies(mail: &Mail) {
     let query = "<D:prop><D:getetag/></D:prop><C:filter><C:comp-filter name=\"VCALENDAR\">\
                  <C:comp-filter name=\"VTODO\"/></C:comp-filter></C:filter>";
     let query = xml("C:calendar-query", query.into());
-    let requests = vec![
-        request("copied", "COPY /dav/cal/{me}/some", &to("two"), none()),
-        request("moved", "MOVE /dav/cal/{me}/two", &to("three"), none()),
-        request("deleted", "DELETE /dav/cal/{me}/three", "", none()),
-        request(
-            "many asked for",
-            "REPORT /dav/cal/{me}/default",
-            &depth,
-            query,
-        ),
-        request(
+    let requests = [
+        ("copied", "COPY /dav/cal/{me}/some", to("two"), "201"),
+        ("moved", "MOVE /dav/cal/{me}/two", to("three"), "201"),
+        ("deleted", "DELETE /dav/cal/{me}/three", none(), "204"),
+        (
             "many copied",
             "COPY /dav/cal/{me}/default",
-            &to("four"),
-            none(),
+            to("four"),
+            "201",
         ),
-        request(
+        (
             "many moved",
             "MOVE /dav/cal/{me}/default",
-            &to("five"),
-            none(),
+            to("five"),
+            "201",
         ),
-        request("many deleted", "DELETE /dav/cal/{me}/default", "", none()),
+        ("many deleted", "DELETE /dav/cal/{me}/five", none(), "204"),
     ];
-    worst(mail, before, requests).await;
+    let requests =
+        requests.map(|(what, line, headers, code)| (request(what, line, &headers, none()), code));
+    let line = "REPORT /dav/cal/{me}/default";
+    let mut all = vec![(request("many asked for", line, &depth, query), "207")];
+    all.extend(requests);
+    worst(mail, before, all).await;
 }
 
 /// Somebody with many events and contacts gets all of them, as the usual programs ask for them.
