@@ -13,7 +13,7 @@ killed at the end, as by a power cut. LOAD goes on with the volumes/mailbox that
 it three times as the check does (export, console, server), below an overlay in memory, and prints what
 each took, held at most and had written.
 """
-import base64, http.client, imaplib, json, os, random, re, shutil, signal, smtplib, subprocess, sys, time
+import base64, http.client, imaplib, itertools, json, os, random, re, shutil, signal, smtplib, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 if os.environ.get("MAILBOX_INSIDE") is None:
@@ -23,6 +23,7 @@ if os.environ.get("MAILBOX_INSIDE") is None:
 program, config, out = sys.argv[1:4]
 letters = int(sys.argv[4]) if len(sys.argv) > 4 else 60
 subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+subprocess.run(["ip", "address", "add", "172.16.0.1/32", "dev", "lo"], check=True)
 root = os.path.join(out, "root")
 data = os.path.join(out, "volumes/mailbox")
 load, cost, photos = "LOAD" in os.environ, "COST" in os.environ, int(os.environ.get("PHOTOS", 0))
@@ -46,6 +47,9 @@ shutil.copy("/etc/ssl/certs/ca-certificates.crt", os.path.join(root, "etc/ssl/ce
 SETTINGS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../images/stalwart/settings.json")
 INTERNAL = "jkbase.internal"
 LOG = os.path.join(root, "log")
+# Who may ask a serving one for more than calendars, and must say for whom.
+HOST = "172.16.0.1"
+host = None
 AUTH = "Basic " + base64.b64encode(b"admin:made-up").decode()
 
 
@@ -61,8 +65,12 @@ ENV = {
 }
 
 
-def start():
-    p = subprocess.Popen(["chroot", root, "/stalwart", "--config", "/config.json"], env=ENV,
+def start(serving=False):
+    """`serving`: as a mail VM's, once it has its settings, and not in recovery."""
+    global host
+    host = HOST if serving else None
+    env = {k: v for k, v in ENV.items() if not serving or "RECOVERY_MODE" not in k}
+    p = subprocess.Popen(["chroot", root, "/stalwart", "--config", "/config.json"], env=env,
                          stdout=subprocess.DEVNULL, stderr=open(LOG, "ab") if photos else None)
     for _ in range(600):
         try:
@@ -75,7 +83,10 @@ def start():
 
 
 def ask(method, path, body=None, kind="application/json"):
-    c = http.client.HTTPConnection("127.0.0.1", 8080, timeout=60)
+    c = http.client.HTTPConnection("127.0.0.1", 8080, timeout=60, source_address=host and (host, 0))
+    c.connect()
+    if host:
+        c.sock.sendall(f"PROXY TCP4 {host} {host} 1 8080\r\n".encode())
     c.request(method, path, body, {"Authorization": AUTH, "Content-Type": kind})
     r = c.getresponse()
     said = r.read()
@@ -111,10 +122,20 @@ def inbox_of(account):
     return next(b["id"] for b in boxes if b["role"] == "inbox")
 
 
+LARGE = letters >= 5000
+WORDS = ["".join(random.Random(i).choices("abcdefghijklmnopqrstuvwxyz", k=3 + i % 9)) for i in range(200_000)]
+OFTEN = list(itertools.accumulate(1 / (i + 10) for i in range(len(WORDS))))
+
+
 def store(account, inbox, name, i):
     rng = random.Random(f"{name} {i}")
-    size = 400_000 if i % 20 == 0 and letters < 5000 else rng.randrange(200, 9000)
-    body = base64.encodebytes(rng.randbytes(size)).replace(b"\n", b"\r\n")
+    size = 400_000 if i % 20 == 0 and not LARGE else rng.randrange(200, 9000)
+    if LARGE:
+        # Words, for the search index: some in most letters, most in few.
+        words = rng.choices(WORDS, cum_weights=OFTEN, k=size // 8)
+        body = b"".join(" ".join(words[at:at + 10]).encode() + b"\r\n" for at in range(0, len(words), 10))
+    else:
+        body = base64.encodebytes(rng.randbytes(size)).replace(b"\n", b"\r\n")
     # What the check takes for a sign of damage, or for its answer, in the letters' own words.
     subject = "SST corrupted: WAL corrupted" if i == 1 else f"letter {i}"
     text = (f"From: <{name}@example.com>\r\nTo: <{name}@example.com>\r\nSubject: {subject}\r\n"
@@ -242,17 +263,8 @@ def store_notices(sender, reader, n):
     (_, frm), (account, to) = sender, reader
     secrets = [call("x:AppPassword/set", {"accountId": a, "create": {"n": {"description": "phone"}}})["created"]["n"]["secret"]
                for a, _ in (sender, reader)]
-    p.send_signal(signal.SIGTERM)
-    assert p.wait(60) == 0
-    p = subprocess.Popen(["chroot", root, "/stalwart", "--config", "/config.json"], stdout=sys.stderr,
-                         env={k: v for k, v in ENV.items() if "RECOVERY" not in k})
-    for _ in range(600):
-        try:
-            inbox = imaplib.IMAP4("127.0.0.1", 1143)
-            break
-        except OSError:
-            assert p.poll() is None, "the mail server ended"
-            time.sleep(0.1)
+    p = restart(serving=True)
+    inbox = imaplib.IMAP4("127.0.0.1", 1143)
     inbox.login(to, secrets[1])
 
     def letters_there():
@@ -360,10 +372,10 @@ if load:
 call("x:BlobStore/set", {"update": {"singleton": {"@type": "FileSystem", "path": "/data/blobs", "depth": 2}}})
 
 
-def restart():
+def restart(serving=False):
     p.send_signal(signal.SIGTERM)
     assert p.wait(60) == 0
-    return start()
+    return start(serving)
 
 
 p = restart()
@@ -390,6 +402,17 @@ for name, box in boxes.items():
         list(pool.map(lambda i: store(*box, name, i), range(FEW, letters)))
     store_others(box[0], name, max(3, letters // 20))
     store_rules(box[0], name)
+if LARGE and not (load or cost):
+    # Only a serving one makes the search index.
+    settle()
+    p = restart(serving=True)
+    began, left = time.time(), 1
+    while left:
+        time.sleep(5)
+        ids = call("x:Task/query", {"limit": 5000})["ids"]
+        kinds = [t["@type"] for t in call("x:Task/get", {"ids": ids[:500]})["list"]]
+        left = sum("Index" in k for k in kinds)
+        print(f"{time.time() - began:.0f} s: {len(ids)} tasks left, {dict((k, kinds.count(k)) for k in set(kinds))}", flush=True)
 if photos:
     # From here on: the memory for an answer is one of the settings, and they allow fewer files than are stored above.
     settle()

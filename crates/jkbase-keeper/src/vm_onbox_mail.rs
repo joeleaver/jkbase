@@ -220,6 +220,15 @@ async fn store_cases(b: &mut Bench) {
         .check("  large contacts, events and notices", Good, DAY)
         .await;
     assert!(matches!(said, Outcome::Good(g) if g.whole_store));
+    // How much room those leave: printed, not judged.
+    let (mem, before) = (b.mem_mib, b.failed.len());
+    for less in [mem / 2, mem / 4] {
+        b.mem_mib = less;
+        let d = Disk::of(b, "photos");
+        d.check(&format!("  in {less} MiB"), Good, DAY).await;
+    }
+    b.mem_mib = mem;
+    b.failed.truncate(before);
     let d = Disk::of(b, "new");
     d.check("  nobody in it yet", Good, DAY).await;
     let d = Disk::of(b, "full");
@@ -437,13 +446,19 @@ pub async fn large(b: &mut Bench) {
         d.check(what, Good, DAY).await;
     }
     // As on a disk that is slow and shared, and none of it in memory: what the time limit is to allow.
-    let d = Disk::of(b, "big");
-    let of = format!("of={}", d.sample.main.display());
-    let dropped = Command::new("dd")
-        .args(["if=/dev/null", &of, "count=0"])
-        .args(["conv=notrunc,fdatasync", "oflag=nocache"])
-        .status();
-    assert!(dropped.unwrap().success());
-    let what = "  all of it, under the disk's cap";
-    d.b.check(what, "capped", &d.sample, Good, DAY).await;
+    // The first is mostly the store, the second also the letters.
+    for (full, what) in [
+        (false, "  some of it, under the disk's cap"),
+        (true, "  all of it, under the disk's cap"),
+    ] {
+        b.full = full;
+        let d = Disk::of(b, "big");
+        let of = format!("of={}", d.sample.main.display());
+        let dropped = Command::new("dd")
+            .args(["if=/dev/null", &of, "count=0"])
+            .args(["conv=notrunc,fdatasync", "oflag=nocache"])
+            .status();
+        assert!(dropped.unwrap().success());
+        d.b.check(what, "capped", &d.sample, Good, DAY).await;
+    }
 }

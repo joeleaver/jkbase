@@ -20,6 +20,8 @@ struct Bench {
     dir: PathBuf,
     /// Whether the checks asked for read everything.
     full: bool,
+    /// Of the VM.
+    mem_mib: u32,
     failed: Vec<String>,
 }
 
@@ -52,7 +54,7 @@ impl Bench {
     ) -> Outcome {
         let checker = VmChecker {
             socket: self.dir.join(format!("{unit}.sock")),
-            mem_mib: env("KEEPER_ONBOX_MEM", 2048) as u32,
+            mem_mib: self.mem_mib,
             keep_free: 0,
         };
         // Only a disk's check writes to its copy, which may be larger than there is memory for.
@@ -527,6 +529,7 @@ async fn copies_are_judged_in_a_real_vm() {
     let mut b = Bench {
         dir,
         full: true,
+        mem_mib: env("KEEPER_ONBOX_MEM", 2048) as u32,
         failed: vec![],
     };
     let c = control(&b.dir.join("hostile"));
@@ -568,6 +571,7 @@ async fn mail_copies_are_judged_in_a_real_vm() {
     let mut b = Bench {
         dir,
         full: true,
+        mem_mib: env("KEEPER_ONBOX_MEM", 2048) as u32,
         failed: vec![],
     };
     mail::cases(&mut b).await;
@@ -583,6 +587,7 @@ async fn what_a_large_mailbox_costs() {
     let mut b = Bench {
         dir,
         full: true,
+        mem_mib: env("KEEPER_ONBOX_MEM", 2048) as u32,
         failed: vec![],
     };
     mail::large(&mut b).await;
@@ -600,6 +605,7 @@ async fn what_a_large_copy_costs() {
     let mut b = Bench {
         dir,
         full: true,
+        mem_mib: env("KEEPER_ONBOX_MEM", 2048) as u32,
         failed: vec![],
     };
     for (what, c) in [("a large index", ix), ("a large database", db)] {
