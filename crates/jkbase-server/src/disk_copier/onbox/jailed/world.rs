@@ -338,6 +338,21 @@ impl Jailed {
         Trip::of(&self.rt, self.platform(), &self.id).sweep_clear();
     }
 
+    /// Hold the guest's I/O, as a move whose lift had no answer yet, until writes of it wait. It never stops
+    /// writing, and confirms nothing once a sync of its waits.
+    pub fn hold_writes(&self, api: &pause::Api) {
+        jkbase_orch::io_hold::hold(api, pause::ANSWER_WAIT).unwrap();
+        let until = Instant::now() + SOON;
+        loop {
+            let said = confirmed(&self.log);
+            std::thread::sleep(Duration::from_secs(2));
+            if confirmed(&self.log) == said {
+                return;
+            }
+            assert!(Instant::now() < until, "it writes on");
+        }
+    }
+
     pub fn on_loop(&self) -> Option<PathBuf> {
         loop_open_by(self.pid, &self.img).unwrap()
     }
