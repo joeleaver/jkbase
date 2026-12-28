@@ -189,7 +189,8 @@ export function renderDiskBackupPanel(project) {
   var answer = state.diskBackup;
   if (!answer || answer.project_id !== project.id) return null;
   if (!answer.disk) {
-    return untold(answer) ? h("div", { className: "error-banner" }, UNTOLD) : null;
+    // A server that sends no backups offers none of a disk: nothing is amiss there.
+    return answer.on && untold(answer) ? h("div", { className: "error-banner" }, UNTOLD) : null;
   }
   var d = answer.disk;
   return h("div", { className: "card" },

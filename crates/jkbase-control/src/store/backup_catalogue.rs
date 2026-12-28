@@ -255,7 +255,7 @@ pub(super) fn retire_in(
         tracing::error!(project = %project_id, item = %u.id,
             "a deleted thing's backup item can't be read: its copies stay until it can");
         txn.open_table(BACKUP_RETIRE_PENDING)?
-            .insert(u.id.to_hex().as_str(), &[][..])?;
+            .insert(u.id.to_hex().as_str(), u.queued_as(which).as_slice())?;
     }
     Ok(retired)
 }

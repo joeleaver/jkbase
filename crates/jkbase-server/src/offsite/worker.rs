@@ -107,6 +107,8 @@ pub(crate) struct Worker {
     pub(super) disk_source: Arc<DiskSource>,
     /// The items a database's and each size of disk's copy are on their way for.
     in_flight: RefCell<HashSet<ItemId>>,
+    /// The items whose retire note waits for a row that can't be read, logged once each.
+    unread_retired: RefCell<HashSet<ItemId>>,
     /// Something the copies lane should look at now.
     pub(super) copies_wanted: Notify,
     /// [`TICK`], shorter in tests.
@@ -184,6 +186,7 @@ impl Worker {
             queue: Queue::new(),
             disk_source: Arc::default(),
             in_flight: RefCell::default(),
+            unread_retired: RefCell::default(),
             copies_wanted: Notify::new(),
             tick: TICK,
         }
@@ -532,11 +535,14 @@ impl Worker {
                     continue;
                 }
                 Err(e) => {
-                    error!(item = %item, error = %format!("{e:#}"),
-                        "a deleted thing's retire note waits: its row can't be read");
+                    if self.unread_retired.borrow_mut().insert(item) {
+                        error!(item = %item, error = %format!("{e:#}"),
+                            "a deleted thing's retire note waits: its row can't be read");
+                    }
                     continue;
                 }
             };
+            self.unread_retired.borrow_mut().remove(&item);
             let (name, put) = self
                 .setup
                 .sender

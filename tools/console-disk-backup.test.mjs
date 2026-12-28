@@ -162,13 +162,13 @@ test("a project left during the reload gets nothing of the change", async () => 
 });
 
 // The panel's words, from elements that keep what is put in them.
-function panelText(d, unreadable) {
+function panelText(d, unreadable, on = true) {
   const node = (text) => ({ text, kids: [], appendChild(k) { this.kids.push(k); },
     setAttribute() {}, addEventListener() {} });
   const was = [document.createElement, document.createTextNode];
   [document.createElement, document.createTextNode] = [() => node(""), node];
   try {
-    state.diskBackup = { ...summary("alpha", d), unreadable };
+    state.diskBackup = { ...summary("alpha", d), unreadable, on };
     const read = (n) => n.text + " " + n.kids.map(read).join(" ");
     const panel = renderDiskBackupPanel({ id: "alpha", name: "alpha" });
     return panel && read(panel).replace(/\s+/g, " ");
@@ -201,6 +201,7 @@ test("copies the server can't read of aren't said to be missing", () => {
     assert.match(text, /can't be told/);
     assert.doesNotMatch(text, /No copy yet/);
     assert.match(panelText(undefined, [kind]), /can't be told/);
+    assert.equal(panelText(undefined, [kind], false), null, "backups aren't offered");
   }
   assert.match(panelText(disk(true), ["files"]), /No copy yet/);
   assert.equal(panelText(undefined, []), null);

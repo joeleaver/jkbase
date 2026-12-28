@@ -376,7 +376,7 @@ impl Store {
         };
         let existed = removed.is_some();
         if let Some(project) = removed {
-            backup_catalogue::retire_in(&txn, id, Which::All)?;
+            backup_catalogue::retire_in(&txn, id, Which::All(project.generation.as_deref()))?;
             backup_ledger::retire_named_in(&txn, &project)?;
             project_owners::remove_in(&txn, &project)?;
             db_incarnation::forget_in(&txn, id)?;

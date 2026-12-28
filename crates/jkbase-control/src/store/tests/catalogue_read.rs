@@ -203,3 +203,22 @@ fn a_bad_row_is_believed_as_far_as_it_goes() {
     let files = Which::Kind(ItemKind::Files);
     assert!(matches!(live().find(files), Found::None));
 }
+
+/// One that doesn't say whose it is goes with the project it was found in: whoever has that name next isn't
+/// kept from copying a disk by it, not even once that one is deleted too.
+#[test]
+fn a_bad_row_isnt_held_against_the_names_next_owner() {
+    let (s, _d) = store();
+    project(&s, "alpha", "t");
+    let old = disk(&s, "alpha");
+    plant_item_row(&s, &old, b"{");
+    for tenant in ["u", "v"] {
+        assert!(s.delete_project("alpha").unwrap());
+        assert!(s.pending_retire_notes().unwrap().contains(&old));
+        project(&s, "alpha", tenant);
+        let live = s.live_backup_items(&row(&s, "alpha")).unwrap();
+        assert!(live.unread.is_empty() && live.read.is_empty(), "{tenant}");
+        set(&s, "alpha", true);
+        assert!(begin(&s, "alpha").is_some_and(|new| new != old));
+    }
+}

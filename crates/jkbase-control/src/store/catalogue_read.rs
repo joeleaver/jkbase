@@ -35,7 +35,8 @@ pub struct UnreadItem {
 }
 
 impl UnreadItem {
-    fn of(id: ItemId, row: &[u8]) -> Self {
+    /// `went_with`: the incarnation it was queued with for its retire note, if it was.
+    fn of(id: ItemId, row: &[u8], went_with: Option<String>) -> Self {
         let row: serde_json::Value = serde_json::from_slice(row).unwrap_or_default();
         let text = |field| Some(row.get(field)?.as_str()?.to_string());
         let what: Option<String> = text("what");
@@ -51,7 +52,7 @@ impl UnreadItem {
             id,
             kind,
             what,
-            generation: text("project_generation"),
+            generation: text("project_generation").or(went_with),
             retired: row.get("retired_unix").is_some_and(|t| t.is_u64()),
         }
     }
@@ -65,6 +66,17 @@ impl UnreadItem {
     fn may_be_of(&self, generation: Option<&str>) -> bool {
         let of = self.generation.as_deref();
         of.is_none_or(|g| Some(g) == generation)
+    }
+
+    /// What the retire queue keeps of it when `which` go: the incarnation it is of, if that is known. Or
+    /// one that doesn't say would be held against whoever has the project's name next.
+    pub(super) fn queued_as(&self, which: Which<'_>) -> Vec<u8> {
+        let gone = match which {
+            Which::All(generation) => generation,
+            _ => None,
+        };
+        let of = self.generation.as_deref().or(gone);
+        of.unwrap_or_default().as_bytes().to_vec()
     }
 
     /// Whether it is, or may be, one that goes with those that are `which`.
@@ -81,7 +93,8 @@ impl UnreadItem {
 /// Which of a project's items.
 #[derive(Debug, Clone, Copy)]
 pub enum Which<'a> {
-    All,
+    /// Every one: the project goes, which is this incarnation.
+    All(Option<&'a str>),
     Kind(ItemKind),
     /// Of this kind, for this [`BackupItem::what`].
     Named(ItemKind, &'a str),
@@ -90,7 +103,7 @@ pub enum Which<'a> {
 impl Which<'_> {
     pub(super) fn is(&self, item: &BackupItem) -> bool {
         match *self {
-            Self::All => true,
+            Self::All(_) => true,
             Self::Kind(kind) => item.kind == kind,
             Self::Named(kind, what) => item.kind == kind && item.what == what,
         }
@@ -99,7 +112,7 @@ impl Which<'_> {
     /// Whether a row that can't be read says it is one, as far as it says anything.
     fn is_unread(&self, item: &UnreadItem) -> bool {
         match (*self, &item.what) {
-            (Self::All, _) => true,
+            (Self::All(_), _) => true,
             (Self::Named(_, what), Some(its)) => its == what,
             (Self::Kind(kind) | Self::Named(kind, _), _) => item.kind == Some(kind),
         }
@@ -188,7 +201,13 @@ pub(super) fn items_in(txn: &impl ReadTxn, project_id: &str) -> Result<Items> {
         };
         match serde_json::from_slice(row.value()) {
             Ok(item) => out.read.push((id, item)),
-            Err(_) => out.unread.push(UnreadItem::of(id, row.value())),
+            Err(_) => {
+                let queued = txn.read_table(BACKUP_RETIRE_PENDING)?;
+                let queued = queued.get(id.to_hex().as_str())?;
+                let of = queued.and_then(|v| String::from_utf8(v.value().to_vec()).ok());
+                let of = of.filter(|g| !g.is_empty());
+                out.unread.push(UnreadItem::of(id, row.value(), of));
+            }
         }
     }
     Ok(out)
