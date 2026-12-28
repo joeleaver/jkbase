@@ -6,17 +6,24 @@
 //! At every instant of both, resuming the VM is safe. After any error the app runs on, on a device
 //! that has all it was told is written, unless [`On::Lost`] says otherwise.
 //!
-//! Both block, for up to 10 s and the devices' own waits if Firecracker hangs: call them on a blocking thread, which owns the
-//! [`VmGuard`], so that a caller that goes away can't release the lock during a move.
+//! Both block. If Firecracker hangs, that is up to 10 s for the pause, as much again for each request that
+//! holds a jailed VM's I/O ahead of it, and the devices' own waits. So call them on a blocking thread, which
+//! owns the [`VmGuard`]: a caller that goes away can't release the lock during a move.
 
+pub(crate) mod held;
+mod pace;
+pub(crate) mod quiet;
 pub(crate) mod records;
 
 use crate::adoption::proc_alive_at;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
+use held::Held;
 use jkbase_orch::pause::{self, Api, Outcome, Resumed};
 use jkbase_orch::vm::DataDrive;
 use jkbase_substrate::disk_copy::{CopyDevices, Doubt};
+use pace::{Parts, make_ready};
+use quiet::Quiet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
@@ -45,9 +52,12 @@ pub(crate) struct Vm<'a> {
     pub drive_id: &'a str,
     pub drive: &'a dyn Drive,
     pub records: &'a dyn Records,
+    pub held: &'a dyn Held,
     /// Whether a write of this VM failed that its guest hasn't heard of ([`doubt`]).
     pub doubt: Doubt,
     pub budget: Duration,
+    /// How its I/O is held off the pause. `None` for an app's: that is only told if it is slow.
+    pub quiet: Option<Quiet>,
     /// Called at each step, for tests that stall or kill there.
     pub at: &'a dyn Fn(Step),
 }
@@ -144,26 +154,43 @@ fn is_of(lock: &VmGuard, d: &CopyDevices) -> Result<()> {
 /// One pause for the move from `old` to `new`, which `work` makes with what it is given.
 ///
 /// A jailed Firecracker's path is made to lead to `new` before the pause, as that may wait for a disk. It
-/// leads back if the VM stayed. If nobody knows, it is left: the request may still be carried out. A
-/// server that dies before the pause leaves the jail's node naming `new` by a device number that may be
-/// reused, for another's disk too, and the VMM may be the attacker's. Jailed VMs aren't copied; this has
-/// to be settled before they are.
+/// leads back if the VM stayed. If nobody knows, it is left: the request may still be carried out.
+///
+/// The VMM may be the attacker's, and the path names a device by a number that another's disk could get.
+/// So at every instant this server holds what the path leads to, and what the VM is on: `new` from before
+/// it is named, `old` until the VM has left it, still in the pause, or `new` until the path leads back.
+/// Where that can't be told or done, both stay held. What a server that dies in between leaves is put
+/// right by the sweep, before it lets go of any device.
 fn pause_to_move(
     vm: &Vm<'_>,
     (old, new): (&Path, &Path),
+    parts: &Parts,
     work: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
 ) -> Result<Outcome> {
     let name = |dev| vm.drive.seen_as(dev).context("Firecracker's path");
+    vm.held.also(new).context("hold the new device")?;
+    // If it fails, `new` stays held: a node half made may be left.
     let seen = name(new)?;
     let mut paused = pause::paused(vm.api, vm.budget, |p| {
-        work(&mut || p.move_drive(vm.drive_id, &seen))
+        work(&mut || {
+            parts.time("drive", || p.move_drive(vm.drive_id, &seen))?;
+            let let_go = parts.time("pins", || vm.held.only(new));
+            let_go.context("let go of the old device")
+        })
     });
+    if let Ok(o) = &paused {
+        parts.ends(o);
+    }
     let stayed = match &paused {
         Ok(o) => o.drive == pause::Drive::Old,
         Err(_) => true,
     };
-    if stayed && let Err(n) = name(old) {
-        let why = format!("and its path still leads to the new device: {n:#}");
+    let back = || {
+        name(old).context("its path still leads to the new device")?;
+        vm.held.only(old).context("the new device stays held")
+    };
+    if stayed && let Err(n) = back() {
+        let why = format!("and {n:#}");
         match &mut paused {
             Ok(o) => o.error = o.error.take().map(|e| e.context(why)),
             Err(_) => paused = paused.context(why),
@@ -186,21 +213,26 @@ pub(crate) fn there(lock: &VmGuard, d: &CopyDevices, from: &Path, vm: &Vm<'_>) -
     };
     // Before the move: a server that starts after a crash finds the VM on this loop or on the live
     // device over it, or it is still on the old one, which it then sees.
+    let parts = Parts::default();
     let named = vm.records.name(d.loop_dev()).context("records");
-    let mut moved = match named {
+    let ready = named.and_then(|()| {
+        (vm.at)(Step::Recorded);
+        make_ready(vm, d.id(), |until| Ok(step.ahead(until)?))
+    });
+    let mut moved = match ready {
         Err(e) => Moved::not(e),
-        Ok(()) => {
-            (vm.at)(Step::Recorded);
-            let paused = pause_to_move(vm, (from, d.node()), |go| {
+        Ok(holding) => {
+            let paused = pause_to_move(vm, (from, d.node()), &parts, |go| {
                 (vm.at)(Step::Paused);
-                step.ready()?;
+                parts.time("push", || step.ready())?;
                 (vm.at)(Step::Ready);
                 go()?;
                 (vm.at)(Step::Moved);
-                step.left()?;
+                parts.time("loop", || step.left())?;
                 (vm.at)(Step::Alone);
                 Ok(())
             });
+            drop(holding);
             match paused {
                 Err(e) => Moved::not(e),
                 Ok(o) => {
@@ -222,6 +254,7 @@ pub(crate) fn there(lock: &VmGuard, d: &CopyDevices, from: &Path, vm: &Vm<'_>) -
                 .map(|e| e.context(format!("and the records still name the new loop: {r:#}")));
         }
     }
+    parts.log(d.id(), "there", &moved);
     moved
 }
 
@@ -237,18 +270,26 @@ pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
         Ok(s) => s,
         Err(e) => return Moved::not(e),
     };
-    let paused = pause_to_move(vm, (d.node(), d.loop_dev()), |go| {
+    let holding = match make_ready(vm, d.id(), |until| Ok(step.ahead(until)?)) {
+        Ok(h) => h,
+        Err(e) => return Moved::not(e),
+    };
+    let parts = Parts::default();
+    let paused = pause_to_move(vm, (d.node(), d.loop_dev()), &parts, |go| {
         (vm.at)(Step::Paused);
-        step.ready()?;
+        parts.time("push", || step.ready())?;
         (vm.at)(Step::Ready);
         go()?;
         (vm.at)(Step::Moved);
         Ok(())
     });
-    match paused {
+    drop(holding);
+    let moved = match paused {
         Err(e) => Moved::not(e),
         Ok(o) => Moved::after(o),
-    }
+    };
+    parts.log(d.id(), "back", &moved);
+    moved
 }
 
 /// Held for reading by every move, a sleep's too, its push before the pause included, and by the flush

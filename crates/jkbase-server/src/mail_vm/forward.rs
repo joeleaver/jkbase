@@ -12,6 +12,7 @@ use super::room::Reserved;
 use super::stop;
 use super::upgrade::{self, Kept, inode, sync_parent};
 use super::versions::Reached;
+use crate::data_disk::end_copy_for_good;
 use crate::layer_plan::{self, LayerPlan};
 use crate::platform::unix_now;
 use crate::sparse;
@@ -180,6 +181,7 @@ impl Driver<'_> {
         k.sessions.cut_vm(&id);
         let lock = stop::stop_held(&k.platform, lock).await?;
         vm.reached(Reached::Stopped).await;
+        let lock = end_copy_for_good(&k.platform, lock).await?;
         let (lock, copy_ino) = copy(kept.clone(), lock).await?;
         drop(room); // the file says it all now
         vm.reached(Reached::CopyWhole).await;

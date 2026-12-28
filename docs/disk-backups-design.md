@@ -63,7 +63,6 @@ the app goes back to loop B and the devices go, by the same steps as [the sweep]
 **What isn't copied now:**
 
 - A disk whose VM is busy (being started, stopped or deployed) for 30 s, or whose last VM isn't proven dead.
-- **The disk of a jailed VM.** A server that starts after a crash couldn't find such a VM if it was left paused. No app's VM is jailed today.
 - Any disk, while another's snapshot is in place, also one that a crash or a failed way back left.
 - If a foreign loop holds the image for a moment, the job tries again twice, 2 s apart. For anything else it waits for the [usual retry](#when-a-copy-fails).
 
@@ -118,9 +117,32 @@ A pause may last **500 ms**. All requests of one pause go over one API connectio
 - **The copy counts only if its thread turned `FROZEN` into `COMMITTED`** under the same mutex, after the last check. Only one of the two can happen, so a thread that stalls and wakes late can't bless a torn copy.
 - A `PATCH` sent before the resume is carried out before it, in order. The VM then runs on the new device, which is as good a place as the old one, since step 2 was passed before the `PATCH` was sent.
 
-The watchdog doesn't wait for the copier: it resumes the VM even while a push-down hangs. **It can't cut short a `PATCH` that hangs inside Firecracker**, as the resume queues behind it. That `PATCH` only opens a ready device and closes one with nothing to write. If it
-takes 10 s all the same, the VM is stopped and cold-booted. In 45 round trips with stalls put in at random places around a 100 ms budget, no pause exceeded 102 ms, no void copy was
+The watchdog doesn't wait for the copier: it resumes the VM even while a push-down hangs. In 45 round trips with stalls put in at random places around a 100 ms budget, no pause exceeded 102 ms, no void copy was
 accepted and no accepted copy was wrong.
+
+**It can't cut short what Firecracker itself does.** Firecracker does its guest's I/O on the thread that answers requests, up to a queue's 256 requests in a row, and the `PATCH` and the resume wait behind that. With 1 s added to each request, one pause
+lasted 1,012 ms, 957 of them waiting for the resume's answer.
+
+So before a jailed VM's pause a rate limiter holds the I/O of every drive, and is lifted right after it (`jkbase_orch::io_hold`, `disk_moves/quiet.rs`). The long pause above was measured while Firecracker still logged each request, which can hold a VM paused as well (below). **Without those lines the hold gains little:** with 5, 20 and 50 ms added to each request, 132 pauses with it and 128 without were 86 and 202 ms at worst, two of those without over 100 ms, and none was cut off. The resume took as long either way (20 and 19 ms at worst). What it saves is pushing down in the pause: 35 against 181 ms at worst. The guest noticed no difference.
+
+- **It is always lifted.** A mark in `/run` stands from before the hold until Firecracker confirmed that it is gone. Without an answer it is asked again until the VM is gone, by the next server too. A snapshot of a jailed VM lifts it first. A server from before this feature doesn't look for the mark: see [going back](#going-back-to-an-older-server).
+- **What is held stays held for the whole pause, also once the hold is lifted.** Firecracker's API adapter keeps the event loop to itself from a pause until the resume, and its drives are served only from that loop (v1.15.1, `ApiServerAdapter::process`). So nothing is written while a paused VM changes its device, falling asleep too: the held requests go to the device it resumes or wakes on. The on-box test `what_is_held_waits_for_the_end_of_a_pause` checks this; run it before taking another version of Firecracker.
+- **What is left.** A new limiter lets one request per drive pass. The guest gets 50 ms to use it up. One that asks nothing of its disk until the last moment can have one request per drive in its pause, so the pause can last that long, and only its own.
+- **A jailed VM's Firecracker logs warnings and errors only.** At its default level it writes a line per API request, one of them with the VM already paused, and its log is a file on the same disk: by its source, a slow write there keeps the VM paused. A pause was once cut off because Firecracker took 3 s to begin it. That fits, but wasn't seen again with either level, so the cause isn't proven.
+- Then Firecracker must answer and the pages be pushed down within half the budget, in one of three tries. Else nothing is paused, the move fails with its reason as any other, and is tried again later.
+- **A move that failed.** There: no copy is made, the VM runs on where it was, and the disk is tried again after 5 minutes, then at doubling intervals. Back: the frozen view and its area go first, so nothing fills up, and the sweep asks again every minute. After an hour the log has an error.
+- **A jailed VM that is only slow is waited for.** One that doesn't resume is asked for up to 2 minutes while its threads wait for a disk, and only then stopped and cold-booted.
+
+**An app's VM is moved as before:** its I/O isn't held, no move is refused for a slow disk, and one that doesn't resume is asked once more and then stopped. The log says so if Firecracker was slow to answer just before.
+
+Each pause leaves one line in the log with the time of each of its parts: `paused a VM to move its disk`.
+
+**What a jailed guest notices is more than the pause.** One with 8 writers, a syncing one and readers of both drives timed itself (28 December, 0 to 3,000 ms added to each request, 24 round trips begun):
+
+- The longest pause by the server's clock was 64 ms, and none was cut off. 3 moves weren't begun.
+- By the guest's own clock it stood still for up to 528 ms from a pause on, 711 ms in the comparison above. The first of these pauses took 52 ms by the server's. What held the guest for the rest wasn't looked into.
+- It also stood still with no pause near: for up to 240 ms with nothing added, 1.1 s with 1 s added, and 3.5 s with 3 s added. **Its console is one cause:** Firecracker writes it to a file on the same disk, on the thread of the VM's only CPU. A pause asked for just then waits for that write. So a disk that hangs can hold such a guest for as long as it hangs, with or without a copy.
+- If Firecracker answers nothing for 10 s, the move is over and the VM is asked again as above.
 
 ### Names
 
@@ -243,6 +265,7 @@ A planned restart waits for a pause in progress. It doesn't wait for a copy to b
 - **First of all, take the `offer_disk_backups` line out of the backup config**, if the older server is from before disk backups. It refuses a config with a setting it doesn't know, and doesn't start.
 
 - **From a server that runs:** stop or upgrade it in the usual way. If it logs `a disk copy's devices stay for the next server`, do as after a crash.
+- **If `/run` has a file `jkbase-disk-held-*`,** a mail VM's disks may still be held, and an older server never lifts that. Not only a crash in a move leaves one: a planned stop does too, if its 3 s ran out during a move or the lift was still being tried again. Start the newer server once more and wait until the file is gone.
 - **After a crash:** start the newer server once more, let it come up, and stop it in the usual way. Then start the older one.
 - **If the newer one doesn't come up, or the older one runs already:** for each name that `dmsetup ls` shows with `jkbdisk-`, the frozen ones first: `dmsetup remove --retry '<name>'`. A live device that is busy still has its app on it: the older server stops that app when it starts, and the device can go then. The app boots at its next request. Then delete what is left in `disk-areas`, next to `data-disks`. A newer server also does all this by itself when it starts.
 
@@ -314,7 +337,7 @@ space with zeros and delete the file, which also makes the copies smaller. Givin
 
 - **A project setting in the control store**, `disk_backup`, off by default. Not in `jkbase.toml`: it costs money, and a deploy token or an old branch mustn't change it. The setting is the project's live disk item itself: on is one, off is none. The operator-only `offsite_backup` flag in the project's row, and `PUT /projects/{id}/offsite-backup`, came before it and are gone; a row that still has the flag loads, and the flag counts for nothing.
 - **The project's owner sets it** (`jkbase backup disk on|off`, console). An admin can too. Each change is logged with who and when.
-- It covers the project's app disk. A dedicated database VM's disk isn't copied: managed databases have their own backups, always. Nor is a mail VM's: it stays on its own loop for as long as it runs, so it can't be moved to a copy's device.
+- It covers the project's app disk. A dedicated database VM's disk isn't copied: managed databases have their own backups, always. Nor is a mail VM's yet: the copier can take one (a jailed VM's node, and what the server holds open for it, follow each move), but no job asks for it.
 - **Off, or the disk deleted:** the job stops, then a retire note goes, so every copy is gone about 30 days later. On again starts a **new item** (`data-disk:<incarnation>`, as databases do), because
   copies arriving for a retired item raise an alert.
 - **Billed on the image's allocated bytes** at each nightly copy, averaged over the month. Not on compressed size, which the tenant can't predict. Retired copies aren't billed.

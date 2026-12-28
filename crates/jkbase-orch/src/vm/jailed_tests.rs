@@ -64,6 +64,10 @@ fn every_limit_is_asked_for() {
     let after = |flag: &str| &args[args.iter().position(|a| a == flag).unwrap() + 1];
     assert_eq!(after("--uid"), "200002");
     assert_eq!(after("--gid"), "200002");
+    // It is Firecracker's own, so after the jailer's.
+    let own = args.iter().position(|a| a == "--").unwrap();
+    assert!(args.iter().position(|a| a == "--level").unwrap() > own);
+    assert_eq!(after("--level"), "Warn");
 }
 
 #[test]

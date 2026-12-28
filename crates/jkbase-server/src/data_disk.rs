@@ -2,10 +2,13 @@
 //! [`DiskLeaseGuard`] that releases it, and the quota-capped disk sizing ([`sizing`]).
 
 use crate::ha_lease::DISK_LEASE_TTL;
+use crate::platform::PlatformState;
 use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_launch::Launcher;
+use crate::vm_lock::VmGuard;
+use crate::vm_ops::to_the_end;
 use crate::vm_runtime::reap_firecracker;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use jkbase_substrate::disk_copy::Copies;
 use jkbase_substrate::{DataDiskProvider, Ensured, FenceToken, Lease, SubstrateError};
 use std::path::{Path, PathBuf};
@@ -212,15 +215,11 @@ pub(crate) async fn fence_data_disk(
 ) -> Result<DiskLeaseGuard> {
     let asked = tokio::time::Instant::now();
     let token = loop {
-        // A copy of the sleeping disk has it.
-        if let Some(t) = data_disk
-            .copies_of(project_id)
-            .and_then(|c| c.take_lease(project_id))
+        if let Some(copies) = data_disk.copies_of(project_id)
+            && let Some((_, t)) = copies.leases().into_iter().find(|(id, _)| id == project_id)
+            && let Some(t) = taken_over(lease.as_ref(), &t, || copies.take_lease(project_id)).await
         {
-            if lease.renew(&t, DISK_LEASE_TTL).await.is_ok() {
-                break t;
-            }
-            let _ = lease.release(&t).await;
+            break t;
         }
         match lease.acquire(project_id, host_id, DISK_LEASE_TTL).await {
             Ok(t) => break t,
@@ -254,6 +253,22 @@ pub(crate) async fn fence_data_disk(
         info!(project = %project_id, disk_mib, "grew data disk; the guest grows its fs at mount");
     }
     Ok(guard)
+}
+
+/// The lease `held` by a copy of the sleeping disk, which keeps it until it is renewed and `take` has it: a
+/// caller dropped meanwhile loses nothing. `None` if it is no longer good, or somebody was first.
+async fn taken_over(
+    lease: &dyn Lease,
+    held: &FenceToken,
+    take: impl FnOnce() -> Option<FenceToken>,
+) -> Option<FenceToken> {
+    let renewed = lease.renew(held, DISK_LEASE_TTL).await.is_ok();
+    let token = take()?;
+    if !renewed {
+        let _ = lease.release(&token).await;
+        return None;
+    }
+    Some(token)
 }
 
 /// The attach waits until the disk's last user has let go, 10 s in all (LocalLoop's bound), then it is an
@@ -348,6 +363,38 @@ pub(crate) async fn release_data_disk(
         None => token,
     };
     let _ = lease.release(&token).await;
+}
+
+/// The VM `vm` is the lock of is down, and its image is about to be read as a whole or to be another
+/// file: end the copy that may read on, or the next boot would go on to that one's device, over the file
+/// of before. A copy that is only being prepared is given up, and refuses another file by itself.
+///
+/// Runs to its end, and keeps the lock until then, even if the caller is dropped: the lease is in nobody's
+/// hands but its own from the copy to the release, and lost with it no VM could have the disk.
+pub(crate) async fn end_copy_for_good(
+    platform: &Arc<tokio::sync::Mutex<PlatformState>>,
+    vm: VmGuard,
+) -> Result<VmGuard> {
+    let platform = platform.clone();
+    to_the_end(async move {
+        let id = vm.id().to_string();
+        let (copies, lease) = {
+            let plat = platform.lock().await;
+            (plat.data_disk.copies_of(&id).cloned(), plat.lease.clone())
+        };
+        let Some(copies) = copies else {
+            return Ok(vm);
+        };
+        // Whatever comes of the rest, no copy has it any more that could renew or release it.
+        let by_copy = copies.take_lease(&id);
+        let ended = tokio::task::spawn_blocking(move || copies.end(&id)).await;
+        if let Some(token) = by_copy {
+            lease.release(&token).await?;
+        }
+        ended?.context("end the copy of its disk")?;
+        Ok(vm)
+    })
+    .await
 }
 
 /// End the copy of a disk no VM has any more, so that nothing keeps a loop on it. A preparation goes on:
@@ -542,6 +589,66 @@ mod tests {
         assert_eq!(asked, 1);
         assert!(began.elapsed() < Duration::from_secs(5));
         reaper.join().unwrap().unwrap();
+    }
+
+    /// A lease on a disk that is slow for `takes`.
+    struct SlowLease(FlockLease, Duration);
+
+    impl Backend for SlowLease {
+        fn backend_name(&self) -> &str {
+            "slow"
+        }
+        fn caps(&self) -> Caps {
+            self.0.caps()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Lease for SlowLease {
+        async fn acquire(
+            &self,
+            scope: &str,
+            holder: &str,
+            ttl: Duration,
+        ) -> jkbase_substrate::Result<FenceToken> {
+            self.0.acquire(scope, holder, ttl).await
+        }
+        async fn renew(
+            &self,
+            token: &FenceToken,
+            ttl: Duration,
+        ) -> jkbase_substrate::Result<FenceToken> {
+            tokio::time::sleep(self.1).await;
+            self.0.renew(token, ttl).await
+        }
+        async fn release(&self, token: &FenceToken) -> jkbase_substrate::Result<()> {
+            self.0.release(token).await
+        }
+        async fn current(&self, scope: &str) -> jkbase_substrate::Result<Option<FenceToken>> {
+            self.0.current(scope).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copys_lease_outlives_a_boot_dropped_while_it_renews() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || FlockLease::open(dir.path(), "h").unwrap();
+        let mut lease = SlowLease(open(), Duration::from_secs(60));
+        let held = lease.acquire("p", "h", DISK_LEASE_TTL).await.unwrap();
+        let copy = std::cell::RefCell::new(Some(held.clone()));
+        let boot = taken_over(&lease, &held, || copy.borrow_mut().take());
+        let dropped = tokio::time::timeout(Duration::from_millis(20), boot).await;
+        assert!(dropped.is_err());
+        assert!(copy.borrow().is_some(), "lost with the boot");
+        // The next boot has it from there.
+        lease.1 = Duration::ZERO;
+        let next = taken_over(&lease, &held, || copy.borrow_mut().take()).await;
+        assert!(next.is_some() && copy.borrow().is_none());
+        // One that is no longer good is taken from the copy all the same.
+        lease.release(&held).await.unwrap();
+        *copy.borrow_mut() = Some(held.clone());
+        let lost = taken_over(&lease, &held, || copy.borrow_mut().take()).await;
+        assert!(lost.is_none() && copy.borrow().is_none());
     }
 
     #[tokio::test]
