@@ -184,7 +184,7 @@ async fn how_far_a_check_went_reaches_the_catalogue() {
             // Another copy's row that can't be read has each recorded by itself.
             let other = b.r.control.project_generation(PROJECT).unwrap().unwrap();
             let other = (b.r.control)
-                .backup_item(PROJECT, &other, ItemKind::Database, "database:x")
+                .backup_item(PROJECT, &other, ItemKind::Files, "of-another")
                 .unwrap();
             let sent = SentObject {
                 name: "r/b".into(),
