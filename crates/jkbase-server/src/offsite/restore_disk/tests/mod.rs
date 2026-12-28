@@ -4,6 +4,9 @@
 mod choose;
 mod crash;
 mod database;
+mod mail;
+mod mail_apart;
+mod mail_left;
 mod onbox;
 mod owner;
 mod place;
@@ -17,8 +20,9 @@ use super::super::restore::interrupt::Interrupt;
 use super::super::restore::room::Free;
 use super::super::restore::tests::command::{Logs, private};
 use super::super::restore_db;
+use super::choose::Kind;
 use super::cli::run_with;
-use super::mark::{self, Mark};
+use super::mark::{self, FileIs, Mark};
 use super::place::{Places, Step};
 use crate::slow_remote::tests::fake_s3::FakeS3;
 use jkbase_backup::{ItemId, ItemKind};
@@ -27,7 +31,7 @@ use jkbase_control::store::{BackupCopy, Project, SentObject, SnapshotMeta, Store
 use jkbase_seal::Identity;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -51,6 +55,8 @@ thread_local! {
     static ASKED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     /// Bytes free, if not what there really are.
     static FREE: Cell<Option<u64>> = const { Cell::new(None) };
+    /// The file system keeps no birth times.
+    static NO_BIRTHS: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(super) fn after(s: Step) -> anyhow::Result<()> {
@@ -71,6 +77,10 @@ pub(super) fn free(at: &Path) -> anyhow::Result<Free> {
         bytes: FREE.get().unwrap_or(real.bytes),
         ..real
     })
+}
+
+pub(super) fn born(of: &Metadata) -> Option<FileIs> {
+    FileIs::of(of).filter(|_| !NO_BIRTHS.get())
 }
 
 /// The machine before it is lost.
@@ -262,7 +272,7 @@ impl New {
     }
 
     fn copies(&self, project: &str) -> Vec<BackupCopy> {
-        let all = super::choose::copies(&self.control(), project).unwrap();
+        let all = super::choose::copies(&self.control(), project, Kind::App).unwrap();
         all.into_iter().map(|f| f.copy).collect()
     }
 
