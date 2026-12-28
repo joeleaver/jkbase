@@ -48,13 +48,17 @@ pub(super) fn dropped_line(dropped: &Value) -> Option<String> {
 
 /// The state of a project's mailboxes in words.
 pub(super) fn plane_state(plane: &Value) -> String {
+    let state = text(plane, "state");
     match plane["restoring"] == true {
+        true if ["off", "revoked"].contains(&state) => format!(
+            "{state}, with a restore from a copy unfinished: it goes on once the project's mail is on again"
+        ),
         true => {
             "being restored from a copy: nobody can read or send mail until that is done, and mail \
                  that arrives waits (see: jkbase mail mailboxes restored)"
                 .into()
         }
-        false => printable(text(plane, "state")),
+        false => printable(state),
     }
 }
 
@@ -94,6 +98,10 @@ fn restored_lines(answer: &Value) -> String {
     };
     line(match date(&r["through_unix"]) {
         Some(at) => format!("Open again since {at}."),
+        None if r["stopped"] == true => {
+            "The restore isn't finished, and the project's mail is switched off: it goes on once that is on again."
+                .into()
+        }
         None => {
             "It is still being restored: nobody can read or send mail, and mail that arrives waits."
                 .into()
@@ -124,7 +132,7 @@ fn restored_lines(answer: &Value) -> String {
         );
         letters.iter().for_each(|l| line(letter_line(l)));
         if more > 0 {
-            line(format!("  and at least {more} more"));
+            line(format!("  and about {more} more"));
         }
     }
     let remade: Vec<&Value> = r["remade"].as_array().into_iter().flatten().collect();
@@ -215,9 +223,13 @@ pub(super) async fn run_drop_queue(
         project_segment(project)?
     );
     admin_post(api, &path, token, json!({ "restored_at": restored_at })).await?;
+    let when = match answer["restore"]["stopped"] == true {
+        true => "once the project's mail is on again",
+        false => "within a minute",
+    };
     println!(
-        "On record. The server begins the steps again within a minute; look with: jkbase mail admin \
-         restored {project}"
+        "On record. The server begins the steps again {when}; look with: jkbase mail admin restored \
+         {project}"
     );
     Ok(())
 }
@@ -248,7 +260,7 @@ mod tests {
             "jo\\u{1b}[2J@a.example",
             "x\\u{202e}@b.example, at least 2 more",
             "(no sender)",
-            "and at least 3 more",
+            "and about 3 more",
             "kim\\u{2066}@a.example",
             "and 1 more",
         ] {
@@ -290,6 +302,15 @@ mod tests {
     fn a_state_in_plain_words() {
         let p = json!({"state": "starting", "restoring": true});
         assert!(plane_state(&p).starts_with("being restored"));
+        let p = json!({"state": "revoked", "restoring": true});
+        assert!(plane_state(&p).starts_with("revoked, with a restore"));
+        let mut a = answer();
+        a["restore"]["stopped"] = json!(true);
+        let out = restored_lines(&a);
+        assert!(
+            out.contains("switched off") && !out.contains("arrives waits"),
+            "{out}"
+        );
         assert_eq!(
             plane_state(&json!({"state": "on"})),
             "on",

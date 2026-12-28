@@ -408,8 +408,9 @@ without one, so somebody changed the directory, or the disk is failing. It may b
 - It fails, and `restored` says why. The server tries again by itself, with growing pauses; the log has each try. Remove the cause it names: no
   room or memory, a base image without this version's agent (install it), a mailbox row that can't be read.
 - A restart of the server is safe at any moment: the steps begin anew.
-- The copy itself is the cause (its mail server doesn't start, or its answers are refused each time): put an older one back, with the
-  server stopped as for an app's disk above: `restore-disk --mail --project <id> --record <name> --replace`. The disk that is here is kept.
+- The copy itself is the cause (its mail server doesn't start, or its answers are refused each time): put an older one back.
+  **First save what `jkbase mail admin restored <project>` prints:** the new restore begins its lists anew, and a letter cancelled now that the older
+  copy doesn't have is named nowhere else. Then, with the server stopped as for an app's disk above: `restore-disk --mail --project <id> --record <name> --replace`. The disk that is here is kept.
 - Only its queue is (the reason names letters or the queue, and mail matters more than what waits there): `jkbase mail admin drop-restored-queue <project>`.
   **It deletes every letter still waiting in that queue, also those between the project's own mailboxes, for good.** It is refused before a try has failed and
   after the end; it is on record with your account and the time, and the owner sees that it was done, and when.
