@@ -222,7 +222,7 @@ fn real_vm_moves_there_and_back() {
             held: &crate::disk_moves::held::NotHeld,
             doubt: Doubt::new(s.dir.join("doubt"), "real"),
             budget: pause::BUDGET,
-            quiet: None,
+            is_jailed: false,
             at: &|_| {},
         };
         let heard = confirmed(&log);

@@ -156,7 +156,7 @@ fn a_server_that_dies() {
         held: &crate::disk_moves::held::NotHeld,
         doubt: doubt(rec.fc_pid, rec.fc_starttime),
         budget: pause::BUDGET,
-        quiet: None,
+        is_jailed: false,
         at,
     };
     let img = site.copies.img(&id);
@@ -354,7 +354,7 @@ fn an_abandoned_copy_is_swept_while_the_server_runs() {
         held: &crate::disk_moves::held::NotHeld,
         doubt: doubt(fc.pid, fc.starttime),
         budget: pause::BUDGET,
-        quiet: None,
+        is_jailed: false,
         at: &|_| {},
     };
     let mut from = on;
