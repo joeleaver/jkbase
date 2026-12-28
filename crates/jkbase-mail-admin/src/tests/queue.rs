@@ -152,12 +152,19 @@ async fn the_writer_hears_nothing_and_nothing_goes_out() {
 }
 
 #[tokio::test]
-async fn a_long_queue_is_gone_through_to_its_end() {
+async fn a_long_queue_is_listed_at_once_and_gone_through_to_its_end() {
     let ours = (0..1100).map(|n| letter(&format!("a{n}"), FRIEND, &[ALICE]));
     let outside = (0..1100).map(|n| letter(&format!("b{n}"), ALICE, &[FRIEND]));
     let vm = vm(ours.chain(outside).collect());
-    let (done, listed) = cancel(vm).await;
-    assert_eq!((done.unwrap().letters, listed.len()), (1100, 1100));
+    // The store's "so many more" is what one call brings.
+    let mut calls = Vec::new();
+    let list = |letters: Vec<OutsideLetter>| {
+        calls.push(letters.len());
+        std::future::ready(Ok(()))
+    };
+    let client = Client::new(vm, SECRET);
+    let done = cancel_outside(&client, &table(), list).await.unwrap();
+    assert_eq!((done.letters, calls), (1100, vec![1100]));
     assert_eq!(waiting(vm).len(), 1100);
 }
 
@@ -253,6 +260,26 @@ async fn a_liar_doesnt_keep_the_host() {
     let done = cancel_outside(&endless(true), &table(), list).await;
     is_broken(done, "still wait");
     assert!(calls.load(Ordering::Relaxed) < 50);
+
+    // As much as an answer holds, again and again.
+    let huge = says(|m, a| {
+        let ids: Vec<_> = (0..2000).map(|i| format!("i{i}")).collect();
+        let first = a["position"].as_u64().unwrap_or(0) == 0;
+        let said = match m {
+            "x:QueuedMessage/query" => json!({"ids": if first { ids } else { vec![] }}),
+            _ => {
+                let to = format!("{}@elsewhere.example", "x".repeat(80_000));
+                let ids = a["ids"].as_array().unwrap().iter();
+                let all = ids.map(|i| letter(i.as_str().unwrap(), ALICE, &[&to]));
+                json!({"list": all.collect::<Vec<_>>()})
+            }
+        };
+        result(m, said)
+    });
+    is_broken(
+        cancel_outside(&huge, &table(), list).await,
+        "too much to keep",
+    );
 
     // A list that never comes back stands for calls that all take their ten seconds.
     let never = |_| std::future::pending::<anyhow::Result<()>>();

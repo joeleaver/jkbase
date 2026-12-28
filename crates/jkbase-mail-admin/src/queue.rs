@@ -24,8 +24,9 @@ pub(crate) const PARKED: &str = "2200-01-01T00:00:00Z";
 /// Letters asked for, and changed, at once. One with its 50 recipients is about 30 KiB, an answer at
 /// most 1 MiB.
 const BATCH: usize = 10;
-/// Letters listed at once: the caller writes to its disk each time.
-const LISTED: usize = 100;
+/// Of ids and addresses kept in memory, as all is listed before anything is changed: twice what
+/// 10,000 letters to 50 people take.
+const MAX_KEPT: usize = 32 << 20;
 /// The whole queue is looked at again until nothing is left to do, this often at most.
 const ROUNDS: usize = 5;
 /// Before the next look, if the VM said no to something.
@@ -195,8 +196,9 @@ impl Todo {
 }
 
 /// Cancel what waits for outside addresses in a restored disk's queue: `wanted` is all mailboxes of
-/// the project. `list` gets the letters **before** they are cancelled, up to 100 at a time, and
-/// must have them on disk when it returns `Ok`; on `Err` nothing of them is touched.
+/// the project. `list` gets all the letters **before** the first is cancelled, with all their
+/// outside recipients, and must have them on disk when it returns `Ok`; on `Err` nothing is touched.
+/// It is called again only for letters that a later look finds.
 ///
 /// `Ok` only once a look at the whole queue found nothing left. May be cut off anywhere and called
 /// again: a letter that was listed and not yet cancelled is listed again, one parked isn't. Nothing
@@ -236,42 +238,45 @@ where
     // By id: a letter that takes more than one round is one letter.
     let mut listed = BTreeSet::new();
     for _ in 0..ROUNDS {
-        let (mut parked, mut found, mut refused) = (0, false, false);
-        for ids in client.ids(Kind::Waiting).await?.chunks(LISTED) {
-            let (mut letters, mut todos) = (Vec::new(), Vec::new());
-            for ids in ids.chunks(BATCH) {
-                for letter in client.get::<Waits>(Kind::Waiting, ids).await? {
-                    let (todo, to) = todo(&letter, inside);
-                    parked += usize::from(todo.waits);
-                    if todo.is_nothing() {
-                        continue;
-                    }
-                    if !to.is_empty() && listed.insert(letter.id.clone()) {
-                        letters.push(OutsideLetter {
-                            id: letter.id.clone(),
-                            from: letter.return_path,
-                            queued_at: time(&letter.created_at),
-                            to,
-                        });
-                    }
-                    todos.push((letter.id, todo.wire()));
+        let (mut parked, mut kept, mut refused) = (0, 0, false);
+        let (mut letters, mut todos) = (Vec::new(), Vec::new());
+        for ids in client.ids(Kind::Waiting).await?.chunks(BATCH) {
+            for letter in client.get::<Waits>(Kind::Waiting, ids).await? {
+                let (todo, to) = todo(&letter, inside);
+                parked += usize::from(todo.waits);
+                if todo.is_nothing() {
+                    continue;
                 }
-            }
-            if !letters.is_empty() {
-                list(letters).await.map_err(Error::Broken)?;
-            }
-            for some in todos.chunks(BATCH) {
-                found = true;
-                let changes = some.iter().cloned().collect();
-                // What it says of it doesn't count: the next look does. A letter that went
-                // meanwhile is refused too.
-                match client.call(Op::ChangeWaiting(changes)).await {
-                    Err(Error::Refused(_)) => refused = true,
-                    said => drop(said?),
+                let addresses = todo.out.iter().chain(&todo.park);
+                kept += letter.id.len() + letter.return_path.len();
+                kept += addresses.map(String::len).sum::<usize>();
+                if kept > MAX_KEPT {
+                    return Err(broken("the queue is too much to keep"));
                 }
+                if !to.is_empty() && listed.insert(letter.id.clone()) {
+                    letters.push(OutsideLetter {
+                        id: letter.id.clone(),
+                        from: letter.return_path,
+                        queued_at: time(&letter.created_at),
+                        to,
+                    });
+                }
+                todos.push((letter.id, todo));
             }
         }
-        if !found {
+        if !letters.is_empty() {
+            list(letters).await.map_err(Error::Broken)?;
+        }
+        for some in todos.chunks(BATCH) {
+            let changes = some.iter().map(|(id, t)| (id.clone(), t.wire()));
+            // What it says of it doesn't count: the next look does. A letter that went meanwhile is
+            // refused too.
+            match client.call(Op::ChangeWaiting(changes.collect())).await {
+                Err(Error::Refused(_)) => refused = true,
+                said => drop(said?),
+            }
+        }
+        if todos.is_empty() {
             return Ok(Cancelled {
                 letters: listed.len(),
                 parked,

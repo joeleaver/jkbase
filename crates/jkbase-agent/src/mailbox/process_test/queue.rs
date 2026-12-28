@@ -216,7 +216,7 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!((relay.came(), waiting(&mail).await.len()), (0, copied));
 
-    // Cut off at some calls of the first round and of the changes; then to its end.
+    // Cut off while it reads (some 110 calls at first) and while it changes; then to its end.
     let table = [
         wanted(1, "alice@customer.example", &[], Access::Open),
         wanted(2, BOB, &[], Access::Suspended),
@@ -225,10 +225,10 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     let mut listed = Vec::new();
     for (at, how) in [
         (1, Cut::Unsent),
-        (5, Cut::Unheard),
-        (13, Cut::Unsent),
-        (13, Cut::Unheard),
-        (30, Cut::Unheard),
+        (50, Cut::Unheard),
+        (130, Cut::Unsent),
+        (130, Cut::Unheard),
+        (80, Cut::Unheard),
     ] {
         let (done, more) = cancel(&mail, &Way::cut(at, how), &table).await;
         assert!(done.is_err(), "{at} {how:?}");
