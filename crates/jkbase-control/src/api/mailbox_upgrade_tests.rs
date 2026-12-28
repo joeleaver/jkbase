@@ -4,7 +4,7 @@
 use super::mail_outbound_tests::{json, tenant};
 use super::mailboxes_tests::ready;
 use super::*;
-use crate::store::{MailboxPlane, PlaneStep, UpgradeMove, UpgradeStep};
+use crate::store::{MailboxPlane, PlaneState, PlaneStep, UpgradeMove, UpgradeStep};
 use anyhow::Context;
 use serde_json::{Value, json as j};
 use std::sync::Mutex;
