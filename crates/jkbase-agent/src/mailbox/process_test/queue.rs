@@ -135,6 +135,13 @@ async fn change(mail: &Mail, letter: &Value, patch: Value) {
         .await;
 }
 
+/// When Bob's part is tried again, if it was and he had no room.
+fn retried_at(letter: &Value) -> Option<&str> {
+    let bob = &letter["recipients"][BOB];
+    let failed = bob["status"]["@type"] == "TemporaryFailure";
+    bob["retryDue"].as_str().filter(|_| failed)
+}
+
 /// Bob's part of these is due then.
 async fn bob_is_due(mail: &Mail, letters: &[Value], at: &str) {
     for some in letters.chunks(100) {
@@ -171,7 +178,29 @@ async fn serve_held(mail: &Mail) -> tokio::process::Child {
     panic!("not listening\n{}", mail.log());
 }
 
-/// Runs [`cancel_outside`], and gives what it listed, by portion.
+fn ids_of(letters: &[OutsideLetter]) -> BTreeSet<String> {
+    letters.iter().map(|l| l.id.clone()).collect()
+}
+
+/// The ids of those that wait for anybody but these of the project's.
+fn for_outside(letters: &[Value], ours: &[&str]) -> BTreeSet<String> {
+    let is_ours = |address: &str| {
+        let name = address.strip_suffix("@customer.example");
+        name.is_some_and(|name| ours.contains(&name))
+    };
+    let waits = |(address, r): (&String, &Value)| {
+        let kind = r["status"]["@type"].as_str().unwrap();
+        ["Scheduled", "TemporaryFailure"].contains(&kind) && !is_ours(address)
+    };
+    let outside = letters
+        .iter()
+        .filter(|l| l["recipients"].as_object().unwrap().iter().any(waits));
+    outside
+        .map(|l| l["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Runs [`cancel_outside`], and gives what it listed, by portion: no letter twice.
 async fn cancel(
     mail: &Mail,
     way: &Way,
@@ -193,6 +222,8 @@ async fn cancel_at(
     };
     let done = cancel_outside(&way.client(mail), all, restored_at, list).await;
     let done = done.map(|c| (c.letters, c.parked)).map_err(Into::into);
+    let every = listed.concat();
+    assert_eq!(ids_of(&every).len(), every.len(), "twice in one run");
     (done, listed)
 }
 
@@ -285,6 +316,7 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!((relay.came(), waiting(&mail).await.len()), (0, copied));
 
+    let ours = ["alice", "bob", "carol", "dave", "erin"];
     let table = [
         wanted(1, "alice@customer.example", &[], Access::Open),
         wanted(2, BOB, &[], Access::Suspended),
@@ -293,11 +325,23 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
         wanted(5, "erin@customer.example", &[], Access::Open),
     ];
     let all = AllMailboxes::of_rows(table.into_iter().map(anyhow::Ok)).unwrap();
+    let outside = for_outside(&waiting(&mail).await, &ours);
+    let bobs_own = waits_for(&mail, &[BOB]).await["id"].clone();
+    let bobs_own = bobs_own.as_str().unwrap();
+    assert!(!outside.contains(bobs_own) && outside.len() == copied - 1);
+    let due_first = waiting_ids(&mail).await.into_iter().take(QUEUE_PORTION);
+    let mut due_first: BTreeSet<_> = due_first
+        .map(|id| id.as_str().unwrap().to_string())
+        .collect();
     let mut listed: Vec<OutsideLetter> = Vec::new();
     // Killed between a list and what is cancelled of it, which is the 12th call: nothing is gone, and
     // the same portion is listed again.
     let (done, first) = cancel(&mail, &Way::cut(12, Cut::Unsent), &all).await;
-    assert!(done.is_err() && first.len() == 1 && first[0].len() == QUEUE_PORTION);
+    assert!(done.is_err() && first.len() == 1);
+    // Of the first hundred due, all but the letter for Bob alone.
+    assert!(due_first.remove(bobs_own));
+    assert_eq!(ids_of(&first[0]), due_first);
+    assert_eq!(first[0].len(), QUEUE_PORTION - 1);
     assert_eq!(waiting(&mail).await.len(), copied);
     // In the middle of it, with ten letters gone; then while it reads, and some portions on.
     for (at, how) in [
@@ -314,8 +358,7 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
         }
         listed.extend(more.into_iter().flatten());
         // Whatever is gone was listed.
-        let ids: BTreeSet<&str> = listed.iter().map(|l| &*l.id).collect();
-        assert!(ids.len() >= copied - waiting(&mail).await.len());
+        assert!(ids_of(&listed).len() >= copied - waiting(&mail).await.len());
     }
     let began = std::time::Instant::now();
     let (done, more) = cancel(&mail, &Way::whole(), &all).await;
@@ -324,8 +367,15 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     let more: Vec<_> = more.into_iter().flatten().collect();
     assert_eq!(done.unwrap(), (more.len(), 3));
     listed.extend(more);
-    let ids: BTreeSet<&str> = listed.iter().map(|l| &*l.id).collect();
-    assert_eq!(ids.len(), MANY + WIDE + 5, "all but the one for Bob alone");
+    // Each that was for outside, and nothing else: only what a kill came between is listed again.
+    assert_eq!(ids_of(&listed), outside);
+    assert_eq!(outside.len(), MANY + WIDE + 5);
+    let own = waits_for(&mail, &[BOB]).await;
+    assert_eq!(own["id"], bobs_own);
+    assert_eq!(
+        own["recipients"][BOB]["status"]["@type"],
+        "TemporaryFailure"
+    );
     let mixed = listed.iter().find(|l| l.to.len() == 2).unwrap();
     assert_eq!(mixed.to, [FRIEND, OTHER]);
     assert_eq!(mixed.from, carol.address);
@@ -341,6 +391,9 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
         assert_eq!(more.into_iter().flatten().count(), parked);
     }
 
+    let parked = for_outside(&waiting(&mail).await, &ours);
+    assert_eq!(parked.len(), 3);
+
     // More than one answer tells, of all kinds.
     let bulk = (0..MIXED).map(|n| {
         let writer = [&carol, &dave, &erin][n % 3];
@@ -349,6 +402,8 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     });
     write_many(&bulk.collect::<Vec<_>>()).await;
     assert_eq!(waiting_ids(&mail).await.len(), MIXED + 4);
+    let mut outside = for_outside(&waiting(&mail).await, &ours);
+    outside.retain(|id| !parked.contains(id));
     let began = std::time::Instant::now();
     let way = Way::whole();
     let (done, more) = cancel_at(&mail, &way, &all, AGAIN).await;
@@ -358,6 +413,7 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     // The hour that a run may take is reckoned with it.
     assert!(each < Duration::from_millis(40), "{each:?}");
     assert_eq!(done.unwrap(), (MIXED / 10 * 9, MIXED / 10 + 3));
+    assert_eq!(ids_of(&more.concat()), outside);
     let ours = waiting(&mail).await;
     assert_eq!(ours.len(), MIXED / 5 + 4);
     let bobs = ours.iter().filter(|l| {
@@ -379,10 +435,19 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     let way = Way::whole();
     let client = way.client(&mail);
     assert!(clear_parked(&client).await.unwrap() > 0);
-    room(&mail, &bob, 100 << 20).await;
     let hidden = hidden["id"].clone();
-    let mut others = waiting(&mail).await;
-    others.retain(|l| l["id"] != hidden);
+    // Each was tried for him: one that is on its way must not be changed.
+    let mut others = Vec::new();
+    for _ in 0..240 {
+        others = waiting(&mail).await;
+        others.retain(|l| l["id"] != hidden);
+        if others.iter().all(|l| retried_at(l) > Some(due)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(others.iter().all(|l| retried_at(l) > Some(due)));
+    room(&mail, &bob, 100 << 20).await;
     bob_is_due(&mail, &others, due).await;
     mail.brings(&bob, "Subject: mixed").await;
     mail.brings(&bob, "Subject: ours").await;
