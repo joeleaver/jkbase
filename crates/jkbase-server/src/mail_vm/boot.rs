@@ -96,8 +96,14 @@ async fn server_answers(
             return Ok(());
         }
         if asked.elapsed() > SERVER_WAIT {
+            let why = match held {
+                true => {
+                    "; in a hold only this server's base image and a mail layer with the role start it"
+                }
+                false => "",
+            };
             bail!(
-                "{HEALTH_NAME} didn't answer within {} s",
+                "{HEALTH_NAME} didn't answer within {} s{why}",
                 SERVER_WAIT.as_secs()
             );
         }
@@ -115,8 +121,8 @@ async fn server_answers(
 }
 
 /// Whether the mail server answers. **In a restore's hold (`held`) one that doesn't hold its queue is
-/// an error**, and is stopped for it: an agent from before that fact starts it to send. The relay
-/// refuses that, but writers would hear that their old letters failed.
+/// an error**, and is stopped for it. A second line: an agent from before the hold finds no facts
+/// ([`MailboxFacts::HELD_FILE`]) and starts none.
 fn is_up(health: &serde_json::Value, held: bool) -> Result<bool> {
     let up = mail_server_up(health);
     ensure!(

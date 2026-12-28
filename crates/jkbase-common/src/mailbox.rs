@@ -129,7 +129,7 @@ pub const EXPORT_PERMISSIONS: &[&str] = &[
 /// the account, not against a password.
 pub const RECEIVING_PERMISSIONS: &[&str] = &["emailReceive", "calendarSchedulingReceive"];
 
-/// Host-authored facts for the mail VM, baked into its metadata image (`_mailbox.json`). Holds a
+/// Host-authored facts for the mail VM, baked into its metadata image ([`Self::file`]). Holds a
 /// secret: like every `_` file it is never served. No file, or one that isn't
 /// [valid](Self::validate), and Stalwart isn't started.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,8 +145,8 @@ pub struct MailboxFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_at: Option<u64>,
     /// The restore isn't through: the mail server runs as [`QUEUE_HELD_ROLE`]. Its own fact, as
-    /// `restored_at` stays. The host lifts it with a new image and a start; an agent from before it
-    /// reads past it, so the host looks for [`QUEUE_HELD_STATUS`] in the health answer.
+    /// `restored_at` stays. The host lifts it with a new image and a start. An agent from before it
+    /// would read past it and send, so such facts are in a file of another name ([`Self::HELD_FILE`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hold_queue: bool,
 }
@@ -156,6 +156,8 @@ pub struct MailboxFacts {
 pub const QUEUE_HELD_ROLE: &str = "queue-held";
 
 /// Beside `running` in the agent's health answer: whether the mail server was started in that role.
+/// Not whether it took it: one that can't read its roles at that moment logs so and sends, and has no
+/// way to be asked.
 pub const QUEUE_HELD_STATUS: &str = "queue_held";
 
 /// Never the secret (P0-MBX-7).
@@ -176,6 +178,40 @@ const RESTORED_AT: std::ops::Range<u64> = 1_735_689_600_000_000..7_258_118_400_0
 impl MailboxFacts {
     /// Metadata-image filename. `_`-prefixed, so the agent's static server never serves it.
     pub const FILE: &'static str = "_mailbox.json";
+
+    /// The name instead of [`Self::FILE`] while the queue is held. An agent or a server that doesn't
+    /// know the hold finds no facts then, and starts no mail server.
+    pub const HELD_FILE: &'static str = "_mailbox-held.json";
+
+    /// Where they are written.
+    pub fn file(&self) -> &'static str {
+        match self.hold_queue {
+            true => Self::HELD_FILE,
+            false => Self::FILE,
+        }
+    }
+
+    /// From an image, by `read` of a file there: `Ok(None)` if it has none of the two. The held one
+    /// counts if both are there, and must say that it holds.
+    pub fn find<E>(
+        mut read: impl FnMut(&'static str) -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<Option<Result<Self, &'static str>>, E> {
+        let held = read(Self::HELD_FILE)?;
+        let must_hold = held.is_some();
+        let bytes = match held {
+            Some(bytes) => Some(bytes),
+            None => read(Self::FILE)?,
+        };
+        Ok(bytes.map(|bytes| {
+            // Not the parser's own message, which can quote what it read (P0-MBX-7).
+            let facts: Self =
+                serde_json::from_slice(&bytes).map_err(|_| "mail facts don't parse")?;
+            match facts.hold_queue || !must_hold {
+                true => Ok(facts),
+                false => Err("mail facts of a hold don't hold"),
+            }
+        }))
+    }
 
     /// The values end up inside Stalwart's settings, where some fields are expressions: a quote or
     /// a `$` in one would change what the settings say, so only plain names, URLs and secrets pass.
@@ -318,6 +354,29 @@ mod tests {
         f.hold_queue = true;
         let json = serde_json::to_value(&f).unwrap();
         assert_eq!(serde_json::from_value::<MailboxFacts>(json).unwrap(), f);
+    }
+
+    /// The first to look for is the held one, and it must hold.
+    #[test]
+    fn facts_of_a_hold_are_in_a_file_of_their_own() {
+        let mut f = facts();
+        assert_eq!(f.file(), "_mailbox.json");
+        let free = serde_json::to_vec(&f).unwrap();
+        f.hold_queue = true;
+        assert_eq!(f.file(), "_mailbox-held.json");
+        let held = serde_json::to_vec(&f).unwrap();
+        let find = |in_held: Option<&Vec<u8>>, in_free: Option<&Vec<u8>>| {
+            let found = MailboxFacts::find(|name| {
+                let of_hold = name == MailboxFacts::HELD_FILE;
+                Ok::<_, ()>(if of_hold { in_held } else { in_free }.cloned())
+            });
+            found.unwrap().map(|f| f.map(|f| f.hold_queue))
+        };
+        assert_eq!(find(None, None), None);
+        assert_eq!(find(None, Some(&free)), Some(Ok(false)));
+        assert_eq!(find(Some(&held), Some(&free)), Some(Ok(true)));
+        assert!(find(Some(&free), Some(&free)).unwrap().is_err());
+        assert!(MailboxFacts::find(|_| Err(())).is_err());
     }
 
     /// A fact missing from the file must fail the parse, not become an empty password.

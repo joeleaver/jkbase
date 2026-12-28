@@ -133,11 +133,10 @@ pub(crate) fn mail_facts_of(image: &Path) -> Result<Option<MailboxFacts>> {
     if !image.exists() {
         return Ok(None);
     }
-    let facts = read_baked(image, MailboxFacts::FILE)?.context("the mail image has no facts")?;
-    // Not the parser's words: they may quote the secret.
-    serde_json::from_slice(&facts)
+    MailboxFacts::find(|name| read_baked(image, name))?
+        .context("the mail image has no facts")?
         .map(Some)
-        .map_err(|_| anyhow::anyhow!("the mail image's facts can't be read"))
+        .map_err(|e| anyhow::anyhow!("the mail image: {e}"))
 }
 
 /// Make `image` say `facts`; nothing if it does. Only while its VM is down.
@@ -180,7 +179,7 @@ pub(crate) fn write_new_mail_image(
     let (stage, tmp) = (work.join("stage"), work.join("image"));
     {
         private_dir(&stage)?;
-        write_fresh(&stage.join(MailboxFacts::FILE), &serde_json::to_vec(facts)?)?;
+        write_fresh(&stage.join(facts.file()), &serde_json::to_vec(facts)?)?;
         write_fresh(
             &stage.join(RuntimeLayers::FILE),
             &serde_json::to_vec_pretty(&plan.runtime_layers)?,

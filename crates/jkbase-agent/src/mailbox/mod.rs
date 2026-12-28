@@ -19,14 +19,18 @@ use std::path::{Path, PathBuf};
 pub(crate) const DATA_VOLUME: &str = "mailbox";
 const DATA_MOUNT: &str = "/data";
 
-/// Read the host-written `_mailbox.json`. Absent, malformed or implausible ⇒ `Err`, and no mail
+/// Read the host-written [`MailboxFacts`]. Absent, malformed or implausible ⇒ `Err`, and no mail
 /// server is started: without a management secret it would have one nobody chose.
 pub(crate) fn load_facts(serve_dir: &Path) -> anyhow::Result<MailboxFacts> {
     use anyhow::Context;
-    let bytes = std::fs::read(serve_dir.join(MailboxFacts::FILE)).context("read mail facts")?;
-    // Not the parser's own message, which can quote what it read (P0-MBX-7).
-    let facts: MailboxFacts =
-        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("mail facts don't parse"))?;
+    let read = |name| match std::fs::read(serve_dir.join(name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        read => read.map(Some),
+    };
+    let facts = MailboxFacts::find(read)
+        .context("read mail facts")?
+        .context("no mail facts")?
+        .map_err(anyhow::Error::msg)?;
     facts.validate().map_err(anyhow::Error::msg)?;
     Ok(facts)
 }
@@ -214,6 +218,16 @@ mod tests {
         assert!(load_facts(dir.path()).is_err());
         std::fs::write(&file, serde_json::to_vec(&facts()).unwrap()).unwrap();
         assert_eq!(load_facts(dir.path()).unwrap(), facts());
+
+        // Beside it the held ones count, and only if they hold.
+        let held = dir.path().join(MailboxFacts::HELD_FILE);
+        std::fs::write(&held, serde_json::to_vec(&facts()).unwrap()).unwrap();
+        assert!(load_facts(dir.path()).is_err());
+        let mut holds = facts();
+        holds.hold_queue = true;
+        std::fs::write(&held, serde_json::to_vec(&holds).unwrap()).unwrap();
+        assert_eq!(load_facts(dir.path()).unwrap(), holds);
+        std::fs::remove_file(&held).unwrap();
 
         std::fs::write(&file, r#"{"hostname":"a.b","admin_secret":["topsecret"]}"#).unwrap();
         let e = format!("{:#}", load_facts(dir.path()).unwrap_err());
