@@ -5,6 +5,7 @@ mod console_log;
 mod fc_process;
 pub mod firecracker;
 pub mod host_io;
+pub mod io_hold;
 pub mod jailer;
 pub mod pause;
 pub mod rootfs;

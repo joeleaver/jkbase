@@ -5,6 +5,7 @@ use super::super::keeper::tests::{Rig, enable, rig};
 use super::*;
 use crate::mail_vm::unproven_tests::Disk as CountedDisk;
 use jkbase_control::store::{UPGRADE_COPY_KEPT_SECS, Upgrade};
+use jkbase_substrate::disk_copy::Copies;
 use std::sync::atomic::Ordering;
 
 const OLD: &[u8] = b"old";
@@ -347,4 +348,62 @@ async fn the_keeper_deletes_a_kept_disk_of_a_revoked_plane_too() {
     assert!(!k.copy.exists() && k.disk.exists());
     assert_eq!(r.plane().upgrade, None);
     assert_eq!(r.plane().reserved_mem_mib, 0, "and goes on with its step");
+}
+
+/// A copy of `shop`'s sleeping disk that still reads, with the disk's lease.
+pub(in crate::mail_vm) async fn copied_asleep(r: &Rig) -> Copies {
+    let plat = r.keeper.platform.lock().await;
+    let copies = plat.data_disk.copies_of(DISK).unwrap().clone();
+    let ttl = std::time::Duration::from_secs(60);
+    let token = plat.lease.acquire(DISK, &plat.host_id, ttl).await.unwrap();
+    let _at_work = copies.prepare(DISK).unwrap();
+    let d = copies.build(DISK).unwrap().upgrade().unwrap();
+    d.freeze_asleep().unwrap();
+    assert!(copies.keep(DISK, token).is_none(), "the copy has no lease");
+    copies
+}
+
+/// Nothing is left of that copy, and its lease can be had by anybody.
+pub(in crate::mail_vm) async fn copy_is_over(r: &Rig, copies: &Copies) {
+    assert!(copies.is_clear(DISK).unwrap(), "the copy goes on");
+    let plat = r.keeper.platform.lock().await;
+    let ttl = std::time::Duration::from_secs(60);
+    let token = plat.lease.acquire(DISK, "another-host", ttl).await;
+    plat.lease.release(&token.unwrap()).await.unwrap();
+}
+
+const DISK: &str = "shop.mail";
+
+/// Or the next boot would go on to the copy's device, over the file of before.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "on-box: needs root, loops and device-mapper; TMPDIR on a real disk"]
+async fn a_disk_put_back_ends_its_copy_first() {
+    let (r, k) = killed(K::NewVersionRan).await;
+    let disk = std::fs::File::options().write(true).open(&k.disk).unwrap();
+    disk.set_len(8 << 20).unwrap();
+    drop(disk);
+    let copies = copied_asleep(&r).await;
+    r.round(true).await;
+    old_version_only(&k, "copied");
+    copy_is_over(&r, &copies).await;
+}
+
+/// A revocation ends an upgrade wherever it is: the lease, in nobody's hands but this step's, is released
+/// all the same, or the mail VM could never boot again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "on-box: needs root, loops and device-mapper; TMPDIR on a real disk"]
+async fn an_upgrade_ended_while_it_ends_a_copy_loses_no_lease() {
+    let (r, k) = begun().await;
+    let disk = std::fs::File::options().write(true).open(&k.disk).unwrap();
+    disk.set_len(8 << 20).unwrap();
+    drop(disk);
+    let copies = copied_asleep(&r).await;
+    let lock = stop::lock(&r.keeper.platform, "shop").await.unwrap();
+    let ends = end_copy_for_good(&r.keeper.platform, lock);
+    // Asked once, and dropped.
+    let asked = tokio::time::timeout(std::time::Duration::ZERO, ends).await;
+    assert!(asked.is_err(), "it was over at once: this shows nothing");
+    // It has the lock until it is done.
+    drop(stop::lock(&r.keeper.platform, "shop").await.unwrap());
+    copy_is_over(&r, &copies).await;
 }

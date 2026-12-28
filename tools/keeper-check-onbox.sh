@@ -7,9 +7,12 @@
 # tools/dev provides (Firecracker, kernel, baselayers, the engine binary).
 #
 #   tools/keeper-check-onbox.sh             the cases
+#   tools/keeper-check-onbox.sh --mail      those of mail VMs' disks alone
 #   tools/keeper-check-onbox.sh --measure   what a large index and database cost
+#   tools/keeper-check-onbox.sh --measure-mail   what a large mailbox costs
 #
-# KEEPER_ONBOX_MEM (MiB for the VM), _OBJECTS and _POSTS (how large) change what is measured.
+# KEEPER_ONBOX_MEM (MiB for the VM), _OBJECTS, _POSTS and _LETTERS (how large) change what is measured.
+# The mail server ($STALWART) is to be the one in $LAYERS.
 #
 # Units go to /run/systemd/system under a name of this run's own, files to a directory of its
 # own; both are removed at the end. Touches no installed keeper.
@@ -31,6 +34,51 @@ if [ "${1:-}" = --measure ]; then
     # Making a large copy is the slow part, and is no part of the keeper: a fast build, more room.
     PROFILE=(--release)
     KEEPER_MEM=8G
+fi
+case "${1:-}" in
+    --mail) TEST=mail_copies_are_judged_in_a_real_vm ;;
+    --measure-mail) TEST=what_a_large_mailbox_costs ;;
+esac
+STALWART="${STALWART:-$FC_DIR/assets/stalwart/stalwart}"
+
+# All there must be before anything is built or started, links followed.
+missing=()
+need() { [ -s "$1" ] || missing+=("$1"); }
+# As tools/build-keeper-check.sh finds them.
+FC_VERSION="${FC_VERSION:-$(sed -n 's/^FC_VERSION=.*:-\([0-9.]*\)}.*/\1/p' tools/build-keeper-check.sh)}"
+need "$FC_DIR/release-v$FC_VERSION-x86_64/firecracker-v$FC_VERSION-x86_64"
+KERNEL="$FC_DIR/vmlinux-6.12.92.bin"
+[ -f "$KERNEL" ] || KERNEL="$FC_DIR/vmlinux.bin"
+need "$KERNEL"
+# layers <dir> <runtime>...: a list of layers, and the base and those runtimes' in it.
+layers() {
+    local dir="$1" f
+    shift
+    need "$dir/platform.json"
+    [ -s "$dir/platform.json" ] || return 0
+    while read -r f; do need "$dir/$f"; done < <(python3 -c 'import json, sys
+v = json.load(open(sys.argv[1]))
+for l in [v["base"]] + [v["runtimes"].get(r) or {"file": f"a layer of {r}"} for r in sys.argv[2:]]: print(l["file"])' "$dir/platform.json" "$@")
+}
+case "$TEST" in
+    copies_are_judged_in_a_real_vm)
+        layers "$LAYERS" rhypedb stalwart
+        layers "$OLD_LAYERS" rhypedb
+        need "$ENGINE"
+        need "$STALWART"
+        ;;
+    what_a_large_copy_costs) layers "$LAYERS" rhypedb && need "$ENGINE" ;;
+    *) layers "$LAYERS" stalwart && need "$ENGINE" && need "$STALWART" ;;
+esac
+need /etc/ssl/certs/ca-certificates.crt
+need images/stalwart/config.json
+for t in "$CARGO" gcc python3 sudo mkfs.ext4 e2fsck debugfs dumpe2fs resize2fs dmsetup losetup fsfreeze unshare ip; do
+    command -v "$t" >/dev/null || missing+=("the program $t")
+done
+[ -w /dev/kvm ] || missing+=(/dev/kvm)
+if [ "${#missing[@]}" -gt 0 ]; then
+    printf 'missing or empty: %s\n' "${missing[@]}" >&2
+    exit 1
 fi
 
 ID="jkchk$$"
@@ -88,11 +136,18 @@ mounted_disks() {
     }
 }
 [ "$TEST" != copies_are_judged_in_a_real_vm ] || mounted_disks
+mkdir "$DIR/mail"
+case "$TEST" in
+    *judged_in_a_real_vm) sudo tools/keeper-check-mail-disks.sh "$STALWART" images/stalwart/config.json "$DIR/mail" ;;
+    what_a_large_mailbox_costs)
+        sudo tools/keeper-check-mail-disks.sh "$STALWART" images/stalwart/config.json "$DIR/mail" \
+            "${KEEPER_ONBOX_LETTERS:-30000}"
+        ;;
+esac
 
 $CARGO build --release -p jkbase-copycheck --target x86_64-unknown-linux-musl
 MUSL_BIN="${MUSL_BIN:-$($CARGO metadata --format-version 1 --no-deps |
-    python3 -c 'import json,sys; m=json.load(sys.stdin); print(m.get("build_directory") or m["target_directory"])')/x86_64-unknown-linux-musl/release}"
-[ -x "$MUSL_BIN/jkbase-copycheck" ] || MUSL_BIN="$REPO_ROOT/target/x86_64-unknown-linux-musl/release"
+    python3 -c 'import json,sys; m=json.load(sys.stdin); print(m["target_directory"])')/x86_64-unknown-linux-musl/release}"
 FC_DIR="$FC_DIR" MUSL_BIN="$MUSL_BIN" OUT="$DIR/real.lib" tools/build-keeper-check.sh
 
 # unit <name> <lib dir> <layers dir>: the installed units, but for paths, names and the user.
@@ -146,6 +201,12 @@ for m in map(json.loads, sys.stdin):
     if m.get("executable") and m["target"]["name"] == "jkbase_keeper": print(m["executable"])')"
 install -m0755 "$BIN" "$DIR/keeper-test"
 install -m0755 "$ENGINE" "$DIR/engine"
+# By its whole path: one test's name ends another's, and two at once share the units and the memory.
+TEST_PATH="$("$DIR/keeper-test" --list --ignored | sed -n "s/^\(.*::$TEST\): test\$/\1/p")"
+[ -n "$TEST_PATH" ] || {
+    echo "no test $TEST" >&2
+    exit 1
+}
 {
     echo "KEEPER_ONBOX=$DIR"
     echo "KEEPER_ONBOX_LIVE=$LIVE"
@@ -158,7 +219,7 @@ install -m0755 "$ENGINE" "$DIR/engine"
 # write as idle (a debug assertion). The check VM's unit keeps its class.
 sed -e "s|=jkbase-keeper\$|=$(id -un)|" -e '/^StateDirectory/d' -e '/^IOSchedulingClass=/d' \
     -e "s|^ReadWritePaths=.*|BindPaths=$DIR $LIVE|" -e "s|^MemoryMax=.*|MemoryMax=$KEEPER_MEM|" \
-    -e "s|^ExecStart=.*|ExecStart=$DIR/keeper-test $TEST --ignored --nocapture|" \
+    -e "s|^ExecStart=.*|ExecStart=$DIR/keeper-test $TEST_PATH --exact --ignored --nocapture|" \
     -e "s|^\[Service\]|&\nStandardOutput=append:$DIR/log\nStandardError=append:$DIR/log\nEnvironmentFile=$DIR/env|" \
     tools/units/jkbase-keeper.service |
     sudo tee "/run/systemd/system/$ID-keeper.service" >/dev/null

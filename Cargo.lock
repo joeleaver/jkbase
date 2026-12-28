@@ -217,6 +217,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8bcb85e548c05d407fa6faff46b750ba287714ef32afc0f5e15b4641ffd6affb"
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -735,6 +741,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake3"
+version = "1.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures 0.3.0",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1096,6 +1115,15 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "cookie-factory"
@@ -3103,6 +3131,8 @@ name = "jkbase-copycheck"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
+ "crc32fast",
  "jkbase-common",
  "jkbase-control",
  "jkbase-objectstore",
@@ -3123,6 +3153,7 @@ dependencies = [
  "async-trait",
  "axum",
  "clap",
+ "crc32fast",
  "futures-util",
  "jkbase-backup",
  "jkbase-common",
@@ -3201,12 +3232,14 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jkbase-common",
+ "jkbase-control",
  "percent-encoding",
  "quick-xml 0.43.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tar",
+ "tempfile",
  "tokio",
 ]
 

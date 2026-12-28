@@ -5,7 +5,7 @@ separate program that extends their locks, checks them and deletes the old ones.
 [cold-storage-tier-design.md](cold-storage-tier-design.md), "The life of a copy" and "What the keeper trusts".
 
 Checking a copy opens tenants' data, which only ever happens in a throwaway microVM: "The check VM" below. It checks
-databases, files indexes, the control store and apps' disks. Mail isn't in the backups yet, and no disk is copied before the server's
+databases, files indexes, the control store, and the disks of apps and mail VMs. No disk is copied before the server's
 copy job is there.
 
 **Nobody is told by the keeper itself**, and the unit has no `OnFailure=`. The server reads the reports once it has
@@ -272,7 +272,7 @@ afterwards. It holds the keeper's own lock and stops its timer meanwhile, so no 
 starts right after. `tools/install-keeper-check-test.sh` tries this under made-up names.
 
 **Disk:** while a copy is checked, `/var/lib/jkbase-keeper/work` holds the copy and the VM's scratch disk: three times the copy and
-512 MiB for a database, its full size (holes included) and 16 MiB for an app's disk, and one and a quarter of it and 256 MiB for the others. Without that much above `keep_free_gib` the copy isn't checked.
+512 MiB for a database, its full size (holes included) and 16 MiB for an app's disk, one and a quarter of a mail VM's and 1 GiB, and one and a quarter of it and 256 MiB for the others. Without that much above `keep_free_gib` the copy isn't checked.
 
 **Memory:** if the report says a check ran out of memory, raise `check_mem_mib`, and `MemoryMax` with it, to 256 MiB more:
 `sudo systemctl edit jkbase-keeper-check@.service`.
@@ -281,6 +281,15 @@ starts right after. `tools/install-keeper-check-test.sh` tries this under made-u
 of work and, on a spinning disk, within the cap above. Under that cap a database is read and written at a few MiB of its size a
 second. On a development machine with a fast disk, starting and ending the VM took about 0.4 s, a 64 MiB index
 1.2 s and a 550 MiB database 7 s, nearly all of it processor time. With 256 MiB of memory instead of 2048, a 130 MiB index took 5 s and the same database 10 s.
+
+**A mail VM's disk** gets the disk's time, 10 minutes for the mail server, and in the monthly full check a second for every 2 MiB. On a
+development machine a mailbox of 60,000 letters (722 MiB, on a disk of 8 GiB) took 21 s in full and 5 s in part, with 1024 MiB of memory as with 2048;
+one of 20,000 (258 MiB) took 41 s in full under the cap above. Its files lay in a row, which those of a mailbox in long use don't. The
+server is the one in `/var/jkbase/baselayers`. If the report says it is too old for a store, ship the current mail layer to this machine.
+A good copy's verdict says what was looked at, and "the newest changes may be missing, amount unknown" (in the report also
+`newest_may_be_missing`) if the end of the store's log is unreadable. A copy taken in the middle of a write is so, and is no fault; a log that lost its end
+looks the same, and nothing in the copy tells which. Night after night, look at the VM's disk. A server from before that field refuses a report that has it: update the server before the keeper. A mailbox
+too big to be read whole in its time gets a check of some of its letters instead, and the verdict says "some". "Its log has a gap near its end" now and then may be such a write too; night after night, look at the VM's disk.
 
 **A disk found bad:** the reason in the report says which it is. If files are missing or their bytes are wrong, only this copy was damaged, after it was taken.
 If its file system or journal is, the app's live disk probably is too, as a copy is the disk as it was at one moment: its new copies will be bad as well.

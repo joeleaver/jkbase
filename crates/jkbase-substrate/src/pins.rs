@@ -47,7 +47,18 @@ impl Pins {
 
     /// Hold `dev` for `id`, besides what is held already.
     pub(crate) fn hold(&self, id: &str, dev: &Path, pin: Pin) -> Result<()> {
+        self.hold_if(id, dev, pin, || true)
+    }
+
+    /// `wanted` is asked where nobody can close what is held meanwhile.
+    fn hold_if(&self, id: &str, dev: &Path, pin: Pin, wanted: impl FnOnce() -> bool) -> Result<()> {
         let mut map = self.map();
+        if !wanted() {
+            return err(format!(
+                "nobody wants {} for '{id}' any more",
+                dev.display()
+            ));
+        }
         let held = map.entry(id.to_string()).or_default();
         if held.closing.is_some() {
             return err(format!("the disk of '{id}' is being closed"));
@@ -62,11 +73,23 @@ impl Pins {
     /// The VM is to be let on to the loop `dev`, or was found on it. An error if it isn't `img`'s.
     /// Nothing is done unless pins are kept, here and below. Blocks.
     pub(crate) fn also_loop(&self, id: &str, dev: &Path, img: &Path) -> Result<()> {
+        self.also_loop_if(id, dev, img, || true)
+    }
+
+    /// The same for a caller who may be too late: if `wanted` says no, nothing is held. Who makes it say
+    /// so before the VM's end closes all sees nothing held after that.
+    pub(crate) fn also_loop_if(
+        &self,
+        id: &str,
+        dev: &Path,
+        img: &Path,
+        wanted: impl FnOnce() -> bool,
+    ) -> Result<()> {
         if !self.keeps {
             return Ok(());
         }
         let pin = self.loops.pin_now(&dev.to_string_lossy(), img)?;
-        self.hold(id, dev, pin)
+        self.hold_if(id, dev, pin, wanted)
     }
 
     /// As [`also_loop`](Self::also_loop), for a device that is no loop. `check` says whether it is the
@@ -185,6 +208,22 @@ mod tests {
         assert_eq!(fake.users.load(SeqCst), 1);
         pins.close("a").await.unwrap();
         assert!(pins.is_empty() && fake.users.load(SeqCst) == 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A sleep's thread that its caller gave up holds nothing for a VM that is dead by then.
+    #[tokio::test]
+    async fn nothing_is_held_for_who_gave_up() {
+        let d = dir("pins-late");
+        let (loops, fake, img) = moving(&d, false);
+        let pins = Pins::new(loops, true);
+        let a = Path::new(LOOP);
+        pins.also_loop("a", a, &img).unwrap();
+        pins.close("a").await.unwrap();
+        assert!(pins.also_loop_if("a", a, &img, || false).is_err());
+        assert!(pins.is_empty() && fake.users.load(SeqCst) == 0);
+        pins.also_loop_if("a", a, &img, || true).unwrap();
+        assert_eq!(pins.held("a"), [a]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

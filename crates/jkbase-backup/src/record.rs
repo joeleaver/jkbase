@@ -28,10 +28,8 @@
 //!   in the lists with the same [`PartFacts`]; the record names no remote (slow-tier) segment;
 //! - every segment and file id passes the engine's `check_id`.
 //!
-//! Mail copies may name part lists too (a tree with many message bodies): the keeper, and a
-//! hand restore, must expand every [`FileRole::PartList`] a Files *or* Mail record names, and
-//! check, extend and fetch the parts in it exactly as parts the record names itself, refusing
-//! repeated ids the same way.
+//! Every other kind of copy is one file, a mail VM's whole disk too: a record of one that names
+//! more is from a later server, and invalid here.
 //!
 //! Then it extends the locks on the record, its part lists and every part they name. **Hourly**
 //! copies ([`CopySchedule::Hourly`]) are never checked and never extended: they live out their
@@ -69,7 +67,7 @@ pub(crate) const MAX_VERSION_ID: usize = 1024;
 pub enum ItemKind {
     /// A managed database: one file, the database's backup tar.
     Database,
-    /// A project's mail: its tree snapshot plus the message bodies it names.
+    /// A mail VM's whole data disk, its image as an app's.
     Mail,
     /// A tenant data disk snapshot.
     Disk,
@@ -278,9 +276,8 @@ impl CopyRecord {
         {
             return bad("record must have exactly one main file");
         }
-        // A database or disk copy is one file; only indexes and mail trees name parts.
-        let has_parts = matches!(self.kind, ItemKind::Files | ItemKind::Mail);
-        if !has_parts && self.files.len() != 1 {
+        // Only indexes name parts.
+        if self.kind != ItemKind::Files && self.files.len() != 1 {
             return bad("this kind of copy is a single file");
         }
         if (self.kind == ItemKind::Files) != self.index_seq.is_some() {

@@ -45,6 +45,7 @@ fn verdict(record: &str, good: bool, checked_unix: u64) -> Verdict {
         good,
         checked_unix,
         why: None,
+        newest_may_be_missing: false,
     }
 }
 

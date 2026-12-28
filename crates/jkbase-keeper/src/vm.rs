@@ -43,11 +43,11 @@ pub struct VmChecker {
 #[async_trait]
 impl Checker for VmChecker {
     fn knows(&self, kind: CopyKind) -> bool {
-        guest_kind(kind).is_some()
+        guest_kind(kind, false).is_some()
     }
 
     async fn check(&self, copy: CopyFiles<'_>, limit: Duration) -> Outcome {
-        let Some(kind) = guest_kind(copy.kind) else {
+        let Some(kind) = guest_kind(copy.kind, copy.full) else {
             return Outcome::CouldNotTell("this keeper can't open this kind of copy".into());
         };
         let laid = match self.lay_out(kind, &copy) {
@@ -60,37 +60,57 @@ impl Checker for VmChecker {
             mem_mib: self.mem_mib,
             seconds: own.min(limit).as_secs().max(1),
             database: kind == Kind::Database,
-            disk: kind == Kind::Disk,
+            disk: is_disk(kind),
+            mail: matches!(kind, Kind::Mail { .. }),
         };
         let socket = self.socket.clone();
         // It ends by itself: every read in there has a deadline.
         let asked = tokio::task::spawn_blocking(move || laid.ask(&socket, &order)).await;
         match asked {
-            Ok(Ok(outcome)) => outcome,
+            Ok(Ok(outcome)) => only_of_its_kind(kind, outcome),
             Ok(Err(e)) => Outcome::CouldNotTell(format!("{e:#}")),
             Err(e) => Outcome::CouldNotTell(e.to_string()),
         }
     }
 }
 
-/// Mail is not in backups yet.
-fn guest_kind(kind: CopyKind) -> Option<Kind> {
+/// The guest is a stranger's once its copy took it over, and an older server refuses the whole
+/// report, every tenant's, over a fact it doesn't know. So what only a mail disk's check can find
+/// is taken from no other.
+fn only_of_its_kind(kind: Kind, said: Outcome) -> Outcome {
+    match said {
+        Outcome::Good(good) if good.newest_may_be_missing && !matches!(kind, Kind::Mail { .. }) => {
+            Outcome::CouldNotTell("its check answered what only a mail disk's can".into())
+        }
+        said => said,
+    }
+}
+
+fn guest_kind(kind: CopyKind, full: bool) -> Option<Kind> {
     match kind {
         CopyKind::ControlStore => Some(Kind::ControlStore),
         CopyKind::Item(ItemKind::Files) => Some(Kind::Files),
         CopyKind::Item(ItemKind::Database) => Some(Kind::Database),
         CopyKind::Item(ItemKind::Disk) => Some(Kind::Disk),
-        CopyKind::Item(ItemKind::Mail) => None,
+        CopyKind::Item(ItemKind::Mail) => Some(Kind::Mail { every: full }),
     }
+}
+
+/// Whether a copy is the image of a disk, which the guest's file-system check changes.
+fn is_disk(kind: Kind) -> bool {
+    matches!(kind, Kind::Disk | Kind::Mail { .. })
 }
 
 /// What the guest may write. A database is unpacked, restored from there into a second copy
 /// and compacted; an index only has its changed pages written. A disk is changed in place, and
-/// only needs somewhere to be mounted.
+/// only needs somewhere to be mounted. Of a mail VM's, what the mail server writes goes there: its
+/// log (512 MiB at most) copied and put in a table, and its tables merged, which are a small part
+/// of a mailbox beside its letters.
 fn scratch_size(kind: Kind, len: u64) -> u64 {
     let size = match kind {
         Kind::Database => len.saturating_mul(3).saturating_add(512 * MIB),
         Kind::Disk => 16 * MIB,
+        Kind::Mail { .. } => 1024 * MIB + len / 4,
         _ => 256 * MIB + len / 4,
     };
     size.next_multiple_of(MIB)
@@ -99,12 +119,17 @@ fn scratch_size(kind: Kind, len: u64) -> u64 {
 /// A copy that hangs its VM costs this, not the day. A database is read and written three times
 /// from end to end, which the unit's cap ([`crate::disk`]: 120 requests a second, of 128 KiB)
 /// leaves more than twice the time for. Of a disk only the
-/// file system's own tables are read, and all of it once more if they look damaged. The
+/// file system's own tables are read, and all of it once more if they look damaged. A mail VM's
+/// is that, then a server asked for its letters, or for all it holds. The
 /// others are read a page at a time in no order the disk likes, 64 of them a second when it is
 /// an old and busy one, and are of the server's making, so less likely to hang.
 fn own_time(kind: Kind, len: u64) -> Duration {
     let per_sec = match kind {
         Kind::Disk => return Duration::from_secs(disk_secs(len)),
+        Kind::Mail { every } => {
+            let bodies = if every { len / (2 * MIB) } else { 0 };
+            return Duration::from_secs(disk_secs(len) + BASE_SECS + bodies);
+        }
         Kind::Database => 2 * MIB,
         _ => MIB / 4,
     };
@@ -131,10 +156,10 @@ impl VmChecker {
         }
         let beside = c.main.parent().context("a copy without a directory")?;
         let size = scratch_size(kind, len);
-        let copy_mode = if kind == Kind::Disk { 0o666 } else { 0o444 };
+        let copy_mode = if is_disk(kind) { 0o666 } else { 0o444 };
         // The guest may fill the holes of a disk's image.
         let holes = match kind {
-            Kind::Disk => len.saturating_sub(std::fs::metadata(c.main)?.blocks() * 512),
+            k if is_disk(k) => len.saturating_sub(std::fs::metadata(c.main)?.blocks() * 512),
             _ => 0,
         };
         let need = size.saturating_add(holes);
@@ -165,7 +190,7 @@ impl VmChecker {
         File::create_new(at("answer"))?.set_len(ANSWER_LEN as u64)?;
         make_scratch(&at("scratch"), size)?;
         let copy = open_to(c.main, copy_mode)?;
-        if kind == Kind::Disk {
+        if is_disk(kind) {
             set_aside(&copy, len)?;
         }
         Ok(Ok(Laid {
@@ -238,11 +263,14 @@ impl Laid {
         };
         let said = match &reply.end {
             End::Exited => self.answer()?,
-            End::TimedOut => bail!("the check took over {} s and was ended", order.seconds),
+            End::TimedOut => {
+                let why = format!("the check took over {} s and was ended", order.seconds);
+                return Ok(Outcome::TookTooLong(why));
+            }
             End::Failed(why) => bail!("the check VM: {why}; {}", reply.console.trim()),
         };
         Ok(match said {
-            Some(Answer::Good) => Outcome::Good,
+            Some(Answer::Good(good)) => Outcome::Good(good),
             Some(Answer::Bad(why)) => Outcome::Bad(why),
             Some(Answer::CouldNotTell(why)) => Outcome::CouldNotTell(why),
             None => bail!("the check VM gave no answer; {}", reply.console.trim()),

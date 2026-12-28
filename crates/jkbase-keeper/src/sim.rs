@@ -10,13 +10,14 @@ mod disks;
 mod fair;
 mod faults;
 mod hostile;
+mod mail;
 mod reread;
 mod returned;
 mod same_file;
 mod telling;
 mod unsure;
 
-use crate::checker::{Checker, CopyFiles, CopyKind, Outcome as Answer};
+use crate::checker::{Checker, CopyFiles, CopyKind, Good, Outcome as Answer};
 use crate::clock::Clock;
 use crate::config::Setup;
 use crate::fake_s3::{Provider, client};
@@ -37,12 +38,16 @@ use std::time::Duration;
 #[derive(Default)]
 pub struct Reader {
     pub seen: Mutex<Vec<(CopyKind, usize, Option<u64>)>>,
+    /// Which of them were to be read in full.
+    pub full: Mutex<Vec<bool>>,
     /// The room the last one's main file took on disk.
     pub took: Mutex<u64>,
     /// A kind it can't check.
     pub unknown: Option<CopyKind>,
     /// Kinds whose checks all come to nothing for now, whatever is in the copy.
     pub down: Vec<CopyKind>,
+    /// Those of which it can't read everything in time, but some.
+    pub big: Vec<CopyKind>,
     /// How long a check of a `late` copy takes, by the clock the day's hours are counted on.
     pub hangs: Duration,
     /// And of one that starts with `good slow`: with less than that it can't be told.
@@ -60,11 +65,14 @@ impl Checker for Reader {
     async fn check(&self, c: CopyFiles<'_>, limit: Duration) -> Answer {
         let seen = (c.kind, c.parts.len(), c.index_seq);
         self.seen.lock().unwrap().push(seen);
+        self.full.lock().unwrap().push(c.full);
         *self.took.lock().unwrap() = std::fs::metadata(c.main).unwrap().blocks() * 512;
         let main = std::fs::read(c.main).unwrap();
         let late = self.moody.is_some_and(|m| main.starts_with(m.as_bytes()));
         if self.down.contains(&c.kind) {
             Answer::CouldNotTell("no socket".into())
+        } else if c.full && self.big.contains(&c.kind) {
+            Answer::TookTooLong("over 5 s".into())
         } else if late || main.starts_with(b"late") {
             spend(self.hangs, limit).await;
             Answer::CouldNotTell("no room for a VM".into())
@@ -73,12 +81,19 @@ impl Checker for Reader {
         } else if main.starts_with(b"kills") {
             panic!("killed")
         } else if main.starts_with(b"good") {
-            Answer::Good
+            let mail = c.kind == CopyKind::Item(ItemKind::Mail);
+            Answer::Good(Good {
+                what: if mail { MAIL_SAID } else { "" }.into(),
+                newest_may_be_missing: main.starts_with(b"good, cut"),
+            })
         } else {
             Answer::Bad("it doesn't open\u{1b}".into())
         }
     }
 }
+
+/// What a good mail copy's check adds.
+const MAIL_SAID: &str = "mail listed";
 
 /// Let `time` go by, but no more than `limit`. Whether that was all of it.
 async fn spend(time: Duration, limit: Duration) -> bool {
@@ -222,6 +237,13 @@ impl World {
     pub async fn disk(&mut self, item: ItemId, text: &str) -> Sent {
         let main = self.file(text, FileRole::Main).await;
         let r = CopyRecord::new(item, ItemKind::Disk, self.now, vec![main]);
+        self.record(&r, &[], text.starts_with("good")).await
+    }
+
+    /// A copy of a mail VM's whole disk.
+    pub async fn mail(&mut self, item: ItemId, text: &str) -> Sent {
+        let main = self.file(text, FileRole::Main).await;
+        let r = CopyRecord::new(item, ItemKind::Mail, self.now, vec![main]);
         self.record(&r, &[], text.starts_with("good")).await
     }
 

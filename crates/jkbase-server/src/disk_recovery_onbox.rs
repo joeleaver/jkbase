@@ -9,6 +9,7 @@ use crate::disk_moves::records::DiskRecords;
 use crate::disk_moves::{On, Step, Vm, back, there};
 use crate::disk_sweep::Sweeper;
 use crate::handoff::HandoffRecord;
+use crate::vm_identity::split_vm_id;
 use crate::vm_lock::VmLocks;
 use jkbase_control::store::Store;
 use jkbase_orch::pause::Api;
@@ -61,7 +62,7 @@ pub(crate) fn record(id: &str, pid: u32, starttime: u64, on: &Path) -> HandoffRe
     HandoffRecord {
         schema_version: handoff::SCHEMA_VERSION,
         project_id: id.to_string(),
-        role: crate::vm_identity::VmRole::App,
+        role: split_vm_id(id).1,
         fc_pid: pid,
         fc_starttime: starttime,
         ip: String::new(),
@@ -152,8 +153,10 @@ fn a_server_that_dies() {
         drive_id: "data",
         drive: &drive,
         records: &records,
+        held: &crate::disk_moves::held::NotHeld,
         doubt: doubt(rec.fc_pid, rec.fc_starttime),
         budget: pause::BUDGET,
+        quiet: None,
         at,
     };
     let img = site.copies.img(&id);
@@ -348,8 +351,10 @@ fn an_abandoned_copy_is_swept_while_the_server_runs() {
         drive_id: "data",
         drive: &DataDrive::default(),
         records: &records,
+        held: &crate::disk_moves::held::NotHeld,
         doubt: doubt(fc.pid, fc.starttime),
         budget: pause::BUDGET,
+        quiet: None,
         at: &|_| {},
     };
     let mut from = on;

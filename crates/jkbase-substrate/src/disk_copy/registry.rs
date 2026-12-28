@@ -431,6 +431,12 @@ impl Copies {
         }
     }
 
+    /// [`pin_also`](Self::pin_also) for the loop a VM falls asleep on, unless its caller has `given_up`.
+    pub fn pin_loop_unless(&self, id: &str, dev: &Path, given_up: &AtomicBool) -> Result<()> {
+        let wanted = || !given_up.load(Ordering::SeqCst);
+        self.pins.also_loop_if(id, dev, &self.img(id), wanted)
+    }
+
     /// The VM is on `dev` and nothing in its jail leads elsewhere: let go of what else is held. An
     /// error, and nothing changes, if `dev` isn't held. Writes no page in a move, whose [`There`] or
     /// [`Back`] has the device that was left open still.

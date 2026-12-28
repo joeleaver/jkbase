@@ -20,6 +20,7 @@ mod own_address;
 mod passing;
 mod passwords;
 mod probe;
+mod queue;
 mod requests;
 mod sign_ins;
 mod uploads;
@@ -244,7 +245,7 @@ async fn unread_answers_keep_the_real_program_to_its_memory() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
 async fn letters_come_whole_and_right() {
-    on_the_real_program(6, async |mail| {
+    on_the_real_program(10, async |mail| {
         downloads::letters_come_byte_for_byte(mail).await;
         going::a_letter_that_goes_is_never_sent_wrong(mail).await;
         downloads::slow_ones_get_it_all_and_cut_ones_keep_nothing(mail).await;
@@ -414,4 +415,11 @@ async fn what_a_crash_interrupts_loses_nothing() {
         collections::a_crash_in_between_loses_nothing(mail).await;
     })
     .await;
+}
+
+/// Apart, as it changes the settings: a restored disk's queue (design §7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn a_restored_queue_is_cancelled_and_nobody_is_told() {
+    queue::a_restored_queue_is_cancelled_in_silence().await;
 }
