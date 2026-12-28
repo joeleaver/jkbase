@@ -306,6 +306,7 @@ impl Book<'_> {
             state: MailboxState::Active,
             deleted_unix: None,
             undeleted: None,
+            kept_from: None,
             was_suspended: false,
             vm_account_id: None,
             refused: false,

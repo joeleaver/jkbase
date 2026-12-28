@@ -243,6 +243,18 @@ fn only_an_active_mailbox_of_a_plane_that_is_on() {
             false => assert_eq!(code(wrote), RefusalCode::StreamUnavailable, "{step}"),
         }
     }
+    // A restored disk's queue holds what was sent long ago, until it is through.
+    for (through, takes) in [(None, false), (Some(NOW), true)] {
+        let restore =
+            serde_json::json!({"restored_at": 1, "taken_unix": 1, "through_unix": through});
+        p.restore = Some(serde_json::from_value(restore).unwrap());
+        put(&p);
+        let wrote = plane(PlaneState::Starting);
+        match takes {
+            true => drop(ok(wrote)),
+            false => assert_eq!(code(wrote), RefusalCode::StreamUnavailable),
+        }
+    }
 }
 
 /// Mail waiting in the spool stays the mailbox's that wrote it.

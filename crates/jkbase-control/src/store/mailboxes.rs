@@ -75,6 +75,10 @@ pub struct Mailbox {
     /// The last deletion it came back from, by its `deleted_unix`.
     #[serde(default)]
     pub undeleted: Option<u64>,
+    /// When its restored disk went into service: a deletion from before counts from then, as nobody
+    /// can tell whether it was undone ([`super::mailbox_restore`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_from: Option<u64>,
     /// It was suspended when it was deleted, and is again when it comes back.
     #[serde(default)]
     pub was_suspended: bool,
@@ -110,8 +114,10 @@ impl Mailbox {
 
     /// When a deleted mailbox may be purged, and can no longer come back.
     pub fn purge_unix(&self) -> Option<u64> {
-        self.deleted_unix
-            .map(|t| t.saturating_add(Store::MAILBOX_KEPT_SECS))
+        let from = self
+            .deleted_unix
+            .map(|t| t.max(self.kept_from.unwrap_or(0)));
+        from.map(|t| t.saturating_add(Store::MAILBOX_KEPT_SECS))
     }
 
     /// The number of the deletion that stands, or else of the last one undone; 0 without any.
@@ -512,6 +518,9 @@ impl Store {
     /// destroyed the account: until then a new mailbox at the address could find the old mail.
     pub fn purge_mailbox(&self, mbx_id: &str, mailbox_id: &str, now: u64) -> Result<MailboxPurge> {
         let txn = self.db.begin_write()?;
+        if Self::plane_by_id_in(&txn, mbx_id)?.is_some_and(|p| p.in_restore()) {
+            return Ok(MailboxPurge::NotDue);
+        }
         let m = {
             let mut t = txn.open_table(MAILBOXES)?;
             let Some(m) = Self::mailbox_by_id_in(&t, mbx_id, mailbox_id)? else {

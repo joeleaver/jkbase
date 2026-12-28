@@ -755,6 +755,10 @@ hash, for a sample weekly and all of them monthly.
 **Restoring.**
 
 - *Whole project:* the exchange of files in that design, then boot with the gate closed.
+- **What is built** is the hold on the plane's row (`store/mailbox_restore.rs`), which nothing sets yet: `restore-disk` doesn't
+  place mail disks, and the steps below aren't driven. While it lasts the plane is `starting` and only its end makes it `on`, `:587` refuses,
+  and no mailbox is purged. A mailbox that is deleted when it ends is kept for 30 days from then: store and disk may both
+  be from before an undelete, and neither would know.
 - **IMAP clients cache by number.** A restored mailbox would hand out numbers the client already used for other
   messages, and the client would show the wrong ones or none. The restore must change every folder's `UIDVALIDITY`
   before the gate opens. Stalwart draws it at random once per folder and keeps it [R], so this is a small

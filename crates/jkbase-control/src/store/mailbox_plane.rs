@@ -79,6 +79,10 @@ pub struct MailboxPlane {
     /// every change of `state`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade: Option<Upgrade>,
+    /// The last time its disk was put back from a copy ([`super::mailbox_restore`]). An older server
+    /// drops it; the mark beside the disk is what then tells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<Restore>,
     pub max_mailboxes: usize,
     pub created_unix: u64,
 }
@@ -309,6 +313,7 @@ impl Store {
                     shut: false,
                     silent: None,
                     upgrade: None,
+                    restore: None,
                     max_mailboxes: Self::DEFAULT_MAX_MAILBOXES,
                     created_unix: now,
                 }
