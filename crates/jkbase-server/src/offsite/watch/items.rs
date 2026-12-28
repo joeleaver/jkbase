@@ -1,8 +1,8 @@
 //! What should be backed up and isn't as it should be, from the server's own list: the keeper
 //! knows of a thing only once a copy of it arrived, so one never copied is unknown to it.
 //!
-//! **What should be:** the control store, every managed database, every object store, the data
-//! disk whose backups are on (that IS its item), and whatever else has an item. Since when a thing
+//! **What should be:** the control store, every managed database, every object store, every
+//! mail VM's disk, the data disk whose backups are on (that IS its item), and whatever else has an item. Since when a thing
 //! goes without any copy is remembered apart ([`KeeperState::uncopied`]): a database's item is
 //! made only when its first copy starts.
 //!
@@ -25,6 +25,7 @@ use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::backup_status::{Problem, ProblemKind};
 use jkbase_control::store::{
     Absence, BackupItem, CopySchedule, KeeperState, Project, Store, db_item_what, is_to_come,
+    mail_disk_what,
 };
 use std::collections::BTreeMap;
 use tracing::{error, warn};
@@ -177,6 +178,15 @@ async fn things<'a>(
         let what = db_item_what(&db.incarnation);
         if !live.iter().any(|(_, i)| i.what == what) {
             out.push(thing(ItemKind::Database, &what, None));
+        }
+    }
+    // Its item is made when the job first looks; without the job nothing else would say so.
+    if let Some(plane) = store.mailbox_plane(&project.id)?
+        && plane.had_disk()
+    {
+        let what = mail_disk_what(&plane.mbx_id);
+        if !live.iter().any(|(_, i)| i.what == what) {
+            out.push(thing(ItemKind::Mail, &what, None));
         }
     }
     if let Some(svc) = svc

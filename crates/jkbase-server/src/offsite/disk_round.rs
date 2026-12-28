@@ -21,6 +21,12 @@
 //! other lane's snapshot aside, is paid for in turns sat out, whatever came of it: a tenant can make its
 //! disk slow to read and hard to compress.
 //!
+//! **Mail VMs' disks** go by the same lanes and rules, with nothing to turn on: every one there is
+//! ([`Store::mail_disks`]). They take turns apart from their tenant's apps ([`Owner::Mail`]), so
+//! neither waits for the other's number of disks, nor pays for its slow ones. Nobody gets such turns by
+//! signing up: mailboxes need the operator's approval. While an upgrade of the mail server is under
+//! way its disk isn't copied: it may be half of one version and half of the next.
+//!
 //! **When.** A disk is due a day after its last nightly copy, or at once if that was found bad or is
 //! gone. One that failed waits, five minutes and then twice as long each time ([`retry_after`]), so
 //! it can't take its owner's turns, or anybody's; it is an error in the log from the second in a row.
@@ -41,12 +47,14 @@
 //! [`DiskLimits::turn`]: super::disk_limits::DiskLimits::turn
 //! [`DiskLimits::send_again`]: super::disk_limits::DiskLimits::send_again
 //! [`DiskLimits::readable`]: super::disk_limits::DiskLimits::readable
+//! [`Store::mail_disks`]: jkbase_control::store::Store::mail_disks
 
 use super::copy_turns::{Owner, Turns};
 use super::disk_copy::{Devices, Outcome, Shared, Skip, Stage, Turn};
 use super::disk_read::Ended;
 use super::files_copy::NIGHTLY_EVERY_SECS;
 use super::worker::{Worker, now_unix};
+use crate::vm_identity::{VmRole, vm_id};
 use anyhow::{Context, Result};
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::disk_backup::{DiskAttempt, DiskCopyFailure};
@@ -188,8 +196,15 @@ pub(crate) struct DiskReport {
     pub(crate) in_the_way: Option<String>,
 }
 
-/// A project whose disk's backups are on.
-type On = (Project, ItemId);
+/// A disk that is to be copied.
+#[derive(Clone)]
+struct On {
+    project: Project,
+    item: ItemId,
+    /// The VM whose disk it is.
+    vm: String,
+    owner: Owner,
+}
 
 impl Worker {
     /// Both lanes: nothing until boot has handed over the devices, then rounds.
@@ -270,6 +285,12 @@ impl Worker {
         report: &mut DiskReport,
     ) -> Result<()> {
         loop {
+            let on = self.disks_on()?;
+            state.forget(&on);
+            if on.is_empty() && !self.setup.offer_disk_backups {
+                lane.turns.idle();
+                return Ok(());
+            }
             // Asked before a turn is given, or it would be lost on an owner who can't use it. The other
             // lane's own snapshot isn't in the way: the copy waits for that, and then asks. Waiting here
             // too would let a second big disk in between.
@@ -282,10 +303,14 @@ impl Worker {
             if report.in_the_way.is_some() {
                 return Ok(());
             }
-            let on = self.disks_on()?;
-            state.forget(&on);
             let next = self.next_disk(devices, state, lane, on).await?;
-            let Some((owner, (project, item))) = next else {
+            let Some(On {
+                project,
+                item,
+                vm: pid,
+                owner,
+            }) = next
+            else {
                 return Ok(());
             };
             let small = Some(state.shared.limits.small);
@@ -299,7 +324,6 @@ impl Worker {
                 .await;
             let took = start.elapsed().saturating_sub(turn.waited.get());
             lane.turns.charge(&owner, took, state.shared.limits.turn);
-            let pid = project.id;
             match copied {
                 Ok(outcome) => {
                     report.done.push((pid.clone(), outcome));
@@ -316,7 +340,9 @@ impl Worker {
                             return Ok(());
                         }
                         Outcome::Skipped(Skip::Grown) => state.hand_over(item),
-                        Outcome::Skipped(Skip::Off | Skip::NoDisk | Skip::Allowance) => {
+                        Outcome::Skipped(
+                            Skip::Off | Skip::NoDisk | Skip::Allowance | Skip::Upgrading,
+                        ) => {
                             state.put_off(item, self.tick);
                         }
                     }
@@ -361,11 +387,27 @@ impl Worker {
     }
 
     fn disks_on(&self) -> Result<Vec<On>> {
-        let mut on = Vec::new();
+        let mail = self.store.mail_disks()?.into_iter().map(|d| On {
+            item: d.item,
+            vm: vm_id(&d.project.id, VmRole::Mail),
+            owner: match Owner::of(&d.project) {
+                Owner::Tenant(t) | Owner::Project(t) | Owner::Mail(t) => Owner::Mail(t),
+            },
+            project: d.project,
+        });
+        let mut on: Vec<On> = mail.collect();
+        if !self.setup.offer_disk_backups {
+            return Ok(on);
+        }
         for project in self.store.list_projects()? {
             let items = self.store.live_backup_items(&project)?;
             let disk = items.into_iter().find(|(_, i)| i.kind == ItemKind::Disk);
-            on.extend(disk.map(|(item, _)| (project, item)));
+            on.extend(disk.map(|(item, _)| On {
+                item,
+                vm: project.id.clone(),
+                owner: Owner::of(&project),
+                project,
+            }));
         }
         Ok(on)
     }
@@ -377,16 +419,15 @@ impl Worker {
         state: &DiskState,
         lane: &mut DiskLane,
         on: Vec<On>,
-    ) -> Result<Option<(Owner, On)>> {
-        let projects: Vec<Project> = on.iter().map(|(p, _)| p.clone()).collect();
-        let mut on: HashMap<String, On> = on
-            .into_iter()
-            .map(|(p, i)| (p.id.clone(), (p, i)))
-            .collect();
+    ) -> Result<Option<On>> {
+        let mut on: HashMap<String, On> = on.into_iter().map(|d| (d.vm.clone(), d)).collect();
         loop {
             let mut kept_out = false;
             // All of them, due or not: what an owner owes isn't forgotten while its disk waits.
-            for (owner, todo) in lane.turns.begin(&projects) {
+            for (owner, todo) in lane
+                .turns
+                .begin_of(on.values().map(|d| (d.owner.clone(), d.vm.clone())))
+            {
                 let mut next = None;
                 for pid in todo {
                     if self.is_next(devices, state, lane.size, &on[&pid]).await? {
@@ -400,7 +441,7 @@ impl Worker {
                     continue;
                 }
                 lane.turns.reach(&owner, &pid);
-                return Ok(on.remove(&pid).map(|due| (owner, due)));
+                return Ok(on.remove(&pid));
             }
             if !kept_out {
                 // One that failed is still due: its owner's debt waits with it.
@@ -419,14 +460,14 @@ impl Worker {
         devices: &Arc<dyn Devices>,
         state: &DiskState,
         size: Size,
-        (project, item): &On,
+        On { item, vm, .. }: &On,
     ) -> Result<bool> {
         if !self.is_due(state, item)? {
             return Ok(false);
         }
         if state.size(item).is_none() {
             // No disk, or no answer, is for its copy to find.
-            let disk = devices.disk(&project.id).await.ok().flatten();
+            let disk = devices.disk(vm).await.ok().flatten();
             let small = state.shared.limits.small;
             let found = match disk.is_some_and(|d| d.allocated > small) {
                 true => Size::Large,
@@ -483,7 +524,7 @@ impl DiskState {
 
     /// Drop what is known of items that aren't live any more. One turned on again is another.
     fn forget(&self, on: &[On]) {
-        let live: HashSet<ItemId> = on.iter().map(|(_, item)| *item).collect();
+        let live: HashSet<ItemId> = on.iter().map(|d| d.item).collect();
         self.waits.borrow_mut().retain(|i, _| live.contains(i));
         self.sizes.borrow_mut().retain(|i, _| live.contains(i));
         let mut stamps = self.shared.stamps.borrow_mut();

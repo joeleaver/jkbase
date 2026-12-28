@@ -16,7 +16,7 @@ use crate::store::{
 };
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::backup::{
-    BackedUp, BackupLimit, BackupSummary, CopyTimes, LastCopy, WAITING_PAGE_DEFAULT,
+    BackedUp, BackupLimit, BackupSummary, CheckedCopy, CopyTimes, LastCopy, WAITING_PAGE_DEFAULT,
     WAITING_PAGE_MAX, WaitingWhy,
 };
 
@@ -126,6 +126,9 @@ async fn summary(state: &AppState, project: &Project, now: u64) -> anyhow::Resul
         if what.is_some_and(|w| !live.iter().any(|(_, i)| i.what == w)) {
             items.push(uncopied(ItemKind::Database));
         }
+        if !live.iter().any(|(_, i)| i.kind == ItemKind::Mail) && has_mail_disk(state, id)? {
+            items.push(uncopied(ItemKind::Mail));
+        }
         let owner = LedgerOwner::of(project.tenant_id.as_deref(), id);
         let u = state.store.backup_usage(owner, now)?;
         if let Some(f) = files.as_mut() {
@@ -151,6 +154,7 @@ async fn summary(state: &AppState, project: &Project, now: u64) -> anyhow::Resul
         not_covered: [ItemKind::Mail, ItemKind::Disk]
             .map(kind_name)
             .into_iter()
+            .filter(|k| !(on && *k == "mail"))
             .filter(|k| items.iter().all(|i| i.kind != *k))
             .map(str::to_string)
             .collect(),
@@ -179,7 +183,7 @@ fn why(said: Option<WaitingWhy>, refused: Option<u64>, u: &BackupUsage) -> Optio
 
 /// What good copies an item has, bad ones and ones no longer kept passed over.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LastGood {
+pub(super) enum LastGood {
     None,
     /// Some, but a newer one is of no use.
     Older,
@@ -207,7 +211,7 @@ fn kind_name(kind: ItemKind) -> &'static str {
 }
 
 /// Something the project has that is to be copied, and no copy was ever begun of.
-fn uncopied(kind: ItemKind) -> BackedUp {
+pub(super) fn uncopied(kind: ItemKind) -> BackedUp {
     BackedUp {
         kind: kind_name(kind).into(),
         since_unix: None,
@@ -216,10 +220,11 @@ fn uncopied(kind: ItemKind) -> BackedUp {
         newer_copy_bad: false,
         late: false,
         out_of_time: None,
+        last_checked: None,
     }
 }
 
-fn item_state(
+pub(super) fn item_state(
     state: &AppState,
     id: &ItemId,
     item: &BackupItem,
@@ -234,6 +239,13 @@ fn item_state(
         (Some(c), true) if !found_bad(c) && c.is_kept(now) => LastGood::Newest,
         _ => LastGood::Older,
     };
+    let last_checked = match item.kind {
+        ItemKind::Mail => state.store.newest_checked_copy(id, true, now)?,
+        _ => None,
+    };
+    let last_checked = last_checked
+        .filter(|c| c.is_kept(now))
+        .map(|c| checked_mail(times(&c)));
     let shown = BackedUp {
         kind: kind_name(item.kind).into(),
         since_unix: Some(item.created_unix),
@@ -242,8 +254,39 @@ fn item_state(
         newer_copy_bad: newest.as_ref().is_some_and(found_bad),
         late: state.store.nightly_age(id, item, now)?.late,
         out_of_time: item.out_of_time,
+        last_checked,
     };
     Ok((shown, last))
+}
+
+/// A verdict doesn't say yet how far the check went, and one that doesn't is on the letters alone, with
+/// nothing known of the log's end. The one place to change when it does: by a fact of its own, never out
+/// of the keeper's `why`, which may quote the guest.
+fn checked_mail(copy: CopyTimes) -> CheckedCopy {
+    CheckedCopy {
+        copy,
+        read: vec!["mail".into()],
+        newest_may_be_missing: None,
+    }
+}
+
+/// The mail disk of `project`, if it has one, for the operator: `None` too if a row can't be read.
+pub(super) fn mail_state(state: &AppState, project: &Project, now: u64) -> Option<BackedUp> {
+    let read = || -> anyhow::Result<Option<BackedUp>> {
+        let live = state.store.live_backup_items(project)?;
+        match live.iter().find(|(_, i)| i.kind == ItemKind::Mail) {
+            Some((id, row)) => Ok(Some(item_state(state, id, row, now)?.0)),
+            None => Ok(has_mail_disk(state, &project.id)?.then(|| uncopied(ItemKind::Mail))),
+        }
+    };
+    read().unwrap_or_else(|e| {
+        tracing::warn!(project_id = %project.id, error = %e, "mail backup's state unavailable");
+        None
+    })
+}
+
+fn has_mail_disk(state: &AppState, id: &str) -> anyhow::Result<bool> {
+    Ok(state.store.mailbox_plane(id)?.is_some_and(|p| p.had_disk()))
 }
 
 fn times(c: &BackupCopy) -> CopyTimes {

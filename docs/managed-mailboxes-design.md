@@ -744,9 +744,13 @@ Not chosen, §12.1.1's earlier plan: a snapshot inside the VM (`LsmTree::snapsho
 - It blocks all writes while it flushes, and may wait behind a merge [R].
 - The VM would be the one to say its backup is good. It isn't trusted to.
 
+**Built (PR 13):** the job and its status. What happens in an upgrade, asleep, hung, off, revoked, deleted, in a
+restart or without room is the table under [Mail disks](disk-backups-design.md#mail-disks). It is off wherever off-site
+backups or mailboxes aren't configured.
+
 Frequency and storage: nightly, 31 copies, sealed, off-site, about $0.14 a month per GB in use, all as in that
 document. **Up to a day of mail can be lost** if the server's disk is. Deleted mail stays in copies for about a
-month; the console says so.
+month; `jkbase backup` says the former, and how far a copy was checked.
 
 **The keeper's check** (a throwaway microVM) mounts the copy, then for mail also starts Stalwart on it with the
 gate closed: it opens, counts match those recorded, and every body the index names exists with the right
@@ -1120,7 +1124,7 @@ else's.
 | 10 | 10a: **DAV through the proxy**. Built, off. 10b: SRV checks, autoconfig, autodiscover, Apple profile. Built, off; not tried with real programs | 4, 7 | 10a: test. 10b: customers |
 | 11 | **Console** Mail section | 2, 5 | customers |
 | 12 | **Upgrade** with copy and way back | 4 | customers |
-| 13 | **Backups for `.mail`**: copy job, keeper's check, restore, rehearsal | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
+| 13 | **Backups for `.mail`**: copy job and its status (built; waits for copies of jailed VMs' disks), keeper's check, restore, rehearsal | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
 | 14 | **Export**, in three PRs. 14a: one mailbox read into a tar archive (`jkbase-mail-admin/src/export/`). Built. 14b: the job, its API and command. Built, off. 14c: calendars and contacts in it. Built, off | 5 | customers |
 | 15 | **Source archive** and its URL | 3 | customers |
 | 16 | Holiday replies | 8b | later |

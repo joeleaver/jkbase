@@ -26,7 +26,8 @@ pub struct BackupSummary {
     pub on: bool,
     /// What the project has that is copied, had a copy yet or not; while not `on`, what had one.
     pub items: Vec<BackedUp>,
-    /// Kinds nothing copies off this server, whether or not the project has any: `mail`, `disk`.
+    /// Kinds nothing copies off this server, whether or not the project has any: `disk`, and `mail`
+    /// while not `on`.
     pub not_covered: Vec<String>,
     pub limit: Option<BackupLimit>,
     /// Its object store's files. `None` while `on`: the figures couldn't be read, which is not
@@ -63,6 +64,23 @@ pub struct BackedUp {
     /// Nightly copies that ran out of time since, if any. An older server doesn't say.
     #[serde(default)]
     pub out_of_time: Option<OutOfTime>,
+    /// Of `mail`: the last copy that was checked and passed, maybe not the last one made. `None` for
+    /// every other kind, and from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked: Option<CheckedCopy>,
+}
+
+/// A copy, and how far its check went: never said to be good without that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckedCopy {
+    pub copy: CopyTimes,
+    /// What was opened and read: `mail`, the letters. More may be named later (`calendars`,
+    /// `contacts`, `files`); what isn't named wasn't checked.
+    pub read: Vec<String>,
+    /// The mail server's log ends in the middle of a write, so the newest changes may be missing, nobody
+    /// can say how many. `None`: the check didn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_may_be_missing: Option<bool>,
 }
 
 /// Nightly copies begun since the last finished one, or ever, and dropped: they didn't finish in
@@ -80,7 +98,8 @@ pub struct CopyTimes {
     /// What a restore of it brings back: the data as it was then.
     pub data_unix: u64,
     pub finished_unix: u64,
-    /// When it was checked and found good; `None` if it wasn't checked yet.
+    /// When it was checked and found good; `None` if it wasn't checked yet. Of `mail`, see
+    /// [`CheckedCopy::read`].
     pub checked_unix: Option<u64>,
 }
 

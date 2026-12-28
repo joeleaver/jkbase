@@ -18,6 +18,7 @@ mod db_incarnation;
 mod db_restores;
 mod deployments;
 mod disk_backup;
+mod mail_disk_copy;
 mod disk_billed;
 mod domain_claims;
 mod domains;

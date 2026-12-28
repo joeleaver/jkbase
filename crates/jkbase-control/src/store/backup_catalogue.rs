@@ -68,7 +68,8 @@ pub struct BackupItem {
     /// drops it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agreed_micro_usd_per_gb_month: Option<u64>,
-    /// A Disk item: its copy's last try ([`Store::note_disk_attempt`]). An older server's rewrite
+    /// A disk's item, an app's or a mail VM's: its copy's last try ([`Store::note_disk_attempt`]).
+    /// An older server's rewrite
     /// drops it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_attempt: Option<DiskAttempt>,
@@ -233,6 +234,15 @@ pub(super) fn retire_in(
     project_id: &str,
     kind: Option<ItemKind>,
 ) -> Result<usize> {
+    retire_those(txn, project_id, |i| kind.is_none_or(|k| k == i.kind))
+}
+
+/// [`retire_in`], of the live items that `is_one` picks.
+pub(super) fn retire_those(
+    txn: &redb::WriteTransaction,
+    project_id: &str,
+    is_one: impl Fn(&BackupItem) -> bool,
+) -> Result<usize> {
     let ids = project_items(txn, project_id)?;
     let now = now_unix();
     let mut items = txn.open_table(BACKUP_ITEMS)?;
@@ -242,7 +252,7 @@ pub(super) fn retire_in(
         let Some(mut item) = read_item(&items, &id)? else {
             continue;
         };
-        if item.retired_unix.is_some() || kind.is_some_and(|k| k != item.kind) {
+        if item.retired_unix.is_some() || !is_one(&item) {
             continue;
         }
         let key = id.to_hex();
@@ -319,8 +329,13 @@ pub(super) fn find_or_make(
 }
 
 /// An item made for a database without its incarnation could be a dropped one's (P0-CAT-2), and a
-/// disk's IS its owner's setting (`disk_backup`): made here, it would turn a paid backup on.
-fn ensure_plain(kind: ItemKind) -> Result<()> {
+/// disk's IS its owner's setting (`disk_backup`): made here, it would turn a paid backup on. A mail
+/// disk's made here could outlive its plane (`mail_disk_copy`).
+fn ensure_plain(kind: ItemKind, what: &str) -> Result<()> {
+    anyhow::ensure!(
+        !what.starts_with(mail_disk_copy::MAIL_DISK),
+        "a mail disk's item is made by mail_disk_item"
+    );
     anyhow::ensure!(
         !matches!(kind, ItemKind::Database | ItemKind::Disk),
         "a database's item is made by db_backup_item, a disk's by set_disk_backup"
@@ -341,7 +356,7 @@ impl Store {
         kind: ItemKind,
         what: &str,
     ) -> Result<ItemId> {
-        ensure_plain(kind)?;
+        ensure_plain(kind, what)?;
         let txn = self.db.begin_write()?;
         let id = find_or_make(&txn, project_id, generation, kind, what, false)?;
         txn.commit()?;
@@ -357,7 +372,7 @@ impl Store {
         kind: ItemKind,
         what: &str,
     ) -> Result<ItemId> {
-        ensure_plain(kind)?;
+        ensure_plain(kind, what)?;
         let txn = self.db.begin_write()?;
         let id = find_or_make(&txn, project_id, generation, kind, what, true)?;
         txn.commit()?;

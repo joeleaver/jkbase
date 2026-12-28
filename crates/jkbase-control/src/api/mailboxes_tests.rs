@@ -36,7 +36,9 @@ pub(super) async fn call(
     path: &str,
     body: Value,
 ) -> (StatusCode, Value) {
-    let app = routes().layer(tenant(who)).with_state(st.clone());
+    let backup = axum::routing::get(backup::get_project_backup);
+    let app = routes().route("/projects/{id}/backup", backup);
+    let app = app.layer(tenant(who)).with_state(st.clone());
     let req = axum::http::Request::builder()
         .method(method)
         .uri(path)
@@ -338,4 +340,77 @@ async fn they_are_served_behind_the_sign_in() {
         .to_str()
         .unwrap();
     assert!(allowed.contains("PATCH"), "{allowed}");
+}
+
+/// The owner and the operator read when the last copy was made and, apart from that, how far one was
+/// checked: never more than the letters. Another customer reads nothing.
+#[tokio::test]
+async fn how_its_backups_stand() {
+    use crate::store::{CopyFile, SentObject};
+    let st = ready("mbx-backup", true);
+    call(&st, "t1", "POST", PLANE, j!({})).await;
+    let mail = async || {
+        let (s, v) = call(&st, "t1", "GET", "/projects/a/backup", j!({})).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["disk"], Value::Null, "no app disk's backup is on");
+        let items = v["items"].as_array().unwrap().clone();
+        items.into_iter().find(|i| i["kind"] == "mail")
+    };
+    let planes = async || {
+        json(admin_list_planes(State(st.clone()), admin()).await)
+            .await
+            .1
+    };
+    assert_eq!(mail().await, None, "no disk yet");
+    assert_eq!(planes().await[0]["backup"], Value::Null);
+
+    let seen = st.store.mailbox_plane("a").unwrap().unwrap();
+    let seen = st.store.record_mail_vm(&seen).unwrap().plane;
+    (st.store.step_mailbox_plane(&seen, PlaneStep::On).unwrap()).unwrap();
+    let none = &planes().await[0]["backup"];
+    assert_eq!(
+        (&none["kind"], &none["nightly"]),
+        (&j!("mail"), &Value::Null)
+    );
+
+    let item = st.store.mail_disk_item("a", &seen.mbx_id).unwrap().unwrap();
+    assert_eq!(mail().await.unwrap()["nightly"], Value::Null, "none yet");
+    let copy = |name: &str, taken| {
+        let sent = SentObject {
+            name: name.into(),
+            version_id: "v".into(),
+        };
+        let main = CopyFile {
+            file_id: name.into(),
+            version_id: "v".into(),
+            sealed_size: 1,
+            sealed_sha256: String::new(),
+            inner_size: 1,
+            encoding: "zstd".into(),
+            data_size: 1,
+            data_sha256: String::new(),
+        };
+        (st.store.record_mail_disk_copy(&item, sent, taken, main)).unwrap();
+    };
+    let now = auth::timestamp();
+    copy("r/1", now - 20);
+    let one = mail().await.unwrap();
+    assert_eq!(one["nightly"]["data_unix"], now - 20);
+    assert_eq!(one["nightly"]["checked_unix"], Value::Null);
+    assert!(one.get("last_checked").is_none(), "copied is not checked");
+
+    st.store.record_copy_verdict("r/1", "v", true, now).unwrap();
+    copy("r/2", now - 10);
+    let two = mail().await.unwrap();
+    assert_eq!(two["nightly"]["data_unix"], now - 10);
+    assert_eq!(two["nightly"]["checked_unix"], Value::Null);
+    let checked = &two["last_checked"];
+    assert_eq!(checked["copy"]["data_unix"], now - 20);
+    assert_eq!(checked["copy"]["checked_unix"], now);
+    assert_eq!(checked["read"], j!(["mail"]));
+    assert!(checked.get("newest_may_be_missing").is_none(), "not told");
+    assert_eq!(planes().await[0]["backup"], two);
+
+    let (s, _) = call(&st, "t2", "GET", "/projects/a/backup", j!({})).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }

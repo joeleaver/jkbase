@@ -515,3 +515,26 @@ async fn a_newest_copy_that_may_be_gone_is_not_called_gone() {
     assert_eq!(kinds, [ProblemKind::CopyInDoubt]);
     assert!(says(&s, "may be gone from the provider"));
 }
+
+/// A mail disk no copy was ever made of is an alert after two days, whether or not the job ever looked
+/// at it, and also while apps' disks aren't copied.
+#[tokio::test]
+async fn a_mail_disk_never_copied_is_said() {
+    let mut b = bench().await;
+    b.watch.disks = false;
+    let store = b.r.control.clone();
+    store.approve_mail(PROJECT, "", 1).unwrap();
+    (store.enable_mailboxes(PROJECT, TENANT, 1 << 20, 1)).unwrap();
+    let said = |s: &BackupStatus| {
+        let mail = |p: &&Problem| p.kind == "mail" && p.what == ProblemKind::NeverCopied;
+        s.problems.iter().filter(mail).count()
+    };
+    b.on_day(0).await;
+    assert_eq!(said(&b.on_day(3).await), 0, "no VM, no disk");
+    let seen = store.mailbox_plane(PROJECT).unwrap().unwrap();
+    let seen = store.record_mail_vm(&seen).unwrap().plane;
+    let on = store.step_mailbox_plane(&seen, jkbase_control::store::PlaneStep::On);
+    on.unwrap().unwrap();
+    assert_eq!(said(&b.on_day(3).await), 0, "it has two days");
+    assert_eq!(said(&b.on_day(5).await), 1);
+}

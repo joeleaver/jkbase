@@ -400,7 +400,7 @@ async fn what_should_be_copied_is_listed_uncopied() {
     let w = serve(true).await;
     let kinds = async |id: &str| {
         let s = summary(&w, id).await;
-        assert_eq!(s.not_covered, ["mail", "disk"]);
+        assert_eq!(s.not_covered, ["disk"], "mail always is");
         assert!(s.items.iter().all(|i| i.since_unix.is_none() && !i.late));
         s.items.into_iter().map(|i| i.kind).collect::<Vec<_>>()
     };

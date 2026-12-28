@@ -132,13 +132,16 @@ impl Store {
         Ok(Some(id))
     }
 
-    /// Keep how the last try at `item`'s copy ended. Nothing to keep once it is retired.
+    /// Keep how the last try at `item`'s copy ended, an app's disk's or a mail disk's. Nothing to keep once
+    /// it is retired.
     pub fn note_disk_attempt(&self, item: &ItemId, attempt: DiskAttempt) -> Result<()> {
         let txn = self.db.begin_write()?;
         {
             let mut items = txn.open_table(BACKUP_ITEMS)?;
             let row = backup_catalogue::read_item(&items, item)?;
-            let live = |r: &BackupItem| r.kind == ItemKind::Disk && r.retired_unix.is_none();
+            let live = |r: &BackupItem| {
+                matches!(r.kind, ItemKind::Disk | ItemKind::Mail) && r.retired_unix.is_none()
+            };
             let Some(mut row) = row.filter(live) else {
                 return Ok(());
             };

@@ -25,6 +25,10 @@
 //!   retired meanwhile (switched off, or the project deleted) ends the copy, and that is no failure.
 //!   It also is what tells the project's disk from another's: a slug registered anew has another
 //!   item, so nothing read from its disk is ever recorded for the one before (P0-KEY-2).
+//! - **A mail VM's disk** ([`ItemKind::Mail`]) is copied the same way under its VM's id, sealed with
+//!   its project's key. Nothing is asked of the VM: it isn't trusted to say that its backup is good. Its
+//!   item is its plane's; no figure to bill is kept; and in an upgrade there is no copy, asked before
+//!   the freeze and after, as one may have begun while the VM's lock was waited for.
 //! - **A copy that is exact is kept even if ending its snapshot failed**: the sweeper goes on with
 //!   that, and the next copy waits for it.
 
@@ -33,10 +37,11 @@ use super::disk_limits::{DiskLimits, check_room};
 use super::disk_read::{DiskReader, Ended};
 use super::part_lists::file_ref;
 use super::worker::{Worker, now_unix};
+use crate::vm_identity::{VmRole, vm_id};
 use anyhow::{Context, Result, bail};
 use futures_util::future::BoxFuture;
 use jkbase_backup::{CopyRecord, FileRef, FileRole, ItemId, ItemKind, SealedFile};
-use jkbase_control::store::{Project, SentObject};
+use jkbase_control::store::{MAIL_DISK, Project, SentObject};
 use jkbase_objectstore::SentSegment;
 use jkbase_seal::{DataKey, Encoding};
 use std::cell::{Cell, RefCell};
@@ -241,12 +246,16 @@ pub(crate) enum Skip {
     Grown,
     /// The server is going down.
     Stopping,
+    /// Its mail server's upgrade is under way.
+    Upgrading,
 }
 
 /// What one copy is of.
 struct Of<'a> {
+    /// The VM's id: for an app's, the project's.
     pid: &'a str,
     item: ItemId,
+    kind: ItemKind,
     /// As it was just before the freeze, or at the start for one that is unchanged.
     disk: Disk,
 }
@@ -283,8 +292,19 @@ impl Worker {
         item: ItemId,
         turn: &Turn,
     ) -> Result<Outcome> {
-        let (pid, limits) = (project.id.as_str(), &shared.limits);
+        let limits = &shared.limits;
         let skip = |why| Ok(Outcome::Skipped(why));
+        let Some(row) = self.store.get_backup_item(&item)? else {
+            return skip(Skip::Off);
+        };
+        let vm = vm_id(
+            &project.id,
+            match row.kind {
+                ItemKind::Mail => VmRole::Mail,
+                _ => VmRole::App,
+            },
+        );
+        let pid = vm.as_str();
         let Some(generation) = project.generation.as_deref() else {
             return skip(Skip::Off);
         };
@@ -292,8 +312,14 @@ impl Worker {
         let Some(disk) = disk else {
             return skip(Skip::NoDisk);
         };
-        let key = self.sealing_key(pid, generation).await?;
-        if self.store.disk_backup_item(pid, generation)? != Some(item) {
+        let key = self.sealing_key(&project.id, generation).await?;
+        let live = match row.what.strip_prefix(MAIL_DISK) {
+            Some(mbx_id) if row.kind == ItemKind::Mail => {
+                self.store.mail_disk_item(&project.id, mbx_id)?
+            }
+            _ => self.store.disk_backup_item(&project.id, generation)?,
+        };
+        if live != Some(item) {
             return skip(Skip::Off);
         }
         // Live a moment ago: its retire note, if it is turned off now, waits for this copy.
@@ -301,7 +327,22 @@ impl Worker {
         if !(self.store).may_send_backup_copy(&item, DISK_COPIES_PER_DAY)? {
             return skip(Skip::Allowance);
         }
-        let mut of = Of { pid, item, disk };
+        let upgrading = || -> Result<bool> {
+            let plane = match row.kind {
+                ItemKind::Mail => self.store.mailbox_plane(&project.id)?,
+                _ => None,
+            };
+            Ok(plane.is_some_and(|p| p.in_upgrade()))
+        };
+        if upgrading()? {
+            return skip(Skip::Upgrading);
+        }
+        let mut of = Of {
+            pid,
+            item,
+            kind: row.kind,
+            disk,
+        };
         if let Some(outcome) = self.repeat(devices, &of, &key, &shared.stamps).await? {
             return Ok(outcome);
         }
@@ -325,6 +366,17 @@ impl Worker {
             Ok(frozen) => frozen,
             Err(why) => return skip(why),
         };
+        if upgrading()? {
+            let Frozen {
+                image, view, hold, ..
+            } = frozen;
+            drop((image, view));
+            if let Err(e) = hold.end().await {
+                error!(project = %pid, error = %format!("{e:#}"),
+                    "off-host disk copy: its snapshot couldn't be ended; the sweeper goes on with it");
+            }
+            return skip(Skip::Upgrading);
+        }
         let (sealed, stamp) = self.read_frozen(devices, limits, &of, &key, frozen).await?;
         drop(one_snapshot);
         let name = sealed.id().to_hex();
@@ -582,7 +634,7 @@ impl Worker {
             return Ok(false);
         }
         let main = catalogue_file(&file);
-        let record = CopyRecord::new(of.item, ItemKind::Disk, taken_unix, vec![file])
+        let record = CopyRecord::new(of.item, of.kind, taken_unix, vec![file])
             .owned_by(self.store.backup_item_owner(&of.item)?);
         let sent = self.setup.sender.send_record(&record).await;
         let (name, put) = sent.context(Stage::Send)?;
@@ -591,9 +643,11 @@ impl Worker {
             version_id: put.version_id,
         };
         // Not `Stage::Send`: the copy is off this server, and it is our own store that failed.
-        self.store
-            .record_disk_copy(&of.item, sent, taken_unix, main, of.disk.allocated)
-            .context("keeping the copy in the catalogue")?;
+        let kept = match of.kind {
+            ItemKind::Mail => (self.store).record_mail_disk_copy(&of.item, sent, taken_unix, main),
+            _ => (self.store).record_disk_copy(&of.item, sent, taken_unix, main, of.disk.allocated),
+        };
+        kept.context("keeping the copy in the catalogue")?;
         Ok(true)
     }
 }
