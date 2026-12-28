@@ -27,19 +27,19 @@ pub(super) struct Host {
 }
 
 impl Host {
-    pub(super) const STRANGERS: Self = Self {
-        stranger: true,
-        runs: false,
-        wont_die: false,
-        wont_let_go: false,
-        lies: false,
-        asked: Vec::new(),
-    };
-    const VM: Self = Self {
-        stranger: false,
-        runs: true,
-        ..Self::STRANGERS
-    };
+    pub(super) const STRANGERS: Self = Self::new(true, false);
+    const VM: Self = Self::new(false, true);
+
+    const fn new(stranger: bool, runs: bool) -> Self {
+        Self {
+            stranger,
+            runs,
+            wont_die: false,
+            wont_let_go: false,
+            lies: false,
+            asked: Vec::new(),
+        }
+    }
 }
 
 pub(super) struct Fake;

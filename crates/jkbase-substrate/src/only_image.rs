@@ -120,6 +120,10 @@ mod tests {
     use crate::loops::tests::moving;
     use std::sync::atomic::Ordering::SeqCst;
 
+    /// For what never goes, and for what does.
+    const SHORT: Duration = Duration::from_millis(50);
+    const LONG: Duration = Duration::from_secs(30);
+
     #[tokio::test]
     async fn a_loop_on_the_very_image_goes_and_no_other() {
         let d = tempfile::tempdir().unwrap();
@@ -181,13 +185,15 @@ mod tests {
     #[tokio::test]
     async fn one_in_use_is_an_error() {
         let d = tempfile::tempdir().unwrap();
-        let (l, fake, img) = moving(d.path(), false);
+        let (mut l, fake, img) = moving(d.path(), false);
         let user = l.open("/dev/loop-n").unwrap();
-        let on = OnlyImage::new(l, &img).unwrap();
+        l.wait = SHORT;
+        let mut on = OnlyImage::new(l, &img).unwrap();
         let e = on.release().await.unwrap_err();
         assert!(matches!(e, SubstrateError::DiskInUse { .. }), "{e}");
         assert_eq!(*fake.bound.lock().unwrap(), Some(img));
         drop(user);
+        on.loops.wait = LONG;
         on.release().await.unwrap();
     }
 
@@ -195,11 +201,13 @@ mod tests {
     #[tokio::test]
     async fn one_that_is_going_is_waited_for() {
         let d = tempfile::tempdir().unwrap();
-        let (l, fake, img) = moving(d.path(), false);
+        let (mut l, fake, img) = moving(d.path(), false);
         *fake.bound.lock().unwrap() = None;
-        let on = OnlyImage::new(l, &img).unwrap();
+        l.wait = SHORT;
+        let mut on = OnlyImage::new(l, &img).unwrap();
         assert!(on.look().is_err(), "before the VM's end that can't be told");
         assert!(on.release().await.is_err(), "it never went");
+        on.loops.wait = LONG;
         let gone = async {
             tokio::time::sleep(Duration::from_millis(5)).await;
             fake.bind(None);
