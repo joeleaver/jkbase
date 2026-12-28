@@ -105,9 +105,10 @@ async fn an_area_on_either_side_is_in_the_way() {
     }
 }
 
-/// A mail disk is measured where it is, and no copy of it begins, asleep or not.
+/// A mail disk is measured where it is, and one that is gone is no failure. The copies themselves:
+/// `onbox/jailed`.
 #[tokio::test]
-async fn a_mail_disk_is_found_and_not_copied() {
+async fn a_mail_disk_is_found_in_its_own_place() {
     let h = by_role().await;
     let c = copier(&h).await;
     let id = "vmops-a.mail";
@@ -116,10 +117,8 @@ async fn a_mail_disk_is_found_and_not_copied() {
     std::fs::write(c.copies(id).img(id), [1; 4096]).unwrap();
     let disk = c.disk(id).await.unwrap().unwrap();
     assert_eq!(disk.areas, h.dir.path().join("mail/disk-areas"));
-    let Err(NotFrozen::Failed(e)) = c.freeze(id).await else {
-        panic!("it was taken on");
-    };
-    assert!(format!("{e:#}").contains("jailed"), "{e:#}");
+    std::fs::remove_file(c.copies(id).img(id)).unwrap();
+    assert!(matches!(c.freeze(id).await, Err(NotFrozen::NoDisk)));
 }
 
 /// A server that goes has no copy begin on either side.

@@ -29,7 +29,7 @@ use crate::offsite::Offsite;
 use crate::offsite::disk_copy::{Devices, Disk, Frozen, NotFrozen, Stamp, Whose};
 use crate::platform::PlatformState;
 use crate::sleeps::Writing;
-use crate::vm_identity::{VmRole, split_vm_id};
+use crate::vm_identity::split_vm_id;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::future::BoxFuture;
@@ -230,7 +230,6 @@ impl DiskCopier {
     }
 
     async fn try_freeze(&self, pid: &str) -> Result<Frozen> {
-        refuse_jailed(split_vm_id(pid).1 == VmRole::Mail)?;
         let agent = self.agent_of(pid).await?;
         let (copies, id) = (self.copies(pid).clone(), pid.to_string());
         let at_work = spawn_blocking(move || copies.prepare(&id)).await??;
@@ -253,13 +252,12 @@ impl DiskCopier {
         })
     }
 
-    /// Where the agent of `pid`'s VM is, if that runs. An error if this VM isn't to be copied at all.
+    /// Where the agent of `pid`'s VM is, if that runs.
     async fn agent_of(&self, pid: &str) -> Result<Option<String>> {
         let plat = self.platform.lock().await;
-        let Some(vm) = plat.vms.get(pid) else {
+        if !plat.vms.contains_key(pid) {
             return Ok(None);
-        };
-        refuse_jailed(vm.is_jailed())?;
+        }
         let alloc = plat.store.get_vm_allocation(pid)?;
         Ok(alloc.map(|a| a.ip))
     }
@@ -290,7 +288,6 @@ impl DiskCopier {
 
     fn take_running(&self, lock: &VmGuard, r: &Running) -> Result<Taken> {
         let (id, img) = (lock.id(), self.copies(lock.id()).img(lock.id()));
-        refuse_jailed(r.drive.is_jailed())?;
         let from = loop_open_by(r.fc.pid, &img)?.context("the VM is on no loop of its disk")?;
         let devices = self.copies(id).build(id)?;
         let d = devices.upgrade().ok_or(SubstrateError::CopyGaveWay)?;
@@ -393,14 +390,6 @@ fn has_vm(plat: &PlatformState, id: &str) -> bool {
     plat.vms.contains_key(id)
         || plat.disk_tokens.contains_key(id)
         || plat.fc_stopping.contains_key(id)
-}
-
-/// Until the copies of such a disk have passed on a host with real VMs, none is made.
-fn refuse_jailed(jailed: bool) -> Result<()> {
-    if jailed {
-        bail!("the disk of a jailed VM isn't copied");
-    }
-    Ok(())
 }
 
 fn why_not(e: anyhow::Error, stopping: bool) -> NotFrozen {
