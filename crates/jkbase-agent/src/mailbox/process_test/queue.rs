@@ -22,10 +22,13 @@ const BOB: &str = "bob@customer.example";
 const GONE: &str = "gone@customer.example";
 /// As the notice says it.
 const FAILED: &str = "could not be delivered";
+const LATE: &str = "Subject: Warning: Delay in message delivery";
 /// Many portions, and as many as one writer may have waiting with the others here.
 const MANY: usize = 1800;
 /// More, by three writers, than one answer has ids: of ten one for Bob, one for him and for outside.
 const MIXED: usize = 5400;
+/// To as many as a letter may have, with long addresses: more than are read by one call.
+const WIDE: usize = 20;
 /// Two restores of the same copy, by the host's clock.
 const RESTORED: u64 = 1_798_000_000_000_007;
 const AGAIN: u64 = RESTORED + 1;
@@ -241,12 +244,39 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     // Both in the VM's one queue for the project's domain.
     write(&carol, &one("hidden"), &[BOB, GONE]).await;
     mail.brings(&alice, "Subject: half").await;
+    // Late, and its writer has been told so, once and for all: no next notice.
+    write(&alice, &one("late"), &[BOB, FRIEND]).await;
+    let mut late = waits_for(&mail, &[BOB, FRIEND]).await;
+    let due = "2026-01-01T00:00:00Z";
+    let notify = |who: &str| format!("recipients/{who}/notifyDue");
+    let told = json!({notify(BOB): due, notify(FRIEND): due, "nextRetry": due});
+    change(&mail, &late, told).await;
+    mail.brings(&alice, LATE).await;
+    let is_told = |l: &Value| {
+        let next = [BOB, FRIEND].map(|who| l["recipients"][who]["notifyDue"].as_str());
+        next.iter().all(|at| at.unwrap() < "1971")
+    };
+    for _ in 0..40 {
+        late = waits_for(&mail, &[BOB, FRIEND]).await;
+        if is_told(&late) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    println!("past its last notice: {}", late["recipients"]);
+    assert!(is_told(&late), "{late}");
+    let wide: Vec<String> = (10..60)
+        .map(|n| format!("{}{n}@{}.example", "w".repeat(60), "e".repeat(60)))
+        .collect();
+    let wide: Vec<&str> = wide.iter().map(String::as_str).collect();
+    let wide = (0..WIDE).map(|n| (&alice, format!("wide {n}"), &wide[..]));
+    write_many(&wide.collect::<Vec<_>>()).await;
     let out = (0..MANY).map(|n| (&carol, format!("out {n}"), &[FRIEND][..]));
     write_many(&out.collect::<Vec<_>>()).await;
     mail.manage("x:Account/set", json!({"destroy": [gone.account_id]}))
         .await;
     let copied = waiting(&mail).await.len();
-    assert_eq!(copied, MANY + 5);
+    assert_eq!(copied, MANY + WIDE + 6);
     // As old as a restored one is: past its end.
     let expired = json!({"@type": "Ttl", "expiresAt": "2026-01-01T00:00:00Z"});
     let old = waits_for(&mail, &[GONE]).await;
@@ -262,8 +292,8 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
         json!({format!("recipients/{GONE}/expires"): expired}),
     )
     .await;
-    let due = waits_for(&mail, &[BOB, FRIEND, OTHER]).await;
-    change(&mail, &due, json!({"nextRetry": "2026-01-01T00:00:00Z"})).await;
+    let mixed = waits_for(&mail, &[BOB, FRIEND, OTHER]).await;
+    change(&mail, &mixed, json!({"nextRetry": due})).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!((relay.came(), waiting(&mail).await.len()), (0, copied));
 
@@ -304,22 +334,22 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     println!("{done:?} in {} portions, {:?}", more.len(), began.elapsed());
     assert!(more.len() > 5 && more.iter().all(|p| p.len() <= QUEUE_PORTION));
     let more: Vec<_> = more.into_iter().flatten().collect();
-    assert_eq!(done.unwrap(), (more.len(), 2));
+    assert_eq!(done.unwrap(), (more.len(), 3));
     listed.extend(more);
     let ids: BTreeSet<&str> = listed.iter().map(|l| &*l.id).collect();
-    assert_eq!(ids.len(), MANY + 4, "all but the one for Bob alone");
+    assert_eq!(ids.len(), MANY + WIDE + 5, "all but the one for Bob alone");
     let mixed = listed.iter().find(|l| l.to.len() == 2).unwrap();
     assert_eq!(mixed.to, [FRIEND, OTHER]);
     assert_eq!(mixed.from, carol.address);
     assert!(mixed.queued_at.is_some() && mixed.stays);
-    assert_eq!(waiting(&mail).await.len(), 3);
+    assert_eq!(waiting(&mail).await.len(), 4);
     let (again, more) = cancel(&mail, &Way::whole(), &all).await;
-    assert_eq!((again.unwrap(), more.len()), ((0, 2), 0));
+    assert_eq!((again.unwrap(), more.len()), ((0, 3), 0));
 
     // A second restore, of a copy with those parked: they are in its list too, and once.
-    for parked in [2, 0] {
+    for parked in [3, 0] {
         let (done, more) = cancel_at(&mail, &Way::whole(), &all, AGAIN).await;
-        assert_eq!(done.unwrap(), (parked, 2));
+        assert_eq!(done.unwrap(), (parked, 3));
         assert_eq!(more.into_iter().flatten().count(), parked);
     }
 
@@ -330,13 +360,18 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
         (writer, format!("bulk {n}"), to)
     });
     write_many(&bulk.collect::<Vec<_>>()).await;
-    assert_eq!(waiting_ids(&mail).await.len(), MIXED + 3);
+    assert_eq!(waiting_ids(&mail).await.len(), MIXED + 4);
     let began = std::time::Instant::now();
-    let (done, more) = cancel_at(&mail, &Way::whole(), &all, AGAIN).await;
-    println!("{done:?} in {} portions, {:?}", more.len(), began.elapsed());
-    assert_eq!(done.unwrap(), (MIXED / 10 * 9, MIXED / 10 + 2));
+    let way = Way::whole();
+    let (done, more) = cancel_at(&mail, &way, &all, AGAIN).await;
+    let each = began.elapsed() / way.calls() as u32;
+    let (portions, calls) = (more.len(), way.calls());
+    println!("{done:?} in {portions} portions, {calls} calls of {each:?}");
+    // The hour that a run may take is reckoned with it.
+    assert!(each < Duration::from_millis(40), "{each:?}");
+    assert_eq!(done.unwrap(), (MIXED / 10 * 9, MIXED / 10 + 3));
     let ours = waiting(&mail).await;
-    assert_eq!(ours.len(), MIXED / 5 + 3);
+    assert_eq!(ours.len(), MIXED / 5 + 4);
     let bobs = ours.iter().filter(|l| {
         let bob = &l["recipients"][BOB]["status"]["@type"];
         bob == "Scheduled" || bob == "TemporaryFailure"
@@ -357,7 +392,6 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     let client = way.client(&mail);
     assert!(clear_parked(&client).await.unwrap() > 0);
     room(&mail, &bob, 100 << 20).await;
-    let due = "2026-01-01T00:00:00Z";
     let hidden = hidden["id"].clone();
     let mut others = waiting(&mail).await;
     others.retain(|l| l["id"] != hidden);
@@ -394,7 +428,7 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     assert_eq!(relay.came(), 0);
     assert!(!hears_of_a_failure(&carol).await);
     let bobs = letters(&bob).await;
-    assert_eq!(bobs.len(), MIXED / 5 + 3, "each of ours arrived, once");
+    assert_eq!(bobs.len(), MIXED / 5 + 4, "each of ours arrived, once");
 
     // The other way round: an ordinary start lets out what is due, and tells of what is past its end.
     mail.stop().await;

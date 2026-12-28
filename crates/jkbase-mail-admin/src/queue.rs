@@ -38,11 +38,9 @@ pub const QUEUE_PORTION: usize = 100;
 /// Letters asked for, and changed, by one call. One with its 50 recipients is about 30 KiB, an answer
 /// at most 1 MiB.
 const BATCH: usize = 10;
-/// A portion ends early beyond this: at most one answer's worth is added to it. What the strings of a
-/// letter and of an address take beside their bytes counts, or tiny ones would be free.
+/// A portion ends early beyond so many bytes: at most one answer's worth is added to it. What its
+/// strings take beside those is little, as there are at most [`QUEUE_PORTION`] times [`MAX_TO`].
 const MAX_KEPT: usize = 2 << 20;
-const LETTER_COST: usize = 256;
-const ADDRESS_COST: usize = 64;
 /// As many as the settings let a letter have. The VM's own letters go to one each.
 const MAX_TO: usize = 50;
 /// Looks at the queue in one run, and portions read, and so the writes of `list` too. 100,000 letters
@@ -74,9 +72,9 @@ pub struct OutsideLetter {
 }
 
 impl OutsideLetter {
-    fn cost(&self) -> usize {
-        let to = self.to.iter().map(|a| a.len() + ADDRESS_COST);
-        LETTER_COST + self.id.len() + self.from.len() + to.sum::<usize>()
+    fn bytes(&self) -> usize {
+        let to = self.to.iter().map(String::len);
+        self.id.len() + self.from.len() + to.sum::<usize>()
     }
 }
 
@@ -164,8 +162,11 @@ impl Recipient {
         !matches!(&*self.status.kind, "Completed" | "PermanentFailure")
     }
 
+    /// Without those that never come: once its writer had the last notice the VM has the greatest number
+    /// there is for the next one, last in its index, and tells it as a moment before 1970 or as no date.
     fn dates(&self) -> [Option<DateTime<Utc>>; 3] {
-        [&self.retry_due, &self.notify_due, &self.expires.expires_at].map(time)
+        let all = [&self.retry_due, &self.notify_due, &self.expires.expires_at];
+        all.map(|at| time(at).filter(|at| at.timestamp() >= 0))
     }
 
     /// All three: any of them alone would let something out.
@@ -509,7 +510,7 @@ where
                     Todo::Cancel(letter) => (&mut portion.cancel, letter),
                     Todo::Finish(letter) => (&mut portion.finish, letter),
                 };
-                kept += letter.cost();
+                kept += letter.bytes();
                 list.push(letter);
                 portion.stay -= 1;
             }

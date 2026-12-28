@@ -1,7 +1,7 @@
 //! What waits in a restored disk's queue (`crate::queue`), against the stand-in and against liars.
 
 use super::answers::{is_broken, result, says};
-use crate::fake::queue::{dues, letter};
+use crate::fake::queue::{NEVER, dues, letter};
 use crate::fake::{Cut, SECRET, Vm};
 use crate::queue::PARKED;
 use crate::*;
@@ -272,6 +272,30 @@ async fn a_parked_one_hidden_by_ours_is_known() {
     assert_eq!((&*state.sent, state.notices.len()), (&[BOB.into()][..], 0));
 }
 
+/// Its writer has had the last notice, so there is no next one: the VM's word for that isn't a date long
+/// ago, at which it would be looked for in vain and "none is parked" be said.
+#[tokio::test]
+async fn one_past_its_last_notice_is_parked_and_counted() {
+    for never in NEVER {
+        let mut late = letter("late", ALICE, &[BOB, FRIEND]);
+        for who in [BOB, FRIEND] {
+            late["recipients"][who]["notifyDue"] = never.into();
+        }
+        let vm = vm(vec![late, letter("out", ALICE, &[FRIEND])]);
+        let (done, listed) = cancel(vm).await;
+        let done = done.unwrap();
+        assert_eq!((done.letters, done.parked, listed.len()), (2, 1, 2));
+        assert!(is_parked(&vm.state.lock().unwrap().queued[0], FRIEND));
+        let client = Client::new(vm, SECRET);
+        assert_eq!(clear_parked(&client).await.unwrap(), 1, "{never}");
+        vm.state.lock().unwrap().turn(&[]);
+        assert_eq!(clear_parked(&client).await.unwrap(), 0);
+        let state = vm.state.lock().unwrap();
+        assert_eq!((state.queued.len(), &*state.sent), (0, &[BOB.into()][..]));
+        assert!(state.notices.is_empty());
+    }
+}
+
 /// The list of the restore before goes with it. What that one parked, and the copy of now still has,
 /// is in the new one's: once, however often it is run.
 #[tokio::test]
@@ -282,8 +306,8 @@ async fn what_an_earlier_restore_parked_is_listed_again() {
     cancel(vm).await.0.unwrap();
     // Bob got this one since, and it wasn't cleared before the copy was taken.
     vm.state.lock().unwrap().queued[2]["recipients"][BOB]["status"] = json!({"@type": "Completed"});
-    // The least later that another restore can be, and one much later.
-    for at in [NOW + 1, NOW + 5_000_000_000_000] {
+    // The least later that another restore can be, and one in the same microsecond of a later second.
+    for at in [NOW + 1, NOW + 1 + 5_000_000_000_000] {
         let (done, listed) = cancel_at(vm, at).await;
         let ids: Vec<_> = listed
             .iter()
@@ -415,6 +439,9 @@ async fn a_liar_doesnt_keep_the_host() {
         calls.store(0, Ordering::Relaxed);
         says(move |m, a| {
             let n = calls.fetch_add(1, Ordering::Relaxed);
+            if n > 110_000 {
+                return result(m, json!({}));
+            }
             let said = match m {
                 "x:QueuedMessage/query" => {
                     json!({"ids": (0..ids).map(|i| format!("n{n}.{i}")).collect::<Vec<_>>()})
@@ -439,13 +466,18 @@ async fn a_liar_doesnt_keep_the_host() {
     }
 
     // In a living queue places move, so what one answer can't tell isn't "none".
+    let asked_for = AtomicUsize::new(0);
     let crowd = says(move |m, a| {
+        // One answer's worth and the way to it, and it must have ended.
+        if asked_for.fetch_add(1, Ordering::Relaxed) > 1000 {
+            return result(m, json!({}));
+        }
         let from = a["filter"]["dueIsGreaterThanOrEqual"].as_str();
         let ids = if from < Some(PARKED) { 0..5000 } else { 0..0 };
-        result(
-            m,
-            json!({"ids": ids.map(|i| format!("c{i}")).collect::<Vec<_>>()}),
-        )
+        let ids: Vec<_> = ids.map(|i| format!("c{i}")).collect();
+        let asked = a["ids"].as_array().into_iter().flatten();
+        let list = asked.map(|id| letter(id.as_str().unwrap(), ALICE, &[BOB]));
+        result(m, json!({"ids": ids, "list": Vec::from_iter(list)}))
     });
     is_broken(clear_parked(&crowd).await, "too many letters due at once");
 
@@ -490,7 +522,21 @@ async fn a_liar_doesnt_keep_the_host() {
     }
 }
 
-/// What is kept of the guest's words at once, with what each costs beside its bytes: the longest
+/// A portion that is cut short for its size leaves nothing to a later pass: that would be read twice.
+#[tokio::test]
+async fn long_letters_take_no_more_calls() {
+    let mut calls = Vec::new();
+    for long in [1, 80_000] {
+        let to = "x".repeat(long) + "@elsewhere.example";
+        let queued = (0..100).map(|i| letter(&format!("i{i}"), ALICE, &[&to]));
+        let vm = vm(queued.collect());
+        assert_eq!(cancel(vm).await.0.unwrap().letters, 100);
+        calls.push(vm.calls.load(Ordering::Relaxed));
+    }
+    assert_eq!(calls[0], calls[1]);
+}
+
+/// What is kept of the guest's words at once, with what each takes beside its bytes: the longest
 /// strings, and the most of the shortest.
 #[tokio::test]
 async fn a_portion_is_bounded_whatever_it_is_made_of() {

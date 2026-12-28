@@ -105,6 +105,21 @@ impl Long {
     }
 }
 
+/// `clear_parked` on a living queue longer than one answer tells: it's read by shorter spans.
+#[tokio::test]
+async fn a_long_queue_with_nobody_parked_is_said_to_be_so() {
+    let letters = 12_000;
+    let mix = Mix(|n| (Whose::Ours, 1_796_083_200 + n as i64 / 7));
+    let long = Mutex::new(Long {
+        mix,
+        index: (0..letters).map(|n| (mix.0(n).1, n)).collect(),
+        cancelled: BTreeSet::new(),
+        calls: 0,
+    });
+    let client = says(move |m, a| result(m, long.lock().unwrap().answer(m, a)));
+    assert_eq!(clear_parked(&client).await.unwrap(), 0);
+}
+
 /// The calls it took.
 async fn cancelled(letters: usize, mix: Mix) -> usize {
     let long = Arc::new(Mutex::new(Long {
