@@ -241,6 +241,21 @@ pub fn put_raw_mailbox_plane(store: &Store, project: &str, bytes: &[u8]) {
     plant(store, MAILBOX_PLANE, project, Some(bytes));
 }
 
+/// The same of the mailbox `address` of the plane `mbx_id`.
+pub fn put_raw_mailbox(store: &Store, mbx_id: &str, address: &str, bytes: &[u8]) {
+    plant(
+        store,
+        MAILBOXES,
+        &format!("{mbx_id}|{address}"),
+        Some(bytes),
+    );
+}
+
+/// The same of the backup item `item`.
+pub fn put_raw_backup_item(store: &Store, item: &ItemId, bytes: &[u8]) {
+    plant(store, BACKUP_ITEMS, &item.to_hex(), Some(bytes));
+}
+
 fn edit_row<T: Serialize + serde::de::DeserializeOwned>(
     store: &Store,
     table: TableDefinition<&str, &[u8]>,

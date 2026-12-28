@@ -63,10 +63,10 @@ impl Renewal {
             if !r.is_pending() || !inside.has(address) {
                 continue;
             }
-            // One that is given up by the number of tries isn't by the hold, and whose writer had the last
-            // notice gets no other: neither has such a date.
+            // A hold makes no tries, so who is given up by their number stays as it is: a date would end
+            // it in another way. Whose writer had the last notice has no date for one.
             let [_, notice, end] = r.dates();
-            if end.is_some_and(soon) {
+            if !r.ends_by_tries() && end.is_some_and(soon) {
                 let end = json!({"@type": "Ttl", "expiresAt": said});
                 patch.insert(format!("{}/expires", path(address)), end);
             }

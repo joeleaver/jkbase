@@ -2,14 +2,13 @@
 //! holds letters that were sent long ago, and app passwords revoked since. FAILS CLOSED: nobody boots it
 //! ([`super::restore_mark::may_boot`]) but who carries out the steps after a restore, with [`Steps`] in hand.
 //!
-//! # For who carries them out
-//! [`boot_for_steps`], then: list and cancel the letters that wait for outside, wait for the after-restore
-//! command, compare app passwords and mailboxes; then [`finish`]. If [`Steps`] is dropped before that, or
-//! the server ends, the VM goes down again and all is done anew. No operator's command skips them.
+//! That is [`super::after_restore`]: [`boot_for_steps`], the steps, then [`finish`]. If [`Steps`] is dropped
+//! before that, or the server ends, the VM goes down again and all is done anew. No operator's command
+//! skips them.
 
-use super::keeper::Keeper;
+use super::keeper::{Hold, Keeper};
 use super::restore_mark::{self, Stands, cant_read_now, may_boot};
-use super::{boot, stop};
+use super::{after_restore, stop};
 use crate::platform::{VmLifecycle, unix_now as now_unix};
 use crate::vm_identity::{VmRole, vm_id};
 use anyhow::{Context, Result, bail, ensure};
@@ -18,9 +17,6 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tracing::{error, info};
-
-/// To [`Keeper::tell_hold`], in place of a restore's name.
-const CANT_TELL: u64 = 0;
 
 /// Which restore's steps are being carried out, by project. In memory only: after a restart no VM that
 /// was up for them is adopted.
@@ -62,7 +58,6 @@ impl Drop for Steps {
 
 /// Boot the VM of `plane`, whose restored disk is in place, for the steps. It isn't `on`: nobody gets in,
 /// and nothing it submits is taken. After an `Err` it is down.
-#[cfg_attr(not(test), expect(dead_code, reason = "the hold's driver boots"))]
 pub(super) async fn boot_for_steps(k: &Keeper, plane: &MailboxPlane) -> Result<Steps> {
     let (store, data_dir) = k.store_and_dir().await;
     let plane = now(&store, plane)?;
@@ -74,21 +69,29 @@ pub(super) async fn boot_for_steps(k: &Keeper, plane: &MailboxPlane) -> Result<S
     let plane = starting(&store, plane)?;
     let all = k.platform.lock().await.mail_steps.clone();
     let steps = all.begin(&plane.project_id, at)?;
-    boot::boot(k, &plane).await?;
+    k.after_restore.start(k, &plane).await?;
     Ok(steps)
 }
 
 /// All steps are done: the restore is through, and the plane `on`. Cut off after its first write it is
 /// finished by the keeper ([`look`]); before that, the steps are done again.
-#[cfg_attr(not(test), expect(dead_code, reason = "the hold's driver finishes"))]
 pub(super) async fn finish(k: &Keeper, plane: &MailboxPlane, steps: Steps) -> Result<()> {
     let (store, data_dir) = k.store_and_dir().await;
     let _vm = stop::lock(&k.platform, &plane.project_id).await?;
+    let _ends = k.restore_ends.lock().await;
+    let dropped = |p: &MailboxPlane| {
+        p.restore
+            .as_ref()
+            .is_some_and(|r| r.queue_dropped.is_some())
+    };
+    // The steps went by this: a drop asked for since isn't carried out yet.
+    let as_dropped = dropped(plane);
     let plane = now(&store, plane)?;
     let held = plane.restore.as_ref().filter(|_| plane.in_restore());
     ensure!(
         plane.project_id == steps.project
             && held.is_some_and(|r| r.restored_at == steps.restored_at)
+            && dropped(&plane) == as_dropped
             && plane.state == PlaneState::Starting,
         "the mailboxes of {} changed during the steps after their restore",
         plane.project_id
@@ -98,13 +101,13 @@ pub(super) async fn finish(k: &Keeper, plane: &MailboxPlane, steps: Steps) -> Re
 }
 
 /// `seen` as the store has it now.
-fn now(store: &Store, seen: &MailboxPlane) -> Result<MailboxPlane> {
+pub(super) fn now(store: &Store, seen: &MailboxPlane) -> Result<MailboxPlane> {
     let plane = store.mailbox_plane(&seen.project_id)?;
     let plane = plane.filter(|p| p.mbx_id == seen.mbx_id);
     plane.with_context(|| format!("the mailboxes of {} are gone", seen.project_id))
 }
 
-fn starting(store: &Store, plane: MailboxPlane) -> Result<MailboxPlane> {
+pub(super) fn starting(store: &Store, plane: MailboxPlane) -> Result<MailboxPlane> {
     match plane.state {
         PlaneState::Starting => Ok(plane),
         PlaneState::Failed => store
@@ -138,7 +141,7 @@ fn end_row(store: &Store, data_dir: &Path, plane: &MailboxPlane) -> Result<()> {
 }
 
 /// Before anything else is done with `plane`, which is neither `off` nor revoked: whether a restore of its
-/// disk keeps its VM down, which this then sees to, and says why.
+/// disk keeps its VM down, which this then sees to: it says why, or does what is outstanding.
 pub(super) async fn look(k: &Keeper, plane: &MailboxPlane) -> Result<bool> {
     let (store, data_dir) = k.store_and_dir().await;
     let project = &plane.project_id;
@@ -182,12 +185,7 @@ pub(super) async fn look(k: &Keeper, plane: &MailboxPlane) -> Result<bool> {
                 return Ok(true);
             }
             down(k, project).await?;
-            let at = plane.restore.as_ref().map_or(0, |r| r.restored_at);
-            if k.tell_hold(&plane.mbx_id, at)
-                && let Err(why) = may_boot(&data_dir, plane, None)
-            {
-                error!(%project, why = %format!("{why:#}"), "mail VM is kept down");
-            }
+            after_restore::go(k, plane).await?;
         }
     }
     Ok(true)
@@ -200,7 +198,7 @@ async fn cant_tell(k: &Keeper, plane: &MailboxPlane, why: &anyhow::Error) -> Res
     if plane.in_restore() && k.platform.lock().await.mail_steps.of(project).is_none() {
         down(k, project).await?;
     }
-    if k.tell_hold(&plane.mbx_id, CANT_TELL) {
+    if k.tell_hold(&plane.mbx_id, Hold::CantTell) {
         error!(%project, why = %format!("{why:#}"),
             "whether a restore keeps the mail VM down can't be read; it isn't started, nor stopped if it serves");
     }
@@ -230,7 +228,7 @@ async fn refuse(k: &Keeper, store: &Store, plane: &MailboxPlane, why: &str) -> R
 }
 
 /// One that is up all the same, as whoever carried out the steps is gone.
-async fn down(k: &Keeper, project: &str) -> Result<()> {
+pub(super) async fn down(k: &Keeper, project: &str) -> Result<()> {
     let id = vm_id(project, VmRole::Mail);
     let up = {
         let plat = k.platform.lock().await;
@@ -248,4 +246,4 @@ async fn down(k: &Keeper, project: &str) -> Result<()> {
 
 #[cfg(test)]
 #[path = "restored_tests.rs"]
-mod tests;
+pub(super) mod tests;

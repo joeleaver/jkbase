@@ -160,7 +160,11 @@ async fn prepare(
     let image = vm_paths::metadata_image(&data_dir, vm.id());
     let layers = data_dir.join("baselayers");
     let vm = tokio::task::spawn_blocking(move || {
-        layer_plan::write_mail_image(&layers, &facts, &image).map(|()| vm)
+        let write = match facts.hold_queue {
+            true => layer_plan::write_newest_mail_image,
+            false => layer_plan::write_mail_image,
+        };
+        write(&layers, &facts, &image).map(|()| vm)
     })
     .await??;
     k.platform.lock().await.allocate_vm(vm.id())?;
@@ -171,6 +175,8 @@ async fn prepare(
 mod tests {
     use super::*;
     use crate::mail_vm::forward::tests::holds_the_lock_to_its_end;
+    use crate::mail_vm::keeper::tests::rig;
+    use crate::mail_vm::restored::tests::held_in;
     use crate::platform::VmLifecycle;
 
     /// A deletion that comes meanwhile would find no image yet, and leave one behind.
@@ -179,6 +185,33 @@ mod tests {
         holds_the_lock_to_its_end(async |r, _, vm| {
             drop(prepare(&r.keeper, &r.plane(), vm).await);
         });
+    }
+
+    /// No upgrade could bring a held disk to them, and an old one may not know the hold.
+    #[tokio::test]
+    async fn a_restored_disk_starts_with_the_newest_layers_and_keeps_them() {
+        use crate::layer_plan::{mail_layer_store as layer_store, newer_mail_layers};
+        let r = held_in(rig()).await;
+        let layers = r.dir.path().join("baselayers");
+        let image = vm_paths::metadata_image(r.dir.path(), "shop.mail");
+        layer_store(&layers, b"base", Some(b"one"), true);
+        let facts = r.keeper.about.facts(&r.store, &r.plane()).unwrap();
+        layer_plan::write_mail_image(&layers, &facts, &image).unwrap();
+        layer_store(&layers, b"base", Some(b"two"), true);
+        assert!(newer_mail_layers(&layers, &image).unwrap().is_some());
+        let prepared = async || {
+            let vm = stop::lock(&r.keeper.platform, "shop").await.unwrap();
+            drop(prepare(&r.keeper, &r.plane(), vm).await.unwrap());
+            let facts = layer_plan::mail_facts_of(&image).unwrap().unwrap();
+            assert!(newer_mail_layers(&layers, &image).unwrap().is_none());
+            facts.hold_queue
+        };
+        let steps = r.permit().await.unwrap();
+        assert!(prepared().await);
+        crate::mail_vm::restored::finish(&r.keeper, &r.plane(), steps)
+            .await
+            .unwrap();
+        assert!(!prepared().await);
     }
 
     #[test]

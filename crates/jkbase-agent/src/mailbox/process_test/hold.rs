@@ -12,15 +12,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
 
-const FRIEND: &str = "friend@elsewhere.example";
+pub(super) const FRIEND: &str = "friend@elsewhere.example";
 const LATE: &str = "late@elsewhere.example";
-const BOB: &str = "bob@customer.example";
+pub(super) const BOB: &str = "bob@customer.example";
 /// Of a letter that goes to Bob too.
 const OTHER: &str = "other@elsewhere.example";
 const PAST: &str = "2026-01-01T00:00:00Z";
 
 /// Stands in for the host's relay: counts who comes, and hangs up.
-async fn relay() -> Arc<AtomicUsize> {
+pub(super) async fn relay() -> Arc<AtomicUsize> {
     let came = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind((HOST, 587)).await.unwrap();
     let count = came.clone();
@@ -33,7 +33,7 @@ async fn relay() -> Arc<AtomicUsize> {
     came
 }
 
-async fn send(user: &Mailbox, subject: &str, to: &[&str]) {
+pub(super) async fn send(user: &Mailbox, subject: &str, to: &[&str]) {
     let mut c = Line::submission_as(user).await;
     let from = &user.address;
     let letter = format!("From: {from}\r\nSubject: {subject}\r\n\r\nHello\r\n.");
@@ -47,14 +47,14 @@ async fn send(user: &Mailbox, subject: &str, to: &[&str]) {
     }
 }
 
-async fn waiting(mail: &Mail) -> Vec<Value> {
+pub(super) async fn waiting(mail: &Mail) -> Vec<Value> {
     let ids = mail.manage("x:QueuedMessage/query", json!({})).await["ids"].clone();
     let got = mail.manage("x:QueuedMessage/get", json!({"ids": ids}));
     got.await["list"].as_array().unwrap().clone()
 }
 
 /// The letter to these alone.
-async fn waits_for(mail: &Mail, to: &[&str]) -> Value {
+pub(super) async fn waits_for(mail: &Mail, to: &[&str]) -> Value {
     let all = waiting(mail).await;
     let is = |l: &&Value| {
         let of = l["recipients"].as_object().unwrap();
@@ -71,10 +71,27 @@ async fn by_id(mail: &Mail, ids: &[Value]) -> Vec<Value> {
     ids.iter().map(of).collect()
 }
 
-async fn room(mail: &Mail, user: &Mailbox, bytes: u64) {
+pub(super) async fn room(mail: &Mail, user: &Mailbox, bytes: u64) {
     let quota = json!({"quotas": {"maxDiskQuota": bytes}});
     let change = json!({"update": {&user.account_id: quota}});
     mail.manage("x:Account/set", change).await;
+}
+
+/// The letter to these is due since long ago, as in a copy; with `ends`, it expired too.
+pub(super) async fn make_old(mail: &Mail, all: &[&str], ends: bool) {
+    let letter = waits_for(mail, all).await;
+    let mut patch = json!({});
+    for to in all {
+        let at = |field: &str| format!("recipients/{to}/{field}");
+        patch[at("retryDue")] = PAST.into();
+        patch[at("notifyDue")] = PAST.into();
+        if ends {
+            patch[at("expires")] = json!({"@type": "Ttl", "expiresAt": PAST});
+        }
+    }
+    let id = letter["id"].as_str().unwrap();
+    mail.manage("x:QueuedMessage/set", json!({"update": {id: patch}}))
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -120,26 +137,13 @@ async fn nothing_leaves_a_restored_disk_until_the_host_says_so() {
     mail.serve().await;
     // As old as a copy's are. Room for Bob: nothing but the hold keeps his letter.
     room(&mail, &bob, 10 << 20).await;
-    let end = json!({"@type": "Ttl", "expiresAt": PAST});
     for (all, ends) in [
         (&[FRIEND][..], false),
         (&[LATE], true),
         (&[BOB], true),
         (&[BOB, OTHER], true),
     ] {
-        let letter = waits_for(&mail, all).await;
-        let mut patch = json!({});
-        for to in all {
-            let at = |field: &str| format!("recipients/{to}/{field}");
-            patch[at("retryDue")] = PAST.into();
-            patch[at("notifyDue")] = PAST.into();
-            if ends {
-                patch[at("expires")] = end.clone();
-            }
-        }
-        let id = letter["id"].as_str().unwrap();
-        mail.manage("x:QueuedMessage/set", json!({"update": {id: patch}}))
-            .await;
+        make_old(&mail, all, ends).await;
     }
     // Started again on that queue: this is the first moment of a restored one.
     mail.stop().await;

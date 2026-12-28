@@ -8,6 +8,7 @@
 //! keep one asks [`may_run`].
 
 pub(crate) mod adopt;
+mod after_restore;
 mod boot;
 pub(crate) mod deliver;
 mod end;

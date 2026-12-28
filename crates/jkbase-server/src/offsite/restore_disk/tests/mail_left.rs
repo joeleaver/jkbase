@@ -175,6 +175,60 @@ async fn after_a_move_nothing_is_given_up() {
 }
 
 /// Only the record of the last restore, which was through: the disk itself is as good as any.
+/// Moved away in a hold, all steps would be done again, on a disk that may have served since.
+#[tokio::test]
+async fn a_record_damaged_in_a_hold_has_another_way_out() {
+    let m = quiet().await;
+    let id = m.plane().mbx_id;
+    m.l.control().hold_restored_mail(P, &id, 7, 5, 6).unwrap();
+    m.put("data-disks/shop.mail.restored", b"{");
+    let out = m.l.done(&["--mail"]).await;
+    assert!(out.contains("don't move the record away"), "{out}");
+    assert!(!out.contains("nothing is wrong with it"), "{out}");
+    let r = m.l.run(&GIVE_UP).await;
+    assert!(
+        r.code == 1 && r.err.contains("don't move the record"),
+        "{}",
+        r.err
+    );
+    // The way it names.
+    m.l.done(&REPLACE).await;
+    assert_ne!(m.live().as_deref(), Some(OLD));
+    assert_eq!(m.stands(), Stands::Held);
+    assert!(m.plane().in_restore());
+}
+
+#[tokio::test]
+async fn a_disk_that_nobody_can_say_whose_it_is_is_named_with_the_way_out() {
+    for marker in [&b"{"[..], b"", b"mbx-0123456789abcdef0123456789abcdef"] {
+        let m = quiet().await;
+        m.put("data-disks/shop.mail.mbx", marker);
+        let out = m.l.done(&["--mail"]).await;
+        assert!(out.contains("shop.mail.mbx is DAMAGED, missing"), "{out}");
+        assert!(
+            out.contains("move ") && out.contains("shop.mail.* away"),
+            "{out}"
+        );
+        let r = m.l.run(&["--mail", "--all"]).await;
+        assert_eq!(r.code, 1, "{}", r.out);
+        assert_eq!(m.live().as_deref(), Some(OLD), "it is left as it is");
+        // The way it names.
+        let away = m.at("away");
+        std::fs::create_dir(&away).unwrap();
+        for f in std::fs::read_dir(m.at("data-disks")).unwrap() {
+            let f = f.unwrap();
+            if f.file_name().to_string_lossy().starts_with("shop.mail.") {
+                std::fs::rename(f.path(), away.join(f.file_name())).unwrap();
+            }
+        }
+        m.l.done(&NEWEST).await;
+        assert!(m.live().is_some_and(|d| d != OLD));
+        assert_eq!(std::fs::read(away.join("shop.mail.img")).unwrap(), OLD);
+        assert_eq!(m.stands(), Stands::Held);
+        assert!(m.plane().in_restore());
+    }
+}
+
 #[tokio::test]
 async fn a_damaged_record_is_named_with_the_way_out() {
     let m = quiet().await;

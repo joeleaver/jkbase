@@ -20,6 +20,11 @@ pub(in crate::mail_vm) fn rig() -> Rig {
         .unwrap();
     store.approve_mail("shop", "", 1).unwrap();
     enable(&store);
+    rig_of(dir, store)
+}
+
+/// The host as it starts with this store, in which `shop` has mailboxes. No VM runs.
+pub(in crate::mail_vm) fn rig_of(dir: tempfile::TempDir, store: Store) -> Rig {
     let mut plat = PlatformState::for_test(dir.path(), store.clone());
     plat.data_disk = Arc::new(crate::data_disk::DisksByRole::open(dir.path()).unwrap());
     let about = Platform {

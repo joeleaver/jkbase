@@ -58,6 +58,7 @@ mod mailbox_passwords;
 mod mailbox_rcpt;
 mod mailbox_use;
 mod mailbox_restore;
+mod mailbox_restore_steps;
 mod mailbox_upgrade;
 mod mailbox_vm;
 mod mailboxes;

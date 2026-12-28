@@ -368,8 +368,8 @@ without one, so somebody changed the directory, or the disk is failing. It may b
 
 - **The copy goes only to the very mailboxes it is of.** One of mailboxes that were deleted, and enabled again since, is refused.
 - **Its mail server doesn't start afterwards,** by anything, until the steps after a restore are done: letters that the copy still holds may
-  have been sent long ago and would go out again (`docs/managed-mailboxes-design.md` §7). This version of the server can't do those steps yet, and
-  no option skips them. Mail that arrives waits. The log, `jkbase mail admin planes` and the command say so. Deleting the mailboxes works as ever.
+  have been sent long ago and would go out again (`docs/managed-mailboxes-design.md` §7). The server does them by itself once it runs, and
+  no option skips them. Mail that arrives waits. See "After a mail disk was put back" below. Deleting the mailboxes works as ever.
 - **Replaced disks are kept** as `disk-restore/<id>/mail-replaced-<mailboxes' id>-<time>.img`, and so is the copy an upgrade had made, with
   `-upgrade` in its name. They count in the project's storage and are listed by `jkbase mail admin planes`. All mail that came since the copy is
   only there. **They may put the project over its storage quota, and none can be given up before the restore is through.** Over it, deploys that
@@ -385,10 +385,39 @@ without one, so somebody changed the directory, or the disk is failing. It may b
   copy or the one from before, so it stays down and `--give-up` refuses. Put the copy back once more with `--newest --replace`: the disk that
   is here is kept.
 - **`DAMAGED`** in the list is a file beside the disk that can't be understood. The mark: put a copy back with `--replace`. Only the record of the
-  last restore, `data-disks/<id>.mail.restored`: the message says so. Stop the server and move that file away; the disk then starts as any
-  other. What is lost with it: mailboxes that were deleted before that restore count their 30 days from the deletion again, not from its end.
+  last restore, `data-disks/<id>.mail.restored`: the message says so. If the store says that no restore is outstanding, stop the server and move
+  that file away; the disk then starts as any other. If it says that one is, follow the message: moving the file away has all steps done again, and on
+  a disk that has served since, that cancels letters people wrote.
+  What is lost with the record: mailboxes that were deleted before that restore count their 30 days from the deletion again, not from its end.
+  The owner file, `data-disks/<id>.mail.mbx`, with another owner or none: nobody can tell whose the disk is. With the server stopped, move all `data-disks/<id>.mail.*` away, keep them, and put a copy back with `--newest`.
 - **`--mail --all` passes over one that was cut short or has a damaged file,** names it and fails: only you know whether to replace its disk. It also
   goes on past a project whose mail disk it can't find out about, names it at the end and fails.
+
+**After a mail disk was put back.** Start the server. Then, for each project:
+
+1. `jkbase mail admin restored <project>` says whether it is through, since when it fails and why, which waiting letters were cancelled and which
+   mailboxes were made again. `jkbase mail admin planes` has the state of all. With few letters it takes minutes; a try may take three hours.
+2. Once it says "Open again since": a mail app signs in and shows mail from before the copy; a letter to one of the mailboxes arrives; what waited
+   on the server since the loss arrives too (`jkbase mail mailbox held list`).
+3. Tell the owner to run `jkbase mail mailboxes restored`. **Each cancelled letter may or may not have been sent before:** its writer has to look. Mail
+   between the copy and the loss is gone, except on a replaced disk. Mailboxes made again are empty, and devices whose app password is newer than
+   the copy need a new one.
+
+**If it doesn't end:**
+
+- It fails, and `restored` says why. The server tries again by itself, with growing pauses; the log has each try. Remove the cause it names: no
+  room or memory, a base image without this version's agent (install it), a mailbox row that can't be read.
+- A restart of the server is safe at any moment: the steps begin anew.
+- The copy itself is the cause (its mail server doesn't start, or its answers are refused each time): put an older one back.
+  **First save what `jkbase mail admin restored <project>` prints:** the new restore begins its lists anew, and a letter cancelled now that the older
+  copy doesn't have is named nowhere else. Then, with the server stopped as for an app's disk above: `restore-disk --mail --project <id> --record <name> --replace`. The disk that is here is kept.
+- Only its queue is (the reason names letters or the queue, and mail matters more than what waits there): `jkbase mail admin drop-restored-queue <project>`.
+  **It deletes every letter still waiting in that queue, also those between the project's own mailboxes, for good.** It is refused before a try has failed and
+  after the end; it is on record with your account and the time, and the owner sees that it was done, and when.
+- Nothing opens the mailboxes without the steps. Don't move or edit the files beside the disk to get there: the old letters would go out.
+
+**Not covered:** a copy written by a newer mail server than the installed one isn't detected. After going back to an older layer, check when it was
+installed against the time of the copy, and take a copy from before the newer one. And the list of letters is what the project's own mail server told.
 
 Without `--mail` the command is about the apps' disks alone. Nothing about mail stops it or changes its exit code. When it is done, it names the mail
 disks that are still missing or don't start, and the projects of which that couldn't be found out.

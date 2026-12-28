@@ -14,7 +14,7 @@ use jkbase_control::store::{MailVmLeft, MailboxPlane};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-pub(super) fn marker(data_dir: &Path, project: &str) -> PathBuf {
+pub(crate) fn marker(data_dir: &Path, project: &str) -> PathBuf {
     let id = vm_id(project, VmRole::Mail);
     vm_paths::data_disks(data_dir, VmRole::Mail).join(format!("{id}.mbx"))
 }
@@ -57,6 +57,7 @@ pub(super) fn owner_and_mark(
     let Some(text) = read(&path)? else {
         return Ok(None);
     };
+    // An id that is damaged is nobody's here; `restore-disk` names such a disk, with the way out.
     let Some((id, mark)) = text.split_once('\n') else {
         return Ok(Some((text, None)));
     };

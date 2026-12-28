@@ -27,6 +27,8 @@ pub(super) enum Try {
     /// The same for other facts, or to find out whether they are: the end of a restore's hold must
     /// not wait for room.
     Facts,
+    /// To clear the letters a restore parked.
+    Parked,
 }
 
 #[derive(Default)]

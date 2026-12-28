@@ -56,7 +56,7 @@ async fn ours_get_three_days_and_nothing_else_is_touched() {
     long["recipients"][BOB]["notifyDue"] = LONG.into();
     let mut tries = letter("tries", FRIEND, &[BOB]);
     tries["recipients"][BOB]["expires"] =
-        json!({"@type": "Attempts", "expiresAttempts": 5, "expiresAt": LONG});
+        json!({"@type": "Attempts", "expiresAttempts": 5, "expiresAt": OLD});
     // As the program says "never again".
     tries["recipients"][BOB]["notifyDue"] = NEVER[0].into();
     let mut done = letter("done", FRIEND, &[BOB, "b/o~b@a.example"]);
@@ -80,7 +80,7 @@ async fn ours_get_three_days_and_nothing_else_is_touched() {
     );
     assert_eq!(
         (end(vm, 2, BOB), notice(vm, 2, BOB)),
-        (LONG.into(), NEVER[0].into())
+        (OLD.into(), NEVER[0].into())
     );
     assert_eq!(end(vm, 3, BOB), OLD);
     assert_eq!(end(vm, 3, "b/o~b@a.example"), NEW);

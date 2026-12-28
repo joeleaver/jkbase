@@ -489,6 +489,7 @@ async fn async_main() -> Result<()> {
     let _ = (state.disk_users).set(|image| Ok(jkbase_substrate::loops_using(image)?));
     let _ = (state.disk_on_hold).set(mail_vm::restore_mark::in_between);
     let _ = state.mail_versions.set(mail_keeper.clone()); // set nowhere else
+    let _ = state.mail_restores.set(mail_keeper.clone()); // set nowhere else
     tokio::spawn(mail_vm::keeper::run(mail_keeper));
     // And what is in them: the accounts follow the store's mailboxes.
     let mail_accounts =

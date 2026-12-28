@@ -4,8 +4,9 @@
 use super::super::mail::after;
 use super::mail::{Mail, machine, machine_of};
 use super::*;
+use jkbase_control::store::PlaneStep;
 use jkbase_control::store::test_support::{
-    edit_mailbox_plane, plant_item_row, put_raw_mailbox_plane,
+    edit_mailbox_plane, plant_item_row, put_raw_backup_item, put_raw_mailbox_plane,
 };
 
 /// All that can be wrong with the mail of [`P`], and whether that hides how it stands.
@@ -154,6 +155,31 @@ async fn one_projects_mail_keeps_no_others_from_its_disk() {
         assert!(r.code == 1 && r.err.contains(": other"), "{}", r.err);
         assert!(!r.out.contains("No project without"), "{}", r.out);
     }
+}
+
+/// Of the copies' own row, which is no JSON at all.
+#[tokio::test]
+async fn one_unreadable_backup_row_keeps_no_others_from_their_disks() {
+    let m = machine(false).await;
+    let s = m.l.control();
+    s.approve_mail(OTHER, "", 1).unwrap();
+    // Room for both.
+    let budget = 2 * u64::from(jkbase_common::mailbox::MAIL_VM_SHARE_MIB);
+    s.enable_mailboxes(OTHER, "tenant-other", budget, 1)
+        .unwrap();
+    let plane = s.mailbox_plane(OTHER).unwrap().unwrap();
+    let plane = s.record_mail_vm(&plane).unwrap().plane;
+    // Only one that had a disk has an item.
+    let on = s.step_mailbox_plane(&plane, PlaneStep::On);
+    on.unwrap().unwrap();
+    let item = s.mail_disk_item(OTHER, &plane.mbx_id).unwrap().unwrap();
+    put_raw_backup_item(&s, &item, b"no json");
+    drop(s);
+    let r = m.l.run(&["--mail", "--all"]).await;
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert!(r.out.contains("In place: shop."), "{}", r.out);
+    assert!(r.err.contains(": other"), "{}", r.err);
+    m.assert_placed(false, "beside an unreadable row");
 }
 
 #[tokio::test]

@@ -806,9 +806,19 @@ first check of each four weeks and in any after a bad one.
 **Restoring.**
 
 - *Whole project:* the exchange of files in that design, then boot with the gate closed.
-- **What is built:** the hold on the plane's row (`store/mailbox_restore.rs`), the mark on the disk (`mail_vm/restore_mark.rs`) and placing a copy
-  (`restore-disk --mail`, runbook: [restore-control.md](restore-control.md), "Disks"). Nothing drives the steps below yet, so a disk that was put
-  back boots by nothing.
+- **What is built:** the hold on the plane's row (`store/mailbox_restore.rs`), the mark on the disk (`mail_vm/restore_mark.rs`), placing a copy
+  (`restore-disk --mail`), and the driver of the steps below (`mail_vm/after_restore.rs`). Runbook: [restore-control.md](restore-control.md),
+  "Mail disks" and "After a mail disk was put back".
+- **The driver** is the keeper's: it starts by itself once the server runs. Held start; the mailboxes whose accounts the copy lacks are listed;
+  accounts, states and app passwords as the host's table says; the results are noted, and nothing goes on unless they are; the queue is cancelled for
+  outside and renewed for inside, both twice; then the end. A try has three hours. One that fails or is killed begins anew from the held start: each step
+  can be repeated, and what is listed is listed once. A failure is on the row (why, since when, how often) and the pauses between tries grow.
+- **What it did is shown** to the project's owner and the operator until the next restore (§8.3): the cancelled letters with writer, addresses and times,
+  how many more there are, and the mailboxes made again. A letter that comes again for more people, because the queue was dropped or a mailbox deleted
+  between two tries, is listed for them too. The owner sees "being restored", not why a try failed: that can name the host's own affairs.
+- **The operator can give up the queue** (`Keeper::drop_restored_queue`), only of a restore whose steps have failed: then every letter in it is
+  cancelled, also those to the project's own mailboxes. It is on record with who and when; the owner sees that and when. Asked too late, when the
+  disk already says "through", it is refused, so what is on record was carried out. *Who* is the account the token was used with.
 - **The hold.** While it lasts the plane is `starting` and only its end makes it `on`, `:587` refuses,
   no mailbox is purged, a deleted one can come back whatever its age, and waiting mail doesn't age. A mailbox that is deleted when
   it ends is kept for 30 days from then: store and disk may both be from before an undelete, and neither would know. Both are read off
@@ -877,13 +887,14 @@ first check of each four weeks and in any after a bad one.
   lacks is marked `lost`. The admin gets the list of devices that must be set up anew, with a setup link for each mailbox.
 - **What waits in the copy's queue for outside addresses is cancelled**, listed for the admin first: it was sent long ago. Recipients inside the
   project stay, as that mail may not have reached its mailbox yet. The gate on `:587` stays closed until then. Built as
-  `cancel_outside` in `jkbase-mail-admin` (`queue.rs`); nothing calls it yet. On the real program:
+  `cancel_outside` in `jkbase-mail-admin` (`queue.rs`). On the real program:
   - Inside is an address or alias of a mailbox the project has, suspended and deleted ones included. **An address on the project's domain that no
     mailbox has counts as outside:** nobody waits for it, and trying it would send the writer a failure notice.
   - Taking a recipient out marks it as failed. If nobody is left to deliver to, the letter goes with it and nobody is told. **If the letter stays,
     its writer gets a failure notice** at its next turn. So where one of ours still waits, the outside recipients are *parked*: next try, next notice
     and end are put at the year 2200 or after, at dates that name the restore. So what an earlier restore parked, and the copy still has, is listed for
-    the new one too. `clear_parked` removes the letter once ours has it, at any time after the restore.
+    the new one too. `clear_parked` removes the letter once ours has it, at any time after the restore: beside the keeper's steps, which don't
+    wait for a VM that draws it out.
   - The program can be asked for letters by date only, and has one date for all of a letter's recipients on the project's domain: a parked one without a
     mailbox is hidden by ours. So `clear_parked` says 0 only after reading the whole queue.
   - A queue can be longer than its limit, as failure and delay notices don't count in it. So it is gone through in portions of 100 letters: list one,
@@ -940,6 +951,9 @@ first check of each four weeks and in any after a bad one.
     late moves as far: the program sends it before it tries the letter, so any that is older than a day would bring its writer one. Whose writer
     has had the last notice gets no other. It goes through the queue as the cancelling does, whatever its length, and only through what is due
     within the three days: the parked are not in it.
+- **Not covered:** a copy written by a newer mail server than the installed one isn't detected: the older program is started on it. Compare the
+  layer versions before going back to an old layer. Letters the VM hides from the host's questions are neither cancelled nor listed; the relay refuses
+  them during the hold only. The list is the VM's word.
 - *One mailbox:* start the copy in a throwaway mail VM, export (§8.5) and import into a folder `Restored`. After
   the first release; until then an operator does it by hand.
 
@@ -957,8 +971,8 @@ Two tables in the control store, bound to the project's owner like the approval,
 - `mailbox_plane`: `mbx_id`, state (`off`, `starting`, `on`, `upgrading`, `revoked`, `failed`), layer, settings version,
   reserved memory, why it failed, whether it may have a VM on the host, and the management secret, which no
   answer or log shows. The disk's size is computed from the mailboxes.
-  Of the last restore of its disk (§7): its name and time, when the copy was taken, whether it is through, the letters cancelled and the mailboxes made
-  again. The disk's own mark outranks it.
+  Of the last restore of its disk (§7): its name and time, when the copy was taken, whether it is through, the letters cancelled, the mailboxes made
+  again, the last failure of the steps, and who dropped the queue. The disk's own mark outranks it.
 - `mailboxes`: a random id of the host's own, never used twice (§5.4), domain, local part, aliases, quota, last known use, state (`active`, `suspended`, `deleted` + date), the last
   deletion undone (the account in the VM is marked with it: `docs/mail-vm.md`), its id in the VM, and for each app password its **tag** (§4.4), name and state (`active`, `revoked`, `lost`: §7). Never its number, which
   is used again, nor a secret.
@@ -1017,6 +1031,8 @@ All under the project's usual authorisation; "admin" is the project's.
 | `GET`, `POST mailboxes/{addr}/export` | `mailbox export <address> --bucket <bucket>`; without a bucket, the state of the last one | admin |
 | `GET held?mailbox=&after=&limit=` · `POST held/deliver`, `held/delete` (ids) | `mailbox held list [<address>]`, `deliver`, `rm` (ids, or `--all <address>`) | admin |
 | `GET client-settings` | `mailbox settings` | admin |
+| `GET restore` | `mailboxes restored` | admin: what the last restore did (§7) |
+| `GET /admin/mail/planes/{id}/restore` · `POST …/restore/drop-queue` (`restored_at`) | `mail admin restored <project>`, `drop-restored-queue <project>` | jkbase admin, by token |
 | `/admin/mail/planes` …, `/admin/mail/budget` | `mail admin planes`, `limits`, `upgrade`, `platform-domain`, `grant-platform-domain`, `withdraw-platform-domain` | jkbase admin, by token |
 
 **Every change is recorded** (who, what, when; never a secret). An admin can make a password for any mailbox in the

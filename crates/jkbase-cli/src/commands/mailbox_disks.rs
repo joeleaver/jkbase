@@ -2,6 +2,7 @@
 
 use super::mail_outbound::project_segment;
 use super::mailbox::{date, text};
+use super::mailbox_restored::{dropped_line, failure_line};
 use super::{api_json, auth_client};
 use jkbase_common::backup::printable;
 use serde_json::Value;
@@ -17,6 +18,13 @@ pub(super) fn restore_lines(plane: &Value) -> String {
              and the steps after that are outstanding (letters the copy still holds may have been sent \
              long ago)"
         );
+        let more = [
+            failure_line(&restore["failure"]),
+            dropped_line(&restore["queue_dropped"]),
+        ];
+        for line in more.into_iter().flatten() {
+            out += &format!("\n    {line}");
+        }
     }
     for k in plane["kept_disks"].as_array().into_iter().flatten() {
         out += &format!(
@@ -56,6 +64,19 @@ pub(super) async fn give_up_disk(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_operator_sees_since_when_and_how_often_it_failed() {
+        let p = json!({"restore_unfinished": {"restored_unix": 1, "taken_unix": 1,
+            "failure": {"why": "x\u{1b}[2J", "first_unix": 1, "last_unix": 2, "times": 1},
+            "queue_dropped": {"by": "op@p.example", "asked_unix": 3}}});
+        let out = restore_lines(&p);
+        assert!(
+            out.contains("failed once since") && out.contains("x\\u{1b}[2J"),
+            "{out}"
+        );
+        assert!(out.contains("given up by op@p.example"), "{out}");
+    }
 
     #[test]
     fn the_operator_sees_why_it_is_down_and_what_is_kept() {

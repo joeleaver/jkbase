@@ -459,6 +459,7 @@ mod metadata;
 pub(crate) use mail::tests::store as mail_layer_store;
 pub(crate) use mail::{
     mail_facts_of, newer_mail_layers, sweep_mail_temp, write_mail_image, write_new_mail_image,
+    write_newest_mail_image,
 };
 #[cfg(test)]
 pub use metadata::build_metadata_image;
