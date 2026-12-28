@@ -3,7 +3,9 @@
 
 use super::harness::*;
 use super::management::{Way, settle, wanted};
-use jkbase_mail_admin::{Access, AllMailboxes, OutsideLetter, cancel_outside, renew_inside};
+use jkbase_mail_admin::{
+    Access, AllMailboxes, OutsideLetter, cancel_outside, clear_parked, renew_inside,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,6 +15,8 @@ use tokio::net::TcpListener;
 const FRIEND: &str = "friend@elsewhere.example";
 const LATE: &str = "late@elsewhere.example";
 const BOB: &str = "bob@customer.example";
+/// Of a letter that goes to Bob too.
+const OTHER: &str = "other@elsewhere.example";
 const PAST: &str = "2026-01-01T00:00:00Z";
 
 /// Stands in for the host's relay: counts who comes, and hangs up.
@@ -29,16 +33,15 @@ async fn relay() -> Arc<AtomicUsize> {
     came
 }
 
-async fn send(user: &Mailbox, subject: &str, to: &str) {
+async fn send(user: &Mailbox, subject: &str, to: &[&str]) {
     let mut c = Line::submission_as(user).await;
     let from = &user.address;
     let letter = format!("From: {from}\r\nSubject: {subject}\r\n\r\nHello\r\n.");
-    for (command, code) in [
-        (format!("MAIL FROM:<{from}>"), "250"),
-        (format!("RCPT TO:<{to}>"), "250"),
-        ("DATA".into(), "354"),
-        (letter, "250"),
-    ] {
+    let to = to.iter().map(|to| (format!("RCPT TO:<{to}>"), "250"));
+    let commands = std::iter::once((format!("MAIL FROM:<{from}>"), "250"))
+        .chain(to)
+        .chain([("DATA".into(), "354"), (letter, "250")]);
+    for (command, code) in commands {
         let said = c.smtp(&command).await;
         assert!(said.starts_with(code), "{command}: {said}");
     }
@@ -50,11 +53,15 @@ async fn waiting(mail: &Mail) -> Vec<Value> {
     got.await["list"].as_array().unwrap().clone()
 }
 
-/// The letter that waits for `to` alone.
-async fn waits_for(mail: &Mail, to: &str) -> Value {
+/// The letter to these alone.
+async fn waits_for(mail: &Mail, to: &[&str]) -> Value {
     let all = waiting(mail).await;
-    let found = all.iter().find(|l| !l["recipients"][to].is_null());
-    found.unwrap_or_else(|| panic!("{to} in {all:?}")).clone()
+    let is = |l: &&Value| {
+        let of = l["recipients"].as_object().unwrap();
+        of.len() == to.len() && to.iter().all(|to| of.contains_key(*to))
+    };
+    let found = all.iter().find(is);
+    found.unwrap_or_else(|| panic!("{to:?} in {all:?}")).clone()
 }
 
 async fn room(mail: &Mail, user: &Mailbox, bytes: u64) {
@@ -75,12 +82,18 @@ async fn nothing_leaves_a_restored_disk_until_the_host_says_so() {
     let relay = relay().await;
     room(&mail, &bob, 1).await;
     // Refused by the relay and by the full mailbox, so they wait, as in a copy.
-    send(&alice, "due", FRIEND).await;
-    send(&alice, "expired", LATE).await;
-    send(&alice, "ours", BOB).await;
-    for to in [FRIEND, LATE] {
+    send(&alice, "due", &[FRIEND]).await;
+    send(&alice, "expired", &[LATE]).await;
+    send(&alice, "ours", &[BOB]).await;
+    send(&alice, "both", &[BOB, OTHER]).await;
+    for (all, to) in [
+        (&[FRIEND][..], FRIEND),
+        (&[LATE], LATE),
+        (&[BOB, OTHER], OTHER),
+        (&[BOB, OTHER], BOB),
+    ] {
         for _ in 0..80 {
-            let is = waits_for(&mail, to).await["recipients"][to]["status"]["@type"].clone();
+            let is = waits_for(&mail, all).await["recipients"][to]["status"]["@type"].clone();
             if is == "TemporaryFailure" {
                 break;
             }
@@ -91,7 +104,8 @@ async fn nothing_leaves_a_restored_disk_until_the_host_says_so() {
 
     // The disk is put back. The after-restore run comes first, then the start.
     let now = std::time::UNIX_EPOCH.elapsed().unwrap();
-    mail.facts.restored_at = Some(now.as_micros() as u64);
+    let restored_at = now.as_micros() as u64;
+    mail.facts.restored_at = Some(restored_at);
     mail.facts.hold_queue = true;
     mail.prepare().await.unwrap();
     let came = relay.load(Ordering::Relaxed);
@@ -100,12 +114,21 @@ async fn nothing_leaves_a_restored_disk_until_the_host_says_so() {
     // As old as a copy's are. Room for Bob: nothing but the hold keeps his letter.
     room(&mail, &bob, 10 << 20).await;
     let end = json!({"@type": "Ttl", "expiresAt": PAST});
-    for (to, ends) in [(FRIEND, false), (LATE, true), (BOB, true)] {
-        let letter = waits_for(&mail, to).await;
-        let at = |field: &str| format!("recipients/{to}/{field}");
-        let mut patch = json!({at("retryDue"): PAST, at("notifyDue"): PAST});
-        if ends {
-            patch[at("expires")] = end.clone();
+    for (all, ends) in [
+        (&[FRIEND][..], false),
+        (&[LATE], true),
+        (&[BOB], true),
+        (&[BOB, OTHER], true),
+    ] {
+        let letter = waits_for(&mail, all).await;
+        let mut patch = json!({});
+        for to in all {
+            let at = |field: &str| format!("recipients/{to}/{field}");
+            patch[at("retryDue")] = PAST.into();
+            patch[at("notifyDue")] = PAST.into();
+            if ends {
+                patch[at("expires")] = end.clone();
+            }
         }
         let id = letter["id"].as_str().unwrap();
         mail.manage("x:QueuedMessage/set", json!({"update": {id: patch}}))
@@ -117,7 +140,7 @@ async fn nothing_leaves_a_restored_disk_until_the_host_says_so() {
     mail.serve().await;
     tokio::time::sleep(Duration::from_secs(8)).await;
     let asked = relay.load(Ordering::Relaxed);
-    assert_eq!((asked, waiting(&mail).await.len()), (came, 3));
+    assert_eq!((asked, waiting(&mail).await.len()), (came, 4));
     assert!(letters(&alice).await.is_empty(), "no notice of any kind");
     assert!(letters(&bob).await.is_empty());
 
@@ -132,26 +155,54 @@ async fn nothing_leaves_a_restored_disk_until_the_host_says_so() {
     ];
     let table = AllMailboxes::of_rows(table.map(Ok::<_, ()>)).unwrap();
     let mut listed = Vec::new();
-    let list = |letters: Arc<Vec<OutsideLetter>>| {
+    let mut list = |letters: Arc<Vec<OutsideLetter>>| {
         listed.extend(letters.to_vec());
         std::future::ready(Ok(()))
     };
-    let done = cancel_outside(&client, &table, list).await.unwrap();
-    assert_eq!((done.letters, done.parked, listed.len()), (2, 0, 2));
+    let done = cancel_outside(&client, &table, restored_at, &mut list).await;
+    let done = done.unwrap();
+    assert_eq!((done.letters, done.parked), (3, 1));
+    let parked = waits_for(&mail, &[BOB, OTHER]).await["recipients"][OTHER].clone();
     let now = chrono::Utc::now();
-    assert_eq!(renew_inside(&client, &table, now).await.unwrap(), 1);
+    assert_eq!(renew_inside(&client, &table, now).await.unwrap(), 2);
     assert_eq!(renew_inside(&client, &table, now).await.unwrap(), 0);
     // It is on the disk: the next start of a hold finds it so, and nothing is due in it.
-    let renewed = waits_for(&mail, BOB).await["recipients"][BOB].clone();
-    for ends in [&renewed["notifyDue"], &renewed["expires"]["expiresAt"]] {
-        let ends: chrono::DateTime<chrono::Utc> = ends.as_str().unwrap().parse().unwrap();
-        assert!(ends > now + chrono::Duration::days(2), "{renewed}");
+    let ours = async || {
+        let alone = waits_for(&mail, &[BOB]).await["recipients"].clone();
+        (
+            alone,
+            waits_for(&mail, &[BOB, OTHER]).await["recipients"].clone(),
+        )
+    };
+    let renewed = ours().await;
+    for bob in [&renewed.0[BOB], &renewed.1[BOB]] {
+        for ends in [&bob["notifyDue"], &bob["expires"]["expiresAt"]] {
+            let ends: chrono::DateTime<chrono::Utc> = ends.as_str().unwrap().parse().unwrap();
+            assert!(ends > now + chrono::Duration::days(2), "{renewed:?}");
+        }
     }
+    assert_eq!(renewed.1[OTHER], parked, "still parked");
     mail.stop().await;
     mail.prepare().await.unwrap();
     mail.serve().await;
-    assert_eq!(waits_for(&mail, BOB).await["recipients"][BOB], renewed);
-    send(&carol, "new", BOB).await;
+    let ours = async || {
+        let alone = waits_for(&mail, &[BOB]).await["recipients"].clone();
+        (
+            alone,
+            waits_for(&mail, &[BOB, OTHER]).await["recipients"].clone(),
+        )
+    };
+    assert_eq!(ours().await, renewed);
+    // One that an own task of the server queued since goes by the last cancelling.
+    send(&carol, "new", &[BOB]).await;
+    send(&carol, "late", &[LATE]).await;
+    let client = way.client(&mail);
+    let done = cancel_outside(&client, &table, restored_at, &mut list).await;
+    let done = done.unwrap();
+    assert_eq!((done.letters, done.parked), (1, 1));
+    assert_eq!(renew_inside(&client, &table, now).await.unwrap(), 1, "new");
+    assert_eq!(ours().await, renewed);
+    assert_eq!(listed.len(), 4);
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(letters(&bob).await.is_empty(), "still held");
 
@@ -163,8 +214,11 @@ async fn nothing_leaves_a_restored_disk_until_the_host_says_so() {
     assert_eq!(mail.launches.get(), launches);
     mail.serve().await;
     mail.brings(&bob, "Subject: ours").await;
+    mail.brings(&bob, "Subject: both").await;
     mail.brings(&bob, "Subject: new").await;
     tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(waiting(&mail).await.len(), 1, "the parked one");
+    assert_eq!(clear_parked(&way.client(&mail)).await.unwrap(), 0);
     assert!(waiting(&mail).await.is_empty());
     assert_eq!(
         relay.load(Ordering::Relaxed),

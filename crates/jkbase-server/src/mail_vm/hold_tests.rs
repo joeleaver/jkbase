@@ -71,6 +71,34 @@ async fn a_connection_accepted_just_before_the_hold_gets_to_no_vm_of_it() {
     assert!(ports.wake(ID).await.is_ok() && ports.running(ID).await.is_some());
 }
 
+/// The boot of a held disk ends every session before anything else, and the VM they were with. That
+/// a session never moves to another VM is shown in `jkbase-proxy/tests/mail_ports`.
+#[tokio::test]
+async fn no_session_from_before_a_restore_lives_on_in_its_hold() {
+    let r = crate::mail_vm::keeper::tests::rig();
+    r.on().await;
+    let from = "192.0.2.1:4000".parse().unwrap();
+    let sessions = &r.keeper.sessions;
+    let session = sessions.open(ID, from, 9, 9).unwrap();
+    let request = sessions.open_request(ID, from.ip().into(), 9, 9, false);
+    let request = request.unwrap();
+    let other = sessions.open("blog.mail", from, 9, 9).unwrap();
+    let (mbx_id, now) = (r.plane().mbx_id, unix_now());
+    let held = r.store.hold_restored_mail("shop", &mbx_id, 7, now, now);
+    held.unwrap();
+
+    // There is no layer here, so nothing starts after it.
+    assert!(
+        crate::mail_vm::boot::boot(&r.keeper, &r.plane())
+            .await
+            .is_err()
+    );
+    assert!(session.cut.is_cancelled() && request.cut.is_cancelled());
+    assert!(!other.cut.is_cancelled());
+    assert_ne!(r.vm().await, Some(VmLifecycle::Running));
+    assert!(r.plane().in_restore());
+}
+
 /// Read from the store in the hold, or just before it.
 #[tokio::test]
 async fn no_letter_and_no_notice_is_delivered_in_a_hold() {

@@ -37,6 +37,10 @@ pub struct CancelledLetter {
     /// When its writer sent it, by the VM's word.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_unix: Option<u64>,
+    /// When it was listed, just before it was cancelled, by the host's clock. The store sets it;
+    /// `None` in a row from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_unix: Option<u64>,
 }
 
 fn none_more(n: &u64) -> bool {
@@ -218,12 +222,13 @@ impl Store {
 
     /// List a portion of the letters, **before** any of it is cancelled; the next one only when this
     /// one is gone from the queue. So after a kill the last portion alone can come again, in one or
-    /// two, and each letter is in the list or counted in `cancelled_more`, once. `None`: the plane
-    /// changed since `seen`; then cancel nothing.
+    /// two, and each letter is in the list, with the `now` it first came, or counted in
+    /// `cancelled_more`, once. `None`: the plane changed since `seen`; then cancel nothing.
     pub fn list_cancelled_mail(
         &self,
         seen: &MailboxPlane,
         letters: &[CancelledLetter],
+        now: u64,
     ) -> Result<Option<MailboxPlane>> {
         ensure!(
             letters.len() <= Self::CANCELLED_AT_ONCE,
@@ -236,7 +241,12 @@ impl Store {
             let mut room = Self::CANCELLED_BYTES.saturating_sub(has);
             for l in letters {
                 let (id, mark) = (plain_id(&l.id), mark(&l.id));
-                if seen.contains(&id) || r.cancelled_marks.contains(&mark) {
+                if seen.contains(&id) {
+                    continue;
+                }
+                // It moves to the end: one that the VM won't let go comes in portion after portion.
+                if let Some(at) = r.cancelled_marks.iter().position(|m| *m == mark) {
+                    r.cancelled_marks[at..].rotate_left(1);
                     continue;
                 }
                 let to = l.to.iter().take(Self::CANCELLED_TO);
@@ -247,6 +257,7 @@ impl Store {
                     to_more: l.to_more.saturating_add(cut),
                     from: l.from.as_deref().map(plain),
                     queued_unix: l.queued_unix,
+                    cancelled_unix: Some(now),
                 };
                 if r.cancelled.len() >= Self::CANCELLED_LISTED || size(&l) > room {
                     r.cancelled_more = r.cancelled_more.saturating_add(1);

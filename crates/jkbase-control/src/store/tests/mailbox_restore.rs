@@ -28,7 +28,9 @@ fn letters(n: usize) -> Vec<CancelledLetter> {
 }
 
 fn list(s: &Store, letters: &[CancelledLetter]) -> Restore {
-    s.list_cancelled_mail(&plane(s), letters).unwrap().unwrap();
+    s.list_cancelled_mail(&plane(s), letters, NOW)
+        .unwrap()
+        .unwrap();
     restore(s)
 }
 
@@ -95,7 +97,7 @@ fn a_revocation_doesnt_end_the_hold() {
 fn said_again_it_keeps_its_lists_and_another_restore_has_its_own() {
     let (_d, s) = held();
     let seen = plane(&s);
-    s.list_cancelled_mail(&seen, &[letter("q1")]).unwrap();
+    s.list_cancelled_mail(&seen, &[letter("q1")], NOW).unwrap();
     s.list_remade_mailboxes(&seen, &["mb".into(), "mb".into()])
         .unwrap();
     assert_eq!(hold(&s, 1), plane(&s));
@@ -112,7 +114,10 @@ fn said_again_it_keeps_its_lists_and_another_restore_has_its_own() {
         ..old
     };
     assert_eq!(s.mail_restore_through(&late, NOW).unwrap(), None);
-    assert_eq!(s.list_cancelled_mail(&late, &[letter("q")]).unwrap(), None);
+    assert_eq!(
+        s.list_cancelled_mail(&late, &[letter("q")], NOW).unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -120,7 +125,10 @@ fn what_a_guest_lists_is_bounded() {
     let (_d, s) = held();
     let many = letters(Store::CANCELLED_AT_ONCE + 1);
     let seen = plane(&s);
-    assert!(s.list_cancelled_mail(&seen, &many).is_err(), "uncountable");
+    assert!(
+        s.list_cancelled_mail(&seen, &many, NOW).is_err(),
+        "uncountable"
+    );
     assert_eq!(plane(&s), seen);
 
     let long = |id: &str| CancelledLetter {
@@ -129,6 +137,7 @@ fn what_a_guest_lists_is_bounded() {
         to_more: 2,
         from: Some("\"é\u{1b}".repeat(500)),
         queued_unix: Some(u64::MAX),
+        cancelled_unix: None,
     };
     let l = &list(&s, &[long("q1")]).cancelled[0];
     assert_eq!((l.to.len(), l.to_more), (10, 42));
@@ -177,6 +186,40 @@ fn every_cancelled_letter_is_listed_or_counted_once() {
         (r2.cancelled, r2.cancelled_more),
         (r.cancelled, r.cancelled_more)
     );
+}
+
+/// By the host's clock, whatever the caller says, and the first time it was listed.
+#[test]
+fn each_letter_tells_when_it_was_cancelled() {
+    let (_d, s) = held();
+    let said = CancelledLetter {
+        cancelled_unix: Some(1),
+        ..letter("q1")
+    };
+    let at = |letters: &[CancelledLetter], now| {
+        s.list_cancelled_mail(&plane(&s), letters, now).unwrap();
+        let listed = restore(&s).cancelled.into_iter();
+        listed.map(|l| l.cancelled_unix).collect::<Vec<_>>()
+    };
+    assert_eq!(at(std::slice::from_ref(&said), NOW), [Some(NOW)]);
+    let both = [Some(NOW), Some(NOW + 9)];
+    assert_eq!(at(&[said, letter("q2")], NOW + 9), both);
+}
+
+/// One that the VM won't let go comes in every portion, with others that are gone after it.
+#[test]
+fn a_letter_that_stays_and_stays_is_counted_once() {
+    const NEW: usize = Store::CANCELLED_AT_ONCE - 1;
+    let (_d, s) = held();
+    let all = letters(Store::CANCELLED_LISTED + 6 * NEW + 1);
+    let (listed, rest) = all.split_at(Store::CANCELLED_LISTED);
+    listed
+        .chunks(Store::CANCELLED_AT_ONCE)
+        .for_each(|some| drop(list(&s, some)));
+    for some in rest[1..].chunks(NEW) {
+        list(&s, &[&rest[..1], some].concat());
+    }
+    assert_eq!(restore(&s).cancelled_more, rest.len() as u64);
 }
 
 /// A list from before they were kept.

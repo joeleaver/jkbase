@@ -31,9 +31,9 @@ pub(crate) enum Op<'a> {
     RemoveDomain(&'a str),
     AddAccount(&'a Fields),
     SetAccount(&'a str, &'a Fields),
-    /// The ids of up to so many waiting letters from this position on, the first due first; of those
-    /// alone that have somebody due at this time or later.
-    Waiting(usize, usize, Option<&'a str>),
+    /// The ids of waiting letters with somebody due at the first time or later, and at the second or
+    /// earlier: from this position on, so many at most, the first due first.
+    Waiting(&'a str, Option<&'a str>, usize, usize),
     /// Changes to waiting letters by path, by id: recipients taken out or put off. Only
     /// [`crate::queue`] may, after a restore.
     ChangeWaiting(Map<String, Value>),
@@ -376,12 +376,13 @@ impl Op<'_> {
                 (ACCOUNT, json!({"create": {"new": new}}))
             }
             Op::SetAccount(id, fields) => (ACCOUNT, json!({"update": {*id: fields.wire()}})),
-            Op::Waiting(from, most, since) => {
+            Op::Waiting(from, to, at, most) => {
                 let sort = json!([{"property": "due", "isAscending": true}]);
-                let mut page = json!({"position": from, "limit": most, "sort": sort});
-                if let Some(since) = since {
-                    page["filter"] = json!({"dueIsGreaterThanOrEqual": since});
+                let mut due = json!({"dueIsGreaterThanOrEqual": from});
+                if let Some(to) = to {
+                    due["dueIsLessThanOrEqual"] = (*to).into();
                 }
+                let page = json!({"position": at, "limit": most, "sort": sort, "filter": due});
                 ("x:QueuedMessage/query", page)
             }
             Op::ChangeWaiting(changes) => ("x:QueuedMessage/set", json!({ "update": changes })),

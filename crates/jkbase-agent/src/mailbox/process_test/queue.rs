@@ -22,8 +22,13 @@ const BOB: &str = "bob@customer.example";
 const GONE: &str = "gone@customer.example";
 /// As the notice says it.
 const FAILED: &str = "could not be delivered";
-/// Many portions, and more than the host looks at in an ordinary round.
-const MANY: usize = 3000;
+/// Many portions, and as many as one writer may have waiting with the others here.
+const MANY: usize = 1800;
+/// More, by three writers, than one answer has ids: of ten one for Bob, one for him and for outside.
+const MIXED: usize = 5400;
+/// Two restores of the same copy, by the host's clock.
+const RESTORED: u64 = 1_798_000_000_000_007;
+const AGAIN: u64 = RESTORED + 1;
 
 /// The host's relay: counts who comes, and hangs up.
 struct Relay(Arc<AtomicUsize>, tokio::task::JoinHandle<()>);
@@ -71,10 +76,34 @@ async fn write(user: &Mailbox, subjects: &[String], to: &[&str]) {
     }
 }
 
+/// Each letter in a session of ten, as the settings have it, and twenty sessions at once.
+async fn write_many(letters: &[(&Mailbox, String, &[&str])]) {
+    for some in letters.chunks(200) {
+        let sessions = some.chunks(10).map(|ten| async move {
+            for (user, subject, to) in ten {
+                write(user, std::slice::from_ref(subject), to).await;
+            }
+        });
+        futures_util::future::join_all(sessions).await;
+    }
+}
+
+async fn waiting_ids(mail: &Mail) -> Vec<Value> {
+    let mut ids = Vec::new();
+    loop {
+        let from = json!({"position": ids.len()});
+        let page = mail.manage("x:QueuedMessage/query", from).await["ids"].clone();
+        let page = page.as_array().unwrap();
+        if page.is_empty() {
+            return ids;
+        }
+        ids.extend(page.iter().cloned());
+    }
+}
+
 async fn waiting(mail: &Mail) -> Vec<Value> {
-    let ids = mail.manage("x:QueuedMessage/query", json!({})).await["ids"].clone();
     let mut out = Vec::new();
-    for ids in ids.as_array().unwrap().chunks(100) {
+    for ids in waiting_ids(mail).await.chunks(100) {
         let some = mail
             .manage("x:QueuedMessage/get", json!({"ids": ids}))
             .await;
@@ -101,6 +130,17 @@ async fn change(mail: &Mail, letter: &Value, patch: Value) {
     let id = letter["id"].as_str().unwrap();
     mail.manage("x:QueuedMessage/set", json!({"update": {id: patch}}))
         .await;
+}
+
+/// Bob's part of these is due then.
+async fn bob_is_due(mail: &Mail, letters: &[Value], at: &str) {
+    for some in letters.chunks(100) {
+        let due = json!({format!("recipients/{BOB}/retryDue"): at});
+        let ids = some.iter().map(|l| l["id"].as_str().unwrap().to_string());
+        let changes: serde_json::Map<_, _> = ids.map(|id| (id, due.clone())).collect();
+        mail.manage("x:QueuedMessage/set", json!({"update": changes}))
+            .await;
+    }
 }
 
 async fn room(mail: &Mail, user: &Mailbox, bytes: u64) {
@@ -134,12 +174,21 @@ async fn cancel(
     way: &Way,
     all: &AllMailboxes,
 ) -> (anyhow::Result<(usize, usize)>, Vec<Vec<OutsideLetter>>) {
+    cancel_at(mail, way, all, RESTORED).await
+}
+
+async fn cancel_at(
+    mail: &Mail,
+    way: &Way,
+    all: &AllMailboxes,
+    restored_at: u64,
+) -> (anyhow::Result<(usize, usize)>, Vec<Vec<OutsideLetter>>) {
     let mut listed = Vec::new();
     let list = |letters: Arc<Vec<OutsideLetter>>| {
         listed.push(letters.to_vec());
         std::future::ready(Ok(()))
     };
-    let done = cancel_outside(&way.client(mail), all, list).await;
+    let done = cancel_outside(&way.client(mail), all, restored_at, list).await;
     let done = done.map(|c| (c.letters, c.parked)).map_err(Into::into);
     (done, listed)
 }
@@ -171,21 +220,21 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
 
     // The queue of the copy. Carol writes, who has no notice yet.
     let carol = mail.make_mailbox("carol", "customer.example").await;
+    let dave = mail.make_mailbox("dave", "customer.example").await;
+    let erin = mail.make_mailbox("erin", "customer.example").await;
     write(&carol, &one("mixed"), &[BOB, FRIEND, OTHER]).await;
     write(&carol, &one("ours"), &[BOB]).await;
     write(&carol, &one("half"), &["alice@customer.example", FRIEND]).await;
     write(&carol, &one("nobody"), &[GONE]).await;
+    // Both in the VM's one queue for the project's domain.
+    write(&carol, &one("hidden"), &[BOB, GONE]).await;
     mail.brings(&alice, "Subject: half").await;
-    let subjects: Vec<String> = (0..MANY).map(|n| format!("out {n}")).collect();
-    // Ten to a session, as the settings have it.
-    for some in subjects.chunks(200) {
-        let sessions = some.chunks(10).map(|ten| write(&carol, ten, &[FRIEND]));
-        futures_util::future::join_all(sessions).await;
-    }
+    let out = (0..MANY).map(|n| (&carol, format!("out {n}"), &[FRIEND][..]));
+    write_many(&out.collect::<Vec<_>>()).await;
     mail.manage("x:Account/set", json!({"destroy": [gone.account_id]}))
         .await;
     let copied = waiting(&mail).await.len();
-    assert_eq!(copied, MANY + 4);
+    assert_eq!(copied, MANY + 5);
     // As old as a restored one is: past its end.
     let expired = json!({"@type": "Ttl", "expiresAt": "2026-01-01T00:00:00Z"});
     let old = waits_for(&mail, &[GONE]).await;
@@ -210,6 +259,8 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
         wanted(1, "alice@customer.example", &[], Access::Open),
         wanted(2, BOB, &[], Access::Suspended),
         wanted(3, "carol@customer.example", &[], Access::Open),
+        wanted(4, "dave@customer.example", &[], Access::Open),
+        wanted(5, "erin@customer.example", &[], Access::Open),
     ];
     let all = AllMailboxes::of_rows(table.into_iter().map(anyhow::Ok)).unwrap();
     let mut listed: Vec<OutsideLetter> = Vec::new();
@@ -239,45 +290,99 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     let began = std::time::Instant::now();
     let (done, more) = cancel(&mail, &Way::whole(), &all).await;
     println!("{done:?} in {} portions, {:?}", more.len(), began.elapsed());
-    assert!(more.len() > 10 && more.iter().all(|p| p.len() <= QUEUE_PORTION));
+    assert!(more.len() > 5 && more.iter().all(|p| p.len() <= QUEUE_PORTION));
     let more: Vec<_> = more.into_iter().flatten().collect();
-    assert_eq!(done.unwrap(), (more.len(), 1));
+    assert_eq!(done.unwrap(), (more.len(), 2));
     listed.extend(more);
     let ids: BTreeSet<&str> = listed.iter().map(|l| &*l.id).collect();
-    assert_eq!(ids.len(), MANY + 3, "all but the one for Bob alone");
+    assert_eq!(ids.len(), MANY + 4, "all but the one for Bob alone");
     let mixed = listed.iter().find(|l| l.to.len() == 2).unwrap();
     assert_eq!(mixed.to, [FRIEND, OTHER]);
     assert_eq!(mixed.from, carol.address);
     assert!(mixed.queued_at.is_some() && mixed.stays);
-    assert_eq!(waiting(&mail).await.len(), 2);
+    assert_eq!(waiting(&mail).await.len(), 3);
     let (again, more) = cancel(&mail, &Way::whole(), &all).await;
-    assert_eq!((again.unwrap(), more.len()), ((0, 1), 0));
+    assert_eq!((again.unwrap(), more.len()), ((0, 2), 0));
+
+    // A second restore, of a copy with those parked: they are in its list too, and once.
+    for parked in [2, 0] {
+        let (done, more) = cancel_at(&mail, &Way::whole(), &all, AGAIN).await;
+        assert_eq!(done.unwrap(), (parked, 2));
+        assert_eq!(more.into_iter().flatten().count(), parked);
+    }
+
+    // More than one answer tells, of all kinds.
+    let bulk = (0..MIXED).map(|n| {
+        let writer = [&carol, &dave, &erin][n % 3];
+        let to: &[&str] = [&[BOB][..], &[BOB, FRIEND], &[FRIEND]][(n / 3 % 10).min(2)];
+        (writer, format!("bulk {n}"), to)
+    });
+    write_many(&bulk.collect::<Vec<_>>()).await;
+    assert_eq!(waiting_ids(&mail).await.len(), MIXED + 3);
+    let began = std::time::Instant::now();
+    let (done, more) = cancel_at(&mail, &Way::whole(), &all, AGAIN).await;
+    println!("{done:?} in {} portions, {:?}", more.len(), began.elapsed());
+    assert_eq!(done.unwrap(), (MIXED / 10 * 9, MIXED / 10 + 2));
+    let ours = waiting(&mail).await;
+    assert_eq!(ours.len(), MIXED / 5 + 3);
+    let bobs = ours.iter().filter(|l| {
+        let bob = &l["recipients"][BOB]["status"]["@type"];
+        bob == "Scheduled" || bob == "TemporaryFailure"
+    });
+    assert_eq!(bobs.count(), ours.len(), "none of ours is cancelled");
+    // Not before the others.
+    let hidden = waits_for(&mail, &[BOB, GONE]).await;
+    let later = "2150-01-01T00:00:00Z";
+    let end = json!({"@type": "Ttl", "expiresAt": later});
+    let at = |what: &str| format!("recipients/{BOB}/{what}");
+    let put_off = json!({at("retryDue"): later, at("notifyDue"): later, at("expires"): end});
+    change(&mail, &hidden, put_off).await;
     first_boot::stop(&mut held).await.unwrap();
 
     // Opened: what is ours arrives, once there is room, and nothing else happens.
     mail.serve().await;
     let way = Way::whole();
     let client = way.client(&mail);
-    assert_eq!(clear_parked(&client).await.unwrap(), 1);
-    room(&mail, &bob, 10 << 20).await;
-    for letter in waiting(&mail).await {
-        let now = json!({format!("recipients/{BOB}/retryDue"): "2026-01-01T00:00:00Z"});
-        change(&mail, &letter, now).await;
-    }
+    assert!(clear_parked(&client).await.unwrap() > 0);
+    room(&mail, &bob, 100 << 20).await;
+    let due = "2026-01-01T00:00:00Z";
+    let hidden = hidden["id"].clone();
+    let mut others = waiting(&mail).await;
+    others.retain(|l| l["id"] != hidden);
+    bob_is_due(&mail, &others, due).await;
     mail.brings(&bob, "Subject: mixed").await;
     mail.brings(&bob, "Subject: ours").await;
-    let mut left = 1;
-    for _ in 0..40 {
-        left = clear_parked(&client).await.unwrap();
-        if left == 0 {
+    let mut left = waiting_ids(&mail).await;
+    for _ in 0..240 {
+        assert!(clear_parked(&client).await.unwrap() > 0, "one is hidden");
+        left = waiting_ids(&mail).await;
+        if left.len() == 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    assert_eq!((left, waiting(&mail).await.len()), (0, 0));
+    // Nobody parked has a date of their own any more, and it still isn't said that none is left.
+    assert_eq!(left, [hidden]);
+    assert_eq!(clear_parked(&client).await.unwrap(), 1);
+    bob_is_due(&mail, &waiting(&mail).await, due).await;
+    mail.brings(&bob, "Subject: hidden").await;
+    let mut parked = 1;
+    for _ in 0..40 {
+        parked = clear_parked(&client).await.unwrap();
+        if parked == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!((parked, waiting(&mail).await.len()), (0, 0));
+    for (n, writer) in [&carol, &dave, &erin].into_iter().enumerate() {
+        assert!(!hears_of_a_failure(writer).await, "{n}");
+    }
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(relay.came(), 0);
     assert!(!hears_of_a_failure(&carol).await);
+    let bobs = letters(&bob).await;
+    assert_eq!(bobs.len(), MIXED / 5 + 3, "each of ours arrived, once");
 
     // The other way round: an ordinary start lets out what is due, and tells of what is past its end.
     mail.stop().await;

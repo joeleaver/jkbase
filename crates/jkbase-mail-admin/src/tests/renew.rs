@@ -103,6 +103,86 @@ async fn a_letter_with_time_left_is_no_longer_late_either() {
     );
 }
 
+/// Its writer has had the last notice there is, and gets no second one.
+#[tokio::test]
+async fn never_again_stays_so_where_the_end_moves() {
+    // The second is what the shipped formatter makes of it.
+    for never in [NEVER, "1970-01-01T00:00:255Z"] {
+        let mut told = letter("told", FRIEND, &[BOB]);
+        told["recipients"][BOB]["notifyDue"] = never.into();
+        let vm = vm(vec![told]);
+        let client = Client::new(vm, SECRET);
+        assert_eq!(renew_inside(&client, &table(), now()).await.unwrap(), 1);
+        assert_eq!(
+            (end(vm, 0, BOB), notice(vm, 0, BOB)),
+            (NEW.into(), never.into())
+        );
+        // Not named at all, so not written back either.
+        let state = vm.state.lock().unwrap();
+        let sets = state.asked.iter().filter(|(m, _)| m.ends_with("/set"));
+        let patches: Vec<_> = sets.map(|(_, a)| &a["update"]["told"]).collect();
+        let only = format!("recipients/{BOB}/expires");
+        assert_eq!(patches.len(), 1);
+        assert!(patches[0].as_object().unwrap().keys().eq([&only]));
+    }
+}
+
+/// Those due by nothing but the dates that change leave their place, the others keep it.
+#[tokio::test]
+async fn both_ways_round_a_page_of_one_second_is_gone_through() {
+    // Fewer to an answer than are due in one second.
+    let queued = (0..1000).map(|n| {
+        let mut l = letter(&format!("l{n}"), FRIEND, &[BOB]);
+        if n % 3 == 0 {
+            l["recipients"][BOB]["retryDue"] = LONG.into();
+        }
+        l
+    });
+    let mut queued: Vec<Value> = queued.collect();
+    // In the same second too, and behind all of them.
+    for l in &mut queued {
+        l["recipients"][BOB]["notifyDue"] = "2026-12-01T00:00:00Z".into();
+    }
+    let vm = vm(queued);
+    vm.state.lock().unwrap().page = 70;
+    let client = Client::new(vm, SECRET);
+    let done = renew_inside(&client, &table(), now()).await.unwrap();
+    assert_eq!(done, 1000);
+    for n in 0..1000 {
+        assert_eq!(
+            (end(vm, n, BOB), notice(vm, n, BOB)),
+            (NEW.into(), NEW.into())
+        );
+    }
+}
+
+/// A letter that is parked beside ours is changed for ours alone, and one parked alone not even read.
+#[tokio::test]
+async fn the_parked_are_not_woken_after_a_real_cancelling() {
+    let gone = "nobody@a.example";
+    let vm = vm(vec![
+        letter("mixed", "a@a.example", &[BOB, FRIEND]),
+        letter("hidden", "a@a.example", &[BOB, gone]),
+    ]);
+    let client = Client::new(vm, SECRET);
+    let table = table();
+    let list = |_| std::future::ready(Ok(()));
+    let cancel = || cancel_outside(&client, &table, 1_798_000_000_000_007, list);
+    assert_eq!(cancel().await.unwrap().parked, 2);
+    let outside = |vm: &Vm| {
+        let state = vm.state.lock().unwrap();
+        let of = |n: usize, to: &str| state.queued[n]["recipients"][to].clone();
+        [of(0, FRIEND), of(1, gone)]
+    };
+    let parked = outside(vm);
+    assert_eq!(renew_inside(&client, &table, now()).await.unwrap(), 2);
+    assert_eq!(outside(vm), parked);
+    // The last cancelling finds nothing new, and the renewal nothing after it.
+    let again = cancel().await.unwrap();
+    assert_eq!((again.letters, again.parked), (0, 2));
+    assert_eq!(renew_inside(&client, &table, now()).await.unwrap(), 0);
+}
+
 /// More than a page, and each changed letter goes to the end of the order when it was due by nothing
 /// but those dates.
 #[tokio::test]
