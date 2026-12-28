@@ -46,6 +46,16 @@ sed -e "s|/usr/local/lib/jkbase-keeper-check|$D/lib|" -e "s|/var/jkbase/baselaye
 chmod 0711 "$D"
 sudo systemctl daemon-reload
 sudo systemctl start "$U.socket"
-sudo tools/onbox-ns.sh env JKB_DATA="$D/data" JKB_FC="$FC/firecracker-v1.15.1-x86_64" JKB_KERNEL="$P/vmlinux.bin" \
-    JKB_ROOTFS="$P/rootfs.ext4" JKB_BASELAYERS="$P/baselayers" JKB_BIN="$T/debug" JKB_CHECK_SOCKET="$D/check.sock" \
-    "$BIN" --ignored --exact --nocapture mail_vm::onbox::rehearsal::mail_comes_back_from_its_nightly_copy
+pass=(tools/onbox-ns.sh env JKB_DATA="$D/data" JKB_FC="$FC/firecracker-v1.15.1-x86_64" JKB_KERNEL="$P/vmlinux.bin"
+    JKB_ROOTFS="$P/rootfs.ext4" JKB_BASELAYERS="$P/baselayers" JKB_BIN="$T/debug" JKB_CHECK_SOCKET="$D/check.sock")
+test=("$BIN" --ignored --exact --nocapture mail_vm::onbox::rehearsal::mail_comes_back_from_its_nightly_copy)
+# The world takes a machine without other VMs only.
+for _ in $(seq 720); do
+    pgrep firecracker >/dev/null || break
+    sleep 5
+done
+if ! sudo "${pass[@]}" "${test[@]}"; then
+    # What it left if it was killed.
+    sudo "${pass[@]}" JKB_ONBOX_CLEAN=1 "${test[@]}" >/dev/null || true
+    exit 1
+fi
