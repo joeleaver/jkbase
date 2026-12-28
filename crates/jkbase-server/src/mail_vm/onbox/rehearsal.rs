@@ -90,6 +90,7 @@ fn private(path: &Path, text: &str) {
 
 /// The configs of the job and of the keeper, as an operator writes them, with keys made by the keeper's own command.
 fn configs(data: &Path, endpoint: &str) -> PathBuf {
+    // It prints the public half as a line for the config.
     let key = |kind: &str| {
         let out = data.join(format!("{kind}.key"));
         let out = out.to_str().unwrap();
@@ -112,9 +113,9 @@ fn configs(data: &Path, endpoint: &str) -> PathBuf {
     private(
         &data.join(CONFIG),
         &format!(
-            "{both}host_key_file = \"{d}/host.key\"\nkeeper_recipient = \"{keeper}\"\n\
-             recovery_recipient = \"{recovery}\"\nwork_dir = \"{d}/offsite\"\n\
-             keeper_report_key = \"{signing}\"\nkeeper_report_dir = \"{d}/reports\"\n"
+            "{both}host_key_file = \"{d}/host.key\"\n{keeper}\n\
+             {recovery}\nwork_dir = \"{d}/offsite\"\n\
+             {signing}\nkeeper_report_dir = \"{d}/reports\"\n"
         ),
     );
     let state = data.join("keeper");
