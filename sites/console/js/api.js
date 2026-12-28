@@ -20,6 +20,12 @@ export function api(method, path, body) {
     if (res.status === 204) {
       return null;
     }
+    // A gateway's or an older server's error page isn't JSON: the status still says what happened.
+    var unread = function() {
+      var err = new Error("Request failed (" + res.status + ")");
+      err.status = res.status;
+      throw err;
+    };
     return res.json().then(function(data) {
       if (!res.ok) {
         var err = new Error(data.error || data.message || "Request failed (" + res.status + ")");
@@ -27,7 +33,7 @@ export function api(method, path, body) {
         throw err;
       }
       return data;
-    });
+    }, unread);
   });
 }
 
@@ -41,6 +47,8 @@ export function logout() {
   state.view = "auth";
   state.projects = [];
   state.currentProject = null;
+  // Another may sign in on this page: nothing of the mail stays, a secret least of all.
+  state.mail = null;
   state.error = null;
   state.success = null;
   state.sidebarOpen = false;

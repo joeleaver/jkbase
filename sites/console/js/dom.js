@@ -19,18 +19,18 @@ export function h(tag, attrs) {
       }
     }
   }
-  for (var a = 2; a < arguments.length; a++) {
-    var child = arguments[a];
-    if (child == null || child === false) continue;
-    if (typeof child === "string" || typeof child === "number") {
-      el.appendChild(document.createTextNode(child));
-    } else if (Array.isArray(child)) {
-      for (var j = 0; j < child.length; j++) {
-        if (child[j] != null && child[j] !== false) el.appendChild(child[j]);
-      }
-    } else {
-      el.appendChild(child);
-    }
-  }
+  for (var a = 2; a < arguments.length; a++) append(el, arguments[a]);
   return el;
+}
+
+// Text becomes a text node, lists are walked however deep, nothing is left out of `null`/`false`.
+function append(el, child) {
+  if (child == null || child === false) return;
+  if (typeof child === "string" || typeof child === "number") {
+    el.appendChild(document.createTextNode(child));
+  } else if (Array.isArray(child)) {
+    for (var j = 0; j < child.length; j++) append(el, child[j]);
+  } else {
+    el.appendChild(child);
+  }
 }

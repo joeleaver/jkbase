@@ -7,7 +7,7 @@ import { state } from "../state.js";
 export function usageBar(used, cap) {
   var pct = cap > 0 ? Math.min(100, (used / cap) * 100) : 0;
   var color = pct >= 100 ? "#d9534f" : (pct >= 80 ? "#e0a800" : "#4737be");
-  return h("div", { style: "background:#eee;border-radius:4px;height:8px;overflow:hidden;margin-top:4px" },
+  return h("div", { style: "background:var(--border-hover);border-radius:4px;height:8px;overflow:hidden;margin-top:4px" },
     h("div", { style: "width:" + pct.toFixed(1) + "%;height:100%;background:" + color }));
 }
 

@@ -8,6 +8,8 @@ import { state } from "./state.js";
 
 export function navTo(view) {
   state.view = view;
+  // A secret is shown once: not again on the way back.
+  if (state.mail) state.mail.secret = null;
   state.error = null;
   state.success = null;
   state.sidebarOpen = false;
@@ -45,7 +47,7 @@ export var featureNavItems = [
   { key: "deployments",label: "Deployments", icon: "^" },
   { key: "storage",    label: "Storage",     icon: "&" },
   { key: "database",   label: "Database",    icon: ":" },
-  { key: "mail",       label: "Mail",        icon: "=", hidden: function() { return !state.mailboxesOn; } },
+  { key: "mail",       label: "Mail",        icon: "=" },
   { key: "usage",      label: "Usage",       icon: "$" },
   { key: "secrets",    label: "Secrets",     icon: "*" },
   { key: "settings",   label: "Settings",    icon: "%" },
@@ -106,9 +108,7 @@ export function renderSidebar() {
   var featureNav = null;
   if (state.currentProject) {
     featureNav = h("nav", { className: "sidebar-nav" },
-      featureNavItems.filter(function(item) {
-        return !item.hidden || !item.hidden();
-      }).map(function(item) {
+      featureNavItems.map(function(item) {
         return h("button", {
           className: "sidebar-nav-item" + (state.projectTab === item.key ? " active" : ""),
           onClick: function() { setProjectTab(item.key); },
