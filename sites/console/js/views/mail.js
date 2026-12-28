@@ -11,9 +11,13 @@ import { renderKeys, renderSending, renderSuppressions } from "./mail-sending.js
 // Mail tab, in the design's order (docs/managed-mailboxes-design.md §8.3). A project that isn't
 // approved sees the approval alone, and what waits in mailboxes it had before it was stopped.
 
-function askForm(project, label) {
-  return form(function() { requestApproval(project.id, state.mail.drafts.approval || ""); },
-    field("approval", { placeholder: "what you would use mail for", "aria-label": "What you would use mail for", maxlength: "500" }),
+// `note`: what was asked before, so that sending the form as it stands keeps it.
+function askForm(project, label, note) {
+  return form(function() {
+    var typed = state.mail.drafts.approval;
+    requestApproval(project.id, typed != null ? typed : note || "");
+  },
+    field("approval", { placeholder: "what you would use mail for", "aria-label": "What you would use mail for", maxlength: "500" }, note),
     h("button", { type: "submit", className: "btn btn-primary btn-sm", disabled: busy() }, label));
 }
 
@@ -31,7 +35,7 @@ function approval(project, a) {
       h("div", { className: "mail-warn" },
         "Asked on " + date(a.requested_unix) + ". Waiting for a jkbase operator."),
       a.request_note ? h("div", { className: "domain-hint mail-wrap" }, "You wrote: " + a.request_note) : null,
-      askForm(project, "Change the note"),
+      askForm(project, "Change the note", a.request_note),
     ];
   }
   if (a.state === "revoked") {

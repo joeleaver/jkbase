@@ -4,6 +4,7 @@ import {
   makeSetupLink, revokePassword, startExport,
 } from "../mail-api.js";
 import { fmtBytes } from "../format.js";
+import { loadBuckets } from "../objects-api.js";
 import { render } from "../render.js";
 import { state } from "../state.js";
 import { dnsField } from "./domains.js";
@@ -153,6 +154,17 @@ function lastExport(e) {
     (e.noticed === false ? " The mailbox couldn't be told about this export." : ""));
 }
 
+function noBuckets(project) {
+  if (state.bucketsLoading) return h("div", { className: "domain-hint" }, "Loading buckets...");
+  if (!state.objError) {
+    return h("div", { className: "domain-hint" }, "Make a bucket on the Storage tab first.");
+  }
+  return [
+    h("div", { className: "error-banner", role: "alert" }, "Your buckets couldn't be read: " + state.objError),
+    button("Try again", function() { state.objError = null; loadBuckets(project.id); }),
+  ];
+}
+
 function exporting(project, m, open, off) {
   var buckets = (state.buckets || []).map(function(b) { return b.name; });
   return [
@@ -170,8 +182,7 @@ function exporting(project, m, open, off) {
             ? form(function() { startExport(project.id, m.address, state.mail.drafts.bucket); },
                 choice("bucket", "Bucket", buckets),
                 submit("Export", off))
-            : h("div", { className: "domain-hint" },
-                state.bucketsLoading ? "Loading buckets..." : "Make a bucket on the Storage tab first."),
+            : noBuckets(project),
       ];
     }),
   ];
@@ -193,7 +204,8 @@ export function renderMailbox(project, m, off) {
             changeMailbox(project.id, m.address, { suspended: false }, "resume");
           }, { key: "resume", off: off })
         : asking("suspend", "Suspend",
-            "Suspend " + m.address + "? Nobody can sign in or get its mail until you resume it.",
+            "Suspend " + m.address + "? Nobody can sign in or get its mail until you resume it. An open " +
+            "setup link stops working.",
             "Suspend", function() {
               changeMailbox(project.id, m.address, { suspended: true }, "suspend");
             }, { off: off }),

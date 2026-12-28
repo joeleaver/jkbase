@@ -80,15 +80,20 @@ export function loadMail(projectId) {
 export function loadApproval(projectId) {
   var mail = state.mail;
   fetchPart(mail, mail, "approval", base(projectId) + "/approval", function(a) {
-    if (!a || (a.state !== "approved" && a.state !== "revoked")) return;
-    loadPlane(projectId);
-    if (a.state !== "approved") return;
-    loadDomains(projectId);
-    loadOutbound(projectId);
-    loadFailures(projectId);
-    loadKeys(projectId);
-    loadSuppressions(projectId);
+    loadForApproval(projectId, a);
   });
+}
+
+// What an approval in this state lets the page read.
+function loadForApproval(projectId, a) {
+  if (!a || (a.state !== "approved" && a.state !== "revoked")) return;
+  loadPlane(projectId);
+  if (a.state !== "approved") return;
+  loadDomains(projectId);
+  loadOutbound(projectId);
+  loadFailures(projectId);
+  loadKeys(projectId);
+  loadSuppressions(projectId);
 }
 
 export function loadPlane(projectId) {
@@ -163,8 +168,9 @@ export function loadExport(projectId) {
 
 // --- Changing ---
 
-// One request at a time. `section` is where its failure shows.
-function act(section, key, method, path, body, done) {
+// One request at a time. `section` is where its failure shows; `failed` reads again what a refusal
+// says the page has wrong.
+function act(section, key, method, path, body, done, failed) {
   var mail = state.mail;
   if (mail.busy) return;
   mail.busy = key;
@@ -174,19 +180,24 @@ function act(section, key, method, path, body, done) {
     if (state.mail !== mail) return;
     mail.busy = mail.confirm = null;
     done(answer, mail);
+    // Left for another page while this was on its way: a secret isn't kept for it.
+    if (state.view !== "console") mail.secret = null;
     render();
   }, function(e) {
     if (state.mail !== mail) return;
     mail.busy = mail.confirm = null;
     mail.errors[section] = e.message;
+    if (failed) failed();
     render();
   });
 }
 
 export function requestApproval(projectId, note) {
   act("approval", "approval", "POST", base(projectId) + "/approval", { note: note }, function(a, mail) {
+    // An operator may have answered since the page was read: only the note changes then.
     mail.approval = { data: a };
-    mail.notes.approval = "Asked. A jkbase operator has to approve it.";
+    if (a.state === "requested") mail.notes.approval = "Asked. A jkbase operator has to approve it.";
+    loadForApproval(projectId, a);
   });
 }
 
@@ -217,7 +228,13 @@ export function checkDomain(projectId, domain) {
 
 export function removeDomain(projectId, domain) {
   var path = base(projectId) + "/domains/" + encodeURIComponent(domain);
-  act("domains", "remove " + domain, "DELETE", path, null, function() { loadDomains(projectId); });
+  var again = function() { loadDomains(projectId); };
+  act("domains", "remove " + domain, "DELETE", path, null, function(r, mail) {
+    // Added again it has the same record names with new values.
+    delete mail.checks[domain];
+    delete mail.records[domain];
+    again();
+  }, again);
 }
 
 export function rotateDomain(projectId, domain) {
@@ -239,39 +256,57 @@ export function addMailbox(projectId, address, gib) {
   });
 }
 
+function reloadBoxes(projectId) {
+  return function() { loadBoxes(projectId); loadBox(projectId); };
+}
+
+// A secret shown for a mailbox, once what it opens is gone.
+function dropSecret(mail, address, kind) {
+  var s = mail.secret;
+  if (s && s.address === address && (!kind || s.kind === kind)) mail.secret = null;
+}
+
 export function changeMailbox(projectId, address, change, key) {
   act("boxes", key, "PATCH", box(projectId, address), change, function(m, mail) {
     delete mail.drafts.quota;
     delete mail.drafts.alias;
-    loadBoxes(projectId);
-  });
+    // Suspending ends the setup link.
+    if (change.suspended) dropSecret(mail, address, "link");
+    reloadBoxes(projectId)();
+  }, reloadBoxes(projectId));
 }
 
 export function deleteMailbox(projectId, address) {
   act("boxes", "delete", "DELETE", box(projectId, address), null, function(m, mail) {
     mail.notes.boxes = address + " was deleted. It can be brought back until its mail is destroyed.";
+    dropSecret(mail, address);
+    mail.box = null;
     loadBoxes(projectId);
-  });
+  }, reloadBoxes(projectId));
 }
 
 export function restoreMailbox(projectId, address) {
   act("boxes", "restore " + address, "POST", box(projectId, address) + "/restore", null, function(m, mail) {
     mail.notes.boxes = address + " is back.";
     loadBoxes(projectId);
-  });
+  }, function() { loadBoxes(projectId); });
 }
 
 export function addPassword(projectId, address, name) {
   act("boxes", "password", "POST", box(projectId, address) + "/passwords", { name: name }, function(p, mail) {
     delete mail.drafts.device;
-    mail.secret = { kind: "password", address: address, name: p.name, value: p.password, settings: p.settings };
+    mail.secret = { kind: "password", address: address, name: p.name, tag: p.tag, value: p.password, settings: p.settings };
     loadBox(projectId);
   });
 }
 
 export function revokePassword(projectId, address, tag) {
   var path = box(projectId, address) + "/passwords/" + encodeURIComponent(tag);
-  act("boxes", "revoke " + tag, "DELETE", path, null, function() { loadBox(projectId); });
+  var again = function() { loadBox(projectId); };
+  act("boxes", "revoke " + tag, "DELETE", path, null, function(r, mail) {
+    if (mail.secret && mail.secret.kind === "password" && mail.secret.tag === tag) mail.secret = null;
+    again();
+  }, again);
 }
 
 export function makeSetupLink(projectId, address) {
@@ -283,9 +318,9 @@ export function makeSetupLink(projectId, address) {
 
 export function cancelSetupLink(projectId, address) {
   act("boxes", "cancel-link", "DELETE", box(projectId, address) + "/setup-link", null, function(r, mail) {
-    if (mail.secret && mail.secret.kind === "link" && mail.secret.address === address) mail.secret = null;
+    dropSecret(mail, address, "link");
     loadBox(projectId);
-  });
+  }, function() { loadBox(projectId); });
 }
 
 export function startExport(projectId, address, bucket) {
@@ -304,17 +339,22 @@ export function requestSending(projectId, note) {
 export function createKey(projectId, label) {
   act("keys", "key", "POST", base(projectId) + "/keys", { label: label }, function(k, mail) {
     delete mail.drafts.key;
-    mail.secret = { kind: "key", name: k.label || k.key_id, value: k.secret };
+    mail.secret = { kind: "key", keyId: k.key_id, name: k.label || k.key_id, value: k.secret };
     loadKeys(projectId);
   });
 }
 
 export function revokeKey(projectId, keyId) {
   var path = base(projectId) + "/keys/" + encodeURIComponent(keyId);
-  act("keys", "revoke-key " + keyId, "DELETE", path, null, function() { loadKeys(projectId); });
+  var again = function() { loadKeys(projectId); };
+  act("keys", "revoke-key " + keyId, "DELETE", path, null, function(r, mail) {
+    if (mail.secret && mail.secret.keyId === keyId) mail.secret = null;
+    again();
+  }, again);
 }
 
 export function liftSuppression(projectId, address) {
   var path = base(projectId) + "/suppressions/" + encodeURIComponent(address);
-  act("suppressions", "lift " + address, "DELETE", path, null, function() { loadSuppressions(projectId); });
+  var again = function() { loadSuppressions(projectId); };
+  act("suppressions", "lift " + address, "DELETE", path, null, again, again);
 }

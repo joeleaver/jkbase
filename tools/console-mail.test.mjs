@@ -145,14 +145,23 @@ async function click(label) {
   await settle();
 }
 
-// Types into the field with this label and sends its form.
-async function send(label, value) {
+// The form that has the field with this label, and the field.
+function formOf(label) {
   const has = (n) => n.tag === "input" && n.attrs["aria-label"] === label;
   const form = find(tab(), (n) => n.tag === "form" && n.kids.some(has))[0];
   assert.ok(form, "no form for " + label);
-  form.kids.find(has).on.input({ target: { value } });
-  form.on.submit({ preventDefault() {} });
+  return { form, field: form.kids.find(has) };
+}
+
+async function submit(label) {
+  formOf(label).form.on.submit({ preventDefault() {} });
   await settle();
+}
+
+// Types into the field with this label and sends its form.
+async function send(label, value) {
+  formOf(label).field.on.input({ target: { value } });
+  await submit(label);
 }
 
 async function open(answers, id = "alpha") {
@@ -321,4 +330,94 @@ test("a secret is dropped with its dismissal, its mailbox, its tab, the page and
   logout();
   assert.equal(state.mail, null);
   assert.ok(!read(root).includes("made-up-secret"));
+});
+
+// --- What an answer changes besides what was asked ---
+
+test("asking again after an operator answered loads what the answer allows", async () => {
+  for (const [now, shown] of [["approved", /example\.test/], ["revoked", /Mail that is waiting/]]) {
+    await open({
+      ...normal(approvalIs("requested")),
+      "POST /mail/approval": [200, { state: now, revoked_unix: NOW }],
+    });
+    calls = [];
+    await send("What you would use mail for", "staff");
+    assert.match(page(), shown);
+    assert.doesNotMatch(page(), /Loading\.\.\.|has to approve it/);
+    assert.ok(asked().includes("GET /mail/plane"));
+  }
+});
+
+test("sending the note as it stands keeps it", async () => {
+  await open({ "GET /mail/approval": [200, { state: "requested", requested_unix: NOW, request_note: "staff" }] });
+  await submit("What you would use mail for");
+  assert.deepEqual(calls.at(-1).body, { note: "staff" });
+});
+
+test("a removed domain's check results go with it", async () => {
+  await open(normal({
+    "POST /mail/domains/example.test/verify": [200, { checks: [{ type: "MX", name: "x.example.test", result: "ok" }] }],
+    "DELETE /mail/domains/example.test": [204, null],
+  }));
+  await click("Check records");
+  assert.match(page(), /found/);
+  await click("Remove");
+  await click("Remove");
+  assert.ok(asked().includes("DELETE /mail/domains/example.test"));
+  assert.doesNotMatch(page(), /found/);
+});
+
+test("a secret doesn't outlive what it opens", async () => {
+  await withPassword();
+  await click("Delete mailbox");
+  await click("Delete");
+  gone();
+
+  await open(normal({
+    "POST /mail/keys": [201, { key_id: "k1", secret: "made-up-secret", label: "shop app" }],
+    "DELETE /mail/keys/k1": [204, null],
+  }));
+  await send("Name of the new key", "shop app");
+  assert.match(page(), /made-up-secret/);
+  await click("Revoke");
+  await click("Revoke");
+  gone();
+});
+
+test("a secret that arrives on another page isn't kept", async () => {
+  await open(normal());
+  await click("Manage");
+  held = { call: "POST " + BOX + "/passwords" };
+  await send("Device name", "laptop");
+  navTo("account");
+  held.release();
+  await settle();
+  assert.equal(state.mail.secret, null);
+  navTo("console");
+});
+
+test("suspending says the setup link ends, and reads it again", async () => {
+  await open(normal({
+    ["GET " + BOX + "/setup-link"]: [200, { created_unix: NOW, expires_unix: NOW + 600 }],
+    ["PATCH " + BOX]: [200, { ...ALEX, state: "suspended" }],
+  }));
+  await click("Manage");
+  await click("Suspend");
+  assert.match(page(), /setup link stops working/);
+  calls = [];
+  await click("Suspend");
+  assert.ok(asked().includes("GET " + BOX + "/setup-link"));
+});
+
+test("a refusal reads again what the page had wrong", async () => {
+  await open(normal({
+    ["GET " + BOX + "/setup-link"]: [200, { created_unix: NOW, expires_unix: NOW + 600 }],
+    ["DELETE " + BOX + "/setup-link"]: [404, { error: "no setup link is open" }],
+  }));
+  await click("Manage");
+  await click("Cancel link");
+  routes["GET " + BOX + "/setup-link"] = [200, null];
+  await click("Cancel link");
+  assert.match(page(), /no setup link is open/);
+  assert.equal(buttons("Cancel link").length, 0);
 });
