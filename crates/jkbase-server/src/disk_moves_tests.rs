@@ -11,6 +11,7 @@ use jkbase_substrate::SubstrateError;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::runtime::Handle;
 
 struct NoRecords;
@@ -97,7 +98,12 @@ fn moved(
         budget: Duration::from_secs(5),
         at: &|_| {},
     };
-    pause_to_move(&vm, (Path::new("/dev/old"), Path::new("/dev/new")), work)
+    pause_to_move(
+        &vm,
+        (Path::new("/dev/old"), Path::new("/dev/new")),
+        &Parts::default(),
+        work,
+    )
 }
 
 #[test]
@@ -279,7 +285,7 @@ fn what_the_path_leads_to_is_held_first_and_let_go_of_last() {
             budget: Duration::from_secs(5),
             at: &|_| {},
         };
-        let o = pause_to_move(&vm, (old, new), |go| {
+        let o = pause_to_move(&vm, (old, new), &Parts::default(), |go| {
             go()?;
             order.step("left", old)
         });
@@ -307,4 +313,83 @@ fn what_the_path_leads_to_is_held_first_and_let_go_of_last() {
     // Neither named nor paused.
     is(run(Some(204), Some("also new")), "", true);
     is(run(Some(204), Some("name new")), "also new", true);
+}
+
+/// Slow to write, slow to answer, and quick again: only then is anything paused.
+#[test]
+fn a_disk_too_slow_for_the_pause_costs_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = Duration::from_millis(200);
+    let slow = Duration::from_millis(130);
+    let did = Arc::new(Mutex::new(Vec::new()));
+    let api = firecracker_tells(dir.path(), 204, did.clone());
+    let pushes = |slow_ones: u32| {
+        let mut n = 0;
+        let fits = fits(&api, budget, |until| {
+            assert!(until > Instant::now() && until <= Instant::now() + budget);
+            n += 1;
+            if n <= slow_ones {
+                std::thread::sleep(slow);
+            }
+            Ok(())
+        });
+        (fits.map_err(|e| e.to_string()), n)
+    };
+    assert_eq!(pushes(0), (Ok(()), 1));
+    assert_eq!(pushes(2), (Ok(()), 3));
+    let (refused, n) = pushes(9);
+    assert!(refused.unwrap_err().contains("too slow") && n == 3);
+    // The push's own error is kept: a lost write isn't a slow disk.
+    let lost = || SubstrateError::WriteLost("EIO".into());
+    let e = fits(&api, budget, |_| Err(lost().into())).unwrap_err();
+    assert!(matches!(
+        e.downcast_ref(),
+        Some(SubstrateError::WriteLost(_))
+    ));
+    // Firecracker is in its guest's I/O.
+    let hangs = listens(&dir.path().join("."), 400, move |_| {
+        std::thread::sleep(3 * budget)
+    });
+    let begun = Instant::now();
+    assert!(fits(&hangs, budget, |_| Ok(())).is_err());
+    assert!(begun.elapsed() < 2 * budget);
+    assert!(did.lock().unwrap().is_empty(), "paused");
+}
+
+/// The line that names a slow part, that of a move that failed in it too.
+#[test]
+fn each_part_of_a_pause_is_timed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (yes, _) = firecracker(dir.path(), 204);
+    let node = DataDrive::default();
+    let vm = Vm {
+        api: &yes,
+        drive_id: "data",
+        drive: &node,
+        records: &NoRecords,
+        held: &NotHeld,
+        doubt: Doubt::new("/nonexistent/doubt", "none"),
+        budget: Duration::from_millis(100),
+        at: &|_| {},
+    };
+    let parts = Parts::default();
+    let devs = (Path::new("old"), Path::new("new"));
+    let o = pause_to_move(&vm, devs, &parts, |go| {
+        let slow = || std::thread::sleep(Duration::from_millis(300));
+        parts.time("push", slow);
+        go()
+    });
+    let o = o.unwrap();
+    // Given up at the budget, on the device it was on, whatever the push still does.
+    assert!(!o.committed && o.drive == pause::Drive::Old, "{o:?}");
+    assert!(o.length < Duration::from_millis(250), "{o:?}");
+    assert_eq!(o.resumed, Resumed::Yes);
+    let said = parts.to_string();
+    let names: Vec<_> = said
+        .split(", ")
+        .map(|p| p.split_once(' ').unwrap())
+        .collect();
+    let order: Vec<_> = names.iter().map(|p| p.0).collect();
+    assert_eq!(order, ["pause", "push", "drive", "resume"], "{said}");
+    assert!(names[1].1.parse::<f64>().unwrap() >= 300.0, "{said}");
 }

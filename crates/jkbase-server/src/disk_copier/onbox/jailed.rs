@@ -3,6 +3,7 @@
 //! --nocapture --test-threads 1 jailed`, with the variables of `disk_moves/onbox.rs`.
 
 mod moves;
+mod slow;
 mod world;
 
 use super::*;
