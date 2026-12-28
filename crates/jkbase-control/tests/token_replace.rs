@@ -87,3 +87,25 @@ async fn replacing_needs_a_token() {
         401
     );
 }
+
+/// The token an account is made with, in the account's own transaction, is one like the others.
+#[tokio::test]
+async fn an_accounts_first_token_can_be_replaced() {
+    let account = json!({ "email": "a@example.com", "password": "long enough" });
+    for path in ["/init", "/register"] {
+        let p = Platform::start().await;
+        let first = p.token("", path, Some(account.clone())).await;
+        let new = p.token(&first, "/me/token/replace", None).await;
+        assert_eq!(
+            p.me(&first).await,
+            200,
+            "{path}: the new one isn't used yet"
+        );
+        assert_eq!(p.me(&new).await, 200, "{path}");
+        assert_eq!(p.me(&first).await, 401, "{path}");
+        // And its replacement in turn.
+        let newer = p.token(&new, "/me/token/replace", None).await;
+        assert_eq!(p.me(&newer).await, 200, "{path}");
+        assert_eq!(p.me(&new).await, 401, "{path}");
+    }
+}
