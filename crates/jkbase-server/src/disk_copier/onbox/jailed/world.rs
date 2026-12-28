@@ -337,7 +337,7 @@ impl Jailed {
     }
 
     /// A copy, with the VM on the live device. A busy host may cut a pause off, which is no copy.
-    pub fn copied(&self) -> (Trip<'_>, Arc<CopyDevices>, Moved) {
+    pub(super) fn copied(&self) -> (Trip<'_>, Arc<CopyDevices>, Moved) {
         for _ in 0..10 {
             let trip = Trip::prepare(&self.rt, self.platform(), &self.id);
             let d = trip.build();
