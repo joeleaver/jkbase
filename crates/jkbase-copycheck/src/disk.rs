@@ -1,8 +1,8 @@
-//! An app's data disk: a raw ext4 image as after a power cut, on a drive that may be written, as
-//! it is only the keeper's scratch copy of the copy.
+//! A data disk, an app's or a mail VM's: a raw ext4 image as after a power cut, on a drive that
+//! may be written, as it is only the keeper's scratch copy of the copy.
 //!
 //! Its journal is replayed as a real mount would, then nothing may be left to repair, then the
-//! kernel mounts it. What the files in it hold is not looked at.
+//! kernel mounts it. What the files in it hold is not looked at here ([`crate::mail`] does).
 //!
 //! **e2fsck mends too much to go by its exit code alone.** Asked for the journal only, it takes
 //! the superblock from a backup, makes a new journal in place of one it can't read, and gives up
@@ -242,7 +242,7 @@ fn refused(code: Option<i32>) -> Stop {
 }
 
 /// An error is the drive's.
-fn read_whole(image: &Path) -> Result<()> {
+pub fn read_whole(image: &Path) -> Result<()> {
     let mut f = File::open(image).context("the disk's drive")?;
     let mut buf = vec![0; 1 << 20];
     while f.read(&mut buf).context("reading the disk's drive")? > 0 {}
