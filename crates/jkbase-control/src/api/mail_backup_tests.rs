@@ -195,8 +195,13 @@ async fn an_unfinished_restore_is_on_hold_and_grows_late() {
                 assert_eq!(m["late"], false);
             }
             let project = st.store.get_project("a").unwrap().unwrap();
-            let later = mail_backup::view(&st, &project, sends, now + 3 * DAY).unwrap();
-            assert!(later.late && later.last_copy.unwrap().data_unix == now);
+            // From when it was sent, whatever the age of its data.
+            let at = |t| mail_backup::view(&st, &project, sends, t).unwrap();
+            let sent = at(now + 60).last_copy.unwrap().finished_unix;
+            for (t, late) in [(sent + 2 * DAY - 1, false), (sent + 2 * DAY, true)] {
+                let m = at(t);
+                assert_eq!((m.late, m.last_copy.unwrap().data_unix), (late, now));
+            }
         }
     }
 }
