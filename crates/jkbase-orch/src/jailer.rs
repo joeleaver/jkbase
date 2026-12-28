@@ -360,6 +360,7 @@ mod tests {
         assert!(argv.contains(&OsString::from("fsize=1024")));
         assert!(argv.contains(&OsString::from("--netns")));
         assert!(argv.contains(&OsString::from("/var/run/netns/build")));
+        assert!(!argv.contains(&OsString::from("--level")), "unasked");
     }
 
     #[test]
