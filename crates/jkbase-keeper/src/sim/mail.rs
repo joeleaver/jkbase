@@ -178,13 +178,13 @@ async fn what_is_missing_and_what_was_read_are_reported_as_such() {
     }
 }
 
-/// Reports of other kinds are as they were before there was such a thing: a server from then
-/// refuses any other.
+/// Reports of other kinds are as they were before there was such a thing, whatever a VM says that
+/// a copy may have taken over: a server from then refuses any other.
 #[tokio::test]
 async fn a_disks_and_a_databases_report_say_nothing_of_it() {
     let mut w = World::new().await;
-    w.disk(ItemId::random(), "good").await;
-    w.database(ItemId::random(), "good").await;
+    w.disk(ItemId::random(), "good, cut, whole").await;
+    w.database(ItemId::random(), "good, cut, whole").await;
     w.keep().await;
     let r = w.report();
     assert_eq!(r.verdicts.len(), 2);
