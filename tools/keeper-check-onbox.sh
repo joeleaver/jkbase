@@ -147,8 +147,7 @@ esac
 
 $CARGO build --release -p jkbase-copycheck --target x86_64-unknown-linux-musl
 MUSL_BIN="${MUSL_BIN:-$($CARGO metadata --format-version 1 --no-deps |
-    python3 -c 'import json,sys; m=json.load(sys.stdin); print(m.get("build_directory") or m["target_directory"])')/x86_64-unknown-linux-musl/release}"
-[ -x "$MUSL_BIN/jkbase-copycheck" ] || MUSL_BIN="$REPO_ROOT/target/x86_64-unknown-linux-musl/release"
+    python3 -c 'import json,sys; m=json.load(sys.stdin); print(m["target_directory"])')/x86_64-unknown-linux-musl/release}"
 FC_DIR="$FC_DIR" MUSL_BIN="$MUSL_BIN" OUT="$DIR/real.lib" tools/build-keeper-check.sh
 
 # unit <name> <lib dir> <layers dir>: the installed units, but for paths, names and the user.
