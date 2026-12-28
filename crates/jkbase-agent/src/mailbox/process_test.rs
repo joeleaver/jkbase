@@ -4,6 +4,7 @@
 //! no way out.
 
 mod access;
+mod collections;
 mod dav;
 mod delivery;
 mod downloads;
@@ -370,6 +371,46 @@ async fn what_a_request_may_copy() {
 async fn large_calendars_are_synced_whole() {
     on_the_real_program(12, async |mail| {
         requests::a_large_calendar_and_address_book_are_synced(mail).await;
+    })
+    .await;
+}
+
+/// Requests that name many different things are answered at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn requests_with_many_names_are_answered_soon() {
+    on_the_real_program(8, async |mail| {
+        collections::many_names_are_answered_soon(mail).await;
+    })
+    .await;
+}
+
+/// Address books and calendars far larger than what one request may hold are deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn large_collections_are_deleted() {
+    on_the_real_program(12, async |mail| {
+        collections::large_ones_are_deleted(mail).await;
+    })
+    .await;
+}
+
+/// And they are copied and moved, within a mailbox and to another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn large_collections_are_copied_and_moved() {
+    on_the_real_program(14, async |mail| {
+        collections::large_ones_are_copied_and_moved(mail).await;
+    })
+    .await;
+}
+
+/// A crash while one is moved or deleted loses nothing, and the rest can be done afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Stalwart layer and a network namespace: tools/stalwart/process-test.sh"]
+async fn what_a_crash_interrupts_loses_nothing() {
+    on_the_real_program(14, async |mail| {
+        collections::a_crash_in_between_loses_nothing(mail).await;
     })
     .await;
 }

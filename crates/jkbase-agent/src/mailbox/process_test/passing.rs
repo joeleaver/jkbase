@@ -125,14 +125,14 @@ pub async fn bodies_that_come_slowly_keep_to_the_memory(mail: &Mail) {
     let names = |many: usize, len: usize| -> String {
         (0..many).map(|n| format!("<p{n:0len$}/>")).collect()
     };
-    for asked in [names(90_000, 1), names(1000, 900)] {
+    for (asked, code) in [(names(90_000, 1), " 403 "), (names(1000, 900), " 507 ")] {
         let many = format!(
             "<D:propfind xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
              <D:prop>{asked}</D:prop></D:propfind>"
         );
         assert!(many.len() < MOST);
         let (status, _) = ask(&dav(&users[0], "PROPFIND", "", XML, &many)).await;
-        assert!(status.contains(" 507 "), "{status}");
+        assert!(status.contains(code), "{status}");
     }
     keeps_to_it(&watch, "very many properties");
 }
