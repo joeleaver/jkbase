@@ -191,7 +191,7 @@ async fn how_far_a_check_went_reaches_the_catalogue() {
                 version_id: "v1".into(),
             };
             (b.r.control)
-                .record_backup_copy(&other, sent, b.now)
+                .record_files_copy(&other, sent, b.now, 43, CopySchedule::Nightly, None)
                 .unwrap();
             jkbase_control::store::test_support::plant_item_row(&b.r.control, &other, b"{");
             r.verdicts.push(verdict("r/b", true, b.now));
