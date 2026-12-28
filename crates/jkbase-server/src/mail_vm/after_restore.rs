@@ -18,6 +18,7 @@ use super::deliver::{Patient, gone};
 use super::keeper::{Hold, Keeper, blocked};
 use super::pace::Try;
 use super::reconcile::{Connect, Door, RUN_MOST, enter, incarnation, wanted};
+use super::restore_mark::{self, Stands};
 use super::restored;
 use crate::platform::unix_now;
 use crate::vm_identity::{VmRole, vm_id};
@@ -387,15 +388,18 @@ fn tell(k: &Keeper, plane: &MailboxPlane) {
     }
 }
 
-/// `plane` needs nothing else: remove the letters its last restore parked, if that may have left any and its
-/// VM is up anyway.
-pub(super) async fn clear(k: &Keeper, store: &Store, plane: &MailboxPlane) -> Result<()> {
+/// Remove the letters the last restore of `project`'s disk parked, if that may have left any and its VM is
+/// up anyway. Beside the keeper's steps: it ends with its plane as it was, and with its VM.
+pub(super) async fn clear(k: &Keeper, project: &str) -> Result<()> {
+    let (store, _) = k.store_and_dir().await;
+    let Some(plane) = &store.mailbox_plane(project)? else {
+        return Ok(());
+    };
     let restore = plane.restore.as_ref();
     let due = plane.state == PlaneState::On && restore.is_some_and(|r| r.may_have_parked());
     if !due || !k.pace(|p| p.may(&plane.mbx_id, Try::Parked)) {
         return Ok(());
     }
-    let project = &plane.project_id;
     let id = vm_id(project, VmRole::Mail);
     if incarnation(&*k.platform.lock().await, &id).is_none() {
         return Ok(());
@@ -403,7 +407,7 @@ pub(super) async fn clear(k: &Keeper, store: &Store, plane: &MailboxPlane) -> Re
     let left = tokio::select! {
         biased;
         left = k.after_restore.clear_parked(k, plane) => left,
-        () = changed(store, plane) => return Ok(()),
+        () = changed(&store, plane) => return Ok(()),
     };
     k.pace(|p| p.tried(&plane.mbx_id, Try::Parked));
     match left {
@@ -418,20 +422,35 @@ pub(super) async fn clear(k: &Keeper, store: &Store, plane: &MailboxPlane) -> Re
 
 impl Keeper {
     /// [`Store::drop_restored_queue`], and a try soon: one under way ends, and none waits for its turn.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the operator's API calls it"))]
-    pub(crate) async fn drop_restored_queue(
+    /// `NotHeld` too if the disk says that it is through and the row doesn't know yet: nothing is
+    /// cancelled any more.
+    pub(super) async fn drop_restored_queue(
         &self,
         project: &str,
         restored_at: u64,
         by: &str,
     ) -> Result<QueueDrop> {
-        let (store, _) = self.store_and_dir().await;
+        let (store, data_dir) = self.store_and_dir().await;
+        let _ends = self.restore_ends.lock().await;
+        if let Some(plane) = store.mailbox_plane(project)?
+            && plane.in_restore()
+            && restore_mark::stands(&data_dir, &plane)? != Stands::Held
+        {
+            return Ok(QueueDrop::NotHeld);
+        }
         let said = store.drop_restored_queue(project, restored_at, by, unix_now())?;
         if let QueueDrop::Asked(plane) = &said {
             warn!(%project, by, "the operator drops all letters in the queue of a restored mail disk");
             self.pace(|p| p.forget(&plane.mbx_id));
         }
         Ok(said)
+    }
+}
+
+#[async_trait::async_trait]
+impl jkbase_control::api::MailRestores for Keeper {
+    async fn drop_queue(&self, project: &str, restored_at: u64, by: &str) -> Result<QueueDrop> {
+        self.drop_restored_queue(project, restored_at, by).await
     }
 }
 

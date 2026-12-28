@@ -78,6 +78,7 @@ pub(super) async fn boot_for_steps(k: &Keeper, plane: &MailboxPlane) -> Result<S
 pub(super) async fn finish(k: &Keeper, plane: &MailboxPlane, steps: Steps) -> Result<()> {
     let (store, data_dir) = k.store_and_dir().await;
     let _vm = stop::lock(&k.platform, &plane.project_id).await?;
+    let _ends = k.restore_ends.lock().await;
     let dropped = |p: &MailboxPlane| {
         p.restore
             .as_ref()

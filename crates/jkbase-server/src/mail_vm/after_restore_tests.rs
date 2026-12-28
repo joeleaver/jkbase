@@ -15,6 +15,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::DuplexStream;
 use tokio::sync::Notify;
 
+#[path = "after_restore_limits_tests.rs"]
+mod limits;
+
 const JO: &str = "jo@a.example";
 const FRIEND: &str = "friend@else.example";
 /// Deleted then: its mail would be purged at once, but for the restore.
@@ -30,6 +33,8 @@ struct Fake {
     stops_at: Option<Reached>,
     /// The call to the VM that never gets anywhere.
     hangs_at: Option<usize>,
+    /// Before each connection.
+    slow: Option<Duration>,
     acts_at: Option<(Reached, Act)>,
     is_there: Arc<Notify>,
 }
@@ -38,6 +43,7 @@ struct Fake {
 struct Line {
     vm: &'static Vm,
     hangs_at: Option<usize>,
+    slow: Option<Duration>,
     is_there: Arc<Notify>,
 }
 
@@ -45,6 +51,9 @@ impl Connect for Line {
     type Stream = DuplexStream;
     async fn connect(&self, _: IpAddr, _: u16) -> Result<DuplexStream> {
         use jkbase_mail_admin::Dial;
+        if let Some(slow) = self.slow {
+            sleep(slow).await;
+        }
         if self.hangs_at == Some(self.vm.calls.load(Ordering::Relaxed) + 1) {
             self.is_there.notify_one();
             std::future::pending::<()>().await;
@@ -60,6 +69,7 @@ impl Fake {
             starts: AtomicUsize::new(0),
             stops_at: None,
             hangs_at: None,
+            slow: None,
             acts_at: None,
             is_there: Arc::default(),
         }
@@ -69,6 +79,7 @@ impl Fake {
         ByVm(Line {
             vm: self.vm,
             hangs_at: self.hangs_at,
+            slow: self.slow,
             is_there: self.is_there.clone(),
         })
     }

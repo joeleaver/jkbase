@@ -51,6 +51,9 @@ pub(crate) struct Keeper {
     pub(super) versions: Arc<dyn Versions>,
     pub(super) after_restore: Arc<dyn AfterRestore>,
     notes: SyncMutex<Notes>,
+    /// Held from the last look at what the operator said of a restore until that is through, and while
+    /// the operator says it: so what is on record as asked for is carried out.
+    pub(super) restore_ends: Mutex<()>,
     pub(super) boots: Semaphore,
     pub(super) ends: Semaphore,
     /// The store has no more than one begin; its copy may take long, and no boot waits for it.
@@ -61,6 +64,8 @@ pub(crate) struct Keeper {
 struct Notes {
     /// Projects at a step.
     busy: HashSet<String>,
+    /// Projects whose parked letters are cleared, beside their steps.
+    clearing: HashSet<String>,
     pace: Pace,
     /// Planes whose image has the facts of this server, and what of a restore was in them.
     facts_seen: HashMap<String, RestoreFacts>,
@@ -182,6 +187,7 @@ impl Keeper {
             versions: Arc::new(Guest(Tcp)),
             after_restore: Arc::new(ByVm(Tcp)),
             notes: SyncMutex::default(),
+            restore_ends: Mutex::default(),
             boots: Semaphore::new(AT_ONCE),
             ends: Semaphore::new(AT_ONCE),
             upgrades: Semaphore::new(1),
@@ -207,6 +213,7 @@ impl Keeper {
             versions: Arc::new(Guest(Tcp)),
             after_restore: Arc::new(ByVm(Tcp)),
             notes: SyncMutex::default(),
+            restore_ends: Mutex::default(),
             boots: Semaphore::new(AT_ONCE),
             ends: Semaphore::new(AT_ONCE),
             upgrades: Semaphore::new(1),
@@ -353,12 +360,7 @@ impl Keeper {
         let next = next(has_left, plane.as_ref(), differs);
         let mbx_id = plane.as_ref().map_or("", |p| &p.mbx_id);
         let (slots, may) = match next {
-            Next::Nothing => {
-                return match &plane {
-                    Some(p) => after_restore::clear(self, &store, p).await,
-                    None => Ok(()),
-                };
-            }
+            Next::Nothing => return Ok(()),
             Next::Remove | Next::Stop | Next::Undo | Next::Revive => {
                 (&self.ends, self.pace(|p| p.may_end(project)))
             }
@@ -527,6 +529,17 @@ impl Keeper {
                 let Busy(k, project) = &busy;
                 if let Err(e) = k.step(project).await {
                     error!(%project, error = %format!("{e:#}"), "mail VM: trying again later");
+                    return;
+                }
+                // It takes as long as its VM likes: the next steps don't wait for it.
+                let (k, project) = (k.clone(), project.clone());
+                drop(busy);
+                if !k.notes.lock().unwrap().clearing.insert(project.clone()) {
+                    return;
+                }
+                let clearing = Clearing(k, project);
+                if let Err(e) = after_restore::clear(&clearing.0, &clearing.1).await {
+                    warn!(project = %clearing.1, error = %format!("{e:#}"), "parked letters can't be cleared yet");
                 }
             });
         }
@@ -545,6 +558,15 @@ struct Busy(Arc<Keeper>, String);
 impl Drop for Busy {
     fn drop(&mut self) {
         self.0.notes.lock().unwrap().busy.remove(&self.1);
+    }
+}
+
+/// The same of the clearing.
+struct Clearing(Arc<Keeper>, String);
+
+impl Drop for Clearing {
+    fn drop(&mut self) {
+        self.0.notes.lock().unwrap().clearing.remove(&self.1);
     }
 }
 

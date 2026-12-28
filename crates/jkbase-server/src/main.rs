@@ -487,6 +487,7 @@ async fn async_main() -> Result<()> {
     let mail_keeper = mail_vm::keeper::Keeper::new(&planes, mailbox_ports.sessions.clone(), &args);
     let _ = (state.disk_users).set(|image| Ok(jkbase_substrate::loops_using(image)?));
     let _ = state.mail_versions.set(mail_keeper.clone()); // set nowhere else
+    let _ = state.mail_restores.set(mail_keeper.clone()); // set nowhere else
     tokio::spawn(mail_vm::keeper::run(mail_keeper));
     // And what is in them: the accounts follow the store's mailboxes.
     let mail_accounts =
