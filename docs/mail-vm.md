@@ -173,6 +173,7 @@ background, in steps that keep to the VM's memory. 400 letters of 1 MiB of ordin
 of nothing but random characters over two minutes. What isn't indexed yet when the VM ends is indexed after its next
 start. A letter has at most 1 MiB in the index: of one with very much text, the words that come
 after that aren't found.
+
 ## Large letters at the same time
 
 A letter that a mail program is storing is written to the data disk while it comes in, to a file without a name, so a
@@ -202,8 +203,11 @@ Letters that are read wait in the same line:
   and the rest after that.
 - What one of these requests takes in memory is counted, all of it: what it says, what it looks at and its answer. A
   `PROPFIND`, a `REPORT` or a body over 1 MiB may take 96 MiB and is made alone; others may take 48 MiB, two at a time.
-  Beyond that, or for an answer over 24 MiB, the client gets a 507 and the log says `limit.memory-budget`. A copy or
-  deletion of a whole calendar goes in steps, and those done by then stay done.
+  Beyond that, or for an answer over 24 MiB, the client gets a 507 and the log says `limit.memory-budget`.
+- A request may name 1024 properties, and 512 parts of events or contacts. Beyond that it gets a 403 that says so.
+- A large calendar or address book is deleted, copied and moved in steps, and those done when one fails stay done. A
+  move that was interrupted may leave a collection named `<name>.moved-<id>`. By then all of it is at the destination,
+  except what was changed meanwhile, which stays where it was.
 
 What a mailbox sends that isn't stored as it is comes in to a nameless file too, beyond 32 KiB: a letter over submission,
 and the body of a request about calendars or contacts, which may have 1 MiB.
