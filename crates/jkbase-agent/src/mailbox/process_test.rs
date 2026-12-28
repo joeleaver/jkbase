@@ -17,6 +17,7 @@ mod own_address;
 mod passwords;
 mod probe;
 mod queue;
+mod restored;
 mod sign_ins;
 
 use harness::Mail;
