@@ -379,7 +379,10 @@ fn deleted_for_thirty_days() {
     change(&s, "jo@a.example", suspended).unwrap();
     let gone = delete(&s, "jo@a.example", NOW).unwrap();
     let due = NOW + 30 * DAY;
-    assert_eq!(gone.purge_unix(), Some(due));
+    assert_eq!(
+        s.mailbox_plane("a").unwrap().unwrap().purge_unix(&gone),
+        Some(due)
+    );
     // Again, later: the date stays.
     assert_eq!(delete(&s, "jo@a.example", NOW + DAY).unwrap(), gone);
     assert_eq!(add(&s, "jo@a.example"), Err(MailboxRefusal::Deleted));
@@ -603,9 +606,11 @@ fn a_newer_builds_rows_stay_as_they_are() {
 #[test]
 fn roles_without_end() {
     let domains = || (0..40).map(|i| format!("d{i}.example"));
+    let (_d, s) = two();
+    let plane = s.mailbox_plane("a").unwrap().unwrap();
     let mut b = super::super::mailbox_rules::Book {
         by: by("t1"),
-        max: 10,
+        plane: &plane,
         storage_max: u64::MAX,
         storage: FREE,
         ready: domains().collect(),

@@ -10,7 +10,8 @@
 //! mail wait longer. Every `u64` here called *counted* is a reading of that sum.
 //!
 //! The count of a letter stands still, and begins anew after, while its mailbox is deleted (it has
-//! 30 days to come back) or the project's mail is off: revoking deletes nothing.
+//! 30 days to come back), the project's mail is off (revoking deletes nothing), or its disk was put
+//! back and isn't through ([`super::mailbox_restore`]).
 
 use super::mail_domains::unreadable_row;
 use super::mail_sends::decode;
@@ -89,7 +90,8 @@ fn step(c: &MailboxCopy, runs: bool, counted: u64) -> Option<Step> {
     }
 }
 
-/// The mailboxes of a plane whose mail grows older. None, if the project's mail is off.
+/// The mailboxes of a plane whose mail grows older. None, if the project's mail is off or its
+/// restored disk isn't fit to serve yet.
 struct Running(HashSet<String>);
 
 impl Running {
@@ -97,6 +99,8 @@ impl Running {
         let on = Store::plane_named_in(txn, mbx_id)?.is_some_and(|p| {
             use PlaneState::*;
             match p.state {
+                // Shut by us, for as long as it takes: that mustn't use up a letter's time (§7).
+                _ if p.in_restore() => false,
                 Starting | On | Upgrading | Failed => true,
                 Off | Revoked | Unknown => false,
             }

@@ -431,7 +431,7 @@ impl Reconciler {
             connect,
         };
         let client = Client::new(door, secret.expose());
-        let mut wanted: Vec<Wanted> = rows.iter().map(|m| wanted(m, now)).collect();
+        let mut wanted: Vec<Wanted> = rows.iter().map(|m| wanted(plane, m, now)).collect();
         // Made in a turn of their own, so none is on its way now.
         self.keep_exports(&mut wanted);
         // In doubt it wasn't: then its mail stays.
@@ -468,13 +468,13 @@ impl Reconciler {
     }
 }
 
-fn wanted(m: &Mailbox, now: u64) -> Wanted {
+fn wanted(plane: &MailboxPlane, m: &Mailbox, now: u64) -> Wanted {
     let access = match m.state {
         _ if !m.known() => Access::Leave,
         MailboxState::Active => Access::Open,
         MailboxState::Suspended => Access::Suspended,
         // From here on it can't come back.
-        MailboxState::Deleted if m.purge_unix().is_some_and(|due| due <= now) => Access::Purge,
+        MailboxState::Deleted if plane.purge_due(m, now) => Access::Purge,
         MailboxState::Deleted => Access::Deleted,
         MailboxState::Unknown => Access::Leave,
     };
