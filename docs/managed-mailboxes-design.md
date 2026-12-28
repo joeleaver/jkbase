@@ -816,8 +816,10 @@ hash, for a sample weekly and all of them monthly.
     `_mailbox.json` as ever, for any agent. Not chosen: only looking for `queue_held` in the health answer, which is there once the queue has
     worked for a while, and again at every retry; it stays as a second line. It says how the server was started. One that can't
     read its roles at that very moment logs so and sends, and has no way to be asked; for what goes outside there is still the relay, which refuses in a hold.
-  - **A host that is rolled back in a hold** to a version from before it can't read the image's facts either: it leaves a VM that runs as it is, held, and
-    fails to boot one that is down.
+  - **A host that is rolled back in a hold** to a version from before it can't read the facts of a held image either: it leaves a VM that runs
+    as it is, held, and fails to boot one that is down. That is so only once the held image is written. Between the row's hold and that, the
+    image still has the facts of before, and such a host would boot the restored disk to send. So the driver writes the held image before
+    the plane can boot at all.
   - **Only the queue is held.** The server's other tasks run, and an invitation among them queues a letter of the copy's time. So the cancelling
     is done again right before the end of the hold, until it finds nothing. Not chosen: holding the tasks too. They would run after the
     release, when nobody cancels any more.

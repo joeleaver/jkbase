@@ -395,7 +395,10 @@ impl Keeper {
                 // Asked before it goes down: it serves on with the disk it has. With other facts it
                 // starts on that disk if there is no room, as after a crash.
                 let _room = match self.room.reserve(&data_dir, project, wanted) {
-                    Err(_) if tells => None,
+                    Err(e) if tells => {
+                        warn!(%project, error = %format!("{e:#}"), "mail VM restarts on its disk as it is");
+                        None
+                    }
                     room => Some(room?),
                 };
                 let why = if tells {
