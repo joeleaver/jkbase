@@ -22,6 +22,7 @@ mod passwords;
 mod probe;
 mod queue;
 mod reconcile;
+mod renew;
 #[cfg(test)]
 mod tests;
 
@@ -36,3 +37,4 @@ pub use passwords::{EXPORT_LIFE, NewPassword, add_export_password, add_password,
 pub use probe::{clear_probe, probe_arrived, remake_probe};
 pub use queue::{Cancelled, OutsideLetter, cancel_outside, clear_parked};
 pub use reconcile::{Access, Report, Usage, Wanted, reconcile, vm_quota};
+pub use renew::renew_inside;

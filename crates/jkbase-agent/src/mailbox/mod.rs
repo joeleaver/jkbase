@@ -11,7 +11,7 @@ mod settings;
 pub(crate) mod wrong_passwords;
 
 use crate::container_supervisor::{ServerManifest, VolumeMount};
-use jkbase_common::mailbox::{HTTP_PORT, IMAP_PORT, MailboxFacts, PREFIX};
+use jkbase_common::mailbox::{HTTP_PORT, IMAP_PORT, MailboxFacts, PREFIX, QUEUE_HELD_ROLE};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -69,6 +69,15 @@ pub(crate) enum Run {
     Serve,
 }
 
+/// Names the [`QUEUE_HELD_ROLE`]. Of a role it doesn't have the program only logs an error, and sends:
+/// [`first_boot::prepare`] sees to it that the settings have it.
+const ROLE: &str = "STALWART_ROLE";
+
+/// Whether the server of this manifest leaves its queue alone.
+pub(crate) fn holds_queue(m: &ServerManifest) -> bool {
+    m.env.get(ROLE).is_some_and(|r| r == QUEUE_HELD_ROLE)
+}
+
 /// The command, environment and volume of one run. The supervisor keeps the [`Run::Serve`] one
 /// for restarts, so no recovery password can come back with a crash.
 pub(crate) fn manifest(run: &Run, facts: &MailboxFacts, paths: &Paths) -> ServerManifest {
@@ -105,7 +114,12 @@ pub(crate) fn manifest(run: &Run, facts: &MailboxFacts, paths: &Paths) -> Server
             cmd.push(format!("--after-restore={at}"));
             HTTP_PORT
         }
-        Run::Serve => IMAP_PORT,
+        Run::Serve => {
+            if facts.hold_queue {
+                env.insert(ROLE.into(), QUEUE_HELD_ROLE.into());
+            }
+            IMAP_PORT
+        }
     };
     ServerManifest {
         port,
@@ -130,6 +144,7 @@ mod tests {
             source_url: "https://example.com/source".into(),
             admin_secret: "0123456789abcdef0123456789abcdef".into(),
             restored_at: None,
+            hold_queue: false,
         }
     }
 
@@ -164,6 +179,19 @@ mod tests {
         }
         let restore = manifest(&Run::AfterRestore { at: 7 }, &facts(), &paths);
         assert_eq!(restore.cmd[3..], ["--after-restore=7"]);
+    }
+
+    /// `restored_at` stays when the hold is through, so it must not be what holds.
+    #[test]
+    fn the_queue_is_held_by_its_own_fact_alone() {
+        let paths = Paths::in_vm(Path::new("/layer"));
+        let mut facts = facts();
+        facts.restored_at = Some(7);
+        assert!(!holds_queue(&manifest(&Run::Serve, &facts, &paths)));
+        facts.hold_queue = true;
+        let m = manifest(&Run::Serve, &facts, &paths);
+        assert!(holds_queue(&m));
+        assert_eq!(m.env["STALWART_ROLE"], "queue-held");
     }
 
     /// That the real program then takes any is in process_test/lifecycle.rs.

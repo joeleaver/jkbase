@@ -29,6 +29,7 @@ fn facts(hostname: &str) -> MailboxFacts {
         source_url: "https://example.com/source".into(),
         admin_secret: "s".repeat(40),
         restored_at: None,
+        hold_queue: false,
     }
 }
 

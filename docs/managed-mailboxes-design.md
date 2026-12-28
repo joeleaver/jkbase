@@ -799,8 +799,19 @@ hash, for a sample weekly and all of them monthly.
     and end are put at the year 2200. `clear_parked` removes the letter once ours has it, at any time after the restore.
   - **Sending must be held back from the program's start.** Its queue begins to work a second after that: a letter past its three days fails and
     its writer is told, before the host could ask anything. A role without `outboundMta` (`x:ClusterRole`, named by `STALWART_ROLE`) holds
-    everything, and the queue can be read and changed meanwhile. Neither the settings nor the agent has it yet: it comes with
-    what drives the restore.
+    everything, and the queue can be read and changed meanwhile. The settings have it from version 5 (`queue-held`), and the agent starts the
+    server in it while the host's facts say `hold_queue`: for as long as the plane's row has a restore that isn't through. That is a fact of
+    its own, as `restored_at` stays.
+  - **The hold ends with a start of the VM**, with an image that doesn't say `hold_queue`: the keeper sees other facts and does it. Not chosen: a
+    call to the running agent. It would be a second way to say the same, to be repeated after every crash, and the program reads its role only
+    at its start.
+  - **What can't hold isn't used.** The agent refuses to start a layer whose settings lack the role: the program would log an error and send. An
+    agent from before the fact starts it as ever; the host sees that `queue_held` is missing in the health answer, stops the VM and fails the plane.
+    Not chosen: going on with a note. The restore is run by an operator, who can install the base image and place the same copy
+    again, and each start on the old one could tell more writers that their letters failed. The answer is the guest's word: it finds old
+    versions, not liars. Against those there is the relay, which refuses in a hold.
+  - **Letters to our own mailboxes get three days from the end of the hold** if they have less (`renew_inside`, after the cancelling and before
+    the end): a letter's time counts from the day it was written, and would have run out in the copy or in the hold.
 - *One mailbox:* start the copy in a throwaway mail VM, export (§8.5) and import into a folder `Restored`. After
   the first release; until then an operator does it by hand.
 
@@ -847,6 +858,7 @@ through to the VM.
 | Queue length, oldest entry, recipients | `x:QueuedMessage/query`, `/get`: no contents |
 | List queued mail to outside addresses, only after a restore with the gate closed | `x:QueuedMessage/query`, `/get`: envelope and dates, no contents |
 | Cancel it (§7) | `x:QueuedMessage/set` update, taking out those recipients, or putting off their next try, notice and end for good |
+| Give letters to the project's own mailboxes more time, at the end of the hold (§7) | `x:QueuedMessage/set` update of their end |
 | Read back and delete the host's probe (§3.6, §5.4) | `Email/query`, `/get`, `/set` destroy, for the internal mailbox's id only |
 | Make an export's password: reads letters, folders, calendars and contacts, from the host's address, for an hour (§8.5) | `x:AppPassword/set` create |
 | Read a mailbox for its export, signed in as the mailbox with that password, never as the host | `Mailbox/query`, `/get`, `Email/query`, `/get`, and the download of a letter; CalDAV and CardDAV `PROPFIND`, `REPORT sync-collection`, `GET` |

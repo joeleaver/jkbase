@@ -23,14 +23,14 @@ use std::time::Duration;
 pub(crate) const PARKED: &str = "2200-01-01T00:00:00Z";
 /// Letters asked for, and changed, at once. One with its 50 recipients is about 30 KiB, an answer at
 /// most 1 MiB.
-const BATCH: usize = 10;
+pub(crate) const BATCH: usize = 10;
 /// Of ids and addresses kept in memory, as all is listed before anything is changed: twice what
 /// 10,000 letters to 50 people take.
 const MAX_KEPT: usize = 32 << 20;
 /// The whole queue is looked at again until nothing is left to do, this often at most.
-const ROUNDS: usize = 5;
+pub(crate) const ROUNDS: usize = 5;
 /// Before the next look, if the VM said no to something.
-const PAUSE: Duration = Duration::from_secs(1);
+pub(crate) const PAUSE: Duration = Duration::from_secs(1);
 /// For all of it: a VM can draw out every call.
 const PATIENCE: Duration = Duration::from_secs(20 * 60);
 
@@ -58,19 +58,19 @@ pub struct Cancelled {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Waits {
-    id: String,
+pub(crate) struct Waits {
+    pub id: String,
     #[serde(default)]
     return_path: String,
     #[serde(default)]
     created_at: Option<String>,
     #[serde(default)]
-    recipients: BTreeMap<String, Recipient>,
+    pub recipients: BTreeMap<String, Recipient>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Recipient {
+pub(crate) struct Recipient {
     status: Status,
     #[serde(default)]
     retry_due: Option<String>,
@@ -98,13 +98,18 @@ fn time(said: &Option<String>) -> Option<DateTime<Utc>> {
 }
 
 impl Recipient {
+    /// When it is given up, if that goes by the clock.
+    pub fn expires(&self) -> Option<DateTime<Utc>> {
+        time(&self.expires.expires_at)
+    }
+
     /// Not through with, one way or the other. A status we don't know counts.
-    fn is_pending(&self) -> bool {
+    pub fn is_pending(&self) -> bool {
         !matches!(&*self.status.kind, "Completed" | "PermanentFailure")
     }
 
     /// All three: any of them alone would let something out.
-    fn is_parked(&self) -> bool {
+    pub fn is_parked(&self) -> bool {
         let never = time(&Some(PARKED.into()));
         [&self.retry_due, &self.notify_due, &self.expires.expires_at]
             .into_iter()
@@ -115,16 +120,16 @@ impl Recipient {
 /// The addresses that are the project's own: those of every mailbox but one about to be purged. **An
 /// address on its domain that no mailbox has is outside:** nobody waits for that letter, trying it
 /// would send its writer a failure notice, and once the domain is gone it would leave the VM.
-struct Inside(BTreeSet<String>);
+pub(crate) struct Inside(BTreeSet<String>);
 
 impl Inside {
-    fn new(wanted: &[Wanted]) -> Self {
+    pub fn new(wanted: &[Wanted]) -> Self {
         let kept = wanted.iter().filter(|w| w.access != Access::Purge);
         let all = kept.flat_map(|w| std::iter::once(&w.address).chain(&w.aliases));
         Self(all.map(|a| a.to_ascii_lowercase()).collect())
     }
 
-    fn has(&self, address: &str) -> bool {
+    pub fn has(&self, address: &str) -> bool {
         let address = address.to_ascii_lowercase();
         let Some((local, domain)) = address.rsplit_once('@') else {
             return false;
@@ -169,6 +174,12 @@ fn todo(letter: &Waits, inside: Option<&Inside>) -> (Todo, Vec<String>) {
     (todo, new)
 }
 
+/// Where a recipient is in a change to its letter.
+pub(crate) fn path(address: &str) -> String {
+    let escaped = address.replace('~', "~0").replace('/', "~1");
+    format!("recipients/{escaped}")
+}
+
 impl Todo {
     fn is_nothing(&self) -> bool {
         self.out.is_empty() && self.park.is_empty()
@@ -176,16 +187,12 @@ impl Todo {
 
     /// As changes to the letter by path: what isn't named stays as it is.
     fn wire(&self) -> Value {
-        let at = |address: &str| {
-            let escaped = address.replace('~', "~0").replace('/', "~1");
-            format!("recipients/{escaped}")
-        };
         let mut patch = Map::new();
         for address in &self.out {
-            patch.insert(at(address), Value::Null);
+            patch.insert(path(address), Value::Null);
         }
         for address in &self.park {
-            let at = at(address);
+            let at = path(address);
             let end = serde_json::json!({"@type": "Ttl", "expiresAt": PARKED});
             patch.insert(format!("{at}/retryDue"), PARKED.into());
             patch.insert(format!("{at}/notifyDue"), PARKED.into());
@@ -222,7 +229,7 @@ pub async fn clear_parked<D: Dial>(client: &Client<D>) -> Result<usize, Error> {
     Ok(in_time(run(client, None, nothing)).await?.parked)
 }
 
-async fn in_time<T>(work: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+pub(crate) async fn in_time<T>(work: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
     let done = tokio::time::timeout(PATIENCE, work).await;
     done.unwrap_or_else(|_| Err(broken(format_args!("the queue took over {PATIENCE:?}"))))
 }

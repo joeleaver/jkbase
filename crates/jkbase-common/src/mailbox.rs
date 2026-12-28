@@ -144,7 +144,19 @@ pub struct MailboxFacts {
     /// microseconds. The agent then makes every client start over, once per value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_at: Option<u64>,
+    /// The restore isn't through: the mail server runs as [`QUEUE_HELD_ROLE`]. Its own fact, as
+    /// `restored_at` stays. The host lifts it with a new image and a start; an agent from before it
+    /// reads past it, so the host looks for [`QUEUE_HELD_STATUS`] in the health answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_queue: bool,
 }
+
+/// The role in the layer's settings (`x:ClusterRole`) under which the server does all but work its
+/// queue: nothing is delivered, outside or inside, nothing expires, and no writer is told anything.
+pub const QUEUE_HELD_ROLE: &str = "queue-held";
+
+/// Beside `running` in the agent's health answer: whether the mail server was started in that role.
+pub const QUEUE_HELD_STATUS: &str = "queue_held";
 
 /// Never the secret (P0-MBX-7).
 impl std::fmt::Debug for MailboxFacts {
@@ -153,6 +165,7 @@ impl std::fmt::Debug for MailboxFacts {
             .field("hostname", &self.hostname)
             .field("source_url", &self.source_url)
             .field("restored_at", &self.restored_at)
+            .field("hold_queue", &self.hold_queue)
             .finish_non_exhaustive()
     }
 }
@@ -240,6 +253,7 @@ mod tests {
             source_url: "https://example.com/source/abc123".into(),
             admin_secret: "s3cret-s3cret-s3cret-s3cret-s3cret".into(),
             restored_at: None,
+            hold_queue: false,
         }
     }
 
@@ -292,6 +306,18 @@ mod tests {
     #[test]
     fn the_secret_is_not_printed() {
         assert!(!format!("{:?}", facts()).contains("s3cret"));
+    }
+
+    /// An image from before this fact says the same as one without a hold, so no VM restarts for it.
+    #[test]
+    fn a_hold_is_said_only_while_it_lasts() {
+        let mut f = facts();
+        let json = serde_json::to_value(&f).unwrap();
+        assert!(json.get("hold_queue").is_none());
+        assert_eq!(serde_json::from_value::<MailboxFacts>(json).unwrap(), f);
+        f.hold_queue = true;
+        let json = serde_json::to_value(&f).unwrap();
+        assert_eq!(serde_json::from_value::<MailboxFacts>(json).unwrap(), f);
     }
 
     /// A fact missing from the file must fail the parse, not become an empty password.

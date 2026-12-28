@@ -64,12 +64,16 @@ A changed settings file reaches a VM only in a layer: raise its `version`, bake 
 ## First boot
 
 The host writes `_mailbox.json` (`MailboxFacts`: host name, source address, management secret,
-time of a restore) into the metadata image and names the layer in `_layers.json` (`mail`). The agent
+time of a restore, and whether its hold lasts) into the metadata image and names the layer in `_layers.json` (`mail`). The agent
 then, before it serves: applies the settings in a run bound to loopback with a random administrator;
 makes the accounts `host` (management, from the host's address only) and `probe`; and after a restore
 runs the server once with `--after-restore`. `/mnt/data/mailbox-state/applied.json` says what has been
 applied, by hash. It all runs again when the settings, the program or the secret differ, and any part
 of it can be cut short. Until it is done, the mail server isn't in the agent's health answer.
+
+**While the facts say `hold_queue`** the server runs as the cluster role `queue-held` (`STALWART_ROLE`): it does everything but
+work its queue. The health answer then has `queue_held`. Of a role it lacks Stalwart only logs an error, and sends, so the agent refuses
+a layer whose settings don't make it (before version 5). Any other start names no role.
 
 ## Process test
 

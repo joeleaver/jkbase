@@ -254,6 +254,38 @@ async fn other_facts_are_noticed_until_the_image_has_them() {
     assert!(!differ());
 }
 
+/// The end of a restore's hold is told to the VM as other facts, with a start; `restored_at` stays, or
+/// it would start once more.
+#[tokio::test]
+async fn the_facts_hold_the_queue_for_as_long_as_the_hold_lasts() {
+    let r = rig();
+    let facts = |plane: &MailboxPlane| r.keeper.about.facts(&r.store, plane).unwrap();
+    let mut plane = r.plane();
+    let before = facts(&plane);
+    assert_eq!((before.restored_at, before.hold_queue), (None, false));
+
+    let at = 1_798_000_000_000_000;
+    let mbx = plane.mbx_id.clone();
+    (r.store.hold_restored_mail("shop", &mbx, at, 1, 2)).unwrap();
+    plane = r.plane();
+    let held = facts(&plane);
+    assert_eq!((held.restored_at, held.hold_queue), (Some(at), true));
+    assert_eq!(held.validate(), Ok(()));
+
+    r.store.mail_restore_through(&plane, 3).unwrap();
+    plane = r.plane();
+    let after = facts(&plane);
+    assert_eq!((after.restored_at, after.hold_queue), (Some(at), false));
+    let differs = Differs {
+        facts: held != after,
+        ..Differs::default()
+    };
+    assert_eq!(
+        next(false, Some(&plane), differs),
+        Next::Again("other facts")
+    );
+}
+
 #[tokio::test]
 async fn a_disk_the_host_has_no_room_to_grow_boots_as_it_is() {
     let r = rig();
