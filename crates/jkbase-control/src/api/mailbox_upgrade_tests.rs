@@ -94,6 +94,20 @@ fn error(v: &Value) -> &str {
     v["error"].as_str().unwrap()
 }
 
+#[tokio::test]
+async fn one_cut_short_by_a_restore_promises_no_copy() {
+    let (st, _) = serving("mbx-upg-cut");
+    assert_eq!(post(&st, j!({})).await.0, StatusCode::ACCEPTED);
+    let held = plane(&st, "a");
+    st.store.hold_restored_mail("a", &held.mbx_id, 1, 1, 1).unwrap();
+    let on = st.store.mail_restore_through(&plane(&st, "a"), 2).unwrap();
+    assert_eq!(on.unwrap().state, PlaneState::On);
+    let (s, v) = post(&st, j!({})).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(error(&v).contains("was cut short"), "{v}");
+    assert!(error(&v).contains("If a mail disk from before"), "{v}");
+}
+
 /// `t1` owns the project, and is told no more than of a route there isn't.
 #[tokio::test]
 async fn only_the_operator_upgrades() {

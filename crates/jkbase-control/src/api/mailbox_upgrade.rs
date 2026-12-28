@@ -106,7 +106,8 @@ async fn admin_begin_mail_upgrade(
                 ));
             }
             Ok(UpgradeBegin::CopyKept(until)) => {
-                return conflict(copy_kept(&id, last.unwrap_or(0), until));
+                let cut = plane.upgrade.as_ref().is_some_and(|u| u.why.is_some());
+                return conflict(copy_kept(&id, last.unwrap_or(0), until, cut));
             }
             Err(e) => return internal_error(e),
         }
@@ -124,7 +125,17 @@ fn not_on(id: &str, is: PlaneState) -> String {
     )
 }
 
-fn copy_kept(id: &str, begun: u64, until: u64) -> String {
+/// `cut`: by a restore, maybe before there was a copy.
+fn copy_kept(id: &str, begun: u64, until: u64, cut: bool) -> String {
+    if cut {
+        return format!(
+            "the upgrade of '{id}' begun on {} was cut short, as its disk was restored from a copy. If a \
+             mail disk from before that upgrade was kept, it stays until {}, and another upgrade deletes \
+             it for good, however it ends. To give it up: jkbase mail admin upgrade {id} --give-up-copy",
+            fmt_unix(begun),
+            fmt_unix(until)
+        );
+    }
     format!(
         "'{id}' was upgraded on {}, and the mail disk from before that is kept until {}. Another \
          upgrade deletes that disk for good, however it ends: the mail as it was then, and the way \

@@ -11,7 +11,7 @@ use super::git::data_dir;
 use super::*;
 use crate::store::{
     By, MailVmMemory, Mailbox, MailboxChange, MailboxChangeEntry, MailboxPlane, MailboxRefusal,
-    MailboxState, PlaneEnable, PlaneState, Upgrade, UpgradeStep,
+    MailboxState, PlaneEnable, PlaneState, QueueDropped, StepsFailure, Upgrade, UpgradeStep,
 };
 use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
 use jkbase_common::storage::{StorageInUse, storage_in_use};
@@ -23,6 +23,9 @@ pub struct PlaneStatus {
     /// Whether this server has mailboxes on. While not, those there are get no mail, and what is
     /// held for them stays.
     pub available: bool,
+    /// Its mail was put back from a copy, and isn't open yet: nobody can read or send any, and what
+    /// arrives waits. What the restore changed: `GET .../mail/restore`.
+    pub restoring: bool,
     pub max_mailboxes: usize,
     pub created_unix: u64,
 }
@@ -60,6 +63,9 @@ pub struct RestoreStatus {
     pub restored_unix: u64,
     /// When the copy was taken.
     pub taken_unix: u64,
+    /// The tries that failed so far. `null` too while none did.
+    pub failure: Option<StepsFailure>,
+    pub queue_dropped: Option<QueueDropped>,
 }
 
 /// How far an upgrade is, or how it ended. By whom the disk is found again is the store's alone.
@@ -144,6 +150,7 @@ fn plane_status(p: &MailboxPlane, available: bool) -> PlaneStatus {
     PlaneStatus {
         state: p.state,
         available,
+        restoring: p.in_restore(),
         max_mailboxes: p.max_mailboxes,
         created_unix: p.created_unix,
     }
@@ -282,6 +289,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .merge(super::mailbox_held::routes())
         .merge(super::mailbox_upgrade::routes())
         .merge(super::mailbox_disks::routes())
+        .merge(super::mailbox_restored::routes())
         .route("/projects/{id}/mail/changes", get(list_mailbox_changes))
         .route("/admin/mail/planes", get(admin_list_planes))
         .route("/admin/mail/budget", get(admin_mail_budget))
@@ -576,6 +584,8 @@ fn admin_status(state: &AppState, p: &MailboxPlane, own: Option<&str>) -> AdminP
             RestoreStatus {
                 restored_unix: r.restored_at / 1_000_000,
                 taken_unix: r.taken_unix,
+                failure: r.failure.clone(),
+                queue_dropped: r.queue_dropped.clone(),
             }
         }),
         kept_disks: super::mailbox_disks::kept(state, &p.project_id),
