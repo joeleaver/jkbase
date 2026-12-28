@@ -451,7 +451,9 @@ impl DataDiskProvider for LocalLoop {
 
     async fn destroy(&self, id: &str) -> Result<()> {
         validate_id(id)?;
-        // First, or a live device that is held here would be waited for in vain.
+        // First, or a live device that is held here would be waited for in vain. That the end of the copy
+        // may still refuse opens no gap: a caller has proven the VM dead before, so nobody is left who
+        // could use a number that is let go of.
         let _ = self.unpin(id).await;
         self.on_copies(id, |c, id| c.end(id)).await?;
         self.detach(id).await?;

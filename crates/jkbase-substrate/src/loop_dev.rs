@@ -143,6 +143,10 @@ pub(crate) fn backing(file: &File) -> io::Result<(u64, u64)> {
 
 /// Take `LO_FLAGS_AUTOCLEAR` from the open loop. It is one of the few flags the kernel lets go of again
 /// (`LOOP_SET_STATUS_CLEARABLE_FLAGS`); size and offset stay, so no page is dropped.
+///
+/// Also while device-mapper has the loop, which claims it: the kernel asks for a claim of its own at most
+/// for a new size or offset. Only 6.19-rc6 to rc8 asked for any change (08e136ebd193, taken back by
+/// a6abd64e145c before 6.19). `EBUSY` there is an error like any other.
 fn stay(file: &File) -> io::Result<()> {
     let mut info = status(file)?;
     if info.flags & LO_FLAGS_AUTOCLEAR == 0 {
