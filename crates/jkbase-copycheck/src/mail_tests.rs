@@ -440,14 +440,37 @@ fn a_good_copys_words_say_what_was_looked_at() {
     let mut looked = run(mailbox(), UP).server.read_all(false).ok().unwrap();
     let some = "the whole store read; mail, calendars, contacts and files listed, \
                 some of the letters, files and filter scripts read";
-    assert_eq!(looked.words(&Log::Whole), some);
+    let whole = looked.told(&Log::Whole, WholeRead::made_up());
+    assert_eq!(
+        (
+            whole.what.as_str(),
+            whole.newest_may_be_missing,
+            whole.whole_store
+        ),
+        (some, false, true)
+    );
     looked.every = true;
     looked.unheld = 2;
+    let cut = looked.told(&Log::Cut(70), WholeRead::made_up());
+    assert!(cut.newest_may_be_missing && cut.whole_store);
     assert_eq!(
-        looked.words(&Log::Cut(70)),
+        cut.what,
         "the whole store read; mail, calendars, contacts and files listed, \
          each of the letters, files and filter scripts read; 2 queue entries have no letter; \
-         the log's last 70 bytes are unreadable and aren't in it"
+         the newest changes may be missing, amount unknown"
+    );
+}
+
+/// A tenant's files are never programs or devices here, and the copy itself is only below.
+#[test]
+fn the_mailbox_is_mounted_as_data_over_the_copy() {
+    let (flags, over) = overlay(Path::new("/s/disk/v"), Path::new("/s"));
+    for f in [libc::MS_NODEV, libc::MS_NOSUID, libc::MS_NOEXEC] {
+        assert_eq!(flags & f, f);
+    }
+    assert_eq!(
+        over,
+        "lowerdir=/s/disk/v,upperdir=/s/mail-upper,workdir=/s/mail-work"
     );
 }
 

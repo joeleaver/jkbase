@@ -9,7 +9,7 @@
 #   good       a mailbox whose server was killed; `body` and `table` name one file of each kind in it
 #   photos     contacts and events too large for the server to list a page of
 #   new        a store with nobody in it yet
-#   full       `good` with not a block free
+#   full       `good` with no room for anything more
 #   cut-*      the disk of a server that stores letters, as a power cut would leave it: copied while
 #              the device is suspended, without freezing the file system, as the copies are
 set -euo pipefail
@@ -60,7 +60,8 @@ image "$W/good" good 256M
     find volumes/mailbox/db/sst -name '*.sst' | sort | sed -n 1p >"$OUT/table"
 )
 [ -s "$OUT/body" ] && [ -s "$OUT/table" ] || {
-    echo "the store has no body in a file, or no table" >&2
+    echo "the store has no body in a file, or no table:" >&2
+    find "$W/good/volumes/mailbox" -printf '%P %s\n' | head -40 >&2
     exit 1
 }
 COST=1 tools/keeper-check-mailbox.py "$PROGRAM" "$CONFIG" "$W/good"
@@ -72,7 +73,8 @@ image "$W/new" new 64M
 cp --sparse=always "$OUT/good" "$OUT/full"
 mount -o loop "$OUT/full" "$W/mnt"
 dd if=/dev/zero of="$W/mnt/filler" bs=64k status=none 2>/dev/null || true
-[ "$(stat -f -c %f "$W/mnt")" = 0 ] || {
+# (The kernel keeps some blocks for itself that count as free, so not %f.)
+[ "$(stat -f -c %a "$W/mnt")" = 0 ] || {
     echo "the disk isn't full" >&2
     exit 1
 }

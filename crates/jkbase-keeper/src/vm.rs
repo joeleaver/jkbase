@@ -254,11 +254,14 @@ impl Laid {
         };
         let said = match &reply.end {
             End::Exited => self.answer()?,
-            End::TimedOut => bail!("the check took over {} s and was ended", order.seconds),
+            End::TimedOut => {
+                let why = format!("the check took over {} s and was ended", order.seconds);
+                return Ok(Outcome::TookTooLong(why));
+            }
             End::Failed(why) => bail!("the check VM: {why}; {}", reply.console.trim()),
         };
         Ok(match said {
-            Some(Answer::Good(what)) => Outcome::Good(what),
+            Some(Answer::Good(good)) => Outcome::Good(good),
             Some(Answer::Bad(why)) => Outcome::Bad(why),
             Some(Answer::CouldNotTell(why)) => Outcome::CouldNotTell(why),
             None => bail!("the check VM gave no answer; {}", reply.console.trim()),

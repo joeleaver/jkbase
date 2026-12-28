@@ -17,7 +17,7 @@ mod same_file;
 mod telling;
 mod unsure;
 
-use crate::checker::{Checker, CopyFiles, CopyKind, Outcome as Answer};
+use crate::checker::{Checker, CopyFiles, CopyKind, Good, Outcome as Answer};
 use crate::clock::Clock;
 use crate::config::Setup;
 use crate::fake_s3::{Provider, client};
@@ -46,6 +46,8 @@ pub struct Reader {
     pub unknown: Option<CopyKind>,
     /// Kinds whose checks all come to nothing for now, whatever is in the copy.
     pub down: Vec<CopyKind>,
+    /// Those of which it can't read everything in time, but some.
+    pub big: Vec<CopyKind>,
     /// How long a check of a `late` copy takes, by the clock the day's hours are counted on.
     pub hangs: Duration,
     /// And of one that starts with `good slow`: with less than that it can't be told.
@@ -69,6 +71,8 @@ impl Checker for Reader {
         let late = self.moody.is_some_and(|m| main.starts_with(m.as_bytes()));
         if self.down.contains(&c.kind) {
             Answer::CouldNotTell("no socket".into())
+        } else if c.full && self.big.contains(&c.kind) {
+            Answer::TookTooLong("over 5 s".into())
         } else if late || main.starts_with(b"late") {
             spend(self.hangs, limit).await;
             Answer::CouldNotTell("no room for a VM".into())
@@ -78,10 +82,10 @@ impl Checker for Reader {
             panic!("killed")
         } else if main.starts_with(b"good") {
             let mail = c.kind == CopyKind::Item(ItemKind::Mail);
-            Answer::Good(if mail {
-                MAIL_SAID.into()
-            } else {
-                String::new()
+            Answer::Good(Good {
+                what: if mail { MAIL_SAID } else { "" }.into(),
+                newest_may_be_missing: main.starts_with(b"good, cut"),
+                whole_store: main.ends_with(b", whole"),
             })
         } else {
             Answer::Bad("it doesn't open\u{1b}".into())

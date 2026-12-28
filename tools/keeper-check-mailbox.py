@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 if os.environ.get("MAILBOX_INSIDE") is None:
     os.environ["MAILBOX_INSIDE"] = "1"
-    os.execvp("unshare", ["unshare", "--net", "--mount", "--pid", "--fork", "--kill-child", sys.executable, *sys.argv])
+    os.execvp("unshare", ["unshare", "--net", "--mount", "--pid", "--fork", "--kill-child", "--mount-proc", sys.executable, *sys.argv])
 
 program, config, out = sys.argv[1:4]
 letters = int(sys.argv[4]) if len(sys.argv) > 4 else 60
@@ -208,6 +208,10 @@ if cost:
     command("export", "--export", "/tmp/export", EXPORT_TYPES="data,registry,changelog,queue,report,telemetry,tasks")
     command("console", "--console", script="".join(
         [f"scan {part}\\x00 {part}{chr(92)}xff\n" for part in "kmtyz"] + ["exit\n"]).encode())
+if letters and not (load or cost):
+    # So small a buffer that the first letters make tables.
+    with open(config) as f, open(os.path.join(root, "config.json"), "w") as small:
+        json.dump(json.load(f) | {"bufferSize": 8192}, small)
 p = start()
 if cost:
     began, wrote = time.time(), 0
@@ -233,23 +237,37 @@ if load:
         for done in [pool.submit(on, w) for w in range(6)]:
             done.result()
 call("x:BlobStore/set", {"update": {"singleton": {"@type": "FileSystem", "path": "/data/blobs", "depth": 2}}})
-# A clean stop, so that the store has a table too.
-p.send_signal(signal.SIGTERM)
-assert p.wait(60) == 0
-p = start()
+
+
+def restart():
+    p.send_signal(signal.SIGTERM)
+    assert p.wait(60) == 0
+    return start()
+
+
+p = restart()
 manual = {"@type": "Manual"}
+FEW = 10
+boxes = {}
 if letters:
     domain = made("x:Domain", {"name": "example.com", "dkimManagement": manual, "dnsManagement": manual,
                                "certificateManagement": manual})
-for name in ("ann", "ben") if letters else ():
-    account = made("x:Account", {"@type": "User", "name": name, "domainId": domain})
-    inbox = inbox_of(account)
+    for name in ("ann", "ben"):
+        account = made("x:Account", {"@type": "User", "name": name, "domainId": domain})
+        boxes[name] = account, inbox_of(account)
+        for i in range(FEW):
+            store(*boxes[name], name, i)
+    # What is stored from here on stays in the log, unless it is a large mailbox.
+    assert any(f.endswith(".sst") for f in os.listdir(os.path.join(root, "data/db/sst"))), "no table"
+    shutil.copy(config, os.path.join(root, "config.json"))
+    p = restart()
+for name, box in boxes.items():
     with ThreadPoolExecutor(8) as pool:
-        list(pool.map(lambda i: store(account, inbox, name, i), range(letters)))
-    store_others(account, name, max(3, letters // 20))
-    store_rules(account, name)
+        list(pool.map(lambda i: store(*box, name, i), range(FEW, letters)))
+    store_others(box[0], name, max(3, letters // 20))
+    store_rules(box[0], name)
     if photos and name == "ann":
-        store_large(account, photos)
+        store_large(box[0], photos)
 p.kill()
 p.wait()
 os.rename(os.path.join(root, "data"), data)

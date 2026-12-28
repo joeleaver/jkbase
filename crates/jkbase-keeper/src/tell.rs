@@ -436,6 +436,8 @@ fn verdicts(inv: &Inventory, plan: &Plan, notes: &Notes) -> (Vec<Verdict>, usize
             good: checked.good,
             checked_unix: checked.unix,
             why: checked.why.clone(),
+            newest_may_be_missing: checked.newest_may_be_missing,
+            whole_store: checked.whole_store,
         };
         let size = length(&v);
         // Nothing smaller after it: which are in must not hang on their lengths.

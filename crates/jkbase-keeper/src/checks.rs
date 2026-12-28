@@ -14,7 +14,7 @@
 //! that won't answer, a full disk, or no time left leave it as it was, and are noted with it
 //! ([`Notes::unsure`]): a person is told every day until a check of it ends.
 
-use crate::checker::{Checker, CopyFiles, CopyKind, Outcome, Part};
+use crate::checker::{Checker, CopyFiles, CopyKind, Good, Outcome, Part};
 use crate::config::Setup;
 use crate::due;
 use crate::line::{self, Entry, Owner, Spot, TURNS};
@@ -89,9 +89,11 @@ enum End {
 
 enum Step {
     /// As [`Outcome::Good`].
-    Good(String),
+    Good(Good),
     Bad(String),
     CouldNotTell(String),
+    /// As [`Outcome::TookTooLong`].
+    TookTooLong(String),
     /// Out of bytes or time: what was read is kept, the rest is for another turn.
     Later,
 }
@@ -277,6 +279,7 @@ impl Day<'_> {
                 self.open.remove(&subject);
                 return Ok(End::Done);
             }
+            let full = due::full(inv, item, self.notes, now);
             let mut before = None;
             let fault = inv.fault(c);
             let opened = fault.is_none();
@@ -295,7 +298,7 @@ impl Day<'_> {
                         work: self.work,
                         checker: self.checker,
                         c,
-                        full: due::full(inv, item, self.notes, now),
+                        full,
                     };
                     turn.progress = false;
                     let step = job.run(log, &mut self.budget, turn).await?;
@@ -308,18 +311,25 @@ impl Day<'_> {
                 // One that has read something had its turn; the rest is for the next.
                 self.notes.undo(subject, &c.name, b, !turn.progress);
             }
+            let too_long = full && matches!(step, Step::TookTooLong(_));
+            let (mut newest_may_be_missing, mut whole_store) = (false, false);
             let (good, why) = match step {
-                Step::Good(what) => {
+                Step::Good(good) => {
                     if let Some(id) = reread::main_id(inv, c) {
                         log.add(id, id)?;
                     }
-                    (true, (!what.is_empty()).then(|| clean_why(&what)))
+                    newest_may_be_missing = good.newest_may_be_missing;
+                    whole_store = good.whole_store;
+                    (true, (!good.what.is_empty()).then(|| clean_why(&good.what)))
                 }
                 Step::Bad(why) => (false, Some(clean_why(&why))),
-                Step::CouldNotTell(why) => {
+                Step::CouldNotTell(why) | Step::TookTooLong(why) => {
                     let why = clean_why(&why);
                     tracing::warn!(copy = %at, why, "couldn't be checked");
                     self.notes.unsure(&c.name, now, why);
+                    if too_long {
+                        self.notes.too_long(&c.name, now);
+                    }
                     self.open.remove(&subject);
                     self.store.save(self.notes)?;
                     (had, unsure) = (true, true);
@@ -337,9 +347,14 @@ impl Day<'_> {
                 }
             };
             tracing::info!(copy = %at, good, why, "checked");
-            let unix = now;
-            self.notes
-                .record(subject, &c.name, Checked { good, unix, why });
+            let checked = Checked {
+                good,
+                unix: now,
+                why,
+                newest_may_be_missing,
+                whole_store,
+            };
+            self.notes.record(subject, &c.name, checked);
             self.open.remove(&subject);
             (had, unsure) = (true, false);
             // What the listing alone shows costs nothing to find again.
@@ -571,18 +586,30 @@ impl Job<'_> {
         };
         let began = Instant::now();
         let asked = self.checker.check(files, limit);
+        let end: fn(String) -> Step;
         let why = match tokio::time::timeout(limit + GRACE, asked).await {
-            Ok(Outcome::Good(what)) => return Err(Step::Good(what)),
+            Ok(Outcome::Good(good)) => return Err(Step::Good(good)),
             Ok(Outcome::Bad(why)) => return Err(Step::Bad(why)),
-            Ok(Outcome::CouldNotTell(why)) => why,
-            Err(_) => "the check didn't end in time".into(),
+            Ok(Outcome::TookTooLong(why)) => {
+                end = Step::TookTooLong;
+                why
+            }
+            Ok(Outcome::CouldNotTell(why)) => {
+                end = Step::CouldNotTell;
+                why
+            }
+            // Not even the VM's end was told: it isn't what was read that took so long.
+            Err(_) => {
+                end = Step::CouldNotTell;
+                "the check didn't end in time".into()
+            }
         };
         // It was the day or its part of it that ended, and not the time a check of this copy may
         // take: that isn't a try. The first in line always has enough. (The checker counts whole seconds.)
         let cut = began.elapsed() + Duration::from_secs(1) >= limit;
         Err(match cut && !turn.first {
             true => Step::Later,
-            false => Step::CouldNotTell(why),
+            false => end(why),
         })
     }
 

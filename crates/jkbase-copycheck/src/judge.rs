@@ -4,7 +4,7 @@ use crate::overlay::{DRIVE_FAILED, Overlay};
 use crate::{database, disk, mail};
 use anyhow::{Context, Result, ensure};
 use jkbase_common::copy_check::{
-    Answer, DEV_COPY, DEV_QUESTION, Kind, PART_LEN, Question, part_facts,
+    Answer, DEV_COPY, DEV_QUESTION, Good, Kind, PART_LEN, Question, part_facts,
 };
 use std::fs::File;
 use std::io::Read;
@@ -42,7 +42,7 @@ pub fn answer() -> Answer {
                 judge_redb(&q, &parts, copy, top)?
             }
         }
-        Ok(String::new())
+        Ok(Good::default())
     });
     let failed = DRIVE_FAILED.load(Ordering::Relaxed);
     match judged {

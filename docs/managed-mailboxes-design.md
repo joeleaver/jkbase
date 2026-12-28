@@ -758,18 +758,21 @@ first check of each four weeks and in any after a bad one.
 - **No count is compared.** It could only come from the mail VM, which isn't to be the one to say its backup is good.
 - **The log is judged by us**, as the server drops it from where it stops making sense without a word. The engine syncs
   each group of commits before it writes the next, so a break with a whole commit after it that can't be of the same
-  group is damage: bad. An end cut short, no longer than one group can be and with nothing whole behind the break, is
-  the group in flight, of which nobody was told: good, and the verdict says how many bytes are left out. **What good
-  then promises:** no more is missing than what those bytes held, 2 MiB of log at most. Damage to the very end of what
-  was synced looks the same. With something whole behind the break the copy isn't told. The argument is in
+  group is damage: bad. An unreadable end, no longer than one group can be and with nothing whole behind the break, is
+  what a power cut leaves of the group in flight, of which nobody was told: good. **What good then promises:** all before
+  the break is there, and no more. A log that lost its end in the middle of a write looks the same, with any amount of
+  synced mail gone, as nothing in the store says how far its log must reach. So the verdict has a fact of its own,
+  `newest_may_be_missing`: "opened and read; the newest changes may be missing, amount unknown". With something whole behind the break the copy isn't told. The argument is in
   `jkbase-copycheck`'s `mail_log.rs`.
 - **A table the store lists and doesn't have is bad.** The server itself may open without it, after no more than a note.
 - **The whole store is read by two commands of the shipped program**, `--export` with its files led to `/dev/null`, and
   `--console` told to scan what the export leaves out (the search index, the links to bodies). Each must say that it read
   every part. What the store's engine finds damaged on the way is bad. Neither decodes a value.
 - **A good copy's words say what was looked at:** "the whole store read; mail, calendars, contacts and files listed, some
-  (or each) of the letters, files and filter scripts read". A verdict that says "mail opened and listed" is from before that, and is about
-  mail alone. The words are for operators; an owner is to be told no more than they say. If the month's full reading comes to nothing, some letters are read, and it says so.
+  (or each) of the letters, files and filter scripts read". The words are for operators and never parsed: the
+  verdict has `whole_store` as a fact of its own, true if the whole store was read and calendars, contacts and files were
+  listed. One without it is about mail alone, and an owner is told no more than that. If the full reading takes longer
+  than a check may, some letters are read, and it says so.
 - **A page the server has no memory for is asked for in halves**, down to one (contacts with photos). It calls that
   "unavailable", as any fault of its own, so its log decides: a wrong checksum there is bad; a value whose checksum is
   right, or that has none, and that it still can't open may be of another version, and isn't told.

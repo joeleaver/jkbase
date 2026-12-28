@@ -19,6 +19,7 @@
 
 use async_trait::async_trait;
 use jkbase_backup::ItemKind;
+pub use jkbase_common::copy_check::Good;
 use jkbase_seal::ObjectId;
 use std::path::Path;
 use std::time::Duration;
@@ -58,8 +59,7 @@ pub struct CopyFiles<'a> {
 /// What a check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// With what was looked at, or what the copy is without; empty if there is nothing to add.
-    Good(String),
+    Good(Good),
     /// The copy itself is at fault, and would be again. A short reason; the keeper strips it to
     /// plain text, as it may quote hostile bytes.
     Bad(String),
@@ -67,6 +67,9 @@ pub enum Outcome {
     /// doesn't know the copy's kind or index layout (a newer server's): says nothing about the
     /// copy, is never recorded as good or bad, is told to a person, and is tried again.
     CouldNotTell(String),
+    /// As [`Self::CouldNotTell`]: the check was still going when its own time was up. Of one that
+    /// read everything, one that reads less may end.
+    TookTooLong(String),
 }
 
 #[async_trait]

@@ -16,6 +16,8 @@ fn report() -> KeeperReport {
             good: false,
             checked_unix: 1_766_000_100,
             why: Some("does not parse".into()),
+            newest_may_be_missing: false,
+            whole_store: false,
         }],
         gone: FileIds::new([ObjectId::random()]),
         gone_copies: vec![CopyName {
@@ -166,4 +168,49 @@ fn a_report_without_the_later_fields_is_read() {
         assert!(!json.contains(field), "{field}");
     }
     assert_eq!(serde_json::from_str::<KeeperReport>(&json).unwrap(), r);
+}
+
+/// The checks of databases and disks are live, and an older server refuses a field it doesn't
+/// know: only a mail copy's verdict may have the new ones.
+#[test]
+fn a_verdict_is_byte_for_byte_as_before_unless_it_has_a_new_fact() {
+    let verdict = |good, why: Option<&str>| Verdict {
+        copy: CopyName {
+            record: "r/1".into(),
+            version_id: "v1".into(),
+        },
+        good,
+        checked_unix: 7,
+        why: why.map(String::from),
+        newest_may_be_missing: false,
+        whole_store: false,
+    };
+    let copy = r#"{"copy":{"record":"r/1","version_id":"v1"}"#;
+    for (v, rest) in [
+        (verdict(true, None), r#","good":true,"checked_unix":7}"#),
+        (
+            verdict(false, Some("torn")),
+            r#","good":false,"checked_unix":7,"why":"torn"}"#,
+        ),
+    ] {
+        let before = format!("{copy}{rest}");
+        assert_eq!(serde_json::to_string(&v).unwrap(), before);
+        // And one without it says no.
+        assert_eq!(serde_json::from_str::<Verdict>(&before).unwrap(), v);
+    }
+    for (missing, whole, rest) in [
+        (true, false, r#","newest_may_be_missing":true}"#),
+        (false, true, r#","whole_store":true}"#),
+        (
+            true,
+            true,
+            r#","newest_may_be_missing":true,"whole_store":true}"#,
+        ),
+    ] {
+        let mut mail = verdict(true, None);
+        (mail.newest_may_be_missing, mail.whole_store) = (missing, whole);
+        let json = format!(r#"{copy},"good":true,"checked_unix":7{rest}"#);
+        assert_eq!(serde_json::to_string(&mail).unwrap(), json);
+        assert_eq!(serde_json::from_str::<Verdict>(&json).unwrap(), mail);
+    }
 }

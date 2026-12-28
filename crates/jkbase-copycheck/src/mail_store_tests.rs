@@ -10,7 +10,7 @@ fn read(export: &str, console: &str) -> (&'static str, String) {
         c.args(["-c", &script, "sh"]).env("ROOT", dir.path());
         c
     };
-    why(read_whole(dir.path(), &dir.path().join("log"), program))
+    why(read_whole(dir.path(), &dir.path().join("log"), program).map(drop))
 }
 
 /// As the program does it: into the files of the directory it is told.

@@ -84,6 +84,8 @@ async fn a_report_fits_whatever_the_buckets_hold() {
         good,
         unix: NOW,
         why: (!good).then(|| "\"".repeat(jkbase_backup::report::MAX_WHY)),
+        newest_may_be_missing: false,
+        whole_store: false,
     };
     for n in 0..40_000 {
         let item = ItemId::random();

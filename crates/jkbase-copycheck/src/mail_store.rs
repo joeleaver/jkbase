@@ -31,8 +31,22 @@ const DIR: &str = "tmp/export";
 /// How much of a line tells what it is.
 const HEAD: usize = 20;
 
+/// The whole store was read: only [`read_whole`] says so.
+pub struct WholeRead(());
+
+#[cfg(test)]
+impl WholeRead {
+    pub fn made_up() -> Self {
+        Self(())
+    }
+}
+
 /// `program` makes a command that runs the mail server in `root`, with room for a log at `log`.
-pub fn read_whole(root: &Path, log: &Path, program: impl Fn() -> Command) -> Result<(), Stop> {
+pub fn read_whole(
+    root: &Path,
+    log: &Path,
+    program: impl Fn() -> Command,
+) -> Result<WholeRead, Stop> {
     let dir = root.join(DIR);
     std::fs::create_dir_all(&dir).context("the scratch disk")?;
     for part in 'a'..='z' {
@@ -43,7 +57,8 @@ pub fn read_whole(root: &Path, log: &Path, program: impl Fn() -> Command) -> Res
     export.args(["--export", &format!("/{DIR}")]);
     exported(export.env("EXPORT_TYPES", FAMILIES), log)?;
     let mut console = program();
-    scanned(console.arg("--console"), log)
+    scanned(console.arg("--console"), log)?;
+    Ok(WholeRead(()))
 }
 
 fn exported(cmd: &mut Command, log: &Path) -> Result<(), Stop> {

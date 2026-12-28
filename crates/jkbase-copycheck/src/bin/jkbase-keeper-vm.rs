@@ -141,7 +141,8 @@ fn runtime(order: &Order) -> Option<&'static str> {
     }
 }
 
-fn vm(order: &Order, drives: &Drives) -> Result<Value> {
+/// `store`: where this host has its layers.
+fn vm(order: &Order, drives: &Drives, store: &Path) -> Result<Value> {
     let mut paths = vec![
         (IMAGE.to_string(), true),
         (pass(&drives.copy)?, !order.disk),
@@ -150,7 +151,7 @@ fn vm(order: &Order, drives: &Drives) -> Result<Value> {
         (pass(&drives.scratch)?, false),
     ];
     if let Some(runtime) = runtime(order) {
-        paths.extend(layers(Path::new(LAYERS), runtime)?.map(|p| (p, true)));
+        paths.extend(layers(store, runtime)?.map(|p| (p, true)));
     }
     // The guest sees them in this order, as vda, vdb, ...
     let drives: Vec<Value> = paths
@@ -210,7 +211,7 @@ fn limit_files(cmd: &mut Command, len: u64) {
 }
 
 fn run(keeper: &UnixStream, order: &Order, drives: &Drives) -> Result<(End, String)> {
-    let config = in_memory(&serde_json::to_vec(&vm(order, drives)?)?)?;
+    let config = in_memory(&serde_json::to_vec(&vm(order, drives, Path::new(LAYERS))?)?)?;
     let (mut console, out) = std::io::pipe()?;
     let deadline = Instant::now() + Duration::from_secs(order.seconds);
     let mut cmd = Command::new(FIRECRACKER);
@@ -382,22 +383,31 @@ mod tests {
             answer: null(),
             scratch: null(),
         };
-        let read_only = |disk| {
+        let dir = tempfile::tempdir().unwrap();
+        let list =
+            json!({"base": {"file": "a.erofs"}, "runtimes": {"stalwart": {"file": "b.erofs"}}});
+        std::fs::write(dir.path().join("platform.json"), list.to_string()).unwrap();
+        let read_only = |disk, mail| {
             let order = Order {
                 mem_mib: 1,
                 seconds: 1,
                 database: false,
                 disk,
-                mail: false,
+                mail,
             };
-            let vm = vm(&order, &drives).unwrap();
+            let vm = vm(&order, &drives, dir.path()).unwrap();
             let all = vm["drives"].as_array().unwrap().clone();
             all.iter()
                 .map(|d| d["is_read_only"].as_bool().unwrap())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(read_only(false), [true, true, true, false, false]);
-        assert_eq!(read_only(true), [true, false, true, false, false]);
+        assert_eq!(read_only(false, false), [true, true, true, false, false]);
+        assert_eq!(read_only(true, false), [true, false, true, false, false]);
+        // Of a mail VM's too, but never the layers.
+        assert_eq!(
+            read_only(true, true),
+            [true, false, true, false, false, true, true]
+        );
     }
 
     #[test]
