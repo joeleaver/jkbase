@@ -31,6 +31,8 @@ zeroize = "1"
 # The server's own rules for a report, in the tests of what a run tells it.
 jkbase-control = { workspace = true }
 axum = { workspace = true }
+# The mail store's log, altered.
+crc32fast = "1.5"
 # Made-up copies for the on-box test of the check VM.
 jkbase-objectstore = { workspace = true }
 proptest = "1"

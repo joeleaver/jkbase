@@ -7,9 +7,12 @@
 # tools/dev provides (Firecracker, kernel, baselayers, the engine binary).
 #
 #   tools/keeper-check-onbox.sh             the cases
+#   tools/keeper-check-onbox.sh --mail      those of mail VMs' disks alone
 #   tools/keeper-check-onbox.sh --measure   what a large index and database cost
+#   tools/keeper-check-onbox.sh --measure-mail   what a large mailbox costs
 #
-# KEEPER_ONBOX_MEM (MiB for the VM), _OBJECTS and _POSTS (how large) change what is measured.
+# KEEPER_ONBOX_MEM (MiB for the VM), _OBJECTS, _POSTS and _LETTERS (how large) change what is measured.
+# The mail server ($STALWART) is to be the one in $LAYERS.
 #
 # Units go to /run/systemd/system under a name of this run's own, files to a directory of its
 # own; both are removed at the end. Touches no installed keeper.
@@ -32,6 +35,11 @@ if [ "${1:-}" = --measure ]; then
     PROFILE=(--release)
     KEEPER_MEM=8G
 fi
+case "${1:-}" in
+    --mail) TEST=mail_copies_are_judged_in_a_real_vm ;;
+    --measure-mail) TEST=what_a_large_mailbox_costs ;;
+esac
+STALWART="${STALWART:-$FC_DIR/assets/stalwart/stalwart}"
 
 ID="jkchk$$"
 DIR="$(mktemp -d "${TMPDIR:-/var/tmp}/$ID.XXXXXX")"
@@ -88,6 +96,14 @@ mounted_disks() {
     }
 }
 [ "$TEST" != copies_are_judged_in_a_real_vm ] || mounted_disks
+mkdir "$DIR/mail"
+case "$TEST" in
+    *judged_in_a_real_vm) sudo tools/keeper-check-mail-disks.sh "$STALWART" images/stalwart/config.json "$DIR/mail" ;;
+    what_a_large_mailbox_costs)
+        sudo tools/keeper-check-mail-disks.sh "$STALWART" images/stalwart/config.json "$DIR/mail" \
+            "${KEEPER_ONBOX_LETTERS:-30000}"
+        ;;
+esac
 
 $CARGO build --release -p jkbase-copycheck --target x86_64-unknown-linux-musl
 MUSL_BIN="${MUSL_BIN:-$($CARGO metadata --format-version 1 --no-deps |

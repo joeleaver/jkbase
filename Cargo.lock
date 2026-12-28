@@ -3153,6 +3153,7 @@ dependencies = [
  "async-trait",
  "axum",
  "clap",
+ "crc32fast",
  "futures-util",
  "jkbase-backup",
  "jkbase-common",
