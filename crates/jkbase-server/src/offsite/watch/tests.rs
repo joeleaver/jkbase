@@ -482,9 +482,9 @@ async fn one_owner_hides_no_other() {
         tenant_id: Some("flood".into()),
         ..b.r.control.get_project(PROJECT).unwrap().unwrap()
     };
-    let many = |mut q: TenantQuotaLimits| {
-        q.projects_max = u32::MAX;
-        q
+    let many = |q| TenantQuotaLimits {
+        projects_max: u32::MAX,
+        ..q
     };
     b.r.control.update_tenant_quota("flood", many).unwrap();
     for n in 0..MOST_PROBLEMS + 20 {

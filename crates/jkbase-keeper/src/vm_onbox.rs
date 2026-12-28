@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::checker::Checker;
-use jkbase_control::store::{Project, ProjectState};
+use jkbase_control::store::{Project, ProjectState, TenantQuotaLimits};
 use jkbase_control::store::{Store, stamp_snapshot};
 use jkbase_objectstore::{ObjectStore, SentSegment};
 use jkbase_seal::ObjectId;
@@ -115,6 +115,11 @@ fn live(dir: &Path) -> PathBuf {
 
 fn control(dir: &Path) -> Sample {
     let store = Store::open(&dir.join("control-live")).unwrap();
+    let room = |q| TenantQuotaLimits {
+        projects_max: 50,
+        ..q
+    };
+    store.update_tenant_quota("nobody", room).unwrap();
     for i in 0..50 {
         let project = Project {
             id: format!("made-up-{i}"),

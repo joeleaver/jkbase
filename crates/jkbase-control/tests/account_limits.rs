@@ -248,7 +248,11 @@ async fn only_an_admin_sets_how_many_projects() {
         admin: true,
         ..by(&op)
     };
-    assert_eq!(p.post(admin, url, json!({"projects_max": 40})).await.0, 200);
+    let (status, q) = p.post(admin, url, json!({"projects_max": 40})).await;
+    assert_eq!(
+        (status, &q["projects"], &q["projects_deleting"]),
+        (200, &json!(0), &json!(0))
+    );
     // The warm limits as before: the tenant lowers them, can't raise them, and its grant stays.
     let (status, q) = p.post(by(&t), url, json!({"warm_vm_max": 3})).await;
     assert_eq!(
