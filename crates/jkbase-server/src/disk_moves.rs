@@ -6,13 +6,11 @@
 //! At every instant of both, resuming the VM is safe. After any error the app runs on, on a device
 //! that has all it was told is written, unless [`On::Lost`] says otherwise.
 //!
-//! Both block. If Firecracker hangs, that is up to 10 s for the pause, as much again for each request that
-//! holds a jailed VM's I/O ahead of it, and the devices' own waits. So call them on a blocking thread, which
-//! owns the [`VmGuard`]: a caller that goes away can't release the lock during a move.
+//! Both block, for up to 10 s and the devices' own waits if Firecracker hangs. So call them on a blocking
+//! thread, which owns the [`VmGuard`]: a caller that goes away can't release the lock during a move.
 
 pub(crate) mod held;
 mod pace;
-pub(crate) mod quiet;
 pub(crate) mod records;
 
 use crate::adoption::proc_alive_at;
@@ -23,7 +21,6 @@ use jkbase_orch::pause::{self, Api, Outcome, Resumed};
 use jkbase_orch::vm::DataDrive;
 use jkbase_substrate::disk_copy::{CopyDevices, Doubt};
 use pace::{Parts, make_ready};
-use quiet::Quiet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
@@ -56,8 +53,8 @@ pub(crate) struct Vm<'a> {
     /// Whether a write of this VM failed that its guest hasn't heard of ([`doubt`]).
     pub doubt: Doubt,
     pub budget: Duration,
-    /// How its I/O is held off the pause. `None` for an app's: that is only told if it is slow.
-    pub quiet: Option<Quiet>,
+    /// Whether a move that doesn't fit its pause is refused. An app's is made, and the log says it is slow.
+    pub is_jailed: bool,
     /// Called at each step, for tests that stall or kill there.
     pub at: &'a dyn Fn(Step),
 }
@@ -221,7 +218,7 @@ pub(crate) fn there(lock: &VmGuard, d: &CopyDevices, from: &Path, vm: &Vm<'_>) -
     });
     let mut moved = match ready {
         Err(e) => Moved::not(e),
-        Ok(holding) => {
+        Ok(()) => {
             let paused = pause_to_move(vm, (from, d.node()), &parts, |go| {
                 (vm.at)(Step::Paused);
                 parts.time("push", || step.ready())?;
@@ -232,7 +229,6 @@ pub(crate) fn there(lock: &VmGuard, d: &CopyDevices, from: &Path, vm: &Vm<'_>) -
                 (vm.at)(Step::Alone);
                 Ok(())
             });
-            drop(holding);
             match paused {
                 Err(e) => Moved::not(e),
                 Ok(o) => {
@@ -270,10 +266,9 @@ pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
         Ok(s) => s,
         Err(e) => return Moved::not(e),
     };
-    let holding = match make_ready(vm, d.id(), |until| Ok(step.ahead(until)?)) {
-        Ok(h) => h,
-        Err(e) => return Moved::not(e),
-    };
+    if let Err(e) = make_ready(vm, d.id(), |until| Ok(step.ahead(until)?)) {
+        return Moved::not(e);
+    }
     let parts = Parts::default();
     let paused = pause_to_move(vm, (d.node(), d.loop_dev()), &parts, |go| {
         (vm.at)(Step::Paused);
@@ -283,7 +278,6 @@ pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
         (vm.at)(Step::Moved);
         Ok(())
     });
-    drop(holding);
     let moved = match paused {
         Err(e) => Moved::not(e),
         Ok(o) => Moved::after(o),

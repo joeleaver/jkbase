@@ -159,8 +159,9 @@ impl Sleeper {
         // be at it when the VM runs again.
         self.switched.store(true, Ordering::SeqCst);
         self.copied.on_loop(true);
-        // What a hold kept in the guest's queue is still there, and none of it is done in the pause
-        // (`jkbase_orch::io_hold`): nothing is written past the view.
+        // What waits in the guest's queue is not done in the pause: Firecracker's API adapter keeps its
+        // event loop to itself until the resume (v1.15.1, `ApiServerAdapter::process`), and the queue is
+        // served only from there. So nothing is written past the view.
         vm.move_data_drive(&dev).await
     }
 

@@ -28,17 +28,6 @@ const POINTS: [&str; 14] = [
     "removed",
 ];
 
-/// Of those, the ones at which it holds the VM's I/O.
-const HELD: [&str; 7] = [
-    "there Paused",
-    "there Ready",
-    "there Moved",
-    "there Alone",
-    "back Paused",
-    "back Ready",
-    "back Moved",
-];
-
 /// The server that dies. Not a test of its own.
 #[test]
 #[ignore = "run by the other test here"]
@@ -111,14 +100,6 @@ fn a_server_killed_at_any_step_of_a_jailed_vms_copy() {
             "{point}: {died:?}"
         );
         eprint!("{}", String::from_utf8_lossy(&died.stderr));
-        // Killed between its mark and the resume it leaves the VM's I/O held, which nobody may forget,
-        // not even with the mark gone.
-        let marks = format!("ls /run/jkbase-disk-held-{}-*", j.pid);
-        let is_held = !sh(&format!("{marks} 2>/dev/null")).is_empty();
-        assert_eq!(is_held, HELD.contains(&point), "{point}");
-        if point.ends_with("Ready") {
-            sh(&format!("rm $({marks})"));
-        }
         let on_live = matches!(point, "there Moved" | "there Alone" | "there" | "dropped");
         j.next_server();
         if on_live {

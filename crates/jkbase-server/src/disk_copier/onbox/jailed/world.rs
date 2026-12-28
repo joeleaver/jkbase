@@ -3,7 +3,6 @@
 use super::*;
 use crate::data_disk::DisksByRole;
 use crate::disk_moves::onbox::real_vm::make;
-use crate::disk_moves::quiet::Quiet;
 use crate::disk_recovery::loop_of;
 use crate::tap::slot_identity;
 use crate::vm_launch::{Launcher, mail_uid};
@@ -123,7 +122,7 @@ impl<'a> Trip<'a> {
             held: &r.held,
             doubt: doubt(r.fc.pid, r.fc.starttime).until(Instant::now() + PUSH_WAIT),
             budget: pause::BUDGET,
-            quiet: Quiet::of(&r.fc, r.drive.is_jailed()),
+            is_jailed: r.drive.is_jailed(),
             at,
         };
         if is_back {
@@ -180,6 +179,26 @@ impl Jailed {
         wait_for(&j.log, 45);
         j.assert_right("booted");
         Some(j)
+    }
+
+    /// The same, never without requests waiting for its disk: eight writers, a syncing one, and one that
+    /// reads past the cache on each drive.
+    pub fn boot_hard(tag: &str) -> Option<Self> {
+        let mut j = Self::asleep(tag)?;
+        j.make_hard();
+        j.start(None);
+        wait_for(&j.log, 45);
+        j.assert_right("booted");
+        Some(j)
+    }
+
+    /// Before its first boot.
+    pub fn make_hard(&self) {
+        let hard = format!(
+            "debugfs -w -R 'write /dev/null hard' {}",
+            self.img.display()
+        );
+        eprint!("{}", sh(&hard));
     }
 
     /// Its disk, and no VM yet. `tag` is short: a socket's path has 108 bytes at most.
@@ -338,19 +357,51 @@ impl Jailed {
         Trip::of(&self.rt, self.platform(), &self.id).sweep_clear();
     }
 
-    /// Hold the guest's I/O, as a move whose lift had no answer yet, until writes of it wait. It never stops
-    /// writing, and confirms nothing once a sync of its waits.
+    /// Let the data drive do one request and no more, by a rate limiter, until writes wait in its queue.
+    /// For a guest that is [hard](Self::boot_hard).
     pub fn hold_writes(&self, api: &pause::Api) {
-        jkbase_orch::io_hold::hold(api, pause::ANSWER_WAIT).unwrap();
+        // One request in an hour.
+        Self::limit(api, 1, 3_600_000);
+        // What the guest said last of its reads and writes that wait, and that all of it is said.
+        let waits = || {
+            let log = std::fs::read(&self.log).unwrap();
+            let log = String::from_utf8_lossy(&log).into_owned();
+            let said = log.lines().rev().find_map(|l| {
+                let (r, w) = l.trim().strip_prefix("GUEST waits ")?.split_once(' ')?;
+                Some((r.parse::<u32>().ok()?, w.parse::<u32>().ok()?))
+            });
+            (said.unwrap_or((0, 0)), confirmed(&self.log))
+        };
         let until = Instant::now() + SOON;
         loop {
-            let said = confirmed(&self.log);
+            let before = waits();
+            // It says so twice a second.
             std::thread::sleep(Duration::from_secs(2));
-            if confirmed(&self.log) == said {
+            let now = waits();
+            if now == before && now.0.1 > 0 {
+                eprintln!(
+                    "[jailed] held: {} reads and {} writes wait",
+                    now.0.0, now.0.1
+                );
                 return;
             }
-            assert!(Instant::now() < until, "it writes on");
+            assert!(Instant::now() < until, "no write waits: {now:?}");
         }
+    }
+
+    /// End that, also while the VM is paused.
+    pub fn hold_no_more(api: &pause::Api) {
+        // A size of 0 is no limiter.
+        Self::limit(api, 0, 0);
+    }
+
+    fn limit(api: &pause::Api, size: u64, refill_ms: u64) {
+        let said = sh(&format!(
+            r#"curl -sS -o /dev/null -w '%{{http_code}}' --unix-socket {} -X PATCH http://localhost/drives/data \
+               -d '{{"drive_id":"data","rate_limiter":{{"ops":{{"size":{size},"refill_time":{refill_ms}}}}}}}'"#,
+            api.socket.display()
+        ));
+        assert_eq!(said, "204");
     }
 
     pub fn on_loop(&self) -> Option<PathBuf> {
@@ -390,29 +441,6 @@ impl Jailed {
         let clears = std::fs::read_to_string(format!("/sys/block/{name}/loop/autoclear"));
         assert_eq!(clears.unwrap().trim(), "0", "{when}: it goes with its user");
         assert!(self.copies().is_clear(&self.id).unwrap(), "{when}");
-        self.assert_not_held(when);
-    }
-
-    /// The guest's I/O runs again, by what Firecracker says itself.
-    fn assert_not_held(&self, when: &str) {
-        let vms = self.platform();
-        let sock = vms.blocking_lock().vms[&self.id]
-            .socket_path()
-            .to_path_buf();
-        let ask = format!(
-            "curl -sS --unix-socket {} http://localhost/vm/config",
-            sock.display()
-        );
-        let until = Instant::now() + Duration::from_secs(30);
-        loop {
-            let config = sh(&ask);
-            let marks = sh("ls /run | grep jkbase-disk-held-");
-            if config.contains("drives/data") && !config.contains("\"ops\":{") && marks.is_empty() {
-                return;
-            }
-            assert!(Instant::now() < until, "{when}: held: {marks} {config}");
-            std::thread::sleep(Duration::from_millis(50));
-        }
     }
 
     /// Have Firecracker open its disk's path anew, as after a reboot: it is the same disk.

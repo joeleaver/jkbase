@@ -428,13 +428,6 @@ impl VmInstance {
     /// `state` and `mem` as Firecracker sees them, `seen_mem` as we do.
     async fn snapshot(&self, state: &str, mem: &str, seen_mem: &Path) -> Result<()> {
         info!(self.id, "creating snapshot");
-        if self.jail.is_some() {
-            // It would be in the snapshot, and nobody would look for it in the VM that wakes.
-            let api = self.client.api();
-            let lift = move || crate::io_hold::lift(&api, crate::pause::ANSWER_WAIT);
-            let lifted = tokio::task::spawn_blocking(lift).await?;
-            lifted.context("whether its disks are held can't be told: no snapshot")?;
-        }
         let written = || std::fs::metadata(seen_mem).map_or(0, |m| m.blocks());
         let work = self.client.create_snapshot(state, mem);
         while_it_moves(work, written, QUIET).await

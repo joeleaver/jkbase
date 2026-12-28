@@ -5,7 +5,6 @@
 //! no boot waits for it; a boot that is first removes the same by itself (`Copies::attach`).
 
 use crate::disk_moves::held::Pinned;
-use crate::disk_moves::quiet::Quiet;
 use crate::disk_moves::records::DiskRecords;
 use crate::disk_moves::{On, Vm, back, doubt};
 use crate::disk_recovery::Site;
@@ -315,7 +314,7 @@ fn off_the_live_device(
         held: &r.held,
         doubt: doubt(r.fc.pid, r.fc.starttime).until(Instant::now() + PUSH_WAIT),
         budget: pause::BUDGET,
-        quiet: Quiet::of(&r.fc, r.drive.is_jailed()),
+        is_jailed: r.drive.is_jailed(),
         at: &|_| {},
     };
     let moved = back(lock, d, &vm);
