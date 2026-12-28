@@ -61,6 +61,15 @@ fn named_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
+pub async fn these_wait(mail: &Mail, many: usize) {
+    let begun = std::time::Instant::now();
+    while nameless(mail) < many {
+        let files = nameless(mail);
+        assert!(begun.elapsed() < Duration::from_secs(60), "{files} files");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 pub async fn none_nameless(mail: &Mail) {
     let begun = Instant::now();
     while nameless(mail) > 0 {

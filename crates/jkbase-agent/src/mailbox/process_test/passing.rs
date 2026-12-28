@@ -5,7 +5,7 @@
 use super::downloads::{bob, others_go_on};
 use super::harness::*;
 use super::memory::{Text, Watch, keeps_to_it, letter, room};
-use super::uploads::{nameless, none_nameless};
+use super::uploads::{nameless, none_nameless, these_wait};
 use base64::Engine;
 use jkbase_common::mailbox::HTTP_PORT;
 use std::collections::BTreeSet;
@@ -154,12 +154,16 @@ pub async fn submissions_keep_nobody_out(mail: &Mail) {
         });
     }
     let mut open = open.join_all().await;
+    // One that is refused is told so only at its end, which never comes, but its file goes.
+    these_wait(mail, open.len()).await;
     others_go_on(&bob, "submissions that don't end").await;
     let mut c = begun(&bob, &bob.address).await;
     let small = own_letter(&bob, 2, 1000);
     let said = c.smtp(&format!("{small}\r\n.")).await;
     assert!(said.starts_with("250"), "{said}");
     keeps_to_it(&watch, "submissions that don't end");
+    let files = nameless(mail);
+    assert!(files >= open.len(), "{files} files");
     for c in &mut open {
         assert!(c.is_silent().await, "refused: {}", c.line().await);
     }

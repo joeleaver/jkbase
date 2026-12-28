@@ -595,6 +595,15 @@ impl Line {
             .is_err()
     }
 
+    /// Says that nothing more comes, and gives all that the server still says until it closes.
+    pub async fn hang_up(&mut self) -> String {
+        let _ = self.stream.get_mut().shutdown().await;
+        let mut said = Vec::new();
+        let read = tokio::time::timeout(WAIT, self.stream.read_to_end(&mut said)).await;
+        let _ = read.expect("it closes");
+        String::from_utf8_lossy(&said).into_owned()
+    }
+
     pub async fn send(&mut self, text: &str) {
         self.said = text.into();
         self.send_bytes(format!("{text}\r\n").as_bytes()).await;
