@@ -151,14 +151,10 @@ impl Server {
     /// `None` if the answer is more than the server gives at once, or than is read here.
     fn call_unless_large(&self, method: &str, args: &Value) -> Result<Option<Value>, Stop> {
         let said = self.post(method, args).context("asking the mail server")?;
-        let mut large = said.len.is_some_and(|l| l > self.most_said);
-        let mut v = Value::Null;
-        if !large {
-            // Not every answer says how long it is.
-            let mut body = said.body.take(self.most_said + 1);
-            v = serde_json::from_reader(&mut body).unwrap_or_default();
-            large = body.limit() == 0;
-        }
+        // Counted, as not every answer says how long it is.
+        let mut body = said.body.take(self.most_said + 1);
+        let mut v: Value = serde_json::from_reader(&mut body).unwrap_or_default();
+        let large = body.limit() == 0;
         // By index, what isn't there would be a panic to take.
         let mut take = |at| v.pointer_mut(at).map(Value::take).unwrap_or_default();
         let (name, answer) = (take("/methodResponses/0/0"), take("/methodResponses/0/1"));

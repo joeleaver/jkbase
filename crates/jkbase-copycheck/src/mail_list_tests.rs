@@ -107,6 +107,10 @@ fn asked_for(n: usize, most: usize, large: fn(usize) -> bool) -> (usize, usize) 
             let v: Value = serde_json::from_slice(&request(&mut s).1).unwrap();
             let args = &v["methodCalls"][0][1];
             let said = match args["ids"].as_array() {
+                // A list of ids can be too long as well.
+                None if args["limit"].as_u64() > Some(1250) => {
+                    answered("error", json!({ "type": "requestTooLarge" }))
+                }
                 None => {
                     let from = args["position"].as_u64().unwrap() as usize;
                     let to = n.min(from + args["limit"].as_u64().unwrap() as usize);
