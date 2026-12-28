@@ -833,6 +833,7 @@ first check of each four weeks and in any after a bad one.
     back from the middle of the hold is told that it is over.
 - **No nightly copy while it isn't through** (P0-MBX-RESTORE): not by the row nor by the mark, asked before the freeze and after. The status says `on-hold`, with
   the last copy as it was, and it is late two days after that one ([Mail disks](disk-backups-design.md#mail-disks)).
+  Once it is through there are copies again, even before the VM started anew without `hold_queue`: that is in the VM's image, not on its data disk.
 - **Placing keeps every disk with mail**: the one that was here and the copy an upgrade made get another name before anything is marked. An unfinished upgrade
   isn't a reason to refuse, for its disk may be what is lost; its record goes, and the old layers come back.
   It runs with the server stopped, so no undo of an upgrade is under way.
