@@ -37,6 +37,7 @@ use db_restore::{last_db_restore, restore_db_backup};
 mod access_keys;
 mod accounts;
 mod activation;
+mod api_tokens;
 mod auth_keys;
 mod backup;
 mod backup_status;
@@ -74,7 +75,6 @@ mod slow_tier_stats;
 mod slow_tier_usage;
 mod state;
 mod tenant_bucket;
-mod tokens;
 
 pub use access_keys::*;
 pub use accounts::*;
@@ -331,7 +331,7 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         .route("/backup/status", get(backup_status::admin_backup_status))
         .route("/me", get(get_me))
         .route("/me/token", post(generate_new_token))
-        .route("/me/token/replace", post(tokens::replace_token))
+        .route("/me/token/replace", post(api_tokens::replace_token))
         .route("/me/password", post(change_password))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 

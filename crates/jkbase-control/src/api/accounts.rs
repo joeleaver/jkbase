@@ -309,7 +309,7 @@ pub(super) async fn require_auth(
     match state.store.authenticate_token(token) {
         Ok(Some((tenant, token_id))) => {
             req.extensions_mut().insert(tenant);
-            req.extensions_mut().insert(tokens::TokenId(token_id));
+            req.extensions_mut().insert(api_tokens::TokenId(token_id));
             next.run(req).await.into_response()
         }
         Ok(None) => (
