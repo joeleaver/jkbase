@@ -62,7 +62,7 @@ pub(super) async fn undo(platform: &Arc<Mutex<PlatformState>>, plane: &MailboxPl
             return Ok(());
         };
         stop::stop_locked(&platform, &vm).await?;
-        end_copy_for_good(&platform, &vm).await?;
+        let _vm = end_copy_for_good(&platform, vm).await?;
         let (dir, p) = (data_dir.clone(), plane.clone());
         let back = tokio::task::spawn_blocking(move || put_back(&dir, &p)).await??;
         if let Disk::Lost(why) = back {
@@ -251,4 +251,4 @@ pub(super) fn sync_parent(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 #[path = "upgrade_tests.rs"]
-mod tests;
+pub(super) mod tests;

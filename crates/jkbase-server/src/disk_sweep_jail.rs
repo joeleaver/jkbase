@@ -14,7 +14,6 @@ use anyhow::{Context, Result, ensure};
 use jkbase_orch::vm::DataDrive;
 use jkbase_substrate::disk_copy::{Copies, has_open_still, loop_open_by};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use tracing::error;
 
 /// The steps of [`put_path_right`]. A trait for the tests, which have no devices.
@@ -51,6 +50,23 @@ pub(crate) fn put_path_right(jail: &mut impl Jail) -> Result<Option<PathBuf>> {
         jail.hold_only(dev).context("let go of the live device")?;
     }
     Ok(on)
+}
+
+/// The VM is on `live`: hold only that, and have the node lead to it. After a move there whose end nobody
+/// could tell, this server still holds the loop of before, and the way back waits for that loop to go.
+/// The mirror case needs nothing: of the loop that the VM is to go to nobody waits for the end.
+/// An error, and nothing is let go of, while the VMM has a loop open too: it may be at the move still.
+pub(crate) fn only_live(jail: &mut impl Jail, live: &Path) -> Result<()> {
+    if !jail.is_jailed() {
+        return Ok(());
+    }
+    let on = jail.on().context("which loop the VM is on")?;
+    ensure!(
+        on.is_none(),
+        "the VM has a loop open besides the live device"
+    );
+    jail.name(live).context("the path in its jail")?;
+    jail.hold_only(live).context("let go of its loop of before")
 }
 
 /// The jail of `id`'s VM, whose copy is being swept.
@@ -106,24 +122,13 @@ impl Jail for JailOf<'_> {
     }
 }
 
-/// Between two tries, and how many.
-const AGAIN: Duration = Duration::from_millis(100);
-const TRIES: u32 = 10;
-
-/// The loop the VM came back to is to outlast this server, as one that an attach bound does. Only once
-/// the copy's devices are off it, as they have it exclusively. That it can't be is no reason to stop a VM
-/// that is well: this server holds it, and the next one's adoption does this again.
-pub(crate) fn stay_bound<E: std::fmt::Display>(id: &str, keep: impl Fn() -> Result<(), E>) -> bool {
-    for left in (0..TRIES).rev() {
-        match keep() {
-            Ok(()) => return true,
-            Err(_) if left > 0 => std::thread::sleep(AGAIN),
-            Err(e) => {
-                error!(vm = %id, error = %e, "the loop a VM came back to after a disk copy goes with its last user")
-            }
-        }
+/// The loop the VM came back to is to outlast this server, as one that an attach bound does. Tried once,
+/// as the VM's lock is held. That it can't be is no reason to stop a VM that is well: this server holds
+/// the loop, and the next one's adoption does this again.
+pub(crate) fn stay_bound<E: std::fmt::Display>(id: &str, kept: Result<(), E>) {
+    if let Err(e) = kept {
+        error!(vm = %id, error = %e, "the loop a VM came back to after a disk copy goes with its last user");
     }
-    false
 }
 
 #[cfg(test)]
@@ -216,15 +221,22 @@ mod tests {
         }
     }
 
-    /// The copy's devices may take a moment to let go of the loop; one that never does ends no VM.
+    /// Or the loop of before stays bound by this server's own hold, and the VM never gets back.
     #[test]
-    fn a_loop_that_is_busy_is_asked_again() {
-        let left = std::cell::Cell::new(2);
-        let busy = || match left.replace(left.get() - 1) {
-            0 => Ok(()),
-            _ => Err("busy"),
-        };
-        assert!(stay_bound("a", busy));
-        assert!(!stay_bound("a", || Err("busy")));
+    fn on_the_live_device_nothing_else_is_held() {
+        let live = Path::new("live");
+        let mut j = Said::new(None, "");
+        only_live(&mut j, live).unwrap();
+        assert_eq!(j.did, ["on", "name live", "only live"]);
+        let mut j = Said::new(Some("A"), "");
+        assert!(only_live(&mut j, live).is_err(), "it may be at the move");
+        assert_eq!(j.did, ["on"]);
+        let mut j = Said::new(None, "name");
+        assert!(only_live(&mut j, live).is_err());
+        assert_eq!(j.did, ["on"], "let go of what the node may lead to");
+        let mut j = Said::new(None, "");
+        j.jailed = false;
+        only_live(&mut j, live).unwrap();
+        assert!(j.did.is_empty(), "an app's VM has no node");
     }
 }
