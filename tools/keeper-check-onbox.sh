@@ -41,6 +41,46 @@ case "${1:-}" in
 esac
 STALWART="${STALWART:-$FC_DIR/assets/stalwart/stalwart}"
 
+# All there must be before anything is built or started, links followed.
+missing=()
+need() { [ -s "$1" ] || missing+=("$1"); }
+# As tools/build-keeper-check.sh finds them.
+FC_VERSION="${FC_VERSION:-$(sed -n 's/^FC_VERSION=.*:-\([0-9.]*\)}.*/\1/p' tools/build-keeper-check.sh)}"
+need "$FC_DIR/release-v$FC_VERSION-x86_64/firecracker-v$FC_VERSION-x86_64"
+KERNEL="$FC_DIR/vmlinux-6.12.92.bin"
+[ -f "$KERNEL" ] || KERNEL="$FC_DIR/vmlinux.bin"
+need "$KERNEL"
+# layers <dir> <runtime>...: a list of layers, and the base and those runtimes' in it.
+layers() {
+    local dir="$1" f
+    shift
+    need "$dir/platform.json"
+    [ -s "$dir/platform.json" ] || return 0
+    while read -r f; do need "$dir/$f"; done < <(python3 -c 'import json, sys
+v = json.load(open(sys.argv[1]))
+for l in [v["base"]] + [v["runtimes"].get(r) or {"file": f"a layer of {r}"} for r in sys.argv[2:]]: print(l["file"])' "$dir/platform.json" "$@")
+}
+case "$TEST" in
+    copies_are_judged_in_a_real_vm)
+        layers "$LAYERS" rhypedb stalwart
+        layers "$OLD_LAYERS" rhypedb
+        need "$ENGINE"
+        need "$STALWART"
+        ;;
+    what_a_large_copy_costs) layers "$LAYERS" rhypedb && need "$ENGINE" ;;
+    *) layers "$LAYERS" stalwart && need "$ENGINE" && need "$STALWART" ;;
+esac
+need /etc/ssl/certs/ca-certificates.crt
+need images/stalwart/config.json
+for t in "$CARGO" gcc python3 sudo mkfs.ext4 e2fsck debugfs dumpe2fs resize2fs dmsetup losetup fsfreeze unshare ip; do
+    command -v "$t" >/dev/null || missing+=("the program $t")
+done
+[ -w /dev/kvm ] || missing+=(/dev/kvm)
+if [ "${#missing[@]}" -gt 0 ]; then
+    printf 'missing or empty: %s\n' "${missing[@]}" >&2
+    exit 1
+fi
+
 ID="jkchk$$"
 DIR="$(mktemp -d "${TMPDIR:-/var/tmp}/$ID.XXXXXX")"
 LIVE="$(mktemp -d "/dev/shm/$ID.XXXXXX")"
