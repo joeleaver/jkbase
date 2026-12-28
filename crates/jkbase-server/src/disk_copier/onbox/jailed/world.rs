@@ -158,7 +158,7 @@ impl<'a> Trip<'a> {
     }
 }
 
-pub(super) struct Jailed {
+pub(crate) struct Jailed {
     pub rt: tokio::runtime::Runtime,
     /// `None` between two servers.
     platform: Option<Platform>,

@@ -23,6 +23,7 @@ use super::super::restore::pick::Picked;
 use super::super::restore::room::{Estimate, Free, Room};
 use super::super::restore_control::one_filesystem;
 use super::choose::Kind;
+use super::free::Holders;
 use super::mail::mail_in_place_ending;
 use super::mark::{self, FileIs, MARK, Mark};
 use super::owner::{self, Whose};
@@ -46,7 +47,7 @@ const KEPT: &str = "replaced-";
 
 /// Said when a second signal ends a run while it puts a disk in place.
 const HALFWAY: &str = "Stopped halfway, as by a crash: the project has the disk it had, if any, or \
-    the copy, whole either way.\n\
+    the copy, whole either way. Its VM, if it still ran, may be stopped.\n\
     Next: run this again with the same copy, without --replace. If it says that a disk is here, that \
     is the one from before: then add --replace. If you don't run it again, delete \
     disk-restore/.restore in the data directory: it may hold a tenant's disk.";
@@ -55,6 +56,10 @@ const HALFWAY: &str = "Stopped halfway, as by a crash: the project has the disk 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
     Fetched,
+    /// Of a disk in use: its VM is gone.
+    Stopped,
+    /// And its loops are.
+    Freed,
     /// The app's memory snapshot is gone.
     Forgot,
     /// The project's directory says whose it is.
@@ -207,6 +212,7 @@ pub(super) struct Placer<'a> {
     pub(super) now: u64,
     pub(super) disk: &'a dyn Fn(&Path) -> Result<Free>,
     pub(super) loops: LoopsOn<'a>,
+    pub(super) holders: &'a dyn Holders,
     /// Which file it is, by its birth: of a mail disk's.
     pub(super) born: &'a dyn Fn(&Metadata) -> Option<FileIs>,
     /// Called after each step: tests crash there.
@@ -251,6 +257,8 @@ pub(super) fn clear(data: &Path) -> Result<()> {
 /// What placing one has done so far.
 #[derive(Default)]
 pub(super) struct Done {
+    /// Its VM ran and was, or was to be, stopped.
+    pub(super) stopped: bool,
     pub(super) forgot: bool,
     pub(super) placed: bool,
 }
@@ -293,18 +301,6 @@ impl Placer<'_> {
         Ok(root)
     }
 
-    /// Stopping the server leaves VMs running, for the next one to take over with their disks.
-    pub(super) fn ensure_unused(&self, live: &Path) -> Result<()> {
-        let on = (self.loops)(live).context("looking for loop devices on the disk")?;
-        ensure!(
-            on.is_empty(),
-            "the disk is in use ({}): stopping jkbase-server leaves the VMs running. Keep the server \
-             from starting, restart the machine, then run this again",
-            on.join(", ")
-        );
-        Ok(())
-    }
-
     /// Put `picked` in place, instead of the disk that is there only with `replace`.
     pub(super) async fn place(&self, picked: &Picked, replace: bool) -> Result<Placed, Failed> {
         let pid = &picked.project.id;
@@ -330,7 +326,13 @@ impl Placer<'_> {
                 Kind::Mail => mail_in_place_ending(pid),
             }
         } else {
-            self.nothing_placed(pid, done.forgot)
+            let stopped = match done.stopped {
+                true => {
+                    "The VM that ran on the disk was stopped for this: it runs again only once the server does.\n"
+                }
+                false => "",
+            };
+            stopped.to_string() + &self.nothing_placed(pid, done.forgot)
         };
         if !problems.is_empty() {
             ending += &format!("\nNot put right by this run: {}.", problems.join("; "));
@@ -380,11 +382,12 @@ impl Placer<'_> {
                 }
                 _ => bail!(
                     "project {pid} has a disk here ({live}). To put the copy in its place, add \
-                     --replace: the one that is here is kept"
+                     --replace: the one that is here is kept, and its VM, if it still runs, is stopped"
                 ),
             },
         }
-        self.ensure_unused(&p.live)?;
+        let replace = replace && here == Here::Disk;
+        self.ensure_can_be_freed(pid, &p.live, replace)?;
         let generation = &picked.project.generation;
         owner::claim(&p.own, pid, generation)?;
         p.tidy(self.data, self.control, pid)?;
@@ -398,9 +401,7 @@ impl Placer<'_> {
         fetch_disk(self.s3, &main, &staging, &staged, room).await?;
         self.done(Step::Fetched)?;
         // That can take hours.
-        self.ensure_unused(&p.live)?;
-
-        self.interrupt.placing(HALFWAY);
+        self.free(pid, &p.live, replace, HALFWAY, done).await?;
         done.forgot = self.forget_memory(pid)?;
         self.done(Step::Forgot)?;
         private_dir(&p.own)?;

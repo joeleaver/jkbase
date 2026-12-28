@@ -14,10 +14,13 @@
 //! in the middle of its work left undone, the guest's own journal puts right at the first boot.
 //!
 //! The control store stays open throughout: its lock is what proves that no server runs. VMs may
-//! all the same, as they outlive their server, so a disk that a loop is on is never touched.
+//! all the same, as they outlive their server, so a disk that a loop is on is never touched. With
+//! `--replace` the disk's own VM is ended first ([`free`], [`holders`]), and no other's.
 
 pub(super) mod choose;
 pub(crate) mod cli;
+mod free;
+mod holders;
 pub(crate) mod mail;
 mod mail_left;
 pub(crate) mod mark;

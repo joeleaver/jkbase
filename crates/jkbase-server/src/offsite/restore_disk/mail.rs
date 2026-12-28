@@ -43,7 +43,8 @@ const KEPT: &str = "mail-replaced-";
 
 /// Said when a second signal ends a run while it puts a disk in place.
 const HALFWAY: &str = "Stopped halfway, as by a crash: the project has the mail disk it had, if any, or \
-    the copy, whole either way. Its mail server may not start until this is run again.\n\
+    the copy, whole either way. Its mail server, if it still ran, may be stopped, and may not \
+    start until this is run again.\n\
     Next: run this again with the same copy, without --replace. If it says that a mail disk is here, \
     that is the one from before: then add --replace. If you don't run it again, delete \
     disk-restore/.restore in the data directory: it may hold a tenant's disk.";
@@ -491,11 +492,13 @@ impl Placer<'_> {
                 }
                 _ => bail!(
                     "project {pid} has a mail disk here ({live}). To put the copy in its place, add \
-                     --replace: the one that is here is kept"
+                     --replace: the one that is here is kept, and its VM, if it still runs, is stopped"
                 ),
             },
         }
-        self.ensure_unused(&p.live)?;
+        let vm = vm_id(pid, VmRole::Mail);
+        let replace = replace && here == Here::Disk;
+        self.ensure_can_be_freed(&vm, &p.live, replace)?;
         owner::claim(&p.own, pid, generation)?;
         p.tidy()?;
         let root = self.directories()?;
@@ -514,10 +517,12 @@ impl Placer<'_> {
         let file = (self.born)(&image).context(NO_BIRTH)?;
         self.done(Step::Fetched)?;
         // That can take hours.
-        self.ensure_unused(&p.live)?;
-
-        self.interrupt.placing(HALFWAY);
-        done.forgot = self.forget_memory(&vm_id(pid, VmRole::Mail))?;
+        // Read again below, after what may change it. What can't be read is to be found out while the
+        // VM still runs.
+        half_upgraded(&plane, &p.live)?;
+        self.restored_at(&plane)?;
+        self.free(&vm, &p.live, replace, HALFWAY, done).await?;
+        done.forgot = self.forget_memory(&vm)?;
         self.done(Step::Forgot)?;
         private_dir(&p.own)?;
         owner::record(&p.own, pid, generation)?;

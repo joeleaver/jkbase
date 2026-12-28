@@ -33,6 +33,7 @@ pub mod localloop_disk;
 mod loop_dev;
 mod loops;
 mod new_image;
+mod only_image;
 mod page_cache;
 mod pins;
 pub mod redb_control;
@@ -41,6 +42,7 @@ pub use flock_lease::FlockLease;
 pub use localfs_blob::LocalFsBlobStore;
 pub use localloop_disk::LocalLoop;
 pub use loops::{loops_using, release_image};
+pub use only_image::{OnlyImage, loops_on_only};
 pub use redb_control::RedbControlStore;
 
 // Cluster-grade R4 over any S3-compatible endpoint (optional, no cloud dep by default).
