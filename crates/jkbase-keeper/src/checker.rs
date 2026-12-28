@@ -58,7 +58,8 @@ pub struct CopyFiles<'a> {
 /// What a check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    Good,
+    /// With what was looked at, or what the copy is without; empty if there is nothing to add.
+    Good(String),
     /// The copy itself is at fault, and would be again. A short reason; the keeper strips it to
     /// plain text, as it may quote hostile bytes.
     Bad(String),

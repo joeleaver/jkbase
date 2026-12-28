@@ -151,7 +151,7 @@ const UP: &str = "exec sleep 600";
 impl Run {
     /// Without the wait for a server that isn't dying.
     fn read(&mut self, every: bool) -> (&'static str, String) {
-        why(self.server.read_all(every))
+        why(self.server.read_all(every).map(drop))
     }
 
     fn file(&self, hash: &Hash, holds: &[u8]) {
@@ -240,11 +240,89 @@ fn a_letter_listed_and_not_held_is_bad() {
     assert_eq!(run(f, UP).read(true).0, "bad");
 }
 
+/// The server drops such an entry when it comes to it: its letter is done with.
+#[test]
+fn a_queue_entry_without_a_letter_is_counted_and_not_bad() {
+    let mut f = mailbox();
+    let none = json!({ "methodResponses": [["x:QueuedMessage/get", {"list": []}, "0"]] });
+    let none = String::from_utf8(http(200, none.to_string().as_bytes())).unwrap();
+    f.instead.insert("x:QueuedMessage/get", none);
+    let looked = run(f, UP).server.read_all(true).ok().unwrap();
+    let want = Looked {
+        every: true,
+        unheld: 1,
+    };
+    assert_eq!(looked, want);
+}
+
+#[test]
+fn a_good_copys_words_say_what_was_looked_at() {
+    let mut looked = run(mailbox(), UP).server.read_all(false).ok().unwrap();
+    let some = "mail opened and listed, some of the letters read";
+    assert_eq!(looked.words(&Log::Whole), some);
+    looked.every = true;
+    looked.unheld = 2;
+    assert_eq!(
+        looked.words(&Log::Cut(70)),
+        "mail opened and listed, each of the letters read; 2 queue entries have no letter; \
+         the log's last 70 bytes, a write cut short, aren't in it"
+    );
+}
+
+#[test]
+fn a_table_the_list_has_as_live_must_be_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    std::fs::create_dir(at("sst")).unwrap();
+    std::fs::write(at("wal.log"), b"RHYPWAL\x01").unwrap();
+    std::fs::write(at("LOCK"), b"").unwrap();
+    let list = "rhypedb sst manifest 1\nstamp none\nlive 00000001.sst\nlive 00000002.sst\n\
+                obsolete 00000003.sst 1 2 9f3a01c2\n";
+    let sum = crc32fast::hash(list.as_bytes());
+    std::fs::write(at("sst/MANIFEST"), format!("{list}crc32 {sum:08x}\n")).unwrap();
+    std::fs::write(at("sst/00000001.sst"), b"").unwrap();
+    let lost = |r| matches!(r, Err(Stop::Bad(why)) if why.contains("table"));
+    assert!(lost(judge_log(dir.path())));
+    std::fs::create_dir(at("sst/00000002.sst")).unwrap();
+    assert!(lost(judge_log(dir.path())), "not a file");
+    std::fs::remove_dir(at("sst/00000002.sst")).unwrap();
+    std::fs::write(at("sst/00000002.sst"), b"").unwrap();
+    assert!(matches!(judge_log(dir.path()), Ok(Log::Whole)));
+}
+
+#[test]
+fn only_a_file_is_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sst")).unwrap();
+    std::fs::write(dir.path().join("sst/MANIFEST"), b"").unwrap();
+    let log = dir.path().join("wal.log");
+    // An empty one, as a pipe reads, would be a store just being made.
+    let refused = |r| matches!(r, Err(Stop::CouldNotTell(why)) if why.contains("log"));
+    let made = Command::new("mkfifo").arg(&log).status().unwrap();
+    assert!(made.success());
+    assert!(refused(judge_log(dir.path())));
+    std::fs::remove_file(&log).unwrap();
+    std::fs::write(dir.path().join("elsewhere"), b"RHYPWAL\x01").unwrap();
+    std::os::unix::fs::symlink("elsewhere", &log).unwrap();
+    assert!(refused(judge_log(dir.path())));
+}
+
+#[test]
+fn only_the_end_of_the_servers_log_is_read() {
+    let f = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        f.path(),
+        [b"early".as_slice(), &vec![b'x'; 70 << 10], b"late"].concat(),
+    )
+    .unwrap();
+    assert!(says(f.path(), &["late"]) && !says(f.path(), &["early"]));
+}
+
 /// How a server that never answers ends.
 fn ends(how: &str) -> (&'static str, String) {
     let mut r = run(Fake::default(), how);
     r.server.at = ([127, 0, 0, 1], 1).into();
-    let said = why(r.server.judge(true));
+    let said = why(r.server.judge(true).map(drop));
     drop(r.dir);
     said
 }
@@ -273,7 +351,7 @@ fn a_server_that_dies_while_it_answers_says_nothing_of_the_copy() {
     let hash = f.letters[&Some("b")][0];
     f.bodies.remove(&hash);
     let mut r = run(f, "echo SST corrupted; sleep 1; exit 1");
-    assert_eq!(why(r.server.judge(true)).0, "could not tell");
+    assert_eq!(why(r.server.judge(true).map(drop)).0, "could not tell");
 }
 
 #[test]

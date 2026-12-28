@@ -756,12 +756,21 @@ hashed, 2000 at random weekly and all of them in the first check of each four we
 - **No count is compared.** It could only come from the mail VM, which isn't to be the one to say its backup is good.
 - **The log is judged by us**, as the server drops it from where it stops making sense without a word. The engine syncs
   each group of commits before it writes the next, so a break with a whole commit after it that can't be of the same
-  group is damage: bad. A torn end may be a power cut's or damage to the last letters: that copy isn't told, unless the
-  server finds something bad in it. The argument is in `jkbase-copycheck`'s `mail_log.rs`.
+  group is damage: bad. An end cut short, no longer than one group can be and with nothing whole behind the break, is
+  the group in flight, of which nobody was told: good, and the verdict says how many bytes are left out. **What good
+  then promises:** no more is missing than what those bytes held, 2 MiB of log at most. Damage to the very end of what
+  was synced looks the same. With something whole behind the break the copy isn't told. The argument is in
+  `jkbase-copycheck`'s `mail_log.rs`.
+- **A table the store lists and doesn't have is bad.** The server itself may open without it, after no more than a note.
+- **A good copy's words say what was looked at:** "mail opened and listed, some (or each) of the letters read". An owner
+  is to be told no more than that. If the month's full reading comes to nothing, some letters are read, and it says so.
+- **The queue proves less.** It is listed by when letters are due, and such an entry may outlive its letter. One without a
+  letter is counted in the verdict and isn't bad, so a queued letter that was lost isn't found.
 - **The program is the one a restore on the keeper's machine would run.** A store it is too old for isn't told, never
   bad; an older store it opens as an upgrade would, over a scratch disk.
-- **Not seen:** a log that lost its end exactly at the end of a commit; calendars, contacts and files; blocks of tables
-  that no listing reads.
+- **Not seen:** a log that lost its end exactly at the end of a commit; calendars, contacts and files, and any other part of the
+  store that listing mail doesn't read. To be closed by a reading of the whole store and a listing of those three.
+- **Not seen, and an item of its own:** damage only checksums of a table's blocks would show.
 
 **Restoring.**
 

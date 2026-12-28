@@ -85,3 +85,34 @@ async fn a_mail_record_with_parts_stops_all_deletion() {
     let r = w.go().await.unwrap().report;
     assert!(matches!(r.deletion, Deletion::Blocked(_)));
 }
+
+/// A mailbox that can't be read whole in the time there is: told good by some of it, and as such.
+#[tokio::test]
+async fn a_full_check_that_came_to_nothing_is_followed_by_one_of_some() {
+    let mut w = World::new().await;
+    let disk = ItemId::random();
+    w.mail(disk, "good").await;
+    w.keep().await;
+    w.tick(28 * DAY);
+    w.mail(disk, "good too").await;
+    w.reader.down = vec![MAIL];
+    w.keep().await;
+    w.tick(DAY);
+    w.reader.down.clear();
+    let before = w.reader.full.lock().unwrap().len();
+    w.keep().await;
+    let full = w.reader.full.lock().unwrap().clone();
+    assert!(full[0] && full[1], "{full:?}");
+    assert!(
+        full.len() > before && !full[before..].contains(&true),
+        "{full:?}"
+    );
+    let r = w.report();
+    let told = r.verdicts.iter().map(|v| (v.good, v.why.as_deref()));
+    assert!(told.clone().count() > 0);
+    assert!(told.into_iter().all(|t| t == (true, Some(MAIL_SAID))));
+    // The next month's is full again.
+    w.tick(28 * DAY);
+    w.keep().await;
+    assert!(w.reader.full.lock().unwrap().last().unwrap());
+}

@@ -7,10 +7,10 @@ mod arrivals;
 mod daily;
 mod damage;
 mod disks;
-mod mail;
 mod fair;
 mod faults;
 mod hostile;
+mod mail;
 mod reread;
 mod returned;
 mod same_file;
@@ -77,12 +77,20 @@ impl Checker for Reader {
         } else if main.starts_with(b"kills") {
             panic!("killed")
         } else if main.starts_with(b"good") {
-            Answer::Good
+            let mail = c.kind == CopyKind::Item(ItemKind::Mail);
+            Answer::Good(if mail {
+                MAIL_SAID.into()
+            } else {
+                String::new()
+            })
         } else {
             Answer::Bad("it doesn't open\u{1b}".into())
         }
     }
 }
+
+/// What a good mail copy's check adds.
+const MAIL_SAID: &str = "mail listed";
 
 /// Let `time` go by, but no more than `limit`. Whether that was all of it.
 async fn spend(time: Duration, limit: Duration) -> bool {

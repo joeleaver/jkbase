@@ -18,8 +18,16 @@
 //! - Nothing after E: whole.
 //! - A whole commit that starts after E and ends over a group's size past it: its group began
 //!   after E, so what lies between was synced, and is broken. Bad.
-//! - Anything else after E may be the group in flight, of which nobody was told, or the last
-//!   synced one, damaged. The bytes are the same: not told, unless the server finds more.
+//! - No more after E than one group can be, and no whole footer in it: the group in flight, cut
+//!   short. Replay drops just what is after E, and nobody was told of it. Good, and said so.
+//!   **What that promises:** no more is missing than the log's last [`GROUP`] bytes, where the
+//!   bytes end in rubbish. Synced commits damaged there, up to the very end, look the same.
+//! - A whole footer behind the break: what came later landed, what came before it didn't. A power
+//!   cut can do that within a group, and damage to one of the last synced ones looks no different,
+//!   but would cost letters somebody was told of: not told.
+//! - More after E than several commits are written in, and no proof as above: one large commit in
+//!   flight, or damage with a torn end behind it. A large value may hold what looks like commits,
+//!   so even whole ones prove nothing unless they run on to the end: not told.
 //! - No log, or one without its head, is damage once there is a table; before, it may be a store
 //!   being made. No manifest beside a log with its head is damage.
 //!
@@ -56,8 +64,8 @@ pub struct Files {
 #[derive(Debug, PartialEq)]
 pub enum Log {
     Whole,
-    /// It ends in what may be a power cut's or not: at best the copy isn't told. Why.
-    Torn(&'static str),
+    /// So many bytes at its end are the group in flight, which replay drops.
+    Cut(usize),
 }
 
 struct Record {
@@ -94,9 +102,8 @@ fn record(b: &[u8], summed: &mut u64) -> Option<Record> {
 struct Run {
     /// Where the last one ends.
     end: usize,
-    /// The last one's version.
+    /// The last one's version; 0 if there is none.
     version: u64,
-    commits: usize,
     /// It stopped at a whole record of a type not known here.
     unknown: bool,
 }
@@ -106,7 +113,6 @@ fn run(log: &[u8], mut at: usize, summed: &mut u64) -> Run {
     let mut run = Run {
         end: at,
         version: 0,
-        commits: 0,
         unknown: false,
     };
     let mut pending = 0;
@@ -118,7 +124,6 @@ fn run(log: &[u8], mut at: usize, summed: &mut u64) -> Run {
                 pending = 0;
                 run.end = at;
                 run.version = r.version;
-                run.commits += 1;
             }
             1..=LAST_TYPE => pending += 1,
             _ => {
@@ -158,11 +163,7 @@ fn judge_within(log: Option<&[u8]>, files: Files, most: u64) -> Result<Log, Stop
     if whole.end == log.len() {
         return Ok(Log::Whole);
     }
-    if log.len() - whole.end <= GROUP {
-        return Ok(Log::Torn(
-            "its log ends in a torn write: a power cut's, or damage to its last letters",
-        ));
-    }
+    let tail = log.len() - whole.end;
     // A commit's start is known where it follows another's end. Bytes that only look like one,
     // within a letter, aren't followed by commits up to the log's end; a log written before this
     // one, by blocks of it that show through, has lower versions.
@@ -178,11 +179,14 @@ fn judge_within(log: Option<&[u8]>, files: Files, most: u64) -> Result<Log, Stop
             continue;
         };
         if footer.version > whole.version {
+            if tail <= GROUP {
+                return unsure("its log has a gap near its end: a power cut's, or damage");
+            }
             let after = run(log, start + footer.len, &mut summed);
             if after.unknown {
                 return unsure("its log has a record this image doesn't know");
             }
-            if after.commits > 0 && after.version > footer.version && after.end == log.len() {
+            if after.version > footer.version && after.end == log.len() {
                 return bad("its log is damaged: the mail server would drop letters after it");
             }
         }
@@ -190,9 +194,10 @@ fn judge_within(log: Option<&[u8]>, files: Files, most: u64) -> Result<Log, Stop
             return unsure("its log ends in something that takes too long to read");
         }
     }
-    Ok(Log::Torn(
-        "its log ends in a long torn write: a power cut's, or damage",
-    ))
+    match tail <= GROUP {
+        true => Ok(Log::Cut(tail)),
+        false => unsure("its log ends in a long torn write: a power cut's, or damage"),
+    }
 }
 
 #[cfg(test)]

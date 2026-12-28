@@ -60,7 +60,7 @@ impl Checker for VmChecker {
             mem_mib: self.mem_mib,
             seconds: own.min(limit).as_secs().max(1),
             database: kind == Kind::Database,
-            disk: kind == Kind::Disk,
+            disk: is_disk(kind),
             mail: matches!(kind, Kind::Mail { .. }),
         };
         let socket = self.socket.clone();
@@ -255,7 +255,7 @@ impl Laid {
             End::Failed(why) => bail!("the check VM: {why}; {}", reply.console.trim()),
         };
         Ok(match said {
-            Some(Answer::Good) => Outcome::Good,
+            Some(Answer::Good(what)) => Outcome::Good(what),
             Some(Answer::Bad(why)) => Outcome::Bad(why),
             Some(Answer::CouldNotTell(why)) => Outcome::CouldNotTell(why),
             None => bail!("the check VM gave no answer; {}", reply.console.trim()),

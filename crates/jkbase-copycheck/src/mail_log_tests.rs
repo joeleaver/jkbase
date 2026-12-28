@@ -39,7 +39,7 @@ fn log(first: u64, commits: u64, bytes: usize) -> (Vec<u8>, Vec<usize>) {
 fn why(r: Result<Log, Stop>) -> &'static str {
     match r {
         Ok(Log::Whole) => "whole",
-        Ok(Log::Torn(_)) => "torn",
+        Ok(Log::Cut(_)) => "cut",
         Err(Stop::Bad(_)) => "bad",
         Err(Stop::CouldNotTell(_)) => "unsure",
     }
@@ -53,8 +53,13 @@ fn said(log: &[u8]) -> &'static str {
 fn a_log_cut_off_is_whole_only_at_a_commits_end() {
     let (whole, ends) = log(1, 3, 300);
     for len in START..=whole.len() {
-        let is = if ends.contains(&len) { "whole" } else { "torn" };
-        assert_eq!(said(&whole[..len]), is, "{len} bytes");
+        let end = ends.iter().rev().find(|e| **e <= len).unwrap();
+        let is = match len - end {
+            0 => Log::Whole,
+            n => Log::Cut(n),
+        };
+        let judged = judge(Some(&whole[..len]), STORE).ok().unwrap();
+        assert_eq!(judged, is, "{len} bytes");
     }
 }
 
@@ -84,7 +89,8 @@ fn whatever_landed_of_the_group_in_flight_is_never_bad() {
                 }
             }
             let is = said(&seen);
-            assert!(is == "torn" || seen == all, "{commits} of {bytes}: {is}");
+            let honest = ["cut", "unsure"].contains(&is);
+            assert!(honest || seen == all, "{commits} of {bytes}: {is}");
             let cut = synced.len() + (all.len() - synced.len()) * seed as usize / 60;
             assert_ne!(said(&seen[..cut]), "bad", "{commits} of {bytes}, cut");
         }
@@ -111,17 +117,40 @@ fn damage_further_back_than_one_group_is_bad() {
 }
 
 #[test]
-fn damage_that_may_be_the_last_group_is_never_whole() {
+fn damage_with_commits_behind_it_is_never_good() {
     let (whole, ends) = log(5, 400, 10_000);
     // What is lost counts from the start of the damaged commit, up to one before the byte.
     for at in (whole.len() - GROUP + 10_100..whole.len()).step_by(4999) {
         let mut log = whole.clone();
         log[at] ^= 0x40;
-        assert_eq!(said(&log), "torn", "byte {at}");
+        // Of the last commit too, as long as its footer is whole.
+        let last = at >= ends[400] - 29;
+        assert_eq!(said(&log), if last { "cut" } else { "unsure" }, "byte {at}");
+        // With a torn end as well.
+        if at < ends[399] {
+            assert_eq!(said(&log[..log.len() - 50]), "unsure", "byte {at}");
+        }
     }
     let mut end = whole.clone();
     end[ends[399]..].fill(0);
-    assert_eq!(said(&end), "torn");
+    assert_eq!(said(&end), "cut");
+    let mut torn = whole.clone();
+    *torn.last_mut().unwrap() ^= 1;
+    assert_eq!(said(&torn), "cut");
+    // Behind the torn write an older log's commits show through, whole.
+    let mut old = whole[..ends[399] + 500].to_vec();
+    old.extend(&log(2, 3, 300).0[START..]);
+    assert_eq!(said(&old), "cut");
+    // One commit's end alone landed.
+    let mut footer = whole.clone();
+    footer[ends[399]..ends[400] - 29].fill(0);
+    assert_eq!(said(&footer), "unsure");
+    // More rubbish than a group of several can be; and damage further back, with a torn end.
+    end.extend(vec![0; GROUP]);
+    assert_eq!(said(&end), "unsure");
+    let mut early = whole.clone();
+    early[5000] ^= 0x40;
+    assert_eq!(said(&early[..early.len() - 50]), "unsure");
 }
 
 /// A letter may hold what looks like commits, and be in flight.
@@ -136,7 +165,7 @@ fn commits_within_a_torn_letter_prove_nothing() {
     put(&mut log_, 3, COMMIT, b"", &1u64.to_be_bytes());
     assert_eq!(said(&log_), "whole");
     log_[at + 5000..at + 9000].fill(0);
-    assert_eq!(said(&log_), "torn");
+    assert_eq!(said(&log_), "unsure");
 }
 
 #[test]
@@ -178,5 +207,5 @@ fn an_end_made_to_be_slow_is_given_up() {
         log.extend([[1; 13].as_slice(), &[0, 0, 0, 0, 0, 0, 1, 0], &[1; 300]].concat());
     }
     assert_eq!(why(judge_within(Some(&log), STORE, 1 << 10)), "unsure");
-    assert_eq!(said(&log), "torn");
+    assert_eq!(said(&log), "unsure");
 }

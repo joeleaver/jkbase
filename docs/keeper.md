@@ -284,7 +284,8 @@ second. On a development machine with a fast disk, starting and ending the VM to
 
 **A mail VM's disk** gets the disk's time, 10 minutes for the mail server, and in the monthly full check a second for every 2 MiB. The
 server is the one in `/var/jkbase/baselayers`. If the report says it is too old for a store, ship the current mail layer to this machine.
-"Its log ends in a torn write" now and then is a copy taken in the middle of one; night after night, look at the VM's disk.
+A good copy's verdict says what was looked at, and "the log's last N bytes, a write cut short, aren't in it" if it was taken in the
+middle of a write, which is no fault. "Its log has a gap near its end" now and then may be such a write too; night after night, look at the VM's disk.
 
 **A disk found bad:** the reason in the report says which it is. If files are missing or their bytes are wrong, only this copy was damaged, after it was taken.
 If its file system or journal is, the app's live disk probably is too, as a copy is the disk as it was at one moment: its new copies will be bad as well.

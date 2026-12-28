@@ -53,7 +53,7 @@ impl Bench {
         let t = Instant::now();
         let got = checker.check(files, Duration::from_secs(secs)).await;
         let ok = match (&got, want) {
-            (Outcome::Good, Want::Good) => true,
+            (Outcome::Good(_), Want::Good) => true,
             (Outcome::Bad(w), Want::Bad(why)) => w.contains(why),
             (Outcome::CouldNotTell(w), Want::Unsure(why)) => w.contains(why),
             _ => false,
@@ -64,7 +64,7 @@ impl Bench {
             t.elapsed().as_secs_f64()
         );
         // Only a disk's check writes to its copy.
-        let disk = c.kind == CopyKind::Item(ItemKind::Disk);
+        let disk = matches!(c.kind, CopyKind::Item(ItemKind::Disk | ItemKind::Mail));
         let same = disk || std::fs::read(&c.main).unwrap() == before;
         if !ok || !same {
             self.failed.push(format!(

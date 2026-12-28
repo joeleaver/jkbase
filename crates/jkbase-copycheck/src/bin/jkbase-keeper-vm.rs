@@ -132,6 +132,15 @@ fn layers(dir: &Path, runtime: &str) -> Result<[String; 2]> {
     Ok([file(&v["base"])?, file(&v["runtimes"][runtime])?])
 }
 
+/// Whose layers the guest needs.
+fn runtime(order: &Order) -> Option<&'static str> {
+    match order {
+        Order { mail: true, .. } => Some("stalwart"),
+        Order { database: true, .. } => Some("rhypedb"),
+        _ => None,
+    }
+}
+
 fn vm(order: &Order, drives: &Drives) -> Result<Value> {
     let mut paths = vec![
         (IMAGE.to_string(), true),
@@ -140,12 +149,7 @@ fn vm(order: &Order, drives: &Drives) -> Result<Value> {
         (pass(&drives.answer)?, false),
         (pass(&drives.scratch)?, false),
     ];
-    let runtime = match order {
-        Order { mail: true, .. } => Some("stalwart"),
-        Order { database: true, .. } => Some("rhypedb"),
-        _ => None,
-    };
-    if let Some(runtime) = runtime {
+    if let Some(runtime) = runtime(order) {
         paths.extend(layers(Path::new(LAYERS), runtime)?.map(|p| (p, true)));
     }
     // The guest sees them in this order, as vda, vdb, ...
@@ -415,5 +419,16 @@ mod tests {
         std::fs::write(dir.path().join("platform.json"), v.to_string()).unwrap();
         assert!(layers(dir.path(), "stalwart").is_err());
         assert!(layers(dir.path(), "rhypedb").is_ok());
+    }
+
+    #[test]
+    fn an_order_names_whose_layers_it_needs() {
+        let order = |what: &str| {
+            let v = format!(r#"{{"mem_mib":512,"seconds":9,"database":false,{what}}}"#);
+            runtime(&serde_json::from_str(&v.replace(",}", "}")).unwrap())
+        };
+        assert_eq!(order(r#""disk":true,"mail":true"#), Some("stalwart"));
+        assert_eq!(order(r#""disk":true"#), None);
+        assert_eq!(order(""), None);
     }
 }

@@ -88,7 +88,8 @@ enum End {
 }
 
 enum Step {
-    Good,
+    /// As [`Outcome::Good`].
+    Good(String),
     Bad(String),
     CouldNotTell(String),
     /// Out of bytes or time: what was read is kept, the rest is for another turn.
@@ -308,11 +309,11 @@ impl Day<'_> {
                 self.notes.undo(subject, &c.name, b, !turn.progress);
             }
             let (good, why) = match step {
-                Step::Good => {
+                Step::Good(what) => {
                     if let Some(id) = reread::main_id(inv, c) {
                         log.add(id, id)?;
                     }
-                    (true, None)
+                    (true, (!what.is_empty()).then(|| clean_why(&what)))
                 }
                 Step::Bad(why) => (false, Some(clean_why(&why))),
                 Step::CouldNotTell(why) => {
@@ -571,7 +572,7 @@ impl Job<'_> {
         let began = Instant::now();
         let asked = self.checker.check(files, limit);
         let why = match tokio::time::timeout(limit + GRACE, asked).await {
-            Ok(Outcome::Good) => return Err(Step::Good),
+            Ok(Outcome::Good(what)) => return Err(Step::Good(what)),
             Ok(Outcome::Bad(why)) => return Err(Step::Bad(why)),
             Ok(Outcome::CouldNotTell(why)) => why,
             Err(_) => "the check didn't end in time".into(),

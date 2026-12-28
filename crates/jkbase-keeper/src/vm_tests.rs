@@ -83,8 +83,11 @@ fn unsure(o: &Outcome, why: &str) {
 
 #[test]
 fn an_answer_is_passed_on_and_nothing_else_is_one() {
-    let good = Answer::Good.encode().to_vec();
-    assert_eq!(answering(good.clone(), End::Exited), Outcome::Good);
+    let good = Answer::Good(String::new()).encode().to_vec();
+    assert_eq!(
+        answering(good.clone(), End::Exited),
+        Outcome::Good(String::new())
+    );
     let torn = Answer::Bad("torn".into()).encode().to_vec();
     assert_eq!(answering(torn, End::Exited), Outcome::Bad("torn".into()));
     let full = Answer::CouldNotTell("full".into()).encode().to_vec();
@@ -116,10 +119,10 @@ fn a_busy_unit_is_asked_again() {
         if n < 3 {
             return Vec::new();
         }
-        std::fs::write(laid.join("answer"), Answer::Good.encode()).unwrap();
+        std::fs::write(laid.join("answer"), Answer::Good(String::new()).encode()).unwrap();
         reply(End::Exited)
     });
-    assert_eq!(rig.files(), Outcome::Good);
+    assert_eq!(rig.files(), Outcome::Good(String::new()));
 }
 
 #[test]
@@ -231,4 +234,22 @@ fn a_mail_disk_is_a_disk_and_a_server_beside_it() {
         guest_kind(CopyKind::Item(ItemKind::Mail), true),
         Some(every)
     );
+}
+
+/// The starter attaches the mail server's layers by it.
+#[test]
+fn the_order_of_a_mail_disk_says_that_it_is_one() {
+    for (kind, mail) in [(ItemKind::Mail, true), (ItemKind::Disk, false)] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rig = Rig::new(move |laid, order| {
+            tx.send(order).unwrap();
+            let said = Answer::Good("mail listed".into());
+            std::fs::write(laid.join("answer"), said.encode()).unwrap();
+            reply(End::Exited)
+        });
+        let said = rig.check(CopyKind::Item(kind), &[], 60);
+        assert_eq!(said, Outcome::Good("mail listed".into()));
+        let order = rx.recv().unwrap();
+        assert_eq!((order.mail, order.disk), (mail, true), "{kind:?}");
+    }
 }

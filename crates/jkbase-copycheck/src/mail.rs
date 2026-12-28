@@ -10,6 +10,14 @@
 //! backup is good. What stands in for one is its log ([`crate::mail_log`]): the server opens a
 //! store that lost the end of it without a word.
 //!
+//! **A good copy's words name what was looked at** ([`Looked`]), as calendars, contacts and files
+//! aren't yet.
+//!
+//! **What the queue's check doesn't prove:** the server lists it by when each letter is due, and
+//! such an entry may outlive its letter, which is then delivered or given up. So an entry without
+//! a letter is counted, not bad, and a queued letter that was lost looks the same. Of those there
+//! are, each is read as any other.
+//!
 //! A reason is fixed words: what the server says may quote a tenant's letters.
 
 use crate::database::nearly_full;
@@ -20,9 +28,11 @@ use crate::{disk, engine, guest_root, mail_log, mount};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -38,6 +48,10 @@ const PAUSE: Duration = Duration::from_millis(100);
 const DYING: Duration = Duration::from_secs(10);
 /// The store begins a new log long before.
 const MOST_LOG: u64 = 512 << 20;
+/// A list of tables is a line for each.
+const MOST_LIST: u64 = 16 << 20;
+/// The mailbox holds data alone.
+const DATA_FLAGS: libc::c_ulong = libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
 /// What one answer of the server may be; a page is far below.
 const MOST_SAID: u64 = 64 << 20;
 /// The server's own limits on one page.
@@ -53,7 +67,7 @@ const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz792013";
 type Hash = [u8; 32];
 
 /// `every`: read each body, not [`SOME`].
-pub fn judge(image: &Path, len: u64, every: bool, scratch: &Path) -> Result<(), Stop> {
+pub fn judge(image: &Path, len: u64, every: bool, scratch: &Path) -> Result<String, Stop> {
     disk::judge(image, len, scratch)?;
     match served(every, scratch) {
         Err(Stop::Bad(_)) if nearly_full(scratch) => Err(Stop::CouldNotTell(
@@ -76,7 +90,7 @@ fn unsure(why: impl Into<String>) -> Stop {
     Stop::CouldNotTell(why.into())
 }
 
-fn served(every: bool, scratch: &Path) -> Result<(), Stop> {
+fn served(every: bool, scratch: &Path) -> Result<String, Stop> {
     let volume = scratch.join(MAILBOX);
     let log = judge_log(&volume.join("db"))?;
     guest_root::build(scratch)?;
@@ -89,13 +103,79 @@ fn served(every: bool, scratch: &Path) -> Result<(), Stop> {
         volume.display()
     );
     let data = scratch.join("mailbox");
-    mount("overlay", &data.display().to_string(), "overlay", 0, &over)?;
+    mount(
+        "overlay",
+        &data.display().to_string(),
+        "overlay",
+        DATA_FLAGS,
+        &over,
+    )?;
     guest_root::bind(&data, "data")?;
-    Server::start(scratch, data.join("blobs"))?.judge(every)?;
-    match log {
-        Log::Whole => Ok(()),
+    let looked = Server::start(scratch, data.join("blobs"))?.judge(every)?;
+    Ok(looked.words(&log))
+}
+
+/// What a check looked at.
+#[derive(Debug, Default, PartialEq)]
+struct Looked {
+    /// Each body was read, not [`SOME`].
+    every: bool,
+    /// Entries of the queue without a letter.
+    unheld: usize,
+}
+
+impl Looked {
+    fn words(&self, log: &Log) -> String {
+        let read = if self.every { "each" } else { "some" };
+        let mut s = format!("mail opened and listed, {read} of the letters read");
+        if self.unheld > 0 {
+            s += &format!("; {} queue entries have no letter", self.unheld);
+        }
         // What the server serves without that end is as it was stored, no more.
-        Log::Torn(why) => Err(unsure(why)),
+        if let Log::Cut(n) = log {
+            s += &format!("; the log's last {n} bytes, a write cut short, aren't in it");
+        }
+        s
+    }
+}
+
+/// `path`, if it is a file: a pipe would never open, and a link leads anywhere.
+fn open_file(path: &Path) -> std::io::Result<File> {
+    let mut o = File::options();
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let f = o.read(true).custom_flags(flags).open(path)?;
+    match f.metadata()?.is_file() {
+        true => Ok(f),
+        false => Err(std::io::Error::other("it isn't a file")),
+    }
+}
+
+/// The tables the store's own list has as live, if this is a whole list of the kind known here.
+/// Of one that isn't, the server says what is wrong.
+fn live(list: &str) -> Option<Vec<&str>> {
+    let at = list.rfind("crc32 ")?;
+    let sum = u32::from_str_radix(list[at..].strip_prefix("crc32 ")?.trim_end(), 16).ok()?;
+    if crc32fast::hash(&list.as_bytes()[..at]) != sum {
+        return None;
+    }
+    let mut lines = list[..at].lines();
+    let known = lines.next() == Some("rhypedb sst manifest 1");
+    known.then(|| lines.filter_map(|l| l.strip_prefix("live ")).collect())
+}
+
+/// The engine opens without a table that is gone if the store's `LOCK` doesn't fit the list, as a
+/// power cut can leave it: it only prints a note of it.
+fn all_tables_there(list: &Path, tables: &HashSet<OsString>) -> Result<(), Stop> {
+    let mut text = String::new();
+    let f = open_file(list).context("the list of the store's tables")?;
+    match f.take(MOST_LIST).read_to_string(&mut text) {
+        Err(e) if e.kind() == ErrorKind::InvalidData => return Ok(()),
+        r => r.context("reading the list of the store's tables")?,
+    };
+    let live = live(&text).unwrap_or_default();
+    match live.iter().all(|t| tables.contains(OsStr::new(t))) {
+        true => Ok(()),
+        false => Err(bad("a table of its store is missing")),
     }
 }
 
@@ -106,17 +186,27 @@ fn judge_log(db: &Path) -> Result<Log, Stop> {
         manifest: there(db.join("sst/MANIFEST").try_exists())?,
         table: false,
     };
+    let mut tables = HashSet::new();
     match std::fs::read_dir(db.join("sst")) {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(anyhow::Error::from(e).context("the store's tables").into()),
         Ok(entries) => {
             for e in entries {
-                let name = e.context("the store's tables")?.file_name();
-                files.table |= name.as_encoded_bytes().ends_with(b".sst");
+                let e = e.context("the store's tables")?;
+                let name = e.file_name();
+                if name.as_encoded_bytes().ends_with(b".sst")
+                    && e.file_type().context("the store's tables")?.is_file()
+                {
+                    files.table = true;
+                    tables.insert(name);
+                }
             }
         }
     }
-    let f = match File::open(db.join("wal.log")) {
+    if files.manifest {
+        all_tables_there(&db.join("sst/MANIFEST"), &tables)?;
+    }
+    let f = match open_file(&db.join("wal.log")) {
         Err(e) if e.kind() == ErrorKind::NotFound => return mail_log::judge(None, files),
         f => f.context("the store's log")?,
     };
@@ -174,7 +264,7 @@ impl Server {
         })
     }
 
-    fn judge(&mut self, every: bool) -> Result<(), Stop> {
+    fn judge(&mut self, every: bool) -> Result<Looked, Stop> {
         let judged = self.read_all(every);
         if judged.is_err()
             && let Some(status) = self.gone_within(DYING)?
@@ -185,7 +275,7 @@ impl Server {
         judged
     }
 
-    fn read_all(&mut self, every: bool) -> Result<(), Stop> {
+    fn read_all(&mut self, every: bool) -> Result<Looked, Stop> {
         // Any answer will do: what it says to a question comes next.
         while self
             .post("x:Account/query", &json!({ "limit": 1 }))
@@ -209,27 +299,31 @@ impl Server {
             let accounts = self.ids("x:Account/query", json!({}), place)?;
             place += accounts.len();
             for a in &accounts {
-                self.letters("Email", json!({ "accountId": a }), &mut pick)?;
+                let of = json!({ "accountId": a });
+                if self.letters("Email", of, &mut pick)? > 0 {
+                    return Err(bad("a letter its index lists isn't in it"));
+                }
             }
             if accounts.is_empty() {
                 break;
             }
         }
         // Accepted, and in nobody's mailbox yet.
-        self.letters("x:QueuedMessage", json!({}), &mut pick)?;
+        let unheld = self.letters("x:QueuedMessage", json!({}), &mut pick)?;
         if let Pick::Some { kept, .. } = pick {
             kept.iter().try_for_each(|h| self.body(h))?;
         }
-        Ok(())
+        Ok(Looked { every, unheld })
     }
 
-    /// Every letter of one kind, page by page: nothing changes meanwhile.
-    fn letters(&self, kind: &str, of: Value, pick: &mut Pick) -> Result<(), Stop> {
-        let mut place = 0;
+    /// Every letter of one kind, page by page: nothing changes meanwhile. How many are listed and
+    /// not held.
+    fn letters(&self, kind: &str, of: Value, pick: &mut Pick) -> Result<usize, Stop> {
+        let (mut place, mut unheld) = (0, 0);
         loop {
             let ids = self.ids(&format!("{kind}/query"), of.clone(), place)?;
             if ids.is_empty() {
-                return Ok(());
+                return Ok(unheld);
             }
             place += ids.len();
             for ids in ids.chunks(LETTERS) {
@@ -239,9 +333,7 @@ impl Server {
                 let said = self.call(&format!("{kind}/get"), &args)?;
                 let list = said["list"].as_array().ok_or_else(odd)?;
                 let named: HashSet<&str> = list.iter().filter_map(|l| l["id"].as_str()).collect();
-                if ids.iter().any(|id| !named.contains(id.as_str())) {
-                    return Err(bad("a letter its index lists isn't in it"));
-                }
+                unheld += ids.iter().filter(|id| !named.contains(id.as_str())).count();
                 for l in list {
                     let hash = l["blobId"].as_str().and_then(hash_of).ok_or_else(odd)?;
                     match pick {
@@ -320,7 +412,8 @@ impl Server {
                 _ => Err(unsure("the mail server didn't find a body that is there")),
             },
             500 if says(&self.log, &NOT_UNPACKED) => {
-                std::fs::read(self.file(hash)).context("reading a body's file")?;
+                let mut f = open_file(&self.file(hash)).context("a body's file")?;
+                std::io::copy(&mut f, &mut std::io::sink()).context("reading a body's file")?;
                 Err(bad("a letter's body can't be unpacked"))
             }
             code => Err(unsure(format!(
@@ -377,8 +470,13 @@ const NOT_UNPACKED: [&str; 1] = ["store.decompress-error"];
 
 /// Whether one of `words` is in the end of the server's log.
 fn says(log: &Path, words: &[&str]) -> bool {
-    let text = std::fs::read(log).unwrap_or_default();
-    let tail = String::from_utf8_lossy(&text[text.len().saturating_sub(64 << 10)..]);
+    let mut text = Vec::new();
+    let _ = File::open(log).and_then(|mut f| {
+        let len = f.metadata()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(64 << 10)))?;
+        f.take(64 << 10).read_to_end(&mut text)
+    });
+    let tail = String::from_utf8_lossy(&text);
     words.iter().any(|w| tail.contains(w))
 }
 

@@ -168,7 +168,7 @@ pub struct Verdict {
     pub copy: CopyName,
     pub good: bool,
     pub checked_unix: u64,
-    /// Why it is bad: printable ASCII, at most [`MAX_WHY`]. It may quote a tenant's bytes, so
+    /// Why it is bad, or what was looked at in a good one: printable ASCII, at most [`MAX_WHY`]. It may quote a tenant's bytes, so
     /// it is text for an operator's log, never a tenant's page and never parsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,

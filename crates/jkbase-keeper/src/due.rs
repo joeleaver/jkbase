@@ -172,12 +172,22 @@ pub fn next(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> Option<u32
 
 /// Whether the check of `item` now due reads everything there is: a mail copy's other checks read
 /// some of its letters' bodies. So does its first of each four weeks, and any after a bad one,
-/// or what a full check found would be good again the next day for want of looking.
+/// or what a full check found would be good again the next day for want of looking. If a try since
+/// the last verdict came to nothing, some are read after a good one: a mailbox too big to be read
+/// in the time there is would never be told good again. What was read is in the verdict.
 pub fn full(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> bool {
     let t = Tries { inv, notes, now };
-    let last = item.copies.iter().filter_map(|i| t.checked(*i));
-    last.max_by_key(|c| c.unix)
-        .is_none_or(|c| !c.good || c.unix / MONTH != now / MONTH)
+    let checked = item.copies.iter().filter_map(|i| t.checked(*i));
+    let last = checked.max_by_key(|c| c.unix);
+    let since = last.map_or(0, |c| c.unix);
+    let mut tries = item.copies.iter().filter_map(|i| t.unsure(*i));
+    // The try now due is noted already.
+    let in_vain = tries.any(|u| u.since < now && u.last >= since);
+    match last {
+        Some(c) if !c.good => true,
+        Some(c) if c.unix / MONTH == now / MONTH => false,
+        _ => !in_vain,
+    }
 }
 
 /// Where in `copies`, some of the item's in their order, those newer than `good` begin.

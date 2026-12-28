@@ -35,6 +35,7 @@ const FORMAT: u32 = 1;
 pub struct Checked {
     pub good: bool,
     pub unix: u64,
+    /// Of a good one: what was looked at, where that isn't everything.
     pub why: Option<String>,
 }
 
