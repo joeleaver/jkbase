@@ -67,9 +67,11 @@ impl Bench {
         let got = checker.check(files, Duration::from_secs(secs)).await;
         let ok = match (&got, want) {
             (Outcome::Good(_), Want::Good) => true,
-            (Outcome::Good(w), Want::Says(what)) => w.contains(what),
+            (Outcome::Good(g), Want::Says(what)) => g.what.contains(what),
             (Outcome::Bad(w), Want::Bad(why)) => w.contains(why),
-            (Outcome::CouldNotTell(w), Want::Unsure(why)) => w.contains(why),
+            (Outcome::CouldNotTell(w) | Outcome::TookTooLong(w), Want::Unsure(why)) => {
+                w.contains(why)
+            }
             _ => false,
         };
         println!(

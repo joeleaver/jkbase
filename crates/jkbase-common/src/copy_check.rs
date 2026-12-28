@@ -165,11 +165,20 @@ pub fn part_facts(table: &[u8], id: &[u8; 16]) -> Option<[u8; 32]> {
     None
 }
 
+/// What is said of a copy that is good.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Good {
+    /// What was looked at, where good alone would say too much. May be empty. A keeper from before
+    /// there were such words takes any as no answer.
+    pub what: String,
+    /// The end of a mail store's log is unreadable. How much was behind it nothing in the copy
+    /// tells. A keeper from before this was told takes it as no answer.
+    pub newest_may_be_missing: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
-    /// What was looked at, or what the copy is without, where good alone would say too much. May
-    /// be empty. A keeper from before there were such words takes any as no answer.
-    Good(String),
+    Good(Good),
     Bad(String),
     CouldNotTell(String),
 }
@@ -177,7 +186,7 @@ pub enum Answer {
 impl Answer {
     pub fn encode(&self) -> [u8; ANSWER_LEN] {
         let (verdict, why) = match self {
-            Answer::Good(what) => (1, what.as_str()),
+            Answer::Good(g) => (if g.newest_may_be_missing { 4 } else { 1 }, g.what.as_str()),
             Answer::Bad(why) => (2, why.as_str()),
             Answer::CouldNotTell(why) => (3, why.as_str()),
         };
@@ -201,7 +210,10 @@ impl Answer {
             return None;
         }
         match b[8] {
-            1 if !why.contains('\0') => Some(Answer::Good(why.into())),
+            n @ (1 | 4) if !why.contains('\0') => Some(Answer::Good(Good {
+                what: why.into(),
+                newest_may_be_missing: n == 4,
+            })),
             2 => Some(Answer::Bad(why.into())),
             3 => Some(Answer::CouldNotTell(why.into())),
             _ => None,
@@ -344,8 +356,15 @@ mod tests {
     fn only_a_whole_answer_is_one() {
         let long = "é".repeat(ANSWER_LEN);
         for a in [
-            Answer::Good(String::new()),
-            Answer::Good("mail listed".into()),
+            Answer::Good(Good::default()),
+            Answer::Good(Good {
+                what: "mail listed".into(),
+                newest_may_be_missing: false,
+            }),
+            Answer::Good(Good {
+                what: "mail listed".into(),
+                newest_may_be_missing: true,
+            }),
             Answer::Bad("torn".into()),
             Answer::CouldNotTell(String::new()),
         ] {
@@ -356,7 +375,7 @@ mod tests {
         };
         assert!(cut.len() <= ANSWER_LEN && cut.chars().all(|c| c == 'é'));
 
-        let good = Answer::Good(String::new()).encode();
+        let good = Answer::Good(Good::default()).encode();
         assert_eq!(Answer::decode(&[0; ANSWER_LEN]), None);
         assert_eq!(Answer::decode(&good[..ANSWER_LEN - 1]), None);
         for (at, v) in [(0, b'X'), (8, 0), (8, 9), (9, 1), (10, 0xff), (4095, 1)] {

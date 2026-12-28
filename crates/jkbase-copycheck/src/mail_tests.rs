@@ -259,13 +259,32 @@ fn a_queue_entry_without_a_letter_is_counted_and_not_bad() {
 fn a_good_copys_words_say_what_was_looked_at() {
     let mut looked = run(mailbox(), UP).server.read_all(false).ok().unwrap();
     let some = "mail opened and listed, some of the letters read";
-    assert_eq!(looked.words(&Log::Whole), some);
+    let whole = looked.told(&Log::Whole);
+    assert_eq!(
+        (whole.what.as_str(), whole.newest_may_be_missing),
+        (some, false)
+    );
     looked.every = true;
     looked.unheld = 2;
+    let cut = looked.told(&Log::Cut(70));
+    assert!(cut.newest_may_be_missing);
     assert_eq!(
-        looked.words(&Log::Cut(70)),
+        cut.what,
         "mail opened and listed, each of the letters read; 2 queue entries have no letter; \
-         the log's last 70 bytes are unreadable and aren't in it"
+         the newest changes may be missing, amount unknown"
+    );
+}
+
+/// A tenant's files are never programs or devices here, and the copy itself is only below.
+#[test]
+fn the_mailbox_is_mounted_as_data_over_the_copy() {
+    let (flags, over) = overlay(Path::new("/s/disk/v"), Path::new("/s"));
+    for f in [libc::MS_NODEV, libc::MS_NOSUID, libc::MS_NOEXEC] {
+        assert_eq!(flags & f, f);
+    }
+    assert_eq!(
+        over,
+        "lowerdir=/s/disk/v,upperdir=/s/mail-upper,workdir=/s/mail-work"
     );
 }
 

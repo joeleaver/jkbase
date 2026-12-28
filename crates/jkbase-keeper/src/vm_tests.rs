@@ -1,4 +1,5 @@
 use super::*;
+use crate::checker::Good;
 use jkbase_seal::ObjectId;
 use std::os::unix::net::UnixListener;
 
@@ -83,10 +84,10 @@ fn unsure(o: &Outcome, why: &str) {
 
 #[test]
 fn an_answer_is_passed_on_and_nothing_else_is_one() {
-    let good = Answer::Good(String::new()).encode().to_vec();
+    let good = Answer::Good(Good::default()).encode().to_vec();
     assert_eq!(
         answering(good.clone(), End::Exited),
-        Outcome::Good(String::new())
+        Outcome::Good(Good::default())
     );
     let torn = Answer::Bad("torn".into()).encode().to_vec();
     assert_eq!(answering(torn, End::Exited), Outcome::Bad("torn".into()));
@@ -97,7 +98,11 @@ fn an_answer_is_passed_on_and_nothing_else_is_one() {
     unsure(&answering(vec![0xff; 4096], End::Exited), "no answer");
     unsure(&answering(b"good".to_vec(), End::Exited), "");
     // Written, and then the VM hung or fell over: that isn't how a check ends.
-    unsure(&answering(good.clone(), End::TimedOut), "ended");
+    let hung = answering(good.clone(), End::TimedOut);
+    assert!(
+        matches!(&hung, Outcome::TookTooLong(w) if w.contains("ended")),
+        "{hung:?}"
+    );
     unsure(&answering(good, End::Failed("no KVM".into())), "no KVM");
 }
 
@@ -119,10 +124,10 @@ fn a_busy_unit_is_asked_again() {
         if n < 3 {
             return Vec::new();
         }
-        std::fs::write(laid.join("answer"), Answer::Good(String::new()).encode()).unwrap();
+        std::fs::write(laid.join("answer"), Answer::Good(Good::default()).encode()).unwrap();
         reply(End::Exited)
     });
-    assert_eq!(rig.files(), Outcome::Good(String::new()));
+    assert_eq!(rig.files(), Outcome::Good(Good::default()));
 }
 
 #[test]
@@ -243,12 +248,18 @@ fn the_order_of_a_mail_disk_says_that_it_is_one() {
         let (tx, rx) = std::sync::mpsc::channel();
         let rig = Rig::new(move |laid, order| {
             tx.send(order).unwrap();
-            let said = Answer::Good("mail listed".into());
+            let said = Answer::Good(Good {
+                what: "mail listed".into(),
+                newest_may_be_missing: true,
+            });
             std::fs::write(laid.join("answer"), said.encode()).unwrap();
             reply(End::Exited)
         });
         let said = rig.check(CopyKind::Item(kind), &[], 60);
-        assert_eq!(said, Outcome::Good("mail listed".into()));
+        let Outcome::Good(good) = said else {
+            panic!("{said:?}");
+        };
+        assert!(good.what == "mail listed" && good.newest_may_be_missing);
         let order = rx.recv().unwrap();
         assert_eq!((order.mail, order.disk), (mail, true), "{kind:?}");
     }

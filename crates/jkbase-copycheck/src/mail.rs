@@ -26,6 +26,7 @@ use crate::judge::Stop;
 use crate::mail_log::{Files, Log};
 use crate::{disk, engine, guest_root, mail_log, mount};
 use anyhow::{Context, Result};
+use jkbase_common::copy_check::Good;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -50,8 +51,6 @@ const DYING: Duration = Duration::from_secs(10);
 const MOST_LOG: u64 = 512 << 20;
 /// A list of tables is a line for each.
 const MOST_LIST: u64 = 16 << 20;
-/// The mailbox holds data alone.
-const DATA_FLAGS: libc::c_ulong = libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
 /// What one answer of the server may be; a page is far below.
 const MOST_SAID: u64 = 64 << 20;
 /// The server's own limits on one page.
@@ -67,7 +66,7 @@ const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz792013";
 type Hash = [u8; 32];
 
 /// `every`: read each body, not [`SOME`].
-pub fn judge(image: &Path, len: u64, every: bool, scratch: &Path) -> Result<String, Stop> {
+pub fn judge(image: &Path, len: u64, every: bool, scratch: &Path) -> Result<Good, Stop> {
     disk::judge(image, len, scratch)?;
     match served(every, scratch) {
         Err(Stop::Bad(_)) if nearly_full(scratch) => Err(Stop::CouldNotTell(
@@ -90,29 +89,31 @@ fn unsure(why: impl Into<String>) -> Stop {
     Stop::CouldNotTell(why.into())
 }
 
-fn served(every: bool, scratch: &Path) -> Result<String, Stop> {
+fn served(every: bool, scratch: &Path) -> Result<Good, Stop> {
     let volume = scratch.join(MAILBOX);
     let log = judge_log(&volume.join("db"))?;
     guest_root::build(scratch)?;
     for d in ["mail-upper", "mail-work", "mailbox"] {
         std::fs::create_dir_all(scratch.join(d)).context("the scratch disk")?;
     }
+    let data = scratch.join("mailbox");
+    let (flags, over) = overlay(&volume, scratch);
+    let at = data.display().to_string();
+    mount("overlay", &at, "overlay", flags, &over)?;
+    guest_root::bind(&data, "data")?;
+    let looked = Server::start(scratch, data.join("blobs"))?.judge(every)?;
+    Ok(looked.told(&log))
+}
+
+/// How the server gets the mailbox: what it writes goes to the scratch drive, and the mailbox
+/// holds data alone.
+fn overlay(volume: &Path, scratch: &Path) -> (libc::c_ulong, String) {
     let s = scratch.display();
     let over = format!(
         "lowerdir={},upperdir={s}/mail-upper,workdir={s}/mail-work",
         volume.display()
     );
-    let data = scratch.join("mailbox");
-    mount(
-        "overlay",
-        &data.display().to_string(),
-        "overlay",
-        DATA_FLAGS,
-        &over,
-    )?;
-    guest_root::bind(&data, "data")?;
-    let looked = Server::start(scratch, data.join("blobs"))?.judge(every)?;
-    Ok(looked.words(&log))
+    (libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC, over)
 }
 
 /// What a check looked at.
@@ -125,17 +126,21 @@ struct Looked {
 }
 
 impl Looked {
-    fn words(&self, log: &Log) -> String {
+    fn told(&self, log: &Log) -> Good {
         let read = if self.every { "each" } else { "some" };
         let mut s = format!("mail opened and listed, {read} of the letters read");
         if self.unheld > 0 {
             s += &format!("; {} queue entries have no letter", self.unheld);
         }
-        // What the server serves without that end is as it was stored, no more.
-        if let Log::Cut(n) = log {
-            s += &format!("; the log's last {n} bytes are unreadable and aren't in it");
+        // No count of bytes: those left say nothing of what a cut took.
+        let newest_may_be_missing = matches!(log, Log::Cut(_));
+        if newest_may_be_missing {
+            s += "; the newest changes may be missing, amount unknown";
         }
-        s
+        Good {
+            what: s,
+            newest_may_be_missing,
+        }
     }
 }
 

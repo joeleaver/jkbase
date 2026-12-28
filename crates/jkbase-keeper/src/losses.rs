@@ -128,6 +128,7 @@ pub fn as_listed(notes: &Notes, inv: &Inventory) -> Notes {
                 good: false,
                 unix: l.seen,
                 why: Some(l.why.clone()),
+                newest_may_be_missing: false,
             });
         } else if note.checked.as_ref().is_some_and(|c| c.good)
             && (inv.fault(c).is_some() || inv.reread.may_concern(inv, c))

@@ -678,6 +678,7 @@ async fn a_loss_ends_only_by_a_later_check() {
                 good: true,
                 unix,
                 why,
+                newest_may_be_missing: false,
             },
         );
         let told = losses::as_listed(&n, &inv).copies[name]

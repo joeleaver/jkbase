@@ -18,10 +18,12 @@
 //! - Nothing after E: whole.
 //! - A whole commit that starts after E and ends over a group's size past it: its group began
 //!   after E, so what lies between was synced, and is broken. Bad.
-//! - No more after E than one group can be, and no whole footer in it: the group in flight, cut
-//!   short. Replay drops just what is after E, and nobody was told of it. Good, and said so.
-//!   **What that promises:** no more is missing than the log's last [`GROUP`] bytes, where the
-//!   bytes end in rubbish. Synced commits damaged there, up to the very end, look the same.
+//! - No more after E than one group can be, and no whole footer in it: what a power
+//!   cut leaves of the group in flight, of which nobody was told. Replay drops just what is after
+//!   E. Good, and said so.
+//!   **What that promises:** all before E is there, and no more. A log that lost its end in the
+//!   middle of a write looks the same, however much synced mail was behind it: nothing in the
+//!   store says how far its log must reach. So the newest changes may be missing, amount unknown.
 //! - A whole footer behind the break: what came later landed, what came before it didn't. A power
 //!   cut can do that within a group, and damage to one of the last synced ones looks no different,
 //!   but would cost letters somebody was told of: not told.
@@ -64,7 +66,8 @@ pub struct Files {
 #[derive(Debug, PartialEq)]
 pub enum Log {
     Whole,
-    /// So many bytes at its end are the group in flight, which replay drops.
+    /// So many bytes at its end make no sense, and replay drops them. What was behind them, if the
+    /// log was cut, nothing tells.
     Cut(usize),
 }
 

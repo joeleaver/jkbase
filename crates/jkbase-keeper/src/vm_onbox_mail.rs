@@ -207,8 +207,12 @@ async fn log_cases(b: &mut Bench) {
     let log = d.log();
     let ends = commits(&log).0;
     d.put_log(&log[..ends[ends.len() - 1] - 3]);
-    d.check("  its log cut short", Says("the log's last"), DAY)
-        .await;
+    d.check(
+        "  its log cut short",
+        Says("the newest changes may be missing"),
+        DAY,
+    )
+    .await;
 
     let d = Disk::of(b, "good");
     let mut log = d.log();
@@ -288,7 +292,7 @@ async fn power_cuts(b: &mut Bench) {
         let before = d.b.failed.len();
         let got = d.check(&format!("  a power cut ({name})"), Good, DAY).await;
         match got {
-            Outcome::Good(w) if w.contains("the log's last") => short += 1,
+            Outcome::Good(g) if g.newest_may_be_missing => short += 1,
             Outcome::Good(_) => whole += 1,
             // As honest: it is tried again with the next copy.
             Outcome::CouldNotTell(w) if w.contains("gap near its end") => {
