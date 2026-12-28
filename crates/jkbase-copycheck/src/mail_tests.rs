@@ -305,10 +305,19 @@ fn names_are_the_servers() {
 }
 
 #[test]
-fn a_disk_without_a_store_or_with_a_damaged_log_is_bad() {
+fn the_log_is_judged_beside_the_stores_files() {
     let dir = tempfile::tempdir().unwrap();
-    assert_eq!(why(log_of(dir.path()).map(drop)).0, "bad");
-    std::fs::create_dir(dir.path().join("db")).unwrap();
-    std::fs::write(dir.path().join("db/wal.log"), b"RHYPWAL\x01").unwrap();
-    assert_eq!(log_of(dir.path()).ok().unwrap(), b"RHYPWAL\x01");
+    let judged = || judge_log(dir.path());
+    let is_bad = |r| matches!(r, Err(Stop::Bad(_)));
+    assert!(matches!(judged(), Err(Stop::CouldNotTell(_))), "no store");
+    let put = |name: &str, b: &[u8]| std::fs::write(dir.path().join(name), b).unwrap();
+    std::fs::create_dir(dir.path().join("sst")).unwrap();
+    put("wal.log", b"RHYPWAL\x01");
+    assert!(is_bad(judged()), "no list of tables");
+    put("sst/MANIFEST", b"");
+    assert!(matches!(judged(), Ok(Log::Whole)));
+    std::fs::remove_file(dir.path().join("wal.log")).unwrap();
+    assert!(matches!(judged(), Err(Stop::CouldNotTell(_))), "new");
+    put("sst/00000001.sst", b"");
+    assert!(is_bad(judged()), "no log");
 }

@@ -43,6 +43,7 @@ impl Rig {
             main: &main,
             parts,
             index_seq: Some(9),
+            full: false,
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -156,11 +157,10 @@ fn what_no_vm_is_needed_for() {
         (CopyKind::Item(ItemKind::Files), true),
         (CopyKind::Item(ItemKind::Database), true),
         (CopyKind::Item(ItemKind::Disk), true),
-        (CopyKind::Item(ItemKind::Mail), false),
+        (CopyKind::Item(ItemKind::Mail), true),
     ] {
         assert_eq!(rig.checker.knows(kind), knows);
     }
-    unsure(&rig.check(CopyKind::Item(ItemKind::Mail), &[], 60), "kind");
     rig.checker.keep_free = u64::MAX;
     unsure(&rig.files(), "no room");
     for len in [0, 1000] {
@@ -213,4 +213,22 @@ fn a_disk_without_room_for_its_holes_is_not_judged() {
     rig.checker.keep_free = free.saturating_sub(1 << 30);
     let disk = CopyKind::Item(ItemKind::Disk);
     unsure(&rig.check(disk, &[], 60), "no room");
+}
+
+/// Its starter knows it by the order, and it gets a disk's time besides the server's own.
+#[test]
+fn a_mail_disk_is_a_disk_and_a_server_beside_it() {
+    let some = Kind::Mail { every: false };
+    let every = Kind::Mail { every: true };
+    let gib = 1 << 30;
+    assert!(own_time(some, gib) >= own_time(Kind::Disk, gib) + Duration::from_secs(BASE_SECS));
+    assert_eq!(
+        own_time(every, gib),
+        own_time(some, gib) + Duration::from_secs(512)
+    );
+    assert_eq!(scratch_size(some, 4 * gib), 2 * gib);
+    assert_eq!(
+        guest_kind(CopyKind::Item(ItemKind::Mail), true),
+        Some(every)
+    );
 }

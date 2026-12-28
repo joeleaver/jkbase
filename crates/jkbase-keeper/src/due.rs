@@ -24,14 +24,8 @@ use jkbase_backup::ItemKind;
 /// A little under a week and a day, so that a run starting earlier than the last isn't too soon.
 pub const WEEK: u64 = 7 * DAY - DAY / 2;
 const NEXT_DAY: u64 = DAY - DAY / 4;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Depth {
-    /// Open it, for a verdict.
-    Whole,
-    /// Only read back its parts that are new: a mail copy between two weekly checks.
-    Parts,
-}
+/// How often every body of a mail copy is read ([`full`]).
+const MONTH: u64 = 28 * DAY;
 
 /// Checks of one item that may come to nothing in one run.
 const UNSURE_A_DAY: usize = 2;
@@ -107,7 +101,7 @@ impl Tries<'_> {
 }
 
 /// The copy of `item` to check next in the run that began at `now`.
-pub fn next(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> Option<(u32, Depth)> {
+pub fn next(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> Option<u32> {
     let t = Tries { inv, notes, now };
     // A copy that arrived during the run is tomorrow's. One given up isn't tried in vain again.
     let usable = |i: &u32| {
@@ -117,7 +111,6 @@ pub fn next(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> Option<(u3
     };
     let copies: Vec<u32> = item.copies.iter().copied().filter(usable).collect();
     let newest = *copies.last()?;
-    let whole = |i: u32| Some((i, Depth::Whole));
     let since = &copies[after(item, item.newest_good, &copies)..];
 
     let unsure = item.copies.iter().filter(|i| t.tried_now(**i)).count();
@@ -131,24 +124,23 @@ pub fn next(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> Option<(u3
         let good = item.told_good.and_then(|i| t.checked(i));
         let wanted = item.retired.is_none() || (notes.rebuilding && good.is_none());
         let wanted = wanted && good.is_none_or(|c| c.unix != now);
-        return t.longest(since).filter(|_| wanted).and_then(whole);
+        return t.longest(since).filter(|_| wanted);
     }
     if item.retired.is_some() {
         let wanted = notes.rebuilding && item.newest_good.is_none();
-        return t.first(&copies).filter(|_| wanted).and_then(whole);
+        return t.first(&copies).filter(|_| wanted);
     }
     let Some(good) = item.newest_good else {
         // Nothing to rely on: whatever nobody could judge, then the newest again.
         return t
             .first(&copies)
-            .or_else(|| older(t.checked(newest), NEXT_DAY, now).then_some(newest))
-            .and_then(whole);
+            .or_else(|| older(t.checked(newest), NEXT_DAY, now).then_some(newest));
     };
     // After a bad one, back through whatever nobody looked at since the good one: a newer copy
     // that opens must not age out unseen behind it.
     let bad_since = since.iter().any(|i| t.checked(*i).is_some_and(|c| !c.good));
     if bad_since && let Some(i) = t.first(since) {
-        return whole(i);
+        return Some(i);
     }
     let every = matches!(
         t.copy(newest).kind,
@@ -163,20 +155,29 @@ pub fn next(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> Option<(u3
     let back = note.is_some_and(|n| n.lost.is_some()) && inv.fault(t.copy(good)).is_none();
     if undecided && !back && older(t.checked(good), WEEK, now) && t.unsure(good).is_none_or(untried)
     {
-        return whole(good);
+        return Some(good);
     }
     let due = match t.checked(newest) {
         None => every || undecided || older(t.checked(good), WEEK, now),
         Some(c) => older(Some(c), if c.good { WEEK } else { NEXT_DAY }, now),
     };
     if due {
-        return whole(t.first(since).unwrap_or(newest));
+        return Some(t.first(since).unwrap_or(newest));
     }
     if older(t.checked(good), WEEK, now) {
-        return whole(good);
+        return Some(good);
     }
-    let mail = t.copy(newest).kind == CopyKind::Item(ItemKind::Mail);
-    (mail && t.checked(newest).is_none()).then_some((newest, Depth::Parts))
+    None
+}
+
+/// Whether the check of `item` now due reads everything there is: a mail copy's other checks read
+/// some of its letters' bodies. So does its first of each four weeks, and any after a bad one,
+/// or what a full check found would be good again the next day for want of looking.
+pub fn full(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> bool {
+    let t = Tries { inv, notes, now };
+    let last = item.copies.iter().filter_map(|i| t.checked(*i));
+    last.max_by_key(|c| c.unix)
+        .is_none_or(|c| !c.good || c.unix / MONTH != now / MONTH)
 }
 
 /// Where in `copies`, some of the item's in their order, those newer than `good` begin.

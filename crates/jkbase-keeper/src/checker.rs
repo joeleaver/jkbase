@@ -14,7 +14,8 @@
 //! - a files index parses, in one of [`jkbase_backup::record::INDEX_LAYOUTS`], holds
 //!   [`CopyFiles::index_seq`], and names no local segment without a part listed with the same facts and no
 //!   remote (slow-tier) segment as a part (jkbase_backup::record, module docs);
-//! - a mail tree parses and every body it names is a part.
+//! - a mail VM's disk passes as a disk, its store's log has lost nothing that was synced, and the
+//!   mail server serves every letter's entry and the bodies asked for ([`CopyFiles::full`]).
 
 use async_trait::async_trait;
 use jkbase_backup::ItemKind;
@@ -39,17 +40,19 @@ pub struct Part {
     pub facts: [u8; 32],
 }
 
-/// A decrypted copy on local disk. The files are the checker's to read, never to write, but for a
-/// disk's image, which its check changes; the keeper removes them once it answers.
+/// A decrypted copy on local disk. The files are the checker's to read, never to write, but for the
+/// image of an app's or a mail VM's disk, which its check changes; the keeper removes them once it answers.
 #[derive(Debug, Clone, Copy)]
 pub struct CopyFiles<'a> {
     pub kind: CopyKind,
-    /// The main file: database tar, disk image, index, mail tree or control store.
+    /// The main file: database tar, disk image, index or control store.
     pub main: &'a Path,
     /// Every part, sorted by id. Empty for kinds that have none.
     pub parts: &'a [Part],
     /// What a files index must hold as its sequence number; `None` for every other kind.
     pub index_seq: Option<u64>,
+    /// Of a mail copy: read every letter's body, not some. Nothing to other kinds.
+    pub full: bool,
 }
 
 /// What a check found.

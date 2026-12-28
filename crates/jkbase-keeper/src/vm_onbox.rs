@@ -44,6 +44,7 @@ impl Bench {
         };
         let before = std::fs::read(&c.main).unwrap();
         let files = CopyFiles {
+            full: true,
             kind: c.kind,
             main: &c.main,
             parts: &c.parts,

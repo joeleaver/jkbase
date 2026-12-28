@@ -16,7 +16,7 @@
 
 use crate::checker::{Checker, CopyFiles, CopyKind, Outcome, Part};
 use crate::config::Setup;
-use crate::due::Depth;
+use crate::due;
 use crate::line::{self, Entry, Owner, Spot, TURNS};
 use crate::losses;
 use crate::notes::{Checked, Notes, PartLog, Store};
@@ -93,8 +93,6 @@ enum Step {
     CouldNotTell(String),
     /// Out of bytes or time: what was read is kept, the rest is for another turn.
     Later,
-    /// [`Depth::Parts`]: read back, and nothing said about the copy.
-    Read,
 }
 
 /// Check what is due. What came of it is in the notes: a verdict, or why there is none, or since
@@ -256,7 +254,7 @@ impl Day<'_> {
         loop {
             let items = rules::items(inv, &self.notes.verdicts());
             let item = &items[&subject];
-            let Some((i, depth)) = losses::next(inv, item, self.notes, now) else {
+            let Some(i) = losses::next(inv, item, self.notes, now) else {
                 return Ok(End::Done);
             };
             // But the second try of the day comes with the first.
@@ -296,7 +294,7 @@ impl Day<'_> {
                         work: self.work,
                         checker: self.checker,
                         c,
-                        depth,
+                        full: due::full(inv, item, self.notes, now),
                     };
                     turn.progress = false;
                     let step = job.run(log, &mut self.budget, turn).await?;
@@ -305,7 +303,7 @@ impl Day<'_> {
                     step
                 }
             };
-            if let (Some(b), Step::Later | Step::Read) = (before, &step) {
+            if let (Some(b), Step::Later) = (before, &step) {
                 // One that has read something had its turn; the rest is for the next.
                 self.notes.undo(subject, &c.name, b, !turn.progress);
             }
@@ -336,10 +334,6 @@ impl Day<'_> {
                     }
                     return Ok(End::Aside { idle });
                 }
-                Step::Read => {
-                    self.open.remove(&subject);
-                    return Ok(End::Done);
-                }
             };
             tracing::info!(copy = %at, good, why, "checked");
             let unix = now;
@@ -360,7 +354,8 @@ struct Job<'a> {
     work: &'a Path,
     checker: &'a dyn Checker,
     c: &'a CopyView,
-    depth: Depth,
+    /// [`due::full`].
+    full: bool,
 }
 
 /// `Err` is the step to end on.
@@ -420,9 +415,6 @@ impl Job<'_> {
         };
         if let Err(step) = self.read_back(&parts, log, budget, turn).await? {
             return Ok(Err(step));
-        }
-        if self.depth == Depth::Parts {
-            return Ok(Ok(Step::Read));
         }
         Ok(self.main(&r, parts, budget, turn).await)
     }
@@ -538,7 +530,9 @@ impl Job<'_> {
         let main = dir.path().join("main");
         let (s3, work) = (&self.s.nightly, dir.path());
         match r.kind {
-            ItemKind::Disk => jkbase_backup::fetch_disk_image(s3, f, work, &main).await,
+            ItemKind::Disk | ItemKind::Mail => {
+                jkbase_backup::fetch_disk_image(s3, f, work, &main).await
+            }
             _ => jkbase_backup::fetch_file(s3, f, work, &main).await,
         }
         .map_err(judge)?;
@@ -572,6 +566,7 @@ impl Job<'_> {
             main,
             parts,
             index_seq,
+            full: self.full,
         };
         let began = Instant::now();
         let asked = self.checker.check(files, limit);

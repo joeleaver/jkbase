@@ -1,27 +1,67 @@
 //! The mail store's log, read before the mail server opens it.
 //!
-//! The server drops the log from where it stops making sense and says nothing of it: after a power
-//! cut that is the end of the writes that were under way. Damage further up looks the same to it,
-//! and takes every letter and account after it along. What was synced has no gap, so whole records
-//! after a break are taken for damage. The copy is of a disk as after a power cut, though: writes
-//! not yet synced may have reached it out of order, and leave such a gap too. That case isn't told
-//! apart here.
+//! The server drops the log from where it stops making sense and says nothing of it, whether that
+//! is a write a power cut tore or damage that takes every later letter along. So it is judged here
+//! first. The copy is of a disk as after a power cut, with no help from the guest: what wasn't
+//! synced yet may be there, torn, zeros, older bytes, or whole after a gap.
+//!
+//! **What the engine does** (rhypedb-storage's `lsm/commit.rs`, `wal.rs`, `lsm.rs`, `lsm/flush.rs`):
+//! - Commits go out in groups. A group is one write at the log's end, then an fsync, and only then
+//!   comes the next. Two or more commits share one up to 1 MiB; a larger group is one commit.
+//!   So **all that can be in flight is one group, and all before it is synced.**
+//! - A write that failed is cut off, or the log replaced, before anything follows it.
+//! - The manifest is durable before the log is made; the log's head before its first commit. A
+//!   flush puts a new log, synced, in the old one's place by a rename. The first table comes from
+//!   a flush.
+//!
+//! **What follows**, with E where the last commit ends that replay reaches:
+//! - Nothing after E: whole.
+//! - A whole commit that starts after E and ends over a group's size past it: its group began
+//!   after E, so what lies between was synced, and is broken. Bad.
+//! - Anything else after E may be the group in flight, of which nobody was told, or the last
+//!   synced one, damaged. The bytes are the same: not told, unless the server finds more.
+//! - No log, or one without its head, is damage once there is a table; before, it may be a store
+//!   being made. No manifest beside a log with its head is damage.
+//!
+//! **What no copy shows:** a log that ends at the end of a commit, with synced ones gone behind it.
 
 use crate::judge::Stop;
 
 /// As rhypedb-storage writes it (its `wal.rs`): a name, the format's number, then records.
 const NAME: &[u8] = b"RHYPWAL";
 const FORMAT: u8 = 1;
+const START: usize = NAME.len() + 1;
 /// CRC-32 of all that follows, version, type, the lengths of key and value; then those two.
 const HEAD: usize = 21;
 const COMMIT: u8 = 3;
 /// The types there are: 1 to this.
 const LAST_TYPE: u8 = 4;
-/// What may be summed in the search for a whole record after a break. Only bytes made for it
+/// A commit's last record from its type on: no key, and 8 bytes of value.
+const FOOTER: [u8; 9] = [COMMIT, 0, 0, 0, 0, 0, 0, 0, 8];
+/// More than several commits are ever written in at once: twice the engine's limit, which it
+/// counts only about.
+const GROUP: usize = 2 << 20;
+/// What may be summed in the search for whole commits after a break. Only bytes made for it
 /// need more.
 const MOST_SUMMED: u64 = 4 << 30;
 
+/// What else there is of the store.
+#[derive(Clone, Copy)]
+pub struct Files {
+    pub manifest: bool,
+    /// Any table.
+    pub table: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Log {
+    Whole,
+    /// It ends in what may be a power cut's or not: at best the copy isn't told. Why.
+    Torn(&'static str),
+}
+
 struct Record {
+    version: u64,
     kind: u8,
     len: usize,
     /// What a commit says it has before it.
@@ -35,146 +75,126 @@ fn length(b: &[u8]) -> Option<usize> {
     (len <= b.len()).then_some(len)
 }
 
-fn record(b: &[u8]) -> Option<Record> {
+fn record(b: &[u8], summed: &mut u64) -> Option<Record> {
     let len = length(b)?;
+    *summed += len as u64;
     if crc32fast::hash(&b[4..len]).to_be_bytes() != b[..4] {
         return None;
     }
     let value = &b[len - u32::from_be_bytes(b[17..21].try_into().expect("4 bytes")) as usize..len];
     Some(Record {
+        version: u64::from_be_bytes(b[4..12].try_into().expect("8 bytes")),
         kind: b[12],
         len,
         count: value.try_into().ok().map(u64::from_be_bytes),
     })
 }
 
-/// Whether all of it that was ever whole still is.
-pub fn judge(log: &[u8]) -> Result<(), Stop> {
-    judge_within(log, MOST_SUMMED)
+/// Whole commits in a row.
+struct Run {
+    /// Where the last one ends.
+    end: usize,
+    /// The last one's version.
+    version: u64,
+    commits: usize,
+    /// It stopped at a whole record of a type not known here.
+    unknown: bool,
 }
 
-fn judge_within(log: &[u8], most: u64) -> Result<(), Stop> {
+/// The commits from `at` on, as replay takes them.
+fn run(log: &[u8], mut at: usize, summed: &mut u64) -> Run {
+    let mut run = Run {
+        end: at,
+        version: 0,
+        commits: 0,
+        unknown: false,
+    };
+    let mut pending = 0;
+    while let Some(r) = record(&log[at..], summed) {
+        at += r.len;
+        match r.kind {
+            COMMIT if r.count != Some(pending) => break,
+            COMMIT => {
+                pending = 0;
+                run.end = at;
+                run.version = r.version;
+                run.commits += 1;
+            }
+            1..=LAST_TYPE => pending += 1,
+            _ => {
+                run.unknown = true;
+                break;
+            }
+        }
+    }
+    run
+}
+
+/// Whether what was synced of it is still there.
+pub fn judge(log: Option<&[u8]>, files: Files) -> Result<Log, Stop> {
+    judge_within(log, files, MOST_SUMMED)
+}
+
+fn judge_within(log: Option<&[u8]>, files: Files, most: u64) -> Result<Log, Stop> {
     let bad = |why: &str| Err(Stop::Bad(why.into()));
     let unsure = |why: &str| Err(Stop::CouldNotTell(why.into()));
+    let log = log.unwrap_or_default();
     match log.strip_prefix(NAME) {
         Some([FORMAT, ..]) => {}
         Some([_, ..]) => return unsure("its log is of a format this image doesn't know"),
-        _ => return bad("its log is damaged at its head"),
+        _ if files.table => return bad("its store has lost its log, or the log's head"),
+        // Its head is synced before anything follows it.
+        _ if log.len() > START => return bad("its log is damaged at its head"),
+        _ => return unsure("it holds no mail store, or one that was just being made"),
     }
-    let mut at = NAME.len() + 1;
-    let mut pending = 0;
-    while let Some(r) = record(&log[at..]) {
-        match r.kind {
-            COMMIT if r.count != Some(pending) => {
-                return bad("its log is damaged: a commit lacks some of its records");
-            }
-            COMMIT => pending = 0,
-            1..=LAST_TYPE => pending += 1,
-            _ => return unsure("its log has a record this image doesn't know"),
-        }
-        at += r.len;
+    if !files.manifest {
+        return bad("its store has lost the list of its tables");
     }
     let mut summed = 0;
-    for from in at + 1..log.len() {
-        let rest = &log[from..];
-        let Some(len) = length(rest) else { continue };
-        if !(1..=LAST_TYPE).contains(&rest[12]) {
+    let whole = run(log, START, &mut summed);
+    if whole.unknown {
+        return unsure("its log has a record this image doesn't know");
+    }
+    if whole.end == log.len() {
+        return Ok(Log::Whole);
+    }
+    if log.len() - whole.end <= GROUP {
+        return Ok(Log::Torn(
+            "its log ends in a torn write: a power cut's, or damage to its last letters",
+        ));
+    }
+    // A commit's start is known where it follows another's end. Bytes that only look like one,
+    // within a letter, aren't followed by commits up to the log's end; a log written before this
+    // one, by blocks of it that show through, has lower versions.
+    let mut from = whole.end;
+    while let Some(at) = log[from..].windows(FOOTER.len()).position(|w| w == FOOTER) {
+        let kind = from + at;
+        from = kind + 1;
+        let start = kind - 12;
+        if start < whole.end {
             continue;
         }
-        summed += len as u64;
+        let Some(footer) = record(&log[start..], &mut summed) else {
+            continue;
+        };
+        if footer.version > whole.version {
+            let after = run(log, start + footer.len, &mut summed);
+            if after.unknown {
+                return unsure("its log has a record this image doesn't know");
+            }
+            if after.commits > 0 && after.version > footer.version && after.end == log.len() {
+                return bad("its log is damaged: the mail server would drop letters after it");
+            }
+        }
         if summed > most {
             return unsure("its log ends in something that takes too long to read");
         }
-        if record(rest).is_some() {
-            return bad("its log is damaged: the mail server would drop what comes after");
-        }
     }
-    Ok(())
+    Ok(Log::Torn(
+        "its log ends in a long torn write: a power cut's, or damage",
+    ))
 }
 
 #[cfg(test)]
-pub mod tests {
-    use super::*;
-
-    fn put(log: &mut Vec<u8>, kind: u8, key: &[u8], value: &[u8]) {
-        let mut b = 7u64.to_be_bytes().to_vec();
-        b.push(kind);
-        b.extend((key.len() as u32).to_be_bytes());
-        b.extend((value.len() as u32).to_be_bytes());
-        b.extend([key, value].concat());
-        log.extend(crc32fast::hash(&b).to_be_bytes());
-        log.extend(b);
-    }
-
-    /// Where its commits end, too.
-    fn log(commits: usize) -> (Vec<u8>, Vec<usize>) {
-        let mut log = b"RHYPWAL\x01".to_vec();
-        let mut ends = vec![log.len()];
-        for n in 0..commits {
-            put(&mut log, 1, format!("key {n}").as_bytes(), &[n as u8; 300]);
-            put(&mut log, 2, b"another", b"");
-            put(&mut log, COMMIT, b"", &2u64.to_be_bytes());
-            ends.push(log.len());
-        }
-        (log, ends)
-    }
-
-    fn why(r: Result<(), Stop>) -> (&'static str, String) {
-        match r {
-            Ok(()) => ("good", String::new()),
-            Err(Stop::Bad(why)) => ("bad", why),
-            Err(Stop::CouldNotTell(why)) => ("unsure", why),
-        }
-    }
-
-    #[test]
-    fn a_log_cut_off_anywhere_is_a_power_cuts() {
-        let (whole, _) = log(3);
-        for len in NAME.len() + 1..=whole.len() {
-            assert_eq!(why(judge(&whole[..len])).0, "good", "{len} bytes");
-        }
-    }
-
-    #[test]
-    fn damage_with_whole_records_after_it_is_bad() {
-        let (whole, ends) = log(4);
-        for at in NAME.len() + 1..ends[3] {
-            let mut log = whole.clone();
-            log[at] ^= 0x40;
-            assert_eq!(why(judge(&log)).0, "bad", "byte {at}");
-        }
-        // Lost, not altered.
-        let gone = [&whole[..ends[1]], &whole[ends[1] + 90..]].concat();
-        assert_eq!(why(judge(&gone)).0, "bad");
-    }
-
-    #[test]
-    fn a_record_missing_from_a_commit_is_bad() {
-        let mut log = b"RHYPWAL\x01".to_vec();
-        put(&mut log, 1, b"key", b"value");
-        put(&mut log, COMMIT, b"", &2u64.to_be_bytes());
-        assert_eq!(why(judge(&log)).0, "bad");
-    }
-
-    #[test]
-    fn a_damaged_head_is_bad_and_a_later_format_or_record_not_told() {
-        let (mut whole, _) = log(2);
-        assert_eq!(why(judge(b"")).0, "bad");
-        assert_eq!(why(judge(&whole[..5])).0, "bad");
-        put(&mut whole, 9, b"of tomorrow", b"");
-        assert_eq!(why(judge(&whole)).0, "unsure");
-        whole[7] = 2;
-        assert_eq!(why(judge(&whole)).0, "unsure");
-        whole[0] = 0;
-        assert_eq!(why(judge(&whole)).0, "bad");
-    }
-
-    #[test]
-    fn an_end_made_to_be_slow_is_given_up() {
-        let (mut log, _) = log(1);
-        // Every offset of it is the head of a long record.
-        log.extend([1, 1, 0, 0].repeat(16 << 10));
-        log.extend([1; 64]);
-        assert_eq!(why(judge_within(&log, 1 << 10)).0, "unsure");
-    }
-}
+#[path = "mail_log_tests.rs"]
+pub mod tests;

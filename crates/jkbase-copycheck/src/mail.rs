@@ -15,6 +15,7 @@
 use crate::database::nearly_full;
 use crate::http::{self, Said};
 use crate::judge::Stop;
+use crate::mail_log::{Files, Log};
 use crate::{disk, engine, guest_root, mail_log, mount};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -77,7 +78,7 @@ fn unsure(why: impl Into<String>) -> Stop {
 
 fn served(every: bool, scratch: &Path) -> Result<(), Stop> {
     let volume = scratch.join(MAILBOX);
-    mail_log::judge(&log_of(&volume)?)?;
+    let log = judge_log(&volume.join("db"))?;
     guest_root::build(scratch)?;
     for d in ["mail-upper", "mail-work", "mailbox"] {
         std::fs::create_dir_all(scratch.join(d)).context("the scratch disk")?;
@@ -90,15 +91,33 @@ fn served(every: bool, scratch: &Path) -> Result<(), Stop> {
     let data = scratch.join("mailbox");
     mount("overlay", &data.display().to_string(), "overlay", 0, &over)?;
     guest_root::bind(&data, "data")?;
-    Server::start(scratch, data.join("blobs"))?.judge(every)
+    Server::start(scratch, data.join("blobs"))?.judge(every)?;
+    match log {
+        Log::Whole => Ok(()),
+        // What the server serves without that end is as it was stored, no more.
+        Log::Torn(why) => Err(unsure(why)),
+    }
 }
 
-/// The store's log. A store has one from its first moment.
-fn log_of(volume: &Path) -> Result<Vec<u8>, Stop> {
-    let f = match File::open(volume.join("db/wal.log")) {
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Err(bad("it holds no mail store, or one without its log"));
+/// The log of the store in `db`, beside what else there is of it.
+fn judge_log(db: &Path) -> Result<Log, Stop> {
+    let there = |r: std::io::Result<bool>| r.context("the store's files");
+    let mut files = Files {
+        manifest: there(db.join("sst/MANIFEST").try_exists())?,
+        table: false,
+    };
+    match std::fs::read_dir(db.join("sst")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(anyhow::Error::from(e).context("the store's tables").into()),
+        Ok(entries) => {
+            for e in entries {
+                let name = e.context("the store's tables")?.file_name();
+                files.table |= name.as_encoded_bytes().ends_with(b".sst");
+            }
         }
+    }
+    let f = match File::open(db.join("wal.log")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return mail_log::judge(None, files),
         f => f.context("the store's log")?,
     };
     let mut log = Vec::new();
@@ -107,7 +126,7 @@ fn log_of(volume: &Path) -> Result<Vec<u8>, Stop> {
         .context("reading the store's log")?;
     match log.len() as u64 > MOST_LOG {
         true => Err(unsure("its log is longer than this image reads")),
-        false => Ok(log),
+        false => mail_log::judge(Some(&log), files),
     }
 }
 

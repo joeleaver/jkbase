@@ -734,7 +734,8 @@ As built (8b, fourth part; `mail_letter_ids.rs` in the store, `letter_ids.rs` in
 ## 7. Backups and restore
 
 **The nightly whole-disk copy, as designed in [disk-backups-design.md](disk-backups-design.md), always on for
-`.mail` and not a setting.** The tree, its log and the message bodies are in one image, frozen at one moment.
+`.mail` and not a setting.** The tree, its log and the message bodies are in one image, taken block by block at one moment.
+The guest's file system isn't frozen, as that would need the guest.
 Restored, it is a disk after a power cut, which is what rhypedb's log and the fork's synced bodies are for.
 
 Not chosen, §12.1.1's earlier plan: a snapshot inside the VM (`LsmTree::snapshot_to`) and then the bodies.
@@ -748,9 +749,19 @@ Frequency and storage: nightly, 31 copies, sealed, off-site, about $0.14 a month
 document. **Up to a day of mail can be lost** if the server's disk is. Deleted mail stays in copies for about a
 month; the console says so.
 
-**The keeper's check** (a throwaway microVM) mounts the copy, then for mail also starts Stalwart on it with the
-gate closed: it opens, counts match those recorded, and every body the index names exists with the right
-hash, for a sample weekly and all of them monthly.
+**The keeper's check** (a throwaway microVM without a network) checks the copy's file system, judges the store's log,
+then starts Stalwart on it in a recovery run: every account and letter is listed, and the bodies are read and
+hashed, 2000 at random weekly and all of them in the first check of each four weeks and in any after a bad one.
+
+- **No count is compared.** It could only come from the mail VM, which isn't to be the one to say its backup is good.
+- **The log is judged by us**, as the server drops it from where it stops making sense without a word. The engine syncs
+  each group of commits before it writes the next, so a break with a whole commit after it that can't be of the same
+  group is damage: bad. A torn end may be a power cut's or damage to the last letters: that copy isn't told, unless the
+  server finds something bad in it. The argument is in `jkbase-copycheck`'s `mail_log.rs`.
+- **The program is the one a restore on the keeper's machine would run.** A store it is too old for isn't told, never
+  bad; an older store it opens as an upgrade would, over a scratch disk.
+- **Not seen:** a log that lost its end exactly at the end of a commit; calendars, contacts and files; blocks of tables
+  that no listing reads.
 
 **Restoring.**
 

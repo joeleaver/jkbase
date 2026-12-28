@@ -11,7 +11,7 @@
 //! What is kept and deleted goes by the checks; but while a copy is told bad for a loss, an older
 //! one that is told good is kept as well ([`crate::rules`]).
 
-use crate::due::{self, Depth, WEEK};
+use crate::due::{self, WEEK};
 use crate::notes::{Checked, Lost, Notes};
 use crate::rules::Item;
 use crate::view::{Inventory, Side};
@@ -82,7 +82,7 @@ pub fn recall(n: &mut Notes, last: &KeeperReport) {
 /// whole again. Those come after the item's others. But one that has waited a week goes before
 /// them, no more than one a week, so that neither can keep the other from its check for good.
 /// After a check that came to nothing none has its turn: the second of the day is [`due::next`]'s.
-pub fn next(inv: &Inventory, item: &Item, n: &Notes, now: u64) -> Option<(u32, Depth)> {
+pub fn next(inv: &Inventory, item: &Item, n: &Notes, now: u64) -> Option<u32> {
     let other = due::next(inv, item, n, now);
     let note = |i: u32| n.copies.get(&inv.copies[i as usize].name);
     let unsure = |i: u32| note(i)?.unsure.as_ref();
@@ -105,13 +105,13 @@ pub fn next(inv: &Inventory, item: &Item, n: &Notes, now: u64) -> Option<(u32, D
     let subject = inv.copies[i as usize].subject;
     let last = n.returned.get(&subject).copied().unwrap_or(0);
     let waited = since.max(last) + WEEK <= now;
-    other.filter(|_| !waited).or(Some((i, Depth::Whole)))
+    other.filter(|_| !waited).or(Some(i))
 }
 
 /// Whether checking copy `i` of `item` is its turn for one that is whole again, and not due anyway:
 /// the newest may be tried daily, and have lost a file too.
 pub fn is_turn(inv: &Inventory, item: &Item, n: &Notes, now: u64, i: u32) -> bool {
-    due::next(inv, item, n, now).is_none_or(|(due, _)| due != i)
+    due::next(inv, item, n, now).is_none_or(|due| due != i)
 }
 
 /// The notes as a report tells them. A copy that seems to have lost something, in a listing that

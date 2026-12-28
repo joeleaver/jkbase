@@ -7,6 +7,7 @@ mod arrivals;
 mod daily;
 mod damage;
 mod disks;
+mod mail;
 mod fair;
 mod faults;
 mod hostile;
@@ -37,6 +38,8 @@ use std::time::Duration;
 #[derive(Default)]
 pub struct Reader {
     pub seen: Mutex<Vec<(CopyKind, usize, Option<u64>)>>,
+    /// Which of them were to be read in full.
+    pub full: Mutex<Vec<bool>>,
     /// The room the last one's main file took on disk.
     pub took: Mutex<u64>,
     /// A kind it can't check.
@@ -60,6 +63,7 @@ impl Checker for Reader {
     async fn check(&self, c: CopyFiles<'_>, limit: Duration) -> Answer {
         let seen = (c.kind, c.parts.len(), c.index_seq);
         self.seen.lock().unwrap().push(seen);
+        self.full.lock().unwrap().push(c.full);
         *self.took.lock().unwrap() = std::fs::metadata(c.main).unwrap().blocks() * 512;
         let main = std::fs::read(c.main).unwrap();
         let late = self.moody.is_some_and(|m| main.starts_with(m.as_bytes()));
@@ -222,6 +226,13 @@ impl World {
     pub async fn disk(&mut self, item: ItemId, text: &str) -> Sent {
         let main = self.file(text, FileRole::Main).await;
         let r = CopyRecord::new(item, ItemKind::Disk, self.now, vec![main]);
+        self.record(&r, &[], text.starts_with("good")).await
+    }
+
+    /// A copy of a mail VM's whole disk.
+    pub async fn mail(&mut self, item: ItemId, text: &str) -> Sent {
+        let main = self.file(text, FileRole::Main).await;
+        let r = CopyRecord::new(item, ItemKind::Mail, self.now, vec![main]);
         self.record(&r, &[], text.starts_with("good")).await
     }
 
