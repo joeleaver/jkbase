@@ -93,13 +93,19 @@ pub(super) async fn run(args: AccountArgs) -> anyhow::Result<()> {
         None => client.get(&url),
     };
     let resp = req.header("X-Admin-Token", admin).send().await;
-    let quota: Value = api_json(resp.context("failed to connect to platform API")?).await?;
+    let resp = resp.context("failed to connect to platform API")?;
+    // A server from before the limit wants the fields it knows.
+    if resp.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        anyhow::bail!("this server has no limit on projects per account");
+    }
+    let quota: Value = api_json(resp).await?;
     let (Some(count), Some(max)) = (quota["projects"].as_u64(), quota["projects_max"].as_u64())
     else {
         anyhow::bail!("this server has no limit on projects per account");
     };
     println!("Id:       {id}");
-    println!("Projects: {}", projects_text(count, 0, max));
+    let deleting = quota["projects_deleting"].as_u64().unwrap_or(0);
+    println!("Projects: {}", projects_text(count, deleting, max));
     Ok(())
 }
 

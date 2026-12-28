@@ -13,6 +13,8 @@ pub struct TenantQuotaResponse {
     pub projects_max: u32,
     /// How many it has, those still being deleted included.
     pub projects: usize,
+    /// Of those, the ones still being deleted.
+    pub projects_deleting: usize,
     /// True if this tenant has an override (vs the platform default).
     pub overridden: bool,
 }
@@ -77,11 +79,13 @@ fn permitted(
 fn respond(state: &AppState, tenant_id: &str) -> Response {
     let read = || {
         let limits = state.store.get_tenant_quota(tenant_id)?;
+        let used = state.store.project_use(tenant_id)?;
         anyhow::Ok(TenantQuotaResponse {
             warm_vm_max: limits.warm_vm_max,
             warm_relay_max: limits.warm_relay_max,
             projects_max: limits.projects_max,
-            projects: state.store.project_use(tenant_id)?.count,
+            projects: used.count,
+            projects_deleting: used.deleting,
             overridden: state.store.get_tenant_quota_override(tenant_id)?.is_some(),
         })
     };

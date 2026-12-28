@@ -7,7 +7,7 @@ use crate::offsite::files_send::tests::{PROJECT, Rig, TENANT, rig};
 use jkbase_backup::report::{CopyName, Email, Kept, ReportKey, Subject, Versions};
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::backup_status::ProblemKind;
-use jkbase_control::store::{CopySchedule, CopyVerdict, Project, SentObject};
+use jkbase_control::store::{CopySchedule, CopyVerdict, Project, SentObject, TenantQuotaLimits};
 
 const HOUR: u64 = 60 * 60;
 pub(super) const DAY: u64 = 24 * HOUR;
@@ -482,6 +482,11 @@ async fn one_owner_hides_no_other() {
         tenant_id: Some("flood".into()),
         ..b.r.control.get_project(PROJECT).unwrap().unwrap()
     };
+    let many = |mut q: TenantQuotaLimits| {
+        q.projects_max = u32::MAX;
+        q
+    };
+    b.r.control.update_tenant_quota("flood", many).unwrap();
     for n in 0..MOST_PROBLEMS + 20 {
         let p = project(format!("a{n:04}"));
         b.r.control.create_project(&p).unwrap();

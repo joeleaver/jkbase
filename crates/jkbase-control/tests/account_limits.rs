@@ -169,6 +169,29 @@ async fn at_the_limit_a_create_says_so_and_leaves_the_name_free() {
     );
 }
 
+/// Those refused past the first check let go of the name they had claimed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creates_at_once_share_the_last_place_and_hold_no_names() {
+    let p = Arc::new(Platform::start().await);
+    let t = p.account("t", 19);
+    let creates: Vec<_> = (0..8)
+        .map(|n| {
+            let (p, t) = (p.clone(), t.clone());
+            let body = json!({ "name": format!("race-{n}") });
+            tokio::spawn(async move { p.post(by(&t), "/projects", body).await.0 })
+        })
+        .collect();
+    let mut made = 0;
+    for (n, create) in creates.into_iter().enumerate() {
+        let status = create.await.unwrap();
+        let held = p.store.get_domain(&format!("race-{n}")).unwrap().is_some();
+        assert_eq!(held, status == 201, "race-{n}: {status}");
+        assert!(status == 201 || status == 402, "race-{n}: {status}");
+        made += usize::from(status == 201);
+    }
+    assert_eq!(made, 1);
+}
+
 #[tokio::test]
 async fn an_account_over_the_limit_keeps_what_it_has() {
     let p = Platform::start().await;
