@@ -10,8 +10,9 @@
 //! backup is good. What stands in for one is its log ([`crate::mail_log`]): the server opens a
 //! store that lost the end of it without a word.
 //!
-//! **A good copy's words name what was looked at** ([`Looked`]), as calendars, contacts and files
-//! aren't yet.
+//! First the whole store is read once ([`crate::mail_store`]). Then calendars, contacts, files and
+//! what else a mailbox has are listed as letters are, by a question that makes the server decode
+//! each. **A good copy's words name what was looked at** ([`Looked`]).
 //!
 //! **What the queue's check doesn't prove:** the server lists it by when each letter is due, and
 //! such an entry may outlive its letter, which is then delivered or given up. So an entry without
@@ -24,7 +25,7 @@ use crate::database::nearly_full;
 use crate::http::{self, Said};
 use crate::judge::Stop;
 use crate::mail_log::{Files, Log};
-use crate::{disk, engine, guest_root, mail_log, mount};
+use crate::{disk, engine, guest_root, mail_log, mail_store, mount};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -64,6 +65,17 @@ const PANICKED: i32 = 101;
 /// The letters of the server's base32.
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz792013";
 
+/// What else a mailbox holds, each with something the server must decode the whole of it to answer.
+/// Listing them reads the calendars and address books they are in.
+const DECODED: [(&str, &str); 6] = [
+    ("Mailbox", "name"),
+    ("CalendarEvent", "title"),
+    ("CalendarEventNotification", "event"),
+    ("ContactCard", "name"),
+    ("SieveScript", "name"),
+    ("EmailSubmission", "sendAt"),
+];
+
 type Hash = [u8; 32];
 
 /// `every`: read each body, not [`SOME`].
@@ -86,7 +98,7 @@ fn bad(why: &str) -> Stop {
     Stop::Bad(why.into())
 }
 
-fn unsure(why: impl Into<String>) -> Stop {
+pub fn unsure(why: impl Into<String>) -> Stop {
     Stop::CouldNotTell(why.into())
 }
 
@@ -111,6 +123,7 @@ fn served(every: bool, scratch: &Path) -> Result<String, Stop> {
         &over,
     )?;
     guest_root::bind(&data, "data")?;
+    mail_store::read_whole(Path::new("/root"), &scratch.join("store.log"), program)?;
     let looked = Server::start(scratch, data.join("blobs"))?.judge(every)?;
     Ok(looked.words(&log))
 }
@@ -127,7 +140,10 @@ struct Looked {
 impl Looked {
     fn words(&self, log: &Log) -> String {
         let read = if self.every { "each" } else { "some" };
-        let mut s = format!("mail opened and listed, {read} of the letters read");
+        let mut s = format!(
+            "the whole store read; mail, calendars, contacts and files listed, \
+             {read} of the letters and files read"
+        );
         if self.unheld > 0 {
             s += &format!("; {} queue entries have no letter", self.unheld);
         }
@@ -235,6 +251,23 @@ struct Server {
     served: bool,
 }
 
+/// The mail server's program on this copy, in its own root.
+fn program() -> Command {
+    let mut cmd = Command::new("/opt/stalwart/bin/stalwart");
+    cmd.args(["--config", "/opt/stalwart/etc/config.json"])
+        .env_clear()
+        .env("STALWART_HOSTNAME", "check.invalid")
+        .env("STALWART_RECOVERY_MODE", "1")
+        // It fetches nothing, and there is nowhere to fetch from.
+        .env("STALWART_RECOVERY_MODE_OFFLINE", "1")
+        .env("STALWART_RECOVERY_MODE_BIND", HTTP.ip().to_string())
+        .env("STALWART_RECOVERY_MODE_PORT", HTTP.port().to_string())
+        .env("STALWART_RECOVERY_MODE_LOG_LEVEL", "error")
+        .env("STALWART_RECOVERY_ADMIN", ADMIN);
+    guest_root::enter(&mut cmd);
+    cmd
+}
+
 /// The bodies to read: as they come, or some of all.
 enum Pick {
     Every,
@@ -245,21 +278,10 @@ impl Server {
     fn start(scratch: &Path, blobs: PathBuf) -> Result<Self> {
         let log = scratch.join("server.log");
         let out = File::create(&log)?;
-        let mut cmd = Command::new("/opt/stalwart/bin/stalwart");
-        cmd.args(["--config", "/opt/stalwart/etc/config.json"])
-            .env_clear()
-            .env("STALWART_HOSTNAME", "check.invalid")
-            .env("STALWART_RECOVERY_MODE", "1")
-            // It fetches nothing, and there is nowhere to fetch from.
-            .env("STALWART_RECOVERY_MODE_OFFLINE", "1")
-            .env("STALWART_RECOVERY_MODE_BIND", HTTP.ip().to_string())
-            .env("STALWART_RECOVERY_MODE_PORT", HTTP.port().to_string())
-            .env("STALWART_RECOVERY_MODE_LOG_LEVEL", "error")
-            .env("STALWART_RECOVERY_ADMIN", ADMIN)
-            .stdin(Stdio::null())
+        let mut cmd = program();
+        cmd.stdin(Stdio::null())
             .stdout(out.try_clone()?)
             .stderr(out);
-        guest_root::enter(&mut cmd);
         let child = cmd.spawn().context("starting the mail server")?;
         Ok(Self {
             child,
@@ -306,8 +328,16 @@ impl Server {
             place += accounts.len();
             for a in &accounts {
                 let of = json!({ "accountId": a });
-                if self.letters("Email", of, &mut pick)? > 0 {
+                if self.letters("Email", of.clone(), &mut pick)? > 0 {
                     return Err(bad("a letter its index lists isn't in it"));
+                }
+                if self.letters("FileNode", of.clone(), &mut pick)? > 0 {
+                    return Err(bad("a file its index lists isn't in it"));
+                }
+                for (kind, asked) in DECODED {
+                    if self.each(kind, &of, &[asked], &mut |_| Ok(()))? > 0 {
+                        return Err(bad("something its index lists isn't in it"));
+                    }
                 }
             }
             if accounts.is_empty() {
@@ -322,9 +352,34 @@ impl Server {
         Ok(Looked { every, unheld })
     }
 
-    /// Every letter of one kind, page by page: nothing changes meanwhile. How many are listed and
-    /// not held.
+    /// Every letter, or file, of one kind. How many are listed and not held.
     fn letters(&self, kind: &str, of: Value, pick: &mut Pick) -> Result<usize, Stop> {
+        let asked: &[&str] = match kind {
+            "FileNode" => &["@type", "blobId"],
+            _ => &["blobId"],
+        };
+        self.each(kind, &of, asked, &mut |l| {
+            if l["blobId"].is_null() && matches!(l["@type"].as_str(), Some("Directory" | "SymLink"))
+            {
+                return Ok(());
+            }
+            let hash = l["blobId"].as_str().and_then(hash_of).ok_or_else(odd)?;
+            match pick {
+                Pick::Every => self.body(&hash),
+                Pick::Some { seen, kept } => Ok(keep(seen, kept, hash)?),
+            }
+        })
+    }
+
+    /// Every object of one kind, page by page: nothing changes meanwhile. How many are listed and
+    /// not held.
+    fn each(
+        &self,
+        kind: &str,
+        of: &Value,
+        asked: &[&str],
+        look: &mut dyn FnMut(&Value) -> Result<(), Stop>,
+    ) -> Result<usize, Stop> {
         let (mut place, mut unheld) = (0, 0);
         loop {
             let ids = self.ids(&format!("{kind}/query"), of.clone(), place)?;
@@ -332,21 +387,23 @@ impl Server {
                 return Ok(unheld);
             }
             place += ids.len();
-            for ids in ids.chunks(LETTERS) {
+            let mut left: Vec<&[String]> = ids.chunks(LETTERS).rev().collect();
+            while let Some(ids) = left.pop() {
                 let mut args = of.clone();
                 args["ids"] = json!(ids);
-                args["properties"] = json!(["blobId"]);
-                let said = self.call(&format!("{kind}/get"), &args)?;
+                args["properties"] = json!(asked);
+                let Some(said) = self.call_unless_large(&format!("{kind}/get"), &args)? else {
+                    if ids.len() < 2 {
+                        return Err(unsure("the mail server holds something too large to list"));
+                    }
+                    let (a, b) = ids.split_at(ids.len() / 2);
+                    left.extend([b, a]);
+                    continue;
+                };
                 let list = said["list"].as_array().ok_or_else(odd)?;
                 let named: HashSet<&str> = list.iter().filter_map(|l| l["id"].as_str()).collect();
                 unheld += ids.iter().filter(|id| !named.contains(id.as_str())).count();
-                for l in list {
-                    let hash = l["blobId"].as_str().and_then(hash_of).ok_or_else(odd)?;
-                    match pick {
-                        Pick::Every => self.body(&hash)?,
-                        Pick::Some { seen, kept } => keep(seen, kept, hash)?,
-                    }
-                }
+                list.iter().try_for_each(&mut *look)?;
             }
         }
     }
@@ -365,6 +422,11 @@ impl Server {
         let using = [
             "urn:ietf:params:jmap:core",
             "urn:ietf:params:jmap:mail",
+            "urn:ietf:params:jmap:submission",
+            "urn:ietf:params:jmap:sieve",
+            "urn:ietf:params:jmap:calendars",
+            "urn:ietf:params:jmap:contacts",
+            "urn:ietf:params:jmap:filenode",
             "urn:stalwart:jmap",
         ];
         let body = json!({ "using": using, "methodCalls": [[method, args, "0"]] });
@@ -372,17 +434,32 @@ impl Server {
     }
 
     fn call(&self, method: &str, args: &Value) -> Result<Value, Stop> {
+        self.call_unless_large(method, args)?
+            .ok_or_else(|| unsure("the mail server holds something too large to list"))
+    }
+
+    /// `None` if the answer would be more than the server gives at once.
+    fn call_unless_large(&self, method: &str, args: &Value) -> Result<Option<Value>, Stop> {
         let said = self.post(method, args).context("asking the mail server")?;
         let code = said.code;
         let v: Value = serde_json::from_reader(said.body.take(MOST_SAID)).unwrap_or_default();
         let answer = &v["methodResponses"][0];
         if code == 200 && answer[0] == method {
-            return Ok(answer[1].clone());
+            return Ok(Some(answer[1].clone()));
         }
-        // Its own faults look the same from here: only what it found in the store's tables tells.
-        Err(match says(&self.log, &DAMAGED) {
-            true => bad("the mail server found its store damaged"),
-            false => unsure("the mail server couldn't list what it holds"),
+        if code == 200 && answer[1]["type"] == "requestTooLarge" {
+            return Ok(None);
+        }
+        // Its own faults look the same from here: only what it found in the store tells.
+        Err(match () {
+            _ if says(&self.log, &DAMAGED) => bad("the mail server found its store damaged"),
+            _ if says(&self.log, &NEWER_VALUE) => {
+                unsure("this host's mail server is too old for what the store holds")
+            }
+            _ if says(&self.log, &NOT_DECODED) => {
+                bad("the mail server found something in its store that it can't decode")
+            }
+            _ => unsure("the mail server couldn't list what it holds"),
         })
     }
 
@@ -448,18 +525,30 @@ impl Server {
         }
     }
 
-    /// What a server that is no more says of the copy: only one that found the store damaged, and
-    /// exited by itself, says that it is bad.
+    /// What a server that is no more says of the copy.
     fn ended(&self, status: ExitStatus) -> Stop {
-        let itself = !self.served && !matches!(status.code(), None | Some(0 | PANICKED));
-        if itself && says(&self.log, &engine::NEWER) {
-            return unsure("this host's mail server is too old for its store");
+        match self.served || status.code() == Some(PANICKED) {
+            true => stopped(status),
+            false => died(status, &self.log),
         }
-        if itself && says(&self.log, &DAMAGED) && !says(&self.log, &engine::MACHINE) {
-            return bad("the mail server that would restore it finds its store damaged");
-        }
-        unsure(format!("the mail server stopped ({status})"))
     }
+}
+
+fn stopped(status: ExitStatus) -> Stop {
+    unsure(format!("the mail server stopped ({status})"))
+}
+
+/// What a program that ended before its work was done says of the copy: only one that found the
+/// store damaged, and exited by itself, says that it is bad. The console does so by a panic.
+pub fn died(status: ExitStatus, log: &Path) -> Stop {
+    let itself = !matches!(status.code(), None | Some(0));
+    if itself && says(log, &engine::NEWER) {
+        return unsure("this host's mail server is too old for its store");
+    }
+    if itself && says(log, &DAMAGED) && !says(log, &engine::MACHINE) {
+        return bad("the mail server that would restore it finds its store damaged");
+    }
+    stopped(status)
 }
 
 impl Drop for Server {
@@ -471,6 +560,9 @@ impl Drop for Server {
 
 /// How the store's engine names damage it found.
 const DAMAGED: [&str; 2] = ["SST corrupted", "WAL corrupted"];
+/// How the server names a value it can't decode, and one packed in a way it doesn't know yet.
+const NOT_DECODED: [&str; 2] = ["store.data-corruption", "store.decompress-error"];
+const NEWER_VALUE: [&str; 1] = ["unknown compression dictionary"];
 /// How the server names a body that doesn't unpack.
 const NOT_UNPACKED: [&str; 1] = ["store.decompress-error"];
 

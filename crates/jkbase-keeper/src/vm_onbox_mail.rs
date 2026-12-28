@@ -149,8 +149,42 @@ fn with_commit(log: &[u8], subspace: u8, key: &[u8], value: &[u8]) -> Vec<u8> {
     [log, &put, &footer].concat()
 }
 
+/// `log` with a byte changed in the last value it has for this `field` of something of this
+/// `collection`, by the mail server's numbers, and the sum of its record made anew: the engine
+/// finds nothing wrong.
+fn altered(log: &[u8], collection: u8, field: u8) -> Vec<u8> {
+    let (mut at, mut last) = (START, None);
+    while at < log.len() {
+        let value = at + 21 + word(log, at + 13);
+        let end = value + word(log, at + 17);
+        // The subspace, the account's four bytes, then these. A 0 is stored as 0 and 0xff.
+        let mut key = vec![];
+        let mut stored = log[at + 21..value].iter();
+        while let Some(b) = stored.next() {
+            key.push(*b);
+            if *b == 0 {
+                stored.next();
+            }
+        }
+        if log[at + 12] == PUT
+            && key[0] == b'p' | 0x80
+            && key[5..].starts_with(&[collection, field])
+        {
+            last = Some((at, value, end));
+        }
+        at = end;
+    }
+    let (at, value, end) = last.expect("nothing of the kind in the log");
+    let mut log = log.to_vec();
+    log[(value + end) / 2] ^= 0x5a;
+    let sum = crc32fast::hash(&log[at + 4..end]);
+    log[at..at + 4].copy_from_slice(&sum.to_be_bytes());
+    log
+}
+
 pub async fn cases(b: &mut Bench) {
     store_cases(b).await;
+    whole_store_cases(b).await;
     log_cases(b).await;
     newer_cases(b).await;
     power_cuts(b).await;
@@ -160,12 +194,16 @@ pub async fn cases(b: &mut Bench) {
 async fn store_cases(b: &mut Bench) {
     let (body, table) = (said(b, "body"), said(b, "table"));
     let d = Disk::of(b, "good");
-    d.check("a mailbox", Says("each of the letters read"), DAY)
+    d.check("a mailbox", Says("each of the letters and files read"), DAY)
         .await;
     b.full = false;
     let d = Disk::of(b, "good");
-    d.check("  some of it read", Says("some of the letters read"), DAY)
-        .await;
+    d.check(
+        "  some of it read",
+        Says("some of the letters and files read"),
+        DAY,
+    )
+    .await;
     b.full = true;
     let d = Disk::of(b, "new");
     d.check("  nobody in it yet", Good, DAY).await;
@@ -196,6 +234,30 @@ async fn store_cases(b: &mut Bench) {
     bytes[half] ^= 1;
     d.put(&body, &bytes);
     d.check("  a flipped bit in a body", Bad("body"), DAY).await;
+}
+
+/// Damage beside the mail. Listing mail finds none of it.
+async fn whole_store_cases(b: &mut Bench) {
+    for (what, collection, field) in [
+        ("  a calendar's entry altered", 9, 50),
+        ("  what it says altered", 9, 1),
+        ("  a contact altered", 11, 50),
+        ("  what it says altered", 11, 2),
+        ("  a file's entry altered", 12, 50),
+    ] {
+        let d = Disk::of(b, "good");
+        d.put_log(&altered(&d.log(), collection, field));
+        d.check(what, Bad("can't decode"), DAY).await;
+    }
+    // Settings, which no listing here reads.
+    let table = said(b, "table");
+    let d = Disk::of(b, "good");
+    let mut bytes = d.read(&table);
+    let half = bytes.len() / 2;
+    bytes[half] ^= 1;
+    d.put(&table, &bytes);
+    d.check("  a flipped bit in a table", Bad("store damaged"), DAY)
+        .await;
 }
 
 async fn log_cases(b: &mut Bench) {

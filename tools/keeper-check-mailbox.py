@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make the files of a mail VM's data disk, with some mail in them, for tools/keeper-check-onbox.sh.
+"""Make the files of a mail VM's data disk, with some mail, calendar entries, contacts and files in them, for tools/keeper-check-onbox.sh.
 
   sudo tools/keeper-check-mailbox.py <stalwart> <config.json> <dir> [letters]
   sudo LOAD=1 tools/keeper-check-mailbox.py <stalwart> <config.json> <dir>    store letters until killed
@@ -74,7 +74,8 @@ def ask(method, path, body=None, kind="application/json"):
 
 
 def call(method, arguments):
-    using = ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:stalwart:jmap"]
+    using = ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:stalwart:jmap",
+             "urn:ietf:params:jmap:calendars", "urn:ietf:params:jmap:contacts", "urn:ietf:params:jmap:filenode"]
     status, said = ask("POST", "/jmap/", json.dumps({"using": using, "methodCalls": [[method, arguments, "0"]]}))
     assert status == 200, (method, status, said[:300])
     name, answer, _ = json.loads(said)["methodResponses"][0]
@@ -106,6 +107,24 @@ def store(account, inbox, name, i):
         "e": {"blobId": json.loads(said)["blobId"], "mailboxIds": {inbox: True}}}})
 
 
+def store_others(account, name, n):
+    calendar, book = (call(f"{kind}/get", {"accountId": account})["list"][0]["id"] for kind in ("Calendar", "AddressBook"))
+    for i in range(n):
+        words = random.Random(f"{name} {i}").randbytes(700).hex()
+        status, said = ask("POST", f"/jmap/upload/{account}/", f"file {i} of {name}: {words}".encode(), "text/plain")
+        assert status == 200, (status, said)
+        for kind, value in (
+            ("CalendarEvent", {"@type": "Event", "uid": f"{name}-{i}", "title": f"meeting {i}", "description": words,
+                               "start": "2026-12-01T10:00:00", "timeZone": "Europe/Berlin", "duration": "PT1H",
+                               "calendarIds": {calendar: True}}),
+            ("ContactCard", {"@type": "Card", "version": "1.0", "uid": f"{name}-{i}", "name": {"full": f"Person {i}"},
+                             "notes": {"a": {"note": words}}, "addressBookIds": {book: True}}),
+            ("FileNode", {"@type": "File", "name": f"{i}.txt", "blobId": json.loads(said)["blobId"], "parentId": None}),
+        ):
+            call(f"{kind}/set", {"accountId": account, "create": {"n": value}})
+    call("FileNode/set", {"accountId": account, "create": {"n": {"@type": "Directory", "name": "empty", "parentId": None}}})
+
+
 def all_ids(method, arguments):
     ids = []
     while more := call(method, arguments | {"position": len(ids), "limit": 5000})["ids"]:
@@ -117,9 +136,10 @@ p = start()
 if cost:
     began, wrote = time.time(), 0
     for account in all_ids("x:Account/query", {}):
-        ids = all_ids("Email/query", {"accountId": account})
-        for at in range(0, len(ids), 500):
-            call("Email/get", {"accountId": account, "ids": ids[at:at + 500], "properties": ["blobId"]})
+        for kind, asked in (("Email", "blobId"), ("CalendarEvent", "title"), ("ContactCard", "name"), ("FileNode", "blobId")):
+            ids = all_ids(f"{kind}/query", {"accountId": account})
+            for at in range(0, len(ids), 500):
+                call(f"{kind}/get", {"accountId": account, "ids": ids[at:at + 500], "properties": [asked]})
         used = subprocess.run(["du", "-sm", os.path.join(over, "upper")], capture_output=True, text=True, check=True)
         wrote = max(wrote, int(used.stdout.split()[0]))
     with open(f"/proc/{p.pid}/status") as f:
@@ -151,6 +171,7 @@ for name in ("ann", "ben") if letters else ():
     inbox = inbox_of(account)
     with ThreadPoolExecutor(8) as pool:
         list(pool.map(lambda i: store(account, inbox, name, i), range(letters)))
+    store_others(account, name, max(3, letters // 20))
 p.kill()
 p.wait()
 os.rename(os.path.join(root, "data"), data)

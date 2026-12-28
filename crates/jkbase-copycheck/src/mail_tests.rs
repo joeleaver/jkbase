@@ -10,10 +10,14 @@ use std::sync::{Arc, Mutex};
 struct Fake {
     /// By account; the queue's under `None`.
     letters: HashMap<Option<&'static str>, Vec<Hash>>,
+    /// The second account's; a directory comes after them.
+    files: Vec<Hash>,
     bodies: HashMap<Hash, Vec<u8>>,
     /// Instead of the answer to this method, or to a download.
     instead: HashMap<&'static str, String>,
     read: Vec<String>,
+    /// What of [`DECODED`] was given out.
+    listed: Vec<String>,
 }
 
 fn sum(b: &[u8]) -> Hash {
@@ -29,7 +33,18 @@ fn mailbox() -> Fake {
             f.bodies.insert(sum(&body), body);
         }
     }
+    for i in 0..3 {
+        let body = format!("file {i}").into_bytes();
+        f.files.push(sum(&body));
+        f.bodies.insert(sum(&body), body);
+    }
     f
+}
+
+/// An answer to a call that isn't `method`'s own.
+fn answered(method: &str, said: Value) -> String {
+    let v = json!({ "methodResponses": [[method, said, "0"]] });
+    String::from_utf8(http(200, v.to_string().as_bytes())).unwrap()
 }
 
 fn http(code: u16, body: &[u8]) -> Vec<u8> {
@@ -83,7 +98,39 @@ impl Fake {
                 });
                 json!({ "list": list.collect::<Vec<_>>() })
             }
-            _ => panic!("{method}"),
+            "FileNode/query" if account == Some("c") => {
+                json!({ "ids": page((0..=self.files.len()).map(|i| i.to_string()).collect()) })
+            }
+            "FileNode/query" => json!({ "ids": [] }),
+            "FileNode/get" => {
+                let ids = args["ids"].as_array().unwrap().iter();
+                let list = ids.map(|id| {
+                    let n: usize = id.as_str().unwrap().parse().unwrap();
+                    match self.files.get(n) {
+                        Some(h) => json!({ "id": id, "@type": "File", "blobId": blob_id(h) }),
+                        None => json!({ "id": id, "@type": "Directory", "blobId": null }),
+                    }
+                });
+                json!({ "list": list.collect::<Vec<_>>() })
+            }
+            _ => {
+                let (kind, what) = method.split_once('/').unwrap();
+                let asked = DECODED.iter().find(|(k, _)| *k == kind);
+                let asked = asked.unwrap_or_else(|| panic!("{method}")).1;
+                match what {
+                    "query" => json!({ "ids": page(vec!["0".into(), "1".into(), "2".into()]) }),
+                    _ if args["properties"] != json!([asked]) => panic!("{args}"),
+                    // It gives one at a time.
+                    _ if args["ids"].as_array().unwrap().len() > 1 => {
+                        return answered("error", json!({ "type": "requestTooLarge" })).into();
+                    }
+                    _ => {
+                        self.listed
+                            .push(format!("{}{kind}{}", account.unwrap(), args["ids"][0]));
+                        json!({ "list": [{ "id": args["ids"][0] }] })
+                    }
+                }
+            }
         };
         let v = json!({ "methodResponses": [[method, answer, "0"]] });
         http(200, v.to_string().as_bytes())
@@ -169,6 +216,9 @@ fn a_whole_mailbox_is_good_and_each_body_was_read() {
         let fake = r.fake.lock().unwrap();
         let read: HashSet<_> = fake.read.iter().map(|id| hash_of(id).unwrap()).collect();
         assert_eq!(read, fake.bodies.keys().copied().collect());
+        // Every one of each kind, in both accounts, once.
+        let listed: HashSet<_> = fake.listed.iter().collect();
+        assert_eq!((listed.len(), fake.listed.len()), (36, 36));
     }
 }
 
@@ -220,7 +270,15 @@ fn a_body_that_does_not_unpack_is_bad_if_its_file_can_be_read() {
 fn a_failed_listing_is_bad_only_if_the_store_is_damaged() {
     let error = json!({ "methodResponses": [["error", {"type": "serverUnavailable"}, "0"]] });
     let error = String::from_utf8(http(200, error.to_string().as_bytes())).unwrap();
-    for method in ["Email/query", "Email/get", "x:QueuedMessage/query"] {
+    for method in [
+        "Email/query",
+        "Email/get",
+        "x:QueuedMessage/query",
+        "CalendarEvent/query",
+        "CalendarEvent/get",
+        "ContactCard/get",
+        "FileNode/query",
+    ] {
         let mut f = mailbox();
         f.instead.insert(method, error.clone());
         let mut r = run(f, UP);
@@ -228,7 +286,46 @@ fn a_failed_listing_is_bad_only_if_the_store_is_damaged() {
         std::fs::write(&r.server.log, "reason = \"SST corrupted: secret\"").unwrap();
         let (verdict, why) = r.read(true);
         assert!(verdict == "bad" && !why.contains("secret"), "{why}");
+        for said in NOT_DECODED {
+            std::fs::write(&r.server.log, format!("ERROR ({said}) secret")).unwrap();
+            let (verdict, why) = r.read(true);
+            assert!(verdict == "bad" && !why.contains("secret"), "{why}");
+            let newer = format!("ERROR ({said}) unknown compression dictionary 9");
+            std::fs::write(&r.server.log, newer).unwrap();
+            assert_eq!(r.read(true).0, "could not tell", "{method}");
+        }
     }
+}
+
+#[test]
+fn a_calendar_entry_contact_or_file_listed_and_not_held_is_bad() {
+    for method in ["CalendarEvent/get", "ContactCard/get", "FileNode/get"] {
+        let mut f = mailbox();
+        let none = answered(method, json!({ "list": [] }));
+        f.instead.insert(method, none);
+        assert_eq!(run(f, UP).read(true).0, "bad", "{method}");
+    }
+}
+
+#[test]
+fn a_files_body_is_read_as_a_letters() {
+    let mut f = mailbox();
+    f.bodies.insert(f.files[2], b"file 3".to_vec());
+    assert_eq!(run(f, UP).read(true).0, "bad");
+    // One that says it is a file has a body.
+    let mut f = mailbox();
+    let bare = json!({ "list": [{ "id": "0", "@type": "File", "blobId": null }] });
+    f.instead
+        .insert("FileNode/get", answered("FileNode/get", bare));
+    assert_eq!(run(f, UP).read(true).0, "could not tell");
+}
+
+#[test]
+fn one_thing_too_large_to_list_is_not_told() {
+    let mut f = mailbox();
+    let large = answered("error", json!({ "type": "requestTooLarge" }));
+    f.instead.insert("ContactCard/get", large);
+    assert_eq!(run(f, UP).read(true).0, "could not tell");
 }
 
 #[test]
@@ -258,13 +355,15 @@ fn a_queue_entry_without_a_letter_is_counted_and_not_bad() {
 #[test]
 fn a_good_copys_words_say_what_was_looked_at() {
     let mut looked = run(mailbox(), UP).server.read_all(false).ok().unwrap();
-    let some = "mail opened and listed, some of the letters read";
+    let some = "the whole store read; mail, calendars, contacts and files listed, \
+                some of the letters and files read";
     assert_eq!(looked.words(&Log::Whole), some);
     looked.every = true;
     looked.unheld = 2;
     assert_eq!(
         looked.words(&Log::Cut(70)),
-        "mail opened and listed, each of the letters read; 2 queue entries have no letter; \
+        "the whole store read; mail, calendars, contacts and files listed, \
+         each of the letters and files read; 2 queue entries have no letter; \
          the log's last 70 bytes are unreadable and aren't in it"
     );
 }

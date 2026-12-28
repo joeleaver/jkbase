@@ -224,7 +224,9 @@ fn a_mail_disk_is_a_disk_and_a_server_beside_it() {
     let some = Kind::Mail { every: false };
     let every = Kind::Mail { every: true };
     let gib = 1 << 30;
-    assert!(own_time(some, gib) >= own_time(Kind::Disk, gib) + Duration::from_secs(BASE_SECS));
+    // The last is for the store, read whole.
+    let more = Duration::from_secs(BASE_SECS + 128);
+    assert_eq!(own_time(some, gib), own_time(Kind::Disk, gib) + more);
     assert_eq!(
         own_time(every, gib),
         own_time(some, gib) + Duration::from_secs(512)

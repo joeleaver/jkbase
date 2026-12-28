@@ -108,7 +108,9 @@ fn scratch_size(kind: Kind, len: u64) -> u64 {
 /// from end to end, which the unit's cap ([`crate::disk`]: 120 requests a second, of 128 KiB)
 /// leaves more than twice the time for. Of a disk only the
 /// file system's own tables are read, and all of it once more if they look damaged. A mail VM's
-/// is that, then a server asked for its letters, or for all it holds. The
+/// is that, then its store read once from end to end, part by part (the store is less than the disk,
+/// and only the reading by the console, of its search index, is slower than the drive), then a
+/// server asked for its letters, or for all it holds. The
 /// others are read a page at a time in no order the disk likes, 64 of them a second when it is
 /// an old and busy one, and are of the server's making, so less likely to hang.
 fn own_time(kind: Kind, len: u64) -> Duration {
@@ -116,7 +118,8 @@ fn own_time(kind: Kind, len: u64) -> Duration {
         Kind::Disk => return Duration::from_secs(disk_secs(len)),
         Kind::Mail { every } => {
             let bodies = if every { len / (2 * MIB) } else { 0 };
-            return Duration::from_secs(disk_secs(len) + BASE_SECS + bodies);
+            let store = len / (8 * MIB);
+            return Duration::from_secs(disk_secs(len) + BASE_SECS + store + bodies);
         }
         Kind::Database => 2 * MIB,
         _ => MIB / 4,
