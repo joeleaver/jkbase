@@ -3,6 +3,7 @@
 use super::mailboxes::{NOW, ROOM, mbx, two};
 use super::*;
 use jkbase_backup::{ItemId, ItemKind};
+use test_support::BadRow;
 
 /// `a`'s mail server came up, so it has a disk.
 fn on(s: &Store) {
@@ -134,19 +135,18 @@ fn a_row_that_cant_be_read_keeps_no_other_from_its_copy() {
     for p in ["a", "b"] {
         on_of(&s, p);
     }
-    let both = s.mail_disks().unwrap();
+    let both = items(&s);
     assert_eq!(both.len(), 2);
-    let of = |p: &str| both.iter().find(|d| d.project.id == p).unwrap().item;
-    let txn = s.db.begin_write().unwrap();
-    (txn.open_table(BACKUP_ITEMS).unwrap())
-        .insert(of("a").to_string().as_str(), &b"{"[..])
-        .unwrap();
-    txn.commit().unwrap();
-    assert!(
-        s.live_backup_items(&s.get_project("a").unwrap().unwrap())
-            .is_err()
-    );
-    assert_eq!(items(&s), [of("b")], "the item's row");
+    let a = s.mail_disk_item("a", &mbx(&s, "a")).unwrap().unwrap();
+    let mend = BadRow::Item.plant(&s, &a);
+    assert_eq!(items(&s), both, "the item's row: for its copy to fail");
+    assert!(s.mail_disk_item("a", &mbx(&s, "a")).is_err());
+    mend();
+    // One that doesn't even say whose it is may be anything's: a new one is made, once.
+    test_support::plant_item_row(&s, &a, b"{");
+    let anew = items(&s);
+    assert!(anew.len() == 2 && !anew.contains(&a));
+    assert_eq!(items(&s), anew);
 
     let (_d, s) = two();
     for p in ["a", "b"] {

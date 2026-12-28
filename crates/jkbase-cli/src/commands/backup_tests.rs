@@ -23,6 +23,7 @@ fn summary() -> BackupSummary {
             late: false,
             out_of_time: None,
         }],
+        unreadable: vec![],
         not_covered: vec!["mail".into(), "disk".into()],
         limit: Some(BackupLimit {
             used_bytes: 850_000_000,
@@ -395,4 +396,23 @@ fn mailboxes_have_their_own_lines() {
         checked_unix: None,
     });
     assert!(text(&s).contains("changed since the copies below"));
+}
+
+/// What the server can't read is said to be, and never "none".
+#[test]
+fn what_cant_be_read_is_said() {
+    let mut s = summary();
+    s.unreadable = ["disk", "a newer kind"].map(String::from).into();
+    let out = text(&s);
+    assert!(out.contains("CAN'T TELL: the data disk: "), "{out}");
+    assert!(out.contains("CAN'T TELL: something of this project's"));
+    assert!(out.contains("It may be going without new copies."));
+    assert!(
+        out.contains("last copy as of 9 hours ago"),
+        "the rest stays"
+    );
+    s.items.clear();
+    assert!(!text(&s).contains("Copies:     none"));
+    s.unreadable.clear();
+    assert!(text(&s).contains("Copies:     none"));
 }

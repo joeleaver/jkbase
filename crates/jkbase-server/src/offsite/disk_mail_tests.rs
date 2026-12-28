@@ -17,7 +17,7 @@ use std::time::Duration;
 const ROOM: u64 = 64 * MAIL_VM_SHARE_MIB as u64;
 
 /// `tenant`'s project `id` with a mail server that came up, and its disk. No app disk.
-fn mail(r: &Rig, id: &str, tenant: &str) -> ItemId {
+pub(super) fn mail(r: &Rig, id: &str, tenant: &str) -> ItemId {
     let (p, _) = r.project(id, tenant);
     Rig::turn_off(&r.store, &p);
     std::fs::rename(r.devices.image(id), r.devices.image(&vm(id))).unwrap();
@@ -36,7 +36,7 @@ fn plane_on(store: &Store, id: &str, tenant: &str) {
         .unwrap();
 }
 
-fn vm(id: &str) -> String {
+pub(super) fn vm(id: &str) -> String {
     format!("{id}.mail")
 }
 
@@ -45,19 +45,19 @@ fn item(r: &Rig, id: &str) -> ItemId {
     all.iter().find(|d| d.project.id == id).unwrap().item
 }
 
-struct Lane {
-    state: DiskState,
+pub(super) struct Lane {
+    pub(super) state: DiskState,
     lane: DiskLane,
 }
 
-fn lane() -> Lane {
+pub(super) fn lane() -> Lane {
     Lane {
         state: DiskState::with(limits()),
         lane: DiskLane::new(Size::Small),
     }
 }
 
-async fn round(r: &Rig, l: &mut Lane) -> DiskReport {
+pub(super) async fn round(r: &Rig, l: &mut Lane) -> DiskReport {
     let devices = r.devices();
     let round = r.worker.disks_round(&devices, &l.state, &mut l.lane);
     let report = round.await.unwrap();
@@ -65,7 +65,7 @@ async fn round(r: &Rig, l: &mut Lane) -> DiskReport {
     report
 }
 
-fn copied(report: &DiskReport) -> Vec<&str> {
+pub(super) fn copied(report: &DiskReport) -> Vec<&str> {
     let done = report.done.iter();
     done.filter(|(_, o)| *o == Outcome::Copied)
         .map(|(vm, _)| vm.as_str())

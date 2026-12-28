@@ -52,7 +52,8 @@ impl std::error::Error for ProjectLimitReached {}
 
 fn use_in(txn: &impl ReadTxn, tenant_id: &str) -> Result<ProjectUse> {
     let owner = LedgerOwner::Tenant(tenant_id).key()?;
-    let live = project_owners::projects_in(txn, &owner)?.len();
+    let live = project_owners::projects_in(txn, &owner)?;
+    let live = live.read.len() + live.unread.len();
     let mut deleting = 0;
     for row in txn.read_table(PROJECT_TOMBSTONES)?.iter()? {
         let tomb: ProjectTombstone = serde_json::from_slice(row?.1.value())?;

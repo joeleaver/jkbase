@@ -33,14 +33,16 @@ fn of_plane(
     on: bool,
     now: u64,
 ) -> anyhow::Result<MailBackup> {
+    let since = plane.disk_made_unix.unwrap_or(plane.created_unix);
     let mut out = MailBackup {
-        since_unix: Some(plane.created_unix),
+        since_unix: Some(since),
         // The job makes the item: where it never runs, nothing else would call this late.
-        late: crate::store::is_to_come(plane.created_unix, now)
-            || now.saturating_sub(plane.created_unix) >= LATE_AFTER_SECS,
+        late: crate::store::is_to_come(since, now) || now.saturating_sub(since) >= LATE_AFTER_SECS,
         ..MailBackup::default()
     };
     if let Some((id, row)) = store.mail_disk_row(project, &plane.mbx_id)? {
+        // The next copy depends on it.
+        store.unrecorded_upload(&id, now)?;
         let copies = store.fit_mail_copies(&id, now)?;
         out.since_unix = Some(row.created_unix);
         out.late = store.nightly_age(&id, &row, now)?.late;

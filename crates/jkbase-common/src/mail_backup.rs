@@ -30,7 +30,7 @@ pub enum MailBackupState {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailBackup {
     pub state: MailBackupState,
-    /// When it was first due a copy; before the copy job ever looked, when the mailboxes were made.
+    /// When it was first due a copy; before the copy job ever looked, when the disk was made.
     pub since_unix: Option<u64>,
     /// The last copy not known to be bad or gone, checked or not.
     pub last_copy: Option<CopyTimes>,

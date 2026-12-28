@@ -79,8 +79,12 @@ pub(super) fn backfill(txn: &redb::WriteTransaction) -> Result<usize> {
     }
     let mut minted = 0;
     for id in ids {
-        if current_in(txn, &id)?.is_none() && ensure_in(txn, &id)?.is_some() {
-            minted += 1;
+        let had = current_in(txn, &id).map(|i| i.is_some());
+        match had.and_then(|had| Ok(!had && ensure_in(txn, &id)?.is_some())) {
+            Ok(new) => minted += usize::from(new),
+            // No reason not to open the store.
+            Err(e) => tracing::error!(project = %id, error = %format!("{e:#}"),
+                "can't tell whether the project's database has an incarnation"),
         }
     }
     Ok(minted)
@@ -101,8 +105,8 @@ impl Store {
     pub fn record_db_dropped(&self, project_id: &str) -> Result<usize> {
         let txn = self.db.begin_write()?;
         forget_in(&txn, project_id)?;
-        let n =
-            backup_catalogue::retire_in(&txn, project_id, Some(jkbase_backup::ItemKind::Database))?;
+        let databases = Which::Kind(jkbase_backup::ItemKind::Database);
+        let n = backup_catalogue::retire_in(&txn, project_id, databases)?;
         txn.commit()?;
         Ok(n)
     }

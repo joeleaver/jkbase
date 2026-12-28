@@ -263,7 +263,7 @@ pub(super) struct Rig {
     pub(super) dir: tempfile::TempDir,
     pub(super) store: Store,
     pub(super) s3: FakeS3,
-    keeper: Identity,
+    pub(super) keeper: Identity,
     pub(super) recovery: Identity,
     pub(super) worker: Worker,
     pub(super) devices: Arc<StandIn>,
@@ -362,7 +362,7 @@ impl Rig {
         self.store
             .set_disk_backup(&p.id, generation, price)
             .unwrap();
-        self.store.live_backup_items(p).unwrap()[0].0
+        self.store.live_backup_items(p).unwrap().read[0].0
     }
 
     pub(super) fn turn_off(store: &Store, p: &Project) {

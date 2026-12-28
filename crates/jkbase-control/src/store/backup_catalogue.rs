@@ -11,7 +11,8 @@
 //!   for, and [`Store::backup_item`] makes or finds one only while the project is registered
 //!   under that generation, in the same transaction. A delete retires every item in the
 //!   transaction that removes the row, so an item can't be made for a deleted project, nor
-//!   outlive its delete un-retired; a recreated slug gets new items. A database's item also
+//!   outlive its delete un-retired, but for one that can't be read (`catalogue_read`); a
+//!   recreated slug gets new items. A database's item also
 //!   names its DB incarnation (P0-CAT-2, `db_incarnation`): only [`Store::db_backup_item`]
 //!   makes one, and a dropped database is retired in the drop's own transaction.
 //! - **Missing copies never mean deleted; only a retire note does.** Retiring queues the item
@@ -20,6 +21,7 @@
 //!   An item only noted as due ([`Store::note_backup_item`]) is unknown off-host: the delete
 //!   removes it, so a tenant's empty projects, made and deleted, cost no uploads. Its first copy
 //!   makes it a full item before anything is sent, so one cut off anywhere still gets its note.
+//! - **A row that can't be read costs its own thing alone** (P0-CAT-3, `catalogue_read`).
 //! - **Copies are bounded per tenant** ([`Store::may_send_backup_copy`]), counted by when they
 //!   were sent: sent copies are locked for 30 days in Compliance mode, so an on-demand loop
 //!   would otherwise be cost nobody can undo. A disk's counts from the start of its upload
@@ -188,10 +190,14 @@ pub(super) fn backfill_copies_by_record(txn: &redb::WriteTransaction) -> Result<
     let mut by_record = txn.open_table(BACKUP_COPIES_BY_RECORD)?;
     let mut added = 0;
     for entry in copies.iter()? {
-        let (k, v) = entry?;
-        let copy: BackupCopy = serde_json::from_slice(v.value())?;
-        if by_record.get(copy.record.name.as_str())?.is_none() {
-            by_record.insert(copy.record.name.as_str(), k.value().as_bytes())?;
+        let (k, _) = entry?;
+        // By its key ([`copy_key`]): a row that can't be read is indexed like any other.
+        let Some(record) = k.value().splitn(3, ':').nth(2) else {
+            tracing::error!(key = %k.value(), "a backup copy's key can't be read");
+            continue;
+        };
+        if by_record.get(record)?.is_none() {
+            by_record.insert(record, k.value().as_bytes())?;
             added += 1;
         }
     }
@@ -208,72 +214,86 @@ pub(super) fn read_item(
     id: &ItemId,
 ) -> Result<Option<BackupItem>> {
     match table.get(id.to_hex().as_str())? {
-        Some(v) => Ok(Some(serde_json::from_slice(v.value())?)),
+        Some(v) => Ok(Some(serde_json::from_slice(v.value()).with_context(
+            || format!("the row of backup item {id} can't be read"),
+        )?)),
         None => Ok(None),
     }
 }
 
-/// The ids of `project_id`'s items, any incarnation.
+/// The ids of `project_id`'s items, any incarnation. Each is in its entry twice.
 pub(super) fn project_items(txn: &impl ReadTxn, project_id: &str) -> Result<Vec<ItemId>> {
     let index = txn.read_table(BACKUP_ITEMS_BY_PROJECT)?;
     let (lo, hi) = (format!("{project_id}:"), format!("{project_id};"));
     let mut out = Vec::new();
     for entry in index.range(lo.as_str()..hi.as_str())? {
-        let (_, v) = entry?;
-        out.push(ItemId::from_hex(std::str::from_utf8(v.value())?)?);
+        let (k, v) = entry?;
+        let by_value = std::str::from_utf8(v.value()).ok();
+        let by_key = k.value().strip_prefix(lo.as_str());
+        let mut ids = [by_value, by_key].into_iter().flatten();
+        match ids.find_map(|id| ItemId::from_hex(id).ok()) {
+            Some(id) => out.push(id),
+            None => tracing::error!(key = %k.value(), "a project's backup item can't be told"),
+        }
     }
     Ok(out)
 }
 
-/// Retire `project_id`'s live items (only those of `kind`, if given) inside `txn`, queueing
-/// their retire notes; one only [`BackupItem::noted`] is removed instead. Returns how many were
-/// retired. Called by the delete transactions and
-/// [`Store::record_db_dropped`].
+/// Retire `project_id`'s live items that are `which` inside `txn`, queueing their retire notes; one
+/// only [`BackupItem::noted`] is removed instead. Returns how many were retired. Called by the
+/// delete transactions and [`Store::record_db_dropped`].
+///
+/// One that can't be read and is one of those, or may be, is queued as it is: that holds up no delete,
+/// and no copy of it goes before the row can be read ([`Store::retire_queued`]).
 pub(super) fn retire_in(
     txn: &redb::WriteTransaction,
     project_id: &str,
-    kind: Option<ItemKind>,
+    which: Which<'_>,
 ) -> Result<usize> {
-    retire_those(txn, project_id, |i| kind.is_none_or(|k| k == i.kind))
-}
-
-/// [`retire_in`], of the live items that `is_one` picks.
-pub(super) fn retire_those(
-    txn: &redb::WriteTransaction,
-    project_id: &str,
-    is_one: impl Fn(&BackupItem) -> bool,
-) -> Result<usize> {
-    let ids = project_items(txn, project_id)?;
+    let Items { read, unread } = catalogue_read::items_in(txn, project_id)?;
     let now = now_unix();
-    let mut items = txn.open_table(BACKUP_ITEMS)?;
-    let mut pending = txn.open_table(BACKUP_RETIRE_PENDING)?;
     let mut retired = 0;
-    for id in ids {
-        let Some(mut item) = read_item(&items, &id)? else {
-            continue;
-        };
-        if item.retired_unix.is_some() || !is_one(&item) {
-            continue;
+    for (id, item) in read {
+        if item.retired_unix.is_none() && which.is(&item) {
+            retired += usize::from(retire_one(txn, &id, item, now)?);
         }
-        let key = id.to_hex();
-        if item.noted {
-            items.remove(key.as_str())?;
-            txn.open_table(BACKUP_ITEMS_BY_PROJECT)?
-                .remove(by_project_key(project_id, &id).as_str())?;
-            continue;
-        }
-        item.retired_unix = Some(now);
-        items.insert(key.as_str(), serde_json::to_vec(&item)?.as_slice())?;
-        pending.insert(key.as_str(), &[][..])?;
-        retired += 1;
+    }
+    for u in unread.iter().filter(|u| u.may_go_with(which)) {
+        tracing::error!(project = %project_id, item = %u.id,
+            "a deleted thing's backup item can't be read: its copies stay until it can");
+        txn.open_table(BACKUP_RETIRE_PENDING)?
+            .insert(u.id.to_hex().as_str(), &[][..])?;
     }
     Ok(retired)
+}
+
+/// Retire the live item `id`, whose row is `item`, at `now`, or remove it if it is only noted.
+/// Whether it is owed a note.
+pub(super) fn retire_one(
+    txn: &redb::WriteTransaction,
+    id: &ItemId,
+    mut item: BackupItem,
+    now: u64,
+) -> Result<bool> {
+    let key = id.to_hex();
+    let mut items = txn.open_table(BACKUP_ITEMS)?;
+    if item.noted {
+        items.remove(key.as_str())?;
+        txn.open_table(BACKUP_ITEMS_BY_PROJECT)?
+            .remove(by_project_key(&item.project_id, id).as_str())?;
+        return Ok(false);
+    }
+    item.retired_unix = Some(now);
+    items.insert(key.as_str(), serde_json::to_vec(&item)?.as_slice())?;
+    txn.open_table(BACKUP_RETIRE_PENDING)?
+        .insert(key.as_str(), &[][..])?;
+    Ok(true)
 }
 
 /// The live item for `what` of `kind` in `project_id`, incarnation `generation`, made inside
 /// `txn` if there is none. Refuses unless the project is registered under exactly that
 /// generation (P0-CAT-1). `noted`: only to note it ([`BackupItem::noted`]); otherwise a copy is
-/// about to start, and one found noted no longer is.
+/// about to start, and one found noted no longer is. An error if there is one that can't be read.
 pub(super) fn find_or_make(
     txn: &redb::WriteTransaction,
     project_id: &str,
@@ -289,20 +309,15 @@ pub(super) fn find_or_make(
     if project.generation.as_deref() != Some(generation) {
         anyhow::bail!("project {project_id} was re-registered since its data was taken");
     }
-    for id in project_items(txn, project_id)? {
-        let mut items = txn.open_table(BACKUP_ITEMS)?;
-        if let Some(mut item) = read_item(&items, &id)?
-            && item.retired_unix.is_none()
-            && item.project_generation == generation
-            && item.kind == kind
-            && item.what == what
-        {
-            if item.noted && !noted {
-                item.noted = false;
-                items.insert(id.to_hex().as_str(), serde_json::to_vec(&item)?.as_slice())?;
-            }
-            return Ok(id);
+    let live = catalogue_read::items_in(txn, project_id)?.live(Some(generation));
+    if let Some((id, item)) = live.find(Which::Named(kind, what)).readable()? {
+        if item.noted && !noted {
+            let mut item = item.clone();
+            item.noted = false;
+            txn.open_table(BACKUP_ITEMS)?
+                .insert(id.to_hex().as_str(), serde_json::to_vec(&item)?.as_slice())?;
         }
+        return Ok(id);
     }
     let id = ItemId::random();
     let item = BackupItem {
@@ -421,38 +436,27 @@ impl Store {
         Ok(tenant.map(|t| OwnerId::of(&t)))
     }
 
-    /// `project_id`'s items, every incarnation, retired ones included.
+    /// `project_id`'s items, every incarnation, retired ones included: all, or an error if one can't
+    /// be read. For a restore, and tests; all else asks for [`Self::live_backup_items`].
     pub fn list_backup_items(&self, project_id: &str) -> Result<Vec<(ItemId, BackupItem)>> {
-        let txn = self.db.begin_read()?;
-        let items = txn.open_table(BACKUP_ITEMS)?;
-        let mut out = Vec::new();
-        for id in project_items(&txn, project_id)? {
-            if let Some(item) = read_item(&items, &id)? {
-                out.push((id, item));
-            }
+        let all = catalogue_read::items_in(&self.db.begin_read()?, project_id)?;
+        if let Some(u) = all.unread.first() {
+            anyhow::bail!("the row of backup item {} can't be read", u.id);
         }
-        Ok(out)
+        Ok(all.read)
     }
 
-    /// The items of `project` as it is now: neither a dropped thing's nor another incarnation's,
-    /// which under the same name may have been another tenant's (P0-CAT-1). Each is checked by
-    /// itself: a dropped database is of this incarnation, and an item missed by the delete
-    /// that should have retired it is still not this project's.
-    pub fn live_backup_items(&self, project: &Project) -> Result<Vec<(ItemId, BackupItem)>> {
-        let mut items = self.list_backup_items(&project.id)?;
-        items.retain(|(_, i)| i.retired_unix.is_none());
-        items.retain(|(_, i)| Some(&i.project_generation) == project.generation.as_ref());
-        Ok(items)
-    }
-
-    /// Items retired whose note isn't off-host yet.
+    /// Items retired whose note isn't off-host yet, those whose row can't be read included.
     pub fn pending_retire_notes(&self) -> Result<Vec<ItemId>> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(BACKUP_RETIRE_PENDING)?;
         let mut out = Vec::new();
         for entry in table.iter()? {
             let (k, _) = entry?;
-            out.push(ItemId::from_hex(k.value())?);
+            match ItemId::from_hex(k.value()) {
+                Ok(id) => out.push(id),
+                Err(_) => tracing::error!(key = %k.value(), "no item's id in the retire queue"),
+            }
         }
         Ok(out)
     }

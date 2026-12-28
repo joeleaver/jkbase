@@ -121,8 +121,8 @@ impl WaitingReports {
         {
             return Vec::new();
         }
-        let projects = match control.list_projects() {
-            Ok(p) => p,
+        let projects = match control.projects_read() {
+            Ok(p) => p.read,
             Err(e) => {
                 error!(error = %format!("{e:#}"), "off-host files: can't tell which wait too long");
                 return Vec::new();

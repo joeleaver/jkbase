@@ -43,6 +43,8 @@ pub(crate) mod restore_disk;
 mod send_group;
 mod send_pass;
 mod send_version;
+#[cfg(test)]
+mod unread_tests;
 mod waiting_files;
 mod warm;
 mod watch;

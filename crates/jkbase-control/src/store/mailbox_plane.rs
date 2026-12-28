@@ -61,6 +61,9 @@ pub struct MailboxPlane {
     /// It was `on` once, so there is a disk with mail. Ask [`Self::had_disk`].
     #[serde(default)]
     pub disk_made: bool,
+    /// When that was: from then on a copy of it is due. `None` in rows from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_made_unix: Option<u64>,
     /// The mail server's layer; none until the VM first starts.
     #[serde(default)]
     pub layer: Option<String>,
@@ -303,6 +306,7 @@ impl Store {
                     failure: None,
                     vm_recorded: false,
                     disk_made: false,
+                    disk_made_unix: None,
                     layer: None,
                     settings_version: 0,
                     reserved_mem_mib: 0,

@@ -36,8 +36,7 @@ pub(super) fn retire_in(
     mbx_id: &str,
 ) -> Result<()> {
     let what = mail_disk_what(mbx_id);
-    let its = |i: &BackupItem| i.kind == ItemKind::Mail && i.what == what;
-    backup_catalogue::retire_those(txn, project_id, its)?;
+    backup_catalogue::retire_in(txn, project_id, Which::Named(ItemKind::Mail, &what))?;
     Ok(())
 }
 
@@ -107,7 +106,8 @@ impl MailboxPlane {
 }
 
 impl Store {
-    /// The live item of the disk of `project`'s plane `mbx_id`, and of no plane before it.
+    /// The live item of the disk of `project`'s plane `mbx_id`, and of no plane before it; an error if it
+    /// can't be read.
     pub fn mail_disk_row(
         &self,
         project: &Project,
@@ -115,7 +115,8 @@ impl Store {
     ) -> Result<Option<(ItemId, BackupItem)>> {
         let what = mail_disk_what(mbx_id);
         let live = self.live_backup_items(project)?;
-        Ok(live.into_iter().find(|(_, i)| i.what == what))
+        let row = live.find(Which::Named(ItemKind::Mail, &what)).readable()?;
+        Ok(row.map(|(id, row)| (id, row.clone())))
     }
 
     /// The copies of `item` neither found bad, nor gone, nor of a file that another copy says so of: an
@@ -144,7 +145,8 @@ impl Store {
     }
 
     /// Every mail disk there is, each with its item, noted now if it had none: from then on its first
-    /// copy is due. One that can't be read or noted is logged and left out, so it stops no other's.
+    /// copy is due. One whose item can't be read is among them, for its copy to fail. One whose plane or
+    /// project can't be, or that can't be noted, is logged and left out, so it stops no other's.
     pub fn mail_disks(&self) -> Result<Vec<MailDisk>> {
         let mut out = Vec::new();
         for plane in self.list_mailbox_planes()? {
@@ -164,9 +166,11 @@ impl Store {
         let Some(project) = self.get_project(&plane.project_id)? else {
             return Ok(None);
         };
-        let item = match self.mail_disk_row(&project, &plane.mbx_id)? {
-            Some((id, _)) => Some(id),
-            None => self.make_mail_disk_item(&plane.project_id, &plane.mbx_id, true)?,
+        let what = mail_disk_what(&plane.mbx_id);
+        let live = self.live_backup_items(&project)?;
+        let item = match live.find(Which::Named(ItemKind::Mail, &what)) {
+            Found::One(id, _) | Found::Unread(id) => Some(id),
+            Found::None => self.make_mail_disk_item(&plane.project_id, &plane.mbx_id, true)?,
         };
         Ok(item.map(|item| MailDisk {
             project,

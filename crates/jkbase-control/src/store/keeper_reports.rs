@@ -117,7 +117,7 @@ impl Store {
     /// When the newest off-host copy of `project`'s database was found bad or no longer there, if
     /// it was: a new one is due then.
     pub fn db_copy_found_bad(&self, project: &Project, now: u64) -> Result<Option<u64>> {
-        for (id, item) in self.live_backup_items(project)? {
+        for (id, item) in self.live_backup_items(project)?.read {
             if item.kind != ItemKind::Database {
                 continue;
             }

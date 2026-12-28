@@ -17,6 +17,7 @@ use jkbase_control::api::{
 };
 use jkbase_control::auth::{self, ApiToken};
 use jkbase_control::logstore::LogStore;
+use jkbase_control::store::test_support::{BadRow, plant_item_row};
 use jkbase_control::store::{
     CopySchedule, DEFAULT_QUOTA, LedgerOwner, PlaneStep, Project, ProjectState, SentObject, Store,
     VerdictOutcome,
@@ -427,7 +428,10 @@ async fn what_should_be_copied_is_listed_uncopied() {
     assert!(kinds("sibling").await.is_empty());
     let mail = summary(&w, "sibling").await.mail.unwrap();
     assert_eq!(mail.state, MailBackupState::NoCopy);
-    assert!(mail.late, "its mailboxes are from 1970");
+    assert!(
+        !mail.late,
+        "the disk is new, though its mailboxes are from 1970"
+    );
 
     // Begun, it is listed once.
     let db = w.store.db_incarnation("app").unwrap().unwrap();
@@ -458,6 +462,81 @@ fn late_is_two_days_without_a_nightly() {
     let late = |now| store.nightly_age(&id, &row, now).unwrap().late;
     assert!(!late(due) && !late(due + LATE_AFTER_SECS - 1));
     assert!(late(due + LATE_AFTER_SECS));
+}
+
+/// A bad row of one thing is said to be, and hides nothing else of the page.
+#[tokio::test]
+async fn a_bad_row_hides_nothing_else() {
+    let w = serve(true).await;
+    w.store.set_deployed_tier("app", "colocated").unwrap();
+    let generation = w.store.project_generation("app").unwrap().unwrap();
+    let price = jkbase_common::disk_backup::PRICING.micro_usd_per_gb_month;
+    (w.store)
+        .set_disk_backup("app", &generation, Some(price))
+        .unwrap();
+    let disk = w.store.disk_backup_item("app", &generation);
+    let disk = disk.unwrap().unwrap();
+    copy(&w, "r/1", 60, CopySchedule::Nightly);
+    let kinds =
+        |s: &BackupSummary| -> Vec<String> { s.items.iter().map(|i| i.kind.clone()).collect() };
+    let whole = summary(&w, "app").await;
+    assert_eq!(whole.unreadable, Vec::<String>::new());
+    assert_eq!(whole.items.len(), 3);
+    for bad in BadRow::ALL {
+        let mend = bad.plant(&w.store, &disk);
+        let s = summary(&w, "app").await;
+        assert_eq!(s.unreadable, ["disk"], "{bad:?}");
+        let mut shown = kinds(&s);
+        shown.sort_unstable();
+        assert_eq!(shown, ["database", "files"], "{bad:?}");
+        assert!(!s.not_covered.contains(&"disk".to_string()), "{bad:?}");
+        assert_eq!(s.files, whole.files);
+        assert!(summary(&w, "sibling").await.unreadable.is_empty());
+        mend();
+        assert_eq!(summary(&w, "app").await, whole, "{bad:?}");
+    }
+
+    // The files' own: whether they are copied isn't known, nor is it "never".
+    let files = (w.store)
+        .backup_item("app", &generation, ItemKind::Files, "files")
+        .unwrap();
+    for bad in [BadRow::Item, BadRow::Copy] {
+        let mend = bad.plant(&w.store, &files);
+        let s = summary(&w, "app").await;
+        assert_eq!(s.unreadable, ["files"], "{bad:?}");
+        assert!(!kinds(&s).contains(&"files".to_string()));
+        assert_eq!(s.files.unwrap().copy, LastCopy::Unknown);
+        mend();
+    }
+
+    // One that says nothing of itself.
+    plant_item_row(&w.store, &disk, b"{");
+    let s = summary(&w, "app").await;
+    assert_eq!(s.unreadable, ["unknown"]);
+    assert!(kinds(&s).contains(&"files".to_string()));
+}
+
+/// Of a mail disk's rows the mailboxes' part says it.
+#[tokio::test]
+async fn a_bad_row_of_a_mail_disk_is_the_mailboxes() {
+    let w = serve(true).await;
+    w.store.approve_mail("app", "", 1).unwrap();
+    w.store.enable_mailboxes("app", "t", 1 << 20, 1).unwrap();
+    let plane = w.store.mailbox_plane("app").unwrap().unwrap();
+    let plane = w.store.record_mail_vm(&plane).unwrap().plane;
+    let on = w.store.step_mailbox_plane(&plane, PlaneStep::On);
+    on.unwrap().unwrap();
+    let item = w.store.mail_disk_item("app", &plane.mbx_id);
+    let item = item.unwrap().unwrap();
+    for bad in BadRow::ALL {
+        let mend = bad.plant(&w.store, &item);
+        let s = summary(&w, "app").await;
+        assert_eq!(s.mail.unwrap().state, MailBackupState::Unreadable);
+        assert_eq!(s.items.len(), 1, "{bad:?}");
+        mend();
+        let s = summary(&w, "app").await;
+        assert_eq!(s.mail.unwrap().state, MailBackupState::NoCopy);
+    }
 }
 
 /// A mailboxes' row that can't be read, a newer server's say, is said to be; the rest of the page stays.

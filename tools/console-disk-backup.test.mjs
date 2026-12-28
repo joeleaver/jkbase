@@ -162,15 +162,16 @@ test("a project left during the reload gets nothing of the change", async () => 
 });
 
 // The panel's words, from elements that keep what is put in them.
-function panelText(d) {
+function panelText(d, unreadable) {
   const node = (text) => ({ text, kids: [], appendChild(k) { this.kids.push(k); },
     setAttribute() {}, addEventListener() {} });
   const was = [document.createElement, document.createTextNode];
   [document.createElement, document.createTextNode] = [() => node(""), node];
   try {
-    state.diskBackup = summary("alpha", d);
+    state.diskBackup = { ...summary("alpha", d), unreadable };
     const read = (n) => n.text + " " + n.kids.map(read).join(" ");
-    return read(renderDiskBackupPanel({ id: "alpha", name: "alpha" })).replace(/\s+/g, " ");
+    const panel = renderDiskBackupPanel({ id: "alpha", name: "alpha" });
+    return panel && read(panel).replace(/\s+/g, " ");
   } finally {
     [document.createElement, document.createTextNode] = was;
   }
@@ -190,4 +191,17 @@ test("the last try is shown with why it failed, in our words only", () => {
   }
   assert.doesNotMatch(tried("too-big", false), /Last try/);
   assert.doesNotMatch(panelText(disk(true)), /Last try/);
+});
+
+test("copies the server can't read of aren't said to be missing", () => {
+  state.diskBackupConfirm = null;
+  assert.match(panelText(disk(true)), /No copy yet/);
+  for (const kind of ["disk", "unknown"]) {
+    const text = panelText(disk(true), [kind]);
+    assert.match(text, /can't be told/);
+    assert.doesNotMatch(text, /No copy yet/);
+    assert.match(panelText(undefined, [kind]), /can't be told/);
+  }
+  assert.match(panelText(disk(true), ["files"]), /No copy yet/);
+  assert.equal(panelText(undefined, []), null);
 });

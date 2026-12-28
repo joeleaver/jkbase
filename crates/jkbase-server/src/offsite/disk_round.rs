@@ -42,6 +42,10 @@
 //! came to nothing is still known then, by its row in the store: that wait goes on, from the upload's
 //! start, also if it was the restart that cut it off.
 //!
+//! **A row of ours that can't be read** fails its own disk's copy, like anything else that does, and no
+//! other's: a disk whose item, copies or uploads can't be isn't copied, as nobody could tell that it
+//! is due, and must be neither taken for off nor for done.
+//!
 //! [`TICK`]: super::TICK
 //! [`DiskLimits::small`]: super::disk_limits::DiskLimits::small
 //! [`DiskLimits::turn`]: super::disk_limits::DiskLimits::turn
@@ -56,9 +60,9 @@ use super::files_copy::NIGHTLY_EVERY_SECS;
 use super::worker::{Worker, now_unix};
 use crate::vm_identity::{VmRole, vm_id};
 use anyhow::{Context, Result};
-use jkbase_backup::{ItemId, ItemKind};
+use jkbase_backup::ItemId;
 use jkbase_common::disk_backup::{DiskAttempt, DiskCopyFailure};
-use jkbase_control::store::{CopySchedule, Project};
+use jkbase_control::store::{CopySchedule, Found, Project};
 use jkbase_seal::SealError;
 use jkbase_substrate::SubstrateError;
 use std::cell::{Cell, RefCell};
@@ -206,6 +210,12 @@ struct On {
     owner: Owner,
 }
 
+/// Whose turn it is, and that its disk is due, or why that can't be told: then that is its turn.
+struct Next {
+    disk: On,
+    due: Result<()>,
+}
+
 impl Worker {
     /// Both lanes: nothing until boot has handed over the devices, then rounds.
     pub(super) async fn disks(&self) {
@@ -303,25 +313,29 @@ impl Worker {
             if report.in_the_way.is_some() {
                 return Ok(());
             }
-            let next = self.next_disk(devices, state, lane, on).await?;
-            let Some(On {
+            let next = self.next_disk(devices, state, lane, on).await;
+            let Some(Next { disk, due }) = next else {
+                return Ok(());
+            };
+            let On {
                 project,
                 item,
                 vm: pid,
                 owner,
-            }) = next
-            else {
-                return Ok(());
-            };
+            } = disk;
             let small = Some(state.shared.limits.small);
             let turn = Turn {
                 most: small.filter(|_| lane.size == Size::Small),
                 ..Turn::default()
             };
             let start = Instant::now();
-            let copied = self
-                .copy_disk(devices, &state.shared, &project, item, &turn)
-                .await;
+            let copied = match due {
+                Ok(()) => {
+                    self.copy_disk(devices, &state.shared, &project, item, &turn)
+                        .await
+                }
+                Err(e) => Err(e.context("can't tell whether it is due")),
+            };
             let took = start.elapsed().saturating_sub(turn.waited.get());
             lane.turns.charge(&owner, took, state.shared.limits.turn);
             match copied {
@@ -399,15 +413,18 @@ impl Worker {
         if !self.setup.offer_disk_backups {
             return Ok(on);
         }
-        for project in self.store.list_projects()? {
-            let items = self.store.live_backup_items(&project)?;
-            let disk = items.into_iter().find(|(_, i)| i.kind == ItemKind::Disk);
-            on.extend(disk.map(|(item, _)| On {
+        for project in self.store.projects_read()?.read {
+            let item = match self.store.live_backup_items(&project)?.disk() {
+                // Of the second its copy says that it can't be read.
+                Found::One(item, _) | Found::Unread(item) => item,
+                Found::None => continue,
+            };
+            on.push(On {
                 item,
                 vm: project.id.clone(),
                 owner: Owner::of(&project),
                 project,
-            }));
+            });
         }
         Ok(on)
     }
@@ -419,7 +436,7 @@ impl Worker {
         state: &DiskState,
         lane: &mut DiskLane,
         on: Vec<On>,
-    ) -> Result<Option<On>> {
+    ) -> Option<Next> {
         let mut on: HashMap<String, On> = on.into_iter().map(|d| (d.vm.clone(), d)).collect();
         loop {
             let mut kept_out = false;
@@ -430,31 +447,33 @@ impl Worker {
             {
                 let mut next = None;
                 for pid in todo {
-                    if self.is_next(devices, state, lane.size, &on[&pid]).await? {
-                        next = Some(pid);
+                    let due = self.is_next(devices, state, lane.size, &on[&pid]).await;
+                    if !matches!(due, Ok(false)) {
+                        next = Some((pid, due.map(|_| ())));
                         break;
                     }
                 }
-                let Some(pid) = next else { continue };
+                let Some((pid, due)) = next else { continue };
                 if !lane.turns.visit(&owner) {
                     kept_out = true;
                     continue;
                 }
                 lane.turns.reach(&owner, &pid);
-                return Ok(on.remove(&pid));
+                return on.remove(&pid).map(|disk| Next { disk, due });
             }
             if !kept_out {
                 // One that failed is still due: its owner's debt waits with it.
                 if !state.any_failed(lane.size) {
                     lane.turns.idle();
                 }
-                return Ok(None);
+                return None;
             }
         }
     }
 
     /// Whether the disk is due, and in the lane of `size`: whichever lane asks first of one just due
-    /// says which that is.
+    /// says which that is. An error if that can't be told, in one lane alone too: the small one, unless
+    /// it was in the other. Its copy, once one can be made, finds out if that is the wrong one.
     async fn is_next(
         &self,
         devices: &Arc<dyn Devices>,
@@ -462,7 +481,14 @@ impl Worker {
         size: Size,
         On { item, vm, .. }: &On,
     ) -> Result<bool> {
-        if !self.is_due(state, item)? {
+        let due = self.is_due(state, item);
+        if let Err(e) = due {
+            let its = *(state.sizes.borrow_mut())
+                .entry(*item)
+                .or_insert(Size::Small);
+            return if its == size { Err(e) } else { Ok(false) };
+        }
+        if !due? {
             return Ok(false);
         }
         if state.size(item).is_none() {
@@ -474,7 +500,7 @@ impl Worker {
                 false => Size::Small,
             };
             // The other lane may have asked at the same time, and even copied it since.
-            if !self.is_due(state, item)? {
+            if let Ok(false) = self.is_due(state, item) {
                 return Ok(false);
             }
             state.sizes.borrow_mut().entry(*item).or_insert(found);

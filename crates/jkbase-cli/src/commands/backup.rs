@@ -149,7 +149,26 @@ fn render(s: &BackupSummary, now: u64) -> Vec<String> {
             _ => format!("{INDENT}{l}"),
         }));
     }
-    if s.on && s.items.is_empty() && s.mail.is_none() {
+    for kind in &s.unreadable {
+        let what = match kind.as_str() {
+            "files" => "files",
+            "database" => "the database",
+            "disk" => "the data disk",
+            "limit" => "the account's limit",
+            _ => {
+                "something of this project's; it may be any of the above, or what is missing there"
+            }
+        };
+        let but = match kind.as_str() {
+            "limit" => "",
+            _ => " It may be going without new copies.",
+        };
+        out.push(format!(
+            "  CAN'T TELL: {what}: the server can't read its own records of it.{but} The platform \
+             operator is told."
+        ));
+    }
+    if s.on && s.items.is_empty() && s.mail.is_none() && s.unreadable.is_empty() {
         out.push("  Copies:     none: the project has no object store or database to copy".into());
     }
     if s.on && !s.not_covered.is_empty() {
@@ -354,7 +373,7 @@ fn waiting(f: &FilesWaiting, last: Option<u64>, now: u64, out: &mut Vec<String>)
             "{INDENT}A restore brings files back {restored}, without those."
         )),
         LastCopy::Unknown => out.push(format!(
-            "{INDENT}Whether the last copy has every change, this version of jkbase can't tell."
+            "{INDENT}Whether the last copy has every change, jkbase can't tell."
         )),
         LastCopy::Current | LastCopy::NoStore => {}
     }

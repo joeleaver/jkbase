@@ -8,6 +8,10 @@
 //!
 //! **A time still to come hides nothing** ([`is_to_come`]): such a thing is late at once.
 //!
+//! **What can't be read is a problem of its own** ([`ProblemKind::Unreadable`]), naming the project and, if
+//! it is known, the item: nobody can say then whether that is backed up. It hides nothing else, of
+//! that project's either (P0-CAT-3). A deleted thing's too: its copies stay until it can be read.
+//!
 //! **An item the keeper names and our catalogue doesn't** is told of as that
 //! ([`ProblemKind::NotInCatalogue`]), never as something of ours. After an older control store is
 //! restored, whatever was first copied since is such a one, and its data may exist nowhere else;
@@ -19,13 +23,13 @@ use super::super::files_copy::FILES_ITEM;
 use super::super::late_copies::{LATE_AFTER_SECS, note_due};
 use super::SetAside;
 use crate::objectstore_service::ObjectStoreService;
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use jkbase_backup::report::{Alert, Subject};
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::backup_status::{Problem, ProblemKind};
 use jkbase_control::store::{
-    Absence, BackupItem, CopySchedule, KeeperState, Project, Store, db_item_what, is_to_come,
-    mail_disk_what,
+    Absence, BackupItem, CopySchedule, Found, KeeperState, Project, Store, Which, db_item_what,
+    is_to_come, mail_disk_what,
 };
 use std::collections::BTreeMap;
 use tracing::{error, warn};
@@ -99,29 +103,27 @@ pub(super) async fn look(
     }
     let (mut count, mut out, mut uncopied) =
         (0, control_store(store, state, now)?, BTreeMap::new());
-    let mut unread = false;
-    for project in store.list_projects()? {
+    let projects = store.projects_read()?;
+    let mut unread = !projects.unread.is_empty();
+    for id in &projects.unread {
+        error!(project = %id, "off-host backups: the project's row can't be read: nothing of it is backed up");
+        out.push((owner(None, id), unreadable(id, "project", None)));
+    }
+    for project in &projects.read {
+        let (n, found) = project_look(store, svc, project, state, &mut uncopied, expect, now).await;
+        count += n;
+        unread |= found.iter().any(|p| p.what == ProblemKind::Unreadable);
         let owner = owner(project.tenant_id.as_deref(), &project.id);
-        let looked = async {
-            let (things, mut found) = things(store, svc, &project).await?;
-            for t in &things {
-                let all = problems(store, t, state, &mut uncopied, now)?;
-                found.extend(all.into_iter().filter(|p| expect.says(t.kind, p.what)));
-            }
-            anyhow::Ok((things.len() as u64, found))
-        };
-        match looked.await {
-            Ok((n, found)) => {
-                count += n;
-                unread |= found.iter().any(|p| p.what == ProblemKind::Unreadable);
-                out.extend(found.into_iter().map(|p| (owner.clone(), p)));
-            }
-            Err(e) => {
-                unread = true;
-                error!(project = %project.id, error = %format!("{e:#}"),
-                    "off-host backups: can't tell how the project's stand");
-                out.push((owner, unreadable(&project, "unknown")));
-            }
+        out.extend(found.into_iter().map(|p| (owner.clone(), p)));
+    }
+    for id in store.pending_retire_notes()? {
+        let told = |(_, p): &Owned| p.item.as_ref() == Some(&id.to_hex());
+        if store.get_backup_item(&id).is_err() && !out.iter().any(told) {
+            let p = Problem {
+                project_id: None,
+                ..unreadable("", "unknown", Some(&id))
+            };
+            out.push((PLATFORM.to_string(), p));
         }
     }
     // Before the object stores are served, or with a project unread, one not seen isn't gone.
@@ -139,12 +141,65 @@ pub(super) async fn look(
     })
 }
 
-fn unreadable(project: &Project, kind: &str) -> Problem {
+/// How many things of `project`'s should be backed up, and what is wrong with them.
+async fn project_look(
+    store: &Store,
+    svc: Option<&ObjectStoreService>,
+    project: &Project,
+    state: &KeeperState,
+    uncopied: &mut BTreeMap<String, u64>,
+    expect: Expect<'_>,
+    now: u64,
+) -> (u64, Vec<Problem>) {
+    let mut unread = Unread {
+        project: &project.id,
+        found: Vec::new(),
+    };
+    let (things, items) = things(store, svc, project, &mut unread).await;
+    let mut out = Vec::new();
+    for t in &things {
+        let mut its = Vec::new();
+        let item = t.item.as_ref().map(|(id, _)| id);
+        let looked = problems(store, t, state, uncopied, now, &mut its);
+        unread.or_none(kind_name(t.kind), item, looked);
+        out.extend(its.into_iter().filter(|p| expect.says(t.kind, p.what)));
+    }
+    // Its items of before too: with one that can't be read, what the owner pays isn't known.
+    let billed = store.disk_billed(project, now);
+    if billed.is_err() && !["disk", "unknown"].iter().any(|k| unread.has(k)) {
+        unread.or_none(kind_name(ItemKind::Disk), None, billed);
+    }
+    out.extend(unread.found);
+    (items, out)
+}
+
+/// What of a project's can't be read.
+struct Unread<'a> {
+    project: &'a str,
+    found: Vec<Problem>,
+}
+
+impl Unread<'_> {
+    fn or_none<T>(&mut self, kind: &str, item: Option<&ItemId>, read: Result<T>) -> Option<T> {
+        read.map_err(|e| {
+            error!(project = %self.project, kind, error = %format!("{e:#}"),
+                "off-host backups: can't tell how the project's stand");
+            self.found.push(unreadable(self.project, kind, item));
+        })
+        .ok()
+    }
+
+    fn has(&self, kind: &str) -> bool {
+        self.found.iter().any(|p| p.kind == kind)
+    }
+}
+
+fn unreadable(project: &str, kind: &str, item: Option<&ItemId>) -> Problem {
     Problem {
         what: ProblemKind::Unreadable,
-        project_id: Some(project.id.clone()),
+        project_id: Some(project.into()),
         kind: kind.into(),
-        item: None,
+        item: item.map(ItemId::to_hex),
         since_unix: None,
     }
 }
@@ -162,13 +217,14 @@ fn kind_name(kind: ItemKind) -> &'static str {
     }
 }
 
-/// What of `project`'s should be backed up, and what of that can't be read: its mailboxes' row takes no
-/// other thing's alerts with it.
+/// What of `project`'s should be backed up that can be read, and how many things there are in all. What
+/// can't be read of them takes no other's alerts with it.
 async fn things<'a>(
     store: &Store,
     svc: Option<&ObjectStoreService>,
     project: &'a Project,
-) -> Result<(Vec<Thing<'a>>, Vec<Problem>)> {
+    unread: &mut Unread<'_>,
+) -> (Vec<Thing<'a>>, u64) {
     let generation = project.generation.as_deref().unwrap_or_default();
     let thing = |kind, what: &str, item| Thing {
         project,
@@ -176,52 +232,58 @@ async fn things<'a>(
         item,
         key: format!("{}\0{generation}\0{what}", project.id),
     };
-    let live = store.live_backup_items(project)?;
-    let has = |kind| live.iter().any(|(_, i)| i.kind == kind);
+    let live = store.live_backup_items(project);
+    let Some(live) = unread.or_none("unknown", None, live) else {
+        return (Vec::new(), 0);
+    };
+    for u in &live.unread {
+        let row = Err::<(), _>(anyhow!("the row of backup item {} can't be read", u.id));
+        unread.or_none(u.kind.map_or("unknown", kind_name), Some(&u.id), row);
+    }
+    let has = |which: Which<'_>| !matches!(live.find(which), Found::None);
     let mut out = Vec::new();
-    if let Some(db) = store.db_incarnation(&project.id)? {
-        let what = db_item_what(&db.incarnation);
-        if !live.iter().any(|(_, i)| i.what == what) {
-            out.push(thing(ItemKind::Database, &what, None));
-        }
+    let db = store.db_incarnation(&project.id);
+    let db = unread.or_none(kind_name(ItemKind::Database), None, db);
+    if let Some(what) = db.flatten().map(|db| db_item_what(&db.incarnation))
+        && !has(Which::Named(ItemKind::Database, &what))
+    {
+        out.push(thing(ItemKind::Database, &what, None));
     }
     // Its item is made when the job first looks; without the job nothing else would say so.
-    let mut unread = Vec::new();
-    match store.mailbox_plane(&project.id) {
-        Ok(plane) => {
-            let what = plane.filter(|p| p.had_disk());
-            let what = what.map(|p| mail_disk_what(&p.mbx_id));
-            if let Some(what) = what.filter(|w| !live.iter().any(|(_, i)| i.what == *w)) {
-                out.push(thing(ItemKind::Mail, &what, None));
-            }
-        }
-        Err(e) => {
-            error!(project = %project.id, error = %format!("{e:#}"),
-                "off-host backups: can't tell how the project's mailboxes stand");
-            unread.push(unreadable(project, kind_name(ItemKind::Mail)));
-        }
+    let plane = store.mailbox_plane(&project.id);
+    let plane = unread.or_none(kind_name(ItemKind::Mail), None, plane);
+    let plane = plane.flatten().filter(|p| p.had_disk());
+    if let Some(what) = plane.map(|p| mail_disk_what(&p.mbx_id))
+        && !has(Which::Named(ItemKind::Mail, &what))
+    {
+        out.push(thing(ItemKind::Mail, &what, None));
     }
     if let Some(svc) = svc
-        && !has(ItemKind::Files)
-        && svc.root_in_use(&project.id).await?
+        && !has(Which::Kind(ItemKind::Files))
     {
-        out.push(thing(ItemKind::Files, FILES_ITEM, None));
+        let in_use = svc.root_in_use(&project.id).await;
+        if unread.or_none(kind_name(ItemKind::Files), None, in_use) == Some(true) {
+            out.push(thing(ItemKind::Files, FILES_ITEM, None));
+        }
     }
-    for (id, row) in live {
+    let n = live.unread.len();
+    for (id, row) in live.read {
         let what = row.what.clone();
         out.push(thing(row.kind, &what, Some((id, row))));
     }
-    Ok((out, unread))
+    let n = (out.len() + n) as u64;
+    (out, n)
 }
 
+/// Adds to `out` what is wrong with `t`; an error if not all of that can be told.
 fn problems(
     store: &Store,
     t: &Thing<'_>,
     state: &KeeperState,
     uncopied: &mut BTreeMap<String, u64>,
     now: u64,
-) -> Result<Vec<Problem>> {
-    let mut out = Vec::new();
+    out: &mut Vec<Problem>,
+) -> Result<()> {
     let mut add = |what, since: u64| {
         out.push(Problem {
             what,
@@ -245,9 +307,17 @@ fn problems(
     } else if let Some(a) = age.filter(|a| a.late) {
         add(ProblemKind::NoNewCopy, a.since_unix);
     }
-    let Some((id, row)) = t.item.as_ref().filter(|_| state.key.is_some()) else {
-        return Ok(out);
+    let Some((id, row)) = &t.item else {
+        return Ok(());
     };
+    // What its copies need to go on: the newest alone may be readable.
+    if matches!(t.kind, ItemKind::Disk | ItemKind::Mail) {
+        store.list_backup_copies(id)?;
+        store.unrecorded_upload(id, now)?;
+    }
+    if state.key.is_none() {
+        return Ok(());
+    }
     if let Some(c) = store.newest_checked_copy(id, false, now)?
         && let Some(v) = c.verdict.filter(|v| !v.good)
     {
@@ -263,7 +333,7 @@ fn problems(
     if age.is_some_and(|a| a.last_unix.is_some()) && over(since, NO_GOOD_AFTER_SECS, now) {
         add(ProblemKind::NoGoodCopy, since);
     }
-    Ok(out)
+    Ok(())
 }
 
 fn missing(why: Absence) -> ProblemKind {
@@ -346,7 +416,16 @@ fn keepers(
         let mut whose = PLATFORM.to_string();
         if let Subject::Item(id) = subject {
             p.item = Some(id.to_hex());
-            match store.get_backup_item(id)? {
+            let row = match store.get_backup_item(id) {
+                Ok(row) => row,
+                // Whose it is can't be told, and that it is retired can't either: said, not dropped.
+                Err(_) => {
+                    p.kind = "unknown".into();
+                    out.push((whose, p));
+                    continue;
+                }
+            };
+            match row {
                 // Its copies are to end, but for some still arriving.
                 Some(row)
                     if row.retired_unix.is_some() && what != ProblemKind::CopiedAfterDelete =>

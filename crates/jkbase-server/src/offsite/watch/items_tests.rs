@@ -7,6 +7,9 @@ use crate::offsite::files_send::tests::{PROJECT, TENANT};
 use jkbase_backup::names;
 use jkbase_backup::report::CopyName;
 use jkbase_common::backup_status::BackupStatus;
+use jkbase_control::store::test_support::{
+    BadRow, plant_item_row, plant_project_row, queue_retire_note_raw,
+};
 
 impl Bench {
     /// `id`'s disk backups on, on a server that copies disks.
@@ -270,7 +273,12 @@ async fn a_thing_has_one_key_before_and_after_its_item_is_made() {
     let control = &b.r.control;
     let project = control.get_project(PROJECT).unwrap().unwrap();
     let files = || async {
-        let all = things(control, Some(&b.r.svc), &project).await.unwrap();
+        let mut unread = Unread {
+            project: PROJECT,
+            found: Vec::new(),
+        };
+        let all = things(control, Some(&b.r.svc), &project, &mut unread).await;
+        assert!(unread.found.is_empty());
         let t = all
             .0
             .into_iter()
@@ -572,4 +580,104 @@ async fn unreadable_mailboxes_hide_no_other_alert() {
     assert_eq!(mail(ProblemKind::NeverCopied), 1);
     let unknown = s.problems.iter().filter(|p| p.kind == "unknown").count();
     assert_eq!(unknown, 0);
+}
+
+/// How many `Unreadable` there are of `project`, by what.
+fn unreadable_of(s: &BackupStatus, project: &str) -> Vec<(String, Option<String>)> {
+    let its = s
+        .problems
+        .iter()
+        .filter(|p| p.what == ProblemKind::Unreadable && p.project_id.as_deref() == Some(project));
+    its.map(|p| (p.kind.clone(), p.item.clone())).collect()
+}
+
+/// Each bad row is one alert, naming project and item, and hides none of that project's others, nor of
+/// another's.
+#[tokio::test]
+async fn a_bad_row_is_said_once_and_hides_no_other() {
+    for bad in BadRow::ALL {
+        let mut b = bench().await;
+        b.with_disk(PROJECT);
+        b.r.add_project("other", TENANT);
+        b.with_disk("other");
+        let store = b.r.control.clone();
+        store.set_deployed_tier(PROJECT, "colocated").unwrap();
+        b.on_day(0).await;
+        let generation = store.project_generation(PROJECT).unwrap().unwrap();
+        let item = store.disk_backup_item(PROJECT, &generation);
+        let item = item.unwrap().unwrap();
+        let s = b.on_day(3).await;
+        assert!(unreadable_of(&s, PROJECT).is_empty());
+        let mend = bad.plant(&store, &item);
+        // The bad upload is of the real now; the day before any look counts.
+        let s = match bad {
+            BadRow::Upload => b.look(super::super::super::worker::now_unix()).await,
+            _ => b.on_day(3).await,
+        };
+        let one = [("disk".to_string(), Some(item.to_hex()))];
+        assert_eq!(unreadable_of(&s, PROJECT), one, "{bad:?}");
+        assert!(unreadable_of(&s, "other").is_empty());
+        if bad != BadRow::Upload {
+            assert!(never_copied_disk(&s, "other"), "{bad:?}");
+            let db = |p: &Problem| p.kind == "database" && p.what == ProblemKind::NeverCopied;
+            assert!(s.problems.iter().any(db), "{bad:?}: {:?}", s.problems);
+        }
+        mend();
+        assert!(unreadable_of(&b.on_day(3).await, PROJECT).is_empty());
+    }
+}
+
+/// One that says nothing of itself, a project's own row, and a deleted project's item.
+#[tokio::test]
+async fn what_says_nothing_of_itself_is_said_too() {
+    let mut b = bench().await;
+    b.with_disk(PROJECT);
+    b.r.add_project("other", TENANT);
+    b.r.add_project("gone", TENANT);
+    b.with_disk("other");
+    b.with_disk("gone");
+    b.on_day(0).await;
+    let store = b.r.control.clone();
+    let item = |id: &str| {
+        let generation = store.project_generation(id).unwrap().unwrap();
+        store.disk_backup_item(id, &generation).unwrap().unwrap()
+    };
+    let (ours, gone) = (item(PROJECT), item("gone"));
+    plant_item_row(&store, &ours, b"{");
+    plant_item_row(&store, &gone, b"{");
+    store.delete_project("gone").unwrap();
+    queue_retire_note_raw(&store, &gone);
+    let s = b.on_day(3).await;
+    let one = [("unknown".to_string(), Some(ours.to_hex()))];
+    assert_eq!(unreadable_of(&s, PROJECT), one);
+    let of_gone = |p: &&Problem| p.item.as_ref() == Some(&gone.to_hex());
+    let of_gone: Vec<_> = s.problems.iter().filter(of_gone).collect();
+    assert_eq!(of_gone.len(), 1);
+    assert_eq!(
+        (of_gone[0].what, &of_gone[0].project_id),
+        (ProblemKind::Unreadable, &None)
+    );
+    assert!(never_copied_disk(&s, "other"));
+
+    plant_project_row(&store, "other", b"{");
+    let s = b.on_day(3).await;
+    assert_eq!(unreadable_of(&s, "other"), [("project".to_string(), None)]);
+    assert_eq!(unreadable_of(&s, PROJECT), one);
+}
+
+/// What the keeper says of an item whose row can't be read is still said.
+#[tokio::test]
+async fn the_keepers_alert_of_a_bad_row_is_kept() {
+    let mut b = bench().await;
+    b.with_disk(PROJECT);
+    let store = b.r.control.clone();
+    let generation = store.project_generation(PROJECT).unwrap().unwrap();
+    let item = store.disk_backup_item(PROJECT, &generation);
+    let item = item.unwrap().unwrap();
+    let _ = BadRow::Item.plant(&store, &item);
+    let alerts = each(Subject::Item(item)).map(|(_, a)| a);
+    let s = b.told(1, alerts.into()).await;
+    for (what, _) in each(Subject::Item(item)) {
+        assert!(s.problems.iter().any(|p| p.what == what), "{what:?}");
+    }
 }

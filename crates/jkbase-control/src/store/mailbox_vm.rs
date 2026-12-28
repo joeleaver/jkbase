@@ -132,6 +132,9 @@ impl VmFacts {
 impl MailboxPlane {
     /// Every change of state goes through here.
     pub(super) fn go(&mut self, state: PlaneState) {
+        if state == PlaneState::On && !self.had_disk() {
+            self.disk_made_unix = Some(backup_catalogue::now_unix());
+        }
         self.disk_made = self.had_disk() || state == PlaneState::On;
         self.state = state;
         self.state_seq += 1;

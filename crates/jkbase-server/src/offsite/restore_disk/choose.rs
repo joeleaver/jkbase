@@ -9,7 +9,7 @@ use super::mark::{self, Mark};
 use super::place::{Here, Places};
 use anyhow::{Context, Result, bail, ensure};
 use jkbase_backup::{ItemId, ItemKind};
-use jkbase_control::store::{Absence, BackupCopy, BackupItem, Store, is_to_come};
+use jkbase_control::store::{Absence, BackupCopy, BackupItem, Store, Which, is_to_come};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -265,8 +265,9 @@ pub(super) fn standings(control: &Store, data: &Path) -> Result<Vec<(String, Sta
             Stands::Lost
         } else if control
             .live_backup_items(&p)?
-            .iter()
-            .any(|(_, i)| i.kind == ItemKind::Disk)
+            .find(Which::Kind(ItemKind::Disk))
+            .readable()?
+            .is_some()
         {
             Stands::NoCopy("its backups are on, but no copy was taken yet")
         } else if has(Whose::Off) {

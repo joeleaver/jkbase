@@ -291,6 +291,7 @@ mod tests {
             failure: None,
             vm_recorded: true,
             disk_made: true,
+            disk_made_unix: None,
             layer: None,
             settings_version: 0,
             reserved_mem_mib: 0,

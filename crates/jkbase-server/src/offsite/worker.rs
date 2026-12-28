@@ -506,24 +506,34 @@ impl Worker {
     }
 
     /// Send a retire note for every retired item whose note isn't off-host, but for one a copy is
-    /// on its way for: the next pass sends that. Returns how many.
+    /// on its way for: the next pass sends that. One whose row can't be read waits until it can be, and
+    /// holds up no other: what isn't known for sure to be deleted keeps its copies. Returns how many.
     pub(crate) async fn send_retire_notes(&self) -> Result<usize> {
         let mut sent = 0;
         for item in self.store.pending_retire_notes()? {
             if self.in_flight.borrow().contains(&item) {
                 continue;
             }
-            // One bad entry must not hold up every later note: log it and go on.
-            let retired = match self.store.get_backup_item(&item)? {
-                Some(row) => match row.retired_unix {
-                    Some(t) => t,
-                    None => {
-                        warn!(item = %item, "retire queue names a live item; skipped");
-                        continue;
-                    }
+            let retired = match self.store.get_backup_item(&item) {
+                Ok(Some(row)) => match row.retired_unix {
+                    Some(t) => Ok(Some(t)),
+                    None => self.store.retire_queued(&item),
                 },
-                None => {
+                Ok(None) => {
                     warn!(item = %item, "retire queue names an unknown item; skipped");
+                    continue;
+                }
+                Err(e) => Err(e),
+            };
+            let retired = match retired {
+                Ok(Some(t)) => t,
+                Ok(None) => {
+                    warn!(item = %item, "retire queue named an item that is live, or was never copied");
+                    continue;
+                }
+                Err(e) => {
+                    error!(item = %item, error = %format!("{e:#}"),
+                        "a deleted thing's retire note waits: its row can't be read");
                     continue;
                 }
             };

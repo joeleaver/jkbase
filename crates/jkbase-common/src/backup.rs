@@ -25,7 +25,13 @@ pub struct BackupSummary {
     /// `limit` and `files` are `None`; copies an earlier setting made still show.
     pub on: bool,
     /// What the project has that is copied, had a copy yet or not; while not `on`, what had one.
+    /// Not what is `unreadable`.
     pub items: Vec<BackedUp>,
+    /// What the server's own records of can't be read, so nothing is told of it here and it may be going
+    /// uncopied: a kind as in `items`, `limit`, or `unknown`, which may be any of them. The operator is
+    /// alerted. An older server fails instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<String>,
     /// Kinds nothing copies off this server, whether or not the project has any: `disk`, and `mail`
     /// while not `on`.
     pub not_covered: Vec<String>,

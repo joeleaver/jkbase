@@ -358,11 +358,12 @@ The disk of every mail VM ([managed-mailboxes-design.md](managed-mailboxes-desig
 | The project's mailboxes, or the project, are deleted | The item is retired in the same transaction. A copy under way ends and isn't recorded. The keeper deletes the copies about 30 days later |
 | Mailboxes are made anew | Another `mbx_id`, so another item, without the old one's copies |
 | A server from before this deletes or remakes the mailboxes | It leaves the item. The next server that knows of them retires every item whose plane is gone or another, as it opens the store |
-| The row of the mailboxes, or of their copies, can't be read | That disk isn't copied, all others are. The owner's page says so of the mailboxes alone. A mailboxes' row is an alert of its own to the operator, kind `mail`, and hides none of the project's others; copies that can't be read are `unreadable` in the operator's list too |
+| The row of its item, of a copy or of an upload can't be read | That disk isn't copied, all others are ([What can't be read](#what-cant-be-read)). The owner's page says `unreadable` of the mailboxes alone |
+| The row of the mailboxes can't be read | It isn't known whether there is a disk, so none is copied, and nobody else's copy is held up. `unreadable` for the owner; an alert to the operator, kind `mail` |
 | The server restarts during a copy | That copy is gone; the VM is put back by the next server ([If something crashes](#if-something-crashes)), which tries again: at once, or 4 hours after the upload began if one had |
 | No room for the snapshot, or for the sealed file | A failure "no room" before anything is frozen; tried again as above |
 | Two rounds at once | The two lanes share one lock for the snapshot, and a disk is in one lane at a time: one copy |
-| No copy is ever finished | An alert to the operator, and `LATE` for the owner, after two days without one, counted from when the mailboxes were made if the job never looked at them: `never-copied` or `no-new-copy`, kind `mail`. If copies arrive but none is found good, after ten |
+| No copy is ever finished | An alert to the operator, and `LATE` for the owner, after two days without one, counted from when the mail server first came up if the job never looked at them: `never-copied` or `no-new-copy`, kind `mail`. If copies arrive but none is found good, after ten |
 
 **What is told.** `GET /projects/{id}/backup` has `mail` as soon as there is a mail disk (`MailBackup`), apart from `items`: a `jkbase` from before it would call any checked copy in there "good", and ignores a field it doesn't know. The operator has the same per project under `backup` in `GET /admin/mail/planes`, and the alerts in the backup status.
 
@@ -378,6 +379,21 @@ The disk of every mail VM ([managed-mailboxes-design.md](managed-mailboxes-desig
 - `newest_may_be_missing` is `true` for a copy whose mail log ends in the middle of a write: it opens, and the newest changes may be missing, amount unknown; left out while the check doesn't tell. So a copy is never just called good.
 - `late`, and `last_attempt`: how the last try ended. The operator reads why it failed; the owner reads `too-big`, or else only that the server couldn't make the copy.
 - `jkbase backup` and `jkbase mail admin planes` say what would be lost in the words of that table, with the last copy's own age, never as a fixed "up to a day".
+
+## What can't be read
+
+A row of the control store may be corrupt, or written by a newer server. The rule (P0-CAT-3, `store/catalogue_read.rs`): **it costs its own thing's backups, and nothing else.** It holds for app disks, mail disks, databases and files.
+
+| What can't be read | Its own thing | All else |
+|---|---|---|
+| An item | A disk: its copy fails, waits and takes its owner's turn as any failure does. A database or files: no new copies, and no second item. If the row doesn't even say what it is of, the data disk's copy fails (only one is ever paid for), and a database, files or a mail disk get an item anew | Goes on, in every project |
+| A copy, or an upload | The disk's copy fails, since nobody can tell whether it is due | Goes on |
+| A project | Nothing of it is copied. Its owner can't open its page | Goes on |
+
+- **It is said.** An alert `unreadable` to the operator, with the project and, if known, the item. On the owner's page `unreadable` has the kind (`disk`, `database`, `files`, or `unknown`), and the thing isn't listed as copied, nor as never copied.
+- **Nothing is deleted for it.** Deleting a project or a thing goes ahead, and the item is queued, but its retire note waits until the row can be read, and goes only if the thing is really gone. Until then its copies stay, and the operator is told. A copy whose row can't be read is never taken for "no copy".
+- **Nothing is billed for it, or given away, unseen.** What the disk's copies cost is unknown then, not zero, and the operator is told. Backups can't be turned on a second time meanwhile.
+- **All or nothing** stay the restores, whose operator must know what isn't seen.
 
 ## The keeper's check
 

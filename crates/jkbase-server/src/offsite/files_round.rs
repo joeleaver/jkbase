@@ -84,7 +84,7 @@ pub(crate) async fn files_round(
     }
     // Whose a project is, as of now: one deleted and registered to another since is sent on this
     // owner's turn, but booked, under its gate, against the new one's limit.
-    let mut ring = state.turns.begin(&ctx.control.list_projects()?);
+    let mut ring = state.turns.begin(&ctx.control.projects_read()?.read);
     let began = Instant::now();
     let mut report = RoundReport::default();
     let mut turns = 0u64;

@@ -12,13 +12,15 @@
 
 use super::*;
 use crate::store::{
-    BackupCopy, BackupItem, BackupUsage, CopySchedule, LedgerOwner, LimitLevel, db_item_what,
+    BackupCopy, BackupItem, BackupUsage, CopySchedule, Found, Items, LedgerOwner, LimitLevel,
+    Which, db_item_what,
 };
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::backup::{
     BackedUp, BackupLimit, BackupSummary, CopyTimes, LastCopy, WAITING_PAGE_DEFAULT,
     WAITING_PAGE_MAX, WaitingWhy,
 };
+use std::collections::BTreeSet;
 
 pub(super) async fn get_project_backup(
     State(state): State<Arc<AppState>>,
@@ -87,9 +89,50 @@ pub(super) fn readable(
     }
 }
 
-/// The summary at `now`. A control-store error fails the request; the files' figures failing
-/// leaves them out, never at 0: "nothing waits" must be true when said. What can't be read of the
-/// mailboxes is said there, and hides nothing else.
+/// What of a project's backups can't be read, for its owner; why goes to the log.
+struct Unreadable<'a> {
+    project: &'a str,
+    kinds: BTreeSet<&'static str>,
+}
+
+impl<'a> Unreadable<'a> {
+    const UNKNOWN: &'static str = "unknown";
+
+    /// `live`'s. A mail disk's is told with the mailboxes ([`mail_backup`]).
+    fn of(project: &'a str, live: &Items) -> Self {
+        let mut out = Self {
+            project,
+            kinds: BTreeSet::new(),
+        };
+        for u in live
+            .unread
+            .iter()
+            .filter(|u| u.kind != Some(ItemKind::Mail))
+        {
+            let row = Err::<(), _>(anyhow::anyhow!("the row of backup item {}", u.id));
+            out.or_none(u.kind.map_or(Self::UNKNOWN, kind_name), row);
+        }
+        out
+    }
+
+    fn or_none<T>(&mut self, kind: &'static str, read: anyhow::Result<T>) -> Option<T> {
+        read.map_err(|e| {
+            tracing::warn!(project_id = %self.project, kind, error = %format!("{e:#}"),
+                "backup state can't be read");
+            self.kinds.insert(kind);
+        })
+        .ok()
+    }
+
+    /// Whether something of `kind` is among it, as far as can be told.
+    fn may_be(&self, kind: ItemKind) -> bool {
+        self.kinds.contains(kind_name(kind)) || self.kinds.contains(Self::UNKNOWN)
+    }
+}
+
+/// The summary at `now`. What of it can't be read is said to be ([`BackupSummary::unreadable`]; of
+/// the mailboxes, there), never "none", and hides nothing else. The files' figures failing leaves
+/// them out, never at 0: "nothing waits" must be true when said.
 async fn summary(state: &AppState, project: &Project, now: u64) -> anyhow::Result<BackupSummary> {
     let id = project.id.as_str();
     let files = match state.objectstore.as_ref() {
@@ -103,37 +146,56 @@ async fn summary(state: &AppState, project: &Project, now: u64) -> anyhow::Resul
     });
     // Read after the files' figures: a copy they know of is in the catalogue by now.
     let live = state.store.live_backup_items(project)?;
+    let mut unread = Unreadable::of(id, &live);
     let mut items = Vec::new();
     let mut last = LastGood::None;
-    for (item, row) in live.iter().filter(|(_, i)| i.kind != ItemKind::Mail) {
-        let (shown, good) = item_state(state, item, row, now)?;
+    for (item, row) in live.read.iter().filter(|(_, i)| i.kind != ItemKind::Mail) {
+        let Some((shown, good)) =
+            unread.or_none(kind_name(row.kind), item_state(state, item, row, now))
+        else {
+            continue;
+        };
         if row.kind == ItemKind::Files {
             last = good;
         }
         items.push(shown);
     }
+    let shown = |items: &[BackedUp], kind| items.iter().any(|i| i.kind == kind_name(kind));
     if let Some(f) = files.as_mut() {
-        f.files.copy = last_copy(f.files.copy, last);
+        let copy = &mut f.files.copy;
+        let untold = !shown(&items, ItemKind::Files) && unread.may_be(ItemKind::Files);
+        *copy = match untold && *copy != LastCopy::NoStore {
+            true => LastCopy::Unknown,
+            false => last_copy(*copy, last),
+        };
     }
     let mut limit = None;
     if on {
         let has_store = files.is_none_or(|f| f.files.copy != LastCopy::NoStore);
         // Told from what the project has, not only from what a copy was tried of.
-        if has_store && !live.iter().any(|(_, i)| i.kind == ItemKind::Files) {
+        if has_store && !shown(&items, ItemKind::Files) && !unread.may_be(ItemKind::Files) {
             items.push(uncopied(ItemKind::Files));
         }
-        let db = state.store.db_incarnation(id)?;
-        let what = db.map(|d| db_item_what(&d.incarnation));
-        if what.is_some_and(|w| !live.iter().any(|(_, i)| i.what == w)) {
+        let db = unread.or_none(
+            kind_name(ItemKind::Database),
+            state.store.db_incarnation(id),
+        );
+        let what = db.flatten().map(|d| db_item_what(&d.incarnation));
+        if let Some(what) = what
+            && let Found::None = live.find(Which::Named(ItemKind::Database, &what))
+            && !unread.may_be(ItemKind::Database)
+        {
             items.push(uncopied(ItemKind::Database));
         }
         let owner = LedgerOwner::of(project.tenant_id.as_deref(), id);
-        let u = state.store.backup_usage(owner, now)?;
+        limit = unread.or_none("limit", state.store.backup_usage(owner, now));
+    }
+    let limit = limit.map(|u| {
         if let Some(f) = files.as_mut() {
             f.files.why = why(f.files.why, f.refused_bytes, &u);
         }
         let full = u.is_full();
-        limit = Some(BackupLimit {
+        BackupLimit {
             used_bytes: u.used().bytes,
             used_files: u.used().files,
             replaced_bytes: u.tail.bytes,
@@ -142,10 +204,11 @@ async fn summary(state: &AppState, project: &Project, now: u64) -> anyhow::Resul
             used_percent: u.percent(),
             full,
             full_since_unix: (full && u.state.level == LimitLevel::Full).then_some(u.state.since),
-        });
-    }
+        }
+    });
     items.sort_by(|a, b| a.kind.cmp(&b.kind));
-    let disk = disk_backup::view(state, project, now).await?;
+    let disk = disk_backup::view(state, project, now).await;
+    let disk = unread.or_none(kind_name(ItemKind::Disk), disk).flatten();
     let mail = mail_backup::view(state, project, on, now).map(mail_backup::for_owner);
     Ok(BackupSummary {
         project_id: id.to_string(),
@@ -155,9 +218,11 @@ async fn summary(state: &AppState, project: &Project, now: u64) -> anyhow::Resul
             .into_iter()
             .filter(|k| !(on && *k == "mail"))
             .filter(|k| items.iter().all(|i| i.kind != *k))
+            .filter(|k| !(on && unread.kinds.contains(k)))
             .map(str::to_string)
             .collect(),
         items,
+        unreadable: unread.kinds.iter().map(|k| k.to_string()).collect(),
         limit,
         files: files.map(|f| f.files),
         disk,
@@ -229,6 +294,10 @@ fn item_state(
     item: &BackupItem,
     now: u64,
 ) -> anyhow::Result<(BackedUp, LastGood)> {
+    // The next copy depends on it.
+    if item.kind == ItemKind::Disk {
+        state.store.unrecorded_upload(id, now)?;
+    }
     let good = |schedule| state.store.good_backup_copy(id, schedule, now);
     let (nightly, hourly) = (good(CopySchedule::Nightly)?, good(CopySchedule::Hourly)?);
     let newest = state.store.latest_backup_copy(id, None, now)?;

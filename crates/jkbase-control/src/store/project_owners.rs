@@ -30,11 +30,12 @@ pub(super) fn remove_in(txn: &redb::WriteTransaction, p: &Project) -> Result<()>
 }
 
 /// The live projects of the owner keyed `owner` ([`LedgerOwner::key`]). An entry whose row is
-/// gone or now names another owner is skipped: it must never lend a deleted project's quota.
-pub(super) fn projects_in(txn: &impl ReadTxn, owner: &str) -> Result<Vec<Project>> {
+/// gone or now names another owner is skipped: it must never lend a deleted project's quota. One whose
+/// row can't be read is named: it lends none either, but it is there.
+pub(super) fn projects_in(txn: &impl ReadTxn, owner: &str) -> Result<Projects> {
     let (lo, hi) = prefix_range(owner);
     let rows = txn.read_table(PROJECTS)?;
-    let mut out = Vec::new();
+    let mut out = Projects::default();
     for e in txn
         .read_table(PROJECTS_BY_OWNER)?
         .range(lo.as_str()..hi.as_str())?
@@ -42,9 +43,12 @@ pub(super) fn projects_in(txn: &impl ReadTxn, owner: &str) -> Result<Vec<Project
         let (k, _) = e?;
         let id = &k.value()[owner.len() + 1..];
         let Some(v) = rows.get(id)? else { continue };
-        let p: Project = serde_json::from_slice(v.value())?;
+        let Ok(p) = serde_json::from_slice::<Project>(v.value()) else {
+            out.unread.push(id.to_string());
+            continue;
+        };
         if key_of(&p)? == k.value() {
-            out.push(p);
+            out.read.push(p);
         }
     }
     Ok(out)
