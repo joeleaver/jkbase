@@ -1,7 +1,7 @@
 //! A move's pause against a stand-in for Firecracker, without devices.
 
 use super::held::{Held, NotHeld};
-use super::pace::fits;
+use super::pace::{fits, make_ready};
 use super::*;
 use crate::disk_sweep::Running;
 use crate::ha_lease::DISK_LEASE_TTL;
@@ -97,7 +97,7 @@ fn moved(
         held: &NotHeld,
         doubt: Doubt::new("/nonexistent/doubt", "none"),
         budget: Duration::from_secs(5),
-        quiet: None,
+        is_jailed: false,
         at: &|_| {},
     };
     pause_to_move(
@@ -285,7 +285,7 @@ fn what_the_path_leads_to_is_held_first_and_let_go_of_last() {
             held: &order,
             doubt: Doubt::new("/nonexistent/doubt", "none"),
             budget: Duration::from_secs(5),
-            quiet: None,
+            is_jailed: false,
             at: &|_| {},
         };
         let o = pause_to_move(&vm, (old, new), &Parts::default(), |go| {
@@ -359,6 +359,43 @@ fn a_disk_too_slow_for_the_pause_costs_none() {
     assert!(did.lock().unwrap().is_empty(), "paused");
 }
 
+/// However slow it is, an app's move is made, as ever, and nothing more is written ahead of it.
+#[test]
+fn only_a_jailed_vms_move_is_refused_for_a_slow_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = Duration::from_millis(200);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let heard = asked.clone();
+    let api = listens(dir.path(), 204, move |request| {
+        heard.lock().unwrap().push(request);
+        std::thread::sleep(budget * 3 / 2);
+    });
+    let node = DataDrive::default();
+    let ready = |is_jailed| {
+        let vm = Vm {
+            api: &api,
+            drive_id: "data",
+            drive: &node,
+            records: &NoRecords,
+            held: &NotHeld,
+            doubt: Doubt::new("/nonexistent/doubt", "none"),
+            budget,
+            is_jailed,
+            at: &|_| {},
+        };
+        let mut pushes = 0;
+        let ready = make_ready(&vm, "x", |_| {
+            pushes += 1;
+            Ok(())
+        });
+        (ready.is_ok(), pushes)
+    };
+    assert_eq!(ready(false), (true, 0));
+    assert_eq!(ready(true), (false, 1));
+    let asked = asked.lock().unwrap();
+    assert!(asked.iter().all(|a| a.starts_with("GET / ")), "{asked:?}");
+}
+
 /// The line that names a slow part, that of a move that failed in it too.
 #[test]
 fn each_part_of_a_pause_is_timed() {
@@ -373,7 +410,7 @@ fn each_part_of_a_pause_is_timed() {
         held: &NotHeld,
         doubt: Doubt::new("/nonexistent/doubt", "none"),
         budget: Duration::from_millis(100),
-        quiet: None,
+        is_jailed: false,
         at: &|_| {},
     };
     let parts = Parts::default();

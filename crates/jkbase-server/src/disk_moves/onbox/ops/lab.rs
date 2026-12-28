@@ -469,7 +469,7 @@ impl Lab {
             held: &crate::disk_moves::held::NotHeld,
             doubt: doubt(fc.pid, fc.starttime),
             budget: pause::BUDGET,
-            quiet: None,
+            is_jailed: false,
             at: &self.at,
         })
     }

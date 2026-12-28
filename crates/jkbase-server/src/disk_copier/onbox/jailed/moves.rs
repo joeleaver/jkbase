@@ -117,12 +117,12 @@ fn a_jailed_vm_boots_during_the_copy_of_its_disk() {
     j.end_and_check();
 }
 
-/// Decides whether a mail VM may sleep while it is copied: the copy reads on, the lease is free when it
-/// is over, and the VM wakes on the right disk with all that it wrote.
+/// Decides whether a mail VM may sleep while it is copied, though it keeps its disk busy: the copy reads on,
+/// the lease is free when it is over, and the VM wakes on the right disk with all that it wrote.
 #[test]
 #[ignore = "on-box: needs KVM + root + a static busybox + a network of its own"]
 fn a_jailed_vm_sleeps_during_its_copy_and_wakes() {
-    let Some(mut j) = Jailed::boot("s") else {
+    let Some(mut j) = Jailed::boot_hard("s") else {
         return;
     };
     let platform = j.platform().clone();
@@ -131,8 +131,6 @@ fn a_jailed_vm_sleeps_during_its_copy_and_wakes() {
     let view = d.open_frozen().unwrap();
     drop(d);
     let copy = read(&view, LEN);
-    // The snapshot would keep the hold for good, and has the writes that wait.
-    j.hold_writes(&trip.running().api);
     j.rt.block_on(async {
         // The guest has no network: an agent whose mail server is well, or it would be stopped instead.
         let agent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -195,14 +193,18 @@ fn a_jailed_vm_sleeps_during_its_copy_and_wakes() {
     j.end_and_check();
 }
 
-/// Decides whether a paused VM may change its device with writes held, so whether a new Firecracker may be
-/// taken: it does none of them before the resume, though their hold is lifted, and then all on the new device.
+/// Decides whether a sleep during a copy may be called off, and whether a new Firecracker may be taken: the
+/// loop it left the live device for was held before the node named it. Writes that wait in the guest's queue
+/// are done neither in the pause, though nothing but the pause keeps them, nor past the view, and then on that
+/// loop, where the VM runs on. A rate limiter of the test's own has them wait.
 #[test]
 #[ignore = "on-box: needs KVM + root + a static busybox + a network of its own"]
-fn what_is_held_waits_for_the_end_of_a_pause() {
-    // Ten times what the limiter's timer takes.
+fn a_jailed_vms_sleep_is_called_off_during_its_copy() {
+    // Ten times what the limiter's timer takes to have the queue done once it is gone.
     const LONG: Duration = Duration::from_secs(1);
-    let Some(j) = Jailed::boot("h") else { return };
+    let Some(j) = Jailed::boot_hard("c") else {
+        return;
+    };
     let (trip, d, _) = j.copied();
     let view = d.open_frozen().unwrap();
     let copy = read(&view, LEN);
@@ -220,10 +222,13 @@ fn what_is_held_waits_for_the_end_of_a_pause() {
     });
     j.rt.block_on(vm.pause()).unwrap();
     let still = on(&live);
-    assert!(jkbase_orch::io_hold::lift(&api, pause::ANSWER_WAIT).unwrap());
+    Jailed::hold_no_more(&api);
     std::thread::sleep(LONG);
     assert!(on(&live) == still, "written in the pause");
+    // Most is written ahead of a real sleep's pause: the switch gets a second here.
+    File::open(&live).unwrap().sync_all().unwrap();
     j.rt.block_on(sleeper.switch(&vm, &calls)).unwrap();
+    j.assert_named(&b, "gone to sleep");
     std::thread::sleep(LONG);
     assert!(on(&b) == still, "written after the switch");
     assert!(read(&view, LEN) == copy, "the view moved");
@@ -237,52 +242,18 @@ fn what_is_held_waits_for_the_end_of_a_pause() {
         plat.sleeps.end(&j.id);
         plat.vms.insert(j.id.clone(), vm);
     });
-    // First of all the sync that `hold_writes` saw waiting: its writes are done now, on the new device.
-    wait_for(&j.log, heard + 3);
     assert_eq!(j.on_loop(), Some(b.clone()));
-    assert!(on(&b) != still, "none of it is on the new device");
-    trip.sweep_clear();
-    j.assert_right("resumed");
-    j.reopen_in_the_jail();
-    j.end_and_check();
-}
-
-/// Decides whether a sleep during a copy may be called off: the loop it left the live device for was held
-/// before the node named it, and the VM runs on there.
-#[test]
-#[ignore = "on-box: needs KVM + root + a static busybox + a network of its own"]
-fn a_jailed_vms_sleep_is_called_off_during_its_copy() {
-    let Some(j) = Jailed::boot("c") else { return };
-    let (trip, d, _) = j.copied();
-    let b = d.loop_dev().to_path_buf();
-    drop(d);
-    let platform = j.platform().clone();
-    j.rt.block_on(async {
-        let mut plat = platform.lock().await;
-        let vm = plat.vms.remove(&j.id).unwrap();
-        let sleeper = Sleeper::of(&plat, &j.id, Some(&vm)).unwrap();
-        let calls = plat.sleeps.begin(&j.id).unwrap();
-        drop(plat);
-        vm.pause().await.unwrap();
-        sleeper.switch(&vm, &calls).await.unwrap();
-        j.assert_named(&b, "gone to sleep");
-        sleeper.before_it_runs().await.unwrap();
-        vm.resume().await.unwrap();
-        let mut plat = platform.lock().await;
-        plat.sleeps.end(&j.id);
-        plat.vms.insert(j.id.clone(), vm);
-    });
-    assert_eq!(j.on_loop(), Some(b));
-    wait_for(&j.log, confirmed(&j.log) + 3);
+    // First of all the sync that waited: its writes are done now, on the new device.
+    wait_for(&j.log, heard + 3);
+    assert!(on(&b) != still, "nothing is written on the new device");
     trip.sweep_clear();
     j.assert_right("called off");
     j.reopen_in_the_jail();
     j.end_and_check();
 }
 
-/// Firecracker's socket behind one that loses the answer to the drive's move, and every one after it until
-/// it is told to answer again.
-fn losing_answers(j: &Jailed) -> (pause::Api, Arc<AtomicBool>) {
+/// Firecracker's socket behind one that loses the answer to the drive's move, and every one after it.
+fn losing_answers(j: &Jailed) -> pause::Api {
     let real = j.platform().blocking_lock().vms[&j.id]
         .socket_path()
         .to_path_buf();
@@ -290,7 +261,6 @@ fn losing_answers(j: &Jailed) -> (pause::Api, Arc<AtomicBool>) {
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).unwrap();
     let lost = Arc::new(AtomicBool::new(false));
-    let loses = lost.clone();
     std::thread::spawn(move || {
         for client in listener.incoming() {
             let (Ok(client), Ok(vmm)) = (client, UnixStream::connect(&real)) else {
@@ -300,7 +270,7 @@ fn losing_answers(j: &Jailed) -> (pause::Api, Arc<AtomicBool>) {
             std::thread::spawn(move || relay(client, vmm, &lost));
         }
     });
-    (pause::Api { socket, pid: None }, loses)
+    pause::Api { socket, pid: None }
 }
 
 /// Each request is one write, and each answer is short.
@@ -313,9 +283,7 @@ fn relay(mut client: UnixStream, mut vmm: UnixStream, lost: &AtomicBool) {
         if lost.load(Ordering::SeqCst) {
             return;
         }
-        // Not the hold's, which come before it: they name no path.
-        let request = String::from_utf8_lossy(&buf[..n]);
-        let moves = request.starts_with("PATCH /drives") && request.contains("path_on_host");
+        let moves = buf[..n].starts_with(b"PATCH /drives");
         vmm.write_all(&buf[..n]).unwrap();
         let Ok(n @ 1..) = vmm.read(&mut buf) else {
             return;
@@ -339,12 +307,9 @@ fn a_jailed_vm_whose_move_had_no_answer_is_swept_right() {
     let old = j.on_loop().unwrap();
     let trip = Trip::prepare(&j.rt, j.platform(), &j.id);
     let d = trip.build();
-    let (api, lost) = losing_answers(&j);
-    let m = trip.go(&d, Some(&api), &|_| {}, false);
+    let m = trip.go(&d, Some(&losing_answers(&j)), &|_| {}, false);
     assert_eq!(m.on, On::Lost, "{m:?}");
     crate::disk_sweep::not_left_paused(&j.id, &trip.running());
-    // The hold is lifted by whoever goes on asking.
-    lost.store(false, Ordering::SeqCst);
     assert!(has_open(j.pid, d.node()).unwrap() && j.on_loop().is_none());
     assert!(has_open(std::process::id(), &old).unwrap(), "held, or not");
     drop(d);
@@ -356,12 +321,9 @@ fn a_jailed_vm_whose_move_had_no_answer_is_swept_right() {
     // And back.
     let (trip, d, _) = j.copied();
     d.drop_frozen().unwrap();
-    let (api, lost) = losing_answers(&j);
-    let m = trip.go(&d, Some(&api), &|_| {}, true);
+    let m = trip.go(&d, Some(&losing_answers(&j)), &|_| {}, true);
     assert_eq!(m.on, On::Lost, "{m:?}");
     crate::disk_sweep::not_left_paused(&j.id, &trip.running());
-    // The hold is lifted by whoever goes on asking.
-    lost.store(false, Ordering::SeqCst);
     assert_eq!(j.on_loop().as_deref(), Some(d.loop_dev()));
     drop(d);
     wait_for(&j.log, confirmed(&j.log) + 3);

@@ -7,6 +7,7 @@
 #
 # <dir> gets
 #   good       a mailbox whose server was killed; `body` and `table` name one file of each kind in it
+#   photos     contacts and events too large for the server to list a page of, and large notices
 #   new        a store with nobody in it yet
 #   full       `good` with no room for anything more
 #   cut-*      the disk of a server that stores letters, as a power cut would leave it: copied while
@@ -64,6 +65,8 @@ image "$W/good" good 256M
     exit 1
 }
 COST=1 tools/keeper-check-mailbox.py "$PROGRAM" "$CONFIG" "$W/good"
+PHOTOS=150 tools/keeper-check-mailbox.py "$PROGRAM" "$CONFIG" "$W/photos" 3
+image "$W/photos" photos 512M
 tools/keeper-check-mailbox.py "$PROGRAM" "$CONFIG" "$W/new" 0
 image "$W/new" new 64M
 
@@ -99,4 +102,4 @@ for i in $(seq "$CUTS"); do
     dmsetup resume "$DM"
 done
 stop_loader
-chown "$OWNER" "$OUT"/{good,new,full,cut-*,body,table}
+chown "$OWNER" "$OUT"/{good,photos,new,full,cut-*,body,table}
