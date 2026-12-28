@@ -162,8 +162,10 @@ async fn one_unreadable_backup_row_keeps_no_others_from_their_disks() {
     let m = machine(false).await;
     let s = m.l.control();
     s.approve_mail(OTHER, "", 1).unwrap();
-    let share = u64::from(jkbase_common::mailbox::MAIL_VM_SHARE_MIB);
-    s.enable_mailboxes(OTHER, "tenant", share, 1).unwrap();
+    // Room for both.
+    let budget = 2 * u64::from(jkbase_common::mailbox::MAIL_VM_SHARE_MIB);
+    s.enable_mailboxes(OTHER, "tenant-other", budget, 1)
+        .unwrap();
     let plane = s.mailbox_plane(OTHER).unwrap().unwrap();
     let plane = s.record_mail_vm(&plane).unwrap().plane;
     let mbx = what(&plane.mbx_id);
