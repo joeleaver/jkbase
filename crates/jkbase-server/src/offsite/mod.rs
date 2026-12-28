@@ -20,6 +20,8 @@ pub(crate) mod disk_copy;
 #[cfg(test)]
 mod disk_lanes_tests;
 mod disk_limits;
+#[cfg(test)]
+mod disk_mail_tests;
 mod disk_read;
 mod disk_round;
 #[cfg(test)]
@@ -41,6 +43,8 @@ pub(crate) mod restore_disk;
 mod send_group;
 mod send_pass;
 mod send_version;
+#[cfg(test)]
+mod unread_tests;
 mod waiting_files;
 mod warm;
 mod watch;
@@ -69,8 +73,9 @@ pub(crate) struct Offsite {
     keys: Arc<BackupKeys>,
     files: FilesSource,
     board: Arc<BackupBoard>,
-    /// `None` unless the config offers disk backups.
-    disks: Option<Arc<disk_round::DiskSource>>,
+    disks: Arc<disk_round::DiskSource>,
+    /// The config offers backups of apps' data disks.
+    offers_disks: bool,
 }
 
 /// The object-store service whose projects' files the job sends, once boot has built it (it
@@ -95,20 +100,18 @@ impl Offsite {
         &self.board
     }
 
-    /// Whether the config offers backups of data disks.
+    /// Whether the config offers backups of apps' data disks. A mail VM's needs no offer.
     pub(crate) fn offers_disks(&self) -> bool {
-        self.disks.is_some()
+        self.offers_disks
     }
 
-    /// Start copying data disks, whose devices are `devices`, if the config offers that: the answer is
-    /// whether it does, and so whether owners may be shown it. To be called once the VMs of the run
+    /// Start copying data disks, whose devices are `devices`: mail VMs', and apps' if the config offers
+    /// that. The answer is whether it does, and so whether owners may be shown it. To be called once
+    /// the VMs of the run
     /// before are adopted. Only the first call counts.
     pub(crate) fn serve_disks(&self, devices: Arc<dyn disk_copy::Devices>) -> bool {
-        let Some(disks) = &self.disks else {
-            return false;
-        };
-        disks.set(devices);
-        true
+        self.disks.set(devices);
+        self.offers_disks
     }
 
     /// Start sending `svc`'s projects' local files from the next round on. Only the first
@@ -146,17 +149,17 @@ fn assemble(mut setup: config::Setup, store: &Store) -> (worker::Worker, watch::
     let offered = setup.offer_disk_backups;
     let worker = worker::Worker::new(setup, store.clone(), files.clone());
     let queue = worker.queue().clone();
-    let disks = offered.then(|| worker.disk_source.clone());
+    let disks = worker.disk_source.clone();
     (
         worker,
-        watch::Watch::new(reports, store.clone(), files.clone(), board.clone())
-            .with_disks(offered),
+        watch::Watch::new(reports, store.clone(), files.clone(), board.clone()).with_disks(offered),
         Offsite {
             queue,
             keys,
             files,
             board,
             disks,
+            offers_disks: offered,
         },
     )
 }

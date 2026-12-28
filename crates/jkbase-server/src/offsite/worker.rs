@@ -107,6 +107,8 @@ pub(crate) struct Worker {
     pub(super) disk_source: Arc<DiskSource>,
     /// The items a database's and each size of disk's copy are on their way for.
     in_flight: RefCell<HashSet<ItemId>>,
+    /// The items whose retire note waits for a row that can't be read, logged once each.
+    unread_retired: RefCell<HashSet<ItemId>>,
     /// Something the copies lane should look at now.
     pub(super) copies_wanted: Notify,
     /// [`TICK`], shorter in tests.
@@ -184,6 +186,7 @@ impl Worker {
             queue: Queue::new(),
             disk_source: Arc::default(),
             in_flight: RefCell::default(),
+            unread_retired: RefCell::default(),
             copies_wanted: Notify::new(),
             tick: TICK,
         }
@@ -506,27 +509,40 @@ impl Worker {
     }
 
     /// Send a retire note for every retired item whose note isn't off-host, but for one a copy is
-    /// on its way for: the next pass sends that. Returns how many.
+    /// on its way for: the next pass sends that. One whose row can't be read waits until it can be, and
+    /// holds up no other: what isn't known for sure to be deleted keeps its copies. Returns how many.
     pub(crate) async fn send_retire_notes(&self) -> Result<usize> {
         let mut sent = 0;
         for item in self.store.pending_retire_notes()? {
             if self.in_flight.borrow().contains(&item) {
                 continue;
             }
-            // One bad entry must not hold up every later note: log it and go on.
-            let retired = match self.store.get_backup_item(&item)? {
-                Some(row) => match row.retired_unix {
-                    Some(t) => t,
-                    None => {
-                        warn!(item = %item, "retire queue names a live item; skipped");
-                        continue;
-                    }
+            let retired = match self.store.get_backup_item(&item) {
+                Ok(Some(row)) => match row.retired_unix {
+                    Some(t) => Ok(Some(t)),
+                    None => self.store.retire_queued(&item),
                 },
-                None => {
+                Ok(None) => {
                     warn!(item = %item, "retire queue names an unknown item; skipped");
                     continue;
                 }
+                Err(e) => Err(e),
             };
+            let retired = match retired {
+                Ok(Some(t)) => t,
+                Ok(None) => {
+                    warn!(item = %item, "retire queue named an item that is live, or was never copied");
+                    continue;
+                }
+                Err(e) => {
+                    if self.unread_retired.borrow_mut().insert(item) {
+                        error!(item = %item, error = %format!("{e:#}"),
+                            "a deleted thing's retire note waits: its row can't be read");
+                    }
+                    continue;
+                }
+            };
+            self.unread_retired.borrow_mut().remove(&item);
             let (name, put) = self
                 .setup
                 .sender

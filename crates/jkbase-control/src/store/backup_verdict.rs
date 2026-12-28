@@ -9,7 +9,33 @@
 
 use super::*;
 
-/// What [`Store::record_copy_verdict`] did.
+/// What the keeper found when it checked a copy. How far it looked is in facts of their own, never in its
+/// words, which may quote a guest; a row or a report from before them has neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyVerdict {
+    pub good: bool,
+    pub checked_unix: u64,
+    /// Of a good mail copy: the newest changes may not be in it, nobody can say how many.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub newest_may_be_missing: bool,
+    /// Of a good mail copy: the whole store was read, not the letters alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_store: bool,
+}
+
+impl CopyVerdict {
+    /// With nothing said of how far the check went.
+    pub fn new(good: bool, checked_unix: u64) -> Self {
+        Self {
+            good,
+            checked_unix,
+            newest_may_be_missing: false,
+            whole_store: false,
+        }
+    }
+}
+
+/// What [`Store::record_copy_verdicts`] did with one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerdictOutcome {
     Recorded,
@@ -28,9 +54,8 @@ pub enum VerdictOutcome {
 }
 
 impl Store {
-    /// Record the keeper's verdict on the copy whose record is `record_name` at `version_id`.
-    /// For a good Files copy, also confirm the catalogue row's `index_seq` in the same
-    /// transaction. Anything refused writes nothing.
+    /// [`Self::record_copy_verdicts`] of one, that says no more than whether it is good.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_copy_verdict(
         &self,
         record_name: &str,
@@ -38,22 +63,21 @@ impl Store {
         good: bool,
         checked_unix: u64,
     ) -> Result<VerdictOutcome> {
-        let txn = self.db.begin_write()?;
-        let outcome = record_in(&txn, record_name, version_id, good, checked_unix)?;
-        if outcome == VerdictOutcome::Recorded {
-            txn.commit()?;
-        }
-        Ok(outcome)
+        let verdict = CopyVerdict::new(good, checked_unix);
+        let all = self.record_copy_verdicts(&[(record_name, version_id, verdict)])?;
+        Ok(all[0])
     }
 }
 
+/// Record `verdict` on the copy whose record is `record_name` at `version_id`. For a good Files copy, also
+/// confirm the catalogue row's `index_seq` in the same transaction. Anything refused writes nothing.
 pub(super) fn record_in(
     txn: &redb::WriteTransaction,
     record_name: &str,
     version_id: &str,
-    good: bool,
-    checked_unix: u64,
+    verdict: CopyVerdict,
 ) -> Result<VerdictOutcome> {
+    let good = verdict.good;
     let Some(key) = txn
         .open_table(BACKUP_COPIES_BY_RECORD)?
         .get(record_name)?
@@ -96,10 +120,10 @@ pub(super) fn record_in(
     if good && copy.absent.is_some() {
         return Ok(VerdictOutcome::NotThere);
     }
-    let verdict = CopyVerdict { good, checked_unix };
     // Of one time but another mind, the keeper has seen more since: it says so of a copy it
-    // checked before whose file is missing now. Reports come in order, so this one is the later.
-    let later = |v: CopyVerdict| v.checked_unix > checked_unix;
+    // checked before whose file is missing now, or how far it looked, which it didn't say before.
+    // Reports come in order, so this one is the later.
+    let later = |v: CopyVerdict| v.checked_unix > verdict.checked_unix;
     if copy.verdict.is_some_and(|v| later(v) || v == verdict) {
         return Ok(VerdictOutcome::Superseded);
     }

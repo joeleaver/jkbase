@@ -10,7 +10,9 @@ use super::mark;
 use super::place::{Here, Places};
 use anyhow::{Context, Result, bail, ensure};
 use jkbase_backup::{ItemId, ItemKind};
-use jkbase_control::store::{Absence, BackupCopy, BackupItem, Project, Store, is_to_come};
+use jkbase_control::store::{
+    Absence, BackupCopy, BackupItem, Project, Store, is_to_come, mail_disk_what,
+};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -110,7 +112,7 @@ pub(super) fn copies(control: &Store, project: &str, kind: Kind) -> Result<Vec<F
     let generation = control.project_generation(project)?;
     let mail = match kind {
         Kind::App => None,
-        Kind::Mail => mail::plane_of(control, project)?.map(|p| mail::what(&p.mbx_id)),
+        Kind::Mail => mail::plane_of(control, project)?.map(|p| mail_disk_what(&p.mbx_id)),
     };
     let mut out = Vec::new();
     for (id, item) in control.list_backup_items_of(project, kind.item())? {

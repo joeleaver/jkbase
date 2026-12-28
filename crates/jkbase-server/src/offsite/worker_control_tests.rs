@@ -30,6 +30,27 @@ async fn the_control_store_goes_when_due_even_with_nothing_new() {
     assert_eq!(h.provider.keys().len(), 2);
 }
 
+/// A copy cut off before its thread has begun: that thread still writes the snapshot, and removes it.
+#[test]
+fn a_control_store_copy_cut_off_leaves_no_snapshot() {
+    let mut rt = tokio::runtime::Builder::new_current_thread();
+    let rt = rt.enable_all().max_blocking_threads(1).build().unwrap();
+    rt.block_on(async {
+        let h = harness().await;
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let busy = tokio::task::spawn_blocking(move || held.recv());
+        let send = h.worker.send_control_store();
+        let cut = tokio::time::timeout(Duration::ZERO, send).await;
+        assert!(cut.is_err(), "it was over before it was cut off");
+        go.send(()).unwrap();
+        busy.await.unwrap().unwrap();
+        // The one thread there is does this after the snapshot.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        assert!(h.work_dir_is_empty());
+        assert!(h.provider.keys().is_empty());
+    });
+}
+
 /// One the keeper found bad is sent again at once, and once.
 #[tokio::test]
 async fn a_control_store_copy_found_bad_is_sent_again() {

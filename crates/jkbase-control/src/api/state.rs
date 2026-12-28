@@ -423,6 +423,8 @@ pub struct AppState {
     pub mail_restores: std::sync::OnceLock<Arc<dyn MailRestores>>,
     /// Who uses a disk's image; set at the start. Not set ⇒ no replaced mail disk is deleted (503).
     pub disk_users: std::sync::OnceLock<super::mailbox_disks::DiskUsers>,
+    /// Whether a mail disk's restore isn't through; set at the start. Not set ⇒ any mark says so.
+    pub disk_on_hold: std::sync::OnceLock<super::mailbox_disks::DiskOnHold>,
     /// Set once whoever exports mailboxes is there. Not set ⇒ no export can begin (503).
     pub mail_exports: std::sync::OnceLock<Arc<dyn super::MailExport>>,
     /// How often setup links may be tried.
@@ -497,6 +499,7 @@ impl AppState {
             mail_versions: Default::default(),
             mail_restores: Default::default(),
             disk_users: Default::default(),
+            disk_on_hold: Default::default(),
             mail_exports: Default::default(),
             setup_limits: Default::default(),
             signups: Default::default(),

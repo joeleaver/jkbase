@@ -25,17 +25,19 @@ use crate::disk_moves::{LEAVING, On, Vm, doubt, there};
 use crate::disk_recovery::Site;
 use crate::disk_sweep::{Running, not_left_paused, sweep_disk};
 use crate::ha_lease::DISK_LEASE_TTL;
+use crate::mail_vm::restore_mark;
 use crate::offsite::Offsite;
 use crate::offsite::disk_copy::{Devices, Disk, Frozen, NotFrozen, Stamp, Whose};
 use crate::platform::PlatformState;
 use crate::sleeps::Writing;
-use crate::vm_identity::split_vm_id;
+use crate::vm_identity::{VmRole, split_vm_id, vm_id};
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::future::BoxFuture;
 use hold::{Holding, on_main};
 use jkbase_common::storage::app_disk_bytes;
 use jkbase_common::vm_paths;
+use jkbase_control::store::MailboxPlane;
 use jkbase_orch::pause;
 use jkbase_substrate::disk_copy::{AtWork, Copies, CopyDevices, loop_open_by, still_exact};
 use jkbase_substrate::{FenceToken, Lease, SubstrateError};
@@ -72,20 +74,26 @@ const CLEAR_POLL: Duration = Duration::from_millis(50);
 /// Each try may pause the app.
 const CLEAR_SLOWEST: Duration = Duration::from_secs(8);
 
-/// Have `offsite` copy this server's disks, if its config offers that. Whether owners may turn it on.
+/// Have `offsite` copy this server's disks: mail VMs' if it has any place for them, and apps' if the
+/// config offers that. Whether owners may turn the latter on.
 /// Called once the VMs of the server before are adopted and what it left of copies is known.
 pub(crate) async fn serve(offsite: Option<&Offsite>, platform: &Arc<Mutex<PlatformState>>) -> bool {
-    let Some(offsite) = offsite.filter(|o| o.offers_disks()) else {
+    let Some(offsite) = offsite else {
         return false;
     };
-    let Some(copier) = DiskCopier::of(platform).await else {
+    let copier = DiskCopier::of(platform).await;
+    let has_mail = copier.as_ref().is_some_and(DiskCopier::has_mail);
+    if !offsite.offers_disks() && !has_mail {
+        return false;
+    }
+    let Some(copier) = copier else {
         warn!(
             "disk backups are offered in the backup config, but this server's disks can't be copied"
         );
         return false;
     };
     let offered = offsite.serve_disks(Arc::new(copier));
-    info!(offered, "off-host backups of apps' data disks");
+    info!(offered, mail = has_mail, "off-host backups of data disks");
     offered
 }
 
@@ -136,6 +144,11 @@ impl DiskCopier {
             data_dir: plat.data_dir.clone(),
             runtime: Handle::current(),
         })
+    }
+
+    fn has_mail(&self) -> bool {
+        let any = vm_id("any", VmRole::Mail);
+        self.sites.iter().any(|s| s.copies.place().is_of(&any))
     }
 
     /// The one `id`'s disk belongs to. If to none, any: it has no such disk, and makes no copy of it.
@@ -433,6 +446,11 @@ impl Devices for DiskCopier {
     fn disk<'a>(&'a self, pid: &'a str) -> BoxFuture<'a, Result<Option<Disk>>> {
         let pid = pid.to_string();
         self.look(move |c| c.look_at_disk(&pid))
+    }
+
+    fn being_restored<'a>(&'a self, plane: &'a MailboxPlane) -> BoxFuture<'a, Result<bool>> {
+        let plane = plane.clone();
+        self.look(move |c| restore_mark::in_between(&c.data_dir, &plane))
     }
 
     fn unchanged<'a>(&'a self, pid: &'a str, stamp: Stamp) -> BoxFuture<'a, Result<bool>> {

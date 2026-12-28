@@ -291,7 +291,8 @@ impl Store {
     }
 
     /// Whether the catalogue has an off-host copy of the very bytes `backup` was stored with, of
-    /// the project as it is now (P0-CAT-1), not known to be bad.
+    /// the project as it is now (P0-CAT-1), not known to be bad. Rows that can't be read are passed over: this
+    /// only words what an owner is told.
     pub fn has_off_host_copy(&self, backup: &DbBackup) -> Result<bool> {
         let (Some(sha), Some(generation)) =
             (&backup.sha256, self.project_generation(&backup.project_id)?)
@@ -299,11 +300,14 @@ impl Store {
             return Ok(false);
         };
         let now = auth::timestamp_ms() / 1000;
-        for (id, item) in self.list_backup_items(&backup.project_id)? {
+        let all = catalogue_read::items_in(&self.db.begin_read()?, &backup.project_id)?;
+        for (id, item) in all.read {
             if item.kind != ItemKind::Database || item.project_generation != generation {
                 continue;
             }
-            if self.list_backup_copies(&id)?.iter().any(|c| {
+            // One that can't be read may be the other's place to be found in.
+            let copies = self.list_backup_copies(&id).unwrap_or_default();
+            if copies.iter().any(|c| {
                 c.main.as_ref().is_some_and(|m| m.data_sha256 == *sha)
                     && c.is_kept(now)
                     && c.verdict.is_none_or(|v| v.good)

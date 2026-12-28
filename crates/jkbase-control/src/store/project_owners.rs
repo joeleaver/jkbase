@@ -30,11 +30,12 @@ pub(super) fn remove_in(txn: &redb::WriteTransaction, p: &Project) -> Result<()>
 }
 
 /// The live projects of the owner keyed `owner` ([`LedgerOwner::key`]). An entry whose row is
-/// gone or now names another owner is skipped: it must never lend a deleted project's quota.
-pub(super) fn projects_in(txn: &impl ReadTxn, owner: &str) -> Result<Vec<Project>> {
+/// gone or now names another owner is skipped: it must never lend a deleted project's quota. One whose
+/// row can't be read is named: it is there, and nothing but its owner's own create put it in the index.
+pub(super) fn projects_in(txn: &impl ReadTxn, owner: &str) -> Result<Projects> {
     let (lo, hi) = prefix_range(owner);
     let rows = txn.read_table(PROJECTS)?;
-    let mut out = Vec::new();
+    let mut out = Projects::default();
     for e in txn
         .read_table(PROJECTS_BY_OWNER)?
         .range(lo.as_str()..hi.as_str())?
@@ -42,9 +43,12 @@ pub(super) fn projects_in(txn: &impl ReadTxn, owner: &str) -> Result<Vec<Project
         let (k, _) = e?;
         let id = &k.value()[owner.len() + 1..];
         let Some(v) = rows.get(id)? else { continue };
-        let p: Project = serde_json::from_slice(v.value())?;
+        let Ok(p) = serde_json::from_slice::<Project>(v.value()) else {
+            out.unread.push(id.to_string());
+            continue;
+        };
         if key_of(&p)? == k.value() {
-            out.push(p);
+            out.read.push(p);
         }
     }
     Ok(out)
@@ -52,15 +56,17 @@ pub(super) fn projects_in(txn: &impl ReadTxn, owner: &str) -> Result<Vec<Project
 
 /// Make the index exactly match [`PROJECTS`]: add what's missing, drop what's stale.
 /// Idempotent. A row that won't decode or has an unkeyable owner is skipped (and logged): open
-/// must not fail on it, and it has no owner to lend quota to. Returns (added, dropped).
+/// must not fail on it. One that won't decode keeps the entry it has. Returns (added, dropped).
 pub(super) fn reconcile(txn: &redb::WriteTransaction) -> Result<(usize, usize)> {
     let mut want = std::collections::BTreeSet::new();
+    let mut unread = std::collections::BTreeSet::new();
     for e in txn.open_table(PROJECTS)?.iter()? {
         let (k, v) = e?;
-        match serde_json::from_slice::<Project>(v.value())
-            .map_err(anyhow::Error::from)
-            .and_then(|p| key_of(&p))
-        {
+        let row = serde_json::from_slice::<Project>(v.value());
+        if row.is_err() {
+            unread.insert(k.value().to_string());
+        }
+        match row.map_err(anyhow::Error::from).and_then(|p| key_of(&p)) {
             Ok(key) => {
                 want.insert(key);
             }
@@ -71,7 +77,8 @@ pub(super) fn reconcile(txn: &redb::WriteTransaction) -> Result<(usize, usize)> 
     let mut index = txn.open_table(PROJECTS_BY_OWNER)?;
     let mut dropped = 0;
     index.retain(|k, _| {
-        let keep = want.remove(k);
+        let id = k.rsplit_once('\0').map_or(k, |(_, id)| id);
+        let keep = want.remove(k) || unread.contains(id);
         dropped += usize::from(!keep);
         keep
     })?;

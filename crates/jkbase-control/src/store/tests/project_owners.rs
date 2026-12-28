@@ -89,3 +89,28 @@ fn open_reconciles_a_missing_or_stale_index() {
         assert_eq!(limit(&s, "t"), 4 * DEFAULT_QUOTA.storage_bytes_max);
     }
 }
+
+/// A project whose row can't be read still lends its owner its quota, also after the next open: else what
+/// the owner's other projects back up might be over the limit.
+#[test]
+fn a_row_that_cant_be_read_still_lends_its_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.redb");
+    for n in 0..3 {
+        let s = Store::open(&path).unwrap();
+        if n == 0 {
+            project(&s, "alpha", "t");
+            project(&s, "beta", "t");
+            let quota = QuotaLimits {
+                storage_bytes_max: 100,
+                ..DEFAULT_QUOTA
+            };
+            s.set_quota("beta", &quota).unwrap();
+            test_support::plant_project_row(&s, "beta", b"{");
+        }
+        assert_eq!(index(&s), ["t:t\0alpha", "t:t\0beta"]);
+        let alphas = 2 * DEFAULT_QUOTA.storage_bytes_max;
+        assert_eq!(limit(&s, "t"), alphas + 200, "open {n}");
+        assert_eq!(limit(&s, "u"), 0);
+    }
+}
