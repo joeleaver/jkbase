@@ -33,6 +33,13 @@ fn marked() -> (tempfile::TempDir, Mark) {
     (dir, mark)
 }
 
+fn end_row(restored_at: u64) -> Stands {
+    Stands::EndRow {
+        restored_at,
+        taken_unix: 5,
+    }
+}
+
 fn another_image(d: &Path) {
     let other = d.join("other");
     std::fs::write(&other, b"the one from before").unwrap();
@@ -45,7 +52,7 @@ fn a_marked_disk_boots_only_if_the_store_holds_that_very_restore() {
     let d = dir.path();
     for row in [
         None,
-        Some((AT, true)),
+        Some((AT - 1, true)),
         Some((AT - 1, false)),
         Some((AT + 1, false)),
     ] {
@@ -61,7 +68,7 @@ fn a_marked_disk_boots_only_if_the_store_holds_that_very_restore() {
     check(d, &held).unwrap();
     assert_eq!(stands(d, &held).unwrap(), Stands::Held);
     claim(d, &held, false).expect("still the plane's");
-    assert!(unmark(d, &held).is_err(), "not through");
+    assert!(unmark(d, &held, 9).is_err(), "not through");
 }
 
 #[test]
@@ -73,7 +80,7 @@ fn a_mark_whose_image_isnt_there_boots_nothing() {
             true => std::fs::remove_file(disk(d, "shop")).unwrap(),
             false => another_image(d),
         }
-        for row in [None, Some((AT, false)), Some((AT, true))] {
+        for row in [None, Some((AT, false)), Some((AT - 1, true))] {
             let e = check(d, &plane(row)).unwrap_err().to_string();
             assert!(e.contains("cut short"), "{e}");
             assert_eq!(stands(d, &plane(row)).unwrap(), Stands::CutShort);
@@ -89,12 +96,12 @@ fn the_end_of_the_hold_step_by_step() {
     let d = dir.path();
     let (held, over) = (plane(Some((AT, false))), plane(Some((AT, true))));
     say_through(d, &held, 9).unwrap();
-    assert_eq!(stands(d, &held).unwrap(), Stands::EndRow);
+    assert_eq!(stands(d, &held).unwrap(), end_row(AT));
     say_through(d, &held, 9).expect("again");
     assert_eq!(stands(d, &over).unwrap(), Stands::Unmark);
     check(d, &over).unwrap();
-    unmark(d, &over).unwrap();
-    unmark(d, &over).expect("again");
+    unmark(d, &over, 9).unwrap();
+    unmark(d, &over, 9).expect("again");
     assert_eq!(stands(d, &over).unwrap(), Stands::No);
     let plain = std::fs::read_to_string(marker(d, "shop")).unwrap();
     assert_eq!(plain, "mbx1", "an older server may have it again");
@@ -102,12 +109,28 @@ fn the_end_of_the_hold_step_by_step() {
     // An upgrade that was undone gave the disk another inode.
     another_image(d);
     check(d, &over).unwrap();
-    assert_eq!(stands(d, &held).unwrap(), Stands::EndRow);
+    assert_eq!(stands(d, &held).unwrap(), end_row(AT));
     let earlier = plane(Some((AT - 1, false)));
-    assert_eq!(stands(d, &earlier).unwrap(), Stands::EndRow);
+    assert_eq!(stands(d, &earlier).unwrap(), end_row(AT));
     let later = plane(Some((AT + 1, false)));
     assert_eq!(stands(d, &later).unwrap(), Stands::Held);
-    assert_eq!(stands(d, &plane(None)).unwrap(), Stands::No);
+    // A store of before the restore, or an older server dropped it.
+    assert_eq!(stands(d, &plane(None)).unwrap(), end_row(AT));
+    let before = plane(Some((AT - 1, true)));
+    assert_eq!(stands(d, &before).unwrap(), end_row(AT));
+}
+
+/// The row is told last but one, so it is right though the file beside the disk is lost.
+#[test]
+fn a_row_that_says_through_is_believed() {
+    let (dir, _) = marked();
+    let (d, over) = (dir.path(), plane(Some((AT, true))));
+    another_image(d);
+    check(d, &over).unwrap();
+    assert_eq!(stands(d, &over).unwrap(), Stands::Unmark);
+    unmark(d, &over, 9).unwrap();
+    assert_eq!(through(d, &over).unwrap().unwrap().restored_at, AT);
+    assert_eq!(stands(d, &over).unwrap(), Stands::No);
 }
 
 /// The same copy once more: what was said of the last restore says nothing of this one.

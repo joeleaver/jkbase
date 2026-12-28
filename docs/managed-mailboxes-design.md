@@ -520,7 +520,7 @@ mailbox's main address, which never changes; the address the sender used goes al
   count as untold. While none can be sent, all of it waits.
 - **A wrong clock deletes nothing.** The days are counted, not taken from dates: the server sums up its own running time, by the machine's
   monotonic clock (`store/mailbox_age.rs`). What passes while it is down doesn't count, so mail can only wait longer. The count
-  stands still, and begins anew after, while the mailbox is deleted or the project's mail is off.
+  stands still, and begins anew after, while the mailbox is deleted, the project's mail is off, or a restored disk isn't fit to serve yet (§7).
 - **Notices** go to the owner's sign-in address, on a provider tenant of the platform's own (`prj-platform`, from
   `notices@unsub.<suffix>`), never only into a mailbox of the project, which may be the one that is down. One tells of everything
   new in a project: held, set aside, lost, shut. At most one a day, or one in 6 hours if mail was lost or shut out; one a week to an
@@ -759,8 +759,10 @@ hash, for a sample weekly and all of them monthly.
   (`restore-disk --mail`, runbook: [restore-control.md](restore-control.md), "Disks"). The keeper doesn't drive the steps below yet, so a disk that was put
   back stays on hold.
 - **The hold.** While it lasts the plane is `starting` and only its end makes it `on`, `:587` refuses,
-  and no mailbox is purged. A mailbox that is deleted when it ends is kept for 30 days from then: store and disk may both
-  be from before an undelete, and neither would know.
+  no mailbox is purged, a deleted one can come back whatever its age, and waiting mail doesn't age. A mailbox that is deleted when
+  it ends is kept for 30 days from then: store and disk may both be from before an undelete, and neither would know. Both are read off
+  the plane's row (`MailboxPlane::purge_due`), which a server from before this drops when it writes: then a deletion counts from its own date again,
+  until the "through" beside the disk has told the row once more.
 - **The mark lies with the disk**, because the control store may itself be put back, from any time. It is the rest of the `.mbx` file, after the plane's
   id: when the copy was taken, its record, the restore's name (`restored_at`) and the image it is about, by inode and birth time.
   - A marked disk boots, wakes or is adopted only if the row holds that very restore. A server from before the mark refuses the disk.
@@ -770,6 +772,7 @@ hash, for a sample weekly and all of them monthly.
     back from the middle of the hold is told that it is over.
 - **Placing keeps every disk with mail**: the one that was here and the copy an upgrade made get another name before anything is marked. An unfinished upgrade
   isn't a reason to refuse, for its disk may be what is lost; its record goes, and the old layers come back.
+  It runs with the server stopped, so no undo of an upgrade is under way.
 - **IMAP clients cache by number.** A restored mailbox would hand out numbers the client already used for other
   messages, and the client would show the wrong ones or none. The restore must change every folder's `UIDVALIDITY`
   before the gate opens. Stalwart draws it at random once per folder and keeps it [R], so this is a small

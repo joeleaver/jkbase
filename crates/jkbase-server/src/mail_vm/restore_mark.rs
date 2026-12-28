@@ -14,7 +14,9 @@
 //! # For the keeper, which drives the hold
 //! Ask [`stands`] at each step, before any upgrade is undone and before a boot. At the end of the hold, in
 //! this order, so that a kill in between is told by [`stands`]: [`say_through`],
-//! `Store::mail_restore_through`, [`unmark`]. Each may be done again.
+//! `Store::mail_restore_through`, [`unmark`]. Each may be done again. So a row that says "through" of this
+//! very restore is right, whatever the files say. Hold and end a row under the VM's lock: an undo of an
+//! upgrade that already runs has it.
 
 use super::places::{disk, marker, owner_and_mark, read, write};
 use super::upgrade::sync_parent;
@@ -60,9 +62,10 @@ pub(crate) enum Stands {
     HoldAgain { restored_at: u64, taken_unix: u64 },
     /// Row and disk agree: go on with the hold, from its beginning.
     Held,
-    /// The disk is through, the row isn't: `Store::mail_restore_through` and [`unmark`], and nothing
-    /// that the hold does.
-    EndRow,
+    /// The disk is through and the row doesn't know, not even of the restore if it is from before that:
+    /// `Store::hold_restored_mail` with these, `Store::mail_restore_through` at once, and [`unmark`]. No
+    /// letter is cancelled. Before any reconcile: mailboxes deleted since are kept from then.
+    EndRow { restored_at: u64, taken_unix: u64 },
     /// Both are through: only [`unmark`].
     Unmark,
 }
@@ -83,13 +86,19 @@ pub(crate) fn through(data_dir: &Path, plane: &MailboxPlane) -> Result<Option<Th
     Ok(Some(said).filter(|t| t.mbx_id == plane.mbx_id))
 }
 
+fn said_through(data_dir: &Path, plane: &MailboxPlane, mark: &Mark) -> Result<bool> {
+    Ok(through(data_dir, plane)?.is_some_and(|t| t.restored_at == mark.restored_at))
+}
+
 /// The mark on `plane`'s disk, if that isn't through.
 pub(crate) fn unfinished(data_dir: &Path, plane: &MailboxPlane) -> Result<Option<Mark>> {
     let mark = match owner_and_mark(data_dir, &plane.project_id)? {
         Some((id, Some(mark))) if id == plane.mbx_id => mark,
         _ => return Ok(None),
     };
-    let over = through(data_dir, plane)?.is_some_and(|t| t.restored_at == mark.restored_at);
+    let row = plane.restore.as_ref();
+    let over = row.is_some_and(|r| r.restored_at == mark.restored_at && r.through_unix.is_some())
+        || said_through(data_dir, plane, &mark)?;
     Ok((!over).then_some(mark))
 }
 
@@ -143,22 +152,26 @@ pub(crate) fn stands(data_dir: &Path, plane: &MailboxPlane) -> Result<Stands> {
     }
     let marked = owner_and_mark(data_dir, &plane.project_id)?
         .is_some_and(|(id, mark)| id == plane.mbx_id && mark.is_some());
-    let row = plane.restore.as_ref().filter(|_| plane.in_restore());
-    Ok(match row {
+    let row = plane.restore.as_ref();
+    if let Some(t) = through(data_dir, plane)?
         // An earlier one's hold was over before a later one began.
-        Some(row)
-            if through(data_dir, plane)?.is_some_and(|t| t.restored_at >= row.restored_at) =>
-        {
-            Stands::EndRow
-        }
-        Some(_) => Stands::Held,
-        None if marked => Stands::Unmark,
-        None => Stands::No,
+        && row.is_none_or(|r| {
+            r.restored_at < t.restored_at || (r.restored_at == t.restored_at && plane.in_restore())
+        })
+    {
+        return Ok(Stands::EndRow {
+            restored_at: t.restored_at,
+            taken_unix: t.taken_unix,
+        });
+    }
+    Ok(match (plane.in_restore(), marked) {
+        (true, _) => Stands::Held,
+        (false, true) => Stands::Unmark,
+        (false, false) => Stands::No,
     })
 }
 
 /// Say for good that the restore `plane`'s row holds is through: from now on its disk is like any other.
-#[cfg_attr(not(test), expect(dead_code, reason = "the hold's driver says so"))]
 pub(crate) fn say_through(data_dir: &Path, plane: &MailboxPlane, now: u64) -> Result<()> {
     let row = plane.restore.as_ref().context("no restore is on record")?;
     may_boot(data_dir, plane)?;
@@ -179,14 +192,18 @@ pub(crate) fn say_through(data_dir: &Path, plane: &MailboxPlane, now: u64) -> Re
 
 /// Take the mark of a restore that is through off `plane`'s disk.
 #[cfg_attr(not(test), expect(dead_code, reason = "the hold's driver does"))]
-pub(crate) fn unmark(data_dir: &Path, plane: &MailboxPlane) -> Result<()> {
+pub(crate) fn unmark(data_dir: &Path, plane: &MailboxPlane, now: u64) -> Result<()> {
     ensure!(
         unfinished(data_dir, plane)?.is_none(),
         "the restore of the mail disk of {} isn't through",
         plane.project_id
     );
     match owner_and_mark(data_dir, &plane.project_id)? {
-        Some((id, Some(_))) if id == plane.mbx_id => {
+        Some((id, Some(mark))) if id == plane.mbx_id => {
+            if !said_through(data_dir, plane, &mark)? {
+                // Only the row said it.
+                say_through(data_dir, plane, now)?;
+            }
             write(&marker(data_dir, &plane.project_id), &plane.mbx_id)
         }
         _ => Ok(()),

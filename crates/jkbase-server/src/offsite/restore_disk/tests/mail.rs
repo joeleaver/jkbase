@@ -255,20 +255,26 @@ async fn the_same_copy_again() {
     assert!(out.contains("already its disk"), "{out}");
     assert_eq!(m.plane(), first);
 
-    // A store of before the restore: the mark tells it.
+    // The end of its hold.
     let (data, at) = (m.l.data(), first.restore.unwrap().restored_at);
     let s = m.l.control();
     say_through(&data, &m_plane(&s), 9).unwrap();
     let on = s.mail_restore_through(&m_plane(&s), 9).unwrap().unwrap();
-    unmark(&data, &on).unwrap();
+    unmark(&data, &on, 9).unwrap();
     drop(s);
     // It is through, and stays so.
     m.l.done(&NEWEST).await;
     assert_eq!(m.plane(), on);
 
+    // The clock was ahead at the last one, and the store is from before it.
+    let ahead = at + (1 << 50);
+    let said = m.at("data-disks/shop.mail.restored");
+    let was = std::fs::read_to_string(&said).unwrap();
+    std::fs::write(&said, was.replace(&at.to_string(), &ahead.to_string())).unwrap();
     m.l.done(&REPLACE).await;
-    assert!(m.plane().in_restore());
-    assert!(m.plane().restore.unwrap().restored_at > at);
+    let on_hold = m.plane();
+    assert!(on_hold.in_restore() && on_hold.upgrade.is_none());
+    assert_eq!(on_hold.restore.unwrap().restored_at, ahead + 1);
     assert_eq!(m.stands(), Stands::Held);
     assert_eq!(m.kept().len(), 1);
     remove_kept(&data, P, "mbx-another").unwrap();

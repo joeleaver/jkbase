@@ -31,7 +31,7 @@ use crate::mail_vm::restore_mark::{self, Mark};
 use anyhow::{Context, Result, bail, ensure};
 use jkbase_common::vm_paths;
 use jkbase_common::vm_role::{VmRole, vm_id};
-use jkbase_control::store::{MailboxPlane, Store};
+use jkbase_control::store::{MailboxPlane, RestoreHold, Store};
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -334,18 +334,27 @@ impl Placer<'_> {
     fn restored_at(&self, plane: &MailboxPlane) -> Result<u64> {
         let marked = restore_mark::unfinished(self.data, plane)?.map(|m| m.restored_at);
         let through = restore_mark::through(self.data, plane)?.map(|t| t.restored_at);
-        let row = plane.restore.as_ref().map(|r| r.restored_at);
-        let last = [marked, through, row].into_iter().flatten().max();
+        let last = marked.max(through).map_or(0, |l| l.saturating_add(1));
         let now = self.now.saturating_mul(1_000_000);
-        Ok(now.max(last.map_or(0, |l| l.saturating_add(1))))
+        Ok(plane.next_restored_at(now).max(last))
     }
 
+    /// Put the row into the hold. No server runs, so no undo of an upgrade does; and what one kept has
+    /// another name by now, so the record of it goes too.
     fn hold(&self, plane: &MailboxPlane, m: &Mark) -> Result<()> {
         let (project, id) = (&plane.project_id, &plane.mbx_id);
-        self.control
+        let held = (self.control)
             .hold_restored_mail(project, id, m.restored_at, m.taken_unix, self.now)
             .context("putting the mailboxes on hold")?;
-        Ok(())
+        match held {
+            RestoreHold::Held(plane) => {
+                self.control.mail_upgrade_copy_gone(&plane)?;
+                Ok(())
+            }
+            RestoreHold::Through(_) => {
+                bail!("the store says that this very restore is through already")
+            }
+        }
     }
 
     fn mail_durable(&self, p: &MailPlaces) -> Result<()> {
