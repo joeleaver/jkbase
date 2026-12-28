@@ -91,10 +91,12 @@ async fn write_many(letters: &[(&Mailbox, String, &[&str])]) {
     }
 }
 
+/// The first due first, which the program only does if it is asked to.
 async fn waiting_ids(mail: &Mail) -> Vec<Value> {
     let mut ids = Vec::new();
     loop {
-        let from = json!({"position": ids.len()});
+        let sort = json!([{"property": "due", "isAscending": true}]);
+        let from = json!({"position": ids.len(), "sort": sort});
         let page = mail.manage("x:QueuedMessage/query", from).await["ids"].clone();
         let page = page.as_array().unwrap();
         if page.is_empty() {
@@ -351,7 +353,7 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     let (done, first) = cancel(&mail, &Way::cut(12, Cut::Unsent), &all).await;
     assert!(done.is_err() && first.len() == 1);
     // Of the first hundred due, all but the letter for Bob alone.
-    assert!(due_first.remove(bobs_own));
+    assert!(due_first.remove(bobs_own), "{bobs_own} in {due_first:?}");
     assert_eq!(ids_of(&first[0]), due_first);
     assert_eq!(first[0].len(), QUEUE_PORTION - 1);
     assert_eq!(waiting(&mail).await.len(), copied);
