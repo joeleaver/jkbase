@@ -328,18 +328,19 @@ fn off_the_live_device(
     }
 }
 
-/// How long a VM that waits for its disk may take to resume before it is killed. Killed it couldn't end
+/// How long a jailed VM that waits for its disk may take to resume before it is killed. Killed it couldn't end
 /// sooner, and it would boot from the same disk.
 const SLOW_VM_WAIT: Duration = Duration::from_secs(120);
 
-/// Ask for as long as it is only `slow`.
+/// Ask a jailed VM for as long as it is only `slow`, and an app's once.
 fn resumed_in_the_end(
+    is_jailed: bool,
     mut ask: impl FnMut() -> Result<()>,
     mut slow: impl FnMut() -> bool,
 ) -> Result<()> {
     loop {
         match ask() {
-            Err(_) if slow() => {}
+            Err(_) if is_jailed && slow() => {}
             done => return done,
         }
     }
@@ -366,7 +367,8 @@ fn waits_for_a_disk(pid: u32) -> bool {
 pub(crate) fn not_left_paused(id: &str, r: &Running) {
     let begun = Instant::now();
     let slow = || begun.elapsed() < SLOW_VM_WAIT && waits_for_a_disk(r.fc.pid);
-    if let Err(e) = resumed_in_the_end(|| pause::resume_if_paused(&r.api).map(drop), slow) {
+    let ask = || pause::resume_if_paused(&r.api).map(drop);
+    if let Err(e) = resumed_in_the_end(r.drive.is_jailed(), ask, slow) {
         error!(project = %id, error = %format!("{e:#}"), "a VM doesn't resume after its move off a disk copy: killed");
         r.fc.kill();
     }
@@ -387,8 +389,8 @@ mod said {
 
     /// Its disk answers late: killed, it would boot from the same one.
     #[test]
-    fn a_vm_that_is_only_slow_is_waited_for() {
-        let asks = |ok_at: u32, slow_until: u32| {
+    fn a_jailed_vm_that_is_only_slow_is_waited_for() {
+        let asks = |is_jailed, ok_at: u32, slow_until: u32| {
             let n = std::cell::Cell::new(0);
             let ask = || {
                 n.set(n.get() + 1);
@@ -396,15 +398,18 @@ mod said {
                 Ok(())
             };
             (
-                resumed_in_the_end(ask, || n.get() < slow_until).is_ok(),
+                resumed_in_the_end(is_jailed, ask, || n.get() < slow_until).is_ok(),
                 n.get(),
             )
         };
-        assert_eq!(asks(1, 0), (true, 1));
-        assert_eq!(asks(5, 99), (true, 5));
+        assert_eq!(asks(true, 1, 0), (true, 1));
+        assert_eq!(asks(true, 5, 99), (true, 5));
         // It hangs in something else, or for too long.
-        assert_eq!(asks(5, 0), (false, 1));
-        assert_eq!(asks(5, 3), (false, 3));
+        assert_eq!(asks(true, 5, 0), (false, 1));
+        assert_eq!(asks(true, 5, 3), (false, 3));
+        // An app's.
+        assert_eq!(asks(false, 1, 99), (true, 1));
+        assert_eq!(asks(false, 5, 99), (false, 1));
         assert!(!waits_for_a_disk(u32::MAX));
     }
 

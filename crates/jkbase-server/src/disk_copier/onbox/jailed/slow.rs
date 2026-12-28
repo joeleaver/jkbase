@@ -2,11 +2,14 @@
 //! and a dm-delay device. Nobody else's I/O passes through it.
 
 use super::*;
+use crate::disk_moves::onbox::rounds;
 use std::cell::Cell;
 
 /// What is added to each request, in ms. The last ones are far past a pause's budget.
 const DELAYS: [u32; 6] = [0, 10, 50, 200, 1000, 3000];
 const ROUNDS: usize = 4;
+/// How far the guest's clock and ours may be apart, and its tick.
+const JUST: Duration = Duration::from_millis(30);
 
 struct Slow {
     name: String,
@@ -81,6 +84,56 @@ impl Drop for Slow {
     }
 }
 
+/// The guest's own clock, beside ours: it says how long it stood still, whatever Firecracker answered.
+struct Clock<'a> {
+    log: &'a Path,
+    /// Our time at the guest's zero, or later by how long the line took. The least of all is the best.
+    zero: Option<Instant>,
+}
+
+impl Clock<'_> {
+    /// Wait for its next line. Only while the disk is quick: the log may be on it.
+    fn look(&mut self) {
+        let last = || {
+            let log = self.said();
+            let mut said = log.lines().rev();
+            said.find_map(|l| hundredths(l.trim().strip_prefix("GUEST time ")?))
+        };
+        let (before, until) = (last(), Instant::now() + SOON);
+        while last() == before {
+            assert!(Instant::now() < until, "the guest's clock is silent");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let zero = Instant::now().checked_sub(last().unwrap()).unwrap();
+        self.zero = Some(self.zero.map_or(zero, |z| z.min(zero)));
+    }
+
+    /// What the guest said, but for a line it is still at: that comes a byte at a time, and its number
+    /// would be another.
+    fn said(&self) -> String {
+        let log = std::fs::read(self.log).unwrap();
+        let whole = log.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
+        String::from_utf8_lossy(&log[..whole]).into_owned()
+    }
+
+    /// Each time that it stood still for 50 ms or more, by our clock.
+    fn stood_still(&self) -> Vec<(Instant, Instant)> {
+        let zero = self.zero.unwrap();
+        let log = self.said();
+        let still = log.lines().filter_map(|l| {
+            let (from, to) = l.trim().strip_prefix("GUEST still ")?.split_once(' ')?;
+            Some((zero + hundredths(from)?, zero + hundredths(to)?))
+        });
+        still.collect()
+    }
+}
+
+/// `12.34`, or `1234`: a line that another wrote into is none.
+fn hundredths(said: &str) -> Option<Duration> {
+    let n: u64 = said.replace('.', "").parse().ok()?;
+    Some(Duration::from_millis(n * 10))
+}
+
 /// Decides whether a mail VM may be copied on a host whose disks are slow or busy: at any speed a pause
 /// ends at its budget, a move that can't be made in it leaves the VM running where it is, without a
 /// snapshot that fills, and once the disk is quick again the VM is back on a loop with all it wrote.
@@ -99,6 +152,31 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
     j.start(None);
     wait_for(&j.log, 45);
     let budget = pause::BUDGET + Duration::from_millis(50);
+    let mut clock = Clock {
+        log: &j.log,
+        zero: None,
+    };
+    // It tells of a pause, or its silence later says nothing.
+    clock.look();
+    let api = j.platform().blocking_lock().vms[&j.id].api();
+    let begun = Instant::now();
+    pause::paused(&api, Duration::from_secs(5), |_| {
+        std::thread::sleep(Duration::from_millis(400));
+        Ok(())
+    })
+    .unwrap();
+    let ended = Instant::now();
+    clock.look();
+    clock.look();
+    let told = clock.stood_still();
+    let known = told.iter().find(|s| s.0 < ended && s.1 > begun);
+    let known = known.map(|s| (s.1 - s.0).as_millis());
+    assert!(
+        known.is_some_and(|ms| (390..600).contains(&ms)),
+        "{known:?} of 400 ms: {told:?}"
+    );
+    // When each pause began, and how long each disk was how slow.
+    let (mut paused, mut slow_times) = (vec![], vec![]);
     for ms in DELAYS {
         let (mut there_ms, mut back_ms) = (vec![], vec![]);
         // Moves that weren't begun, and those cut off.
@@ -115,20 +193,30 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
                 eprintln!("[jailed] {ms} ms: {e:#}");
             }
         };
-        for _ in 0..ROUNDS {
+        for _ in 0..rounds(ROUNDS) {
             slow.delay(0);
+            clock.look();
             let trip = Trip::prepare(&j.rt, j.platform(), &j.id);
             let d = trip.build();
             slow.delay(ms);
             // For what is unwritten to pile up.
+            let begun = Instant::now();
             std::thread::sleep(Duration::from_millis(500));
-            let m = trip.there(&d, &|_| {});
+            let at = Cell::new(None);
+            let note = |s| {
+                if s == Step::Paused {
+                    at.set(Some(Instant::now()));
+                }
+            };
+            let m = trip.there(&d, &note);
+            paused.extend(at.take().map(|at| (ms, at, m.pause)));
             seen(&m, &mut there_ms);
             if m.on == On::New {
                 d.drop_frozen().unwrap();
                 assert_eq!(trip.copies.place().with_area().unwrap(), None, "{ms}");
                 for _ in 0..3 {
-                    let m = trip.back(&d, &|_| {});
+                    let m = trip.back(&d, &note);
+                    paused.extend(at.take().map(|at| (ms, at, m.pause)));
                     seen(&m, &mut back_ms);
                     if m.on == On::New {
                         break;
@@ -137,6 +225,7 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
                 }
             }
             drop(d);
+            slow_times.push((ms, begun, Instant::now()));
             slow.delay(0);
             trip.sweep_clear();
             j.assert_right("quick again");
@@ -148,6 +237,50 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
                 worst(&format!("jailed, {ms} ms a request, {way}"), moved);
             }
         }
+    }
+    clock.look();
+    clock.look();
+    let still = clock.stood_still();
+    let ms_of = |s: &(Instant, Instant)| (s.1 - s.0).as_millis();
+    for delay in DELAYS {
+        // A pause's own, from when Firecracker says that the VM stands still. It may have stood before:
+        // its console's log is on the slow disk too, and a write there holds its only CPU.
+        for (_, at, pause) in paused.iter().filter(|p| p.0 == delay) {
+            let around = still
+                .iter()
+                .find(|s| s.0 <= *at + JUST && s.1 + JUST >= *at);
+            let (all, after) = around.map_or((0, 0), |s| {
+                (ms_of(s), s.1.saturating_duration_since(*at).as_millis())
+            });
+            eprintln!(
+                "[jailed] {delay} ms: a pause of {pause:?}: the guest stood still {all} ms, {after} from the pause on"
+            );
+            assert!(
+                after < budget.as_millis() + 100,
+                "{delay}: the guest stood still {after} ms"
+            );
+        }
+        let none = |s: &&(Instant, Instant)| {
+            !paused
+                .iter()
+                .any(|p| s.0 <= p.1 + JUST && s.1 + JUST >= p.1)
+        };
+        let within = |s: &&(Instant, Instant)| {
+            slow_times
+                .iter()
+                .any(|t| t.0 == delay && s.0 > t.1 && s.1 < t.2)
+        };
+        let own: Vec<_> = still
+            .iter()
+            .filter(none)
+            .filter(within)
+            .map(ms_of)
+            .collect();
+        let worst = own.iter().max();
+        eprintln!(
+            "[jailed] {delay} ms: without a pause it stood still {} times, worst {worst:?} ms",
+            own.len()
+        );
     }
     j.reopen_in_the_jail();
     j.end_and_check();

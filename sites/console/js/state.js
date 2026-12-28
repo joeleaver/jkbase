@@ -17,6 +17,7 @@ export var state = {
   showNewProjectModal: false,
   deleteConfirm: false,
   revealedToken: null,
+  revealedTokenReplaced: null, // this browser's old one: true ended, false ends at the next use, null not replaced
   // project detail
   currentProject: null,
   projectTab: "overview", // overview, hosting, functions, servers, secrets, settings

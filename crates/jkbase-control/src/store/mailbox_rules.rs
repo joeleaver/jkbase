@@ -134,7 +134,7 @@ impl Mailbox {
 /// A plane's mailboxes with what the rules need to know, read in the transaction that writes them.
 pub(super) struct Book<'a> {
     pub(super) by: By<'a>,
-    pub(super) max: usize,
+    pub(super) plane: &'a MailboxPlane,
     pub(super) storage_max: u64,
     pub(super) storage: StorageInUse,
     /// The project's verified mail domains.
@@ -193,8 +193,8 @@ impl Book<'_> {
     }
 
     fn check_room_for_one(&self) -> Refusable<()> {
-        if self.rows.iter().filter(|m| m.live()).count() >= self.max {
-            return Err(MailboxRefusal::TooMany(self.max));
+        if self.rows.iter().filter(|m| m.live()).count() >= self.plane.max_mailboxes {
+            return Err(MailboxRefusal::TooMany(self.plane.max_mailboxes));
         }
         Ok(())
     }
@@ -290,7 +290,7 @@ impl Book<'_> {
             return Err(MailboxRefusal::Taken(address));
         }
         self.check_room_for_one()?;
-        if self.rows.len() >= 2 * self.max {
+        if self.rows.len() >= 2 * self.plane.max_mailboxes {
             return Err(MailboxRefusal::TooManyDeleted);
         }
         let quota = quota.unwrap_or(Store::DEFAULT_MAILBOX_QUOTA);
@@ -411,7 +411,7 @@ impl Book<'_> {
             r => return r,
         }
         let i = self.find(address)?;
-        if self.rows[i].purge_unix().is_none_or(|t| now >= t) {
+        if self.plane.purge_due(&self.rows[i], now) {
             return Err(MailboxRefusal::PurgeDue);
         }
         self.check_room_for_one()?;

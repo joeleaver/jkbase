@@ -57,6 +57,7 @@ mod mailbox_names;
 mod mailbox_passwords;
 mod mailbox_rcpt;
 mod mailbox_use;
+mod mailbox_restore;
 mod mailbox_upgrade;
 mod mailbox_vm;
 mod mailboxes;
@@ -74,6 +75,7 @@ mod served_deployments;
 mod slow_ledger;
 mod slow_set;
 mod snapshot;
+mod token_replace;
 mod usage;
 mod vm_slots;
 

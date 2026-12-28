@@ -1079,6 +1079,8 @@ guest_port   = 9987              # REQUIRED — the loopback port your service b
 |---|---|
 | `jkbase init <email>` | Initialize a platform + create the first admin account |
 | `jkbase login --token <tok>` | Authenticate with an existing token (or pipe on stdin) |
+| `jkbase token replace` | Replace the token you are signed in with; only that one stops working |
+| `jkbase token new` | Make one more token, for another device or CI |
 | `jkbase project create <name>` | Create a project |
 | `jkbase project list` | List your projects |
 | `jkbase project info <name>` | Show a project's details |

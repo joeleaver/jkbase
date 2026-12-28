@@ -17,6 +17,31 @@ noise() { while :; do /bin/busybox dd if=/dev/urandom of=/data/noise$1 bs=64k co
 noise 1 & noise 2 &
 if [ -f /data/hard ]; then
   for i in 3 4 5 6 7 8; do noise $i & done
+  # How long it stood still, by its own clock. With nothing of it on a disk, and no process started: that
+  # would wait for memory, and so for a disk.
+  /bin/busybox cp /bin/busybox /dev/busybox
+  /dev/busybox mkfifo /dev/never
+  /dev/busybox touch /dev/still
+  /dev/busybox cat > /dev/tick <<'EOF'
+/dev/busybox renice -n -20 -p $$
+exec 3<>/dev/never
+was=0
+while :; do
+  read -t 0.01 x <&3
+  read now _ < /proc/uptime
+  case $now in 0.*) continue;; esac
+  now=${now%.*}${now#*.}
+  [ $was -gt 0 ] && [ $((now - was)) -ge 5 ] && echo "GUEST still $was $now" >> /dev/still
+  was=$now
+done
+EOF
+  /dev/busybox sh /dev/tick &
+  said=0
+  while :; do
+    now=$(/dev/busybox wc -l < /dev/still)
+    /dev/busybox head -n $now /dev/still | /dev/busybox tail -n +$((said + 1)); said=$now
+    read now _ < /proc/uptime; echo "GUEST time $now"; /dev/busybox usleep 500000
+  done &
   for d in vda vdb; do while :; do /bin/busybox dd if=/dev/$d of=/dev/null bs=64k iflag=direct 2>/dev/null; done & done
 fi
 n=1

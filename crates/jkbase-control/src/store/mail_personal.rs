@@ -183,9 +183,12 @@ impl Store {
             Err(stop) => return Ok(stop.at_gate()),
         };
         // Not in an upgrade: a version put back would send the letter a second time (§3.6).
+        // Nor from a restored disk whose queue still holds what was sent long ago (§7).
         // Not asked again: switching mailboxes off loses no letter already accepted.
         let on = Self::plane_bound_in(&txn, project_id)?.is_some_and(|p| {
-            !p.in_upgrade() && matches!(p.state, PlaneState::Starting | PlaneState::On)
+            !p.in_upgrade()
+                && !p.in_restore()
+                && matches!(p.state, PlaneState::Starting | PlaneState::On)
         });
         if !on {
             return Ok(refuse(

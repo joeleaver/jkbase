@@ -187,6 +187,11 @@ impl Store {
             "the mail server of {} is in the middle of an upgrade",
             plane.project_id
         );
+        ensure!(
+            plane.state != PlaneState::On || !plane.in_restore(),
+            "the restored mail disk of {} isn't fit to serve yet",
+            plane.project_id
+        );
         let mut planes = txn.open_table(MAILBOX_PLANE)?;
         let held: Option<Held> = match planes.get(plane.project_id.as_str())? {
             Some(row) => Some(decode(row.value())?),
