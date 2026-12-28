@@ -125,13 +125,14 @@ lasted 1,012 ms, 957 of them waiting for the resume's answer.
 
 So before a jailed VM's pause a rate limiter holds the I/O of every drive, and is lifted right after it (`jkbase_orch::io_hold`, `disk_moves/quiet.rs`). With a guest that writes and reads as hard as it can and 1 s added to each request, 8 pauses lasted 145 ms at worst.
 
-- **It is always lifted.** A mark in `/run` stands from before the hold until Firecracker confirmed that it is gone. Without an answer it is asked again until the VM is gone, by the next server too. A snapshot of a jailed VM lifts it first. A server from before this feature doesn't look for the mark: after a crash in a move, start this version once before rolling back.
+- **It is always lifted.** A mark in `/run` stands from before the hold until Firecracker confirmed that it is gone. Without an answer it is asked again until the VM is gone, by the next server too. A snapshot of a jailed VM lifts it first. A server from before this feature doesn't look for the mark: see [going back](#going-back-to-an-older-server).
+- **What is held stays held for the whole pause, also once the hold is lifted.** Firecracker's API adapter keeps the event loop to itself from a pause until the resume, and its drives are served only from that loop (v1.15.1, `ApiServerAdapter::process`). So nothing is written while a paused VM changes its device, falling asleep too: the held requests go to the device it resumes or wakes on. The on-box test `what_is_held_waits_for_the_end_of_a_pause` checks this; run it before taking another version of Firecracker.
 - **What is left.** A new limiter lets one request per drive pass. The guest gets 50 ms to use it up. One that asks nothing of its disk until the last moment can have one request per drive in its pause, so the pause can last that long, and only its own.
 - With 3 s added to each request, one of two pauses was cut off: Firecracker took 3 s to begin it. Likely, but not proven, it waited for its own log, which is a file on the same disk.
 - Then Firecracker must answer and the pages be pushed down within half the budget, in one of three tries. Else nothing is paused, the move fails with its reason as any other, and is tried again later.
-- **A VM that is only slow is waited for.** One that doesn't resume is asked for up to 2 minutes while its threads wait for a disk, and only then stopped and cold-booted.
+- **A jailed VM that is only slow is waited for.** One that doesn't resume is asked for up to 2 minutes while its threads wait for a disk, and only then stopped and cold-booted.
 
-**An app's VM is moved as before:** its I/O isn't held and no move is refused for a slow disk. The log says so if Firecracker was slow to answer just before.
+**An app's VM is moved as before:** its I/O isn't held, no move is refused for a slow disk, and one that doesn't resume is asked once more and then stopped. The log says so if Firecracker was slow to answer just before.
 
 Each pause leaves one line in the log with the time of each of its parts.
 
@@ -256,6 +257,7 @@ A planned restart waits for a pause in progress. It doesn't wait for a copy to b
 - **First of all, take the `offer_disk_backups` line out of the backup config**, if the older server is from before disk backups. It refuses a config with a setting it doesn't know, and doesn't start.
 
 - **From a server that runs:** stop or upgrade it in the usual way. If it logs `a disk copy's devices stay for the next server`, do as after a crash.
+- **If `/run` has a file `jkbase-disk-held-*`,** a mail VM's disks may still be held, and an older server never lifts that. Not only a crash in a move leaves one: a planned stop does too, if its 3 s ran out during a move or the lift was still being tried again. Start the newer server once more and wait until the file is gone.
 - **After a crash:** start the newer server once more, let it come up, and stop it in the usual way. Then start the older one.
 - **If the newer one doesn't come up, or the older one runs already:** for each name that `dmsetup ls` shows with `jkbdisk-`, the frozen ones first: `dmsetup remove --retry '<name>'`. A live device that is busy still has its app on it: the older server stops that app when it starts, and the device can go then. The app boots at its next request. Then delete what is left in `disk-areas`, next to `data-disks`. A newer server also does all this by itself when it starts.
 

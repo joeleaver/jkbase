@@ -6,8 +6,9 @@
 //! At every instant of both, resuming the VM is safe. After any error the app runs on, on a device
 //! that has all it was told is written, unless [`On::Lost`] says otherwise.
 //!
-//! Both block, for up to 10 s and the devices' own waits if Firecracker hangs: call them on a blocking thread, which owns the
-//! [`VmGuard`], so that a caller that goes away can't release the lock during a move.
+//! Both block. If Firecracker hangs, that is up to 10 s for the pause, as much again for each request that
+//! holds a jailed VM's I/O ahead of it, and the devices' own waits. So call them on a blocking thread, which
+//! owns the [`VmGuard`]: a caller that goes away can't release the lock during a move.
 
 pub(crate) mod held;
 mod pace;
