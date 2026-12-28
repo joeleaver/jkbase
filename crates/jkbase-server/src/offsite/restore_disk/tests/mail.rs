@@ -46,15 +46,13 @@ pub(super) async fn machine_of(o: Old, here: bool) -> Mail {
     let plane = s.mailbox_plane(P).unwrap().unwrap();
     let plane = s.record_mail_vm(&plane).unwrap().plane;
     s.step_mailbox_plane(&plane, PlaneStep::On).unwrap();
-    let mbx = mail_disk_what(&plane.mbx_id);
-    let item = s.backup_item(P, &plane.generation, ItemKind::Mail, &mbx);
-    let item = item.unwrap();
+    let item = s.mail_disk_item(P, &plane.mbx_id).unwrap().unwrap();
     let record = SentObject {
         name: "r/mail".into(),
         version_id: "1".into(),
     };
     let main = copy.main.clone().unwrap();
-    s.record_db_copy(&item, record, copy.taken_unix, main)
+    s.record_mail_disk_copy(&item, record, copy.taken_unix, main)
         .unwrap();
     let m = Mail {
         l: o.lose(),

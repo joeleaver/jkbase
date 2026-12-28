@@ -184,14 +184,14 @@ async fn how_far_a_check_went_reaches_the_catalogue() {
             // Another copy's row that can't be read has each recorded by itself.
             let other = b.r.control.project_generation(PROJECT).unwrap().unwrap();
             let other = (b.r.control)
-                .backup_item(PROJECT, &other, ItemKind::Database, "database:x")
+                .backup_item(PROJECT, &other, ItemKind::Files, "of-another")
                 .unwrap();
             let sent = SentObject {
                 name: "r/b".into(),
                 version_id: "v1".into(),
             };
             (b.r.control)
-                .record_backup_copy(&other, sent, b.now)
+                .record_files_copy(&other, sent, b.now, 43, CopySchedule::Nightly, None)
                 .unwrap();
             jkbase_control::store::test_support::plant_item_row(&b.r.control, &other, b"{");
             r.verdicts.push(verdict("r/b", true, b.now));

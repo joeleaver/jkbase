@@ -445,9 +445,6 @@ async fn handle(
     }
 }
 
-/// One `?versions` page: keys under `prefix` from the markers on (`key-marker` alone: keys
-/// after it; with `version-id-marker`: that key's versions after it, then later keys), each
-/// key's versions newest first, at most `max-keys` (or the state's `page`) entries.
 /// A version is locked for the bucket's days from when it came, or as long as it was extended to.
 fn retention(s: &mut FakeState, method: &Method, of: (String, String), body: &[u8]) -> Response {
     let found = s
@@ -476,6 +473,9 @@ fn retention(s: &mut FakeState, method: &Method, of: (String, String), body: &[u
     (StatusCode::OK, xml).into_response()
 }
 
+/// One `?versions` page: keys under `prefix` from the markers on (`key-marker` alone: keys
+/// after it; with `version-id-marker`: that key's versions after it, then later keys), each
+/// key's versions newest first, at most `max-keys` (or the state's `page`) entries.
 fn list(s: &FakeState, q: &HashMap<String, String>) -> Response {
     let prefix = q.get("prefix").map(String::as_str).unwrap_or("");
     let marker = q.get("key-marker").cloned().unwrap_or_default();

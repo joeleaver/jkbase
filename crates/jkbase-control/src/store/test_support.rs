@@ -243,7 +243,12 @@ pub fn put_raw_mailbox_plane(store: &Store, project: &str, bytes: &[u8]) {
 
 /// The same of the mailbox `address` of the plane `mbx_id`.
 pub fn put_raw_mailbox(store: &Store, mbx_id: &str, address: &str, bytes: &[u8]) {
-    plant(store, MAILBOXES, &format!("{mbx_id}|{address}"), Some(bytes));
+    plant(
+        store,
+        MAILBOXES,
+        &format!("{mbx_id}|{address}"),
+        Some(bytes),
+    );
 }
 
 /// The same of the backup item `item`.
