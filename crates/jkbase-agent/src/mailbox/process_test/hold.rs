@@ -64,6 +64,13 @@ async fn waits_for(mail: &Mail, to: &[&str]) -> Value {
     found.unwrap_or_else(|| panic!("{to:?} in {all:?}")).clone()
 }
 
+/// The recipients of each of these.
+async fn by_id(mail: &Mail, ids: &[Value]) -> Vec<Value> {
+    let all = waiting(mail).await;
+    let of = |id: &Value| all.iter().find(|l| l["id"] == *id).unwrap()["recipients"].clone();
+    ids.iter().map(of).collect()
+}
+
 async fn room(mail: &Mail, user: &Mailbox, bytes: u64) {
     let quota = json!({"quotas": {"maxDiskQuota": bytes}});
     let change = json!({"update": {&user.account_id: quota}});
@@ -167,32 +174,23 @@ async fn nothing_leaves_a_restored_disk_until_the_host_says_so() {
     assert_eq!(renew_inside(&client, &table, now).await.unwrap(), 2);
     assert_eq!(renew_inside(&client, &table, now).await.unwrap(), 0);
     // It is on the disk: the next start of a hold finds it so, and nothing is due in it.
-    let ours = async || {
-        let alone = waits_for(&mail, &[BOB]).await["recipients"].clone();
-        (
-            alone,
-            waits_for(&mail, &[BOB, OTHER]).await["recipients"].clone(),
-        )
-    };
-    let renewed = ours().await;
-    for bob in [&renewed.0[BOB], &renewed.1[BOB]] {
+    // By id: a later letter goes to Bob alone too.
+    let mut ids = Vec::new();
+    for all in [&[BOB][..], &[BOB, OTHER]] {
+        ids.push(waits_for(&mail, all).await["id"].clone());
+    }
+    let renewed = by_id(&mail, &ids).await;
+    for bob in [&renewed[0][BOB], &renewed[1][BOB]] {
         for ends in [&bob["notifyDue"], &bob["expires"]["expiresAt"]] {
             let ends: chrono::DateTime<chrono::Utc> = ends.as_str().unwrap().parse().unwrap();
             assert!(ends > now + chrono::Duration::days(2), "{renewed:?}");
         }
     }
-    assert_eq!(renewed.1[OTHER], parked, "still parked");
+    assert_eq!(renewed[1][OTHER], parked, "still parked");
     mail.stop().await;
     mail.prepare().await.unwrap();
     mail.serve().await;
-    let ours = async || {
-        let alone = waits_for(&mail, &[BOB]).await["recipients"].clone();
-        (
-            alone,
-            waits_for(&mail, &[BOB, OTHER]).await["recipients"].clone(),
-        )
-    };
-    assert_eq!(ours().await, renewed);
+    assert_eq!(by_id(&mail, &ids).await, renewed);
     // One that an own task of the server queued since goes by the last cancelling.
     send(&carol, "new", &[BOB]).await;
     send(&carol, "late", &[LATE]).await;
@@ -201,7 +199,7 @@ async fn nothing_leaves_a_restored_disk_until_the_host_says_so() {
     let done = done.unwrap();
     assert_eq!((done.letters, done.parked), (1, 1));
     assert_eq!(renew_inside(&client, &table, now).await.unwrap(), 1, "new");
-    assert_eq!(ours().await, renewed);
+    assert_eq!(by_id(&mail, &ids).await, renewed);
     assert_eq!(listed.len(), 4);
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(letters(&bob).await.is_empty(), "still held");
