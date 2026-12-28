@@ -131,8 +131,8 @@ fn a_jailed_vm_sleeps_during_its_copy_and_wakes() {
     let view = d.open_frozen().unwrap();
     drop(d);
     let copy = read(&view, LEN);
-    // As a move leaves it whose lift had no answer yet: the snapshot would keep that for good.
-    jkbase_orch::io_hold::hold(&trip.running().api, pause::ANSWER_WAIT).unwrap();
+    // The snapshot would keep the hold for good, and has the writes that wait.
+    j.hold_writes(&trip.running().api);
     j.rt.block_on(async {
         // The guest has no network: an agent whose mail server is well, or it would be stopped instead.
         let agent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -191,6 +191,58 @@ fn a_jailed_vm_sleeps_during_its_copy_and_wakes() {
     // It goes on counting where it was.
     wait_for(&j.log, slept + 3);
     j.assert_right("awake");
+    j.reopen_in_the_jail();
+    j.end_and_check();
+}
+
+/// Decides whether a paused VM may change its device with writes held, so whether a new Firecracker may be
+/// taken: it does none of them before the resume, though their hold is lifted, and then all on the new device.
+#[test]
+#[ignore = "on-box: needs KVM + root + a static busybox + a network of its own"]
+fn what_is_held_waits_for_the_end_of_a_pause() {
+    // Ten times what the limiter's timer takes.
+    const LONG: Duration = Duration::from_secs(1);
+    let Some(j) = Jailed::boot("h") else { return };
+    let (trip, d, _) = j.copied();
+    let view = d.open_frozen().unwrap();
+    let copy = read(&view, LEN);
+    // Through the page cache that Firecracker writes into.
+    let on = |dev: &Path| read(&File::open(dev).unwrap(), LEN);
+    let (live, b) = (d.node().to_path_buf(), d.loop_dev().to_path_buf());
+    let api = trip.running().api;
+    j.hold_writes(&api);
+    let platform = j.platform().clone();
+    let (vm, sleeper, calls) = j.rt.block_on(async {
+        let mut plat = platform.lock().await;
+        let vm = plat.vms.remove(&j.id).unwrap();
+        let sleeper = Sleeper::of(&plat, &j.id, Some(&vm)).unwrap();
+        (vm, sleeper, plat.sleeps.begin(&j.id).unwrap())
+    });
+    j.rt.block_on(vm.pause()).unwrap();
+    let still = on(&live);
+    assert!(jkbase_orch::io_hold::lift(&api, pause::ANSWER_WAIT).unwrap());
+    std::thread::sleep(LONG);
+    assert!(on(&live) == still, "written in the pause");
+    j.rt.block_on(sleeper.switch(&vm, &calls)).unwrap();
+    std::thread::sleep(LONG);
+    assert!(on(&b) == still, "written after the switch");
+    assert!(read(&view, LEN) == copy, "the view moved");
+    d.still_exact().unwrap();
+    drop((view, d));
+    let heard = confirmed(&j.log);
+    j.rt.block_on(async {
+        sleeper.before_it_runs().await.unwrap();
+        vm.resume().await.unwrap();
+        let mut plat = platform.lock().await;
+        plat.sleeps.end(&j.id);
+        plat.vms.insert(j.id.clone(), vm);
+    });
+    // First of all the sync that `hold_writes` saw waiting: its writes are done now, on the new device.
+    wait_for(&j.log, heard + 3);
+    assert_eq!(j.on_loop(), Some(b.clone()));
+    assert!(on(&b) != still, "none of it is on the new device");
+    trip.sweep_clear();
+    j.assert_right("resumed");
     j.reopen_in_the_jail();
     j.end_and_check();
 }

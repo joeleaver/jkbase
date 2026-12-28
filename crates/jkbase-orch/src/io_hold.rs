@@ -5,6 +5,12 @@
 //! root's reads wait for the same disk as the data's. Nothing is lost: what is held stays in its queue. When
 //! the limiter goes, its timer, armed by the first request held, has the queue done within 100 ms.
 //!
+//! **In a pause none of it is done,** however long ago the hold was lifted and by whom. Firecracker's API
+//! adapter keeps the event loop to itself from a pause until the resume (`ApiServerAdapter::process`), and
+//! timer and queue are served only from that loop. So a paused VM can change its drive with requests
+//! held: they go to the drive it resumes on, or into the snapshot, and to the drive it wakes on. The
+//! on-box test `what_is_held_waits_for_the_end_of_a_pause` asks each new Firecracker whether that still holds.
+//!
 //! A new limiter lets one request per drive pass, as its bucket begins full: whoever needs a quiet VMM
 //! gives the guest a moment to use it up.
 //!
