@@ -147,7 +147,7 @@ async function click(label) {
 
 // The form that has the field with this label, and the field.
 function formOf(label) {
-  const has = (n) => n.tag === "input" && n.attrs["aria-label"] === label;
+  const has = (n) => (n.tag === "input" || n.tag === "select") && n.attrs["aria-label"] === label;
   const form = find(tab(), (n) => n.tag === "form" && n.kids.some(has))[0];
   assert.ok(form, "no form for " + label);
   return { form, field: form.kids.find(has) };
@@ -420,4 +420,16 @@ test("a refusal reads again what the page had wrong", async () => {
   await click("Cancel link");
   assert.match(page(), /no setup link is open/);
   assert.equal(buttons("Cancel link").length, 0);
+});
+
+test("an export already running is read, and offered to refresh", async () => {
+  await open(normal({
+    "GET /_console/projects/alpha/buckets": [200, { buckets: [{ name: "b" }] }],
+    ["POST " + BOX + "/export"]: [409, { error: "an export is running already" }],
+  }));
+  await click("Manage");
+  routes["GET " + BOX + "/export"] = [200, { state: "running", asked_unix: NOW, bucket: "b", key: "k" }];
+  await submit("Bucket");
+  assert.match(page(), /is running already.*Running: asked/);
+  assert.equal(buttons("Refresh").length, 1);
 });

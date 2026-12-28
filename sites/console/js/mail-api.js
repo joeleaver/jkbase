@@ -210,6 +210,7 @@ export function enablePlane(projectId) {
 export function addDomain(projectId, domain) {
   act("domains", "add-domain", "POST", base(projectId) + "/domains", { domain: domain }, function(d, mail) {
     delete mail.drafts.domain;
+    delete mail.checks[d.domain];
     mail.records[d.domain] = true;
     loadDomains(projectId);
   });
@@ -223,7 +224,7 @@ export function checkDomain(projectId, domain) {
     mail.checks[domain] = checks;
     mail.records[domain] = true;
     loadDomains(projectId);
-  });
+  }, function() { loadDomains(projectId); });
 }
 
 export function removeDomain(projectId, domain) {
@@ -242,7 +243,7 @@ export function rotateDomain(projectId, domain) {
   act("domains", "rotate " + domain, "POST", path, null, function(d, mail) {
     mail.notes.domains = "A new signing key was made. It takes over by itself once DNS shows it.";
     loadDomains(projectId);
-  });
+  }, function() { loadDomains(projectId); });
 }
 
 export function addMailbox(projectId, address, gib) {
@@ -297,7 +298,7 @@ export function addPassword(projectId, address, name) {
     delete mail.drafts.device;
     mail.secret = { kind: "password", address: address, name: p.name, tag: p.tag, value: p.password, settings: p.settings };
     loadBox(projectId);
-  });
+  }, reloadBoxes(projectId));
 }
 
 export function revokePassword(projectId, address, tag) {
@@ -313,7 +314,7 @@ export function makeSetupLink(projectId, address) {
   act("boxes", "link", "POST", box(projectId, address) + "/setup-link", null, function(l, mail) {
     mail.secret = { kind: "link", address: address, value: l.url, expires: l.expires_unix };
     loadBox(projectId);
-  });
+  }, reloadBoxes(projectId));
 }
 
 export function cancelSetupLink(projectId, address) {
@@ -326,7 +327,7 @@ export function cancelSetupLink(projectId, address) {
 export function startExport(projectId, address, bucket) {
   act("boxes", "export", "POST", box(projectId, address) + "/export", { bucket: bucket }, function(e, mail) {
     if (mail.box && mail.box.address === address) mail.box.exported = { data: e };
-  });
+  }, function() { loadExport(projectId); });
 }
 
 export function requestSending(projectId, note) {
