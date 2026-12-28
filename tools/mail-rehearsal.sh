@@ -21,7 +21,7 @@ done
 musl=x86_64-unknown-linux-musl
 cargo build --release --target $musl -p jkbase-agent -p jkbase-copycheck
 T="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-[ -s "$P/rootfs.ext4" ] || OUT="$P/rootfs.ext4" AGENT_BIN="$T/$musl/release/jkbase-agent" tools/build-runtime-rootfs.sh
+OUT="$P/rootfs.ext4" AGENT_BIN="$T/$musl/release/jkbase-agent" tools/build-runtime-rootfs.sh
 grep -q '"stalwart"' "$P/baselayers/platform.json" ||
     ONLY=stalwart STORE="$P/baselayers" STALWART_BUILD="$P/stalwart" WORK="$P/bake" tools/build-base-layer.sh
 # The programs as they are, but for the certificates they believe: also those in SSL_CERT_FILE.
