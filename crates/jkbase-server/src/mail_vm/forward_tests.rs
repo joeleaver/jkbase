@@ -3,6 +3,7 @@
 
 use super::super::keeper::tests::{Rig, rig};
 use super::super::places::disk_mib;
+use super::super::upgrade::tests::{copied_asleep, copy_is_over};
 use super::super::versions::Versions;
 use super::*;
 use crate::layer_plan::{mail_facts_of, mail_layer_store, newer_mail_layers, write_mail_image};
@@ -662,4 +663,19 @@ async fn nothing_is_called_proven_that_is_gone() {
     let proven = k.proven.clone();
     let said = prove(Arc::new(k), r.dir.path(), &r.plane(), vm).await;
     assert!(said.is_err() && !proven.exists());
+}
+
+/// Or the kept copy would lack what is still on its way to the image.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "on-box: needs root, loops and device-mapper; TMPDIR on a real disk"]
+async fn an_upgrade_ends_the_disks_copy_before_it_copies_it() {
+    let (r, k, fake) = begun(at(Reached::CopyWhole)).await;
+    let disk = std::fs::File::options().write(true).open(&k.disk).unwrap();
+    disk.set_len(8 << 20).unwrap();
+    drop(disk);
+    let copies = copied_asleep(&r).await;
+    let mut steps = r.keeper.round(true).await;
+    fake.is_there.notified().await;
+    copy_is_over(&r, &copies).await;
+    steps.shutdown().await;
 }

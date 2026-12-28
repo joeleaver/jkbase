@@ -419,6 +419,30 @@ impl Store {
         Ok(out)
     }
 
+    /// As [`Self::list_backup_items`], those of `kind`. A row of another kind is no error though the rest of
+    /// it can't be read: what is wrong with a project's mail must not stop its app's disk.
+    pub fn list_backup_items_of(
+        &self,
+        project_id: &str,
+        kind: ItemKind,
+    ) -> Result<Vec<(ItemId, BackupItem)>> {
+        let wanted = serde_json::to_value(kind)?;
+        let txn = self.db.begin_read()?;
+        let items = txn.open_table(BACKUP_ITEMS)?;
+        let mut out = Vec::new();
+        for id in project_items(&txn, project_id)? {
+            let Some(row) = items.get(id.to_hex().as_str())? else {
+                continue;
+            };
+            let what = || format!("the backup item {id}");
+            let row: serde_json::Value = serde_json::from_slice(row.value()).with_context(what)?;
+            if row.get("kind").is_none_or(|k| *k == wanted) {
+                out.push((id, serde_json::from_value(row).with_context(what)?));
+            }
+        }
+        Ok(out)
+    }
+
     /// The items of `project` as it is now: neither a dropped thing's nor another incarnation's,
     /// which under the same name may have been another tenant's (P0-CAT-1). Each is checked by
     /// itself: a dropped database is of this incarnation, and an item missed by the delete

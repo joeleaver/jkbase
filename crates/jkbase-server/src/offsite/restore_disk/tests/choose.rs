@@ -70,16 +70,16 @@ async fn a_copy_that_cannot_be_what_it_says() {
         o.repeat(&odd, 2 + n as u64, &format!("size-{size}"));
     }
     let now = now_unix();
-    let n = newest(&o.r.store, P, now).unwrap();
+    let n = newest(&o.r.store, P, Kind::App, now).unwrap();
     assert_eq!(n.picked.copy, later);
     let names: Vec<_> = n.passed_over.iter().map(|(r, _)| r.as_str()).collect();
     let last = format!("size-{}", SIZE + 1);
     assert_eq!(names, ["to-come", &last, "size-511", "size-0"]);
     for (record, why) in &n.passed_over[1..] {
         assert_eq!(*why, "of no size a disk can have");
-        assert!(by_record(&o.r.store, P, record, true).is_err());
+        assert!(by_record(&o.r.store, P, Kind::App, record, true).is_err());
     }
-    assert!(by_record(&o.r.store, P, "to-come", false).is_ok());
+    assert!(by_record(&o.r.store, P, Kind::App, "to-come", false).is_ok());
 }
 
 /// Backups turned off since: the owner may have meant that data to go, so only when named.
@@ -89,9 +89,9 @@ async fn a_copy_from_before_backups_were_turned_off() {
     let (copy, image) = o.copy(P, 1).await;
     Rig::turn_off(&o.r.store, &o.of[P].0);
     Rig::turn_off(&o.r.store, &o.of[OTHER].0);
-    let all = standings(&o.r.store, Path::new("/nowhere")).unwrap();
+    let all = standings(&o.r.store, Path::new("/nowhere"), Kind::App).unwrap();
     let why = all.iter().map(|(_, s)| match s {
-        Stands::NoCopy(why) => *why,
+        Ok(Stands::NoCopy(why)) => *why,
         _ => panic!("not without a copy"),
     });
     let why: Vec<_> = why.collect();

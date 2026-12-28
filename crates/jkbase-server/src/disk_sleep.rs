@@ -70,9 +70,13 @@ impl Copied for Devices {
         // A planned restart waits for this one too: cut off, it would leave its mark on a VM that runs on.
         let _going = may_move()?;
         let doubt = self.doubt().stopped_by(&LEAVING);
-        let doubt = doubt.unless(given_up).until(until);
+        let doubt = doubt.unless(given_up.clone()).until(until);
         let begun = Instant::now();
         d.asleep(&doubt)?.ready()?;
+        // Before a jail's node names it. The live device is let go of by the sweep, or with the dead VM.
+        // This thread may come here after that VM's end, which closed all that was held.
+        self.copies
+            .pin_loop_unless(&self.id, d.loop_dev(), &given_up)?;
         // The VM is paused: this adds to how long its sleep takes.
         let ms = begun.elapsed().as_millis();
         tracing::info!(project = %self.id, ms, "going to sleep off a copy's live device");
@@ -155,6 +159,8 @@ impl Sleeper {
         // be at it when the VM runs again.
         self.switched.store(true, Ordering::SeqCst);
         self.copied.on_loop(true);
+        // What a hold kept in the guest's queue is still there, and none of it is done in the pause
+        // (`jkbase_orch::io_hold`): nothing is written past the view.
         vm.move_data_drive(&dev).await
     }
 

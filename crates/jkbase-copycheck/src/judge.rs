@@ -1,10 +1,10 @@
 //! Reads the question and opens the copy as what it claims to be.
 
 use crate::overlay::{DRIVE_FAILED, Overlay};
-use crate::{database, disk};
+use crate::{database, disk, mail};
 use anyhow::{Context, Result, ensure};
 use jkbase_common::copy_check::{
-    Answer, DEV_COPY, DEV_QUESTION, Kind, PART_LEN, Question, part_facts,
+    Answer, DEV_COPY, DEV_QUESTION, Good, Kind, PART_LEN, Question, part_facts,
 };
 use std::fs::File;
 use std::io::Read;
@@ -31,17 +31,22 @@ pub fn answer() -> Answer {
     let judged = question().map_err(Stop::from).and_then(|(q, parts)| {
         let copy = File::open(DEV_COPY).context(DEV_COPY)?;
         match q.kind {
-            Kind::Disk => disk::judge(Path::new(DEV_COPY), q.len, Path::new(crate::SCRATCH)),
-            Kind::Database => database::judge(copy, q.len, Path::new(crate::SCRATCH)),
+            Kind::Disk => disk::judge(Path::new(DEV_COPY), q.len, Path::new(crate::SCRATCH))?,
+            Kind::Mail { every } => {
+                let scratch = Path::new(crate::SCRATCH);
+                return mail::judge(Path::new(DEV_COPY), q.len, every, scratch);
+            }
+            Kind::Database => database::judge(copy, q.len, Path::new(crate::SCRATCH))?,
             _ => {
                 let top = scratch_file(&Path::new(crate::SCRATCH).join("top"))?;
-                judge_redb(&q, &parts, copy, top)
+                judge_redb(&q, &parts, copy, top)?
             }
         }
+        Ok(Good::default())
     });
     let failed = DRIVE_FAILED.load(Ordering::Relaxed);
     match judged {
-        Ok(()) if !failed => Answer::Good,
+        Ok(what) if !failed => Answer::Good(what),
         Err(Stop::Bad(why)) if !failed => Answer::Bad(why),
         Err(Stop::CouldNotTell(why)) => Answer::CouldNotTell(why),
         _ => Answer::CouldNotTell("a drive of the check VM failed or filled up".into()),

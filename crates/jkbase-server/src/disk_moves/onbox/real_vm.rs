@@ -15,6 +15,35 @@ const INIT: &str = r#"#!/bin/busybox sh
 for f in /data/f*; do [ -f $f ] && echo "GUEST found ${f#/data/f} "$(/bin/busybox uniq $f); done
 noise() { while :; do /bin/busybox dd if=/dev/urandom of=/data/noise$1 bs=64k count=160 2>/dev/null; done; }
 noise 1 & noise 2 &
+if [ -f /data/hard ]; then
+  for i in 3 4 5 6 7 8; do noise $i & done
+  # How long it stood still, by its own clock. With nothing of it on a disk, and no process started: that
+  # would wait for memory, and so for a disk.
+  /bin/busybox cp /bin/busybox /dev/busybox
+  /dev/busybox mkfifo /dev/never
+  /dev/busybox touch /dev/still
+  /dev/busybox cat > /dev/tick <<'EOF'
+/dev/busybox renice -n -20 -p $$
+exec 3<>/dev/never
+was=0
+while :; do
+  read -t 0.01 x <&3
+  read now _ < /proc/uptime
+  case $now in 0.*) continue;; esac
+  now=${now%.*}${now#*.}
+  [ $was -gt 0 ] && [ $((now - was)) -ge 5 ] && echo "GUEST still $was $now" >> /dev/still
+  was=$now
+done
+EOF
+  /dev/busybox sh /dev/tick &
+  said=0
+  while :; do
+    now=$(/dev/busybox wc -l < /dev/still)
+    /dev/busybox head -n $now /dev/still | /dev/busybox tail -n +$((said + 1)); said=$now
+    read now _ < /proc/uptime; echo "GUEST time $now"; /dev/busybox usleep 500000
+  done &
+  for d in vda vdb; do while :; do /bin/busybox dd if=/dev/$d of=/dev/null bs=64k iflag=direct 2>/dev/null; done & done
+fi
 n=1
 while :; do
   /bin/busybox yes $(/bin/busybox printf %07d $n) | /bin/busybox head -c 262144 > /data/f$((n % 40)) && /bin/busybox sync && echo "GUEST ok $n" || echo "GUEST error"
@@ -105,6 +134,23 @@ pub(crate) struct Real {
     pub rt: tokio::runtime::Runtime,
 }
 
+/// The guest's rootfs in `dir`, which is returned, and its empty disk at `img`.
+pub(crate) fn make(dir: &Path, img: &Path) -> PathBuf {
+    let (root, rootfs) = (dir.join("guest"), dir.join("rootfs.ext4"));
+    for d in ["bin", "sbin", "dev", "data", "proc"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::copy("/usr/bin/busybox", root.join("bin/busybox")).unwrap();
+    std::fs::write(root.join("sbin/init"), INIT).unwrap();
+    let (r, i) = (root.display(), img.display());
+    let made = sh(&format!(
+        "chmod 755 {r}/sbin/init && mkfs.ext4 -q -d {r} {} 32M && truncate -s 256M {i} && mkfs.ext4 -q -F {i} && echo made",
+        rootfs.display()
+    ));
+    assert!(made.contains("made"), "{made}");
+    rootfs
+}
+
 /// `None` where the variables aren't set.
 pub(crate) fn boot(tag: &str) -> Option<Real> {
     if ["JKB_DATA", "JKB_FC_RELEASE"]
@@ -115,18 +161,7 @@ pub(crate) fn boot(tag: &str) -> Option<Real> {
         return None;
     }
     let s = Scratch::new(tag);
-    let (root, rootfs) = (s.dir.join("guest"), s.dir.join("rootfs.ext4"));
-    for d in ["bin", "sbin", "dev", "data", "proc"] {
-        std::fs::create_dir_all(root.join(d)).unwrap();
-    }
-    std::fs::copy("/usr/bin/busybox", root.join("bin/busybox")).unwrap();
-    std::fs::write(root.join("sbin/init"), INIT).unwrap();
-    let (r, i) = (root.display(), s.img.display());
-    let made = sh(&format!(
-        "chmod 755 {r}/sbin/init && mkfs.ext4 -q -d {r} {} 32M && truncate -s 256M {i} && mkfs.ext4 -q -F {i} && echo made",
-        rootfs.display()
-    ));
-    assert!(made.contains("made"), "{made}");
+    make(&s.dir, &s.img);
     let on = losetup(&s.img);
     let rt = tokio::runtime::Runtime::new().unwrap();
     let vm = rt.block_on(start(&s, &on, "run"));
@@ -184,8 +219,10 @@ fn real_vm_moves_there_and_back() {
             drive_id: "data",
             drive: &vm.data_drive(),
             records: &told,
+            held: &crate::disk_moves::held::NotHeld,
             doubt: Doubt::new(s.dir.join("doubt"), "real"),
             budget: pause::BUDGET,
+            quiet: None,
             at: &|_| {},
         };
         let heard = confirmed(&log);

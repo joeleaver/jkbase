@@ -1,6 +1,8 @@
 //! On-box: the copier over real loops and devices, with a real Firecracker where the VM's part matters.
 //! Run as `disk_moves/onbox.rs` says, with the filter `disk_copier`.
 
+mod jailed;
+
 use super::*;
 use crate::data_disk::fence_data_disk;
 use crate::disk_moves::onbox::prefix;

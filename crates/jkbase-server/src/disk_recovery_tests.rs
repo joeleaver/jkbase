@@ -140,3 +140,68 @@ impl Drop for Fc {
         let _ = std::io::stderr().flush();
     }
 }
+
+/// A jailed one has no path in its command line: its record and its jail say where it may be, and it is
+/// asked only if it is the one that answers there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jailed_vm_is_found_by_its_record_and_asked_only_as_itself() {
+    let h = crate::vm_test_host::Host::new();
+    let platform = &h.planes.platform;
+    let site = Site::of(platform, "shop.mail").await.unwrap();
+    let (launcher, dir, locks) = {
+        let plat = h.plat().await;
+        (
+            Launcher::of(&plat),
+            plat.data_dir.clone(),
+            plat.vm_locks.clone(),
+        )
+    };
+    let me = std::process::id();
+    let jails = vm_paths::mail_jails(&dir);
+    let run = |release: &str| {
+        let sock = jails.join(release).join("shop/root").join(API_SOCKET);
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        sock
+    };
+    let (old, sock) = (run("a-release-before"), run("firecracker"));
+    let ids = ["shop.mail".to_string(), "app".to_string()];
+    let left = || left_running(&launcher, &site.runtime_dir, &ids);
+    assert!(left().is_empty(), "no record: it was being stopped");
+    let record = |pid| {
+        let began = proc_starttime(pid).unwrap();
+        let rec = onbox::record("shop.mail", pid, began, Path::new("/dev/loop-n"));
+        std::fs::create_dir_all(&site.runtime_dir).unwrap();
+        handoff::write(&site.runtime_dir, "shop.mail", &rec).unwrap();
+    };
+    record(me);
+    let vm = left().pop().unwrap();
+    assert_eq!((vm.id.as_str(), vm.pid), ("shop.mail", me));
+    let mut socks = vm.socks.clone();
+    socks.sort();
+    assert_eq!(socks, [old, sock.clone()]);
+
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let heard = asked.clone();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        for conn in listener.incoming() {
+            // Any request will do: it gets no answer.
+            if matches!(conn.unwrap().read(&mut [0; 64]), Ok(1..)) {
+                heard.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    });
+    let asks = || asked.load(std::sync::atomic::Ordering::SeqCst);
+    let lock = locks.try_lock("shop.mail").unwrap();
+    // The socket in the jail is another process's.
+    let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+    record(other.id());
+    settle_vm(&lock, &site, other.id(), &vm.socks).unwrap();
+    assert_eq!(asks(), 0);
+    record(me);
+    settle_vm(&lock, &site, me, &vm.socks).unwrap();
+    assert_ne!(asks(), 0, "it wasn't asked whether it is paused");
+    let _ = other.kill();
+    let _ = other.wait();
+}

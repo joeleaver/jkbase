@@ -129,6 +129,9 @@ impl Jail {
                 ((u64::from(mem_mib) + 64) << 20).to_string(),
             )],
             netns: None,
+            // At `Info` it writes a line or more per request, on the thread that answers and with the
+            // VM paused: a slow disk under the console log would keep the VM so.
+            log_level: Some("Warn"),
         }
     }
 

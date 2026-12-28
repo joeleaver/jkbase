@@ -13,7 +13,7 @@ use super::reconcile::Tcp;
 use super::room::Room;
 use super::versions::{Guest, Versions};
 use super::watch::{self, Seen};
-use super::{available, forward, places, stop, upgrade};
+use super::{available, forward, places, restored, stop, upgrade};
 use crate::boot::Planes;
 use crate::cli::Args;
 use crate::layer_plan;
@@ -28,11 +28,13 @@ use jkbase_proxy::mail_ports::sessions::MailSessions;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex as SyncMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Semaphore};
 use tracing::{error, info, warn};
 
 const EVERY: Duration = Duration::from_secs(5);
+/// How often the log says that a restore keeps a mail VM down.
+const HOLD_TOLD_EVERY: Duration = Duration::from_secs(3600);
 /// Cold boots at once, on the whole host; and as many ends beside them. A boot may take minutes,
 /// as long as its guest likes.
 const AT_ONCE: usize = 2;
@@ -60,6 +62,8 @@ struct Notes {
     pace: Pace,
     /// Planes whose image has the facts of this server, and what of a restore was in them.
     facts_seen: HashMap<String, RestoreFacts>,
+    /// Of each plane kept down by a restore: which one was told, and when.
+    holds_told: HashMap<String, (u64, Instant)>,
 }
 
 /// What the facts say of a restore: when it was, and whether its hold lasts. All of them that changes
@@ -204,6 +208,17 @@ impl Keeper {
         ask(&mut self.notes.lock().unwrap().pace)
     }
 
+    /// Whether it is time to say again that the restore `at` keeps the VM of `mbx_id` down.
+    pub(super) fn tell_hold(&self, mbx_id: &str, at: u64) -> bool {
+        let mut notes = self.notes.lock().unwrap();
+        let told = notes.holds_told.get(mbx_id);
+        if told.is_some_and(|(of, when)| *of == at && when.elapsed() < HOLD_TOLD_EVERY) {
+            return false;
+        }
+        notes.holds_told.insert(mbx_id.into(), (at, Instant::now()));
+        true
+    }
+
     /// Whether the image says something else than this server would. Asked until it doesn't, then
     /// not again before the plane's restore says something else. What can't be read is no answer: what
     /// runs is left as it is, and it is asked again later.
@@ -297,6 +312,17 @@ impl Keeper {
             true => None,
             false => store.mailbox_plane(project)?,
         };
+        let held = plane.as_ref().filter(|p| {
+            !matches!(
+                p.state,
+                PlaneState::Off | PlaneState::Revoked | PlaneState::Unknown
+            )
+        });
+        if let Some(plane) = held
+            && restored::look(self, plane).await?
+        {
+            return Ok(());
+        }
         if let Some(plane) = &plane
             && let Err(e) = upgrade::expire(&store, &data_dir, plane, unix_now()).await
         {
