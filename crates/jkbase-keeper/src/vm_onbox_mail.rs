@@ -194,17 +194,24 @@ pub async fn cases(b: &mut Bench) {
 async fn store_cases(b: &mut Bench) {
     let (body, table) = (said(b, "body"), said(b, "table"));
     let d = Disk::of(b, "good");
-    d.check("a mailbox", Says("each of the letters and files read"), DAY)
-        .await;
+    d.check(
+        "a mailbox",
+        Says("each of the letters, files and filter scripts read"),
+        DAY,
+    )
+    .await;
     b.full = false;
     let d = Disk::of(b, "good");
     d.check(
         "  some of it read",
-        Says("some of the letters and files read"),
+        Says("some of the letters, files and filter scripts read"),
         DAY,
     )
     .await;
     b.full = true;
+    let d = Disk::of(b, "photos");
+    d.check("  contacts and events with photos", Good, DAY)
+        .await;
     let d = Disk::of(b, "new");
     d.check("  nobody in it yet", Good, DAY).await;
     let d = Disk::of(b, "full");

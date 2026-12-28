@@ -12,7 +12,8 @@
 //!
 //! First the whole store is read once ([`crate::mail_store`]). Then calendars, contacts, files and
 //! what else a mailbox has are listed as letters are, by a question that makes the server decode
-//! each. **A good copy's words name what was looked at** ([`Looked`]).
+//! each. An entry that is gone goes unseen even if others name it: the lists are of the entries
+//! there are. **A good copy's words name what was looked at** ([`Looked`]).
 //!
 //! **What the queue's check doesn't prove:** the server lists it by when each letter is due, and
 //! such an entry may outlive its letter, which is then delivered or given up. So an entry without
@@ -25,6 +26,7 @@ use crate::database::nearly_full;
 use crate::http::{self, Said};
 use crate::judge::Stop;
 use crate::mail_log::{Files, Log};
+use crate::mail_names::{Hash, base32, blob_id, hash_of};
 use crate::{disk, engine, guest_root, mail_log, mail_store, mount};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -47,6 +49,8 @@ const MAILBOX: &str = "disk/volumes/mailbox";
 const PAUSE: Duration = Duration::from_millis(100);
 /// How long a dying server may take to be gone, as for [`engine`].
 const DYING: Duration = Duration::from_secs(10);
+/// How long a line of the server's log may come after the answer it is about.
+const LATE: Duration = Duration::from_secs(1);
 /// The store begins a new log long before.
 const MOST_LOG: u64 = 512 << 20;
 /// A list of tables is a line for each.
@@ -62,21 +66,22 @@ const LETTERS: usize = 500;
 const SOME: usize = 2000;
 /// What a Rust program exits with after a panic.
 const PANICKED: i32 = 101;
-/// The letters of the server's base32.
-const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz792013";
-
 /// What else a mailbox holds, each with something the server must decode the whole of it to answer.
 /// Listing them reads the calendars and address books they are in.
-const DECODED: [(&str, &str); 6] = [
+const DECODED: [(&str, &str); 5] = [
     ("Mailbox", "name"),
     ("CalendarEvent", "title"),
     ("CalendarEventNotification", "event"),
     ("ContactCard", "name"),
-    ("SieveScript", "name"),
     ("EmailSubmission", "sendAt"),
 ];
-
-type Hash = [u8; 32];
+/// As [`DECODED`], of an account's few that the server gives all at once and has no query for. It
+/// makes some of these where there are none.
+const AT_ONCE: [(&str, &str); 3] = [
+    ("Identity", "name"),
+    ("ParticipantIdentity", "name"),
+    ("VacationResponse", "subject"),
+];
 
 /// `every`: read each body, not [`SOME`].
 pub fn judge(image: &Path, len: u64, every: bool, scratch: &Path) -> Result<String, Stop> {
@@ -142,7 +147,7 @@ impl Looked {
         let read = if self.every { "each" } else { "some" };
         let mut s = format!(
             "the whole store read; mail, calendars, contacts and files listed, \
-             {read} of the letters and files read"
+             {read} of the letters, files and filter scripts read"
         );
         if self.unheld > 0 {
             s += &format!("; {} queue entries have no letter", self.unheld);
@@ -334,6 +339,14 @@ impl Server {
                 if self.letters("FileNode", of.clone(), &mut pick)? > 0 {
                     return Err(bad("a file its index lists isn't in it"));
                 }
+                if self.letters("SieveScript", of.clone(), &mut pick)? > 0 {
+                    return Err(bad("a filter script its index lists isn't in it"));
+                }
+                for (kind, asked) in AT_ONCE {
+                    let args = json!({ "accountId": a, "ids": null, "properties": [asked] });
+                    let said = self.call(&format!("{kind}/get"), &args)?;
+                    said["list"].as_array().ok_or_else(odd)?;
+                }
                 for (kind, asked) in DECODED {
                     if self.each(kind, &of, &[asked], &mut |_| Ok(()))? > 0 {
                         return Err(bad("something its index lists isn't in it"));
@@ -352,7 +365,7 @@ impl Server {
         Ok(Looked { every, unheld })
     }
 
-    /// Every letter, or file, of one kind. How many are listed and not held.
+    /// Every letter, or what else has a body, of one kind. How many are listed and not held.
     fn letters(&self, kind: &str, of: Value, pick: &mut Pick) -> Result<usize, Stop> {
         let asked: &[&str] = match kind {
             "FileNode" => &["@type", "blobId"],
@@ -392,9 +405,11 @@ impl Server {
                 let mut args = of.clone();
                 args["ids"] = json!(ids);
                 args["properties"] = json!(asked);
-                let Some(said) = self.call_unless_large(&format!("{kind}/get"), &args)? else {
+                let method = format!("{kind}/get");
+                let Some(said) = self.call_unless_large(&method, &args)? else {
+                    // So a server that refuses everything comes to an end too.
                     if ids.len() < 2 {
-                        return Err(unsure("the mail server holds something too large to list"));
+                        return Err(self.unlisted());
                     }
                     let (a, b) = ids.split_at(ids.len() / 2);
                     left.extend([b, a]);
@@ -424,6 +439,7 @@ impl Server {
             "urn:ietf:params:jmap:mail",
             "urn:ietf:params:jmap:submission",
             "urn:ietf:params:jmap:sieve",
+            "urn:ietf:params:jmap:vacationresponse",
             "urn:ietf:params:jmap:calendars",
             "urn:ietf:params:jmap:contacts",
             "urn:ietf:params:jmap:filenode",
@@ -435,10 +451,12 @@ impl Server {
 
     fn call(&self, method: &str, args: &Value) -> Result<Value, Stop> {
         self.call_unless_large(method, args)?
-            .ok_or_else(|| unsure("the mail server holds something too large to list"))
+            .ok_or_else(|| self.unlisted())
     }
 
-    /// `None` if the answer would be more than the server gives at once.
+    /// `None` if the answer may be more than the server gives at once. It says so of too many ids;
+    /// of what takes too much memory to answer (photos in contacts, say) only that it is
+    /// unavailable, as of any fault of its own.
     fn call_unless_large(&self, method: &str, args: &Value) -> Result<Option<Value>, Stop> {
         let said = self.post(method, args).context("asking the mail server")?;
         let code = said.code;
@@ -447,19 +465,45 @@ impl Server {
         if code == 200 && answer[0] == method {
             return Ok(Some(answer[1].clone()));
         }
-        if code == 200 && answer[1]["type"] == "requestTooLarge" {
-            return Ok(None);
+        if let Some(found) = self.found() {
+            return Err(found);
         }
-        // Its own faults look the same from here: only what it found in the store tells.
-        Err(match () {
-            _ if says(&self.log, &DAMAGED) => bad("the mail server found its store damaged"),
-            _ if says(&self.log, &NEWER_VALUE) => {
+        match answer[1]["type"].as_str() {
+            Some("requestTooLarge" | "serverUnavailable") if code == 200 => Ok(None),
+            _ => Err(self.unlisted()),
+        }
+    }
+
+    /// Why something couldn't be listed. The server writes its log beside its answers, not before.
+    fn unlisted(&self) -> Stop {
+        let end = Instant::now() + LATE;
+        loop {
+            if let Some(found) = self.found() {
+                return found;
+            }
+            if Instant::now() >= end {
+                return unsure("the mail server couldn't list something it holds");
+            }
+            std::thread::sleep(PAUSE);
+        }
+    }
+
+    /// What the server's log has of the store. Its own faults have the same answers: only this tells.
+    fn found(&self) -> Option<Stop> {
+        let says = |words: &[&str]| says(&self.log, words);
+        Some(match () {
+            _ if says(&DAMAGED) => bad("the mail server found its store damaged"),
+            _ if says(&NEWER_VALUE) => {
                 unsure("this host's mail server is too old for what the store holds")
             }
-            _ if says(&self.log, &NOT_DECODED) => {
+            _ if says(&NOT_DECODED) => {
                 bad("the mail server found something in its store that it can't decode")
             }
-            _ => unsure("the mail server couldn't list what it holds"),
+            _ if says(&NOT_OPENED) => unsure(
+                "the mail server can't open something in its store: \
+                 of another version, or damaged",
+            ),
+            _ => return None,
         })
     }
 
@@ -548,6 +592,11 @@ pub fn died(status: ExitStatus, log: &Path) -> Stop {
     if itself && says(log, &DAMAGED) && !says(log, &engine::MACHINE) {
         return bad("the mail server that would restore it finds its store damaged");
     }
+    if itself && says(log, &NO_VERSION) {
+        return unsure(
+            "its store has no version: its server's first start hadn't finished, or it is lost",
+        );
+    }
     stopped(status)
 }
 
@@ -562,7 +611,11 @@ impl Drop for Server {
 const DAMAGED: [&str; 2] = ["SST corrupted", "WAL corrupted"];
 /// How the server names a value it can't decode, and one packed in a way it doesn't know yet.
 const NOT_DECODED: [&str; 2] = ["store.data-corruption", "store.decompress-error"];
+/// How it names one that has no checksum, or has the right one, and still isn't what it expects there.
+const NOT_OPENED: [&str; 1] = ["store.deserialize-error"];
 const NEWER_VALUE: [&str; 1] = ["unknown compression dictionary"];
+/// What the export says of a store that has no version.
+const NO_VERSION: [&str; 1] = ["Could not retrieve database schema version"];
 /// How the server names a body that doesn't unpack.
 const NOT_UNPACKED: [&str; 1] = ["store.decompress-error"];
 
@@ -595,47 +648,6 @@ fn keep(seen: &mut u64, kept: &mut Vec<Hash>, hash: Hash) -> Result<()> {
         *k = hash;
     }
     Ok(())
-}
-
-fn base32(bytes: &[u8]) -> String {
-    let (mut out, mut bits, mut have) = (String::new(), 0u32, 0);
-    for b in bytes {
-        bits = bits << 8 | *b as u32;
-        have += 8;
-        while have >= 5 {
-            have -= 5;
-            out.push(BASE32[(bits >> have & 31) as usize] as char);
-        }
-    }
-    if have > 0 {
-        out.push(BASE32[(bits << (5 - have) & 31) as usize] as char);
-    }
-    out
-}
-
-/// The hash in a blob id: after its first byte.
-fn hash_of(id: &str) -> Option<Hash> {
-    let (mut out, mut bits, mut have) = (Vec::new(), 0u32, 0);
-    for c in id.bytes() {
-        bits = bits << 5 | BASE32.iter().position(|b| *b == c)? as u32;
-        have += 5;
-        if have >= 8 {
-            have -= 8;
-            out.push((bits >> have) as u8);
-        }
-    }
-    out.get(1..33)?.try_into().ok()
-}
-
-/// A blob id that belongs to no letter, for the bytes as they were stored: by a letter's own id
-/// the server may put later headers in. Reserved, for nobody, for ever; only an admin may use it.
-fn blob_id(hash: &Hash) -> String {
-    let mut b = vec![0x20];
-    b.extend(hash);
-    b.extend([0xff, 0xff, 0xff, 0xff, 0x0f]);
-    b.extend([0xff; 9]);
-    b.push(1);
-    base32(&b)
 }
 
 #[cfg(test)]

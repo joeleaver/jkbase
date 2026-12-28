@@ -71,3 +71,11 @@ fn a_part_left_out_or_a_program_that_fails_is_not_told() {
         assert_eq!(verdict, "could not tell", "{why}: {export} {console}");
     }
 }
+
+#[test]
+fn a_store_cut_before_its_first_start_was_done_is_not_told_with_words_for_it() {
+    let said = "echo 'Could not retrieve database schema version.' >&2; exit 1";
+    let (verdict, why) = read(said, CONSOLE);
+    assert_eq!(verdict, "could not tell");
+    assert!(why.contains("first start"), "{why}");
+}

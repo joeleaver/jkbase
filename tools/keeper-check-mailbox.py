@@ -4,11 +4,13 @@
   sudo tools/keeper-check-mailbox.py <stalwart> <config.json> <dir> [letters]
   sudo LOAD=1 tools/keeper-check-mailbox.py <stalwart> <config.json> <dir>    store letters until killed
   sudo COST=1 tools/keeper-check-mailbox.py <stalwart> <config.json> <dir>    what a check's server costs
+  sudo PHOTOS=150 tools/keeper-check-mailbox.py <stalwart> <config.json> <dir> 3    also as many contacts and events of 100 KB
 
 <dir> gets volumes/mailbox as the mail VM has it: the tree and the bodies' files, root's as there. The
 program runs in <dir>'s own root (it is static), in a network namespace without a way out, and is
 killed at the end, as by a power cut. LOAD goes on with the volumes/mailbox that is there. COST opens
-it as the check does, below an overlay in memory, and prints what the server wrote and held at most.
+it three times as the check does (export, console, server), below an overlay in memory, and prints what
+each took, held at most and had written.
 """
 import base64, http.client, json, os, random, shutil, signal, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -22,7 +24,7 @@ letters = int(sys.argv[4]) if len(sys.argv) > 4 else 60
 subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
 root = os.path.join(out, "root")
 data = os.path.join(out, "volumes/mailbox")
-load, cost = "LOAD" in os.environ, "COST" in os.environ
+load, cost, photos = "LOAD" in os.environ, "COST" in os.environ, int(os.environ.get("PHOTOS", 0))
 os.makedirs(os.path.join(root, "data"))
 os.makedirs(os.path.dirname(data), exist_ok=True)
 if load:
@@ -43,18 +45,20 @@ shutil.copy("/etc/ssl/certs/ca-certificates.crt", os.path.join(root, "etc/ssl/ce
 AUTH = "Basic " + base64.b64encode(b"admin:made-up").decode()
 
 
+ENV = {
+    "PATH": os.environ["PATH"],
+    "STALWART_HOSTNAME": "mail.example.com",
+    "STALWART_RECOVERY_MODE": "1",
+    "STALWART_RECOVERY_MODE_OFFLINE": "1",
+    "STALWART_RECOVERY_MODE_BIND": "127.0.0.1",
+    "STALWART_RECOVERY_MODE_PORT": "8080",
+    "STALWART_RECOVERY_MODE_LOG_LEVEL": "error",
+    "STALWART_RECOVERY_ADMIN": "admin:{PLAIN}made-up",
+}
+
+
 def start():
-    env = {
-        "STALWART_HOSTNAME": "mail.example.com",
-        "STALWART_RECOVERY_MODE": "1",
-        "STALWART_RECOVERY_MODE_OFFLINE": "1",
-        "STALWART_RECOVERY_MODE_BIND": "127.0.0.1",
-        "STALWART_RECOVERY_MODE_PORT": "8080",
-        "STALWART_RECOVERY_MODE_LOG_LEVEL": "error",
-        "STALWART_RECOVERY_ADMIN": "admin:{PLAIN}made-up",
-    }
-    p = subprocess.Popen(["chroot", root, "/stalwart", "--config", "/config.json"], env=env | {"PATH": os.environ["PATH"]},
-                         stdout=subprocess.DEVNULL)
+    p = subprocess.Popen(["chroot", root, "/stalwart", "--config", "/config.json"], env=ENV, stdout=subprocess.DEVNULL)
     for _ in range(600):
         try:
             call("x:Domain/get", {})
@@ -73,12 +77,17 @@ def ask(method, path, body=None, kind="application/json"):
     return r.status, said
 
 
-def call(method, arguments):
+def answer_to(method, arguments):
     using = ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:stalwart:jmap",
-             "urn:ietf:params:jmap:calendars", "urn:ietf:params:jmap:contacts", "urn:ietf:params:jmap:filenode"]
+             "urn:ietf:params:jmap:calendars", "urn:ietf:params:jmap:contacts", "urn:ietf:params:jmap:filenode",
+             "urn:ietf:params:jmap:sieve", "urn:ietf:params:jmap:vacationresponse"]
     status, said = ask("POST", "/jmap/", json.dumps({"using": using, "methodCalls": [[method, arguments, "0"]]}))
     assert status == 200, (method, status, said[:300])
-    name, answer, _ = json.loads(said)["methodResponses"][0]
+    return json.loads(said)["methodResponses"][0]
+
+
+def call(method, arguments):
+    name, answer, _ = answer_to(method, arguments)
     refused = [answer.get(k) for k in ("notCreated", "notUpdated") if answer.get(k)]
     assert name == method and not refused, (method, answer)
     return answer
@@ -122,7 +131,65 @@ def store_others(account, name, n):
             ("FileNode", {"@type": "File", "name": f"{i}.txt", "blobId": json.loads(said)["blobId"], "parentId": None}),
         ):
             call(f"{kind}/set", {"accountId": account, "create": {"n": value}})
+    nothing = upload(account, b"", "text/plain")
+    call("FileNode/set", {"accountId": account, "create": {"n": {
+        "@type": "File", "name": "nothing.txt", "blobId": nothing, "parentId": None}}})
     call("FileNode/set", {"accountId": account, "create": {"n": {"@type": "Directory", "name": "empty", "parentId": None}}})
+
+
+def upload(account, bytes_, kind):
+    status, said = ask("POST", f"/jmap/upload/{account}/", bytes_, kind)
+    assert status == 200, (status, said)
+    return json.loads(said)["blobId"]
+
+
+def store_rules(account, name):
+    script = upload(account, f'require ["fileinto"];\nif header :contains "subject" "{name}" {{ fileinto "INBOX"; }}\n'.encode(),
+                    "application/sieve")
+    call("SieveScript/set", {"accountId": account, "create": {"n": {"name": "sorted", "blobId": script}}})
+    call("VacationResponse/set", {"accountId": account, "update": {"singleton": {
+        "isEnabled": True, "subject": "away", "textBody": f"{name} is away"}}})
+    call("Identity/set", {"accountId": account, "create": {"n": {"name": "Second", "email": f"{name}@example.com"}}})
+
+
+def store_large(account, n):
+    calendar, book = (call(f"{kind}/get", {"accountId": account})["list"][0]["id"] for kind in ("Calendar", "AddressBook"))
+    for i in range(n):
+        photo = base64.b64encode(random.Random(f"photo {i}").randbytes(75_000)).decode()
+        call("ContactCard/set", {"accountId": account, "create": {"n": {
+            "@type": "Card", "version": "1.0", "uid": f"photo-{i}", "name": {"full": f"Pictured {i}"},
+            "media": {"a": {"@type": "Media", "kind": "photo", "mediaType": "image/jpeg", "uri": f"data:image/jpeg;base64,{photo}"}},
+            "addressBookIds": {book: True}}}})
+        call("CalendarEvent/set", {"accountId": account, "create": {"n": {
+            "@type": "Event", "uid": f"large-{i}", "title": f"long meeting {i}", "description": photo,
+            "start": "2026-12-01T10:00:00", "timeZone": "Europe/Berlin", "duration": "PT1H", "calendarIds": {calendar: True}}}})
+    # Else they prove nothing.
+    for kind, asked in (("ContactCard", "name"), ("CalendarEvent", "title")):
+        ids = all_ids(f"{kind}/query", {"accountId": account})
+        name, said, _ = answer_to(f"{kind}/get", {"accountId": account, "ids": ids, "properties": [asked]})
+        assert name == "error" and said["type"] == "serverUnavailable", f"the server gives {len(ids)} large ones of {kind} at once"
+
+
+def written():
+    used = subprocess.run(["du", "-sm", os.path.join(over, "upper")], capture_output=True, text=True, check=True)
+    return int(used.stdout.split()[0])
+
+
+def command(what, *arguments, script=None, **more):
+    """As the check's mail_store.rs runs it."""
+    began = time.time()
+    p = subprocess.Popen(["chroot", root, "/stalwart", "--config", "/config.json", *arguments], env=ENV | more,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE if script else subprocess.DEVNULL)
+    if script:
+        p.stdin.write(script)
+    p.stdin.close()
+    printed = 0
+    while script and (some := p.stdout.read(1 << 20)):
+        printed += len(some)
+    _, status, used = os.wait4(p.pid, 0)
+    assert status == 0, (what, status)
+    print(f"the {what}: {time.time() - began:.1f} s, {used.ru_maxrss >> 10} MiB held, {printed >> 20} MiB printed, "
+          f"{written()} MiB written so far")
 
 
 def all_ids(method, arguments):
@@ -132,6 +199,15 @@ def all_ids(method, arguments):
     return ids
 
 
+if cost:
+    export = os.path.join(root, "tmp/export")
+    os.makedirs(export)
+    os.mknod(os.path.join(root, "null"), 0o20666, os.makedev(1, 3))
+    for part in "abcdefghijklmnopqrstuvwxyz":
+        os.symlink("/null", os.path.join(export, f"subspace_{part}"))
+    command("export", "--export", "/tmp/export", EXPORT_TYPES="data,registry,changelog,queue,report,telemetry,tasks")
+    command("console", "--console", script="".join(
+        [f"scan {part}\\x00 {part}{chr(92)}xff\n" for part in "kmtyz"] + ["exit\n"]).encode())
 p = start()
 if cost:
     began, wrote = time.time(), 0
@@ -140,11 +216,10 @@ if cost:
             ids = all_ids(f"{kind}/query", {"accountId": account})
             for at in range(0, len(ids), 500):
                 call(f"{kind}/get", {"accountId": account, "ids": ids[at:at + 500], "properties": [asked]})
-        used = subprocess.run(["du", "-sm", os.path.join(over, "upper")], capture_output=True, text=True, check=True)
-        wrote = max(wrote, int(used.stdout.split()[0]))
+        wrote = max(wrote, written())
     with open(f"/proc/{p.pid}/status") as f:
         held = next(l for l in f if l.startswith("VmHWM")).split()[1]
-    print(f"the server alone: {wrote} MiB written, {int(held) >> 10} MiB held, {time.time() - began:.1f} s to list")
+    print(f"the server: {wrote} MiB written, {int(held) >> 10} MiB held, {time.time() - began:.1f} s to list")
     p.kill()
     sys.exit()
 if load:
@@ -172,6 +247,9 @@ for name in ("ann", "ben") if letters else ():
     with ThreadPoolExecutor(8) as pool:
         list(pool.map(lambda i: store(account, inbox, name, i), range(letters)))
     store_others(account, name, max(3, letters // 20))
+    store_rules(account, name)
+    if photos and name == "ann":
+        store_large(account, photos)
 p.kill()
 p.wait()
 os.rename(os.path.join(root, "data"), data)

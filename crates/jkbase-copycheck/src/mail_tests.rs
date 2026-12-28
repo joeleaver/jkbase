@@ -16,8 +16,13 @@ struct Fake {
     /// Instead of the answer to this method, or to a download.
     instead: HashMap<&'static str, String>,
     read: Vec<String>,
-    /// What of [`DECODED`] was given out.
+    /// Filter scripts, of each account.
+    scripts: Vec<Hash>,
+    /// What of [`DECODED`] was given out, and of [`AT_ONCE`].
     listed: Vec<String>,
+    /// How many contacts and events take more memory than there is; it says so in these words.
+    most: usize,
+    refuses: &'static str,
 }
 
 fn sum(b: &[u8]) -> Hash {
@@ -25,7 +30,14 @@ fn sum(b: &[u8]) -> Hash {
 }
 
 fn mailbox() -> Fake {
-    let mut f = Fake::default();
+    let mut f = Fake {
+        most: 1,
+        refuses: "serverUnavailable",
+        ..Fake::default()
+    };
+    let script = b"keep;".to_vec();
+    f.scripts.push(sum(&script));
+    f.bodies.insert(sum(&script), script);
     for (of, n) in [(Some("b"), 5), (Some("c"), 1), (None, 1)] {
         for i in 0..n {
             let body = format!("letter {i} of {of:?}").into_bytes();
@@ -113,6 +125,15 @@ impl Fake {
                 });
                 json!({ "list": list.collect::<Vec<_>>() })
             }
+            "SieveScript/query" => json!({ "ids": page(vec!["0".into()]) }),
+            "SieveScript/get" => {
+                json!({ "list": [{ "id": "0", "blobId": blob_id(&self.scripts[0]) }] })
+            }
+            "Identity/get" | "ParticipantIdentity/get" | "VacationResponse/get" => {
+                assert!(args["ids"].is_null(), "{args}");
+                self.listed.push(format!("{}{method}", account.unwrap()));
+                json!({ "list": [] })
+            }
             _ => {
                 let (kind, what) = method.split_once('/').unwrap();
                 let asked = DECODED.iter().find(|(k, _)| *k == kind);
@@ -120,14 +141,15 @@ impl Fake {
                 match what {
                     "query" => json!({ "ids": page(vec!["0".into(), "1".into(), "2".into()]) }),
                     _ if args["properties"] != json!([asked]) => panic!("{args}"),
-                    // It gives one at a time.
-                    _ if args["ids"].as_array().unwrap().len() > 1 => {
-                        return answered("error", json!({ "type": "requestTooLarge" })).into();
+                    _ if args["ids"].as_array().unwrap().len() > self.most => {
+                        return answered("error", json!({ "type": self.refuses })).into();
                     }
                     _ => {
+                        let ids = args["ids"].as_array().unwrap();
+                        let of = account.unwrap();
                         self.listed
-                            .push(format!("{}{kind}{}", account.unwrap(), args["ids"][0]));
-                        json!({ "list": [{ "id": args["ids"][0] }] })
+                            .extend(ids.iter().map(|id| format!("{of}{kind}{id}")));
+                        json!({ "list": ids.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>() })
                     }
                 }
             }
@@ -320,12 +342,73 @@ fn a_files_body_is_read_as_a_letters() {
     assert_eq!(run(f, UP).read(true).0, "could not tell");
 }
 
+/// Contacts with photos, large events: a page of them takes more memory than the server gives.
 #[test]
-fn one_thing_too_large_to_list_is_not_told() {
+fn large_contacts_and_events_are_asked_for_in_smaller_pages() {
+    for refuses in ["serverUnavailable", "requestTooLarge"] {
+        let mut f = mailbox();
+        f.refuses = refuses;
+        let mut r = run(f, UP);
+        assert_eq!(r.read(true), ("good", String::new()), "{refuses}");
+        let fake = r.fake.lock().unwrap();
+        for one in ["bContactCard\"2\"", "cCalendarEvent\"1\""] {
+            assert!(fake.listed.iter().any(|l| l == one), "{one}");
+        }
+    }
+}
+
+#[test]
+fn a_server_that_refuses_even_one_thing_is_not_told() {
+    for refuses in ["serverUnavailable", "requestTooLarge"] {
+        let mut f = mailbox();
+        (f.most, f.refuses) = (0, refuses);
+        assert_eq!(run(f, UP).read(true).0, "could not tell");
+    }
+}
+
+/// The server's log may have it later than the answer.
+#[test]
+fn damage_the_log_has_a_little_late_is_bad() {
     let mut f = mailbox();
-    let large = answered("error", json!({ "type": "requestTooLarge" }));
-    f.instead.insert("ContactCard/get", large);
-    assert_eq!(run(f, UP).read(true).0, "could not tell");
+    f.most = 0;
+    let mut r = run(f, "sleep 0.3; echo SST corrupted; exec sleep 600");
+    assert_eq!(r.read(true).0, "bad");
+}
+
+/// No checksum was wrong, or there is none: it may be of another version.
+#[test]
+fn what_the_server_cannot_open_is_not_told_with_words_for_it() {
+    let mut f = mailbox();
+    f.most = 0;
+    let mut r = run(
+        f,
+        "echo 'ERROR (store.deserialize-error) secret'; exec sleep 600",
+    );
+    let (verdict, why) = r.read(true);
+    assert_eq!(verdict, "could not tell");
+    assert!(why.contains("version") && !why.contains("secret"), "{why}");
+}
+
+#[test]
+fn a_filter_scripts_body_is_read_as_a_letters() {
+    let mut f = mailbox();
+    f.bodies.insert(f.scripts[0], b"discard;".to_vec());
+    assert_eq!(run(f, UP).read(true).0, "bad");
+}
+
+#[test]
+fn what_an_account_has_at_once_is_asked_for() {
+    for method in [
+        "Identity/get",
+        "ParticipantIdentity/get",
+        "VacationResponse/get",
+    ] {
+        let mut f = mailbox();
+        let failed = answered("error", json!({ "type": "serverUnavailable" }));
+        f.instead.insert(method, failed);
+        let mut r = run(f, "echo '(store.data-corruption)'; exec sleep 600");
+        assert_eq!(r.read(true).0, "bad", "{method}");
+    }
 }
 
 #[test]
@@ -356,14 +439,14 @@ fn a_queue_entry_without_a_letter_is_counted_and_not_bad() {
 fn a_good_copys_words_say_what_was_looked_at() {
     let mut looked = run(mailbox(), UP).server.read_all(false).ok().unwrap();
     let some = "the whole store read; mail, calendars, contacts and files listed, \
-                some of the letters and files read";
+                some of the letters, files and filter scripts read";
     assert_eq!(looked.words(&Log::Whole), some);
     looked.every = true;
     looked.unheld = 2;
     assert_eq!(
         looked.words(&Log::Cut(70)),
         "the whole store read; mail, calendars, contacts and files listed, \
-         each of the letters and files read; 2 queue entries have no letter; \
+         each of the letters, files and filter scripts read; 2 queue entries have no letter; \
          the log's last 70 bytes are unreadable and aren't in it"
     );
 }
