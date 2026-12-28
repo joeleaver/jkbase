@@ -4,14 +4,14 @@
 use super::harness::*;
 use super::memory::Watch;
 use super::passing::mailboxes;
-use super::requests::{PEAK, Request, XML, card, event, filler, put, request, xml};
+use super::requests::{PEAK, Request, XML, card, event, put, request, xml};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 /// How long one of the requests with many names may take, on a busy machine.
-const SOON: Duration = Duration::from_secs(20);
+const SOON: Duration = Duration::from_secs(5);
 
 /// Address books or calendars.
 #[derive(Clone, Copy)]
@@ -40,13 +40,12 @@ impl Kind {
     /// About 400 KB: a card with a picture of 300 KB, or an event with an alarm.
     fn item(self, uid: &str) -> String {
         if self.home == "card" {
-            let line = "/9j/4AAQSkZJRgABAQEASABIAAD";
-            let picture = line.repeat(400_000 / line.len());
+            let picture = noise(uid, 400_000);
             card(uid, &format!("PHOTO:data:image/jpeg;base64,{picture}\r\n"))
         } else {
             let alarm = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:x\r\nTRIGGER:-PT5M\r\n\
                          END:VALARM\r\n";
-            event(uid, &format!("{}{alarm}", filler(400_000)))
+            event(uid, &format!("COMMENT:{}\r\n{alarm}", noise(uid, 400_000)))
         }
     }
 
@@ -98,6 +97,22 @@ impl Kind {
     }
 }
 
+/// So many letters that no compression makes much less of, the same for the same `uid`.
+fn noise(uid: &str, many: usize) -> String {
+    const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut state = uid.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |state, byte| {
+        (state ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    });
+    (0..many)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            char::from(LETTERS[(state >> 58) as usize])
+        })
+        .collect()
+}
+
 fn asks(method: &str, path: &str, headers: &str) -> Request {
     let line: &'static str = format!("{method} {path}").leak();
     request(line, line, headers, String::new())
@@ -128,18 +143,45 @@ async fn with_a_group(mail: &Mail, name: &str) -> (Mailbox, String) {
     (user, format!("{team}%40customer.example"))
 }
 
-/// The request is done, and the program keeps to its memory.
-async fn is_done(watch: &Watch, user: &Mailbox, request: Request) {
-    let begun = Instant::now();
-    watch.most();
-    request.done(user).await;
-    let (most, now) = watch.most();
-    let took = begun.elapsed();
-    println!(
-        "{}: {took:.1?}, at most {most} MiB, now {now}",
-        request.what
-    );
-    assert!(most <= PEAK, "{}: {most} MiB", request.what);
+/// Requests that are to be done while the program keeps to its memory, and those that weren't.
+struct Done<'a> {
+    user: &'a Mailbox,
+    watch: Watch,
+    failed: Vec<String>,
+}
+
+impl<'a> Done<'a> {
+    fn new(mail: &Mail, user: &'a Mailbox) -> Self {
+        Self {
+            user,
+            watch: Watch::new(mail),
+            failed: Vec::new(),
+        }
+    }
+
+    /// Whether it was done.
+    async fn is_done(&mut self, request: Request) -> bool {
+        let begun = Instant::now();
+        self.watch.most();
+        let (status, _) = request.answer(self.user).await;
+        let (most, now) = self.watch.most();
+        let took = begun.elapsed();
+        let to = request.headers.lines().next().unwrap_or_default();
+        let said = format!(
+            "{} {to}: {status} after {took:.1?}, at most {most} MiB, now {now}",
+            request.what
+        );
+        println!("{said}");
+        let is_done = status.contains(" 20");
+        if !is_done || most > PEAK {
+            self.failed.push(said);
+        }
+        is_done
+    }
+
+    fn all(self) {
+        assert!(self.failed.is_empty(), "{:#?}", self.failed);
+    }
 }
 
 /// `n` as a short name of its own.
@@ -177,10 +219,7 @@ pub async fn many_names_are_answered_soon(mail: &mut Mail) {
     }
     let include = |many| {
         let names = different(many, |name| format!("<{name}/>"));
-        xml(
-            "D:propfind",
-            format!("<D:allprop/><D:include>{names}</D:include>"),
-        )
+        format!("<propfind xmlns=\"DAV:\"><allprop/><include>{names}</include></propfind>")
     };
     let of_events = |many| {
         let names = different(many, |name| format!("<C:prop name=\"X-{name}\"/>"));
@@ -203,14 +242,14 @@ pub async fn many_names_are_answered_soon(mail: &mut Mail) {
     let mut late = Vec::new();
     for (what, line, few, many) in [
         (
-            "included, of a calendar",
-            "PROPFIND /dav/cal/{me}/default",
+            "included, of all calendars",
+            "PROPFIND /dav/cal/",
             include(200),
             include(130_000),
         ),
         (
-            "included, of an address book",
-            "PROPFIND /dav/card/{me}/default",
+            "included, of all address books",
+            "PROPFIND /dav/card/",
             include(200),
             include(130_000),
         ),
@@ -254,20 +293,22 @@ pub async fn many_names_are_answered_soon(mail: &mut Mail) {
 
 pub async fn large_ones_are_deleted(mail: &mut Mail) {
     let user = mailboxes(mail, "deletes", 1).await.remove(0);
-    let watch = Watch::new(mail);
+    let mut done = Done::new(mail, &user);
     for (kind, many) in [(CARDS, 300), (EVENTS, 200)] {
         kind.filled(&user, "large", many).await;
         let path = kind.path("{me}", "large");
         assert_eq!(kind.names(&user, &path).await.unwrap().len(), many);
-        is_done(&watch, &user, asks("DELETE", &path, "")).await;
-        assert!(kind.names(&user, &path).await.is_none(), "{path}");
+        if done.is_done(asks("DELETE", &path, "")).await {
+            assert!(kind.names(&user, &path).await.is_none(), "{path}");
+        }
     }
+    done.all();
 }
 
 pub async fn large_ones_are_copied_and_moved(mail: &mut Mail) {
     const MANY: usize = 150;
     let (user, team) = with_a_group(mail, "copies").await;
-    let watch = Watch::new(mail);
+    let mut done = Done::new(mail, &user);
     for kind in [CARDS, EVENTS] {
         kind.filled(&user, "large", MANY).await;
         let mine = kind.path("{me}", "large");
@@ -275,47 +316,81 @@ pub async fn large_ones_are_copied_and_moved(mail: &mut Mail) {
         let copied = kind.path(&team, "copied");
         let moved = kind.path(&team, "moved");
 
-        is_done(&watch, &user, asks("COPY", &mine, &to(&own_copy))).await;
-        // Over what is there
-        is_done(&watch, &user, asks("COPY", &mine, &to(&own_copy))).await;
-        kind.has_all(&user, &own_copy, "large", MANY).await;
-        is_done(&watch, &user, asks("DELETE", &own_copy, "")).await;
-
-        is_done(&watch, &user, asks("COPY", &mine, &to(&copied))).await;
-        kind.has_all(&user, &copied, "large", MANY).await;
+        // The second time over what is there
+        for _ in 0..2 {
+            if done.is_done(asks("COPY", &mine, &to(&own_copy))).await {
+                kind.has_all(&user, &own_copy, "large", MANY).await;
+            }
+        }
+        if done.is_done(asks("COPY", &mine, &to(&copied))).await {
+            kind.has_all(&user, &copied, "large", MANY).await;
+        }
         kind.has_all(&user, &mine, "large", MANY).await;
-
-        is_done(&watch, &user, asks("MOVE", &mine, &to(&moved))).await;
-        kind.has_all(&user, &moved, "large", MANY).await;
-        assert!(kind.names(&user, &mine).await.is_none(), "{mine}");
-        // Nothing of it is left under another name
-        let home = asks("PROPFIND", &kind.path("{me}", ""), "Depth: 1\r\n");
-        let home = home.done(&user).await;
-        assert!(!home.contains("/large"), "{home}");
+        if done.is_done(asks("MOVE", &mine, &to(&moved))).await {
+            kind.has_all(&user, &moved, "large", MANY).await;
+            // Nothing of it is left, under whatever name
+            let home = asks("PROPFIND", &kind.path("{me}", ""), "Depth: 1\r\n");
+            let home = home.done(&user).await;
+            assert!(!home.contains("/large"), "{home}");
+        }
+        // Within the mailbox, where the events are in both for a while
+        let last = kind.path("{me}", "last");
+        if done.is_done(asks("MOVE", &own_copy, &to(&last))).await {
+            kind.has_all(&user, &last, "large", MANY).await;
+            assert!(kind.names(&user, &own_copy).await.is_none(), "{own_copy}");
+        }
     }
+    done.all();
 }
 
-/// Does `request`, and ends the program once `now` says so.
+/// How far what was interrupted had come.
+#[derive(Debug, PartialEq)]
+enum Came {
+    TooShort,
+    There,
+    TooFar,
+}
+
+/// Does what `prepare` leads to again and again, and ends the program at another moment each time, until it
+/// was in the midst of what `came` looks for.
 async fn interrupted(
     mail: &mut Mail,
     user: &Mailbox,
-    request: Request,
-    now: impl AsyncFn() -> bool,
+    prepare: impl AsyncFn() -> Request,
+    came: impl AsyncFn() -> Came,
 ) {
-    let what = request.what;
-    let asked = tokio::spawn({
-        let user = user.clone();
-        async move { request.ask(&user).await.0 }
-    });
-    while !now().await {
-        assert!(!asked.is_finished(), "{what}: {:?}", asked.await);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    let whole = prepare().await;
+    let what = whole.what;
+    let begun = Instant::now();
+    whole.done(user).await;
+    let all = begun.elapsed();
+    let (mut from, mut until) = (Duration::ZERO, all);
+    for tried in 1..=30 {
+        // No two takes are as long as each other
+        if until - from < all / 100 {
+            (from, until) = (Duration::ZERO, all * 3 / 2);
+        }
+        let request = prepare().await;
+        let moment = (from + until) / 2;
+        // Its answer may never come
+        let asked = tokio::time::timeout(moment, request.ask(user)).await;
+        mail.kill().await;
+        mail.serve().await;
+        let came = came().await;
+        println!("{what}: ended after {moment:.1?} of {all:.1?}: {came:?}");
+        if let Ok((status, _)) = asked {
+            assert!(status.contains(" 20"), "{what}: {status}");
+        }
+        match came {
+            Came::TooShort => from = moment,
+            Came::TooFar => until = moment,
+            Came::There => {
+                println!("{what}: interrupted at try {tried}");
+                return;
+            }
+        }
     }
-    assert!(!asked.is_finished(), "{what}: done too soon");
-    mail.kill().await;
-    asked.abort();
-    mail.serve().await;
-    println!("{what}: interrupted");
+    panic!("{what}: never interrupted in its midst");
 }
 
 pub async fn a_crash_in_between_loses_nothing(mail: &mut Mail) {
@@ -323,26 +398,79 @@ pub async fn a_crash_in_between_loses_nothing(mail: &mut Mail) {
     let (user, team) = with_a_group(mail, "crashes").await;
     for kind in [CARDS, EVENTS] {
         kind.filled(&user, "large", MANY).await;
-        let mine = kind.path("{me}", "large");
+        let kept = kind.path("{me}", "large");
+        let mine = kind.path("{me}", "goes");
         let moved = kind.path(&team, "moved");
-        let count = async |path: &str| kind.names(&user, path).await.map_or(0, |all| all.len());
+        let count = async |path: &str| kind.names(&user, path).await.map(|all| all.len());
+        let removed = async |path: &str| {
+            let (status, _) = asks("DELETE", path, "").answer(&user).await;
+            assert!(
+                status.contains(" 204 ") || status.contains(" 404 "),
+                "{path}: {status}"
+            );
+        };
+        let copied = async || {
+            asks("COPY", &kept, &to(&mine)).done(&user).await;
+            asks("MOVE", &mine, &to(&moved))
+        };
+        // Whatever the moment, all of it is in one of the two
+        let all_there = async || {
+            let is_mine = count(&mine).await.is_some();
+            let whole = if is_mine { &mine } else { &moved };
+            kind.has_all(&user, whole, "large", MANY).await;
+            is_mine
+        };
 
-        // While it is copied, all of it is where it was
-        let moves = || asks("MOVE", &mine, &to(&moved));
-        interrupted(mail, &user, moves(), async || count(&moved).await > 0).await;
-        assert!(count(&moved).await < MANY, "{moved}");
-        kind.has_all(&user, &mine, "large", MANY).await;
+        // While it is copied
+        let to_nothing = async || {
+            removed(&moved).await;
+            copied().await
+        };
+        let is_copied = async || match (all_there().await, count(&moved).await) {
+            (false, _) => Came::TooFar,
+            (true, None | Some(0)) => Came::TooShort,
+            (true, Some(many)) if many < MANY => Came::There,
+            (true, Some(_)) => Came::TooFar,
+        };
+        interrupted(mail, &user, to_nothing, is_copied).await;
 
-        // While it is taken away, all of it is where it goes. It is moved over what is there
-        let is_gone = async || kind.names(&user, &mine).await.is_none();
-        interrupted(mail, &user, moves(), is_gone).await;
-        kind.has_all(&user, &moved, "large", MANY).await;
+        // While it is taken away, here moved over what is there
+        let home = kind.path("{me}", "");
+        let aside = async || {
+            let all = asks("PROPFIND", &home, "Depth: 1\r\n").done(&user).await;
+            let at = all.find("/goes.moved-")?;
+            let name = all[at + 1..].split(['/', '<']).next()?;
+            Some(kind.path("{me}", name))
+        };
+        let over_it = async || {
+            while let Some(left) = aside().await {
+                asks("DELETE", &left, "").done(&user).await;
+            }
+            copied().await
+        };
+        let is_taken = async || match (all_there().await, aside().await) {
+            (true, _) => Came::TooShort,
+            (false, Some(_)) => Came::There,
+            (false, None) => Came::TooFar,
+        };
+        interrupted(mail, &user, over_it, is_taken).await;
+        let left = aside().await.unwrap();
+        asks("DELETE", &left, "").done(&user).await;
+        assert!(aside().await.is_none(), "{left}");
 
         // A deletion is finished by the next
-        let deletes = || asks("DELETE", &moved, "");
-        interrupted(mail, &user, deletes(), async || count(&moved).await < MANY).await;
-        assert!(count(&moved).await > 0, "{moved}");
-        deletes().done(&user).await;
-        assert!(kind.names(&user, &moved).await.is_none(), "{moved}");
+        let deletes = async || {
+            asks("COPY", &kept, &to(&moved)).done(&user).await;
+            asks("DELETE", &moved, "")
+        };
+        let is_deleted = async || match count(&moved).await {
+            Some(MANY) => Came::TooShort,
+            Some(_) => Came::There,
+            None => Came::TooFar,
+        };
+        interrupted(mail, &user, deletes, is_deleted).await;
+        asks("DELETE", &moved, "").done(&user).await;
+        assert!(count(&moved).await.is_none(), "{moved}");
+        kind.has_all(&user, &kept, "large", MANY).await;
     }
 }
