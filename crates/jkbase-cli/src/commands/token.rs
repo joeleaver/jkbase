@@ -26,10 +26,10 @@ pub enum TokenCommand {
 }
 
 pub(super) async fn run(command: TokenCommand) -> anyhow::Result<()> {
-    let token = credentials::load_token()?.context("not authenticated")?;
+    let token = || credentials::load_token()?.context("not authenticated");
     match command {
         TokenCommand::New { api } => {
-            println!("{}", ask(&api, &token, "/me/token").await?);
+            println!("{}", ask(&api, &token()?, "/me/token").await?);
             eprintln!(
                 "Your new token, shown only now. On the other machine: jkbase login --token …"
             );
@@ -37,7 +37,7 @@ pub(super) async fn run(command: TokenCommand) -> anyhow::Result<()> {
         // It came from a place this can't write to. Not used here, so the old one goes on working
         // until the new one is in that place.
         TokenCommand::Replace { api } if credentials::from_env() => {
-            println!("{}", ask(&api, &token, "/me/token/replace").await?);
+            println!("{}", ask(&api, &token()?, "/me/token/replace").await?);
             eprintln!(
                 "Your new token, shown only now. Put it in JKBASE_TOKEN: the old one stops working \
                  when the new one is first used."
@@ -45,7 +45,7 @@ pub(super) async fn run(command: TokenCommand) -> anyhow::Result<()> {
         }
         TokenCommand::Replace { api } => {
             let path = credentials::credentials_path();
-            println!("{}", replace_saved(&api, &token, &path).await?);
+            println!("{}", replace_saved(&api, &path).await?);
         }
     }
     Ok(())
@@ -65,25 +65,30 @@ async fn ask(api: &str, token: &str, path: &str) -> anyhow::Result<String> {
     Ok(token.to_string())
 }
 
-/// Replace `old`, saved at `path`. The server ends it when the new one is first used, so the new
+/// Replace the token saved at `path`. The server ends it when the new one is first used, so the new
 /// one is saved before that: stopped at any point, `path` holds a token that works.
-async fn replace_saved(api: &str, old: &str, path: &Path) -> anyhow::Result<String> {
-    let new = ask(api, old, "/me/token/replace").await?;
+async fn replace_saved(api: &str, path: &Path) -> anyhow::Result<String> {
+    // Read under the lock: a command that replaced it just before has saved another.
+    let _lock = credentials::lock(path);
+    let old = credentials::saved_token(path)?.context("not authenticated")?;
+    let new = ask(api, &old, "/me/token/replace").await?;
     credentials::save_token_to(path, &new)
         .context("couldn't save the new token; your old one still works")?;
-    let used = authenticated_client(&new)
-        .get(format!("{api}/me"))
-        .send()
-        .await;
-    match used.and_then(|resp| resp.error_for_status()) {
-        Ok(_) => Ok("Token replaced and saved; the old one no longer works".to_string()),
-        // Someone else signed in with the old token asked for a replacement after this did.
+    match first_use(api, &new).await {
+        Ok(()) => Ok("Token replaced and saved; the old one no longer works".to_string()),
+        // Another machine with the old token asked for a replacement after this did.
         Err(e) if e.status() == Some(StatusCode::UNAUTHORIZED) => {
-            credentials::save_token_to(path, old)?;
-            anyhow::bail!(
-                "the token was being replaced elsewhere at the same time; yours is unchanged. \
-                 Try again, or sign in with the token made there"
-            )
+            credentials::save_token_to(path, &old)?;
+            match first_use(api, &old).await {
+                Err(e) if e.status() == Some(StatusCode::UNAUTHORIZED) => anyhow::bail!(
+                    "the token was replaced elsewhere at the same time, so this machine is signed \
+                     out. Sign in with the token made there: jkbase login --token …"
+                ),
+                _ => anyhow::bail!(
+                    "the token is being replaced elsewhere at the same time; this machine keeps \
+                     the old one, which stops working when the one made there is first used"
+                ),
+            }
         }
         Err(e) => Ok(format!(
             "New token saved, but using it failed just now ({}); the old one stops working when \
@@ -91,6 +96,11 @@ async fn replace_saved(api: &str, old: &str, path: &Path) -> anyhow::Result<Stri
             e.without_url()
         )),
     }
+}
+
+async fn first_use(api: &str, token: &str) -> reqwest::Result<()> {
+    let resp = authenticated_client(token).get(format!("{api}/me")).send();
+    resp.await?.error_for_status().map(|_| ())
 }
 
 #[cfg(test)]
@@ -103,11 +113,14 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A server that replaces "old" with "new" and answers `me` to the first use of it, which
-    /// must find `saved` in the file. Its address, and how often it was used.
+    /// must find it saved at `path`. Its address, and how often it was used.
     async fn server(me: u16, path: &Path) -> (String, Arc<AtomicUsize>) {
         let uses = Arc::new(AtomicUsize::new(0));
         let (count, path) = (uses.clone(), path.to_path_buf());
         let first_use = move |headers: HeaderMap| async move {
+            if headers["authorization"] == "Bearer old" {
+                return (StatusCode::OK, Json(Value::Null));
+            }
             count.fetch_add(1, Ordering::SeqCst);
             assert_eq!(headers["authorization"], "Bearer new");
             assert_eq!(std::fs::read_to_string(path).unwrap(), "new");
@@ -143,7 +156,7 @@ mod tests {
     async fn the_new_token_is_saved_before_it_is_used() {
         let (_dir, path) = saved();
         let (api, uses) = server(200, &path).await;
-        replace_saved(&api, "old", &path).await.unwrap();
+        replace_saved(&api, &path).await.unwrap();
         assert_eq!(uses.load(Ordering::SeqCst), 1);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
     }
@@ -152,7 +165,8 @@ mod tests {
     async fn a_new_token_that_was_replaced_itself_leaves_the_old_one_saved() {
         let (_dir, path) = saved();
         let (api, _) = server(401, &path).await;
-        assert!(replace_saved(&api, "old", &path).await.is_err());
+        let e = replace_saved(&api, &path).await.unwrap_err();
+        assert!(e.to_string().contains("keeps the old one"), "{e}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
     }
 
@@ -160,27 +174,114 @@ mod tests {
     async fn a_first_use_that_fails_otherwise_keeps_the_new_one() {
         let (_dir, path) = saved();
         let (api, _) = server(500, &path).await;
-        let said = replace_saved(&api, "old", &path).await.unwrap();
+        let said = replace_saved(&api, &path).await.unwrap();
         assert!(said.contains("using it failed"), "{said}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
     }
 
     #[tokio::test]
     async fn a_token_that_cant_be_saved_is_not_used() {
-        let dir = tempfile::tempdir().unwrap();
-        // A folder in the file's place.
-        let path = dir.path().join("credentials");
-        std::fs::create_dir_all(path.join("x")).unwrap();
-        let (api, uses) = server(200, &path).await;
-        assert!(replace_saved(&api, "old", &path).await.is_err());
+        let (dir, path) = saved();
+        let uses = Arc::new(AtomicUsize::new(0));
+        let (count, at) = (uses.clone(), path.clone());
+        let ask = move || async move {
+            // Now a folder is in the file's place.
+            std::fs::remove_file(&at).unwrap();
+            std::fs::create_dir_all(at.join("x")).unwrap();
+            Json(serde_json::json!({ "token": "new" }))
+        };
+        let me = move || async move { count.fetch_add(1, Ordering::SeqCst).to_string() };
+        let app = Router::new()
+            .route("/me/token/replace", post(ask))
+            .route("/me", get(me));
+        let e = replace_saved(&serve(app).await, &path).await.unwrap_err();
+        assert!(e.to_string().contains("old one still works"), "{e}");
         assert_eq!(uses.load(Ordering::SeqCst), 0);
+        drop(dir);
+    }
+
+    /// Tokens as the server keeps them: the one that works, and the one waiting to replace it.
+    #[derive(Default)]
+    struct Tokens {
+        made: usize,
+        works: String,
+        waiting: Option<String>,
+    }
+
+    impl Tokens {
+        fn take(&mut self, headers: &HeaderMap) -> StatusCode {
+            let given = headers["authorization"].to_str().unwrap()["Bearer ".len()..].to_string();
+            if self.waiting.as_ref() == Some(&given) {
+                self.works = self.waiting.take().unwrap();
+            }
+            match self.works == given {
+                true => StatusCode::OK,
+                false => StatusCode::UNAUTHORIZED,
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn commands_at_once_leave_a_token_that_works() {
+        let (_dir, path) = saved();
+        let tokens = Arc::new(std::sync::Mutex::new(Tokens {
+            works: "old".into(),
+            ..Tokens::default()
+        }));
+        let (asked, used) = (tokens.clone(), tokens.clone());
+        let ask = move |headers: HeaderMap| async move {
+            let mut t = asked.lock().unwrap();
+            let status = t.take(&headers);
+            t.made += 1;
+            let new = format!("new-{}", t.made);
+            if status == StatusCode::OK {
+                t.waiting = Some(new.clone());
+            }
+            (status, Json(serde_json::json!({ "token": new })))
+        };
+        let me = move |headers: HeaderMap| async move {
+            (used.lock().unwrap().take(&headers), Json(Value::Null))
+        };
+        let app = Router::new()
+            .route("/me/token/replace", post(ask))
+            .route("/me", get(me));
+        let api = serve(app).await;
+        // Each on its own runtime, as the commands are: waiting for the lock blocks the thread.
+        let commands: Vec<_> = (0..4)
+            .map(|_| {
+                let (api, path) = (api.clone(), path.clone());
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Runtime::new().unwrap();
+                    rt.block_on(replace_saved(&api, &path)).unwrap();
+                })
+            })
+            .collect();
+        tokio::task::spawn_blocking(|| commands.into_iter().for_each(|c| c.join().unwrap()))
+            .await
+            .unwrap();
+        let t = tokens.lock().unwrap();
+        assert_eq!((t.made, &t.waiting), (4, &None));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), t.works);
+    }
+
+    #[tokio::test]
+    async fn replaced_and_used_elsewhere_it_says_signed_out() {
+        let (_dir, path) = saved();
+        let app = Router::new()
+            .route(
+                "/me/token/replace",
+                post(|| async { Json(serde_json::json!({ "token": "new" })) }),
+            )
+            .route("/me", get(|| async { StatusCode::UNAUTHORIZED }));
+        let e = replace_saved(&serve(app).await, &path).await.unwrap_err();
+        assert!(e.to_string().contains("signed out"), "{e}");
     }
 
     #[tokio::test]
     async fn an_older_server_changes_nothing() {
         let (_dir, path) = saved();
         let api = serve(Router::new()).await;
-        let e = replace_saved(&api, "old", &path).await.unwrap_err();
+        let e = replace_saved(&api, &path).await.unwrap_err();
         assert!(e.to_string().contains("can't replace tokens yet"), "{e}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
     }

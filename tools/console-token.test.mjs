@@ -6,6 +6,7 @@ import { beforeEach, test } from "node:test";
 // Just enough of a browser for the modules to load and `render` to run.
 const element = () => ({ appendChild() {}, querySelector: () => null, setAttribute() {}, addEventListener() {} });
 const stored = new Map();
+let held = Promise.resolve();
 const fake = {
   document: { getElementById: element, createElement: element, createTextNode: element, addEventListener() {} },
   localStorage: {
@@ -14,6 +15,7 @@ const fake = {
     removeItem: (k) => stored.delete(k),
   },
   window: { addEventListener() {} },
+  navigator: { locks: { request: (_, work) => (held = held.then(work, work)) } },
 };
 for (const [name, value] of Object.entries(fake)) {
   Object.defineProperty(globalThis, name, { value, configurable: true });
@@ -34,6 +36,7 @@ const js = "../sites/console/js/";
 const { TOKEN_KEY, EMAIL_KEY, state } = await import(js + "state.js");
 const { api } = await import(js + "api.js");
 const { newToken, replaceToken } = await import(js + "account-api.js");
+const { downloadObject, objApi, uploadObject } = await import(js + "objects-api.js");
 
 const settle = async () => {
   for (let i = 0; i < 5; i++) await new Promise((done) => setImmediate(done));
@@ -79,6 +82,7 @@ test("a first use without an answer keeps the new token", async () => {
   replaceToken();
   await settle();
   assert.deepEqual([state.token, stored.get(TOKEN_KEY), state.revealedToken], ["new", "new", "new"]);
+  assert.equal(state.revealedTokenReplaced, false, "the old one hasn't ended for sure");
 });
 
 test("a new token that was replaced itself gives way to the old one", async () => {
@@ -96,7 +100,7 @@ test("another token leaves this browser's alone", async () => {
   await settle();
   assert.deepEqual(calls, ["POST /me/token old"]);
   assert.deepEqual([state.token, stored.get(TOKEN_KEY)], ["old", "old"]);
-  assert.deepEqual([state.revealedToken, state.revealedTokenReplaced], ["ci", false]);
+  assert.deepEqual([state.revealedToken, state.revealedTokenReplaced], ["ci", null]);
 });
 
 test("a tab with the replaced token goes on with the stored one", async () => {
@@ -119,4 +123,52 @@ test("it signs out if the stored one is no good, or another account's", async ()
   stored.set(EMAIL_KEY, "b@example.com");
   await assert.rejects(api("GET", "/projects"), /sign in again/);
   assert.deepEqual(calls, ["GET /projects old"]);
+});
+
+test("a replace that waited for another tab's replaces that tab's token", async () => {
+  let release;
+  held = new Promise((done) => (release = done));
+  answer = (call, token) => {
+    if (call === "GET /me") return [200, {}];
+    return token === "theirs" ? [200, { token: "new" }] : [401, {}];
+  };
+  replaceToken();
+  await settle();
+  assert.deepEqual(calls, []);
+  stored.set(TOKEN_KEY, "theirs");
+  release();
+  await settle();
+  assert.deepEqual(calls, ["POST /me/token/replace theirs", "GET /me new"]);
+  assert.deepEqual([state.token, stored.get(TOKEN_KEY)], ["new", "new"]);
+});
+
+test("the storage view goes on with the stored token too", async () => {
+  Object.assign(state, { currentBucket: "b", currentPrefix: "" });
+  answer = (_, token) => (token === "new" ? [200, {}] : [401, {}]);
+  for (const request of [
+    () => objApi("GET", "/_console/x"),
+    () => uploadObject("p", { name: "f", type: "" }),
+    () => downloadObject("p", "f"),
+  ]) {
+    calls = [];
+    state.token = "old";
+    stored.set(TOKEN_KEY, "new");
+    request();
+    await settle();
+    assert.match(calls[0], / old$/);
+    assert.equal(calls[1], calls[0].replace(/old$/, "new"));
+    assert.deepEqual([state.token, stored.get(TOKEN_KEY), state.view], ["new", "new", "account"]);
+  }
+});
+
+test("signed out while it was asked for: the new token isn't kept", async () => {
+  answer = () => {
+    stored.delete(TOKEN_KEY);
+    state.token = null;
+    return [200, { token: "new" }];
+  };
+  replaceToken();
+  await settle();
+  assert.deepEqual(calls, ["POST /me/token/replace old"]);
+  assert.deepEqual([state.token, stored.get(TOKEN_KEY)], [null, undefined]);
 });

@@ -1,6 +1,7 @@
 //! Replacing an API token: which tokens work after each step.
 
 use super::*;
+use crate::store::token_replace::TokenRow;
 
 /// A store with the account "t" and its tokens "laptop" and "ci".
 fn store() -> (Store, tempfile::TempDir) {
@@ -77,17 +78,30 @@ fn a_token_that_has_ended_cant_be_replaced() {
     assert!(!replace(&s, "never", "another"));
 }
 
-/// A first use that read its token just before the token was dropped must not end the old one.
+/// A first use reads its token, then ends the old one: between the two, the token may have been
+/// dropped, or another request may have done the same.
 #[test]
-fn a_dropped_replacement_doesnt_take_over() {
+fn a_first_use_goes_by_what_the_token_is_by_then() {
     let (s, _dir) = store();
-    let id_of = |raw| s.authenticate_token(raw).unwrap().unwrap().1;
-    assert!(!s.take_over("dropped").unwrap());
+    let waiting = || {
+        let txn = s.db.begin_read().unwrap();
+        let table = txn.open_table(API_TOKENS).unwrap();
+        let rows = table
+            .iter()
+            .unwrap()
+            .map(|r| serde_json::from_slice::<TokenRow>(r.unwrap().1.value()).unwrap());
+        rows.into_iter().find(|r| r.replaces.is_some()).unwrap()
+    };
+    assert!(replace(&s, "laptop", "lost"));
+    let lost = waiting();
     assert!(replace(&s, "laptop", "new"));
-    let id = id_of("new");
-    // Two first uses at once: the second finds it done.
-    assert!(s.take_over(&id).unwrap());
-    assert!(works(&s, "new") && works(&s, "ci"));
+    assert_eq!(s.admit(lost).unwrap(), None);
+    assert!(works(&s, "laptop"));
+
+    let (first, second) = (waiting(), waiting());
+    assert!(s.admit(first).unwrap().is_some());
+    assert!(s.admit(second).unwrap().is_some());
+    assert!(works(&s, "new") && works(&s, "ci") && !works(&s, "laptop"));
 }
 
 #[test]

@@ -3,22 +3,26 @@ import { API, EMAIL_KEY, TOKEN_KEY, state } from "./state.js";
 
 // --- API helpers ---
 
-export function api(method, path, body) {
+// `fetch` with this tab's token: every request that carries it goes through here, so that all of
+// them treat a refused token alike.
+export function signedFetch(url, opts) {
   var token = state.token;
-  var headers = { "Content-Type": "application/json" };
-  if (state.token) {
-    headers["Authorization"] = "Bearer " + state.token;
-  }
-  var opts = { method: method, headers: headers };
+  var headers = Object.assign({}, opts.headers);
+  if (token) headers["Authorization"] = "Bearer " + token;
+  return fetch(url, Object.assign({}, opts, { headers: headers })).then(function(res) {
+    if (res.status !== 401) return res;
+    if (adoptStoredToken(token)) return signedFetch(url, opts);
+    logout();
+    throw new Error("Session expired. Please sign in again.");
+  });
+}
+
+export function api(method, path, body) {
+  var opts = { method: method, headers: { "Content-Type": "application/json" } };
   if (body) {
     opts.body = JSON.stringify(body);
   }
-  return fetch(API + path, opts).then(function(res) {
-    if (res.status === 401) {
-      if (adoptStoredToken(token)) return api(method, path, body);
-      logout();
-      throw new Error("Session expired. Please sign in again.");
-    }
+  return signedFetch(API + path, opts).then(function(res) {
     if (res.status === 204) {
       return null;
     }
@@ -35,7 +39,7 @@ export function api(method, path, body) {
 
 // Another tab replaced the token this one sent: go on with the stored one, if it is the same
 // account's. Without this, signing out here would throw the new token away for every tab.
-function adoptStoredToken(sent) {
+export function adoptStoredToken(sent) {
   var stored = localStorage.getItem(TOKEN_KEY);
   if (!sent || !stored || stored === sent) return false;
   if (localStorage.getItem(EMAIL_KEY) !== state.email) return false;

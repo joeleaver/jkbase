@@ -14,12 +14,16 @@ pub fn load_token() -> Result<Option<String>> {
         return Ok(Some(token));
     }
 
-    let path = credentials_path();
+    saved_token(&credentials_path())
+}
+
+/// The token saved at `path`.
+pub fn saved_token(path: &Path) -> Result<Option<String>> {
     if !path.exists() {
         return Ok(None);
     }
 
-    let content = std::fs::read_to_string(&path)
+    let content = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let token = content.trim().to_string();
     if token.is_empty() {
@@ -37,7 +41,17 @@ pub fn save_token(token: &str) -> Result<()> {
     save_token_to(&credentials_path(), token)
 }
 
+/// Held while the token at `path` is replaced, so that two commands do it one after the other.
+/// `None` where that can't be: a folder that can't be written to, a file system without locks.
+pub fn lock(path: &Path) -> Option<std::fs::File> {
+    let file = open_private(&path.with_extension("lock")).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 /// Save `token` at `path`, whole or not at all: stopped halfway, the one there before stays.
+/// Where the file can't be swapped for another (one mounted by itself into a container), it is
+/// written in place.
 pub fn save_token_to(path: &Path, token: &str) -> Result<()> {
     // Through a link, as a home folder kept elsewhere may have: the link stays one.
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -45,20 +59,38 @@ pub fn save_token_to(path: &Path, token: &str) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     // One per process: two at once each write their own.
     let temp = path.with_extension(format!("{}.new", std::process::id()));
-    let saved = write_private(&temp, token).and_then(|()| std::fs::rename(&temp, &path));
-    if saved.is_err() {
+    let swapped = write_private(&temp, token).and_then(|()| std::fs::rename(&temp, &path));
+    if swapped.is_err() {
         let _ = std::fs::remove_file(&temp);
+        write_over(&path, token).with_context(|| format!("failed to write {}", path.display()))?;
     }
-    saved.with_context(|| format!("failed to write {}", path.display()))
+    // The swap itself, against a power cut; a folder can't be synced everywhere.
+    if let Ok(dir) = std::fs::File::open(dir) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
 }
 
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
+    // Not one left by a stopped command, whose mode may differ.
+    let _ = std::fs::remove_file(path);
+    write_over(path, text)
+}
+
+/// Not emptied first: on a full disk that would lose the token there and find no room for the new
+/// one, while writing as much over it needs none.
+fn write_over(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut file = open_private(path)?;
     file.write_all(text.as_bytes())?;
+    file.set_len(text.len() as u64)?;
     file.sync_all()
 }
 
@@ -72,4 +104,27 @@ pub fn authenticated_client(token: &str) -> reqwest::Client {
         .default_headers(headers)
         .build()
         .unwrap()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// As with a file mounted by itself: nothing can be put beside it or in its place.
+    #[test]
+    fn where_the_file_cant_be_swapped_it_is_written_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials");
+        save_token_to(&path, "a-longer-token").unwrap();
+        let mode = |m| std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(m)).unwrap();
+        mode(0o500);
+        let saved = save_token_to(&path, "new");
+        let locked = lock(&path).is_some();
+        mode(0o700);
+        saved.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert!(!locked || std::fs::exists(path.with_extension("lock")).unwrap());
+        assert!(lock(&path).is_some());
+    }
 }

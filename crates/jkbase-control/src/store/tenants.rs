@@ -75,7 +75,9 @@ impl Store {
     }
 
     pub fn authenticate(&self, raw_token: &str) -> Result<Option<Tenant>> {
-        Ok(self.authenticate_token(raw_token)?.map(|(tenant, _)| tenant))
+        Ok(self
+            .authenticate_token(raw_token)?
+            .map(|(tenant, _)| tenant))
     }
 
     /// Whose token `raw_token` is, and the token's id. The first use of one that replaces another
@@ -87,15 +89,12 @@ impl Store {
 
         for entry in tokens_table.iter()? {
             let (_key, value) = entry?;
-            let TokenRow { token, replaces } = serde_json::from_slice(value.value())?;
-            if auth::verify_token(raw_token, &token.token_hash)
-                && let Some(tenant_data) = tenants_table.get(token.tenant_id.as_str())?
+            let row: TokenRow = serde_json::from_slice(value.value())?;
+            if auth::verify_token(raw_token, &row.token.token_hash)
+                && let Some(tenant_data) = tenants_table.get(row.token.tenant_id.as_str())?
             {
                 let tenant: Tenant = serde_json::from_slice(tenant_data.value())?;
-                if replaces.is_some() && !self.take_over(&token.id)? {
-                    return Ok(None);
-                }
-                return Ok(Some((tenant, token.id)));
+                return Ok(self.admit(row)?.map(|id| (tenant, id)));
             }
         }
 

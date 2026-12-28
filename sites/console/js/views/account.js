@@ -52,9 +52,11 @@ export function renderAccountView() {
                   }}, "Copy"),
                   h("div", { className: "token-warning" },
                     "This token provides full API access. Keep it safe; it is shown only now. " +
-                      (state.revealedTokenReplaced
+                      (state.revealedTokenReplaced === null
+                        ? "Your other tokens keep working."
+                        : state.revealedTokenReplaced
                         ? "The token it replaces no longer works."
-                        : "Your other tokens keep working.")
+                        : "The token it replaces stops working when this one is next used.")
                   )
                 )
               : h("div", { style: "display: flex; gap: 8px; flex-wrap: wrap" },

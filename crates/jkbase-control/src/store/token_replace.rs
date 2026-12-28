@@ -59,9 +59,16 @@ impl Store {
         Ok(true)
     }
 
+    /// The id of the token of `row`, which a request came with, having ended the one it replaces.
+    /// `None` if it has ended itself since the row was read.
+    pub(super) fn admit(&self, row: TokenRow) -> Result<Option<String>> {
+        let admitted = row.replaces.is_none() || self.take_over(&row.token.id)?;
+        Ok(admitted.then_some(row.token.id))
+    }
+
     /// The first use of the token `id`: end the one it replaces. `false` if `id` has ended itself
     /// since it was read, because its replacement was asked for again.
-    pub(super) fn take_over(&self, id: &str) -> Result<bool> {
+    fn take_over(&self, id: &str) -> Result<bool> {
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(API_TOKENS)?;

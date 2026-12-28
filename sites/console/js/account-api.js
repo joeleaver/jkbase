@@ -1,4 +1,4 @@
-import { api } from "./api.js";
+import { adoptStoredToken, api } from "./api.js";
 import { render } from "./render.js";
 import { API, TOKEN_KEY, state } from "./state.js";
 
@@ -9,21 +9,38 @@ import { API, TOKEN_KEY, state } from "./state.js";
 // token that works.
 export function replaceToken() {
   startTokenRequest();
-  var old = state.token;
-  api("POST", "/me/token/replace").then(function(data) {
-    localStorage.setItem(TOKEN_KEY, data.token);
-    state.token = data.token;
-    state.revealedToken = data.token;
-    state.revealedTokenReplaced = true;
-    return useToken(data.token).then(function(works) {
-      if (works) return;
-      // The old one was being replaced elsewhere too, and that one came last.
-      if (state.token === data.token) state.token = old;
-      if (localStorage.getItem(TOKEN_KEY) === data.token) localStorage.setItem(TOKEN_KEY, old);
-      state.revealedToken = null;
-      throw new Error("Your token was being replaced elsewhere at the same time. Please try again.");
+  oneTabAtATime(function() {
+    // Another tab may have replaced it while this one waited.
+    adoptStoredToken(state.token);
+    return api("POST", "/me/token/replace").then(function(data) {
+      var old = state.token;
+      // The new one was never used, so nothing has changed on the server.
+      if (!old || localStorage.getItem(TOKEN_KEY) !== old) {
+        throw new Error("This browser's sign-in changed meanwhile, so the token was not replaced.");
+      }
+      keepToken(data.token);
+      return firstUse(data.token).then(function(answer) {
+        if (answer !== "refused") {
+          state.revealedToken = data.token;
+          state.revealedTokenReplaced = answer === "taken";
+          return;
+        }
+        // The old one was being replaced on another machine too, and that one came last. If that
+        // one is in use already, the next request signs this browser out.
+        if (localStorage.getItem(TOKEN_KEY) === data.token) keepToken(old);
+        throw new Error("Your token was being replaced elsewhere at the same time. Please try again.");
+      });
     });
   }).then(endTokenRequest, failTokenRequest);
+}
+
+function keepToken(token) {
+  localStorage.setItem(TOKEN_KEY, token);
+  state.token = token;
+}
+
+function oneTabAtATime(work) {
+  return navigator.locks ? navigator.locks.request("jkbase_token", work) : work();
 }
 
 // One more token, for another device or CI. This browser keeps its own.
@@ -31,17 +48,16 @@ export function newToken() {
   startTokenRequest();
   api("POST", "/me/token", {}).then(function(data) {
     state.revealedToken = data.token;
-    state.revealedTokenReplaced = false;
+    state.revealedTokenReplaced = null;
   }).then(endTokenRequest, failTokenRequest);
 }
 
-// The first use of `token`. False if the server doesn't take it; an answer that didn't come or
-// says something else is no reason to doubt it.
-function useToken(token) {
+// Whether the server takes `token`: "taken", "refused", or "unknown" if it didn't say.
+function firstUse(token) {
   return fetch(API + "/me", { headers: { "Authorization": "Bearer " + token } }).then(function(res) {
-    return res.status !== 401;
+    return res.ok ? "taken" : res.status === 401 ? "refused" : "unknown";
   }, function() {
-    return true;
+    return "unknown";
   });
 }
 
