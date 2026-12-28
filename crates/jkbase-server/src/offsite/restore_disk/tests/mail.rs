@@ -51,7 +51,7 @@ async fn machine(here: bool) -> Mail {
         version_id: "1".into(),
     };
     let main = copy.main.clone().unwrap();
-    s.record_disk_copy(&item, record, copy.taken_unix, main, 1)
+    s.record_db_copy(&item, record, copy.taken_unix, main)
         .unwrap();
     let m = Mail {
         l: o.lose(),
