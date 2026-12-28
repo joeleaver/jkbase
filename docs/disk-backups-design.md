@@ -123,7 +123,7 @@ accepted and no accepted copy was wrong.
 **It can't cut short what Firecracker itself does.** Firecracker does its guest's I/O on the thread that answers requests, up to a queue's 256 requests in a row, and the `PATCH` and the resume wait behind that. With 1 s added to each request, one pause
 lasted 1,012 ms, 957 of them waiting for the resume's answer.
 
-So before a jailed VM's pause a rate limiter holds the I/O of every drive, and is lifted right after it (`jkbase_orch::io_hold`, `disk_moves/quiet.rs`). How much the hold itself gains isn't known yet: the long pause above was measured while Firecracker still logged each request, which can hold a VM paused as well (below).
+So before a jailed VM's pause a rate limiter holds the I/O of every drive, and is lifted right after it (`jkbase_orch::io_hold`, `disk_moves/quiet.rs`). The long pause above was measured while Firecracker still logged each request, which can hold a VM paused as well (below). **Without those lines the hold gains little:** with 5, 20 and 50 ms added to each request, 132 pauses with it and 128 without were 86 and 202 ms at worst, two of those without over 100 ms, and none was cut off. The resume took as long either way (20 and 19 ms at worst). What it saves is pushing down in the pause: 35 against 181 ms at worst. The guest noticed no difference.
 
 - **It is always lifted.** A mark in `/run` stands from before the hold until Firecracker confirmed that it is gone. Without an answer it is asked again until the VM is gone, by the next server too. A snapshot of a jailed VM lifts it first. A server from before this feature doesn't look for the mark: see [going back](#going-back-to-an-older-server).
 - **What is held stays held for the whole pause, also once the hold is lifted.** Firecracker's API adapter keeps the event loop to itself from a pause until the resume, and its drives are served only from that loop (v1.15.1, `ApiServerAdapter::process`). So nothing is written while a paused VM changes its device, falling asleep too: the held requests go to the device it resumes or wakes on. The on-box test `what_is_held_waits_for_the_end_of_a_pause` checks this; run it before taking another version of Firecracker.
@@ -140,7 +140,7 @@ Each pause leaves one line in the log with the time of each of its parts: `pause
 **What a jailed guest notices is more than the pause.** One with 8 writers, a syncing one and readers of both drives timed itself (28 December, 0 to 3,000 ms added to each request, 24 round trips begun):
 
 - The longest pause by the server's clock was 64 ms, and none was cut off. 3 moves weren't begun.
-- By the guest's own clock it stood still for up to 528 ms from a pause on. That pause took 52 ms. What held it for the rest wasn't looked into.
+- By the guest's own clock it stood still for up to 528 ms from a pause on, 711 ms in the comparison above. The first of these pauses took 52 ms by the server's. What held the guest for the rest wasn't looked into.
 - It also stood still with no pause near: for up to 240 ms with nothing added, 1.1 s with 1 s added, and 3.5 s with 3 s added. **Its console is one cause:** Firecracker writes it to a file on the same disk, on the thread of the VM's only CPU. A pause asked for just then waits for that write. So a disk that hangs can hold such a guest for as long as it hangs, with or without a copy.
 - If Firecracker answers nothing for 10 s, the move is over and the VM is asked again as above.
 
