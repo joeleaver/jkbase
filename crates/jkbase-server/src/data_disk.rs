@@ -215,15 +215,17 @@ pub(crate) async fn fence_data_disk(
 ) -> Result<DiskLeaseGuard> {
     let asked = tokio::time::Instant::now();
     let token = loop {
-        // A copy of the sleeping disk has it.
-        if let Some(t) = data_disk
-            .copies_of(project_id)
-            .and_then(|c| c.take_lease(project_id))
+        // A copy of the sleeping disk has it, and keeps it until it is renewed: a caller dropped meanwhile
+        // loses nothing.
+        if let Some(copies) = data_disk.copies_of(project_id)
+            && let Some((_, t)) = copies.leases().into_iter().find(|(id, _)| id == project_id)
         {
-            if lease.renew(&t, DISK_LEASE_TTL).await.is_ok() {
-                break t;
+            let renewed = lease.renew(&t, DISK_LEASE_TTL).await.is_ok();
+            match copies.take_lease(project_id) {
+                Some(t) if renewed => break t,
+                Some(t) => drop(lease.release(&t).await),
+                None => {}
             }
-            let _ = lease.release(&t).await;
         }
         match lease.acquire(project_id, host_id, DISK_LEASE_TTL).await {
             Ok(t) => break t,

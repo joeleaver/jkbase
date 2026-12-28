@@ -239,4 +239,36 @@ mod tests {
         only_live(&mut j, live).unwrap();
         assert!(j.did.is_empty(), "an app's VM has no node");
     }
+
+    /// Of a jail as it is on disk, whose VM isn't known here: no node is left in it under any release, or
+    /// the sweep hears of it. Nobody else's is touched.
+    #[tokio::test]
+    async fn a_node_in_a_jail_without_a_vm_goes_or_stops_the_sweep() {
+        let h = crate::vm_test_host::Host::new();
+        let plat = h.plat().await;
+        let jails = jkbase_common::vm_paths::mail_jails(&plat.data_dir);
+        let node = |release: &str| jails.join(release).join("shop/root/drives/data");
+        let sweep = |id: &str| {
+            put_path_right(&mut JailOf {
+                launcher: Launcher::of(&plat),
+                live: PathBuf::from("/dev/mapper/none"),
+                running: None,
+                copies: plat.data_disk.copies_of(id).unwrap(),
+                id,
+            })
+        };
+        assert_eq!(sweep("shop.mail").unwrap(), None);
+        for release in ["fc-1", "fc-2"] {
+            std::fs::create_dir_all(node(release).parent().unwrap()).unwrap();
+            std::fs::write(node(release), "").unwrap();
+        }
+        for id in ["shop", "shop.db", "blog.mail"] {
+            assert_eq!(sweep(id).unwrap(), None);
+            assert!(node("fc-1").exists() && node("fc-2").exists(), "{id}");
+        }
+        // Only root can take a node from its owner.
+        let swept = sweep("shop.mail");
+        let left = node("fc-1").exists() || node("fc-2").exists();
+        assert_eq!(swept.is_err(), left, "{swept:?}");
+    }
 }
