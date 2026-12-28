@@ -300,7 +300,7 @@ impl Lab {
     }
 
     pub fn copies(&self) -> Copies {
-        self.plat(|p| p.data_disk.copies().cloned().unwrap())
+        self.plat(|p| p.data_disk.copies_of("app").cloned().unwrap())
     }
 
     pub fn img(&self) -> PathBuf {

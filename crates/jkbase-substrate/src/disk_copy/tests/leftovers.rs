@@ -3,6 +3,7 @@
 
 use super::registry::{all_gone, token};
 use super::*;
+use crate::pins::Pins;
 use crate::{DataDiskProvider, LocalLoop};
 use std::io::ErrorKind;
 
@@ -318,7 +319,7 @@ fn an_idle_reader_holds_up_no_boot() {
         .build()
         .unwrap();
     let disks = LocalLoop::open_with(&lab.dir, lab.place.clone()).unwrap();
-    let copies = disks.copies().unwrap().clone();
+    let copies = disks.copies_of(&lab.id).unwrap().clone();
     let copier = copies.prepare(&lab.id).unwrap();
     let d = copies.build(&lab.id).unwrap().upgrade().unwrap();
     lab.there(&d).unwrap();
@@ -472,7 +473,11 @@ fn a_foreign_frozen_device_does_not_keep_the_vm() {
 fn only_an_abandoned_copy_is_taken_over() {
     let mut lab = Lab::new("abandoned");
     let lab_id = lab.id.clone();
-    let copies = Copies::new(lab.place.clone(), lab.dir.clone());
+    let copies = Copies::new(
+        lab.place.clone(),
+        lab.dir.clone(),
+        Pins::new(Loops::new(), false),
+    );
     // Others' are listed too.
     let mine = || {
         let mut ids = copies.left().unwrap();

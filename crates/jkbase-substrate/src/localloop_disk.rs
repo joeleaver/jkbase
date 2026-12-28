@@ -15,16 +15,15 @@
 //! restore-path-fence card refines this to track the Firecracker PID directly.
 
 use crate::disk_copy::{Copies, Place, has_open};
-use crate::loops::{Closing, Loops, Pin};
+use crate::loops::Loops;
 use crate::new_image;
+use crate::pins::Pins;
 use crate::writer::{pid_holds, process_alive_with_identity, process_starttime};
 use crate::{
     Backend, BlockDevice, Caps, DataDiskProvider, Ensured, FenceToken, Result, SubstrateError,
 };
 use async_trait::async_trait;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::Duration;
 
 /// How long [`DataDiskProvider::close_pin`] waits for the disk's pages.
@@ -33,19 +32,12 @@ const CLOSE_WAIT: Duration = Duration::from_secs(30);
 pub struct LocalLoop {
     dir: PathBuf,
     loops: Loops,
-    /// The attached loops, held open by disk id: until the VM has the disk open, or, with
-    /// `keeps_pins`, until it is dead.
-    pins: Mutex<HashMap<String, PinState>>,
-    /// Such a disk is never copied: the live device would keep the loop, not the pin.
-    keeps_pins: bool,
+    /// What is attached, held open: until the VM has the disk open, or, where pins are kept, until it
+    /// is dead. The copies have the same ones, as a copy moves the VM.
+    pins: Pins,
     close_wait: Duration,
     /// The copies being taken of these disks. They give way to everything below.
     copies: Copies,
-}
-
-enum PinState {
-    Held(Pin),
-    Closing(Closing),
 }
 
 /// The current read-write-once holder of a disk, persisted beside its image.
@@ -111,12 +103,12 @@ impl LocalLoop {
     pub fn open_with(dir: impl AsRef<Path>, place: Place) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
+        let pins = Pins::new(Loops::new(), false);
         Ok(Self {
-            copies: Copies::new(place, dir.clone()),
+            copies: Copies::new(place, dir.clone(), pins.clone()),
             dir,
             loops: Loops::new(),
-            pins: Mutex::default(),
-            keeps_pins: false,
+            pins,
             close_wait: CLOSE_WAIT,
         })
     }
@@ -126,39 +118,25 @@ impl LocalLoop {
     /// the pin the kernel puts the unbinding off (`loop_dev.rs`).
     ///
     /// Closing the pin is then what writes the disk's pages: see [`DataDiskProvider::close_pin`].
-    pub fn keeping_pins(mut self) -> Self {
-        self.keeps_pins = true;
+    pub fn keeping_pins(self) -> Self {
+        let pins = Pins::new(self.loops.clone(), true);
+        self.with_pins(pins)
+    }
+
+    /// Before anything is attached: the copies are to have the same ones.
+    fn with_pins(mut self, pins: Pins) -> Self {
+        self.copies = Copies::new(self.copies.place().clone(), self.dir.clone(), pins.clone());
+        self.pins = pins;
         self
     }
 
     pub fn keeps_pins(&self) -> bool {
-        self.keeps_pins
+        self.pins.keeps()
     }
 
-    fn hold(&self, id: &str, pin: Pin) {
-        let mut pins = self.pins.lock().unwrap();
-        pins.insert(id.to_string(), PinState::Held(pin));
-    }
-
-    /// Close the pin of `id`, or wait for the one who does. Dropped, it closes all the same. `Err`: it
-    /// is closed, but not all of the disk's pages are on the image. Said once.
+    /// Close what is held of `id`'s disk: see [`Pins::close`].
     async fn unpin(&self, id: &str) -> std::result::Result<(), String> {
-        let mut closing = {
-            let mut pins = self.pins.lock().unwrap();
-            let closing = match pins.remove(id) {
-                None => return Ok(()),
-                Some(PinState::Held(pin)) => pin.close(self.keeps_pins),
-                Some(PinState::Closing(closing)) => closing,
-            };
-            pins.insert(id.to_string(), PinState::Closing(closing.clone()));
-            closing
-        };
-        let written = closing.done().await;
-        let mut pins = self.pins.lock().unwrap();
-        if matches!(pins.get(id), Some(PinState::Closing(c)) if c.is(&closing)) {
-            pins.remove(id);
-        }
-        written
+        self.pins.close(id).await
     }
 
     /// `work` on the copies, which blocks, off the async threads.
@@ -296,6 +274,11 @@ impl DataDiskProvider for LocalLoop {
         // A new loop would pass by the view that is being read. The record names loop B, as the VM
         // ends up there.
         if let Some((path, b)) = self.on_copies(id, |c, id| c.attach(id)).await? {
+            // Held as a loop is, so that its number can't become another device's either. Loop B is the
+            // copy's to hold, which the VM on the live device keeps from ending.
+            let live = path.clone();
+            self.on_copies(id, move |c, id| c.pin_also(id, &live))
+                .await?;
             self.write_holder(id, &holder(b.to_string_lossy().into_owned()))?;
             return Ok(BlockDevice { path });
         }
@@ -309,7 +292,7 @@ impl DataDiskProvider for LocalLoop {
         // Held open from here, and seen to be this image's, before anybody is told of it.
         self.copies.attached(id, &dev);
         let pin = self.loops.pin(&dev, &img).await?;
-        self.hold(id, pin);
+        self.pins.hold(id, Path::new(&dev), pin)?;
         self.write_holder(id, &holder(dev.clone()))?;
         Ok(BlockDevice {
             path: PathBuf::from(dev),
@@ -335,7 +318,7 @@ impl DataDiskProvider for LocalLoop {
                     },
                 )?;
                 // From here the writer's own descriptor keeps the number, if the writer is to be trusted.
-                if opened && !self.keeps_pins {
+                if opened && !self.pins.keeps() {
                     let _ = self.unpin(id).await;
                 }
                 Ok(())
@@ -395,10 +378,9 @@ impl DataDiskProvider for LocalLoop {
         }
         // From here the loop stays this image's, whatever its writer does. If the adoption is refused
         // below, the pin is closed as any other: once the writer is dead.
-        if self.keeps_pins {
-            let pin = self.loops.pin(loop_dev, &img).await?;
-            self.hold(id, pin);
-        }
+        let dev = PathBuf::from(loop_dev);
+        self.on_copies(id, move |c, id| c.pin_also(id, &dev))
+            .await?;
         // (b) `fc_pid` must actually hold `loop_dev` open — proves it is the real writer,
         // not merely a live process that happens to carry the right pid+starttime. Or a copy's live
         // device over that loop, which the server before left it on: the sweep brings it back.
@@ -407,7 +389,18 @@ impl DataDiskProvider for LocalLoop {
                 d.loop_dev() == Path::new(loop_dev) && has_open(fc_pid, d.node()).unwrap_or(false)
             })
         };
-        if !pid_holds(fc_pid, loop_dev) && !on_live() {
+        if pid_holds(fc_pid, loop_dev) {
+            // One that a copy bound, if the server before died right after the move back.
+            let dev = PathBuf::from(loop_dev);
+            self.on_copies(id, move |c, id| c.keep_bound(id, &dev))
+                .await?;
+        } else if on_live() {
+            self.on_copies(id, |c, id| match c.devices(id) {
+                Some(d) => c.pin_also(id, d.node()),
+                None => Err(SubstrateError::CopyGaveWay),
+            })
+            .await?;
+        } else {
             return Err(SubstrateError::RwoUnsafe {
                 scope: id.to_string(),
             });
@@ -448,12 +441,20 @@ impl DataDiskProvider for LocalLoop {
         Ok(())
     }
 
-    fn copies(&self) -> Option<&Copies> {
+    fn copies_of(&self, _: &str) -> Option<&Copies> {
         Some(&self.copies)
+    }
+
+    fn all_copies(&self) -> Vec<&Copies> {
+        vec![&self.copies]
     }
 
     async fn destroy(&self, id: &str) -> Result<()> {
         validate_id(id)?;
+        // First, or a live device that is held here would be waited for in vain. That the end of the copy
+        // may still refuse opens no gap: a caller has proven the VM dead before, so nobody is left who
+        // could use a number that is let go of.
+        let _ = self.unpin(id).await;
         self.on_copies(id, |c, id| c.end(id)).await?;
         self.detach(id).await?;
         // The image IS the tenant's data: a failed unlink must surface, so project teardown

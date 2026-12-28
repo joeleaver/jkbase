@@ -55,6 +55,11 @@ fn every_key_moves_to_the_new_host_key_and_keeps_its_state() {
     let (old, recovery) = (HostKey::generate(), Identity::generate());
     let (new, load) = host_file(dir.path());
     let ids: Vec<String> = (0..40).map(|i| format!("p{i}")).collect();
+    let room = |q| TenantQuotaLimits {
+        projects_max: 40,
+        ..q
+    };
+    store.update_tenant_quota("t", room).unwrap();
     for id in &ids[..39] {
         keyed(&store, id, &old, &recovery);
     }

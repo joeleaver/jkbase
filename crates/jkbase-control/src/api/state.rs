@@ -411,6 +411,8 @@ pub struct AppState {
     pub mail_exports: std::sync::OnceLock<Arc<dyn super::MailExport>>,
     /// How often setup links may be tried.
     pub(super) setup_limits: super::mailbox_setup::Limits,
+    /// Who made accounts lately.
+    pub(super) signups: super::signups::Signups,
     /// The host's memory for mail VMs, in MiB (jkbase-server `--mail-vm-budget-mib`): each plane
     /// reserves its VM's share when it is enabled. `0` ⇒ none can be.
     pub mail_vm_budget_mib: u64,
@@ -479,6 +481,7 @@ impl AppState {
             mail_versions: Default::default(),
             mail_exports: Default::default(),
             setup_limits: Default::default(),
+            signups: Default::default(),
             mailboxes: false,
             mail_vm_budget_mib: 0,
             needs_file: None,
