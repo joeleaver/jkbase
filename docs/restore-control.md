@@ -327,35 +327,52 @@ jkbase-server restore-disk --backup-config <file> --project <id> --record <name>
   `jkbase db restore` then replaces what the disk has. If there is any doubt that the disk holds it, `restore-db` places the backup,
   which changes nothing by itself.
 
-**One app's disk, on a server that works** (say the app destroyed its data). This stops every project's app:
+**One app's disk, on a server that works** (say the app destroyed its data). Nobody's app can be reached while the server is stopped, but
+only this project's VM is ended for it. The machine isn't restarted:
 
-1. Stop the server, and keep it from starting by taking its unit away:
+1. Stop the server, with the sockets that would start it:
 
    ```bash
    sudo systemctl stop 'jkbase-proxy-*.socket' 'jkbase-mailbox-*.socket' jkbase.service
-   sudo mv /etc/systemd/system/jkbase.service /etc/systemd/system/jkbase.service.off
-   sudo systemctl daemon-reload
    ```
-
-   `disable` isn't enough: the mail edge's unit and the mailbox ports' sockets would start it at the reboot. And `systemctl mask`
-   refuses a unit whose file is in `/etc/systemd/system`, where `tools/provision.sh` puts it. Until step 4 those sockets fail
-   to start, which is as it should be.
-2. **Restart the machine.** Stopping the server leaves the VMs running, and one that runs still writes to its disk. The command refuses a disk
-   that is in use, and says so.
-3. List the copies, choose, and replace. It asks for the project's id (`--yes` skips that). A database that shares the disk goes back
+2. List the copies, choose, and replace. It asks for the project's id (`--yes` skips that). A database that shares the disk goes back
    with it.
 
    ```bash
    jkbase-server restore-disk --backup-config <file> --project <id>
    jkbase-server restore-disk --backup-config <file> --project <id> --newest --replace
    ```
-4. Put the unit back, and start the server. That starts its sockets too, the mailbox ports' as well:
 
-   ```bash
-   sudo mv /etc/systemd/system/jkbase.service.off /etc/systemd/system/jkbase.service
-   sudo systemctl daemon-reload
-   sudo systemctl start jkbase
-   ```
+   A VM can outlive the server and still write to its disk. With `--replace` the command ends that one VM, once the copy is fetched and
+   checked, and frees its disk. No other VM is touched. Until then an error leaves it running; after that the command says that it
+   was stopped, and it runs again only once the server does. What the app hadn't written to its disk by then is lost, also to the kept disk.
+3. Start the server: `sudo systemctl start jkbase`. That starts its sockets too, the mailbox ports' as well.
+
+**If it says "the disk is in use":** something but the project's own VM has the disk, or that couldn't be told, so nothing was stopped. It says what:
+
+- **A backup of it was cut short** (the server was killed during one): start the server once, which clears that away, stop it, and run the
+  command again.
+- **A process by its number, or a mount:** somebody works on the disk by hand. End that, and run it again.
+- **There is no disk under its name any more:** a VM still runs on a disk that was deleted, and what is on that is nowhere else. Save it first if
+  anybody needs it (from inside the app, with the server running); then the restart below.
+- **Anything else, or it says so again: restart the machine.** That stops the VMs of every project. Keep the server from starting meanwhile by
+  taking its unit away:
+
+  ```bash
+  sudo mv /etc/systemd/system/jkbase.service /etc/systemd/system/jkbase.service.off
+  sudo systemctl daemon-reload
+  sudo reboot
+  ```
+
+  `disable` isn't enough: the mail edge's unit and the mailbox ports' sockets would start it at the reboot. And `systemctl mask`
+  refuses a unit whose file is in `/etc/systemd/system`, where `tools/provision.sh` puts it. Until the unit is back those sockets fail
+  to start, which is as it should be. Then run the command again, put the unit back, and start the server:
+
+  ```bash
+  sudo mv /etc/systemd/system/jkbase.service.off /etc/systemd/system/jkbase.service
+  sudo systemctl daemon-reload
+  sudo systemctl start jkbase
+  ```
 
 **The replaced disk is kept** as `<data-dir>/disk-restore/<id>/replaced-<time>.img`, and the command says where: it alone has what was written since the
 copy. Only the project's deletion removes it, so delete it yourself once nobody needs it.
@@ -364,7 +381,8 @@ copy. Only the project's deletion removes it, so delete it yourself once nobody 
 project left at its next start, and the command never names it. **"No record that can be read of whose it is":** no run leaves a disk
 without one, so somebody changed the directory, or the disk is failing. It may be a former tenant's: move the directory away, give it to nobody.
 
-**Mail disks: `--mail`.** With it every form of the command is about the disk of the project's mail server instead of its app's. What differs:
+**Mail disks: `--mail`.** With it every form of the command is about the disk of the project's mail server instead of its app's. With
+`--replace` it ends the mail server's VM and leaves the app's running, and the other way round without `--mail`. What differs:
 
 - **The copy goes only to the very mailboxes it is of.** One of mailboxes that were deleted, and enabled again since, is refused.
 - **Its mail server doesn't start afterwards,** by anything, until the steps after a restore are done: letters that the copy still holds may

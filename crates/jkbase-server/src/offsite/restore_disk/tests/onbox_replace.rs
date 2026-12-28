@@ -29,7 +29,7 @@ fn a_running_vms_disk_is_replaced_and_its_neighbour_runs_on() {
     let run = run.to_str().unwrap();
     let on = Attached(losetup(&disk));
     let vm = real.rt.block_on(start(&real.s, &on.0, run));
-    let log = vm.log_path().to_path_buf();
+    let (log, fc) = (vm.log_path().to_path_buf(), vm.process().unwrap().pid);
     // More than the copy has, so that the two are told apart.
     wait_for(&log, heard + 60);
     let neighbour = next.vm.process().unwrap().pid;
@@ -38,7 +38,7 @@ fn a_running_vms_disk_is_replaced_and_its_neighbour_runs_on() {
     let replace = ["--project", &id, "--newest", "--replace", "--yes"];
     let out = real.rt.block_on(l.done(&replace));
     assert!(out.contains(&format!("In place: {id}.")), "{out}");
-    assert!(!Path::new(&format!("/proc/{}/fd/0", vm.process().map_or(0, |p| p.pid))).exists());
+    assert!(!Path::new(&format!("/proc/{fc}/fd/0")).exists(), "it runs");
     let ended = confirmed(&log);
     no_harm_done(&log);
     drop(vm);
