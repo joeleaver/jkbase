@@ -178,6 +178,10 @@ pub struct Verdict {
     /// say that nothing is missing: a log cut at the end of a commit looks whole.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub newest_may_be_missing: bool,
+    /// Of a good mail copy: the whole store was read, and calendars, contacts and files were listed
+    /// too. Without it only mail was looked at. Left out when false, for the same reason.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_store: bool,
 }
 
 /// Which backed-up thing an alert is about.

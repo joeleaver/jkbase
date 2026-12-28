@@ -750,8 +750,10 @@ document. **Up to a day of mail can be lost** if the server's disk is. Deleted m
 month; the console says so.
 
 **The keeper's check** (a throwaway microVM without a network) checks the copy's file system, judges the store's log,
-then starts Stalwart on it in a recovery run: every account and letter is listed, and the bodies are read and
-hashed, 2000 at random weekly and all of them in the first check of each four weeks and in any after a bad one.
+has Stalwart's own program read the whole store once, then starts it on the store in a recovery run: every account is
+listed, with its letters, folders, calendars, contacts, files, filter scripts, submissions, sender identities and vacation reply,
+in a way that makes the server decode each. The bodies of letters, files and filter scripts are read and hashed, 2000 at random weekly and all of them in the
+first check of each four weeks and in any after a bad one.
 
 - **No count is compared.** It could only come from the mail VM, which isn't to be the one to say its backup is good.
 - **The log is judged by us**, as the server drops it from where it stops making sense without a word. The engine syncs
@@ -763,14 +765,38 @@ hashed, 2000 at random weekly and all of them in the first check of each four we
   `newest_may_be_missing`: "opened and read; the newest changes may be missing, amount unknown". With something whole behind the break the copy isn't told. The argument is in
   `jkbase-copycheck`'s `mail_log.rs`.
 - **A table the store lists and doesn't have is bad.** The server itself may open without it, after no more than a note.
-- **A good copy's words say what was looked at:** "mail opened and listed, some (or each) of the letters read". An owner
-  is to be told no more than that. If the full reading takes longer than a check may, some letters are read, and it says so.
+- **The whole store is read by two commands of the shipped program**, `--export` with its files led to `/dev/null`, and
+  `--console` told to scan what the export leaves out (the search index, the links to bodies). Each must say that it read
+  every part. What the store's engine finds damaged on the way is bad. Neither decodes a value.
+- **A good copy's words say what was looked at:** "the whole store read; mail, calendars, contacts and files listed, some
+  (or each) of the letters, files and filter scripts read". The words are for operators and never parsed: the
+  verdict has `whole_store` as a fact of its own, true if the whole store was read and calendars, contacts and files were
+  listed. One without it is about mail alone, and an owner is told no more than that. If the full reading takes longer
+  than a check may, some letters are read, and it says so.
+- **A page too large is asked for in halves**, down to one, of whatever kind: the server refuses that many, has no memory
+  for the answer (contacts with photos), or gives more than the check reads (64 MiB). It calls the second "unavailable", as
+  any fault of its own, so its log decides: no memory halves the page; a wrong checksum is bad; a value whose checksum is
+  right, or that has none, and that it still can't open may be of another version, and isn't told, as is a fault the log
+  doesn't explain. N things of a kind take at most 4N + 22 questions, the lists of their ids included.
+- **One thing too large even alone** (an event of 512 KiB in nothing but tiny values, say, which anybody can send as an
+  invitation) doesn't end the check, or it would keep a mailbox from ever being confirmed. It is counted in the words, and
+  the verdict then has no `whole_store`. A letter, file or filter script never is, as only the name of its body is asked for;
+  if one were, the copy wouldn't be told.
+- **A copy from before the server's first start was done** has no version in its store. It isn't told, and the words say so.
 - **The queue proves less.** It is listed by when letters are due, and such an entry may outlive its letter. One without a
   letter is counted in the verdict and isn't bad, so a queued letter that was lost isn't found.
 - **The program is the one a restore on the keeper's machine would run.** A store it is too old for isn't told, never
   bad; an older store it opens as an upgrade would, over a scratch disk.
-- **Not seen:** a log that lost its end exactly at the end of a commit; calendars, contacts and files, and any other part of the
-  store that listing mail doesn't read. To be closed by a reading of the whole store and a listing of those three.
+- **Not seen:**
+  - a log that lost its end exactly at the end of a commit;
+  - a contact, calendar entry, file, notice, filter script or folder whose own entry is gone, even if something else still
+    names it: the server lists the entries there are;
+  - a value that reads well and says something else, unless the server lists it and it has a checksum of its own. Most of
+    what a mailbox holds has one. A letter's flags and folders, its sort keys, the change log, counters, settings and the
+    search index have none;
+  - push subscriptions and the identities an account answers invitations with, which the server shows to their owner
+    alone (a mailbox's role allows nobody to ask in its name), and those notices of changes to calendars that it doesn't
+    list: all are read with the whole store, not decoded.
 - **Not seen, and an item of its own:** damage only checksums of a table's blocks would show.
 
 **Restoring.**

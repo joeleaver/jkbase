@@ -174,6 +174,10 @@ pub struct Good {
     /// The end of a mail store's log is unreadable. How much was behind it nothing in the copy
     /// tells. A keeper from before this was told takes it as no answer.
     pub newest_may_be_missing: bool,
+    /// The whole of a mail store was read, and its calendars, contacts and files listed as its
+    /// letters. If not, a good mail copy is one whose mail was. A keeper from before takes it as no
+    /// answer.
+    pub whole_store: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,7 +190,15 @@ pub enum Answer {
 impl Answer {
     pub fn encode(&self) -> [u8; ANSWER_LEN] {
         let (verdict, why) = match self {
-            Answer::Good(g) => (if g.newest_may_be_missing { 4 } else { 1 }, g.what.as_str()),
+            Answer::Good(g) => {
+                let verdict = match (g.newest_may_be_missing, g.whole_store) {
+                    (false, false) => 1,
+                    (true, false) => 4,
+                    (false, true) => 5,
+                    (true, true) => 6,
+                };
+                (verdict, g.what.as_str())
+            }
             Answer::Bad(why) => (2, why.as_str()),
             Answer::CouldNotTell(why) => (3, why.as_str()),
         };
@@ -210,9 +222,10 @@ impl Answer {
             return None;
         }
         match b[8] {
-            n @ (1 | 4) if !why.contains('\0') => Some(Answer::Good(Good {
+            n @ (1 | 4 | 5 | 6) if !why.contains('\0') => Some(Answer::Good(Good {
                 what: why.into(),
-                newest_may_be_missing: n == 4,
+                newest_may_be_missing: matches!(n, 4 | 6),
+                whole_store: matches!(n, 5 | 6),
             })),
             2 => Some(Answer::Bad(why.into())),
             3 => Some(Answer::CouldNotTell(why.into())),
@@ -360,10 +373,22 @@ mod tests {
             Answer::Good(Good {
                 what: "mail listed".into(),
                 newest_may_be_missing: false,
+                whole_store: false,
+            }),
+            Answer::Good(Good {
+                what: "mail listed".into(),
+                newest_may_be_missing: false,
+                whole_store: true,
             }),
             Answer::Good(Good {
                 what: "mail listed".into(),
                 newest_may_be_missing: true,
+                whole_store: false,
+            }),
+            Answer::Good(Good {
+                what: "mail listed".into(),
+                newest_may_be_missing: true,
+                whole_store: true,
             }),
             Answer::Bad("torn".into()),
             Answer::CouldNotTell(String::new()),
