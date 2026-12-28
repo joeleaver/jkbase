@@ -746,7 +746,7 @@ Not chosen, §12.1.1's earlier plan: a snapshot inside the VM (`LsmTree::snapsho
 - The VM would be the one to say its backup is good. It isn't trusted to.
 
 **Built (PR 13):** the job and its status. What happens in an upgrade, asleep, hung, off, revoked, deleted, in a
-restart or without room is the table under [Mail disks](disk-backups-design.md#mail-disks). It is off wherever off-site
+restart, a restore or without room is the table under [Mail disks](disk-backups-design.md#mail-disks). It is off wherever off-site
 backups or mailboxes aren't configured.
 
 Frequency and storage: nightly, 31 copies, sealed, off-site, about $0.14 a month per GB in use, all as in that
@@ -831,6 +831,8 @@ first check of each four weeks and in any after a bad one.
     is taken down, and the keeper starts it once the file can be read.
   - At the end of the hold `<vm id>.restored` says "through" and stays as long as the disk; then the row; then the mark goes. A store put
     back from the middle of the hold is told that it is over.
+- **No nightly copy while it isn't through** (P0-MBX-RESTORE): not by the row nor by the mark, asked before the freeze and after. The status says `on-hold`, with
+  the last copy as it was, and it is late two days after that one ([Mail disks](disk-backups-design.md#mail-disks)).
 - **Placing keeps every disk with mail**: the one that was here and the copy an upgrade made get another name before anything is marked. An unfinished upgrade
   isn't a reason to refuse, for its disk may be what is lost; its record goes, and the old layers come back.
   It runs with the server stopped, so no undo of an upgrade is under way.

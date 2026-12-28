@@ -361,6 +361,8 @@ The disk of every mail VM ([managed-mailboxes-design.md](managed-mailboxes-desig
 | When | Then |
 |---|---|
 | The mail server is being upgraded (`MailboxPlane::disk_in_between`, which any other state with a half-changed disk has to join) | No copy is begun, and one frozen just as an upgrade began is thrown away: the disk may be half of one version and half of the next. No failure; asked again a quarter of an hour later. An upgrade that never ends is alerted as a late copy |
+| A restored disk is being placed, or the steps after that are outstanding ([managed-mailboxes-design.md](managed-mailboxes-design.md) §7) | No copy is begun, as in an upgrade, nor kept if this turned out during the freeze: it would be the newest, and taken for a good one. By the mailboxes' row **or** the mark beside the disk, as a control store put back from before knows nothing of the restore. State `on-hold`. The last copy stays what it was, and two days after it owner and operator are told it is late, so a restore nobody finishes is noticed. A copy under way never meets a disk being placed: that is done with the server stopped, so the copy is gone |
+| The file beside the disk is missing or damaged, or names other mailboxes | A failure, tried again as below, and no copy: whose disk it is, or whether a restore is through, can't be told |
 | The VM sleeps | The sleeping disk is copied, without waking it. Unchanged since the last copy: a new record of the same file, nothing uploaded. After a restart of the server each disk is copied whole once |
 | The VM hangs | Copied all the same. If the VM can't be moved to the copy's device, that is a failure: tried again after 5 minutes, then twice as long each time, up to 12 hours |
 | Mailboxes are off, or the approval is revoked | The disk stays, so its copies go on as for a sleeping VM |
@@ -381,11 +383,12 @@ The disk of every mail VM ([managed-mailboxes-design.md](managed-mailboxes-desig
 | `copied` | There is a copy, and another when due | All mail since `last_copy` |
 | `no-copy` | None yet, or none that isn't known to be bad or gone | All mail |
 | `too-big` | No new copies | All mail since `last_copy`; without one, all |
+| `on-hold` | No new copies until the disk's restore or its server's upgrade is through | The same |
 | `off` | This server sends no backups away | The same |
 | `unreadable` | The server can't read its own records of it | Not known |
 
-- `last_copy` is the last copy not known to be bad or gone, checked or not. `last_checked` is the last one the keeper passed, maybe an older one, with `read`, what the check opened. Today that is `mail`, the letters; calendars, contacts and files aren't named because they aren't checked. A wider check adds words to that list, and a verdict that doesn't say how far it went counts as letters only.
-- `newest_may_be_missing` is `true` for a copy whose mail log ends in the middle of a write: it opens, and the newest changes may be missing, amount unknown; left out while the check doesn't tell. So a copy is never just called good.
+- `last_copy` is the last copy not known to be bad or gone, checked or not. `last_checked` is the last one the keeper passed, maybe an older one, with `read`, what the check looked through: `mail`, the letters, and with the verdict's `whole_store` `calendars`, `contacts` and `files` too. A verdict without it counts as letters only. Of many letters and files most checks open a sample, and the command line says so. Both facts are kept with the verdict (`CopyVerdict`), never taken from the keeper's words.
+- `newest_may_be_missing` is `true` for a copy whose mail log ends in the middle of a write: it opens, and the newest changes may be missing, amount unknown. `false`, only with a whole store read, means that the log shows no sign of it, which is no proof. Else it is left out, and said not to be known. So a copy is never just called good.
 - `late`, and `last_attempt`: how the last try ended. The operator reads why it failed; the owner reads `too-big`, or else only that the server couldn't make the copy.
 - `jkbase backup` and `jkbase mail admin planes` say what would be lost in the words of that table, with the last copy's own age, never as a fixed "up to a day".
 
@@ -397,10 +400,10 @@ A row of the control store may be corrupt, or written by a newer server. The rul
 |---|---|---|
 | An item | A disk: its copy fails, waits and takes its owner's turn as any failure does. A database or files: no new copies, and no second item. If the row doesn't even say what it is of, the data disk's copy fails (only one is ever paid for), and a database, files or a mail disk get an item anew | Goes on, in every project |
 | A copy, or an upload | The disk's copy fails, since nobody can tell whether it is due | Goes on |
-| A project | Nothing of it is copied. Its owner can't open its page | Goes on |
+| A project | Nothing of it is copied. Its owner can't open its page | Goes on. It still lends its owner its backup limit |
 
 - **It is said.** An alert `unreadable` to the operator, with the project and, if known, the item. On the owner's page `unreadable` has the kind (`disk`, `database`, `files`, or `unknown`), and the thing isn't listed as copied, nor as never copied.
-- **Nothing is deleted for it.** Deleting a project or a thing goes ahead, and the item is queued, but its retire note waits until the row can be read, and goes only if the thing is really gone. Until then its copies stay, and the operator is told. A copy whose row can't be read is never taken for "no copy".
+- **Nothing is deleted for it.** Deleting a project or a thing goes ahead, and the item is queued, but its retire note waits until the row can be read, and goes only if the thing is really gone. Until then its copies stay, and the operator is told, by the log once per start of the server. The queue keeps which incarnation of the project it went with, so a row that doesn't say isn't held against whoever has the name next. A copy whose row can't be read is never taken for "no copy".
 - **Nothing is billed for it, or given away, unseen.** What the disk's copies cost is unknown then, not zero, and the operator is told. Backups can't be turned on a second time meanwhile.
 - **All or nothing** stay the restores, whose operator must know what isn't seen.
 
