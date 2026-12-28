@@ -1,5 +1,6 @@
 //! `jkbase backup-status` against the control API's real router, whose route asks for a login as
 //! well as the admin token.
+#![cfg(unix)]
 
 use std::sync::Arc;
 
