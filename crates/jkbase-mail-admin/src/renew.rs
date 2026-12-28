@@ -5,10 +5,7 @@
 //! so that date moves too.
 
 use crate::client::{Client, Dial, Error};
-use crate::queue::{
-    ADDRESS_COST, AllMailboxes, Change, LETTER_COST, PATIENCE, Run, Waits, Whom, date, in_time,
-    path,
-};
+use crate::queue::{AllMailboxes, Change, PATIENCE, Run, Waits, Whom, date, in_time, path};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value, json};
 
@@ -43,7 +40,7 @@ pub async fn renew_inside<D: Dial>(
 pub(crate) struct Renewal {
     id: String,
     patch: Value,
-    cost: usize,
+    bytes: usize,
 }
 
 impl Change for Renewal {
@@ -66,29 +63,27 @@ impl Renewal {
             if !r.is_pending() || !inside.has(address) {
                 continue;
             }
-            // One that is given up by the number of tries isn't by the hold.
-            if r.expires().is_some_and(soon) {
+            // One that is given up by the number of tries isn't by the hold, and whose writer had the last
+            // notice gets no other: neither has such a date.
+            let [_, notice, end] = r.dates();
+            if end.is_some_and(soon) {
                 let end = json!({"@type": "Ttl", "expiresAt": said});
                 patch.insert(format!("{}/expires", path(address)), end);
             }
-            // "Never again" is told as a date before 1970, or as "1970-01-01T00:00:255Z", which is none.
-            if r.notifies()
-                .is_some_and(|at| soon(at) && at.timestamp() >= 0)
-            {
+            if notice.is_some_and(soon) {
                 patch.insert(format!("{}/notifyDue", path(address)), said.clone().into());
             }
         }
-        let cost = patch.keys().map(|at| at.len() + 2 * ADDRESS_COST);
-        let cost = LETTER_COST + letter.id.len() + cost.sum::<usize>();
+        // What is set is short beside the addresses.
+        let bytes = letter.id.len() + patch.keys().map(String::len).sum::<usize>();
         (!patch.is_empty()).then(|| Self {
             id: letter.id,
             patch: patch.into(),
-            cost,
+            bytes,
         })
     }
 
-    /// About what it takes in memory.
-    pub fn cost(&self) -> usize {
-        self.cost
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 }

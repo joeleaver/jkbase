@@ -1,6 +1,6 @@
 //! Letters to our own mailboxes outlast a restore's hold (`crate::renew`).
 
-use crate::fake::queue::letter;
+use crate::fake::queue::{NEVER, letter};
 use crate::fake::{SECRET, Vm};
 use crate::queue::PARKED;
 use crate::*;
@@ -11,7 +11,6 @@ const BOB: &str = "bob@a.example";
 const FRIEND: &str = "friend@elsewhere.example";
 const OLD: &str = "2026-12-04T00:00:00Z";
 const NEW: &str = "2026-12-31T00:00:00Z";
-const NEVER: &str = "1969-12-31T23:59:59Z";
 const LONG: &str = "2027-01-20T00:00:00Z";
 
 fn table() -> AllMailboxes {
@@ -59,7 +58,7 @@ async fn ours_get_three_days_and_nothing_else_is_touched() {
     tries["recipients"][BOB]["expires"] =
         json!({"@type": "Attempts", "expiresAttempts": 5, "expiresAt": LONG});
     // As the program says "never again".
-    tries["recipients"][BOB]["notifyDue"] = NEVER.into();
+    tries["recipients"][BOB]["notifyDue"] = NEVER[0].into();
     let mut done = letter("done", FRIEND, &[BOB, "b/o~b@a.example"]);
     done["recipients"][BOB]["status"] = json!({"@type": "Completed"});
     let out = letter("out", BOB, &[FRIEND]);
@@ -81,7 +80,7 @@ async fn ours_get_three_days_and_nothing_else_is_touched() {
     );
     assert_eq!(
         (end(vm, 2, BOB), notice(vm, 2, BOB)),
-        (LONG.into(), NEVER.into())
+        (LONG.into(), NEVER[0].into())
     );
     assert_eq!(end(vm, 3, BOB), OLD);
     assert_eq!(end(vm, 3, "b/o~b@a.example"), NEW);
@@ -106,8 +105,7 @@ async fn a_letter_with_time_left_is_no_longer_late_either() {
 /// Its writer has had the last notice there is, and gets no second one.
 #[tokio::test]
 async fn never_again_stays_so_where_the_end_moves() {
-    // The second is what the shipped formatter makes of it.
-    for never in [NEVER, "1970-01-01T00:00:255Z"] {
+    for never in NEVER {
         let mut told = letter("told", FRIEND, &[BOB]);
         told["recipients"][BOB]["notifyDue"] = never.into();
         let vm = vm(vec![told]);

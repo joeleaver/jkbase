@@ -20,6 +20,16 @@ pub fn letter(id: &str, from: &str, to: &[&str]) -> Value {
         "recipients": Value::Object(to.collect())})
 }
 
+/// The two ways to tell a date that never comes, as the next notice is after the last one: the real one's
+/// own, and what it should be.
+pub const NEVER: [&str; 2] = ["1970-01-01T00:00:255Z", "1969-12-31T23:59:59Z"];
+
+/// As the index has it, and whatever goes by the clock.
+fn real(at: &Value) -> &str {
+    let at = at.as_str().unwrap();
+    if NEVER.contains(&at) { "9999" } else { at }
+}
+
 /// The virtual queue an address goes to, as the settings have it: by its domain, whether or not
 /// anybody has the address.
 fn queue(address: &str) -> &'static str {
@@ -37,10 +47,7 @@ pub fn dues(letter: &Value) -> BTreeMap<&'static str, String> {
     let all = letter["recipients"].as_object().unwrap().iter();
     for (address, r) in all.filter(|(_, r)| pending(r)) {
         let at = [&r["retryDue"], &r["notifyDue"], &r["expires"]["expiresAt"]];
-        // "Never again" is told as one of two dates about 1970's first second, and is the latest of all
-        // in the index.
-        let at = at.map(|at| at.as_str().unwrap()).into_iter();
-        let at = at.filter(|at| *at >= "1970-01-02").min().unwrap_or("9");
+        let at = at.map(real).into_iter().min().unwrap();
         let due = dues.entry(queue(address)).or_insert(at.to_string());
         *due = due.as_str().min(at).to_string();
     }
@@ -124,7 +131,7 @@ impl State {
         for letter in &mut self.queued {
             let from = letter["returnPath"].as_str().unwrap().to_string();
             for (address, r) in letter["recipients"].as_object_mut().unwrap() {
-                let past = |at: &Value| at.as_str().unwrap() <= now;
+                let past = |at: &Value| real(at) <= now;
                 if r["status"]["@type"] == "PermanentFailure" && r["told"] != true {
                     r["told"] = true.into();
                     self.notices.push(from.clone());

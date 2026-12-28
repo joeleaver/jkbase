@@ -50,6 +50,10 @@ impl Way {
         }
     }
 
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
+
     pub fn client(&self, mail: &Mail) -> Client<&Self> {
         Client::new(self, &mail.facts.admin_secret)
     }
