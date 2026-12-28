@@ -165,6 +165,32 @@ async fn hears_of_a_failure(user: &Mailbox) -> bool {
     letters(user).await.iter().any(|l| l.contains(FAILED))
 }
 
+/// The subjects of all that `user` has, sorted: by one command for a folder, as the program takes 2000 in
+/// a minute.
+async fn subjects(user: &Mailbox) -> Vec<String> {
+    let mut c = Line::imap_as(user).await;
+    let mut out = Vec::new();
+    for folder in [INBOX, JUNK] {
+        let said = c.imap(&format!("SELECT {folder}")).await;
+        assert!(said.contains("a1 OK"), "{said}");
+        let said = c.imap("FETCH 1:* BODY[HEADER.FIELDS (SUBJECT)]").await;
+        let lines = said.lines().filter_map(|l| l.split_once("Subject: "));
+        out.extend(lines.map(|(_, subject)| subject.trim().to_string()));
+    }
+    out.sort();
+    out
+}
+
+async fn arrives(user: &Mailbox, subject: &str) {
+    for _ in 0..90 {
+        if subjects(user).await.iter().any(|s| s == subject) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!("no {subject}");
+}
+
 /// The settings with a role that sends nothing, for [`serve_held`].
 fn with_a_role(mail: &Mail) {
     let path = mail.paths.layer_seen.join("settings.json");
@@ -463,8 +489,8 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     assert!(others.iter().all(|l| retried_at(l) > Some(due)));
     room(&mail, &bob, 100 << 20).await;
     bob_is_due(&mail, &others, due).await;
-    mail.brings(&bob, "Subject: mixed").await;
-    mail.brings(&bob, "Subject: ours").await;
+    arrives(&bob, "mixed").await;
+    arrives(&bob, "ours").await;
     let mut left = waiting_ids(&mail).await;
     for _ in 0..240 {
         assert!(clear_parked(&client).await.unwrap() > 0, "one is hidden");
@@ -478,7 +504,7 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     assert_eq!(left, [hidden]);
     assert_eq!(clear_parked(&client).await.unwrap(), 1);
     bob_is_due(&mail, &waiting(&mail).await, due).await;
-    mail.brings(&bob, "Subject: hidden").await;
+    arrives(&bob, "hidden").await;
     let mut parked = 1;
     for _ in 0..40 {
         parked = clear_parked(&client).await.unwrap();
@@ -494,8 +520,11 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(relay.came(), 0);
     assert!(!hears_of_a_failure(&carol).await);
-    let bobs = letters(&bob).await;
-    assert_eq!(bobs.len(), MIXED / 5 + 4, "each of ours arrived, once");
+    let bulk = (0..MIXED).filter(|n| n / 3 % 10 < 2);
+    let mut his: Vec<_> = bulk.map(|n| format!("bulk {n}")).collect();
+    his.extend(["mixed", "ours", "late", "hidden"].map(str::to_string));
+    his.sort();
+    assert!(subjects(&bob).await == his, "each of ours arrived, once");
 
     // The other way round: an ordinary start lets out what is due, and tells of what is past its end.
     mail.stop().await;
