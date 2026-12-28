@@ -233,32 +233,34 @@ async fn a_failure_is_kept_and_tried_again() {
 }
 
 /// A server that ends in the middle: whatever await that is, nothing is left, and the next one copies.
-#[tokio::test]
-async fn a_copy_cut_off_leaves_nothing_and_is_made_by_the_next_server() {
-    let r = rig().await;
-    let item = mail(&r, "shop", "t");
-    let slow = |_: &str| std::thread::sleep(Duration::from_millis(100));
-    *r.devices.on_chunk.lock().unwrap() = Some(Arc::new(slow));
-    {
-        let (devices, mut l) = (r.devices(), lane());
-        let round = r.worker.disks_round(&devices, &l.state, &mut l.lane);
-        let cut = tokio::time::timeout(Duration::from_millis(50), round).await;
-        assert!(cut.is_err(), "it was over before it was cut off");
-    }
-    *r.devices.on_chunk.lock().unwrap() = None;
-    let end = std::time::Instant::now() + Duration::from_secs(20);
-    // Its thread lets go of the snapshot first, then of its file in the work dir.
-    let files = || std::fs::read_dir(&r.worker.setup.work_dir).unwrap().count();
-    while r.devices.said().in_place > 0 || files() > 0 {
-        assert!(
-            std::time::Instant::now() < end,
-            "a snapshot or file is left"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    r.devices.said().may_hang = false;
-    assert!(r.copies(&item).is_empty());
-    assert_eq!(copied(&round(&r, &mut lane()).await), ["shop.mail"]);
+#[test]
+fn a_copy_cut_off_leaves_nothing_and_is_made_by_the_next_server() {
+    let mut rt = tokio::runtime::Builder::new_current_thread();
+    let rt = rt.enable_all().max_blocking_threads(1).build().unwrap();
+    rt.block_on(async {
+        let r = rig().await;
+        let item = mail(&r, "shop", "t");
+        let slow = |_: &str| std::thread::sleep(Duration::from_millis(100));
+        *r.devices.on_chunk.lock().unwrap() = Some(Arc::new(slow));
+        {
+            let (devices, mut l) = (r.devices(), lane());
+            let round = r.worker.disks_round(&devices, &l.state, &mut l.lane);
+            let cut = tokio::time::timeout(Duration::from_millis(50), round).await;
+            assert!(cut.is_err(), "it was over before it was cut off");
+        }
+        *r.devices.on_chunk.lock().unwrap() = None;
+        // The one thread there is does this after all that the round had asked of it.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while r.devices.said().in_place > 0 {
+            assert!(std::time::Instant::now() < end, "a snapshot is left");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        r.assert_nothing_left();
+        r.devices.said().may_hang = false;
+        assert!(r.copies(&item).is_empty());
+        assert_eq!(copied(&round(&r, &mut lane()).await), ["shop.mail"]);
+    });
 }
 
 /// Both lanes at once: copied once, never two snapshots (the stand-in panics).

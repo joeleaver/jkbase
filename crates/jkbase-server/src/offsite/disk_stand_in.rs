@@ -417,7 +417,8 @@ impl Rig {
     pub(super) fn assert_nothing_left(&self) {
         assert_eq!(self.devices.said().in_place, 0, "a snapshot is left");
         let work = std::fs::read_dir(&self.worker.setup.work_dir).unwrap();
-        assert_eq!(work.count(), 0, "the work dir isn't empty");
+        let left: Vec<_> = work.map(|f| f.unwrap().file_name()).collect();
+        assert!(left.is_empty(), "the work dir isn't empty: {left:?}");
         assert!(self.worker.nothing_in_flight());
     }
 
