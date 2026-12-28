@@ -387,9 +387,9 @@ without one, so somebody changed the directory, or the disk is failing. It may b
 - **`DAMAGED`** in the list is a file beside the disk that can't be understood. The mark: put a copy back with `--replace`. Only the record of the
   last restore, `data-disks/<id>.mail.restored`: the message says so. If the store says that no restore is outstanding, stop the server and move
   that file away; the disk then starts as any other. If it says that one is, follow the message: moving the file away has all steps done again, and on
-  a disk that has served since, that cancels letters people wrote. `data-disks/<id>.mail.mbx` with another owner or none: nobody can tell whose the
-  disk is. With the server stopped, move all `data-disks/<id>.mail.*` away, keep them, and put a copy back with `--newest`.
+  a disk that has served since, that cancels letters people wrote.
   What is lost with the record: mailboxes that were deleted before that restore count their 30 days from the deletion again, not from its end.
+  The owner file, `data-disks/<id>.mail.mbx`, with another owner or none: nobody can tell whose the disk is. With the server stopped, move all `data-disks/<id>.mail.*` away, keep them, and put a copy back with `--newest`.
 - **`--mail --all` passes over one that was cut short or has a damaged file,** names it and fails: only you know whether to replace its disk. It also
   goes on past a project whose mail disk it can't find out about, names it at the end and fails.
 
