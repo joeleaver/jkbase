@@ -286,7 +286,9 @@ second. On a development machine with a fast disk, starting and ending the VM to
 server is the one in `/var/jkbase/baselayers`. If the report says it is too old for a store, ship the current mail layer to this machine.
 A good copy's verdict says what was looked at, and "the newest changes may be missing, amount unknown" (in the report also
 `newest_may_be_missing`) if the end of the store's log is unreadable. A copy taken in the middle of a write is so, and is no fault; a log that lost its end
-looks the same, and nothing in the copy tells which. `whole_store` in the report says that the whole store was read and calendars, contacts and files were listed; without it, only mail was. Night after night, look at the VM's disk. A server from before these fields refuses a report that has one: update the server before the keeper. A mailbox
+looks the same, and nothing in the copy tells which. `whole_store` in the report says that the whole store was read and calendars, contacts and files were listed; without it, only mail was. Night after night, look at the VM's disk. A server from before these fields refuses a report that has one: update the server before the keeper. **A keeper from before them can't read notes that have one:** put back after a good mail check, it moves its notes
+to `notes.damaged` and starts without them, so every copy is checked anew, and the turns, losses and dates in them are gone. "too large to list" in a good copy's words counts
+calendar entries, contacts or the like that were read with the store and not looked at one by one; the report then has no `whole_store`. A mailbox
 too big to be read whole in its time gets a check of some of its letters instead, and the verdict says "some". "Its log has a gap near its end" now and then may be such a write too; night after night, look at the VM's disk.
 
 **A disk found bad:** the reason in the report says which it is. If files are missing or their bytes are wrong, only this copy was damaged, after it was taken.

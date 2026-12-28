@@ -751,7 +751,7 @@ month; the console says so.
 
 **The keeper's check** (a throwaway microVM without a network) checks the copy's file system, judges the store's log,
 has Stalwart's own program read the whole store once, then starts it on the store in a recovery run: every account is
-listed, with its letters, folders, calendars, contacts, files, filter scripts, submissions, identities and vacation reply,
+listed, with its letters, folders, calendars, contacts, files, filter scripts, submissions, sender identities and vacation reply,
 in a way that makes the server decode each. The bodies of letters, files and filter scripts are read and hashed, 2000 at random weekly and all of them in the
 first check of each four weeks and in any after a bad one.
 
@@ -773,9 +773,15 @@ first check of each four weeks and in any after a bad one.
   verdict has `whole_store` as a fact of its own, true if the whole store was read and calendars, contacts and files were
   listed. One without it is about mail alone, and an owner is told no more than that. If the full reading takes longer
   than a check may, some letters are read, and it says so.
-- **A page the server has no memory for is asked for in halves**, down to one (contacts with photos). It calls that
-  "unavailable", as any fault of its own, so its log decides: a wrong checksum there is bad; a value whose checksum is
-  right, or that has none, and that it still can't open may be of another version, and isn't told.
+- **A page too large is asked for in halves**, down to one, of whatever kind: the server refuses that many, has no memory
+  for the answer (contacts with photos), or gives more than the check reads (64 MiB). It calls the second "unavailable", as
+  any fault of its own, so its log decides: no memory halves the page; a wrong checksum is bad; a value whose checksum is
+  right, or that has none, and that it still can't open may be of another version, and isn't told, as is a fault the log
+  doesn't explain. N things take at most 2N + 9 questions.
+- **One thing too large even alone** (an event of 512 KiB in nothing but tiny values, say, which anybody can send as an
+  invitation) doesn't end the check, or it would keep a mailbox from ever being confirmed. It is counted in the words, and
+  the verdict then has no `whole_store`. A letter, file or filter script never is, as only the name of its body is asked for;
+  if one were, the copy wouldn't be told.
 - **A copy from before the server's first start was done** has no version in its store. It isn't told, and the words say so.
 - **The queue proves less.** It is listed by when letters are due, and such an entry may outlive its letter. One without a
   letter is counted in the verdict and isn't bad, so a queued letter that was lost isn't found.
@@ -788,8 +794,9 @@ first check of each four weeks and in any after a bad one.
   - a value that reads well and says something else, unless the server lists it and it has a checksum of its own. Most of
     what a mailbox holds has one. A letter's flags and folders, its sort keys, the change log, counters, settings and the
     search index have none;
-  - push subscriptions, which the server shows to their owner alone, and those notices of changes to calendars that it
-    doesn't list: both are read with the whole store, not decoded.
+  - push subscriptions and the identities an account answers invitations with, which the server shows to their owner
+    alone (a mailbox's role allows nobody to ask in its name), and those notices of changes to calendars that it doesn't
+    list: all are read with the whole store, not decoded.
 - **Not seen, and an item of its own:** damage only checksums of a table's blocks would show.
 
 **Restoring.**

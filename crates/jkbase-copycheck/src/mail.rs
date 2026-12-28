@@ -13,7 +13,7 @@
 //! First the whole store is read once ([`crate::mail_store`]). Then calendars, contacts, files and
 //! what else a mailbox has are listed as letters are, by a question that makes the server decode
 //! each. An entry that is gone goes unseen even if others name it: the lists are of the entries
-//! there are. **A good copy's words name what was looked at** ([`Looked`]).
+//! there are ([`list`] has the kinds, and how one too large for a page is met). **A good copy's words name what was looked at** ([`Looked`]).
 //!
 //! **What the queue's check doesn't prove:** the server lists it by when each letter is due, and
 //! such an entry may outlive its letter, which is then delivered or given up. So an entry without
@@ -23,7 +23,7 @@
 //! A reason is fixed words: what the server says may quote a tenant's letters.
 
 use crate::database::nearly_full;
-use crate::http::{self, Said};
+use crate::http;
 use crate::judge::Stop;
 use crate::mail_log::{Files, Log};
 use crate::mail_names::{Hash, base32, blob_id, hash_of};
@@ -32,6 +32,7 @@ use crate::{disk, engine, guest_root, mail_log, mail_store, mount};
 use anyhow::{Context, Result};
 use jkbase_common::copy_check::Good;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -41,6 +42,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+
+#[path = "mail_list.rs"]
+mod list;
+use list::{AT_ONCE, DECODED, LETTERS, TOO_LARGE};
 
 const HTTP: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8080);
 /// `admin:check`. The server is this VM's own.
@@ -57,32 +62,10 @@ const LATE: Duration = Duration::from_secs(1);
 const MOST_LOG: u64 = 512 << 20;
 /// A list of tables is a line for each.
 const MOST_LIST: u64 = 16 << 20;
-/// What one answer of the server may be; a page is far below.
-const MOST_SAID: u64 = 64 << 20;
-/// The server's own limits on one page.
-const IDS: usize = 5000;
-const LETTERS: usize = 500;
 /// The bodies read of a copy when not every one is. Others each time, so that weeks add up.
 const SOME: usize = 2000;
 /// What a Rust program exits with after a panic.
 const PANICKED: i32 = 101;
-/// What else a mailbox holds, each with something the server must decode the whole of it to answer.
-/// Listing them reads the calendars and address books they are in.
-const DECODED: [(&str, &str); 5] = [
-    ("Mailbox", "name"),
-    ("CalendarEvent", "title"),
-    ("CalendarEventNotification", "event"),
-    ("ContactCard", "name"),
-    ("EmailSubmission", "sendAt"),
-];
-/// As [`DECODED`], of an account's few that the server gives all at once and has no query for. It
-/// makes some of these where there are none.
-const AT_ONCE: [(&str, &str); 3] = [
-    ("Identity", "name"),
-    ("ParticipantIdentity", "name"),
-    ("VacationResponse", "subject"),
-];
-
 /// `every`: read each body, not [`SOME`].
 pub fn judge(image: &Path, len: u64, every: bool, scratch: &Path) -> Result<Good, Stop> {
     disk::judge(image, len, scratch)?;
@@ -142,6 +125,8 @@ struct Looked {
     every: bool,
     /// Entries of the queue without a letter.
     unheld: usize,
+    /// What is there and couldn't be given out even alone: see [`list`].
+    too_large: usize,
 }
 
 impl Looked {
@@ -154,6 +139,9 @@ impl Looked {
         if self.unheld > 0 {
             s += &format!("; {} queue entries have no letter", self.unheld);
         }
+        if self.too_large > 0 {
+            s += &format!("; {} too large to list", self.too_large);
+        }
         // No count of bytes: those left say nothing of what a cut took.
         let newest_may_be_missing = matches!(log, Log::Cut(_));
         if newest_may_be_missing {
@@ -162,8 +150,8 @@ impl Looked {
         Good {
             what: s,
             newest_may_be_missing,
-            // All was listed too, or there would be no `Looked`.
-            whole_store: true,
+            // All else was listed too, or there would be no `Looked`.
+            whole_store: self.too_large == 0,
         }
     }
 }
@@ -262,6 +250,10 @@ struct Server {
     blobs: PathBuf,
     /// It opened the store and answered.
     served: bool,
+    /// [`list::MOST_SAID`].
+    most_said: u64,
+    /// How far its log was read for why it refused a page.
+    refusals: Cell<u64>,
 }
 
 /// The mail server's program on this copy, in its own root.
@@ -275,7 +267,8 @@ fn program() -> Command {
         .env("STALWART_RECOVERY_MODE_OFFLINE", "1")
         .env("STALWART_RECOVERY_MODE_BIND", HTTP.ip().to_string())
         .env("STALWART_RECOVERY_MODE_PORT", HTTP.port().to_string())
-        .env("STALWART_RECOVERY_MODE_LOG_LEVEL", "error")
+        // At "error" it doesn't say that it had no memory for a page.
+        .env("STALWART_RECOVERY_MODE_LOG_LEVEL", "warn")
         .env("STALWART_RECOVERY_ADMIN", ADMIN);
     guest_root::enter(&mut cmd);
     cmd
@@ -302,6 +295,8 @@ impl Server {
             at: HTTP,
             blobs,
             served: false,
+            most_said: list::MOST_SAID,
+            refusals: Cell::new(0),
         })
     }
 
@@ -335,7 +330,7 @@ impl Server {
                 kept: Vec::new(),
             },
         };
-        let mut place = 0;
+        let (mut place, mut too_large) = (0, 0);
         loop {
             let accounts = self.ids("x:Account/query", json!({}), place)?;
             place += accounts.len();
@@ -355,10 +350,12 @@ impl Server {
                     let said = self.call(&format!("{kind}/get"), &args)?;
                     said["list"].as_array().ok_or_else(odd)?;
                 }
-                for (kind, asked) in DECODED {
-                    if self.each(kind, &of, &[asked], &mut |_| Ok(()))? > 0 {
+                for (kind, asked, page) in DECODED {
+                    let listed = self.each(kind, &of, &[asked], page, &mut |_| Ok(()))?;
+                    if listed.unheld > 0 {
                         return Err(bad("something its index lists isn't in it"));
                     }
+                    too_large += listed.too_large;
                 }
             }
             if accounts.is_empty() {
@@ -370,16 +367,21 @@ impl Server {
         if let Pick::Some { kept, .. } = pick {
             kept.iter().try_for_each(|h| self.body(h))?;
         }
-        Ok(Looked { every, unheld })
+        Ok(Looked {
+            every,
+            unheld,
+            too_large,
+        })
     }
 
-    /// Every letter, or what else has a body, of one kind. How many are listed and not held.
+    /// Every letter, or what else has a body, of one kind. How many are listed and not held. One
+    /// too large to be given out ends the check: its body would go unread.
     fn letters(&self, kind: &str, of: Value, pick: &mut Pick) -> Result<usize, Stop> {
         let asked: &[&str] = match kind {
             "FileNode" => &["@type", "blobId"],
             _ => &["blobId"],
         };
-        self.each(kind, &of, asked, &mut |l| {
+        let listed = self.each(kind, &of, asked, LETTERS, &mut |l| {
             if l["blobId"].is_null() && matches!(l["@type"].as_str(), Some("Directory" | "SymLink"))
             {
                 return Ok(());
@@ -389,110 +391,10 @@ impl Server {
                 Pick::Every => self.body(&hash),
                 Pick::Some { seen, kept } => Ok(keep(seen, kept, hash)?),
             }
-        })
-    }
-
-    /// Every object of one kind, page by page: nothing changes meanwhile. How many are listed and
-    /// not held.
-    fn each(
-        &self,
-        kind: &str,
-        of: &Value,
-        asked: &[&str],
-        look: &mut dyn FnMut(&Value) -> Result<(), Stop>,
-    ) -> Result<usize, Stop> {
-        let (mut place, mut unheld) = (0, 0);
-        loop {
-            let ids = self.ids(&format!("{kind}/query"), of.clone(), place)?;
-            if ids.is_empty() {
-                return Ok(unheld);
-            }
-            place += ids.len();
-            let mut left: Vec<&[String]> = ids.chunks(LETTERS).rev().collect();
-            while let Some(ids) = left.pop() {
-                let mut args = of.clone();
-                args["ids"] = json!(ids);
-                args["properties"] = json!(asked);
-                let method = format!("{kind}/get");
-                let Some(said) = self.call_unless_large(&method, &args)? else {
-                    // So a server that refuses everything comes to an end too.
-                    if ids.len() < 2 {
-                        return Err(self.unlisted());
-                    }
-                    let (a, b) = ids.split_at(ids.len() / 2);
-                    left.extend([b, a]);
-                    continue;
-                };
-                let list = said["list"].as_array().ok_or_else(odd)?;
-                let named: HashSet<&str> = list.iter().filter_map(|l| l["id"].as_str()).collect();
-                unheld += ids.iter().filter(|id| !named.contains(id.as_str())).count();
-                list.iter().try_for_each(&mut *look)?;
-            }
-        }
-    }
-
-    /// One page of a query's ids, from `place` on; none after the last.
-    fn ids(&self, method: &str, mut args: Value, place: usize) -> Result<Vec<String>, Stop> {
-        args["position"] = json!(place);
-        args["limit"] = json!(IDS);
-        let said = self.call(method, &args)?;
-        let ids = said["ids"].as_array().ok_or_else(odd)?;
-        let id = |v: &Value| v.as_str().map(String::from).ok_or_else(odd);
-        ids.iter().map(id).collect()
-    }
-
-    fn post(&self, method: &str, args: &Value) -> Result<Said> {
-        let using = [
-            "urn:ietf:params:jmap:core",
-            "urn:ietf:params:jmap:mail",
-            "urn:ietf:params:jmap:submission",
-            "urn:ietf:params:jmap:sieve",
-            "urn:ietf:params:jmap:vacationresponse",
-            "urn:ietf:params:jmap:calendars",
-            "urn:ietf:params:jmap:contacts",
-            "urn:ietf:params:jmap:filenode",
-            "urn:stalwart:jmap",
-        ];
-        let body = json!({ "using": using, "methodCalls": [[method, args, "0"]] });
-        http::ask(self.at, AUTH, "POST", "/jmap/", &body.to_string())
-    }
-
-    fn call(&self, method: &str, args: &Value) -> Result<Value, Stop> {
-        self.call_unless_large(method, args)?
-            .ok_or_else(|| self.unlisted())
-    }
-
-    /// `None` if the answer may be more than the server gives at once. It says so of too many ids;
-    /// of what takes too much memory to answer (photos in contacts, say) only that it is
-    /// unavailable, as of any fault of its own.
-    fn call_unless_large(&self, method: &str, args: &Value) -> Result<Option<Value>, Stop> {
-        let said = self.post(method, args).context("asking the mail server")?;
-        let code = said.code;
-        let v: Value = serde_json::from_reader(said.body.take(MOST_SAID)).unwrap_or_default();
-        let answer = &v["methodResponses"][0];
-        if code == 200 && answer[0] == method {
-            return Ok(Some(answer[1].clone()));
-        }
-        if let Some(found) = self.found() {
-            return Err(found);
-        }
-        match answer[1]["type"].as_str() {
-            Some("requestTooLarge" | "serverUnavailable") if code == 200 => Ok(None),
-            _ => Err(self.unlisted()),
-        }
-    }
-
-    /// Why something couldn't be listed. The server writes its log beside its answers, not before.
-    fn unlisted(&self) -> Stop {
-        let end = Instant::now() + LATE;
-        loop {
-            if let Some(found) = self.found() {
-                return found;
-            }
-            if Instant::now() >= end {
-                return unsure("the mail server couldn't list something it holds");
-            }
-            std::thread::sleep(PAUSE);
+        })?;
+        match listed.too_large {
+            0 => Ok(listed.unheld),
+            _ => Err(unsure(TOO_LARGE)),
         }
     }
 

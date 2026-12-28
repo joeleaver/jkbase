@@ -20,9 +20,49 @@ struct Fake {
     scripts: Vec<Hash>,
     /// What of [`DECODED`] was given out, and of [`AT_ONCE`].
     listed: Vec<String>,
-    /// How many contacts and events take more memory than there is; it says so in these words.
+    /// How many things it gives at once.
     most: usize,
-    refuses: &'static str,
+    /// These it doesn't give even alone.
+    large: Vec<(&'static str, &'static str)>,
+    refuses: Refuses,
+    log: PathBuf,
+    /// How many questions it was asked.
+    asked: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum Refuses {
+    /// With a line of its log.
+    #[default]
+    NoMemory,
+    TooMany,
+    /// It answers with more than is read here, and says beforehand how much, or doesn't.
+    TooLong,
+    TooLongUnsaid,
+    /// Its own fault, of which it says no more.
+    Fault,
+}
+
+/// What is read of an answer here.
+const MOST: usize = 1 << 20;
+
+impl Refuses {
+    fn say(self, log: &Path) -> Vec<u8> {
+        let error = |kind| answered("error", json!({ "type": kind })).into_bytes();
+        match self {
+            Refuses::NoMemory => {
+                let mut f = File::options().append(true).open(log).unwrap();
+                writeln!(f, "WARN Memory budget exceeded (limit.memory-budget)").unwrap();
+                error("serverUnavailable")
+            }
+            Refuses::TooMany => error("requestTooLarge"),
+            Refuses::TooLong => http(200, &vec![b' '; MOST + 1]),
+            Refuses::TooLongUnsaid => {
+                [&b"HTTP/1.0 200 OK\r\n\r\n"[..], &vec![b' '; MOST + 1]].concat()
+            }
+            Refuses::Fault => error("serverUnavailable"),
+        }
+    }
 }
 
 fn sum(b: &[u8]) -> Hash {
@@ -31,8 +71,7 @@ fn sum(b: &[u8]) -> Hash {
 
 fn mailbox() -> Fake {
     let mut f = Fake {
-        most: 1,
-        refuses: "serverUnavailable",
+        most: 500,
         ..Fake::default()
     };
     let script = b"keep;".to_vec();
@@ -89,6 +128,13 @@ impl Fake {
         if let Some(said) = self.instead.get(method) {
             return said.clone().into_bytes();
         }
+        self.asked += 1;
+        if let Some(ids) = args["ids"].as_array() {
+            let large = |id: &Value| self.large.iter().any(|l| l.0 == method && l.1 == id);
+            if ids.len() > self.most || ids.iter().any(large) {
+                return self.refuses.say(&self.log);
+            }
+        }
         let page = |all: Vec<String>| {
             let from = args["position"].as_u64().unwrap_or(0) as usize;
             all.into_iter().skip(from).take(2).collect::<Vec<_>>()
@@ -129,21 +175,18 @@ impl Fake {
             "SieveScript/get" => {
                 json!({ "list": [{ "id": "0", "blobId": blob_id(&self.scripts[0]) }] })
             }
-            "Identity/get" | "ParticipantIdentity/get" | "VacationResponse/get" => {
+            "Identity/get" | "VacationResponse/get" => {
                 assert!(args["ids"].is_null(), "{args}");
                 self.listed.push(format!("{}{method}", account.unwrap()));
                 json!({ "list": [] })
             }
             _ => {
                 let (kind, what) = method.split_once('/').unwrap();
-                let asked = DECODED.iter().find(|(k, _)| *k == kind);
+                let asked = DECODED.iter().find(|(k, ..)| *k == kind);
                 let asked = asked.unwrap_or_else(|| panic!("{method}")).1;
                 match what {
                     "query" => json!({ "ids": page(vec!["0".into(), "1".into(), "2".into()]) }),
                     _ if args["properties"] != json!([asked]) => panic!("{args}"),
-                    _ if args["ids"].as_array().unwrap().len() > self.most => {
-                        return answered("error", json!({ "type": self.refuses })).into();
-                    }
                     _ => {
                         let ids = args["ids"].as_array().unwrap();
                         let of = account.unwrap();
@@ -195,7 +238,11 @@ fn run(fake: Fake, process: &str) -> Run {
     let child = sh.args(["-c", process]).stdout(out).spawn().unwrap();
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = l.local_addr().unwrap();
-    let fake = Arc::new(Mutex::new(fake));
+    let log_of = log.clone();
+    let fake = Arc::new(Mutex::new(Fake {
+        log: log_of,
+        ..fake
+    }));
     let of = fake.clone();
     std::thread::spawn(move || {
         for s in l.incoming() {
@@ -211,6 +258,8 @@ fn run(fake: Fake, process: &str) -> Run {
         at,
         blobs: dir.path().join("blobs"),
         served: false,
+        most_said: MOST as u64,
+        refusals: Cell::new(0),
     };
     Run { server, fake, dir }
 }
@@ -240,7 +289,7 @@ fn a_whole_mailbox_is_good_and_each_body_was_read() {
         assert_eq!(read, fake.bodies.keys().copied().collect());
         // Every one of each kind, in both accounts, once.
         let listed: HashSet<_> = fake.listed.iter().collect();
-        assert_eq!((listed.len(), fake.listed.len()), (36, 36));
+        assert_eq!((listed.len(), fake.listed.len()), (34, 34));
     }
 }
 
@@ -342,35 +391,11 @@ fn a_files_body_is_read_as_a_letters() {
     assert_eq!(run(f, UP).read(true).0, "could not tell");
 }
 
-/// Contacts with photos, large events: a page of them takes more memory than the server gives.
-#[test]
-fn large_contacts_and_events_are_asked_for_in_smaller_pages() {
-    for refuses in ["serverUnavailable", "requestTooLarge"] {
-        let mut f = mailbox();
-        f.refuses = refuses;
-        let mut r = run(f, UP);
-        assert_eq!(r.read(true), ("good", String::new()), "{refuses}");
-        let fake = r.fake.lock().unwrap();
-        for one in ["bContactCard\"2\"", "cCalendarEvent\"1\""] {
-            assert!(fake.listed.iter().any(|l| l == one), "{one}");
-        }
-    }
-}
-
-#[test]
-fn a_server_that_refuses_even_one_thing_is_not_told() {
-    for refuses in ["serverUnavailable", "requestTooLarge"] {
-        let mut f = mailbox();
-        (f.most, f.refuses) = (0, refuses);
-        assert_eq!(run(f, UP).read(true).0, "could not tell");
-    }
-}
-
 /// The server's log may have it later than the answer.
 #[test]
 fn damage_the_log_has_a_little_late_is_bad() {
     let mut f = mailbox();
-    f.most = 0;
+    (f.most, f.refuses) = (0, Refuses::Fault);
     let mut r = run(f, "sleep 0.3; echo SST corrupted; exec sleep 600");
     assert_eq!(r.read(true).0, "bad");
 }
@@ -379,7 +404,7 @@ fn damage_the_log_has_a_little_late_is_bad() {
 #[test]
 fn what_the_server_cannot_open_is_not_told_with_words_for_it() {
     let mut f = mailbox();
-    f.most = 0;
+    (f.most, f.refuses) = (0, Refuses::Fault);
     let mut r = run(
         f,
         "echo 'ERROR (store.deserialize-error) secret'; exec sleep 600",
@@ -398,11 +423,7 @@ fn a_filter_scripts_body_is_read_as_a_letters() {
 
 #[test]
 fn what_an_account_has_at_once_is_asked_for() {
-    for method in [
-        "Identity/get",
-        "ParticipantIdentity/get",
-        "VacationResponse/get",
-    ] {
+    for method in ["Identity/get", "VacationResponse/get"] {
         let mut f = mailbox();
         let failed = answered("error", json!({ "type": "serverUnavailable" }));
         f.instead.insert(method, failed);
@@ -431,6 +452,7 @@ fn a_queue_entry_without_a_letter_is_counted_and_not_bad() {
     let want = Looked {
         every: true,
         unheld: 1,
+        too_large: 0,
     };
     assert_eq!(looked, want);
 }
@@ -604,3 +626,6 @@ fn the_log_is_judged_beside_the_stores_files() {
     put("sst/00000001.sst", b"");
     assert!(is_bad(judged()), "no log");
 }
+
+#[path = "mail_list_tests.rs"]
+mod list;
