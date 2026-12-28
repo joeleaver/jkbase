@@ -78,6 +78,8 @@ use std::time::Duration;
 pub(crate) enum Owner {
     Tenant(String),
     Project(String),
+    /// A tenant's mail disks, apart from its apps' ([`super::disk_round`]).
+    Mail(String),
 }
 
 impl Owner {
@@ -138,9 +140,14 @@ impl<J> Turns<J> {
     /// Start a round over `projects`: forget what is no longer theirs (module docs), and line
     /// the owners up from the one after the last served.
     pub(crate) fn begin(&mut self, projects: &[Project]) -> Ring {
+        self.begin_of(projects.iter().map(|p| (Owner::of(p), p.id.clone())))
+    }
+
+    /// [`Self::begin`], over things that each say whose they are.
+    pub(crate) fn begin_of(&mut self, things: impl Iterator<Item = (Owner, String)>) -> Ring {
         let mut owners: BTreeMap<Owner, Vec<String>> = BTreeMap::new();
-        for p in projects {
-            owners.entry(Owner::of(p)).or_default().push(p.id.clone());
+        for (owner, id) in things {
+            owners.entry(owner).or_default().push(id);
         }
         owners.values_mut().for_each(|ids| ids.sort_unstable());
         let has = |o: &Owner, pid: &String| {

@@ -55,11 +55,14 @@ impl Worker {
             "{SNAPSHOT_PREFIX}{}.redb",
             ObjectId::random().to_hex()
         ));
-        let scratch = Scratch(path.clone());
+        // The thread's own until the file is there: it writes on when this future is dropped, and
+        // may not even have begun then.
+        let scratch = Scratch(path);
         let store = self.store.clone();
-        let len = tokio::task::spawn_blocking(move || -> Result<u64> {
-            store.snapshot_to(&path)?;
-            Ok(std::fs::metadata(&path)?.len())
+        let (scratch, len) = tokio::task::spawn_blocking(move || -> Result<_> {
+            store.snapshot_to(&scratch.0)?;
+            let len = std::fs::metadata(&scratch.0)?.len();
+            Ok((scratch, len))
         })
         .await
         .context("snapshot task")??;

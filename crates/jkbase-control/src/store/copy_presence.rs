@@ -175,7 +175,8 @@ impl<'a> Said<'a> {
 impl Store {
     /// Note what `report` says of each copy being there, and which it no longer calls good. All of
     /// it or, on an error, nothing; the same report again changes nothing. A row that can't be read
-    /// is passed over: it counts as no copy anywhere. Returns how many copies changed.
+    /// is passed over, and logged: whoever asks for its item's copies gets an error, not one less
+    /// (P0-CAT-3). Returns how many copies changed.
     pub fn record_copies_there(&self, report: &KeeperReport) -> Result<usize> {
         let said = Said::of(report);
         let mut changed = Vec::new();

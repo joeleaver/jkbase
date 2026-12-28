@@ -5,7 +5,7 @@ use super::super::mail::after;
 use super::mail::{Mail, machine, machine_of};
 use super::*;
 use jkbase_control::store::test_support::{
-    edit_mailbox_plane, put_raw_backup_item, put_raw_mailbox_plane,
+    edit_mailbox_plane, plant_item_row, put_raw_mailbox_plane,
 };
 
 /// All that can be wrong with the mail of [`P`], and whether that hides how it stands.
@@ -26,7 +26,7 @@ async fn faulty(what: &str) -> Mail {
     let s = m.l.control();
     match what {
         "row" => put_raw_mailbox_plane(&s, P, b"{"),
-        "item" => put_raw_backup_item(&s, &m.item, br#"{"kind":"mail"}"#),
+        "item" => plant_item_row(&s, &m.item, br#"{"kind":"mail"}"#),
         "copies" => {}
         "unreadable" => {
             let mark = m.at("data-disks/shop.mail.mbx");

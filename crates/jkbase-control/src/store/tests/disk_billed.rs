@@ -150,10 +150,7 @@ fn a_copy_found_bad_or_lost_is_not_billed() {
     let a = d.item(90, None, &[(10, 100), (20, 124), (30, 148)]);
     let edit = |f: &dyn Fn(&mut BackupCopy)| edit_backup_copy(&d.s, &a, "20@124", f);
     let all = [(10, 100, 124), (20, 124, 148), (30, 148, 160)];
-    let verdict = |good| CopyVerdict {
-        good,
-        checked_unix: 130 * 3600,
-    };
+    let verdict = |good| CopyVerdict::new(good, 130 * 3600);
     let absent = |why, since_unix| CopyAbsent {
         why,
         since_unix,

@@ -1,13 +1,13 @@
 //! `--mail`: a mail disk's copy in its place, marked and held, or nothing that boots.
 
-use super::super::mail::{remove_kept, what};
+use super::super::mail::remove_kept;
 use super::*;
 use crate::mail_vm::places;
 use crate::mail_vm::restore_mark::{Stands, say_through, stands, unmark};
 use anyhow::bail;
 use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
 use jkbase_control::store::test_support::edit_backup_item;
-use jkbase_control::store::{MailboxPlane, PlaneState, PlaneStep, UpgradeMove};
+use jkbase_control::store::{MailboxPlane, PlaneState, PlaneStep, UpgradeMove, mail_disk_what};
 
 pub(super) const VM: &str = "shop.mail";
 pub(super) const OLD: &[u8] = b"the one in use";
@@ -46,15 +46,13 @@ pub(super) async fn machine_of(o: Old, here: bool) -> Mail {
     let plane = s.mailbox_plane(P).unwrap().unwrap();
     let plane = s.record_mail_vm(&plane).unwrap().plane;
     s.step_mailbox_plane(&plane, PlaneStep::On).unwrap();
-    let mbx = what(&plane.mbx_id);
-    let item = s.backup_item(P, &plane.generation, ItemKind::Mail, &mbx);
-    let item = item.unwrap();
+    let item = s.mail_disk_item(P, &plane.mbx_id).unwrap().unwrap();
     let record = SentObject {
         name: "r/mail".into(),
         version_id: "1".into(),
     };
     let main = copy.main.clone().unwrap();
-    s.record_db_copy(&item, record, copy.taken_unix, main)
+    s.record_mail_disk_copy(&item, record, copy.taken_unix, main)
         .unwrap();
     let m = Mail {
         l: o.lose(),
@@ -340,7 +338,7 @@ async fn a_copy_of_other_mailboxes_goes_to_nobody() {
     type Edit = fn(&mut jkbase_control::store::BackupItem);
     let cases: [(Edit, &str); 2] = [
         (
-            |i| i.what = what("mbx-another"),
+            |i| i.what = mail_disk_what("mbx-another"),
             "mailboxes that were deleted",
         ),
         (

@@ -492,7 +492,7 @@ fn a_copy_no_longer_kept_is_not_the_last_good_one() {
 fn live(s: &Store, id: &str) -> Vec<String> {
     let p = s.get_project(id).unwrap().unwrap();
     let items = s.live_backup_items(&p).unwrap();
-    items.into_iter().map(|(_, i)| i.what).collect()
+    items.read.into_iter().map(|(_, i)| i.what).collect()
 }
 
 /// A dropped database's item is of the project as it is now, and still not one of its things.

@@ -6,7 +6,7 @@ mod unfetched;
 use super::*;
 use crate::checker::Checker;
 use jkbase_backup::report::Deletion;
-use jkbase_control::store::{Project, ProjectState, SentObject, Store};
+use jkbase_control::store::{CopyVerdict, Project, ProjectState, SentObject, Store};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// The server's own catalogue, holding one copy of a project's files, and its rules for a report.
@@ -59,7 +59,13 @@ impl Server {
         let rows: Vec<_> = ours
             .map(|v| {
                 let c = &v.copy;
-                (&*c.record, &*c.version_id, v.good, v.checked_unix)
+                let found = CopyVerdict {
+                    good: v.good,
+                    checked_unix: v.checked_unix,
+                    newest_may_be_missing: v.newest_may_be_missing,
+                    whole_store: v.whole_store,
+                };
+                (&*c.record, &*c.version_id, found)
             })
             .collect();
         self.store.record_copy_verdicts(&rows).unwrap();

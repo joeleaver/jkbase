@@ -65,8 +65,8 @@ pub struct TakenReport {
     pub alerts_left_out: u64,
 }
 
-/// One verdict to record: a copy's record, its version, whether it is good, and when it was checked.
-pub type VerdictRow<'a> = (&'a str, &'a str, bool, u64);
+/// One verdict to record: a copy's record, its version, and what was found.
+pub type VerdictRow<'a> = (&'a str, &'a str, CopyVerdict);
 
 impl Store {
     pub fn keeper_state(&self) -> Result<KeeperState> {
@@ -85,13 +85,13 @@ impl Store {
         Ok(())
     }
 
-    /// [`Self::record_copy_verdict`] for each of `rows`, in one transaction: a report has one for
-    /// every copy kept, nearly all of them known. Any error records none of them.
+    /// Record the keeper's verdicts, in one transaction: a report has one for every copy kept, nearly all
+    /// of them known. Any error records none of them.
     pub fn record_copy_verdicts(&self, rows: &[VerdictRow<'_>]) -> Result<Vec<VerdictOutcome>> {
         let txn = self.db.begin_write()?;
         let mut out = Vec::with_capacity(rows.len());
-        for (record, version, good, checked) in rows {
-            out.push(record_in(&txn, record, version, *good, *checked)?);
+        for (record, version, verdict) in rows {
+            out.push(record_in(&txn, record, version, *verdict)?);
         }
         if out.contains(&VerdictOutcome::Recorded) {
             txn.commit()?;
@@ -117,7 +117,7 @@ impl Store {
     /// When the newest off-host copy of `project`'s database was found bad or no longer there, if
     /// it was: a new one is due then.
     pub fn db_copy_found_bad(&self, project: &Project, now: u64) -> Result<Option<u64>> {
-        for (id, item) in self.live_backup_items(project)? {
+        for (id, item) in self.live_backup_items(project)?.read {
             if item.kind != ItemKind::Database {
                 continue;
             }

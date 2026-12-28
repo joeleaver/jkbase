@@ -4,6 +4,7 @@
 use super::git::data_dir;
 use super::mailboxes::{answer, not_enabled};
 use super::*;
+use crate::store::MailboxPlane;
 use jkbase_common::kept_mail_disks::{self, KeptDisk};
 use jkbase_common::storage::data_disk_image;
 use jkbase_common::vm_paths;
@@ -13,6 +14,10 @@ use std::path::Path as FsPath;
 
 /// Who uses an image: its loop devices, also of one whose name is gone. Fails closed.
 pub type DiskUsers = fn(&FsPath) -> anyhow::Result<Vec<String>>;
+
+/// Whether the files beside a plane's mail disk say that its restore isn't through; an error if that can't
+/// be told. What the copy job asks before a copy.
+pub type DiskOnHold = fn(&FsPath, &MailboxPlane) -> anyhow::Result<bool>;
 
 /// A kept disk, by the name that gives it up.
 #[derive(Serialize)]
@@ -29,6 +34,28 @@ pub(super) fn kept(state: &AppState, project: &str) -> Option<Vec<KeptDiskStatus
         mib: k.size.max(k.allocated).div_ceil(1 << 20),
     };
     Some(list.into_iter().map(status).collect())
+}
+
+/// Whether the restore of `plane`'s mail disk isn't through by the files beside it, as the copy job sees it:
+/// a mark that a crash left when all was done holds nothing. Where that can't be told, any mark does.
+pub(super) fn on_hold(state: &AppState, plane: &MailboxPlane) -> bool {
+    let dir = data_dir(state);
+    let told = state.disk_on_hold.get().map(|asks| asks(dir, plane));
+    match told {
+        Some(Ok(on_hold)) => on_hold,
+        _ => marked(dir, &plane.project_id).unwrap_or(true),
+    }
+}
+
+/// Whether a restore's mark is beside the mail disk of `project`, one that can't be understood or is
+/// through too: a replaced disk isn't given up while there is any.
+fn marked(data_dir: &FsPath, project: &str) -> std::io::Result<bool> {
+    let disk = data_disk_image(data_dir, project, VmRole::Mail);
+    match std::fs::read(disk.with_extension("mbx")) {
+        Ok(text) => Ok(text.contains(&b'\n')),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
@@ -61,11 +88,9 @@ async fn give_up(
         );
     }
     let disk = data_disk_image(data_dir(&state), &id, VmRole::Mail);
-    // Until it is through, the kept one may be the last good one. Any mark beside the disk says that it
-    // isn't, whether or not it can be read.
-    let marked = match std::fs::read(disk.with_extension("mbx")) {
-        Ok(text) => text.contains(&b'\n'),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+    // Until it is through, the kept one may be the last good one.
+    let marked = match marked(data_dir(&state), &id) {
+        Ok(marked) => marked,
         Err(e) => return internal_error(e),
     };
     if plane.in_restore() || marked {

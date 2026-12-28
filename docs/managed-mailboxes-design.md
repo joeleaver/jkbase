@@ -745,9 +745,13 @@ Not chosen, §12.1.1's earlier plan: a snapshot inside the VM (`LsmTree::snapsho
 - It blocks all writes while it flushes, and may wait behind a merge [R].
 - The VM would be the one to say its backup is good. It isn't trusted to.
 
+**Built (PR 13):** the job and its status. What happens in an upgrade, asleep, hung, off, revoked, deleted, in a
+restart, a restore or without room is the table under [Mail disks](disk-backups-design.md#mail-disks). It is off wherever off-site
+backups or mailboxes aren't configured.
+
 Frequency and storage: nightly, 31 copies, sealed, off-site, about $0.14 a month per GB in use, all as in that
-document. **Up to a day of mail can be lost** if the server's disk is. Deleted mail stays in copies for about a
-month; the console says so.
+document. **All mail since the last copy is lost** if the server's disk is: up to a day's while copies are made, more if they are late, all of it before the first. Deleted mail stays in copies for about a
+month; `jkbase backup` says what would be lost now, and how far a copy was checked. A disk with more than about 27 GB in use isn't copied, and is said to be too big.
 
 **The keeper's check** (a throwaway microVM without a network) checks the copy's file system, judges the store's log,
 has Stalwart's own program read the whole store once, then starts it on the store in a recovery run: every account is
@@ -827,6 +831,11 @@ first check of each four weeks and in any after a bad one.
     is taken down, and the keeper starts it once the file can be read.
   - At the end of the hold `<vm id>.restored` says "through" and stays as long as the disk; then the row; then the mark goes. A store put
     back from the middle of the hold is told that it is over.
+- **No nightly copy while it isn't through** (P0-MBX-RESTORE): not by the row nor by the mark, asked before the freeze and after. The status says `on-hold`, with
+  the last copy as it was, and it is late two days after that one ([Mail disks](disk-backups-design.md#mail-disks)). While mailboxes are off or revoked
+  nothing carries on a restore, so that lasts until they are on again. A mark left by a crash after the end holds up nothing: copy job and status ask the same
+  (`restore_mark::in_between`).
+  Once it is through there are copies again, even before the VM started anew without `hold_queue`: that is in the VM's image, not on its data disk.
 - **Placing keeps every disk with mail**: the one that was here and the copy an upgrade made get another name before anything is marked. An unfinished upgrade
   isn't a reason to refuse, for its disk may be what is lost; its record goes, and the old layers come back.
   It runs with the server stopped, so no undo of an upgrade is under way.
@@ -1276,7 +1285,7 @@ else's.
 | 10 | 10a: **DAV through the proxy**. Built, off. 10b: SRV checks, autoconfig, autodiscover, Apple profile. Built, off; not tried with real programs | 4, 7 | 10a: test. 10b: customers |
 | 11 | **Console** Mail section (§8.3). Built. Not yet: last good backup, blocked sign-ins (no API), operator actions (CLI only; §8.3) | 2, 5 | customers |
 | 12 | **Upgrade** with copy and way back | 4 | customers |
-| 13 | **Backups for `.mail`**: copy job, keeper's check, restore, rehearsal | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
+| 13 | **Backups for `.mail`**: copy job and its status (built; waits for copies of jailed VMs' disks), keeper's check, restore, rehearsal | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
 | 14 | **Export**, in three PRs. 14a: one mailbox read into a tar archive (`jkbase-mail-admin/src/export/`). Built. 14b: the job, its API and command. Built, off. 14c: calendars and contacts in it. Built, off | 5 | customers |
 | 15 | **Source archive** and its URL | 3 | customers |
 | 16 | Holiday replies | 8b | later |
