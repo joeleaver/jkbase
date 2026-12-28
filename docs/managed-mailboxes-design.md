@@ -823,6 +823,24 @@ hash, for a sample weekly and all of them monthly.
   - **Only the queue is held.** The server's other tasks run, and an invitation among them queues a letter of the copy's time. So the cancelling
     is done again right before the end of the hold, until it finds nothing. Not chosen: holding the tasks too. They would run after the
     release, when nobody cancels any more.
+  - **That second pass can't hit a letter somebody wrote in the hold, as nobody can hand one in.** The host refuses, by the plane's row and whatever
+    the VM says: it is `starting`, and the store writes no `on` before the hold is through. So nothing has to be told apart by times the
+    VM names. What is there is the copy's, or made by the server from the copy's calendar tasks. Each way in, and its test:
+
+    | Way in | Refused by | Test |
+    |---|---|---|
+    | IMAP, submission, calendars and contacts | `Backend::find` (`boot/mailbox_ports.rs`) | `hold_tests.rs` |
+    | A connection accepted just before the hold | `Backend::wake` and `running`, asked again before it is handed on | `hold_tests.rs`, and `mail_ports`' own |
+    | Letters from the edge, notices, probes, the host's calls | `is_on`, `wants_probe`, and `Door`, before and after it connects | `hold_tests.rs` |
+    | New app passwords, setup links, exports | the store and `Reconciler::password` | `hold_tests.rs`, `export_tests.rs` |
+    | JMAP | never passed on from outside | `jkbase-proxy/tests/mail_dav` |
+    | The project's app, other VMs | the fence of the mail VM's slot | `tap/mail_fence_tests.rs` |
+
+    Automatic replies need a delivery, and there is none in a hold; forwarding is off (§6.5). A copy is placed with the server stopped, so
+    no session from before lives on, and a start of the VM changes nothing in the row.
+  - **What the driver has to keep to:** it calls the VM only while the plane is `starting`, by a door of its own that asks for that; cancels a last time;
+    then `mail_restore_through`; and never cancels after it, as people write again from then on. The store lists nothing for a plane that is
+    through, and what can't be listed isn't cancelled.
   - **Letters to our own mailboxes get three days from the end of the hold** if they have less (`renew_inside`, after the cancelling and before
     the end): a letter's time counts from the day it was written, and would have run out in the copy or in the hold. The notice that a letter is
     late moves as far: the program sends it before it tries the letter, so any that is older than a day would bring its writer one.
