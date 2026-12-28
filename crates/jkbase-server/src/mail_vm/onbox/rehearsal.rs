@@ -12,10 +12,11 @@
 //! real size, a mail program that had the mail before the loss.
 
 use super::access::{self, JO};
-use super::client::{self, HTTP_PORT, Imap, Mail, User};
+use super::client::{self, Imap, Mail, User};
 use super::world::World;
 use super::{ID, Server, input, ports, shop, vmm, wait_for};
 use base64::Engine;
+use jkbase_common::mailbox::HTTP_PORT;
 use jkbase_control::store::Store;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -155,12 +156,9 @@ impl<'a> Pass<'a> {
 
     fn facts(&self) -> jkbase_common::mailbox::MailboxFacts {
         let image = jkbase_common::vm_paths::metadata_image(self.data, ID);
-        let mut facts = None;
-        wait_for("the facts of the VM", || {
-            facts = crate::layer_plan::mail_facts_of(&image).ok().flatten();
-            facts.is_some()
-        });
-        facts.unwrap()
+        let read = || crate::layer_plan::mail_facts_of(&image).ok().flatten();
+        wait_for("the facts of the VM", || read().is_some());
+        read().unwrap()
     }
 
     fn signs_in(&self, user: &User) -> Result<Imap<ports::Tls>, String> {

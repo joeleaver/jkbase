@@ -3,10 +3,9 @@
 use super::ADMIN;
 use crate::mail_vm::keeper::Keeper;
 use crate::offsite::{self, Offsite};
-use jkbase_common::backup::CopySchedule;
 use jkbase_control::api::{self, AppState};
 use jkbase_control::logstore::LogStore;
-use jkbase_control::store::{Store, test_support};
+use jkbase_control::store::{CopySchedule, Store, test_support};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
