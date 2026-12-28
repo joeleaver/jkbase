@@ -53,7 +53,7 @@ pub(crate) struct Vm<'a> {
     /// Whether a write of this VM failed that its guest hasn't heard of ([`doubt`]).
     pub doubt: Doubt,
     pub budget: Duration,
-    /// Whether a move that doesn't fit its pause is refused. An app's is made, and only told to be slow.
+    /// Whether a move that doesn't fit its pause is refused. An app's is made, and the log says it is slow.
     pub is_jailed: bool,
     /// Called at each step, for tests that stall or kill there.
     pub at: &'a dyn Fn(Step),
