@@ -116,8 +116,9 @@ fn pass(fd: &OwnedFd) -> Result<String> {
     Ok(format!("/proc/self/fd/{}", fd.as_raw_fd()))
 }
 
-/// The layers a database restored on this host now would run from.
-fn engine_layers(dir: &Path) -> Result<[String; 2]> {
+/// The base and `runtime`'s layer: what a database or mailbox restored on this host now would
+/// run from.
+fn layers(dir: &Path, runtime: &str) -> Result<[String; 2]> {
     let text = std::fs::read(dir.join("platform.json")).context("the layers' platform.json")?;
     let v: Value = serde_json::from_slice(&text).context("the layers' platform.json")?;
     let file = |v: &Value| -> Result<String> {
@@ -128,7 +129,7 @@ fn engine_layers(dir: &Path) -> Result<[String; 2]> {
         );
         Ok(dir.join(name).display().to_string())
     };
-    Ok([file(&v["base"])?, file(&v["runtimes"]["rhypedb"])?])
+    Ok([file(&v["base"])?, file(&v["runtimes"][runtime])?])
 }
 
 fn vm(order: &Order, drives: &Drives) -> Result<Value> {
@@ -139,8 +140,13 @@ fn vm(order: &Order, drives: &Drives) -> Result<Value> {
         (pass(&drives.answer)?, false),
         (pass(&drives.scratch)?, false),
     ];
-    if order.database {
-        paths.extend(engine_layers(Path::new(LAYERS))?.map(|p| (p, true)));
+    let runtime = match order {
+        Order { mail: true, .. } => Some("stalwart"),
+        Order { database: true, .. } => Some("rhypedb"),
+        _ => None,
+    };
+    if let Some(runtime) = runtime {
+        paths.extend(layers(Path::new(LAYERS), runtime)?.map(|p| (p, true)));
     }
     // The guest sees them in this order, as vda, vdb, ...
     let drives: Vec<Value> = paths
@@ -343,6 +349,7 @@ mod tests {
             seconds: 1,
             database: false,
             disk: true,
+            mail: false,
         };
         assert_eq!(largest(&order, &drives).unwrap(), 1 << 20);
         order.disk = false;
@@ -377,6 +384,7 @@ mod tests {
                 seconds: 1,
                 database: false,
                 disk,
+                mail: false,
             };
             let vm = vm(&order, &drives).unwrap();
             let all = vm["drives"].as_array().unwrap().clone();
@@ -392,15 +400,20 @@ mod tests {
     fn layers_are_plain_names_beside_their_list() {
         let dir = tempfile::tempdir().unwrap();
         let list = |base: &str, engine: &str| {
-            let v = json!({"base": {"file": base}, "runtimes": {"rhypedb": {"file": engine}}});
+            let v = json!({"base": {"file": base}, "runtimes": {"stalwart": {"file": engine}}});
             std::fs::write(dir.path().join("platform.json"), v.to_string()).unwrap();
-            engine_layers(dir.path())
+            layers(dir.path(), "stalwart")
         };
         let got = list("a.erofs", "b.erofs").unwrap();
         assert!(got[0].ends_with("/a.erofs") && got[1].ends_with("/b.erofs"));
         assert!(list("a.erofs", "../b.erofs").is_err());
         assert!(list("/dev/kvm", "b.erofs").is_err());
         std::fs::write(dir.path().join("platform.json"), "{}").unwrap();
-        assert!(engine_layers(dir.path()).is_err());
+        assert!(layers(dir.path(), "stalwart").is_err());
+        // A host that has no mail server has the rest.
+        let v = json!({"base": {"file": "a.erofs"}, "runtimes": {"rhypedb": {"file": "b.erofs"}}});
+        std::fs::write(dir.path().join("platform.json"), v.to_string()).unwrap();
+        assert!(layers(dir.path(), "stalwart").is_err());
+        assert!(layers(dir.path(), "rhypedb").is_ok());
     }
 }

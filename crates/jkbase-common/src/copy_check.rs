@@ -19,7 +19,7 @@ pub const DEV_COPY: &str = "/dev/vdb";
 pub const DEV_QUESTION: &str = "/dev/vdc";
 pub const DEV_ANSWER: &str = "/dev/vdd";
 pub const DEV_SCRATCH: &str = "/dev/vde";
-/// Only for a database: the layers its engine runs from.
+/// Only for a database and a mail VM's disk: the layers its engine or mail server runs from.
 pub const DEV_BASE: &str = "/dev/vdf";
 pub const DEV_ENGINE: &str = "/dev/vdg";
 
@@ -36,6 +36,10 @@ pub enum Kind {
     Database,
     /// An app's data disk, whose drive the guest may write.
     Disk,
+    /// A mail VM's data disk, likewise. `every`: read each letter in it, not some.
+    Mail {
+        every: bool,
+    },
 }
 
 /// The head of the question drive; [`Self::parts`] entries of [`PART_LEN`] follow it, sorted.
@@ -58,6 +62,8 @@ impl Question {
             Kind::Files => 2,
             Kind::Database => 3,
             Kind::Disk => 4,
+            Kind::Mail { every: false } => 5,
+            Kind::Mail { every: true } => 6,
         };
         b[9] = self.index_seq.is_some() as u8;
         b[16..24].copy_from_slice(&self.len.to_le_bytes());
@@ -77,6 +83,7 @@ impl Question {
                 2 => Kind::Files,
                 3 => Kind::Database,
                 4 => Kind::Disk,
+                n @ (5 | 6) => Kind::Mail { every: n == 6 },
                 _ => return None,
             },
             len: n(16),
@@ -215,10 +222,14 @@ pub struct Order {
     pub seconds: u64,
     /// Attach the database engine's layers.
     pub database: bool,
-    /// The copy is an app's data disk: let the guest write to its drive. A keeper older than its
-    /// starter doesn't say, and has no disks.
+    /// The copy is a data disk, an app's or a mail VM's: let the guest write to its drive. A keeper
+    /// older than its starter doesn't say, and has no disks.
     #[serde(default)]
     pub disk: bool,
+    /// Attach the mail server's layers. A starter older than its keeper doesn't, and the guest
+    /// then can't tell.
+    #[serde(default)]
+    pub mail: bool,
 }
 
 /// How the VM ended, not what it found.
@@ -251,7 +262,14 @@ mod tests {
     #[test]
     fn a_question_survives_the_trip() {
         for index_seq in [None, Some(0), Some(u64::MAX)] {
-            for kind in [Kind::ControlStore, Kind::Files, Kind::Database, Kind::Disk] {
+            for kind in [
+                Kind::ControlStore,
+                Kind::Files,
+                Kind::Database,
+                Kind::Disk,
+                Kind::Mail { every: false },
+                Kind::Mail { every: true },
+            ] {
                 let q = Question {
                     kind,
                     len: 4097,
@@ -268,7 +286,7 @@ mod tests {
     fn an_older_keepers_order_has_no_disk() {
         let old = r#"{"mem_mib":512,"seconds":60,"database":true}"#;
         let order: Order = serde_json::from_str(old).unwrap();
-        assert!(order.database && !order.disk);
+        assert!(order.database && !order.disk && !order.mail);
     }
 
     #[test]

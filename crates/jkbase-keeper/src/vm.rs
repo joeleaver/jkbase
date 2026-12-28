@@ -61,6 +61,7 @@ impl Checker for VmChecker {
             seconds: own.min(limit).as_secs().max(1),
             database: kind == Kind::Database,
             disk: kind == Kind::Disk,
+            mail: matches!(kind, Kind::Mail { .. }),
         };
         let socket = self.socket.clone();
         // It ends by itself: every read in there has a deadline.

@@ -11,6 +11,9 @@ jkbase-common = { workspace = true }
 jkbase-control = { workspace = true }
 jkbase-objectstore = { workspace = true }
 anyhow = { workspace = true }
+# `pure`: no C or assembly, which the static build has no compiler for.
+blake3 = { version = "1", features = ["pure"] }
+crc32fast = "1.5"
 libc = "0.2"
 redb = { workspace = true }
 serde = { workspace = true }
