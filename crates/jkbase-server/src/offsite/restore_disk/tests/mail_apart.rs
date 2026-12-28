@@ -102,7 +102,8 @@ async fn mail_is_looked_up_once_and_last() {
         }
         Ok(())
     });
-    m.l.run_after(&["--all"], &stop, second).await;
+    let r = m.l.run_after(&["--all"], &stop, second).await;
+    assert_eq!(r.out.matches("MAIL DISKS").count(), 1, "{}", r.out);
     let said = String::from_utf8(said.take()).unwrap();
     assert!(
         said.contains("In place: other.") && !said.contains("MAIL"),

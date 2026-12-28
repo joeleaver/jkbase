@@ -202,6 +202,8 @@ async fn a_damaged_record_is_named_with_the_way_out() {
 async fn without_birth_times_nothing_is_begun() {
     let m = machine(true).await;
     NO_BIRTHS.set(true);
+    // Said before hours of fetching.
+    m.l.s3.state().refuse_gets = true;
     let fetched = Box::new(|s| panic!("came to {s:?}"));
     let r =
         m.l.run_after(&REPLACE, &Interrupt::default(), fetched)
