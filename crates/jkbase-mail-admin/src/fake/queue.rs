@@ -20,42 +20,61 @@ pub fn letter(id: &str, from: &str, to: &[&str]) -> Value {
         "recipients": Value::Object(to.collect())})
 }
 
-/// When something is next due in each of its two queues, ours and the outside's.
-fn dues(letter: &Value) -> impl Iterator<Item = String> {
+/// The virtual queue an address goes to, as the settings have it: by its domain, whether or not
+/// anybody has the address.
+fn queue(address: &str) -> &'static str {
+    let ours = ["@a.example", "@b.example", "@jkbase.internal"];
+    match ours.iter().any(|d| address.to_lowercase().ends_with(d)) {
+        true => "local",
+        false => "remote",
+    }
+}
+
+/// What the index has of a letter: for each queue it is in, the **one** earliest date of all who are
+/// pending there. Of anybody else there it says nothing.
+pub fn dues(letter: &Value) -> BTreeMap<&'static str, String> {
     let mut dues = BTreeMap::new();
     let all = letter["recipients"].as_object().unwrap().iter();
     for (address, r) in all.filter(|(_, r)| pending(r)) {
         let at = [&r["retryDue"], &r["notifyDue"], &r["expires"]["expiresAt"]];
         let at = at.map(|at| at.as_str().unwrap()).into_iter().min().unwrap();
-        let due = dues
-            .entry(address.ends_with("@elsewhere.example"))
-            .or_insert(at.to_string());
+        let due = dues.entry(queue(address)).or_insert(at.to_string());
         *due = due.as_str().min(at).to_string();
     }
-    dues.into_values()
+    dues
 }
 
 impl State {
-    /// A page of the ids, by when they are first due.
+    /// A page of the ids, by the first of their places between the two dates.
     pub(super) fn waiting(&mut self, arguments: &Value) -> Value {
-        let since = arguments["filter"]["dueIsGreaterThanOrEqual"].as_str();
-        let due = |l: &Value| dues(l).filter(|d| since.is_none_or(|s| &**d >= s)).min();
+        let date = |name: &str| arguments["filter"][name].as_str();
+        let since = date("dueIsGreaterThanOrEqual").unwrap_or("");
+        let until = date("dueIsLessThanOrEqual").unwrap_or("9");
         let mut found: Vec<_> = self
             .queued
             .iter()
-            .filter_map(|l| Some((due(l)?, l)))
+            .filter_map(|l| {
+                let mut dues = dues(l).into_values();
+                let first = dues.by_ref().filter(|d| (since..=until).contains(&&**d));
+                Some((first.min()?, l["id"].clone()))
+            })
             .collect();
         found.sort_by(|a, b| a.0.cmp(&b.0));
         let number = |name: &str| arguments[name].as_u64().unwrap() as usize;
-        let page = found.iter().skip(number("position")).take(number("limit"));
-        let ids: Vec<Value> = page.map(|(_, l)| l["id"].clone()).collect();
+        let most = number("limit").min(self.page);
+        let page = found.iter().skip(number("position")).take(most);
+        let ids: Vec<Value> = page.map(|(_, id)| id.clone()).collect();
         if self.busy {
-            let lives = |l: &Value| dues(l).all(|d| *d < *crate::queue::PARKED);
+            let lives = |l: &Value| dues(l).values().all(|d| **d < *crate::queue::PARKED);
             if let Some(at) = self.queued.iter().position(lives) {
                 self.queued.remove(at);
             }
         }
-        json!({"ids": ids})
+        let mut said = json!({"ids": ids});
+        if most < number("limit") && ids.len() == most {
+            said["limit"] = most.into();
+        }
+        said
     }
 
     pub(super) fn change_queued(&mut self, arguments: &Value) -> Value {

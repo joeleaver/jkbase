@@ -1,6 +1,6 @@
 //! `crate::queue` with the store that keeps the list: nobody's letter disappears without a word.
 
-use super::queue::{ALICE, BOB, FRIEND, all, vm, waiting};
+use super::queue::{ALICE, BOB, FRIEND, NOW as RESTORED, all, is_parked, vm, waiting};
 use crate::fake::queue::letter;
 use crate::fake::{Cut, SECRET, Vm};
 use crate::*;
@@ -33,17 +33,18 @@ fn row(l: &OutsideLetter) -> CancelledLetter {
         to_more: 0,
         from: Some(l.from.clone()),
         queued_unix: l.queued_at.and_then(|at| at.timestamp().try_into().ok()),
+        cancelled_unix: None,
     }
 }
 
 async fn cancel(vm: &'static Vm, s: &Store) -> Result<Cancelled, Error> {
     let list = |letters: Arc<Vec<OutsideLetter>>| {
         let rows: Vec<_> = letters.iter().map(row).collect();
-        let listed = s.list_cancelled_mail(&plane(s), &rows);
+        let listed = s.list_cancelled_mail(&plane(s), &rows, NOW);
         let listed = listed.and_then(|p| p.map(drop).ok_or(anyhow::anyhow!("changed")));
         std::future::ready(listed)
     };
-    cancel_outside(&Client::new(vm, SECRET), &all(), list).await
+    cancel_outside(&Client::new(vm, SECRET), &all(), RESTORED, list).await
 }
 
 fn told(r: &Restore) -> u64 {
@@ -73,7 +74,7 @@ async fn each_letter_cancelled_is_listed_or_counted_and_once() {
                 kills += 1;
                 // Never one that is gone and in neither.
                 let parked = |q: &&serde_json::Value| {
-                    q["recipients"][FRIEND]["retryDue"] == crate::queue::PARKED
+                    q["recipients"].get(BOB).is_some() && is_parked(q, FRIEND)
                 };
                 let state = vm.state.lock().unwrap();
                 let untouched = state.queued.len() - state.queued.iter().filter(parked).count();

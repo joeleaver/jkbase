@@ -796,11 +796,14 @@ hash, for a sample weekly and all of them monthly.
     mailbox has counts as outside:** nobody waits for it, and trying it would send the writer a failure notice.
   - Taking a recipient out marks it as failed. If nobody is left to deliver to, the letter goes with it and nobody is told. **If the letter stays,
     its writer gets a failure notice** at its next turn. So where one of ours still waits, the outside recipients are *parked*: next try, next notice
-    and end are put at the year 2200. `clear_parked` removes the letter once ours has it, at any time after the restore.
+    and end are put at the year 2200 or after, at dates that name the restore. So what an earlier restore parked, and the copy still has, is listed for
+    the new one too. `clear_parked` removes the letter once ours has it, at any time after the restore.
+  - The program can be asked for letters by date only, and has one date for all of a letter's recipients on the project's domain: a parked one without a
+    mailbox is hidden by ours. So `clear_parked` says 0 only after reading the whole queue.
   - A queue can be longer than its limit, as failure and delay notices don't count in it. So it is gone through in portions of 100 letters: list one,
     on disk, then cancel it, and only when it is gone the next. After a kill the next run goes on there. 100,000 letters fit in the hour a run may
-    take if a call takes 40 ms on average (some 90,000 calls for the worst mixture). A VM that lies, or whose queue never ends, gets an error by then.
-  - The project's list has the first 200 letters (16 KiB) with writer, time, and 10 of the addresses each; the rest are counted. No subject: that is the
+    take if a call takes 40 ms on average (under 90,000 calls). It is read by spans of dates, so what stays isn't read again for what goes. A VM that lies, or whose queue never ends, gets an error by then.
+  - The project's list has the first 200 letters (16 KiB) with writer, when it was queued and when cancelled, and 10 of the addresses each; the rest are counted. No subject: that is the
     writer's own.
   - **Sending must be held back from the program's start.** Its queue begins to work a second after that: a letter past its three days fails and
     its writer is told, before the host could ask anything. A role without `outboundMta` (`x:ClusterRole`, named by `STALWART_ROLE`) holds

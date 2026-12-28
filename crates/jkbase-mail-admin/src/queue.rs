@@ -5,13 +5,18 @@
 //! **Stalwart tells the writer of a recipient taken out as if delivery had failed**, at the
 //! letter's next turn, unless the letter goes with it: it does once nobody is left to deliver to. So
 //! where one of ours still waits for the same letter, the outside ones are **parked** instead: next
-//! try, next notice and end are all put at [`PARKED`]. [`clear_parked`] removes such a letter once
-//! ours is through.
+//! try, next notice and end are all put at [`PARKED`] or after. [`clear_parked`] removes such a letter
+//! once ours is through.
+//!
+//! **What the VM can be asked:** the ids of letters by when they are due. It has one such date for each
+//! of its own queues a letter is in: the earliest of all who still wait there. An address of the
+//! project's domain is in the same one as our mailboxes, whether somebody has it or not, so the date of
+//! a letter to both says nothing of the parked one: only the letter itself does.
 
 use crate::client::{Client, Dial, Error, broken};
 use crate::ops::{Kind, Op, sound};
 use crate::reconcile::{Access, Wanted};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use jkbase_common::mailbox::INTERNAL_DOMAIN;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -20,8 +25,13 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// When a parked recipient is due: never. Also how one is known again.
+/// When a parked recipient is due at the earliest: never. Also how one is known again.
 pub(crate) const PARKED: &str = "2200-01-01T00:00:00Z";
+const PARKED_UNIX: i64 = 7_258_118_400;
+/// After whatever is due, the parked too.
+const TOP: i64 = 1 << 34;
+/// Ids told at once: as many as Stalwart tells at most. All of one answer are of one moment.
+const PAGE: usize = 5000;
 /// Letters that are listed, and then cancelled, at once at most: what a kill in between can make be
 /// listed again.
 pub const QUEUE_PORTION: usize = 100;
@@ -35,18 +45,18 @@ const LETTER_COST: usize = 256;
 const ADDRESS_COST: usize = 64;
 /// As many as the settings let a letter have. The VM's own letters go to one each.
 const MAX_TO: usize = 50;
-/// Looks at a page of the queue in one run, and so the writes of `list` too. The worst mixture of
-/// 100,000 letters for outside and for us takes some 5,000.
-const MAX_LOOKS: usize = 10_000;
-/// Times that letters just cancelled may still be there.
-const AGAIN: usize = 5;
-/// Before each of them.
+/// Looks at the queue in one run, and portions read, and so the writes of `list` too. 100,000 letters
+/// that are all for outside and for us take some 4,000.
+const MAX_STEPS: usize = 10_000;
+/// Times that a portion is cancelled, if some of it is still there.
+const TRIES: usize = 5;
+/// Before each but the first.
 const PAUSE: Duration = Duration::from_secs(1);
 /// For all of a restored queue: 100,000 letters, ten times what the settings let wait, are done if a
 /// call takes 40 ms on average. A VM can draw out every call.
 const PATIENCE: Duration = Duration::from_secs(3600);
-/// For [`clear_parked`], which others wait for.
-const PATIENCE_PARKED: Duration = Duration::from_secs(5 * 60);
+/// For [`clear_parked`], which others wait for: as many letters, only read.
+const PATIENCE_PARKED: Duration = Duration::from_secs(15 * 60);
 
 /// A letter that waits for outside addresses. **The guest's words**, bounded by the size of an answer
 /// alone: whoever keeps them cuts them.
@@ -120,18 +130,57 @@ fn time(said: &Option<String>) -> Option<DateTime<Utc>> {
     Some(time.to_utc())
 }
 
+fn date(unix: i64) -> String {
+    let at = DateTime::from_timestamp(unix, 0).unwrap_or(DateTime::<Utc>::MAX_UTC);
+    at.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// The dates one restore parks at: its `restored_at`, in whole seconds as the VM keeps them. So who was
+/// parked after an earlier restore, and is still in the copy, is known from who was after this one.
+struct Stamp {
+    retry: i64,
+    notify: i64,
+}
+
+impl Stamp {
+    fn of(restored_at: u64) -> Self {
+        let (secs, micros) = (restored_at / 1_000_000, restored_at % 1_000_000);
+        Self {
+            // Below `TOP`, and another for 136 years.
+            retry: PARKED_UNIX + i64::from(secs as u32),
+            notify: PARKED_UNIX + micros as i64,
+        }
+    }
+
+    fn is_on(&self, r: &Recipient) -> bool {
+        let is = |at, unix| time(at).is_some_and(|at| at.timestamp() == unix);
+        r.is_parked() && is(&r.retry_due, self.retry) && is(&r.notify_due, self.notify)
+    }
+}
+
 impl Recipient {
     /// Not through with, one way or the other. A status we don't know counts.
     fn is_pending(&self) -> bool {
         !matches!(&*self.status.kind, "Completed" | "PermanentFailure")
     }
 
+    fn dates(&self) -> [Option<DateTime<Utc>>; 3] {
+        [&self.retry_due, &self.notify_due, &self.expires.expires_at].map(time)
+    }
+
     /// All three: any of them alone would let something out.
     fn is_parked(&self) -> bool {
-        let never = time(&Some(PARKED.into()));
-        [&self.retry_due, &self.notify_due, &self.expires.expires_at]
-            .into_iter()
-            .all(|at| time(at) >= never)
+        let is = |at: Option<DateTime<Utc>>| at.is_some_and(|at| at.timestamp() >= PARKED_UNIX);
+        self.dates().into_iter().all(is)
+    }
+}
+
+impl Waits {
+    /// The earliest of its places in the VM's queues.
+    fn first_due(&self) -> Option<i64> {
+        let pending = self.recipients.values().filter(|r| r.is_pending());
+        let dates = pending.flat_map(|r| r.dates()).flatten();
+        dates.map(|at| at.timestamp()).min()
     }
 }
 
@@ -169,70 +218,81 @@ impl AllMailboxes {
     }
 }
 
+/// Whom a run is about.
+enum Whom<'a> {
+    /// Everybody outside.
+    Outside(&'a AllMailboxes, Stamp),
+    /// Only who is parked, by any restore.
+    Parked,
+}
+
 /// What is to be done about one letter.
 enum Todo {
-    /// `parked`: it waits for one of ours, and for nobody else.
+    /// `parked`: somebody is, and it waits for one of ours.
     Nothing { parked: bool },
-    /// Somebody outside isn't cancelled yet: all of them, those parked before too.
+    /// Somebody outside isn't cancelled by this restore yet: all of them, those that are too.
     Cancel(OutsideLetter),
     /// All were parked, and it waits for nobody any more.
     Finish(OutsideLetter),
 }
 
-/// `inside` of `None`: only what is parked is anybody's business.
-fn todo(letter: Waits, inside: Option<&AllMailboxes>) -> Todo {
-    let (mut to, mut new, mut ours) = (Vec::new(), false, false);
-    let pending = letter
-        .recipients
-        .into_iter()
-        .filter(|(_, r)| r.is_pending());
-    for (address, r) in pending {
-        if !r.is_parked() {
-            if inside.is_none_or(|i| i.has(&address)) {
-                ours = true;
-                continue;
+impl Whom<'_> {
+    fn todo(&self, letter: Waits) -> Todo {
+        let (mut to, mut new, mut ours) = (Vec::new(), false, false);
+        let all = letter.recipients.into_iter();
+        for (address, r) in all.filter(|(_, r)| r.is_pending()) {
+            match self {
+                // One parked before had been cancelled, whoever has the address since.
+                Self::Outside(_, stamp) if r.is_parked() => new |= !stamp.is_on(&r),
+                Self::Outside(inside, _) if !inside.has(&address) => new = true,
+                Self::Parked if r.is_parked() => {}
+                _ => {
+                    ours = true;
+                    continue;
+                }
             }
-            new = true;
+            to.push(address);
         }
-        to.push(address);
+        let parked = !to.is_empty();
+        let letter = OutsideLetter {
+            id: letter.id,
+            from: letter.return_path,
+            queued_at: time(&letter.created_at),
+            to,
+            stays: ours,
+        };
+        match (new, ours) {
+            (true, _) => Todo::Cancel(letter),
+            (false, false) if parked => Todo::Finish(letter),
+            _ => Todo::Nothing { parked },
+        }
     }
-    let parked = !to.is_empty();
-    let letter = OutsideLetter {
-        id: letter.id,
-        from: letter.return_path,
-        queued_at: time(&letter.created_at),
-        to,
-        stays: ours,
-    };
-    match (new, ours) {
-        (true, _) => Todo::Cancel(letter),
-        (false, false) if parked => Todo::Finish(letter),
-        _ => Todo::Nothing { parked },
-    }
-}
 
-/// The changes to a letter by path: what isn't named stays as it is.
-fn wire(letter: &OutsideLetter) -> Value {
-    let mut patch = Map::new();
-    for address in &letter.to {
-        let escaped = address.replace('~', "~0").replace('/', "~1");
-        let at = format!("recipients/{escaped}");
-        if !letter.stays {
-            patch.insert(at, Value::Null);
-            continue;
+    /// The changes to a letter by path: what isn't named stays as it is.
+    fn wire(&self, letter: &OutsideLetter) -> Value {
+        let mut patch = Map::new();
+        for address in &letter.to {
+            let escaped = address.replace('~', "~0").replace('/', "~1");
+            let at = format!("recipients/{escaped}");
+            match self {
+                Self::Outside(_, stamp) if letter.stays => {
+                    let end = serde_json::json!({"@type": "Ttl", "expiresAt": PARKED});
+                    patch.insert(format!("{at}/retryDue"), date(stamp.retry).into());
+                    patch.insert(format!("{at}/notifyDue"), date(stamp.notify).into());
+                    patch.insert(format!("{at}/expires"), end);
+                }
+                _ => drop(patch.insert(at, Value::Null)),
+            }
         }
-        let end = serde_json::json!({"@type": "Ttl", "expiresAt": PARKED});
-        patch.insert(format!("{at}/retryDue"), PARKED.into());
-        patch.insert(format!("{at}/notifyDue"), PARKED.into());
-        patch.insert(format!("{at}/expires"), end);
+        patch.into()
     }
-    patch.into()
 }
 
 /// Cancel what waits for outside addresses in a restored disk's queue, however long that is: a portion
 /// of at most [`QUEUE_PORTION`] letters is given to `list`, which must have it on disk when it returns
 /// `Ok`, and **then** cancelled, and only when it is gone comes the next. On `Err` of `list` nothing
-/// of that portion is touched.
+/// of that portion is touched. `restored_at` names the restore, as on the plane's row: what an earlier
+/// one parked, and the copy still has, is listed for this one too.
 ///
 /// `Ok` only once a look at the whole queue found nothing left. May be cut off anywhere and called
 /// again: what was cancelled is gone, so each run goes on where the last one stopped, and only letters
@@ -244,22 +304,41 @@ fn wire(letter: &OutsideLetter) -> Value {
 pub async fn cancel_outside<D: Dial, F>(
     client: &Client<D>,
     mailboxes: &AllMailboxes,
+    restored_at: u64,
     list: impl FnMut(Arc<Vec<OutsideLetter>>) -> F + Send,
 ) -> Result<Cancelled, Error>
 where
     F: Future<Output = anyhow::Result<()>> + Send,
 {
-    in_time(PATIENCE, run(client, Some(mailboxes), list)).await
+    let whom = Whom::Outside(mailboxes, Stamp::of(restored_at));
+    let mut run = Run::new(client, whom, list);
+    let work = async {
+        loop {
+            (run.changed, run.done.parked) = (false, 0);
+            run.pass(0).await?;
+            if !run.changed {
+                return Ok(run.done);
+            }
+        }
+    };
+    in_time(PATIENCE, work).await
 }
 
 /// Remove the letters whose outside recipients [`cancel_outside`] parked and that no mailbox of ours
-/// waits for any more. How many are left; for any time after the restore, as it touches nothing else.
-/// It asks for parked letters alone, which nothing but this moves or adds to: none is passed over
-/// because the rest of the queue is alive.
+/// waits for any more. At least so many are left; **0 only if none is**, for which it reads the whole
+/// queue. For any time after the restore, as it touches nothing else.
 pub async fn clear_parked<D: Dial>(client: &Client<D>) -> Result<usize, Error> {
     let nothing = |_| std::future::ready(Ok(()));
-    let done = in_time(PATIENCE_PARKED, run(client, None, nothing)).await?;
-    Ok(done.parked)
+    let mut run = Run::new(client, Whom::Parked, nothing);
+    let work = async {
+        // Those with a place of their own among the parked; then those that ours hide.
+        run.pass(PARKED_UNIX).await?;
+        if run.done.parked == 0 {
+            run.pass(0).await?;
+        }
+        Ok(run.done.parked)
+    };
+    in_time(PATIENCE_PARKED, work).await
 }
 
 async fn in_time<T>(
@@ -270,140 +349,209 @@ async fn in_time<T>(
     done.unwrap_or_else(|_| Err(broken(format_args!("the queue took over {most:?}"))))
 }
 
-/// What one look finds from some place in the queue on.
-#[derive(Default)]
-struct Portion {
-    cancel: Vec<OutsideLetter>,
-    finish: Vec<OutsideLetter>,
-    /// Letters there is nothing to do about, and how many of them have somebody parked.
-    quiet: usize,
-    parked: usize,
-    /// Named by the queue, but not there.
-    absent: BTreeSet<String>,
+/// From one second to another, both with it.
+#[derive(Clone, Copy)]
+struct Span(i64, i64);
+
+impl Span {
+    fn has(self, at: i64) -> bool {
+        (self.0..=self.1).contains(&at) || (self.is_last() && at > self.1)
+    }
+
+    fn is_last(self) -> bool {
+        self.1 >= TOP
+    }
+}
+
+struct Page {
+    ids: Vec<String>,
+    /// There may be more.
+    full: bool,
 }
 
 impl<D: Dial> Client<D> {
-    /// The next ids of waiting letters, the first due first; or only of those with somebody parked.
-    async fn waiting(&self, from: usize, parked: bool) -> Result<Vec<String>, Error> {
-        let since = parked.then_some(PARKED);
-        let answer = self.call(Op::Waiting(from, QUEUE_PORTION, since)).await?;
+    /// Ids of the letters due then, from this place on, the first due first.
+    async fn waiting(&self, due: Span, at: usize) -> Result<Page, Error> {
+        let (from, to) = (date(due.0), date(due.1));
+        let to = (!due.is_last()).then_some(&*to);
+        let answer = self.call(Op::Waiting(&from, to, at, PAGE)).await?;
         let page = answer["ids"].as_array().ok_or_else(|| broken("no ids"))?;
-        if page.len() > QUEUE_PORTION {
+        if page.len() > PAGE {
             return Err(broken("more ids than asked for"));
         }
         let ids = page.iter().map(|id| id.as_str().filter(|id| sound(id)));
         let ids: Option<Vec<String>> = ids.map(|id| id.map(str::to_string)).collect();
         let ids = ids.ok_or_else(|| broken("an id that is none"))?;
-        match ids.iter().collect::<BTreeSet<_>>().len() == ids.len() {
-            true => Ok(ids),
-            false => Err(broken("an id told twice")),
+        if ids.iter().collect::<BTreeSet<_>>().len() < ids.len() {
+            return Err(broken("an id told twice"));
+        }
+        // It names its own limit if that is lower.
+        let full = ids.len() == PAGE || answer["limit"].is_number();
+        Ok(Page { ids, full })
+    }
+}
+
+/// What was read of the queue at once.
+#[derive(Default)]
+struct Portion {
+    /// So many of the ids.
+    read: usize,
+    cancel: Vec<OutsideLetter>,
+    finish: Vec<OutsideLetter>,
+    /// Ids that keep their place: with nothing to do about them, or without a letter, as a crash can
+    /// leave one.
+    stay: usize,
+}
+
+struct Run<'a, D, L> {
+    client: &'a Client<D>,
+    whom: Whom<'a>,
+    list: L,
+    steps: usize,
+    changed: bool,
+    done: Cancelled,
+}
+
+impl<'a, D: Dial, L, F> Run<'a, D, L>
+where
+    L: FnMut(Arc<Vec<OutsideLetter>>) -> F + Send,
+    F: Future<Output = anyhow::Result<()>> + Send,
+{
+    fn new(client: &'a Client<D>, whom: Whom<'a>, list: L) -> Self {
+        Self {
+            client,
+            whom,
+            list,
+            steps: 0,
+            changed: false,
+            done: Cancelled::default(),
         }
     }
 
-    async fn portion(
-        &self,
-        ids: &[String],
-        inside: Option<&AllMailboxes>,
-    ) -> Result<Portion, Error> {
+    fn step(&mut self) -> Result<(), Error> {
+        self.steps += 1;
+        match self.steps > MAX_STEPS {
+            true => Err(broken("the queue has no end")),
+            false => Ok(()),
+        }
+    }
+
+    /// Everything due from then on, by spans short enough for one answer each. A letter is only ever put
+    /// off, never brought forward, so in a queue that is alive too none gets behind the pass unseen: a
+    /// place counted from the queue's start would move with each letter that goes.
+    async fn pass(&mut self, start: i64) -> Result<(), Error> {
+        let (mut from, mut long) = (start, TOP);
+        loop {
+            let span = Span(from, from + long);
+            self.step()?;
+            let mut page = self.client.waiting(span, 0).await?;
+            if page.full && long > 0 {
+                long /= 2;
+                continue;
+            }
+            let mut at = self.settle(&page.ids, span).await?;
+            // All the parked have one second: there, and while sending is held, places don't move but by
+            // what is done here. What stays is before all that wasn't seen.
+            while page.full {
+                if matches!(self.whom, Whom::Parked) && from < PARKED_UNIX {
+                    return Err(broken("too many letters due at once"));
+                }
+                self.step()?;
+                page = self.client.waiting(span, at).await?;
+                at += self.settle(&page.ids, span).await?;
+            }
+            if span.is_last() {
+                return Ok(());
+            }
+            (from, long) = (span.1 + 1, (2 * long + 1).min(TOP));
+        }
+    }
+
+    /// Do what is to be done about these. So many of them keep their place.
+    async fn settle(&mut self, mut ids: &[String], span: Span) -> Result<usize, Error> {
+        let mut stay = 0;
+        while !ids.is_empty() {
+            self.step()?;
+            let some = &ids[..ids.len().min(QUEUE_PORTION)];
+            let portion = self.portion(some, span).await?;
+            ids = &ids[portion.read..];
+            stay += portion.stay;
+            let cancel = Arc::new(portion.cancel);
+            if !cancel.is_empty() {
+                let listed = (self.list)(cancel.clone()).await;
+                listed.map_err(Error::Broken)?;
+                self.done.letters += cancel.len();
+            }
+            self.change(cancel.iter().chain(&portion.finish).collect())
+                .await?;
+        }
+        Ok(stay)
+    }
+
+    async fn portion(&mut self, ids: &[String], span: Span) -> Result<Portion, Error> {
         let (mut portion, mut kept) = (Portion::default(), 0);
         for ids in ids.chunks(BATCH) {
-            let mut absent: BTreeSet<&String> = ids.iter().collect();
-            for letter in self.get::<Waits>(Kind::Waiting, ids).await? {
-                absent.remove(&letter.id);
+            portion.read += ids.len();
+            portion.stay += ids.len();
+            for letter in self.client.get::<Waits>(Kind::Waiting, ids).await? {
                 if letter.recipients.len() > MAX_TO {
                     return Err(broken("a letter to more than may be"));
                 }
-                match todo(letter, inside) {
+                // One in two of the VM's queues comes twice. While sending is held it counts at the
+                // first; later on it may have left that before it was looked at.
+                let first = letter.first_due().is_none_or(|due| span.has(due));
+                let counts = first || matches!(self.whom, Whom::Parked);
+                let (list, letter) = match self.whom.todo(letter) {
                     Todo::Nothing { parked } => {
-                        portion.quiet += 1;
-                        portion.parked += usize::from(parked);
+                        self.done.parked += usize::from(parked && counts);
+                        continue;
                     }
-                    Todo::Cancel(letter) => {
-                        kept += letter.cost();
-                        portion.cancel.push(letter);
-                    }
-                    Todo::Finish(letter) => {
-                        kept += letter.cost();
-                        portion.finish.push(letter);
-                    }
-                }
+                    Todo::Cancel(letter) => (&mut portion.cancel, letter),
+                    Todo::Finish(letter) => (&mut portion.finish, letter),
+                };
+                kept += letter.cost();
+                list.push(letter);
+                portion.stay -= 1;
             }
-            portion.absent.extend(absent.into_iter().cloned());
             if kept > MAX_KEPT {
                 break;
             }
         }
         Ok(portion)
     }
-}
 
-async fn run<D: Dial, F>(
-    client: &Client<D>,
-    inside: Option<&AllMailboxes>,
-    mut list: impl FnMut(Arc<Vec<OutsideLetter>>) -> F + Send,
-) -> Result<Cancelled, Error>
-where
-    F: Future<Output = anyhow::Result<()>> + Send,
-{
-    let mut done = Cancelled::default();
-    // Letters passed over from the queue's start on, and whether this pass changed any.
-    let (mut from, mut changed) = (0, false);
-    // The ids of the portion before, and how often some of them came again.
-    let (mut last, mut again) = (BTreeSet::new(), 0);
-    let mut absent = BTreeSet::new();
-    for _ in 0..MAX_LOOKS {
-        let ids = client.waiting(from, inside.is_none()).await?;
-        if ids.is_empty() {
-            if !changed {
-                return Ok(done);
+    /// Cancel these. "Done" isn't believed: each is read again, and the next portion must not come
+    /// before this one is gone.
+    async fn change(&mut self, mut left: Vec<&OutsideLetter>) -> Result<(), Error> {
+        self.changed |= !left.is_empty();
+        for again in 0..TRIES {
+            if left.is_empty() {
+                return Ok(());
             }
-            (from, changed, done.parked) = (0, false, 0);
-            continue;
-        }
-        let portion = client.portion(&ids, inside).await?;
-        // One that went since it was named has moved those behind it up: look at the place again. If
-        // the queue still names it, it's an entry without a letter, and nothing to anybody.
-        if !portion.absent.is_subset(&absent) {
-            absent = portion.absent;
-            continue;
-        }
-        let (cancel, finish) = (Arc::new(portion.cancel), portion.finish);
-        let todo = || cancel.iter().chain(&finish);
-        let ids: BTreeSet<String> = todo().map(|l| l.id.clone()).collect();
-        if ids.is_empty() {
-            from += portion.quiet + portion.absent.len();
-            done.parked += portion.parked;
-            continue;
-        }
-        // The same place is looked at again until there is nothing to do: what is behind moves up, and
-        // a portion that isn't gone is never left for the next.
-        changed = true;
-        // "Done" isn't believed.
-        again = match ids.is_disjoint(&last) {
-            true => 0,
-            false => again + 1,
-        };
-        if again == AGAIN {
-            return Err(broken("letters for outside still wait"));
-        }
-        if again > 0 {
-            tokio::time::sleep(PAUSE).await;
-        }
-        if !cancel.is_empty() {
-            list(cancel.clone()).await.map_err(Error::Broken)?;
-        }
-        done.letters += cancel.iter().filter(|l| !last.contains(&l.id)).count();
-        let mut left = todo().peekable();
-        while left.peek().is_some() {
-            let some = left.by_ref().take(BATCH);
-            let changes = some.map(|l| (l.id.clone(), wire(l))).collect();
-            match client.call(Op::ChangeWaiting(changes)).await {
-                // One of them; the next look says which.
-                Err(Error::Refused(_)) => {}
-                said => drop(said?),
+            if again > 0 {
+                tokio::time::sleep(PAUSE).await;
             }
+            let mut still = BTreeSet::new();
+            for some in left.chunks(BATCH) {
+                let changes = some.iter().map(|l| (l.id.clone(), self.whom.wire(l)));
+                match self.client.call(Op::ChangeWaiting(changes.collect())).await {
+                    // One of them; the look says which.
+                    Err(Error::Refused(_)) => {}
+                    said => drop(said?),
+                }
+                let ids: Vec<String> = some.iter().map(|l| l.id.clone()).collect();
+                for letter in self.client.get::<Waits>(Kind::Waiting, &ids).await? {
+                    let id = letter.id.clone();
+                    if !matches!(self.whom.todo(letter), Todo::Nothing { .. }) {
+                        still.insert(id);
+                    }
+                }
+            }
+            left.retain(|l| still.contains(&l.id));
         }
-        last = ids;
+        match left.is_empty() {
+            true => Ok(()),
+            false => Err(broken("letters for outside still wait")),
+        }
     }
-    Err(broken("the queue has no end"))
 }

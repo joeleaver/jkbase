@@ -53,6 +53,8 @@ pub struct State {
     pub sent: Vec<String>,
     /// With each page of the queue it tells, the first letter nobody is parked in goes.
     pub busy: bool,
+    /// So many ids of its queue at once, whatever it is asked for.
+    pub page: usize,
     pub notices: Vec<String>,
     /// By account, then by number: what one app password's `/get` tells, and its secret.
     pub passwords: BTreeMap<String, BTreeMap<u32, Value>>,
@@ -102,6 +104,7 @@ impl State {
             queued: Vec::new(),
             sent: Vec::new(),
             busy: false,
+            page: 5000,
             notices: Vec::new(),
             passwords: BTreeMap::new(),
             letters: BTreeMap::new(),
