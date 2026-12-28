@@ -121,10 +121,18 @@ A pause may last **500 ms**. All requests of one pause go over one API connectio
 The watchdog doesn't wait for the copier: it resumes the VM even while a push-down hangs. In 45 round trips with stalls put in at random places around a 100 ms budget, no pause exceeded 102 ms, no void copy was
 accepted and no accepted copy was wrong.
 
-**It can't cut short what Firecracker itself does.** Firecracker does its guest's I/O on the thread that answers requests, also what the guest had queued before the pause, and the `PATCH` and the resume wait behind that. On a very slow disk that takes long:
-with 1 s added to each request, one pause lasted 1,012 ms, 957 of them waiting for the resume's answer; with up to 200 ms added, 152 ms at worst. After 10 s without an answer, and 10 s more for another try, the VM is stopped and cold-booted.
+**It can't cut short what Firecracker itself does.** Firecracker does its guest's I/O on the thread that answers requests, up to a queue's 256 requests in a row, and the `PATCH` and the resume wait behind that. With 1 s added to each request, one pause
+lasted 1,012 ms, 957 of them waiting for the resume's answer.
 
-So a move first does outside the pause what the pause will wait for: it pushes down once more and asks Firecracker for an answer. If that takes over half the budget three times in a row, nothing is paused and the move is tried again later. This makes a long pause rarer; it doesn't rule one out.
+So before a jailed VM's pause a rate limiter holds the I/O of every drive, and is lifted right after it (`jkbase_orch::io_hold`, `disk_moves/quiet.rs`). With a guest that writes and reads as hard as it can and 1 s added to each request, 8 pauses lasted 145 ms at worst.
+
+- **It is always lifted.** A mark in `/run` stands from before the hold until Firecracker confirmed that it is gone. Without an answer it is asked again until the VM is gone, by the next server too. A snapshot of a jailed VM lifts it first. A server from before this feature doesn't look for the mark: after a crash in a move, start this version once before rolling back.
+- **What is left.** A new limiter lets one request per drive pass. The guest gets 50 ms to use it up. One that asks nothing of its disk until the last moment can have one request per drive in its pause, so the pause can last that long, and only its own.
+- With 3 s added to each request, one of two pauses was cut off: Firecracker took 3 s to begin it. Likely, but not proven, it waited for its own log, which is a file on the same disk.
+- Then Firecracker must answer and the pages be pushed down within half the budget, in one of three tries. Else nothing is paused, the move fails with its reason as any other, and is tried again later.
+- **A VM that is only slow is waited for.** One that doesn't resume is asked for up to 2 minutes while its threads wait for a disk, and only then stopped and cold-booted.
+
+**An app's VM is moved as before:** its I/O isn't held and no move is refused for a slow disk. The log says so if Firecracker was slow to answer just before.
 
 Each pause leaves one line in the log with the time of each of its parts.
 
