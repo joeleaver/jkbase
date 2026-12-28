@@ -33,13 +33,16 @@ const SOON: Duration = Duration::from_secs(1);
 const REPORT: Duration = Duration::from_secs(3600);
 
 pub(crate) async fn run(platform: Arc<Mutex<PlatformState>>) {
-    let Some(site) = Site::of(&platform).await else {
-        return;
-    };
-    let mut sweeper = Sweeper::new(platform, site);
+    let sites = Site::all(&platform).await.into_iter();
+    let mut sweepers: Vec<_> = sites.map(|s| Sweeper::new(platform.clone(), s)).collect();
     loop {
-        sweeper.round().await;
-        tokio::time::sleep(sweeper.pause()).await;
+        for s in &mut sweepers {
+            s.round().await;
+        }
+        let Some(pause) = sweepers.iter().map(Sweeper::pause).min() else {
+            return;
+        };
+        tokio::time::sleep(pause).await;
     }
 }
 
@@ -225,7 +228,7 @@ async fn leased(
             plat.lease.clone(),
             plat.host_id.clone(),
             plat.disk_tokens.contains_key(id),
-            plat.data_disk.copies().cloned(),
+            plat.data_disk.copies_of(id).cloned(),
         )
     };
     let (id, runtime) = (id.to_string(), Handle::current());
@@ -322,7 +325,7 @@ mod said {
     #[tokio::test]
     async fn a_sweep_that_removes_nothing_says_so() {
         let h = Host::new();
-        let site = Site::of(&h.planes.platform).await.unwrap();
+        let site = Site::of(&h.planes.platform, "app").await.unwrap();
         let sweep = async || sweep_disk(&h.planes.platform, &site, ID).await;
         let at_work = site.copies.take_over(ID).unwrap().unwrap();
         assert!(site.copies.is_at_work(ID));
@@ -336,7 +339,7 @@ mod said {
     #[tokio::test]
     async fn only_what_was_removed_is_logged_as_removed() {
         let h = Host::new();
-        let site = Site::of(&h.planes.platform).await.unwrap();
+        let site = Site::of(&h.planes.platform, "app").await.unwrap();
         let mut sweeper = Sweeper::new(h.planes.platform.clone(), site);
         let log = h.dir.path().join("log");
         let to = Arc::new(std::fs::File::create(&log).unwrap());

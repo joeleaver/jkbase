@@ -1,6 +1,7 @@
 //! What attaching, growing and destroying a disk do at every phase of a copy.
 
 use super::*;
+use crate::pins::Pins;
 use crate::{DataDiskProvider, FenceToken, LocalLoop};
 
 /// Far below the 10 s an attach waits for a loop that stays.
@@ -89,7 +90,7 @@ async fn a_boot_waits_for_no_copy_and_writes_past_none() {
     for phase in PHASES {
         let mut lab = Lab::new("boot");
         let disks = LocalLoop::open_with(&lab.dir, lab.place.clone()).unwrap();
-        let copies = disks.copies().unwrap().clone();
+        let copies = disks.copies_of(&lab.id).unwrap().clone();
         let held = asleep(&mut lab, &copies, phase);
         copies.take_lease(&lab.id);
 
@@ -134,7 +135,7 @@ async fn growing_and_destroying_a_disk_end_its_copy() {
             let what = format!("{phase:?}, destroy {destroy}");
             let mut lab = Lab::new("end");
             let disks = LocalLoop::open_with(&lab.dir, lab.place.clone()).unwrap();
-            let copies = disks.copies().unwrap().clone();
+            let copies = disks.copies_of(&lab.id).unwrap().clone();
             let held = asleep(&mut lab, &copies, phase);
             let reader = (phase == Phase::Reading)
                 .then(|| copies.devices(&lab.id).unwrap().open_frozen().unwrap());
@@ -170,7 +171,11 @@ async fn growing_and_destroying_a_disk_end_its_copy() {
 /// Also one that is being prepared when the server begins to go.
 #[test]
 fn no_copy_begins_once_closed() {
-    let copies = Copies::new(Place::new("/nonexistent/areas"), "/nonexistent".into());
+    let copies = Copies::new(
+        Place::new("/nonexistent/areas"),
+        "/nonexistent".into(),
+        Pins::new(Loops::new(), false),
+    );
     let c = Cancel::default();
     copies.pretend_preparing("jkdm-a", c.clone());
     copies.close();
@@ -235,7 +240,11 @@ fn built(p: Prepared) -> CopyDevices {
 fn a_copier_that_is_done_voids_its_own_view_alone() {
     let dir = PathBuf::from("/var/tmp").join(format!("jkdm-done-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
-    let copies = Copies::new(prepared(&dir, "x").place.clone(), dir.clone());
+    let copies = Copies::new(
+        prepared(&dir, "x").place.clone(),
+        dir.clone(),
+        Pins::new(Loops::new(), false),
+    );
     let d = Arc::new(built(prepared(&dir, "a")));
     // The disk's copy before, whose end comes late.
     let earlier = || copies.pretend_at_work("earlier", Cancel::default());
@@ -263,7 +272,7 @@ fn a_copy_that_is_being_built_is_waited_for_once_closed() {
     let dir = PathBuf::from("/var/tmp").join(format!("jkdm-build-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let p = prepared(&dir, "a");
-    let copies = Copies::new(p.place.clone(), dir.clone());
+    let copies = Copies::new(p.place.clone(), dir.clone(), Pins::new(Loops::new(), false));
     let c = Cancel::default();
     copies.pretend_preparing("a", c.clone());
     c.park(p).unwrap();
@@ -316,6 +325,44 @@ fn only_a_frozen_device_that_fails_holds_nothing() {
     assert!(p.holds(&live, &on("snapshot-origin")) && p.holds(&live, &on("error")));
 }
 
+/// Two places share the kernel's list. A device of the other's would keep this one's copies from ever
+/// being over, and one that names no disk keeps those of whoever answers for it.
+#[test]
+fn only_a_places_own_devices_hold_it_up() {
+    let of = |owns| Place {
+        owns,
+        ..Place::new("/x")
+    };
+    let app = of(|id| id != Some("m"));
+    let mail = of(|id| id == Some("m"));
+    let names = || vec![app.live("a"), app.live("m"), format!("{PREFIX}what")];
+    let there = |_: &str| err("can't be told");
+    assert_eq!(
+        app.holding_of(names(), there),
+        [app.live("a"), format!("{PREFIX}what")]
+    );
+    assert_eq!(mail.holding_of(names(), there), [app.live("m")]);
+    assert!(app.holding_of(names(), |_| Ok(None)).is_empty());
+}
+
+/// Its area would be made where nobody who clears up looks for it.
+#[test]
+fn no_copy_is_begun_of_another_places_disk() {
+    let dir = PathBuf::from("/var/tmp").join(format!("jkd-other-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("m.img"), [0; 4096]).unwrap();
+    let place = Place {
+        owns: |id| id != Some("m"),
+        ..Place::new(dir.join("areas"))
+    };
+    let copies = Copies::new(place, dir.clone(), Pins::new(Loops::new(), false));
+    let Err(e) = copies.prepare("m") else {
+        panic!("it was begun");
+    };
+    assert!(e.to_string().contains("not a disk of these"), "{e}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A VM that gets up on loop B: its copy's reader gets nothing more, nor does its copier have a say, and
 /// what is left goes with the sweep, though that reader still has the frozen device open.
 #[test]
@@ -329,7 +376,7 @@ fn a_view_is_gone_before_its_vm_runs_on() {
         std::thread::sleep(POLL);
     }
     let disks = LocalLoop::open_with(&lab.dir, lab.place.clone()).unwrap();
-    let copies = disks.copies().unwrap().clone();
+    let copies = disks.copies_of(&lab.id).unwrap().clone();
     let _copier = copies.prepare(&lab.id).unwrap();
     let d = copies.build(&lab.id).unwrap().upgrade().unwrap();
     d.freeze_asleep().unwrap();

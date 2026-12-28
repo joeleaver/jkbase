@@ -65,6 +65,10 @@ pub struct Place {
     pub prefix: &'static str,
     /// The most bytes one area takes. A disk that is written more than that loses its copy.
     pub area_max: u64,
+    /// Whose devices are this place's: several share the kernel's one list of names, and each clears up
+    /// its own. Asked with the disk's id, or `None` for a name with our prefix that has no readable
+    /// one: exactly one place must own up to that, so that it isn't forgotten.
+    pub owns: fn(Option<&str>) -> bool,
 }
 
 impl Place {
@@ -73,6 +77,7 @@ impl Place {
             areas: areas.into(),
             prefix: PREFIX,
             area_max: AREA_MAX,
+            owns: |_| true,
         }
     }
 
@@ -86,7 +91,7 @@ impl Place {
         format!("{}frozen:{id}", self.prefix)
     }
 
-    /// All devices there are with this place's prefix, whoever made them.
+    /// All devices there are with this place's prefix, whoever made them and for whichever disk.
     pub fn devices(&self) -> Result<Vec<String>> {
         dm::names(self.prefix)
     }

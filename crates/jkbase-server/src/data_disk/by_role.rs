@@ -4,7 +4,7 @@
 use crate::vm_identity::{VmRole, split_vm_id};
 use async_trait::async_trait;
 use jkbase_common::vm_paths;
-use jkbase_substrate::disk_copy::Copies;
+use jkbase_substrate::disk_copy::{Copies, Place};
 use jkbase_substrate::{
     Backend, BlockDevice, Caps, DataDiskProvider, Ensured, FenceToken, LocalLoop, Result,
 };
@@ -18,8 +18,8 @@ pub(crate) struct DisksByRole {
 impl DisksByRole {
     pub(crate) fn open(data_dir: &Path) -> Result<Self> {
         Ok(Self {
-            tenant: LocalLoop::open(vm_paths::data_disks(data_dir, VmRole::App))?,
-            mail: LocalLoop::open(vm_paths::data_disks(data_dir, VmRole::Mail))?.keeping_pins(),
+            tenant: side(data_dir, VmRole::App, |id| !id.is_some_and(is_mail))?,
+            mail: side(data_dir, VmRole::Mail, |id| id.is_some_and(is_mail))?.keeping_pins(),
         })
     }
 
@@ -29,6 +29,21 @@ impl DisksByRole {
             VmRole::Mail => &self.mail,
         }
     }
+}
+
+fn is_mail(id: &str) -> bool {
+    split_vm_id(id).1 == VmRole::Mail
+}
+
+/// The devices of both sides' copies are in one list of the kernel's. A name in it that says no disk is
+/// the tenants', as all were before there were two.
+fn side(data_dir: &Path, role: VmRole, owns: fn(Option<&str>) -> bool) -> Result<LocalLoop> {
+    let dir = vm_paths::data_disks(data_dir, role);
+    let place = Place {
+        owns,
+        ..Place::new(dir.with_file_name("disk-areas"))
+    };
+    LocalLoop::open_with(dir, place)
 }
 
 impl Backend for DisksByRole {
@@ -43,10 +58,13 @@ impl Backend for DisksByRole {
 /// Every method, those with a default too: the default would quietly drop the call.
 #[async_trait]
 impl DataDiskProvider for DisksByRole {
-    /// Of the tenants' disks alone: a running mail VM can't be moved to a copy's live device, which
-    /// isn't in its jail. Asked for a mail disk, they say that there is no copy, and make none.
-    fn copies(&self) -> Option<&Copies> {
-        self.tenant.copies()
+    fn copies_of(&self, id: &str) -> Option<&Copies> {
+        self.of(id).copies_of(id)
+    }
+    fn all_copies(&self) -> Vec<&Copies> {
+        let mut all = self.tenant.all_copies();
+        all.extend(self.mail.all_copies());
+        all
     }
     async fn ensure(&self, id: &str, size_bytes: u64) -> Result<Ensured> {
         self.of(id).ensure(id, size_bytes).await
@@ -122,6 +140,36 @@ mod tests {
         disks.close_pin("shop.mail").await.unwrap();
     }
 
+    /// Each side clears up what is its own, by device and by area, and between them nothing is left out.
+    #[test]
+    fn every_copy_is_on_one_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let disks = DisksByRole::open(dir.path()).unwrap();
+        let [app, mail] = disks.all_copies()[..] else {
+            panic!("two sides");
+        };
+        for (id, own, other) in [
+            ("shop", app, mail),
+            ("shop.db", app, mail),
+            ("shop.mail", mail, app),
+        ] {
+            let of = disks.copies_of(id).unwrap();
+            assert_eq!(of.place().areas, own.place().areas, "{id}");
+            for device in [own.place().live(id), own.place().frozen(id)] {
+                assert_eq!(own.place().id_of(&device), Some(id));
+                assert_eq!(other.place().id_of(&device), None);
+            }
+            // As a server of before left them, whichever directory it had.
+            for at in ["disk-areas", "mail/disk-areas"] {
+                std::fs::create_dir_all(dir.path().join(at).join(id)).unwrap();
+            }
+            assert!(other.prepare(id).is_err());
+        }
+        assert_eq!(app.place().left().unwrap(), ["shop", "shop.db"]);
+        assert_eq!(mail.place().left().unwrap(), ["shop.mail"]);
+        assert!((app.place().owns)(None) && !(mail.place().owns)(None));
+    }
+
     #[tokio::test]
     async fn a_mail_disk_is_only_ever_under_mail() {
         let dir = tempfile::tempdir().unwrap();
@@ -132,12 +180,6 @@ mod tests {
         assert!(!disks.exists("shop.mail").await.unwrap());
         put("mail/data-disks/shop.mail.img");
         assert!(disks.exists("shop.mail").await.unwrap());
-
-        // Nothing of a copy is made for it: its image isn't where the copies look.
-        std::fs::remove_file(dir.path().join("data-disks/shop.mail.img")).unwrap();
-        let copies = disks.copies().unwrap();
-        assert!(copies.prepare("shop.mail").is_err());
-        assert!(copies.left().unwrap().is_empty());
 
         for id in ["shop", "shop.db"] {
             put(&format!("mail/data-disks/{id}.img"));

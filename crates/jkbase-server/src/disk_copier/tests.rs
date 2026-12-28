@@ -1,6 +1,7 @@
 //! What needs no root: no loop is bound here and no device made, so a freeze can only fail.
 
 use super::*;
+use crate::data_disk::DisksByRole;
 use crate::offsite::disk_copy::Hold;
 use crate::vm_test_host::Host;
 use jkbase_orch::vm::{JailConfig, VmInstance};
@@ -31,7 +32,7 @@ async fn a_disk_is_told_by_its_image_alone() {
     assert_eq!(disk.allocated, billed);
     // The disk and 2%, in whole chunks.
     assert_eq!(disk.area_bytes, (17 << 16));
-    assert_eq!(disk.areas, c.copies().place().areas);
+    assert_eq!(disk.areas, c.copies(ID).place().areas);
 }
 
 /// Every reason to copy a disk whole again, and the one not to.
@@ -75,11 +76,68 @@ async fn only_an_area_is_in_the_way() {
     let h = Host::new();
     let c = copier(&h).await;
     assert_eq!(c.occupied().await.unwrap(), None);
-    let area = c.copies().place().area("another");
+    let area = c.copies(ID).place().area("another");
     std::fs::create_dir_all(area.parent().unwrap()).unwrap();
     assert_eq!(c.occupied().await.unwrap(), None);
     std::fs::write(&area, "").unwrap();
     assert_eq!(c.occupied().await.unwrap().as_deref(), Some("another"));
+}
+
+/// A host whose mail disks are apart, as a server's are.
+async fn by_role() -> Host {
+    let h = Host::new();
+    let disks = DisksByRole::open(h.dir.path()).unwrap();
+    h.plat().await.data_disk = Arc::new(disks);
+    h
+}
+
+/// Tenants' disks and mail disks take turns: the room for one snapshot is what the host keeps free.
+#[tokio::test]
+async fn an_area_on_either_side_is_in_the_way() {
+    for id in [ID, "vmops-a.mail"] {
+        let h = by_role().await;
+        let c = copier(&h).await;
+        assert_eq!(c.occupied().await.unwrap(), None);
+        let area = c.copies(id).place().area(id);
+        std::fs::create_dir_all(area.parent().unwrap()).unwrap();
+        std::fs::write(&area, "").unwrap();
+        assert_eq!(c.occupied().await.unwrap().as_deref(), Some(id));
+    }
+}
+
+/// A mail disk is measured where it is, and no copy of it begins, asleep or not.
+#[tokio::test]
+async fn a_mail_disk_is_found_and_not_copied() {
+    let h = by_role().await;
+    let c = copier(&h).await;
+    let id = "vmops-a.mail";
+    asleep(&h, &[1; 1 << 20]);
+    assert_eq!(c.disk(id).await.unwrap(), None);
+    std::fs::write(c.copies(id).img(id), [1; 4096]).unwrap();
+    let disk = c.disk(id).await.unwrap().unwrap();
+    assert_eq!(disk.areas, h.dir.path().join("mail/disk-areas"));
+    let Err(NotFrozen::Failed(e)) = c.freeze(id).await else {
+        panic!("it was taken on");
+    };
+    assert!(format!("{e:#}").contains("jailed"), "{e:#}");
+}
+
+/// A server that goes has no copy begin on either side.
+#[tokio::test]
+async fn the_end_of_the_copies_is_that_of_both_sides() {
+    let h = by_role().await;
+    let plat = &h.planes.platform;
+    let sites = Site::all(plat).await;
+    let runs: Vec<_> = sites.iter().map(|s| s.runtime_dir.clone()).collect();
+    let data = h.dir.path();
+    assert_eq!(runs, [data.join("run"), data.join("mail/run")]);
+    for (id, site) in [(ID, &sites[0]), ("vmops-a.mail", &sites[1])] {
+        let of = Site::of(plat, id).await.unwrap();
+        assert_eq!(of.runtime_dir, site.runtime_dir);
+        assert_eq!(of.copies.place().areas, site.copies.place().areas);
+    }
+    crate::disk_leave::end_copies(plat).await;
+    assert!(sites.iter().all(|s| s.copies.is_closed()));
 }
 
 #[tokio::test]
@@ -104,9 +162,9 @@ async fn a_freeze_that_cant_be_says_why_and_leaves_nothing() {
     assert!(matches!(c.freeze(ID).await, Err(NotFrozen::NoDisk)));
     asleep(&h, b"disk");
     assert!(matches!(c.freeze(ID).await, Err(NotFrozen::Failed(_))));
-    assert!(!c.copies().place().areas.join(ID).exists());
+    assert!(!c.copies(ID).place().areas.join(ID).exists());
     assert!(h.plat().await.vm_locks.try_lock(ID).is_some());
-    c.copies().close();
+    c.copies(ID).close();
     assert!(matches!(c.freeze(ID).await, Err(NotFrozen::Stopping)));
 }
 
@@ -218,7 +276,7 @@ async fn waiting_for_the_lock_calls_no_sleep_off() {
     assert!(waits.await.unwrap());
     // A server that goes waits for nobody.
     let lock = h.plat().await.vm_locks.try_lock(ID);
-    c.copies().close();
+    c.copies(ID).close();
     let asked = Instant::now();
     assert!(c.lock(ID, SOON).await.is_err());
     assert!(asked.elapsed() < SOON / 2);

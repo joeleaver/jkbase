@@ -34,6 +34,7 @@ mod loop_dev;
 mod loops;
 mod new_image;
 mod page_cache;
+mod pins;
 pub mod redb_control;
 mod writer;
 pub use flock_lease::FlockLease;
@@ -346,9 +347,15 @@ pub enum Ensured {
 /// a false "exclusive" attach is silent multi-writer corruption.
 #[async_trait]
 pub trait DataDiskProvider: Backend {
-    /// The copies being taken of these disks, where that is possible.
-    fn copies(&self) -> Option<&disk_copy::Copies> {
+    /// The copies being taken of the disks among which `id`'s is, where that is possible.
+    fn copies_of(&self, id: &str) -> Option<&disk_copy::Copies> {
+        let _ = id;
         None
+    }
+
+    /// All there are, for what concerns every disk of this host: one for each set of disks.
+    fn all_copies(&self) -> Vec<&disk_copy::Copies> {
+        Vec::new()
     }
 
     /// Ensure a disk of at least `size_bytes` exists for `id` (idempotent; formats

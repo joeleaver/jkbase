@@ -4,7 +4,10 @@
 use super::VmInstance;
 use crate::jailer::chown_to;
 use anyhow::{Context, Result, ensure};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::fs::File;
+use std::io::ErrorKind;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// The data drive of a VM, for whoever moves it without the [`VmInstance`] at hand. The default is that
@@ -50,7 +53,7 @@ impl DataDrive {
             "{} is not a block device",
             dev.display()
         );
-        replace(&node.path, |new| {
+        replace(&node.path, &give, |new| {
             let c = std::ffi::CString::new(new.as_os_str().as_encoded_bytes())?;
             // SAFETY: `c` is a NUL-terminated path that outlives the call.
             if unsafe { libc::mknod(c.as_ptr(), libc::S_IFBLK | 0o600, meta.rdev()) } != 0 {
@@ -61,15 +64,80 @@ impl DataDrive {
         })?;
         Ok(INSIDE.into())
     }
+
+    /// Leave nothing in the jail that leads to a device, before the device goes and its number can be
+    /// another's. What the VM has open stays. Nothing to do for a VM that isn't jailed.
+    pub fn remove(&self) -> Result<()> {
+        self.0.as_ref().map_or(Ok(()), |node| take_away(&node.path))
+    }
+
+    /// As [`remove`](Self::remove), in a jail whose VM isn't known here.
+    pub fn remove_in(chroot_root: &Path) -> Result<()> {
+        take_away(&chroot_root.join(INSIDE))
+    }
+}
+
+fn take_away(path: &Path) -> Result<()> {
+    disowned(path, &give, || {
+        super::jailed::remove_if_there(path).context("the jail's data drive")
+    })
+}
+
+/// Give what `file` is open on to the user `uid`.
+fn give(file: &File, uid: u32) -> Result<()> {
+    // SAFETY: the descriptor is open and the path is an empty string: the file itself is meant.
+    let rc = unsafe {
+        libc::fchownat(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            uid,
+            uid,
+            libc::AT_EMPTY_PATH,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error()).context("change a node's owner");
+    }
+    Ok(())
+}
+
+/// Do `act`, which takes the node at `path` from there, once that node is root's. Its name isn't all
+/// that leads to a node: a VMM that kept a hard link or a path descriptor would open it again by that.
+/// If `act` fails, the node is the VMM's as before.
+fn disowned(
+    path: &Path,
+    give: &dyn Fn(&File, u32) -> Result<()>,
+    act: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    // A path descriptor: nothing opens the device.
+    let old = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path);
+    let old = match old {
+        Err(e) if e.kind() == ErrorKind::NotFound => return act(),
+        old => old.with_context(|| format!("look at {}", path.display()))?,
+    };
+    let uid = old.metadata()?.uid();
+    give(&old, 0)?;
+    act().inspect_err(|_| {
+        let _ = give(&old, uid);
+    })
 }
 
 /// Put what `make` makes in the place of `path`, whole or not at all.
-fn replace(path: &Path, make: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+fn replace(
+    path: &Path,
+    give: &dyn Fn(&File, u32) -> Result<()>,
+    make: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
     let new = path.with_extension("new");
     // A server that died here left it.
     super::jailed::remove_if_there(&new)?;
     let done = make(&new).and_then(|()| {
-        std::fs::rename(&new, path).with_context(|| format!("replace {}", path.display()))
+        disowned(path, give, || {
+            std::fs::rename(&new, path).with_context(|| format!("replace {}", path.display()))
+        })
     });
     if done.is_err() {
         let _ = std::fs::remove_file(&new);
@@ -103,22 +171,62 @@ mod tests {
         let path = dir.path().join("data");
         let new = dir.path().join("data.new");
         let write = |what: &'static str| move |p: &Path| Ok(std::fs::write(p, what)?);
+        // Only root can give a file away.
+        let kept = |_: &File, _| Ok(());
         let is = |what| assert_eq!(std::fs::read_to_string(&path).unwrap(), what);
-        replace(&path, write("a")).unwrap();
+        replace(&path, &kept, write("a")).unwrap();
         is("a");
         std::fs::write(&new, "a dead server's").unwrap();
         // As `mknod` does, it refuses a path that is taken.
         let fresh = |p: &Path| std::fs::File::create_new(p).map(drop).map_err(Into::into);
-        replace(&path, fresh).unwrap();
+        replace(&path, &kept, fresh).unwrap();
         is("");
-        replace(&path, write("b")).unwrap();
+        replace(&path, &kept, write("b")).unwrap();
         let fails = |p: &Path| {
             std::fs::write(p, "half")?;
             anyhow::bail!("chown")
         };
-        assert!(replace(&path, fails).is_err());
+        assert!(replace(&path, &kept, fails).is_err());
         is("b");
         assert!(!new.exists());
+    }
+
+    /// The old node is root's before its name is gone, and the VMM's again if the name stays.
+    #[test]
+    fn a_node_is_taken_from_the_vmm_with_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data");
+        std::fs::write(&path, "a").unwrap();
+        let me = std::fs::metadata(&path).unwrap().uid();
+        let said = std::cell::RefCell::new(Vec::new());
+        let give = |f: &File, uid| {
+            let there =
+                std::fs::metadata(&path).is_ok_and(|m| m.ino() == f.metadata().unwrap().ino());
+            said.borrow_mut().push((uid, there));
+            Ok(())
+        };
+        let make = |p: &Path| Ok(std::fs::write(p, "b")?);
+        replace(&path, &give, make).unwrap();
+        assert_eq!(said.take(), [(0, true)]);
+        assert!(disowned(&path, &give, || anyhow::bail!("rename")).is_err());
+        assert_eq!(said.take(), [(0, true), (me, true)]);
+        // One that can't be taken away keeps its name, and nothing takes its place.
+        let refused = |_: &File, _| anyhow::bail!("chown");
+        assert!(replace(&path, &refused, |p| Ok(std::fs::write(p, "c")?)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "b");
+        disowned(&path, &give, || Ok(std::fs::remove_file(&path)?)).unwrap();
+        assert_eq!(said.take(), [(0, true)]);
+        // Nothing there is nothing to take.
+        disowned(&path, &give, || Ok(())).unwrap();
+        assert!(said.take().is_empty());
+    }
+
+    #[test]
+    fn a_jail_without_a_node_has_nothing_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        DataDrive::default().remove().unwrap();
+        DataDrive::jailed(dir.path(), 200_002).remove().unwrap();
+        DataDrive::remove_in(dir.path()).unwrap();
     }
 
     #[test]
@@ -132,12 +240,22 @@ mod tests {
         std::fs::create_dir(dir.path().join("drives")).unwrap();
         let drive = DataDrive::jailed(dir.path(), 200_002);
         let node = dir.path().join(INSIDE);
+        let kept = dir.path().join("kept");
         for n in ["1", "2", "1"] {
             let img = dir.path().join(n);
             std::fs::write(&img, [0; 4096]).unwrap();
             let dev = sh(&format!("losetup -f --show {}", img.display()));
             let dev = Path::new(dev.trim());
+            let _ = std::fs::remove_file(&kept);
+            let linked = std::fs::hard_link(&node, &kept).is_ok();
             let seen = drive.seen_as(dev);
+            if linked {
+                assert_eq!(
+                    std::fs::metadata(&kept).unwrap().uid(),
+                    0,
+                    "a kept link opens"
+                );
+            }
             let (want, got) = (std::fs::metadata(dev), std::fs::metadata(&node));
             sh(&format!("losetup -d {}", dev.display()));
             assert_eq!(seen.unwrap(), Path::new(INSIDE));
@@ -146,5 +264,10 @@ mod tests {
             assert_eq!((got.uid(), got.mode() & 0o777), (200_002, 0o600));
         }
         assert!(drive.seen_as(&dir.path().join("1")).is_err(), "a file");
+        std::fs::remove_file(&kept).unwrap();
+        std::fs::hard_link(&node, &kept).unwrap();
+        drive.remove().unwrap();
+        assert!(!node.exists());
+        assert_eq!(std::fs::metadata(&kept).unwrap().uid(), 0);
     }
 }

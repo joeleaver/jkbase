@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::FenceToken;
+use crate::pins::Pins;
 use std::collections::HashMap;
 
 enum At {
@@ -81,6 +82,8 @@ pub struct Copies {
     place: Place,
     /// Where the images are, `<id>.img`.
     disks: PathBuf,
+    /// The disks' own, which a move of the VM changes.
+    pins: Pins,
 }
 
 /// Ends a preparation: drops what it made, and only then forgets it.
@@ -105,12 +108,13 @@ impl Copies {
         self.map.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn new(place: Place, disks: PathBuf) -> Self {
+    pub(crate) fn new(place: Place, disks: PathBuf, pins: Pins) -> Self {
         Self {
             map: Arc::default(),
             closed: Arc::default(),
             place,
             disks,
+            pins,
         }
     }
 
@@ -127,6 +131,9 @@ impl Copies {
     /// copy of the disk is at work, or anything is left of one.
     pub fn prepare(&self, id: &str) -> Result<AtWork> {
         validate_id(id)?;
+        if !self.place.is_of(id) {
+            return err(format!("{id} is not a disk of these"));
+        }
         let (cancel, alive) = (Cancel::default(), Arc::new(()));
         {
             let mut map = self.map();
@@ -411,6 +418,30 @@ impl Copies {
             return Ok(Some(d.loop_dev().to_path_buf()));
         }
         loop_open_by(pid, &self.img(id))
+    }
+
+    /// Hold `dev`, the live device of `id`'s copy or a loop of its image, for a VM that is to be let on
+    /// to it or was found there. Before a jailed one's node names it: with nobody holding it the VMM
+    /// could free the number, and open what gets it next. Does nothing where pins aren't kept
+    /// ([`LocalLoop::keeping_pins`](crate::LocalLoop::keeping_pins)), as do the two below.
+    pub fn pin_also(&self, id: &str, dev: &Path) -> Result<()> {
+        match self.devices(id) {
+            Some(d) if d.node() == dev => self.pins.also_device(id, dev, || d.check_live()),
+            _ => self.pins.also_loop(id, dev, &self.img(id)),
+        }
+    }
+
+    /// The VM is on `dev` and nothing in its jail leads elsewhere: let go of what else is held. An
+    /// error, and nothing changes, if `dev` isn't held. Writes no page in a move, whose [`There`] or
+    /// [`Back`] has the device that was left open still.
+    pub fn pin_only(&self, id: &str, dev: &Path) -> Result<()> {
+        self.pins.only(id, dev)
+    }
+
+    /// The VM is on loop B for good: it stays bound over a server's end, as an attach's loop does. Not
+    /// in a pause, as it waits for the I/O in flight.
+    pub fn keep_bound(&self, id: &str, dev: &Path) -> Result<()> {
+        self.pins.keep_bound(dev, &self.img(id))
     }
 
     /// The copy is worth nothing. Waits for nobody.
