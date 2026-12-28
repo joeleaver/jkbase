@@ -320,8 +320,6 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     write_many(&wide.collect::<Vec<_>>()).await;
     let out = (0..MANY).map(|n| (&carol, format!("out {n}"), &[FRIEND][..]));
     write_many(&out.collect::<Vec<_>>()).await;
-    mail.manage("x:Account/set", json!({"destroy": [gone.account_id]}))
-        .await;
     let copied = waiting(&mail).await.len();
     assert_eq!(copied, MANY + WIDE + 6);
     // As old as a restored one is: past its end.
@@ -333,6 +331,9 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     // the relay within two seconds, before the host could have asked: shown at the end.
     let relay = Relay::open().await;
     let mut held = serve_held(&mail).await;
+    // Only now: a try after it would fail for good.
+    mail.manage("x:Account/set", json!({"destroy": [gone.account_id]}))
+        .await;
     change(
         &mail,
         &old,
@@ -354,7 +355,10 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
     ];
     let all = AllMailboxes::of_rows(table.into_iter().map(anyhow::Ok)).unwrap();
     let outside = for_outside(&waiting(&mail).await, &ours);
-    let bobs_own = waits_for(&mail, &[BOB]).await["id"].clone();
+    // Among the first due, however often it was tried while the others were written.
+    let bobs_own = waits_for(&mail, &[BOB]).await;
+    bob_is_due(&mail, std::slice::from_ref(&bobs_own), due).await;
+    let bobs_own = bobs_own["id"].clone();
     let bobs_own = bobs_own.as_str().unwrap();
     assert!(!outside.contains(bobs_own) && outside.len() == copied - 1);
     let due_first = waiting_ids(&mail).await.into_iter().take(QUEUE_PORTION);
@@ -449,6 +453,8 @@ pub async fn a_restored_queue_is_cancelled_in_silence() {
         bob == "Scheduled" || bob == "TemporaryFailure"
     });
     assert_eq!(bobs.count(), ours.len(), "none of ours is cancelled");
+    // All are tried at once when it opens, and none at a time of its own.
+    bob_is_due(&mail, &ours, due).await;
     // Not before the others.
     let hidden = waits_for(&mail, &[BOB, GONE]).await;
     let later = "2150-01-01T00:00:00Z";
