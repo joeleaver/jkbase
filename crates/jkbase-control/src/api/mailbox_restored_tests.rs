@@ -90,6 +90,11 @@ async fn the_owner_is_told_and_nobody_else() {
     );
     let (_, plane) = call(&st, "t1", "GET", "/projects/a/mail/plane", j!({})).await;
     assert_eq!(plane["restoring"], true);
+    assert_eq!(r["stopped"], false);
+    st.store.revoke_mail("a", "", 9).unwrap();
+    let (_, v) = call(&st, "t1", "GET", OWNERS, j!({})).await;
+    let r = &v["restore"];
+    assert_eq!((&r["restoring"], &r["stopped"]), (&j!(true), &j!(true)));
 
     let (s, v) = call(&st, "t2", "GET", OWNERS, j!({})).await;
     assert_eq!(s, StatusCode::NOT_FOUND);

@@ -7,7 +7,7 @@
 
 use super::mailboxes::{answer, not_available, not_enabled};
 use super::*;
-use crate::store::{MailboxPlane, QueueDrop, QueueDropped, Restore, StepsFailure};
+use crate::store::{MailboxPlane, PlaneState, QueueDrop, QueueDropped, Restore, StepsFailure};
 
 #[derive(Serialize)]
 pub struct RestoreAnswer {
@@ -20,12 +20,14 @@ pub struct RestoreAnswer {
 pub struct RestoreReport {
     /// While it is, nobody can read or send mail, and what arrives waits.
     pub restoring: bool,
+    /// The project's mail is off or revoked: the steps wait until it is on again.
+    pub stopped: bool,
     pub restored_unix: u64,
     /// When the copy was taken: what came or changed later isn't on the disk.
     pub taken_unix: u64,
     pub through_unix: Option<u64>,
     pub cancelled: Vec<CancelledStatus>,
-    /// At least so many letters beyond those listed.
+    /// About so many letters beyond those listed.
     pub cancelled_more: u64,
     /// The mailboxes the copy didn't have, by their address: made again, empty.
     pub remade: Vec<String>,
@@ -89,6 +91,7 @@ fn report(state: &AppState, plane: &MailboxPlane, operator: bool) -> RestoreAnsw
         });
         RestoreReport {
             restoring: plane.in_restore(),
+            stopped: matches!(plane.state, PlaneState::Off | PlaneState::Revoked),
             restored_unix: r.restored_at / 1_000_000,
             taken_unix: r.taken_unix,
             through_unix: r.through_unix,

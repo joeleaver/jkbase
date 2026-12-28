@@ -62,7 +62,8 @@ pub struct Restore {
     pub through_unix: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cancelled: Vec<CancelledLetter>,
-    /// So many letters beyond those listed.
+    /// About so many letters beyond those listed: one that comes back after hundreds of others is
+    /// counted again.
     #[serde(default)]
     pub cancelled_more: u64,
     /// The last of those, by a hash of the id: after a kill the last portion is listed again, and must
@@ -299,7 +300,8 @@ impl Store {
     /// List a portion of the letters, **before** any of it is cancelled; the next one only when this
     /// one is gone from the queue. So after a kill the last portion alone can come again, in one or
     /// two, and each letter is in the list, with the `now` it first came, or counted in
-    /// `cancelled_more`, once. One that comes again for more people is listed for them too.
+    /// `cancelled_more`, there once unless hundreds of others came between. One that comes
+    /// again for more people is listed for them too.
     /// `None`: the plane changed since `seen`; then cancel nothing.
     pub fn list_cancelled_mail(
         &self,
