@@ -138,7 +138,7 @@ fn what_a_guest_lists_is_bounded() {
     let many: Vec<_> = (0..200).map(|n| long(&format!("r{n}"))).collect();
     let r = list(&s, &many);
     let bytes = serde_json::to_vec(&r.cancelled).unwrap().len();
-    assert!(bytes < Store::CANCELLED_BYTES + Store::CANCELLED_LISTED + 2);
+    assert!(bytes < 17 << 10, "{bytes} read at every RCPT");
     assert_eq!(r.cancelled.len() as u64 + r.cancelled_more, 201);
 }
 
