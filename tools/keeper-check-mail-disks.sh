@@ -7,7 +7,7 @@
 #
 # <dir> gets
 #   good       a mailbox whose server was killed; `body` and `table` name one file of each kind in it
-#   photos     contacts and events too large for the server to list a page of
+#   photos     contacts and events too large for the server to list a page of, and large notices
 #   new        a store with nobody in it yet
 #   full       `good` with no room for anything more
 #   cut-*      the disk of a server that stores letters, as a power cut would leave it: copied while
@@ -66,7 +66,7 @@ image "$W/good" good 256M
 }
 COST=1 tools/keeper-check-mailbox.py "$PROGRAM" "$CONFIG" "$W/good"
 PHOTOS=150 tools/keeper-check-mailbox.py "$PROGRAM" "$CONFIG" "$W/photos" 3
-image "$W/photos" photos 256M
+image "$W/photos" photos 512M
 tools/keeper-check-mailbox.py "$PROGRAM" "$CONFIG" "$W/new" 0
 image "$W/new" new 64M
 

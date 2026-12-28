@@ -212,8 +212,10 @@ async fn store_cases(b: &mut Bench) {
     .await;
     b.full = true;
     let d = Disk::of(b, "photos");
-    d.check("  contacts and events with photos", Good, DAY)
+    let said = d
+        .check("  large contacts, events and notices", Good, DAY)
         .await;
+    assert!(matches!(said, Outcome::Good(g) if g.whole_store));
     let d = Disk::of(b, "new");
     d.check("  nobody in it yet", Good, DAY).await;
     let d = Disk::of(b, "full");

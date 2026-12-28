@@ -4,7 +4,8 @@
   sudo tools/keeper-check-mailbox.py <stalwart> <config.json> <dir> [letters]
   sudo LOAD=1 tools/keeper-check-mailbox.py <stalwart> <config.json> <dir>    store letters until killed
   sudo COST=1 tools/keeper-check-mailbox.py <stalwart> <config.json> <dir>    what a check's server costs
-  sudo PHOTOS=150 tools/keeper-check-mailbox.py <stalwart> <config.json> <dir> 3    also as many contacts and events of 100 KB
+  sudo PHOTOS=150 tools/keeper-check-mailbox.py <stalwart> <config.json> <dir> 3    also as many contacts and events of 100 KB,
+                                                                                    and large notices of changes to a calendar
 
 <dir> gets volumes/mailbox as the mail VM has it: the tree and the bodies' files, root's as there. The
 program runs in <dir>'s own root (it is static), in a network namespace without a way out, and is
@@ -69,9 +70,9 @@ def start():
     raise SystemExit("the mail server didn't answer")
 
 
-def ask(method, path, body=None, kind="application/json"):
+def ask(method, path, body=None, kind="application/json", auth=AUTH):
     c = http.client.HTTPConnection("127.0.0.1", 8080, timeout=60)
-    c.request(method, path, body, {"Authorization": AUTH, "Content-Type": kind})
+    c.request(method, path, body, {"Authorization": auth, "Content-Type": kind})
     r = c.getresponse()
     said = r.read()
     return r.status, said
@@ -170,6 +171,26 @@ def store_large(account, n):
         assert name == "error" and said["type"] == "serverUnavailable", f"the server gives {len(ids)} large ones of {kind} at once"
 
 
+def store_notices(name, account, reader, n):
+    """Each has the whole of the event it is about. The server makes one if anybody else may read the calendar."""
+    calendar = call("Calendar/get", {"accountId": account})["list"][0]["id"]
+    call("Calendar/set", {"accountId": account, "update": {calendar: {"shareWith": {reader: {"mayReadItems": True}}}}})
+    auth = "Basic " + base64.b64encode(f"{name}@example.com%admin:made-up".encode()).decode()
+    for i in range(n):
+        words = random.Random(f"notice {i}").randbytes(220_000).hex()
+        lines = "\r\n ".join(words[at:at + 70] for at in range(0, len(words), 70))
+        event = (f"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//made up//EN\r\nBEGIN:VEVENT\r\nUID:noticed-{i}\r\n"
+                 f"DTSTAMP:20261201T100000Z\r\nDTSTART:20261201T100000Z\r\nSUMMARY:noticed {i}\r\n"
+                 f"DESCRIPTION:\r\n {lines}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+        status, said = ask("PUT", f"/dav/cal/{name}%40example.com/default/noticed-{i}.ics", event.encode(), "text/calendar", auth)
+        assert status == 201, (status, said[:300])
+    # Else they prove nothing.
+    ids = all_ids("CalendarEventNotification/query", {"accountId": account})
+    assert len(ids) == n, f"{len(ids)} notices of {n}"
+    said = call("CalendarEventNotification/get", {"accountId": account, "ids": ids, "properties": ["event"]})
+    assert len(json.dumps(said)) > 64 << 20, "the notices are less than the check reads of one answer"
+
+
 def written():
     used = subprocess.run(["du", "-sm", os.path.join(over, "upper")], capture_output=True, text=True, check=True)
     return int(used.stdout.split()[0])
@@ -216,7 +237,8 @@ p = start()
 if cost:
     began, wrote = time.time(), 0
     for account in all_ids("x:Account/query", {}):
-        for kind, asked in (("Email", "blobId"), ("CalendarEvent", "title"), ("ContactCard", "name"), ("FileNode", "blobId")):
+        for kind, asked in (("Email", "blobId"), ("CalendarEvent", "title"), ("ContactCard", "name"), ("FileNode", "blobId"),
+                            ("CalendarEventNotification", "comment")):
             ids = all_ids(f"{kind}/query", {"accountId": account})
             for at in range(0, len(ids), 500):
                 call(f"{kind}/get", {"accountId": account, "ids": ids[at:at + 500], "properties": [asked]})
@@ -248,6 +270,7 @@ def restart():
 p = restart()
 manual = {"@type": "Manual"}
 FEW = 10
+NOTICES = 160
 boxes = {}
 if letters:
     domain = made("x:Domain", {"name": "example.com", "dkimManagement": manual, "dnsManagement": manual,
@@ -268,6 +291,7 @@ for name, box in boxes.items():
     store_rules(box[0], name)
     if photos and name == "ann":
         store_large(box[0], photos)
+        store_notices(name, box[0], boxes["ben"][0], NOTICES)
 p.kill()
 p.wait()
 os.rename(os.path.join(root, "data"), data)
