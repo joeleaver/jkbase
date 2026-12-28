@@ -25,7 +25,7 @@ use jkbase_common::vm_paths;
 use jkbase_control::store::{MailboxPlane, PlaneState, PlaneStep, Store, UpgradeStep};
 use jkbase_proxy::DomainMap;
 use jkbase_proxy::mail_ports::sessions::MailSessions;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::Duration;
@@ -58,9 +58,13 @@ struct Notes {
     /// Projects at a step.
     busy: HashSet<String>,
     pace: Pace,
-    /// Planes whose image was compared with the facts of this server.
-    facts_seen: HashSet<String>,
+    /// Planes whose image has the facts of this server, and what of a restore was in them.
+    facts_seen: HashMap<String, RestoreFacts>,
 }
+
+/// What the facts say of a restore: when it was, and whether its hold lasts. All of them that changes
+/// while this server runs.
+type RestoreFacts = (Option<u64>, bool);
 
 /// What a project needs next.
 #[derive(Debug, PartialEq, Eq)]
@@ -77,8 +81,10 @@ enum Next {
     Boot,
     /// It failed: back to `starting`.
     Retry,
-    /// Down and up again, for this.
-    Again(&'static str),
+    /// Down and up again, for a larger disk.
+    Grow,
+    /// Down and up again, for other facts.
+    Tell,
     /// It sleeps, and its disk is gone: `failed`, for no start can help.
     Lost,
     /// It should be running and isn't: down for good, then an ordinary boot.
@@ -125,8 +131,9 @@ fn next(left: bool, plane: Option<&MailboxPlane>, differs: Differs) -> Next {
         PlaneState::Failed => Next::Retry,
         PlaneState::On if differs.dead => Next::Revive,
         PlaneState::On if differs.disk_lost => Next::Lost,
-        PlaneState::On if differs.disk_grows => Next::Again("a larger disk"),
-        PlaneState::On if differs.facts => Next::Again("other facts"),
+        // Before the disk, whose room may never come: it can be what ends a restore's hold.
+        PlaneState::On if differs.facts => Next::Tell,
+        PlaneState::On if differs.disk_grows => Next::Grow,
         PlaneState::Upgrading if just_begun(plane) => Next::Upgrade,
         // A newer version's state isn't ours.
         PlaneState::On | PlaneState::Upgrading | PlaneState::Unknown => Next::Nothing,
@@ -198,33 +205,33 @@ impl Keeper {
     }
 
     /// Whether the image says something else than this server would. Asked until it doesn't, then
-    /// not again: a running server's own facts don't change.
+    /// not again before the plane's restore says something else. What can't be read is no answer: what
+    /// runs is left as it is, and it is asked again later.
     fn facts_differ(&self, store: &Store, data_dir: &Path, plane: &MailboxPlane) -> bool {
-        if self
-            .notes
-            .lock()
-            .unwrap()
-            .facts_seen
-            .contains(&plane.mbx_id)
+        let id = &plane.mbx_id;
+        let restore = plane.restore.as_ref();
+        let now: RestoreFacts = (restore.map(|r| r.restored_at), plane.in_restore());
         {
-            return false;
+            let notes = self.notes.lock().unwrap();
+            if notes.facts_seen.get(id) == Some(&now) || !notes.pace.may(id, Try::Facts) {
+                return false;
+            }
         }
-        let settled = || {
-            let mut notes = self.notes.lock().unwrap();
-            notes.facts_seen.insert(plane.mbx_id.clone());
-            false
-        };
         let image = vm_paths::metadata_image(data_dir, &vm_id(&plane.project_id, VmRole::Mail));
         match (
             layer_plan::mail_facts_of(&image),
             self.about.facts(store, plane),
         ) {
             (Ok(Some(is)), Ok(should)) if is != should => true,
-            (Ok(Some(_)), Ok(_)) => settled(),
-            // Keep what runs.
+            (Ok(Some(_)), Ok(_)) => {
+                let mut notes = self.notes.lock().unwrap();
+                notes.facts_seen.insert(id.clone(), now);
+                false
+            }
             (Ok(None), _) | (Err(_), _) | (_, Err(_)) => {
-                warn!(project = %plane.project_id, "mail VM's facts can't be compared; left as they are");
-                settled()
+                warn!(project = %plane.project_id, "mail VM's facts can't be compared; left as they are for now");
+                self.pace(|p| p.tried(id, Try::Facts));
+                false
             }
         }
     }
@@ -311,7 +318,8 @@ impl Keeper {
             Next::Upgrade => (&self.upgrades, self.pace(|p| p.may_end(project))),
             Next::Lost => (&self.ends, true),
             Next::Boot | Next::Retry => (&self.boots, self.pace(|p| p.may(mbx_id, Try::Boot))),
-            Next::Again(_) => (&self.boots, self.pace(|p| p.may(mbx_id, Try::Again))),
+            Next::Grow => (&self.boots, self.pace(|p| p.may(mbx_id, Try::Grow))),
+            Next::Tell => (&self.boots, self.pace(|p| p.may(mbx_id, Try::Facts))),
         };
         if !may {
             return Ok(());
@@ -374,16 +382,27 @@ impl Keeper {
                     self.boot(&store, &plane).await?;
                 }
             }
-            (Next::Again(why), Some(plane)) => {
+            (change @ (Next::Grow | Next::Tell), Some(plane)) => {
                 if blocked(&store, project) {
                     return Ok(());
                 }
+                let tells = change == Next::Tell;
                 // One that serves on without the change isn't restarted for it at every round.
-                self.pace(|p| p.tried(&plane.mbx_id, Try::Again));
+                let what = if tells { Try::Facts } else { Try::Grow };
+                self.pace(|p| p.tried(&plane.mbx_id, what));
                 store.mail_vm_records_readable()?;
                 let wanted = store.mail_disk_mib(project)?;
-                // Asked before it goes down: it serves on with the disk it has.
-                let _room = self.room.reserve(&data_dir, project, wanted)?;
+                // Asked before it goes down: it serves on with the disk it has. With other facts it
+                // starts on that disk if there is no room, as after a crash.
+                let _room = match self.room.reserve(&data_dir, project, wanted) {
+                    Err(_) if tells => None,
+                    room => Some(room?),
+                };
+                let why = if tells {
+                    "other facts"
+                } else {
+                    "a larger disk"
+                };
                 info!(%project, why, "mail VM restarts");
                 if let Some(plane) = store.step_mailbox_plane(&plane, PlaneStep::Starting)? {
                     self.boot(&store, &plane).await?;

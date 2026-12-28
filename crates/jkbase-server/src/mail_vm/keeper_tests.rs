@@ -1,5 +1,6 @@
 use super::*;
 use crate::mail_vm::unproven_tests::vm_of;
+use jkbase_common::mailbox::MailboxFacts;
 use jkbase_control::store::PlaneEnable;
 use serde_json::json;
 
@@ -212,8 +213,8 @@ fn what_comes_next() {
         ..facts
     };
     assert_eq!(of("on", lost), Next::Lost);
-    assert!(matches!(of("on", grows), Next::Again(_)));
-    assert!(matches!(of("on", facts), Next::Again(_)));
+    assert_eq!(of("on", grows), Next::Grow);
+    assert_eq!(of("on", facts), Next::Tell);
     let dead = Differs {
         dead: true,
         ..grows
@@ -227,63 +228,106 @@ fn what_comes_next() {
     assert_eq!(next(false, None, same), Next::Nothing);
 }
 
+impl Rig {
+    /// An image that says what the server would now, changed by `change`.
+    fn bake(&self, change: impl FnOnce(&mut MailboxFacts)) {
+        let mut facts = self.keeper.about.facts(&self.store, &self.plane()).unwrap();
+        change(&mut facts);
+        let image = vm_paths::metadata_image(self.dir.path(), "shop.mail");
+        std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let json = serde_json::to_vec(&facts).unwrap();
+        std::fs::write(stage.path().join(facts.file()), json).unwrap();
+        let _ = std::fs::remove_file(&image);
+        let class = jkbase_orch::host_io::IoClass::Service;
+        jkbase_orch::build_image::build_ro_ext4_from_dir(stage.path(), &image, 1, class).unwrap();
+    }
+
+    fn differ(&self) -> bool {
+        let plane = self.plane();
+        self.keeper
+            .facts_differ(&self.store, self.dir.path(), &plane)
+    }
+
+    /// The disk is a tenth of what the quotas ask for, and the host has promised all its room.
+    fn no_room_to_grow(&self) {
+        let sized = |path: &Path, len| std::fs::File::create(path).unwrap().set_len(len).unwrap();
+        sized(&self.disk(), 100 << 20);
+        sized(&self.disk().with_file_name("big.mail.img"), 8 << 40);
+    }
+}
+
 /// Other facts are found until the image has them, not only the first time it is looked at.
 #[tokio::test]
 async fn other_facts_are_noticed_until_the_image_has_them() {
     let r = rig();
-    let plane = r.plane();
-    let image = vm_paths::metadata_image(r.dir.path(), "shop.mail");
-    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
-    let stage = r.dir.path().join("stage");
-    std::fs::create_dir(&stage).unwrap();
-    let bake = |hostname: Option<&str>| {
-        let mut facts = r.keeper.about.facts(&r.store, &plane).unwrap();
-        if let Some(h) = hostname {
-            facts.hostname = h.into();
-        }
-        let _ = std::fs::remove_file(&image);
-        let json = serde_json::to_vec(&facts).unwrap();
-        std::fs::write(stage.join("_mailbox.json"), json).unwrap();
-        let class = jkbase_orch::host_io::IoClass::Service;
-        jkbase_orch::build_image::build_ro_ext4_from_dir(&stage, &image, 1, class).unwrap();
-    };
-    let differ = || r.keeper.facts_differ(&r.store, r.dir.path(), &plane);
-    bake(Some("old.example.com"));
-    assert!(differ() && differ());
-    bake(None);
-    assert!(!differ());
+    r.bake(|f| f.hostname = "old.example.com".into());
+    assert!(r.differ() && r.differ());
+    r.bake(|_| ());
+    assert!(!r.differ());
 }
+
+/// Or the hold of a restore would stay for as long as this server runs.
+#[tokio::test(start_paused = true)]
+async fn facts_that_couldnt_be_read_are_asked_for_again() {
+    let r = rig();
+    assert!(!r.differ(), "no image");
+    r.bake(|f| f.hostname = "old.example.com".into());
+    assert!(!r.differ(), "not at every round");
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert!(r.differ());
+}
+
+const RESTORED: u64 = 1_798_000_000_000_000;
 
 /// The end of a restore's hold is told to the VM as other facts, with a start; `restored_at` stays, or
 /// it would start once more.
 #[tokio::test]
 async fn the_facts_hold_the_queue_for_as_long_as_the_hold_lasts() {
     let r = rig();
-    let facts = |plane: &MailboxPlane| r.keeper.about.facts(&r.store, plane).unwrap();
-    let mut plane = r.plane();
-    let before = facts(&plane);
+    let facts = || r.keeper.about.facts(&r.store, &r.plane()).unwrap();
+    let before = facts();
     assert_eq!((before.restored_at, before.hold_queue), (None, false));
 
-    let at = 1_798_000_000_000_000;
-    let mbx = plane.mbx_id.clone();
-    (r.store.hold_restored_mail("shop", &mbx, at, 1, 2)).unwrap();
-    plane = r.plane();
-    let held = facts(&plane);
-    assert_eq!((held.restored_at, held.hold_queue), (Some(at), true));
+    let mbx = r.plane().mbx_id;
+    (r.store.hold_restored_mail("shop", &mbx, RESTORED, 1, 2)).unwrap();
+    let held = facts();
+    assert_eq!((held.restored_at, held.hold_queue), (Some(RESTORED), true));
     assert_eq!(held.validate(), Ok(()));
 
-    r.store.mail_restore_through(&plane, 3).unwrap();
-    plane = r.plane();
-    let after = facts(&plane);
-    assert_eq!((after.restored_at, after.hold_queue), (Some(at), false));
-    let differs = Differs {
-        facts: held != after,
-        ..Differs::default()
-    };
+    r.store.mail_restore_through(&r.plane(), 3).unwrap();
+    let after = facts();
     assert_eq!(
-        next(false, Some(&plane), differs),
-        Next::Again("other facts")
+        (after.restored_at, after.hold_queue),
+        (Some(RESTORED), false)
     );
+}
+
+/// Without that start the plane is open and delivers nothing. Neither a disk that can't grow keeps it
+/// from coming, nor that the facts were compared, and right, before the restore and in it.
+#[tokio::test]
+async fn the_hold_ends_with_a_start_though_the_disk_has_no_room_to_grow() {
+    let r = rig();
+    r.on().await;
+    r.bake(|_| ());
+    r.no_room_to_grow();
+    // For the disk alone it isn't taken down.
+    r.round(true).await;
+    assert!(!r.differ());
+    assert_eq!(r.plane().state, PlaneState::On);
+
+    let mbx = r.plane().mbx_id;
+    (r.store.hold_restored_mail("shop", &mbx, RESTORED, 1, 2)).unwrap();
+    r.bake(|_| ());
+    assert!(!r.differ());
+    r.store.mail_restore_through(&r.plane(), 3).unwrap();
+    let through = r.plane();
+    assert_eq!(through.state, PlaneState::On);
+    r.round(true).await;
+    // There is no layer here to start from: that it was tried is what counts.
+    let plane = r.plane();
+    assert_eq!(plane.state, PlaneState::Failed, "{plane:?}");
+    assert!(plane.state_seq > through.state_seq);
 }
 
 #[tokio::test]
