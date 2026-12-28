@@ -30,6 +30,7 @@ pub(super) mod server;
 use bucket::Bucket;
 
 const ADMIN: &str = "made-for-the-run";
+const TOKEN: &str = "JKBASE_TOKEN";
 const CONFIG: &str = "backup.toml";
 const SOURCE: &str = "https://onbox.example/source-1";
 /// Longer than the mail server waits after its second try.
@@ -56,6 +57,29 @@ fn shipped(program: &str, args: &[&str]) -> String {
     println!("$ {program} {}\n{said}{errors}", args.join(" "));
     assert!(out.status.success(), "{program} {args:?}: {}", out.status);
     said
+}
+
+/// The shop's owner, who may ask the API.
+fn owners_token(data: &Path) -> String {
+    use jkbase_control::auth;
+    let store = Store::open(&data.join("control.redb")).unwrap();
+    let tenant = auth::Tenant {
+        id: "t1".into(),
+        email: "owner@else.example".into(),
+        password_hash: None,
+        created_at: 1,
+    };
+    store.create_tenant(&tenant).unwrap();
+    let token = auth::generate_token();
+    let row = auth::ApiToken {
+        id: auth::generate_id(),
+        tenant_id: tenant.id,
+        name: "phone".into(),
+        token_hash: auth::hash_token(&token).unwrap(),
+        created_at: 1,
+    };
+    store.save_api_token(&row).unwrap();
+    token
 }
 
 fn private(path: &Path, text: &str) {
@@ -179,10 +203,10 @@ impl<'a> Pass<'a> {
         begun.elapsed()
     }
 
-    /// What the API answers the operator's token.
+    /// What the API answers the owner.
     fn api(&self, path: &str) -> Value {
         let url = format!("http://127.0.0.1:{}{path}", self.api);
-        let auth = format!("authorization: Bearer {ADMIN}");
+        let auth = format!("authorization: Bearer {}", std::env::var(TOKEN).unwrap());
         let out = Command::new("curl")
             .args(["-sS", "--fail-with-body", "-H", &auth, &url])
             .output()
@@ -250,6 +274,9 @@ fn mail_comes_back_from_its_nightly_copy() {
     // SAFETY: nothing else in this process reads or sets the environment now.
     unsafe { std::env::set_var("SSL_CERT_FILE", &ca) };
     shop(&data);
+    let owner = owners_token(&data);
+    // SAFETY: as above. The shipped CLI takes it from here too.
+    unsafe { std::env::set_var(TOKEN, owner) };
     let disk = data.join("mail/data-disks/shop.mail.img");
 
     // 1. Mail in, by the real way.
