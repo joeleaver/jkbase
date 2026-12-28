@@ -55,13 +55,7 @@ fn a_good_files_verdict_confirms_the_catalogues_seq() {
         VerdictOutcome::Recorded
     );
     assert_eq!(s.confirmed_index_seq("alpha").unwrap(), Some(42));
-    assert_eq!(
-        verdict(&s, "r/n"),
-        Some(CopyVerdict {
-            good: true,
-            checked_unix: 200
-        })
-    );
+    assert_eq!(verdict(&s, "r/n"), Some(CopyVerdict::new(true, 200)));
     // A late or replayed report can't overwrite a newer verdict.
     assert_eq!(
         s.record_copy_verdict("r/n", "v1", false, 150).unwrap(),
@@ -218,10 +212,10 @@ fn verdicts_together_do_what_each_would_alone() {
     let (s, _d) = store();
     let item = files_copies(&s);
     let rows = [
-        ("r/x", "v1", true, 100),
-        ("r/h", "v1", true, 100),
-        ("r/n", "v1", true, 100),
-        ("r/n", "v1", false, 90),
+        ("r/x", "v1", CopyVerdict::new(true, 100)),
+        ("r/h", "v1", CopyVerdict::new(true, 100)),
+        ("r/n", "v1", CopyVerdict::new(true, 100)),
+        ("r/n", "v1", CopyVerdict::new(false, 90)),
     ];
     use VerdictOutcome::*;
     assert_eq!(
@@ -245,9 +239,35 @@ fn verdicts_together_do_what_each_would_alone() {
         copies.insert(key.as_str(), row.as_slice()).unwrap();
     }
     txn.commit().unwrap();
-    let rows = [("r/n", "v1", false, 300), ("r/none", "v1", true, 300)];
+    let rows = [
+        ("r/n", "v1", CopyVerdict::new(false, 300)),
+        ("r/none", "v1", CopyVerdict::new(true, 300)),
+    ];
     assert!(s.record_copy_verdicts(&rows).is_err());
     assert!(verdict(&s, "r/n").unwrap().good);
+}
+
+/// How far the check went is kept, also when a report says it only later, of the same check; and a row from
+/// before it was kept is read as one that doesn't say.
+#[test]
+fn how_far_a_check_went_is_kept() {
+    let (s, _d) = store();
+    files_copies(&s);
+    let plain = CopyVerdict::new(true, 100);
+    let far = CopyVerdict {
+        newest_may_be_missing: true,
+        whole_store: true,
+        ..plain
+    };
+    let row = serde_json::to_string(&plain).unwrap();
+    assert_eq!(row, r#"{"good":true,"checked_unix":100}"#);
+    assert_eq!(serde_json::from_str::<CopyVerdict>(&row).unwrap(), plain);
+    use VerdictOutcome::*;
+    for (said, outcome) in [(plain, Recorded), (far, Recorded), (far, Superseded)] {
+        let done = s.record_copy_verdicts(&[("r/n", "v1", said)]).unwrap();
+        assert_eq!(done, [outcome]);
+        assert_eq!(verdict(&s, "r/n"), Some(said));
+    }
 }
 
 /// Only the newest copy of the database there is now counts.

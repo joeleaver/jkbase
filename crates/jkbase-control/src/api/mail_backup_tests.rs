@@ -4,7 +4,7 @@ use super::mail_outbound_tests::{admin, json};
 use super::mailboxes::admin_list_planes;
 use super::mailboxes_tests::{call, ready};
 use super::*;
-use crate::store::{CopyFile, PlaneStep, SentObject};
+use crate::store::{CopyFile, CopyVerdict, PlaneStep, SentObject};
 use jkbase_common::disk_backup::{DiskAttempt, DiskCopyFailure};
 use jkbase_common::mail_backup::MailBackup;
 use serde_json::{Value, json as j};
@@ -85,6 +85,33 @@ async fn copied_and_checked_are_told_apart() {
 
     let (s, _) = call(&st, "t2", "GET", BACKUP, j!({})).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// What the keeper says of how far it looked reaches both; what it doesn't say is said not to be known.
+#[tokio::test]
+async fn how_far_a_check_went_is_shown_to_both() {
+    let (st, mbx_id) = world("mbx-backup-far", true).await;
+    let now = auth::timestamp();
+    copy(&st, &mbx_id, "r/1", now - 20);
+    let all = j!(["mail", "calendars", "contacts", "files"]);
+    for (at, whole_store, missing, read, told) in [
+        (1, false, false, j!(["mail"]), Value::Null),
+        (2, false, true, j!(["mail"]), j!(true)),
+        (3, true, true, all.clone(), j!(true)),
+        (4, true, false, all, j!(false)),
+    ] {
+        let v = CopyVerdict {
+            whole_store,
+            newest_may_be_missing: missing,
+            ..CopyVerdict::new(true, now + at)
+        };
+        st.store.record_copy_verdicts(&[("r/1", "v", v)]).unwrap();
+        let owners = call(&st, "t1", "GET", BACKUP, j!({})).await.1["mail"].clone();
+        for m in [operators(&st).await, owners] {
+            let c = &m["last_checked"];
+            assert_eq!((&c["read"], &c["newest_may_be_missing"]), (&read, &told));
+        }
+    }
 }
 
 /// Off, for both: a copy from before still shows, and nobody reads that all is well.

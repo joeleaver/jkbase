@@ -53,11 +53,13 @@ pub struct MailBackup {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckedCopy {
     pub copy: CopyTimes,
-    /// What was opened and read: `mail`, the letters. More may be named later (`calendars`,
-    /// `contacts`, `files`); what isn't named wasn't checked.
+    /// What was looked through: `mail`, the letters; and if the whole store was read `calendars`,
+    /// `contacts` and `files` too. What isn't named wasn't checked. Of many letters or files a check may
+    /// open only a sample.
     pub read: Vec<String>,
     /// The mail server's log ends in the middle of a write, so the newest changes may be missing, nobody
-    /// can say how many. `None`: the check didn't say.
+    /// can say how many. `false`: it shows no sign of that, which is no proof. `None`: the check didn't
+    /// say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newest_may_be_missing: Option<bool>,
 }

@@ -188,8 +188,8 @@ fn a_check_is_never_just_good() {
         newest_may_be_missing: None,
     };
     (m.last_copy, m.last_checked) = (Some(checked.copy), Some(checked));
-    let how = "Checked 1 hour ago: the copy as of 5 hours ago. Opened and read in it: letters; not checked: \
-               calendars, contacts, files";
+    let how = "Checked 1 hour ago: the copy as of 5 hours ago. Looked through in it: letters; not \
+               checked: calendars, contacts, files. Of many letters perhaps only a sample was opened";
     has(
         &said(&m),
         &["(checked)", how, "isn't known"],
@@ -203,7 +203,10 @@ fn a_check_is_never_just_good() {
         .extend(["calendars", "contacts", "files", "tasks"].map(String::from));
     has(
         &said(&m),
-        &["letters, calendars, contacts, files, tasks"],
+        &[
+            "letters, calendars, contacts, files, tasks",
+            "Of many letters and files perhaps only a sample",
+        ],
         &["newest changes", "not checked"],
     );
 }

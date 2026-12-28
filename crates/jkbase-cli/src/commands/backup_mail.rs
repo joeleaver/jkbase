@@ -109,13 +109,24 @@ fn checked(m: &MailBackup, c: &CheckedCopy, now: u64, out: &mut Vec<String>) {
     let not: Vec<_> = not.map(|(_, w)| *w).collect();
     let when = c.copy.checked_unix;
     let mut line = format!(
-        "Checked{}: the copy as of {}. Opened and read in it: {}",
+        "Checked{}: the copy as of {}. Looked through in it: {}",
         when.map_or("".into(), |t| format!(" {}", ago(t, now))),
         ago(c.copy.data_unix, now),
         read.join(", ")
     );
     if !not.is_empty() {
         line.push_str(&format!("; not checked: {}", not.join(", ")));
+    }
+    let many: Vec<_> = read
+        .iter()
+        .filter(|r| *r == "letters" || *r == "files")
+        .collect();
+    if !many.is_empty() {
+        let many: Vec<_> = many.iter().map(|r| r.as_str()).collect();
+        let many = many.join(" and ");
+        line.push_str(&format!(
+            ". Of many {many} perhaps only a sample was opened"
+        ));
     }
     out.push(line);
     match c.newest_may_be_missing {

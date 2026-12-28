@@ -136,13 +136,6 @@ pub enum CopySchedule {
     Hourly,
 }
 
-/// What the keeper found when it checked a copy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CopyVerdict {
-    pub good: bool,
-    pub checked_unix: u64,
-}
-
 /// How long the hourly bucket keeps a copy. Its row here outlives it.
 pub const HOURLY_LOCK_DAYS: u64 = 2;
 

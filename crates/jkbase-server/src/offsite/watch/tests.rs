@@ -170,6 +170,39 @@ async fn a_verdict_confirms_the_very_copy_it_names() {
     assert!(s.alerts.is_empty(), "{:?}", s.alerts);
 }
 
+/// How far the check went comes with it, by the way of one report's many and by that of one alone.
+#[tokio::test]
+async fn how_far_a_check_went_reaches_the_catalogue() {
+    for alone in [false, true] {
+        let mut b = bench().await;
+        let item = copied(&b.r.control, PROJECT, "r/a", 42);
+        let mut r = report(5, b.now);
+        let mut far = verdict("r/a", true, b.now);
+        (far.newest_may_be_missing, far.whole_store) = (true, true);
+        r.verdicts = vec![far];
+        if alone {
+            // Another copy's row that can't be read has each recorded by itself.
+            let other = b.r.control.project_generation(PROJECT).unwrap().unwrap();
+            let other = (b.r.control)
+                .backup_item(PROJECT, &other, ItemKind::Database, "database:x")
+                .unwrap();
+            let sent = SentObject {
+                name: "r/b".into(),
+                version_id: "v1".into(),
+            };
+            (b.r.control)
+                .record_backup_copy(&other, sent, b.now)
+                .unwrap();
+            jkbase_control::store::test_support::plant_item_row(&b.r.control, &other, b"{");
+            r.verdicts.push(verdict("r/b", true, b.now));
+        }
+        b.leave(&r);
+        b.look(b.now).await;
+        let kept = b.verdict_of(&item).unwrap();
+        assert!(kept.newest_may_be_missing && kept.whole_store, "{alone}");
+    }
+}
+
 /// Nothing changes by a report that is forged, cut off, misfiled, about another bucket, too old
 /// or of a time to come; each is shown as refused.
 #[tokio::test]

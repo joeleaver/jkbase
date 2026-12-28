@@ -5,7 +5,7 @@
 //! take neither the rest of its owner's backups nor the operator's list with it.
 
 use super::*;
-use crate::store::MailboxPlane;
+use crate::store::{CopyVerdict, MailboxPlane};
 use jkbase_common::backup::{CopyTimes, LATE_AFTER_SECS};
 use jkbase_common::disk_backup::DiskCopyFailure;
 use jkbase_common::mail_backup::{CheckedCopy, MailBackup, MailBackupState as State};
@@ -55,7 +55,8 @@ fn of_plane(
         out.newer_copy_bad = copies.newest_bad;
         out.last_attempt = row.last_attempt;
         out.last_copy = copies.last.as_ref().map(backup::times);
-        out.last_checked = copies.checked.map(|c| checked_mail(backup::times(&c)));
+        let checked = copies.checked.and_then(|c| Some((c.verdict?, c)));
+        out.last_checked = checked.map(|(v, c)| checked_mail(&v, backup::times(&c)));
     }
     let failed = out.last_attempt.and_then(|a| a.failed);
     out.state = match (on, failed, out.last_copy) {
@@ -78,13 +79,18 @@ pub(super) fn for_owner(mut m: MailBackup) -> MailBackup {
     m
 }
 
-/// A verdict doesn't say yet how far the check went, and one that doesn't is on the letters alone, with
-/// nothing known of the log's end. The one place to change when it does: by a fact of its own, never out
-/// of the keeper's `why`, which may quote the guest.
-fn checked_mail(copy: CopyTimes) -> CheckedCopy {
+/// How far the check of `copy` went, by the verdict's own facts and never by the keeper's words, which may
+/// quote the guest. One that didn't read the whole store is on the letters alone. Whoever sent it may not
+/// have known of the log's end, so there only a yes tells anything.
+fn checked_mail(v: &CopyVerdict, copy: CopyTimes) -> CheckedCopy {
+    let read: &[&str] = match v.whole_store {
+        true => &["mail", "calendars", "contacts", "files"],
+        false => &["mail"],
+    };
+    let missing = v.newest_may_be_missing;
     CheckedCopy {
         copy,
-        read: vec!["mail".into()],
-        newest_may_be_missing: None,
+        read: read.iter().map(|r| r.to_string()).collect(),
+        newest_may_be_missing: (missing || v.whole_store).then_some(missing),
     }
 }
