@@ -132,10 +132,16 @@ fn a_jailed_vm_sleeps_during_its_copy_and_wakes() {
     drop(d);
     let copy = read(&view, LEN);
     j.rt.block_on(async {
-        // The guest has no network: an agent that says yes to everything.
+        // The guest has no network: an agent whose mail server is well, or it would be stopped instead.
         let agent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ip = agent.local_addr().unwrap().to_string();
-        let app = axum::Router::new().fallback(async || "");
+        let well = serde_json::json!({"servers": [
+            {"name": crate::mail_vm::HEALTH_NAME, "running": true, "healthy": true},
+        ]});
+        let app = axum::Router::new().fallback(move || {
+            let well = well.clone();
+            async move { axum::Json(well) }
+        });
         tokio::spawn(async move { axum::serve(agent, app).await });
         let alloc = VmAllocation {
             project_id: j.id.clone(),
