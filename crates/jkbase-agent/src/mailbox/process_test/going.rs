@@ -4,6 +4,8 @@
 use super::downloads::{packed, store};
 use super::harness::*;
 use super::memory::room;
+use crate::mailbox::{Run, first_boot::RECOVERY_ADMIN, manifest};
+use jkbase_common::mailbox::IMAP_PORT;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -124,15 +126,27 @@ fn largest(dir: &Path) -> Option<(u64, PathBuf)> {
         .max()
 }
 
+/// Only for this test's server, to look into its queue, which the host's account may not.
+const ADMIN_PASSWORD: &str = "going-0123456789-0123456789";
+
+/// The server as it always runs, but with an administrator.
+async fn serve_with_administrator(mail: &mut Mail) {
+    let mut m = manifest(&Run::Serve, &mail.facts, &mail.paths);
+    let admin = format!("{RECOVERY_ADMIN}:{{PLAIN}}{ADMIN_PASSWORD}");
+    m.env.insert("STALWART_RECOVERY_ADMIN".into(), admin);
+    mail.start(m, IMAP_PORT).await;
+}
+
 /// Waits until the server has taken away all it knew of the letters deleted so far. It does so
 /// after its answer to `EXPUNGE`, and takes each off this list in the same write.
-async fn deleted_for_good(mail: &Mail) {
+async fn deleted_for_good() {
     let begun = Instant::now();
     loop {
-        let all = mail
-            .manage("x:IndexQueueStatus/get", json!({"ids": null}))
-            .await;
-        let list = all["list"].as_array().unwrap();
+        let method = "x:IndexQueueStatus/get";
+        let login = Some((RECOVERY_ADMIN, ADMIN_PASSWORD));
+        let (_, all) = jmap(HOST, login, method, json!({"ids": null})).await;
+        let list = all["methodResponses"][0][1]["list"].as_array();
+        let list = list.unwrap_or_else(|| panic!("{all}"));
         let left = list
             .iter()
             .map(|queue| queue["queuedDeletions"].as_u64().expect("a number"))
@@ -156,7 +170,9 @@ async fn all_ok(c: &mut Line, commands: &[&str]) {
 /// reads on at once. If the server has to go on with it after what it knew of the letter is gone,
 /// or if the letter's text is lost, the connection ends in the middle, and all that was sent is
 /// right. Flags, copies and moves to other folders don't end it.
-pub async fn a_letter_that_goes_is_never_sent_wrong(mail: &Mail) {
+pub async fn a_letter_that_goes_is_never_sent_wrong(mail: &mut Mail) {
+    mail.stop().await;
+    serve_with_administrator(mail).await;
     let user = mail.make_mailbox("erin", "customer.example").await;
     room(mail, &user).await;
     let nudge = mail.make_mailbox("nudge", "customer.example").await;
@@ -212,7 +228,7 @@ pub async fn a_letter_that_goes_is_never_sent_wrong(mail: &Mail) {
             }
         }
         if matches!(meanwhile, Meanwhile::DeletedForGood | Meanwhile::Moved) {
-            deleted_for_good(mail).await;
+            deleted_for_good().await;
         }
         loop {
             let more = c.read_some().await;
@@ -236,4 +252,6 @@ pub async fn a_letter_that_goes_is_never_sent_wrong(mail: &Mail) {
             }
         }
     }
+    mail.stop().await;
+    mail.serve().await;
 }

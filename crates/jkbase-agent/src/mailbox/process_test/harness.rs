@@ -243,7 +243,7 @@ impl Mail {
         self.start(m, IMAP_PORT).await;
     }
 
-    async fn start(&mut self, m: ServerManifest, port: u16) {
+    pub async fn start(&mut self, m: ServerManifest, port: u16) {
         assert!(self.child.is_none(), "one at a time");
         let mut child = self.launch(&m).unwrap();
         let up = async {
