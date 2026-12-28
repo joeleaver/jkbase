@@ -38,15 +38,31 @@ pub fn from_env() -> bool {
 }
 
 pub fn save_token(token: &str) -> Result<()> {
-    save_token_to(&credentials_path(), token)
+    let path = credentials_path();
+    let _lock = lock(&path);
+    save_token_to(&path, token)
 }
 
 /// Held while the token at `path` is replaced, so that two commands do it one after the other.
-/// `None` where that can't be: a folder that can't be written to, a file system without locks.
-pub fn lock(path: &Path) -> Option<std::fs::File> {
-    let file = open_private(&path.with_extension("lock")).ok()?;
-    file.lock().ok()?;
-    Some(file)
+/// On a file beside it, as swapping the token's own file for a new one leaves a lock on that
+/// behind; and on its own as well, for where it can't be swapped and what is beside it is not shared
+/// or can't be written. (Not on Windows, where a lock keeps this process from writing it too.)
+/// Empty on a file system without locks.
+pub fn lock(path: &Path) -> Vec<std::fs::File> {
+    let beside = open_private(&path.with_extension("lock"));
+    let own = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path);
+    let files = [beside.ok(), own.ok().filter(|_| cfg!(unix))];
+    files.into_iter().flatten().filter(hold).collect()
+}
+
+fn hold(file: &std::fs::File) -> bool {
+    if let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
+        eprintln!("Waiting for another jkbase command that is changing the saved token…");
+    }
+    file.lock().is_ok()
 }
 
 /// Save `token` at `path`, whole or not at all: stopped halfway, the one there before stays.
@@ -120,11 +136,10 @@ mod tests {
         let mode = |m| std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(m)).unwrap();
         mode(0o500);
         let saved = save_token_to(&path, "new");
-        let locked = lock(&path).is_some();
+        let locks = lock(&path).len();
         mode(0o700);
         saved.unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
-        assert!(!locked || std::fs::exists(path.with_extension("lock")).unwrap());
-        assert!(lock(&path).is_some());
+        assert!(locks > 0);
     }
 }

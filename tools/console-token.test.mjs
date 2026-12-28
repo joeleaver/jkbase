@@ -24,10 +24,12 @@ for (const [name, value] of Object.entries(fake)) {
 // The server: `answer(call, token)` gives [status, body], or throws for no answer at all.
 let answer;
 let calls;
+let bodies;
 globalThis.fetch = async (url, opts = {}) => {
   const call = (opts.method || "GET") + " " + new URL(url).pathname;
   const token = opts.headers.Authorization?.replace("Bearer ", "");
   calls.push(call + " " + token);
+  bodies.push(opts.body);
   const [status, data] = answer(call, token);
   return { status, ok: status < 300, json: async () => data };
 };
@@ -44,6 +46,7 @@ const settle = async () => {
 
 beforeEach(() => {
   calls = [];
+  bodies = [];
   stored.clear();
   stored.set(TOKEN_KEY, "old");
   stored.set(EMAIL_KEY, "a@example.com");
@@ -151,12 +154,14 @@ test("the storage view goes on with the stored token too", async () => {
     () => downloadObject("p", "f"),
   ]) {
     calls = [];
+    bodies = [];
     state.token = "old";
     stored.set(TOKEN_KEY, "new");
     request();
     await settle();
     assert.match(calls[0], / old$/);
     assert.equal(calls[1], calls[0].replace(/old$/, "new"));
+    assert.equal(bodies[1], bodies[0]);
     assert.deepEqual([state.token, stored.get(TOKEN_KEY), state.view], ["new", "new", "account"]);
   }
 });
@@ -171,4 +176,48 @@ test("signed out while it was asked for: the new token isn't kept", async () => 
   await settle();
   assert.deepEqual(calls, ["POST /me/token/replace old"]);
   assert.deepEqual([state.token, stored.get(TOKEN_KEY)], [null, undefined]);
+});
+
+// Signing out and in again in this tab, as someone else.
+const signInAsB = () => {
+  stored.set(TOKEN_KEY, "b");
+  stored.set(EMAIL_KEY, "b@example.com");
+  Object.assign(state, { token: "b", email: "b@example.com" });
+};
+
+test("signed in as someone else while it was asked for: theirs stays", async () => {
+  answer = () => {
+    signInAsB();
+    return [200, { token: "new" }];
+  };
+  replaceToken();
+  await settle();
+  assert.deepEqual(calls, ["POST /me/token/replace old"]);
+  assert.deepEqual([state.token, stored.get(TOKEN_KEY), state.revealedToken], ["b", "b", null]);
+});
+
+test("signed in as someone else during the first use: theirs stays, the new one isn't shown", async () => {
+  for (const status of [200, 401]) {
+    Object.assign(state, { token: "old", email: "a@example.com" });
+    stored.set(TOKEN_KEY, "old");
+    stored.set(EMAIL_KEY, "a@example.com");
+    answer = (call) => {
+      if (call !== "GET /me") return [200, { token: "new" }];
+      signInAsB();
+      return [status, {}];
+    };
+    replaceToken();
+    await settle();
+    assert.deepEqual([state.token, stored.get(TOKEN_KEY), state.revealedToken], ["b", "b", null]);
+  }
+});
+
+test("a browser without locks replaces too", async () => {
+  const { locks } = navigator;
+  navigator.locks = undefined;
+  answer = () => [200, { token: "new" }];
+  replaceToken();
+  await settle();
+  navigator.locks = locks;
+  assert.deepEqual([state.token, stored.get(TOKEN_KEY)], ["new", "new"]);
 });

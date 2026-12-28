@@ -7,6 +7,7 @@ use clap::Subcommand;
 use reqwest::StatusCode;
 use serde_json::Value;
 use std::path::Path;
+use std::time::Duration;
 
 #[derive(Subcommand)]
 pub enum TokenCommand {
@@ -51,9 +52,13 @@ pub(super) async fn run(command: TokenCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// For each request: another command may be waiting for this one to finish.
+const TIMEOUT: Duration = Duration::from_secs(30);
+
 async fn ask(api: &str, token: &str, path: &str) -> anyhow::Result<String> {
     let resp = authenticated_client(token)
         .post(format!("{api}{path}"))
+        .timeout(TIMEOUT)
         .send()
         .await
         .context("failed to connect to platform API")?;
@@ -78,6 +83,10 @@ async fn replace_saved(api: &str, path: &Path) -> anyhow::Result<String> {
         Ok(()) => Ok("Token replaced and saved; the old one no longer works".to_string()),
         // Another machine with the old token asked for a replacement after this did.
         Err(e) if e.status() == Some(StatusCode::UNAUTHORIZED) => {
+            // Where nothing could be locked, another command may have saved its own since.
+            if credentials::saved_token(path)?.as_ref() != Some(&new) {
+                anyhow::bail!("the token was replaced by another command, which saved its own");
+            }
             credentials::save_token_to(path, &old)?;
             match first_use(api, &old).await {
                 Err(e) if e.status() == Some(StatusCode::UNAUTHORIZED) => anyhow::bail!(
@@ -99,8 +108,12 @@ async fn replace_saved(api: &str, path: &Path) -> anyhow::Result<String> {
 }
 
 async fn first_use(api: &str, token: &str) -> reqwest::Result<()> {
-    let resp = authenticated_client(token).get(format!("{api}/me")).send();
-    resp.await?.error_for_status().map(|_| ())
+    let me = authenticated_client(token).get(format!("{api}/me"));
+    me.timeout(TIMEOUT)
+        .send()
+        .await?
+        .error_for_status()
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -224,6 +237,21 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn commands_at_once_leave_a_token_that_works() {
         let (_dir, path) = saved();
+        commands_at_once(path).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn commands_at_once_where_the_file_cant_be_swapped_do_too() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, path) = saved();
+        let mode = |m| std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(m)).unwrap();
+        mode(0o500);
+        commands_at_once(path).await;
+        mode(0o700);
+    }
+
+    async fn commands_at_once(path: std::path::PathBuf) {
         let tokens = Arc::new(std::sync::Mutex::new(Tokens {
             works: "old".into(),
             ..Tokens::default()

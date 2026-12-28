@@ -12,14 +12,17 @@ export function replaceToken() {
   oneTabAtATime(function() {
     // Another tab may have replaced it while this one waited.
     adoptStoredToken(state.token);
+    var email = state.email;
     return api("POST", "/me/token/replace").then(function(data) {
       var old = state.token;
       // The new one was never used, so nothing has changed on the server.
-      if (!old || localStorage.getItem(TOKEN_KEY) !== old) {
+      if (!old || state.email !== email || localStorage.getItem(TOKEN_KEY) !== old) {
         throw new Error("This browser's sign-in changed meanwhile, so the token was not replaced.");
       }
       keepToken(data.token);
       return firstUse(data.token).then(function(answer) {
+        // Signed out, or in as someone else, since: this token is not theirs to see.
+        if (state.token !== data.token) return;
         if (answer !== "refused") {
           state.revealedToken = data.token;
           state.revealedTokenReplaced = answer === "taken";
