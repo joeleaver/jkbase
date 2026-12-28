@@ -17,11 +17,11 @@ noise() { while :; do /bin/busybox dd if=/dev/urandom of=/data/noise$1 bs=64k co
 noise 1 & noise 2 &
 if [ -f /data/hard ]; then
   for i in 3 4 5 6 7 8; do noise $i & done
-  # How long it stood still, by its own clock: from a file in memory, first in line for the CPU.
-  /bin/busybox cp /bin/busybox /dev/bb
-  /dev/bb cat > /dev/tick <<'EOF'
+  # How long it stood still, by its own clock: with nothing of it on a disk.
+  /bin/busybox cp /bin/busybox /dev/busybox
+  /dev/busybox cat > /dev/tick <<'EOF'
 was=0
-while /dev/bb usleep 5000; do
+while /dev/busybox usleep 5000; do
   read now _ < /proc/uptime
   case $now in 0.*) continue;; esac
   now=${now%.*}${now#*.}
@@ -29,10 +29,10 @@ while /dev/bb usleep 5000; do
   was=$now
 done
 EOF
-  /dev/bb nice -n -20 /dev/bb sh /dev/tick &
+  /dev/busybox sh /dev/tick &
   while :; do
-    /dev/bb mv /dev/still /dev/said 2>/dev/null && /dev/bb cat /dev/said
-    read now _ < /proc/uptime; echo "GUEST time $now"; /dev/bb usleep 500000
+    /dev/busybox mv /dev/still /dev/said 2>/dev/null && /dev/busybox cat /dev/said
+    read now _ < /proc/uptime; echo "GUEST time $now"; /dev/busybox usleep 500000
   done &
   for d in vda vdb; do while :; do /bin/busybox dd if=/dev/$d of=/dev/null bs=64k iflag=direct 2>/dev/null; done & done
 fi

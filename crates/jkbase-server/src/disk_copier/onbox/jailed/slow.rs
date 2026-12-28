@@ -146,6 +146,25 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
         log: &j.log,
         zero: None,
     };
+    // It tells of a pause, or its silence later says nothing.
+    clock.look();
+    let api = j.platform().blocking_lock().vms[&j.id].api();
+    let begun = Instant::now();
+    pause::paused(&api, Duration::from_secs(5), |_| {
+        std::thread::sleep(Duration::from_millis(400));
+        Ok(())
+    })
+    .unwrap();
+    let ended = Instant::now();
+    clock.look();
+    clock.look();
+    let told = clock.stood_still();
+    let known = told.iter().find(|s| s.0 < ended && s.1 > begun);
+    let known = known.map(|s| (s.1 - s.0).as_millis());
+    assert!(
+        known.is_some_and(|ms| (390..600).contains(&ms)),
+        "{known:?} of 400 ms: {told:?}"
+    );
     // Each move, from before its hold to after it, and the times between on the same slow disk.
     let (mut moves, mut between) = (vec![], vec![]);
     for ms in DELAYS {
