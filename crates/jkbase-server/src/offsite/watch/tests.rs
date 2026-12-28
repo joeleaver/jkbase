@@ -6,7 +6,7 @@ use crate::offsite::files_copy::FILES_ITEM;
 use crate::offsite::files_send::tests::{PROJECT, Rig, TENANT, rig};
 use jkbase_backup::report::{CopyName, Email, Kept, ReportKey, Subject, Versions};
 use jkbase_backup::{ItemId, ItemKind};
-use jkbase_common::backup_status::ProblemKind;
+use jkbase_common::backup_status::{Problem, ProblemKind};
 use jkbase_control::store::{CopySchedule, CopyVerdict, Project, SentObject, TenantQuotaLimits};
 
 const HOUR: u64 = 60 * 60;

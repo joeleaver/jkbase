@@ -38,7 +38,9 @@ use jkbase_backup::report::{
 use jkbase_common::backup::printable;
 use jkbase_common::backup_status::{BackupStatus, LargeDeletion, ReportSeen, Stored, Went};
 use jkbase_control::api::BackupBoard;
-use jkbase_control::store::{KeeperState, Store, TakenReport, VerdictOutcome, is_to_come};
+use jkbase_control::store::{
+    CopyVerdict, KeeperState, Store, TakenReport, VerdictOutcome, is_to_come,
+};
 use lines::Line;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
