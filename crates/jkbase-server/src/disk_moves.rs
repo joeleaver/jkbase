@@ -11,6 +11,7 @@
 
 pub(crate) mod held;
 mod pace;
+pub(crate) mod quiet;
 pub(crate) mod records;
 
 use crate::adoption::proc_alive_at;
@@ -20,7 +21,8 @@ use held::Held;
 use jkbase_orch::pause::{self, Api, Outcome, Resumed};
 use jkbase_orch::vm::DataDrive;
 use jkbase_substrate::disk_copy::{CopyDevices, Doubt};
-use pace::{Parts, fits};
+use pace::{Parts, make_ready};
+use quiet::Quiet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
@@ -53,6 +55,8 @@ pub(crate) struct Vm<'a> {
     /// Whether a write of this VM failed that its guest hasn't heard of ([`doubt`]).
     pub doubt: Doubt,
     pub budget: Duration,
+    /// How its I/O is held off the pause. `None` for an app's: that is only told if it is slow.
+    pub quiet: Option<Quiet>,
     /// Called at each step, for tests that stall or kill there.
     pub at: &'a dyn Fn(Step),
 }
@@ -209,12 +213,14 @@ pub(crate) fn there(lock: &VmGuard, d: &CopyDevices, from: &Path, vm: &Vm<'_>) -
     // Before the move: a server that starts after a crash finds the VM on this loop or on the live
     // device over it, or it is still on the old one, which it then sees.
     let parts = Parts::default();
-    let named = fits(vm.api, vm.budget, |until| Ok(step.ahead(until)?))
-        .and_then(|()| vm.records.name(d.loop_dev()).context("records"));
-    let mut moved = match named {
+    let named = vm.records.name(d.loop_dev()).context("records");
+    let ready = named.and_then(|()| {
+        (vm.at)(Step::Recorded);
+        make_ready(vm, d.id(), |until| Ok(step.ahead(until)?))
+    });
+    let mut moved = match ready {
         Err(e) => Moved::not(e),
-        Ok(()) => {
-            (vm.at)(Step::Recorded);
+        Ok(holding) => {
             let paused = pause_to_move(vm, (from, d.node()), &parts, |go| {
                 (vm.at)(Step::Paused);
                 parts.time("push", || step.ready())?;
@@ -225,6 +231,7 @@ pub(crate) fn there(lock: &VmGuard, d: &CopyDevices, from: &Path, vm: &Vm<'_>) -
                 (vm.at)(Step::Alone);
                 Ok(())
             });
+            drop(holding);
             match paused {
                 Err(e) => Moved::not(e),
                 Ok(o) => {
@@ -262,9 +269,10 @@ pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
         Ok(s) => s,
         Err(e) => return Moved::not(e),
     };
-    if let Err(e) = fits(vm.api, vm.budget, |until| Ok(step.ahead(until)?)) {
-        return Moved::not(e);
-    }
+    let holding = match make_ready(vm, d.id(), |until| Ok(step.ahead(until)?)) {
+        Ok(h) => h,
+        Err(e) => return Moved::not(e),
+    };
     let parts = Parts::default();
     let paused = pause_to_move(vm, (d.node(), d.loop_dev()), &parts, |go| {
         (vm.at)(Step::Paused);
@@ -274,6 +282,7 @@ pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
         (vm.at)(Step::Moved);
         Ok(())
     });
+    drop(holding);
     let moved = match paused {
         Err(e) => Moved::not(e),
         Ok(o) => Moved::after(o),

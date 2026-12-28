@@ -5,6 +5,7 @@
 //! no boot waits for it; a boot that is first removes the same by itself (`Copies::attach`).
 
 use crate::disk_moves::held::Pinned;
+use crate::disk_moves::quiet::Quiet;
 use crate::disk_moves::records::DiskRecords;
 use crate::disk_moves::{On, Vm, back, doubt};
 use crate::disk_recovery::Site;
@@ -314,6 +315,7 @@ fn off_the_live_device(
         held: &r.held,
         doubt: doubt(r.fc.pid, r.fc.starttime).until(Instant::now() + PUSH_WAIT),
         budget: pause::BUDGET,
+        quiet: Quiet::of(&r.fc, r.drive.is_jailed()),
         at: &|_| {},
     };
     let moved = back(lock, d, &vm);
@@ -326,11 +328,45 @@ fn off_the_live_device(
     }
 }
 
+/// How long a VM that waits for its disk may take to resume before it is killed. Killed it couldn't end
+/// sooner, and it would boot from the same disk.
+const SLOW_VM_WAIT: Duration = Duration::from_secs(120);
+
+/// Ask for as long as it is only `slow`.
+fn resumed_in_the_end(
+    mut ask: impl FnMut() -> Result<()>,
+    mut slow: impl FnMut() -> bool,
+) -> Result<()> {
+    loop {
+        match ask() {
+            Err(_) if slow() => {}
+            done => return done,
+        }
+    }
+}
+
+/// Whether a thread of `pid` is in the kernel's uninterruptible wait, at some moment of one second: between
+/// two requests it isn't.
+fn waits_for_a_disk(pid: u32) -> bool {
+    let waits = |task: std::io::Result<std::fs::DirEntry>| {
+        let stat = std::fs::read_to_string(task.ok()?.path().join("stat")).ok()?;
+        // The name before it may hold anything but ends at the last bracket.
+        Some(stat.rsplit_once(')')?.1.trim_start().starts_with('D'))
+    };
+    (0..50).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        let tasks = std::fs::read_dir(format!("/proc/{pid}/task"));
+        tasks.is_ok_and(|mut t| t.any(|t| waits(t) == Some(true)))
+    })
+}
+
 /// After [`On::Lost`], on either way. Resuming is safe at every instant of a move. A VM that can't be is
 /// killed: its app then boots anew as after any crash, which waits for its loops, so nothing written is
 /// lost.
 pub(crate) fn not_left_paused(id: &str, r: &Running) {
-    if let Err(e) = pause::resume_if_paused(&r.api) {
+    let begun = Instant::now();
+    let slow = || begun.elapsed() < SLOW_VM_WAIT && waits_for_a_disk(r.fc.pid);
+    if let Err(e) = resumed_in_the_end(|| pause::resume_if_paused(&r.api).map(drop), slow) {
         error!(project = %id, error = %format!("{e:#}"), "a VM doesn't resume after its move off a disk copy: killed");
         r.fc.kill();
     }
@@ -348,6 +384,29 @@ mod said {
     use anyhow::anyhow;
 
     const ID: &str = "vmops-a";
+
+    /// Its disk answers late: killed, it would boot from the same one.
+    #[test]
+    fn a_vm_that_is_only_slow_is_waited_for() {
+        let asks = |ok_at: u32, slow_until: u32| {
+            let n = std::cell::Cell::new(0);
+            let ask = || {
+                n.set(n.get() + 1);
+                anyhow::ensure!(n.get() == ok_at, "no answer");
+                Ok(())
+            };
+            (
+                resumed_in_the_end(ask, || n.get() < slow_until).is_ok(),
+                n.get(),
+            )
+        };
+        assert_eq!(asks(1, 0), (true, 1));
+        assert_eq!(asks(5, 99), (true, 5));
+        // It hangs in something else, or for too long.
+        assert_eq!(asks(5, 0), (false, 1));
+        assert_eq!(asks(5, 3), (false, 3));
+        assert!(!waits_for_a_disk(u32::MAX));
+    }
 
     /// Neither beside a copy at work nor after somebody who was first is anything removed.
     #[tokio::test]

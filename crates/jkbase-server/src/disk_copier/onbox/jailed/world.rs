@@ -3,6 +3,7 @@
 use super::*;
 use crate::data_disk::DisksByRole;
 use crate::disk_moves::onbox::real_vm::make;
+use crate::disk_moves::quiet::Quiet;
 use crate::disk_recovery::loop_of;
 use crate::tap::slot_identity;
 use crate::vm_launch::{Launcher, mail_uid};
@@ -122,6 +123,7 @@ impl<'a> Trip<'a> {
             held: &r.held,
             doubt: doubt(r.fc.pid, r.fc.starttime).until(Instant::now() + PUSH_WAIT),
             budget: pause::BUDGET,
+            quiet: Quiet::of(&r.fc, r.drive.is_jailed()),
             at,
         };
         if is_back {
@@ -373,6 +375,29 @@ impl Jailed {
         let clears = std::fs::read_to_string(format!("/sys/block/{name}/loop/autoclear"));
         assert_eq!(clears.unwrap().trim(), "0", "{when}: it goes with its user");
         assert!(self.copies().is_clear(&self.id).unwrap(), "{when}");
+        self.assert_not_held(when);
+    }
+
+    /// The guest's I/O runs again, by what Firecracker says itself.
+    fn assert_not_held(&self, when: &str) {
+        let vms = self.platform();
+        let sock = vms.blocking_lock().vms[&self.id]
+            .socket_path()
+            .to_path_buf();
+        let ask = format!(
+            "curl -sS --unix-socket {} http://localhost/vm/config",
+            sock.display()
+        );
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let config = sh(&ask);
+            let marks = sh("ls /run | grep jkbase-disk-held-");
+            if config.contains("drives/data") && !config.contains("\"ops\":{") && marks.is_empty() {
+                return;
+            }
+            assert!(Instant::now() < until, "{when}: held: {marks} {config}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Have Firecracker open its disk's path anew, as after a reboot: it is the same disk.
