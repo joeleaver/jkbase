@@ -17,18 +17,20 @@
 //! The mail that came since the copy is only on the disk that was here. It is never deleted but with its
 //! project or its plane.
 
+use super::super::restore::cli::clean;
 use super::super::restore::fetch::{fetch_disk, open_copy};
 use super::super::restore::install::{remove_file, sync_dir};
 use super::super::restore::pick::Picked;
 use super::super::restore::room::Room;
-use super::choose::{Back, Kind, Stands};
+use super::choose::{Back, Kind};
 use super::mark::FileIs;
 use super::owner::{self, Whose};
 use super::place::{Done, Here, Placed, Placer, ROOT, Step, not_placed, staging};
 use crate::db_backup_store::private_dir;
 use crate::mail_vm::places::{disk, owner as disk_owner};
-use crate::mail_vm::restore_mark::{self, Mark, STEPS_LEFT};
+use crate::mail_vm::restore_mark::{self, Mark, STEPS_LEFT, cant_read_now, unless_damaged};
 use anyhow::{Context, Result, bail, ensure};
+use jkbase_common::storage::project_reserved_bytes;
 use jkbase_common::vm_paths;
 use jkbase_common::vm_role::{VmRole, vm_id};
 use jkbase_control::store::{MailboxPlane, PlaneState, RestoreHold, Store};
@@ -71,14 +73,15 @@ pub(super) fn here(data: &Path, project: &str) -> Result<Here> {
     }
 }
 
-/// Which copy the mail disk there is of, if this command put it there: through or not.
+/// Which copy the mail disk there is of, if this command put it there: through or not. What is damaged says
+/// of no copy.
 pub(super) fn back(data: &Path, plane: &MailboxPlane) -> Result<Option<Back>> {
     if here(data, &plane.project_id)? != Here::Disk {
         return Ok(None);
     }
-    // One that can't be read says of no copy.
-    let Ok(unfinished) = restore_mark::unfinished(data, plane) else {
-        return Ok(None);
+    let unfinished = match restore_mark::unfinished(data, plane) {
+        Err(e) if !cant_read_now(&e) => return Ok(None),
+        asked => asked?,
     };
     if let Some(m) = unfinished {
         let placed = restore_mark::is_placed(data, &plane.project_id, &m)?;
@@ -88,7 +91,7 @@ pub(super) fn back(data: &Path, plane: &MailboxPlane) -> Result<Option<Back>> {
             restored_unix: m.restored_at / 1_000_000,
         }));
     }
-    let through = restore_mark::through(data, plane)?;
+    let through = unless_damaged(restore_mark::through(data, plane))?;
     Ok(through.map(|t| Back {
         record: t.record,
         taken_unix: t.taken_unix,
@@ -96,16 +99,74 @@ pub(super) fn back(data: &Path, plane: &MailboxPlane) -> Result<Option<Back>> {
     }))
 }
 
-/// Whether a run was cut off between the mark and the disk, or the mark can't be read: a new restore ends
-/// either.
-pub(super) fn cut_short(data: &Path, plane: &MailboxPlane) -> bool {
+/// Why the mail server doesn't start on the disk that is there, unless somebody chooses a way out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Stuck {
+    /// A run was cut off between the mark and the disk. `give_up`: the disk from before may serve on.
+    CutShort { give_up: bool },
+    /// The mark is damaged, or what tells whether its restore is through: a new restore ends that.
+    Damaged,
+    /// The disk has no mark, but this file, the record of its last restore, is damaged.
+    RecordDamaged(PathBuf),
+}
+
+impl Stuck {
+    /// The project's line, with the ways out.
+    pub(super) fn said(&self, project: &str) -> String {
+        let anew = format!("--project {project} --mail --newest --replace");
+        let down = "and its mail server doesn't start";
+        match self {
+            Stuck::CutShort { give_up } => format!(
+                "Project {project}: passed over, putting its mail disk back was CUT SHORT, {down}. Finish \
+                 it: {anew}.{}",
+                match give_up {
+                    true => format!(
+                        " Or keep the disk from before, if no copy is to be had: --project {project} \
+                         --mail --give-up."
+                    ),
+                    false =>
+                        " The disk that is here can't be given instead: it isn't known to be fit."
+                            .into(),
+                }
+            ),
+            Stuck::Damaged => format!(
+                "Project {project}: passed over, the mark beside its mail disk is DAMAGED, {down}: it may \
+                 say that a restore was cut short. Put a copy back: {anew}."
+            ),
+            Stuck::RecordDamaged(file) => format!(
+                "Project {project}: passed over, the record of the last restore of its mail disk is \
+                 DAMAGED, {down}. The disk has no mark of a restore that is outstanding, so nothing is \
+                 wrong with it: {}.",
+                move_away(file)
+            ),
+        }
+    }
+}
+
+fn move_away(record: &Path) -> String {
+    format!(
+        "move {} away, with the server stopped, and it starts as any other",
+        record.display()
+    )
+}
+
+/// What keeps the mail server of `plane` down though a disk may be there. `Err`: it can't be read now.
+pub(super) fn stuck(data: &Path, plane: &MailboxPlane) -> Result<Option<Stuck>> {
+    let project = &plane.project_id;
     match restore_mark::unfinished(data, plane) {
-        Ok(Some(m)) => !matches!(
-            restore_mark::is_placed(data, &plane.project_id, &m),
-            Ok(true)
-        ),
-        Ok(None) => false,
-        Err(_) => true,
+        Ok(Some(m)) if restore_mark::is_placed(data, project, &m)? => Ok(None),
+        Ok(Some(_)) => Ok(Some(Stuck::CutShort {
+            give_up: restore_mark::fit_now(data, plane)?,
+        })),
+        Ok(None) => match restore_mark::through(data, plane) {
+            Ok(_) => Ok(None),
+            Err(e) if cant_read_now(&e) => Err(e),
+            Err(_) => Ok(Some(Stuck::RecordDamaged(restore_mark::through_path(
+                data, project,
+            )))),
+        },
+        Err(e) if cant_read_now(&e) => Err(e),
+        Err(_) => Ok(Some(Stuck::Damaged)),
     }
 }
 
@@ -113,44 +174,55 @@ pub(super) fn cut_short(data: &Path, plane: &MailboxPlane) -> bool {
 pub(super) fn give_up(control: &Store, data: &Path, project: &str, now: u64) -> Result<()> {
     let plane = plane_of(control, project)?;
     let plane = plane.with_context(|| format!("project {project} has no mailboxes"))?;
-    ensure!(
-        cut_short(data, &plane),
-        "no restore of the mail disk of {project} was cut short: there is none to give up"
-    );
-    let mark = restore_mark::unfinished(data, &plane)
-        .ok()
-        .flatten()
-        .filter(|_| restore_mark::fit_now(data, &plane))
-        .with_context(|| {
-            format!(
-                "the mail disk {project} has here isn't known to be fit to serve: there was none, or it \
-                 was in the middle of an upgrade or of an earlier restore. Only a copy helps: --newest \
-                 or --record, with --replace"
-            )
-        })?;
+    let only_a_copy = "Only a copy helps: --newest or --record, with --replace, which keeps the disk that \
+        is here";
+    match stuck(data, &plane)? {
+        Some(Stuck::CutShort { give_up: true }) => {}
+        Some(Stuck::CutShort { give_up: false }) => bail!(
+            "the mail disk {project} has here isn't known to be fit to serve: there was none, or it was in \
+             the middle of an upgrade or of an earlier restore, or it isn't surely the one that was here \
+             then, as after the data directory was copied. {only_a_copy}"
+        ),
+        Some(Stuck::Damaged) => bail!(
+            "the mark beside the mail disk of {project} is damaged, so it isn't known to be fit to serve. \
+             {only_a_copy}"
+        ),
+        Some(Stuck::RecordDamaged(file)) => bail!(
+            "there is none to give up: only the record of the last restore of {project}'s mail disk is \
+             damaged. Instead, {}",
+            move_away(&file)
+        ),
+        None => bail!(
+            "no restore of the mail disk of {project} was cut short: there is none to give up"
+        ),
+    }
+    let mark = restore_mark::unfinished(data, &plane)?.context("its mark is gone")?;
+    let p = MailPlaces::of(data, project);
+    if half_upgraded(&plane, &p.live)? {
+        // It was proven, or the disk wouldn't count as fit: the run took that away with what the upgrade left, and
+        // was cut off before the row knew. An undo would look for the copy, which has another name.
+        p.end_upgrade(false)?;
+        hold(control, &plane, &mark, now)?;
+    }
     // The row first: until the mark goes, nothing boots.
     control.give_up_mail_restore(project, &plane.mbx_id, mark.restored_at, now)?;
     restore_mark::give_up(data, &plane)?;
-    MailPlaces::of(data, project).tidy()
+    p.tidy()
 }
 
-/// The projects whose mail disk is missing, and those whose restore was cut short.
-pub(super) fn missing(control: &Store, data: &Path) -> Result<(Vec<String>, Vec<String>)> {
-    let (mut lost, mut short) = (Vec::new(), Vec::new());
-    for (project, stands) in super::choose::standings(control, data, Kind::Mail)? {
-        match stands {
-            Stands::Lost => lost.push(project),
-            Stands::CutShort => short.push(project),
-            Stands::Here(_) | Stands::NoCopy(_) => {}
+/// What to know of `project`'s mailboxes now that a copy is their disk. `Err`: the same, when it can't be
+/// found out.
+pub(super) fn after(control: &Store, project: &str) -> Result<String, String> {
+    let plane = match plane_of(control, project) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Ok(format!("{project}: it has no mailboxes.")),
+        Err(e) => {
+            return Err(format!(
+                "{project}: how its mailboxes stand now can't be read ({}). The mark beside the disk keeps \
+                 its mail server down all the same.",
+                clean(&format!("{e:#}"))
+            ));
         }
-    }
-    Ok((lost, short))
-}
-
-/// What to know of `project`'s mailboxes now that a copy is their disk.
-pub(super) fn after(control: &Store, project: &str) -> Result<String> {
-    let Some(plane) = plane_of(control, project)? else {
-        return Ok(format!("{project}: it has no mailboxes."));
     };
     if !plane.in_restore() {
         return Ok(format!(
@@ -166,6 +238,27 @@ pub(super) fn after(control: &Store, project: &str) -> Result<String> {
         "{project}: its mailboxes are on hold, for {STEPS_LEFT}. Mail that arrives waits, and nobody \
          can read or send any.{but}"
     ))
+}
+
+/// What the operator has to know of the disks kept of `project`, of which there are some.
+pub(super) fn room_taken(control: &Store, data: &Path, project: &str) -> String {
+    let mut said = String::from(
+        "  They count in the project's storage at their full size, and none can be given up before the \
+         restore is through. Over its quota, a project can store nothing more, and no deploy that grows \
+         goes through.",
+    );
+    let has = project_reserved_bytes(data, project);
+    // What isn't known is left out: the disk is in place whatever the quota is.
+    if let Ok(quota) = control.get_quota(project)
+        && has > quota.storage_bytes_max
+    {
+        let most = quota.storage_bytes_max;
+        said += &format!(
+            "\n  PROJECT {project} IS OVER ITS STORAGE QUOTA: {has} bytes, of {most}. To raise it until \
+             then: jkbase quota --project {project} --set-storage-gib <GiB>, with the operator's token."
+        );
+    }
+    said
 }
 
 /// The mail disks of `project` kept in `own`, by name: of the plane `mbx_id`, or of all.
@@ -281,6 +374,24 @@ fn half_upgraded(plane: &MailboxPlane, live: &Path) -> Result<bool> {
     Ok(plane.in_upgrade() && changed && !vm_paths::proven(live).try_exists()?)
 }
 
+/// Put the row into the hold. No server runs, so no undo of an upgrade does; and what one kept has
+/// another name by now, so the record of it goes too.
+fn hold(control: &Store, plane: &MailboxPlane, m: &Mark, now: u64) -> Result<()> {
+    let (project, id) = (&plane.project_id, &plane.mbx_id);
+    let held = control
+        .hold_restored_mail(project, id, m.restored_at, m.taken_unix, now)
+        .context("putting the mailboxes on hold")?;
+    match held {
+        RestoreHold::Held(plane) => {
+            control.mail_upgrade_copy_gone(&plane)?;
+            Ok(())
+        }
+        RestoreHold::Through(_) => {
+            bail!("the store says that this very restore is through already")
+        }
+    }
+}
+
 impl Placer<'_> {
     /// As [`Placer::steps`], for a mail disk.
     pub(super) async fn mail_steps(
@@ -332,7 +443,7 @@ impl Placer<'_> {
                     // The run that put it there may have ended before this.
                     self.mail_durable(&p)?;
                     if let Some(m) = restore_mark::unfinished(self.data, &plane)? {
-                        self.hold(&plane, &m)?;
+                        hold(self.control, &plane, &m, self.now)?;
                     }
                     return Ok(Placed {
                         bytes: p.live.metadata()?.len(),
@@ -354,14 +465,14 @@ impl Placer<'_> {
             .staging(&staging, self.nothing_placed(pid, false));
         private_dir(&staging)?;
         // Before hours of fetching: the file system is the same.
-        FileIs::of(&staging.metadata()?).context(NO_BIRTH)?;
+        (self.born)(&staging.metadata()?).context(NO_BIRTH)?;
         let (main, whole, _) = open_copy(self.control, self.s3, self.opener, picked).await?;
         ensure!(whole.is_none_or(|r| r.files.len() == 1), "{SEVERAL}");
         let staged = staging.join("disk.img");
         let room = Room::new(self.disk, &root)?;
         fetch_disk(self.s3, &main, &staging, &staged, room).await?;
         let image = staged.metadata()?;
-        let file = FileIs::of(&image).context(NO_BIRTH)?;
+        let file = (self.born)(&image).context(NO_BIRTH)?;
         self.done(Step::Fetched)?;
         // That can take hours.
         self.ensure_unused(&p.live)?;
@@ -381,25 +492,34 @@ impl Placer<'_> {
             sync_dir(dir)?;
         }
         self.done(Step::Kept)?;
+        // A mark that is there told it already: since then a run may have taken away what proved it.
+        let told = unless_damaged(restore_mark::unfinished(self.data, &plane))?.is_some();
+        let half = half_upgraded(&plane, &p.live)?;
+        let (before, fit_before) = match here {
+            Here::Disk => (
+                FileIs::of(&p.live.symlink_metadata()?),
+                (told || !half) && restore_mark::fit_now(self.data, &plane)?,
+            ),
+            _ => (None, false),
+        };
         let mark = Mark {
             restored_at: self.restored_at(&plane)?,
             taken_unix: picked.copy.taken_unix,
             record: record.clone(),
             file,
-            fit_before: here == Here::Disk
-                && !half_upgraded(&plane, &p.live)?
-                && restore_mark::fit_now(self.data, &plane),
+            before,
+            fit_before,
         };
         restore_mark::put(self.data, &plane, &mark)?;
-        if restore_mark::through(self.data, &plane).is_err() {
+        if restore_mark::through(self.data, &plane).is_err_and(|e| !cant_read_now(&e)) {
             // It would keep this one from ever being through.
             restore_mark::remove(self.data, pid)?;
         }
         self.mail_durable(&p)?;
         self.done(Step::Noted)?;
-        p.end_upgrade(half_upgraded(&plane, &p.live)?)?;
+        p.end_upgrade(half && !fit_before)?;
         self.done(Step::Cleared)?;
-        self.hold(&plane, &mark)?;
+        hold(self.control, &plane, &mark, self.now)?;
         self.done(Step::Held)?;
         if here == Here::Disk {
             std::fs::rename(&staged, &p.live)
@@ -420,31 +540,13 @@ impl Placer<'_> {
     /// Later than any restore that disk or store know of, though the clock was set back.
     fn restored_at(&self, plane: &MailboxPlane) -> Result<u64> {
         // What can't be read says nothing: a new restore is the way out of it.
-        let marked = restore_mark::unfinished(self.data, plane).ok().flatten();
+        let marked = unless_damaged(restore_mark::unfinished(self.data, plane))?;
         let marked = marked.map(|m| m.restored_at);
-        let through = restore_mark::through(self.data, plane).ok().flatten();
+        let through = unless_damaged(restore_mark::through(self.data, plane))?;
         let through = through.map(|t| t.restored_at);
         let last = marked.max(through).map_or(0, |l| l.saturating_add(1));
         let now = self.now.saturating_mul(1_000_000);
         Ok(plane.next_restored_at(now).max(last))
-    }
-
-    /// Put the row into the hold. No server runs, so no undo of an upgrade does; and what one kept has
-    /// another name by now, so the record of it goes too.
-    fn hold(&self, plane: &MailboxPlane, m: &Mark) -> Result<()> {
-        let (project, id) = (&plane.project_id, &plane.mbx_id);
-        let held = (self.control)
-            .hold_restored_mail(project, id, m.restored_at, m.taken_unix, self.now)
-            .context("putting the mailboxes on hold")?;
-        match held {
-            RestoreHold::Held(plane) => {
-                self.control.mail_upgrade_copy_gone(&plane)?;
-                Ok(())
-            }
-            RestoreHold::Through(_) => {
-                bail!("the store says that this very restore is through already")
-            }
-        }
     }
 
     fn mail_durable(&self, p: &MailPlaces) -> Result<()> {
@@ -478,16 +580,19 @@ impl Placer<'_> {
 /// How things stand while no mail disk was placed for `project`, by what its files say.
 /// `forgot`: its memory went.
 pub(super) fn not_yet(control: &Store, data: &Path, project: &str, forgot: bool) -> String {
-    let short = plane_of(control, project).map(|p| p.is_some_and(|p| cut_short(data, &p)));
-    let short = short.ok();
-    let now = match short {
-        Some(false) => "and one that was here is unchanged",
-        Some(true) => {
+    let stuck = plane_of(control, project).and_then(|p| p.map_or(Ok(None), |p| stuck(data, &p)));
+    let now = match stuck {
+        Ok(None | Some(Stuck::RecordDamaged(_))) => "and one that was here is unchanged",
+        Ok(Some(Stuck::CutShort { give_up: true })) => {
             "and the one that was here is unchanged, but its mail server doesn't start until a copy is \
              in place, or --mail --project <id> --give-up says that the one from before is to serve on. \
              An upgrade that hadn't ended is over"
         }
-        None => "and one that was here may not start until a copy is in place",
+        Ok(Some(Stuck::CutShort { give_up: false } | Stuck::Damaged)) => {
+            "and one that was here is unchanged, but its mail server doesn't start until a copy is in \
+             place. An upgrade that hadn't ended is over"
+        }
+        Err(_) => "and one that was here may not start until a copy is in place",
     };
     let forgot = match forgot {
         true => " Its mail server slept, and will start anew instead of going on where it was.",

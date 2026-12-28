@@ -28,6 +28,7 @@ fn marked() -> (tempfile::TempDir, Mark) {
         taken_unix: 5,
         record: "r/1".into(),
         file: FileIs::of(&disk.metadata().unwrap()).unwrap(),
+        before: None,
         fit_before: false,
     };
     put(dir.path(), &plane(None), &mark).unwrap();
@@ -78,20 +79,49 @@ fn a_marked_disk_boots_only_if_the_store_holds_that_very_restore() {
 
 #[test]
 fn a_mark_whose_image_isnt_there_boots_nothing() {
-    for gone in [false, true] {
-        let (dir, _) = marked();
+    for there in ["nothing", "the one from before", "another"] {
+        let (dir, mut mark) = marked();
         let d = dir.path();
-        match gone {
-            true => std::fs::remove_file(disk(d, "shop")).unwrap(),
-            false => another_image(d),
+        match there {
+            "nothing" => std::fs::remove_file(disk(d, "shop")).unwrap(),
+            _ => another_image(d),
+        }
+        let mut says = "cut short";
+        if there == "the one from before" {
+            mark.before = FileIs::of(&disk(d, "shop").metadata().unwrap());
+            put(d, &plane(None), &mark).unwrap();
+        } else if there == "another" {
+            says = "neither the copy put back nor the one before it";
         }
         for row in [None, Some((AT, false)), Some((AT - 1, true))] {
             let e = check(d, &plane(row)).unwrap_err().to_string();
-            assert!(e.contains("cut short"), "{e}");
+            assert!(e.contains(says), "{there}: {e}");
             assert_eq!(stands(d, &plane(row)).unwrap(), Stands::CutShort);
         }
         assert!(say_through(d, &plane(Some((AT, false))), 9).is_err());
     }
+}
+
+/// An inode number is given out again at once: only with its birth it names a file.
+#[test]
+fn a_file_of_the_same_number_born_later_is_another() {
+    let (dir, _) = marked();
+    let d = dir.path();
+    let at = marker(d, "shop");
+    let (id, text) = std::fs::read_to_string(&at)
+        .map(|t| {
+            t.split_once('\n')
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+        })
+        .unwrap()
+        .unwrap();
+    let mut mark: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let born = mark["file"]["born_unix_ns"].as_u64().unwrap();
+    mark["file"]["born_unix_ns"] = (born - 1).into();
+    std::fs::write(&at, format!("{id}\n{mark}")).unwrap();
+    let held = plane(Some((AT, false)));
+    assert_eq!(stands(d, &held).unwrap(), Stands::CutShort);
+    assert!(check_for(d, &held, Some(AT)).is_err());
 }
 
 /// Killed after each step of the end, and then with a store of the middle of the hold.

@@ -5,12 +5,12 @@
 //! database): a disk isn't imported by the new project's app but becomes it, secrets and all.
 
 use super::super::restore::pick::{Picked, absent, checked, owned, registered};
-use super::mail;
+use super::mail::{self, Stuck};
 use super::mark;
 use super::place::{Here, Places};
 use anyhow::{Context, Result, bail, ensure};
 use jkbase_backup::{ItemId, ItemKind};
-use jkbase_control::store::{Absence, BackupCopy, BackupItem, Store, is_to_come};
+use jkbase_control::store::{Absence, BackupCopy, BackupItem, Project, Store, is_to_come};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -113,10 +113,7 @@ pub(super) fn copies(control: &Store, project: &str, kind: Kind) -> Result<Vec<F
         Kind::Mail => mail::plane_of(control, project)?.map(|p| mail::what(&p.mbx_id)),
     };
     let mut out = Vec::new();
-    for (id, item) in control.list_backup_items(project)? {
-        if item.kind != kind.item() {
-            continue;
-        }
+    for (id, item) in control.list_backup_items_of(project, kind.item())? {
         let whose = if generation.as_ref() != Some(&item.project_generation) {
             Whose::Former
         } else if kind == Kind::Mail && mail.as_ref() != Some(&item.what) {
@@ -317,55 +314,63 @@ pub(super) enum Stands {
     Lost,
     /// There is one; if this command put it there, of which copy.
     Here(Option<Back>),
-    /// A mail disk may be there, but its mail server doesn't start: a run was cut off.
-    CutShort,
+    /// A mail disk is there, but its mail server doesn't start.
+    Stuck(Stuck),
     /// There is none, nor a copy `--all` would take, and why.
     NoCopy(&'static str),
 }
 
-/// Every registered project whose disk is lost or has copies, by id.
-pub(super) fn standings(control: &Store, data: &Path, kind: Kind) -> Result<Vec<(String, Stands)>> {
+/// Every registered project whose disk is lost or has copies, by id. What can't be found out of one is
+/// said of that one, and keeps no other from its disk.
+pub(super) fn standings(
+    control: &Store,
+    data: &Path,
+    kind: Kind,
+) -> Result<Vec<(String, Result<Stands>)>> {
     let mut out = Vec::new();
     for p in control.list_projects()? {
-        let plane = match kind {
-            Kind::App => None,
-            Kind::Mail => mail::plane_of(control, &p.id)?,
-        };
-        // One whose mail server never ran has no disk to lose.
-        if kind == Kind::Mail && !plane.as_ref().is_some_and(|p| p.vm_recorded) {
-            continue;
+        if let Some(s) = stands(control, data, &p, kind).transpose() {
+            out.push((p.id, s));
         }
-        let found = copies(control, &p.id, kind)?;
-        let has = |w: Whose| found.iter().any(|f| f.whose == w);
-        let short = match &plane {
-            Some(plane) => mail::cut_short(data, plane),
-            None => false,
-        };
-        let is_here = here(data, &p.id, kind)? != Here::Nothing;
-        // Without a disk and without a readable mark, a copy is what it lacks.
-        let stands = if is_here && short {
-            Stands::CutShort
-        } else if is_here {
-            let mark = back(control, data, &p.id, kind)?;
-            if mark.is_none() && !has(Whose::Current) {
-                continue;
-            }
-            Stands::Here(mark)
-        } else if has(Whose::Current) {
-            Stands::Lost
-        } else if control
-            .live_backup_items(&p)?
-            .iter()
-            .any(|(_, i)| i.kind == kind.item())
-        {
-            Stands::NoCopy("its backups are on, but no copy was taken yet")
-        } else if has(Whose::Off) {
-            Stands::NoCopy("its backups were turned off: an older copy only with --record")
-        } else {
-            Stands::NoCopy("its backups are off")
-        };
-        out.push((p.id, stands));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
+}
+
+/// `None`: it has no disk, and none to miss.
+fn stands(control: &Store, data: &Path, p: &Project, kind: Kind) -> Result<Option<Stands>> {
+    let stuck = match kind {
+        Kind::App => None,
+        Kind::Mail => match mail::plane_of(control, &p.id)? {
+            // One whose mail server never ran has no disk to lose.
+            Some(plane) if plane.vm_recorded => mail::stuck(data, &plane)?,
+            _ => return Ok(None),
+        },
+    };
+    let found = copies(control, &p.id, kind)?;
+    let has = |w: Whose| found.iter().any(|f| f.whose == w);
+    if here(data, &p.id, kind)? != Here::Nothing {
+        if let Some(s) = stuck {
+            return Ok(Some(Stands::Stuck(s)));
+        }
+        let mark = back(control, data, &p.id, kind)?;
+        let known = mark.is_some() || has(Whose::Current);
+        return Ok(known.then_some(Stands::Here(mark)));
+    }
+    // Without a disk, whatever a mark says, a copy is what it lacks.
+    if has(Whose::Current) {
+        return Ok(Some(Stands::Lost));
+    }
+    let on = |i: &BackupItem| {
+        i.retired_unix.is_none() && Some(&i.project_generation) == p.generation.as_ref()
+    };
+    let items = control.list_backup_items_of(&p.id, kind.item())?;
+    let why = if items.iter().any(|(_, i)| on(i)) {
+        "its backups are on, but no copy was taken yet"
+    } else if has(Whose::Off) {
+        "its backups were turned off: an older copy only with --record"
+    } else {
+        "its backups are off"
+    };
+    Ok(Some(Stands::NoCopy(why)))
 }

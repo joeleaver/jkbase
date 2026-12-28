@@ -8,7 +8,7 @@
 //! the server ends, the VM goes down again and all is done anew. No operator's command skips them.
 
 use super::keeper::Keeper;
-use super::restore_mark::{self, Stands, may_boot};
+use super::restore_mark::{self, Stands, cant_read_now, may_boot};
 use super::{boot, stop};
 use crate::platform::{VmLifecycle, unix_now as now_unix};
 use crate::vm_identity::{VmRole, vm_id};
@@ -18,6 +18,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tracing::{error, info};
+
+/// To [`Keeper::tell_hold`], in place of a restore's name.
+const CANT_TELL: u64 = 0;
 
 /// Which restore's steps are being carried out, by project. In memory only: after a restart no VM that
 /// was up for them is adopted.
@@ -142,6 +145,7 @@ pub(super) async fn look(k: &Keeper, plane: &MailboxPlane) -> Result<bool> {
     let stands = match restore_mark::stands(&data_dir, plane) {
         Ok(Stands::No) => return Ok(false),
         Ok(s) => s,
+        Err(e) if cant_read_now(&e) => return cant_tell(k, plane, &e).await,
         Err(e) => return refuse(k, &store, plane, &format!("{e:#}")).await,
     };
     match stands {
@@ -153,6 +157,9 @@ pub(super) async fn look(k: &Keeper, plane: &MailboxPlane) -> Result<bool> {
         Stands::CutShort => {
             let why = may_boot(&data_dir, plane, None).err();
             let why = why.context("the restore was finished meanwhile")?;
+            if cant_read_now(&why) {
+                return cant_tell(k, plane, &why).await;
+            }
             return refuse(k, &store, plane, &format!("{why:#}")).await;
         }
         // The store is of another time than the disk.
@@ -182,6 +189,20 @@ pub(super) async fn look(k: &Keeper, plane: &MailboxPlane) -> Result<bool> {
                 error!(%project, why = %format!("{why:#}"), "mail VM is kept down");
             }
         }
+    }
+    Ok(true)
+}
+
+/// What the files say can't be read just now: asked again at the next round. Until then nothing starts, for
+/// a boot and a wake ask them too, and what serves goes on, unless the row alone keeps it down.
+async fn cant_tell(k: &Keeper, plane: &MailboxPlane, why: &anyhow::Error) -> Result<bool> {
+    let project = &plane.project_id;
+    if plane.in_restore() && k.platform.lock().await.mail_steps.of(project).is_none() {
+        down(k, project).await?;
+    }
+    if k.tell_hold(&plane.mbx_id, CANT_TELL) {
+        error!(%project, why = %format!("{why:#}"),
+            "whether a restore keeps the mail VM down can't be read; it isn't started, nor stopped if it serves");
     }
     Ok(true)
 }

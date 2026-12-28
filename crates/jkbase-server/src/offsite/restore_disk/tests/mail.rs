@@ -34,7 +34,10 @@ pub(super) struct Mail {
 
 /// The machine lost its mail disk, or has one that is in the middle of an upgrade; its VM slept.
 pub(super) async fn machine(here: bool) -> Mail {
-    let o = old().await;
+    machine_of(old().await, here).await
+}
+
+pub(super) async fn machine_of(o: Old, here: bool) -> Mail {
     let (copy, image) = o.copy(P, 1).await;
     let s = &o.r.store;
     s.approve_mail(P, "", 1).unwrap();

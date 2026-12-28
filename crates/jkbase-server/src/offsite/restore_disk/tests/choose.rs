@@ -91,7 +91,7 @@ async fn a_copy_from_before_backups_were_turned_off() {
     Rig::turn_off(&o.r.store, &o.of[OTHER].0);
     let all = standings(&o.r.store, Path::new("/nowhere"), Kind::App).unwrap();
     let why = all.iter().map(|(_, s)| match s {
-        Stands::NoCopy(why) => *why,
+        Ok(Stands::NoCopy(why)) => *why,
         _ => panic!("not without a copy"),
     });
     let why: Vec<_> = why.collect();

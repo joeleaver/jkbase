@@ -68,7 +68,10 @@ async fn one_cut_short_is_no_success() {
     );
     assert!(!r.out.contains("No project without"), "{}", r.out);
     let out = m.l.done(&["--all"]).await;
-    assert!(out.contains("MAIL DISK CUT SHORT"), "{out}");
+    assert!(
+        out.contains("CUT SHORT") && out.contains("--mail --newest --replace"),
+        "{out}"
+    );
 }
 
 #[tokio::test]
@@ -112,6 +115,134 @@ async fn nothing_else_is_given_up() {
     assert!(e.contains("isn't known to be fit"), "no disk: {e}");
 }
 
+/// Killed when what an upgrade left was gone, and with it what says that its version passed its checks,
+/// but the row didn't know yet: an undo would look for a copy that has another name.
+#[tokio::test]
+async fn given_up_over_an_upgrade_that_was_proven_but_not_recorded() {
+    for at in [
+        &[Step::Cleared][..],
+        &[Step::Cleared, Step::Cleared],
+        &[Step::Noted],
+    ] {
+        let m = machine(true).await;
+        m.put("data-disks/shop.mail.img.proven", b"");
+        assert!(m.plane().in_upgrade());
+        for at in at {
+            super::crash::crash(&m.l, &REPLACE, *at).await;
+        }
+        m.l.done(&GIVE_UP).await;
+        assert_eq!(m.live().as_deref(), Some(OLD), "{at:?}");
+        let layers = std::fs::read(m.at("content-images/shop.mail.ext4"));
+        assert_eq!(
+            layers.unwrap(),
+            b"new layers",
+            "{at:?}: they are of its version"
+        );
+        assert_eq!(m.stands(), Stands::No, "{at:?}");
+        m.check().unwrap();
+        // Over; or the keeper ends it, by what is still there.
+        let proven = m.at("data-disks/shop.mail.img.proven").exists();
+        assert_eq!(m.plane().in_upgrade(), at == [Step::Noted], "{at:?}");
+        assert_eq!(proven, at == [Step::Noted], "{at:?}");
+        let copies = m.kept().len() + usize::from(m.at("data-disks/shop.mail.img.old").exists());
+        assert_eq!(copies, 1, "{at:?}: the disk of before the upgrade");
+    }
+}
+
+/// The data directory was copied: whether the disk is the copy or the one from before, nobody can tell.
+#[tokio::test]
+async fn after_a_move_nothing_is_given_up() {
+    for at in [Step::Held, Step::Placed] {
+        let m = quiet().await;
+        super::crash::crash(&m.l, &REPLACE, at).await;
+        let live = m.at("data-disks/shop.mail.img");
+        let copied = live.with_extension("copied");
+        std::fs::copy(&live, &copied).unwrap();
+        std::fs::rename(copied, &live).unwrap();
+        let e = m.no_give_up().await;
+        assert!(
+            e.contains("data directory was copied") && e.contains("--replace"),
+            "{at:?}: {e}"
+        );
+        let e = m.check().unwrap_err().to_string();
+        assert!(e.contains("neither the copy") && e.len() < 200, "{e}");
+        let out = m.l.done(&["--mail"]).await;
+        assert!(!out.contains("--give-up"), "{out}");
+        // The way out.
+        m.l.done(&REPLACE).await;
+        assert_eq!(m.stands(), Stands::Held, "{at:?}");
+    }
+}
+
+/// Only the record of the last restore, which was through: the disk itself is as good as any.
+#[tokio::test]
+async fn a_damaged_record_is_named_with_the_way_out() {
+    let m = quiet().await;
+    let record = m.at("data-disks/shop.mail.restored");
+    std::fs::write(&record, "{").unwrap();
+    let out = m.l.done(&["--mail"]).await;
+    let way = format!("move {} away", record.display());
+    assert!(out.contains("DAMAGED") && out.contains(&way), "{out}");
+    let r = m.l.run(&["--mail", "--all"]).await;
+    assert!(
+        r.code == 1 && r.err.contains("a file beside them is damaged"),
+        "{}",
+        r.err
+    );
+    let r = m.l.run(&GIVE_UP).await;
+    assert!(r.code == 1 && r.err.contains(&way), "{}", r.err);
+    assert_eq!(m.live().as_deref(), Some(OLD));
+    m.l.done(&["--mail", "--project", P]).await;
+    std::fs::remove_file(&record).unwrap();
+    assert_eq!(m.stands(), Stands::No);
+    m.check().unwrap();
+}
+
+#[tokio::test]
+async fn without_birth_times_nothing_is_begun() {
+    let m = machine(true).await;
+    NO_BIRTHS.set(true);
+    let fetched = Box::new(|s| panic!("came to {s:?}"));
+    let r =
+        m.l.run_after(&REPLACE, &Interrupt::default(), fetched)
+            .await;
+    NO_BIRTHS.set(false);
+    assert!(
+        r.code == 1 && r.err.contains("keeps no birth times"),
+        "{}",
+        r.err
+    );
+    m.assert_between(true, Step::Fetched, "no births");
+    assert!(m.l.remembers(VM) && !m.l.staging().exists());
+}
+
+/// The disks kept are the platform's doing, and take the project's room.
+#[tokio::test]
+async fn who_is_over_the_quota_for_them_is_told() {
+    let m = quiet().await;
+    let limits = |bytes| {
+        let s = m.l.control();
+        let mut q = s.get_quota(P).unwrap();
+        q.storage_bytes_max = bytes;
+        s.set_quota(P, &q).unwrap();
+    };
+    limits(u64::MAX);
+    let out = m.l.done(&REPLACE).await;
+    assert!(
+        out.contains("none can be given up before the restore is through"),
+        "{out}"
+    );
+    assert!(!out.contains("OVER ITS STORAGE QUOTA"), "{out}");
+    limits(1);
+    for args in [&["--mail", "--project", P][..], &REPLACE] {
+        let out = m.l.done(args).await;
+        assert!(
+            out.contains("PROJECT shop IS OVER ITS STORAGE QUOTA"),
+            "{out}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_mark_that_cant_be_read_is_restored_over_and_stops_nobody() {
     let m = machine(true).await;
@@ -120,7 +251,7 @@ async fn a_mark_that_cant_be_read_is_restored_over_and_stops_nobody() {
         m.put(damaged, format!("{id}\n{{").as_bytes());
         assert!(m.check().is_err(), "{damaged}");
         let out = m.l.done(&["--mail"]).await;
-        assert!(out.contains("CUT SHORT"), "{out}");
+        assert!(out.contains("DAMAGED") && !out.contains("move "), "{out}");
         assert_eq!(m.l.run(&["--mail", "--all"]).await.code, 1);
         assert!(m.l.run(&GIVE_UP).await.code == 1, "{damaged}");
         m.l.done(&REPLACE).await;

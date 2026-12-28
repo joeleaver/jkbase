@@ -154,6 +154,22 @@ pub fn edit_mailbox_plane(store: &Store, project: &str, edit: impl FnOnce(&mut M
     edit_row(store, MAILBOX_PLANE, project, edit);
 }
 
+/// Store `bytes` as the raw row of `project`'s mailboxes, for tests of one that can't be read.
+pub fn put_raw_mailbox_plane(store: &Store, project: &str, bytes: &[u8]) {
+    put_raw(store, MAILBOX_PLANE, project, bytes);
+}
+
+/// The same of the backup item `item`.
+pub fn put_raw_backup_item(store: &Store, item: &ItemId, bytes: &[u8]) {
+    put_raw(store, BACKUP_ITEMS, &item.to_hex(), bytes);
+}
+
+fn put_raw(store: &Store, table: TableDefinition<&str, &[u8]>, key: &str, bytes: &[u8]) {
+    let txn = store.db.begin_write().unwrap();
+    txn.open_table(table).unwrap().insert(key, bytes).unwrap();
+    txn.commit().unwrap();
+}
+
 fn edit_row<T: Serialize + serde::de::DeserializeOwned>(
     store: &Store,
     table: TableDefinition<&str, &[u8]>,

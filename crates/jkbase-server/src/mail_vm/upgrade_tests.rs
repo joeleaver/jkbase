@@ -338,6 +338,20 @@ async fn the_kept_disk_goes_after_its_time_and_the_new_one_stays() {
     expire(last).await.unwrap();
 }
 
+/// Nobody has seen the restored disk serve. No error either: an off or revoked plane is asked at each round.
+#[tokio::test]
+async fn in_a_hold_the_kept_disk_stays_whatever_its_time() {
+    let (r, k) = kept().await;
+    let p = r.plane();
+    r.store
+        .hold_restored_mail("shop", &p.mbx_id, 7, 5, 2)
+        .unwrap();
+    let p = r.plane();
+    assert_eq!(record(&r).step, UpgradeStep::Kept);
+    expire(&r.store, r.dir.path(), &p, u64::MAX).await.unwrap();
+    assert!(k.copy.exists() && r.plane().upgrade.is_some());
+}
+
 /// By the keeper, whatever the plane's state is; it was kept in 1970.
 #[tokio::test]
 async fn the_keeper_deletes_a_kept_disk_of_a_revoked_plane_too() {

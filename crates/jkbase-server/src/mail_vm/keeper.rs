@@ -317,7 +317,6 @@ impl Keeper {
             return Ok(());
         }
         if let Some(plane) = &plane
-            && !plane.in_restore()
             && let Err(e) = upgrade::expire(&store, &data_dir, plane, unix_now()).await
         {
             // It takes room, and holds up nothing.

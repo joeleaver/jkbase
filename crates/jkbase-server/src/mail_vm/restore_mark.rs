@@ -10,7 +10,8 @@
 //! - **"Being placed" becomes "in place, steps outstanding" by the rename that places the image**, as the mark
 //!   names it: there is no moment between the two.
 //! - **A mark whose image isn't the one there boots nothing**: placing was cut short, and the disk there
-//!   is the one from before, whose letters nobody sent yet. `restore-disk`, run again, finishes it.
+//!   is the one from before, whose letters nobody sent yet. `restore-disk`, run again, finishes it. Or it is
+//!   neither, as after a move to another machine: then it may be the copy, and only a new restore helps.
 //! - **[`Through`] outlasts the mark**, for as long as there is a disk of that plane: a store of the
 //!   middle of the hold must be told that it is over, or it would cancel the letters written since.
 //!
@@ -45,9 +46,10 @@ pub(crate) struct Mark {
     /// The copy's record, by name.
     pub(crate) record: String,
     pub(crate) file: FileIs,
-    /// The disk that is there until this one is could boot when it was marked. So if placing is cut short,
-    /// it may be used on ([`give_up`]).
-    #[serde(default)]
+    /// The disk that is there until this one is. Any other than these two is there because somebody copied
+    /// the data directory or changed a file: what it is can't be told, so it stays down.
+    pub(crate) before: Option<FileIs>,
+    /// That disk could boot when it was marked. So if placing is cut short, it may be used on ([`give_up`]).
     pub(crate) fit_before: bool,
 }
 
@@ -81,7 +83,32 @@ pub(crate) enum Stands {
     Unmark,
 }
 
-fn through_path(data_dir: &Path, project: &str) -> PathBuf {
+/// What has the disk's name, to a mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum There {
+    Copy,
+    /// The one from before the copy.
+    Before,
+    Nothing,
+    /// Neither.
+    Other,
+}
+
+/// Whether `e` is of the moment: a file couldn't be read. Not that it was, and says no or says nothing
+/// that can be understood. Then nothing starts, but nothing that runs is stopped for it either.
+pub(crate) fn cant_read_now(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<std::io::Error>())
+}
+
+/// What `asked` says, for whoever is about to replace it: nothing, if it is damaged.
+pub(crate) fn unless_damaged<T>(asked: Result<Option<T>>) -> Result<Option<T>> {
+    match asked {
+        Err(e) if !cant_read_now(&e) => Ok(None),
+        asked => asked,
+    }
+}
+
+pub(crate) fn through_path(data_dir: &Path, project: &str) -> PathBuf {
     let id = vm_id(project, VmRole::Mail);
     vm_paths::data_disks(data_dir, VmRole::Mail).join(format!("{id}.restored"))
 }
@@ -115,12 +142,21 @@ pub(crate) fn unfinished(data_dir: &Path, plane: &MailboxPlane) -> Result<Option
 
 /// Whether the image `mark` was written for has the disk's name.
 pub(crate) fn is_placed(data_dir: &Path, project: &str, mark: &Mark) -> Result<bool> {
+    Ok(there(data_dir, project, mark)? == There::Copy)
+}
+
+fn there(data_dir: &Path, project: &str, mark: &Mark) -> Result<There> {
     let disk = disk(data_dir, project);
-    match disk.symlink_metadata() {
-        Ok(md) => Ok(md.is_file() && FileIs::of(&md).as_ref() == Some(&mark.file)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).with_context(|| disk.display().to_string()),
-    }
+    let is = match disk.symlink_metadata() {
+        Ok(md) => FileIs::of(&md).filter(|_| md.is_file()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(There::Nothing),
+        Err(e) => return Err(e).with_context(|| disk.display().to_string()),
+    };
+    Ok(match is {
+        Some(f) if f == mark.file => There::Copy,
+        Some(f) if Some(&f) == mark.before.as_ref() => There::Before,
+        _ => There::Other,
+    })
 }
 
 /// `Err` if `plane`'s disk was put back and isn't through. `steps`: the restore whose steps the VM would
@@ -129,11 +165,18 @@ pub(super) fn may_boot(data_dir: &Path, plane: &MailboxPlane, steps: Option<u64>
     let project = &plane.project_id;
     let mark = unfinished(data_dir, plane)?;
     if let Some(mark) = &mark {
-        ensure!(
-            is_placed(data_dir, project, mark)?,
-            "a copy of the mail disk of {project} was being put back, and that was cut short: run \
-             restore-disk again"
-        );
+        match there(data_dir, project, mark)? {
+            There::Copy => {}
+            There::Before | There::Nothing => bail!(
+                "a copy of the mail disk of {project} was being put back, and that was cut short: run \
+                 restore-disk again"
+            ),
+            There::Other => bail!(
+                "the mail disk of {project} is neither the copy put back nor the one before it (was the \
+                 data directory copied?): only restore-disk --mail --newest --replace helps. It keeps \
+                 this disk"
+            ),
+        }
         ensure!(
             holds(plane, mark.restored_at),
             "the mail disk of {project} was put back from a copy, and the store doesn't hold it"
@@ -227,15 +270,25 @@ pub(crate) fn unmark(data_dir: &Path, plane: &MailboxPlane, now: u64) -> Result<
 }
 
 /// Whether the disk of `plane` that is there now is fit to boot if the restore about to be placed over it
-/// is given up. One that is itself a restore's isn't, nor one whose mark can't be read.
-pub(crate) fn fit_now(data_dir: &Path, plane: &MailboxPlane) -> bool {
-    match unfinished(data_dir, plane) {
-        // Cut short before: the disk is still the one that mark speaks of.
+/// is given up. One that is itself a restore's isn't, nor one whose mark is damaged, nor one that isn't
+/// surely the very file which was found fit.
+pub(crate) fn fit_now(data_dir: &Path, plane: &MailboxPlane) -> Result<bool> {
+    let project = &plane.project_id;
+    let fit = match unfinished(data_dir, plane) {
         Ok(Some(m)) => {
-            m.fit_before && matches!(is_placed(data_dir, &plane.project_id, &m), Ok(false))
+            return Ok(m.fit_before && there(data_dir, project, &m)? == There::Before);
         }
-        Ok(None) => check(data_dir, plane).is_ok() && disk(data_dir, &plane.project_id).is_file(),
-        Err(_) => false,
+        Ok(None) => check(data_dir, plane),
+        Err(e) => Err(e),
+    };
+    match fit {
+        Err(e) if cant_read_now(&e) => Err(e),
+        Err(_) => Ok(false),
+        Ok(()) => match disk(data_dir, project).symlink_metadata() {
+            Ok(md) => Ok(md.is_file()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).context("the mail disk"),
+        },
     }
 }
 
@@ -243,7 +296,7 @@ pub(crate) fn fit_now(data_dir: &Path, plane: &MailboxPlane) -> bool {
 /// `restore-disk`, with no server running, and after the row.
 pub(crate) fn give_up(data_dir: &Path, plane: &MailboxPlane) -> Result<()> {
     ensure!(
-        fit_now(data_dir, plane),
+        fit_now(data_dir, plane)?,
         "the mail disk of {} isn't one from before a restore",
         plane.project_id
     );

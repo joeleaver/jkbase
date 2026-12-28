@@ -773,7 +773,11 @@ hash, for a sample weekly and all of them monthly.
   - The keeper repeats what a crash or an older control store left: it holds the row again, or finishes an end that had begun. Off, revoked and deleted planes
     aren't held up by it: deletion takes disk, mark and kept disks.
   - It is written before the image has its name. If another image lies there, placing was cut short and nothing boots: that is
-    the disk from before, and the hold would cancel letters on it that nobody sent yet.
+    the disk from before, and the hold would cancel letters on it that nobody sent yet. The mark names that disk too. An image that is neither
+    (the data directory was copied, so every file is a new one) may be the copy: it stays down until another restore.
+  - **A file that can't be read just now says nothing.** Nothing starts on it, but the keeper doesn't stop what serves, and asks again at its next
+    round. A file that was read and is damaged says no, and the plane fails. When the server starts, adoption doesn't tell the two apart: the VM
+    is taken down, and the keeper starts it once the file can be read.
   - At the end of the hold `<vm id>.restored` says "through" and stays as long as the disk; then the row; then the mark goes. A store put
     back from the middle of the hold is told that it is over.
 - **Placing keeps every disk with mail**: the one that was here and the copy an upgrade made get another name before anything is marked. An unfinished upgrade
@@ -782,7 +786,10 @@ hash, for a sample weekly and all of them monthly.
   Kept disks count in the project's quota and the host's space as an upgrade's copy does (`jkbase_common::kept_mail_disks`). The operator gives one up by name:
   refused while the restore isn't through, while anything uses it, and if it is the live disk or the last there is.
 - **A restore that was cut short** ends by a run to its end, or, if the disk from before was fit to serve when it began (`Mark::fit_before`), by `--give-up`: row
-  first, then the mark, so nothing boots in between.
+  first, then the mark, so nothing boots in between. The disk must be the very file the mark names as the one from before; in doubt it stays held. An
+  upgrade whose version had passed its checks, but not yet in the row, ends there as done: its copy is among the kept disks.
+- **Apps' disks don't wait for mail.** `restore-disk` without `--mail` looks at mailboxes in one place (`restore_disk::mail_left`), after its work and its
+  exit code are settled, and that place can't fail. With `--mail`, what is wrong with one project is said of that one, and the others get their disks.
 - **IMAP clients cache by number.** A restored mailbox would hand out numbers the client already used for other
   messages, and the client would show the wrong ones or none. The restore must change every folder's `UIDVALIDITY`
   before the gate opens. Stalwart draws it at random once per folder and keeps it [R], so this is a small

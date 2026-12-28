@@ -16,6 +16,7 @@ async fn marked() -> Rig {
         taken_unix: 5,
         record: "r/1".into(),
         file: FileIs::of(&r.disk().metadata().unwrap()).unwrap(),
+        before: None,
         fit_before: false,
     };
     put(r.dir.path(), &r.plane(), &mark).unwrap();
@@ -137,6 +138,51 @@ async fn a_lost_mark_or_disk_or_one_that_cant_be_read_boots_nothing() {
     assert!(p.failure.unwrap().contains("can't be read"));
     // It locks in nothing.
     assert_eq!(places::owner(r.dir.path(), "shop").unwrap(), Some(id));
+}
+
+/// A read that fails says nothing: what serves goes on, nothing starts, and the next round asks again.
+#[tokio::test]
+async fn a_read_that_fails_stops_nothing_and_starts_nothing() {
+    let r = rig();
+    r.on().await;
+    let up = async || {
+        let mut plat = r.keeper.platform.lock().await;
+        plat.vm_states
+            .insert("shop.mail".into(), VmLifecycle::Running);
+    };
+    up().await;
+    let (before, mark) = (r.plane(), places::marker(r.dir.path(), "shop"));
+    let aside = mark.with_extension("aside");
+    let fail = || {
+        std::fs::rename(&mark, &aside).unwrap();
+        std::fs::create_dir(&mark).unwrap();
+    };
+    let mend = || {
+        std::fs::remove_dir(&mark).unwrap();
+        std::fs::rename(&aside, &mark).unwrap();
+    };
+    fail();
+    assert!(
+        look(&r.keeper, &before).await.unwrap(),
+        "nothing else is done"
+    );
+    assert_eq!(r.vm().await, Some(VmLifecycle::Running));
+    assert_eq!(r.plane(), before);
+    assert!(check(r.dir.path(), &before).is_err(), "no start");
+    mend();
+    assert!(!look(&r.keeper, &before).await.unwrap(), "as ever");
+    // The row alone knows of a restore: that one goes down all the same, but not from its steps.
+    r.store
+        .hold_restored_mail("shop", &before.mbx_id, AT, 5, 9)
+        .unwrap();
+    fail();
+    let steps = r.permit().await.unwrap();
+    assert!(look(&r.keeper, &r.plane()).await.unwrap());
+    assert_eq!(r.vm().await, Some(VmLifecycle::Running));
+    drop(steps);
+    assert!(look(&r.keeper, &r.plane()).await.unwrap());
+    assert_ne!(r.vm().await, Some(VmLifecycle::Running));
+    assert_ne!(r.plane().state, PlaneState::Failed);
 }
 
 #[tokio::test]

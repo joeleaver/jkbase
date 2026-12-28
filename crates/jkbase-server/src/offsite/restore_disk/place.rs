@@ -24,7 +24,7 @@ use super::super::restore::room::{Estimate, Free, Room};
 use super::super::restore_control::one_filesystem;
 use super::choose::Kind;
 use super::mail::mail_in_place_ending;
-use super::mark::{self, MARK, Mark};
+use super::mark::{self, FileIs, MARK, Mark};
 use super::owner::{self, Whose};
 use crate::db_backup_store::private_dir;
 use crate::objectstore_service::is_valid_project_id;
@@ -33,6 +33,7 @@ use jkbase_common::vm_paths;
 use jkbase_common::vm_role::VmRole;
 use jkbase_control::store::Store;
 use jkbase_s3::S3Client;
+use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -206,6 +207,8 @@ pub(super) struct Placer<'a> {
     pub(super) now: u64,
     pub(super) disk: &'a dyn Fn(&Path) -> Result<Free>,
     pub(super) loops: LoopsOn<'a>,
+    /// Which file it is, by its birth: of a mail disk's.
+    pub(super) born: &'a dyn Fn(&Metadata) -> Option<FileIs>,
     /// Called after each step: tests crash there.
     #[cfg(test)]
     pub(super) after: &'a dyn Fn(Step) -> Result<()>,
