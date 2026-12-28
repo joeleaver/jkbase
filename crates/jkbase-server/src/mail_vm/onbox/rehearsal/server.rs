@@ -84,7 +84,8 @@ impl Backups {
     pub(in crate::mail_vm::onbox) fn does(&mut self, command: &str) -> Value {
         match command {
             "api" => json!(self.api),
-            // A night goes by: the last copy is a day older, so the next one is due.
+            // A night goes by: the last copy is a day older, so the next one is due. Works once a copy: its key
+            // keeps the old time.
             "a day later" => {
                 let plane = self.store.mailbox_plane("shop").unwrap().unwrap();
                 let project = self.store.get_project("shop").unwrap().unwrap();

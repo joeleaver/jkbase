@@ -18,8 +18,9 @@ fn nothing_out(edge: &Value) {
     assert_eq!((&edge["sent"], &edge["gate"]), (&json!([]), &json!([])));
 }
 
-/// The server is killed in the steps; the next one, which this returns, begins them anew.
-pub(super) fn until_through<'a>(mut pass: Pass<'a>, jo: &User) -> Pass<'a> {
+/// The server is killed in the steps; the next one, which this returns, begins them anew. With it the last
+/// copy, as the owner was told of it all through the hold: another has been due since.
+pub(super) fn until_through<'a>(mut pass: Pass<'a>, jo: &User) -> (Pass<'a>, Value) {
     // The first one is asked little: the steps are short.
     pass.server.does("backup a day later");
     let copied = pass.backup()["last_copy"].clone();
@@ -63,5 +64,5 @@ pub(super) fn until_through<'a>(mut pass: Pass<'a>, jo: &User) -> Pass<'a> {
     println!("TIME steps after the kill: {:.1?}", begun.elapsed());
     println!("looked at {with_its_vm} times in the hold with its VM up");
     assert!(with_its_vm > 0, "over before it was looked at");
-    pass
+    (pass, copied)
 }

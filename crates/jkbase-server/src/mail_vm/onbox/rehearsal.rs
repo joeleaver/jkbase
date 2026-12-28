@@ -512,7 +512,7 @@ fn mail_comes_back_from_its_nightly_copy() {
     println!("STEP 4 passed: the copy is in place");
 
     // 5. The hold, with a server that dies in it.
-    let mut pass = hold::until_through(Pass::start(&data), &jo);
+    let (mut pass, copied) = hold::until_through(Pass::start(&data), &jo);
     println!("STEP 5 passed: nothing in or out during the hold");
 
     // 6. All that was in the copy, and nothing else.
@@ -565,14 +565,13 @@ fn mail_comes_back_from_its_nightly_copy() {
     });
     ports::sends(&data, &pass.host, pass.ports[1], &jo, "new-out");
     pass.until("new mail goes out", LONG, |p| p.sent("new-out") == 1);
-    pass.server.does("backup a day later");
-    let last = pass.backup()["last_copy"].clone();
     // The next server knows nothing of what this one sent.
     assert_eq!(pass.sent("out-1"), 0, "sent again");
     let mut pass = pass.next();
+    // Due since before the hold.
     pass.until("the next copy", LONG, |p| {
         let now = p.backup();
-        now["state"] == "copied" && now["last_copy"] != last
+        now["state"] == "copied" && now["last_copy"] != copied
     });
     std::thread::sleep(LONG);
     assert_eq!(pass.sent("out-1"), 0, "sent again");
