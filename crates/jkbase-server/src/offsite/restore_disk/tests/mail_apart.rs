@@ -156,6 +156,23 @@ async fn one_projects_mail_keeps_no_others_from_its_disk() {
     }
 }
 
+/// Of the copies' own row, which is no JSON at all.
+#[tokio::test]
+async fn one_unreadable_backup_row_keeps_no_others_from_their_disks() {
+    let m = machine(false).await;
+    let s = m.l.control();
+    let (mbx, kind) = ("mbx-0123456789abcdef0123456789abcdef", ItemKind::Mail);
+    let generation = s.project_generation(OTHER).unwrap().unwrap();
+    let item = s.backup_item(OTHER, &generation, kind, mbx).unwrap();
+    put_raw_backup_item(&s, &item, b"no json");
+    drop(s);
+    let r = m.l.run(&["--mail", "--all"]).await;
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert!(r.out.contains("In place: shop."), "{}", r.out);
+    assert!(r.err.contains("other"), "{}", r.err);
+    m.assert_placed(false, "beside an unreadable row");
+}
+
 #[tokio::test]
 async fn what_cant_be_told_of_one_in_place_is_an_error_of_its_own() {
     let m = machine(false).await;

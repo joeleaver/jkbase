@@ -27,7 +27,7 @@ use super::mark::FileIs;
 use super::owner::{self, Whose};
 use super::place::{Done, Here, Placed, Placer, ROOT, Step, not_placed, staging};
 use crate::db_backup_store::private_dir;
-use crate::mail_vm::places::{disk, owner as disk_owner};
+use crate::mail_vm::places::{disk, marker, owner as disk_owner};
 use crate::mail_vm::restore_mark::{self, Mark, STEPS_LEFT, cant_read_now, unless_damaged};
 use anyhow::{Context, Result, bail, ensure};
 use jkbase_common::storage::project_reserved_bytes;
@@ -106,8 +106,12 @@ pub(super) enum Stuck {
     CutShort { give_up: bool },
     /// The mark is damaged, or what tells whether its restore is through: a new restore ends that.
     Damaged,
-    /// The disk has no mark, but this file, the record of its last restore, is damaged.
-    RecordDamaged(PathBuf),
+    /// The disk has no mark, but this file, the record of its last restore, is damaged. `held`: the
+    /// store says that a restore isn't through, and only that file could have told that it is.
+    RecordDamaged { file: PathBuf, held: bool },
+    /// This file, which says whose the disk is, names other mailboxes, or nobody: it is damaged or lost,
+    /// or the disk is one of before.
+    NotIts(PathBuf),
 }
 
 impl Stuck {
@@ -133,14 +137,47 @@ impl Stuck {
                 "Project {project}: passed over, the mark beside its mail disk is DAMAGED, {down}: it may \
                  say that a restore was cut short. Put a copy back: {anew}."
             ),
-            Stuck::RecordDamaged(file) => format!(
+            Stuck::RecordDamaged { file, held: false } => format!(
                 "Project {project}: passed over, the record of the last restore of its mail disk is \
                  DAMAGED, {down}. The disk has no mark of a restore that is outstanding, so nothing is \
                  wrong with it: {}.",
                 move_away(file)
             ),
+            Stuck::RecordDamaged { file, held: true } => format!(
+                "Project {project}: passed over, the record of the last restore of its mail disk is \
+                 DAMAGED, {down}. The store says that a restore isn't through, and only that record could \
+                 tell whether its mail server has run since. {}",
+                held_way_out(project, file)
+            ),
+            Stuck::NotIts(file) => format!(
+                "Project {project}: passed over, {down}: {}",
+                not_its(project, file)
+            ),
         }
     }
+}
+
+/// Without the record all steps are done again: right for a disk that never served, and not for another.
+fn held_way_out(project: &str, record: &Path) -> String {
+    format!(
+        "If it has, don't move the record away: the letters written since that still wait would be \
+         cancelled. Put a copy back instead, which keeps the disk that is here: --project {project} \
+         --mail --newest --replace. If it surely hasn't, {}, once its steps are done.",
+        move_away(record)
+    )
+}
+
+/// Nothing here may guess whose mail that is, so a person does, and nothing is deleted.
+fn not_its(project: &str, marker: &Path) -> String {
+    let all = marker.with_extension("*");
+    format!(
+        "{} is DAMAGED, missing, or of other mailboxes, so nobody can tell whose the mail disk is. If those \
+         mailboxes were deleted, the server removes their files when it starts. Else, with the server \
+         stopped, move {} away, all of them, and keep them; then put a copy back: --project {project} \
+         --mail --newest",
+        marker.display(),
+        all.display()
+    )
 }
 
 fn move_away(record: &Path) -> String {
@@ -153,6 +190,9 @@ fn move_away(record: &Path) -> String {
 /// What keeps the mail server of `plane` down though a disk may be there. `Err`: it can't be read now.
 pub(super) fn stuck(data: &Path, plane: &MailboxPlane) -> Result<Option<Stuck>> {
     let project = &plane.project_id;
+    if disk_owner(data, project)?.as_deref() != Some(&plane.mbx_id) {
+        return Ok(Some(Stuck::NotIts(marker(data, project))));
+    }
     match restore_mark::unfinished(data, plane) {
         Ok(Some(m)) if restore_mark::is_placed(data, project, &m)? => Ok(None),
         Ok(Some(_)) => Ok(Some(Stuck::CutShort {
@@ -161,9 +201,10 @@ pub(super) fn stuck(data: &Path, plane: &MailboxPlane) -> Result<Option<Stuck>> 
         Ok(None) => match restore_mark::through(data, plane) {
             Ok(_) => Ok(None),
             Err(e) if cant_read_now(&e) => Err(e),
-            Err(_) => Ok(Some(Stuck::RecordDamaged(restore_mark::through_path(
-                data, project,
-            )))),
+            Err(_) => Ok(Some(Stuck::RecordDamaged {
+                file: restore_mark::through_path(data, project),
+                held: plane.in_restore(),
+            })),
         },
         Err(e) if cant_read_now(&e) => Err(e),
         Err(_) => Ok(Some(Stuck::Damaged)),
@@ -187,11 +228,15 @@ pub(super) fn give_up(control: &Store, data: &Path, project: &str, now: u64) -> 
             "the mark beside the mail disk of {project} is damaged, so it isn't known to be fit to serve. \
              {only_a_copy}"
         ),
-        Some(Stuck::RecordDamaged(file)) => bail!(
+        Some(Stuck::RecordDamaged { file, held }) => bail!(
             "there is none to give up: only the record of the last restore of {project}'s mail disk is \
-             damaged. Instead, {}",
-            move_away(&file)
+             damaged. {}",
+            match held {
+                true => held_way_out(project, &file),
+                false => format!("Instead, {}", move_away(&file)),
+            }
         ),
+        Some(Stuck::NotIts(file)) => bail!("{}", not_its(project, &file)),
         None => bail!(
             "no restore of the mail disk of {project} was cut short: there is none to give up"
         ),
@@ -582,7 +627,9 @@ impl Placer<'_> {
 pub(super) fn not_yet(control: &Store, data: &Path, project: &str, forgot: bool) -> String {
     let stuck = plane_of(control, project).and_then(|p| p.map_or(Ok(None), |p| stuck(data, &p)));
     let now = match stuck {
-        Ok(None | Some(Stuck::RecordDamaged(_))) => "and one that was here is unchanged",
+        Ok(None | Some(Stuck::RecordDamaged { .. } | Stuck::NotIts(_))) => {
+            "and one that was here is unchanged"
+        }
         Ok(Some(Stuck::CutShort { give_up: true })) => {
             "and the one that was here is unchanged, but its mail server doesn't start until a copy is \
              in place, or --mail --project <id> --give-up says that the one from before is to serve on. \
