@@ -5,6 +5,14 @@ name = "my-app"
 public = "./dist"
 spa = true
 
+# Response headers for the site's files, and per path within it (README, "Response headers").
+# These two let a page use threads (SharedArrayBuffer, wasm workers):
+#   [hosting.headers]
+#   "Cross-Origin-Opener-Policy" = "same-origin"
+#   "Cross-Origin-Embedder-Policy" = "require-corp"
+#   [hosting.headers."/embed/*"]
+#   "Cross-Origin-Resource-Policy" = "cross-origin"
+
 # Server-side build: push raw source, the platform builds it (no Dockerfile).
 # `language` is optional — it's auto-detected from the source (e.g. bun.lock /
 # bun.lockb / a "bun@…" packageManager). Bun, Node, Rust, Python and Go all

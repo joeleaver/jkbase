@@ -114,6 +114,23 @@ pub(super) fn validate_manifest(config: &ProjectConfig) -> Result<()> {
             bail!("invalid {kind} name {name:?}: must be 1-64 chars of [A-Za-z0-9_-]");
         }
     }
+    // `[*.headers]` first, named as the tenant wrote them: the table check below would refuse
+    // them too, but calls `[hosting]` the site "default".
+    let hosting_headers = config.hosting.as_ref().map(|h| &h.headers);
+    if hosting_headers.is_some_and(|h| !h.is_empty()) && !config.sites.is_empty() {
+        bail!(
+            "[hosting.headers] has no effect beside [sites.*]; set them in [sites.<name>.headers]"
+        );
+    }
+    let headers = hosting_headers
+        .map(|h| ("hosting.headers".to_string(), h))
+        .into_iter()
+        .chain((config.sites.iter()).map(|(n, s)| (format!("sites.{n}.headers"), &s.headers)));
+    for (table, headers) in headers {
+        if let Err(why) = jkbase_routing::headers::HeaderRules::new(headers) {
+            bail!("[{table}] {why}");
+        }
+    }
     // The routing tables this manifest becomes must pass the strict parse the host applies to
     // them (`jkbase_routing::tables`: entry counts, size, site names), checked on the exact JSON
     // `assemble` writes so the two can't drift. Otherwise a manifest with too many `[sites.*]`

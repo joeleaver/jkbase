@@ -272,3 +272,142 @@ fn spa_sites_fall_back_to_their_index_but_assets_404() {
     let a = answer(run(&h, "app", 1, &get("/missing.js")));
     assert_eq!(a.status, StatusCode::NOT_FOUND);
 }
+
+fn names(a: &EdgeAnswer) -> Vec<&str> {
+    let mut names: Vec<&str> = a.headers.keys().map(|n| n.as_str()).collect();
+    names.sort();
+    names
+}
+
+const BASE: [&str; 6] = [
+    "accept-ranges",
+    "cache-control",
+    "content-length",
+    "content-type",
+    "etag",
+    "last-modified",
+];
+
+/// As the agent's own test of the same table (`http/tests/site_headers.rs`).
+#[test]
+fn every_answer_carries_the_sites_headers_and_no_other_site_does() {
+    let h = Hosting::new("site-headers");
+    let t = h.tree("app", 1);
+    write(&t.join("_site_play/index.html"), b"PLAY");
+    write(&t.join("_site_play/sub/index.html"), b"SUB");
+    write(&t.join("_site_play/embed/a.js"), b"0123456789");
+    write(&t.join("_site_plain/index.html"), b"PLAIN");
+    write(&t.join("_site_plain/sub/index.html"), b"SUB");
+    write(
+        &t.join("_sites.json"),
+        br#"[{"name":"play","public":"p","spa":true,"prefix":"/play","headers":{
+               "Cross-Origin-Opener-Policy":"same-origin",
+               "/embed/*":{"Cross-Origin-Resource-Policy":"cross-origin"}}},
+            {"name":"plain","public":"p","spa":true,"prefix":"/plain"}]"#,
+    );
+    let js = "/play/embed/a.js";
+    let etag = answer(run(&h, "app", 1, &get(js))).headers["etag"].clone();
+    let etag = etag.to_str().unwrap();
+    for (path, conds, status) in [
+        ("/play/", &[][..], 200),
+        ("/play/some/route", &[], 200), // the SPA page
+        ("/play/sub", &[], 301),
+        ("/play/missing.js", &[], 404),
+        (js, &[], 200),
+        (js, &[("range", "bytes=0-3")], 206),
+        (js, &[("range", "bytes=99-")], 416),
+        (js, &[("if-none-match", etag)], 304),
+    ] {
+        let a = answer(run(&h, "app", 1, &request("GET", path, conds, None)));
+        assert_eq!(a.status, status, "{path}");
+        assert_eq!(
+            a.headers["cross-origin-opener-policy"], "same-origin",
+            "{path}"
+        );
+        assert_eq!(
+            a.headers.contains_key("cross-origin-resource-policy"),
+            path == js,
+            "{path}"
+        );
+    }
+
+    // A site without the setting: exactly the headers it always had.
+    let plain = |path: &str| answer(run(&h, "app", 1, &get(path)));
+    assert_eq!(names(&plain("/plain/")), BASE);
+    assert_eq!(names(&plain("/plain/missing.js")), ["content-length"]);
+    assert_eq!(
+        names(&plain("/plain/sub")),
+        [
+            "cache-control",
+            "content-length",
+            "content-type",
+            "location"
+        ]
+    );
+}
+
+#[test]
+fn hosting_headers_apply_to_the_root_and_bad_ones_leave_it_to_the_vm() {
+    let h = Hosting::new("root-headers");
+    let t = h.tree("app", 1);
+    write(&t.join("index.html"), b"ROOT");
+    assert_eq!(names(&answer(run(&h, "app", 1, &get("/")))), BASE);
+    let cfg = jkbase_common::config::ProjectConfig::parse(
+        "[hosting]\npublic = \"p\"\n[hosting.headers]\nX-A = \"1\"\n",
+    )
+    .unwrap();
+    write(&t.join("_sites.json"), cfg.sites_json().unwrap().as_bytes());
+    assert_eq!(
+        answer(run(&h, "app", 1, &get("/route"))).headers["x-a"],
+        "1"
+    );
+
+    for bad in [r#"{"Set-Cookie":"a=b"}"#, r#"{"X-A":"a\r\nX-B: c"}"#, "7"] {
+        let table = format!(
+            r#"[{{"name":"default","public":".","spa":true,"prefix":"/","headers":{bad}}}]"#
+        );
+        write(&t.join("_sites.json"), table.as_bytes());
+        assert_eq!(
+            declined(run(&h, "app", 1, &get("/"))),
+            Declined::Tables,
+            "{bad}"
+        );
+    }
+}
+
+/// As the agent's own test of the same table (`http/tests/site_headers.rs`).
+#[test]
+fn on_a_bound_host_paths_are_below_each_sites_mount() {
+    let h = Hosting::new("bound-headers");
+    let t = h.tree("app", 1);
+    for site in ["play", "studio", "docs"] {
+        write(&t.join(format!("_site_{site}/index.html")), site.as_bytes());
+    }
+    write(
+        &t.join("_sites.json"),
+        br#"[{"name":"play","public":"p","spa":true,"prefix":"/play","domain":"app","headers":{
+               "X-Site":"play","/embed/*":{"X-Embed":"1"}}},
+            {"name":"studio","public":"s","spa":true,"prefix":"/","domain":"app","headers":{
+               "X-Site":"studio","/embed/*":{"X-Embed":"2"},"/play/embed/*":{"X-Embed":"never"}}},
+            {"name":"docs","public":"d","spa":true,"prefix":"/docs","domain":"docs.example.com",
+               "headers":{"X-Site":"docs","/embed/*":{"X-Embed":"3"}}}]"#,
+    );
+    for (host_site, path, site, embed) in [
+        ("studio", "/play/embed/x", "play", Some("1")),
+        ("studio", "/play/", "play", None),
+        ("studio", "/embed/x", "studio", Some("2")),
+        ("studio", "/docs/embed/x", "studio", None), // docs isn't on this host
+        ("docs", "/embed/x", "docs", Some("3")),     // and is the root of its own
+        ("docs", "/docs/embed/x", "docs", None),
+    ] {
+        let a = answer(run(
+            &h,
+            "app",
+            1,
+            &request("GET", path, &[], Some(host_site)),
+        ));
+        assert_eq!(a.headers["x-site"], site, "{host_site} {path}");
+        let got = a.headers.get("x-embed").map(|v| v.to_str().unwrap());
+        assert_eq!(got, embed, "{host_site} {path}");
+    }
+}

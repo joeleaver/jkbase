@@ -10,14 +10,18 @@ use tracing::warn;
 /// been, so a deployment that went live before deploy intake enforced the strict limits (more
 /// than `MAX_SITES` sites, a site named `docs.v2`) still serves after the agent upgrades. A
 /// missing, unreadable or malformed table is empty, as it always was. A site whose directory
-/// is missing is dropped.
+/// is missing is dropped ([`Tables::retain_sites`]).
 pub(crate) fn load_tables(serve_dir: &Path) -> Tables {
     let routes: Vec<RouteEntry> = load(serve_dir, "_routes.json", parse_routes_in_vm);
-    let sites: Vec<SiteEntry> = load(serve_dir, "_sites.json", parse_sites_in_vm)
-        .into_iter()
-        .filter(|s| serve_dir.join(s.dir_name()).exists())
-        .collect();
-    Tables { routes, sites }
+    let sites: Vec<SiteEntry> = load(serve_dir, "_sites.json", parse_sites_in_vm);
+    let mut tables = Tables {
+        routes,
+        sites,
+        ..Tables::default()
+    };
+    let Ok(()) = tables
+        .retain_sites(|s| Ok::<_, std::convert::Infallible>(serve_dir.join(s.dir_name()).exists()));
+    tables
 }
 
 fn load<T>(serve_dir: &Path, file: &str, parse: fn(&[u8]) -> Result<Vec<T>, TableError>) -> Vec<T> {

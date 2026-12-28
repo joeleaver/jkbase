@@ -341,3 +341,41 @@ fn an_accepted_manifest_round_trips_through_the_routing_parser() {
     use jkbase_routing::RouteKind::{Function, Server};
     assert_eq!(got, [("/api/*", "api", Server), ("/fn", "f", Function)]);
 }
+
+/// `[*.headers]`: a header jkbase sets itself refuses the deploy, naming the table and header.
+#[test]
+fn validate_manifest_checks_site_headers() {
+    let check = |toml: &str| validate_manifest(&ProjectConfig::parse(toml).unwrap());
+    let site = "[sites.play]\npublic = \"p\"\n[sites.play.headers]\n";
+    check(&format!(
+        "{site}\"Cross-Origin-Opener-Policy\" = \"same-origin\"\n\
+         [sites.play.headers.\"/embed/*\"]\n\"Cross-Origin-Resource-Policy\" = \"cross-origin\"\n"
+    ))
+    .unwrap();
+    let err = check(&format!("{site}Cache-Control = \"no-store\"\n"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("[sites.play.headers]") && err.contains("Cache-Control"),
+        "{err}"
+    );
+
+    let hosting = "[hosting]\npublic = \"p\"\n[hosting.headers]\n";
+    check(&format!("{hosting}X-A = \"1\"\n")).unwrap();
+    let err = check(&format!("{hosting}Set-Cookie = \"a=b\"\n"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("[hosting.headers]") && err.contains("Set-Cookie"),
+        "{err}"
+    );
+    // `[hosting]` isn't a site beside `[sites.*]`, so its headers would silently do nothing.
+    let err = check(&format!(
+        "{hosting}X-A = \"1\"\n[sites.b]\npublic = \"b\"\n"
+    ))
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("[hosting.headers] has no effect"),
+        "{err}"
+    );
+}

@@ -1,6 +1,6 @@
 //! Compare mode (design, "Rollout" step 1): the VM still answers every visitor; for a sample of
 //! requests to a RUNNING VM, the edge works out its own answer off the response path and logs
-//! and counts any difference in status, length, content hash and key headers.
+//! and counts any difference in status, length, content hash and headers.
 //!
 //! What the visitor gets is never changed or delayed. The VM's body is observed by cloning each
 //! frame's `Bytes` (a reference count, no copy) into a bounded channel with `try_send`: if the
@@ -39,17 +39,14 @@ pub(crate) const DEADLINE: Duration = Duration::from_secs(120);
 /// Frames buffered between the response path and the comparison.
 const TAP_FRAMES: usize = 256;
 
-/// The headers both answers must agree on. `Content-Length` is compared as a length.
-const KEY_HEADERS: [HeaderName; 5] = [
-    header::CONTENT_TYPE,
-    header::CACHE_CONTROL,
-    header::LOCATION,
-    header::CONTENT_RANGE,
-    header::ACCEPT_RANGES,
+/// Headers that differ by design, or that each connection writes for itself. `Content-Length` is
+/// compared as a length.
+const NOT_COMPARED: [HeaderName; 4] = [
+    header::ETAG,
+    header::LAST_MODIFIED,
+    header::DATE,
+    header::CONTENT_LENGTH,
 ];
-
-/// The key headers a 304 repeats.
-const REPEATED_BY_304: [HeaderName; 2] = [header::CONTENT_TYPE, header::CACHE_CONTROL];
 
 enum Tap {
     Data(Bytes),
@@ -148,12 +145,11 @@ struct Observed {
     headers: HeaderMap,
 }
 
-fn key_headers(from: &HeaderMap) -> HeaderMap {
-    let mut out = HeaderMap::new();
-    for name in &KEY_HEADERS {
-        if let Some(v) = from.get(name) {
-            out.insert(name.clone(), v.clone());
-        }
+/// Every header both answers must agree on: the server's own and the site's configured ones.
+fn compared_headers(from: &HeaderMap) -> HeaderMap {
+    let mut out = from.clone();
+    for name in &NOT_COMPARED {
+        out.remove(name);
     }
     out
 }
@@ -239,13 +235,13 @@ async fn run(
             status: vm_status,
             len: content_length(&vm_headers),
             hash: None,
-            headers: key_headers(&vm_headers),
+            headers: compared_headers(&vm_headers),
         },
         (false, Some((len, hash))) => Observed {
             status: vm_status,
             len: Some(len),
             hash,
-            headers: key_headers(&vm_headers),
+            headers: compared_headers(&vm_headers),
         },
         (false, None) => return EdgeStats::bump(&stats.incomplete),
     };
@@ -337,42 +333,49 @@ async fn digest(
         status: answer.status,
         len: content_length(&answer.headers).or(Some(len)),
         hash,
-        headers: key_headers(&answer.headers),
+        headers: compared_headers(&answer.headers),
     }
 }
 
-/// The fields in which the two answers differ. A VM 304 confirms a 200 the edge would send:
-/// then only the headers a 304 repeats are compared.
-fn differences(vm: &Observed, edge: &Observed) -> Vec<&'static str> {
+/// Most differing headers one log line names.
+const MAX_NAMED: usize = 8;
+
+/// The fields in which the two answers differ. A VM 304 confirms a 200 the edge would send, and
+/// repeats all its headers: then only the status and the headers are compared.
+///
+/// A site names its own headers, so only the first [`MAX_NAMED`] are named: a VM that withholds
+/// them all can't fill the log.
+fn differences(vm: &Observed, edge: &Observed) -> Vec<String> {
     let mut out = Vec::new();
-    if vm.status == StatusCode::NOT_MODIFIED {
-        if edge.status != StatusCode::OK {
-            out.push("status");
+    let mut differs = |field: &str| out.push(field.to_string());
+    let confirmed = vm.status == StatusCode::NOT_MODIFIED;
+    let expected = if confirmed { StatusCode::OK } else { vm.status };
+    if edge.status != expected {
+        differs("status");
+    }
+    if !confirmed {
+        if let (Some(a), Some(b)) = (vm.len, edge.len)
+            && a != b
+        {
+            differs("length");
         }
-        for name in &REPEATED_BY_304 {
-            if vm.headers.get(name) != edge.headers.get(name) {
-                out.push(name.as_str());
-            }
+        if let (Some(a), Some(b)) = (vm.hash, edge.hash)
+            && a != b
+        {
+            differs("content");
         }
-        return out;
     }
-    if vm.status != edge.status {
-        out.push("status");
+    let mut names = (edge.headers.keys()).filter(|n| vm.headers.get(*n) != edge.headers.get(*n));
+    for name in names.by_ref().take(MAX_NAMED) {
+        differs(name.as_str());
     }
-    if let (Some(a), Some(b)) = (vm.len, edge.len)
-        && a != b
-    {
-        out.push("length");
+    let more = names.count();
+    if more > 0 {
+        differs(&format!("{more} more headers"));
     }
-    if let (Some(a), Some(b)) = (vm.hash, edge.hash)
-        && a != b
-    {
-        out.push("content");
-    }
-    for name in &KEY_HEADERS {
-        if vm.headers.get(name) != edge.headers.get(name) {
-            out.push(name.as_str());
-        }
+    // Not by name: only a VM can put one here, and these go to the log.
+    if vm.headers.keys().any(|n| !edge.headers.contains_key(n)) {
+        differs("a header only the VM sends");
     }
     out
 }
@@ -489,5 +492,45 @@ mod tests {
             differences(&vm, &observed(404, b"", "text/html")),
             vec!["status"]
         );
+    }
+
+    /// The site's own headers are compared too, on a 200 and on a 304; the validators aren't.
+    #[test]
+    fn a_missing_or_different_configured_header_is_a_difference() {
+        let coop = "cross-origin-opener-policy";
+        let with = |status, value: Option<&'static str>| {
+            let mut o = observed(status, b"page", "text/html");
+            if let Some(v) = value {
+                o.headers.insert(coop, HeaderValue::from_static(v));
+            }
+            o
+        };
+        let edge = with(200, Some("same-origin"));
+        for status in [200, 304] {
+            assert!(differences(&with(status, Some("same-origin")), &edge).is_empty());
+            assert_eq!(differences(&with(status, None), &edge), [coop]);
+            assert_eq!(
+                differences(&with(status, Some("unsafe-none")), &edge),
+                [coop]
+            );
+            assert_eq!(
+                differences(&with(status, Some("same-origin")), &with(200, None)),
+                ["a header only the VM sends"]
+            );
+        }
+        let mut many = with(200, None);
+        for i in 0..64 {
+            let name: header::HeaderName = format!("x-{i}").parse().unwrap();
+            many.headers.insert(name, HeaderValue::from_static("1"));
+        }
+        let named = differences(&with(200, None), &many);
+        assert_eq!(named.len(), MAX_NAMED + 1);
+        assert_eq!(named[MAX_NAMED], "56 more headers");
+        let mut h = HeaderMap::new();
+        for name in ["etag", "last-modified", "date", "content-length", coop] {
+            h.insert(name, HeaderValue::from_static("1"));
+        }
+        let kept = compared_headers(&h);
+        assert_eq!(kept.keys().collect::<Vec<_>>(), [coop]);
     }
 }

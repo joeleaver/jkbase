@@ -1,6 +1,7 @@
 //! Who answers a request: the platform's own endpoints, a server or function route, or a
 //! static site (or the deployment root's static files).
 
+use crate::headers::HeaderRules;
 use crate::select::{LEGACY_FUNCTIONS_PREFIX, function_name, prefix_depth, select_site};
 use crate::tables::{RouteKind, SiteEntry, Tables};
 use crate::walk::{StaticWalk, Step};
@@ -122,9 +123,17 @@ pub struct StaticTarget<'t, 'p> {
     /// The request's own path; a folder redirect is relative to it.
     pub client_path: &'p str,
     pub spa: bool,
+    rules: &'t HeaderRules,
 }
 
-impl StaticTarget<'_, '_> {
+impl<'t> StaticTarget<'t, '_> {
+    /// The tenant's own headers (name, value) for this answer, whatever its status: a browser
+    /// applies `Cross-Origin-*` policies to a 404 page and a redirect too. They never name a
+    /// header the server sets itself.
+    pub fn headers(&self) -> Vec<(&'t str, &'t str)> {
+        self.rules.for_path(self.rest)
+    }
+
     /// Whether probes must refuse `_`-prefixed first components (see [`StaticRoot::Image`]).
     /// Inside a site they are legitimate (`_next/`, `_astro/`).
     pub fn block_internal(&self) -> bool {
@@ -221,6 +230,7 @@ impl Tables {
                 rest: m.rest,
                 client_path: path,
                 spa: m.site.spa,
+                rules: &m.site.headers,
             },
             // The deployment root keeps the SPA fallback it has always had: a route-like path
             // gets the root's index.
@@ -229,6 +239,7 @@ impl Tables {
                 rest: path,
                 client_path: path,
                 spa: true,
+                rules: &self.root_headers,
             },
         })
     }
