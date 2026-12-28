@@ -104,14 +104,18 @@ async fn outside_is_cancelled_and_ours_stay() {
     assert_eq!((&*listed[0].from, &*listed[5].from), (ALICE, "<>"));
     assert_eq!(listed[0].queued_at.unwrap().timestamp(), 1_796_083_200);
 
-    vm.state.lock().unwrap().queued = vec![late];
+    // Put off by its next notice alone: it would still go out.
+    let mut off = letter("off", ALICE, &[FRIEND, BOB]);
+    off["recipients"][FRIEND]["notifyDue"] = PARKED.into();
+    off["recipients"][BOB]["status"] = json!({"@type": "Completed"});
+    vm.state.lock().unwrap().queued = vec![late, off];
     let list = |l: Vec<OutsideLetter>| {
-        assert_eq!(l[0].to, [FRIEND]);
+        assert!(l.iter().all(|l| l.to == [FRIEND]));
         std::future::ready(Ok(()))
     };
     let client = Client::new(vm, SECRET);
     let done = cancel_outside(&client, &table(), list).await.unwrap();
-    assert_eq!((done.letters, done.parked), (1, 0));
+    assert_eq!((done.letters, done.parked), (2, 0));
     assert!(waiting(vm).is_empty());
 }
 
