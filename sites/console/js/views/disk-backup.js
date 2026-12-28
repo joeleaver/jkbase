@@ -59,6 +59,7 @@ function plainWords() {
 function copyRows(d, answer) {
   var item = (answer.items || []).filter(function(i) { return i.kind === "disk"; })[0];
   var copy = item && item.nightly;
+  if (!copy && untold(answer)) return [h("div", { className: "error-banner" }, UNTOLD)];
   if (!d.enabled && !copy) return [];
   var parts = [row("Last good copy",
     copy ? "Of " + humanAge(copy.data_unix) +
@@ -176,9 +177,21 @@ function action(project, d) {
   }, enable ? "Turn on..." : "Turn off...");
 }
 
+// Whether the server couldn't read its own records of the disk's copies, or of something it can't name.
+function untold(answer) {
+  return (answer.unreadable || []).some(function(k) { return k === "disk" || k === "unknown"; });
+}
+
+const UNTOLD = "How the copies of the data disk stand can't be told: the server can't read its own " +
+  "records. It may be going without new copies. The platform operator is told.";
+
 export function renderDiskBackupPanel(project) {
   var answer = state.diskBackup;
-  if (!answer || answer.project_id !== project.id || !answer.disk) return null;
+  if (!answer || answer.project_id !== project.id) return null;
+  if (!answer.disk) {
+    // A server that sends no backups offers none of a disk: nothing is amiss there.
+    return answer.on && untold(answer) ? h("div", { className: "error-banner" }, UNTOLD) : null;
+  }
   var d = answer.disk;
   return h("div", { className: "card" },
     h("div", { className: "card-static" },

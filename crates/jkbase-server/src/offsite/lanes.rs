@@ -8,7 +8,7 @@
 //!    notes, and the control store ([`super::control_copy`]). It comes every [`TICK`], and when
 //!    another lane has something for it.
 //! 4. **Small disks** and
-//! 5. **large ones**, only with `offer_disk_backups`: apps' data disks, one at a time in each
+//! 5. **large ones**: mail VMs' data disks and, with `offer_disk_backups`, apps', one at a time in each
 //!    ([`super::disk_round`]), and never two of them frozen at once. A disk is read at a pace of its own,
 //!    outside the limit; what is sealed of it is hashed and uploaded under it.
 //!
@@ -50,12 +50,7 @@ use tokio::time::{sleep, timeout};
 impl Worker {
     /// All of them, for as long as the server runs.
     pub(crate) async fn run(&self) {
-        let disks = async {
-            if self.setup.offer_disk_backups {
-                self.disks().await;
-            }
-        };
-        tokio::join!(self.databases(), self.files(), self.copies(), disks);
+        tokio::join!(self.databases(), self.files(), self.copies(), self.disks());
     }
 
     async fn databases(&self) {

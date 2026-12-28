@@ -138,7 +138,13 @@ pub(super) async fn view(
     };
     let pricing = on.map_or(PRICING, |on| DiskPricing::at(on.micro_usd_per_gb_month));
     let month = crate::store::month_bounds(now);
-    let spans = state.store.disk_billed(project, now)?;
+    // Unknown is said as that, not as nothing; and what they cost keeps nobody from turning them off.
+    let spans = state.store.disk_billed(project, now);
+    let billing_known = spans.is_ok();
+    let spans = spans.unwrap_or_else(|e| {
+        tracing::warn!(project_id = %project.id, error = %format!("{e:#}"), "disk backups' cost unavailable");
+        Vec::new()
+    });
     let billed = spans.iter().any(|s| s.until > month.0);
     let rest = on.and(bytes_in_use).map(|bytes| BilledSpan {
         bytes,
@@ -147,7 +153,7 @@ pub(super) async fn view(
         until: month.1,
     });
     // On with a disk that can't be read: a figure without it would be too low.
-    let known = on.is_none() || !has_disk || bytes_in_use.is_some();
+    let known = billing_known && (on.is_none() || !has_disk || bytes_in_use.is_some());
     let cost = (offered && known && (on.is_some() || billed))
         .then(|| common::estimate(&spans, rest, month));
     Ok(Some(DiskBackup {

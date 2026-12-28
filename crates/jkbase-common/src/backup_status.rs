@@ -90,7 +90,8 @@ pub struct Problem {
     pub what: ProblemKind,
     /// `None` for the control store, and for an item the server doesn't know.
     pub project_id: Option<String>,
-    /// `files`, `database`, `mail`, `disk`, `control-store`, or `unknown`.
+    /// `files`, `database`, `mail`, `disk`, `control-store`, `project` (its own row can't be read, so
+    /// nothing of it is backed up), or `unknown`.
     pub kind: String,
     /// Its random id, if a copy was ever due.
     pub item: Option<String>,

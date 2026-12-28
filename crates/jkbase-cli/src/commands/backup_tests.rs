@@ -23,6 +23,7 @@ fn summary() -> BackupSummary {
             late: false,
             out_of_time: None,
         }],
+        unreadable: vec![],
         not_covered: vec!["mail".into(), "disk".into()],
         limit: Some(BackupLimit {
             used_bytes: 850_000_000,
@@ -39,6 +40,7 @@ fn summary() -> BackupSummary {
             ..FilesWaiting::default()
         }),
         disk: None,
+        mail: None,
     }
 }
 
@@ -362,4 +364,55 @@ fn a_disk_the_server_tells_of_is_shown() {
         last_attempt: None,
     });
     assert!(text(&s).contains("Disk:       no data disk to back up"));
+}
+
+/// The mailboxes' lines stand among the rest, and "nothing to copy" isn't said beside them.
+#[test]
+fn mailboxes_have_their_own_lines() {
+    use jkbase_common::mail_backup::{MailBackup, MailBackupState};
+    let mut s = summary();
+    s.items.clear();
+    assert!(text(&s).contains("Copies:     none"));
+    s.mail = Some(MailBackup {
+        state: MailBackupState::NoCopy,
+        ..MailBackup::default()
+    });
+    let out = text(&s);
+    assert!(
+        out.contains(
+            "  Mail:       NO copy yet\n              If the server's disk is lost, ALL mail"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("Copies:"), "{out}");
+    // Off: an earlier copy of the mail is a copy "below" like any other.
+    (s.on, s.limit, s.files) = (false, None, None);
+    let mail = s.mail.as_mut().unwrap();
+    mail.state = MailBackupState::Off;
+    assert!(text(&s).contains("so is this project's data"));
+    s.mail.as_mut().unwrap().last_copy = Some(CopyTimes {
+        data_unix: NOW - HOUR,
+        finished_unix: NOW,
+        checked_unix: None,
+    });
+    assert!(text(&s).contains("changed since the copies below"));
+}
+
+/// What the server can't read is said to be, and never "none".
+#[test]
+fn what_cant_be_read_is_said() {
+    let mut s = summary();
+    s.unreadable = ["disk", "a newer kind"].map(String::from).into();
+    let out = text(&s);
+    assert!(out.contains("CAN'T TELL: the data disk: "), "{out}");
+    assert!(out.contains("CAN'T TELL: something of this project's"));
+    assert!(out.contains("It may be going without new copies."));
+    assert!(
+        out.contains("last copy as of 9 hours ago"),
+        "the rest stays"
+    );
+    s.items.clear();
+    assert!(!text(&s).contains("Copies:     none"));
+    s.unreadable.clear();
+    assert!(text(&s).contains("Copies:     none"));
 }

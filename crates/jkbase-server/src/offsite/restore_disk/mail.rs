@@ -33,7 +33,7 @@ use anyhow::{Context, Result, bail, ensure};
 use jkbase_common::storage::project_reserved_bytes;
 use jkbase_common::vm_paths;
 use jkbase_common::vm_role::{VmRole, vm_id};
-use jkbase_control::store::{MailboxPlane, PlaneState, RestoreHold, Store};
+use jkbase_control::store::{MailboxPlane, PlaneState, RestoreHold, Store, mail_disk_what};
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -53,11 +53,6 @@ const NO_BIRTH: &str = "this file system keeps no birth times of files, by which
 
 const SEVERAL: &str = "that copy consists of several files, and a mail disk is one: this version can't put \
     it back whole";
-
-/// What a mail disk's item is of.
-pub(crate) fn what(mbx_id: &str) -> String {
-    format!("mail-disk:{mbx_id}")
-}
 
 /// `project`'s mailboxes, if it has any now.
 pub(super) fn plane_of(control: &Store, project: &str) -> Result<Option<MailboxPlane>> {
@@ -452,9 +447,8 @@ impl Placer<'_> {
         let row = self.control.get_backup_item(&picked.item)?;
         ensure!(
             plane.generation == *generation
-                && row.is_some_and(
-                    |r| r.what == what(&plane.mbx_id) && r.project_generation == *generation
-                ),
+                && row.is_some_and(|r| r.what == mail_disk_what(&plane.mbx_id)
+                    && r.project_generation == *generation),
             "that copy is of other mailboxes than {pid} has now: its mail goes to nobody else"
         );
         ensure!(

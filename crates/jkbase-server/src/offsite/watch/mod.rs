@@ -38,7 +38,9 @@ use jkbase_backup::report::{
 use jkbase_common::backup::printable;
 use jkbase_common::backup_status::{BackupStatus, LargeDeletion, ReportSeen, Stored, Went};
 use jkbase_control::api::BackupBoard;
-use jkbase_control::store::{KeeperState, Store, TakenReport, VerdictOutcome, is_to_come};
+use jkbase_control::store::{
+    CopyVerdict, KeeperState, Store, TakenReport, VerdictOutcome, is_to_come,
+};
 use lines::Line;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
@@ -388,12 +390,18 @@ impl Watch {
     fn record(&self, verdicts: &[&Verdict], seen: &mut Recorded) {
         let row = |v: &&Verdict| {
             let (record, version) = (v.copy.record.clone(), v.copy.version_id.clone());
-            (record, version, v.good, v.checked_unix)
+            let found = CopyVerdict {
+                good: v.good,
+                checked_unix: v.checked_unix,
+                newest_may_be_missing: v.newest_may_be_missing,
+                whole_store: v.whole_store,
+            };
+            (record, version, found)
         };
         let rows: Vec<_> = verdicts.iter().map(row).collect();
         let rows: Vec<_> = rows
             .iter()
-            .map(|(r, v, good, at)| (r.as_str(), v.as_str(), *good, *at))
+            .map(|(r, v, found)| (r.as_str(), v.as_str(), *found))
             .collect();
         if let Ok(all) = self.store.record_copy_verdicts(&rows) {
             for (v, outcome) in verdicts.iter().zip(all) {
@@ -401,10 +409,10 @@ impl Watch {
             }
             return;
         }
-        for (v, (record, version, good, at)) in verdicts.iter().zip(rows) {
-            match self.store.record_copy_verdict(record, version, good, at) {
-                Ok(outcome) => seen.note(v, outcome),
-                Err(e) => error!(record, error = %format!("{e:#}"),
+        for (v, row) in verdicts.iter().zip(rows) {
+            match self.store.record_copy_verdicts(&[row]) {
+                Ok(outcome) => seen.note(v, outcome[0]),
+                Err(e) => error!(record = row.0, error = %format!("{e:#}"),
                     "off-host backups: a verdict couldn't be recorded"),
             }
         }

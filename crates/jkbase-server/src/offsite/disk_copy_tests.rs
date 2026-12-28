@@ -639,6 +639,7 @@ async fn a_file_any_copy_knows_to_be_bad_is_not_recorded_again() {
     let of = Of {
         pid: "p",
         item: p.1,
+        kind: ItemKind::Disk,
         disk: r.devices().disk("p").await.unwrap().unwrap(),
     };
     let (key, stamps, devices) = (key.await.unwrap(), RefCell::new(stamps), r.devices());

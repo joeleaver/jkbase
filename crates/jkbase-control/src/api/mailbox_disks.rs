@@ -31,6 +31,17 @@ pub(super) fn kept(state: &AppState, project: &str) -> Option<Vec<KeptDiskStatus
     Some(list.into_iter().map(status).collect())
 }
 
+/// Whether a restore's mark is beside the mail disk of `project`: any says that it isn't through, whether
+/// or not it can be understood.
+pub(super) fn marked(data_dir: &FsPath, project: &str) -> std::io::Result<bool> {
+    let disk = data_disk_image(data_dir, project, VmRole::Mail);
+    match std::fs::read(disk.with_extension("mbx")) {
+        Ok(text) => Ok(text.contains(&b'\n')),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new().route(
         "/admin/mail/planes/{id}/kept-disks/{name}",
@@ -61,11 +72,9 @@ async fn give_up(
         );
     }
     let disk = data_disk_image(data_dir(&state), &id, VmRole::Mail);
-    // Until it is through, the kept one may be the last good one. Any mark beside the disk says that it
-    // isn't, whether or not it can be read.
-    let marked = match std::fs::read(disk.with_extension("mbx")) {
-        Ok(text) => text.contains(&b'\n'),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+    // Until it is through, the kept one may be the last good one.
+    let marked = match marked(data_dir(&state), &id) {
+        Ok(marked) => marked,
         Err(e) => return internal_error(e),
     };
     if plane.in_restore() || marked {

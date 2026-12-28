@@ -47,11 +47,20 @@ pub(super) fn upload_recorded(
     Ok(())
 }
 
-/// When the upload was begun whose [`upload_key`] this is; `None` for a copy's row.
-fn begun_unix(key: &str) -> Option<u64> {
-    let (_, rest) = key.split_once(':')?;
-    let (unix, name) = rest.split_once(':')?;
-    name.starts_with("o/").then(|| unix.parse().ok())?
+/// When the upload was begun whose [`upload_key`] this is; `None` for a copy's row. An error if it can't
+/// be told: an upload there was isn't none.
+fn begun_unix(key: &str) -> Result<Option<u64>> {
+    let mut parts = key.splitn(3, ':').skip(1);
+    let (Some(unix), Some(name)) = (parts.next(), parts.next()) else {
+        anyhow::bail!("the row of an upload can't be read: {key}");
+    };
+    if !name.starts_with("o/") {
+        return Ok(None);
+    }
+    let unix = unix.parse();
+    Ok(Some(unix.with_context(|| {
+        format!("the row of an upload can't be read: {key}")
+    })?))
 }
 
 fn may_send(txn: &impl ReadTxn, item: &ItemId, per_item_per_day: usize, now: u64) -> Result<bool> {
@@ -65,14 +74,21 @@ fn may_send(txn: &impl ReadTxn, item: &ItemId, per_item_per_day: usize, now: u64
     let (mut live, mut sent) = (0usize, 0usize);
     for entry in items.iter()? {
         let (k, v) = entry?;
-        let other: BackupItem = serde_json::from_slice(v.value())?;
+        // One that can't be read gives its tenant no copy, and takes none from it: nothing is sent for
+        // it either, and it must stop nobody else's.
+        let (Ok(id), Ok(other)) = (
+            ItemId::from_hex(k.value()),
+            serde_json::from_slice::<BackupItem>(v.value()),
+        ) else {
+            continue;
+        };
         if other.tenant_id != this.tenant_id || other.kind != this.kind {
             continue;
         }
         if other.retired_unix.is_none() {
             live += 1;
         }
-        sent += copies_today(txn, &ItemId::from_hex(k.value())?, now)?;
+        sent += copies_today(txn, &id, now)?;
     }
     Ok(sent < live.saturating_mul(per_item_per_day))
 }
@@ -112,7 +128,7 @@ impl Store {
         let table = self.db.begin_read()?.open_table(BACKUP_COPIES_SENT)?;
         let (lo, hi) = today(item, now);
         for row in table.range(lo.as_str()..hi.as_str())?.rev() {
-            if let Some(unix) = begun_unix(row?.0.value()) {
+            if let Some(unix) = begun_unix(row?.0.value())? {
                 return Ok(Some(unix));
             }
         }

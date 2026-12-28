@@ -6,7 +6,7 @@ use crate::offsite::files_copy::FILES_ITEM;
 use crate::offsite::files_send::tests::{PROJECT, Rig, TENANT, rig};
 use jkbase_backup::report::{CopyName, Email, Kept, ReportKey, Subject, Versions};
 use jkbase_backup::{ItemId, ItemKind};
-use jkbase_common::backup_status::ProblemKind;
+use jkbase_common::backup_status::{Problem, ProblemKind};
 use jkbase_control::store::{CopySchedule, CopyVerdict, Project, SentObject, TenantQuotaLimits};
 
 const HOUR: u64 = 60 * 60;
@@ -168,6 +168,39 @@ async fn a_verdict_confirms_the_very_copy_it_names() {
     assert_eq!(b.confirmed(), Some(42));
     assert!(b.verdict_of(&item).unwrap().good);
     assert!(s.alerts.is_empty(), "{:?}", s.alerts);
+}
+
+/// How far the check went comes with it, by the way of one report's many and by that of one alone.
+#[tokio::test]
+async fn how_far_a_check_went_reaches_the_catalogue() {
+    for alone in [false, true] {
+        let mut b = bench().await;
+        let item = copied(&b.r.control, PROJECT, "r/a", 42);
+        let mut r = report(5, b.now);
+        let mut far = verdict("r/a", true, b.now);
+        (far.newest_may_be_missing, far.whole_store) = (true, true);
+        r.verdicts = vec![far];
+        if alone {
+            // Another copy's row that can't be read has each recorded by itself.
+            let other = b.r.control.project_generation(PROJECT).unwrap().unwrap();
+            let other = (b.r.control)
+                .backup_item(PROJECT, &other, ItemKind::Database, "database:x")
+                .unwrap();
+            let sent = SentObject {
+                name: "r/b".into(),
+                version_id: "v1".into(),
+            };
+            (b.r.control)
+                .record_backup_copy(&other, sent, b.now)
+                .unwrap();
+            jkbase_control::store::test_support::plant_item_row(&b.r.control, &other, b"{");
+            r.verdicts.push(verdict("r/b", true, b.now));
+        }
+        b.leave(&r);
+        b.look(b.now).await;
+        let kept = b.verdict_of(&item).unwrap();
+        assert!(kept.newest_may_be_missing && kept.whole_store, "{alone}");
+    }
 }
 
 /// Nothing changes by a report that is forged, cut off, misfiled, about another bucket, too old
@@ -533,4 +566,42 @@ async fn a_new_key_starts_the_order_again() {
     b.leave(&report(2, b.now));
     b.look(b.now).await;
     assert_eq!(b.last(), Some(2));
+}
+
+/// While a restored mail disk isn't through, no copy of it is made: that is an alert two days after the
+/// last one, as for any other reason, so a restore nobody finishes is noticed.
+#[tokio::test]
+async fn a_restore_that_takes_days_is_said() {
+    let mut b = bench().await;
+    let store = b.r.control.clone();
+    store.approve_mail(PROJECT, "", 1).unwrap();
+    (store.enable_mailboxes(PROJECT, TENANT, 1 << 20, 1)).unwrap();
+    let seen = store.mailbox_plane(PROJECT).unwrap().unwrap();
+    let seen = store.record_mail_vm(&seen).unwrap().plane;
+    let on = store.step_mailbox_plane(&seen, jkbase_control::store::PlaneStep::On);
+    on.unwrap().unwrap();
+    let item = store.mail_disk_item(PROJECT, &seen.mbx_id).unwrap();
+    let sent = SentObject {
+        name: "r/mail".into(),
+        version_id: "v1".into(),
+    };
+    let main = jkbase_control::store::CopyFile {
+        file_id: "f".into(),
+        version_id: "v1".into(),
+        sealed_size: 1,
+        sealed_sha256: String::new(),
+        inner_size: 1,
+        encoding: "zstd".into(),
+        data_size: 1,
+        data_sha256: String::new(),
+    };
+    (store.record_mail_disk_copy(&item.unwrap(), sent, b.now, main)).unwrap();
+    store
+        .hold_restored_mail(PROJECT, &seen.mbx_id, 7, 5, b.now)
+        .unwrap();
+    for (days, said) in [(1, false), (3, true)] {
+        let s = b.look(b.now + days * DAY).await;
+        let late = |p: &Problem| p.kind == "mail" && p.what == ProblemKind::NoNewCopy;
+        assert_eq!(s.problems.iter().any(late), said, "{days}");
+    }
 }

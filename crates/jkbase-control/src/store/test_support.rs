@@ -149,6 +149,88 @@ pub fn edit_backup_copy(
     edit_row(store, BACKUP_COPIES, &key, edit);
 }
 
+/// Make the row of `item` these bytes, as a fault or a newer server would.
+pub fn plant_item_row(store: &Store, item: &ItemId, row: &[u8]) {
+    plant(store, BACKUP_ITEMS, &item.to_hex(), Some(row));
+}
+
+/// The row of `item` as it is, for [`plant_item_row`] to put back.
+pub fn raw_item_row(store: &Store, item: &ItemId) -> Vec<u8> {
+    let txn = store.db.begin_read().unwrap();
+    let items = txn.open_table(BACKUP_ITEMS).unwrap();
+    items
+        .get(item.to_hex().as_str())
+        .unwrap()
+        .unwrap()
+        .value()
+        .to_vec()
+}
+
+/// A row that can't be read, of each kind an item has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadRow {
+    Item,
+    Copy,
+    Upload,
+}
+
+impl BadRow {
+    pub const ALL: [Self; 3] = [Self::Item, Self::Copy, Self::Upload];
+
+    /// Plant one of `item`'s, as of now. It still says what it is of, as a newer server's would. What
+    /// comes back makes all as it was.
+    pub fn plant(self, store: &Store, item: &ItemId) -> impl FnOnce() + use<> {
+        let now = backup_catalogue::now_unix();
+        let (table, key, row) = match self {
+            Self::Item => {
+                let mut row: serde_json::Value =
+                    serde_json::from_slice(&raw_item_row(store, item)).unwrap();
+                row["created_unix"] = "of another kind".into();
+                (BACKUP_ITEMS, item.to_hex(), row.to_string().into_bytes())
+            }
+            Self::Copy => {
+                let key = format!("{item}:{now:020}:r/planted");
+                (BACKUP_COPIES, key, b"{".to_vec())
+            }
+            // Its key says no time.
+            Self::Upload => {
+                let key = format!("{item}:{:020}x:o/planted", now - 1);
+                (BACKUP_COPIES_SENT, key, Vec::new())
+            }
+        };
+        let was = plant(store, table, &key, Some(&row));
+        let store = store.clone();
+        move || {
+            plant(&store, table, &key, was.as_deref());
+        }
+    }
+}
+
+/// Make the row of the project `id` these bytes.
+pub fn plant_project_row(store: &Store, id: &str, row: &[u8]) {
+    plant(store, PROJECTS, id, Some(row));
+}
+
+/// Without `row` it goes. What was there.
+fn plant(
+    store: &Store,
+    table: TableDefinition<&str, &[u8]>,
+    key: &str,
+    row: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    let txn = store.db.begin_write().unwrap();
+    let was = {
+        let mut table = txn.open_table(table).unwrap();
+        let was = match row {
+            Some(row) => table.insert(key, row).unwrap(),
+            None => table.remove(key).unwrap(),
+        };
+        was.map(|w| w.value().to_vec())
+    };
+    txn.commit().unwrap();
+    was
+}
+
 /// As [`edit_backup_item`], the mailboxes' row of `project`.
 pub fn edit_mailbox_plane(store: &Store, project: &str, edit: impl FnOnce(&mut MailboxPlane)) {
     edit_row(store, MAILBOX_PLANE, project, edit);
@@ -156,23 +238,17 @@ pub fn edit_mailbox_plane(store: &Store, project: &str, edit: impl FnOnce(&mut M
 
 /// Store `bytes` as the raw row of `project`'s mailboxes, for tests of one that can't be read.
 pub fn put_raw_mailbox_plane(store: &Store, project: &str, bytes: &[u8]) {
-    put_raw(store, MAILBOX_PLANE, project, bytes);
+    plant(store, MAILBOX_PLANE, project, Some(bytes));
 }
 
 /// The same of the mailbox `address` of the plane `mbx_id`.
 pub fn put_raw_mailbox(store: &Store, mbx_id: &str, address: &str, bytes: &[u8]) {
-    put_raw(store, MAILBOXES, &format!("{mbx_id}|{address}"), bytes);
+    plant(store, MAILBOXES, &format!("{mbx_id}|{address}"), Some(bytes));
 }
 
 /// The same of the backup item `item`.
 pub fn put_raw_backup_item(store: &Store, item: &ItemId, bytes: &[u8]) {
-    put_raw(store, BACKUP_ITEMS, &item.to_hex(), bytes);
-}
-
-fn put_raw(store: &Store, table: TableDefinition<&str, &[u8]>, key: &str, bytes: &[u8]) {
-    let txn = store.db.begin_write().unwrap();
-    txn.open_table(table).unwrap().insert(key, bytes).unwrap();
-    txn.commit().unwrap();
+    plant(store, BACKUP_ITEMS, &item.to_hex(), Some(bytes));
 }
 
 fn edit_row<T: Serialize + serde::de::DeserializeOwned>(

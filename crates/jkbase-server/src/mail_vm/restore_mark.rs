@@ -140,6 +140,20 @@ pub(crate) fn unfinished(data_dir: &Path, plane: &MailboxPlane) -> Result<Option
     Ok((!over).then_some(mark))
 }
 
+/// Whether the files say that `plane`'s disk is being put back or isn't through, so that no copy of it may
+/// be made. `Err` if that can't be told, and if the disk names nobody or another plane: a copy of it
+/// would be sealed and kept as this one's.
+pub(crate) fn in_between(data_dir: &Path, plane: &MailboxPlane) -> Result<bool> {
+    let project = &plane.project_id;
+    let owner = owner(data_dir, project)?;
+    ensure!(
+        owner.as_deref() == Some(&plane.mbx_id),
+        "the mail disk of {project} is of {owner:?}, not of {}",
+        plane.mbx_id
+    );
+    Ok(unfinished(data_dir, plane)?.is_some())
+}
+
 /// Whether the image `mark` was written for has the disk's name.
 pub(crate) fn is_placed(data_dir: &Path, project: &str, mark: &Mark) -> Result<bool> {
     Ok(there(data_dir, project, mark)? == There::Copy)
