@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Refuse a mail server that may not go into the layer: one with Stalwart's enterprise features,
-# which we have no licence for, or one that needs libraries the VM lacks.
+# which we have no licence for, one that needs libraries the VM lacks, or one whose allocator doesn't
+# have our settings. Runs the program, for its version only.
 #
 #   tools/stalwart/check-program.sh <program>
 set -euo pipefail
@@ -20,3 +21,12 @@ if readelf -lW "$BIN" | grep -q INTERP; then
     echo "check-program: $BIN isn't static" >&2
     exit 1
 fi
+# The settings are a symbol that the allocator finds by name when the program is linked. If it didn't,
+# the build would succeed and the allocator have its defaults: so ask it, without this shell's settings.
+says="$(env -i _RJEM_MALLOC_CONF=stats_print:true timeout 30 "$BIN" --version 2>&1)" || true
+for want in 'dirty_decay_ms: 500' 'muzzy_decay_ms: 0'; do
+    if ! grep -qaE "^ *opt\.$want( |\$)" <<<"$says"; then
+        echo "check-program: $BIN's allocator doesn't have $want" >&2
+        exit 1
+    fi
+done
