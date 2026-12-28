@@ -18,7 +18,7 @@ use super::mail_marketing::sha256_hex;
 use super::mailbox_plane::entry;
 use super::*;
 use anyhow::ensure;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 /// A letter that waited in the copy's queue, to be shown to the project's admin. The guest's words,
 /// cut to a length and without control characters.
@@ -126,6 +126,34 @@ fn mark(id: &str) -> String {
 /// What it takes on the plane's row.
 fn size(l: &CancelledLetter) -> usize {
     serde_json::to_vec(l).map_or(usize::MAX, |l| l.len())
+}
+
+/// `listed` came again, as `l`, maybe for others too: the queue was dropped since, or a mailbox deleted.
+/// Who can't be named, for the limits of a letter or of the `room` left, is counted: at least so many, as
+/// nobody knows whom an earlier count meant. The same again changes nothing. The room left.
+fn add_recipients(listed: &mut CancelledLetter, l: &CancelledLetter, room: usize) -> usize {
+    let count = |l: &CancelledLetter| l.to_more.saturating_add(l.to.len() as u64);
+    let (had, before) = (count(listed), size(listed));
+    let mut unnamed = 0;
+    for a in l.to.iter().map(|a| word(a)) {
+        if listed.to.contains(&a) {
+            continue;
+        }
+        if listed.to.len() >= Store::CANCELLED_TO {
+            unnamed += 1;
+            continue;
+        }
+        listed.to.push(a);
+        if size(listed).saturating_sub(before) > room {
+            listed.to.pop();
+            unnamed += 1;
+        }
+    }
+    let named = listed.to.len() as u64;
+    let all = had.max(count(l)).max(named + unnamed);
+    // Of a few bytes, whatever the room: `CANCELLED_LISTED` bounds how often.
+    listed.to_more = all - named;
+    room.saturating_sub(size(listed).saturating_sub(before))
 }
 
 impl Upgrade {
@@ -271,7 +299,7 @@ impl Store {
     /// List a portion of the letters, **before** any of it is cancelled; the next one only when this
     /// one is gone from the queue. So after a kill the last portion alone can come again, in one or
     /// two, and each letter is in the list, with the `now` it first came, or counted in
-    /// `cancelled_more`, once. `None`: the plane changed since `seen`; then cancel nothing.
+    /// `cancelled_more`, once. One that comes again for more people is listed for them too. `None`: the plane changed since `seen`; then cancel nothing.
     pub fn list_cancelled_mail(
         &self,
         seen: &MailboxPlane,
@@ -284,12 +312,19 @@ impl Store {
             letters.len()
         );
         self.note_restore(seen, |r| {
-            let mut seen: HashSet<String> = r.cancelled.iter().map(|c| c.id.clone()).collect();
+            let mut at: HashMap<String, usize> = HashMap::new();
+            at.extend(
+                r.cancelled
+                    .iter()
+                    .enumerate()
+                    .map(|(n, c)| (c.id.clone(), n)),
+            );
             let has: usize = r.cancelled.iter().map(size).sum();
             let mut room = Self::CANCELLED_BYTES.saturating_sub(has);
             for l in letters {
                 let (id, mark) = (plain_id(&l.id), mark(&l.id));
-                if seen.contains(&id) {
+                if let Some(n) = at.get(&id) {
+                    room = add_recipients(&mut r.cancelled[*n], l, room);
                     continue;
                 }
                 // It moves to the end: one that the VM won't let go comes in portion after portion.
@@ -312,7 +347,7 @@ impl Store {
                     r.cancelled_marks.push(mark);
                     continue;
                 }
-                seen.insert(id);
+                at.insert(id, r.cancelled.len());
                 room -= size(&l);
                 r.cancelled.push(l);
             }

@@ -576,6 +576,11 @@ async fn the_operator_can_drop_the_queue_once_the_steps_failed() {
     let mut listed: Vec<_> = r.cancelled.iter().map(|l| l.id.as_str()).collect();
     listed.sort();
     assert_eq!(listed, ["both", "del", "in", "out"]);
+    // It was listed for the friend alone before.
+    let both = r.cancelled.iter().find(|l| l.id == "both").unwrap();
+    let mut to = both.to.clone();
+    to.sort();
+    assert_eq!((to, both.to_more), (vec![FRIEND.into(), JO.into()], 0));
     assert_eq!(r.queue_dropped.unwrap().by, "ann");
     assert!(w.vm.state.lock().unwrap().notices.is_empty());
 }

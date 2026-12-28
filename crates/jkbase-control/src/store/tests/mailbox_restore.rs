@@ -188,6 +188,65 @@ fn every_cancelled_letter_is_listed_or_counted_once() {
     );
 }
 
+/// A letter to one of ours too, when the queue is dropped or that mailbox deleted before the next try.
+#[test]
+fn one_that_comes_again_for_more_people_is_listed_for_them() {
+    let (_d, s) = held();
+    let to = |to: &[&str]| CancelledLetter {
+        to: to.iter().map(|a| a.to_string()).collect(),
+        ..letter("both")
+    };
+    list(&s, &[to(&["friend@else.example"])]);
+    let more = to(&["friend@else.example", "jo@a.example"]);
+    let r = list(&s, std::slice::from_ref(&more));
+    assert_eq!((&r.cancelled[0].to, r.cancelled[0].to_more), (&more.to, 0));
+    // The same again, or a part of it, after a kill.
+    assert_eq!(list(&s, &[more.clone(), more]), r);
+    assert_eq!(list(&s, &[to(&["jo@a.example"])]), r);
+    assert_eq!((r.cancelled.len(), r.cancelled_more), (1, 0));
+}
+
+#[test]
+fn people_added_beyond_the_limits_are_counted() {
+    let (_d, s) = held();
+    let to = |n: usize| CancelledLetter {
+        to: (0..n).map(|n| format!("{n:02}@else.example")).collect(),
+        ..letter("many")
+    };
+    list(&s, &[to(9)]);
+    let r = list(&s, &[to(13)]);
+    assert_eq!((r.cancelled[0].to.len(), r.cancelled[0].to_more), (10, 3));
+    assert_eq!(list(&s, &[to(13)]), r);
+    assert_eq!(list(&s, &[to(2)]), r);
+
+    // No room for the name: the row stays small, and the count tells.
+    let (_d, s) = held();
+    list(&s, &[to(1)]);
+    let long = |n| CancelledLetter {
+        to: vec!["x".repeat(100); 10],
+        ..letter(&format!("long{n}"))
+    };
+    let long: Vec<_> = (0..40).map(long).collect();
+    let r = list(&s, &long);
+    assert!(r.cancelled_more > 0);
+    let has: usize = r
+        .cancelled
+        .iter()
+        .map(|l| serde_json::to_vec(l).unwrap().len())
+        .sum();
+    let room = Store::CANCELLED_BYTES - has;
+    let fit = room / 103;
+    let several = CancelledLetter {
+        to: (0..10).map(|n| format!("{n}{}", "y".repeat(99))).collect(),
+        ..letter("many")
+    };
+    let r = list(&s, std::slice::from_ref(&several));
+    let l = &r.cancelled[0];
+    assert!(fit < 10 && l.to.len() <= 1 + fit, "{room}: {l:?}");
+    assert_eq!(l.to.len() as u64 + l.to_more, 11);
+    assert_eq!(list(&s, &[several]), r);
+}
+
 /// By the host's clock, whatever the caller says, and the first time it was listed.
 #[test]
 fn each_letter_tells_when_it_was_cancelled() {
