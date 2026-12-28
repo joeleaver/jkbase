@@ -5,9 +5,12 @@ use super::delivery;
 use super::harness::*;
 use super::memory::{Load, Text, Watch, keeps_to_it, letter};
 use flate2::{Compression, FlushCompress};
+use jkbase_common::mailbox::IMAP_PORT;
 use jkbase_mail_admin::Delivery;
 use serde_json::json;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
@@ -78,6 +81,19 @@ pub async fn none_nameless(mail: &Mail) {
     }
 }
 
+/// As [`Line::imap_as`]. `Err` if the mailbox has all the connections it may have.
+async fn imap_if_free(user: &Mailbox) -> Result<Line, String> {
+    let mut c = Line::open(CLIENT, IMAP_PORT).await;
+    c.line().await;
+    let (name, password) = user.login();
+    let said = c.imap(&format!("LOGIN {name} {password}")).await;
+    if said.starts_with("a1 NO [LIMIT]") {
+        return Err(said);
+    }
+    assert!(said.contains("a1 OK"), "{said}");
+    Ok(c)
+}
+
 /// A connection whose client compresses what it sends (RFC 4978) and reads nothing.
 struct Compressed {
     line: Line,
@@ -86,7 +102,10 @@ struct Compressed {
 
 impl Compressed {
     async fn as_user(user: &Mailbox) -> Self {
-        let mut line = Line::imap_as(user).await;
+        Self::over(Line::imap_as(user).await).await
+    }
+
+    async fn over(mut line: Line) -> Self {
         assert!(line.imap("COMPRESS DEFLATE").await.contains("a1 OK"));
         let state = flate2::Compress::new(Compression::fast(), false);
         Self { line, state }
@@ -104,8 +123,8 @@ impl Compressed {
 }
 
 /// One after the other: a letter by the attacker's own mailbox, by another, and from outside.
-async fn others_get_in(eve: &Mailbox, bob: &Mailbox, rounds: usize, size: usize) {
-    let (mut own, mut other) = (Line::imap_as(eve).await, Line::imap_as(bob).await);
+async fn others_get_in(mut own: Line, bob: &Mailbox, rounds: usize, size: usize) {
+    let mut other = Line::imap_as(bob).await;
     let mut worst = Duration::ZERO;
     for n in 0..rounds {
         let text = letter(Text::Ordinary, n, size);
@@ -198,18 +217,26 @@ pub async fn hundreds_of_slow_connections_keep_to_the_memory(mail: &Mail) {
     }
 }
 
-/// They send as fast as anybody, all but the last byte, go, and come back.
+/// They send as fast as anybody, all but the last byte, go, and come back. Those that have gone count
+/// until the server has read what they sent, so eve may have all the connections she can have. Then
+/// they try again.
 pub async fn who_never_ends_a_letter_keeps_nobody_out(mail: &Mail) {
     let eve = mailbox(mail, "eve", 4 << 30).await;
     let bob = mailbox(mail, "bob", 4 << 30).await;
-    let mut attack = JoinSet::new();
+    let own = Line::imap_as(&eve).await;
+    let (mut attack, refused) = (JoinSet::new(), Arc::new(AtomicUsize::new(0)));
     let announced = format!("a1 APPEND INBOX {{{LARGE}+}}\r\n");
     for n in 0..24 {
-        let (eve, announced) = (eve.clone(), announced.clone());
+        let (eve, announced, refused) = (eve.clone(), announced.clone(), refused.clone());
         attack.spawn(async move {
             loop {
+                let Ok(mut c) = imap_if_free(&eve).await else {
+                    refused.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
                 if n % 3 == 0 {
-                    let mut c = Compressed::as_user(&eve).await;
+                    let mut c = Compressed::over(c).await;
                     c.send(announced.as_bytes()).await;
                     let zeros = vec![0; 1_000_000];
                     for _ in 1..LARGE / zeros.len() {
@@ -217,7 +244,6 @@ pub async fn who_never_ends_a_letter_keeps_nobody_out(mail: &Mail) {
                     }
                     c.send(&zeros[1..]).await;
                 } else {
-                    let mut c = Line::imap_as(&eve).await;
                     c.send_bytes(announced.as_bytes()).await;
                     c.send_bytes(&vec![b'x'; LARGE - 1]).await;
                 }
@@ -226,11 +252,20 @@ pub async fn who_never_ends_a_letter_keeps_nobody_out(mail: &Mail) {
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
     let watch = Watch::new(mail);
-    others_get_in(&eve, &bob, 8, 5_000_000).await;
+    others_get_in(own, &bob, 8, 5_000_000).await;
     assert_eq!(attack.len(), 24);
     assert!(attack.try_join_next().is_none(), "the attack goes on");
     attack.shutdown().await;
+    println!(
+        "{} times no connection was free",
+        refused.load(Ordering::Relaxed)
+    );
     keeps_to_it(&watch, "letters that never end");
+    let begun = Instant::now();
+    while let Err(said) = imap_if_free(&eve).await {
+        assert!(begun.elapsed() < SOON, "{said}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(letters(&eve).await.len(), 8);
     none_nameless(mail).await;
 }
@@ -239,7 +274,7 @@ pub async fn who_never_ends_a_letter_keeps_nobody_out(mail: &Mail) {
 pub async fn silent_and_slow_ones_keep_nobody_out(mail: &Mail) {
     let mia = mailbox(mail, "mia", 4 << 30).await;
     let noa = mailbox(mail, "noa", 4 << 30).await;
-    let mut slow = Line::imap_as(&mia).await;
+    let (own, mut slow) = (Line::imap_as(&mia).await, Line::imap_as(&mia).await);
     let theirs = letter(Text::Ordinary, 99, 24_000_000);
     let sent = format!("a1 {}\r\n", append(&theirs));
     let (begin, rest) = sent.as_bytes().split_at(300_000);
@@ -267,7 +302,7 @@ pub async fn silent_and_slow_ones_keep_nobody_out(mail: &Mail) {
         slow.send_bytes(rest).await;
         slow.line().await
     };
-    let (said, ()) = tokio::join!(slowly, others_get_in(&mia, &noa, 3, 24_000_000));
+    let (said, ()) = tokio::join!(slowly, others_get_in(own, &noa, 3, 24_000_000));
     assert!(said.contains("a1 OK"), "{said}");
     assert!(hanging.try_join_next().is_none());
     hanging.shutdown().await;
