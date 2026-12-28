@@ -4,6 +4,7 @@
 use super::super::mail::after;
 use super::mail::{Mail, machine, machine_of};
 use super::*;
+use jkbase_control::store::PlaneStep;
 use jkbase_control::store::test_support::{
     edit_mailbox_plane, plant_item_row, put_raw_backup_item, put_raw_mailbox_plane,
 };
@@ -168,6 +169,9 @@ async fn one_unreadable_backup_row_keeps_no_others_from_their_disks() {
         .unwrap();
     let plane = s.mailbox_plane(OTHER).unwrap().unwrap();
     let plane = s.record_mail_vm(&plane).unwrap().plane;
+    // Only one that had a disk has an item.
+    let on = s.step_mailbox_plane(&plane, PlaneStep::On);
+    on.unwrap().unwrap();
     let item = s.mail_disk_item(OTHER, &plane.mbx_id).unwrap().unwrap();
     put_raw_backup_item(&s, &item, b"no json");
     drop(s);
