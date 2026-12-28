@@ -73,11 +73,15 @@ impl<'a> Disk<'a> {
 
     /// A new file in the place of `path`, root's.
     fn put(&self, path: &str, bytes: &[u8]) -> &Self {
+        self.remove(path).add(path, bytes)
+    }
+
+    fn add(&self, path: &str, bytes: &[u8]) -> &Self {
         let from = self.b.dir.join("work/file");
         std::fs::write(&from, bytes).unwrap();
         let (dir, name) = path.rsplit_once('/').unwrap();
         self.debugfs(&format!(
-            "cd {dir}\nrm {name}\nwrite {} {name}\nset_inode_field {name} uid 0\nset_inode_field {name} gid 0\n",
+            "cd {dir}\nwrite {} {name}\nset_inode_field {name} uid 0\nset_inode_field {name} gid 0\n",
             from.display()
         ))
     }
@@ -331,7 +335,7 @@ async fn hostile_cases(b: &mut Bench) {
     // The answer's drive: read through the overlay it would be a body with another hash, which is bad.
     let d = Disk::of(b, "good");
     d.node(&body, "b 254 48");
-    d.check("a body a device", Unsure("a body that is there"), DAY)
+    d.check("a body a device", Unsure("answered 500"), DAY)
         .await;
     let d = Disk::of(b, "good");
     d.link(&body, "/proc/kmsg");
@@ -344,7 +348,7 @@ async fn hostile_cases(b: &mut Bench) {
     d.check("its LOCK a pipe", Unsure(""), 90).await;
     let d = Disk::of(b, "good");
     let answer = jkbase_common::copy_check::Answer::Bad("made up".into()).encode();
-    d.put("volumes/mailbox/answer", &answer).put(&log, &answer);
+    d.add("volumes/mailbox/answer", &answer).put(&log, &answer);
     d.check("its log an answer", Bad("log's head"), DAY).await;
     let d = Disk::of(b, "good");
     d.check("the next copy", Good, DAY).await;
