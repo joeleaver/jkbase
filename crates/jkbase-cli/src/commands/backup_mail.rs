@@ -65,6 +65,10 @@ fn stand(m: &MailBackup, now: u64) -> String {
             "TOO BIG to copy: more is stored than the server can copy, so no new copy is made; {}",
             last.unwrap_or("there is none".into())
         ),
+        State::OnHold => format!(
+            "ON HOLD: no new copy is made until the restore or the upgrade of the mail disk is finished; {}",
+            last.unwrap_or("there is none".into())
+        ),
         State::Unreadable => "UNKNOWN: the server can't read its own records of the copies".into(),
         State::Unknown => format!(
             "in a state this program doesn't know (`jkbase upgrade`); {}",

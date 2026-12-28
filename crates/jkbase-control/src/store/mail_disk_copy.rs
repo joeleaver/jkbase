@@ -99,9 +99,11 @@ pub struct FitMailCopies {
 
 impl MailboxPlane {
     /// Its disk is half of one state and half of the next, so no copy of it may be made: it would be the
-    /// newest, and taken for a good one. Every such state belongs in here.
+    /// newest, and taken for a good one. Every such state belongs in here: an upgrade, and a restore until
+    /// its steps are done, as the letters its copy still holds may have been sent since. The row alone
+    /// isn't enough for a restore: the host's mark beside the disk may know of one that the row doesn't.
     pub fn disk_in_between(&self) -> bool {
-        self.in_upgrade()
+        self.in_upgrade() || self.in_restore()
     }
 }
 

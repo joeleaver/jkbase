@@ -27,8 +27,11 @@
 //!   item, so nothing read from its disk is ever recorded for the one before (P0-KEY-2).
 //! - **A mail VM's disk** ([`ItemKind::Mail`]) is copied the same way under its VM's id, sealed with
 //!   its project's key. Nothing is asked of the VM: it isn't trusted to say that its backup is good. Its
-//!   item is its plane's; no figure to bill is kept; and in an upgrade there is no copy, asked before
-//!   the freeze and after, as one may have begun while the VM's lock was waited for.
+//!   item is its plane's; no figure to bill is kept; and in an upgrade, and in a restore until its steps
+//!   are done, there is no copy: by the plane's row and by the mark beside the disk
+//!   ([`Devices::being_restored`]). Both are asked before the freeze and after, as one may have begun
+//!   while the VM's lock was waited for; what can't be told is a failure. A copy that is under way never
+//!   meets a disk being placed: that is done with the server stopped, which cuts the copy off.
 //! - **A copy that is exact is kept even if ending its snapshot failed**: the sweeper goes on with
 //!   that, and the next copy waits for it.
 
@@ -41,7 +44,7 @@ use crate::vm_identity::{VmRole, vm_id};
 use anyhow::{Context, Result, bail};
 use futures_util::future::BoxFuture;
 use jkbase_backup::{CopyRecord, FileRef, FileRole, ItemId, ItemKind, SealedFile};
-use jkbase_control::store::{MAIL_DISK, Project, SentObject};
+use jkbase_control::store::{MAIL_DISK, MailboxPlane, Project, SentObject};
 use jkbase_objectstore::SentSegment;
 use jkbase_seal::{DataKey, Encoding};
 use std::cell::{Cell, RefCell};
@@ -72,6 +75,10 @@ const FREEZE_TRIES: usize = 3;
 pub(crate) trait Devices: Send + Sync + 'static {
     /// The project's app disk; `None` if it has none.
     fn disk<'a>(&'a self, pid: &'a str) -> BoxFuture<'a, Result<Option<Disk>>>;
+
+    /// Whether the files beside the mail disk of `plane` say that it is being put back, or that steps
+    /// after that are outstanding. An error if they can't be read, or name another plane.
+    fn being_restored<'a>(&'a self, plane: &'a MailboxPlane) -> BoxFuture<'a, Result<bool>>;
 
     /// Whether the disk is as it was at `stamp`: asked under the VM's lock, no loop is on the image
     /// and its [`Stamp`] is the same. `false` for a running app.
@@ -246,10 +253,8 @@ pub(crate) enum Skip {
     Grown,
     /// The server is going down.
     Stopping,
-    /// A mail disk that is half of one state and half of the next ([`MailboxPlane::disk_in_between`]): its
-    /// server's upgrade is under way.
-    ///
-    /// [`MailboxPlane::disk_in_between`]: jkbase_control::store::MailboxPlane::disk_in_between
+    /// A mail disk that is half of one state and half of the next: its server's upgrade is under way, or
+    /// its restore isn't through ([`MailboxPlane::disk_in_between`], [`Devices::being_restored`]).
     InBetween,
 }
 
@@ -330,14 +335,19 @@ impl Worker {
         if !(self.store).may_send_backup_copy(&item, DISK_COPIES_PER_DAY)? {
             return skip(Skip::Allowance);
         }
-        let in_between = || -> Result<bool> {
+        let in_between = async || -> Result<bool> {
             let plane = match row.kind {
                 ItemKind::Mail => self.store.mailbox_plane(&project.id)?,
                 _ => None,
             };
-            Ok(plane.is_some_and(|p| p.disk_in_between()))
+            let Some(plane) = plane else {
+                return Ok(false);
+            };
+            let marked = || devices.being_restored(&plane);
+            Ok(plane.disk_in_between()
+                || marked().await.context("asking for the disk's restore")?)
         };
-        if in_between()? {
+        if in_between().await? {
             return skip(Skip::InBetween);
         }
         let mut of = Of {
@@ -369,7 +379,8 @@ impl Worker {
             Ok(frozen) => frozen,
             Err(why) => return skip(why),
         };
-        if in_between()? {
+        let asked = in_between().await;
+        if !matches!(asked, Ok(false)) {
             let Frozen {
                 image, view, hold, ..
             } = frozen;
@@ -378,7 +389,7 @@ impl Worker {
                 error!(project = %pid, error = %format!("{e:#}"),
                     "off-host disk copy: its snapshot couldn't be ended; the sweeper goes on with it");
             }
-            return skip(Skip::InBetween);
+            return asked.and_then(|_| skip(Skip::InBetween));
         }
         let (sealed, stamp) = self.read_frozen(devices, limits, &of, &key, frozen).await?;
         drop(one_snapshot);

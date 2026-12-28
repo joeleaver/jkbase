@@ -14,7 +14,13 @@ use jkbase_common::mail_backup::{CheckedCopy, MailBackup, MailBackupState as Sta
 pub(super) fn view(state: &AppState, project: &Project, on: bool, now: u64) -> Option<MailBackup> {
     let plane = state.store.mailbox_plane(&project.id);
     let read = plane.and_then(|plane| match plane.filter(MailboxPlane::had_disk) {
-        Some(plane) => of_plane(&state.store, project, &plane, on, now).map(Some),
+        Some(plane) => {
+            // By the row or by the mark beside the disk, as the copy job asks. One that can't be read holds.
+            let marked =
+                || mailbox_disks::marked(git::data_dir(state), &project.id).unwrap_or(true);
+            let held = plane.disk_in_between() || marked();
+            of_plane(&state.store, project, &plane, (on, held), now).map(Some)
+        }
         None => Ok(None),
     });
     read.unwrap_or_else(|e| {
@@ -30,7 +36,7 @@ fn of_plane(
     store: &Store,
     project: &Project,
     plane: &MailboxPlane,
-    on: bool,
+    (on, held): (bool, bool),
     now: u64,
 ) -> anyhow::Result<MailBackup> {
     let since = plane.disk_made_unix.unwrap_or(plane.created_unix);
@@ -54,6 +60,7 @@ fn of_plane(
     let failed = out.last_attempt.and_then(|a| a.failed);
     out.state = match (on, failed, out.last_copy) {
         (false, ..) => State::Off,
+        _ if held => State::OnHold,
         (_, Some(DiskCopyFailure::TooBig), _) => State::TooBig,
         (_, _, None) => State::NoCopy,
         (_, _, Some(_)) => State::Copied,

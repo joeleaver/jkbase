@@ -7,6 +7,7 @@ use super::disk_copy::{Devices, Disk, Frozen, Hold, NotFrozen, Stamp, Whose};
 use super::disk_limits::{DiskLimits, FsRoom};
 use super::keys::BackupKeys;
 use super::worker::Worker;
+use crate::mail_vm::restore_mark;
 use crate::slow_remote::tests::fake_s3::{FakeS3, FakeState};
 use anyhow::{Result, anyhow};
 use futures_util::FutureExt;
@@ -14,7 +15,7 @@ use futures_util::future::BoxFuture;
 use jkbase_backup::record::open_record;
 use jkbase_backup::{CopyRecord, ItemId, Sender, fetch_file};
 use jkbase_common::disk_backup::PRICING;
-use jkbase_control::store::{BackupCopy, Project, ProjectState, Store};
+use jkbase_control::store::{BackupCopy, MailboxPlane, Project, ProjectState, Store};
 use jkbase_pace::ReadLimit;
 use jkbase_s3::StorageClass;
 use jkbase_seal::{HostKey, Identity};
@@ -146,6 +147,12 @@ impl Devices for StandIn {
         .boxed()
     }
 
+    /// As the real ones: by the files beside the disk, here under [`Self::dir`].
+    fn being_restored<'a>(&'a self, plane: &'a MailboxPlane) -> BoxFuture<'a, Result<bool>> {
+        let said = restore_mark::in_between(&self.dir, plane);
+        async { said }.boxed()
+    }
+
     fn unchanged<'a>(&'a self, pid: &'a str, stamp: Stamp) -> BoxFuture<'a, Result<bool>> {
         self.note("unchanged?", pid);
         let md = std::fs::metadata(self.image(pid)).unwrap();
@@ -191,6 +198,10 @@ pub(super) struct NoDevices;
 impl Devices for NoDevices {
     fn disk<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<Disk>>> {
         async { Ok(None) }.boxed()
+    }
+
+    fn being_restored<'a>(&'a self, _: &'a MailboxPlane) -> BoxFuture<'a, Result<bool>> {
+        async { Ok(false) }.boxed()
     }
 
     fn unchanged<'a>(&'a self, _: &'a str, _: Stamp) -> BoxFuture<'a, Result<bool>> {

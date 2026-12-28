@@ -534,3 +534,41 @@ async fn a_new_key_starts_the_order_again() {
     b.look(b.now).await;
     assert_eq!(b.last(), Some(2));
 }
+
+/// While a restored mail disk isn't through, no copy of it is made: that is an alert two days after the
+/// last one, as for any other reason, so a restore nobody finishes is noticed.
+#[tokio::test]
+async fn a_restore_that_takes_days_is_said() {
+    let mut b = bench().await;
+    let store = b.r.control.clone();
+    store.approve_mail(PROJECT, "", 1).unwrap();
+    (store.enable_mailboxes(PROJECT, TENANT, 1 << 20, 1)).unwrap();
+    let seen = store.mailbox_plane(PROJECT).unwrap().unwrap();
+    let seen = store.record_mail_vm(&seen).unwrap().plane;
+    let on = store.step_mailbox_plane(&seen, jkbase_control::store::PlaneStep::On);
+    on.unwrap().unwrap();
+    let item = store.mail_disk_item(PROJECT, &seen.mbx_id).unwrap();
+    let sent = SentObject {
+        name: "r/mail".into(),
+        version_id: "v1".into(),
+    };
+    let main = jkbase_control::store::CopyFile {
+        file_id: "f".into(),
+        version_id: "v1".into(),
+        sealed_size: 1,
+        sealed_sha256: String::new(),
+        inner_size: 1,
+        encoding: "zstd".into(),
+        data_size: 1,
+        data_sha256: String::new(),
+    };
+    (store.record_mail_disk_copy(&item.unwrap(), sent, b.now, main)).unwrap();
+    store
+        .hold_restored_mail(PROJECT, &seen.mbx_id, 7, 5, b.now)
+        .unwrap();
+    for (days, said) in [(1, false), (3, true)] {
+        let s = b.look(b.now + days * DAY).await;
+        let late = |p: &Problem| p.kind == "mail" && p.what == ProblemKind::NoNewCopy;
+        assert_eq!(s.problems.iter().any(late), said, "{days}");
+    }
+}

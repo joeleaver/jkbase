@@ -126,6 +126,29 @@ fn too_big_makes_no_new_copies() {
     );
 }
 
+/// A restore that takes long: what there is stays true, and after two days it is late.
+#[test]
+fn on_hold_makes_no_new_copies() {
+    let mut m = copied(5 * DAY);
+    (m.state, m.late) = (State::OnHold, true);
+    has(
+        &said(&m),
+        &[
+            "ON HOLD: no new copy is made until",
+            "last copy as of 5 days ago",
+            "since that copy (5 days ago)",
+            "LATE",
+        ],
+        &["once a day"],
+    );
+    m.last_copy = None;
+    has(
+        &said(&m),
+        &["ON HOLD", "there is none", ALL_LOST],
+        &["once a day"],
+    );
+}
+
 #[test]
 fn unreadable_promises_nothing() {
     let m = MailBackup {

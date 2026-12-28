@@ -26,6 +26,7 @@ use crate::disk_moves::{LEAVING, On, Vm, doubt, there};
 use crate::disk_recovery::Site;
 use crate::disk_sweep::{Running, not_left_paused, sweep_disk};
 use crate::ha_lease::DISK_LEASE_TTL;
+use crate::mail_vm::restore_mark;
 use crate::offsite::Offsite;
 use crate::offsite::disk_copy::{Devices, Disk, Frozen, NotFrozen, Stamp, Whose};
 use crate::platform::PlatformState;
@@ -37,6 +38,7 @@ use futures_util::future::BoxFuture;
 use hold::{Holding, on_main};
 use jkbase_common::storage::app_disk_bytes;
 use jkbase_common::vm_paths;
+use jkbase_control::store::MailboxPlane;
 use jkbase_orch::pause;
 use jkbase_substrate::disk_copy::{AtWork, Copies, CopyDevices, loop_open_by, still_exact};
 use jkbase_substrate::{FenceToken, Lease, SubstrateError};
@@ -445,6 +447,11 @@ impl Devices for DiskCopier {
     fn disk<'a>(&'a self, pid: &'a str) -> BoxFuture<'a, Result<Option<Disk>>> {
         let pid = pid.to_string();
         self.look(move |c| c.look_at_disk(&pid))
+    }
+
+    fn being_restored<'a>(&'a self, plane: &'a MailboxPlane) -> BoxFuture<'a, Result<bool>> {
+        let plane = plane.clone();
+        self.look(move |c| restore_mark::in_between(&c.data_dir, &plane))
     }
 
     fn unchanged<'a>(&'a self, pid: &'a str, stamp: Stamp) -> BoxFuture<'a, Result<bool>> {

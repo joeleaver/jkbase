@@ -4,13 +4,18 @@
 use super::disk_copy::{NotFrozen, Outcome, Skip};
 use super::disk_round::{DiskLane, DiskReport, DiskState, Size};
 use super::disk_stand_in::{MB, Rig, limits, rig};
+use crate::mail_vm::restore_mark::{self, Mark};
+use crate::offsite::restore_disk::mark::FileIs;
+use crate::vm_identity::VmRole;
 use anyhow::anyhow;
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::disk_backup::DiskCopyFailure;
 use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
-use jkbase_control::store::{PlaneState, PlaneStep, Store, UpgradeMove};
+use jkbase_common::vm_paths;
+use jkbase_control::store::{MailboxPlane, PlaneState, PlaneStep, Store, UpgradeMove};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,18 +27,27 @@ pub(super) fn mail(r: &Rig, id: &str, tenant: &str) -> ItemId {
     Rig::turn_off(&r.store, &p);
     std::fs::rename(r.devices.image(id), r.devices.image(&vm(id))).unwrap();
     r.store.approve_mail(id, "", 1).unwrap();
-    plane_on(&r.store, id, tenant);
+    plane_on(&r.store, &r.devices.dir, id, tenant);
     item(r, id)
 }
 
-fn plane_on(store: &Store, id: &str, tenant: &str) {
+/// And the disk is the plane's, by the file beside it.
+fn plane_on(store: &Store, dir: &Path, id: &str, tenant: &str) {
     store.enable_mailboxes(id, tenant, ROOM, 1).unwrap();
     let seen = store.mailbox_plane(id).unwrap().unwrap();
     let seen = store.record_mail_vm(&seen).unwrap().plane;
+    beside(dir, id, &seen.mbx_id);
     store
         .step_mailbox_plane(&seen, PlaneStep::On)
         .unwrap()
         .unwrap();
+}
+
+/// What the file beside the mail disk of `id` says.
+fn beside(dir: &Path, id: &str, says: &str) {
+    let disks = vm_paths::data_disks(dir, VmRole::Mail);
+    std::fs::create_dir_all(&disks).unwrap();
+    std::fs::write(disks.join(format!("{}.mbx", vm(id))), says).unwrap();
 }
 
 pub(super) fn vm(id: &str) -> String {
@@ -172,17 +186,118 @@ async fn in_an_upgrade_there_is_no_copy_and_after_it_there_is() {
     }
 }
 
+fn shop(store: &Store) -> MailboxPlane {
+    store.mailbox_plane("shop").unwrap().unwrap()
+}
+
+const RESTORE: u64 = 7;
+
+fn mark(dir: &Path, plane: &MailboxPlane) {
+    let image = std::fs::metadata(dir.join("shop.mail.img")).unwrap();
+    let mark = Mark {
+        restored_at: RESTORE,
+        taken_unix: 1,
+        record: "r/1".into(),
+        file: FileIs::of(&image).unwrap(),
+        before: None,
+        fit_before: false,
+    };
+    restore_mark::put(dir, plane, &mark).unwrap();
+}
+
+/// Known by the store's row alone or by the mark beside the disk alone, begun before the look or while the
+/// VM's lock was waited for: no copy until it is through, and then one though the mark is still there.
+#[tokio::test]
+async fn until_a_restore_is_through_there_is_no_copy() {
+    for (by_mark, meanwhile) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("mark {by_mark}, meanwhile {meanwhile}");
+        let r = rig().await;
+        let item = mail(&r, "shop", "t");
+        let (store, dir) = (r.store.clone(), r.devices.dir.clone());
+        let hold = |store: &Store| {
+            let id = shop(store).mbx_id;
+            store
+                .hold_restored_mail("shop", &id, RESTORE, 1, 5)
+                .unwrap();
+        };
+        let begin = move |_: &str| match by_mark {
+            true => mark(&dir, &shop(&store)),
+            false => hold(&store),
+        };
+        match meanwhile {
+            true => *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(begin)),
+            false => begin(""),
+        }
+        let mut l = lane();
+        let report = round(&r, &mut l).await;
+        let skipped = Outcome::Skipped(Skip::InBetween);
+        assert_eq!(report.done, [(vm("shop"), skipped)], "{case}");
+        assert!(report.failed.is_empty(), "{case}");
+        r.assert_no_copy(&item);
+        let frozen = r.log().iter().any(|l| l.starts_with("freeze"));
+        assert_eq!(frozen, meanwhile, "{case}");
+        *r.devices.on_freeze.lock().unwrap() = None;
+        hold(&r.store);
+        r.store
+            .mail_restore_through(&shop(&r.store), 6)
+            .unwrap()
+            .unwrap();
+        l.state.try_all_now();
+        assert_eq!(copied(&round(&r, &mut l).await), ["shop.mail"], "{case}");
+    }
+}
+
+/// What the file beside the disk says can't be told, or it is another plane's or nobody's: a failure, which
+/// is kept and shown, never a copy under this plane's name.
+#[tokio::test]
+async fn a_disk_that_cant_be_told_is_not_copied() {
+    for (says, meanwhile) in [
+        (Some("{id}\n{"), false),
+        (Some("{id}\n{"), true),
+        (Some("mbx-another"), false),
+        (Some("mbx-another"), true),
+        (None, false),
+    ] {
+        let r = rig().await;
+        let item = mail(&r, "shop", "t");
+        let (dir, id) = (r.devices.dir.clone(), shop(&r.store).mbx_id);
+        let (at, now) = (dir.clone(), says.map(|s| s.replace("{id}", &id)));
+        let begin = move |_: &str| match &now {
+            Some(now) => beside(&at, "shop", now),
+            None => {
+                let disks = vm_paths::data_disks(&at, VmRole::Mail);
+                std::fs::remove_file(disks.join("shop.mail.mbx")).unwrap();
+            }
+        };
+        match meanwhile {
+            true => *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(begin)),
+            false => begin(""),
+        }
+        let mut l = lane();
+        let report = round(&r, &mut l).await;
+        assert_eq!(report.failed, [(vm("shop"), 1)], "{says:?} {meanwhile}");
+        r.assert_no_copy(&item);
+        let row = r.store.get_backup_item(&item).unwrap().unwrap();
+        assert!(row.last_attempt.unwrap().failed.is_some());
+        *r.devices.on_freeze.lock().unwrap() = None;
+        beside(&dir, "shop", &id);
+        l.state.try_all_now();
+        assert_eq!(copied(&round(&r, &mut l).await), ["shop.mail"]);
+    }
+}
+
 /// The plane goes while its disk is read: nothing is recorded, and one made anew starts with no copies.
 #[tokio::test]
 async fn a_deleted_planes_disk_is_never_the_next_ones() {
     let r = rig().await;
     let old = mail(&r, "shop", "t");
     let store = r.store.clone();
+    let dir = r.devices.dir.clone();
     let delete = move |_: &str| {
         let mbx_id = store.mailbox_plane("shop").unwrap().unwrap().mbx_id;
         store.delete_mailbox_plane("shop", 9).unwrap();
         store.mail_vm_removed(&mbx_id).unwrap();
-        plane_on(&store, "shop", "t");
+        plane_on(&store, &dir, "shop", "t");
     };
     *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(delete));
     let devices = r.devices();

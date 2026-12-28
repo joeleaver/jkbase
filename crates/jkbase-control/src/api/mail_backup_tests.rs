@@ -135,6 +135,39 @@ async fn late_without_the_job_ever_looking() {
     );
 }
 
+/// By the row or by the mark beside the disk, one that can't be understood too: on hold for both, the last
+/// copy still told, and late once it is two days old. Off where nothing is sent.
+#[tokio::test]
+async fn an_unfinished_restore_is_on_hold_and_grows_late() {
+    for by_mark in [false, true] {
+        for sends in [true, false] {
+            let (st, mbx_id) = world(&format!("mbx-backup-hold-{by_mark}-{sends}"), sends).await;
+            let now = auth::timestamp();
+            copy(&st, &mbx_id, "r/1", now - 3 * DAY);
+            match by_mark {
+                false => {
+                    st.store
+                        .hold_restored_mail("a", &mbx_id, 7, 5, now)
+                        .unwrap();
+                }
+                true => {
+                    let role = jkbase_common::vm_role::VmRole::Mail;
+                    let data = git::data_dir(&st);
+                    let disk = jkbase_common::storage::data_disk_image(data, "a", role);
+                    std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+                    std::fs::write(disk.with_extension("mbx"), format!("{mbx_id}\n{{")).unwrap();
+                }
+            }
+            let owners = call(&st, "t1", "GET", BACKUP, j!({})).await.1["mail"].clone();
+            for m in [operators(&st).await, owners] {
+                assert_eq!(m["state"], if sends { "on-hold" } else { "off" });
+                assert_eq!(m["last_copy"]["data_unix"], now - 3 * DAY);
+                assert_eq!(m["late"], true);
+            }
+        }
+    }
+}
+
 /// Why the last try failed: the operator reads it as it was, the owner without what it says of the host.
 /// "Too big" is a state of its own for both, until a try works.
 #[tokio::test]

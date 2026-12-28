@@ -17,6 +17,9 @@ pub enum MailBackupState {
     NoCopy,
     /// More is in use than the server can copy, so none is made. An earlier one may be there.
     TooBig,
+    /// None is made until the disk is one whole state again: its restore or its server's upgrade isn't
+    /// through. An earlier one may be there, and `late` counts on from it.
+    OnHold,
     /// This server sends no backups away. Copies an earlier setting made still show.
     Off,
     /// The server's own records of it can't be read. Nothing else here is told.
