@@ -149,6 +149,11 @@ pub fn edit_backup_copy(
     edit_row(store, BACKUP_COPIES, &key, edit);
 }
 
+/// As [`edit_backup_item`], the mailboxes' row of `project`.
+pub fn edit_mailbox_plane(store: &Store, project: &str, edit: impl FnOnce(&mut MailboxPlane)) {
+    edit_row(store, MAILBOX_PLANE, project, edit);
+}
+
 fn edit_row<T: Serialize + serde::de::DeserializeOwned>(
     store: &Store,
     table: TableDefinition<&str, &[u8]>,

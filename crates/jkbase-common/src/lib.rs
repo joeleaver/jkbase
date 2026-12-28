@@ -46,6 +46,7 @@ pub use jkbase_sigv4 as sigv4;
 /// Host-side disk accounting (allocated blocks, dev/ino hardlink dedup) — Unix-only, and only the
 /// server uses it; gated so the CLI still builds for Windows.
 #[cfg(unix)]
+pub mod kept_mail_disks;
 pub mod storage;
 pub mod vm_paths;
 pub mod vm_role;

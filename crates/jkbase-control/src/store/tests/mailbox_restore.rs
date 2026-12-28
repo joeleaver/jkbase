@@ -332,3 +332,26 @@ fn a_row_without_a_restore_reads_as_none() {
     let read: MailboxPlane = serde_json::from_value(row).unwrap();
     assert!(!read.in_restore());
 }
+
+/// The disk from before serves on, also if an earlier run held the row; a later restore isn't touched.
+#[test]
+fn one_cut_short_is_given_up() {
+    let (_d, s) = held();
+    let mbx = plane(&s).mbx_id;
+    hold(&s, 7);
+    let was = plane(&s);
+    s.give_up_mail_restore("a", &mbx, 6, NOW).unwrap();
+    s.give_up_mail_restore("a", "another", 7, NOW).unwrap();
+    assert_eq!(plane(&s), was);
+    for _ in 0..2 {
+        s.give_up_mail_restore("a", &mbx, 8, NOW).unwrap();
+        let p = plane(&s);
+        assert!(!p.in_restore() && p.state == PlaneState::Starting);
+    }
+    // One that is through stays as it is.
+    hold(&s, 9);
+    s.mail_restore_through(&plane(&s), NOW).unwrap().unwrap();
+    let was = plane(&s);
+    s.give_up_mail_restore("a", &mbx, 9, NOW).unwrap();
+    assert_eq!(plane(&s), was);
+}

@@ -9,11 +9,11 @@ use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
 use jkbase_control::store::test_support::edit_backup_item;
 use jkbase_control::store::{MailboxPlane, PlaneState, PlaneStep, UpgradeMove};
 
-const VM: &str = "shop.mail";
-const OLD: &[u8] = b"the one in use";
-const BEFORE: &[u8] = b"from before the upgrade";
-const NEWEST: [&str; 4] = ["--mail", "--project", P, "--newest"];
-const REPLACE: [&str; 6] = ["--mail", "--project", P, "--newest", "--replace", "--yes"];
+pub(super) const VM: &str = "shop.mail";
+pub(super) const OLD: &[u8] = b"the one in use";
+pub(super) const BEFORE: &[u8] = b"from before the upgrade";
+pub(super) const NEWEST: [&str; 4] = ["--mail", "--project", P, "--newest"];
+pub(super) const REPLACE: [&str; 6] = ["--mail", "--project", P, "--newest", "--replace", "--yes"];
 const STEPS: [Step; 8] = [
     Step::Fetched,
     Step::Forgot,
@@ -25,15 +25,15 @@ const STEPS: [Step; 8] = [
     Step::Placed,
 ];
 
-struct Mail {
-    l: New,
-    item: ItemId,
+pub(super) struct Mail {
+    pub(super) l: New,
+    pub(super) item: ItemId,
     /// What is on the copy.
     image: Vec<u8>,
 }
 
 /// The machine lost its mail disk, or has one that is in the middle of an upgrade; its VM slept.
-async fn machine(here: bool) -> Mail {
+pub(super) async fn machine(here: bool) -> Mail {
     let o = old().await;
     let (copy, image) = o.copy(P, 1).await;
     let s = &o.r.store;
@@ -69,21 +69,21 @@ async fn machine(here: bool) -> Mail {
 }
 
 impl Mail {
-    fn at(&self, name: &str) -> PathBuf {
+    pub(super) fn at(&self, name: &str) -> PathBuf {
         self.l.data().join("mail").join(name)
     }
 
-    fn put(&self, name: &str, what: &[u8]) {
+    pub(super) fn put(&self, name: &str, what: &[u8]) {
         let at = self.at(name);
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         std::fs::write(at, what).unwrap();
     }
 
-    fn plane(&self) -> MailboxPlane {
+    pub(super) fn plane(&self) -> MailboxPlane {
         self.l.control().mailbox_plane(P).unwrap().unwrap()
     }
 
-    fn half_upgrade(&self) {
+    pub(super) fn half_upgrade(&self) {
         self.put("data-disks/shop.mail.img.old", BEFORE);
         self.put("content-images/shop.mail.ext4.old", b"old layers");
         let s = self.l.control();
@@ -95,20 +95,20 @@ impl Mail {
         }
     }
 
-    fn stands(&self) -> Stands {
+    pub(super) fn stands(&self) -> Stands {
         stands(&self.l.data(), &self.plane()).unwrap()
     }
 
-    fn check(&self) -> anyhow::Result<()> {
+    pub(super) fn check(&self) -> anyhow::Result<()> {
         places::check(&self.l.data(), &self.plane())
     }
 
-    fn live(&self) -> Option<Vec<u8>> {
+    pub(super) fn live(&self) -> Option<Vec<u8>> {
         std::fs::read(self.at("data-disks/shop.mail.img")).ok()
     }
 
     /// Every disk that is kept, by what is on it.
-    fn kept(&self) -> Vec<Vec<u8>> {
+    pub(super) fn kept(&self) -> Vec<Vec<u8>> {
         let own = self.l.data().join("disk-restore").join(P);
         let kept = super::super::mail::kept(&own, None).unwrap();
         let mut kept: Vec<_> = kept.iter().map(|k| std::fs::read(k).unwrap()).collect();
@@ -117,10 +117,14 @@ impl Mail {
     }
 
     /// The copy is there and held, and nothing is lost of what was there.
-    fn assert_placed(&self, here: bool, what: &str) {
+    pub(super) fn assert_placed(&self, here: bool, what: &str) {
         assert!(self.live().as_ref() == Some(&self.image), "{what}");
         assert_eq!(self.stands(), Stands::Held, "{what}");
-        self.check().unwrap();
+        let e = self.check().unwrap_err().to_string();
+        assert!(
+            e.contains("steps after that are outstanding"),
+            "{what}: {e}"
+        );
         let plane = self.plane();
         assert_eq!(plane.state, PlaneState::Starting, "{what}");
         assert!(plane.in_restore() && plane.upgrade.is_none(), "{what}");
@@ -141,7 +145,7 @@ impl Mail {
     }
 
     /// Between two steps: the disk as it was, or nothing that boots.
-    fn assert_between(&self, here: bool, at: Step, what: &str) {
+    pub(super) fn assert_between(&self, here: bool, at: Step, what: &str) {
         if at == Step::Placed {
             assert_eq!(self.stands(), Stands::Held, "{what}");
             return;

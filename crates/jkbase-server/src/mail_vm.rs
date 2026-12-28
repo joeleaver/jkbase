@@ -21,6 +21,7 @@ pub(crate) mod places;
 pub(crate) mod probe;
 pub(crate) mod reconcile;
 pub(crate) mod restore_mark;
+pub(crate) mod restored;
 mod room;
 mod stop;
 mod upgrade;
@@ -64,11 +65,18 @@ pub(crate) fn available() -> bool {
 ///
 /// Then its disk has to be this plane's too, whatever the store says: a store put back from a
 /// backup may know less than the disk ([`places::check`]).
-pub(crate) fn may_run(store: &Store, data_dir: &Path, project_id: &str) -> Result<()> {
-    may_run_if(available(), store, data_dir, project_id)
+pub(crate) fn may_run(plat: &PlatformState, project_id: &str) -> Result<()> {
+    let steps = plat.mail_steps.of(project_id);
+    may_run_if(available(), &plat.store, &plat.data_dir, project_id, steps)
 }
 
-fn may_run_if(available: bool, store: &Store, data_dir: &Path, project_id: &str) -> Result<()> {
+fn may_run_if(
+    available: bool,
+    store: &Store,
+    data_dir: &Path,
+    project_id: &str,
+    steps: Option<u64>,
+) -> Result<()> {
     ensure!(
         available,
         "managed mailboxes are not available; the mail VM of {project_id} may not run"
@@ -79,7 +87,7 @@ fn may_run_if(available: bool, store: &Store, data_dir: &Path, project_id: &str)
         plane.vm_recorded,
         "the mail VM of {project_id} was never recorded"
     );
-    places::check(data_dir, &plane)
+    places::check_for(data_dir, &plane, steps)
 }
 
 /// The size to boot the project's mail disk at: what its mailboxes' quotas ask for, or what it has
@@ -246,25 +254,25 @@ mod tests {
     fn the_switch_the_store_and_the_record_must_all_say_yes() {
         let (_d, store) = shop();
         assert!(
-            may_run_if(true, &store, _d.path(), "shop").is_err(),
+            may_run_if(true, &store, _d.path(), "shop", None).is_err(),
             "not recorded"
         );
         let plane = store.mailbox_plane("shop").unwrap().unwrap();
         store.record_mail_vm(&plane).unwrap();
         assert!(
-            may_run_if(true, &store, _d.path(), "shop").is_err(),
+            may_run_if(true, &store, _d.path(), "shop", None).is_err(),
             "no marker"
         );
         places::claim(_d.path(), &plane, true).unwrap();
-        may_run_if(true, &store, _d.path(), "shop").unwrap();
-        assert!(may_run_if(false, &store, _d.path(), "shop").is_err());
+        may_run_if(true, &store, _d.path(), "shop", None).unwrap();
+        assert!(may_run_if(false, &store, _d.path(), "shop", None).is_err());
         assert!(
-            may_run(&store, _d.path(), "shop").is_err(),
+            may_run(&PlatformState::for_test(_d.path(), store.clone()), "shop").is_err(),
             "off in every build yet"
         );
-        assert!(may_run_if(true, &store, _d.path(), "blog").is_err());
+        assert!(may_run_if(true, &store, _d.path(), "blog", None).is_err());
         store.revoke_mail("shop", "", 2).unwrap();
-        assert!(may_run_if(true, &store, _d.path(), "shop").is_err());
+        assert!(may_run_if(true, &store, _d.path(), "shop", None).is_err());
     }
 
     #[test]

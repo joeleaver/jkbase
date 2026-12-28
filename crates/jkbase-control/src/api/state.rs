@@ -407,6 +407,8 @@ pub struct AppState {
     pub mail_access: std::sync::OnceLock<Arc<dyn MailAccess>>,
     /// Set once whoever upgrades the mail servers is there. Not set ⇒ no upgrade can begin (503).
     pub mail_versions: std::sync::OnceLock<Arc<dyn MailVersions>>,
+    /// Who uses a disk's image; set at the start. Not set ⇒ no replaced mail disk is deleted (503).
+    pub disk_users: std::sync::OnceLock<super::mailbox_disks::DiskUsers>,
     /// Set once whoever exports mailboxes is there. Not set ⇒ no export can begin (503).
     pub mail_exports: std::sync::OnceLock<Arc<dyn super::MailExport>>,
     /// How often setup links may be tried.
@@ -479,6 +481,7 @@ impl AppState {
             disk_backups_offered: AtomicBool::new(false),
             mail_access: Default::default(),
             mail_versions: Default::default(),
+            disk_users: Default::default(),
             mail_exports: Default::default(),
             setup_limits: Default::default(),
             signups: Default::default(),

@@ -68,6 +68,12 @@ struct Args {
     #[arg(long, requires = "project", conflicts_with = "all")]
     replace: bool,
 
+    /// With --mail: a run was cut short, and its mail server doesn't start. Give that restore up, and let the
+    /// disk from before serve on, which never got the copy. Refused if that disk isn't fit to.
+    #[arg(long, requires = "mail", requires = "project",
+        conflicts_with_all = ["newest", "record", "all", "replace"])]
+    give_up: bool,
+
     /// Don't ask before replacing a disk. Needed where there is no terminal to ask on.
     #[arg(long, requires = "replace", conflicts_with = "all")]
     yes: bool,
@@ -124,8 +130,17 @@ async fn command(args: &Args, c: &mut Console<'_>, stop: &Interrupt) -> Result<(
         return all(args, c, stop, &control, now).await;
     }
     let Some(project) = args.project.as_deref() else {
-        return lost(c.out, &control, &args.data_dir, args.kind(), now);
+        return lost(c.out, &control, args, now);
     };
+    if args.give_up {
+        mail::give_up(&control, &args.data_dir, project, now)?;
+        writeln!(
+            c.out,
+            "Project {project}: the restore that was cut short is given up. The mail disk from before is \
+             its disk, unchanged, and its mail server starts with the server."
+        )?;
+        return Ok(());
+    }
     if !chosen {
         return list(c.out, &control, &args.data_dir, project, args.kind(), now);
     }
@@ -138,7 +153,7 @@ async fn command(args: &Args, c: &mut Console<'_>, stop: &Interrupt) -> Result<(
     let placer = placer(args, &with, &control, stop, now);
     let (placed, done) = one(c, &placer, &newest, args.replace).await;
     if placed {
-        next(c.out, args.kind(), &[project.to_string()])?;
+        next(c.out, &control, args, &[project.to_string()])?;
     }
     done
 }
@@ -147,7 +162,7 @@ async fn command(args: &Args, c: &mut Console<'_>, stop: &Interrupt) -> Result<(
 fn nothing_yet(args: &Args, control: &Store, project: &str) -> String {
     match args.kind() {
         Kind::App => not_placed(project, false),
-        Kind::Mail => mail::not_yet(control, &args.data_dir, project),
+        Kind::Mail => mail::not_yet(control, &args.data_dir, project, false),
     }
 }
 
@@ -248,22 +263,30 @@ async fn all(
     now: u64,
 ) -> Result<()> {
     let standings = choose::standings(control, &args.data_dir, args.kind())?;
-    let mut chosen = Vec::new();
+    let (mut chosen, mut short) = (Vec::new(), Vec::new());
     for (project, stands) in &standings {
         match stands {
             Stands::Lost => {
                 chosen.push((project, choose::newest(control, project, args.kind(), now)))
             }
             Stands::Here(_) | Stands::CutShort | Stands::NoCopy(_) => {
+                if matches!(stands, Stands::CutShort) {
+                    short.push(project.as_str());
+                }
                 say(c.out, project, stands, args.kind(), now)?
             }
         }
     }
+    let left_short = || {
+        format!(
+            "passed over, as putting their mail disks back was cut short and may need a choice: {}. Finish \
+             each as said above",
+            short.join(", ")
+        )
+    };
     if chosen.is_empty() {
-        writeln!(
-            c.out,
-            "No project without a disk is known to have a copy of one. {ONLY_KNOWN}"
-        )?;
+        ensure!(short.is_empty(), left_short());
+        none_lost(c.out, control, args)?;
         return Ok(());
     }
     let with = open(args, c)?;
@@ -305,7 +328,7 @@ async fn all(
             placed.push(project.clone());
             // A signal may end the run while the next is fetched.
             let mut so_far = Vec::new();
-            next(&mut so_far, args.kind(), &placed)?;
+            next(&mut so_far, control, args, &placed)?;
             stop.also(String::from_utf8(so_far)?);
         }
         if stop.asked() {
@@ -313,9 +336,14 @@ async fn all(
         }
     }
     if !placed.is_empty() {
-        next(c.out, args.kind(), &placed)?;
+        next(c.out, control, args, &placed)?;
+    } else {
+        mail_left(c.out, control, args)?;
     }
     let mut ended = Vec::new();
+    if !short.is_empty() {
+        ended.push(left_short());
+    }
     // Told to stop during the last one, it did all there was to do.
     if tried < total {
         ended.push(format!(
@@ -405,17 +433,26 @@ fn say_kept(
             return Ok(());
         }
     }
-    let (kept, end) = match kind {
-        Kind::App => (p.kept()?, "the project's end"),
-        Kind::Mail => (
-            mail::kept(&p.own, None)?,
-            "the end of the project or its mailboxes",
-        ),
+    let kept = match kind {
+        Kind::App => p.kept()?,
+        Kind::Mail => mail::kept(&p.own, None)?,
     };
+    if kind == Kind::Mail {
+        for k in kept {
+            writeln!(
+                out,
+                "  A disk it had before is kept: {}. It counts in the project's storage. Once nobody needs \
+                 it and the restore is through: jkbase mail admin give-up-disk {project} {}",
+                k.display(),
+                k.file_name().unwrap_or_default().to_string_lossy()
+            )?;
+        }
+        return Ok(());
+    }
     for k in kept {
         writeln!(
             out,
-            "  A disk it had before is kept: {}. Nothing deletes it but {end}: do so \
+            "  A disk it had before is kept: {}. Nothing deletes it but the project's end: do so \
              yourself once nobody needs it.",
             k.display()
         )?;
@@ -424,15 +461,12 @@ fn say_kept(
 }
 
 /// What to do once the disks of `placed` are in place.
-fn next(out: &mut dyn Write, kind: Kind, placed: &[String]) -> Result<()> {
-    if kind == Kind::Mail {
-        writeln!(
-            out,
-            "\nIn place: {}.\n\
-             Their mailboxes are on hold: mail that arrives waits, and nobody can read or send any \
-             until the server has made the disk fit to serve.",
-            placed.join(", ")
-        )?;
+fn next(out: &mut dyn Write, control: &Store, args: &Args, placed: &[String]) -> Result<()> {
+    if args.kind() == Kind::Mail {
+        writeln!(out, "\nIn place: {}.", placed.join(", "))?;
+        for project in placed {
+            writeln!(out, "{}", mail::after(control, project)?)?;
+        }
         return Ok(());
     }
     writeln!(
@@ -443,7 +477,43 @@ fn next(out: &mut dyn Write, kind: Kind, placed: &[String]) -> Result<()> {
          Managed databases that aren't on it: jkbase-server restore-db, next.",
         placed.join(", ")
     )?;
+    mail_left(out, control, args)
+}
+
+/// After anything about apps' disks: the mail disks that are missing, which this command left out.
+fn mail_left(out: &mut dyn Write, control: &Store, args: &Args) -> Result<()> {
+    if args.kind() == Kind::Mail {
+        return Ok(());
+    }
+    let (lost, short) = mail::missing(control, &args.data_dir)?;
+    if !lost.is_empty() {
+        writeln!(
+            out,
+            "MAIL DISKS STILL MISSING, which this command left out: {}. Put them back: jkbase-server \
+             restore-disk --mail --all.",
+            lost.join(", ")
+        )?;
+    }
+    for project in short {
+        writeln!(
+            out,
+            "MAIL DISK CUT SHORT: {project}'s mail server doesn't start. Finish it: jkbase-server \
+             restore-disk --mail --project {project} --newest --replace."
+        )?;
+    }
     Ok(())
+}
+
+fn none_lost(out: &mut dyn Write, control: &Store, args: &Args) -> Result<()> {
+    writeln!(
+        out,
+        "No project without a {} is known to have a copy of one. {ONLY_KNOWN}",
+        match args.kind() {
+            Kind::App => "disk",
+            Kind::Mail => "mail disk",
+        }
+    )?;
+    mail_left(out, control, args)
 }
 
 /// One project's line, for one whose disk this command would not put back unasked.
@@ -457,7 +527,8 @@ fn say(out: &mut dyn Write, project: &str, stands: &Stands, kind: Kind, now: u64
         Stands::CutShort => writeln!(
             out,
             "Project {project}: passed over, putting its {disk} back was CUT SHORT, and its mail server \
-             doesn't start. Finish it: --project {project}{flag} --newest --replace."
+             doesn't start. Finish it: --project {project}{flag} --newest --replace. Or keep the disk from \
+             before, if no copy is to be had: --project {project}{flag} --give-up."
         )?,
         Stands::Here(Some(m)) => writeln!(
             out,
@@ -478,12 +549,15 @@ fn say(out: &mut dyn Write, project: &str, stands: &Stands, kind: Kind, now: u64
     Ok(())
 }
 
-fn lost(out: &mut dyn Write, control: &Store, data: &Path, kind: Kind, now: u64) -> Result<()> {
+fn lost(out: &mut dyn Write, control: &Store, args: &Args, now: u64) -> Result<()> {
+    let (data, kind) = (args.data_dir.as_path(), args.kind());
     let disk = kind.disk();
     let standings = choose::standings(control, data, kind)?;
-    let mut n = 0;
+    let flag = if kind == Kind::Mail { "--mail " } else { "" };
+    let (mut n, mut short) = (0, false);
     for (project, stands) in &standings {
         if !matches!(stands, Stands::Lost) {
+            short |= matches!(stands, Stands::CutShort);
             say(out, project, stands, kind, now)?;
             continue;
         }
@@ -503,17 +577,18 @@ fn lost(out: &mut dyn Write, control: &Store, data: &Path, kind: Kind, now: u64)
             Err(e) => writeln!(out, "Project {project}: LOST its {disk}; {e:#}.")?,
         }
     }
+    if n == 0 && short {
+        return Ok(());
+    }
     if n == 0 {
-        writeln!(
-            out,
-            "No project without a disk is known to have a copy of one. {ONLY_KNOWN}"
-        )?;
+        none_lost(out, control, args)?;
     } else {
         writeln!(
             out,
-            "{n} lost a disk there are copies of. Put back the newest copy of each with --all, or \
-             list one's copies with --project."
+            "{n} lost a disk there are copies of. Put back the newest copy of each with {flag}--all, or \
+             list one's copies with {flag}--project."
         )?;
+        mail_left(out, control, args)?;
     }
     Ok(())
 }

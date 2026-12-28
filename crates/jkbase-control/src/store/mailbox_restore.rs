@@ -199,6 +199,31 @@ impl Store {
         Ok(RestoreHold::Held(plane))
     }
 
+    /// The restore `restored_at` was given up before its disk was in place: the one from before stays, and
+    /// needs no steps. The row may still hold an earlier run of it that was cut short too. Nothing if it
+    /// holds a later one, or none.
+    pub fn give_up_mail_restore(
+        &self,
+        project_id: &str,
+        mbx_id: &str,
+        restored_at: u64,
+        now: u64,
+    ) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        let plane = Self::plane_bound_in(&txn, project_id)?.filter(|p| p.mbx_id == mbx_id);
+        let up_to =
+            |p: &MailboxPlane| (p.restore.as_ref()).is_some_and(|r| r.restored_at <= restored_at);
+        let Some(mut plane) = plane.filter(|p| p.in_restore() && up_to(p)) else {
+            return Ok(());
+        };
+        plane.restore = None;
+        plane.go(plane.state);
+        Self::put_plane_in(&txn, &plane)?;
+        Self::log_mailbox_change_in(&txn, mbx_id, entry(now, "operator", "restore given up"))?;
+        txn.commit()?;
+        Ok(())
+    }
+
     /// List letters **before** they are cancelled: a kill in between lists them again, and never
     /// loses one. `None`: the plane changed since `seen`; then cancel nothing.
     pub fn list_cancelled_mail(

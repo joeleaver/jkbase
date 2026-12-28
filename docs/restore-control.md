@@ -367,14 +367,22 @@ without one, so somebody changed the directory, or the disk is failing. It may b
 **Mail disks: `--mail`.** With it every form of the command is about the disk of the project's mail server instead of its app's. What differs:
 
 - **The copy goes only to the very mailboxes it is of.** One of mailboxes that were deleted, and enabled again since, is refused.
-- **Its mailboxes are on hold afterwards:** mail that arrives waits, and nobody can read or send any until the server has made the disk fit
-  to serve (`docs/managed-mailboxes-design.md` §7).
+- **Its mail server doesn't start afterwards,** by anything, until the steps after a restore are done: letters that the copy still holds may
+  have been sent long ago and would go out again (`docs/managed-mailboxes-design.md` §7). This version of the server can't do those steps yet, and
+  no option skips them. Mail that arrives waits. The log, `jkbase mail admin planes` and the command say so. Deleting the mailboxes works as ever.
 - **Replaced disks are kept** as `disk-restore/<id>/mail-replaced-<mailboxes' id>-<time>.img`, and so is the copy an upgrade had made, with
-  `-upgrade` in its name. They go when the project's mailboxes or the project are deleted. All mail that came since the copy is only there:
-  delete them yourself once nobody needs them.
+  `-upgrade` in its name. They count in the project's storage and are listed by `jkbase mail admin planes`. All mail that came since the copy is
+  only there. Once nobody needs one, and the restore is through: `jkbase mail admin give-up-disk <project> <disk>` deletes it for good. The rest go when the
+  project's mailboxes or the project are deleted.
 - **An upgrade of the mail server that never ended is over:** its record goes, and the layers from before it come back.
 - **If it stops halfway, the mail server may not start,** not even on the disk from before, until the command is run again to its end: the list
-  without `--project` says `CUT SHORT`. This is so that the disk from before never passes for the copy.
+  without `--project` says `CUT SHORT`. This is so that the disk from before never passes for the copy. If no copy is to be had,
+  `restore-disk --mail --project <id> --give-up` lets the disk from before serve on. It is refused if there was none, or it was in the middle of an
+  upgrade or of an earlier restore.
+- **`--mail --all` passes over one that was cut short,** names it and fails: only you know whether to replace its disk. A mark that can't be read
+  counts as cut short: a new restore with `--replace` ends that.
+
+Without `--mail` the command leaves mail disks out, and names those that are still missing.
 
 **If it stops halfway:** run the same command again, without `--replace`; if it then says that a disk is here, that is the one from before:
 add `--replace`. The disk's name leads to a whole disk at every moment, the old or the copy. While it fetches, the opened copy is

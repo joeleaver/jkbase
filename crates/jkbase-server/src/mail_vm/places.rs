@@ -25,8 +25,9 @@ pub(crate) fn disk(data_dir: &Path, project: &str) -> PathBuf {
 }
 
 pub(super) fn read(path: &Path) -> Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
+    match std::fs::read(path) {
+        // Whose it is must be told though what follows is damaged: or it could never be deleted.
+        Ok(text) => Ok(Some(String::from_utf8_lossy(&text).into_owned())),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
@@ -83,8 +84,13 @@ pub(super) fn are_of(data_dir: &Path, plane: &MailboxPlane) -> Result<bool> {
 
 /// `Ok` if what is there is `plane`'s. One that was ever `on` has a disk: without it, its mail
 /// is gone, and an empty one must not take its place in silence, whatever its state is by now. One that
-/// was put back has to be held by the store ([`restore_mark::may_boot`]).
+/// was put back has to be through ([`restore_mark::may_boot`]).
 pub(crate) fn check(data_dir: &Path, plane: &MailboxPlane) -> Result<()> {
+    check_for(data_dir, plane, None)
+}
+
+/// The same for a boot that carries out the steps after the restore `steps`, if there is one.
+pub(super) fn check_for(data_dir: &Path, plane: &MailboxPlane, steps: Option<u64>) -> Result<()> {
     let project = &plane.project_id;
     let owner = owner(data_dir, project)?;
     ensure!(
@@ -92,7 +98,7 @@ pub(crate) fn check(data_dir: &Path, plane: &MailboxPlane) -> Result<()> {
         "the mail disk of {project} is of {owner:?}, not of {}",
         plane.mbx_id
     );
-    restore_mark::may_boot(data_dir, plane)?;
+    restore_mark::may_boot(data_dir, plane, steps)?;
     ensure!(
         !plane.had_disk() || disk(data_dir, project).try_exists()?,
         "the mail disk of {project} is missing"

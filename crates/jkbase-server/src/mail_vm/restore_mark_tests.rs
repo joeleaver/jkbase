@@ -1,4 +1,4 @@
-use super::super::places::{are_of, check, claim, may_delete, unclaim};
+use super::super::places::{are_of, check, check_for, claim, may_delete, unclaim};
 use super::*;
 use jkbase_control::store::MailVmLeft;
 use serde_json::json;
@@ -28,6 +28,7 @@ fn marked() -> (tempfile::TempDir, Mark) {
         taken_unix: 5,
         record: "r/1".into(),
         file: FileIs::of(&disk.metadata().unwrap()).unwrap(),
+        fit_before: false,
     };
     put(dir.path(), &plane(None), &mark).unwrap();
     (dir, mark)
@@ -65,7 +66,11 @@ fn a_marked_disk_boots_only_if_the_store_holds_that_very_restore() {
         assert_eq!(stands(d, &plane(row)).unwrap(), again, "{row:?}");
     }
     let held = plane(Some((AT, false)));
-    check(d, &held).unwrap();
+    check_for(d, &held, Some(AT)).unwrap();
+    for steps in [None, Some(AT - 1)] {
+        let e = check_for(d, &held, steps).unwrap_err().to_string();
+        assert!(e.contains("outstanding"), "{e}");
+    }
     assert_eq!(stands(d, &held).unwrap(), Stands::Held);
     claim(d, &held, false).expect("still the plane's");
     assert!(unmark(d, &held, 9).is_err(), "not through");

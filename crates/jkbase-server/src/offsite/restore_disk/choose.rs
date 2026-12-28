@@ -338,10 +338,11 @@ pub(super) fn standings(control: &Store, data: &Path, kind: Kind) -> Result<Vec<
         let found = copies(control, &p.id, kind)?;
         let has = |w: Whose| found.iter().any(|f| f.whose == w);
         let short = match &plane {
-            Some(plane) => mail::cut_short(data, plane)?,
+            Some(plane) => mail::cut_short(data, plane),
             None => false,
         };
         let is_here = here(data, &p.id, kind)? != Here::Nothing;
+        // Without a disk and without a readable mark, a copy is what it lacks.
         let stands = if is_here && short {
             Stands::CutShort
         } else if is_here {
