@@ -7,6 +7,7 @@ use crate::slow_remote::config::Target;
 use crate::slow_remote::provider_check::NEW_HOST_HOLD;
 use crate::slow_remote::runner::Schedule;
 use crate::slow_remote::tests::fake_s3::FakeS3;
+use jkbase_control::api::ObjectStoreHooks;
 use jkbase_control::logstore::LogStore;
 use jkbase_control::project_gate::ProjectWriteGates;
 use jkbase_control::store::{Project, ProjectState, RemoteDeleteRequest, Store};
@@ -310,6 +311,24 @@ async fn without_backup_keys_nothing_moves() {
         1,
         "still local"
     );
+}
+
+/// The owner is told whether backups are on by what the service says once boot has installed it.
+#[tokio::test]
+async fn the_owner_is_told_backups_are_on_only_with_their_config() {
+    for backup in [true, false] {
+        let mut b = boot(backup).await;
+        let told = b.svc.backup_files(PROJECT).await.unwrap();
+        assert!(told.is_none(), "not before the job has the service");
+        let stop = CancellationToken::new();
+        let passes = b.install(fast(), &stop);
+        let told = b.svc.backup_files(PROJECT).await.unwrap();
+        assert_eq!(told.is_some(), backup);
+        // What the operator's list goes by.
+        assert_eq!(b.state.backup_board.is_some(), backup);
+        stop.cancel();
+        stopped(passes).await;
+    }
 }
 
 /// No slow-tier config: the service has no tier and no passes start.
