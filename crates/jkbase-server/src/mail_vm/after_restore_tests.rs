@@ -563,6 +563,8 @@ async fn the_operator_can_drop_the_queue_once_the_steps_failed() {
     w.with(|f| f.stops_at = Some(Reached::Cancelled));
     w.r.no_pause();
     let mut steps = w.halted().await.unwrap();
+    let mbx_id = w.r.plane().mbx_id;
+    w.r.keeper.pace(|p| p.tried(&mbx_id, Try::Boot));
     assert!(matches!(ask(&w, AT).await, QueueDrop::Asked(_)));
     let ended = timeout(Duration::from_secs(5), steps.join_next()).await;
     ended.expect("it goes on").unwrap().unwrap();
