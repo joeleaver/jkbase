@@ -40,6 +40,8 @@ pub struct Checked {
     /// As [`jkbase_backup::report::Verdict`] has it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub newest_may_be_missing: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_store: bool,
 }
 
 /// Checks of a copy that came to nothing, with none since that came to a verdict. Noted before each

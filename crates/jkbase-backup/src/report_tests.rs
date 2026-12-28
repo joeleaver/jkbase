@@ -17,6 +17,7 @@ fn report() -> KeeperReport {
             checked_unix: 1_766_000_100,
             why: Some("does not parse".into()),
             newest_may_be_missing: false,
+            whole_store: false,
         }],
         gone: FileIds::new([ObjectId::random()]),
         gone_copies: vec![CopyName {
@@ -170,9 +171,9 @@ fn a_report_without_the_later_fields_is_read() {
 }
 
 /// The checks of databases and disks are live, and an older server refuses a field it doesn't
-/// know: only a mail copy's verdict may have the new one.
+/// know: only a mail copy's verdict may have the new ones.
 #[test]
-fn a_verdict_is_byte_for_byte_as_before_unless_the_newest_may_be_missing() {
+fn a_verdict_is_byte_for_byte_as_before_unless_it_has_a_new_fact() {
     let verdict = |good, why: Option<&str>| Verdict {
         copy: CopyName {
             record: "r/1".into(),
@@ -182,6 +183,7 @@ fn a_verdict_is_byte_for_byte_as_before_unless_the_newest_may_be_missing() {
         checked_unix: 7,
         why: why.map(String::from),
         newest_may_be_missing: false,
+        whole_store: false,
     };
     let copy = r#"{"copy":{"record":"r/1","version_id":"v1"}"#;
     for (v, rest) in [
@@ -196,9 +198,19 @@ fn a_verdict_is_byte_for_byte_as_before_unless_the_newest_may_be_missing() {
         // And one without it says no.
         assert_eq!(serde_json::from_str::<Verdict>(&before).unwrap(), v);
     }
-    let mut mail = verdict(true, None);
-    mail.newest_may_be_missing = true;
-    let json = serde_json::to_string(&mail).unwrap();
-    assert!(json.contains(r#""newest_may_be_missing":true"#));
-    assert_eq!(serde_json::from_str::<Verdict>(&json).unwrap(), mail);
+    for (missing, whole, rest) in [
+        (true, false, r#","newest_may_be_missing":true}"#),
+        (false, true, r#","whole_store":true}"#),
+        (
+            true,
+            true,
+            r#","newest_may_be_missing":true,"whole_store":true}"#,
+        ),
+    ] {
+        let mut mail = verdict(true, None);
+        (mail.newest_may_be_missing, mail.whole_store) = (missing, whole);
+        let json = format!(r#"{copy},"good":true,"checked_unix":7{rest}"#);
+        assert_eq!(serde_json::to_string(&mail).unwrap(), json);
+        assert_eq!(serde_json::from_str::<Verdict>(&json).unwrap(), mail);
+    }
 }

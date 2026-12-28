@@ -160,26 +160,38 @@ async fn a_failure_before_a_good_verdict_of_the_same_run_costs_no_full_check() {
 
 /// Told as a fact of its own, not only in words nobody may parse.
 #[tokio::test]
-async fn a_copy_whose_newest_may_be_missing_is_reported_as_such() {
-    for (text, missing) in [("good, cut", true), ("good", false)] {
+async fn what_is_missing_and_what_was_read_are_reported_as_such() {
+    for (text, missing, whole) in [
+        ("good, cut", true, false),
+        ("good", false, false),
+        ("good, whole", false, true),
+        ("good, cut, whole", true, true),
+    ] {
         let mut w = World::new().await;
         w.mail(ItemId::random(), text).await;
         w.keep().await;
         let v = &w.report().verdicts[0];
-        assert_eq!((v.good, v.newest_may_be_missing), (true, missing));
+        assert_eq!(
+            (v.good, v.newest_may_be_missing, v.whole_store),
+            (true, missing, whole)
+        );
     }
 }
 
-/// Reports of other kinds are as they were before there was such a thing: a server from then
-/// refuses any other.
+/// Reports of other kinds are as they were before there was such a thing, whatever a VM says that
+/// a copy may have taken over: a server from then refuses any other.
 #[tokio::test]
 async fn a_disks_and_a_databases_report_say_nothing_of_it() {
     let mut w = World::new().await;
-    w.disk(ItemId::random(), "good").await;
-    w.database(ItemId::random(), "good").await;
+    w.disk(ItemId::random(), "good, cut, whole").await;
+    w.database(ItemId::random(), "good, cut, whole").await;
     w.keep().await;
     let r = w.report();
     assert_eq!(r.verdicts.len(), 2);
     let json = serde_json::to_string(&r).unwrap();
-    assert!(!json.contains("newest") && json.matches(r#""checked_unix""#).count() == 2);
+    assert!(
+        !json.contains("newest")
+            && !json.contains("whole_store")
+            && json.matches(r#""checked_unix""#).count() == 2
+    );
 }

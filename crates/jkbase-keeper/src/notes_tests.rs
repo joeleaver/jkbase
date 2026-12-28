@@ -20,6 +20,7 @@ fn some() -> Notes {
         unix: NOW,
         why: None,
         newest_may_be_missing: false,
+        whole_store: false,
     };
     n.record(Subject::ControlStore, &copy(1), checked(true));
     n.record(Subject::ControlStore, &copy(2), checked(false));
@@ -83,6 +84,7 @@ fn a_verdict_replaces_the_last_but_once_good_is_remembered() {
         unix: NOW,
         why: Some("x".into()),
         newest_may_be_missing: false,
+        whole_store: false,
     };
     n.record(Subject::ControlStore, &copy(1), bad);
     let known = n.verdicts()[&copy(1)];
@@ -170,6 +172,7 @@ fn a_check_without_a_verdict_is_remembered_until_one_comes() {
         unix: 300,
         why: None,
         newest_may_be_missing: false,
+        whole_store: false,
     };
     n.record(Subject::ControlStore, &copy, good.clone());
     assert_eq!(n.copies[&copy].unsure, None);
@@ -182,7 +185,7 @@ fn a_check_without_a_verdict_is_remembered_until_one_comes() {
     let old: CopyNote = serde_json::from_str(old).unwrap();
     assert_eq!((old.locked_until, old.unsure), (7, None));
     let old: Checked = serde_json::from_str(r#"{"good":true,"unix":3,"why":null}"#).unwrap();
-    assert!(!old.newest_may_be_missing);
+    assert!(!old.newest_may_be_missing && !old.whole_store);
     let old: Unsure = serde_json::from_str(r#"{"since":1,"last":2,"why":"x"}"#).unwrap();
     assert_eq!(old.too_long, None);
 }

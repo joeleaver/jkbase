@@ -5,7 +5,7 @@
 //! that: whatever isn't exactly an answer is "could not tell", and an answer is only ever about
 //! the copy this one VM was given.
 
-use crate::checker::{Checker, CopyFiles, CopyKind, Outcome, Part};
+use crate::checker::{Checker, CopyFiles, CopyKind, Good, Outcome, Part};
 use crate::checks::free_bytes;
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
@@ -78,12 +78,19 @@ impl Checker for VmChecker {
 /// report, every tenant's, over a fact it doesn't know. So what only a mail disk's check can find
 /// is taken from no other.
 fn only_of_its_kind(kind: Kind, said: Outcome) -> Outcome {
-    match said {
-        Outcome::Good(good) if good.newest_may_be_missing && !matches!(kind, Kind::Mail { .. }) => {
-            Outcome::CouldNotTell("its check answered what only a mail disk's can".into())
-        }
-        said => said,
+    let Outcome::Good(good) = said else {
+        return said;
+    };
+    // Each by name, so that a fact to come has to be thought of here.
+    let Good {
+        what: _,
+        newest_may_be_missing,
+        whole_store,
+    } = good;
+    if (newest_may_be_missing || whole_store) && !matches!(kind, Kind::Mail { .. }) {
+        return Outcome::CouldNotTell("its check answered what only a mail disk's can".into());
     }
+    Outcome::Good(good)
 }
 
 fn guest_kind(kind: CopyKind, full: bool) -> Option<Kind> {
@@ -120,7 +127,9 @@ fn scratch_size(kind: Kind, len: u64) -> u64 {
 /// from end to end, which the unit's cap ([`crate::disk`]: 120 requests a second, of 128 KiB)
 /// leaves more than twice the time for. Of a disk only the
 /// file system's own tables are read, and all of it once more if they look damaged. A mail VM's
-/// is that, then a server asked for its letters, or for all it holds. The
+/// is that, then its store read once from end to end, part by part (the store is less than the disk,
+/// and only the reading by the console, of its search index, is slower than the drive), then a
+/// server asked for its letters, or for all it holds. The
 /// others are read a page at a time in no order the disk likes, 64 of them a second when it is
 /// an old and busy one, and are of the server's making, so less likely to hang.
 fn own_time(kind: Kind, len: u64) -> Duration {
@@ -128,7 +137,8 @@ fn own_time(kind: Kind, len: u64) -> Duration {
         Kind::Disk => return Duration::from_secs(disk_secs(len)),
         Kind::Mail { every } => {
             let bodies = if every { len / (2 * MIB) } else { 0 };
-            return Duration::from_secs(disk_secs(len) + BASE_SECS + bodies);
+            let store = len / (8 * MIB);
+            return Duration::from_secs(disk_secs(len) + BASE_SECS + store + bodies);
         }
         Kind::Database => 2 * MIB,
         _ => MIB / 4,
