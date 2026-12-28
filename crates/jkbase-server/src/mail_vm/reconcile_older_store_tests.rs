@@ -55,7 +55,7 @@ impl Rig {
 
     /// Its time is up by the store, and the mail is there all the same.
     async fn is_kept(&self, account: &Option<String>) {
-        let due = self.row("shop", "jo").purge_unix().unwrap();
+        let due = self.due("jo");
         self.clock.store(due + 1, Ordering::Relaxed);
         self.settle().await;
         assert_eq!(self.account(), *account);
@@ -135,7 +135,7 @@ async fn after_an_older_store_a_new_deletion_counts() {
     r.delete_jo(now + 120);
     r.settle().await;
     assert!(!r.row("shop", "jo").pending() && r.account().is_some());
-    let due = r.row("shop", "jo").purge_unix().unwrap();
+    let due = r.due("jo");
     r.clock.store(due, Ordering::Relaxed);
     r.settle().await;
     assert_eq!(r.account(), None);
@@ -154,7 +154,7 @@ async fn one_that_comes_back_in_its_last_second_stays() {
     r.delete_jo(unix_now());
     r.settle().await;
     let account = r.account();
-    let due = r.row("shop", "jo").purge_unix().unwrap();
+    let due = r.due("jo");
     let store = r.store.clone();
     // Between the two reads.
     let platform = r.platform.clone();

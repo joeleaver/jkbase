@@ -50,6 +50,21 @@ const PLANE: &str = "/projects/a/mail/plane";
 const ALL: &str = "/projects/a/mail/mailboxes";
 const JO: &str = "/projects/a/mail/mailboxes/jo@a.example";
 
+/// Nobody can say then how long a deleted one is kept.
+#[tokio::test]
+async fn while_a_restored_disk_isnt_through_a_deleted_mailbox_has_no_date() {
+    let st = ready("mbx-hold", true);
+    let t1 = |m, p, b| call(&st, "t1", m, p, b);
+    t1("POST", PLANE, j!({})).await;
+    t1("POST", ALL, j!({"address": "jo@a.example"})).await;
+    t1("DELETE", JO, j!({})).await;
+    let date = async || t1("GET", ALL, j!({})).await.1[0].get("purge_unix").cloned();
+    assert!(date().await.is_some());
+    let mbx = st.store.mailbox_plane("a").unwrap().unwrap().mbx_id;
+    st.store.hold_restored_mail("a", &mbx, 1, 1, 1).unwrap();
+    assert_eq!(date().await, None);
+}
+
 /// Switching them on wakes the provisioner, once: letters wait for their stream at the provider.
 #[tokio::test]
 async fn switching_mailboxes_on_wakes_the_provisioner() {

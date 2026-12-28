@@ -297,6 +297,7 @@ mod tests {
             shut: true,
             silent: None,
             upgrade: None,
+            restore: None,
             max_mailboxes: 1,
             created_unix: 0,
         }
