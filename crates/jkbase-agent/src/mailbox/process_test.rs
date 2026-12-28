@@ -9,6 +9,7 @@ mod dav;
 mod delivery;
 mod downloads;
 mod export;
+mod going;
 mod harness;
 mod junk;
 mod lifecycle;
@@ -245,7 +246,7 @@ async fn unread_answers_keep_the_real_program_to_its_memory() {
 async fn letters_come_whole_and_right() {
     on_the_real_program(6, async |mail| {
         downloads::letters_come_byte_for_byte(mail).await;
-        downloads::a_letter_that_goes_is_never_sent_wrong(mail).await;
+        going::a_letter_that_goes_is_never_sent_wrong(mail).await;
         downloads::slow_ones_get_it_all_and_cut_ones_keep_nothing(mail).await;
     })
     .await;

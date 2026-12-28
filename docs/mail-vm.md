@@ -196,7 +196,11 @@ Letters that are read wait in the same line:
   somebody does, it ends after 0.2 s, or after 0.05 s in which the client took nothing, and the connection keeps 32 KiB
   until its client has read them. Then it lines up again. So a slow client gets every letter whole, only later.
 - **All that waits for clients has 48 MiB together.** Beyond that the mailbox with the most waiting loses the connection
-  with the most. A connection is also closed, in the middle of a letter, if that letter is gone meanwhile.
+  with the most.
+- A letter may be deleted by another program while a client reads it. A client that reads on at once mostly gets it
+  whole. If the letter has to line up again after the server has taken it off its lists, soon after the deletion, the
+  connection is closed in the middle of it. What was sent until then is right, and it is never said to be complete.
+  Moving, copying or flagging a letter doesn't do this.
 - Calendars and contacts are made in turns too. Beyond 16 MiB in one answer, the rest of the events or contacts is
   listed with a 507, to be asked for again. While other mailboxes have answers waiting, an answer is made no larger than
   this mailbox's share of the 48 MiB. So a slow client whose large answer was cut gets a smaller one when it asks again,

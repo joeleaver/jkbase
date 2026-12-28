@@ -17,7 +17,7 @@ pub struct Bait {
 }
 
 /// A letter of `size` bytes whose one part is base64, with `more` in its header.
-fn packed(n: usize, size: usize, more: &str) -> String {
+pub fn packed(n: usize, size: usize, more: &str) -> String {
     let text = letter(Text::Noise, n, size);
     let body = text.split_once("\r\n\r\n").unwrap().1;
     let body: String = body
@@ -33,7 +33,7 @@ fn packed(n: usize, size: usize, more: &str) -> String {
     )
 }
 
-async fn store(user: &Mailbox, folder: &str, text: &str) {
+pub async fn store(user: &Mailbox, folder: &str, text: &str) {
     let mut c = Line::imap_as(user).await;
     let said = c
         .imap(&format!("APPEND {folder} {{{}+}}\r\n{text}", text.len()))
@@ -441,65 +441,6 @@ pub async fn letters_come_byte_for_byte(mail: &Mail) {
                 end.len() < 200 && end.contains(")\r\nz OK"),
                 "{ask}: {end:?}"
             );
-        }
-    }
-}
-
-/// The largest file with a letter in it.
-fn largest(dir: &std::path::Path) -> Option<(u64, std::path::PathBuf)> {
-    let entries = std::fs::read_dir(dir).ok()?.flatten();
-    entries
-        .filter_map(|e| match e.metadata().ok()? {
-            m if m.is_dir() => largest(&e.path()),
-            m => Some((m.len(), e.path())),
-        })
-        .max()
-}
-
-/// A letter that is deleted on its way still comes whole. If its text is gone, the connection ends,
-/// and nothing false is sent.
-pub async fn a_letter_that_goes_is_never_sent_wrong(mail: &Mail) {
-    let user = mail.make_mailbox("erin", "customer.example").await;
-    room(mail, &user).await;
-    let mut other = Line::imap_as(&user).await;
-    let text = packed(1, 24_000_000, "");
-    let label = format!("BODY[] {{{}}}\r\n", text.len());
-    for is_gone in [false, true] {
-        assert!(other.imap("CREATE going").await.contains("a1 OK"));
-        store(&user, "going", &text).await;
-        let mut c = Line::imap_as(&user).await;
-        c.imap("SELECT going").await;
-        c.send_bytes(b"z FETCH 1 BODY.PEEK[]\r\n").await;
-        let mut got = c.read_some().await;
-        // Somebody else's turn ends this one's.
-        let nudge = mail
-            .make_mailbox(&format!("nudge{is_gone}"), "customer.example")
-            .await;
-        store(&nudge, "INBOX", "Subject: x\r\n\r\nx\r\n").await;
-        other.imap("SELECT going").await;
-        other.imap("STORE 1 +FLAGS (\\Deleted)").await;
-        assert!(other.imap("EXPUNGE").await.contains("1 EXPUNGE"));
-        assert!(other.imap("DELETE going").await.contains("a1 OK"));
-        if is_gone {
-            let (size, file) = largest(mail.data()).unwrap();
-            assert!(size > 15_000_000, "{file:?}");
-            std::fs::remove_file(file).unwrap();
-        }
-        loop {
-            let more = c.read_some().await;
-            got.extend(&more);
-            if more.is_empty() || got.ends_with(b"completed\r\n") {
-                break;
-            }
-        }
-        let start = got.windows(label.len()).position(|w| w == label.as_bytes());
-        let body = &got[start.unwrap() + label.len()..];
-        if is_gone {
-            assert!(body.len() < text.len(), "it was all sent before");
-            assert!(text.as_bytes().starts_with(body));
-        } else {
-            assert!(body.starts_with(text.as_bytes()));
-            assert!(got.ends_with(b"completed\r\n"));
         }
     }
 }
