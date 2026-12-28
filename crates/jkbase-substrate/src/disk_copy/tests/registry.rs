@@ -397,3 +397,37 @@ fn a_view_is_gone_before_its_vm_runs_on() {
     copies.end(&lab.id).unwrap();
     all_gone(&lab, "after the VM got up");
 }
+
+/// A server that comes back to a VM on the live device holds both devices, and lets go of both once the
+/// VM is dead and its disk deleted. The writer is another process, as this one's pins are open here.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "on-box: needs root, loops and device-mapper"]
+async fn a_writer_on_the_live_device_is_adopted_with_both_held() {
+    let mut lab = Lab::new("adopt");
+    let disks = LocalLoop::open_with(&lab.dir, lab.place.clone()).unwrap();
+    let disks = disks.keeping_pins();
+    let copies = disks.copies_of(&lab.id).unwrap().clone();
+    let _copier = copies.prepare(&lab.id).unwrap();
+    let d = copies.build(&lab.id).unwrap().upgrade().unwrap();
+    lab.there(&d).unwrap();
+    let (b, live) = (d.loop_dev().to_path_buf(), d.node().to_path_buf());
+    drop(d);
+    let mut sleep = std::process::Command::new("sleep");
+    let vm = sleep.arg("600").stdin(lab.vm.take().unwrap()).spawn();
+    // It has the device from the command, which would keep it open here.
+    drop(sleep);
+    let mut vm = vm.unwrap();
+    let since = crate::writer::process_starttime(vm.id()).unwrap();
+    let on = b.to_str().unwrap();
+    let token = token();
+    let adopted = disks.adopt_writer(&lab.id, &token, on, vm.id(), since);
+    let adopted = adopted.await;
+    let held = copies.held(&lab.id);
+    vm.kill().unwrap();
+    vm.wait().unwrap();
+    adopted.unwrap();
+    assert_eq!(held, [b, live]);
+    disks.destroy(&lab.id).await.unwrap();
+    assert!(copies.held(&lab.id).is_empty() && !lab.img.exists());
+    all_gone(&lab, "adopted");
+}

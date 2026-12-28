@@ -4,7 +4,7 @@
 use crate::vm_identity::{VmRole, split_vm_id};
 use async_trait::async_trait;
 use jkbase_common::vm_paths;
-use jkbase_substrate::disk_copy::{Copies, Place};
+use jkbase_substrate::disk_copy::{Copies, PREFIX, Place};
 use jkbase_substrate::{
     Backend, BlockDevice, Caps, DataDiskProvider, Ensured, FenceToken, LocalLoop, Result,
 };
@@ -17,9 +17,15 @@ pub(crate) struct DisksByRole {
 
 impl DisksByRole {
     pub(crate) fn open(data_dir: &Path) -> Result<Self> {
+        Self::named(data_dir, PREFIX)
+    }
+
+    /// The devices of its copies named `prefix`, so that a test's are told from a server's.
+    pub(crate) fn named(data_dir: &Path, prefix: &'static str) -> Result<Self> {
+        let side = |role, owns| side(data_dir, prefix, role, owns);
         Ok(Self {
-            tenant: side(data_dir, VmRole::App, |id| !id.is_some_and(is_mail))?,
-            mail: side(data_dir, VmRole::Mail, |id| id.is_some_and(is_mail))?.keeping_pins(),
+            tenant: side(VmRole::App, |id| !id.is_some_and(is_mail))?,
+            mail: side(VmRole::Mail, |id| id.is_some_and(is_mail))?.keeping_pins(),
         })
     }
 
@@ -37,9 +43,15 @@ fn is_mail(id: &str) -> bool {
 
 /// The devices of both sides' copies are in one list of the kernel's. A name in it that says no disk is
 /// the tenants', as all were before there were two.
-fn side(data_dir: &Path, role: VmRole, owns: fn(Option<&str>) -> bool) -> Result<LocalLoop> {
+fn side(
+    data_dir: &Path,
+    prefix: &'static str,
+    role: VmRole,
+    owns: fn(Option<&str>) -> bool,
+) -> Result<LocalLoop> {
     let dir = vm_paths::data_disks(data_dir, role);
     let place = Place {
+        prefix,
         owns,
         ..Place::new(dir.with_file_name("disk-areas"))
     };

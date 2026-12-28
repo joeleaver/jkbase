@@ -500,6 +500,10 @@ impl Copies {
 
 #[cfg(test)]
 impl Copies {
+    pub(super) fn held(&self, id: &str) -> Vec<PathBuf> {
+        self.pins.held(id)
+    }
+
     /// A preparation whose thread hangs.
     pub(super) fn pretend_preparing(&self, id: &str, c: Cancel) {
         self.map()
