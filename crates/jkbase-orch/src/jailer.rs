@@ -37,6 +37,8 @@ pub struct JailerConfig {
     pub resource_limits: Vec<(String, String)>,
     /// `--netns` path. `None` for now → the build VM has no network at all.
     pub netns: Option<PathBuf>,
+    /// Firecracker's `--level`; its default is `Info`.
+    pub log_level: Option<&'static str>,
 }
 
 impl JailerConfig {
@@ -90,6 +92,10 @@ impl JailerConfig {
         a.push("--api-sock".into());
         a.push(layout.api_sock_arg.into());
         a.push("--boot-timer".into());
+        if let Some(level) = self.log_level {
+            a.push("--level".into());
+            a.push(level.into());
+        }
         a
     }
 }
@@ -294,6 +300,7 @@ mod tests {
             ],
             resource_limits: vec![],
             netns: None,
+            log_level: None,
         };
         let expected = os(&[
             "--id",
@@ -346,6 +353,7 @@ mod tests {
             cgroups: vec![],
             resource_limits: vec![("fsize".into(), "1024".into())],
             netns: Some(PathBuf::from("/var/run/netns/build")),
+            log_level: None,
         };
         let argv = cfg.argv(&layout);
         assert!(argv.contains(&OsString::from("--resource-limit")));

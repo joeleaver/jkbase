@@ -2,6 +2,7 @@
 //! and a dm-delay device. Nobody else's I/O passes through it.
 
 use super::*;
+use crate::disk_moves::onbox::rounds;
 use std::cell::Cell;
 
 /// What is added to each request, in ms. The last ones are far past a pause's budget.
@@ -81,6 +82,48 @@ impl Drop for Slow {
     }
 }
 
+/// The guest's own clock, beside ours: it says how long it stood still, whatever Firecracker answered.
+struct Clock<'a> {
+    log: &'a Path,
+    /// Our time at the guest's zero, or later by how long the line took. The least of all is the best.
+    zero: Option<Instant>,
+}
+
+impl Clock<'_> {
+    /// Wait for its next line. Only while the disk is quick: the log may be on it.
+    fn look(&mut self) {
+        let last = || {
+            let log = String::from_utf8_lossy(&std::fs::read(self.log).unwrap()).into_owned();
+            let mut said = log.lines().rev();
+            said.find_map(|l| hundredths(l.trim().strip_prefix("GUEST time ")?))
+        };
+        let (before, until) = (last(), Instant::now() + SOON);
+        while last() == before {
+            assert!(Instant::now() < until, "the guest's clock is silent");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let zero = Instant::now().checked_sub(last().unwrap()).unwrap();
+        self.zero = Some(self.zero.map_or(zero, |z| z.min(zero)));
+    }
+
+    /// Each time that it stood still for 50 ms or more, by our clock.
+    fn stood_still(&self) -> Vec<(Instant, Instant)> {
+        let zero = self.zero.unwrap();
+        let log = String::from_utf8_lossy(&std::fs::read(self.log).unwrap()).into_owned();
+        let still = log.lines().filter_map(|l| {
+            let (from, to) = l.trim().strip_prefix("GUEST still ")?.split_once(' ')?;
+            Some((zero + hundredths(from)?, zero + hundredths(to)?))
+        });
+        still.collect()
+    }
+}
+
+/// `12.34`, or `1234`: a line that another wrote into is none.
+fn hundredths(said: &str) -> Option<Duration> {
+    let n: u64 = said.replace('.', "").parse().ok()?;
+    Some(Duration::from_millis(n * 10))
+}
+
 /// Decides whether a mail VM may be copied on a host whose disks are slow or busy: at any speed a pause
 /// ends at its budget, a move that can't be made in it leaves the VM running where it is, without a
 /// snapshot that fills, and once the disk is quick again the VM is back on a loop with all it wrote.
@@ -99,6 +142,12 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
     j.start(None);
     wait_for(&j.log, 45);
     let budget = pause::BUDGET + Duration::from_millis(50);
+    let mut clock = Clock {
+        log: &j.log,
+        zero: None,
+    };
+    // Each move, from before its hold to after it, and the times between on the same slow disk.
+    let (mut moves, mut between) = (vec![], vec![]);
     for ms in DELAYS {
         let (mut there_ms, mut back_ms) = (vec![], vec![]);
         // Moves that weren't begun, and those cut off.
@@ -115,20 +164,27 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
                 eprintln!("[jailed] {ms} ms: {e:#}");
             }
         };
-        for _ in 0..ROUNDS {
+        for _ in 0..rounds(ROUNDS) {
             slow.delay(0);
+            clock.look();
             let trip = Trip::prepare(&j.rt, j.platform(), &j.id);
             let d = trip.build();
             slow.delay(ms);
             // For what is unwritten to pile up.
+            let begun = Instant::now();
             std::thread::sleep(Duration::from_millis(500));
+            between.push((ms, begun, Instant::now()));
+            let begun = Instant::now();
             let m = trip.there(&d, &|_| {});
+            moves.push((ms, begun, Instant::now(), m.pause));
             seen(&m, &mut there_ms);
             if m.on == On::New {
                 d.drop_frozen().unwrap();
                 assert_eq!(trip.copies.place().with_area().unwrap(), None, "{ms}");
                 for _ in 0..3 {
+                    let begun = Instant::now();
                     let m = trip.back(&d, &|_| {});
+                    moves.push((ms, begun, Instant::now(), m.pause));
                     seen(&m, &mut back_ms);
                     if m.on == On::New {
                         break;
@@ -148,6 +204,22 @@ fn a_jailed_vm_on_a_slow_disk_never_stands_still_for_long() {
                 worst(&format!("jailed, {ms} ms a request, {way}"), moved);
             }
         }
+    }
+    clock.look();
+    clock.look();
+    let still = clock.stood_still();
+    for (ms, from, to, pause) in moves {
+        let in_it = still.iter().filter(|s| s.0 < to && s.1 > from);
+        let seen: Vec<_> = in_it.map(|s| (s.1 - s.0).as_millis()).collect();
+        let took = (to - from).as_millis();
+        eprintln!(
+            "[jailed] {ms} ms: a move of {took} ms, pause {pause:?}, the guest stood still {seen:?}"
+        );
+    }
+    for (ms, from, to) in between {
+        let in_it = still.iter().filter(|s| s.0 < to && s.1 > from);
+        let seen: Vec<_> = in_it.map(|s| (s.1 - s.0).as_millis()).collect();
+        eprintln!("[jailed] {ms} ms: no move, the guest stood still {seen:?}");
     }
     j.reopen_in_the_jail();
     j.end_and_check();

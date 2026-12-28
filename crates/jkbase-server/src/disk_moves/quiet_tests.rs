@@ -188,6 +188,53 @@ fn the_next_server_lifts_what_a_dead_one_held() {
     assert!(!gone.mark().exists());
 }
 
+/// A mark that is no file, as one that can't be read: the others are seen to all the same, and the VM
+/// itself is let go of when it is looked at, whatever its mark says.
+#[test]
+fn a_mark_that_cant_be_read_keeps_no_vm_held() {
+    let fc = Fc::new();
+    let me = fc.quiet();
+    std::mem::forget(me.hold(&fc.api).unwrap());
+    std::fs::remove_file(me.mark()).unwrap();
+    std::fs::create_dir(me.mark()).unwrap();
+    let gone = Quiet::at(fc.dir.path(), me.pid, me.starttime + 1);
+    std::fs::write(gone.mark(), "/nonexistent").unwrap();
+    lift_the_left(fc.dir.path()).unwrap();
+    assert!(!gone.mark().exists());
+    assert_eq!(fc.limited(), 2, "nobody could know");
+    std::fs::remove_dir(me.mark()).unwrap();
+    me.clone().lift_if_held(fc.api.clone());
+    fc.is_free_soon();
+    // Both ways came to it: the later one is done as well.
+    me.lift(&fc.api, ANSWER_WAIT).unwrap();
+}
+
+/// It sleeps, or it was stopped: a retry ends with it, and leaves no mark for a later VM.
+#[test]
+fn a_vm_that_is_gone_is_no_longer_asked() {
+    let fc = Fc::new();
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let quiet = Quiet::at(
+        fc.dir.path(),
+        child.id(),
+        proc_starttime(child.id()).unwrap(),
+    );
+    let holding = quiet.hold(&fc.api).unwrap();
+    std::fs::remove_file(&fc.api.socket).unwrap();
+    drop(holding);
+    assert!(quiet.mark().exists(), "forgotten while it runs");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while quiet.mark().exists() {
+        assert!(Instant::now() < until, "asked for ever");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Neither its I/O is touched nor its copy refused, however slow it is.
 #[test]
 fn an_apps_move_is_made_as_ever() {

@@ -75,7 +75,18 @@ impl Quiet {
         if proc_alive_at(self.pid, self.starttime) {
             io_hold::lift(api, wait)?;
         }
-        std::fs::remove_file(self.mark()).context("the mark of a hold")
+        match std::fs::remove_file(self.mark()) {
+            // Another lifted it too: the server that starts asks each VM, whatever its mark says.
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            done => done.context("the mark of a hold"),
+        }
+    }
+
+    /// Of a jailed VM that a server left: its mark may be lost, or not to be read.
+    pub(crate) fn lift_if_held(self, api: Api) {
+        if self.lift(&api, Duration::from_secs(1)).is_err() {
+            self.lift_in_the_end(api);
+        }
     }
 
     /// On a thread of its own, until it is done or the VM is gone.
@@ -116,7 +127,8 @@ impl Drop for Holding<'_> {
     }
 }
 
-/// What a server that died left held, by the marks in `dir`. Waits for no VM.
+/// What a server that died left held, by the marks in `dir`. Waits for no VM. One that can't be read
+/// stays, and keeps no other from being lifted.
 pub(crate) fn lift_the_left(dir: &Path) -> std::io::Result<()> {
     for f in std::fs::read_dir(dir)? {
         let f = f?;
@@ -126,9 +138,19 @@ pub(crate) fn lift_the_left(dir: &Path) -> std::io::Result<()> {
         let Some((Ok(pid), Ok(starttime))) = run.map(|(p, s)| (p.parse(), s.parse())) else {
             continue;
         };
-        let socket = std::fs::read(f.path())?;
-        if socket.is_empty() || !proc_alive_at(pid, starttime) {
-            // It died before it held anything, or the VM is gone.
+        if !proc_alive_at(pid, starttime) {
+            std::fs::remove_file(f.path())?;
+            continue;
+        }
+        let socket = match std::fs::read(f.path()) {
+            Ok(socket) => socket,
+            Err(e) => {
+                error!(pid, error = %e, "where a VM's disks are held can't be read");
+                continue;
+            }
+        };
+        if socket.is_empty() {
+            // The server died before it held anything.
             std::fs::remove_file(f.path())?;
             continue;
         }

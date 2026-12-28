@@ -131,6 +131,8 @@ fn a_jailed_vm_sleeps_during_its_copy_and_wakes() {
     let view = d.open_frozen().unwrap();
     drop(d);
     let copy = read(&view, LEN);
+    // As a move leaves it whose lift had no answer yet: the snapshot would keep that for good.
+    jkbase_orch::io_hold::hold(&trip.running().api, pause::ANSWER_WAIT).unwrap();
     j.rt.block_on(async {
         // The guest has no network: an agent whose mail server is well, or it would be stopped instead.
         let agent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -155,7 +155,7 @@ pub(crate) fn ms(m: &Moved) -> f64 {
     m.pause.unwrap().as_secs_f64() * 1e3
 }
 
-fn rounds(default: usize) -> usize {
+pub(crate) fn rounds(default: usize) -> usize {
     let n = std::env::var("JKDM_ROUNDS").ok();
     n.and_then(|n| n.parse().ok()).unwrap_or(default)
 }
