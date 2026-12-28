@@ -1,6 +1,7 @@
 //! The hold on a plane whose disk was put back: what opens it, what it forbids, and that whoever says
 //! it again loses nothing.
 
+use super::mailbox_held::{accept, target, to};
 use super::mailboxes::{FREE, NOW, ROOM, two};
 use super::*;
 use crate::store::test_support::by;
@@ -14,8 +15,21 @@ fn plane(s: &Store) -> MailboxPlane {
 
 fn hold(s: &Store, restored_at: u64) -> MailboxPlane {
     let mbx = plane(s).mbx_id;
-    s.hold_restored_mail("a", &mbx, restored_at, TAKEN, NOW)
-        .unwrap()
+    let said = s.hold_restored_mail("a", &mbx, restored_at, TAKEN, NOW);
+    match said.unwrap() {
+        RestoreHold::Held(p) => p,
+        RestoreHold::Through(p) => panic!("{p:?}"),
+    }
+}
+
+/// `n` letters, `q0` and on.
+fn letters(n: usize) -> Vec<CancelledLetter> {
+    (0..n).map(|n| letter(&format!("q{n}"))).collect()
+}
+
+fn list(s: &Store, letters: &[CancelledLetter]) -> Restore {
+    s.list_cancelled_mail(&plane(s), letters).unwrap().unwrap();
+    restore(s)
 }
 
 /// `a` served, and its disk was then restored.
@@ -31,6 +45,7 @@ fn letter(id: &str) -> CancelledLetter {
     CancelledLetter {
         id: id.into(),
         to: vec!["x@else.example".into()],
+        to_more: 0,
     }
 }
 
@@ -86,11 +101,6 @@ fn said_again_it_keeps_its_lists_and_another_restore_has_its_own() {
     assert_eq!(hold(&s, 1), plane(&s));
     let r = restore(&s);
     assert_eq!((r.cancelled.len(), r.remade.len()), (1, 1));
-    // The row said it was through, and the disk's mark says it isn't.
-    s.mail_restore_through(&seen, NOW).unwrap().unwrap();
-    let p = hold(&s, 1);
-    assert!(p.in_restore() && p.state == PlaneState::Starting);
-    assert_eq!(restore(&s).cancelled, r.cancelled);
 
     let old = plane(&s);
     let new = hold(&s, 2);
@@ -108,35 +118,132 @@ fn said_again_it_keeps_its_lists_and_another_restore_has_its_own() {
 #[test]
 fn what_a_guest_lists_is_bounded() {
     let (_d, s) = held();
-    let many: Vec<_> = (0..Store::CANCELLED_LISTED + 5)
-        .map(|n| letter(&format!("q{n}")))
-        .collect();
-    s.list_cancelled_mail(&plane(&s), &many).unwrap().unwrap();
-    let r = restore(&s);
-    assert_eq!(
-        (r.cancelled.len(), r.cancelled_more),
-        (Store::CANCELLED_LISTED, 5)
-    );
+    let many = letters(Store::CANCELLED_LISTED + 5);
+    let r = list(&s, &many);
+    let all = (Store::CANCELLED_LISTED, 5);
+    assert_eq!((r.cancelled.len(), r.cancelled_more), all);
+    // Killed before they were cancelled, or in the middle of it.
+    assert_eq!(list(&s, &many), r);
+    assert_eq!(list(&s, &many[3..Store::CANCELLED_LISTED + 2]), r);
+
     hold(&s, 2);
-    let long = CancelledLetter {
-        id: "q\n1".into(),
-        to: vec!["é\u{1b}".repeat(500); 50],
+    let long = |id: &str| CancelledLetter {
+        id: id.into(),
+        to: vec!["\"é\u{1b}".repeat(500); 50],
+        to_more: 2,
     };
-    s.list_cancelled_mail(&plane(&s), &[long]).unwrap().unwrap();
-    let l = &restore(&s).cancelled[0];
-    assert_eq!((l.id.as_str(), l.to.len()), ("q1", 10));
-    assert_eq!(l.to[0], "é".repeat(100));
+    let l = &list(&s, &[long("q1")]).cancelled[0];
+    assert_eq!((l.to.len(), l.to_more), (10, 42));
+    assert_eq!(l.to[0], "\"é".repeat(50));
+    let many: Vec<_> = (0..200).map(|n| long(&format!("r{n}"))).collect();
+    let r = list(&s, &many);
+    let bytes = serde_json::to_vec(&r.cancelled).unwrap().len();
+    assert!(bytes < Store::CANCELLED_BYTES + Store::CANCELLED_LISTED + 2);
+    assert_eq!(r.cancelled.len() as u64 + r.cancelled_more, 201);
 }
 
 #[test]
-fn an_upgrade_of_the_disk_before_is_forgotten() {
-    let (_d, s) = two();
-    let seen = s.record_mail_vm(&plane(&s)).unwrap().plane;
-    let on = s.step_mailbox_plane(&seen, PlaneStep::On).unwrap().unwrap();
+fn letters_whose_ids_look_the_same_are_all_listed() {
+    let (_d, s) = held();
+    let long = "x".repeat(200);
+    let ids = ["q1", "q\n1", &long, &format!("{long}y")];
+    let r = list(&s, &ids.map(letter));
+    assert_eq!((r.cancelled.len(), r.cancelled_more), (4, 0));
+    assert_eq!(r.cancelled[0].id, "q1");
+    assert!(r.cancelled[1].id.starts_with("q1~"));
+    assert_eq!(list(&s, &ids.map(letter)), r, "and once");
+}
+
+/// An upgrade may have begun since, and must keep its record.
+#[test]
+fn one_that_is_through_is_never_held_again() {
+    let (_d, s) = held();
+    let on = s.mail_restore_through(&plane(&s), NOW).unwrap().unwrap();
     s.begin_mail_upgrade(&on, false, NOW).unwrap();
+    let before = plane(&s);
+    assert!(before.in_upgrade());
+    let said = s.hold_restored_mail("a", &before.mbx_id, 1, TAKEN, NOW + 1);
+    assert_eq!(said.unwrap(), RestoreHold::Through(before.clone()));
+    assert_eq!(plane(&s), before);
+}
+
+#[test]
+fn a_new_restore_has_a_number_of_its_own() {
+    let (_d, s) = two();
+    assert_eq!(plane(&s).next_restored_at(7), 7);
+    let p = hold(&s, 7);
+    assert_eq!([6, 7, 9].map(|now| p.next_restored_at(now)), [8, 8, 9]);
+}
+
+/// Its row may be from before the plane ever served.
+#[test]
+fn an_empty_disk_never_takes_the_place_of_a_restored_one() {
+    let (_d, s) = two();
+    let new = plane(&s);
+    assert!(!new.had_disk() && !new.vm_recorded);
     let p = hold(&s, 1);
-    assert!(p.upgrade.is_none() && p.state == PlaneState::Starting);
-    s.mail_vm_may_run("a").unwrap();
+    assert!(p.had_disk() && p.vm_recorded);
+}
+
+/// What it kept is deleted by its record: without one it would lie there for ever.
+#[test]
+fn an_upgrade_of_the_disk_before_is_over_and_its_copy_still_known() {
+    use UpgradeMove as M;
+    let kept_until = NOW + UPGRADE_COPY_KEPT_SECS;
+    let all = [M::Copy, M::Try { copy_ino: 5 }, M::Proven { now: NOW - 9 }];
+    for (steps, until) in [
+        (&all[..0], kept_until),
+        (&all[..1], kept_until),
+        (&all[..2], kept_until),
+        (&all[..], kept_until - 9),
+        (&[M::Back("x")], kept_until),
+    ] {
+        let (_d, s) = two();
+        let seen = s.record_mail_vm(&plane(&s)).unwrap().plane;
+        let on = s.step_mailbox_plane(&seen, PlaneStep::On).unwrap().unwrap();
+        s.begin_mail_upgrade(&on, false, NOW).unwrap();
+        for step in steps {
+            s.step_mail_upgrade(&plane(&s), *step).unwrap().unwrap();
+        }
+        let p = hold(&s, 1);
+        assert!(!p.in_upgrade() && p.state == PlaneState::Starting);
+        s.mail_vm_may_run("a").unwrap();
+        let u = p.upgrade.as_ref().unwrap();
+        assert_eq!(
+            (u.step, u.kept_until_unix),
+            (UpgradeStep::Kept, Some(until))
+        );
+        assert!(s.mail_upgrade_copy_gone(&p).unwrap());
+    }
+}
+
+/// Months in a hold use up nothing of a letter's time.
+#[test]
+fn mail_that_waits_grows_no_older_in_the_hold() {
+    const DAY: u64 = 24 * 3600;
+    let (_d, s) = held();
+    let jo = s.add_mailbox("a", by("t1"), JO, None, FREE, NOW);
+    let jo = jo.unwrap().unwrap();
+    let t = target(&s, &jo);
+    s.mailbox_applied(&t.mbx_id, &jo.id, jo.revision, "7")
+        .unwrap();
+    accept(&s, "in_1", &to(&s, &jo, &[JO]));
+    let count = || s.mailbox_copy(&t, "in_1").unwrap().unwrap().count;
+    let days = |n| {
+        for _ in 0..n * 24 {
+            s.mailbox_time_passed(DAY / 24).unwrap();
+        }
+        s.age_mailbox_copies(&t.mbx_id, NOW).unwrap()
+    };
+    assert_eq!((days(20), count()), (Aged::default(), None));
+    s.mail_restore_through(&plane(&s), NOW).unwrap().unwrap();
+    days(0);
+    assert_eq!(count().unwrap().from, 20 * DAY, "from the end of the hold");
+    // In the next one it stops again.
+    days(1);
+    hold(&s, 2);
+    days(1);
+    assert_eq!(count(), None);
 }
 
 #[test]
@@ -157,20 +264,63 @@ fn no_mailbox_is_purged_in_the_hold_nor_soon_after() {
     let jo = s.add_mailbox("a", by("t1"), JO, None, FREE, NOW);
     let jo = jo.unwrap().unwrap();
     let gone = s.delete_mailbox("a", by("t1"), JO, NOW).unwrap().unwrap();
-    let due = gone.purge_unix().unwrap();
+    let due = NOW + Store::MAILBOX_KEPT_SECS;
     let purge = |now| s.purge_mailbox(&mbx, &jo.id, now).unwrap();
     assert_eq!(purge(due), MailboxPurge::NotDue);
+    assert_eq!(plane(&s).purge_unix(&gone), None, "nobody can say");
     let through = due + 5;
     s.mail_restore_through(&plane(&s), through)
         .unwrap()
         .unwrap();
     let later = through + Store::MAILBOX_KEPT_SECS;
+    assert_eq!(plane(&s).purge_unix(&gone), Some(later));
     assert_eq!(purge(later - 1), MailboxPurge::NotDue);
     let back = s.restore_mailbox("a", by("t1"), JO, later - 1).unwrap();
     assert_eq!(back.unwrap().undeleted, gone.deleted_unix);
     // A deletion of after counts by itself.
     let again = s.delete_mailbox("a", by("t1"), JO, later).unwrap().unwrap();
-    assert_eq!(again.purge_unix(), Some(later + Store::MAILBOX_KEPT_SECS));
+    let due = plane(&s).purge_unix(&again);
+    assert_eq!(due, Some(later + Store::MAILBOX_KEPT_SECS));
+}
+
+/// What isn't purged can come back, however old the deletion.
+#[test]
+fn a_mailbox_long_deleted_comes_back_in_the_hold() {
+    let (_d, s) = held();
+    s.add_mailbox("a", by("t1"), JO, None, FREE, NOW)
+        .unwrap()
+        .unwrap();
+    s.delete_mailbox("a", by("t1"), JO, NOW).unwrap().unwrap();
+    let late = NOW + 9 * Store::MAILBOX_KEPT_SECS;
+    let back = s.restore_mailbox("a", by("t1"), JO, late).unwrap();
+    assert_eq!(back.unwrap().state, MailboxState::Active);
+}
+
+/// Nor a mailbox whose row this build may not write.
+#[test]
+fn a_mailbox_with_a_newer_versions_password_is_kept_as_long() {
+    let (_d, s) = held();
+    s.add_mailbox("a", by("t1"), JO, None, FREE, NOW)
+        .unwrap()
+        .unwrap();
+    let gone = s.delete_mailbox("a", by("t1"), JO, NOW).unwrap().unwrap();
+    let mut row = serde_json::to_value(&gone).unwrap();
+    row["passwords"] = serde_json::json!([{"tag": "t", "name": "n", "state": "newer"}]);
+    let key = format!("{}|{JO}", plane(&s).mbx_id);
+    let txn = s.db.begin_write().unwrap();
+    let bytes = row.to_string();
+    txn.open_table(MAILBOXES)
+        .unwrap()
+        .insert(key.as_str(), bytes.as_bytes())
+        .unwrap();
+    txn.commit().unwrap();
+    let through = NOW + 9 * Store::MAILBOX_KEPT_SECS;
+    s.mail_restore_through(&plane(&s), through)
+        .unwrap()
+        .unwrap();
+    let m = s.list_mailboxes("a").unwrap().unwrap().remove(0);
+    assert!(!m.known());
+    assert!(!plane(&s).purge_due(&m, through + Store::MAILBOX_KEPT_SECS - 1));
 }
 
 /// A row an older server wrote has neither field.

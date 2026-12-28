@@ -88,7 +88,8 @@ pub struct MailboxStatus {
     pub used_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub used_unix: Option<u64>,
-    /// When a deleted mailbox's mail is destroyed.
+    /// When a deleted mailbox's mail is destroyed. Not told while nobody can say: until a restored
+    /// disk serves, it can come back whatever its age.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purge_unix: Option<u64>,
     pub created_unix: u64,
@@ -136,7 +137,8 @@ fn plane_status(p: &MailboxPlane, available: bool) -> PlaneStatus {
     }
 }
 
-pub(super) fn status_of(m: &Mailbox) -> MailboxStatus {
+/// `plane`: `m`'s own. Without it no date of a purge is told.
+fn status_of(plane: Option<&MailboxPlane>, m: &Mailbox) -> MailboxStatus {
     MailboxStatus {
         address: m.address.clone(),
         aliases: m.aliases.clone(),
@@ -145,7 +147,7 @@ pub(super) fn status_of(m: &Mailbox) -> MailboxStatus {
         quota_bytes: m.quota_bytes,
         used_bytes: m.used_bytes,
         used_unix: m.used_unix,
-        purge_unix: m.purge_unix(),
+        purge_unix: plane.and_then(|p| p.purge_unix(m)),
         created_unix: m.created_unix,
     }
 }
@@ -341,8 +343,17 @@ pub(super) async fn list_mailboxes(
     if !owns_project(&state, &tenant, &id) {
         return project_not_found(&id);
     }
-    match state.store.list_mailboxes(&id) {
-        Ok(Some(l)) => Json(l.iter().map(status_of).collect::<Vec<_>>()).into_response(),
+    // The plane last: a restore that ended meanwhile then tells the later date.
+    let list = state.store.list_mailboxes(&id);
+    let plane = match state.store.mailbox_plane(&id) {
+        Ok(p) => p,
+        Err(e) => return internal_error(e),
+    };
+    match list {
+        Ok(Some(l)) => {
+            let l = l.iter().map(|m| status_of(plane.as_ref(), m));
+            Json(l.collect::<Vec<_>>()).into_response()
+        }
         Ok(None) => not_enabled(&id),
         Err(e) => internal_error(e),
     }
@@ -393,7 +404,9 @@ pub(super) async fn change(
             {
                 access.close(id);
             }
-            Json(status_of(&m)).into_response()
+            // It is done, so a plane that can't be read now is no error.
+            let plane = state.store.mailbox_plane(id).ok().flatten();
+            Json(status_of(plane.as_ref(), &m)).into_response()
         }
         Ok(Err(r)) => refusal(id, r),
         Err(e) => internal_error(e),

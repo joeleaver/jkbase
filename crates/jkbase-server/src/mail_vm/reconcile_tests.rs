@@ -130,6 +130,12 @@ impl Rig {
         rows.into_iter().find(|m| m.address == address).unwrap()
     }
 
+    /// When its mail is to be destroyed.
+    fn due(&self, name: &str) -> u64 {
+        let m = self.row("shop", name);
+        self.plane("shop").purge_unix(&m).unwrap()
+    }
+
     fn change(&self, name: &str, change: MailboxChange) {
         let address = format!("{name}@shop.example");
         let changed = (self.store).change_mailbox("shop", by("t1"), &address, &change, FREE, 1);
@@ -229,7 +235,7 @@ async fn a_mailbox_whose_time_is_up_goes_from_the_vm_first() {
     r.round(&vms).await;
 
     delete(unix_now());
-    let due = r.row("shop", "jo").purge_unix().unwrap();
+    let due = r.due("jo");
     r.clock.store(due, Ordering::Relaxed);
     // It says it did, and didn't: then its address isn't free either.
     r.shop.state.lock().unwrap().lies = true;
@@ -581,4 +587,21 @@ async fn a_connection_forgets_soon_what_isnt_heard() {
         assert_eq!(socket.linger().unwrap(), Some(Duration::ZERO));
         assert_eq!(socket.tcp_user_timeout().unwrap(), Some(unheard));
     }
+}
+
+/// The disk may be from before an undelete that the store doesn't know of either.
+#[tokio::test]
+async fn nothing_is_purged_from_a_restored_disk_that_isnt_through() {
+    let r = rig().await;
+    r.add("shop", "jo");
+    let gone = (r.store).delete_mailbox("shop", by("t1"), "jo@shop.example", 1);
+    let gone = gone.unwrap().unwrap();
+    let late = 9 * Store::MAILBOX_KEPT_SECS;
+    let access = || super::wanted(&r.plane("shop"), &gone, late).access;
+    assert_eq!(access(), Access::Purge);
+    let mbx_id = r.plane("shop").mbx_id;
+    (r.store)
+        .hold_restored_mail("shop", &mbx_id, 1, 1, late)
+        .unwrap();
+    assert_eq!(access(), Access::Deleted);
 }

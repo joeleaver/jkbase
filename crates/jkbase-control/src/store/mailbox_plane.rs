@@ -80,7 +80,8 @@ pub struct MailboxPlane {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade: Option<Upgrade>,
     /// The last time its disk was put back from a copy ([`super::mailbox_restore`]). An older server
-    /// drops it; the mark beside the disk is what then tells.
+    /// drops it when it writes the row: the files beside the disk then tell of the restore, and until
+    /// they are asked a deletion counts from its own date again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore: Option<Restore>,
     pub max_mailboxes: usize,

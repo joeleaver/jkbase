@@ -36,7 +36,12 @@ fn each_deletion_has_a_higher_number_and_the_last_one_undone_is_kept() {
     let id = mbx(&s, "a");
     let m = row();
     assert_eq!(s.purged_deletion(&id, &m.id).unwrap(), None);
-    let due = m.purge_unix().unwrap();
+    let due = s
+        .mailbox_plane("a")
+        .unwrap()
+        .unwrap()
+        .purge_unix(&m)
+        .unwrap();
     let purged = s.purge_mailbox(&id, &m.id, due).unwrap();
     assert_eq!(purged, MailboxPurge::Done);
     assert_eq!(s.purged_deletion(&id, &m.id).unwrap(), Some(NOW + 2));
