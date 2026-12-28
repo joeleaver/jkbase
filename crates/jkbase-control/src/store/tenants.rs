@@ -1,5 +1,6 @@
 //! Tenants, their API tokens and token authentication.
 
+use super::token_replace::TokenRow;
 use super::*;
 
 impl Store {
@@ -74,18 +75,27 @@ impl Store {
     }
 
     pub fn authenticate(&self, raw_token: &str) -> Result<Option<Tenant>> {
+        Ok(self.authenticate_token(raw_token)?.map(|(tenant, _)| tenant))
+    }
+
+    /// Whose token `raw_token` is, and the token's id. The first use of one that replaces another
+    /// ends that other.
+    pub fn authenticate_token(&self, raw_token: &str) -> Result<Option<(Tenant, String)>> {
         let txn = self.db.begin_read()?;
         let tokens_table = txn.open_table(API_TOKENS)?;
         let tenants_table = txn.open_table(TENANTS)?;
 
         for entry in tokens_table.iter()? {
             let (_key, value) = entry?;
-            let api_token: ApiToken = serde_json::from_slice(value.value())?;
-            if auth::verify_token(raw_token, &api_token.token_hash)
-                && let Some(tenant_data) = tenants_table.get(api_token.tenant_id.as_str())?
+            let TokenRow { token, replaces } = serde_json::from_slice(value.value())?;
+            if auth::verify_token(raw_token, &token.token_hash)
+                && let Some(tenant_data) = tenants_table.get(token.tenant_id.as_str())?
             {
                 let tenant: Tenant = serde_json::from_slice(tenant_data.value())?;
-                return Ok(Some(tenant));
+                if replaces.is_some() && !self.take_over(&token.id)? {
+                    return Ok(None);
+                }
+                return Ok(Some((tenant, token.id)));
             }
         }
 

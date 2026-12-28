@@ -25,6 +25,7 @@ mod release_sig;
 mod repo;
 mod secret;
 mod slow_tier;
+mod token;
 mod upgrade;
 mod usage;
 
@@ -228,6 +229,11 @@ pub enum Command {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Replace the API token you are signed in with, or make one more
+    Token {
+        #[command(subcommand)]
+        command: token::TokenCommand,
+    },
     /// View logs
     Logs {
         /// Follow log output
@@ -413,6 +419,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             println!("Token saved to ~/.jkbase/credentials");
             Ok(())
         }
+        Command::Token { command } => token::run(command).await,
         Command::Logs {
             follow,
             service,

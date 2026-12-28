@@ -96,6 +96,7 @@ mod slow_set;
 mod snapshot;
 mod tables;
 mod tenants;
+mod token_replace;
 mod txn;
 mod usage;
 mod vm_slots;
