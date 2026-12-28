@@ -504,6 +504,24 @@ async fn a_mailbox_row_that_cant_be_read_cancels_no_letter() {
     }
 }
 
+/// The VM's own server isn't still while its queue is gone through.
+#[tokio::test]
+async fn a_letter_queued_behind_the_first_pass_doesnt_go_out() {
+    let mut w = world(KIMS).await;
+    let (vm, once) = (w.vm, std::sync::Once::new());
+    let act: Act = Box::new(move || {
+        once.call_once(|| {
+            let mut state = vm.state.lock().unwrap();
+            state.queued.push(letter("late", JO, &[FRIEND]));
+        });
+    });
+    w.with(|f| f.acts_at = Some((Reached::Cancelled, act)));
+    w.round().await;
+    assert_eq!(w.r.plane().state, PlaneState::On);
+    assert_eq!(w.waiting(), ["in", "both", "del"]);
+    assert!(w.restore().cancelled.iter().any(|l| l.id == "late"));
+}
+
 /// People write again: whoever comes late with the steps in hand gets nowhere.
 #[tokio::test]
 async fn nothing_is_cancelled_once_it_is_through() {
