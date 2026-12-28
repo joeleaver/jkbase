@@ -155,6 +155,23 @@ pub(crate) fn write_mail_image(store_dir: &Path, facts: &MailboxFacts, image: &P
     write_new_mail_image(&plan, facts, image)
 }
 
+/// Make `image` say `facts` and have the store's layers, whatever it had, also if that can't be read any
+/// more; nothing if it is so. For a restored disk: an upgrade needs a plane that serves, so none could give
+/// it another version while an old one keeps it from serving. Only while its VM is down.
+pub(crate) fn write_newest_mail_image(
+    store_dir: &Path,
+    facts: &MailboxFacts,
+    image: &Path,
+) -> Result<()> {
+    let new = plan_from_store(store_dir)?;
+    let has = plan_of_image(image).ok().flatten();
+    let says = mail_facts_of(image).ok().flatten();
+    if has.is_some_and(|has| has.layer_paths == new.layer_paths) && says.as_ref() == Some(facts) {
+        return Ok(());
+    }
+    write_new_mail_image(&new, facts, image)
+}
+
 /// The store's layers, if they aren't those of `image`, which an upgrade is to give it.
 pub(crate) fn newer_mail_layers(store_dir: &Path, image: &Path) -> Result<Option<LayerPlan>> {
     let has = plan_of_image(image)?.context("the mail VM has no image")?;

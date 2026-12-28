@@ -4,11 +4,14 @@ use super::super::restore_mark::{Mark, put, say_through, stands};
 use super::*;
 use crate::offsite::restore_disk::mark::FileIs;
 
-const AT: u64 = 1_790_000_000_000_000;
+pub(in crate::mail_vm) const AT: u64 = 1_790_000_000_000_000;
 
 /// A plane that was `on`, and whose disk is a copy that was put back; the store doesn't know yet.
 async fn marked() -> Rig {
-    let r = rig();
+    marked_in(rig()).await
+}
+
+async fn marked_in(r: Rig) -> Rig {
     r.on().await;
     r.keeper.platform.lock().await.vm_states.clear();
     let mark = Mark {
@@ -24,7 +27,12 @@ async fn marked() -> Rig {
 }
 
 async fn held() -> Rig {
-    let r = marked().await;
+    held_in(rig()).await
+}
+
+/// The disk of `r`, whose mailboxes were just enabled, was put back, and the store knows.
+pub(in crate::mail_vm) async fn held_in(r: Rig) -> Rig {
+    let r = marked_in(r).await;
     let p = r.plane();
     r.store
         .hold_restored_mail("shop", &p.mbx_id, AT, 5, 9)
@@ -36,26 +44,42 @@ impl Rig {
     fn mark_text(&self) -> String {
         std::fs::read_to_string(places::marker(self.dir.path(), "shop")).unwrap()
     }
-    async fn permit(&self) -> Result<Steps> {
+    pub(in crate::mail_vm) async fn permit(&self) -> Result<Steps> {
         let all = self.keeper.platform.lock().await.mail_steps.clone();
         all.begin("shop", AT)
     }
 }
 
 #[tokio::test]
-async fn the_keeper_boots_no_disk_whose_steps_are_outstanding() {
+async fn a_disk_whose_steps_fail_stays_down_and_the_row_says_why() {
     let r = held().await;
     let before = r.plane();
     for _ in 0..3 {
         r.no_pause();
         r.round(true).await;
     }
-    // No try at all: a boot that failed would have changed the state.
-    assert_eq!(r.plane(), before);
+    // Tried for its steps only, with no mail layer there: an ordinary boot would have changed the state.
+    let after = r.plane();
+    assert_eq!(
+        (after.state, after.state_seq),
+        (before.state, before.state_seq)
+    );
+    let failure = after.restore.unwrap().failure.unwrap();
+    assert!(
+        failure.times == 3 && failure.why.contains("layer"),
+        "{failure:?}"
+    );
+    assert_ne!(r.vm().await, Some(VmLifecycle::Running));
     let e = check(r.dir.path(), &before).unwrap_err().to_string();
     assert!(e.contains("steps after that are outstanding"), "{e}");
-    assert!(!r.keeper.tell_hold(&before.mbx_id, AT), "told already");
-    assert!(r.keeper.tell_hold(&before.mbx_id, AT + 1), "another one");
+    assert!(
+        !r.keeper.tell_hold(&before.mbx_id, Hold::Lasts(AT)),
+        "told already"
+    );
+    assert!(
+        r.keeper.tell_hold(&before.mbx_id, Hold::Lasts(AT + 1)),
+        "another one"
+    );
 }
 
 /// Wake, adoption and the wait for its server all ask this.

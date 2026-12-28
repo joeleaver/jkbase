@@ -140,3 +140,29 @@ fn only_what_a_crash_left_is_swept() {
     sweep_mail_temp(dir.path()).unwrap();
     assert!(!left.exists() && image.exists());
 }
+
+/// Whatever an old image is, or its layers are, a restored disk gets the store's.
+#[test]
+fn the_newest_layers_need_nothing_of_the_image_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let (layers, image) = (dir.path().join("l"), dir.path().join("i/shop.mail.ext4"));
+    store(&layers, b"base", Some(b"mail"), true);
+    let mut wanted = facts("a.example.com");
+    wanted.hold_queue = true;
+    let write = || write_newest_mail_image(&layers, &wanted, &image).unwrap();
+    let inode = || std::fs::metadata(&image).unwrap().ino();
+    write();
+    let first = inode();
+    write();
+    assert_eq!(inode(), first, "nothing to change");
+    std::fs::write(&image, b"no image").unwrap();
+    write();
+    assert_eq!(mail_facts_of(&image).unwrap().as_ref(), Some(&wanted));
+    // The layers it was made with aren't there any more.
+    for blob in std::fs::read_dir(&layers).unwrap().flatten() {
+        std::fs::remove_file(blob.path()).unwrap();
+    }
+    store(&layers, b"base", Some(b"newer"), true);
+    write();
+    assert!(newer_mail_layers(&layers, &image).unwrap().is_none());
+}

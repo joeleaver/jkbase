@@ -7,6 +7,7 @@
 //! client sessions are cut, the VM is proven dead, what belongs to it is removed, and only then is
 //! the store told, which frees its memory and the project's name.
 
+use super::after_restore::{self, AfterRestore, ByVm};
 use super::boot::{self, Platform};
 use super::pace::{Pace, Try};
 use super::reconcile::Tcp;
@@ -48,6 +49,7 @@ pub(crate) struct Keeper {
     pub(super) about: Platform,
     pub(super) room: Arc<Room>,
     pub(super) versions: Arc<dyn Versions>,
+    pub(super) after_restore: Arc<dyn AfterRestore>,
     notes: SyncMutex<Notes>,
     pub(super) boots: Semaphore,
     pub(super) ends: Semaphore,
@@ -63,7 +65,17 @@ struct Notes {
     /// Planes whose image has the facts of this server, and what of a restore was in them.
     facts_seen: HashMap<String, RestoreFacts>,
     /// Of each plane kept down by a restore: which one was told, and when.
-    holds_told: HashMap<String, (u64, Instant)>,
+    holds_told: HashMap<String, (Hold, Instant)>,
+}
+
+/// What the log says of a plane that a restore keeps down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hold {
+    /// The restore of then, by its name.
+    Lasts(u64),
+    /// Its steps have failed for too long.
+    TooLong(u64),
+    CantTell,
 }
 
 /// What the facts say of a restore: when it was, and whether its hold lasts. All of them that changes
@@ -168,6 +180,7 @@ impl Keeper {
             },
             room: Arc::default(),
             versions: Arc::new(Guest(Tcp)),
+            after_restore: Arc::new(ByVm(Tcp)),
             notes: SyncMutex::default(),
             boots: Semaphore::new(AT_ONCE),
             ends: Semaphore::new(AT_ONCE),
@@ -192,6 +205,7 @@ impl Keeper {
             about,
             room: Arc::default(),
             versions: Arc::new(Guest(Tcp)),
+            after_restore: Arc::new(ByVm(Tcp)),
             notes: SyncMutex::default(),
             boots: Semaphore::new(AT_ONCE),
             ends: Semaphore::new(AT_ONCE),
@@ -204,18 +218,20 @@ impl Keeper {
         (plat.store.clone(), plat.data_dir.clone())
     }
 
-    fn pace<T>(&self, ask: impl FnOnce(&mut Pace) -> T) -> T {
+    pub(super) fn pace<T>(&self, ask: impl FnOnce(&mut Pace) -> T) -> T {
         ask(&mut self.notes.lock().unwrap().pace)
     }
 
-    /// Whether it is time to say again that the restore `at` keeps the VM of `mbx_id` down.
-    pub(super) fn tell_hold(&self, mbx_id: &str, at: u64) -> bool {
+    /// Whether it is time to say `hold` of the plane `mbx_id` again.
+    pub(super) fn tell_hold(&self, mbx_id: &str, hold: Hold) -> bool {
         let mut notes = self.notes.lock().unwrap();
         let told = notes.holds_told.get(mbx_id);
-        if told.is_some_and(|(of, when)| *of == at && when.elapsed() < HOLD_TOLD_EVERY) {
+        if told.is_some_and(|(of, when)| *of == hold && when.elapsed() < HOLD_TOLD_EVERY) {
             return false;
         }
-        notes.holds_told.insert(mbx_id.into(), (at, Instant::now()));
+        notes
+            .holds_told
+            .insert(mbx_id.into(), (hold, Instant::now()));
         true
     }
 
@@ -337,7 +353,12 @@ impl Keeper {
         let next = next(has_left, plane.as_ref(), differs);
         let mbx_id = plane.as_ref().map_or("", |p| &p.mbx_id);
         let (slots, may) = match next {
-            Next::Nothing => return Ok(()),
+            Next::Nothing => {
+                return match &plane {
+                    Some(p) => after_restore::clear(self, &store, p).await,
+                    None => Ok(()),
+                };
+            }
             Next::Remove | Next::Stop | Next::Undo | Next::Revive => {
                 (&self.ends, self.pace(|p| p.may_end(project)))
             }
