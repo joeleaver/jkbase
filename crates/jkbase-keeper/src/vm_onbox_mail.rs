@@ -273,13 +273,13 @@ async fn whole_store_cases(b: &mut Bench) {
         d.put_log(&altered(&d.log(), collection, field));
         d.check(what, Bad("can't decode"), DAY).await;
     }
-    // The engine has no checksum on a table's blocks: a flipped bit may unpack into another value,
-    // told by the server's own checksum if that value has one. How a block is packed it does check.
+    // The engine has no checksum on a table's blocks: a flipped bit in a value reads well, and is
+    // told by the server's own checksum if the value has one. How a block is laid out it does
+    // check. Behind the header (a name and a version) is the length of the first entry's key.
     let table = said(b, "table");
     let d = Disk::of(b, "good");
     let mut bytes = d.read(&table);
-    let version = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
-    assert!(matches!(version, 8 | 10), "a table of version {version}");
+    assert_eq!(bytes[..8], *b"RSST\0\0\0\x07", "a table laid out otherwise");
     bytes[8] = 0x7f;
     d.put(&table, &bytes);
     d.check(
