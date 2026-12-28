@@ -5,7 +5,7 @@
 //! that: whatever isn't exactly an answer is "could not tell", and an answer is only ever about
 //! the copy this one VM was given.
 
-use crate::checker::{Checker, CopyFiles, CopyKind, Outcome, Part};
+use crate::checker::{Checker, CopyFiles, CopyKind, Good, Outcome, Part};
 use crate::checks::free_bytes;
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
@@ -67,11 +67,30 @@ impl Checker for VmChecker {
         // It ends by itself: every read in there has a deadline.
         let asked = tokio::task::spawn_blocking(move || laid.ask(&socket, &order)).await;
         match asked {
-            Ok(Ok(outcome)) => outcome,
+            Ok(Ok(outcome)) => only_of_its_kind(kind, outcome),
             Ok(Err(e)) => Outcome::CouldNotTell(format!("{e:#}")),
             Err(e) => Outcome::CouldNotTell(e.to_string()),
         }
     }
+}
+
+/// The guest is a stranger's once its copy took it over, and an older server refuses the whole
+/// report, every tenant's, over a fact it doesn't know. So what only a mail disk's check can find
+/// is taken from no other.
+fn only_of_its_kind(kind: Kind, said: Outcome) -> Outcome {
+    let Outcome::Good(good) = said else {
+        return said;
+    };
+    // Each by name, so that a fact to come has to be thought of here.
+    let Good {
+        what: _,
+        newest_may_be_missing,
+        whole_store,
+    } = good;
+    if (newest_may_be_missing || whole_store) && !matches!(kind, Kind::Mail { .. }) {
+        return Outcome::CouldNotTell("its check answered what only a mail disk's can".into());
+    }
+    Outcome::Good(good)
 }
 
 fn guest_kind(kind: CopyKind, full: bool) -> Option<Kind> {

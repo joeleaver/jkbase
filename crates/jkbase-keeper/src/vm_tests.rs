@@ -1,5 +1,4 @@
 use super::*;
-use crate::checker::Good;
 use jkbase_seal::ObjectId;
 use std::os::unix::net::UnixListener;
 
@@ -247,23 +246,54 @@ fn a_mail_disk_is_a_disk_and_a_server_beside_it() {
 #[test]
 fn the_order_of_a_mail_disk_says_that_it_is_one() {
     for (kind, mail) in [(ItemKind::Mail, true), (ItemKind::Disk, false)] {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let rig = Rig::new(move |laid, order| {
-            tx.send(order).unwrap();
-            let said = Answer::Good(Good {
-                what: "mail listed".into(),
-                newest_may_be_missing: true,
-                whole_store: true,
-            });
-            std::fs::write(laid.join("answer"), said.encode()).unwrap();
-            reply(End::Exited)
-        });
-        let said = rig.check(CopyKind::Item(kind), &[], 60);
+        let (said, order) = said_good(CopyKind::Item(kind), (false, false));
+        assert!(matches!(said, Outcome::Good(_)), "{kind:?}: {said:?}");
+        assert_eq!((order.mail, order.disk), (mail, true), "{kind:?}");
+    }
+}
+
+/// A guest its copy took over says what it likes; an older server would refuse everyone's
+/// verdicts over it.
+#[test]
+fn only_a_mail_disks_check_can_say_what_only_it_finds() {
+    let kinds = [ItemKind::Disk, ItemKind::Database, ItemKind::Files].map(CopyKind::Item);
+    for facts in [(true, false), (false, true), (true, true)] {
+        let (said, _) = said_good(CopyKind::Item(ItemKind::Mail), facts);
         let Outcome::Good(good) = said else {
             panic!("{said:?}");
         };
-        assert!(good.what == "mail listed" && good.newest_may_be_missing && good.whole_store);
-        let order = rx.recv().unwrap();
-        assert_eq!((order.mail, order.disk), (mail, true), "{kind:?}");
+        assert_eq!((good.newest_may_be_missing, good.whole_store), facts);
+        assert_eq!(good.what, "all of it");
+        for kind in kinds.into_iter().chain([CopyKind::ControlStore]) {
+            let (said, _) = said_good(kind, facts);
+            assert!(
+                matches!(said, Outcome::CouldNotTell(_)),
+                "{kind:?}: {said:?}"
+            );
+        }
     }
+    for kind in kinds.into_iter().chain([CopyKind::ControlStore]) {
+        let (said, _) = said_good(kind, (false, false));
+        assert!(matches!(said, Outcome::Good(_)), "{kind:?}: {said:?}");
+    }
+}
+
+/// What is made of a guest that calls its copy good, with whether the newest may be missing and
+/// whether it read the whole store; and what the starter was asked for.
+fn said_good(
+    kind: CopyKind,
+    (newest_may_be_missing, whole_store): (bool, bool),
+) -> (Outcome, Order) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rig = Rig::new(move |laid, order| {
+        tx.send(order).unwrap();
+        let said = Answer::Good(Good {
+            what: "all of it".into(),
+            newest_may_be_missing,
+            whole_store,
+        });
+        std::fs::write(laid.join("answer"), said.encode()).unwrap();
+        reply(End::Exited)
+    });
+    (rig.check(kind, &[], 60), rx.recv().unwrap())
 }

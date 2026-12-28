@@ -515,6 +515,13 @@ fn a_table_the_list_has_as_live_must_be_there() {
     std::fs::remove_dir(at("sst/00000002.sst")).unwrap();
     std::fs::write(at("sst/00000002.sst"), b"").unwrap();
     assert!(matches!(judge_log(dir.path()), Ok(Log::Whole)));
+
+    // A whole list of a later kind isn't damage, and nothing is known of its tables.
+    let later = list.replace("manifest 1", "manifest 2");
+    let sum = crc32fast::hash(later.as_bytes());
+    std::fs::write(at("sst/MANIFEST"), format!("{later}crc32 {sum:08x}\n")).unwrap();
+    let said = judge_log(dir.path());
+    assert!(matches!(said, Err(Stop::CouldNotTell(why)) if why.contains("list of tables")));
 }
 
 #[test]
