@@ -31,6 +31,16 @@ pub struct CancelledLetter {
     /// So many more than those in `to`.
     #[serde(default, skip_serializing_if = "none_more")]
     pub to_more: u64,
+    /// Whose letter it was: the envelope's sender. `None` in a row from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// When its writer sent it, by the VM's word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_unix: Option<u64>,
+    /// When it was listed, just before it was cancelled, by the host's clock. The store sets it;
+    /// `None` in a row from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_unix: Option<u64>,
 }
 
 fn none_more(n: &u64) -> bool {
@@ -52,10 +62,13 @@ pub struct Restore {
     pub through_unix: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cancelled: Vec<CancelledLetter>,
-    /// At least so many letters beyond those listed: the most that any one call had. The same letters
-    /// are listed again after a kill, so a sum would count them twice.
+    /// So many letters beyond those listed.
     #[serde(default)]
     pub cancelled_more: u64,
+    /// The last of those, by a hash of the id: after a kill the last portion is listed again, and must
+    /// not be counted twice. Empty once the hold is through.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cancelled_marks: Vec<String>,
     /// The mailboxes the copy didn't have, by id: made again, empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remade: Vec<String>,
@@ -83,6 +96,11 @@ fn plain_id(said: &str) -> String {
         true => id,
         false => format!("{id}~{}", &sha256_hex(said.as_bytes())[..16]),
     }
+}
+
+/// Of the whole id: 48 bits, among two portions.
+fn mark(id: &str) -> String {
+    sha256_hex(id.as_bytes())[..12].into()
 }
 
 /// What it takes on the plane's row.
@@ -148,6 +166,8 @@ impl Store {
     pub const CANCELLED_LISTED: usize = 200;
     pub(super) const CANCELLED_BYTES: usize = 16 << 10;
     const CANCELLED_TO: usize = 10;
+    /// Letters in one portion. As many as `jkbase_mail_admin::QUEUE_PORTION`.
+    pub const CANCELLED_AT_ONCE: usize = 100;
     const RESTORE_WORD_MOST: usize = 100;
 
     /// The disk of the plane `mbx_id` is the one restored at `restored_at`, or is about to be, and
@@ -180,6 +200,7 @@ impl Store {
             through_unix: None,
             cancelled: Vec::new(),
             cancelled_more: 0,
+            cancelled_marks: Vec::new(),
             remade: Vec::new(),
         });
         plane.upgrade = plane.upgrade.take().and_then(|u| u.after_restore(now));
@@ -199,38 +220,57 @@ impl Store {
         Ok(RestoreHold::Held(plane))
     }
 
-    /// List letters **before** they are cancelled: a kill in between lists them again, and never
-    /// loses one. `None`: the plane changed since `seen`; then cancel nothing.
+    /// List a portion of the letters, **before** any of it is cancelled; the next one only when this
+    /// one is gone from the queue. So after a kill the last portion alone can come again, in one or
+    /// two, and each letter is in the list, with the `now` it first came, or counted in
+    /// `cancelled_more`, once. `None`: the plane changed since `seen`; then cancel nothing.
     pub fn list_cancelled_mail(
         &self,
         seen: &MailboxPlane,
         letters: &[CancelledLetter],
+        now: u64,
     ) -> Result<Option<MailboxPlane>> {
+        ensure!(
+            letters.len() <= Self::CANCELLED_AT_ONCE,
+            "{} letters at once are too many to tell again",
+            letters.len()
+        );
         self.note_restore(seen, |r| {
             let mut seen: HashSet<String> = r.cancelled.iter().map(|c| c.id.clone()).collect();
             let has: usize = r.cancelled.iter().map(size).sum();
             let mut room = Self::CANCELLED_BYTES.saturating_sub(has);
-            let mut more = 0;
             for l in letters {
-                let id = plain_id(&l.id);
-                if !seen.insert(id.clone()) {
+                let (id, mark) = (plain_id(&l.id), mark(&l.id));
+                if seen.contains(&id) {
+                    continue;
+                }
+                // It moves to the end: one that the VM won't let go comes in portion after portion.
+                if let Some(at) = r.cancelled_marks.iter().position(|m| *m == mark) {
+                    r.cancelled_marks[at..].rotate_left(1);
                     continue;
                 }
                 let to = l.to.iter().take(Self::CANCELLED_TO);
                 let cut = l.to.len().saturating_sub(Self::CANCELLED_TO) as u64;
                 let l = CancelledLetter {
-                    id,
+                    id: id.clone(),
                     to: to.map(|a| plain(a)).collect(),
                     to_more: l.to_more.saturating_add(cut),
+                    from: l.from.as_deref().map(plain),
+                    queued_unix: l.queued_unix,
+                    cancelled_unix: Some(now),
                 };
                 if r.cancelled.len() >= Self::CANCELLED_LISTED || size(&l) > room {
-                    more += 1;
+                    r.cancelled_more = r.cancelled_more.saturating_add(1);
+                    r.cancelled_marks.push(mark);
                     continue;
                 }
+                seen.insert(id);
                 room -= size(&l);
                 r.cancelled.push(l);
             }
-            r.cancelled_more = r.cancelled_more.max(more);
+            let old = r.cancelled_marks.len();
+            let old = old.saturating_sub(2 * Self::CANCELLED_AT_ONCE);
+            r.cancelled_marks.drain(..old);
         })
     }
 
@@ -288,6 +328,7 @@ impl Store {
         );
         if let Some(r) = plane.restore.as_mut() {
             r.through_unix = Some(now);
+            r.cancelled_marks = Vec::new();
         }
         plane.go(PlaneState::On);
         Self::put_plane_in(&txn, &plane)?;
