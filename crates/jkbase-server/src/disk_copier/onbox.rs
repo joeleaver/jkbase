@@ -41,7 +41,7 @@ fn read(view: &File, len: usize) -> Vec<u8> {
 /// Wait until nothing is left of `id`'s copy.
 pub(crate) async fn cleared(c: &DiskCopier, id: &str) {
     let until = Instant::now() + SOON;
-    while !c.copies().is_clear(id).unwrap() {
+    while !c.copies(id).is_clear(id).unwrap() {
         assert!(Instant::now() < until, "something is left of the copy");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

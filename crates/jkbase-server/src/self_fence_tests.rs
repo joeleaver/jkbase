@@ -1,8 +1,12 @@
 //! The self-fence of a VM that another operation has, and the ticks that finish it.
 
 use super::*;
+use crate::data_disk::DisksByRole;
+use crate::disk_moves::onbox::prefix;
 use crate::vm_test_host::Host;
-use jkbase_substrate::{Backend, Caps, Result as LeaseResult};
+use jkbase_substrate::{Backend, Caps, DataDiskProvider, Result as LeaseResult};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -13,6 +17,7 @@ const B: &str = "vmops-b";
 struct Flaky {
     inner: Arc<dyn Lease>,
     lost: AtomicBool,
+    renewed: std::sync::Mutex<Vec<String>>,
 }
 
 impl Backend for Flaky {
@@ -35,6 +40,7 @@ impl Lease for Flaky {
                 scope: token.scope.clone(),
             });
         }
+        self.renewed.lock().unwrap().push(token.scope.clone());
         self.inner.renew(token, ttl).await
     }
     async fn release(&self, token: &FenceToken) -> LeaseResult<()> {
@@ -49,6 +55,7 @@ async fn fence_of(h: &Host) -> (DiskFence, Arc<Flaky>) {
     let lease = Arc::new(Flaky {
         inner: h.plat().await.lease.clone(),
         lost: AtomicBool::new(true),
+        renewed: Default::default(),
     });
     let (platform, routing) = (h.planes.platform.clone(), h.planes.routing.clone());
     let fence = DiskFence::new(platform, routing, lease.clone());
@@ -119,6 +126,48 @@ async fn a_fenced_vm_that_will_not_die_holds_up_no_other() {
     assert_fenced(&h, B).await;
     drop(stuck);
     assert_fenced(&h, A).await;
+}
+
+/// The lease of a sleeping disk is with its copy, a mail disk's on the other side: both are renewed.
+#[test]
+#[ignore = "on-box: needs root, loops and device-mapper"]
+fn the_leases_of_both_sides_copies_are_renewed() {
+    let tag = format!("{}renew-{}", prefix(), std::process::id());
+    let dir = Path::new("/var/tmp").join(&tag);
+    let ids = [tag.clone(), format!("{tag}.mail")];
+    let disks = Arc::new(DisksByRole::named(&dir, prefix()).unwrap());
+    let ran = catch_unwind(AssertUnwindSafe(|| {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let h = Host::new();
+            h.plat().await.data_disk = disks.clone();
+            let (mut fence, lease) = fence_of(&h).await;
+            lease.lost.store(false, Ordering::SeqCst);
+            let mut copiers = Vec::new();
+            for id in &ids {
+                let copies = disks.copies_of(id).unwrap();
+                std::fs::write(copies.img(id), vec![1u8; 8 << 20]).unwrap();
+                copiers.push(copies.prepare(id).unwrap());
+                let d = copies.build(id).unwrap().upgrade().unwrap();
+                d.freeze_asleep().unwrap();
+                let token = lease.acquire(id, "test-host", DISK_LEASE_TTL).await;
+                assert!(copies.keep(id, token.unwrap()).is_none());
+            }
+            fence.tick().await;
+            let mut renewed = std::mem::take(&mut *lease.renewed.lock().unwrap());
+            renewed.sort();
+            assert_eq!(renewed, ids);
+        });
+    }));
+    let ended = ids.each_ref().map(|id| {
+        let copies = disks.copies_of(id).unwrap();
+        copies.end(id).map(drop)
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    ran.unwrap();
+    for e in ended {
+        e.unwrap();
+    }
 }
 
 #[test]

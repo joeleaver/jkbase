@@ -115,7 +115,7 @@ impl Sleeper {
         if let Some(copied) = plat.sleeps.copied_in_test.clone() {
             return Some(Self::new(copied));
         }
-        let copies = plat.data_disk.copies()?;
+        let copies = plat.data_disk.copies_of(id)?;
         copies.devices(id)?;
         Some(Self::new(Arc::new(Devices {
             copies: copies.clone(),

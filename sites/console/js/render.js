@@ -36,7 +36,7 @@ export function render() {
   app.appendChild(view);
 
   // Auto-focus first visible input
-  var firstInput = app.querySelector("input:not([disabled])");
+  var firstInput = app.querySelector("input:not([disabled]):not([data-nofocus])");
   if (firstInput && document.activeElement && !document.activeElement.matches("input")) {
     firstInput.focus();
   }

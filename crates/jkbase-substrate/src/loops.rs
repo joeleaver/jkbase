@@ -31,7 +31,8 @@ pub(crate) struct Loops {
     kernel: Arc<dyn Kernel>,
 }
 
-/// Keeps a loop, and so its number, bound to its image until dropped. Close it with [`Pin::close`].
+/// Keeps a loop, and so its number, bound to its image until dropped. Close it with [`Pin::close`]. Also
+/// a copy's live device, which can't be removed then (`pins.rs`).
 pub(crate) struct Pin(Box<dyn Held>);
 
 impl Pin {
@@ -41,22 +42,28 @@ impl Pin {
     /// `write_out`: write them first, whoever else has the loop open. udev looks into a loop whose
     /// writer has closed it, and would otherwise leave them to the next one who closes it. Only once
     /// the writer is dead: a live one keeps making more.
-    pub(crate) fn close(self, write_out: bool) -> Closing {
+    pub(crate) fn close(all: Vec<(PathBuf, Pin)>, write_out: bool) -> Closing {
         let (closed, closing) = watch::channel(None);
         tokio::task::spawn_blocking(move || {
-            if write_out && let Err(e) = self.0.write_out() {
-                // An old error can end it before it began: nothing may be left for a later close.
-                let _ = self.0.write_out();
-                let _ = closed.send(Some(e.to_string()));
+            for (_, Pin(held)) in all {
+                if write_out && let Err(e) = held.write_out() {
+                    // An old error can end it before it began: nothing may be left for a later close.
+                    let _ = held.write_out();
+                    let _ = closed.send(Some(e.to_string()));
+                }
             }
-            drop(self);
             drop(closed);
         });
         Closing(closing)
     }
+
+    /// The loop stays bound when its last user closes it, unless that is asked for again.
+    pub(crate) fn stay(&self) -> Result<()> {
+        Ok(self.0.stay()?)
+    }
 }
 
-/// A [`Pin`] being closed.
+/// The [`Pin`]s of a disk being closed.
 #[derive(Clone)]
 pub(crate) struct Closing(watch::Receiver<Option<String>>);
 
@@ -179,17 +186,24 @@ impl Loops {
     /// Hold `dev`, just bound to `img`, open. An error if it is no longer `img`'s.
     pub(crate) async fn pin(&self, dev: &str, img: &Path) -> Result<Pin> {
         let (l, d, i) = (self.clone(), dev.to_string(), img.to_path_buf());
-        blocking(move || {
-            let held = l.kernel.open(&d)?;
-            if held.backing()? == identity(&i)? {
-                return Ok(Pin(held));
-            }
-            Err(SubstrateError::Backend(format!(
-                "{d} is not bound to {}",
-                i.display()
-            )))
-        })
-        .await
+        blocking(move || l.pin_now(&d, &i)).await
+    }
+
+    /// [`pin`](Self::pin) for a thread that may wait.
+    pub(crate) fn pin_now(&self, dev: &str, img: &Path) -> Result<Pin> {
+        let held = self.kernel.open(dev)?;
+        if held.backing()? == identity(img)? {
+            return Ok(Pin(held));
+        }
+        Err(SubstrateError::Backend(format!(
+            "{dev} is not bound to {}",
+            img.display()
+        )))
+    }
+
+    /// Hold a device open whose number the caller then checks.
+    pub(crate) fn open(&self, dev: &str) -> Result<Pin> {
+        Ok(Pin(self.kernel.open(dev)?))
     }
 
     /// Unbind `dev`, which a record says is `img`'s, if that is still so. The image may be deleted.
@@ -333,15 +347,17 @@ pub(crate) mod tests {
         backing_file: PathBuf,
         pub(crate) bound: Mutex<Option<PathBuf>>,
         pub(crate) other: PathBuf,
-        users: AtomicUsize,
+        pub(crate) users: AtomicUsize,
         /// Move on between the look and the open.
         early: bool,
-        autoclear: AtomicBool,
+        pub(crate) autoclear: AtomicBool,
         /// Its pages are being written for as long as somebody holds this.
         pub(crate) pages: Mutex<()>,
         pub(crate) written: AtomicUsize,
         /// No room for them.
         pub(crate) full: AtomicBool,
+        /// For the first of them only.
+        pub(crate) fails_once: AtomicBool,
     }
 
     impl Fake {
@@ -350,7 +366,7 @@ pub(crate) mod tests {
                 self.bind(Some(self.other.clone()));
             }
         }
-        fn bind(&self, to: Option<PathBuf>) {
+        pub(crate) fn bind(&self, to: Option<PathBuf>) {
             let name = to.as_ref().map(|p| p.display().to_string());
             std::fs::write(&self.backing_file, name.unwrap_or_default()).unwrap();
             *self.bound.lock().unwrap() = to;
@@ -383,10 +399,14 @@ pub(crate) mod tests {
             self.0.autoclear.store(true, SeqCst);
             Ok(())
         }
+        fn stay(&self) -> std::io::Result<()> {
+            self.0.autoclear.store(false, SeqCst);
+            Ok(())
+        }
         fn write_out(&self) -> std::io::Result<()> {
             let _written = self.0.pages.lock().unwrap();
             self.0.written.fetch_add(1, SeqCst);
-            if self.0.full.load(SeqCst) {
+            if self.0.fails_once.swap(false, SeqCst) || self.0.full.load(SeqCst) {
                 return Err(std::io::ErrorKind::StorageFull.into());
             }
             Ok(())
@@ -417,6 +437,7 @@ pub(crate) mod tests {
             pages: Mutex::default(),
             written: AtomicUsize::new(0),
             full: AtomicBool::new(false),
+            fails_once: AtomicBool::new(false),
         });
         l.kernel = Arc::new(FakeKernel(fake.clone()));
         // Nothing here waits for a loop to go, so a busy machine must not run into the limit.
@@ -458,7 +479,10 @@ pub(crate) mod tests {
         let pin = l.pin("/dev/loop-n", &img).await.unwrap();
         fake.move_on();
         assert_eq!(*fake.bound.lock().unwrap(), Some(img.clone()));
-        pin.close(false).done().await.unwrap();
+        Pin::close(vec![("/dev/loop-n".into(), pin)], false)
+            .done()
+            .await
+            .unwrap();
         assert!(l.release("/dev/loop-n", &img).await.unwrap());
         assert_eq!(*fake.bound.lock().unwrap(), None, "still bound");
         let _ = std::fs::remove_dir_all(&d);

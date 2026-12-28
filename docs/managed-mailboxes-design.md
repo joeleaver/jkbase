@@ -330,8 +330,8 @@ has open go on, as others may be behind it; one that gives another wrong passwor
 one mailbox. So a device that keeps trying an old password shuts out its own address for that project,
 again and again until it is corrected, and no other address.
 
-The console shows failures per mailbox and the refused addresses, and can clear them. That isn't built
-yet: it comes with the console's page (PR 11).
+The console is to show failures per mailbox and the refused addresses, and clear them. That isn't in the
+console yet, as no API gives them; the API is a piece of its own.
 
 ### 4.4 Passwords
 
@@ -891,6 +891,14 @@ module). In order: approval state and a request button; domains with each DNS re
 button; mailboxes with use, quota, aliases, devices, held mail, invite, suspend, delete; sending (caps, use, recent failures);
 client settings; backups (last good copy); Phase 1's settings. A project not approved sees only the first.
 
+Built (PR 11), with these differences. Held mail is one list, not inside each mailbox. A DNS record's status shows
+after "Check records". A project whose approval was revoked also sees what is held, and can delete it.
+
+Not in the console yet: the last good backup and the blocked sign-ins (§4.3), because no API gives them; and the
+operator's approval, limits and upgrade, because the operator's token is kept out of browsers (they stay in
+`jkbase mail`). A project's members see the results: the approval's state, the mailbox and sending limits, and
+that an upgrade is running.
+
 **Approval** is MB2's row, unchanged. **Revoke** stops everything and deletes nothing: new mail gets `550`, client
 sessions are cut, submissions refused, the VM is stopped cleanly, disk and copies stay. Approving again starts it. A jkbase
 admin can still export for a revoked customer. Deleting the project deletes the disk; its copies follow their own
@@ -1138,14 +1146,14 @@ else's.
 | 8 | **`personal`**, in two PRs. 8a: the stream's reader, records and rules. 8b: admission by VM role, one submission, failure notices, ids both ways | 8a: 2. 8b: 4, 6, 8a | test |
 | 9 | **Platform-domain grant** and reserved labels. The server can now do `platform-mail-domain` | 2, 8a | test |
 | 10 | 10a: **DAV through the proxy**. Built, off. 10b: SRV checks, autoconfig, autodiscover, Apple profile. Built, off; not tried with real programs | 4, 7 | 10a: test. 10b: customers |
-| 11 | **Console** Mail section | 2, 5 | customers |
+| 11 | **Console** Mail section (§8.3). Built. Not yet: last good backup, blocked sign-ins (no API), operator actions (CLI only; §8.3) | 2, 5 | customers |
 | 12 | **Upgrade** with copy and way back | 4 | customers |
 | 13 | **Backups for `.mail`**: copy job, keeper's check, restore, rehearsal | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
 | 14 | **Export**, in three PRs. 14a: one mailbox read into a tar archive (`jkbase-mail-admin/src/export/`). Built. 14b: the job, its API and command. Built, off. 14c: calendars and contacts in it. Built, off | 5 | customers |
 | 15 | **Source archive** and its URL | 3 | customers |
 | 16 | Holiday replies | 8b | later |
 | 17 | **Fork: deleted mail that isn't cleaned up yet counts** against its mailbox (§3.4) | 3 | customers |
-| 18 | **Wrong passwords per IP and project** (§4.3), counted from the VM's sign-in events | 5b, 7 | customers. Built, off; showing and clearing them comes with 11 |
+| 18 | **Wrong passwords per IP and project** (§4.3), counted from the VM's sign-in events | 5b, 7 | customers. Built, off; showing and clearing them needs an API first |
 | 19 | **Fork: a message with a bare CR or LF is refused** on every listener others reach. Some mail programs end a line there, and would see a second `From` that the script of 5a can't | 3 | customers |
 
 **4 comes in parts:** first the jail for a runtime VM (`crates/jkbase-orch/src/vm/jailed.rs`; which nothing uses yet), then the role

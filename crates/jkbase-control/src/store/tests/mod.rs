@@ -62,6 +62,7 @@ mod mailboxes;
 mod needs;
 mod new_host;
 mod priority;
+mod project_limit;
 mod project_owners;
 mod projects;
 mod quota;
@@ -72,6 +73,7 @@ mod served_deployments;
 mod slow_ledger;
 mod slow_set;
 mod snapshot;
+mod token_replace;
 mod usage;
 mod vm_slots;
 

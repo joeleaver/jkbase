@@ -1,4 +1,4 @@
-import { logout } from "./api.js";
+import { signedFetch } from "./api.js";
 import { render } from "./render.js";
 import { API, state } from "./state.js";
 
@@ -20,17 +20,12 @@ export function storageEndpoint() {
 // lives on the storage service itself.
 export function objApi(method, path, body) {
   var headers = {};
-  if (state.token) headers["Authorization"] = "Bearer " + state.token;
   var opts = { method: method, headers: headers };
   if (body !== undefined && body !== null) {
     headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
-  return fetch(storageEndpoint() + path, opts).then(function(res) {
-    if (res.status === 401) {
-      logout();
-      throw new Error("Session expired. Please sign in again.");
-    }
+  return signedFetch(storageEndpoint() + path, opts).then(function(res) {
     if (res.status === 204) return null;
     return res.json().then(function(data) {
       if (!res.ok) {
@@ -160,13 +155,10 @@ export function uploadObject(projectId, file) {
   var upBucket = state.currentBucket;
   var upPrefix = state.currentPrefix;
   var key = upPrefix + file.name;
-  var headers = {};
-  if (state.token) headers["Authorization"] = "Bearer " + state.token;
-  headers["Content-Type"] = file.type || "application/octet-stream";
-  fetch(storageEndpoint() + objBase(projectId) + "/" + encodeURIComponent(upBucket) +
+  var headers = { "Content-Type": file.type || "application/octet-stream" };
+  signedFetch(storageEndpoint() + objBase(projectId) + "/" + encodeURIComponent(upBucket) +
     "/object?key=" + encodeURIComponent(key), { method: "PUT", headers: headers, body: file })
     .then(function(res) {
-      if (res.status === 401) { logout(); throw new Error("Session expired. Please sign in again."); }
       if (res.ok) return null;
       return res.json().then(function(d) {
         throw new Error((d && (d.error || d.message)) || "Upload failed (" + res.status + ")");
@@ -207,12 +199,9 @@ export function deleteObject(projectId, key) {
 export function downloadObject(projectId, key) {
   state.objError = null;
   render();
-  var headers = {};
-  if (state.token) headers["Authorization"] = "Bearer " + state.token;
-  fetch(storageEndpoint() + objBase(projectId) + "/" + encodeURIComponent(state.currentBucket) +
-    "/object?key=" + encodeURIComponent(key) + "&download=1", { headers: headers })
+  signedFetch(storageEndpoint() + objBase(projectId) + "/" + encodeURIComponent(state.currentBucket) +
+    "/object?key=" + encodeURIComponent(key) + "&download=1", {})
     .then(function(res) {
-      if (res.status === 401) { logout(); throw new Error("Session expired. Please sign in again."); }
       if (!res.ok) throw new Error("Download failed (" + res.status + ")");
       return res.blob();
     }).then(function(blob) {

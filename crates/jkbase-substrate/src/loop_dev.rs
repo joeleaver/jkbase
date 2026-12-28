@@ -29,6 +29,8 @@ pub(crate) trait Held: Send + Sync {
     fn backing(&self) -> io::Result<(u64, u64)>;
     /// Unbind the loop when its last user closes it, this one included.
     fn clear(&self) -> io::Result<()>;
+    /// Leave the loop bound when its last user closes it, as `losetup` makes one.
+    fn stay(&self) -> io::Result<()>;
     /// Write the loop's pages to its image, also those that others wrote.
     fn write_out(&self) -> io::Result<()>;
 }
@@ -78,6 +80,7 @@ struct LoopConfig {
 
 // `linux/loop.h`; the libc crate has none of them.
 const LOOP_CLR_FD: u32 = 0x4C01;
+const LOOP_SET_STATUS64: u32 = 0x4C04;
 const LOOP_GET_STATUS64: u32 = 0x4C05;
 const LOOP_CONFIGURE: u32 = 0x4C0A;
 const LOOP_CTL_GET_FREE: u32 = 0x4C82;
@@ -135,6 +138,32 @@ pub(crate) fn bind(
 
 /// Device and inode number of the file an open loop is bound to.
 pub(crate) fn backing(file: &File) -> io::Result<(u64, u64)> {
+    status(file).map(|info| (info.device, info.inode))
+}
+
+/// Take `LO_FLAGS_AUTOCLEAR` from the open loop. It is one of the few flags the kernel lets go of again
+/// (`LOOP_SET_STATUS_CLEARABLE_FLAGS`); size and offset stay, so no page is dropped.
+///
+/// Also while device-mapper has the loop, which claims it: the kernel asks for a claim of its own at most
+/// for a new size or offset. Only 6.19-rc6 to rc8 asked for any change (08e136ebd193, taken back by
+/// a6abd64e145c before 6.19). `EBUSY` there is an error like any other.
+fn stay(file: &File) -> io::Result<()> {
+    let mut info = status(file)?;
+    if info.flags & LO_FLAGS_AUTOCLEAR == 0 {
+        return Ok(());
+    }
+    info.flags &= !LO_FLAGS_AUTOCLEAR;
+    // SAFETY: the descriptor is open, and the kernel reads one `loop_info64`.
+    if unsafe { libc::ioctl(file.as_raw_fd(), LOOP_SET_STATUS64 as _, &info) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    match status(file)?.flags & LO_FLAGS_AUTOCLEAR {
+        0 => Ok(()),
+        _ => Err(io::Error::other("the loop still goes with its last user")),
+    }
+}
+
+fn status(file: &File) -> io::Result<LoopInfo64> {
     // SAFETY: plain integers, for which all zeroes is a value.
     let mut info: LoopInfo64 = unsafe { std::mem::zeroed() };
     // SAFETY: the descriptor is open, and the kernel writes one `loop_info64` to `info`.
@@ -148,7 +177,7 @@ pub(crate) fn backing(file: &File) -> io::Result<(u64, u64)> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok((info.device, info.inode))
+    Ok(info)
 }
 
 /// Unbind the loop `dev`, held open as `file`, when its last user closes it.
@@ -171,6 +200,10 @@ impl Held for Open {
 
     fn clear(&self) -> io::Result<()> {
         clear(&self.dev, &self.file)
+    }
+
+    fn stay(&self) -> io::Result<()> {
+        stay(&self.file)
     }
 
     fn write_out(&self) -> io::Result<()> {
@@ -228,5 +261,34 @@ mod tests {
         std::fs::remove_file(&img).unwrap();
         assert!(got.iter().all(|b| *b == 7), "lost what the user wrote");
         assert_eq!(left.unwrap_err().raw_os_error(), Some(libc::ENXIO));
+    }
+
+    /// The copier's loop goes with its last user, until it is told to stay.
+    #[test]
+    #[ignore = "needs root + losetup"]
+    fn a_loop_that_stays_outlives_its_last_user() {
+        let img = std::env::temp_dir().join(format!("jkb-loop-stay-{}.img", std::process::id()));
+        File::create(&img).unwrap().set_len(8 << 20).unwrap();
+        let file = File::options().read(true).write(true).open(&img).unwrap();
+        for stays in [false, true] {
+            let (dev, held) = bind(&file, &img, &|_| {}).unwrap();
+            let dev = dev.to_str().unwrap();
+            let ours = backing(&held).unwrap();
+            if stays {
+                Linux.open(dev).unwrap().stay().unwrap();
+            }
+            drop(held);
+            // udev's look can keep it a little longer.
+            let _ = std::process::Command::new("udevadm")
+                .args(["settle", "--timeout=10"])
+                .status();
+            std::thread::sleep(Duration::from_millis(200));
+            let now = Linux.open(dev).and_then(|l| l.backing()).ok();
+            if stays {
+                Linux.open(dev).unwrap().clear().unwrap();
+            }
+            assert_eq!(now == Some(ours), stays);
+        }
+        std::fs::remove_file(&img).unwrap();
     }
 }
