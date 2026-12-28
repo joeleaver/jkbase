@@ -1,7 +1,7 @@
 //! An app's disk never waits for, or goes by, anything about mail; and with `--mail`, one project's fault
 //! is its own.
 
-use super::super::mail::after;
+use super::super::mail::{after, what};
 use super::mail::{Mail, machine, machine_of};
 use super::*;
 use jkbase_control::store::test_support::{
@@ -161,15 +161,20 @@ async fn one_projects_mail_keeps_no_others_from_its_disk() {
 async fn one_unreadable_backup_row_keeps_no_others_from_their_disks() {
     let m = machine(false).await;
     let s = m.l.control();
-    let (mbx, kind) = ("mbx-0123456789abcdef0123456789abcdef", ItemKind::Mail);
-    let generation = s.project_generation(OTHER).unwrap().unwrap();
-    let item = s.backup_item(OTHER, &generation, kind, mbx).unwrap();
+    s.approve_mail(OTHER, "", 1).unwrap();
+    let share = u64::from(jkbase_common::mailbox::MAIL_VM_SHARE_MIB);
+    s.enable_mailboxes(OTHER, "tenant", share, 1).unwrap();
+    let plane = s.mailbox_plane(OTHER).unwrap().unwrap();
+    let plane = s.record_mail_vm(&plane).unwrap().plane;
+    let mbx = what(&plane.mbx_id);
+    let item = s.backup_item(OTHER, &plane.generation, ItemKind::Mail, &mbx);
+    let item = item.unwrap();
     put_raw_backup_item(&s, &item, b"no json");
     drop(s);
     let r = m.l.run(&["--mail", "--all"]).await;
     assert_eq!(r.code, 1, "{}", r.out);
     assert!(r.out.contains("In place: shop."), "{}", r.out);
-    assert!(r.err.contains("other"), "{}", r.err);
+    assert!(r.err.contains(": other"), "{}", r.err);
     m.assert_placed(false, "beside an unreadable row");
 }
 
