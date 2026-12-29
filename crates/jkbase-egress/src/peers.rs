@@ -17,7 +17,7 @@
 //!   cancelled tasks, never hands out an IP with an old connection still attached;
 //! - what the registry can't see — a connection still in a listener's accept backlog, or a
 //!   socket closed just before the release and orphaned with unacked data — the lease's
-//!   release destroys at the kernel (`ss -K dst <ip>`, `build_orchestrator::lease`).
+//!   release destroys at the kernel (`ss -K dst <ip>`, `jkbase_build::lease`).
 
 use std::collections::HashMap;
 use std::future::Future;

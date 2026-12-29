@@ -586,8 +586,9 @@ cmd_test() {
     # rustup + pollute target/ ownership), then run just the binaries under sudo.
     say "Compiling the test binaries (as $USER)…"
     local testbins=() testbin crate target
-    # Crate and target: the builds' on-box tests are jkbase-build's, the server's VMs' its own.
-    for crate in jkbase-build:jkbase_build jkbase-server:jkbase-server; do
+    # Crate and target: every crate cut out of the server that has on-box tests, then the server itself.
+    for crate in jkbase-storage:jkbase_storage jkbase-offsite:jkbase_offsite jkbase-egress:jkbase_egress \
+        jkbase-build:jkbase_build jkbase-server:jkbase-server; do
         target="${crate#*:}"; crate="${crate%%:*}"
         testbin="$(cargo test -p "$crate" --no-run --message-format=json 2>/dev/null \
             | python3 -c 'import json,sys

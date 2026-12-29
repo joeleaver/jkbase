@@ -6,7 +6,7 @@
 //! every tenant's data disks.
 //!
 //! Every build JOB, of every tenant, reserves before it writes anything everything it may make
-//! the host write (`build_orchestrator::job_need`: its own files, and the drives and allowances
+//! the host write (`crate::job_need`: its own files, and the drives and allowances
 //! of the build VMs it may run at once), in ONE admission, by the same fair per-tenant policy
 //! as memory (`fair_admission`), and releases each part once the files it covers are gone.
 //! - **Capacity** = the filesystem's free space (statvfs, re-sampled at every admission) minus

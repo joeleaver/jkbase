@@ -1,7 +1,7 @@
 //! The per-target artifact cache (`buildcache/<project>/targets/<tag>/<key>/`): one entry per
 //! build key, an `entry.json` record beside the artifact files it lists.
 //!
-//! P0-BC-1 (as for the warm cache images, `build_orchestrator::warm_cache::lineage`): an entry is
+//! P0-BC-1 (as for the warm cache images, `crate::warm_cache::lineage`): an entry is
 //! reused only by the project INCARNATION that built it. Its record names the project
 //! generation (`Store::project_generation`) it was stored under, and a lookup by any other
 //! generation — or of a record with none — is a miss that deletes the entry. A slug that is
