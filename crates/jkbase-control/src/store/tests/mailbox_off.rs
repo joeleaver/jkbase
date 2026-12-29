@@ -74,7 +74,7 @@ fn off_and_on_again_is_the_same_plane_with_all_it_had() {
     let seen = plane(&s);
     assert_eq!(off(&s), PlaneDisable::Already(seen.clone()));
     assert_eq!(plane(&s), seen);
-    let log = s.list_mailbox_changes("a", 10).unwrap().unwrap();
+    let log = s.mailbox_changes("a", 10).unwrap();
     assert_eq!(log.iter().filter(|e| e.what == "disable").count(), 1);
     assert!(log.iter().any(|e| e.what == "disable" && e.who == "t1"));
 
@@ -166,7 +166,10 @@ fn off_stays_off_through_a_revoke_and_a_new_approval() {
     assert!(matches!(off(&s), PlaneDisable::Already(_)));
     s.approve_mail("a", "", NOW).unwrap();
     assert!(s.mail_vm_may_run("a").is_err());
-    assert_eq!(s.mailbox_rcpt("x@a.example").unwrap(), MailboxRcpt::Nobody);
+    assert_eq!(
+        s.mailbox_rcpt("x@a.example").unwrap(),
+        MailboxRcpt::NotAMailbox
+    );
     assert!(!plane(&s).state.keeps_names());
     assert!(matches!(enable(&s), PlaneEnable::Enabled(_)));
 }
@@ -182,10 +185,11 @@ fn deleting_the_mail_leaves_the_project_its_domain_and_its_limit() {
     assert_eq!(delete(&s), PlaneDelete::NotOff(PlaneState::On));
     assert_eq!(plane(&s), was, "nothing is written");
     off(&s);
-    let (project, domains) = (
-        s.get_project("a").unwrap(),
-        s.list_mail_domains("a").unwrap(),
-    );
+    let beside = || {
+        let domains = s.list_mail_domains("a").unwrap();
+        format!("{:?} {domains:?}", s.get_project("a").unwrap())
+    };
+    let was_beside = beside();
     let needs = s.needs().unwrap();
     let other = s.mailbox_plane("b").unwrap();
 
@@ -199,13 +203,12 @@ fn deleting_the_mail_leaves_the_project_its_domain_and_its_limit() {
         MailboxDelivery::Answer(DeliverResponse::Purged)
     ));
     assert!(s.mail_disks().unwrap().is_empty());
-    assert_eq!(s.mailbox_rcpt(JO).unwrap(), MailboxRcpt::Nobody);
+    assert_eq!(s.mailbox_rcpt(JO).unwrap(), MailboxRcpt::NotAMailbox);
     // The server may delete the VM and the disk because the store says so.
     let left = s.mail_vms_to_remove().unwrap();
     assert_eq!((left.len(), &left[0].mbx_id), (1, &was.mbx_id));
 
-    assert_eq!(s.get_project("a").unwrap(), project);
-    assert_eq!(s.list_mail_domains("a").unwrap(), domains);
+    assert_eq!(beside(), was_beside);
     assert!(s.mail_approved("a").unwrap());
     assert_eq!(s.needs().unwrap(), needs, "a need is never taken back");
     assert_eq!(s.mailbox_plane("b").unwrap(), other);
@@ -232,11 +235,11 @@ fn only_the_owner_and_only_of_this_incarnation() {
     }
     assert_eq!(plane(&s), was);
     // Deleted and made again under its name, with the cleanup of the first one still to come.
+    let mut again = s.get_project("a").unwrap().unwrap();
+    again.generation = None;
     s.delete_project("a").unwrap();
     s.clear_project_tombstone("a").unwrap();
-    let project = serde_json::json!({"id": "a", "name": "a", "tenant_id": "t1", "created_at": 9});
-    s.create_project(&serde_json::from_value(project).unwrap())
-        .unwrap();
+    s.create_project(&again).unwrap();
     assert_eq!(off(&s), PlaneDisable::NotEnabled);
     assert_eq!(delete(&s), PlaneDelete::NotEnabled);
 }
@@ -258,7 +261,10 @@ fn a_project_with_mail_is_deleted_only_with_a_word_about_it() {
         other => panic!("{other:?}"),
     };
     let (_d, s, _) = one();
-    let rows = || (s.get_project("a").unwrap(), s.mailbox_plane("a").unwrap());
+    let rows = || {
+        let project = format!("{:?}", s.get_project("a").unwrap());
+        (project, s.mailbox_plane("a").unwrap())
+    };
     let before = rows();
     assert_eq!(has(&s), Some(1));
     assert_eq!(rows(), before);
