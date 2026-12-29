@@ -186,6 +186,29 @@ pub fn edit_backup_copy(
     edit_row(store, BACKUP_COPIES, &key, edit);
 }
 
+/// A day goes by for what counts against the copies a day, of every item: all of it was sent
+/// a day and a second earlier, as what was sent just a day ago still counts. An upload
+/// that never became a copy is among it, so nobody waits for that one's end any more.
+pub fn copies_sent_a_day_earlier(store: &Store) {
+    let txn = store.db.begin_write().unwrap();
+    {
+        let mut table = txn.open_table(BACKUP_COPIES_SENT).unwrap();
+        let mut keys = Vec::new();
+        for row in table.iter().unwrap() {
+            keys.push(row.unwrap().0.value().to_string());
+        }
+        for key in keys {
+            let mut parts = key.splitn(3, ':');
+            let mut part = || parts.next().unwrap();
+            let (item, unix, name) = (part(), part().parse::<u64>().unwrap(), part());
+            table.remove(key.as_str()).unwrap();
+            let earlier = format!("{item}:{:020}:{name}", unix - 86_401);
+            table.insert(earlier.as_str(), &[][..]).unwrap();
+        }
+    }
+    txn.commit().unwrap();
+}
+
 /// Make the row of `item` these bytes, as a fault or a newer server would.
 pub fn plant_item_row(store: &Store, item: &ItemId, row: &[u8]) {
     plant(store, BACKUP_ITEMS, &item.to_hex(), Some(row));
