@@ -50,9 +50,12 @@ pass=(tools/onbox-ns.sh env JKB_DATA="$D/data" JKB_FC="$FC/firecracker-v1.15.1-x
     JKB_ROOTFS="$P/rootfs.ext4" JKB_BASELAYERS="$P/baselayers" JKB_BIN="$T/debug" JKB_CHECK_SOCKET="$D/check.sock"
     JKB_KEEPER_UID="$(id -u)")
 test=("$BIN" --ignored --exact --nocapture mail_vm::onbox::rehearsal::mail_comes_back_from_its_nightly_copy)
-# The world takes a machine without other VMs only.
+# The world takes a free machine only: no VMs, and no other on-box pass between two of its own.
+taken() {
+    pgrep firecracker >/dev/null || [ -e /run/netns/jkonbox ] || [ -e /sys/fs/cgroup/jkbase-mail ]
+}
 for _ in $(seq 720); do
-    pgrep firecracker >/dev/null || break
+    taken || break
     sleep 5
 done
 if ! sudo "${pass[@]}" "${test[@]}"; then
