@@ -77,7 +77,7 @@ async fn hear(checks: &mut Checks, id: &str, incarnation: u64, verdict: Verdict)
 
 async fn hear_at(checks: &mut Checks, id: &str, incarnation: u64, verdict: Verdict, now: Instant) {
     let o = found(verdict);
-    let task = checks.asked.spawn(async move { o });
+    let task = checks.asked.spawn(async move { Heard::Check(o, None) });
     checks.askers.insert(task.id(), (id.into(), incarnation));
     until("it ends", async || {
         checks.collect_at(now);
@@ -86,10 +86,11 @@ async fn hear_at(checks: &mut Checks, id: &str, incarnation: u64, verdict: Verdi
     .await;
 }
 
-/// Nobody but Firecracker's `GET /` hears of a verdict: the VM, its process, its lock, its disk and the
-/// platform's account of it are as before.
+/// Only "guest" has the VM looked at once more, for a step, and as this guest doesn't hang, none is taken.
+/// Nobody but Firecracker's `GET /` hears of any other verdict. The VM, its process, its lock, its disk and
+/// the platform's account of it are as before.
 #[tokio::test]
-async fn no_verdict_does_anything_to_a_vm() {
+async fn no_verdict_but_guest_comes_near_a_step_and_none_restarts() {
     let host = Host::new();
     for id in [APP, "vmops-a.db"] {
         let mut fc = host.run_vm(id).await;
@@ -100,12 +101,15 @@ async fn no_verdict_does_anything_to_a_vm() {
         let log = Kept::default();
         let logs = log.capture();
         let mut now = Instant::now();
+        let mut may_ask = false;
         for verdict in every_verdict() {
+            may_ask |= verdict == Verdict::Guest;
             // Long enough for each rule that waits ten minutes.
             for _ in 0..5 {
                 now += records::LASTS / 2;
                 hear_at(&mut checks, id, before, verdict.clone(), now).await;
             }
+            assert_eq!(guest.was_asked("disk="), may_ask, "{id}: {verdict:?}");
         }
         drop(logs);
         // Once for "guest" and "silent", which follow each other.
@@ -267,7 +271,7 @@ async fn a_host_whose_disk_hangs_hangs_nothing_else() {
     let dir = host.dir.path().join("diagnostics/vmops-a");
     let write = || report::write(vms.clone(), APP.into(), n, found(Verdict::Guest));
     // Under way is not hanging.
-    assert!(write().await);
+    assert!(write().await.is_some());
     assert_eq!(reports(&dir), 1);
     assert!(began.elapsed() < Duration::from_secs(1));
     until("the host is in doubt", async || {
@@ -276,7 +280,7 @@ async fn a_host_whose_disk_hangs_hangs_nothing_else() {
     .await;
     let log = Kept::default();
     let _log = log.capture();
-    assert!(!write().await);
+    assert!(write().await.is_none());
     assert_eq!((reports(&dir), log.count("no report now")), (1, 1));
     assert!(matches!(
         vms.own_disk.ask(Instant::now()),
@@ -293,11 +297,17 @@ async fn a_report_is_of_the_vm_that_was_looked_at() {
     let vms = Arc::new(vms_of(&host));
     let n = host.plat().await.vm_incarnations.current(APP).unwrap();
     let dir = host.dir.path().join("diagnostics/vmops-a");
-    assert!(!report::write(vms.clone(), APP.into(), n + 1, found(Verdict::Guest)).await);
+    let other = report::write(vms.clone(), APP.into(), n + 1, found(Verdict::Guest));
+    assert_eq!(other.await, None);
     assert_eq!(reports(&dir), 0);
-    assert!(report::write(vms, APP.into(), n, found(Verdict::Guest)).await);
-    let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
-    let text = std::fs::read_to_string(file.path()).unwrap();
+    let path = report::write(vms.clone(), APP.into(), n, found(Verdict::Guest));
+    let path = path.await.unwrap();
+    report::add(&vms.aside, APP, path.clone(), "a step".into()).await;
+    let gone = dir.join("gone");
+    report::add(&vms.aside, APP, gone.clone(), "a step".into()).await;
+    assert!(!gone.exists());
+    let text = std::fs::read_to_string(path).unwrap();
+    assert!(text.ends_with(" a step\n"), "{text}");
     for part in [
         "(App)",
         "Guest",
@@ -327,7 +337,9 @@ async fn each_vm_of_a_project_has_its_own_report() {
     let _log = log.capture();
     let write = async |id: &str| {
         let n = host.plat().await.vm_incarnations.current(id).unwrap();
-        report::write(vms.clone(), id.into(), n, found(Verdict::Guest)).await
+        report::write(vms.clone(), id.into(), n, found(Verdict::Guest))
+            .await
+            .is_some()
     };
     assert!(write(db).await, "it waits for the app's");
     assert!(!write(APP).await);
@@ -393,25 +405,33 @@ fn one_alert_for_the_host_and_one_when_it_is_over() {
 }
 
 #[test]
-fn each_kind_has_its_line_and_says_that_nothing_was_done() {
+fn each_kind_has_its_line_and_says_what_is_done() {
     let say = |line| Say {
         line,
         ..Say::default()
     };
-    let told = |v: Verdict, s: Say| {
+    let told_with = |v: Verdict, s: Say, no_steps| {
         let log = Kept::default();
         let _log = log.capture();
-        tell("shop.db", &found(v), &s);
+        tell("shop.db", &found(v), &s, no_steps);
         String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
     };
+    let told = |v, s| told_with(v, s, None);
     assert_eq!(told(Verdict::Guest, Say::default()), "");
-    for (kind, v) in [
-        (Kind::Host, Verdict::Host { own: false }),
-        (Kind::Guest, Verdict::Guest),
-        (Kind::Silent, Verdict::Silent),
+    let had = told_with(
+        Verdict::Guest,
+        say(Some(Some(Kind::Guest))),
+        Some("had them"),
+    );
+    assert!(had.contains("had them") && !had.contains("pause"), "{had}");
+    let nothing = "nothing is done";
+    for (kind, v, then) in [
+        (Kind::Host, Verdict::Host { own: false }, nothing),
+        (Kind::Guest, Verdict::Guest, "a pause and resume"),
+        (Kind::Silent, Verdict::Silent, nothing),
     ] {
         let line = told(v, say(Some(Some(kind))));
-        for part in ["ERROR", "shop.db", "Db", kind.word(), "nothing is done"] {
+        for part in ["ERROR", "shop.db", "Db", kind.word(), then] {
             assert!(line.contains(part), "{part}: {line}");
         }
         assert_eq!(line.lines().count(), 1);

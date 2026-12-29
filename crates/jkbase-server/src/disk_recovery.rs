@@ -1,8 +1,9 @@
 //! What a server that died in the middle of a disk copy left of its VMs, seen to by the next one before
 //! it adopts them (docs/disk-backups-design.md, "If something crashes").
 //!
-//! - A VM whose disk has no device of a copy is none of this module's business. A copy pauses a VM only
-//!   while its devices exist, so without one there is nothing to look for, wait for or write.
+//! - A VM whose disk has no device of a copy is none of this module's business, unless the disk check took
+//!   a step for it (`disk_health/ledger.rs`). A copy pauses a VM only while its devices exist, so without
+//!   either there is nothing to look for, wait for or write.
 //! - Otherwise the VM is resumed if it is paused, and a live device it may be on is made known, as the
 //!   server that made it knew it. Adoption takes the VM where it is, and the sweep (`disk_sweep.rs`)
 //!   brings it back on to a loop while the server runs, as it does after a copier that gave up.
@@ -10,9 +11,10 @@
 //!   a live device that isn't known here. Nothing here writes to a disk, so no slow one leads to that.
 
 use crate::adoption::{proc_alive_at, proc_starttime, socket_peer_pid};
+use crate::disk_health::ledger;
 use crate::disk_moves::{MARKS, doubt, forget_the_gone};
 use crate::ha_lease::DISK_LEASE_TTL;
-use crate::platform::PlatformState;
+use crate::platform::{PlatformState, unix_now};
 use crate::vm_identity::{VmRole, vm_id};
 use crate::vm_launch::Launcher;
 use crate::vm_lock::VmGuard;
@@ -69,17 +71,33 @@ impl Site {
     }
 }
 
-/// Before adoption: the VMs that a copy may have paused run, and the live devices are known.
+/// Before adoption: the VMs that a copy or a step of the disk check may have paused run, and the live
+/// devices are known.
 pub(crate) async fn settle(platform: &Arc<Mutex<PlatformState>>) {
-    if let Err(e) = forget_the_gone(Path::new(MARKS)) {
+    settle_by(platform, Path::new(MARKS)).await
+}
+
+async fn settle_by(platform: &Arc<Mutex<PlatformState>>, marks: &Path) {
+    if let Err(e) = forget_the_gone(marks) {
         warn!(error = %e, "marks of VMs that are gone stay");
     }
+    let stepped = ledger::left(marks, unix_now()).unwrap_or_else(|e| {
+        error!(error = %e, "which VMs the disk check took a step for can't be told");
+        vec![]
+    });
     let mut found = Vec::new();
     for site in Site::all(platform).await {
-        match site.copies.with_devices() {
-            Ok(ids) if ids.is_empty() => {}
-            Ok(ids) => found.push((site, ids)),
-            Err(e) => error!(error = %e, "devices of disk copies can't be listed"),
+        let mut ids = site.copies.with_devices().unwrap_or_else(|e| {
+            error!(error = %e, "devices of disk copies can't be listed");
+            vec![]
+        });
+        for id in stepped.iter().filter(|id| site.copies.place().is_of(id)) {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        if !ids.is_empty() {
+            found.push((site, ids));
         }
     }
     if found.is_empty() {
@@ -140,7 +158,7 @@ fn left_running(launcher: &Launcher, runtime_dir: &Path, ids: &[String]) -> Vec<
         let roots = match launcher.chroot_roots(id) {
             Ok(roots) => roots,
             Err(e) => {
-                error!(vm = %id, error = %e, "whether a disk copy left this VM paused can't be told");
+                error!(vm = %id, error = %e, "whether the server before left this VM paused can't be told");
                 return None;
             }
         };
@@ -164,7 +182,7 @@ async fn settle_within(
         Ok(Err(e)) => e.to_string(),
         Err(_) => format!("not done after {wait:?}"),
     };
-    error!(project = %id, error = %e, "what a disk copy left of this VM can't be put right before adoption");
+    error!(project = %id, error = %e, "what a disk copy or a step of the disk check left of this VM can't be put right before adoption");
 }
 
 fn settle_vm(lock: &VmGuard, site: &Site, pid: u32, socks: &[PathBuf]) -> Result<()> {
@@ -194,7 +212,7 @@ fn settle_vm(lock: &VmGuard, site: &Site, pid: u32, socks: &[PathBuf]) -> Result
         Ok(false) => {}
         // It may run all the same: adoption's own check says.
         Err(e) => {
-            error!(project = %id, error = %format!("{e:#}"), "whether a disk copy left this VM paused can't be told");
+            error!(project = %id, error = %format!("{e:#}"), "whether the server before left this VM paused can't be told");
         }
     }
     known.context("what is left of a disk copy isn't touched")?;

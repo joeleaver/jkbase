@@ -333,15 +333,15 @@ fn a_report_that_failed_is_tried_again_but_not_for_ever() {
         if say.report {
             tries += 1;
             // Another VM's by this name.
-            d.r.no_report("shop", 2);
+            d.r.reported("shop", 2, None);
             assert!(!d.next(&guest).report);
-            d.r.no_report("shop", 1);
+            d.r.reported("shop", 1, None);
         }
     }
     assert_eq!(tries, REPORT_TRIES);
     // Its failure comes when the hang is over: the next one's report is no second try.
     d.next(&found(Verdict::Well));
-    d.r.no_report("shop", 1);
+    d.r.reported("shop", 1, None);
     assert!(d.next(&guest).report);
     assert!(!d.next(&guest).report);
 }

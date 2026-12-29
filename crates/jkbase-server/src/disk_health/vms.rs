@@ -7,14 +7,16 @@ use super::Shared;
 use super::aside::Aside;
 use super::ask;
 use super::check::{NotNow, World};
+use super::hands::VmHands;
 use super::judge::{Answer, OwnDisk, Signals};
+use super::ledger::Ledger;
 use super::own_disk::HostDisk;
 use super::turns::Turns;
 use crate::adoption::proc_alive_at;
 use crate::agent_watchdog::diagnostics::cpu_usage_usec;
 use crate::disk_sweep::waits_for_a_disk;
 use crate::mail_vm::watch::is_down;
-use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
+use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle, unix_now};
 use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_launch::Launcher;
 use jkbase_control::store::{PlaneState, Store};
@@ -40,9 +42,10 @@ pub(super) struct Vms {
     pub(super) aside: Aside,
     pub(super) own_disk: HostDisk,
     pub(super) turns: Turns,
+    ledger: Arc<Ledger>,
 }
 
-/// The platform's state, to read: this check can't as much as name a way to change it.
+/// The platform's state, to read: what looks can't as much as name a way to change it ([`VmHands`] can).
 struct Seen<'a>(MutexGuard<'a, PlatformState>);
 
 impl Deref for Seen<'_> {
@@ -74,6 +77,7 @@ impl Vms {
     pub(super) fn new(platform: Arc<Mutex<PlatformState>>, own_disk: HostDisk) -> Self {
         Self {
             platform,
+            ledger: Arc::new(Ledger::new(own_disk.dir())),
             aside: Aside::default(),
             own_disk,
             turns: Turns::default(),
@@ -86,6 +90,7 @@ impl Vms {
             aside: with.aside.clone(),
             own_disk: with.own_disk.clone(),
             turns: with.turns.clone(),
+            ledger: with.ledger.clone(),
         }
     }
 
@@ -113,6 +118,11 @@ fn runs(plat: &PlatformState, id: &str) -> Option<u64> {
 /// The VM's incarnation, if it runs with a data disk and nobody is at work on it: a deploy, a sleep, a
 /// move, an upgrade and the steps after a restore each say so before they begin.
 fn at_rest(plat: &PlatformState, id: &str) -> Option<u64> {
+    undisturbed(plat, id).filter(|_| !plat.vm_locks.is_taken(id))
+}
+
+/// [`at_rest`], for who has the VM's lock itself.
+pub(super) fn undisturbed(plat: &PlatformState, id: &str) -> Option<u64> {
     let (project, role) = split_vm_id(id);
     let in_steps = match role {
         VmRole::App | VmRole::Db => false,
@@ -120,7 +130,6 @@ fn at_rest(plat: &PlatformState, id: &str) -> Option<u64> {
     };
     let in_hands = in_steps
         || plat.closing
-        || plat.vm_locks.is_taken(id)
         || plat.deploying.contains(project)
         || plat.fc_stopping.contains_key(id)
         || !plat.disk_tokens.contains_key(id);
@@ -251,6 +260,39 @@ impl World for Vms {
 }
 
 impl Vms {
+    /// What may be done to `id` after a "guest", whose report is at `path`.
+    pub(super) fn hands(self: Arc<Self>, id: &str, path: PathBuf) -> VmHands {
+        VmHands {
+            platform: self.platform.clone(),
+            ledger: self.ledger.clone(),
+            aside: self.aside.clone(),
+            vms: self,
+            id: id.into(),
+            path,
+        }
+    }
+
+    /// Why no step may follow a "guest" about this VM, if none may.
+    pub(super) async fn no_steps(&self, id: &str, incarnation: u64) -> Option<&'static str> {
+        let fc = match self.vm(id).await {
+            Ok(vm) if vm.incarnation == incarnation => vm.fc,
+            _ => return Some("the VM is changing"),
+        };
+        let (ledger, vm) = (self.ledger.clone(), id.to_string());
+        let ask = move || ledger.refuses(&vm, &fc, unix_now());
+        let asked = (self.aside).run(format!("steps {id}"), READ_WAIT, ask);
+        asked.await.unwrap_or(Some("its steps can't be looked up"))
+    }
+
+    /// Its disk answers.
+    pub(super) async fn hang_is_over(&self, id: &str) {
+        let (ledger, vm) = (self.ledger.clone(), id.to_string());
+        let note = move || ledger.over(&vm);
+        (self.aside)
+            .run(format!("steps {id}"), READ_WAIT, note)
+            .await;
+    }
+
     /// `None`: it can't be read in time.
     async fn address(&self, vm: &Vm) -> Option<Option<String>> {
         let (store, id) = (vm.store.clone(), vm.id.clone());

@@ -205,3 +205,29 @@ async fn a_jailed_vm_is_found_by_its_record_and_asked_only_as_itself() {
     let _ = other.kill();
     let _ = other.wait();
 }
+
+/// A server that died in a step's pause: no copy's device tells of it, only the ledger's page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vm_that_a_step_left_paused_is_resumed() {
+    let h = crate::vm_test_host::Host::new();
+    let platform = &h.planes.platform;
+    let run = Site::of(platform, "vmops-a").await.unwrap().runtime_dir;
+    let marks = h.dir.path().join("marks");
+    std::fs::create_dir(&marks).unwrap();
+    let left = |id: &str| {
+        let disk = h.dir.path().join(format!("{id}.disk"));
+        std::fs::write(&disk, "").unwrap();
+        let sock = run.join(id).join("firecracker.sock");
+        let fc = Fc::start(&sock, &disk, "Paused", false);
+        let rec = onbox::record(id, fc.pid, fc.starttime, Path::new("/dev/loop-n"));
+        handoff::write(&run, id, &rec).unwrap();
+        fc
+    };
+    let (stepped, other) = (left("vmops-a"), left("vmops-b"));
+    let page = format!("{} {} {}\n", unix_now(), stepped.pid, stepped.starttime);
+    std::fs::write(marks.join("jkbase-disk-steps-vmops-a"), page).unwrap();
+    settle_by(platform, &marks).await;
+    let resumed = |fc: &Fc| fc.heard().iter().any(|l| l.contains("Resumed"));
+    crate::vm_test_host::until("it is resumed", async || resumed(&stepped)).await;
+    assert!(other.heard().is_empty(), "nobody's business");
+}

@@ -1,15 +1,18 @@
 //! A health check for the data disk of every running VM (`docs/hung-guest-design.md`). The host asks the
 //! agent to write a block and looks at its own side of the disk while it waits.
 //!
-//! **It acts on no VM.** What it finds goes to the log, to counts and to report files; nothing in here can
-//! stop, pause, move or start a VM. It shares neither state nor connections with the agent watchdog and the
-//! mail keeper, which probe as if it weren't there. Only the copies of running VMs' disks go by it
-//! ([`mover`]): whether one may begin, and whether it counts.
+//! What it finds goes to the log, to counts and to report files. **Only a guest that hangs on its disk while
+//! the host is well gets more** ([`steps`]): one pause and resume, and the end of a copy that is on. Nothing
+//! in here stops or starts a VM. It shares neither state nor connections with the agent watchdog and the mail
+//! keeper, which probe as if it weren't there. The copies of running VMs' disks go by it too ([`mover`]):
+//! whether one may begin, and whether it counts.
 
 mod aside;
 mod ask;
 mod check;
+mod hands;
 mod judge;
+pub(crate) mod ledger;
 pub(crate) mod moved;
 pub(crate) mod mover;
 #[cfg(test)]
@@ -17,6 +20,7 @@ mod onbox;
 mod own_disk;
 mod records;
 mod report;
+mod steps;
 mod turns;
 mod vms;
 
@@ -24,13 +28,15 @@ use crate::platform::{PlatformState, unix_now};
 use crate::vm_identity::split_vm_id;
 use check::Outcome;
 use judge::{HANG, Verdict, Why};
+use ledger::Ledger;
 use moved::Moves;
 use own_disk::HostDisk;
 use records::{Kind, Limit, Records, Say};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use steps::Went;
 use tokio::sync::Mutex;
 use tokio::task::{Id, JoinSet};
 use tokio::time::Instant;
@@ -49,6 +55,7 @@ pub(crate) struct Shared {
     own_disk: HostDisk,
     turns: Turns,
     moves: Arc<Moves>,
+    ledger: Arc<Ledger>,
 }
 
 impl Shared {
@@ -59,6 +66,7 @@ impl Shared {
             own_disk: HostDisk::new(data_dir),
             turns: Turns::default(),
             moves: Arc::new(Moves::new(data_dir, marks)),
+            ledger: Arc::new(Ledger::new(marks)),
         }
     }
 }
@@ -70,14 +78,25 @@ pub(crate) async fn spawn(platform: &Arc<Mutex<PlatformState>>) {
     tokio::spawn(Checks::new(vms).run());
 }
 
+/// What came of a task about one VM.
+enum Heard {
+    /// And why no steps may follow it, if none may.
+    Check(Outcome, Option<&'static str>),
+    /// `report`: where the one is that was to be written first, if one was.
+    Steps {
+        went: Went,
+        report: Option<Option<PathBuf>>,
+    },
+}
+
 struct Checks {
     vms: Arc<Vms>,
     records: Records,
-    asked: JoinSet<Outcome>,
+    asked: JoinSet<Heard>,
     /// Whom each task asks.
     askers: HashMap<Id, (String, u64)>,
-    /// Each ends with the VM whose report came to nothing.
-    reports: JoinSet<Option<(String, u64)>>,
+    /// Each ends with the VM and where its report is, if there is one.
+    reports: JoinSet<(String, u64, Option<PathBuf>)>,
     host: HostAlert,
 }
 
@@ -109,6 +128,7 @@ impl Checks {
                 verdicts = ?day.verdicts, slowest_ms = day.slowest.as_millis() as u64,
                 databases_restarted_by_the_strict_rule = day.would_restart,
                 lines_kept_back = day.unsaid,
+                steps = ?day.steps, healed_by = ?day.healed_by,
                 "disk check: the day's counts"
             );
         }
@@ -122,9 +142,18 @@ impl Checks {
             let task = self.asked.spawn(async move {
                 // A copy asks: it has the VM in its hands, or is about to.
                 let Some(_turn) = vms.turns.try_take(&vm) else {
-                    return Outcome::of(Verdict::CantTell(Why::Changes));
+                    return Heard::Check(Outcome::of(Verdict::CantTell(Why::Changes)), None);
                 };
-                check::check(&*vms, &vm, &before).await
+                let o = check::check(&*vms, &vm, &before).await;
+                let mut no_steps = None;
+                match o.verdict {
+                    Verdict::Guest => no_steps = vms.no_steps(&vm, incarnation).await,
+                    Verdict::Well | Verdict::Failed(_) | Verdict::Busy => {
+                        vms.hang_is_over(&vm).await
+                    }
+                    _ => {}
+                }
+                Heard::Check(o, no_steps)
             });
             self.askers.insert(task.id(), (id, incarnation));
         }
@@ -136,33 +165,84 @@ impl Checks {
 
     fn collect_at(&mut self, now: Instant) {
         while let Some(done) = self.reports.try_join_next() {
-            if let Ok(Some((id, incarnation))) = done {
-                self.records.no_report(&id, incarnation);
+            if let Ok((id, incarnation, path)) = done {
+                self.records.reported(&id, incarnation, path);
             }
         }
         while let Some(done) = self.asked.try_join_next_with_id() {
-            let (task, outcome) = match done {
-                Ok((task, o)) => (task, Some(o)),
+            let (task, heard) = match done {
+                Ok((task, h)) => (task, Some(h)),
                 Err(e) => (e.id(), None),
             };
             let Some((id, incarnation)) = self.askers.remove(&task) else {
                 continue;
             };
-            let Some(o) = outcome else {
-                self.records.given_up(&id, now);
-                continue;
+            let (o, no_steps) = match heard {
+                None => {
+                    self.records.given_up(&id, now);
+                    continue;
+                }
+                Some(Heard::Check(o, no_steps)) => (o, no_steps),
+                Some(Heard::Steps { went, report }) => {
+                    if let Some(path) = report {
+                        self.records.reported(&id, incarnation, path);
+                    }
+                    self.records.stepped(&id, &went, now);
+                    let Some(last) = went.last else {
+                        continue;
+                    };
+                    (last, Some("this hang had its steps"))
+                }
             };
             let say = self.records.note(&id, &o, now, spread);
-            tell(&id, &o, &say);
-            if say.report {
-                let vms = self.vms.clone();
+            tell(&id, &o, &say, no_steps);
+            let vms = self.vms.clone();
+            let written = self.records.report_of(&id).filter(|_| !say.report);
+            // Never without a report: the first step may take the evidence away.
+            let may_step = o.verdict == Verdict::Guest && no_steps.is_none();
+            if may_step && (say.report || written.is_some()) {
+                self.records.hold(&id);
+                let vm = id.clone();
+                let task = self
+                    .asked
+                    .spawn(take_steps(vms, vm, incarnation, o, written));
+                self.askers.insert(task.id(), (id, incarnation));
+            } else if say.report {
                 self.reports.spawn(async move {
-                    let is_written = report::write(vms, id.clone(), incarnation, o).await;
-                    (!is_written).then_some((id, incarnation))
+                    let path = report::write(vms, id.clone(), incarnation, o).await;
+                    (id, incarnation, path)
                 });
             }
         }
     }
+}
+
+/// After a "guest": its report, unless that is `written`, and then the steps.
+async fn take_steps(
+    vms: Arc<Vms>,
+    id: String,
+    incarnation: u64,
+    o: Outcome,
+    written: Option<PathBuf>,
+) -> Heard {
+    let (path, report) = match written {
+        Some(path) => (Some(path), None),
+        None => {
+            let path = report::write(vms.clone(), id.clone(), incarnation, o.clone()).await;
+            (path.clone(), Some(path))
+        }
+    };
+    let mut went = Went::default();
+    // To the end: a question of somebody else's would begin ours anew. A move that wants it comes later.
+    let turn = vms.turns.try_take(&id);
+    if let (Some(path), Some(_turn)) = (path, &turn) {
+        let hands = vms.clone().hands(&id, path);
+        went = steps::run(&hands, &id, incarnation, &o).await;
+        if went.healed_by.is_some() {
+            vms.hang_is_over(&id).await;
+        }
+    }
+    Heard::Steps { went, report }
 }
 
 /// A random part of `most`.
@@ -173,7 +253,8 @@ fn spread(most: Duration) -> Duration {
     most.mul_f64(f64::from(u32::from_ne_bytes(byte)) / f64::from(u32::MAX))
 }
 
-fn tell(id: &str, o: &Outcome, say: &Say) {
+/// `no_steps`: why none follow a "guest", if none do.
+fn tell(id: &str, o: &Outcome, say: &Say, no_steps: Option<&str>) {
     let role = split_vm_id(id).1;
     let signals = o.last_signals();
     let device = signals.and_then(|s| s.device.as_ref());
@@ -194,10 +275,15 @@ fn tell(id: &str, o: &Outcome, say: &Say) {
         }
         Some(Some(kind)) => error!(
             vm = %id, ?role, verdict = kind.word(), on_copy, unsaid,
+            then = match (kind, no_steps) {
+                (Kind::Guest, None) => "a pause and resume, if it still hangs",
+                (Kind::Guest, Some(why)) => why,
+                _ => "nothing is done about it",
+            },
             device = device.map(|d| d.number.as_str()), open_requests = device.map(|d| d.open),
             firecracker_answers = signals.map(|s| s.firecracker_answers),
             waits_for_disk = signals.map(|s| s.waits_for_disk),
-            "disk check: the VM's disk doesn't answer; nothing is done about it"
+            "disk check: the VM's disk doesn't answer"
         ),
     }
     if say.would_restart {
