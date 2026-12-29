@@ -13,8 +13,10 @@ pub fn mount<'p>(prefix: &str, path: &'p str) -> Option<&'p str> {
 }
 
 pub fn same_domain(a: &str, b: &str) -> bool {
-    let norm = |d: &str| d.trim().trim_end_matches('.').to_ascii_lowercase();
-    norm(a) == norm(b)
+    fn bare(d: &str) -> &str {
+        d.trim().trim_end_matches('.')
+    }
+    bare(a).eq_ignore_ascii_case(bare(b))
 }
 
 /// The static site that serves `path`, and the path within that site — the longest

@@ -12,16 +12,19 @@
 //! [`MAX_TABLE_BYTES`]: jkbase_routing::tables::MAX_TABLE_BYTES
 
 use jkbase_routing::Tables;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// Most the entries may weigh together: the bytes of the files they came from, plus
-/// [`ENTRY_WEIGHT`] each.
+/// Most the entries may weigh together: [`PARSED`] times the bytes of the files they came from
+/// (nothing for a refusal, which keeps nothing), plus [`ENTRY_WEIGHT`] each.
 const MAX_WEIGHT: usize = 64 * 1024 * 1024;
 /// What an entry weighs beside its files, so that small ones are bounded in number too.
 const ENTRY_WEIGHT: usize = 16 * 1024;
+/// What a table takes parsed, at most about, for each byte of its file: many tiny headers or
+/// sites are the worst.
+const PARSED: usize = 4;
 /// How long a refusal holds. The tables themselves won't change, but a read may have failed for
 /// a passing reason.
 const REFUSED_FOR: Duration = Duration::from_secs(60);
@@ -40,6 +43,8 @@ struct Entry {
 #[derive(Default)]
 struct Inner {
     entries: HashMap<String, Entry>,
+    /// The entries' ids by [`Entry::used`], the longest unused first.
+    order: BTreeMap<u64, String>,
     weight: usize,
     clock: u64,
 }
@@ -48,6 +53,7 @@ impl Inner {
     fn remove(&mut self, id: &str) {
         if let Some(e) = self.entries.remove(id) {
             self.weight -= e.weight;
+            self.order.remove(&e.used);
         }
     }
 }
@@ -59,24 +65,27 @@ impl TableCache {
     /// What is known of deployment `id`, or `None` when its tables have to be read.
     pub(crate) fn get(&self, id: &str) -> Option<Known> {
         let mut inner = self.lock();
-        inner.clock += 1;
-        let clock = inner.clock;
+        let inner = &mut *inner;
         let entry = inner.entries.get_mut(id)?;
         if entry.tables.is_none() && entry.at.elapsed() >= REFUSED_FOR {
             return None;
         }
-        entry.used = clock;
+        inner.clock += 1;
+        if let Some(id) = inner.order.remove(&entry.used) {
+            inner.order.insert(inner.clock, id);
+        }
+        entry.used = inner.clock;
         Some(entry.tables.clone())
     }
 
     /// Keep what reading deployment `id`'s tables gave, from `bytes` bytes of files.
     pub(crate) fn put(&self, id: &str, tables: Known, bytes: usize) {
-        let weight = ENTRY_WEIGHT + bytes;
+        let parsed = if tables.is_some() { PARSED * bytes } else { 0 };
+        let weight = ENTRY_WEIGHT + parsed;
         let mut inner = self.lock();
         inner.remove(id);
         while inner.weight + weight > MAX_WEIGHT {
-            let oldest = inner.entries.iter().min_by_key(|(_, e)| e.used);
-            let Some(oldest) = oldest.map(|(id, _)| id.clone()) else {
+            let Some(oldest) = inner.order.first_key_value().map(|(_, id)| id.clone()) else {
                 break;
             };
             inner.remove(&oldest);
@@ -84,6 +93,7 @@ impl TableCache {
         inner.clock += 1;
         let used = inner.clock;
         inner.weight += weight;
+        inner.order.insert(used, id.to_string());
         inner.entries.insert(
             id.to_string(),
             Entry {
@@ -111,7 +121,7 @@ mod tests {
     #[test]
     fn the_longest_unused_go_when_it_is_full() {
         let cache = TableCache::default();
-        let bytes = MAX_WEIGHT / 4 - ENTRY_WEIGHT;
+        let bytes = (MAX_WEIGHT / 4 - ENTRY_WEIGHT) / PARSED;
         for id in ["a", "b", "c", "d"] {
             cache.put(id, tables(), bytes);
         }
@@ -129,6 +139,7 @@ mod tests {
         let inner = cache.lock();
         assert_eq!(inner.entries.len(), MAX_WEIGHT / ENTRY_WEIGHT);
         assert_eq!(inner.weight, MAX_WEIGHT);
+        assert_eq!(inner.order.len(), inner.entries.len());
     }
 
     #[tokio::test(start_paused = true)]
