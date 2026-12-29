@@ -43,6 +43,10 @@ impl Requests {
         self.state().own = own;
     }
 
+    pub(super) fn own(&self, project: &str) -> Option<u32> {
+        self.state().own.get(project).copied()
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }

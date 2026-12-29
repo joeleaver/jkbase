@@ -387,14 +387,15 @@ impl Store {
             .unwrap_or(DEFAULT_QUOTA))
     }
 
-    /// Every project's override, by project id.
-    pub fn list_quota_overrides(&self) -> Result<Vec<(String, QuotaLimits)>> {
+    /// Every project's override, by project id. A row that can't be read is an error of its own:
+    /// the others still count.
+    pub fn list_quota_overrides(&self) -> Result<Vec<(String, Result<QuotaLimits>)>> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(QUOTAS)?;
         let mut all = Vec::new();
         for entry in table.iter()? {
             let (key, value) = entry?;
-            let limits = serde_json::from_slice(value.value())?;
+            let limits = serde_json::from_slice(value.value()).map_err(Into::into);
             all.push((key.value().to_string(), limits));
         }
         Ok(all)

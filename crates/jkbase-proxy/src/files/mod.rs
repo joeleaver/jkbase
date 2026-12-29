@@ -349,6 +349,14 @@ impl FilesAddress {
         self.inner.slots.set_own(downloads);
     }
 
+    /// What the address was told last of one project.
+    pub fn own_limits(&self, project: &str) -> OwnLimits {
+        OwnLimits {
+            requests_per_sec: self.inner.requests.own(project),
+            downloads: self.inner.slots.own(project).map(|n| n as u32),
+        }
+    }
+
     pub(crate) fn pace(&self) -> Arc<dyn Pace> {
         self.inner.clone()
     }
