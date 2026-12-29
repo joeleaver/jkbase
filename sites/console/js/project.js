@@ -7,6 +7,7 @@ import { resetHeldMail } from "./held-mail-api.js";
 import { loadLogs } from "./logs.js";
 import { loadMail, resetMail } from "./mail-api.js";
 import { loadBuckets } from "./objects-api.js";
+import { loadCdn } from "./cdn-api.js";
 import { loadSlowTier } from "./slow-tier-api.js";
 import { render } from "./render.js";
 import { state } from "./state.js";
@@ -59,6 +60,8 @@ export function openProject(project) {
   // Never show the previous project's slow tier while this one's loads.
   state.slowTier = null;
   state.slowTierError = null;
+  state.cdn = null;
+  state.cdnError = null;
   state.diskBackup = null;
   state.diskBackupConfirm = null;
   state.diskBackupBusy = false;
@@ -74,6 +77,7 @@ export function openProject(project) {
   loadAccessKeys(project.id);
   loadBuckets(project.id);
   loadSlowTier(project.id);
+  loadCdn(project.id);
   loadDiskBackup(project.id);
   loadDbKeys(project.id);
   loadDbBackups(project.id);
@@ -119,6 +123,7 @@ export function setProjectTab(tab) {
   if (tab === "storage" && state.currentProject) {
     loadBuckets(state.currentProject.id);
     loadSlowTier(state.currentProject.id);
+    loadCdn(state.currentProject.id);
     loadDiskBackup(state.currentProject.id);
   }
   if (tab === "mail" && state.currentProject) {

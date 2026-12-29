@@ -76,6 +76,8 @@ export var state = {
   slowTier: null,             // GET /projects/{id}/slow-tier summary (Storage tab)
   slowTierLoading: false,
   slowTierError: null,        // inline slow-tier panel error
+  cdn: null,                  // GET /projects/{id}/cdn summary (Storage tab)
+  cdnError: null,
   diskBackup: null,           // GET /projects/{id}/backup answer (Storage tab)
   diskBackupConfirm: null,    // { enable, shown: its `disk` } awaiting confirmation
   diskBackupBusy: false,
