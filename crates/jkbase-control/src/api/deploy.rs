@@ -247,8 +247,9 @@ pub(super) async fn deploy(
     Path(id): Path<String>,
     body: Bytes,
 ) -> impl IntoResponse {
-    let mut project = match state.store.get_project(&id) {
-        Ok(Some(p)) if p.tenant_id.as_deref() == Some(&tenant.id) => p,
+    // Before the lock too, so that another tenant's deploy never shows as a 409.
+    match state.store.get_project(&id) {
+        Ok(Some(p)) if p.tenant_id.as_deref() == Some(&tenant.id) => {}
         Ok(Some(_)) | Ok(None) => {
             return (
                 StatusCode::NOT_FOUND,
@@ -267,12 +268,13 @@ pub(super) async fn deploy(
             )
                 .into_response();
         }
-    };
+    }
 
     // Serialize against concurrent deploy/build/rollback; the guard releases the
     // lock on drop, even if `do_deploy` unwinds.
-    let _guard = match DeployLockGuard::try_acquire(&state, &id, &tenant.id) {
-        Ok(g) => g,
+    let (_guard, mut project) = match DeployLockGuard::try_acquire_project(&state, &id, &tenant.id)
+    {
+        Ok(held) => held,
         Err(r) => return r.into_response(&id, "deploy already in progress"),
     };
 

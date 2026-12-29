@@ -1,7 +1,8 @@
 //! The edge's HTTP surface (§4(a), §4(d), §4(e)), on loopback behind `jkbase-proxy` (which
 //! terminates TLS for `mail.{domain}`):
 //! - `POST /v1/send` — tenant sends ([`send`]);
-//! - `GET /healthz`.
+//! - `GET /healthz`;
+//! - `GET /capabilities`, for the server on this machine only (docs/start-check.md).
 //!
 //! SES events don't come in here: the edge pulls them from its own queue ([`crate::events`]).
 //!
@@ -52,10 +53,11 @@ mod send;
 mod serve;
 
 use jkbase_common::mail_edge::MAX_PERSONAL_MESSAGE_BYTES;
+use jkbase_common::needs::{EDGE_CAPABILITIES, PATH_CAPABILITIES, capabilities_text};
 use std::sync::Arc;
 
 use axum::Router;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::json;
@@ -180,7 +182,17 @@ pub fn router(state: Arc<ApiState>) -> Router {
     Router::new()
         .route("/v1/send", post(send::send))
         .route("/healthz", get(|| async { "ok" }))
+        .route(PATH_CAPABILITIES, get(capabilities))
         .with_state(state)
+}
+
+/// What this edge can do, for the server on this machine before the first mailbox. Nobody outside is
+/// told: what the proxy passes on names whom it is from.
+async fn capabilities(headers: HeaderMap) -> Response {
+    if headers.contains_key("x-forwarded-for") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    capabilities_text(EDGE_CAPABILITIES).into_response()
 }
 
 /// The tenant-facing error body: `{"error": message, "code": code}`.

@@ -74,6 +74,7 @@ mod project_facts;
 mod rootfs_cas;
 mod routes;
 mod scheduler;
+mod secret_file;
 mod self_fence;
 mod shutdown;
 mod sleeps;
@@ -132,13 +133,15 @@ fn main() -> Result<()> {
     // and thus any worker thread or fork+exec child (jailer/FC/buildpack) — exists. remove_var is
     // racy under threads (edition 2024) and an un-CLOEXEC'd :443 fd would leak into a tenant FC.
     socket_activation::init();
+    // Same prologue, same reason: the secrets leave the environment before a child can inherit them.
+    let env_secrets = secret_file::EnvSecrets::take(cli::SECRET_ENV)?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(async_main())
+        .block_on(async_main(env_secrets))
 }
 
-async fn async_main() -> Result<()> {
+async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("failed to install rustls crypto provider");
@@ -178,7 +181,10 @@ async fn async_main() -> Result<()> {
     log_lines::init();
     tokio::spawn(log_lines::sign_of_life());
 
-    let args = Args::parse();
+    let mut args = Args::parse();
+    args.load_secrets(&env_secrets)?;
+    drop(env_secrets);
+    let args = args;
 
     // HA cluster identity (P0/P2) + [substrate] backend selection. The host id is the
     // configured --host-id, else the system hostname (single-node default); it names
@@ -260,7 +266,8 @@ async fn async_main() -> Result<()> {
         Ok(n) => info!(projects = n, "served-deployment table rebuilt"),
         Err(e) => tracing::error!(error = %e, "served-deployment table not rebuilt; left empty"),
     }
-    let static_edge = boot::proxy::static_edge(&args, &deploy_dir, &served_deployments);
+    let (static_edge, edge_switch) =
+        boot::proxy::static_edge(&args, &deploy_dir, &served_deployments, &store).unzip();
     let domain_map: DomainMap = new_domain_map();
     let activity_tracker: ActivityTracker = Arc::new(RwLock::new(HashMap::new()));
 
@@ -300,6 +307,7 @@ async fn async_main() -> Result<()> {
     let lease_for_ha = lease.clone();
     let host_id_for_ha = host_id.clone();
 
+    let vm_ends = jkbase_proxy::VmEnds::default();
     let platform = Arc::new(Mutex::new(PlatformState {
         vms: HashMap::new(),
         vm_states: HashMap::new(),
@@ -312,6 +320,7 @@ async fn async_main() -> Result<()> {
         closing: false,
         sleeps: Default::default(),
         deploying: Default::default(),
+        vm_ends: vm_ends.clone(),
         store: store.clone(),
         firecracker_bin: args
             .fc_dir
@@ -352,7 +361,7 @@ async fn async_main() -> Result<()> {
         &routing_table,
         &domain_map,
         &tls,
-    );
+    )?;
     let planes = boot::Planes {
         platform: platform.clone(),
         routing: routing_table.clone(),
@@ -361,6 +370,7 @@ async fn async_main() -> Result<()> {
     };
     boot::control::wire_lifecycle_callbacks(&mut state, &planes);
     state.served_deployments = served_deployments;
+    state.static_edge = edge_switch;
     let mail_boot = boot::mail::prepare(&args)?;
     state.mail = mail_boot.settings.clone();
     state.project_gates = project_gates;
@@ -432,7 +442,8 @@ async fn async_main() -> Result<()> {
         &mail_clients,
     );
     // Mail programs are told the servers' names only where those answer.
-    proxy_config.mail_setup = proxy_config.mail_dav.is_some() && mail_vm::available();
+    proxy_config.mail_setup = proxy_config.mail_dav.is_some() && state.mailboxes;
+    proxy_config.vm_ends = vm_ends;
     let proxy_port = proxy_config.http_port;
     let proxy_routes = routing_table.clone();
 
@@ -485,7 +496,7 @@ async fn async_main() -> Result<()> {
         &proxy_shutdown,
     );
 
-    // Makes, changes and removes the mail VMs; nothing while mailboxes are off in this build.
+    // Makes, changes and removes the mail VMs; nothing while no project has mailboxes.
     let mail_keeper = mail_vm::keeper::Keeper::new(&planes, mailbox_ports.sessions.clone(), &args);
     let _ = (state.disk_users).set(|image| Ok(jkbase_substrate::loops_using(image)?));
     let _ = (state.disk_on_hold).set(mail_vm::restore_mark::in_between);

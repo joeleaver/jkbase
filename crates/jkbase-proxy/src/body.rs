@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 /// Unified proxy response body. A branch can return either a buffered `Full` (error
 /// pages, small control responses) or a STREAMED backend body (object downloads,
@@ -96,6 +97,56 @@ where
             (self.stamp)();
         }
         res
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// A VM's response body, which fails once `over` says that the VM is dead: the rest would never come,
+/// and nothing else tells. An error, not an end: hyper then cuts the client's connection off, without the
+/// last chunk or short of the `Content-Length`, so that the answer can't pass for a complete one. What
+/// did arrive goes out first, and an answer that arrived whole stays whole.
+pub(crate) struct UntilOver<B> {
+    inner: B,
+    over: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+impl<B> UntilOver<B> {
+    pub(crate) fn new(inner: B, over: CancellationToken) -> Self {
+        Self {
+            inner,
+            over: Box::pin(over.cancelled_owned()),
+        }
+    }
+}
+
+impl<B> Body for UntilOver<B>
+where
+    B: Body<Error = std::io::Error> + Unpin,
+{
+    type Data = B::Data;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if let Poll::Ready(frame) = Pin::new(&mut self.inner).poll_frame(cx) {
+            return Poll::Ready(frame);
+        }
+        self.over.as_mut().poll(cx).map(|()| {
+            let why = "the VM was stopped before its answer was complete";
+            Some(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                why,
+            )))
+        })
     }
 
     fn is_end_stream(&self) -> bool {

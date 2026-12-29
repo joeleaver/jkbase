@@ -211,7 +211,9 @@ echo "Restarting service..."
 sudo systemctl restart jkbase
 
 sleep 3
-sudo systemctl status jkbase --no-pager | head -10
+# Only shown. It fails for a unit that isn't active (a refused start, waiting for its next try), and the
+# loop below is what says so, with the journal.
+sudo systemctl status jkbase --no-pager | head -10 || true
 
 echo ""
 # The control API on :9090 opens only AFTER VM re-adoption finishes (~10 s per surviving

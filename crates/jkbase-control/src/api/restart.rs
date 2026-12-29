@@ -183,10 +183,11 @@ async fn restart_as_owner(
     // moved `live`, and the callback rebuilt from whatever `live` now points at, so
     // the fresh `current_version` is what actually booted (not the stale `target`).
     Ok(match state.store.get_project(id) {
-        Ok(Some(mut p)) => {
+        Ok(Some(p)) => {
             if p.state != crate::store::ProjectState::Active {
-                p.state = crate::store::ProjectState::Active;
-                let _ = state.store.update_project(&p);
+                let _ = state
+                    .store
+                    .set_project_state(&p, crate::store::ProjectState::Active);
             }
             p.current_version.unwrap_or(target)
         }

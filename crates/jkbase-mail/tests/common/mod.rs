@@ -26,8 +26,8 @@ use jkbase_control::mail::edge::{EdgeState, edge_router};
 use jkbase_control::mail::peer::PeerRules;
 use jkbase_control::store::*;
 use jkbase_mail::api::{self, ApiState};
-use jkbase_mail::backend::DeliveryBackend;
 use jkbase_mail::backend::capture::CaptureBackend;
+use jkbase_mail::backend::{DeliveryBackend, Submission, SubmitError};
 use jkbase_mail::events::{MemoryQueue, PassStats, Poller};
 use jkbase_mail::policy::{PolicyClient, UdsPolicyClient};
 use jkbase_mail::sns::{CertFetcher, SnsConfig, SnsVerifier};
@@ -49,6 +49,29 @@ pub const REGION: &str = "ca-central-1";
 pub const TOPIC: &str = "arn:aws:sns:ca-central-1:123456789012:jkbase-mail-events";
 const CERT_URL: &str =
     "https://sns.ca-central-1.amazonaws.com/SimpleNotificationService-0123456789abcdef.pem";
+
+/// What the provider was last told of [`PROJECT`]'s pauses, on every stream it has.
+pub fn provider_paused(store: &Store, paused: bool) {
+    let id = store.get_mail_outbound(PROJECT).unwrap().unwrap().mail_id;
+    let mut p = store.get_mail_provisioned(&id).unwrap().unwrap();
+    p.provider_paused = p.streams.iter().map(|s| (*s, paused)).collect();
+    store.put_mail_provisioned(&p).unwrap();
+}
+
+/// A provider that a pause reaches while a submission is on its way there: the submission is
+/// refused like a bad message.
+pub struct Overtaken(pub Store);
+
+#[async_trait::async_trait]
+impl DeliveryBackend for Overtaken {
+    async fn submit(&self, _: &Submission<'_>) -> Result<String, SubmitError> {
+        self.0
+            .pause_mail_outbound(PROJECT, None, "", now())
+            .unwrap();
+        provider_paused(&self.0, true);
+        Err(SubmitError::Permanent("MessageRejected".into()))
+    }
+}
 
 pub fn now() -> u64 {
     jkbase_mail::now_unix()

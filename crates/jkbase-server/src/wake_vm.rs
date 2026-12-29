@@ -450,6 +450,11 @@ async fn restore_or_boot(
         Ok((vm, ran_hash, outcome))
     }
     .await;
+    // Only the restored VM knows the connections its sleep left open. (Nobody waits for this one by
+    // address: it has no route yet.)
+    if !matches!(boot, Ok((_, _, "restored"))) {
+        platform.lock().await.vm_ends.over(project_id);
+    }
     let (fc, ran_hash, outcome) = match boot {
         Ok(t) => t,
         Err(e) => {

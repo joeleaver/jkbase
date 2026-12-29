@@ -15,6 +15,7 @@ pub(crate) mod test_support;
 use database::DB_SERVER_NAME;
 pub(crate) use database::{RHYPEDB_DATA_DIR, RHYPEDB_RESTORE_DIR, snapshot_is_complete};
 use mail::MAIL_SERVER_NAME;
+use readiness::STARTUP_WINDOW;
 pub(crate) use readiness::{Phase, Readiness};
 use spawn::{bind_mount, extract_tarball, remount_rw};
 pub(crate) use start::off_runtime;
@@ -72,9 +73,9 @@ struct ManagedServer {
     /// `process`, or the one being started, is to be replaced and may not be gone yet: until it is,
     /// nothing else is started, and it isn't probed. Whoever sees it gone starts the next one.
     replacing: bool,
-    /// Whether the CURRENT `process` is accepting on `manifest.port` yet — the signal the request
-    /// path waits on during a cold start instead of failing on the first refused connect. Replaced
-    /// with each spawn ([`ManagedServer::set_process`]); see [`readiness`].
+    /// Whether the CURRENT `process`, or the one being started, is accepting on `manifest.port`
+    /// yet — the signal the request path waits on during a start instead of failing on the first
+    /// refused connect. One for all its processes; see [`readiness`].
     readiness: Readiness,
     healthy: bool,
     /// Consecutive (re)spawn attempts since the server was last healthy. Reset to 0 once
@@ -94,7 +95,7 @@ impl ManagedServer {
             rootfs_dir,
             layers,
         } = spec;
-        let readiness = track(&name, &manifest, &process);
+        let readiness = Readiness::track(&name, manifest.port, process.id(), STARTUP_WINDOW);
         Self {
             name,
             manifest,
@@ -113,15 +114,19 @@ impl ManagedServer {
     }
 
     /// Install a freshly spawned process (the previous one is already gone): it starts not
-    /// ready, under a new readiness signal. Anyone still waiting on the old signal is released
-    /// with `Exited` rather than left to sit out its window.
+    /// ready, with a startup window of its own, which those who waited for the start wait out too.
     fn set_process(&mut self, process: Child) {
-        self.readiness.mark_exited();
-        self.readiness = track(&self.name, &self.manifest, &process);
+        self.next_turn(process.id());
         self.process = Some(process);
         self.generation += 1;
         self.replacing = false;
         self.healthy = false;
+    }
+
+    /// A start was begun, or the process `pid` was just spawned.
+    fn next_turn(&self, pid: Option<u32>) {
+        let port = self.manifest.port;
+        self.readiness.next(&self.name, port, pid, STARTUP_WINDOW);
     }
 
     /// Whether a connect to the port of the process it has now succeeded.
@@ -144,12 +149,7 @@ impl ManagedServer {
     }
 }
 
-/// Start the readiness signal for `process`, just spawned to serve `manifest.port`.
-fn track(name: &str, manifest: &ServerManifest, process: &Child) -> Readiness {
-    Readiness::track(name, manifest.port, process.id(), readiness::STARTUP_WINDOW)
-}
-
-/// A routable server's port and the readiness signal of its current process.
+/// A routable server's port and its readiness signal.
 pub(crate) struct RouteTarget {
     pub port: u16,
     pub readiness: Readiness,
@@ -172,8 +172,8 @@ pub struct ServerStatus {
     pub port: u16,
     pub running: bool,
     pub healthy: bool,
-    /// Startup phase of the current process (`starting` / `ready` / `start_timed_out` /
-    /// `exited`) — diagnostic, on `/_jkbase/health`.
+    /// Startup phase of the current process or the start under way (`starting` / `ready` /
+    /// `start_timed_out` / `exited`) — diagnostic, on `/_jkbase/health`.
     pub phase: Phase,
     /// The mail server alone, in a restore's hold ([`jkbase_common::mailbox::QUEUE_HELD_STATUS`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -357,7 +357,6 @@ impl ContainerSupervisor {
                     warn!(server = %server.name, exit_code = ?status.code(), "server process exited");
                     server.healthy = false;
                     server.process = None;
-                    server.readiness.mark_exited();
                 }
                 Ok(None) => return !server.replacing,
                 Err(e) => {
@@ -375,6 +374,9 @@ impl ContainerSupervisor {
             server.restart_count = server.restart_count.saturating_add(1);
             server.next_restart_at = Some(now + restart_backoff(server.restart_count));
             self.begin_start(server);
+        } else if !server.starting {
+            // Only now: with a start due at once, those waiting go on to wait for that.
+            server.readiness.mark_exited();
         }
         false // give the fresh (or still-absent) process a pass before probing
     }

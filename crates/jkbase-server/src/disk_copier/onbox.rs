@@ -81,10 +81,16 @@ async fn frozen(c: &DiskCopier, id: &str) -> Frozen {
 }
 
 pub(crate) fn no_harm_done(log: &Path) {
+    let harm = harm(log);
+    assert!(harm.is_empty(), "{harm:#?}");
+}
+
+/// The guest's lines that tell of an error.
+fn harm(log: &Path) -> Vec<String> {
+    const BAD: [&str; 4] = ["GUEST stale", "GUEST error", "I/O error", "EXT4-fs error"];
     let log = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
-    for bad in ["GUEST stale", "GUEST error", "I/O error", "EXT4-fs error"] {
-        assert!(!log.contains(bad), "{bad}");
-    }
+    let bad = log.lines().filter(|l| BAD.iter().any(|b| l.contains(b)));
+    bad.map(String::from).collect()
 }
 
 /// Decides whether disks may be offered at all: the copy of an app that never stops writing is its disk

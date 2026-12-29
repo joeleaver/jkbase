@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 /// One activation (deploy or rollback) a project serves, as persisted by the control store.
@@ -34,7 +35,23 @@ pub struct ServedDeployments {
     map: Arc<RwLock<HashMap<String, ServedDeployment>>>,
     /// Serializes writers across their store I/O, so two writes can't land out of order.
     writer: Arc<Mutex<()>>,
+    /// Per project with files being sent: set when it is deleted ([`Lifetime`]).
+    lifetimes: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
+
+/// Whether the project an answer comes from still exists. The table's entry can't tell: it is also
+/// gone for a moment during each deploy, which a download of the old version may outlive.
+#[derive(Clone)]
+pub struct Lifetime(Arc<AtomicBool>);
+
+impl Lifetime {
+    pub fn is_over(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Drop the lifetimes nobody holds once there are this many.
+const PRUNE_LIFETIMES_AT: usize = 1024;
 
 impl ServedDeployments {
     /// The deployment `project_id` serves, or `None`: take the VM path.
@@ -44,6 +61,25 @@ impl ServedDeployments {
             .unwrap_or_else(PoisonError::into_inner)
             .get(project_id)
             .cloned()
+    }
+
+    /// The lifetime of the project now called `project_id`. Take it before [`Self::get`]: with an
+    /// entry still there after it, it is that entry's project's.
+    pub fn lifetime(&self, project_id: &str) -> Lifetime {
+        let mut all = (self.lifetimes.lock()).unwrap_or_else(PoisonError::into_inner);
+        if all.len() >= PRUNE_LIFETIMES_AT {
+            all.retain(|_, over| Arc::strong_count(over) > 1);
+        }
+        Lifetime(all.entry(project_id.to_string()).or_default().clone())
+    }
+
+    /// `project_id` was deleted, and its entry dropped: end what is still being sent from it. The
+    /// next project of that name gets a lifetime of its own.
+    pub fn end(&self, project_id: &str) {
+        let mut all = (self.lifetimes.lock()).unwrap_or_else(PoisonError::into_inner);
+        if let Some(over) = all.remove(project_id) {
+            over.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Set (`Some`) or drop (`None`) `project_id`'s entry to what `read` returns. `read` runs

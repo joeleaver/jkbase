@@ -22,8 +22,8 @@ use std::collections::HashMap;
 pub const MAX_TABLE_BYTES: usize = 1 << 20;
 /// Most sites in `_sites.json`. A manifest declares a handful.
 pub const MAX_SITES: usize = 256;
-/// Most headers and paths with headers in `_sites.json`, over all sites. The edge parses the
-/// table per request, so this and [`MAX_TABLE_HEADER_BYTES`] bound what headers add to that.
+/// Most headers and paths with headers in `_sites.json`, over all sites. The edge keeps
+/// the parsed table, so this and [`MAX_TABLE_HEADER_BYTES`] bound what headers add to that.
 pub const MAX_TABLE_HEADERS: usize = 1024;
 /// Most bytes of header names, values and paths, over all sites.
 pub const MAX_TABLE_HEADER_BYTES: usize = 64 * 1024;
@@ -31,6 +31,11 @@ pub const MAX_TABLE_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_ROUTES: usize = 1024;
 /// Longest site name: the server's own intake limit (`validate_manifest`'s `name_ok`).
 pub const MAX_SITE_NAME: usize = 64;
+/// Longest route or site prefix. With the entry limits it bounds what a decision costs, which
+/// the edge pays on its own threads for each request.
+pub const MAX_PREFIX: usize = 256;
+/// Longest site domain: the longest DNS name, with its final dot.
+pub const MAX_DOMAIN: usize = 254;
 
 /// A backend kind a tenant route can target. Resolved here, at the deserialization boundary
 /// ONLY — the proxy stays unaware of function-vs-server (P0-INGRESS-HOST-TRUST). An unknown
@@ -79,6 +84,12 @@ pub enum TableError {
     TooManyEntries { found: usize, max: usize },
     /// A site name that is not one plain path component.
     BadSiteName(String),
+    /// A `what` of `len` bytes, more than the `max` allowed.
+    TooLong {
+        what: &'static str,
+        len: usize,
+        max: usize,
+    },
     /// Over [`MAX_TABLE_HEADERS`] or [`MAX_TABLE_HEADER_BYTES`].
     TooManyHeaders { entries: usize, bytes: usize },
     /// A site's `headers` break a rule of [`crate::headers`].
@@ -97,6 +108,9 @@ impl std::fmt::Display for TableError {
                 f,
                 "invalid site name {n:?}: must be 1-{MAX_SITE_NAME} chars of [A-Za-z0-9_-]"
             ),
+            Self::TooLong { what, len, max } => {
+                write!(f, "a {what} of {len} bytes, more than the {max} allowed")
+            }
             Self::TooManyHeaders { entries, bytes } => write!(
                 f,
                 "{entries} headers and paths of {bytes} bytes over all sites, more than the \
@@ -141,6 +155,10 @@ pub fn parse_sites(bytes: &[u8]) -> Result<Vec<SiteEntry>, TableError> {
     if let Some(bad) = sites.iter().find(|s| !site_name_ok(&s.name)) {
         return Err(TableError::BadSiteName(bad.name.clone()));
     }
+    for s in &sites {
+        within("site prefix", &s.prefix, MAX_PREFIX)?;
+        within("site domain", s.domain.as_deref().unwrap_or(""), MAX_DOMAIN)?;
+    }
     // Before any site's rules are made.
     let (entries, bytes) = (sites.iter().map(|s| s.headers.size()))
         .fold((0, 0), |(e, b), (entries, bytes)| (e + entries, b + bytes));
@@ -154,6 +172,14 @@ pub fn parse_sites(bytes: &[u8]) -> Result<Vec<SiteEntry>, TableError> {
             Err(why) => Err(TableError::BadHeaders { site: s.name, why }),
         })
         .collect()
+}
+
+fn within(what: &'static str, value: &str, max: usize) -> Result<(), TableError> {
+    let len = value.len();
+    if len > max {
+        return Err(TableError::TooLong { what, len, max });
+    }
+    Ok(())
 }
 
 /// Parse `_sites.json` as the in-VM agent always has: no size or count limit, and any site
@@ -231,6 +257,9 @@ pub fn parse_routes(bytes: &[u8]) -> Result<Vec<RouteEntry>, TableError> {
             found: routes.len(),
             max: MAX_ROUTES,
         });
+    }
+    for prefix in routes.keys() {
+        within("route prefix", prefix, MAX_PREFIX)?;
     }
     Ok(typed_routes(routes))
 }

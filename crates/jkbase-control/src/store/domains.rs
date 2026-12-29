@@ -385,13 +385,12 @@ impl Store {
             doomed_exact.len() + doomed_wild.len()
         };
         txn.commit()?;
-        for mut p in self.list_projects()? {
+        for p in self.list_projects()? {
             if p.domains.iter().any(|h| h.contains('*')) {
-                p.domains.retain(|h| !h.contains('*'));
-                match self.update_project(&p) {
+                match self.change_project(&p, |p| p.domains.retain(|h| !h.contains('*'))) {
                     // Deleted / re-registered since the list: nothing of this copy to fix.
                     Err(e) if is_project_write_conflict(&e) => {}
-                    r => r?,
+                    r => drop(r?),
                 }
             }
         }

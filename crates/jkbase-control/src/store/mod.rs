@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod access_keys;
+mod access_map;
 mod auth_keys;
 mod backup_booking;
 mod backup_catalogue;
@@ -67,6 +68,7 @@ mod mail_letter_sender;
 mod mail_personal;
 mod mail_personal_events;
 mod mail_sends;
+mod mail_waiting;
 mod mailbox_passwords;
 mod mailbox_age;
 mod mailbox_export;
@@ -88,6 +90,7 @@ mod needs;
 mod new_host;
 mod project_limit;
 mod project_owners;
+mod project_writes;
 mod projects;
 mod tombstones;
 mod quota;
@@ -98,6 +101,7 @@ mod secrets;
 mod served_deployments;
 mod signups;
 mod slow_ledger;
+mod static_edge;
 mod slow_set;
 mod snapshot;
 mod tables;
@@ -147,6 +151,7 @@ pub use mail_letter_ids::*;
 pub use mail_letter_notices::*;
 pub use mail_personal::*;
 pub use mail_sends::*;
+pub use mail_waiting::*;
 pub use copy_check::{CopyFault, judge_control_copy};
 pub use mailbox_age::*;
 pub use mailbox_export::*;
@@ -176,6 +181,7 @@ pub use secrets::*;
 pub use served_deployments::*;
 pub use signups::*;
 pub use slow_ledger::*;
+pub use static_edge::{NoSuchProject, SwitchChange};
 pub use slow_set::SlowSetRow;
 pub use usage::*;
 pub use vm_slots::*;
@@ -191,6 +197,12 @@ pub struct Store {
     /// undoes itself when the store refuses the write ([`Store::fail_slow_set_writes`]).
     #[cfg(any(test, feature = "test-support"))]
     slow_set_write_fault: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only: makes an activation's commit fail ([`Store::fail_activation_commits`]).
+    #[cfg(any(test, feature = "test-support"))]
+    activation_commit_fault: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only: makes the write of a new version fail ([`Store::fail_version_writes`]).
+    #[cfg(any(test, feature = "test-support"))]
+    version_write_fault: Arc<std::sync::atomic::AtomicBool>,
     /// Test-only: asked before each commit of the backup ledger ([`Store::set_commit_hook`]).
     #[cfg(any(test, feature = "test-support"))]
     commit_hook: Arc<std::sync::Mutex<Option<CommitHook>>>,
@@ -258,6 +270,10 @@ impl Store {
             claimed_slot: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             slow_set_write_fault: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            activation_commit_fault: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            version_write_fault: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             commit_hook: Default::default(),
         })

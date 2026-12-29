@@ -49,6 +49,7 @@ pub mod disk_check;
 /// The mail disks that restores replaced. Unix-only like [`storage`], which counts them.
 #[cfg(unix)]
 pub mod kept_mail_disks;
+pub mod static_edge_switch;
 /// Host-side disk accounting (allocated blocks, dev/ino hardlink dedup) — Unix-only, and only the
 /// server uses it; gated so the CLI still builds for Windows.
 #[cfg(unix)]
