@@ -1,0 +1,16 @@
+# The smoke app of docs/mail-activation-runbook.md (steps 7 to 9). See README.md here.
+[project]
+name = "mail-smoke"
+
+[servers.web]
+source = "./server"
+language = "bun"
+port = 8080
+health_check = { path = "/health", interval = "10s", timeout = "5s" }
+
+[routes]
+"/*" = { service = "server", name = "web" }
+
+[mail.inbound]
+route = "/_jkbase/mail"
+recipients = ["smoke"]
