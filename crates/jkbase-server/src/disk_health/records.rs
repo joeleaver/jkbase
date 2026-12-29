@@ -121,6 +121,8 @@ struct Record {
     asked: Option<Instant>,
     before: Before,
     said: Option<Kind>,
+    /// What was said is over, and the limit kept that back: the same again is news.
+    is_over: bool,
     report: Report,
     slow_since: Option<Instant>,
     quiet_since: Option<Instant>,
@@ -177,6 +179,7 @@ impl Records {
                 asked: None,
                 before: Before::default(),
                 said: None,
+                is_over: false,
                 report: Report::default(),
                 slow_since: None,
                 quiet_since: None,
@@ -252,12 +255,13 @@ impl Records {
         if o.verdict != Verdict::Slow {
             r.slow_since = None;
         }
+        let is_new = r.said != kind || r.is_over;
         let news = match kind {
             Some(Kind::Slow) => {
                 let since = *r.slow_since.get_or_insert(now);
-                (now.duration_since(since) >= LASTS && r.said != kind).then_some(kind)
+                (now.duration_since(since) >= LASTS && is_new).then_some(kind)
             }
-            Some(_) => (r.said != kind).then_some(kind),
+            Some(_) => is_new.then_some(kind),
             None if matches!(o.verdict, Verdict::Well | Verdict::Busy) => {
                 r.said.is_some().then_some(None)
             }
@@ -267,7 +271,7 @@ impl Records {
         let role = split_vm_id(id).1;
         let has_report = match o.verdict {
             Verdict::Guest => true,
-            // The watchdog writes its own about those it restarts. Nobody does about the others.
+            // The watchdog writes its own about those it restarts.
             Verdict::Silent => !restarted_by_watchdog(role),
             _ => false,
         };
@@ -297,8 +301,14 @@ impl Records {
         let limit = (self.limits)
             .entry(id.into())
             .or_insert_with(|| Limit::new(now));
+        // From one of these two to the other it is still the same hang.
+        let ends_hang = news.is_some_and(|n| !matches!(n, Some(Kind::Guest | Kind::Silent)));
+        if ends_hang {
+            r.report = Report::default();
+        }
         let Some(unsaid) = limit.may_say(now) else {
             self.day.unsaid += 1;
+            r.is_over |= ends_hang;
             // As it isn't said, the next check has it still to say.
             return Say {
                 report: say.report,
@@ -306,11 +316,8 @@ impl Records {
             };
         };
         if let Some(what) = news {
-            r.said = what;
-            if !matches!(what, Some(Kind::Guest | Kind::Silent)) {
-                r.report = Report::default();
-            }
-            // One hang, one report, though it goes from one of the two to the other.
+            (r.said, r.is_over) = (what, false);
+            // One hang, one report.
             if has_report && r.report.tries == 0 {
                 say.report = r.report.try_it();
             }

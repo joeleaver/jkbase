@@ -98,6 +98,10 @@ impl Checks {
     }
 
     fn collect(&mut self) {
+        self.collect_at(Instant::now());
+    }
+
+    fn collect_at(&mut self, now: Instant) {
         while let Some(done) = self.reports.try_join_next() {
             if let Ok(Some((id, incarnation))) = done {
                 self.records.no_report(&id, incarnation);
@@ -112,10 +116,10 @@ impl Checks {
                 continue;
             };
             let Some(o) = outcome else {
-                self.records.given_up(&id, Instant::now());
+                self.records.given_up(&id, now);
                 continue;
             };
-            let say = self.records.note(&id, &o, Instant::now(), spread);
+            let say = self.records.note(&id, &o, now, spread);
             tell(&id, &o, &say);
             if say.report {
                 let vms = self.vms.clone();

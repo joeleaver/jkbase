@@ -72,11 +72,15 @@ fn every_verdict() -> [Verdict; 11] {
 
 /// A check of `id` ends with `verdict`, and is heard of.
 async fn hear(checks: &mut Checks, id: &str, incarnation: u64, verdict: Verdict) {
+    hear_at(checks, id, incarnation, verdict, Instant::now()).await;
+}
+
+async fn hear_at(checks: &mut Checks, id: &str, incarnation: u64, verdict: Verdict, now: Instant) {
     let o = found(verdict);
     let task = checks.asked.spawn(async move { o });
     checks.askers.insert(task.id(), (id.into(), incarnation));
     until("it ends", async || {
-        checks.collect();
+        checks.collect_at(now);
         checks.askers.is_empty()
     })
     .await;
@@ -93,12 +97,21 @@ async fn no_verdict_does_anything_to_a_vm() {
         let mut checks = Checks::new(Arc::new(vms_of(&host)));
         checks.round().await;
         let before = host.plat().await.vm_incarnations.current(id).unwrap();
+        let log = Kept::default();
+        let logs = log.capture();
+        let mut now = Instant::now();
         for verdict in every_verdict() {
-            // Long enough for each rule that waits ten minutes: said again and again.
+            // Long enough for each rule that waits ten minutes.
             for _ in 0..5 {
-                hear(&mut checks, id, before, verdict.clone()).await;
+                now += records::LASTS / 2;
+                hear_at(&mut checks, id, before, verdict.clone(), now).await;
             }
         }
+        drop(logs);
+        // Once for "guest" and "silent", which follow each other.
+        let would = log.count("would have restarted this VM");
+        assert_eq!(would, usize::from(id != APP), "{id}");
+        assert_eq!(log.count("slow for 10 minutes"), 1, "{id}");
         let dir = host.dir.path().join("diagnostics/vmops-a");
         until("the reports' end", async || {
             checks.collect();

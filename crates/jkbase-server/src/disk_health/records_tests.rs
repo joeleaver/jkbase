@@ -254,6 +254,24 @@ fn what_was_kept_back_is_said_when_it_may_be() {
     assert_eq!(said[0].line, Some(Some(Kind::Guest)));
 }
 
+/// The limit keeps back that the first one is over.
+#[test]
+fn a_hang_after_an_end_that_wasnt_said_is_a_new_one() {
+    let mut d = Days::with("shop");
+    let (well, guest) = (found(Verdict::Well), found(Verdict::Guest));
+    for o in [&found(Verdict::Silent), &well, &guest, &well, &guest] {
+        assert!(d.next(o).line.is_some());
+    }
+    assert_eq!(d.next(&found(Verdict::Silent)), line(Kind::Silent));
+    assert_eq!(d.next(&well), Say::default());
+    // Its line is kept back as well, and its report comes with it.
+    assert_eq!(d.next(&guest), Say::default());
+    let said = d.for_(HOUR, &guest);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0].line, Some(Some(Kind::Guest)));
+    assert!(said[0].report && said[0].unsaid >= 2, "{said:?}");
+}
+
 #[test]
 fn the_strict_rule_is_counted_for_databases_alone() {
     let count = |id: &str, o: &Outcome| {
