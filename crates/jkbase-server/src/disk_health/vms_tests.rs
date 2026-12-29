@@ -23,13 +23,13 @@ async fn a_vm_at_rest_is_asked_at_its_own_address() {
     let vms = vms_of(&host);
     assert_eq!(vms.running().await.unwrap().len(), 1);
     let vm = vms.vm(APP).await.unwrap();
-    assert!(vms.is_same(&vm).await && vms.is_unchanged(&vm).await);
+    assert!(vms.is_same(&vm).await && vms.is_unchanged(&vm).await == Some(true));
     // The stand-in's empty body isn't an agent's.
     assert_eq!(vms.ask(&vm, 41).await, Answer::Odd);
     assert!(guest.was_asked("/_jkbase/health?disk=41 "));
     // Another VM by the same name.
     host.plat().await.vm_incarnations.commit(APP);
-    assert!(!vms.is_same(&vm).await && !vms.is_unchanged(&vm).await);
+    assert!(!vms.is_same(&vm).await && vms.is_unchanged(&vm).await == Some(false));
 }
 
 /// Asleep, on its way there or back, moved, deployed, being stopped: nobody asks it, and an answer that
@@ -139,9 +139,10 @@ async fn a_vm_whose_tap_is_down_isnt_asked() {
     slot.tap_device = format!("../../..{}", tap.display());
     store.save_vm_allocation(&slot).unwrap();
     let vm = vms.vm(APP).await.expect("its TAP is up");
-    assert!(vms.is_unchanged(&vm).await);
+    assert_eq!(vms.is_unchanged(&vm).await, Some(true));
     flags("0x1002\n");
-    assert!(!vms.is_unchanged(&vm).await, "a silence from before counts");
+    let unchanged = vms.is_unchanged(&vm).await;
+    assert_eq!(unchanged, Some(false), "a silence from before counts");
     let o = check(&vms, APP, &Before::default()).await;
     assert_eq!(o.verdict, Verdict::CantTell(Why::Changes));
     assert!(!guest.was_asked("disk="));

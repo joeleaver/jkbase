@@ -33,8 +33,9 @@ pub(super) trait World {
     async fn current(&self, id: &str) -> Option<u64>;
     /// Whether it still is that VM, running and in nobody's hands.
     async fn is_same(&self, vm: &Self::Vm) -> bool;
-    /// [`is_same`](Self::is_same), and what the store says of it is as it was.
-    async fn is_unchanged(&self, vm: &Self::Vm) -> bool;
+    /// [`is_same`](Self::is_same), and it can still be asked where it was: not cut off, nor switched off.
+    /// `None` if only that can't be read in time.
+    async fn is_unchanged(&self, vm: &Self::Vm) -> Option<bool>;
     async fn ask(&self, vm: &Self::Vm, number: u64) -> Answer;
     async fn device(&self, vm: &Self::Vm) -> Option<DeviceIo>;
     async fn signals(&self, vm: &Self::Vm) -> Option<Signals>;
@@ -108,12 +109,18 @@ pub(super) async fn check<W: World>(world: &W, id: &str, before: &Before) -> Out
         let is_open = matches!(answer, Answer::Open | Answer::Silent);
         let in_doubt = is_open && begun.elapsed() >= DOUBT;
         let mut signals = None;
+        // Whatever was heard and seen is of this VM only if it was there all the while. A cut-off lasts
+        // for longer than it is between two of these looks, and may be over by the verdict. What can't
+        // be read is no change: the host's disk may hang.
+        let is_same;
         if in_doubt && looked.is_none_or(|l| l.elapsed() >= LOOK_AGAIN) {
             looked = Some(Instant::now());
             signals = world.signals(&vm).await;
+            is_same = world.is_unchanged(&vm).await != Some(false);
+        } else {
+            is_same = world.is_same(&vm).await;
         }
-        // Whatever was heard and seen is of this VM only if it was there all the while.
-        if !world.is_same(&vm).await {
+        if !is_same {
             return Outcome::of(CHANGES);
         }
         looks.push(Look {
@@ -146,7 +153,7 @@ async fn concluded<W: World>(
         Verdict::Well => world.device(vm).await,
         // It may be read from the disk that hangs, and says nothing about that.
         Verdict::Host { own: true } => None,
-        _ if !world.is_unchanged(vm).await => return Outcome::of(CHANGES),
+        _ if world.is_unchanged(vm).await != Some(true) => return Outcome::of(CHANGES),
         _ => None,
     };
     let seen = looks.iter().filter_map(|l| l.signals.as_ref());

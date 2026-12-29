@@ -21,7 +21,8 @@ pub(in crate::disk_health) struct Fake {
     /// When somebody is at work on it, from the test's start.
     pub(in crate::disk_health) in_hands: Vec<std::ops::Range<Duration>>,
     pub(in crate::disk_health) began: Instant,
-    pub(in crate::disk_health) unchanged: bool,
+    /// By the time since the test's start.
+    pub(in crate::disk_health) unchanged: Box<dyn Fn(Duration) -> Option<bool>>,
     /// Which VM it is once an answer is there; it was 1.
     pub(in crate::disk_health) now: u64,
     pub(in crate::disk_health) here: Result<(), fn() -> NotNow>,
@@ -40,7 +41,7 @@ impl Fake {
             same_for: u32::MAX,
             in_hands: vec![],
             began: Instant::now(),
-            unchanged: true,
+            unchanged: Box::new(|_| Some(true)),
             now: 1,
             here: Ok(()),
         }
@@ -68,8 +69,8 @@ impl World for Fake {
         let is_taken = self.in_hands.iter().any(|t| t.contains(&now));
         !is_taken && self.asked.borrow().len() as u32 <= self.same_for
     }
-    async fn is_unchanged(&self, (): &()) -> bool {
-        self.unchanged
+    async fn is_unchanged(&self, (): &()) -> Option<bool> {
+        (self.unchanged)(self.began.elapsed())
     }
     async fn ask(&self, (): &(), number: u64) -> Answer {
         let mut asked = self.asked.borrow_mut();
@@ -151,7 +152,12 @@ async fn an_answer_of_another_vm_counts_for_nothing() {
     assert_eq!(w.asked.borrow().len(), 7);
     // Cut off or switched off meanwhile, which only the store knows.
     let mut w = Fake::new(|_| Answer::Silent);
-    w.unchanged = false;
+    w.unchanged = Box::new(|_| Some(false));
+    assert_eq!(w.check().await.verdict, changes);
+    // Or cut off for a round of the fence loop, and back before the verdict.
+    let mut w = Fake::new(|_| Answer::Silent);
+    let cut_off = Duration::from_millis(100)..Duration::from_millis(30_100);
+    w.unchanged = Box::new(move |t| Some(!cut_off.contains(&t)));
     assert_eq!(w.check().await.verdict, changes);
     w.here = Err(|| NotNow::Changes);
     w.asked.borrow_mut().clear();
@@ -177,6 +183,7 @@ async fn a_host_that_hangs_ends_it_too() {
     let host = Verdict::Host { own: true };
     let mut w = Fake::new(|_| Answer::Open);
     w.own = Box::new(OwnDisk::Waits);
+    w.unchanged = Box::new(|_| None);
     assert_eq!(w.check().await.verdict, host);
     // Not even the store can be read.
     w.here = Err(|| NotNow::Hangs);

@@ -192,8 +192,12 @@ impl World for Vms {
         (self.plat().await).is_some_and(|p| at_rest(&p, &vm.id) == Some(vm.incarnation))
     }
 
-    async fn is_unchanged(&self, vm: &Vm) -> bool {
-        self.address(vm).await.flatten().as_ref() == Some(&vm.ip) && self.is_same(vm).await
+    async fn is_unchanged(&self, vm: &Vm) -> Option<bool> {
+        let address = self.address(vm).await;
+        if !self.is_same(vm).await {
+            return Some(false);
+        }
+        address.map(|ip| ip.as_ref() == Some(&vm.ip))
     }
 
     async fn ask(&self, vm: &Vm, number: u64) -> Answer {

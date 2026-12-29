@@ -52,8 +52,8 @@ async fn round(platform: &Mutex<PlatformState>, taps: &impl Taps) {
 
 /// The TAP of the mail VM `id`, if it runs and nobody is at it, and its lock, so that the slot doesn't
 /// change hands between the look and the repair. One that is busy is starting, behind a fence just
-/// made, or ending. The guest runs on meanwhile, so whoever watches it needn't begin anew; that a TAP
-/// was cut off they see by the TAP.
+/// made, or ending. The guest runs on meanwhile, so the disk check needn't begin anew. A TAP that
+/// is cut off stays down until the next round at least, so the check sees it and tells no hang.
 async fn slot_of(platform: &Mutex<PlatformState>, id: &str) -> Option<(VmGuard, String)> {
     let plat = platform.lock().await;
     let vm = plat.vm_locks.try_look(id)?;

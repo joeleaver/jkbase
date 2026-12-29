@@ -86,7 +86,7 @@ A pure function over the samples, like `decide.rs`, one for all roles:
 
 - **30 s:** single commits stalled for up to 14 s in the copy tests on a slow disk, for 9 s without a copy. Doubt always goes to the milder verdict.
 - A guest that spins is "slow" by this table, and stays so. "Silent" is told by the agent alone, spinning or not.
-- Every answer is used only if the VM's incarnation is the same before and after, as in `mail_vm/watch.rs`. Nor is it used if somebody is seen at work on the VM: whoever has its lock may pause it, so the check starts over. The look at a mail VM's fence every 30 s takes that lock too, but only to keep others off. The guest runs on, so it doesn't count.
+- Every answer is used only if the VM's incarnation is the same before and after, as in `mail_vm/watch.rs`. Nor is it used if somebody is seen at work on the VM: whoever has its lock may pause it, so the check starts over. The look at a mail VM's fence every 30 s takes that lock too, but only to keep others off. The guest runs on, so it doesn't count. If its fence can't be proven the VM is cut off until a later look at the fence, 30 s at least. The check looks for that each time it takes the host's signals, about every 5 s, and then starts over: a guest that was cut off isn't silent.
 
 ### When it is asked
 
