@@ -43,6 +43,8 @@ use tracing::{error, info, warn};
 struct AgentState {
     serve_dir: PathBuf,
     functions_dir: PathBuf,
+    /// At boot, which is when it is loaded: the health answer looks at no disk.
+    functions_dir_exists: bool,
     functions: FunctionRuntime,
     containers: Arc<ContainerSupervisor>,
     /// The one process-wide log sink (server output + function egress events),
@@ -228,7 +230,7 @@ async fn main() -> Result<()> {
         layer_map,
         log_sink.clone(),
     ));
-    if let Err(e) = containers.start_all().await {
+    if let Err(e) = containers.start_all() {
         error!(error = %e, "failed to start server containers");
     }
 
@@ -277,16 +279,13 @@ async fn main() -> Result<()> {
                 // host-authored like the admin token — never a tenant source file. Baked only when
                 // the project opts into `[database].rules`; absent ⇒ rules-off.
                 let jwks = db_reach.jwks.as_deref().map(str::as_bytes);
-                if let Err(e) = containers
-                    .start_database(
-                        db_admin_token.as_deref(),
-                        &schema,
-                        rules.as_deref(),
-                        jwks,
-                        lowerdirs,
-                    )
-                    .await
-                {
+                if let Err(e) = containers.start_database(
+                    db_admin_token.as_deref(),
+                    &schema,
+                    rules.as_deref(),
+                    jwks,
+                    lowerdirs,
+                ) {
                     error!(error = %e, "failed to start managed database");
                 }
             }
@@ -344,7 +343,7 @@ async fn main() -> Result<()> {
         );
     }
 
-    if has_mail || containers.is_supervising().await {
+    if has_mail || containers.is_supervising() {
         let containers_for_health = containers.clone();
         tokio::spawn(async move {
             loop {
@@ -379,6 +378,7 @@ async fn main() -> Result<()> {
 
     let state = Arc::new(AgentState {
         serve_dir,
+        functions_dir_exists: functions_dir.exists(),
         functions_dir,
         functions,
         containers,

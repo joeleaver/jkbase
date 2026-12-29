@@ -57,20 +57,30 @@ async fn an_agent_without_the_question_isnt_a_silent_one() {
 }
 
 #[tokio::test]
-async fn an_error_proves_nothing_and_is_made_harmless() {
+async fn an_error_is_no_hang_and_is_made_harmless() {
     let error = |e: &str| {
         let e = serde_json::to_string(e).unwrap();
         format!(r#"{{"last":{{"number":7,"took_ms":3,"error":{e}}},"open":null}}"#)
     };
     let said = disk(&error("write: full\n\x1b[2J\u{202e}")).await;
     let want = "write: full\\n\\u{1b}[2J\\u{202e}";
-    assert_eq!(said, Answer::Refused(want.into()));
-    assert_eq!(disk(&error("")).await, Answer::Refused("".into()));
+    assert_eq!(said, Answer::Failed(want.into()));
+    assert_eq!(disk(&error("")).await, Answer::Failed("".into()));
     // However long, and cut inside a character.
-    let Answer::Refused(long) = disk(&error(&"\u{1F600}é".repeat(5000))).await else {
+    let Answer::Failed(long) = disk(&error(&"\u{1F600}é".repeat(5000))).await else {
         panic!("not an error")
     };
     assert!(long.len() <= 2 * DISK_ERROR_MAX, "{}", long.len());
+}
+
+#[tokio::test]
+async fn an_error_from_before_any_write_proves_nothing() {
+    let untried = |error| {
+        format!(r#"{{"last":{{"number":7,"took_ms":0{error},"untried":true}},"open":null}}"#)
+    };
+    let taken = disk(&untried(r#","error":"taken""#)).await;
+    assert_eq!(taken, Answer::Untried("taken".into()));
+    assert_eq!(disk(&untried("")).await, Answer::Odd);
 }
 
 #[tokio::test]

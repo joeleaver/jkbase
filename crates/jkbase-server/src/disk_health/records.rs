@@ -31,7 +31,8 @@ pub(super) enum Kind {
     Host,
     Guest,
     Silent,
-    Refused,
+    Failed,
+    Untried,
 }
 
 impl Kind {
@@ -41,7 +42,8 @@ impl Kind {
             Kind::Host => "host",
             Kind::Guest => "guest",
             Kind::Silent => "silent",
-            Kind::Refused => "error",
+            Kind::Failed => "error",
+            Kind::Untried => "untried",
         }
     }
 }
@@ -274,7 +276,7 @@ impl Records {
         }
         say.line = news;
         say.unsaid = unsaid;
-        // One hang, one report: for the others' silence it is the watchdog's or the keeper's.
+        // One hang, one report, whoever writes it.
         say.report = match news.flatten() {
             Some(Kind::Guest) => true,
             Some(Kind::Silent) => is_db,
@@ -316,7 +318,8 @@ fn meaning(v: &Verdict) -> (&'static str, Option<Kind>) {
         Verdict::Host { own: false } => ("host", Some(Kind::Host)),
         Verdict::Guest => ("guest", Some(Kind::Guest)),
         Verdict::Silent => ("silent", Some(Kind::Silent)),
-        Verdict::CantTell(Why::Refused(_)) => ("error", Some(Kind::Refused)),
+        Verdict::Failed(_) => ("error", Some(Kind::Failed)),
+        Verdict::CantTell(Why::Untried(_)) => ("untried", Some(Kind::Untried)),
         Verdict::CantTell(_) => ("can't tell", None),
     }
 }

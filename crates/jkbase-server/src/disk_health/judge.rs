@@ -28,8 +28,10 @@ pub(super) enum Answer {
     /// Our number isn't done.
     Open,
     Done,
-    /// Our number ended with this error, which doesn't prove that the disk was asked.
-    Refused(String),
+    /// The disk came back with this error.
+    Failed(String),
+    /// This error came before the disk was asked.
+    Untried(String),
 }
 
 /// The host's own signals for one VM.
@@ -64,6 +66,8 @@ pub(super) enum OwnDisk {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Verdict {
     Well,
+    /// It doesn't hang either: it came back with this error.
+    Failed(String),
     /// Not asked: its device completed writes since the last look.
     Busy,
     Slow,
@@ -82,7 +86,7 @@ pub(super) enum Why {
     Changes,
     NoDisk,
     Odd,
-    Refused(String),
+    Untried(String),
     /// The signals are missing, or don't fit together.
     Unclear,
 }
@@ -92,7 +96,8 @@ pub(super) fn judge(looks: &[Look], own: &OwnDisk, asked: Duration) -> Option<Ve
     let last = looks.last()?;
     match &last.answer {
         Answer::Done => return Some(Verdict::Well),
-        Answer::Refused(error) => return Some(Verdict::CantTell(Why::Refused(error.clone()))),
+        Answer::Failed(error) => return Some(Verdict::Failed(error.clone())),
+        Answer::Untried(error) => return Some(Verdict::CantTell(Why::Untried(error.clone()))),
         Answer::NoDisk => return Some(Verdict::CantTell(Why::NoDisk)),
         Answer::Odd => return Some(Verdict::CantTell(Why::Odd)),
         Answer::Silent | Answer::Open => {}

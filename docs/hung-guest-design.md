@@ -34,9 +34,12 @@ It covers every VM with a data disk: an app's, a dedicated database's, a mail se
 ```
 
 `last` and `open` are `null` if there is none, `error` is left out if the block was written (`jkbase_common::disk_check`).
+An error that came before anything was asked of the disk has `"untried": true` beside it.
 
 - So a hung disk never hangs the answer, "the disk hangs" and "the agent is silent" are told apart, and no threads pile up: while a write is open no other begins, whatever is asked.
-- **An error is an answer,** at most 200 bytes, never taken for a hang. It isn't proof that the disk works either, as some come without a write: the verdict is "can't tell", and the host logs its words, escaped.
+- **An error is an answer.** Disk full or read-only is at most 200 bytes in its own words, never taken for a hang. The host logs it, escaped; the owner is told it later (section 6).
+- **An error without a write is none** (`untried`): the check's file name is taken by something else, or the agent has no thread or file handle left. It says neither "well" nor "hung", so it is "can't tell".
+- **The answer waits for nothing.** It comes from memory, and whatever else the agent does on the disk, such as starting a server that ended, happens on threads of its own, without a lock that the answer needs.
 - **Any number but the last one done is a new question,** a lower one too. The last one done is answered from memory and not written again. What isn't one whole number of 64 bits gets a 400 and starts nothing.
 - **The host picks its numbers at random** and has one question open per VM. Nobody can then have an answer ready before the question, and a number from before a restart of the server never passes for a new one.
 - **An old agent ignores the query** and answers without `disk`: "can't tell", never "hung". So does a VM without a data disk. The protocol number stays, as a higher one would recycle every VM at adoption. Turned down: a path of its own. An old agent hands unknown `/_jkbase/…` paths to the tenant's routes, whose app could answer.
@@ -45,7 +48,7 @@ It covers every VM with a data disk: an app's, a dedicated database's, a mail se
 
 **Who may ask.** The host alone: `/_jkbase/health` is refused by the proxy, and by the agent for whatever comes over loopback, from the VM's own addresses or with the proxy's headers. A tenant with full rights in its VM is a match for anything inside it, the agent too; that is why the answer decides about that VM alone.
 
-**The file** is `.jkbase-disk-check` in the disk's root, which a tenant with full rights in its VM can reach. The agent holds the root open since it mounted it and looks up that one name in it, without opening it: only a plain file with one link, at most 4 KiB long, empty or beginning with the agent's own words, is then opened and written.
+**The file** is `.jkbase-disk-check` in the disk's root, which a tenant with full rights in its VM can reach. The agent holds the root open since it mounted it and looks up that one name in it, without opening it: only a plain file with one link, at most 4 KiB long, is then opened, and only one that begins with the agent's own words, or is empty or all zeros, as a first write that was cut short leaves it, is written.
 Anything else (a link, a hard link, a directory, a FIFO, a device, somebody's file) is an error and stays as it is. It is looked at anew for each question.
 The file is one block that is overwritten in place, so the disk's size on the host doesn't grow with the questions. It goes into the disk's copies like everything else, and is known as the agent's after a restore. Nothing reads the root's list: the copy check lists it only to see that it can, databases, mail and apps have their own directories.
 
@@ -74,15 +77,15 @@ A pure function over the samples, like `decide.rs`, one for all roles:
 
 | Verdict | When | Then |
 |---|---|---|
-| Well | The number is done without an error | – |
+| Well | The number is done, or the disk came back with an error, which is logged and counted apart | – |
 | Slow | Not done, but between two looks the device completed more requests than the check's own write costs (8 at most), or the VM used over 1% of a CPU | Wait; say so once after 10 min |
 | Host | Firecracker doesn't answer or waits for a disk, or its device has open requests and completes none, or the host's own write hangs | **No VM is touched.** One alert for the host |
 | Guest | Not done for 30 s, nothing open on the host, Firecracker answers, nothing moves | [Steps](#2-getting-out) |
 | Silent | No answer from the agent at all | The watchdog's rules for a silent agent, plus the look at the host |
-| Can't tell | Old agent, no data disk, an error, nonsense, signals that are missing or don't fit, VM being started, stopped, slept, moved, deployed or upgraded | Nothing |
+| Can't tell | Old agent, no data disk, an error without a write (`untried`), nonsense, signals that are missing or don't fit, VM being started, stopped, slept, moved, deployed or upgraded | Nothing |
 
 - **30 s:** single commits stalled for up to 14 s in the copy tests on a slow disk, for 9 s without a copy. Doubt always goes to the milder verdict.
-- A guest that spins is "slow" by this table, and stays so. A silent *agent* is "silent", spinning or not.
+- A guest that spins is "slow" by this table, and stays so. "Silent" is told by the agent alone, spinning or not.
 - Every answer is used only if the VM's incarnation is the same before and after, as in `mail_vm/watch.rs`.
 
 ### When it is asked
@@ -185,7 +188,7 @@ A restart costs clients a reconnect, and mail on its way waits at the edge. Turn
 - **Operator:** an error line per hang with VM, role, verdict, whether and which way it was moved, steps and which one healed it; the report file; one alert "the host's disk doesn't answer" rather than one per VM; the brake; the count of restarts that would have been. For mail also in `GET /admin/mail/planes`.
 - **Owner:** in the app's own log, in fixed words: "the VM's disk stopped answering; it was restarted", with the time. For a database "doesn't answer, not restarted; `jkbase restart` does", and that this also restarts the app. For a copy one new reason, "the app didn't answer after its disk was moved" (`DiskAttempt`). Never a device, path or other VM.
 - **Limits:** a line per change of verdict, 6 an hour for each VM; what was kept back is counted in the next one. Ten report files a project. Reports are for "guest" and "silent", and one hang gets one report.
-- **Not logged:** each good answer, and "can't tell" unless the agent gave an error. A daily line has the counts and the slowest answer, to check the 30 s against.
+- **Not logged:** each good answer, and "can't tell" unless the agent gave an error. An error has a line of its own. A daily line has the counts and the slowest answer, to check the 30 s against.
 
 ## 7. Tests and order of work
 
@@ -208,7 +211,7 @@ Unit: every row of the verdict and copy tables; an old agent; a VM replaced betw
 
 ## Decided
 
-1. **An app is restarted** if its disk hangs, as for a silent agent.
+1. **An app is restarted** if its disk hangs, within the watchdog's limits.
 2. **A dedicated database VM is only reported at first;** the strict rule follows after a month without a false verdict.
 3. **Owners are told of each restart and hang in the app's log,** by e-mail only for a database.
 4. **A running VM with an old agent isn't copied until it boots anew;** asleep its disk is copied. It is told as late like any other.

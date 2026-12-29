@@ -67,12 +67,14 @@ fn understood(body: &[u8], number: u64) -> Answer {
     }
 }
 
-/// Whether the end of our number proves that the disk works. An error doesn't: the agent may have found
-/// something else in its file's place and never have written.
+/// What the end of our number proves. A disk that comes back with an error doesn't hang; an error from
+/// before any write says nothing about it.
 fn finished(l: Finished) -> Answer {
-    match l.error {
-        None => Answer::Done,
-        Some(error) => Answer::Refused(cleaned(&error)),
+    match (l.error, l.untried) {
+        (None, false) => Answer::Done,
+        (Some(error), false) => Answer::Failed(cleaned(&error)),
+        (Some(error), true) => Answer::Untried(cleaned(&error)),
+        (None, true) => Answer::Odd,
     }
 }
 

@@ -199,8 +199,10 @@ fn a_line_for_each_change_and_none_for_what_is_well() {
     assert_eq!(d.for_(HOUR, &well), [again()]);
     // The host's own disk has its one alert elsewhere.
     assert_eq!(d.for_(HOUR, &found(Verdict::Host { own: true })), []);
-    let full = found(Verdict::CantTell(Why::Refused("full".into())));
-    assert_eq!(d.for_(HOUR, &full), [line(Kind::Refused)]);
+    let full = found(Verdict::Failed("full".into()));
+    assert_eq!(d.for_(HOUR, &full), [line(Kind::Failed)]);
+    let taken = found(Verdict::CantTell(Why::Untried("taken".into())));
+    assert_eq!(d.for_(HOUR, &taken), [line(Kind::Untried)]);
 }
 
 #[test]

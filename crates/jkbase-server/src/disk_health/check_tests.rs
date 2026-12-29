@@ -115,7 +115,7 @@ async fn a_hang_takes_thirty_seconds_and_is_the_guests() {
 
 #[tokio::test(start_paused = true)]
 async fn an_old_agent_and_an_error_end_it() {
-    for answer in [Answer::NoDisk, Answer::Odd, Answer::Refused("full".into())] {
+    for answer in [Answer::NoDisk, Answer::Odd, Answer::Untried("taken".into())] {
         let a = answer.clone();
         let w = Fake::new(move |_| a.clone());
         assert!(matches!(w.check().await.verdict, Verdict::CantTell(_)));

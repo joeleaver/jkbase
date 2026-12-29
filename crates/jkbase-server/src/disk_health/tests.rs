@@ -54,7 +54,7 @@ fn found(verdict: Verdict) -> Outcome {
     }
 }
 
-fn every_verdict() -> [Verdict; 10] {
+fn every_verdict() -> [Verdict; 11] {
     [
         Verdict::Well,
         Verdict::Busy,
@@ -64,7 +64,8 @@ fn every_verdict() -> [Verdict; 10] {
         Verdict::Guest,
         Verdict::Silent,
         Verdict::CantTell(Why::Changes),
-        Verdict::CantTell(Why::Refused("full".into())),
+        Verdict::Failed("full".into()),
+        Verdict::CantTell(Why::Untried("taken".into())),
         Verdict::CantTell(Why::Unclear),
     ]
 }
@@ -302,8 +303,10 @@ fn each_kind_has_its_line_and_says_that_nothing_was_done() {
         }
         assert_eq!(line.lines().count(), 1);
     }
-    let refused = Verdict::CantTell(Why::Refused("full".into()));
-    assert!(told(refused, say(Some(Some(Kind::Refused)))).contains("full"));
+    let failed = Verdict::Failed("full".into());
+    assert!(told(failed, say(Some(Some(Kind::Failed)))).contains("full"));
+    let untried = Verdict::CantTell(Why::Untried("taken".into()));
+    assert!(told(untried, say(Some(Some(Kind::Untried)))).contains("taken"));
     assert!(told(Verdict::Slow, say(Some(Some(Kind::Slow)))).contains("slow"));
     assert!(told(Verdict::Well, say(Some(None))).contains("answers again"));
     let would = Say {

@@ -133,11 +133,12 @@ fn tell(id: &str, o: &Outcome, say: &Say) {
     match say.line {
         None => {}
         Some(None) => info!(vm = %id, ?role, unsaid, "disk check: the VM's disk answers again"),
-        Some(Some(Kind::Refused)) => {
-            let Verdict::CantTell(Why::Refused(error)) = &o.verdict else {
+        Some(Some(kind @ (Kind::Failed | Kind::Untried))) => {
+            let (Verdict::Failed(error) | Verdict::CantTell(Why::Untried(error))) = &o.verdict
+            else {
                 return;
             };
-            warn!(vm = %id, ?role, unsaid, guest_says = %error, "disk check: the agent couldn't do it");
+            warn!(vm = %id, ?role, verdict = kind.word(), unsaid, guest_says = %error, "disk check: it ended with an error");
         }
         Some(Some(Kind::Slow)) => {
             warn!(vm = %id, ?role, on_copy, unsaid, "disk check: the VM's disk has been slow for 10 minutes")

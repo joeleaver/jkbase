@@ -56,11 +56,12 @@ const HOST: Verdict = Verdict::Host { own: false };
 fn an_end_is_told_at_once() {
     let ends = [
         (Answer::Done, Verdict::Well),
+        (Answer::Failed("x".into()), Verdict::Failed("x".into())),
         (Answer::NoDisk, Verdict::CantTell(Why::NoDisk)),
         (Answer::Odd, Verdict::CantTell(Why::Odd)),
         (
-            Answer::Refused("x".into()),
-            Verdict::CantTell(Why::Refused("x".into())),
+            Answer::Untried("x".into()),
+            Verdict::CantTell(Why::Untried("x".into())),
         ),
     ];
     for (answer, verdict) in ends {
