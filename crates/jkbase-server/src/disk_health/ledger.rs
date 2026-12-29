@@ -1,5 +1,6 @@
-//! Which steps were taken for a VM's disk, so that no hang gets them twice and no VM more than a few a
-//! day. In a file by the VM's name, on a tmpfs beside the marks of the moves (`moved.rs`): it outlives this
+//! Which steps were taken for a VM's disk, so that no hang gets them twice from one Firecracker and no VM
+//! more than a few a day. A VM that sleeps and wakes still hung has another Firecracker, and may get them
+//! again within the day's. In a file by the VM's name, on a tmpfs beside the marks of the moves (`moved.rs`): it outlives this
 //! server as those do, and the VM's own restarts too.
 //!
 //! **What can't be read or written allows nothing.** Blocks: not for a thread of the runtime's.

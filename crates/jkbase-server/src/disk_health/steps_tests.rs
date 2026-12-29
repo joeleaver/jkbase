@@ -20,6 +20,7 @@ struct Test {
     now: Rc<Now>,
     did: RefCell<Vec<Step>>,
     refuses: bool,
+    is_copied_hung: bool,
     told: RefCell<String>,
 }
 
@@ -36,6 +37,7 @@ impl Test {
             now,
             did: Default::default(),
             refuses: false,
+            is_copied_hung: false,
             told: Default::default(),
         }
     }
@@ -81,6 +83,9 @@ impl Hands for Test {
         let did = self.does(Step::OffTheCopy);
         self.now.on_copy.set(false);
         did
+    }
+    fn is_copied_hung(&self, (): &()) -> bool {
+        self.is_copied_hung
     }
     async fn report(&self, line: String) {
         self.told.borrow_mut().push_str(&line);
@@ -141,6 +146,15 @@ async fn the_steps_go_on_until_one_helps() {
     }
 }
 
+/// The copy of a VM that hung before may be the last there is.
+#[tokio::test(start_paused = true)]
+async fn a_copy_begun_in_a_hang_goes_on() {
+    let mut t = Test::new(true, |_| Answer::Open);
+    t.is_copied_hung = true;
+    assert_eq!(t.after_guest().await.steps, FIRST);
+    assert!(t.now.on_copy.get() && t.told.borrow().contains("its copy goes on"));
+}
+
 /// Right before the step something doesn't fit: nothing is done.
 #[tokio::test(start_paused = true)]
 async fn the_last_look_can_end_it() {
@@ -152,6 +166,14 @@ async fn the_last_look_can_end_it() {
     for answer in [Answer::Done, Answer::Silent, Answer::Odd] {
         ends("answer", Test::new(true, move |_| answer.clone())).await;
     }
+    // Silent for longer than a doubt takes, then well: its number was open just once.
+    let mut t = Test::new(true, |_| Answer::Open);
+    t.world.says = Box::new(|n| match n {
+        ..=6 => Answer::Silent,
+        7 => Answer::Open,
+        _ => Answer::Done,
+    });
+    ends("just begun", t).await;
     let hangs = || Test::new(true, |_| Answer::Open);
     let with = |change: fn(&mut Signals)| {
         let mut t = hangs();

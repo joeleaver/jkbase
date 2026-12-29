@@ -8,6 +8,7 @@
 
 use super::aside::Aside;
 use super::ledger::Ledger;
+use super::moved::Known;
 use super::report;
 use super::steps::{Did, Hands};
 use super::vms::{Vm, Vms, undisturbed};
@@ -21,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
+use tracing::warn;
 
 pub(super) struct VmHands {
     pub vms: Arc<Vms>,
@@ -53,13 +55,22 @@ impl VmHands {
         };
         let (ledger, id, fc) = (self.ledger.clone(), vm.id.clone(), vm.fc);
         let work = move || {
-            let note = || ledger.begin(&id, &fc, unix_now());
+            let mut is_noted = false;
+            let note = || {
+                ledger.begin(&id, &fc, unix_now())?;
+                is_noted = true;
+                Ok(())
+            };
             let moved = pause_and_resume(&lock, &running.api, note);
             if moved.on == On::Lost {
                 not_left_paused(&id, &running);
             }
             drop(lock);
             let wrong = moved.error.map(|e| format!("{e:#}"));
+            if is_noted && moved.pause.is_none() {
+                // Not taken back: what fails like this may do so at every try.
+                warn!(vm = %id, error = wrong.as_deref(), "disk check: the VM wasn't paused after all, and this hang gets no other step");
+            }
             match moved.pause {
                 None => Did::Not(wrong.unwrap_or_default()),
                 Some(_) => Did::Made(wrong),
@@ -108,6 +119,10 @@ impl Hands for VmHands {
             true => Did::Made(wrong),
             false => Did::Not(wrong.unwrap_or_default()),
         }
+    }
+
+    fn is_copied_hung(&self, vm: &Vm) -> bool {
+        self.vms.moves.known(&vm.id, &vm.fc) == Some(Known::Hung)
     }
 
     async fn report(&self, line: String) {

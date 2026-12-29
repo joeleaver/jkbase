@@ -3,7 +3,6 @@
 
 use super::aside::{Aside, NotDone};
 use super::check::{DOUBT, Outcome, World};
-use super::judge::Verdict;
 use super::vms::{Vm, Vms};
 use crate::agent_watchdog::diagnostics::{CONSOLE_TAIL, console_tail, process_report, prune};
 use crate::vm_identity::split_vm_id;
@@ -97,11 +96,10 @@ fn text(id: &str, o: &Outcome, process: &str, console: &str) -> String {
     let role = split_vm_id(id).1;
     let _ = writeln!(r, "disk check report for {id} ({role:?})");
     let _ = writeln!(r, "verdict: {:?} after {:?}", o.verdict, o.took);
-    let then = match o.verdict {
-        Verdict::Guest => "what was done about it, if anything, is at the end",
-        _ => "nothing was done about it",
-    };
-    let _ = writeln!(r, "{then}\n\n== looks (oldest first) ==");
+    let _ = writeln!(
+        r,
+        "what was done about it, if anything, is at the end\n\n== looks (oldest first) =="
+    );
     let begun = o.looks.first().map(|l| l.at);
     for l in &o.looks {
         let at = begun.map(|b| l.at.duration_since(b)).unwrap_or_default();
@@ -117,9 +115,8 @@ fn text(id: &str, o: &Outcome, process: &str, console: &str) -> String {
     }
     let _ = writeln!(r, "\n== firecracker process ==\n{process}");
     let _ = writeln!(r, "== console.log tail (the guest's words) ==\n{console}");
-    if o.verdict == Verdict::Guest {
-        let _ = writeln!(r, "\n== steps (unix time) ==");
-    }
+    // Also of a silence, which gets no step: it may turn into a hang that does.
+    let _ = writeln!(r, "\n== steps, if any (unix time) ==");
     r
 }
 

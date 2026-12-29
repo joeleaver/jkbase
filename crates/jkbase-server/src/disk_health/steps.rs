@@ -52,6 +52,9 @@ pub(super) trait Hands {
     /// Also counts, and does nothing if the VM had all it gets.
     async fn pause_and_resume(&self, vm: &Vm<Self>) -> Did;
     async fn off_the_copy(&self, vm: &Vm<Self>) -> Did;
+    /// The VM hung before its disk was moved, and the copy was begun all the same: it may be the last
+    /// there is.
+    fn is_copied_hung(&self, vm: &Vm<Self>) -> bool;
     /// A line for the hang's report.
     async fn report(&self, line: String);
 }
@@ -85,6 +88,11 @@ pub(super) async fn run<H: Hands>(h: &H, id: &str, incarnation: u64, found: &Out
         if step == Step::OffTheCopy && !on_copy {
             break;
         }
+        if step == Step::OffTheCopy && h.is_copied_hung(&vm) {
+            h.report("its copy goes on: it was begun although the VM hung".into())
+                .await;
+            break;
+        }
         let did = match step {
             Step::PauseAndResume => h.pause_and_resume(&vm).await,
             Step::OffTheCopy => h.off_the_copy(&vm).await,
@@ -96,8 +104,12 @@ pub(super) async fn run<H: Hands>(h: &H, id: &str, incarnation: u64, found: &Out
         went.steps.push(step);
         let but = wrong.as_deref().unwrap_or("nothing");
         warn!(vm = %id, step = step.word(), went_wrong = but, "disk check: a step was taken for a VM whose disk doesn't answer");
-        h.report(format!("step: {}; went wrong: {but}", step.word()))
-            .await;
+        // The report may be of the silence before.
+        let line = format!(
+            "step, as the guest hangs: {}; went wrong: {but}",
+            step.word()
+        );
+        h.report(line).await;
 
         sleep(TAKES_EFFECT).await;
         let before = Before {
@@ -152,10 +164,12 @@ async fn still_hangs<W: World>(
     let seen = seen.ok_or("no signals were seen")?;
     let number = world.number().ok_or("no number to ask with")?;
     let begun = Instant::now();
+    // Our number was open then. Once is no hang: any write is, just begun.
+    let mut opened: Option<Instant> = None;
     loop {
         match world.ask(vm, number).await {
-            Answer::Open if begun.elapsed() >= DOUBT => break,
-            Answer::Open => {}
+            Answer::Open if opened.is_some_and(|at| at.elapsed() >= DOUBT) => break,
+            Answer::Open => _ = opened.get_or_insert_with(Instant::now),
             Answer::Silent if begun.elapsed() < LOOK_WAIT => {}
             Answer::Silent => return Err("the agent doesn't answer"),
             _ => return Err("the disk isn't said to hang any more"),
