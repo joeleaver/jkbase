@@ -20,7 +20,7 @@ pub(super) struct Servers {
     store: Store,
     down: AtomicBool,
     made: AtomicU32,
-    closed: Mutex<Vec<String>>,
+    pub(super) closed: Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]

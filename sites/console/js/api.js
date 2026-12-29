@@ -40,6 +40,7 @@ export function api(method, path, body) {
       if (!res.ok) {
         var err = new Error(data.error || data.message || "Request failed (" + res.status + ")");
         err.status = res.status;
+        err.data = data;
         throw err;
       }
       return data;
@@ -187,12 +188,15 @@ export function createProject(name) {
   });
 }
 
-export function deleteProject(id) {
+// `mailToo`: its mailboxes go with it. Without that the server refuses a project that has some, and
+// the page asks again, about them.
+export function deleteProject(id, mailToo) {
   state.error = null;
   state.deleteConfirm = false;
+  state.deleteMail = null;
   state.loading = true;
   render();
-  api("DELETE", "/projects/" + id).then(function() {
+  api("DELETE", "/projects/" + id + (mailToo ? "?delete_mailboxes=true" : "")).then(function() {
     state.loading = false;
     state.currentProject = null;
     state.projectTab = "overview";
@@ -200,7 +204,13 @@ export function deleteProject(id) {
     loadProjects();
   }).catch(function(e) {
     state.loading = false;
-    state.error = e.message;
+    var asks = e.data && e.data.code === "has_mailboxes";
+    // Another project's page by now has nothing to ask.
+    if (asks && state.currentProject && state.currentProject.id === id) {
+      state.deleteMail = { mailboxes: e.data.mailboxes };
+    } else {
+      state.error = e.message;
+    }
     render();
   });
 }

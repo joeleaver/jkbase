@@ -56,6 +56,7 @@ mod mailbox_waits;
 mod mailbox_beside_app;
 mod mailbox_edge;
 mod mailbox_names;
+mod mailbox_off;
 mod mailbox_passwords;
 mod mailbox_rcpt;
 mod mailbox_use;

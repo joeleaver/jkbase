@@ -140,6 +140,25 @@ export function renderSettingsView(project) {
   );
 }
 
+// The server refused: the project has mailboxes. Its answer to "sure?" wasn't about them.
+function mailToo(project) {
+  var n = state.deleteMail.mailboxes;
+  var has = n == null ? "mailboxes" : n === 1 ? "1 mailbox" : n + " mailboxes";
+  return h("div", { className: "danger-zone-confirm", role: "alert" },
+    h("div", { className: "danger-zone-confirm-text" },
+      "Nothing was deleted yet. This project has " + has + ". Deleting the project deletes ALL mail " +
+      "in them too, for good."),
+    h("div", { className: "danger-zone-confirm-actions" },
+      h("button", { className: "btn btn-secondary btn-sm", onClick: function() {
+        state.deleteMail = null;
+        render();
+      }}, "Cancel"),
+      h("button", {
+        className: "btn btn-danger-fill btn-sm",
+        onClick: function() { deleteProject(project.id, true); },
+      }, "Delete the project and its mail")));
+}
+
 export function renderDangerZone(project) {
   return h("div", { className: "danger-zone" },
     h("div", { className: "danger-zone-title" }, "Delete this project"),
@@ -147,7 +166,7 @@ export function renderDangerZone(project) {
       "Permanently delete ", h("span", { className: "highlight" }, project.name),
       " and all associated deployments, secrets, and logs. This action cannot be undone."
     ),
-    !state.deleteConfirm
+    state.deleteMail ? mailToo(project) : !state.deleteConfirm
       ? h("button", {
           className: "btn btn-danger",
           onClick: function() {
