@@ -61,6 +61,10 @@ impl Accounts {
         &self.running.as_ref().expect("accounts on").0
     }
 
+    pub(super) fn planes(&self) -> &Planes {
+        &self.planes
+    }
+
     pub(super) async fn does(&mut self, command: &str) -> Value {
         let now = jkbase_control::auth::timestamp();
         match command.split_once(' ').expect(command) {

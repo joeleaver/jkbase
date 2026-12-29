@@ -38,8 +38,8 @@ mod stop;
 use bucket::Bucket;
 use replace::BLOG;
 
-const ADMIN: &str = "made-for-the-run";
-const TOKEN: &str = "JKBASE_TOKEN";
+pub(super) const ADMIN: &str = "made-for-the-run";
+pub(super) const TOKEN: &str = "JKBASE_TOKEN";
 const CONFIG: &str = "backup.toml";
 const SOURCE: &str = "https://onbox.example/source-1";
 /// Longer than the mail server waits after its second try.
@@ -56,7 +56,7 @@ struct Pass<'a> {
 }
 
 /// Run one of the real programs: whether it went well, and all it printed.
-fn ran(program: &str, args: &[impl AsRef<str>]) -> (bool, String) {
+pub(super) fn ran(program: &str, args: &[impl AsRef<str>]) -> (bool, String) {
     let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
     let out = Command::new(input("JKB_BIN").join(program))
         .args(&args)
@@ -109,7 +109,7 @@ fn keeper_runs(config: &Path) {
 }
 
 /// The shop's owner, who may ask the API.
-fn owners_token(data: &Path) -> String {
+pub(super) fn owners_token(data: &Path) -> String {
     use jkbase_control::auth;
     let store = Store::open(&data.join("control.redb")).unwrap();
     let tenant = auth::Tenant {
