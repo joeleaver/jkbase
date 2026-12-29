@@ -12,6 +12,7 @@
 //! - `restore`: what a hand restore from the off-host backup asks of a staged root.
 //! - `tier`, `tier_types`: the slow tier's API and types; `backup`, `backup_types`: the
 //!   off-host backup's; `warm`: the index read ahead of its snapshot.
+//! - `ready`: open indexes made ready for a planned restart.
 
 mod backup;
 mod backup_types;
@@ -20,6 +21,7 @@ mod error;
 mod ids;
 mod multipart;
 mod pending;
+mod ready;
 mod restore;
 mod shared;
 #[cfg(test)]
@@ -41,6 +43,7 @@ pub use backup_types::{
 pub use body::ObjectBody;
 pub use error::ObjectError;
 pub(crate) use ids::{new_id, now_secs};
+pub use ready::{Readied, ready_open_indexes};
 pub use restore::NamedObject;
 pub use tier_types::{
     MoveJob, OpenOptions, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord,

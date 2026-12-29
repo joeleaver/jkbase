@@ -67,7 +67,7 @@ impl Drop for PinSet {
 /// slot, so opening (or migrating) one project's store never waits on another's; the
 /// map lock is only held to find the slot. Entries are weak, so a store closes once
 /// nothing uses it.
-type Slot = Arc<Mutex<Weak<Shared>>>;
+pub(super) type Slot = Arc<Mutex<Weak<Shared>>>;
 pub(super) static OPEN: LazyLock<Mutex<HashMap<PathBuf, Slot>>> = LazyLock::new(Default::default);
 
 pub(super) struct Shared {

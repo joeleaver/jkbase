@@ -36,7 +36,8 @@
 //! consistent copies), `backup_view` (the copy a backup ships: only what is off-host),
 //! `backup_copy` (the part lists copies name, and reading a copy back), `backup_lost` (a part
 //! the provider lost: unnamed and sent again), `backup_waiting` (what waits to go off-host,
-//! and since when), `copy_check` (the backup keeper's verdict on a copy).
+//! and since when), `copy_check` (the backup keeper's verdict on a copy), `ready` (no repair after
+//! a planned restart).
 
 mod backup;
 mod backup_copy;
@@ -52,6 +53,7 @@ mod list;
 mod mover;
 mod multipart;
 mod objects;
+mod ready;
 mod release;
 mod remote_gc;
 mod restore;
@@ -69,6 +71,7 @@ use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition, Writ
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 pub use backup_copy::{BackupCopyReader, PartListRow, PartsByFile};
 #[cfg(test)]
@@ -77,6 +80,7 @@ pub use copy_check::{CopyFault, judge_backup_copy};
 use gc::{retire_local, retire_segments};
 use keys::*;
 pub(crate) use mover::RELEASE_BATCH;
+pub(crate) use ready::exit_is_near;
 pub use release::ReleaseCandidate;
 use remote_gc::RemotePendingRow;
 pub use restore::{CheckedCopy, check_backup_copy};
@@ -305,6 +309,11 @@ pub(crate) type CommitHook = Box<dyn Fn() -> bool + Send>;
 
 pub(crate) struct Index {
     db: Database,
+    /// See [`Index::is_ready`].
+    ready: AtomicBool,
+    /// Whether opening it took a repair.
+    #[cfg(test)]
+    pub(crate) repaired: AtomicBool,
     #[cfg(feature = "test-support")]
     pub(crate) commit_hook: std::sync::Mutex<Option<CommitHook>>,
 }
@@ -359,8 +368,18 @@ impl Index {
     /// Open (creating if absent) the index at `path`, with every table present so reads
     /// never meet a missing one.
     pub fn open(path: &Path) -> Result<Self> {
-        let db = once_closed(|| db_builder().create(path))?;
-        let w = db.begin_write()?;
+        let watch = ready::RepairWatch::default();
+        let db = once_closed(|| watch.builder().create(path));
+        watch.log(path, db.as_ref().err());
+        let index = Self::over(db?, path)?;
+        #[cfg(test)]
+        index.repaired.store(watch.repaired(), SeqCst);
+        Ok(index)
+    }
+
+    /// The index in `db`, whose file is at `path`.
+    pub(crate) fn over(db: Database, path: &Path) -> Result<Self> {
+        let (w, ready) = ready::begin_write(&db)?;
         macro_rules! open_tables {
             ($w:ident; $($t:ident),*) => {$( $w.open_table($t)?; )*};
         }
@@ -386,6 +405,9 @@ impl Index {
         w.commit()?;
         Ok(Self {
             db,
+            ready: AtomicBool::new(ready),
+            #[cfg(test)]
+            repaired: Default::default(),
             #[cfg(feature = "test-support")]
             commit_hook: Default::default(),
         })
@@ -394,8 +416,11 @@ impl Index {
     /// The one way to write to an open index. At normal priority, whoever calls: the tenant's own
     /// writes wait for the writer lock ([`jkbase_pace::priority`]).
     fn write<T>(&self, f: impl FnOnce(&WriteTransaction) -> Result<T>) -> Result<T> {
-        let w = AtNormal::make(Normal::enter(), || {
-            Ok::<_, ObjectError>(self.db.begin_write()?)
+        let mut ready = false;
+        let w = AtNormal::make(Normal::enter(), || -> Result<_> {
+            let (w, leaves_ready) = ready::begin_write(&self.db)?;
+            ready = leaves_ready;
+            Ok(w)
         })?;
         // An Err drops `w`, which aborts the transaction: nothing partial is committed.
         let v = f(&w)?;
@@ -408,6 +433,9 @@ impl Index {
             )));
         }
         w.end(WriteTransaction::commit)?;
+        if ready {
+            self.ready.store(true, SeqCst);
+        }
         Ok(v)
     }
 
