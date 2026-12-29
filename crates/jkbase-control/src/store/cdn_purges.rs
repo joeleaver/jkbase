@@ -9,7 +9,12 @@
 //! ([`Asked`]).
 //!
 //! **Each goes out a second time, a minute later.** An answer read before the change can still be on
-//! its way to the CDN when the first purge gets there, and would be cached after it.
+//! its way to the CDN when the first purge gets there, and would be cached after it. However much a
+//! tenant goes on writing, that second one comes: one of everything that waits is never put off
+//! ([`CdnPurges::add_again`]), and the two rounds take turns by when they were asked for.
+//!
+//! The second is on record already before the change ([`Store::cdn_file_changing`]), so that one
+//! which is stored, but whose first purge is lost with the server, is purged all the same.
 
 use super::cdn_mark::lock;
 use super::*;
@@ -33,6 +38,9 @@ pub struct CdnPurges {
     /// The second round.
     #[serde(default)]
     all_again: Option<Again>,
+    /// What came too late for that one.
+    #[serde(default)]
+    all_later: Option<Again>,
     #[serde(default)]
     files_again: BTreeMap<String, Again>,
 }
@@ -50,6 +58,13 @@ pub enum CdnPurge {
     File(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Round {
+    Both,
+    /// The change is still to come.
+    SecondAlone,
+}
+
 /// Purges asked for that aren't on record yet. Whoever has the turn writes them all, so however many
 /// ask, one of them at a time queues for the records.
 #[derive(Default)]
@@ -61,26 +76,37 @@ pub(super) struct Asked {
 struct Ask {
     project_id: String,
     what: CdnPurge,
+    when: Round,
     /// Once written: whether the project has a zone.
     done: OnceLock<std::result::Result<bool, String>>,
 }
 
 impl CdnPurges {
-    fn add(&mut self, what: CdnPurge, now: u64) {
+    /// The second round of `what`, a minute from now, or up to two if one of everything waits: that
+    /// one keeps its time, and what is asked for after it goes with one more. A tenant who never
+    /// stops writing could otherwise put off the purge of a file closed long ago.
+    fn add_again(&mut self, what: &CdnPurge, now: u64) {
         self.next += 1;
         let again = Again {
             n: self.next,
             due: now.saturating_add(AGAIN_AFTER_SECS),
         };
-        match &what {
+        match what {
             CdnPurge::File(p) if p.len() <= LONGEST_PATH && self.files_again.len() < FILES_KEPT => {
                 self.files_again.insert(p.clone(), again);
             }
             _ => {
-                self.all_again = Some(again);
+                match self.all_again {
+                    Some(_) => self.all_later = Some(again),
+                    None => self.all_again = Some(again),
+                }
                 self.files_again.clear();
             }
         }
+    }
+
+    fn add(&mut self, what: CdnPurge, now: u64) {
+        self.add_again(&what, now);
         self.next += 1;
         match what {
             CdnPurge::File(p) if self.all.is_none() && p.len() <= LONGEST_PATH => {
@@ -98,7 +124,18 @@ impl CdnPurges {
         }
     }
 
-    /// The next to do, with its number.
+    /// The next to do, with its number. One of everything first, which does for all others; then
+    /// whichever was asked for first, so that new files don't hold back a second round that is due.
+    fn next_up(&self, now: u64) -> Option<(CdnPurge, u64)> {
+        let first = self.first();
+        if self.all.is_some() {
+            return first;
+        }
+        let both = first.into_iter().chain(self.again(now));
+        both.min_by_key(|(_, n)| *n)
+    }
+
+    /// The next of the first round.
     fn first(&self) -> Option<(CdnPurge, u64)> {
         match self.all {
             Some(n) => Some((CdnPurge::Everything, n)),
@@ -124,7 +161,9 @@ impl CdnPurges {
     fn done(&mut self, n: u64) {
         self.all.take_if(|of| *of == n);
         self.files.retain(|_, of| *of != n);
-        self.all_again.take_if(|a| a.n == n);
+        if self.all_again.take_if(|a| a.n == n).is_some() {
+            self.all_again = self.all_later.take();
+        }
         self.files_again.retain(|_, a| a.n != n);
     }
 }
@@ -139,10 +178,18 @@ fn row_in(
 }
 
 pub(super) fn add_in(txn: &redb::WriteTransaction, zone_id: u64, what: CdnPurge) -> Result<()> {
+    change_in(txn, zone_id, |row, now| row.add(what, now))
+}
+
+fn change_in(
+    txn: &redb::WriteTransaction,
+    zone_id: u64,
+    f: impl FnOnce(&mut CdnPurges, u64),
+) -> Result<()> {
     let key = format!("{zone_id:020}");
     let mut t = txn.open_table(CDN_PURGES)?;
     let mut row = row_in(&t, &key)?.unwrap_or_default();
-    row.add(what, crate::auth::timestamp());
+    f(&mut row, crate::auth::timestamp());
     t.insert(key.as_str(), serde_json::to_vec(&row)?.as_slice())?;
     Ok(())
 }
@@ -175,9 +222,19 @@ impl Store {
             return Ok(false);
         }
         self.cdn_fetches.outdate(project_id, &what);
+        self.cdn_ask(project_id, what, Round::Both)
+    }
+
+    /// [`Store::cdn_add_purge`]'s second round alone, for a change about to be made.
+    pub(super) fn cdn_add_second_purge(&self, project_id: &str, what: CdnPurge) -> Result<()> {
+        self.cdn_ask(project_id, what, Round::SecondAlone).map(drop)
+    }
+
+    fn cdn_ask(&self, project_id: &str, what: CdnPurge, when: Round) -> Result<bool> {
         let ask = Arc::new(Ask {
             project_id: project_id.into(),
             what,
+            when,
             done: OnceLock::new(),
         });
         lock(&self.cdn_asked.waiting).push(ask.clone());
@@ -225,7 +282,11 @@ impl Store {
                 .get(ask.project_id.as_str())?
                 .map(|v| v.value());
             done.push(match zone {
-                Some(zone) => add_in(&txn, zone, ask.what.clone()).map(|()| true),
+                Some(zone) => change_in(&txn, zone, |row, now| match ask.when {
+                    Round::Both => row.add(ask.what.clone(), now),
+                    Round::SecondAlone => row.add_again(&ask.what, now),
+                })
+                .map(|()| true),
                 None => Ok(false),
             });
         }
@@ -253,7 +314,7 @@ impl Store {
                 );
                 continue;
             };
-            if let Some((what, n)) = row.first().or_else(|| row.again(now)) {
+            if let Some((what, n)) = row.next_up(now) {
                 out.push((zone, what, n));
             }
         }
@@ -301,5 +362,37 @@ impl Store {
             return Ok(false);
         };
         Ok(self.cdn_purges_upto(zone)?.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file closed while its last bytes were on their way to the CDN stays public until the second
+    /// purge, so its owner's other writes must not put that off.
+    #[test]
+    fn a_second_purge_comes_however_much_is_written_meanwhile() {
+        let mut row = CdnPurges::default();
+        row.add(CdnPurge::Everything, 1000);
+        let mut whole = Vec::new();
+        for now in 1000..1300 {
+            // More files a minute than are kept, and few enough for the first round to keep up.
+            for f in 0..2 {
+                row.add(CdnPurge::File(format!("/{now}/{f}")), now);
+            }
+            for _ in 0..3 {
+                let Some((what, n)) = row.next_up(now) else {
+                    break;
+                };
+                if what == CdnPurge::Everything {
+                    whole.push(now);
+                }
+                row.done(n);
+            }
+        }
+        // The first round's, then the second's.
+        assert_eq!(whole[..2], [1000, 1060]);
+        assert!(whole.windows(2).all(|w| w[1] - w[0] <= 120), "{whole:?}");
     }
 }

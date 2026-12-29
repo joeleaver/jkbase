@@ -1,6 +1,6 @@
 use super::body::ObjectBody;
 use super::error::{ObjectError, Result};
-use super::tier_types::OpenOptions;
+use super::tier_types::{ObjectChange, OpenOptions};
 use super::types::ObjectMeta;
 use crate::index::{Index, Retired, SegRef};
 use crate::segments::{FileIdent, SegmentStore, file_ident};
@@ -225,11 +225,23 @@ impl Shared {
         }
     }
 
-    /// Tell the server that `bucket/key` was changed. In the closure that committed it: that runs
-    /// to its end even if the client leaves.
-    pub(super) fn changed(&self, bucket: &str, key: &str) -> Result<()> {
+    /// Make a change to `bucket/key`, and tell the server before and after. In the closure that
+    /// commits it: that runs to its end even if the client leaves.
+    pub(super) fn changing<T>(
+        &self,
+        bucket: &str,
+        key: &str,
+        commit: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.tell(ObjectChange::Coming, bucket, key)?;
+        let done = commit()?;
+        self.tell(ObjectChange::Made, bucket, key)?;
+        Ok(done)
+    }
+
+    pub(super) fn tell(&self, change: ObjectChange, bucket: &str, key: &str) -> Result<()> {
         match self.tier().on_object_changed {
-            Some(hook) => Ok(hook(bucket, key)?),
+            Some(hook) => Ok(hook(change, bucket, key)?),
             None => Ok(()),
         }
     }

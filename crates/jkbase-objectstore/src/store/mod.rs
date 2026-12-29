@@ -47,9 +47,9 @@ pub use ready::{Readied, ready_open_indexes};
 pub use restore::NamedObject;
 pub use shared::let_go;
 pub use tier_types::{
-    MoveJob, ObjectChangedHook, OpenOptions, RemoteCopy, RemoteGarbage, RemotePlacement,
-    RemoteReader, RemoteRecord, RemoteRetiredHook, RemoteState, RestoreOutcome, SwapOutcome,
-    TierUsage,
+    MoveJob, ObjectChange, ObjectChangedHook, OpenOptions, RemoteCopy, RemoteGarbage,
+    RemotePlacement, RemoteReader, RemoteRecord, RemoteRetiredHook, RemoteState, RestoreOutcome,
+    SwapOutcome, TierUsage,
 };
 pub(crate) use types::UploadInfo;
 pub use types::{ListPage, ListV2Page, MultipartUpload, ObjectMeta, PutOptions, StorageClass};
@@ -406,8 +406,9 @@ impl ObjectStore {
         // The bucket can be deleted while the body streams; then the segment is let go.
         let inner = self.inner.clone();
         self.commit_with(pending, move |ix| {
-            let retired = ix.commit_object(&bucket, &row, now_secs())?;
-            inner.changed(&bucket, &row.meta.key)?;
+            let retired = inner.changing(&bucket, &row.meta.key, || {
+                ix.commit_object(&bucket, &row, now_secs())
+            })?;
             Ok(((), retired))
         })
         .await?;
@@ -467,14 +468,15 @@ impl ObjectStore {
         };
         let (inner, bucket, key) = (self.inner.clone(), bucket.to_string(), key.to_string());
         if !there {
-            return self.inner.ix(move |_| inner.changed(&bucket, &key)).await;
+            let told = move |_: &Index| inner.tell(ObjectChange::Made, &bucket, &key);
+            return self.inner.ix(told).await;
         }
         let retired = self
             .inner
             .ixw(move |ix| {
-                let retired = ix.delete_object(&bucket, &key, now_secs())?;
-                inner.changed(&bucket, &key)?;
-                Ok(retired)
+                inner.changing(&bucket, &key, || {
+                    ix.delete_object(&bucket, &key, now_secs())
+                })
             })
             .await?;
         let _ = self.inner.reclaim(retired).await;

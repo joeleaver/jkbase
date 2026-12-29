@@ -159,11 +159,19 @@ pub trait RemoteReader: Send + Sync {
 /// returns them, so a ledger keyed by segment id stays exact across a crash.
 pub type RemoteRetiredHook = Arc<dyn Fn(&[RemoteGarbage]) + Send + Sync>;
 
-/// Called on the committing thread with the bucket and key, after a commit that may have changed or
-/// removed what is read there and before the caller is told: for copies kept elsewhere, which have
-/// to go. An error fails the request, though the change stands: its client then asks again. So a
-/// delete of what isn't there calls it too, as an earlier one may have got no further.
-pub type ObjectChangedHook = Arc<dyn Fn(&str, &str) -> io::Result<()> + Send + Sync>;
+/// Called on the committing thread with the bucket and key, around a commit that may change or remove
+/// what is read there: for copies kept elsewhere, which have to go.
+pub type ObjectChangedHook = Arc<dyn Fn(ObjectChange, &str, &str) -> io::Result<()> + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectChange {
+    /// An error stops the change. The commit may still fail after this.
+    Coming,
+    /// Committed, and the caller isn't told yet. An error fails the request, though the change
+    /// stands: its client then asks again. So a delete of what isn't there comes here too, as an
+    /// earlier one may have got no further.
+    Made,
+}
 
 /// What the embedding server plugs into a store. One store per root per process, so
 /// options given to any open apply to every handle on that root; `None` leaves what an

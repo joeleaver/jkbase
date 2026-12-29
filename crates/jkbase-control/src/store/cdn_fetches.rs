@@ -91,21 +91,37 @@ impl Store {
         }
     }
 
+    /// An object is about to be written or deleted. If this fails it must not be.
+    pub fn cdn_file_changing(&self, project_id: &str, bucket: &str, key: &str) -> Result<()> {
+        match self.cdn_cached_path(project_id, bucket, key)? {
+            Some(path) => self.cdn_add_second_purge(project_id, CdnPurge::File(path)),
+            None => Ok(()),
+        }
+    }
+
     /// An object was written or deleted. Once the change is in the object store, before it is
     /// reported done.
     pub fn cdn_file_changed(&self, project_id: &str, bucket: &str, key: &str) -> Result<()> {
+        match self.cdn_cached_path(project_id, bucket, key)? {
+            Some(path) => self
+                .cdn_add_purge(project_id, CdnPurge::File(path))
+                .map(drop),
+            None => Ok(()),
+        }
+    }
+
+    /// The path a file is cached under, if it can be.
+    fn cdn_cached_path(&self, project_id: &str, bucket: &str, key: &str) -> Result<Option<String>> {
         if !self.cdn_has_zone(project_id)? {
-            return Ok(());
+            return Ok(None);
         }
         // What isn't public now is not in the cache: closing it purged everything
         // ([`Store::stage_access`]). A map that can't be read doesn't say.
         let map = self.project_access_map(project_id);
         if map.is_ok_and(|m| m.class(bucket, key) != AccessClass::Public) {
-            return Ok(());
+            return Ok(None);
         }
-        let path = jkbase_common::cdn::file_path(bucket, key);
-        self.cdn_add_purge(project_id, CdnPurge::File(path))?;
-        Ok(())
+        Ok(Some(jkbase_common::cdn::file_path(bucket, key)))
     }
 
     /// Woken when there is something to purge.

@@ -158,9 +158,9 @@ impl ObjectStore {
         let (meta, retired) = self
             .inner
             .ixw(move |ix| {
-                let done = ix.complete_upload(&b, &k, &u, &pns, slow_allowance, now_secs())?;
-                inner.changed(&b, &k)?;
-                Ok(done)
+                inner.changing(&b, &k, || {
+                    ix.complete_upload(&b, &k, &u, &pns, slow_allowance, now_secs())
+                })
             })
             .await?;
         let _ = self.inner.reclaim(retired).await;

@@ -330,10 +330,10 @@ seconds; a crash loses that much.
 **The cache.** Files keep the `Cache-Control` they have on the files address. Errors and refusals are `private, no-store`.
 
 - Writing or deleting an object purges its address. A deploy that closes anything, or a restore of the project's object store, purges the
-  whole zone. **Each purge is sent twice, the second about a minute later,** for a fetch whose last bytes were on their way at the first.
+  whole zone. **Each purge is sent twice, the second one to two minutes later,** for a fetch whose last bytes were on their way at the first.
 - A file changed while the CDN fetches it ends that download, so that the old one isn't kept. Visitors who come directly get theirs to the end.
-- If the server crashes after a change is stored and before its purge is, the purge is missing. The change was then never
-  confirmed to whoever made it; doing it again, a delete of a file that is gone included, purges.
+- The second purge of an object is on record before the object changes. If the server crashes in between, the first one is
+  missing, and the old file can be served until the second goes out, within about two minutes of the restart.
 - A purge names one spelling of an address. A fetch under another (`/b/%61` for `/b/a`) is answered, but not to be cached.
 - While a project's purges can't be recorded (`ALARM: a zone's purges can't be read`), writing its files and deploys that close some
   fail: a deleted file would otherwise stay public unnoticed.
