@@ -159,36 +159,17 @@ async fn an_answer_of_another_vm_counts_for_nothing() {
     assert!(w.asked.borrow().is_empty());
 }
 
-/// As a mail VM's fence is looked at. Somebody who takes longer, leaves another VM or another device, may
-/// have done anything: then it starts over.
+/// Whoever has it may have paused it, and for how long nobody can tell: none of that is a guest's silence.
 #[tokio::test(start_paused = true)]
-async fn a_moment_in_somebodys_hands_doesnt_start_it_over() {
+async fn a_vm_that_was_in_somebodys_hands_meanwhile_isnt_called_hung() {
     let ms = Duration::from_millis;
-    // Longer than the pause between two asks, so that it is seen.
-    let taken = |for_: Duration| vec![ms(9_000)..ms(9_000) + for_, ms(24_000)..ms(26_200)];
-    for (answer, verdict) in [
-        (Answer::Open, Verdict::Guest),
-        (Answer::Silent, Verdict::Silent),
-    ] {
-        let mut w = Fake::new(move |_| answer.clone());
-        w.in_hands = taken(ms(2_200));
-        let o = w.check().await;
-        assert_eq!(o.verdict, verdict);
-        assert!(o.took >= HANG);
-        let all = w.began.elapsed();
-        assert!(all > o.took + ms(100) && all < HANG + ms(10_000), "{all:?}");
-    }
-    let changes = Verdict::CantTell(Why::Changes);
-    let mut w = Fake::new(|_| Answer::Open);
-    w.in_hands = taken(IN_HANDS + ms(2_200));
-    assert_eq!(w.check().await.verdict, changes);
-    let mut w = Fake::new(|_| Answer::Open);
-    (w.in_hands, w.now) = (taken(ms(2_200)), 2);
-    assert_eq!(w.check().await.verdict, changes);
-    let mut w = Fake::new(|_| Answer::Open);
-    w.in_hands = taken(ms(2_200));
-    w.device.borrow_mut().as_mut().unwrap().number = "7:9".into();
-    assert_eq!(w.check().await.verdict, changes);
+    let began = Instant::now();
+    let mut w = Fake::new(move |_| match began.elapsed() < ms(4_500) {
+        true => Answer::Open,
+        false => Answer::Silent,
+    });
+    w.in_hands = vec![ms(5_000)..ms(9_500)];
+    assert_eq!(w.check().await.verdict, Verdict::CantTell(Why::Changes));
 }
 
 #[tokio::test(start_paused = true)]
