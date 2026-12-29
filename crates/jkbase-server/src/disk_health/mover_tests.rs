@@ -1,7 +1,7 @@
 //! What a move goes by, against a guest that does as the test says, on a paused clock.
 
 use super::super::check::tests::Fake;
-use super::super::judge::{Answer, OwnDisk};
+use super::super::judge::{Answer, OwnDisk, Signals};
 use super::super::moved::Refused;
 use super::*;
 use crate::adoption::proc_starttime;
@@ -125,6 +125,41 @@ async fn what_counts_after_a_move() {
     for known in [Hung, CutOff] {
         let w = Fake::new(|_| panic!("asked"));
         assert_eq!(seen(&w, known, None).await, Seen::Counts);
+    }
+}
+
+/// Each look at the signals takes the 5 s it may, and each silence the 2 s an answer is waited for.
+#[tokio::test(start_paused = true)]
+async fn a_hang_is_told_while_its_copy_still_waits() {
+    let sec = Duration::from_secs;
+    for (says, answer) in [(Answer::Open, sec(0)), (Answer::Silent, sec(2))] {
+        for look in [sec(0), sec(5)] {
+            let a = says.clone();
+            let mut w = Fake::new(move |_| a.clone());
+            w.takes = (answer, look);
+            let began = Instant::now();
+            assert_eq!(seen(&w, Known::Well, None).await, Seen::Hangs);
+            let took = began.elapsed();
+            assert!(took < SETTLES, "{says:?}, looks of {look:?}: {took:?}");
+        }
+    }
+}
+
+/// The copy of such a one is void, but no move is blamed; nor is it taken for one that hung before.
+#[tokio::test(start_paused = true)]
+async fn a_vm_that_may_be_short_of_cpu_isnt_said_to_hang() {
+    for says in [Answer::Open, Answer::Silent] {
+        let starved = || {
+            let a = says.clone();
+            let mut w = Fake::new(move |_| a.clone());
+            w.signals = Box::new(|n, s: &mut Signals| {
+                s.cpu.as_mut().unwrap().waited += u64::from(n) * 6_000_000;
+            });
+            w
+        };
+        assert_eq!(before(&starved()).await, Err(NoBaseline::Late), "{says:?}");
+        let s = seen(&starved(), Known::Well, None).await;
+        assert_eq!(s, Seen::Not("still looking"), "{says:?}");
     }
 }
 

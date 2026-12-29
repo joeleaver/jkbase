@@ -9,8 +9,18 @@ use tokio::time::Instant;
 pub(super) const HANG: Duration = Duration::from_secs(30);
 /// When a check ends that comes to no verdict.
 pub(super) const LONGEST: Duration = Duration::from_secs(60);
-/// More than a hundredth of one CPU is work.
-const IDLE_CPU: f64 = 0.01;
+/// What the looks at the host's signals must span before nothing seen in them means anything. The kernel
+/// counts a wait for a CPU up to 2 s late, and a host short of CPU reads it up to 5 s after `Signals::at`:
+/// a VM that waits all the time still shows 13 s of 20, more than [`SHORT_OF_CPU`]. A check's looks span
+/// about 25 s at its 30th second; if some came late or not at all, it goes on.
+const SEEN_FOR: Duration = Duration::from_secs(20);
+/// A VM that wants more of one CPU than this, what it had and what it waited for together, may be too
+/// short of it to get to its own write: something in it works or spins, or the host is overloaded. Of one
+/// CPU, however many it has: one thread is enough to keep the file system's journal, and has one at most.
+/// Not less: an idle VM on a host at work had up to 2.4%, and an app that serves has far more.
+const SHORT_OF_CPU: f64 = 0.5;
+/// The strict rule wants a VM that does next to nothing too: an engine at work has more than this.
+const AT_WORK: f64 = 0.1;
 /// What the agent's own block costs the device at most: the block, the filesystem's journal and what it
 /// notes where. They come up to half a minute after the question, when the host writes its cache, and
 /// would have a guest that hangs look busy.
@@ -34,13 +44,20 @@ pub(super) enum Answer {
     Untried(String),
 }
 
+/// Of a VM so far, in µs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CpuTime {
+    pub used: u64,
+    /// A thread of it was ready to run and got no CPU.
+    pub waited: u64,
+}
+
 /// The host's own signals for one VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Signals {
     pub at: Instant,
     pub device: Option<DeviceIo>,
-    /// CPU time used so far.
-    pub cpu_usec: Option<u64>,
+    pub cpu: Option<CpuTime>,
     pub firecracker_answers: bool,
     /// A thread of Firecracker's was in the kernel's uninterruptible wait.
     pub waits_for_disk: bool,
@@ -134,8 +151,8 @@ pub(super) fn judge(looks: &[Look], own: &OwnDisk, asked: Duration) -> Option<Ve
         return Some(Verdict::Slow);
     }
     match last.answer {
-        Answer::Open => Some(Verdict::Guest),
-        // It answered a moment ago.
+        Answer::Open if moves.seen_for >= SEEN_FOR => Some(Verdict::Guest),
+        // Seen for too short a time, or it answered a moment ago.
         _ => unclear_in_the_end(asked),
     }
 }
@@ -145,7 +162,11 @@ fn unclear_in_the_end(asked: Duration) -> Option<Verdict> {
 }
 
 struct Moves {
+    /// From the first look to the last.
+    seen_for: Duration,
     completed: u64,
+    /// Between two looks at least, as is the next.
+    short_of_cpu: bool,
     works: bool,
     /// A request was open at some look, or the device keeps them all.
     is_open: bool,
@@ -153,7 +174,7 @@ struct Moves {
 
 impl Moves {
     fn any(&self) -> bool {
-        self.works || self.completed > OWN_WRITES
+        self.short_of_cpu || self.completed > OWN_WRITES
     }
 }
 
@@ -162,7 +183,9 @@ fn moves(signals: &[&Signals]) -> Option<Moves> {
     let device = |s: &Signals| s.device.clone();
     let (first, last) = (device(signals.first()?)?, device(signals.last()?)?);
     let mut moves = Moves {
+        seen_for: signals.last()?.at.duration_since(signals.first()?.at),
         completed: last.completed.checked_sub(first.completed)?,
+        short_of_cpu: false,
         works: false,
         is_open: false,
     };
@@ -174,17 +197,39 @@ fn moves(signals: &[&Signals]) -> Option<Moves> {
         moves.is_open |= d.open > 0 || d.is_suspended;
     }
     for pair in signals.windows(2) {
-        let used = pair[1].cpu_usec?.checked_sub(pair[0].cpu_usec?)?;
-        let time = pair[1].at.duration_since(pair[0].at);
-        moves.works |= used as f64 > time.as_micros() as f64 * IDLE_CPU;
+        let cpu = cpu_between(pair[0], pair[1])?;
+        moves.short_of_cpu |= cpu.used + cpu.waited > SHORT_OF_CPU;
+        moves.works |= cpu.used > AT_WORK;
     }
     Some(moves)
 }
 
-/// Whether nothing moved between two looks and nothing was wrong with the host at any: what the strict
-/// rule for databases asks for at every look.
+/// Shares of one CPU: a VM with several may use more than 1.
+#[derive(Debug)]
+pub(super) struct CpuShare {
+    pub used: f64,
+    pub waited: f64,
+}
+
+pub(super) fn cpu_between(a: &Signals, b: &Signals) -> Option<CpuShare> {
+    let (then, now) = (a.cpu?, b.cpu?);
+    let time = b.at.duration_since(a.at).as_micros() as f64;
+    Some(CpuShare {
+        used: now.used.checked_sub(then.used)? as f64 / time,
+        waited: now.waited.checked_sub(then.waited)? as f64 / time,
+    })
+}
+
+/// Whether the VM had CPU to spare, over [`SEEN_FOR`] at least. [`Verdict::Silent`] doesn't say so, and a VM
+/// that waits for a CPU is silent too.
+pub(super) fn had_cpu(signals: &[&Signals]) -> bool {
+    moves(signals).is_some_and(|m| m.seen_for >= SEEN_FOR && !m.short_of_cpu)
+}
+
+/// Whether nothing moved between two looks, over [`SEEN_FOR`] at least, the VM did next to nothing and
+/// nothing was wrong with the host at any: what the strict rule for databases asks for at every look.
 pub(super) fn is_quiet(signals: &[&Signals]) -> bool {
-    moves(signals).is_some_and(|m| !m.any() && !m.is_open)
+    moves(signals).is_some_and(|m| m.seen_for >= SEEN_FOR && !m.any() && !m.works && !m.is_open)
         && (signals.iter()).all(|s| s.firecracker_answers && !s.waits_for_disk)
 }
 

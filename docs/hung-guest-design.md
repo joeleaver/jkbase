@@ -7,7 +7,7 @@ It covers every VM with a data disk: an app's, a dedicated database's, a mail se
 
 - **The host asks, the agent writes.** A question carries a number; the agent writes it to the data disk, syncs, and says so. An idle guest is thereby given something to do.
 - **The answer decides about that VM alone**, and about whether its own [disk copy](disk-backups-design.md) counts. What the host sees by itself decides whether anything may be done at all.
-- **Slow is what still moves.** A VM whose device, CPU or Firecracker makes progress isn't hung, however long it takes.
+- **Slow is what still moves.** A VM whose device completes requests, or that may be short of CPU, isn't taken for hung, however long it takes.
 - **If the host's own disk hangs, no VM is touched.** A new VM would hang on the same disk.
 - **Each step is milder than the next, and taken once:** pause and resume, end the copy and move back, restart. An app and a mail VM may be restarted, a database VM is only reported at first.
 
@@ -61,7 +61,7 @@ The file is one block that is overwritten in place, so the disk's size on the ho
 | `cachestat` on the new device (`page_cache.rs`), empty by rule before the move | Unwritten pages after it: the guest's writes arrive there, as only Firecracker writes to it | That the guest heard of it |
 | `stat` and `inflight` of the loop or dm device; whether dm is suspended | Requests open, and whether any completes | Anything about an idle guest. Writes show late, at writeback |
 | Firecracker answers `GET /`; its threads' states | Its main thread, which does the I/O, isn't stuck in the host | Whether the guest is well |
-| The VM's CPU time (cgroup) | It works at something | At what |
+| The CPU time the VM had, and the time it waited for a CPU (cgroup: `cpu.stat`, and `some` in `cpu.pressure`) | Whether it may be too short of CPU to get to its own write | What it works at |
 | **The host's own disk:** a small synced write in the data directory, once a round and only if some VM is in doubt | Whether storage answers at all | |
 
 `cachestat` needs the device opened, which can hold up a loop's release: only the mover, who has it open, may ask, and for it the writes that the new device was given count as well as those that wait for it. The five-minute check does without. It looks at the host's signals only once a question is open for 2 s, and every 5 s from then on.
@@ -78,14 +78,22 @@ A pure function over the samples, like `decide.rs`, one for all roles:
 | Verdict | When | Then |
 |---|---|---|
 | Well | The number is done, or the disk came back with an error, which is logged and counted apart | – |
-| Slow | Not done, but between two looks the device completed more requests than the check's own write costs (8 at most), or the VM used over 1% of a CPU | Wait; say so once after 10 min |
+| Slow | Not done, but between two looks the device completed more requests than the check's own write costs (8 at most), or the VM wanted over half a CPU: what it used and what it waited for, together | Wait; say so once after 10 min |
 | Host | Firecracker doesn't answer or waits for a disk, or its device has open requests and completes none, or the host's own write hangs | **No VM is touched.** One alert for the host |
-| Guest | Not done for 30 s, nothing open on the host, Firecracker answers, nothing moves | [Steps](#2-getting-out) |
+| Guest | Not done for 30 s, and in looks that span at least 20 s: nothing open on the host, Firecracker answers, the device completes nothing, CPU to spare | [Steps](#2-getting-out) |
 | Silent | No answer from the agent at all | The watchdog's rules for a silent agent, plus the look at the host |
-| Can't tell | Old agent, no data disk, an error without a write (`untried`), nonsense, signals that are missing or don't fit, VM being started, stopped, slept, moved, deployed or upgraded | Nothing |
+| Can't tell | Old agent, no data disk, an error without a write (`untried`), nonsense, signals that are missing, don't fit or span too little, VM being started, stopped, slept, moved, deployed or upgraded | Nothing |
 
 - **30 s:** single commits stalled for up to 14 s in the copy tests on a slow disk, for 9 s without a copy. Doubt always goes to the milder verdict.
-- A guest that spins is "slow" by this table, and stays so. "Silent" is told by the agent alone, spinning or not.
+- **What the CPU is looked at for.** With nothing open and nothing completed for 30 s the disk isn't slow. But the write may not have reached it: the guest's kernel needs a little CPU to send it, and a guest at full load, or one that the host lets wait, may not get to it. That the agent and Firecracker answer speaks against it, but proves it only for their own threads.
+- **Used and waited for count together,** so the limit means the same on an idle and on an overloaded host: a guest that spins wants a whole CPU, however little it gets. A cgroup's own limit (a mail VM has one CPU) needs no signal of its own: whoever is held back by it has used all of it.
+- **Half of one CPU, however many the VM has** (an app's has 4, a database's and a mail server's 1). A single thread of the guest's kernel can keep the file system's journal waiting, and uses one CPU at most. One pause between two looks above the limit is enough for "slow".
+- **Not less:** work in the guest says nothing about its disk. An idle VM with a frozen disk used 1.5 to 2.4% of a CPU on a host at load 25; a limit of 1% took that for work. An app that serves from memory below the limit doesn't hide a hang; one above it does, until it does less.
+- A guest that spins is "slow" by this table if its write isn't done, and stays so. If its disk is well it is "well": the guest's kernel gives the agent its turn. "Silent" is told by the agent alone, spinning or not.
+- **Late writes.** The guest syncs its own write at once, so its kernel's write-back delays don't matter. The host's do: what the guest wrote before may reach the device up to half a minute later, and makes one check "slow". The next one, 30 s later, sees none of it.
+- **20 s of looks, not two of any distance.** The kernel counts the wait for a CPU up to 2 s late, and on an overloaded host a look can take 5 s or come to nothing. Between two looks 5 s apart a VM that gets no CPU at all could then seem to have it to spare; over 20 s at least 13 of them show. A check's looks begin after 2 to 4 s and span about 25 s when it is 30 s old. If some were late it goes on for up to 60 s, and then can't tell. The strict rule for databases wants the same span, and counts from the end of the check before. "Slow" and "host" need no span, as doubt goes to them. Nor does "silent" as a report. What follows from it needs the span and CPU to spare first, as a VM that waits for a CPU is silent too: so do [the moves](#when-it-is-asked).
+- Without `cpu.pressure` (a kernel without pressure counts) the signals are incomplete: "can't tell".
+- Turned down: the use alone (a guest that spins on an overloaded host looks idle); the average over all looks (a burst would hide less, but the doubt would go to "guest"); no CPU signal at all.
 - Every answer is used only if the VM's incarnation is the same before and after, as in `mail_vm/watch.rs`. Nor is it used if somebody is seen at work on the VM: whoever has its lock may pause it, so the check starts over. The look at a mail VM's fence every 30 s takes that lock too, but only to keep others off. The guest runs on, so it doesn't count. If its fence can't be proven the VM is cut off until a later look at the fence, 30 s at least. The check looks for that each time it takes the host's signals, about every 5 s, and then starts over: a guest that was cut off isn't silent.
 
 ### When it is asked
@@ -114,6 +122,8 @@ One asks a VM at a time: the five-minute check leaves out one that a move is ask
 | Host | not moved | Later | – |
 
 - By its construction a frozen view is exact whatever the guest does later. **It is still void:** a copy counts only if its guest was well after it. Turned down: keeping it on that argument.
+- **"Silent" counts as a hang here only if the VM had CPU to spare,** in looks that span 20 s, as for "guest". Else it is taken like "slow": before a move there is none, a mail VM's neither, and after it the copy is void unless the guest is well in time. But no move is blamed: a few VMs that wait for a CPU on a busy host would else put the brake on.
+- **The 20 s fit into the 40 s.** Such looks add up to "guest" or "silent" 31 to 38 s after the move, also if each takes the 5 s it may. If one more is late, or the device still completes earlier writes, it isn't told in time: the copy is void, the VM comes back, and is looked at there for up to 10 minutes.
 - **The way back** happens in any case. A copy that was read and exact before it stays good; a hang after it is the VM's trouble, not the copy's.
 - **After a hang following a move the VM isn't moved again until it boots anew,** nor by a server that was restarted: a mark in `/run`, by Firecracker's process, says so. Its disk is copied when it sleeps. A mark that can't be read counts as one.
 - **It waits until the look after the move there is decided,** however the copy went and however fast the disk was read: its pause and the drive's new path can heal a hang, and then nobody would hear of it. "Well" ends the wait at once, and so does a VM that is gone. A hang is told after about 35 s. The way back begins once the reading ends, and then no later than 40 s after the move. Meanwhile all is as during the reading: the VM can sleep, boot and be deleted, and a server that stops moves it back without waiting. If the snapshot runs full by then, only its view ends; what was read was found exact before. A look that is cut short undecided is logged with the VM's name, and its copy is void.
@@ -153,9 +163,10 @@ Three things are asked apart, and only the first two can ever lead to a restart:
 | On a busy host disk | Disk late, requests complete | Nothing |
 | On a hung host disk | "Host" | The host's alert |
 | Engine stuck, all else well | Agent and disk answer, the engine doesn't, nothing moves | Report. **Never restarted by us:** it can't be told from a long wait inside the engine. The owner can |
-| Hung | **All of these, at every look for 10 minutes:** the disk's number not done or the agent silent, no more requests completed, counted from the end of the check before, than the check's own write costs (8 at most), under 1% CPU, Firecracker answers, the host's own disk answers, and step 1 didn't help | Report, or step 3 |
+| Hung | **All of these, at every look for 10 minutes:** the disk's number not done or the agent silent, no more requests completed, counted from the end of the check before, than the check's own write costs (8 at most), under a tenth of a CPU used and under half of one wanted, Firecracker answers, the host's own disk answers, and step 1 didn't help | Report, or step 3 |
 
 A recovery, compaction or query can't pass the last row: each uses the CPU or the disk, and none keeps a 4 KiB write waiting for 10 minutes with nothing going on. An idle database passes the disk question.
+**Why a tenth here:** this row also takes a silent agent, where no answer shows that the guest gets its turn, and leads to more than the others. So the engine must do next to nothing. Not less than that, or an idle VM wouldn't pass, and a count of nothing would look like a month without a false one.
 
 What a restart risks: confirmed transactions no more than any kill does; writes in flight end unanswered, and clients can't tell whether they took; connections break; the engine replays its log, longer the more there is.
 **A restart in the middle of a recovery begins it anew**, so a wrong one can loop: hence 10 minutes, and one restart per 24 h for a database.
@@ -186,7 +197,8 @@ A restart costs clients a reconnect, and mail on its way waits at the edge. Turn
 | Say "well" while it hangs | Only itself is hurt. If no write ever arrived at the new device after a move, its copy is void whatever it says |
 | Say "hung", or nothing, to void copies | Its own only; the usual growing pauses between tries; then no moves until it boots anew. The operator has an error line, and its copies show as late |
 | Hold up the copies of others by its answers | Before a move 3 s are waited for it, up to 3 s more for the sync of an agent that can't tell, and up to 90 s for a mail VM that hangs. After the move, once the reading ends, no later than 40 s after the move, and the snapshot stays that long. Only its own copy waits, but there is one at a time, so those behind it wait too |
-| Answer late on purpose, or keep something moving | "Slow" for ever: it is left alone |
+| Answer late on purpose, spin, or keep something moving | "Slow" for ever: it is left alone |
+| Take the CPU from others, so that they look hung | They wait for it, which counts as wanting it: "slow" |
 | Be restarted without end | The `Tracker`, the daily limits, 4 a round. Each costs what the owner's own restart costs |
 | Stop everybody's copies | The brake counts tenants, and only for running VMs. The operator is alerted at the second, and sleeping disks go on |
 | Fake a hung host, so that nobody is restarted | "Host" for one VM holds up only that VM. For all it takes the host's own write, which no guest answers for |
@@ -206,8 +218,8 @@ A restart costs clients a reconnect, and mail on its way waits at the edge. Turn
 Unit: every row of the verdict and copy tables; an old agent; a VM replaced between question and answer; the limits; that no verdict but "guest" or "silent" reaches a step. On the KVM test host, one pass each:
 
 - **Host hangs:** the VM's image on a filesystem over dm (as `onbox/jailed/slow.rs`), `dmsetup suspend` under a steady writer, 3 minutes, resume. Expected: "host", no step, no restart, and the guest goes on. Idle, the guest may well say "well": the test says so too.
-- **Slow:** `dm-delay` at 50 ms to 3 s per request, with a database replaying its log after a kill and one compacting. Expected: never "guest".
-- **Guest hangs:** `fsfreeze` of the data disk inside the test's guest: writes hang, the host is idle. After a move there: copy void, steps 1 and 2, then a restart; confirmed writes are there. Thawed after step 1: no restart.
+- **Slow:** `dm-delay` at 50 ms to 3 s per request, with a database replaying its log after a kill and one compacting. Expected: "well", "slow" or "host", never "guest", and not "can't tell", which would show nothing.
+- **Guest hangs:** `fsfreeze` of the data disk inside the test's guest: writes hang, the host is idle. Expected: "guest"; with a busy loop in the guest too, "slow"; with the loop alone, "well". After a move there: copy void, steps 1 and 2, then a restart; confirmed writes are there. Thawed after step 1: no restart.
 - **Moves:** many round trips under steady writes, idle and busy, both ways, with the question after each.
 
 | PR | What | Safe by itself, because |

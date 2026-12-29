@@ -31,8 +31,9 @@ const BASELINE: Duration = Duration::from_secs(3);
 const BASELINE_MAIL: Duration = LONGEST.saturating_add(Duration::from_secs(30));
 const AGAIN: Duration = Duration::from_secs(1);
 /// From the move, how long its copy and its way back wait at most for what the look finds. Only a guest
-/// that isn't well yet is waited for, and that it hangs is told by then, unless somebody was at work on the
-/// VM meanwhile: after [`HANG`], and a few seconds for the last question.
+/// that isn't well yet is waited for. That it hangs is told by then, after [`HANG`] and a few seconds for the
+/// last question and look, unless somebody was at work on the VM meanwhile, its device still completed
+/// earlier writes, or the host's signals came too late to tell. Then the copy is void all the same.
 pub(crate) const SETTLES: Duration = HANG.saturating_add(Duration::from_secs(10));
 /// How long a guest is looked at after the way back.
 const AFTERWARDS: Duration = Duration::from_secs(10 * 60);
@@ -85,15 +86,20 @@ pub(super) async fn baseline<W: World>(world: &W, id: &str) -> Result<Baseline, 
         }
     };
     let incarnation = world.incarnation(&vm);
-    let known = match check(world, id, &Before::default()).await.verdict {
+    let found = check(world, id, &Before::default()).await;
+    let hangs = found.hangs();
+    let known = match found.verdict {
         Verdict::Well => Known::Well,
         Verdict::Failed(_) => Known::Failed,
-        Verdict::Guest | Verdict::Silent => Known::Hung,
+        Verdict::Guest | Verdict::Silent if hangs => Known::Hung,
         Verdict::CantTell(Why::NoDisk | Why::Odd | Why::Untried(_)) => Known::Unsaid,
         Verdict::CantTell(Why::Changes) => return Err(NoBaseline::Changes),
-        Verdict::CantTell(Why::Unclear) | Verdict::Slow | Verdict::Busy | Verdict::Host { .. } => {
-            return Err(NoBaseline::Late);
-        }
+        Verdict::CantTell(Why::Unclear)
+        | Verdict::Slow
+        | Verdict::Busy
+        | Verdict::Host { .. }
+        | Verdict::Guest
+        | Verdict::Silent => return Err(NoBaseline::Late),
     };
     // Numbers only grow: the same after the answer as before it, it was that VM's.
     match world.current(id).await == Some(incarnation) {
@@ -110,16 +116,17 @@ async fn look<W: World>(world: &W, shared: &Shared, after: &After<'_>) -> Seen {
         return Seen::Counts;
     }
     loop {
-        let verdict = {
+        let found = {
             let _turn = shared.turns.take(after.id).await;
-            check(world, after.id, &Before::default()).await.verdict
+            check(world, after.id, &Before::default()).await
         };
         // First, as an answer of another VM says nothing.
         if world.current(after.id).await != Some(after.before.incarnation) {
             return Seen::Not("the VM that was moved is gone");
         }
-        match (known, verdict) {
-            (_, Verdict::Guest | Verdict::Silent) => return Seen::Hangs,
+        let hangs = found.hangs();
+        match (known, found.verdict) {
+            _ if hangs => return Seen::Hangs,
             (Well, Verdict::Well) => return has_written(after).await,
             (Failed | Unsaid, Verdict::Well | Verdict::Failed(_)) => return Seen::Counts,
             // The new device may be what fails it.
@@ -130,7 +137,7 @@ async fn look<W: World>(world: &W, shared: &Shared, after: &After<'_>) -> Seen {
                 return Seen::Counts;
             }
             (_, Verdict::Host { .. }) => return Seen::Not("the host's disk doesn't answer"),
-            // Slow, in somebody's hands, or no longer as before the move.
+            // Slow, silent for want of a CPU, in somebody's hands, or no longer as before the move.
             _ => sleep(AGAIN).await,
         }
     }
