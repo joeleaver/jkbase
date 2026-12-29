@@ -81,12 +81,24 @@ fn a_jailed_vm_moves_there_and_back() {
     j.end_and_check();
 }
 
-/// Let the device go on, also when the test fails: nothing that waits for it can be killed.
-struct Resumed<'a>(&'a Path);
+/// A device that stands still, by its name: `dmsetup` finds none by its node in `/dev`. It goes on also
+/// when the test fails: nothing that waits for it can be killed.
+struct Suspended(String);
 
-impl Drop for Resumed<'_> {
+impl Suspended {
+    fn at(node: &Path) -> Self {
+        let dm = node.file_name().unwrap().to_str().unwrap();
+        let name = std::fs::read_to_string(format!("/sys/class/block/{dm}/dm/name")).unwrap();
+        let device = Self(name.trim().into());
+        let said = sh(&format!("dmsetup suspend '{}' && echo done", device.0));
+        assert!(said.contains("done"), "{said}");
+        device
+    }
+}
+
+impl Drop for Suspended {
     fn drop(&mut self) {
-        sh(&format!("dmsetup resume {}", self.0.display()));
+        sh(&format!("dmsetup resume '{}'", self.0));
     }
 }
 
@@ -97,12 +109,7 @@ impl Drop for Resumed<'_> {
 fn what_a_silent_guest_leaves() {
     let Some(j) = Jailed::boot("q") else { return };
     let (trip, d, _) = j.copied();
-    let suspended = Resumed(d.node());
-    let said = sh(&format!(
-        "dmsetup suspend {} && echo done",
-        d.node().display()
-    ));
-    assert!(said.contains("done"), "{said}");
+    let suspended = Suspended::at(d.node());
     let begun = Instant::now();
     let n = confirmed(&j.log) + 50;
     let s = heard_within(&j.log, n, Duration::from_secs(5)).unwrap_err();
