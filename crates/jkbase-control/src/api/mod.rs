@@ -80,6 +80,7 @@ mod slow_tier_stats;
 mod slow_tier_usage;
 mod static_edge;
 mod state;
+mod storage_sidecars;
 mod tenant_bucket;
 mod tenant_quota;
 
@@ -118,6 +119,7 @@ pub use secrets::*;
 use served::*;
 pub use served::{DeployCommit, rebuild_served_deployments};
 pub use state::*;
+use storage_sidecars::*;
 pub use tenant_bucket::TenantBucket;
 pub use tenant_quota::*;
 

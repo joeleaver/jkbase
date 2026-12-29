@@ -200,6 +200,7 @@ const FATES: &[(&str, Fate)] = {
         ("db_backups", Cleared),
         ("db_backups_by_project", Cleared),
         ("db_restores", Cleared),
+        ("access_maps", Cleared),
         ("backup_reserved", Cleared),
         ("projects", Rewritten),
         ("builds", Rewritten),

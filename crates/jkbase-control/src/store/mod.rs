@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod access_keys;
+mod access_map;
 mod auth_keys;
 mod backup_booking;
 mod backup_catalogue;
@@ -88,6 +89,7 @@ mod needs;
 mod new_host;
 mod project_limit;
 mod project_owners;
+mod project_writes;
 mod projects;
 mod tombstones;
 mod quota;
@@ -193,6 +195,12 @@ pub struct Store {
     /// undoes itself when the store refuses the write ([`Store::fail_slow_set_writes`]).
     #[cfg(any(test, feature = "test-support"))]
     slow_set_write_fault: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only: makes an activation's commit fail ([`Store::fail_activation_commits`]).
+    #[cfg(any(test, feature = "test-support"))]
+    activation_commit_fault: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only: makes the write of a new version fail ([`Store::fail_version_writes`]).
+    #[cfg(any(test, feature = "test-support"))]
+    version_write_fault: Arc<std::sync::atomic::AtomicBool>,
     /// Test-only: asked before each commit of the backup ledger ([`Store::set_commit_hook`]).
     #[cfg(any(test, feature = "test-support"))]
     commit_hook: Arc<std::sync::Mutex<Option<CommitHook>>>,
@@ -260,6 +268,10 @@ impl Store {
             claimed_slot: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             slow_set_write_fault: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            activation_commit_fault: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            version_write_fault: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             commit_hook: Default::default(),
         })

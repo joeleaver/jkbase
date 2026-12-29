@@ -371,10 +371,12 @@ async fn fall_asleep(
     publish_snapshot(&store, &snapshot_root, &meta).await;
 
     let mut plat = platform.lock().await;
-    if let Ok(Some(mut proj)) = plat.store.get_project(project_id) {
-        proj.state = ProjectState::Hibernated;
+    if let Ok(Some(proj)) = plat.store.get_project(project_id) {
         // A conflict (deleted / re-registered since the read) is dropped: never recreate the row.
-        if let Err(e) = plat.store.update_project(&proj) {
+        if let Err(e) = plat
+            .store
+            .set_project_state(&proj, ProjectState::Hibernated)
+        {
             tracing::warn!(project = %project_id, error = %e, "persisting Hibernated project state failed");
         }
     }

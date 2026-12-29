@@ -36,9 +36,10 @@ pub(crate) fn persist_active(
 ) -> Result<()> {
     match store.get_project(project_id)? {
         Some(mut proj) => {
-            proj.state = ProjectState::Active;
             proj.generation = wake_generation;
-            store.update_project(&proj)
+            store
+                .set_project_state(&proj, ProjectState::Active)
+                .map(drop)
         }
         None => Ok(()),
     }

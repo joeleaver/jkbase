@@ -35,6 +35,11 @@ pub(super) fn render_sidecars(config: &ProjectConfig) -> Result<Vec<(PathBuf, Ve
     // Slow storage tier: the validated `[storage.slow]` set. The control plane copies it into
     // its own table at the deploy's commit point; rollbacks don't move it.
     put("_slow.json", config.slow_json().context("[storage.slow] table")?);
+    // Who may read the stored files, moved likewise; but a rollback narrows by its version's copy.
+    put(
+        "_access.json",
+        config.access_json().context("[storage] access map")?,
+    );
 
     // Stamp each function's RESOLVED public-egress policy into its `_functions/{name}.json`
     // sidecar. Precedence (project ceiling × per-function) is collapsed HERE, host-side,

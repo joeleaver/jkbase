@@ -250,13 +250,13 @@ impl PlatformState {
 }
 
 impl PlatformState {
-    /// Persist `project` as needs-redeploy, then resync its version-table entry. The store drops
-    /// the served deployment in the same transaction as the state ([`Store::update_project`]),
+    /// Persist `project` as needs-redeploy, then resync its version-table entry. The store withdraws
+    /// the served deployment in the same transaction as the state ([`Store::set_project_state`]),
     /// so the resync removes it here too: a project that can't wake has no static answer. A
     /// refused write (the project was deleted or re-registered meanwhile) changes nothing.
-    pub(crate) fn mark_needs_redeploy(&self, project: &mut Project) {
-        project.state = ProjectState::NeedsRedeploy;
-        if let Err(e) = self.store.update_project(project) {
+    pub(crate) fn mark_needs_redeploy(&self, project: &Project) {
+        let needs = ProjectState::NeedsRedeploy;
+        if let Err(e) = self.store.set_project_state(project, needs) {
             tracing::warn!(project = %project.id, error = %e, "needs-redeploy not recorded");
             return;
         }

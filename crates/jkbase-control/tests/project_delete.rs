@@ -205,8 +205,20 @@ async fn successful_delete_frees_the_id_with_nothing_inherited() {
         .set_project_slow_set("app", &jkbase_common::config::SlowSet::new(slow).unwrap())
         .unwrap();
 
+    let map = br#"{"entries":[{"bucket":"assets","prefix":"","class":"public"}]}"#;
+    let map = jkbase_common::config::AccessMap::from_sidecar(map).unwrap();
+    let project = h.store.get_project("app").unwrap().unwrap();
+    h.store.stage_access(&project, 1, &map).unwrap();
+    h.store.activate_version(&project, 1).unwrap();
+    h.store.record_served_deployment(&project, 1).unwrap();
+    assert_eq!(h.store.project_access_map("app").unwrap(), map);
+
     assert_eq!(delete(&h, &h.owner, "app").await, 204);
     assert!(h.store.get_project_tombstone("app").unwrap().is_none());
+    assert!(
+        h.store.access_map_row("app").unwrap().is_none(),
+        "access map purged"
+    );
     assert!(
         h.store.project_slow_set("app").unwrap().is_empty(),
         "slow set purged"
