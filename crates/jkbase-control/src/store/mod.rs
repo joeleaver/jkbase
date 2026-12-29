@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 mod access_keys;
 mod access_map;
+mod api_tokens;
 mod auth_keys;
 mod backup_booking;
 mod backup_catalogue;
@@ -191,6 +192,8 @@ use txn::{Db, ReadTxn, WriteTxn};
 #[derive(Clone)]
 pub struct Store {
     db: Arc<Db>,
+    /// See [`api_tokens`].
+    old_tokens: api_tokens::OldTokens,
     /// See [`Store::claim_retired`].
     claimed_slot: vm_slots::Claimed,
     /// Test-only: makes the next slow-set writes fail, to prove the deploy's commit point
@@ -232,6 +235,7 @@ impl Store {
         let copies_indexed = backup_catalogue::backfill_copies_by_record(&txn)?;
         let mail_disks_retired = mail_disk_copy::retire_orphans(&txn)?;
         let (owners_added, owners_dropped) = project_owners::reconcile(&txn)?;
+        let old_tokens = api_tokens::reconcile(&txn)?;
         txn.commit()?;
         if backfilled > 0 {
             tracing::info!(count = backfilled, "minted generations for legacy project rows");
@@ -258,6 +262,10 @@ impl Store {
                 "reconciled the projects-by-owner index"
             );
         }
+        let old = old_tokens.count();
+        if old > 0 {
+            tracing::info!(count = old, "API tokens without a fingerprint: each gets one when next used");
+        }
         if mail_approved > 0 {
             tracing::info!(
                 count = mail_approved,
@@ -267,6 +275,7 @@ impl Store {
 
         Ok(Store {
             db: Arc::new(db),
+            old_tokens,
             claimed_slot: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             slow_set_write_fault: Default::default(),

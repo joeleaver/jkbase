@@ -20,13 +20,25 @@ pub(super) struct TokenRow {
     pub(super) replaces: Option<String>,
 }
 
+impl TokenRow {
+    pub(super) fn of(new: &auth::NewApiToken) -> Self {
+        Self {
+            token: new.token.clone(),
+            replaces: None,
+        }
+    }
+}
+
 impl Store {
-    /// Make a token with `token_hash` to replace the token `old_id`, whose name it takes; the old
-    /// one works until the new one is used. `false`, and nothing made, if the old one has ended.
-    pub fn replace_api_token(&self, old_id: &str, token_hash: String) -> Result<bool> {
+    /// Make `raw_token` ([`auth::generate_token`]) a token that replaces the token `old_id`, whose
+    /// name it takes; the old one works until the new one is used. `false`, and nothing made, if the
+    /// old one has ended.
+    pub fn replace_api_token(&self, old_id: &str, raw_token: &str) -> Result<bool> {
+        let token_hash = auth::hash_token(raw_token)?;
         let txn = self.db.begin_write()?;
+        let mut waiting = Vec::new();
         {
-            let mut table = txn.open_table(API_TOKENS)?;
+            let table = txn.open_table(API_TOKENS)?;
             let Some(old) = table
                 .get(old_id)?
                 .map(|row| serde_json::from_slice::<ApiToken>(row.value()))
@@ -34,15 +46,15 @@ impl Store {
             else {
                 return Ok(false);
             };
-            let mut waiting = Vec::new();
             for row in table.iter()? {
                 let row: TokenRow = serde_json::from_slice(row?.1.value())?;
                 if row.replaces.as_deref() == Some(old_id) {
                     waiting.push(row.token.id);
                 }
             }
-            for id in waiting {
-                table.remove(id.as_str())?;
+            drop(table);
+            for id in &waiting {
+                api_tokens::remove_in(&txn, id)?;
             }
             let new = TokenRow {
                 token: ApiToken {
@@ -53,39 +65,43 @@ impl Store {
                 },
                 replaces: Some(old_id.to_string()),
             };
-            table.insert(new.token.id.as_str(), serde_json::to_vec(&new)?.as_slice())?;
+            api_tokens::insert_in(&txn, &new, &auth::token_fingerprint(raw_token))?;
         }
         txn.commit()?;
+        self.old_tokens.forget(waiting.iter().map(String::as_str));
         Ok(true)
     }
 
-    /// The id of the token of `row`, which a request came with, having ended the one it replaces.
-    /// `None` if it has ended itself since the row was read.
-    pub(super) fn admit(&self, row: TokenRow) -> Result<Option<String>> {
-        let admitted = row.replaces.is_none() || self.take_over(&row.token.id)?;
-        Ok(admitted.then_some(row.token.id))
-    }
-
-    /// The first use of the token `id`: end the one it replaces. `false` if `id` has ended itself
-    /// since it was read, because its replacement was asked for again.
-    fn take_over(&self, id: &str) -> Result<bool> {
+    /// The first use of the token `id`, which a request came with: end the one it replaces, and
+    /// index it under `fingerprint` if it is an old token. Its tenant, or `None` if the token has
+    /// ended since it was read (its replacement was asked for again, or used) or has no tenant.
+    pub(super) fn first_use(&self, id: &str, fingerprint: Option<&str>) -> Result<Option<Tenant>> {
         let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(API_TOKENS)?;
-            let Some(mut row) = table
-                .get(id)?
-                .map(|row| serde_json::from_slice::<TokenRow>(row.value()))
-                .transpose()?
-            else {
-                return Ok(false);
-            };
-            // `None`: another request with this token came first.
-            if let Some(old) = row.replaces.take() {
-                table.remove(old.as_str())?;
-                table.insert(id, serde_json::to_vec(&row)?.as_slice())?;
-            }
+        let Some(mut row) = txn
+            .open_table(API_TOKENS)?
+            .get(id)?
+            .map(|row| serde_json::from_slice::<TokenRow>(row.value()))
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        let Some(tenant) = api_tokens::tenant_in(&txn, &row.token.tenant_id)? else {
+            return Ok(None);
+        };
+        // `None`: it replaces none, or another request with this token came first.
+        let ended = row.replaces.take();
+        if let Some(old) = &ended {
+            api_tokens::remove_in(&txn, old)?;
+            txn.open_table(API_TOKENS)?
+                .insert(id, serde_json::to_vec(&row)?.as_slice())?;
+        }
+        if let Some(fingerprint) = fingerprint {
+            api_tokens::index_in(&txn, id, fingerprint)?;
         }
         txn.commit()?;
-        Ok(true)
+        let indexed = fingerprint.map(|_| id);
+        self.old_tokens
+            .forget(indexed.into_iter().chain(ended.as_deref()));
+        Ok(Some(tenant))
     }
 }

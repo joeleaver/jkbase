@@ -1,7 +1,7 @@
 //! The control-plane HTTP API: [`router`] wires every endpoint; handlers live in one
 //! submodule per responsibility, sharing [`AppState`] and the error helpers.
 
-use crate::auth::{self, ApiToken, Tenant};
+use crate::auth::{self, Tenant};
 use crate::domain_name::derive_host_key;
 use crate::logstore::LogStore;
 use crate::store::{
@@ -69,6 +69,7 @@ mod mailbox_upgrade;
 mod first_mailbox;
 mod mailboxes;
 mod objectstore_hooks;
+mod old_tokens;
 mod project_delete;
 mod projects;
 mod quota;

@@ -1,6 +1,8 @@
 //! Making an account: the tenant and its first token together, or neither.
 
+use super::token_replace::TokenRow;
 use super::*;
+use crate::auth::NewApiToken;
 
 /// How many new accounts the platform takes.
 #[derive(Debug, Clone, Copy)]
@@ -38,7 +40,7 @@ impl Store {
     pub fn sign_up(
         &self,
         tenant: &Tenant,
-        token: &ApiToken,
+        token: &NewApiToken,
         pace: Option<SignupPace>,
     ) -> Result<()> {
         let txn = self.db.begin_write()?;
@@ -56,8 +58,7 @@ impl Store {
                 return Err(SignupRefused::TooMany { wait_secs }.into());
             }
             tenants.insert(tenant.id.as_str(), serde_json::to_vec(tenant)?.as_slice())?;
-            txn.open_table(API_TOKENS)?
-                .insert(token.id.as_str(), serde_json::to_vec(token)?.as_slice())?;
+            api_tokens::insert_in(&txn, &TokenRow::of(token), &token.fingerprint())?;
         }
         txn.commit()
     }
