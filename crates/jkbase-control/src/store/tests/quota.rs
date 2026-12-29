@@ -35,7 +35,7 @@ fn tenant_quota_and_warm_usage_roundtrip() {
     let hour = 1_000_000u64 / 3600 * 3600;
     for warm_seconds in [60, 30] {
         let held = UsageSample { row: "p".into(), warm_seconds, ..Default::default() };
-        store.add_usage_samples(hour, warm_seconds, &[held]).unwrap();
+        store.add_sample(&held, hour, warm_seconds);
     }
     assert_eq!(store.sum_month_to_date("p", hour).unwrap().warm_seconds, 90);
     let _ = std::fs::remove_file(path);

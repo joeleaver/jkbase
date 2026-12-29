@@ -72,13 +72,14 @@ async fn usage_reports_reserved_storage_with_disks_at_full_size() {
     ] {
         let sample = UsageSample {
             row: row.to_string(),
+            generation: None,
             cpu_jiffies: cpu,
             rx_bytes: rx,
             tx_bytes: tx,
             storage_bytes: storage,
             warm_seconds: warm,
         };
-        store.add_usage_samples(hour, 60, &[sample]).unwrap();
+        store.add_sample(&sample, hour, 60);
     }
 
     let state = AppState::new(store, LogStore::new(base.join("logs")), deploy_dir);

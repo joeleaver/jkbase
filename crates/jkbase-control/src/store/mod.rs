@@ -109,6 +109,7 @@ mod tenants;
 mod token_replace;
 mod txn;
 mod usage;
+mod usage_round;
 mod vm_slots;
 
 pub use access_keys::*;
@@ -184,6 +185,7 @@ pub use slow_ledger::*;
 pub use static_edge::{NoSuchProject, SwitchChange};
 pub use slow_set::SlowSetRow;
 pub use usage::*;
+pub use usage_round::*;
 pub use vm_slots::*;
 use tables::*;
 use txn::{Db, ReadTxn, WriteTxn};
@@ -203,7 +205,7 @@ pub struct Store {
     /// Test-only: makes the write of a new version fail ([`Store::fail_version_writes`]).
     #[cfg(any(test, feature = "test-support"))]
     version_write_fault: Arc<std::sync::atomic::AtomicBool>,
-    /// Test-only: asked before each commit of the backup ledger ([`Store::set_commit_hook`]).
+    /// Test-only: asked before each commit of the backup ledger or of usage rounds ([`Store::set_commit_hook`]).
     #[cfg(any(test, feature = "test-support"))]
     commit_hook: Arc<std::sync::Mutex<Option<CommitHook>>>,
 }
@@ -279,7 +281,7 @@ impl Store {
         })
     }
 
-    /// Commit a backup-ledger transaction.
+    /// Commit a transaction of the backup ledger or of usage rounds.
     fn commit(&self, txn: WriteTxn) -> Result<()> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(go_on) = &*self.commit_hook.lock().unwrap()
@@ -290,7 +292,7 @@ impl Store {
         txn.commit()
     }
 
-    /// Test-only: `hook` is asked before each commit of the backup ledger from now on. False fails
+    /// Test-only: `hook` is asked before each commit of the backup ledger or of usage rounds from now on. False fails
     /// that one, as if the server had died just before it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_commit_hook(&self, hook: impl Fn() -> bool + Send + 'static) {

@@ -75,10 +75,12 @@ mod schedules;
 mod secrets;
 mod served_deployments;
 mod slow_ledger;
+mod slow_disk;
 mod slow_set;
 mod snapshot;
 mod token_replace;
 mod usage;
+mod usage_round;
 mod vm_slots;
 
 fn tmp_db() -> (Store, std::path::PathBuf) {

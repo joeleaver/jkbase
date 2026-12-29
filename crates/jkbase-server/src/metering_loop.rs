@@ -10,7 +10,7 @@ use crate::project_facts::db_reach_target_vm;
 use crate::vm_identity::VmRole;
 use crate::vm_lock::lock_vm;
 use crate::{metering, vm_identity};
-use jkbase_control::store::UsageSample;
+use jkbase_control::store::{Project, UnsavedUsage, UsageRound, UsageSample};
 use jkbase_pace::blocking::off_the_runtime;
 use jkbase_proxy::db_relay::DbRelayRegistry;
 use jkbase_proxy::l4_plane::L4Plane;
@@ -119,6 +119,7 @@ pub(crate) async fn metering_loop(
     mail_sessions: Arc<MailSessions>,
 ) {
     let mut state = metering::SamplerState::default();
+    let mut unsaved = UnsavedUsage::default();
     let mut last_sample = Instant::now();
     let mut ticks: u64 = 0;
 
@@ -211,13 +212,10 @@ pub(crate) async fn metering_loop(
                 .into_iter()
                 .map(|a| (a.project_id, a.tap_device))
                 .collect();
-            let projects: Vec<String> = plat
+            let projects: Vec<Project> = plat
                 .store
                 .list_projects()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.id)
-                .collect();
+                .unwrap_or_default();
             (
                 running_pids,
                 allocs,
@@ -271,13 +269,21 @@ pub(crate) async fn metering_loop(
             .filter(|id| vm_identity::split_vm_id(id).1.has_own_usage_row())
             .collect();
 
+        // Whose usage this is. A delete meanwhile takes the bill with it: `UnsavedUsage::save` compares.
+        let generations: HashMap<&str, &Option<String>> = projects
+            .iter()
+            .map(|p| (p.id.as_str(), &p.generation))
+            .collect();
+
         // Sizing the disks and the commit wait for the disk: off the runtime, all of it.
         off_the_runtime(|| {
             let held_warm = rows_held_warm(db_registry.as_deref(), &running_pids, &data_dir);
             let sample = |id: &String, storage_bytes: u64| {
+                let base = vm_identity::base_project_id(id);
                 let (rx_bytes, tx_bytes) = bw.get(id).copied().unwrap_or((0, 0));
                 UsageSample {
                     row: id.clone(),
+                    generation: generations.get(base).copied().cloned().flatten(),
                     cpu_jiffies: cpu.get(id).copied().unwrap_or(0),
                     rx_bytes,
                     tx_bytes,
@@ -285,28 +291,32 @@ pub(crate) async fn metering_loop(
                     warm_seconds: if held_warm.contains(id) { elapsed } else { 0 },
                 }
             };
-            let of_projects = projects.iter().map(|id| {
-                sample(
-                    id,
-                    jkbase_common::storage::project_storage_bytes(&data_dir, id),
-                )
+            let of_projects = projects.iter().map(|p| {
+                let stored = jkbase_common::storage::project_storage_bytes(&data_dir, &p.id);
+                sample(&p.id, stored)
             });
             let of_siblings = sibling_vm_ids.iter().map(|id| sample(id, 0));
-            // Nothing to record: no empty rows.
-            let samples: Vec<UsageSample> = of_projects
-                .chain(of_siblings)
-                .filter(|s| !s.is_zero())
-                .collect();
-            match store.add_usage_samples(hour_epoch, elapsed, &samples) {
+            let samples = of_projects.chain(of_siblings);
+            unsaved.push(UsageRound {
+                hour_epoch,
+                elapsed_secs: elapsed,
+                // Nothing to record: no empty rows.
+                samples: samples.filter(|s| !s.is_zero()).collect(),
+            });
+            match unsaved.save(&store) {
                 Ok(unreadable) => {
                     for (row, e) in unreadable {
                         tracing::warn!(project = %row, error = %e, "metering: usage not added");
                     }
                 }
-                Err(e) => tracing::warn!(error = %e, "metering: this tick's usage not added"),
+                Err(e) => tracing::warn!(
+                    rounds = unsaved.rounds(), error = %e,
+                    "metering: usage not written; it goes with the next round"
+                ),
             }
         });
 
+        let project_ids: Vec<String> = projects.into_iter().map(|p| p.id).collect();
         enforce_bandwidth_caps(
             &platform,
             &routing,
@@ -317,7 +327,7 @@ pub(crate) async fn metering_loop(
                 static_edge: static_edge.as_ref(),
             },
             &store,
-            &projects,
+            &project_ids,
             now,
         )
         .await;
