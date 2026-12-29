@@ -32,7 +32,7 @@ pub enum PlaneDisable {
 #[derive(Debug, PartialEq, Eq)]
 pub enum PlaneDelete {
     /// The plane that is gone. Its VM and disk are the keeper's to remove.
-    Deleted(MailboxPlane),
+    Deleted(Box<MailboxPlane>),
     /// It has to be off first.
     NotOff(PlaneState),
     ProjectGone,
@@ -102,7 +102,7 @@ impl Store {
         Self::keep_mailbox_limit_in(&txn, project_id, plane.max_mailboxes)?;
         Self::drop_plane_in(&txn, project_id, now)?;
         txn.commit()?;
-        Ok(PlaneDelete::Deleted(plane))
+        Ok(PlaneDelete::Deleted(Box::new(plane)))
     }
 
     /// How many mailboxes have mail in this project; `None` if none has. One that is deleted counts

@@ -20,13 +20,26 @@ fn named(project: &str, input: &mut impl BufRead) -> anyhow::Result<bool> {
 
 pub(super) async fn run_disable(client: &Client, at: At) -> anyhow::Result<()> {
     let url = at.url("plane/disable")?;
-    api_json::<Value>(client.post(url).send().await?).await?;
-    println!(
-        "Mailboxes are off. Nothing was deleted: jkbase mail mailboxes enable brings everything back.\n\
-         Until then nobody can read or send mail. Mail that arrives is put off, and its senders' servers \
-         try again, most of them for some days; after that it goes back to its sender."
-    );
+    let plane: Value = api_json(client.post(url).send().await?).await?;
+    println!("{}", now_off(text(&plane, "state")));
     Ok(())
+}
+
+/// A project without its approval stays `revoked`: its mail is turned away, not put off.
+fn now_off(state: &str) -> &'static str {
+    match state {
+        "revoked" => {
+            "Mailboxes are off already: this project's approval for mail was taken back. Nothing was \
+             deleted. Mail that arrives is turned away, and enable works only once the project is \
+             approved again."
+        }
+        _ => {
+            "Mailboxes are off. Nothing was deleted: jkbase mail mailboxes enable brings everything \
+             back, as soon as the server has the memory free for them.\n\
+             Until then nobody can read or send mail. Mail that arrives is put off, and its senders' \
+             servers try again, most of them for some days; after that it goes back to its sender."
+        }
+    }
 }
 
 /// `confirm`: the name given with the command, for scripts; else it is asked for.
@@ -48,7 +61,8 @@ pub(super) async fn run_delete(
     let list: Vec<Value> = api_json(client.get(list).send().await?).await?;
     println!(
         "This deletes ALL mail of project '{project}' for good: its mailboxes with their letters, \
-         calendars, contacts and passwords, and the letters that wait for them. The project itself, \
+         calendars, contacts and passwords, and the letters that wait for them or are still \
+         to be sent. The project itself, \
          its website, its data and its mail domains stay."
     );
     for m in &list {

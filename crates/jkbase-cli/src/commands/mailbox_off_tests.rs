@@ -75,6 +75,12 @@ async fn a_project_with_mail_is_deleted_only_once_its_name_is_typed() {
     assert_eq!(go("plain", false, b"").await.0, Ok(()));
 }
 
+#[test]
+fn a_project_without_approval_isnt_promised_its_mail_back() {
+    assert!(now_off("off").contains("enable brings everything back"));
+    assert!(now_off("revoked").contains("turned away"));
+}
+
 #[tokio::test]
 async fn mail_is_deleted_only_while_off_and_once_the_name_is_typed() {
     for (plane, confirm, typed, sent) in [

@@ -1184,7 +1184,7 @@ to take a mail VM down:
 - Switched off twice is switched off once. A plane that is `revoked` stays `revoked`, and one that is off becomes `revoked` by a revoke. No approval starts either.
 
 **2. Delete the mail** (`mailboxes delete`), only from `off` or `revoked` and with the project's name typed. In one transaction go the
-mailboxes, their passwords, the letters held for them and their log, and the plane is put on record as deleted. The keeper then removes the VM
+mailboxes, their passwords, the letters held for them, those of theirs accepted for sending that haven't gone yet, and their log, and the plane is put on record as deleted. The keeper then removes the VM
 and the mail disk, as it does after a project's deletion, and asks again each round until they are gone: a crash in between loses
 nothing, and no disk is deleted that the store doesn't name. Enabled again, the project gets new, empty
 mailboxes under another `mbx_id`, whose VM waits until the old one's files are gone.

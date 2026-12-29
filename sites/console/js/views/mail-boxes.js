@@ -86,7 +86,7 @@ function waysOut(project, stopped) {
     return h("div", { className: "mail-row" },
       asking("disable", "Switch mailboxes off",
         "Nobody can read or send mail until you switch them on again, and mail that arrives is put " +
-        "off. Nothing is deleted.",
+        "off. Nothing is deleted. Switching on again has to wait if the server has no memory free then.",
         "Switch off", function() { disablePlane(project.id); }));
   }
   return form(function() {
@@ -96,7 +96,7 @@ function waysOut(project, stopped) {
   },
     h("div", { className: "domain-hint" },
       "Delete all mail of this project for good: its mailboxes with their letters, calendars, contacts " +
-      "and passwords. The project, its website and its mail domains stay. To confirm, type " + project.id + "."),
+      "and passwords, and letters still to be sent. The project, its website and its mail domains stay. To confirm, type " + project.id + "."),
     field("sure", { placeholder: project.id, "aria-label": "The project's name, to delete its mail" }),
     h("button", { type: "submit", className: "btn btn-danger btn-sm", disabled: busy() }, "Delete all mail"));
 }
