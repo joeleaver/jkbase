@@ -321,7 +321,7 @@ impl Cdn {
         self.store.cdn_end_hold().map_err(|e| format!("{e:#}"))?;
         // Each is to be looked at once more now, and what waited goes out.
         self.watch.forget();
-        self.purges.notify_one();
+        self.store.cdn_purges_asked().notify_one();
         tracing::warn!("cdn: resumed by the platform admin");
         Ok(())
     }

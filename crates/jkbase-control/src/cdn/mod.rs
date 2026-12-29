@@ -37,7 +37,7 @@ mod wait;
 mod watch;
 
 pub use purge::purge_loop;
-pub use seam::{FilesAddress, NoFilesAddress, OriginZone};
+pub use seam::{FilesAddress, OriginZone, OriginZones};
 pub use spend::{pool, set_budget, summary};
 pub use wait::DNS_WAIT_SECS;
 
@@ -51,7 +51,6 @@ use std::fmt;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::sync::Notify;
 
 /// Free zones at which the log starts asking for more.
 const POOL_LOW: usize = 3;
@@ -66,8 +65,6 @@ pub struct Cdn {
     origin_host: String,
     /// One pass at a time over each zone.
     busy: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
-    /// There is something to purge.
-    purges: Notify,
     dns: wait::DnsWaits,
     watch: watch::Watch,
     /// Zones found right since the start, while the CDN is held ([`held`]).
@@ -142,7 +139,6 @@ impl Cdn {
             files,
             origin_host,
             busy: Default::default(),
-            purges: Notify::new(),
             dns: Default::default(),
             watch: Default::default(),
             kept: Default::default(),

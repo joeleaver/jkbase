@@ -16,12 +16,14 @@
 //! `DomainTarget`), never to a tenant-chosen name.
 //!
 //! Layout: `resolver` picks a cert by SNI; `platform` issues the platform wildcards
-//! and runs the reconcile loop, `mail` and `mx` add the mail names, `files` the files addresses; `tenant` issues custom-domain / tenant-wildcard certs,
+//! and runs the reconcile loop, `mail` and `mx` add the mail names, `files` the files addresses, `cdn` single ones of those for
+//! the CDN; `tenant` issues custom-domain / tenant-wildcard certs,
 //! gated by `precheck` (DNS) and `health` (backoff, budgets); `acme` holds the
 //! account and order flows, `cert_files` the on-disk cache; `dns_provider` and
 //! `rfc2136` are the DNS-01 backends.
 
 mod acme;
+mod cdn;
 mod cert_files;
 mod dns_provider;
 mod files;

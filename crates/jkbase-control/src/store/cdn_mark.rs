@@ -161,6 +161,10 @@ pub(super) struct CdnWrite<'a> {
 }
 
 impl CdnWrite<'_> {
+    pub(super) fn store(&self) -> &WriteTxn {
+        &self.txn
+    }
+
     pub(super) fn commit(self) -> Result<()> {
         let said = count_in(&self.txn)?;
         self.txn.commit()?;

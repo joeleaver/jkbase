@@ -6,6 +6,7 @@
 //! (`objectstore_service::slow::handover`): what a deleted project has at a provider is counted before its
 //! index goes (P0-LED-2), whatever is wired up.
 
+mod cdn_purge;
 pub mod files_ledger;
 pub mod objectstore_service;
 pub mod slow_remote;

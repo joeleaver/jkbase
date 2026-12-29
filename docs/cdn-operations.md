@@ -4,9 +4,8 @@ The design is in `static-edge-cdn-design.md`, "The CDN" to "Paying for CDN traff
 code: `crates/jkbase-cdn` (the provider), `crates/jkbase-control/src/cdn` (zones and budgets),
 `crates/jkbase-server/src/boot/cdn.rs` (start), `tools/cdn-zones.py` (the operator's part).
 
-**Not in service yet.** The files address is built apart from this. Until it is joined up
-(`FilesAddress` in `cdn/seam.rs`), a zone can be taken and gets its cap and settings, but no hostname, so no
-visitor is ever sent to it. What joining up takes is at the end.
+Off by default. It carries the files addresses (`files-address.md`) and nothing else; how the two fit together is at the
+end, "The files address on the CDN".
 
 ## What protects what
 
@@ -53,14 +52,28 @@ is the account's balance: keep it, and the automatic top-up, at an amount you ca
 
 ## Setting up
 
-All with the account's own key, on the operator's machine, never on the server. Put it in a file only you can read
+**First, on the server and in DNS, in this order:**
+
+1. The files address, working by itself (`files-address.md`): the record `*.files.<platform>`, then `--files-address`,
+   then its certificate.
+2. `cdn-origin.<platform>`, where the zones fetch from: an `A` record to the server's public IPv4, **not proxied**, no
+   `AAAA`. `*.<platform>` may answer for it already; its own record keeps it right if that one is ever changed or
+   proxied. It needs no certificate of its own, the platform's wildcard covers it. The name is reserved; a project or domain that
+   has it from before must give it up, or the server refuses to start.
+3. The settings the server needs besides the CDN's own two: `--tls`, `ACME_DNS_PROVIDER=cloudflare` (the default) and
+   `--cloudflare-token-file` with `--cloudflare-zone-id`, the ones the certificates use. The token needs no more rights
+   than for those: edit DNS in that one zone.
+
+No records are made by hand for projects: the server makes and removes them.
+
+**Then the zones,** with the account's own key, on the operator's machine, never on the server. Put it in a file only you can read
 (`chmod 600`). Each command changes nothing until you add `--apply`.
 
 1. Create zones. Each gets its cap in the call that creates it.
    ```bash
    tools/cdn-zones.py --account-key-file KEYFILE make --count 10 --origin-host ORIGIN --apply
    ```
-   `ORIGIN` is a name that leads straight to the server, never one that is itself served through the CDN.
+   `ORIGIN` is `cdn-origin.<platform>`. The server accepts no other.
    The ids go into `~/.config/jkbase/cdn-zones.json` (`--record`). **Keep and back up that file:** it is what tells
    our zones from the account's others. If the command stops, run it again: it finishes what it began.
 2. Make the server's key, for exactly those zones, for a year.
@@ -75,8 +88,8 @@ All with the account's own key, on the operator's machine, never on the server. 
    JKBASE_CDN_KEY_FILE=/path/to/key
    JKBASE_CDN_ORIGIN_HOST=ORIGIN
    ```
-   Without them nothing of the CDN runs. With only one, or a key file that others can read, the server
-   refuses to start.
+   Without them nothing of the CDN runs. With only one, a key file that others can read, or something from the first list
+   missing, the server refuses to start and says what. It doesn't look at DNS then.
 4. After the restart, enter the zones. The server reads each first and refuses one that has no cap or is in use.
    ```bash
    jkbase cdn zones --add ID,ID,…
@@ -262,6 +275,8 @@ was removed, and a start without it holds the CDN until `jkbase cdn resume`.
 - One project: `jkbase cdn off`. Files come from jkbase again and count against its bandwidth. The zone stays the project's.
 - Everything: switch each project off, wait until `jkbase cdn` says off for all, then remove both settings and restart.
   Don't remove them first: nobody would then watch the zones, and only their caps would hold.
+- **Before going back to a server from before the CDN carried the files address, switch every project off and wait for "off".**
+  Such a server refuses the zones' fetches and never purges a changed or deleted file.
 - An older server version ignores the CDN's records, and so has the same effect as removing the settings. The CDN's tables stay in the
   store once this version has run. **A server from before joeleaver/jkbase#361 then makes no backups of the control store:** go back to one
   only for as long as it takes, and copy the store by hand with the server stopped. A later one copies the tables whole; how its
@@ -273,14 +288,55 @@ was removed, and a start without it holds the CDN until `jkbase cdn resume`.
 - Stolen server key: delete it in the provider's dashboard first. It can raise caps and change the pool's zones, but
   touch no other. Then make a new one, install it and restart; differences are put right at the first look.
 
-## Joining up the files address
+## The files address on the CDN
 
-What is left to do when it exists:
+`<project>.files.<platform>` stays the address. Without the CDN, `*.files.<platform>` leads it to the server. Switched on, it gets
+one record of its own, a CNAME to the project's zone, and the zone fetches from `cdn-origin.<platform>`. The code: `jkbase-server/src/cdn_files/`
+(DNS, and which zone is whose), `jkbase-proxy/src/files/cdn.rs` (answering fetches), `jkbase-proxy/src/tls/cdn.rs` (certificates).
 
-- Implement `FilesAddress` (`cdn/seam.rs`) and give it to `Cdn` at start in place of `NoFilesAddress`.
-- Ask `Cdn` who a fetch from the CDN is for (`OriginZone`), and count its bytes under the zone.
-- **Read the origin secret before it is stripped.** `proxy_request` (`jkbase-proxy/src/lib.rs`) takes the header
-  `x-jkbase-cdn-origin` off every request first of all, so that no VM, static site or WebSocket ever sees one. The files address must
-  look at it before that line, only for the host that is `--cdn-origin-host`, and pass on the project it stands for,
-  never the header.
-- On that host, refuse a request without a valid secret.
+**Switching on** takes a few minutes, by itself: a certificate for that one name is ordered, uploaded, and only then DNS changed.
+`jkbase cdn --project NAME` says what it waits for.
+
+**DNS.** The server writes only names of the form `<project>.files.<platform>`, and changes only records with its own comment
+(`jkbase cdn: kept by the server, don't edit`). If somebody else's `A`, `AAAA` or `CNAME` is at the name, it is left alone,
+and the log and `jkbase cdn zones` say so: remove it by hand. This also holds up switching off, as the server can't know where it leads.
+For a while a name may be a CNAME to `_direct.files.<platform>`. That is the server too: while a certificate's challenge
+stands below a name, the wildcard doesn't answer for it (RFC 4592), and `_direct` has no record so that the wildcard does.
+A record like that is harmless, also if it is left over.
+
+**The certificate's key goes to the provider,** so it is never the wildcard's: each project has one of its own, in
+`<data-dir>/certs/cdn/<name>/`, ordered when it is first switched on, renewed after 60 days, and kept when it is switched off. New
+ones are limited to 25 a week, as Let's Encrypt gives a domain 50 a week in all, and take from the budget that tenants' own domains share.
+At a limit the project waits and stays where it is.
+
+**What a fetch gets.** On `cdn-origin.<platform>` a request without a valid zone secret gets 403, and nothing is looked up. With one it gets the public
+files of that zone's project, whatever `Host` says; private files and signed ones are 404 as for anybody. A project without budget
+left gets 503. The zones are held in memory and read anew every second; if that fails for 15 seconds, no fetch is served.
+
+| Limit on fetches | Value | Past it |
+|---|---|---|
+| Requests, per project | 500 a second, 1000 at once after a quiet spell; ranges and 404s count | 503, `Retry-After` |
+| Requests, all projects | 2000 a second, 4000 at once | 503, `Retry-After` |
+| Downloads at once | 256 per project, 1024 in all, fewer as those fill | a slow one ends, or 503 |
+| Memory for lists of parts | 32 MiB per project, 128 MiB in all | 503 |
+| Disk reads, per project | as for visitors (`--files-read-mibps`, `--files-read-iops`), on top of theirs | they wait, then 503 |
+
+They are apart from the visitors' own (`files-address.md`), and a project's own limits set by the operator there don't change these. So a flood through the CDN takes nothing from those who come directly. **A
+stranger can still use up one project's share** with made-up names, as those are never cached; its files that aren't in the cache then give 503.
+
+**Bytes** sent to a zone, also in downloads that broke off, count against the CDN budget, not the bandwidth. They are written down every 10
+seconds; a crash loses that much.
+
+**The cache.** Files keep the `Cache-Control` they have on the files address. Errors and refusals are `private, no-store`.
+
+- Writing or deleting an object purges its address. A deploy that closes anything, or a restore of the project's object store, purges the
+  whole zone. **Each purge is sent twice, the second normally one to three minutes later,** for a fetch whose last bytes were on their way at the first.
+- A file changed while the CDN fetches it ends that download, so that the old one isn't kept. Visitors who come directly get theirs to the end.
+- The second purge of an object is on record before the object changes. If the server crashes in between, the first one is
+  missing, and the old file can be served until the second goes out, normally within three minutes of the restart.
+- A purge names one spelling of an address. A fetch under another (`/b/%61` for `/b/a`) is answered, but not to be cached.
+- While a project's purges can't be recorded (`ALARM: a zone's purges can't be read`), writing its files and deploys that close some
+  fail: a deleted file would otherwise stay public unnoticed.
+
+**Taken on trust until tried on a real zone:** that the provider asks for the path as the visitor sent it, honours `private, no-store`, and keeps nothing of
+a download that broke off.

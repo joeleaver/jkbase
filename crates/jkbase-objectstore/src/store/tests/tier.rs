@@ -140,7 +140,7 @@ async fn moved_objects_read_through_the_remote_reader() {
 
     let opts = OpenOptions {
         remote_reader: Some(remote.clone()),
-        on_remote_retired: None,
+        ..Default::default()
     };
     let s2 = ObjectStore::open_with(&dir, opts).unwrap();
     // One store per root: the reader reaches the earlier handle too.
@@ -172,6 +172,7 @@ async fn remote_garbage_waits_for_every_copy() {
         on_remote_retired: Some(Arc::new(move |g: &[RemoteGarbage]| {
             hook_seen.lock().unwrap().extend_from_slice(g)
         })),
+        ..Default::default()
     };
     let s = ObjectStore::open_with(&dir, opts).unwrap();
     s.create_bucket("bkt").await.unwrap();

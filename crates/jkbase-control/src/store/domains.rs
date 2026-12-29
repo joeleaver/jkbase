@@ -52,7 +52,12 @@ pub const RESERVED_LABELS: &[&str] = &[
     // (docs/files-address.md).
     "files",
     "signed",
+    CDN_ORIGIN_LABEL,
 ];
+
+/// Where the CDN fetches the files addresses' files from: `cdn-origin.<platform>`
+/// (docs/cdn-operations.md).
+pub const CDN_ORIGIN_LABEL: &str = "cdn-origin";
 
 /// Outcome of [`Store::claim_project_domain`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
