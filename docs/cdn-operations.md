@@ -341,11 +341,11 @@ seconds; a crash loses that much.
 
 **The cache.** Files keep the `Cache-Control` they have on the files address, and the zone is told besides, with `s-maxage`, to keep its copy
 for **at most five minutes** before it asks again. Browsers ignore that. An unchanged file costs a 304, whatever its size. If the owner's own lifetime
-is shorter, that one holds; with `no-cache`, `private`, a lifetime of 0 or one that can't be read, the zone keeps nothing. Errors and refusals are `private, no-store`.
+is shorter, that one holds; with `no-cache`, `private`, a lifetime of 0 or one that can't be read, neither the zone nor a browser behind it keeps anything. Of the owner's
+value only `public`, `immutable`, `must-revalidate` and the lifetimes are passed on. Errors and refusals are `private, no-store`.
 
 - **That limit, not the purge, is what ends a deleted file.** A purge can miss single servers of the provider, who promises no time for it either.
 - So the CDN also carries files through an outage of this server only until their five minutes are over. There is no setting for a longer time.
-
 - Writing or deleting an object purges its address. A deploy that closes anything, or a restore of the project's object store, purges the
   whole zone. **Each purge is sent twice, the second normally one to three minutes later,** for a fetch whose last bytes were on their way at the first.
 - A file changed while the CDN fetches it ends that download, so that the old one isn't kept. Visitors who come directly get theirs to the end.

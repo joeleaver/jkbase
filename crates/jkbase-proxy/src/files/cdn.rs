@@ -38,37 +38,45 @@ const CDN_KEEPS_SECS: u64 = 300;
 /// Bound the CDN's own copy, with `s-maxage`, which browsers ignore: theirs live as long as the
 /// owner said. An answer that shared caches may not keep as it is becomes one that nobody keeps,
 /// the only form the CDN was seen to respect.
+///
+/// Nothing of the owner's text goes out, only what was understood of it, written anew: how the CDN
+/// reads an open quote or `xs-maxage=` isn't known, and could be a lifetime of its owner's choice.
 fn bound(h: &mut HeaderMap) {
     let owners = h.get(CACHE_CONTROL).and_then(|v| v.to_str().ok());
-    let Some(owners) = owners.map(str::to_owned) else {
+    let Some(owners) = owners.map(str::to_ascii_lowercase) else {
         return no_store(h);
     };
-    let (mut kept, mut browsers, mut shared) = (Vec::new(), None::<u64>, None::<u64>);
-    for part in owners.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+    let (mut flags, mut browsers, mut shared) = ([false; 3], None::<u64>, None::<u64>);
+    const FLAGS: [&str; 3] = ["public", "immutable", "must-revalidate"];
+    for part in owners.split(',') {
         let (name, value) = part.split_once('=').unwrap_or((part, ""));
         // Unreadable is no lifetime at all.
         let secs = || value.trim().trim_matches('"').parse().unwrap_or(0);
         let shortest = |of: Option<u64>| Some(of.map_or(secs(), |s| s.min(secs())));
-        match name.trim().to_ascii_lowercase().as_str() {
+        match name.trim() {
             "no-store" | "no-cache" | "private" => return no_store(h),
-            "s-maxage" => {
-                shared = shortest(shared);
-                continue;
-            }
+            "s-maxage" => shared = shortest(shared),
             "max-age" => browsers = shortest(browsers),
-            // Would let it serve the old copy past its time.
-            "stale-while-revalidate" | "stale-if-error" => continue,
-            _ => {}
+            other => {
+                if let Some(i) = FLAGS.iter().position(|f| *f == other) {
+                    flags[i] = true;
+                }
+            }
         }
-        kept.push(part);
     }
     let secs = shared.or(browsers).unwrap_or(CDN_KEEPS_SECS);
     if secs == 0 {
         return no_store(h);
     }
-    let ours = format!("s-maxage={}", secs.min(CDN_KEEPS_SECS));
-    kept.push(&ours);
-    match HeaderValue::from_str(&kept.join(", ")) {
+    let mut ours = String::new();
+    for (flag, _) in FLAGS.iter().zip(flags).filter(|(_, given)| *given) {
+        ours += &format!("{flag}, ");
+    }
+    if let Some(secs) = browsers {
+        ours += &format!("max-age={secs}, ");
+    }
+    ours += &format!("s-maxage={}", secs.min(CDN_KEEPS_SECS));
+    match HeaderValue::from_str(&ours) {
         Ok(v) => drop(h.insert(CACHE_CONTROL, v)),
         Err(_) => no_store(h),
     }
@@ -236,18 +244,20 @@ mod tests {
         for (owners, sent) in [
             (
                 "public, max-age=31536000, immutable",
-                "public, max-age=31536000, immutable, s-maxage=300",
+                "public, immutable, max-age=31536000, s-maxage=300",
             ),
             ("public, max-age=60", "public, max-age=60, s-maxage=60"),
             ("max-age=9, S-MaxAge=99999", "max-age=9, s-maxage=300"),
-            ("max-age=9, max-age=5", "max-age=9, max-age=5, s-maxage=5"),
+            ("max-age=9, max-age=5", "max-age=5, s-maxage=5"),
             ("public", "public, s-maxage=300"),
             (
                 "max-age=60, stale-if-error=86400",
                 "max-age=60, s-maxage=60",
             ),
-            ("max-age=\"70\"", "max-age=\"70\", s-maxage=70"),
+            ("max-age=\"70\"", "max-age=70, s-maxage=70"),
             ("max-age=99999999999999999999999", NOBODY),
+            ("xs-maxage=31536000", "s-maxage=300"),
+            ("max-age=900, x=\"", "max-age=900, s-maxage=300"),
             ("max-age=0", NOBODY),
             ("max-age=60, s-maxage=0", NOBODY),
             ("no-cache", NOBODY),
