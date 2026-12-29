@@ -8,10 +8,10 @@ runs:
   using: composite
   steps:
     - shell: bash
-      if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
+      if: always()
       run: python3 tools/ci/mtimes.py save
     - uses: actions/cache/save@v5
-      if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
+      if: always()
       continue-on-error: true
       with:
         path: |
