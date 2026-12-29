@@ -358,7 +358,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         &routing_table,
         &domain_map,
         &tls,
-    );
+    )?;
     let planes = boot::Planes {
         platform: platform.clone(),
         routing: routing_table.clone(),
@@ -440,7 +440,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         &mail_clients,
     );
     // Mail programs are told the servers' names only where those answer.
-    proxy_config.mail_setup = proxy_config.mail_dav.is_some() && mail_vm::available();
+    proxy_config.mail_setup = proxy_config.mail_dav.is_some() && state.mailboxes;
     let proxy_port = proxy_config.http_port;
     let proxy_routes = routing_table.clone();
 
@@ -493,7 +493,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         &proxy_shutdown,
     );
 
-    // Makes, changes and removes the mail VMs; nothing while mailboxes are off in this build.
+    // Makes, changes and removes the mail VMs; nothing while no project has mailboxes.
     let mail_keeper = mail_vm::keeper::Keeper::new(&planes, mailbox_ports.sessions.clone(), &args);
     let _ = (state.disk_users).set(|image| Ok(jkbase_substrate::loops_using(image)?));
     let _ = (state.disk_on_hold).set(mail_vm::restore_mark::in_between);

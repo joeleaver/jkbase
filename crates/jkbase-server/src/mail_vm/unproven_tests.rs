@@ -347,7 +347,7 @@ async fn a_search_by_command_line_is_no_proof() {
     assert!(frees_disk("shop", &failed()) && frees_disk("shop.db", &failed()));
 }
 
-/// Until the gate says otherwise nobody's mail VM starts, however complete the rest is.
+/// Without mailboxes there is no mail VM to start, whoever asks.
 #[tokio::test]
 async fn no_wake_starts_one() {
     let h = host();
@@ -361,7 +361,7 @@ async fn no_wake_starts_one() {
         shipper,
     );
     let e = format!("{:?}", woken.await.unwrap_err());
-    assert!(e.contains("may not run"), "{e}");
+    assert!(e.contains("has no mailboxes"), "{e}");
     let plat = h.platform.lock().await;
     assert!(plat.store.get_vm_allocation(GONE).unwrap().is_none());
     assert!(!plat.vm_states.contains_key(GONE));

@@ -96,6 +96,11 @@ and after 3 days (`inbound/dispatch.rs`) [R]. Releases can't be told apart by "h
   `platform-mail-domain` for the server alone. A need is added before the first
   row that depends on it (the first mailbox that may get a `250`; the grant of §9), and first of all to a plain file,
   `<data-dir>/needs`, which every server start writes again from the store (temporary file, sync, rename). Nothing removes one by itself.
+- **The first mailbox is an operator's to make** (`mailbox add --as-operator`), as no older build starts after it. Mail approval doesn't
+  say that: projects get it to send app mail. The server first asks the edge **that runs** what it can do (`GET /capabilities` on its
+  loopback listener, a `404` to whatever comes through the proxy). Can't, or no answer: no mailbox and no need. It asks again right
+  before the write. The need goes in with the mailbox, in one transaction. Until then switching a project's mailboxes on
+  (`mailboxes enable --as-operator`) is an operator's too: it takes memory and leaves a row that some older builds can't read.
 - **A build names what it can do:** `jkbase-server --capabilities` and `jkbase-mail --capabilities` print names and exit. A name is
   added by the PR that makes the thing *work*, not the one that adds its table.
 - **A check compares the two before every start**, as an `ExecStartPre=+` in a systemd drop-in of its own for both services. The `+` matters: the
@@ -1053,7 +1058,7 @@ All under the project's usual authorisation; "admin" is the project's.
 
 | API (`/projects/{id}/mail/…`) | CLI (`jkbase mail …`) | Who |
 |---|---|---|
-| `POST plane` · `GET plane` | `mailboxes enable`, `status` | admin of an approved project |
+| `POST plane` · `GET plane` | `mailboxes enable`, `status` | admin of an approved project; until the platform's first mailbox `POST` takes the operator's token too (`--as-operator`) |
 | `GET`, `POST mailboxes` | `mailbox list`, `add <address> [--quota 2G]` | admin |
 | `PATCH`, `DELETE mailboxes/{addr}` · `POST …/restore` | `mailbox set`, `suspend`, `rm`, `undelete` | admin |
 | `GET`, `POST`, `DELETE mailboxes/{addr}/passwords` | `mailbox password add <address> --name <name>`, `list <address>`, `rm <address> <tag>` | admin |
@@ -1324,7 +1329,7 @@ else's.
 | 4 | **The `.mail` VM**: role, disk, jail and caps, fence, memory budget, wake and sleep, teardown, re-adoption | 1, 3 | test. Built, off; passed on a real VM |
 | 5a | **The VM follows the table**: management client, reconciler, header `From` script | 2, 4 | test. Built, off |
 | 5b | **People get in**: app passwords, setup link and its page, cutting sessions | 5a | test. Built, off |
-| 6 | **Inbound**: server's LMTP relay, header removal, room, probe, held and set-aside mail (§5.4). Switches PR 2's table on; server and edge can now do `mailboxes` | 5 | test |
+| 6 | **Inbound**: server's LMTP relay, header removal, room, probe, held and set-aside mail (§5.4). Switches PR 2's table on; server and edge can now do `mailboxes`. Built; off until the operator gives mail VMs memory ([mail-vm.md](mail-vm.md)) | 5 | test |
 | 7 | **Client ports**: sockets, TLS names and wildcard certificate, 587 prologue, PROXY, limits | 1; whole path with 4 | test. Built, off |
 | 8 | **`personal`**, in two PRs. 8a: the stream's reader, records and rules. 8b: admission by VM role, one submission, failure notices, ids both ways | 8a: 2. 8b: 4, 6, 8a | test |
 | 9 | **Platform-domain grant** and reserved labels. The server can now do `platform-mail-domain` | 2, 8a | test |
@@ -1354,7 +1359,7 @@ A jailed VM isn't snapshotted into the host's RAM as other VMs are: Firecracker 
 writes to the disk itself (`snapshot_into_dir`), and until that is done the sleep can't be called off.
 
 **1, 2 and 3 can start now**, side by side. After 2: 8a, then 9. After 1: 7, against a scripted backend. After 4: 5, 10 and 12.
-Then 6, then 8b. Until 6 is in, PR 2's table is switched off and no mailbox address is accepted. The check of §3.1 must be installed on
+Then 6, then 8b. The check of §3.1 must be installed on
 the server before 6 or 9 is used.
 
 In rhypedb and the fork:
