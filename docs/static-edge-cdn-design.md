@@ -357,7 +357,9 @@ the map. It could deploy a version that closes files, then roll back to the one 
 number alone would look right again. So the map names the never-reused deployment ID (Part A) of its activation,
 and is in force only while that ID is the one stored for the project. An older server's deploy or rollback
 replaces the ID, and one that it doesn't finish removes it. Every key is then private until the project is deployed
-again. An older server that only ran, slept and woke the project changes nothing.
+again. An older server that only ran, slept and woke the project changes nothing. This holds for servers that
+know the ID: those from before 2026-12-17 (#191) never touch it. After going back that far, deploy every project
+with public or signed files again.
 
 While an activation is under way, or the project needs a redeploy, the project serves no deployment but its ID stays
 stored as withdrawn, so the map holds. If an older server starts in that state, it deletes the ID, and the map ends.
