@@ -579,14 +579,17 @@ Measured on real zones, 2026-12-28:
   itself; the cap is the backstop.
 - Bunny counts more than the bodies: about 11% for files of 5 KB. Budgets go by its figure.
 - Raising the cap brings a zone stopped by it back within 5 seconds, cache kept. Lowering the cap below the use on record stops
-  a zone within 20 seconds.
+  a zone within 20 seconds. A cap of 1 byte is accepted and stops a zone at once, if anything was sent this month.
+- The block rule works within 5 seconds; lifting it takes up to 7, cache kept.
+- Purging a file or the whole zone works while it is blocked.
+- All 68 settings, taken in one call, and the three rules read back exactly as sent.
 - Purges are limited for the whole account: by address or tag 5 a second, by prefix or whole zone one in 2 seconds.
 
 Still to settle:
 
 - Whether `private` and `no-store` are honoured, whether `CDN-Cache-Control` lets the edge cache a file the browser gets
   as `private`, and whether `.wasm` arrives with Brotli intact.
-- Whether the cap resets on the 1st, and whether a purge reaches a zone the provider has stopped.
+- Whether the cap resets on the 1st, and whether a purge reaches a zone the provider has stopped (one we blocked: yes).
 - How files of several hundred MB behave on a cache miss.
 - Whether the terms allow reselling to our tenants and distributing games. Not found in the docs.
 - Account limits: 500 zones and 10 hostnames per zone by default, raised on request.
