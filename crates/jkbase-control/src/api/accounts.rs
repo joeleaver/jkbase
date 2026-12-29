@@ -2,6 +2,7 @@
 //! middleware.
 
 use super::*;
+use crate::auth::NewApiToken;
 use crate::store::SignupPace;
 
 #[derive(Deserialize)]
@@ -208,37 +209,12 @@ pub(super) async fn login(
             .into_response();
     }
 
-    let raw_token = auth::generate_token();
-    let token_hash = match auth::hash_token(&raw_token) {
-        Ok(h) => h,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: e.to_string(),
-                }),
-            )
-                .into_response();
-        }
+    let made = NewApiToken::make(&tenant.id, "web-login")
+        .and_then(|new| state.store.add_api_token(&new).map(|()| new.raw));
+    let raw_token = match made {
+        Ok(raw) => raw,
+        Err(e) => return internal_error(e),
     };
-
-    let api_token = auth::ApiToken {
-        id: auth::generate_id(),
-        tenant_id: tenant.id.clone(),
-        name: "web-login".to_string(),
-        token_hash,
-        created_at: auth::timestamp(),
-    };
-
-    if let Err(e) = state.store.save_api_token(&api_token) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )
-            .into_response();
-    }
 
     info!(tenant_id = %tenant.id, email = %req.email, "tenant logged in");
     (
@@ -265,18 +241,10 @@ pub(super) fn create_tenant_and_token(
         created_at: auth::timestamp(),
     };
 
-    let raw_token = auth::generate_token();
-    let token_hash = auth::hash_token(&raw_token)?;
-    let api_token = ApiToken {
-        id: auth::generate_id(),
-        tenant_id: tenant_id.clone(),
-        name: "default".to_string(),
-        token_hash,
-        created_at: auth::timestamp(),
-    };
-    store.sign_up(&tenant, &api_token, pace)?;
+    let new = NewApiToken::make(&tenant_id, "default")?;
+    store.sign_up(&tenant, &new, pace)?;
 
-    Ok((tenant_id, raw_token))
+    Ok((tenant_id, new.raw))
 }
 
 pub(super) async fn require_auth(
@@ -300,7 +268,11 @@ pub(super) async fn require_auth(
             .into_response();
     };
 
-    match state.store.authenticate_token(token) {
+    let found = match state.store.sign_in(req.headers(), token).await {
+        Ok(found) => found,
+        Err(not_checked) => return not_checked.into_response(),
+    };
+    match found {
         Ok(Some((tenant, token_id))) => {
             req.extensions_mut().insert(tenant);
             req.extensions_mut().insert(api_tokens::TokenId(token_id));
@@ -327,37 +299,12 @@ pub(super) async fn generate_new_token(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
 ) -> impl IntoResponse {
-    let raw_token = auth::generate_token();
-    let token_hash = match auth::hash_token(&raw_token) {
-        Ok(h) => h,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: e.to_string(),
-                }),
-            )
-                .into_response();
-        }
+    let made = NewApiToken::make(&tenant.id, "generated")
+        .and_then(|new| state.store.add_api_token(&new).map(|()| new.raw));
+    let raw_token = match made {
+        Ok(raw) => raw,
+        Err(e) => return internal_error(e),
     };
-
-    let api_token = auth::ApiToken {
-        id: auth::generate_id(),
-        tenant_id: tenant.id.clone(),
-        name: "generated".to_string(),
-        token_hash,
-        created_at: auth::timestamp(),
-    };
-
-    if let Err(e) = state.store.save_api_token(&api_token) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )
-            .into_response();
-    }
 
     Json(serde_json::json!({ "token": raw_token })).into_response()
 }
