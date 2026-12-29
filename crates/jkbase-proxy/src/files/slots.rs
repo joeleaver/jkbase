@@ -1,15 +1,16 @@
 //! Who may download at once. A download holds a slot from before its lookup until its last byte is
 //! sent, and strangers open downloads, so two things must hold whatever they do:
 //!
-//! - **A few projects can't take them all.** A project gets the same part of its own limit as is
-//!   free of the total ([`share`]), so its allowance shrinks as the slots fill, they never run out,
+//! - **A few projects can't take them all.** A project gets the same part of its own limit (the
+//!   default, or one the operator set for it) as is free of the total ([`share`]), so its allowance shrinks as the slots fill, they never run out,
 //!   and a project with few downloads gets in.
 //! - **Visitors who hardly read can't lock anyone out.** At its allowance, a project's new download
 //!   takes the slot of its slowest, if that one has kept us waiting for [`Slow::after`] and took
 //!   less than [`Slow::bytes_per_sec`] meanwhile; if none of its own is slow, that of the slowest of
 //!   the project with the most, if that has over twice as many (what many projects hold together
 //!   leaves the next one next to nothing). While there is room nobody is ended for being slow (but
-//!   by the pace every visitor must keep, `edge::visitor`).
+//!   by the pace every visitor must keep, `edge::visitor`). A project that holds its whole limit
+//!   takes only its own: a small limit is not filled up from a larger one.
 //!
 //! Only the time a chunk waits for the visitor counts: a download that waits for the disk or its
 //! project's budget is slow through no fault of its visitor.
@@ -82,6 +83,8 @@ struct State {
     held: usize,
     /// A project is present only while it holds some.
     projects: HashMap<String, HashMap<u64, Arc<Download>>>,
+    /// The limits of the projects that have one of their own.
+    own: HashMap<String, usize>,
     next: u64,
 }
 
@@ -116,6 +119,16 @@ impl Slots {
         }
     }
 
+    /// The projects with a limit of their own, all of them; the rest have the default. Downloads
+    /// running past a lowered one go on.
+    pub(super) fn set_own(&self, own: HashMap<String, usize>) {
+        lock(&self.state).own = own;
+    }
+
+    fn limit(&self, state: &State, project: &str) -> usize {
+        state.own.get(project).copied().unwrap_or(self.per_project)
+    }
+
     /// `None`: the project is at its allowance, and nobody slow is there to make room.
     pub(super) fn take(self: &Arc<Self>, project: &str) -> Option<Taken> {
         self.take_at(project, Instant::now())
@@ -123,7 +136,7 @@ impl Slots {
 
     fn take_at(self: &Arc<Self>, project: &str, now: Instant) -> Option<Taken> {
         let mut state = lock(&self.state);
-        let share = share(self.per_project, state.held, self.total);
+        let share = share(self.limit(&state, project), state.held, self.total);
         let has = state.projects.get(project).map_or(0, HashMap::len);
         let replaced = has >= share;
         if replaced {
@@ -168,6 +181,9 @@ impl Slots {
         let own = state.projects.get(project);
         if let Some(slowest) = own.and_then(|its| self.slowest(its, now)) {
             return Some((project.to_string(), slowest));
+        }
+        if has >= self.limit(state, project) {
+            return None;
         }
         let (whose, most) = state.projects.iter().max_by_key(|(_, its)| its.len())?;
         let slowest = self.slowest(most, now).filter(|_| most.len() > 2 * has);

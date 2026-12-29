@@ -62,7 +62,7 @@ impl PublicFiles for Shelf {
         while self.hang.load(Ordering::SeqCst) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(1));
         }
-        if project != "app" {
+        if project != "app" && project != "plain" {
             return Ok(Found::NoProject);
         }
         if bucket != "b" || !self.is_public(key)? {
@@ -398,6 +398,33 @@ async fn downloads_at_once_are_limited_and_freed() {
     assert_eq!(read(r.get("/b/k").await).await.0, 200);
     assert_eq!(read(b).await.0, 200);
     assert_eq!(r.files.drain_stats().limited, 1);
+}
+
+#[tokio::test]
+async fn a_limit_of_its_own_is_that_projects_alone() {
+    let r = rig_with(|c| {
+        (c.requests_per_sec, c.request_burst) = (0, 3);
+        c.limits.bodies_per_project = 2;
+    });
+    r.shelf.put("k", &[b"x"]);
+    let own = OwnLimits {
+        requests_per_sec: Some(1),
+        downloads: Some(3),
+    };
+    r.files.set_own_limits([("app".to_string(), own)]);
+    for (host, downloads, requests) in [(HOST, 3, 10), ("plain.files.example.test", 2, 3)] {
+        let mut running = Vec::new();
+        for _ in 0..requests {
+            running.push(r.ask("GET", host, "/b/k", &[]).await);
+        }
+        let of = |status| running.iter().filter(|got| got.status() == status).count();
+        assert_eq!(
+            (of(StatusCode::OK), of(StatusCode::TOO_MANY_REQUESTS)),
+            (downloads, 0)
+        );
+        let got = r.ask("GET", host, "/b/k", &[]).await;
+        assert_eq!(got.status(), StatusCode::TOO_MANY_REQUESTS, "{host}");
+    }
 }
 
 /// A lookup that hangs: the visitor is told to come back, and the project's place stays taken.
