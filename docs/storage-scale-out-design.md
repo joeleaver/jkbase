@@ -39,7 +39,7 @@ an HA-arc option, not this arc.
             │                                                            │
             │   ObjectIndex (redb, {root}/.index.redb)                   │
             │     buckets   name            → BucketRow{created, cors}   │
-            │     objects   bucket\0key     → ObjectMeta                 │
+            │     objects   bucket\0key     → ObjectMeta, with SHA-256   │
             │     manifests bucket\0key     → [SegRef{id, size}]         │
             │     uploads   bucket\0upload  → UploadInfo                 │
             │     parts     upload\0part#   → PartRow{segment, md5, size}│
