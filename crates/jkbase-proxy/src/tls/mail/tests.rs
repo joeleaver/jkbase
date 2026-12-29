@@ -12,9 +12,11 @@ use std::sync::{Mutex, RwLock};
 
 /// A zone that answers as told and counts what is asked of it.
 #[derive(Default)]
-struct Zone {
-    has_address: Mutex<Option<bool>>,
-    asked: Mutex<Vec<String>>,
+pub(in crate::tls) struct Zone {
+    pub(in crate::tls) has_address: Mutex<Option<bool>>,
+    /// Those that have none, whatever `has_address` says.
+    pub(in crate::tls) has_not: Mutex<Vec<String>>,
+    pub(in crate::tls) asked: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -27,12 +29,13 @@ impl DnsProvider for Zone {
     }
     async fn has_address_record(&self, name: &str) -> Result<bool> {
         self.asked.lock().unwrap().push(name.into());
-        self.has_address.lock().unwrap().context("no answer")
+        let has = self.has_address.lock().unwrap().context("no answer")?;
+        Ok(has && !self.has_not.lock().unwrap().iter().any(|n| n == name))
     }
 }
 
 /// A CA that takes connections, counts them and says nothing: one = an order was started.
-async fn silent_ca() -> (String, Arc<AtomicUsize>) {
+pub(in crate::tls) async fn silent_ca() -> (String, Arc<AtomicUsize>) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}/", l.local_addr().unwrap());
     let calls = Arc::new(AtomicUsize::new(0));
@@ -45,7 +48,7 @@ async fn silent_ca() -> (String, Arc<AtomicUsize>) {
     (url, calls)
 }
 
-async fn manager(dir: &Path, zone: Arc<Zone>, ca: &str) -> Arc<CertManager> {
+pub(in crate::tls) async fn manager(dir: &Path, zone: Arc<Zone>, ca: &str) -> Arc<CertManager> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let credentials = serde_json::from_value(serde_json::json!({
@@ -77,6 +80,8 @@ async fn manager(dir: &Path, zone: Arc<Zone>, ca: &str) -> Arc<CertManager> {
             wildcard: RwLock::new(Some(cert("*.example.test").2)),
             db_wildcard: RwLock::new(Some(cert("*.db.example.test").2)),
             mail_wildcard: RwLock::new(None),
+            files_wildcard: RwLock::new(None),
+            signed_wildcard: RwLock::new(None),
             hosts: RwLock::new(HashMap::new()),
         }),
         challenges: Default::default(),
@@ -86,10 +91,12 @@ async fn manager(dir: &Path, zone: Arc<Zone>, ca: &str) -> Arc<CertManager> {
         tenant_bucket: Mutex::new(TokenBucket::per_3h(1, 0, unix_now())),
         mx_enabled: AtomicBool::new(false),
         mail_enabled: AtomicBool::new(false),
+        files_enabled: AtomicBool::new(false),
+        signed_enabled: AtomicBool::new(false),
     })
 }
 
-fn cert(name: &str) -> (String, String, Arc<CertifiedKey>) {
+pub(in crate::tls) fn cert(name: &str) -> (String, String, Arc<CertifiedKey>) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let key = KeyPair::generate().unwrap();
     let params = CertificateParams::new(vec![name.to_string()]).unwrap();

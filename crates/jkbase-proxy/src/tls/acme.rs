@@ -14,6 +14,12 @@ use std::time::Duration;
 use tokio_rustls::rustls::sign::CertifiedKey;
 use tracing::{info, warn};
 
+/// Longest a DNS-01 order may take: each step of a good one is over within 30 s. One that hangs
+/// would count as in flight, and never be made again, until a restart.
+const ORDER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Longest the removal of one of its records may take.
+const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl CertManager {
     pub(super) async fn issue_http01(&self, host: &str) -> Result<CertifiedKey> {
         let mut order = self
@@ -94,22 +100,21 @@ impl CertManager {
         key_path: &Path,
     ) -> Result<()> {
         let mut record_handles: Vec<String> = Vec::new();
-        let outcome = self
-            .issue_cert_order(
-                identifiers,
-                challenge_name,
-                cert_path,
-                key_path,
-                &mut record_handles,
-            )
-            .await;
+        let order = self.issue_cert_order(identifiers, challenge_name, &mut record_handles);
+        let outcome = tokio::time::timeout(ORDER_TIMEOUT, order).await;
         // Always remove the published challenge records — on success AND failure — so a failed
         // attempt doesn't leak `_acme-challenge` TXTs (which the RFC2136 `append` path would
         // otherwise accumulate at the same name across retries). Best-effort.
         for handle in &record_handles {
-            let _ = self.cfg.dns_provider.delete_txt(handle).await;
+            let delete = self.cfg.dns_provider.delete_txt(handle);
+            let _ = tokio::time::timeout(DELETE_TIMEOUT, delete).await;
         }
-        outcome
+        let (cert_chain, key_pem) = outcome.context("the ACME order took too long")??;
+        // Outside the timeout, which could otherwise leave a cert with another's key.
+        tokio::fs::write(cert_path, &cert_chain).await?;
+        tokio::fs::write(key_path, key_pem).await?;
+        info!(cert = %cert_path.display(), "certificate provisioned");
+        Ok(())
     }
 
     /// One ACME DNS-01 order flow. ALL of `identifiers` are expected to share the single
@@ -118,14 +123,13 @@ impl CertManager {
     /// Keeping apex and db as SEPARATE orders is exactly what lets each hard-code its own
     /// challenge name instead of deriving it per authorization. Each published challenge
     /// handle is pushed into `record_handles` so [`Self::provision_cert`] always cleans up.
+    /// The certificate chain and its key, PEM.
     async fn issue_cert_order(
         &self,
         identifiers: &[Identifier],
         challenge_name: &str,
-        cert_path: &Path,
-        key_path: &Path,
         record_handles: &mut Vec<String>,
-    ) -> Result<()> {
+    ) -> Result<(String, String)> {
         let mut order = self
             .account
             .new_order(&NewOrder::new(identifiers))
@@ -175,11 +179,7 @@ impl CertManager {
             .poll_certificate(&RetryPolicy::default())
             .await
             .context("failed to get certificate")?;
-
-        tokio::fs::write(cert_path, &cert_chain).await?;
-        tokio::fs::write(key_path, key_pair.serialize_pem()).await?;
-        info!(cert = %cert_path.display(), "certificate provisioned");
-        Ok(())
+        Ok((cert_chain, key_pair.serialize_pem()))
     }
 }
 

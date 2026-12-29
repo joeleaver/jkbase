@@ -22,7 +22,7 @@
 //! only here. The design's separate quota is for exactly that.
 
 use jkbase_control::store::{LedgerOwner, QuotaLimits};
-use jkbase_objectstore::{ObjectStore, TierUsage};
+use jkbase_objectstore::TierUsage;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -247,11 +247,10 @@ impl ObjectStoreService {
                 .await
                 .map_err(|e| refused("tier usage", &e));
         }
-        let opts = self.open_options(project_id);
-        let store = tokio::task::spawn_blocking(move || ObjectStore::open_with(&root, opts))
-            .await
-            .map_err(|e| refused("open store", &e))?
-            .map_err(|e| refused("open store", &e))?;
+        let opening = self.opening_gate(project_id).lock_owned().await;
+        let opened = self.open_store_at(project_id, opening).await;
+        let (store, opening) = opened.map_err(|e| refused("open store", &e))?;
+        drop(opening);
         let usage = store.tier_usage().await;
         // Closed (when no one else holds the root) before the gate is let go.
         let _ = tokio::task::spawn_blocking(move || drop(store)).await;

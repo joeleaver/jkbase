@@ -15,6 +15,7 @@ jkbase-common = { workspace = true }
 jkbase-control = { workspace = true }
 jkbase-objectstore = { workspace = true }
 jkbase-pace = { workspace = true }
+jkbase-proxy = { workspace = true }
 jkbase-s3 = { workspace = true }
 jkbase-seal = { workspace = true }
 jkbase-secret-file = { workspace = true }

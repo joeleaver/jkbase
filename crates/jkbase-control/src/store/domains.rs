@@ -48,6 +48,10 @@ pub const RESERVED_LABELS: &[&str] = &[
     "security",
     "support",
     "webmaster",
+    // The files addresses, `<project>.files.` and `<project>.signed.<platform>`
+    // (docs/files-address.md).
+    "files",
+    "signed",
 ];
 
 /// Outcome of [`Store::claim_project_domain`].

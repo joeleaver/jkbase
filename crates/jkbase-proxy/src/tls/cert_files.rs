@@ -4,8 +4,10 @@ use anyhow::{Context, Result};
 use jkbase_common::routing::WILDCARD_PREFIX;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio_rustls::rustls::client::verify_server_name;
 use tokio_rustls::rustls::crypto::CryptoProvider;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use tokio_rustls::rustls::server::ParsedCertificate;
 use tokio_rustls::rustls::sign::CertifiedKey;
 
 /// Renew a cert once it's within this window of (assumed 90-day) expiry. We track
@@ -33,16 +35,18 @@ pub(super) fn cert_cache_dir(cert_dir: &Path, host: &str) -> Option<PathBuf> {
 }
 
 pub(super) fn needs_renewal(cert_path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(cert_path) else {
-        return true;
-    };
-    let Ok(modified) = meta.modified() else {
-        return true;
-    };
-    modified
-        .elapsed()
-        .map(|age| age > RENEW_AFTER)
-        .unwrap_or(true)
+    older_than(cert_path, RENEW_AFTER)
+}
+
+pub(super) fn is_expired(cert_path: &Path) -> bool {
+    older_than(cert_path, ASSUMED_CERT_LIFETIME)
+}
+
+/// Also when there is none.
+fn older_than(cert_path: &Path, limit: Duration) -> bool {
+    let modified = std::fs::metadata(cert_path).and_then(|meta| meta.modified());
+    let age = modified.ok().and_then(|at| at.elapsed().ok());
+    age.is_none_or(|age| age > limit)
 }
 
 pub(super) fn read_certified_key(cert_path: &Path, key_path: &Path) -> Result<CertifiedKey> {
@@ -64,6 +68,17 @@ pub(super) fn certified_key_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<
     let provider = CryptoProvider::get_default()
         .ok_or_else(|| anyhow::anyhow!("no rustls crypto provider installed"))?;
     CertifiedKey::from_der(certs, key, provider).context("invalid cert/key pair")
+}
+
+/// Whether `ck` is good for the names one label below `zone`. Not known, so taken to be, for a
+/// `zone` of one label (`localhost`): the check refuses its wildcards, which no public CA issues.
+pub(super) fn covers_names_below(ck: &CertifiedKey, zone: &str) -> bool {
+    if !zone.contains('.') {
+        return true;
+    }
+    let name = ServerName::try_from(format!("any.{zone}"));
+    let cert = ck.end_entity_cert().and_then(ParsedCertificate::try_from);
+    matches!((cert, name), (Ok(cert), Ok(name)) if verify_server_name(&cert, &name).is_ok())
 }
 
 #[cfg(test)]

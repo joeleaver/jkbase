@@ -40,11 +40,12 @@ pub use backup_types::{
     MAX_NOT_BACKED_UP_LISTED, MarkOutcome, NotBackedUp, OverdueFiles, PendingSend, SentSegment,
     SettlePage, UnnamedSegment, ViewPart, WaitingFile, WaitingFiles, WaitingPage,
 };
-pub use body::ObjectBody;
+pub use body::{LocalObject, ObjectBody};
 pub use error::ObjectError;
 pub(crate) use ids::{new_id, now_secs};
 pub use ready::{Readied, ready_open_indexes};
 pub use restore::NamedObject;
+pub use shared::let_go;
 pub use tier_types::{
     MoveJob, OpenOptions, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord,
     RemoteRetiredHook, RemoteState, RestoreOutcome, SwapOutcome, TierUsage,
@@ -411,48 +412,34 @@ impl ObjectStore {
 
     /// Look up `bucket/key`, returning its metadata and a handle that streams its bytes.
     pub async fn get_object(&self, bucket: &str, key: &str) -> Result<(ObjectMeta, ObjectBody)> {
-        let mut row = self.row(bucket, key).await?;
-        // Pin, then confirm the manifest is still current: if it changed in between, the
-        // pinned segments may already be retired (and deleted), so pin the new one. Each
-        // retry means the object was rewritten meanwhile; a bound keeps a hot key from
-        // spinning a reader forever.
-        for _ in 0..16 {
-            let pin = PinGuard::new(&self.inner, &row.segments);
-            let now = self.row(bucket, key).await?;
-            if now.segments == row.segments {
-                // Refused before a status line is sent: a body that fails on its first
-                // remote segment would already have promised the client a 200.
-                let remote = self.inner.tier().remote_reader;
-                if remote.is_none() && now.segments.iter().any(|s| s.remote.is_some()) {
-                    return Err(ObjectError::SlowTierUnavailable);
-                }
-                return Ok((
-                    now.meta,
-                    ObjectBody {
-                        segments: now.segments,
-                        store: self.inner.segments.clone(),
-                        remote,
-                        pin,
-                    },
-                ));
-            }
-            row = now;
+        self.check_names(bucket, Some(key), None).await?;
+        let (inner, bucket, key) = (self.inner.clone(), bucket.to_string(), key.to_string());
+        let find = move |_: &Index| inner.object(&bucket, &key);
+        self.inner.ix(find).await
+    }
+
+    /// [`get_object`](Self::get_object) on the calling thread, for one with threads and limits of
+    /// its own. Blocking.
+    pub fn get_object_here(&self, bucket: &str, key: &str) -> Result<(ObjectMeta, ObjectBody)> {
+        validate_bucket(bucket)?;
+        validate_key(key)?;
+        self.inner.object(bucket, key)
+    }
+
+    /// Whether `bucket/key` exists now. Blocking, as [`get_object_here`](Self::get_object_here).
+    pub fn has_object_here(&self, bucket: &str, key: &str) -> Result<bool> {
+        let _live = Normal::io();
+        match self.inner.index.get_meta(bucket, key) {
+            Ok(_) => Ok(true),
+            Err(ObjectError::NoSuchBucket(_) | ObjectError::NoSuchKey(_)) => Ok(false),
+            Err(e) => Err(e),
         }
-        Err(ObjectError::Io(std::io::Error::other(
-            "object is being rewritten too fast to read",
-        )))
     }
 
     pub async fn head_object(&self, bucket: &str, key: &str) -> Result<ObjectMeta> {
         self.check_names(bucket, Some(key), None).await?;
         let (bucket, key) = (bucket.to_string(), key.to_string());
         self.inner.ix(move |ix| ix.get_meta(&bucket, &key)).await
-    }
-
-    async fn row(&self, bucket: &str, key: &str) -> Result<ObjectRow> {
-        self.check_names(bucket, Some(key), None).await?;
-        let (bucket, key) = (bucket.to_string(), key.to_string());
-        self.inner.ix(move |ix| ix.get_object(&bucket, &key)).await
     }
 
     /// The size of `bucket/key` if it currently exists, else `None` (a missing key or
