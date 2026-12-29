@@ -559,9 +559,10 @@ mod tests {
         (got.map(|d| d.0), busy.asked.load(Ordering::SeqCst))
     }
 
-    #[tokio::test]
+    /// By a paused clock: the real commands of the reaping have no time limit it could run past.
+    #[tokio::test(start_paused = true)]
     async fn a_disk_that_stays_in_use_is_an_error_after_one_wait() {
-        let began = std::time::Instant::now();
+        let began = tokio::time::Instant::now();
         let (got, asked) = attach_busy("disk-stays-busy", None).await;
         assert!(got.is_err());
         assert_eq!(asked, 1);
