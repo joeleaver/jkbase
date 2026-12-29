@@ -290,7 +290,11 @@ async fn parts_wait_for_room_beside_those_in_flight() {
         }
         // A third part would begin by now. Then only the watch goes on, so its looks can come at once.
         tokio::time::sleep(Duration::from_millis(500)).await;
+        // By hand: a paused clock stands still while a part is being opened on a blocking thread.
         tokio::time::pause();
+        for _ in 0..30 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
         std::future::pending::<()>().await
     };
     let e = tokio::select! {
