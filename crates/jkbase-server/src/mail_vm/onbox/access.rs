@@ -22,9 +22,8 @@ pub(super) const JO: &str = "jo@shop.example";
 
 pub(super) fn by() -> By<'static> {
     By {
-        tenant_id: "t1",
         platform_domain: "onbox.example",
-        operator: false,
+        ..jkbase_control::store::test_support::by("t1")
     }
 }
 

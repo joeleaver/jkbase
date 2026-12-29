@@ -7,6 +7,7 @@ use super::*;
 use crate::store::PlaneStep;
 use crate::store::test_support::{by, mail_sender};
 use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
+use jkbase_common::needs::MAILBOXES;
 use jkbase_common::storage::StorageInUse;
 use serde_json::{Value, json as j};
 use tower::ServiceExt;
@@ -25,6 +26,9 @@ pub(super) fn ready(tag: &str, on: bool) -> Arc<AppState> {
     for (p, t) in [("a", "t1"), ("b", "t2")] {
         mail_sender(&st.store, p, t, &format!("{p}.example"), false, 1);
     }
+    // The first of all is long made ([`first_mailbox`]).
+    let file = by("t1").first.unwrap();
+    st.store.add_need(file, &MAILBOXES, 1).unwrap();
     Arc::new(st)
 }
 
@@ -131,7 +135,7 @@ async fn while_it_is_off_nothing_new_but_reading_and_deleting() {
     let t1 = |m, p, b| call(&st, "t1", m, p, b);
     let off = StatusCode::SERVICE_UNAVAILABLE;
     assert_eq!(t1("POST", PLANE, j!({})).await.0, off);
-    // Made while it was on, by a newer build.
+    // Made while it was on.
     st.store.enable_mailboxes("a", "t1", ROOM, 1).unwrap();
     let jo = st
         .store
@@ -152,8 +156,6 @@ async fn while_it_is_off_nothing_new_but_reading_and_deleting() {
         call(&st, "t2", "POST", PLANE, j!({})).await.0,
         StatusCode::NOT_FOUND
     );
-    // This build can't do it yet, and says so to the check before each start too.
-    assert!(!jkbase_common::needs::SERVER_CAPABILITIES.contains(&jkbase_common::needs::MAILBOXES));
 }
 
 #[tokio::test]

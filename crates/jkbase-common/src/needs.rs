@@ -35,9 +35,13 @@ pub const PLATFORM_MAIL_DOMAIN: Need = Need {
 
 /// What this `jkbase-server` can do. A name is added by the PR that makes the thing *work*, not by
 /// the one that adds its table.
-pub const SERVER_CAPABILITIES: &[Need] = &[PLATFORM_MAIL_DOMAIN];
+pub const SERVER_CAPABILITIES: &[Need] = &[MAILBOXES, PLATFORM_MAIL_DOMAIN];
 /// What this `jkbase-mail` can do.
-pub const EDGE_CAPABILITIES: &[Need] = &[];
+pub const EDGE_CAPABILITIES: &[Need] = &[MAILBOXES];
+
+/// Where the edge that runs says the same, on its loopback listener. The file in its place may be
+/// another build already.
+pub const PATH_CAPABILITIES: &str = "/capabilities";
 
 const CAPABILITIES_HEADER: &str = "jkbase-capabilities v1";
 pub const NEEDS_HEADER: &str = "jkbase-needs v1";
@@ -60,6 +64,16 @@ pub fn capabilities_text(can: &[Need]) -> String {
     }
     let _ = writeln!(out, "end {}", can.len());
     out
+}
+
+/// Whether what `--capabilities` printed names `need`; `None` if it isn't whole.
+pub fn can_do(text: &str, need: &Need) -> Option<bool> {
+    let lines: Vec<&str> = text.strip_suffix('\n')?.split('\n').collect();
+    let [CAPABILITIES_HEADER, names @ .., end] = lines.as_slice() else {
+        return None;
+    };
+    let whole = *end == format!("end {}", names.len()) && names.iter().all(|n| valid_name(n));
+    whole.then(|| names.contains(&need.name))
 }
 
 /// The needs file: one line per need, `<name> <service>[,<service>…]`.
@@ -104,6 +118,27 @@ mod tests {
             needs_text([("mailboxes", &both[..]), ("x", &both[..1])]),
             "jkbase-needs v1\nmailboxes server,edge\nx server\nend 2\n"
         );
+    }
+
+    #[test]
+    fn only_a_whole_answer_says_what_a_build_can_do() {
+        let both = capabilities_text(&[PLATFORM_MAIL_DOMAIN, MAILBOXES]);
+        assert_eq!(can_do(&both, &MAILBOXES), Some(true));
+        assert_eq!(can_do(&capabilities_text(&[]), &MAILBOXES), Some(false));
+        let other = "jkbase-capabilities v1\nmailboxes-2\nend 1\n";
+        assert_eq!(can_do(other, &MAILBOXES), Some(false));
+        for bad in [
+            "",
+            "ok",
+            "mailboxes\n",
+            "jkbase-capabilities v1\nmailboxes\n",
+            "jkbase-capabilities v1\nmailboxes\nend 1",
+            "jkbase-capabilities v1\nmailboxes\nend 2\n",
+            "jkbase-capabilities v2\nmailboxes\nend 1\n",
+            "jkbase-capabilities v1\nmailboxes\n<html>\nend 2\n",
+        ] {
+            assert_eq!(can_do(bad, &MAILBOXES), None, "{bad:?}");
+        }
     }
 
     #[test]

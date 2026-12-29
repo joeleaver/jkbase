@@ -95,6 +95,32 @@ mod tests {
         );
     }
 
+    /// Until the first mailbox, whatever else is ready for it, an older build may start again.
+    #[test]
+    fn only_the_first_mailbox_keeps_older_builds_away() {
+        use jkbase_common::needs::PLATFORM_MAIL_DOMAIN;
+        use jkbase_control::store::test_support::{by, mail_sender};
+        let older = &[PLATFORM_MAIL_DOMAIN];
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let file = dir.path().join(NEEDS_FILE);
+        let list = || std::fs::read_to_string(&file).unwrap();
+        mail_sender(&store, "shop", "t1", "shop.example", false, 1);
+        store.enable_mailboxes("shop", "t1", 1 << 20, 1).unwrap();
+        enforce(&store, dir.path()).unwrap();
+        assert_eq!(list(), "jkbase-needs v1\nend 0\n");
+        assert!(unmet(&store.needs().unwrap(), older).is_empty());
+
+        let mut by = by("t1");
+        by.first = Some(&file);
+        let free = Default::default();
+        let jo = store.add_mailbox("shop", by, "jo@shop.example", None, free, 1);
+        jo.unwrap().unwrap();
+        assert_eq!(unmet(&store.needs().unwrap(), older), ["mailboxes"]);
+        assert_eq!(list(), "jkbase-needs v1\nmailboxes server,edge\nend 1\n");
+        enforce(&store, dir.path()).unwrap();
+    }
+
     #[test]
     fn a_need_is_met_by_its_name() {
         let need = StoreNeed {

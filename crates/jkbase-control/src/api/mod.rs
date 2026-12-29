@@ -66,6 +66,7 @@ mod mailbox_restored;
 mod mailbox_setup;
 mod mailbox_disks;
 mod mailbox_upgrade;
+mod first_mailbox;
 mod mailboxes;
 mod objectstore_hooks;
 mod project_delete;
