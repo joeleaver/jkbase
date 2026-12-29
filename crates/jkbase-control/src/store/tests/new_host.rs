@@ -303,6 +303,14 @@ const FATES: &[(&str, Fate)] = {
         ("mailboxes", Kept),
         ("mailbox_log", Kept),
         ("mailbox_purged", Kept),
+        // The provider still has the zones, and still bills them.
+        ("cdn_zones", Kept),
+        ("cdn_zone_of_project", Kept),
+        // Kept, and marked as an older copy's ([`CdnHold`]).
+        ("cdn_budgets", Rewritten),
+        ("cdn_usage", Kept),
+        // Everything is purged once.
+        ("cdn_purges", Rewritten),
     ]
 };
 
@@ -373,6 +381,9 @@ fn every_table_is_cleared_kept_or_rewritten_on_purpose() {
             Fate::Rewritten => {}
         }
     }
+    // What was purged after the copy was made is unknown: each zone in use is purged whole.
+    let queued = [&before, &after].map(|t| t["cdn_purges"].len());
+    assert_eq!(queued, [0, 1]);
 }
 
 /// Noted when the copy was taken, sent since: the restored store can't know, so its delete says so.

@@ -230,3 +230,39 @@ pub fn settled(inv: &Inventory, item: &Item, notes: &Notes) -> bool {
             t.copy(i).discarded || t.checked(i).is_some() || (held && tried)
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::{self, tests::Make};
+    use jkbase_backup::ItemId;
+
+    const NOW: u64 = rules::tests::NOW;
+
+    /// One nobody has looked at has its turn at once; a good one again after a week, or damage
+    /// to it would never be found; a bad one the next day.
+    #[test]
+    fn a_database_is_checked_at_once_and_then_by_what_was_found() {
+        let (mut m, mut notes) = (Make::default(), Notes::lost());
+        let i = m.nightly(ItemId::random(), 0, None);
+        let copy = &mut m.inv.copies[i as usize];
+        copy.kind = CopyKind::Item(ItemKind::Database);
+        let (subject, name) = (copy.subject, copy.name.clone());
+        let due = |notes: &Notes, now| {
+            let items = rules::items(&m.inv, &notes.verdicts());
+            next(&m.inv, &items[&subject], notes, now).is_some()
+        };
+        assert!(due(&notes, NOW));
+        let found = |good| Checked {
+            good,
+            unix: NOW,
+            why: None,
+            newest_may_be_missing: false,
+            whole_store: false,
+        };
+        notes.record(subject, &name, found(true));
+        assert!(!due(&notes, NOW + DAY) && due(&notes, NOW + 7 * DAY));
+        notes.record(subject, &name, found(false));
+        assert!(!due(&notes, NOW) && due(&notes, NOW + DAY));
+    }
+}

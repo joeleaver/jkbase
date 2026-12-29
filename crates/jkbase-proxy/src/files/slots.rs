@@ -1,21 +1,27 @@
 //! Who may download at once. A download holds a slot from before its lookup until its last byte is
 //! sent, and strangers open downloads, so two things must hold whatever they do:
 //!
-//! - **A few projects can't take them all.** A project gets the same part of its own limit as is
-//!   free of the total ([`share`]), so its allowance shrinks as the slots fill, they never run out,
-//!   and a project with few downloads gets in.
+//! - **A few projects can't take them all.** A project gets the same part of its own limit (the
+//!   default, or one the operator set for it) as is free of the total ([`share`]), so its allowance
+//!   shrinks as the slots fill, they never run out, and a project with few downloads gets in.
 //! - **Visitors who hardly read can't lock anyone out.** At its allowance, a project's new download
 //!   takes the slot of its slowest, if that one has kept us waiting for [`Slow::after`] and took
 //!   less than [`Slow::bytes_per_sec`] meanwhile; if none of its own is slow, that of the slowest of
 //!   the project with the most, if that has over twice as many (what many projects hold together
 //!   leaves the next one next to nothing). While there is room nobody is ended for being slow (but
-//!   by the pace every visitor must keep, `edge::visitor`).
+//!   by the pace every visitor must keep, `edge::visitor`). A project that holds its whole limit
+//!   takes only its own: a small limit is not filled up from a larger one. One that holds more,
+//!   its limit having been lowered, gets nothing for its slow ones until it is down to it.
+//!
+//! Strangers cause refusals as well, thousands a second, and all under one lock. So a project's
+//! downloads are looked through for slow ones only every so often ([`Slow::look_every`]): one that
+//! turned slow since then makes room a moment later.
 //!
 //! Only the time a chunk waits for the visitor counts: a download that waits for the disk or its
 //! project's budget is slow through no fault of its visitor.
 
 use crate::edge::visitor::Visitor;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -36,6 +42,14 @@ pub(super) fn share(per_project: usize, held: usize, total: usize) -> usize {
 pub struct Slow {
     pub after: Duration,
     pub bytes_per_sec: u64,
+}
+
+impl Slow {
+    /// How long what was found slow in a project stands: a refusal in between looks at none of its
+    /// downloads but those found. A small part of the time it takes to be slow, 1 s of 30.
+    fn look_every(&self) -> Duration {
+        self.after / 30
+    }
 }
 
 /// How fast the visitor takes a download: whole windows of [`Slow::after`], in time spent waiting
@@ -77,12 +91,101 @@ struct Download {
     visitor: OnceLock<Visitor>,
 }
 
+impl Download {
+    /// How fast it is taken, if that is slow.
+    fn slow_pace(&self, slow: &Slow, now: Instant) -> Option<f64> {
+        let pace = lock(&self.taking).pace(slow, now)?;
+        (pace < slow.bytes_per_sec as f64).then_some(pace)
+    }
+}
+
+/// What a project holds.
+#[derive(Default)]
+struct Held {
+    downloads: HashMap<u64, Arc<Download>>,
+    /// Those that were slow at `looked`, the slowest last. They may be gone or faster by now.
+    slow: Vec<u64>,
+    looked: Option<Instant>,
+}
+
+impl Held {
+    /// The slowest one, and no longer among those found.
+    fn slowest(&mut self, slow: &Slow, now: Instant) -> Option<u64> {
+        let stands = |at| now.saturating_duration_since(at) < slow.look_every();
+        if !self.looked.is_some_and(stands) {
+            let pace = |(id, d): (&u64, &Arc<Download>)| Some((*id, d.slow_pace(slow, now)?));
+            let mut found: Vec<_> = self.downloads.iter().filter_map(pace).collect();
+            found.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            self.slow = found.into_iter().map(|(id, _)| id).collect();
+            self.looked = Some(now);
+        }
+        while let Some(id) = self.slow.pop() {
+            let still = self.downloads.get(&id);
+            if still.is_some_and(|d| d.slow_pace(slow, now).is_some()) {
+                return Some(id);
+            }
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 struct State {
     held: usize,
     /// A project is present only while it holds some.
-    projects: HashMap<String, HashMap<u64, Arc<Download>>>,
+    projects: HashMap<Arc<str>, Held>,
+    /// The same projects by how many they hold.
+    by_size: BTreeSet<(usize, Arc<str>)>,
+    /// The limits of the projects that have one of their own.
+    own: HashMap<String, usize>,
     next: u64,
+}
+
+impl State {
+    fn has(&self, project: &str) -> usize {
+        (self.projects.get(project)).map_or(0, |its| its.downloads.len())
+    }
+
+    fn resized(&mut self, project: &Arc<str>, from: usize, to: usize) {
+        self.by_size.remove(&(from, project.clone()));
+        if to > 0 {
+            self.by_size.insert((to, project.clone()));
+        }
+        self.held = self.held + to - from;
+    }
+
+    fn add(&mut self, project: &Arc<str>, download: Arc<Download>) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        let its = self.projects.entry(project.clone()).or_default();
+        its.downloads.insert(id, download);
+        let has = its.downloads.len();
+        self.resized(project, has - 1, has);
+        id
+    }
+
+    /// `None`: not there any more.
+    fn remove(&mut self, project: &Arc<str>, id: u64) -> Option<Arc<Download>> {
+        let its = self.projects.get_mut(project)?;
+        let download = its.downloads.remove(&id)?;
+        let has = its.downloads.len();
+        if has == 0 {
+            self.projects.remove(project);
+        }
+        self.resized(project, has + 1, has);
+        Some(download)
+    }
+
+    /// End the slowest of the project's downloads. `false`: none is slow.
+    fn end_slowest(&mut self, project: &Arc<str>, slow: &Slow, now: Instant) -> bool {
+        let its = self.projects.get_mut(project);
+        let Some(slowest) = its.and_then(|its| its.slowest(slow, now)) else {
+            return false;
+        };
+        // Its slot is free from here on; its connection closes in a moment.
+        let ended = self.remove(project, slowest);
+        ended.inspect(|download| download.end()).is_some()
+    }
 }
 
 pub(super) struct Slots {
@@ -95,7 +198,7 @@ pub(super) struct Slots {
 /// A download's slot, free again once dropped.
 pub(super) struct Slot {
     slots: Arc<Slots>,
-    project: String,
+    project: Arc<str>,
     id: u64,
     download: Arc<Download>,
 }
@@ -116,40 +219,52 @@ impl Slots {
         }
     }
 
+    /// The projects with a limit of their own, all of them; the rest have the default. Past a
+    /// lowered one, downloads go on until the project asks for another: see [`Self::take`].
+    pub(super) fn set_own(&self, own: HashMap<String, usize>) {
+        lock(&self.state).own = own;
+    }
+
+    pub(super) fn own(&self, project: &str) -> Option<usize> {
+        lock(&self.state).own.get(project).copied()
+    }
+
+    fn limit(&self, state: &State, project: &str) -> usize {
+        state.own.get(project).copied().unwrap_or(self.per_project)
+    }
+
     /// `None`: the project is at its allowance, and nobody slow is there to make room.
     pub(super) fn take(self: &Arc<Self>, project: &str) -> Option<Taken> {
         self.take_at(project, Instant::now())
     }
 
     fn take_at(self: &Arc<Self>, project: &str, now: Instant) -> Option<Taken> {
+        let project: Arc<str> = Arc::from(project);
         let mut state = lock(&self.state);
-        let share = share(self.per_project, state.held, self.total);
-        let has = state.projects.get(project).map_or(0, HashMap::len);
-        let replaced = has >= share;
-        if replaced {
-            let (whose, slowest) = self.to_replace(&state, project, has, now)?;
-            // Its slot is the new one's from here on; its connection closes in a moment.
-            let its = state.projects.get_mut(&whose)?;
-            its.remove(&slowest)?.end();
-            if its.is_empty() {
-                state.projects.remove(&whose);
+        let state = &mut *state;
+        let limit = self.limit(state, &project);
+        // The limit was lowered: one in for one out would keep the old number for as long as
+        // somebody opens stalled ones.
+        while state.has(&project) > limit {
+            if !state.end_slowest(&project, &self.slow, now) {
+                return None;
             }
-        } else {
-            state.held += 1;
+        }
+        let has = state.has(&project);
+        let replaced = has >= share(limit, state.held, self.total);
+        if replaced && !self.make_room(state, &project, has, limit, now) {
+            return None;
         }
         let download = Arc::new(Download {
             taking: Mutex::default(),
             ended: AtomicBool::new(false),
             visitor: OnceLock::new(),
         });
-        let id = state.next;
-        state.next += 1;
-        let its = state.projects.entry(project.to_string()).or_default();
-        its.insert(id, download.clone());
+        let id = state.add(&project, download.clone());
         Some(Taken {
             slot: Slot {
                 slots: self.clone(),
-                project: project.to_string(),
+                project,
                 id,
                 download,
             },
@@ -157,33 +272,25 @@ impl Slots {
         })
     }
 
-    /// Whose download makes room for one more of `project`, which has `has`, and which one.
-    fn to_replace(
+    /// End a slow download for one more of `project`, which has `has`. `false`: there is none.
+    fn make_room(
         &self,
-        state: &State,
-        project: &str,
+        state: &mut State,
+        project: &Arc<str>,
         has: usize,
+        limit: usize,
         now: Instant,
-    ) -> Option<(String, u64)> {
-        let own = state.projects.get(project);
-        if let Some(slowest) = own.and_then(|its| self.slowest(its, now)) {
-            return Some((project.to_string(), slowest));
+    ) -> bool {
+        if state.end_slowest(project, &self.slow, now) {
+            return true;
         }
-        let (whose, most) = state.projects.iter().max_by_key(|(_, its)| its.len())?;
-        let slowest = self.slowest(most, now).filter(|_| most.len() > 2 * has);
-        Some((whose.clone(), slowest?))
-    }
-
-    fn slowest(&self, of: &HashMap<u64, Arc<Download>>, now: Instant) -> Option<u64> {
-        let pace = |(id, d): (&u64, &Arc<Download>)| {
-            let pace = lock(&d.taking).pace(&self.slow, now)?;
-            (pace < self.slow.bytes_per_sec as f64).then_some((*id, pace))
+        if has >= limit {
+            return false;
+        }
+        let Some((most, whose)) = state.by_size.last().cloned() else {
+            return false;
         };
-        let slowest = of
-            .iter()
-            .filter_map(pace)
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        slowest.map(|(id, _)| id)
+        most > 2 * has && state.end_slowest(&whose, &self.slow, now)
     }
 
     #[cfg(test)]
@@ -246,16 +353,8 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut state = lock(&self.slots.state);
-        let Some(its) = state.projects.get_mut(&self.project) else {
-            return;
-        };
         // Not there: it went to another.
-        let had = its.remove(&self.id).is_some();
-        if its.is_empty() {
-            state.projects.remove(&self.project);
-        }
-        state.held -= usize::from(had);
+        lock(&self.slots.state).remove(&self.project, self.id);
     }
 }
 

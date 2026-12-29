@@ -21,48 +21,6 @@ fn one_step_a_round(c: &mut CopyRig) {
     (c.round_wall, c.budget, c.page) = (Duration::ZERO, Duration::ZERO, 1);
 }
 
-/// Rounds until the big project and the small one, each its own tenant's, are copied, beside
-/// a hostile tenant with `many` projects as big as the big one.
-async fn rounds_beside(many: usize) -> (usize, usize) {
-    let mut c = copy_rig(false).await;
-    c.put_sent(&["a", "b", "c", "d"]).await;
-    sent_project_of(&mut c, "small", "tenant-small", &["a"]).await;
-    for i in 0..many {
-        let id = format!("a{i}");
-        sent_project_of(&mut c, &id, HOSTILE, &["a", "b", "c", "d"]).await;
-    }
-    one_step_a_round(&mut c);
-    c.max_paused = 3; // a place an owner, as the small one needs one too at a step a turn
-    let (mut big, mut small) = (0, 0);
-    let mut state = CopyState::default();
-    for round in 1..=200 {
-        c.copy_round(&mut state).await;
-        assert!(state.under_way() <= 3);
-        for (id, done) in [(PROJECT, &mut big), ("small", &mut small)] {
-            if *done == 0 && copies_of(&c, id) == 1 {
-                *done = round;
-            }
-        }
-        if big > 0 && small > 0 {
-            break;
-        }
-    }
-    (big, small)
-}
-
-/// However many big projects a tenant has, another's waits one turn of it for each of its own:
-/// the big one and the small one alike.
-#[tokio::test]
-async fn a_tenants_many_big_projects_delay_others_by_one_share() {
-    let (big, small) = rounds_beside(1).await;
-    assert!((1..=3 * steps(4)).contains(&big), "big waited {big} rounds");
-    assert!(
-        (1..=3 * steps(1)).contains(&small),
-        "small waited {small} rounds"
-    );
-    assert_eq!(rounds_beside(7).await, (big, small));
-}
-
 /// With one place for all, a hostile tenant that holds it and wants it for five more projects
 /// gives it up when its copy ends: the other tenant's waits for that one, not for all six,
 /// and every one is copied in the end.

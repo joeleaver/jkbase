@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 jkbase-common = { workspace = true }
+jkbase-cdn = { workspace = true }
 jkbase-routing = { workspace = true }
 jkbase-proxy = { workspace = true }
 jkbase-wsproxy = { workspace = true }
@@ -23,6 +24,9 @@ jkbase-s3 = { workspace = true }
 jkbase-pace = { workspace = true }
 jkbase-backup = { workspace = true }
 jkbase-mail-admin = { workspace = true }
+jkbase-storage = { workspace = true }
+jkbase-supervise = { workspace = true }
+jkbase-secret-file = { workspace = true }
 bytes = { workspace = true }
 jkbuild-types = { workspace = true }
 tokio = { workspace = true }
@@ -81,6 +85,8 @@ jkbase-control = { workspace = true, features = ["test-support"] }
 jkbase-orch = { workspace = true, features = ["test-support"] }
 jkbase-objectstore = { workspace = true, features = ["test-support"] }
 jkbase-mail-admin = { workspace = true, features = ["test-support"] }
+jkbase-storage = { workspace = true, features = ["test-support"] }
+jkbase-secret-file = { workspace = true, features = ["test-support"] }
 rustls-pemfile = { workspace = true }
 tempfile = "3"
 # The hand-run live SES proof (`mail_live_tests.rs`) drives the real edge against SES.

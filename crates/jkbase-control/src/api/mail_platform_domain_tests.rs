@@ -267,7 +267,8 @@ async fn deleting_the_project_takes_the_row_and_the_keys() {
     project_delete::purge_control_state(&st, "b").await.unwrap();
     assert!(st.store.platform_mail_holder(APEX).unwrap().is_some());
     st.store.tombstone_project("a").unwrap();
-    assert!(project_delete::finish_project_delete(&st, "a").await);
+    let reaped = project_delete::finish_project_delete(&st, "a").await;
+    assert_eq!(reaped, project_delete::Reaped::Wholly);
     assert!(st.store.get_domain(APEX).unwrap().is_none());
     assert!(st.store.get_mail_domain(APEX).unwrap().is_none());
 }

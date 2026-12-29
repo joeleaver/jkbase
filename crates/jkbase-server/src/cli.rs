@@ -271,6 +271,22 @@ pub(crate) struct Args {
     #[arg(long, env = "JKBASE_MAIL_DNS_TOKEN_FILE")]
     pub(crate) mail_dns_token_file: Option<PathBuf>,
 
+    /// File holding the CDN provider's key, limited to the pool's zones (docs/cdn-operations.md).
+    /// Root-only. Unset = no CDN.
+    #[arg(long, env = "JKBASE_CDN_KEY_FILE")]
+    pub(crate) cdn_key_file: Option<PathBuf>,
+
+    /// The name CDN zones fetch files from. It must lead straight to this server, and never be a
+    /// name that is itself served through a zone. Set together with the key file.
+    #[arg(long, env = "JKBASE_CDN_ORIGIN_HOST")]
+    pub(crate) cdn_origin_host: Option<String>,
+
+    /// How often each CDN zone's usage is read and held against its budget. Shorter bounds what is
+    /// sent past a budget better, and costs a few provider calls a zone each time.
+    #[arg(long, env = "JKBASE_CDN_POLL_SECS", default_value_t = 60,
+          value_parser = clap::value_parser!(u64).range(15..=900))]
+    pub(crate) cdn_poll_secs: u64,
+
     /// jkbase's inbound MX host (M4). Set, marketing mail names the mailto unsubscribe address
     /// `u-…@unsub.{suffix}` and its MX record points here; unset (until the listener runs), the
     /// one-click HTTPS link is the only unsubscribe, so no address goes unread.

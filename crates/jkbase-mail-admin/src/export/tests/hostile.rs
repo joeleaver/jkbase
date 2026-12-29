@@ -142,7 +142,7 @@ async fn a_list_without_an_end_ends() {
     });
     broken_by(&why.await, "the same page", "circles");
     // New ids for ever, of letters that aren't there.
-    for each in [1, PAGE] {
+    for each in [50, PAGE] {
         let mut n = 0;
         let why = fails("new ids", move |method, _, _| {
             n += each;
@@ -162,7 +162,7 @@ async fn a_list_without_an_end_ends() {
     let mut n = 0;
     let why = fails("new folders", move |method, _, _| {
         n += 1;
-        let ids = vec![format!("f{n}")];
+        let ids = (0..50).map(|i| format!("f{n}x{i}")).collect();
         if method == "Mailbox/query" {
             page(ids)
         } else {

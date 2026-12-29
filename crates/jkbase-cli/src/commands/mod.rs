@@ -5,6 +5,7 @@ mod backup;
 mod backup_disk;
 mod backup_mail;
 mod backup_status;
+mod cdn;
 mod db;
 mod db_proxy;
 mod db_restore;
@@ -161,6 +162,8 @@ pub enum Command {
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
     },
+    /// Show the project's files on the CDN: this month's use of the budget, and warnings
+    Cdn(cdn::CdnArgs),
     /// Show or set per-project resource quotas. Set values are capped at the platform
     /// default, or at the project's current cap where an operator granted more; build
     /// memory and the slow storage tier are operator-only.
@@ -211,6 +214,14 @@ pub enum Command {
         /// fetched from the provider (platform operator only).
         #[arg(long)]
         set_slow_read_gib_per_month: Option<f64>,
+        /// Set this project's requests a second at the public files address (1..=50000, default
+        /// 500, and ten times as many at once; platform operator only). `0` returns the default.
+        #[arg(long)]
+        set_files_requests_per_sec: Option<u32>,
+        /// Set this project's downloads at once at the public files address (1..=8192, default
+        /// 1024; platform operator only). `0` returns the default.
+        #[arg(long)]
+        set_files_downloads: Option<u32>,
         /// Platform-operator admin token. With a valid token the server allows
         /// raising limits above the platform defaults (operator-only; ignored by a
         /// server started without --admin-token). Falls back to $JKBASE_ADMIN_TOKEN.
@@ -350,6 +361,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             admin_token,
             api,
         } => backup_status::run_backup_status(json, admin_token, api).await,
+        Command::Cdn(args) => cdn::run_cdn(args).await,
         Command::SlowTier { project, api } => slow_tier::run_slow_tier(project, api).await,
         Command::Quota {
             project,
@@ -364,6 +376,8 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             set_mail_received_per_day,
             set_slow_storage_gib,
             set_slow_read_gib_per_month,
+            set_files_requests_per_sec,
+            set_files_downloads,
             admin_token,
             api,
         } => {
@@ -379,6 +393,8 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 mail_received_per_day: set_mail_received_per_day,
                 slow_storage_gib: set_slow_storage_gib,
                 slow_read_gib_per_month: set_slow_read_gib_per_month,
+                files_requests_per_sec: set_files_requests_per_sec,
+                files_downloads: set_files_downloads,
             };
             quota::run_quota(project, set, admin_token, api).await
         }

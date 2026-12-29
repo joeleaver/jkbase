@@ -10,6 +10,7 @@ use tokio::sync::Mutex;
 
 pub(crate) mod base_rootfs;
 pub(crate) mod builds;
+pub(crate) mod cdn;
 pub(crate) mod control;
 pub(crate) mod data_plane;
 pub(crate) mod db_wiring;
@@ -24,7 +25,6 @@ pub(crate) mod needs;
 pub(crate) mod proxy;
 pub(crate) mod services;
 pub(crate) mod slow_tier;
-pub(crate) mod supervise;
 pub(crate) mod tls;
 
 /// The four runtime handles the lifecycle callbacks, wake seams and loops all share.

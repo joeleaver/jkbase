@@ -309,8 +309,8 @@ impl Store {
     }
 
     /// Remove the row only, leaving no tombstone. The tenant-facing delete must use
-    /// [`Store::tombstone_project`] instead, so the id stays unregistrable until its cleanup
-    /// has succeeded.
+    /// [`Store::tombstone_project_with`] instead, so the id stays unregistrable until its cleanup
+    /// has succeeded, and its mail is asked about.
     pub fn delete_project(&self, id: &str) -> Result<bool> {
         let txn = self.db.begin_write()?;
         let removed = {

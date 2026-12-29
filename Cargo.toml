@@ -24,6 +24,10 @@ members = [
     "crates/jkbase-s3",
     "crates/jkbase-backup",
     "crates/jkbase-keeper",
+    "crates/jkbase-cdn",
+    "crates/jkbase-storage",
+    "crates/jkbase-supervise",
+    "crates/jkbase-secret-file",
 ]
 
 # Shared package metadata; crates opt in with `license.workspace = true`.
@@ -41,6 +45,7 @@ jkbase-wsproxy = { path = "crates/jkbase-wsproxy" }
 jkbase-proxy = { path = "crates/jkbase-proxy" }
 jkbase-routing = { path = "crates/jkbase-routing" }
 jkbase-control = { path = "crates/jkbase-control" }
+jkbase-cdn = { path = "crates/jkbase-cdn" }
 jkbase-orch = { path = "crates/jkbase-orch" }
 jkbase-substrate = { path = "crates/jkbase-substrate" }
 jkbase-seal = { path = "crates/jkbase-seal" }
@@ -49,6 +54,9 @@ jkbase-mail-admin = { path = "crates/jkbase-mail-admin" }
 jkbase-s3 = { path = "crates/jkbase-s3" }
 jkbase-backup = { path = "crates/jkbase-backup" }
 jkbase-objectstore = { path = "crates/jkbase-objectstore" }
+jkbase-storage = { path = "crates/jkbase-storage" }
+jkbase-supervise = { path = "crates/jkbase-supervise" }
+jkbase-secret-file = { path = "crates/jkbase-secret-file" }
 jkbuild-types = { path = "crates/jkbuild-types" }
 jkbuild = { path = "crates/jkbuild" }
 
@@ -148,8 +156,8 @@ opt-level = 3
 [profile.dev.package.miniz_oxide]
 opt-level = 3
 
-# The keeper's simulations open tens of thousands of age envelopes: minutes at opt-level 0,
-# most of it in the header parser.
+# Backup tests open many age envelopes, slow at opt-level 0:
+# most of the time goes in the header parser.
 [profile.dev.package.age]
 opt-level = 3
 

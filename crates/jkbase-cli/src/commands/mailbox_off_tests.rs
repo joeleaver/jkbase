@@ -65,14 +65,14 @@ async fn a_project_with_mail_is_deleted_only_once_its_name_is_typed() {
         assert_eq!(sent, [plain]);
     }
     let (r, sent) = go("shop", false, b"shop\n").await;
-    assert_eq!((r, sent), (Ok(()), vec![plain.into(), with.into()]));
+    assert_eq!((r, sent), (Ok(None), vec![plain.into(), with.into()]));
     let (r, sent) = go("shop", true, b"").await;
-    assert_eq!((r, sent), (Ok(()), vec![with.into()]));
+    assert_eq!((r, sent), (Ok(None), vec![with.into()]));
     // Another conflict isn't about mail, and a project without any is asked nothing.
     let (r, sent) = go("busy", false, b"busy\n").await;
     assert!(r.unwrap_err().ends_with("busy"));
     assert_eq!(sent.len(), 1);
-    assert_eq!(go("plain", false, b"").await.0, Ok(()));
+    assert_eq!(go("plain", false, b"").await.0, Ok(None));
 }
 
 #[test]

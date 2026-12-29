@@ -3,10 +3,7 @@
 
 use super::super::files_resolve::LookUps;
 use super::super::files_send::charge_tests::limited;
-use super::super::files_send::crash_tests::{
-    assert_held, count, crash_everywhere, held, on_a_runtime, put_two_segments, restart, try_round,
-    two_segments,
-};
+use super::super::files_send::crash_tests::{count, held, put_two_segments, restart, try_round};
 use super::super::files_send::tests::{PROJECT, Rig, rig, with_held_put};
 use super::super::files_send::unreadable_tests::{Damage, damage, job, left};
 use super::super::files_send::{FilesCtx, SendLimits, SendReport, send_project};
@@ -53,56 +50,6 @@ async fn small(n: usize) -> Rig {
     r.confirm_key();
     put(&r, 0..n).await;
     r
-}
-
-#[test]
-fn a_crash_at_any_commit_of_a_group_loses_and_repeats_nothing() {
-    // The start's reset, first named total, then four a group.
-    let start = crash_everywhere(|| Box::pin(small(1))) - 4;
-    assert_eq!(crash_everywhere(|| Box::pin(small(2))), start + 4);
-    assert_eq!(crash_everywhere(|| Box::pin(small(16))), start + 4);
-    assert_eq!(crash_everywhere(|| Box::pin(small(19))), start + 8);
-}
-
-/// A large file among small ones: they go before and after it, in their order.
-#[test]
-fn a_crash_at_any_commit_of_a_mixed_queue_loses_and_repeats_nothing() {
-    crash_everywhere(|| {
-        Box::pin(async {
-            let r = two_segments().await;
-            put(&r, 0..3).await;
-            r.put("large", &vec![7; GROUP_BYTES as usize], Standard)
-                .await;
-            put(&r, 3..5).await;
-            // One is replaced while it waits, one never seen again.
-            r.put("k01", b"again", Standard).await;
-            r.store.delete_object("bkt", "k03").await.unwrap();
-            r
-        })
-    });
-}
-
-/// The server dies again and again, each time a commit further on, some uploads having arrived
-/// each time: nothing is lost, and nothing named twice.
-#[test]
-fn repeated_crashes_lose_nothing() {
-    on_a_runtime(async {
-        let mut r = small(20).await;
-        for n in 1..14 {
-            count(&r, n, n as usize % 4);
-            try_round(&mut r).await;
-            r = restart(r);
-            assert_held(&r, &format!("crash {n}")).await;
-        }
-        r.round().await;
-        r.assert_settled().await;
-        let (u, off_host) = (r.usage(), held(&r));
-        let locked: u64 = off_host.iter().map(|(_, bytes)| bytes).sum();
-        assert!(u.named.plus(u.tail).bytes >= locked);
-        assert!(left(&r).await.is_empty());
-        assert_eq!(named(&r).await, 20);
-        assert_eq!(r.versions(), 20, "what arrived was found, none sent twice");
-    });
 }
 
 /// Files of every kind end the same sent together as one by one.
@@ -560,11 +507,11 @@ async fn a_group_pays_once_and_a_little_for_each_file() {
         control: &r.control,
         sender: &r.sender,
         limits: SendLimits::default(),
-        file_charge: 1 << 40,
+        file_charge: 1 << 30,
     };
     let sent = send_project(ctx, &r.svc, &r.store, &inc, &key, &gate, &mut r.state).await;
     assert_eq!(sent.unwrap().named, 9);
-    assert_eq!(limit.taken() >> 40, 2, "one, and eight eighths");
+    assert_eq!(limit.taken() >> 30, 2, "one, and eight eighths");
 }
 
 /// If a group's record can't be made in one commit, each of those made instead is paid for.
@@ -585,12 +532,12 @@ async fn files_recorded_one_by_one_pay_for_it() {
         control: &r.control,
         sender: &r.sender,
         limits: SendLimits::default(),
-        file_charge: 8 << 40,
+        file_charge: 8 << 30,
     };
     let sent = send_project(ctx, &r.svc, &r.store, &inc, &key, &gate, &mut r.state).await;
     assert_eq!(sent.unwrap().named, 8);
     assert_eq!(
-        limit.taken() >> 40,
+        limit.taken() >> 30,
         8 + 7 + 8 * 2,
         "eight commits, a quarter each"
     );

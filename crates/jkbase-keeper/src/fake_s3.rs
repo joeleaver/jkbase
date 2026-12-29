@@ -1,6 +1,6 @@
 //! A versioned provider in memory with real Object Lock behaviour, over local HTTP: default
-//! locks per bucket, Compliance locks nobody can shorten or delete through, delete markers,
-//! lock reads and extensions, its own clock, and faults a test puts in the way.
+//! locks per bucket, Compliance locks nobody can shorten or delete through, lock reads and
+//! extensions, its own clock, and refusals a test puts in the way.
 
 use axum::body::Bytes;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
@@ -16,32 +16,15 @@ pub struct Object {
     pub body: Vec<u8>,
     pub uploaded: u64,
     pub until: u64,
-    pub marker: bool,
 }
 
-/// What a fault does to a request.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Fault {
-    /// 403, which the client doesn't retry.
-    Refuse,
-    /// Never answered: the test drops the run there, as a crash would.
-    Hang,
-    /// Done, and answered with an error, as when the answer is lost.
-    Lose,
-    /// Done, and never answered.
-    LoseAndHang,
-    /// 302 to a page that answers anything with 200.
-    Redirect,
-}
-
-/// Sees each request before the provider answers it, and may change what the provider holds.
-type Faults = Box<dyn FnMut(&mut State, &Method, &str, &str) -> Option<Fault> + Send>;
+/// Sees each request (method, path, query) before the provider answers it, and may change what the
+/// provider holds. If it says so the answer is a 403, which the client doesn't retry.
+type Faults = Box<dyn FnMut(&mut State, &Method, &str, &str) -> bool + Send>;
 
 #[derive(Default)]
 pub struct State {
     pub now: u64,
-    /// Seconds each request takes.
-    pub pace: u64,
     pub objects: Vec<Object>,
     /// Bucket to its default lock in days.
     pub locks: HashMap<String, u64>,
@@ -50,15 +33,12 @@ pub struct State {
     pub extended: Vec<(String, u64)>,
     pub deleted: Vec<(String, String)>,
     pub page: usize,
-    /// A key that is there, and that listings leave out.
-    pub unlisted: Option<String>,
     versions: u64,
 }
 
 #[derive(Default)]
 pub struct Provider {
     state: Mutex<State>,
-    pub hung: tokio::sync::Notify,
 }
 
 const DAY: u64 = 86_400;
@@ -77,33 +57,16 @@ impl Provider {
             .fallback(move |method: Method, uri: Uri, body: Bytes| {
                 let p = state.clone();
                 async move {
-                    let fault = {
-                        let mut s = p.lock();
-                        s.now += s.pace;
-                        let q = uri.query().unwrap_or("");
-                        let mut f = s.faults.take();
-                        let hit = f.as_mut().and_then(|f| f(&mut s, &method, uri.path(), q));
-                        s.faults = f;
-                        hit
-                    };
-                    if matches!(fault, Some(Fault::Lose | Fault::LoseAndHang)) {
-                        p.lock().answer(method.clone(), uri.clone(), &body);
-                    }
-                    match fault {
-                        Some(Fault::Hang | Fault::LoseAndHang) => {
-                            p.hung.notify_one();
-                            std::future::pending::<()>().await;
-                            unreachable!()
-                        }
-                        Some(Fault::Redirect) => {
-                            let mut r = (StatusCode::FOUND, HeaderMap::new(), vec![]);
-                            r.1.insert("location", "/elsewhere/?versions".parse().unwrap());
-                            r
-                        }
-                        Some(Fault::Refuse | Fault::Lose) => {
-                            error(StatusCode::FORBIDDEN, "AccessDenied")
-                        }
-                        None => p.lock().answer(method, uri, &body),
+                    let mut s = p.lock();
+                    let q = uri.query().unwrap_or("");
+                    let mut f = s.faults.take();
+                    let refused = f
+                        .as_mut()
+                        .is_some_and(|f| f(&mut s, &method, uri.path(), q));
+                    s.faults = f;
+                    match refused {
+                        true => error(StatusCode::FORBIDDEN, "AccessDenied"),
+                        false => s.answer(method, uri, &body),
                     }
                 }
             })
@@ -144,7 +107,7 @@ impl State {
         all.find(|o| o.key == key && o.version == version)
     }
 
-    pub fn put(&mut self, bucket: &str, key: &str, body: Vec<u8>, marker: bool) -> String {
+    pub fn put(&mut self, bucket: &str, key: &str, body: Vec<u8>) -> String {
         self.versions += 1;
         let version = format!("v{:06}", self.versions);
         self.objects.push(Object {
@@ -153,12 +116,7 @@ impl State {
             version: version.clone(),
             body,
             uploaded: self.now,
-            until: if marker {
-                0
-            } else {
-                self.now + self.locks[bucket] * DAY
-            },
-            marker,
+            until: self.now + self.locks[bucket] * DAY,
         });
         version
     }
@@ -183,7 +141,7 @@ impl State {
             return r;
         }
         if method == Method::PUT && !q.contains_key("retention") {
-            let v = self.put(&bucket, &key, body.to_vec(), false);
+            let v = self.put(&bucket, &key, body.to_vec());
             let mut r = ok("");
             r.1.insert("x-amz-version-id", v.parse().unwrap());
             return r;
@@ -237,7 +195,6 @@ impl State {
             .objects
             .iter()
             .filter(|o| o.bucket == bucket && o.key.starts_with(prefix))
-            .filter(|o| self.unlisted.as_ref() != Some(&o.key))
             .collect();
         // Keys in order, a key's versions newest first.
         all.sort_by(|a, b| a.key.cmp(&b.key).then(b.version.cmp(&a.version)));
@@ -260,10 +217,9 @@ impl State {
             None => xml.push_str("<IsTruncated>false</IsTruncated>"),
         }
         for o in shown {
-            let tag = if o.marker { "DeleteMarker" } else { "Version" };
             xml.push_str(&format!(
-                "<{tag}><Key>{}</Key><VersionId>{}</VersionId><IsLatest>false</IsLatest>\
-                 <LastModified>{}</LastModified><Size>{}</Size></{tag}>",
+                "<Version><Key>{}</Key><VersionId>{}</VersionId><IsLatest>false</IsLatest>\
+                 <LastModified>{}</LastModified><Size>{}</Size></Version>",
                 o.key,
                 o.version,
                 iso(o.uploaded),

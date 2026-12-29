@@ -5,7 +5,7 @@ use crate::offsite::config::Setup;
 use crate::offsite::files_copy::tests::{CopyRig, backdated, copy_rig};
 use crate::offsite::files_send::tests::PROJECT;
 use crate::offsite::worker::{DbCopy, Worker, now_unix};
-use crate::slow_remote::tests::fake_s3::FakeS3;
+use crate::slow_remote::fake_s3::FakeS3;
 use jkbase_backup::{ItemKind, Sender};
 use jkbase_common::backup::WaitingWhy;
 use jkbase_control::api::ObjectStoreHooks;
@@ -109,7 +109,7 @@ async fn a_large_database_holds_up_nothing_else() {
 /// The config's charge reaches the round: once, as the files go together.
 #[tokio::test]
 async fn a_round_of_files_counts_the_configs_charge() {
-    const CHARGE: u64 = 1 << 40;
+    const CHARGE: u64 = 1 << 30;
     let mut c = copy_rig(true).await;
     c.r.confirm_key();
     for k in ["a", "b"] {

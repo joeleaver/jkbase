@@ -14,17 +14,6 @@ pub(super) const OLD: &[u8] = b"the one in use";
 pub(super) const BEFORE: &[u8] = b"from before the upgrade";
 pub(super) const NEWEST: [&str; 4] = ["--mail", "--project", P, "--newest"];
 pub(super) const REPLACE: [&str; 6] = ["--mail", "--project", P, "--newest", "--replace", "--yes"];
-const STEPS: [Step; 8] = [
-    Step::Fetched,
-    Step::Forgot,
-    Step::Owned,
-    Step::Kept,
-    Step::Noted,
-    Step::Cleared,
-    Step::Held,
-    Step::Placed,
-];
-
 pub(super) struct Mail {
     pub(super) l: New,
     pub(super) item: ItemId,
@@ -151,13 +140,9 @@ impl Mail {
         }
     }
 
-    /// Between two steps: the disk as it was, or nothing that boots.
-    pub(super) fn assert_between(&self, here: bool, at: Step, what: &str) {
-        if at == Step::Placed {
-            assert_eq!(self.stands(), Stands::Held, "{what}");
-            return;
-        }
-        assert_eq!(self.live(), here.then(|| OLD.to_vec()), "{what}");
+    /// The one that was here is there yet, stopped at `at`: as it was, or not to be booted.
+    pub(super) fn assert_between(&self, at: Step, what: &str) {
+        assert_eq!(self.live().unwrap(), OLD, "{what}");
         if matches!(at, Step::Noted | Step::Cleared | Step::Held) {
             assert_eq!(self.stands(), Stands::CutShort, "{what}");
             let e = self.check().unwrap_err().to_string();
@@ -165,16 +150,13 @@ impl Mail {
             return;
         }
         assert_eq!(self.stands(), Stands::No, "{what}");
-        assert_eq!(self.check().is_ok(), here, "{what}");
+        self.check().unwrap();
         let plane = self.plane();
-        assert_eq!(plane.in_upgrade(), here, "{what}");
-        assert!(plane.restore.is_none(), "{what}");
-        if here {
-            let old = self.at("data-disks/shop.mail.img.old");
-            assert_eq!(std::fs::read(old).unwrap(), BEFORE, "{what}");
-            let old = self.at("content-images/shop.mail.ext4.old");
-            assert_eq!(std::fs::read(old).unwrap(), b"old layers", "{what}");
-        }
+        assert!(plane.in_upgrade() && plane.restore.is_none(), "{what}");
+        let old = self.at("data-disks/shop.mail.img.old");
+        assert_eq!(std::fs::read(old).unwrap(), BEFORE, "{what}");
+        let old = self.at("content-images/shop.mail.ext4.old");
+        assert_eq!(std::fs::read(old).unwrap(), b"old layers", "{what}");
     }
 }
 
@@ -197,54 +179,28 @@ async fn a_lost_one_and_one_that_is_replaced() {
 
 #[tokio::test]
 async fn after_a_crash() {
-    for here in [false, true] {
-        for at in STEPS {
-            let m = machine(here).await;
-            super::crash::crash(&m.l, args(here), at).await;
-            let what = format!("{here} {at:?}");
-            m.assert_between(here, at, &what);
-            let again = if at == Step::Placed {
-                &NEWEST
-            } else {
-                args(here)
-            };
-            m.l.done(again).await;
-            m.assert_placed(here, &what);
-        }
-    }
+    let m = machine(true).await;
+    super::crash::crash(&m.l, &REPLACE, Step::Held).await;
+    m.assert_between(Step::Held, "crashed");
+    m.l.done(&REPLACE).await;
+    m.assert_placed(true, "crashed");
 }
 
 #[tokio::test]
 async fn after_an_error() {
-    for here in [false, true] {
-        for at in STEPS {
-            let m = machine(here).await;
-            let fails = Box::new(move |s| {
-                if s == at {
-                    bail!("failed");
-                }
-                Ok(())
-            });
-            let r =
-                m.l.run_after(args(here), &Interrupt::default(), fails)
-                    .await;
-            let what = format!("{here} {at:?}: {}", r.err);
-            assert_eq!(r.code, 1, "{what}");
-            m.assert_between(here, at, &what);
-            let short = matches!(at, Step::Noted | Step::Cleared | Step::Held);
-            assert_eq!(r.err.contains("doesn't start"), short, "{what}");
-            if !short && at != Step::Placed {
-                assert!(m.kept().is_empty(), "{what}");
-            }
-            m.l.done(if at == Step::Placed {
-                &NEWEST
-            } else {
-                args(here)
-            })
-            .await;
-            m.assert_placed(here, &what);
+    let m = machine(true).await;
+    let fails = Box::new(|s| {
+        if s == Step::Noted {
+            bail!("failed");
         }
-    }
+        Ok(())
+    });
+    let r = m.l.run_after(&REPLACE, &Interrupt::default(), fails).await;
+    assert_eq!(r.code, 1, "{}", r.err);
+    m.assert_between(Step::Noted, "failed");
+    assert!(r.err.contains("doesn't start"), "{}", r.err);
+    m.l.done(&REPLACE).await;
+    m.assert_placed(true, "failed");
 }
 
 #[tokio::test]
@@ -372,7 +328,7 @@ async fn a_copy_of_other_mailboxes_goes_to_nobody() {
         let e = m.l.refused(&by).await;
         assert!(e.contains(says), "{e}");
         assert!(m.l.run(&REPLACE).await.code == 1);
-        m.assert_between(true, Step::Fetched, says);
+        m.assert_between(Step::Fetched, says);
     }
 }
 

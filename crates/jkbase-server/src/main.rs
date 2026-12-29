@@ -12,6 +12,8 @@ mod build_mem_budget;
 mod build_orchestrator;
 mod build_reaper;
 mod build_sizing;
+#[cfg(test)]
+mod cache_shed_tests;
 mod cli;
 mod data_disk;
 mod db_admin;
@@ -41,13 +43,13 @@ mod dns_forwarder;
 mod egress;
 mod egress_peers;
 mod fair_admission;
+mod files_limits;
 mod ha_lease;
 mod ha_placement;
 mod handoff;
 mod hibernate;
 mod idle;
 mod keep_warm;
-mod key_pair_file;
 mod l4_ports;
 mod l4_runtime;
 mod layer_plan;
@@ -66,7 +68,6 @@ mod mail_vm;
 mod metering;
 mod metering_loop;
 mod mirror;
-mod objectstore_service;
 mod offsite;
 mod orphan_allocs;
 mod platform;
@@ -74,12 +75,10 @@ mod project_facts;
 mod rootfs_cas;
 mod routes;
 mod scheduler;
-mod secret_file;
 mod self_fence;
 mod shutdown;
 mod sleeps;
 mod slot_release;
-mod slow_remote;
 mod snapshot_single_use;
 mod socket_activation;
 mod sparse;
@@ -114,8 +113,10 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use jkbase_control::api;
 use jkbase_control::logstore::LogStore;
-use jkbase_control::store::Store;
+use jkbase_control::store::{CDN_MARK_FILE, Store};
 use jkbase_proxy::{self, ActivityTracker, DomainMap, new_domain_map, new_routing_table};
+use jkbase_secret_file::{self as secret_file, key_pair as key_pair_file};
+use jkbase_storage::{objectstore_service, slow_remote};
 use jkbase_substrate::{DataDiskProvider, FlockLease, Lease};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -224,6 +225,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
 
     let store = Store::open(&db_path)?;
     boot::needs::enforce(&store, &data_dir)?;
+    store.cdn_use_mark(&data_dir.join(CDN_MARK_FILE), jkbase_control::auth::timestamp())?;
     // Off-host backups and the slow tier's provider copies, if configured: checked now so a bad
     // config stops the boot early.
     let slow_wiring = boot::slow_tier::Wiring::load(&args, &store)?;
@@ -374,6 +376,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     state.static_edge = edge_switch;
     let mail_boot = boot::mail::prepare(&args)?;
     state.mail = mail_boot.settings.clone();
+    state.cdn = boot::cdn::prepare(&args, &store)?;
     state.project_gates = project_gates;
     state.objectstore = Some(objectstore_svc.clone());
 
@@ -549,6 +552,10 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         &host_id,
         mail_deliveries,
     );
+
+    if let Some(cdn) = &state.cdn {
+        boot::cdn::spawn(cdn, args.cdn_poll_secs);
+    }
 
     // Retry the cleanup of every project whose delete didn't finish (failed step or crash): the
     // id stays tombstoned — unregistrable — until it does. After the reconcilers + adoption above,

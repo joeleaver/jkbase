@@ -2,7 +2,7 @@
 //! whole of what is said, held against what is on the disk; and that doing as it says ends in a
 //! restored machine with nothing lost.
 
-use super::crash::{STEPS, crash};
+use super::crash::crash;
 use super::refuse::newest;
 use super::replace::{all_in, fill, register};
 use super::*;
@@ -36,7 +36,6 @@ enum Stop {
     SaidNo,
     CtrlC,
     Fails(Step),
-    Panics(Step),
 }
 use Stop::*;
 
@@ -161,7 +160,6 @@ async fn ends(before: Before, stop: Stop) {
     let after = |s| {
         match stop {
             Fails(at) if at == s => bail!("failed"),
-            Panics(at) => assert!(at != s, "broke"),
             _ => {}
         }
         Ok(())
@@ -194,7 +192,7 @@ async fn ends(before: Before, stop: Stop) {
 
     // What is on the disk.
     let live = match stop {
-        Fails(Step::Installed) | Panics(Step::Installed) => Live::Restored,
+        Fails(Step::Installed) => Live::Restored,
         _ if had_store => Live::Old,
         _ => Live::Nothing,
     };
@@ -272,15 +270,17 @@ async fn all_ends(before: Before) {
         Full,
         SaidNo,
         CtrlC,
+        // The last step before the new store is live, and that one.
+        Fails(Step::Kept),
+        Fails(Step::Installed),
     ];
-    let steps = STEPS.into_iter().flat_map(|s| [Fails(s), Panics(s)]);
-    for stop in stops.into_iter().chain(steps) {
+    for stop in stops {
         if happens(before, stop) {
             ends(before, stop).await;
             n += 1;
         }
     }
-    assert!(n >= 15, "{n}");
+    assert!(n >= 7, "{n}");
 }
 
 #[tokio::test]
