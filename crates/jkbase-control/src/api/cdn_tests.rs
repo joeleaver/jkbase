@@ -1,7 +1,7 @@
 use super::mail_outbound_tests::{json, tenant};
 use super::*;
 use crate::cdn::{Cdn, NoFilesAddress};
-use crate::store::ProjectState;
+use crate::store::{CdnHold, ProjectState};
 use jkbase_cdn::stand_in::StandIn;
 use jkbase_common::cdn::GB;
 use serde_json::{Value, json as js};
@@ -161,6 +161,12 @@ async fn without_a_provider_it_is_off_and_no_zone_is_forgotten() {
     let (s, v) = set(s).await;
     assert_eq!(v["in_force"], false);
     store.tombstone_project("a").unwrap();
+    assert!(cdn::finish_retiring(&s.state, "a").await.is_err());
+    // Nor after a restore, for a project without one.
+    store.cdn_add_zone(12, 1).unwrap();
+    store.cdn_use_mark(&s._dir.path().join("none"), 1).unwrap();
+    assert!(matches!(store.cdn_hold(), Ok(CdnHold::Restored { .. })));
+    assert_eq!(cdn::finish_retiring(&s.state, "b").await, done);
     assert!(cdn::finish_retiring(&s.state, "a").await.is_err());
 }
 

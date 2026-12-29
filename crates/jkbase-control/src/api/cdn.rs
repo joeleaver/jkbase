@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::cdn::{self, CdnTrouble, Retired, retiring};
-use crate::store::{CdnHold, CdnRefusal};
+use crate::store::{CdnHold, CdnRefusal, CdnZoneState};
 use axum::routing::put;
 use jkbase_common::cdn::{AddCdnZones, CdnBudgetSet, SetCdnBudget, SwitchCdn};
 
@@ -236,17 +236,27 @@ pub(super) async fn finish_retiring(
         return cdn.finish_retiring(id, auth::timestamp()).await;
     }
     let read = || {
-        let held = matches!(state.store.cdn_hold()?, CdnHold::Restored { .. });
-        let mut used = !retiring(&state.store, id)?.is_empty();
-        // One the records don't know of may answer to the name.
-        used |= held && !state.store.cdn_zones()?.is_empty();
-        anyhow::Ok(used)
+        let used = !retiring(&state.store, id)?.is_empty();
+        let mut maybe = Vec::new();
+        // Of the zones on record, only one that is free by the copy can have become this project's
+        // since: the others are somebody's for good, or parked (P0-CDN-4).
+        if matches!(state.store.cdn_hold()?, CdnHold::Restored { .. }) {
+            let rows = state.store.cdn_zones()?.into_iter();
+            maybe.extend(rows.filter_map(|r| (r.state == CdnZoneState::Free).then_some(r.zone_id)));
+        }
+        anyhow::Ok((used, maybe))
     };
-    match read().map_err(|e| e.to_string())? {
-        false => Ok(Retired::Done),
-        true => Err(
-            "the project has, or may have, a CDN zone, and this server isn't configured to reach it"
-                .into(),
-        ),
+    let (used, maybe) = read().map_err(|e| e.to_string())?;
+    if used {
+        return Err(
+            "the project has a CDN zone, and this server isn't configured to reach it".into(),
+        );
     }
+    // No reason to keep the name: without a key nothing here could ever end that.
+    if !maybe.is_empty() {
+        tracing::error!(project_id = %id, zones = ?maybe, "cdn: ALARM: a deleted project's name is \
+            free again, and one of these zones may answer to it: they are free by a restored copy, and \
+            without --cdn-key-file nobody can look (docs/cdn-operations.md, \"Deleting a project\")");
+    }
+    Ok(Retired::Done)
 }

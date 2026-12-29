@@ -19,16 +19,20 @@ pub(crate) fn prepare(args: &Args, store: &Store) -> anyhow::Result<Option<Arc<C
                 use jkbase_control::store::CdnZoneState::{Assigned, Retiring};
                 matches!(r.state, Assigned(_) | Retiring(_))
             };
-            let n = store.cdn_zones()?.iter().filter(|r| used(r)).count();
+            let zones = store.cdn_zones()?;
+            let n = zones.iter().filter(|r| used(r)).count();
             if n > 0 {
                 tracing::error!(
                     zones = n,
                     "cdn: zones are in use and no --cdn-key-file is given: \
                     nobody watches what they spend, only their caps hold"
                 );
-                if store.cdn_hold()? != CdnHold::No {
-                    tracing::error!("cdn: ALARM: the CDN is held besides (docs/cdn-operations.md)");
-                }
+            }
+            if !zones.is_empty() && matches!(store.cdn_hold()?, CdnHold::Restored { .. }) {
+                tracing::error!(
+                    "cdn: ALARM: the CDN is held after a restore and no --cdn-key-file is given: \
+                    zones that are free by the copy may be in use too (docs/cdn-operations.md)"
+                );
             }
             return Ok(None);
         }
