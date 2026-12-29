@@ -636,3 +636,5 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     serve_res?; // normal shutdown: shutdown_signal already hibernated the VMs
     Ok(())
 }
+
+// CI timing trial.
