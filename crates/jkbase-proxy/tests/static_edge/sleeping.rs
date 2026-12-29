@@ -10,7 +10,7 @@ async fn a_sleeping_static_site_is_served_without_a_wake() {
     s.vm.answer("/", "text/html; charset=utf-8", "vm");
 
     assert_eq!(send(s.proxy_port, "GET", "/").await.2, "edge");
-    assert!(send(s.proxy_port, "GET", "/none").await.0.contains("404"));
+    assert!(send(s.proxy_port, "GET", "/none.js").await.0.contains("404"));
     assert!(s.edge.meter().drain()[PROJECT].1 > 4, "counted");
     assert_eq!(s.wakes.load(Ordering::SeqCst), 0);
 
@@ -60,7 +60,7 @@ async fn a_page_wakes_the_app_behind_it_and_a_file_does_not() {
     serve_entry(&s.served, 1);
 
     assert_eq!(send(s.proxy_port, "GET", "/a.css").await.2, "css");
-    assert!(send(s.proxy_port, "GET", "/none").await.0.contains("404"));
+    assert!(send(s.proxy_port, "GET", "/none.js").await.0.contains("404"));
     send(s.proxy_port, "HEAD", "/").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(s.wakes.load(Ordering::SeqCst), 0);
