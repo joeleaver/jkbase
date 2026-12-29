@@ -74,7 +74,7 @@ async fn a_copy_is_signed_and_of_the_projects_own() {
         900,
         now_secs(),
     );
-    let link = HttpRequest::put(url.split_once("storage.test").unwrap().1)
+    let link = HttpRequest::put(url)
         .header("host", "storage.test")
         .header(FROM, "/bkt/a")
         .body(Body::empty())

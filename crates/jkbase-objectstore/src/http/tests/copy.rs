@@ -11,11 +11,11 @@ async fn get(app: &Router, uri: &str) -> (StatusCode, HeaderMap, String) {
     body_str(app.clone().oneshot(req).await.unwrap()).await
 }
 
-/// `bkt`, with `a b+c` in it: 3 MiB, so many reads long.
+/// `bkt`, with `a b+c` in it: 6 MiB, so many reads long and enough for two parts.
 async fn with_source() -> (Arc<ObjectStore>, Router, PathBuf, String) {
     let (s, dir) = store();
     let app = router(s.clone());
-    let bytes: String = (0..3 << 20)
+    let bytes: String = (0..6 << 20)
         .map(|i| char::from(b'a' + (i % 23) as u8))
         .collect();
     send(&app, "PUT", "/bkt", &[], "").await;
@@ -94,8 +94,8 @@ async fn an_object_is_copied_in_parts() {
     let (_, xml) = send(&app, "POST", "/bkt/big?uploads", &[], "").await;
     let uid = between(&xml, "<UploadId>", "</UploadId>");
     let part = |n: u32| format!("/bkt/big?uploadId={uid}&partNumber={n}");
-    let last = format!("bytes=2000000-{}", bytes.len() - 1);
-    for (n, range) in [(1, "bytes=0-1999999"), (2, last.as_str())] {
+    let last = format!("bytes=5242880-{}", bytes.len() - 1);
+    for (n, range) in [(1, "bytes=0-5242879"), (2, last.as_str())] {
         let headers = [SOURCE, ("x-amz-copy-source-range", range)];
         let (st, xml) = send(&app, "PUT", &part(n), &headers, "").await;
         assert_eq!(st, StatusCode::OK, "{xml}");
