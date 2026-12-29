@@ -50,21 +50,31 @@ The first plan was to answer 503 there, so that a flood at the edge can't become
   woken over its bandwidth cap (402). There is no limit on wakes across the host, today or after this.
 - One flooded project stays within its own share, so the others' sites are still served asleep.
 
+## Before the first switch
+
+- The four changes (bounded lookups, bounded downloads, sleeping projects, the switch) are on `main`, their
+  landing runs green.
+- The rehearsal passed on the test host with real VMs: deploy, rollback, delete, sleep, wake, bandwidth cap,
+  own domains and headers, large files, the switch, a restart, and floods.
+- The release is live with its flags unchanged, `GET /static-edge` says `available: true`, and `{"stopped": true}`
+  then `{"stopped": false}` were tried once, while nobody is served yet.
+- The probe (below) has recorded every page to be checked, as the VM serves it.
+
 ## Steps
 
-Each step waits for the one before to have run cleanly for the time given, busy hours included.
+Joe chose the pace on 2026-12-28: Joe's own projects, then everyone after three clean hours.
 
-| Step | What | For |
+| Step | What | Until |
 |---|---|---|
-| 0 | Release with the flags as they are (`compare`, nobody served). Switch untouched | a day |
-| 1 | One or two of Joe's static-only projects with little traffic | a day |
-| 2 | The rest of Joe's static-only projects, the console and landing page last | two days |
-| 3 | Joe's projects with an app beside the files | three days |
-| 4 | `everyone: edge` | |
+| 1 | One little-visited static-only project of Joe's. Check it by hand (below) | 15 minutes |
+| 2 | The rest of Joe's: static-only ones, then those with an app, the console and landing page last | three clean hours, counted from the last switch |
+| 3 | `everyone: edge` | watched closely for an hour, then hourly for a day |
 
-Right after each switch, fetch a page, a script, a missing file and part of a large file, and see that
-`served` goes up. For a project that sleeps, also see that a fetch starts no VM; if it has an app, that a
-page does.
+By hand, right after each switch: a page, a script, a missing file and part of a large file are right, and
+`served` goes up. A project that sleeps answers without starting its VM; if it has an app, a page starts it.
+
+Three hours at night show wrong answers and errors. They don't show busy hours, or memory that grows slowly:
+that is what the day of watching after step 3 is for, and a finding then still means going back.
 
 ## What to watch
 
@@ -77,12 +87,40 @@ The log line `static edge counters (tick)`, each minute when there is something 
 - `mismatched`: only for requests still compared. **Any one that isn't explained stops the rollout.**
 - `declined_no_tree`, `declined_tables`: a deployment the proxy can't read. Should be 0.
 
-Besides: the server's memory (its chunks are capped at 128 MiB, the tables at 64 MiB), the disks' wait,
-errors from the uptime checks, and each switched project's bandwidth, which should go on as before: what
-the proxy sends counts like what the VM sent.
+Also each switched project's bandwidth, which should go on as before: what the proxy sends counts like what
+the VM sent.
 
-Stop, and go back, when a served page is wrong, stale after a deploy, or an error; when the server's memory
-grows without levelling off; or when a project's bandwidth is off by more than its traffic explains.
+### Clean
+
+An hour is clean when all of this holds. Anything else restarts the three hours, once explained.
+
+| What | Limit |
+|---|---|
+| Probe from outside, every 5 minutes: status, type and bytes as recorded before the switch | no wrong answer; no address failing twice in a row |
+| Probe: first byte | under 1 s, for 99 of 100 |
+| `served` | over 0 in every 10 minutes (the probe alone sees to that) |
+| `mismatched`, `declined_no_tree`, `declined_tables` | 0 |
+| `limited` | at most 1 % of `served`, and never over 10 % for 10 minutes (counted once there are 100 requests) |
+| `too_slow` | at most 5 |
+| Errors of the target `static_edge`, panics, restarts of the server | none |
+| The server's memory | at most 300 MiB over what it was before the switch, and level in the last hour |
+
+**Go back at once**, without waiting for an explanation: a wrong or stale page, another project's content, a
+panic, memory still climbing past the limit, or a rise in 5xx answers.
+
+### Who
+
+The operator's session flips the switch, and goes back when told. A second session watches: the probe every 5
+minutes, the log and the memory every 15 in the three hours and the hour after step 3, then hourly. Either may
+call for going back; neither needs the other's agreement for it. Nobody restarts the server for this.
+
+### The command that turns it off
+
+```bash
+curl -sf -X PUT https://api.jkbase.app/static-edge -H "Authorization: Bearer $(cat ~/.jkbase/credentials)" -H "X-Admin-Token: $(cat ~/.jkbase/admin-token)" -H 'Content-Type: application/json' -d '{"stopped": true}'
+```
+
+It answers with the state, `"stopped":true` in it. Then see that `served` stops rising within a minute.
 
 ## What changes for visitors and tenants
 

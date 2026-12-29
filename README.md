@@ -1335,6 +1335,10 @@ A single `jkbase-server` process is the control plane, the reverse proxy, and th
   any branch), rollbacks, restarts, and database schema changes, restores, backups and queries are
   refused. The cap counts the traffic of all its VMs
   plus the mail it sent, the figure `jkbase usage` shows.
+- **Static files without the VM.** Where the operator has switched it on (`/static-edge`, per project or for
+  everyone), the proxy answers static requests itself from the live deployment, so a sleeping site needs no
+  wake. A page of a project that also has an app wakes it in the background. These bytes count towards the
+  bandwidth cap. Anything else, or over the proxy's limits, goes to the VM.
 - **Per-project microVM.** Each project boots its own kernel under Firecracker + the jailer with a
   content-addressed, layered read-only rootfs (shared Wolfi base + per-language runtime, page-cached
   across tenants) plus a thin app layer. An in-VM `jkbase-agent` mounts the layers, injects secrets,
