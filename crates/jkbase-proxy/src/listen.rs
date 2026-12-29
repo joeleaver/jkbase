@@ -1,6 +1,7 @@
 //! The listeners: plain HTTP, HTTPS (with the managed-DB ALPN demux), the HTTP→HTTPS redirect,
 //! and the per-connection drive that makes the zero-bounce drain converge.
 
+use crate::accept::AcceptErrors;
 use crate::headers::ClientInfo;
 use crate::{SharedState, db_preamble, proxy_request, tls};
 use anyhow::Result;
@@ -41,13 +42,14 @@ pub(crate) async fn serve_http(
     let listener = resolve_listener(inherited, port).await?;
     info!(addr = %listener.local_addr()?, domain = %shared.domain, "HTTP proxy listening");
 
+    let mut errors = AcceptErrors::new("HTTP");
     loop {
         let (stream, peer) = tokio::select! {
             biased;
             _ = shutdown.cancelled() => break, // stop accepting → leave the socket for the successor
             accept = listener.accept() => match accept {
                 Ok(v) => v,
-                Err(e) => { error!(error = %e, "proxy accept error"); continue; }
+                Err(e) => { errors.failed(&e).await; continue; }
             },
         };
         let shared = shared.clone();
@@ -85,13 +87,14 @@ pub(crate) async fn serve_https(
     let listener = resolve_listener(inherited, port).await?;
     info!(addr = %listener.local_addr()?, domain = %shared.domain, "HTTPS proxy listening");
 
+    let mut errors = AcceptErrors::new("HTTPS");
     loop {
         let (stream, peer) = tokio::select! {
             biased;
             _ = shutdown.cancelled() => break,
             accept = listener.accept() => match accept {
                 Ok(v) => v,
-                Err(e) => { error!(error = %e, "HTTPS accept error"); continue; }
+                Err(e) => { errors.failed(&e).await; continue; }
             },
         };
         let acceptor = acceptor.clone();
@@ -176,13 +179,14 @@ pub(crate) async fn serve_http_redirect(
     let listener = resolve_listener(inherited, port).await?;
     info!(addr = %listener.local_addr()?, "HTTP->HTTPS redirect listening (with ACME HTTP-01)");
 
+    let mut errors = AcceptErrors::new("HTTP redirect");
     loop {
         let (stream, _peer) = tokio::select! {
             biased;
             _ = shutdown.cancelled() => break, // stop accepting; 301/ACME conns are instant, no per-conn drain
             accept = listener.accept() => match accept {
                 Ok(v) => v,
-                Err(e) => { error!(error = %e, "redirect accept error"); continue; }
+                Err(e) => { errors.failed(&e).await; continue; }
             },
         };
         let domain = domain.clone();
