@@ -273,7 +273,7 @@ fn reached(state: &AppState, l: &Leading, ours: &str) -> (&'static str, String) 
     if works(state, l) {
         return ("ready", "mail programs are told this name".into());
     }
-    match state.cert_status.as_ref().map(|c| c(names[0])) {
+    match state.cert_status.as_ref().map(|c| c(&names[0])) {
         Some(CertState::Failed { .. }) => (
             "certificate_failed",
             "its certificate wasn't issued; it is tried again by itself, or by checking the name"
@@ -439,7 +439,7 @@ async fn checked(state: &Arc<AppState>, tenant: &Tenant, id: &str, name: &str) -
             && !works(state, l)
             && let Some(request) = &state.cert_request
         {
-            request(name.clone());
+            request(name.to_string());
         }
     }
     Json(status_of(state, &plane.mbx_id, &row, leads)).into_response()
