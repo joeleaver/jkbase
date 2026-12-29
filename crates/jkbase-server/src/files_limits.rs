@@ -10,7 +10,7 @@ use std::time::Duration;
 const TELL_EVERY: Duration = Duration::from_secs(5);
 
 /// Tell `files` every project's own limits, as the store has them now. Unreadable, all or one
-/// project's: it keeps what it was told last.
+/// project's: it keeps what it was told last (after a restart nothing yet: the defaults).
 pub(crate) fn tell(store: &Store, files: &FilesAddress) {
     let all = match store.list_quota_overrides() {
         Ok(all) => all,

@@ -14,8 +14,8 @@
 //!   its limit having been lowered, gets nothing for its slow ones until it is down to it.
 //!
 //! Strangers cause refusals as well, thousands a second, and all under one lock. So a project's
-//! downloads are looked through for slow ones once per [`LOOK_EVERY`] at most: one that turned slow
-//! since then makes room a moment later.
+//! downloads are looked through for slow ones only every so often ([`Slow::look_every`]): one that
+//! turned slow since then makes room a moment later.
 //!
 //! Only the time a chunk waits for the visitor counts: a download that waits for the disk or its
 //! project's budget is slow through no fault of its visitor.
@@ -37,15 +37,19 @@ pub(super) fn share(per_project: usize, held: usize, total: usize) -> usize {
     (per_project * total.saturating_sub(held)).div_ceil(total.max(1))
 }
 
-/// How long what was found slow in a project stands: a refusal in between looks at none of its
-/// downloads but those found.
-const LOOK_EVERY: Duration = Duration::from_secs(1);
-
 /// When a download may be ended for a new one.
 #[derive(Clone, Copy, Debug)]
 pub struct Slow {
     pub after: Duration,
     pub bytes_per_sec: u64,
+}
+
+impl Slow {
+    /// How long what was found slow in a project stands: a refusal in between looks at none of its
+    /// downloads but those found. A small part of the time it takes to be slow, 1 s of 30.
+    fn look_every(&self) -> Duration {
+        self.after / 30
+    }
 }
 
 /// How fast the visitor takes a download: whole windows of [`Slow::after`], in time spent waiting
@@ -107,7 +111,7 @@ struct Held {
 impl Held {
     /// The slowest one, and no longer among those found.
     fn slowest(&mut self, slow: &Slow, now: Instant) -> Option<u64> {
-        let stands = |at| now.saturating_duration_since(at) < LOOK_EVERY;
+        let stands = |at| now.saturating_duration_since(at) < slow.look_every();
         if !self.looked.is_some_and(stands) {
             let pace = |(id, d): (&u64, &Arc<Download>)| Some((*id, d.slow_pace(slow, now)?));
             let mut found: Vec<_> = self.downloads.iter().filter_map(pace).collect();
