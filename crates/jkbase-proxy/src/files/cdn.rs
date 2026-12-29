@@ -32,7 +32,8 @@ const ALL_REQUESTS_PER_SEC: u32 = 2000;
 const ALL_REQUEST_BURST: u32 = 4000;
 
 /// The longest the CDN keeps a file without asking again, whatever the owner said. An unchanged one
-/// costs it a 304. Longer would mean fewer of those, and a deleted file served for longer.
+/// costs it a 304. Longer would mean fewer of those, and a deleted file served for longer: up to
+/// twice this, as each of the CDN's two layers keeps its copy for the whole time (measured).
 const CDN_KEEPS_SECS: u64 = 300;
 
 /// Bound the CDN's own copy, with `s-maxage`, which browsers ignore: theirs live as long as the

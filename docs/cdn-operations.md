@@ -344,7 +344,8 @@ for **at most five minutes** before it asks again. Browsers ignore that. An unch
 is shorter, that one holds; with `no-cache`, `private`, a lifetime of 0 or one that can't be read, neither the zone nor a browser behind it keeps anything. Of the owner's
 value only `public`, `immutable`, `must-revalidate`, `no-transform` and the lifetimes are passed on. Errors and refusals are `private, no-store`.
 
-- **That limit, not the purge, is what ends a deleted file.** The provider names about a minute for a purge, and guarantees no time.
+- **Without any purge a deleted file is gone from the CDN after at most ten minutes, twice the limit:** the provider has two layers, and a server that takes its copy
+  from the middle one at the end of its time keeps it for five minutes more (measured with a limit of 60 seconds: old answers until 111 seconds after the first fetch). The provider names about a minute for a purge, and guarantees no time.
 - So the CDN also carries files through an outage of this server only until their five minutes are over. There is no setting for a longer time.
 - Writing or deleting an object purges its address. A deploy that closes anything, or a restore of the project's object store, purges the
   whole zone. **Each purge is sent twice, the second normally one to three minutes later,** for a fetch whose last bytes were on their way at the first.
