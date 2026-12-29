@@ -9,6 +9,7 @@ before touching `images/stalwart/`, `tools/stalwart/` or `crates/jkbase-agent/sr
 tools/stalwart/source-archive.sh <stalwart-checkout> <commit> <dir>
 tools/stalwart/build.sh <dir>/stalwart-source-<commit>.tar.zst .firecracker/assets/stalwart
 ONLY=stalwart tools/build-base-layer.sh
+tools/stalwart/publish-source.sh <dir>/stalwart-source-<commit>.tar.zst .firecracker/assets/stalwart/build.json
 tools/ship-stalwart-layer.sh <host>
 ```
 
@@ -21,7 +22,34 @@ tools/ship-stalwart-layer.sh <host>
 3. **Layer:** `/opt/stalwart` as `stage.sh` lays it out, put in the store as `runtimes.stalwart`.
    The entry also has `engine_version`, `source_commit` and `source_sha256`. A full bake keeps it.
 
-**Keep the archive** for as long as any VM runs its layer: it is the source we have to offer.
+4. **Ship:** refused until anyone can download the source the layer was built from, with the SHA-256 it names. The one
+   exception, `--unpublished-for-operator`, is for the operator's own mailbox: [mail-vm.md](mail-vm.md#the-address-of-the-source).
+
+**Keep the archive that was built**, and never delete its release, for as long as any VM runs its layer: it is the source we
+have to offer. One packed again with other tools here may have other bytes.
+
+## Publish the source
+
+Our mail server is a modified Stalwart, so its users must be offered the source of the version that runs (AGPL §13). It is
+to be published at `github.com/joeleaver/jkbase-mail-server`: one commit, one tag `v<version>-<first 12 of the commit>` and one
+release for each version. The repository has the source without the libraries; the release has the whole archive. The checkout's own
+history is never pushed: upstream's has files under the enterprise licence alone.
+
+**Nothing is published yet** (2026-12-29). It has to be before the first mailbox of anyone else.
+
+Each VM names the tag of the layer it has: [mail-vm.md](mail-vm.md#the-address-of-the-source).
+
+Before each version is packed, by hand:
+
+- **Read what changed since the last one,** and get the operator's yes to publishing it.
+- Bring `tools/stalwart/source-readme.md` up to date: it says what we changed, and goes into the archive.
+
+`publish-source.sh --dry-run` then runs every check without a login; without the flag it publishes. It refuses an archive that
+`build.json` doesn't say was built, code under the enterprise licence alone, a library whose licence isn't on its list, what looks like a secret, and
+any name on the operator's private list (`~/.config/jkbase/private-words`). It never changes a version that is there; run
+again after an interruption, it finishes the same one. At the end it downloads the archive as a stranger would.
+
+The repository has to be there first, made by hand once: public, with issues, wiki, projects and discussions off.
 
 ## Settings
 

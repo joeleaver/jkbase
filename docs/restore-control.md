@@ -183,6 +183,10 @@ Run every command as the server's user (root in production).
 
    **In a drill, use `--acme-staging` or a test domain.** Let's Encrypt gives 5 certificates a week for the same names, and a
    drill with the real ones uses up what a real loss needs.
+   **If this server has a CDN** (`JKBASE_CDN_KEY_FILE`): it is held after this restore. Projects whose zone is right at the provider go on serving
+   as soon as the server runs; nothing else of it does before `jkbase cdn resume`. Have the provider's dashboard and the operator's list of zones at
+   hand, and go through [cdn-operations.md](cdn-operations.md#after-restoring-the-control-store) right after step 9. **If you put back a whole disk or
+   data directory instead of using this guide**, delete `<data-dir>/cdn-mark` before the start, or the server can't tell that it is a copy.
 9. Make sure the check before each start is there (`ls /usr/local/sbin/jkbase-start-check`; if not, run
     `sudo tools/install-start-check.sh`), and that the server and the mail edge are builds at least as new as the lost
     machine's: an older one can lose mail that the restored store promises, and the check refuses it (`docs/start-check.md`).
@@ -443,6 +447,8 @@ without one, so somebody changed the directory, or the disk is failing. It may b
 `--replace` it ends the mail server's VM and leaves the app's running, and the other way round without `--mail`. What differs:
 
 - **The copy goes only to the very mailboxes it is of.** One of mailboxes that were deleted, and enabled again since, is refused.
+- **`--replace` is refused if the mail server couldn't start on the copy,** because the project may run no mail layer that is here
+  (`docs/mail-vm.md`, "The address of the source"). Then give the command the server's `JKBASE_MAIL_SOURCE_TEMPLATE` and `JKBASE_MAIL_UNPUBLISHED_SOURCE`.
 - **Its mail server doesn't start afterwards,** by anything, until the steps after a restore are done: letters that the copy still holds may
   have been sent long ago and would go out again (`docs/managed-mailboxes-design.md` §7). The server does them by itself once it runs, and
   no option skips them. Mail that arrives waits. See "After a mail disk was put back" below. Deleting the mailboxes works as ever.

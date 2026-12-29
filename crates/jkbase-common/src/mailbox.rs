@@ -175,6 +175,14 @@ impl std::fmt::Debug for MailboxFacts {
 /// The years 2025 to 2200, in microseconds.
 const RESTORED_AT: std::ops::Range<u64> = 1_735_689_600_000_000..7_258_118_400_000_000;
 
+/// Whether a mail VM takes `url` as its source address.
+pub fn is_source_url(url: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~/:".contains(&b);
+    url.len() <= 200
+        && url.strip_prefix("https://").is_some_and(|r| !r.is_empty())
+        && url.bytes().all(plain)
+}
+
 impl MailboxFacts {
     /// Metadata-image filename. `_`-prefixed, so the agent's static server never serves it.
     pub const FILE: &'static str = "_mailbox.json";
@@ -229,14 +237,7 @@ impl MailboxFacts {
         {
             return Err("hostname is not a lower-case DNS name");
         }
-        let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~/:".contains(&b);
-        if self.source_url.len() > 200
-            || self
-                .source_url
-                .strip_prefix("https://")
-                .is_none_or(str::is_empty)
-            || !self.source_url.bytes().all(plain)
-        {
+        if !is_source_url(&self.source_url) {
             return Err("source_url is not a plain https URL");
         }
         if !(32..=128).contains(&self.admin_secret.len())

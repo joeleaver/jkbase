@@ -5,7 +5,7 @@ use super::api_json;
 use super::mailbox::{At, text};
 use anyhow::{Context, bail};
 use jkbase_common::backup::printable;
-use reqwest::Client;
+use reqwest::{Client, Response, StatusCode};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
@@ -85,13 +85,14 @@ pub(super) async fn run_delete(
 }
 
 /// Delete a project. One that has mailboxes only with `mail_too`, or once its name was typed.
+/// Returns what the server says if something of the deleted project takes longer.
 pub(super) async fn delete_project(
     client: &Client,
     api: &str,
     id: &str,
     mail_too: bool,
     input: &mut impl BufRead,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     let url = format!("{api}/projects/{id}");
     let send = |mail_too: bool| {
         let req = client.delete(&url);
@@ -107,7 +108,7 @@ pub(super) async fn delete_project(
     };
     let resp = send(mail_too).await?;
     if resp.status().is_success() {
-        return Ok(());
+        return Ok(takes_longer(resp).await);
     }
     let no: Value = resp.json().await.unwrap_or_default();
     if no["code"] != "has_mailboxes" {
@@ -130,7 +131,18 @@ pub(super) async fn delete_project(
         let no: Value = resp.json().await.unwrap_or_default();
         bail!("failed to delete project: {}", why(&no));
     }
-    Ok(())
+    Ok(takes_longer(resp).await)
+}
+
+async fn takes_longer(deleted: Response) -> Option<String> {
+    if deleted.status() != StatusCode::ACCEPTED {
+        return None;
+    }
+    let note: Value = deleted.json().await.unwrap_or_default();
+    Some(match note["error"].as_str() {
+        Some(note) => printable(note),
+        None => "some of its cleanup is still to be done".to_string(),
+    })
 }
 
 fn why(answer: &Value) -> String {

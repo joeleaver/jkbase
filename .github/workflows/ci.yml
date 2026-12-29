@@ -6,8 +6,8 @@ name: CI
 #   without building: the check runs and succeeds, it is never skipped or path-filtered, because
 #   a path-filtered required check stays pending forever.
 #   A draft gets clippy and the build checks alone; marked ready, it runs everything.
-# - per landing: every push to `develop` runs every fast test, then `landing-gate` posts the `landing`
-#   status. Only the Promote workflow (promote.yml) can move `main`, and only to a `develop`
+# - per landing: every push to `develop` runs every test, the slow ones in a job of their own, then
+#   `landing-gate` posts the `landing` status. Only the Promote workflow (promote.yml) can move `main`, and only to a `develop`
 #   commit whose develop push run here had a successful `landing-gate`.
 # No `push: main` trigger: main only ever receives commits that already passed here.
 on:
@@ -17,9 +17,10 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
 
 # Supersede in-flight runs on the same ref: on `develop`, a quick run of merges makes one landing run
-# cover several (an older commit just never gets promoted).
+# cover several (an older commit just never gets promoted). A draft's runs are a group of their own:
+# pushed and marked ready at once, the two runs start in any order, and the draft's could cancel the full one.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: true
 
 env:
@@ -194,7 +195,7 @@ jobs:
         run: python3 tools/ci/slow.py limit target/nextest/ci/junit.xml
       - name: Doctests
         run: cargo test --workspace --doc
-      # Those of the same crates that are not quick yet (tools/ci/slow-tests.txt), on PRs only. It prints
+      # Those of the same crates that are not quick yet (tools/ci/slow-tests.txt), on PRs; after a merge `slow-tests` runs them all. It prints
       # every test's time: one that has become quick can leave the list.
       - name: Slow tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.scope.outputs.slow != 'false' }}
@@ -202,7 +203,28 @@ jobs:
           cargo nextest run --workspace --profile ci --no-tests warn --final-status-level pass \
             -E "($WHICH) & ($(python3 tools/ci/slow.py filter))"
 
-  # The required check for all of the above. It runs whatever happened to them (a skipped required
+  # Every crate's slow tests, after a merge: a PR runs only those of the crates it changes, and some guard
+  # restores and logins against a change in a crate underneath. `landing-gate` needs this job; it fails
+  # for a failed test, never for a slow one (the timeout is for one that hangs). When the list is empty,
+  # this job goes: nextest fails a run without tests.
+  slow-tests:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust
+        with:
+          cache: tests
+      - uses: ./.github/actions/nextest
+      - name: Build the tests
+        run: cargo nextest run --workspace --no-run
+      - name: Slow tests
+        run: |
+          cargo nextest run --workspace --profile ci --final-status-level pass \
+            -E "$(python3 tools/ci/slow.py filter)"
+
+  # The required check for the jobs in its `needs`. It runs whatever happened to them (a skipped required
   # check would count as passed) and is green only if each one ended as `scope` says it should.
   # A draft's goes by another name: it ran no tests, and its green would let the PR be merged between
   # its being marked ready and the full run.
@@ -268,7 +290,7 @@ jobs:
           node-version: "22"
       - name: SDK SigV4 cross-validation, console tests
         if: steps.scope.outputs.docs_only != 'true'
-        run: node --test sdk/js/objectstore.test.mjs tools/console-disk-backup.test.mjs tools/console-mail.test.mjs tools/console-token.test.mjs
+        run: node --test sdk/js/objectstore.test.mjs tools/console-cdn.test.mjs tools/console-disk-backup.test.mjs tools/console-mail.test.mjs tools/console-token.test.mjs
 
   # Ops tooling with its own tests: the rhypedb engine-downgrade guard that
   # tools/ship-rhypedb-layer.sh runs on the host before it swaps the engine layer, and the
@@ -298,6 +320,12 @@ jobs:
       - name: mail layer's spam rules
         if: steps.scope.outputs.docs_only != 'true'
         run: python3 tools/stalwart/spam-rules.test.py
+      - name: mail server's source, what may be published
+        if: steps.scope.outputs.docs_only != 'true'
+        run: python3 tools/stalwart/source_check.test.py
+      - name: CDN zones script, against a made-up provider
+        if: steps.scope.outputs.docs_only != 'true'
+        run: python3 tools/cdn-zones.test.py
       - name: CI scope selection (tools/ci/scope.py)
         if: steps.scope.outputs.docs_only != 'true'
         run: python3 tools/ci/scope.test.py
@@ -368,7 +396,7 @@ jobs:
   # The `landing` environment (develop only) keeps this job from succeeding on any other ref.
   landing-gate:
     if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
-    needs: [build-test-lint, js-sdk, tools, backup-watch-systemd-255]
+    needs: [build-test-lint, slow-tests, js-sdk, tools, backup-watch-systemd-255]
     runs-on: ubuntu-latest
     environment: landing
     permissions:

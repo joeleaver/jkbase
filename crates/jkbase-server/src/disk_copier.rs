@@ -1,5 +1,5 @@
 //! The real devices of disk copies ([`Devices`]): snapshots of the disks of the VMs this server runs,
-//! and of those asleep or stopped. What a copy does with them is `offsite/disk_copy.rs`'s, what must
+//! and of those asleep or stopped. What a copy does with them is `jkbase_offsite::disk_copy`'s, what must
 //! hold about them `jkbase_substrate::disk_copy`'s (docs/disk-backups-design.md).
 //!
 //! **All of it runs on the server's main runtime.** The job that asks is on a thread of the lowest
@@ -27,7 +27,6 @@ use crate::disk_moves::{LEAVING, On, Vm, doubt, there};
 use crate::disk_recovery::Site;
 use crate::disk_sweep::{Running, not_left_paused, sweep_disk};
 use crate::ha_lease::DISK_LEASE_TTL;
-use crate::mail_vm::restore_mark;
 use crate::offsite::Offsite;
 use crate::offsite::disk_answers::{Refused, SlowAnswer};
 use crate::offsite::disk_copy::{Devices, Disk, Frozen, NotFrozen, Stamp, Whose};
@@ -41,6 +40,7 @@ use hold::{Holding, on_main};
 use jkbase_common::storage::app_disk_bytes;
 use jkbase_common::vm_paths;
 use jkbase_control::store::{MailboxPlane, Store};
+use jkbase_mail_disk::restore_mark;
 use jkbase_orch::pause;
 use jkbase_orch::vm::FcProcess;
 use jkbase_substrate::disk_copy::{AtWork, Copies, CopyDevices, loop_open_by, still_exact};

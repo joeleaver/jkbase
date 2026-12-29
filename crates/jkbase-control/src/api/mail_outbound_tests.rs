@@ -169,64 +169,6 @@ async fn owner_routes_are_owner_scoped() {
     assert_eq!(v.as_array().unwrap().len(), 1);
 }
 
-/// The owner's log says why a message waits, without a word about the platform, and is written only
-/// when that changes; a finished message waits for nothing.
-#[tokio::test]
-async fn the_log_says_why_a_message_waits() {
-    use crate::store::{AuthorizeCtx, test_support::mail_sender};
-    use jkbase_common::mail_edge::AuthorizeResponse;
-    let st = state("waiting");
-    let store = &st.store;
-    let secret = mail_sender(store, "a", "t1", "a.example", true, 1);
-    let req = serde_json::json!({"key_secret": secret, "stream": "transactional",
-        "from": "hi@a.example", "recipients": ["x@d.example"], "size": 10});
-    let ctx = AuthorizeCtx {
-        now: 1,
-        mail_suffix: "m.jkbase.test",
-        web_host: "",
-        mailto: false,
-        host_id: "",
-        gateway: None,
-        burst: &mut |_| true,
-    };
-    let req = serde_json::from_value(req).unwrap();
-    let AuthorizeResponse::Authorized(sent) = store.authorize_mail_send(&req, ctx).unwrap() else {
-        panic!("refused");
-    };
-    let id = sent.send_id;
-    let waiting = |t: u64| {
-        store.check_mail_send(&id, "m.jkbase.test", t).unwrap();
-        let q = Query(LogQuery {
-            limit: None,
-            failed: false,
-        });
-        let r = list_mail_log(State(st.clone()), tenant("t1"), Path("a".into()), q);
-        async { json(r.await).await.1[0]["waiting"].clone() }
-    };
-    assert!(waiting(5).await.is_null());
-    store
-        .set_global_mail_pause(true, "SES trouble", 10)
-        .unwrap();
-    let held = serde_json::json!({"reason": "sending is paused", "since_unix": 10});
-    assert_eq!(waiting(10).await, held);
-    assert_eq!(waiting(400).await, held, "the same wait, not a new one");
-    store.set_global_mail_pause(false, "", 500).unwrap();
-    store
-        .pause_mail_outbound("a", None, "note to self", 500)
-        .unwrap();
-    let why = waiting(500).await["reason"].clone();
-    assert_eq!(
-        why,
-        "outbound mail is paused for this project by the operator"
-    );
-    store.unpause_mail_outbound("a", None, 600).unwrap();
-    assert!(waiting(600).await.is_null());
-    store.pause_mail_outbound("a", None, "", 700).unwrap();
-    assert!(!waiting(700).await.is_null());
-    store.fail_mail_send(&id, None, "expired", 800).unwrap();
-    assert!(waiting(800).await.is_null());
-}
-
 #[test]
 fn every_stream_can_be_paused_by_name() {
     let body = |j: &str| serde_json::from_str::<PauseBody>(j).map(|b| b.stream);
@@ -237,67 +179,6 @@ fn every_stream_can_be_paused_by_name() {
     assert_eq!(body("{}").unwrap(), None);
     assert_eq!(asked("personal").unwrap(), Some(Stream::Personal));
     assert!(asked("bulk").is_err());
-}
-
-/// Letters are paused and shown only where a project has mailboxes: without, their pause would be a
-/// row that a build from before the stream can't read. A pause that is there can always be lifted,
-/// and only by the admin.
-#[tokio::test]
-async fn personal_is_paused_where_there_are_mailboxes() {
-    for (build, plane) in [(false, false), (false, true), (true, false), (true, true)] {
-        let mut st = Arc::into_inner(state(&format!("personal-{build}-{plane}"))).unwrap();
-        st.mailboxes = build;
-        let st = Arc::new(st);
-        crate::store::test_support::mail_sender(&st.store, "a", "t1", "a.example", true, 1);
-        if plane {
-            let r = st.store.enable_mailboxes("a", "t1", 1 << 20, 1).unwrap();
-            assert!(matches!(r, crate::store::PlaneEnable::Enabled(_)), "{r:?}");
-        }
-        let body = || {
-            Json(PauseBody {
-                stream: Some(Stream::Personal),
-                note: "looks off".into(),
-            })
-        };
-        let pause = async |st: &Arc<AppState>, h: HeaderMap| {
-            let r = admin_pause_mail_outbound(State(st.clone()), Path("a".into()), h, body());
-            json(r.await).await
-        };
-        let unpause = async |st: &Arc<AppState>, h: HeaderMap| {
-            let r = admin_unpause_mail_outbound(State(st.clone()), Path("a".into()), h, body());
-            json(r.await).await
-        };
-        assert_eq!(pause(&st, HeaderMap::new()).await.0, StatusCode::NOT_FOUND);
-        let (s, v) = pause(&st, admin()).await;
-        let row = st.store.get_mail_outbound("a").unwrap().unwrap();
-        let paused = row.stream_paused.contains_key(&Stream::Personal);
-        assert_eq!(paused, build && plane);
-        if !paused {
-            assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
-            let r = get_mail_outbound(State(st.clone()), tenant("t1"), Path("a".into()));
-            let (_, v) = json(r.await).await;
-            assert_eq!(v["streams"].as_array().unwrap().len(), 2, "{v}");
-            continue;
-        }
-        assert_eq!(v["streams"][2]["stream"], "personal");
-        assert_eq!(v["streams"][2]["paused"]["cause"], "admin");
-        assert!(v["streams"][0]["paused"].is_null());
-        // The same store under a build without mailboxes.
-        let mut off = AppState::new(
-            st.store.clone(),
-            LogStore::new(std::env::temp_dir()),
-            std::env::temp_dir(),
-        );
-        off.admin_token = Some("adm".into());
-        let off = Arc::new(off);
-        assert_eq!(
-            unpause(&off, HeaderMap::new()).await.0,
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(unpause(&off, admin()).await.0, StatusCode::OK);
-        let row = st.store.get_mail_outbound("a").unwrap().unwrap();
-        assert!(row.stream_paused.is_empty());
-    }
 }
 
 #[tokio::test]

@@ -160,7 +160,7 @@ async fn held_garbage_does_not_count_against_the_limit() {
     let remote = Arc::new(MemRemote::default());
     let opts = OpenOptions {
         remote_reader: Some(remote.clone()),
-        on_remote_retired: None,
+        ..Default::default()
     };
     let s = ObjectStore::open_with(&dir, opts).unwrap();
     s.create_bucket("bkt").await.unwrap();

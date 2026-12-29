@@ -31,6 +31,7 @@
 //! thread and no place among its reads ([`Inner::ask`]).
 
 mod body;
+mod cdn;
 mod path;
 mod rate;
 mod response;
@@ -63,6 +64,7 @@ use tokio::sync::watch;
 use tracing::error;
 use versions::{Version, Versions};
 
+pub use cdn::{CdnFetch, CdnOrigin, CdnZone};
 pub use slots::Slow;
 
 /// One version of a public object. Its bytes stay until this is dropped, whatever becomes of the
@@ -214,6 +216,19 @@ struct Counters {
     replaced: AtomicU64,
 }
 
+impl Counters {
+    fn drain(&self) -> FilesStats {
+        let take = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
+        FilesStats {
+            served: take(&self.served),
+            limited: take(&self.limited),
+            failed: take(&self.failed),
+            too_slow: take(&self.too_slow),
+            replaced: take(&self.replaced),
+        }
+    }
+}
+
 fn bump(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
@@ -222,6 +237,7 @@ fn bump(counter: &AtomicU64) {
 #[derive(Clone)]
 pub struct FilesAddress {
     inner: Arc<Inner>,
+    cdn: Option<Arc<cdn::Origin>>,
 }
 
 struct Inner {
@@ -261,6 +277,15 @@ struct Subject {
     bucket: String,
     key: String,
     lifetime: Lifetime,
+    /// The CDN fetches it, not a visitor.
+    cdn: Option<cdn::Fetch>,
+}
+
+impl Subject {
+    /// What the bytes count under.
+    fn counted(&self) -> &Arc<str> {
+        self.cdn.as_ref().map_or(&self.project, |cdn| &cdn.counted)
+    }
 }
 
 impl FilesAddress {
@@ -278,6 +303,7 @@ impl FilesAddress {
             ));
         }
         Ok(Self {
+            cdn: None,
             inner: Arc::new(Inner {
                 suffix: format!(".{}.{}", crate::tls::FILES_LABEL, cfg.platform_domain),
                 store,
@@ -305,15 +331,7 @@ impl FilesAddress {
     }
 
     pub fn drain_stats(&self) -> FilesStats {
-        let take = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
-        let c = &self.inner.counters;
-        FilesStats {
-            served: take(&c.served),
-            limited: take(&c.limited),
-            failed: take(&c.failed),
-            too_slow: take(&c.too_slow),
-            replaced: take(&c.replaced),
-        }
+        self.inner.counters.drain()
     }
 
     pub fn is_over_quota(&self, project_id: &str) -> bool {
@@ -373,9 +391,21 @@ impl FilesAddress {
 }
 
 /// One host label as project ids are written.
-fn is_project_label(label: &str) -> bool {
+pub(crate) fn is_project_label(label: &str) -> bool {
     (1..=63).contains(&label.len())
         && (label.bytes()).all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The bucket and key a request is for, `None` if its path names no key, or the status to refuse it
+/// with. Nothing here depends on what the store or the map holds.
+fn asked<B>(req: &Request<B>) -> Result<Option<(String, String)>, StatusCode> {
+    if !matches!(*req.method(), Method::GET | Method::HEAD) {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    if req.uri().query().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    path::parse(req.uri().path()).map_err(|_| StatusCode::BAD_REQUEST)
 }
 
 /// A public file that was found, and the answer to the request for it.
@@ -411,26 +441,29 @@ impl Inner {
     }
 
     async fn answer<B>(self: &Arc<Self>, hostname: &str, req: &Request<B>) -> Response<ProxyBody> {
-        let head = match *req.method() {
-            Method::GET => false,
-            Method::HEAD => true,
-            _ => return refuse(StatusCode::METHOD_NOT_ALLOWED),
-        };
-        // From here to the lookup, nothing depends on what the store or the map holds.
-        if req.uri().query().is_some() {
-            return refuse(StatusCode::BAD_REQUEST);
-        }
-        let Ok(path) = path::parse(req.uri().path()) else {
-            return refuse(StatusCode::BAD_REQUEST);
+        let path = match asked(req) {
+            Ok(path) => path,
+            Err(status) => return refuse(status),
         };
         let project = hostname.strip_suffix(&self.suffix).unwrap_or("");
-        let (true, Some((bucket, key))) = (is_project_label(project), path) else {
+        let (true, Some(file)) = (is_project_label(project), path) else {
             return refuse(StatusCode::NOT_FOUND);
         };
         if !self.requests.turn(project) {
             bump(&self.counters.limited);
             return refuse_for_now(StatusCode::TOO_MANY_REQUESTS);
         }
+        self.serve(project, file, None, req).await
+    }
+
+    /// `req`, a GET or HEAD for `(bucket, key)` of `project`, whose turn it is.
+    async fn serve<B>(
+        self: &Arc<Self>,
+        project: &str,
+        (bucket, key): (String, String),
+        cdn: Option<cdn::Fetch>,
+        req: &Request<B>,
+    ) -> Response<ProxyBody> {
         if self.is_over_quota(project) {
             return refuse(StatusCode::PAYMENT_REQUIRED);
         }
@@ -448,13 +481,22 @@ impl Inner {
             key,
             // Before the project is looked up, so that a delete from here on ends it.
             lifetime: self.served.lifetime(project),
+            cdn,
         });
         let limits = self.limits.project(project);
-        let found = self.look_up(&subject, &limits, head, req.headers());
+        let found = self.look_up(
+            &subject,
+            &limits,
+            req.method() == Method::HEAD,
+            req.headers(),
+        );
         let found = tokio::time::timeout(self.cfg.lookup_wait, found).await;
         let refused = match found.unwrap_or(Err(Refused::Busy)) {
             // It may have waited: a delete or the bandwidth cap since then counts.
             Ok(_) if subject.lifetime.is_over() => Refused::NoProject,
+            Ok(_) if (subject.cdn.as_ref()).is_some_and(|cdn| cdn.ended().is_some()) => {
+                Refused::Busy
+            }
             Ok(_) if self.is_over_quota(project) => return refuse(StatusCode::PAYMENT_REQUIRED),
             Ok(found) => {
                 bump(&self.counters.served);
@@ -467,7 +509,7 @@ impl Inner {
             Refused::Failed => bump(&self.counters.failed),
             Refused::Nothing => {
                 let answer = refuse(StatusCode::NOT_FOUND);
-                self.count(project, req, &answer);
+                self.count(subject.counted(), req, &answer);
                 return answer;
             }
             // Not counted: the name is the visitor's invention.
@@ -567,10 +609,10 @@ impl Inner {
     }
 
     /// Count an answer's head and its request's; the body counts itself.
-    fn count<B>(&self, project: &str, req: &Request<B>, resp: &Response<ProxyBody>) {
+    fn count<B>(&self, counted: &str, req: &Request<B>, resp: &Response<ProxyBody>) {
         // "HTTP/1.1 200 OK\r\n" and the blank line.
         let head = 19 + headers_bytes(resp.headers());
-        self.meter.add(project, request_head_bytes(req), head);
+        self.meter.add(counted, request_head_bytes(req), head);
     }
 
     fn send<B>(
@@ -581,7 +623,7 @@ impl Inner {
         limits: Arc<ProjectLimits>,
         slot: Slot,
     ) -> Response<ProxyBody> {
-        let project = subject.project.clone();
+        let counted_as = subject.counted().clone();
         let sending = req.extensions().get::<Visitor>().map(|visitor| {
             let sending = visitor.sending(self.clone());
             slot.sent_to(visitor);
@@ -607,7 +649,7 @@ impl Inner {
             );
             *resp.body_mut() = body.boxed_body();
         }
-        self.count(&project, req, &resp);
-        resp.map(|body| counted(body, self.meter.clone(), &project, slot, sending))
+        self.count(&counted_as, req, &resp);
+        resp.map(|body| counted(body, self.meter.clone(), &counted_as, slot, sending))
     }
 }

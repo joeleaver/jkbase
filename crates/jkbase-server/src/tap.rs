@@ -291,7 +291,7 @@ pub(crate) async fn ensure_runtime_source_guard_chain() -> Result<()> {
 /// source MAC / IPv4 source / ARP source, plus DROP 802.1Q VLAN-tagged frames outright (a
 /// tagged frame's outer ethertype is 0x8100, so `-p IPv4`/`-p ARP` would skip the source
 /// pins). Idempotent (`-C` before `-A`), so re-asserting a surviving TAP on wake is a
-/// no-op. Mirrors `build_orchestrator::ensure_source_guard` rule-for-rule.
+/// no-op. Mirrors `jkbase_build::ensure_source_guard` rule-for-rule.
 pub(crate) async fn install_tap_source_guard(tap: &str, ip: &str, mac: &str) -> Result<()> {
     let _guard = runtime_ebtables_lock().lock().await;
     ensure_runtime_source_guard_chain().await?;

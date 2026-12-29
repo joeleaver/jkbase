@@ -42,9 +42,9 @@ pub use store::ReadFault;
 pub use store::{
     Altered, BackupJob, BackupStanding, BackupView, GroupSent, GroupUpload, ListPage, ListV2Page,
     LocalObject, MAX_NOT_BACKED_UP_LISTED, MarkOutcome, MoveJob, MultipartUpload, NamedObject,
-    NotBackedUp, ObjectBody, ObjectError, ObjectMeta, ObjectStore, OpenOptions, OverdueFiles,
-    PendingSend, PutOptions, Readied, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader,
-    RemoteRecord, RemoteRetiredHook, RemoteState, RestoreOutcome, SentSegment, SettlePage,
-    StorageClass, SwapOutcome, TierUsage, UnnamedSegment, ViewPart, WaitingFile, WaitingFiles,
-    WaitingPage, let_go, new_segment_id, ready_open_indexes,
+    NotBackedUp, ObjectBody, ObjectChange, ObjectChangedHook, ObjectError, ObjectMeta, ObjectStore,
+    OpenOptions, OverdueFiles, PendingSend, PutOptions, Readied, RemoteCopy, RemoteGarbage,
+    RemotePlacement, RemoteReader, RemoteRecord, RemoteRetiredHook, RemoteState, RestoreOutcome,
+    SentSegment, SettlePage, StorageClass, SwapOutcome, TierUsage, UnnamedSegment, ViewPart,
+    WaitingFile, WaitingFiles, WaitingPage, let_go, new_segment_id, ready_open_indexes,
 };

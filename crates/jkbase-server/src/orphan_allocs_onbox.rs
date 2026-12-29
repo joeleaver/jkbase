@@ -118,7 +118,7 @@ async fn hibernated_vm_restores_after_restart_onbox() {
     };
     let logs = Arc::new(StdMutex::new(Vec::new()));
     let tee = Tee(logs.clone());
-    let _trace = crate::test_log::capture(
+    let _trace = jkbase_test_log::capture(
         tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(move || tee.clone())
