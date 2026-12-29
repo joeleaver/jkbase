@@ -279,8 +279,8 @@ The control store then has tables the older server doesn't know. It copies them 
 - **Only tables of text keys to bytes or to whole numbers,** the two kinds jkbase has so far. With any other kind, or a multimap table,
   there is **no control-store copy at all** until a newer server runs: the log names the table, and after two days the server
   alerts. (With a table it knows as another kind, the older server doesn't even start.) The same goes for a server from before it could copy unknown tables.
-- **A check VM as old as that server can't judge such copies.** Each new one "couldn't be checked: it has a table …", which is told every
-  day and never counts as good. The last good copy stays however long that lasts. **The newer ones don't: with a good copy there, they
+- **A check VM as old as that server can't judge such copies.** The report says every day that the newest one tried "couldn't be
+  checked: it has a table …", and none of them counts as good. The last good copy stays however long that lasts. **The newer ones don't: with a good copy there, they
   go at their time, 30 days after their upload (2 days in the hourly bucket).** So after a long time on the older server the only copy
   sure to stay is the one from before the table.
 
