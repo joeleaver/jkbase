@@ -23,7 +23,7 @@ async fn a_vm_at_rest_is_asked_at_its_own_address() {
     let vms = vms_of(&host);
     assert_eq!(vms.running().await.unwrap().len(), 1);
     let vm = vms.vm(APP).await.unwrap();
-    assert!(vms.is_same(&vm).await && vms.is_unchanged(&vm).await);
+    assert!(vms.is_same(&vm).await && vms.is_unchanged(&vm).await == Some(true));
     // The stand-in's empty body isn't an agent's.
     assert_eq!(vms.ask(&vm, 41).await, Answer::Odd);
     assert!(guest.was_asked("/_jkbase/health?disk=41 "));
@@ -35,7 +35,7 @@ async fn a_vm_at_rest_is_asked_at_its_own_address() {
     );
     // Another VM by the same name.
     host.plat().await.vm_incarnations.commit(APP);
-    assert!(!vms.is_same(&vm).await && !vms.is_unchanged(&vm).await);
+    assert!(!vms.is_same(&vm).await && vms.is_unchanged(&vm).await == Some(false));
 }
 
 /// Asleep, on its way there or back, moved, deployed, being stopped: nobody asks it, and an answer that
@@ -57,6 +57,12 @@ async fn a_vm_in_somebodys_hands_is_left_alone() {
     left_alone("locked").await;
     drop(lock);
     at_rest("the lock").await;
+
+    // Unless it only looks, as at a mail VM's fence.
+    let locks = host.plat().await.vm_locks.clone();
+    let look = locks.try_look(APP).unwrap();
+    at_rest("a look").await;
+    drop(look);
 
     let deploys = host.plat().await.deploying.begin(APP);
     left_alone("deployed").await;
@@ -139,9 +145,10 @@ async fn a_vm_whose_tap_is_down_isnt_asked() {
     slot.tap_device = format!("../../..{}", tap.display());
     store.save_vm_allocation(&slot).unwrap();
     let vm = vms.vm(APP).await.expect("its TAP is up");
-    assert!(vms.is_unchanged(&vm).await);
+    assert_eq!(vms.is_unchanged(&vm).await, Some(true));
     flags("0x1002\n");
-    assert!(!vms.is_unchanged(&vm).await, "a silence from before counts");
+    let unchanged = vms.is_unchanged(&vm).await;
+    assert_eq!(unchanged, Some(false), "a silence from before counts");
     let o = check(&vms, APP, &Before::default()).await;
     assert_eq!(o.verdict, Verdict::CantTell(Why::Changes));
     assert!(!guest.was_asked("disk="));
@@ -180,6 +187,27 @@ async fn a_mail_vm_at_its_steps_after_a_restore_isnt_asked() {
     assert!(!vms.is_same(&vm).await, "a silence from before counts");
     drop(at_steps);
     assert!(vms.is_same(&vm).await);
+}
+
+/// Which VM it is that can't be asked is told: its disk is copied without.
+#[tokio::test]
+async fn a_vm_without_an_address_is_told_from_none() {
+    let host = Host::new();
+    let vms = vms_of(&host);
+    assert_eq!(vms.vm(APP).await.err(), Some(NotNow::Changes));
+    assert_eq!(vms.current(APP).await, None);
+    let _fc = host.run_vm(APP).await;
+    let _guest = host.guest(APP, &[]).await;
+    let n = host.plat().await.vm_incarnations.current(APP);
+    assert_eq!(vms.current(APP).await, n);
+    host.unallocate(APP).await;
+    assert_eq!(vms.vm(APP).await.err(), n.map(NotNow::CutOff));
+    // In somebody's hands it is the same one still, and gone it is none.
+    let lock = lock_vm(&host.planes.platform, APP, READ_WAIT).await;
+    assert_eq!(vms.current(APP).await, n);
+    drop(lock);
+    host.plat().await.vms.remove(APP);
+    assert_eq!(vms.current(APP).await, None);
 }
 
 #[tokio::test]

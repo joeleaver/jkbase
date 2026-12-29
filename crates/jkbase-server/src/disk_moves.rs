@@ -14,6 +14,7 @@ mod pace;
 pub(crate) mod records;
 
 use crate::adoption::proc_alive_at;
+use crate::disk_health::moved::HUNG_MARK;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use held::Held;
@@ -25,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
 use std::time::Duration;
+use tracing::info;
 
 /// Where the records say that the VM's disk is: the disk's holder and the handoff record.
 pub(crate) trait Records {
@@ -123,13 +125,18 @@ pub(crate) fn doubt(pid: u32, starttime: u64) -> Doubt {
 pub(crate) const MARKS: &str = "/run";
 const MARK: &str = "jkbase-disk-write-lost";
 
-/// Remove the marks in `dir` of Firecrackers that are gone: they say nothing about any other. That of
-/// one that runs stays, whatever left it ([`Doubt`]).
+/// Remove the marks in `dir` of Firecrackers that are gone, of a lost write as of a hang after a move:
+/// they say nothing about any other. That of one that runs stays, whatever left it ([`Doubt`]).
 pub(crate) fn forget_the_gone(dir: &Path) -> std::io::Result<()> {
     for f in std::fs::read_dir(dir)? {
         let f = f?;
         let name = f.file_name();
-        let run = name.to_str().and_then(|n| n.strip_prefix(MARK));
+        let of = |n| {
+            [MARK, HUNG_MARK]
+                .iter()
+                .find_map(|m| str::strip_prefix(n, *m))
+        };
+        let run = name.to_str().and_then(of);
         let run = run.and_then(|r| r.strip_prefix('-')?.split_once('-'));
         let Some((Ok(pid), Ok(starttime))) = run.map(|(p, s)| (p.parse(), s.parse())) else {
             continue;
@@ -286,6 +293,30 @@ pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
     moved
 }
 
+/// One pause with no move in it, for a guest that may have missed a notice of its disk's: the resume gives
+/// it again. `note` comes last before the pause; if it fails there is none, as if it wouldn't
+/// [fit](pace::fits). `pause` is `None` if the VM wasn't touched. Blocks, as the moves do.
+pub(crate) fn pause_and_resume(
+    lock: &VmGuard,
+    api: &Api,
+    note: impl FnOnce() -> Result<()>,
+) -> Moved {
+    let _going = match may_move() {
+        Ok(g) => g,
+        Err(e) => return Moved::not(e),
+    };
+    let ready = pace::fits(api, pause::BUDGET, |_| Ok(())).and_then(|()| note());
+    let paused = ready.and_then(|()| pause::paused(api, pause::BUDGET, |_| Ok(())));
+    let o = match paused {
+        Ok(o) => o,
+        Err(e) => return Moved::not(e),
+    };
+    let moved = Moved::after(o);
+    let (ms, failed) = (moved.pause.map(|p| p.as_millis()), moved.error.is_some());
+    info!(vm = %lock.id(), on = ?moved.on, failed, ms, "paused and resumed a VM");
+    moved
+}
+
 /// Held for reading by every move, a sleep's too, its push before the pause included, and by the flush
 /// before a sleep: a push leaves a mark if it is cut off, and then the app has no copies until it boots
 /// anew. One in a disk's own sync can't be stopped, and is cut off if that takes longer than
@@ -339,11 +370,13 @@ mod tests {
         ];
         // Its pid is another's now.
         let gone = mark(&format!("-{me}-{}", began + 1));
-        for f in stay.iter().chain([&gone]) {
+        let hung = |began| dir.path().join(format!("{HUNG_MARK}-{me}-{began}"));
+        let (hangs, hung) = (hung(began), hung(began + 1));
+        for f in stay.iter().chain([&gone, &hangs, &hung]) {
             std::fs::write(f, "").unwrap();
         }
         forget_the_gone(dir.path()).unwrap();
-        assert!(!gone.exists());
+        assert!(!gone.exists() && !hung.exists() && hangs.exists());
         assert!(stay.iter().all(|f| f.exists()));
     }
 }

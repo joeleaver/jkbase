@@ -1,6 +1,8 @@
 //! One check of one VM: ask, look, ask again, until the looks add up to a verdict.
 
-use super::judge::{Answer, Look, OWN_WRITES, OwnDisk, Signals, Verdict, Why, is_quiet, judge};
+use super::judge::{
+    Answer, Look, OWN_WRITES, OwnDisk, Signals, Verdict, Why, had_cpu, is_quiet, judge,
+};
 use jkbase_substrate::device_io::DeviceIo;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -17,6 +19,8 @@ const LOOK_AGAIN: Duration = Duration::from_secs(5);
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum NotNow {
     Changes,
+    /// This one runs, but nobody is to ask it: cut off from the network, or without an address.
+    CutOff(u64),
     /// What says where it is can't be read in time.
     Hangs,
 }
@@ -26,10 +30,14 @@ pub(super) trait World {
     /// A VM that runs, as of one moment.
     type Vm;
     async fn vm(&self, id: &str) -> Result<Self::Vm, NotNow>;
+    fn incarnation(&self, vm: &Self::Vm) -> u64;
+    /// Which VM `id` is now, whoever is at work on it. `None` if there is none.
+    async fn current(&self, id: &str) -> Option<u64>;
     /// Whether it still is that VM, running and in nobody's hands.
     async fn is_same(&self, vm: &Self::Vm) -> bool;
-    /// [`is_same`](Self::is_same), and what the store says of it is as it was.
-    async fn is_unchanged(&self, vm: &Self::Vm) -> bool;
+    /// [`is_same`](Self::is_same), and it can still be asked where it was: not cut off, nor switched off.
+    /// `None` if only that can't be read in time.
+    async fn is_unchanged(&self, vm: &Self::Vm) -> Option<bool>;
     async fn ask(&self, vm: &Self::Vm, number: u64) -> Answer;
     async fn device(&self, vm: &Self::Vm) -> Option<DeviceIo>;
     async fn signals(&self, vm: &Self::Vm) -> Option<Signals>;
@@ -70,8 +78,22 @@ impl Outcome {
         }
     }
 
+    /// The oldest first.
+    pub(super) fn signals(&self) -> impl DoubleEndedIterator<Item = &Signals> {
+        self.looks.iter().filter_map(|l| l.signals.as_ref())
+    }
+
     pub(super) fn last_signals(&self) -> Option<&Signals> {
-        self.looks.iter().rev().find_map(|l| l.signals.as_ref())
+        self.signals().next_back()
+    }
+
+    /// Whether the guest hangs, for whoever does something about it.
+    pub(super) fn hangs(&self) -> bool {
+        match self.verdict {
+            Verdict::Guest => true,
+            Verdict::Silent => had_cpu(&self.signals().collect::<Vec<_>>()),
+            _ => false,
+        }
     }
 }
 
@@ -80,7 +102,7 @@ const CHANGES: Verdict = Verdict::CantTell(Why::Changes);
 pub(super) async fn check<W: World>(world: &W, id: &str, before: &Before) -> Outcome {
     let vm = match world.vm(id).await {
         Ok(vm) => vm,
-        Err(NotNow::Changes) => return Outcome::of(CHANGES),
+        Err(NotNow::Changes | NotNow::CutOff(_)) => return Outcome::of(CHANGES),
         Err(NotNow::Hangs) => return is_it_the_host(world).await,
     };
     if let Some(then) = &before.unless_busy
@@ -103,12 +125,18 @@ pub(super) async fn check<W: World>(world: &W, id: &str, before: &Before) -> Out
         let is_open = matches!(answer, Answer::Open | Answer::Silent);
         let in_doubt = is_open && begun.elapsed() >= DOUBT;
         let mut signals = None;
+        // Whatever was heard and seen is of this VM only if it was there all the while. A cut-off lasts
+        // for longer than it is between two of these looks, and may be over by the verdict. What can't
+        // be read is no change: the host's disk may hang.
+        let is_same;
         if in_doubt && looked.is_none_or(|l| l.elapsed() >= LOOK_AGAIN) {
             looked = Some(Instant::now());
             signals = world.signals(&vm).await;
+            is_same = world.is_unchanged(&vm).await != Some(false);
+        } else {
+            is_same = world.is_same(&vm).await;
         }
-        // Whatever was heard and seen is of this VM only if it was there all the while.
-        if !world.is_same(&vm).await {
+        if !is_same {
             return Outcome::of(CHANGES);
         }
         looks.push(Look {
@@ -141,7 +169,7 @@ async fn concluded<W: World>(
         Verdict::Well => world.device(vm).await,
         // It may be read from the disk that hangs, and says nothing about that.
         Verdict::Host { own: true } => None,
-        _ if !world.is_unchanged(vm).await => return Outcome::of(CHANGES),
+        _ if world.is_unchanged(vm).await != Some(true) => return Outcome::of(CHANGES),
         _ => None,
     };
     let seen = looks.iter().filter_map(|l| l.signals.as_ref());
@@ -178,4 +206,4 @@ fn wrote_since(then: &DeviceIo, now: &DeviceIo) -> bool {
 
 #[cfg(test)]
 #[path = "check_tests.rs"]
-mod tests;
+pub(super) mod tests;

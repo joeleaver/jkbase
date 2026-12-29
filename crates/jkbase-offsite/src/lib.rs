@@ -19,6 +19,7 @@ mod db_backup_tar;
 pub mod db_retention;
 #[cfg(test)]
 mod disk_allowance_tests;
+pub mod disk_answers;
 pub mod disk_copy;
 #[cfg(test)]
 mod disk_lanes_tests;

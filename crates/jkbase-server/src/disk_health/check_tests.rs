@@ -8,24 +8,33 @@ use std::cell::{Cell, RefCell};
 type Says = Box<dyn Fn(u32) -> Answer>;
 type With = Box<dyn Fn(u32, &mut Signals)>;
 
-struct Fake {
-    says: Says,
-    asked: RefCell<Vec<u64>>,
-    looked: Cell<u32>,
-    signals: With,
-    device: RefCell<Option<DeviceIo>>,
-    own: Box<dyn Fn(Duration) -> OwnDisk>,
-    own_asked: Cell<u32>,
+pub(in crate::disk_health) struct Fake {
+    pub(in crate::disk_health) says: Says,
+    /// How long each answer takes, and each look at the signals.
+    pub(in crate::disk_health) takes: (Duration, Duration),
+    pub(in crate::disk_health) asked: RefCell<Vec<u64>>,
+    pub(in crate::disk_health) looked: Cell<u32>,
+    pub(in crate::disk_health) signals: With,
+    pub(in crate::disk_health) device: RefCell<Option<DeviceIo>>,
+    pub(in crate::disk_health) own: Box<dyn Fn(Duration) -> OwnDisk>,
+    pub(in crate::disk_health) own_asked: Cell<u32>,
     /// The number of looks after which it is another VM.
-    same_for: u32,
-    unchanged: bool,
-    here: Result<(), fn() -> NotNow>,
+    pub(in crate::disk_health) same_for: u32,
+    /// When somebody is at work on it, from the test's start.
+    pub(in crate::disk_health) in_hands: Vec<std::ops::Range<Duration>>,
+    pub(in crate::disk_health) began: Instant,
+    /// By the time since the test's start.
+    pub(in crate::disk_health) unchanged: Box<dyn Fn(Duration) -> Option<bool>>,
+    /// Which VM it is once an answer is there; it was 1.
+    pub(in crate::disk_health) now: u64,
+    pub(in crate::disk_health) here: Result<(), fn() -> NotNow>,
 }
 
 impl Fake {
-    fn new(says: impl Fn(u32) -> Answer + 'static) -> Self {
+    pub(in crate::disk_health) fn new(says: impl Fn(u32) -> Answer + 'static) -> Self {
         Self {
             says: Box::new(says),
+            takes: Default::default(),
             asked: Default::default(),
             looked: Cell::new(0),
             signals: Box::new(|_, _| {}),
@@ -33,7 +42,10 @@ impl Fake {
             own: Box::new(|_| OwnDisk::Answers),
             own_asked: Cell::new(0),
             same_for: u32::MAX,
-            unchanged: true,
+            in_hands: vec![],
+            began: Instant::now(),
+            unchanged: Box::new(|_| Some(true)),
+            now: 1,
             here: Ok(()),
         }
     }
@@ -49,13 +61,22 @@ impl World for Fake {
     async fn vm(&self, _: &str) -> Result<(), NotNow> {
         self.here.map_err(|why| why())
     }
-    async fn is_same(&self, (): &()) -> bool {
-        self.asked.borrow().len() as u32 <= self.same_for
+    fn incarnation(&self, (): &()) -> u64 {
+        1
     }
-    async fn is_unchanged(&self, (): &()) -> bool {
-        self.unchanged
+    async fn current(&self, _: &str) -> Option<u64> {
+        (self.asked.borrow().len() as u32 <= self.same_for).then_some(self.now)
+    }
+    async fn is_same(&self, (): &()) -> bool {
+        let now = self.began.elapsed();
+        let is_taken = self.in_hands.iter().any(|t| t.contains(&now));
+        !is_taken && self.asked.borrow().len() as u32 <= self.same_for
+    }
+    async fn is_unchanged(&self, (): &()) -> Option<bool> {
+        (self.unchanged)(self.began.elapsed())
     }
     async fn ask(&self, (): &(), number: u64) -> Answer {
+        tokio::time::sleep(self.takes.0).await;
         let mut asked = self.asked.borrow_mut();
         asked.push(number);
         (self.says)(asked.len() as u32)
@@ -66,6 +87,7 @@ impl World for Fake {
     async fn signals(&self, (): &()) -> Option<Signals> {
         let mut s = still(Instant::now());
         (self.signals)(self.looked.replace(self.looked.get() + 1), &mut s);
+        tokio::time::sleep(self.takes.1).await;
         Some(s)
     }
     fn own_disk(&self, since: Instant) -> OwnDisk {
@@ -135,7 +157,12 @@ async fn an_answer_of_another_vm_counts_for_nothing() {
     assert_eq!(w.asked.borrow().len(), 7);
     // Cut off or switched off meanwhile, which only the store knows.
     let mut w = Fake::new(|_| Answer::Silent);
-    w.unchanged = false;
+    w.unchanged = Box::new(|_| Some(false));
+    assert_eq!(w.check().await.verdict, changes);
+    // Or cut off for a round of the fence loop, and back before the verdict.
+    let mut w = Fake::new(|_| Answer::Silent);
+    let cut_off = Duration::from_millis(100)..Duration::from_millis(30_100);
+    w.unchanged = Box::new(move |t| Some(!cut_off.contains(&t)));
     assert_eq!(w.check().await.verdict, changes);
     w.here = Err(|| NotNow::Changes);
     w.asked.borrow_mut().clear();
@@ -143,11 +170,25 @@ async fn an_answer_of_another_vm_counts_for_nothing() {
     assert!(w.asked.borrow().is_empty());
 }
 
+/// Whoever has it may have paused it, and for how long nobody can tell: none of that is a guest's silence.
+#[tokio::test(start_paused = true)]
+async fn a_vm_that_was_in_somebodys_hands_meanwhile_isnt_called_hung() {
+    let ms = Duration::from_millis;
+    let began = Instant::now();
+    let mut w = Fake::new(move |_| match began.elapsed() < ms(4_500) {
+        true => Answer::Open,
+        false => Answer::Silent,
+    });
+    w.in_hands = vec![ms(5_000)..ms(9_500)];
+    assert_eq!(w.check().await.verdict, Verdict::CantTell(Why::Changes));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_host_that_hangs_ends_it_too() {
     let host = Verdict::Host { own: true };
     let mut w = Fake::new(|_| Answer::Open);
     w.own = Box::new(OwnDisk::Waits);
+    w.unchanged = Box::new(|_| None);
     assert_eq!(w.check().await.verdict, host);
     // Not even the store can be read.
     w.here = Err(|| NotNow::Hangs);

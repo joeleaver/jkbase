@@ -3,9 +3,11 @@
 
 use super::check::{Before, Outcome};
 use super::judge::{Verdict, Why};
+use super::steps::Went;
 use crate::platform::unix_now;
 use crate::vm_identity::{VmRole, restarted_by_watchdog, split_vm_id};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -103,6 +105,8 @@ struct Report {
     tries: u32,
     /// The last try came to nothing.
     failed: bool,
+    /// Where it is, once it is written.
+    path: Option<PathBuf>,
 }
 
 impl Report {
@@ -138,6 +142,9 @@ pub(super) struct Day {
     pub slowest: Duration,
     pub would_restart: u64,
     pub unsaid: u64,
+    /// The steps taken, and those that healed the VM.
+    pub steps: BTreeMap<&'static str, u64>,
+    pub healed_by: BTreeMap<&'static str, u64>,
 }
 
 pub(super) struct Records {
@@ -341,11 +348,37 @@ impl Records {
         say
     }
 
-    /// The report that [`Self::note`] asked for came to nothing.
-    pub(super) fn no_report(&mut self, id: &str, incarnation: u64) {
+    /// The report that [`Self::note`] asked for is at `path`, or came to nothing.
+    pub(super) fn reported(&mut self, id: &str, incarnation: u64, path: Option<PathBuf>) {
         let r = self.vms.get_mut(id);
-        if let Some(r) = r.filter(|r| r.incarnation == incarnation) {
-            r.report.failed = r.report.tries > 0;
+        if let Some(r) = r.filter(|r| r.incarnation == incarnation && r.report.tries > 0) {
+            r.report.failed = path.is_none();
+            r.report.path = path;
+        }
+    }
+
+    /// The report of the hang that goes on.
+    pub(super) fn report_of(&self, id: &str) -> Option<PathBuf> {
+        self.vms.get(id)?.report.path.clone()
+    }
+
+    /// Nobody else asks it until [`Self::note`] or [`Self::stepped`].
+    pub(super) fn hold(&mut self, id: &str) {
+        if let Some(r) = self.vms.get_mut(id) {
+            r.is_asked = true;
+        }
+    }
+
+    /// Steps were taken for it, or none after all. What the last check found is still to be noted.
+    pub(super) fn stepped(&mut self, id: &str, went: &Went, now: Instant) {
+        for s in &went.steps {
+            *self.day.steps.entry(s.word()).or_default() += 1;
+        }
+        if let Some(s) = went.healed_by {
+            *self.day.healed_by.entry(s.word()).or_default() += 1;
+        }
+        if let Some(r) = self.vms.get_mut(id) {
+            (r.is_asked, r.due) = (false, now + IN_DOUBT);
         }
     }
 

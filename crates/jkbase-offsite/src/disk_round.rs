@@ -34,9 +34,10 @@
 //! only two: an outage of an hour or two costs a disk one of them, not both.
 //! One with more in use than can be read in time ([`DiskLimits::readable`]) is refused before it is
 //! frozen, an error at once, and looked at again after [`LAST_RETRY`]: it won't get smaller by itself.
-//! What is no failure (backups turned off, no disk, today's copies sent) is looked at again a
-//! [`TICK`] later; that the day's copies are sent, or that a mail disk is in between, is logged once a day
-//! for each disk ([`DiskState::to_say`]). While a snapshot that is neither lane's is in place nothing is copied, and nobody is
+//! What is no failure (backups turned off, no disk, today's copies sent, a running VM that isn't to be
+//! moved for now) is looked at again a [`TICK`] later; that the day's copies are sent, or that a mail disk
+//! is in between, is logged once a day for each disk ([`DiskState::to_say`]). While a snapshot that is
+//! neither lane's is in place nothing is copied, and nobody is
 //! blamed; an error says so every hour that lasts ([`Stuck`]).
 //!
 //! In memory alone: after a restart all that is due is tried at once, in turn. Only an upload that
@@ -55,6 +56,7 @@
 //! [`Store::mail_disks`]: jkbase_control::store::Store::mail_disks
 
 use super::copy_turns::{Owner, Turns};
+use super::disk_answers::{NoAnswer, Refused, SlowAnswer};
 use super::disk_copy::{Devices, Outcome, Shared, Skip, Stage, Turn};
 use super::disk_read::Ended;
 use super::files_copy::NIGHTLY_EVERY_SECS;
@@ -92,6 +94,12 @@ fn retry_after(nth: u32) -> Duration {
 
 /// What the owner is told of a copy that failed with `e`.
 fn why(e: &anyhow::Error) -> DiskCopyFailure {
+    if e.is::<NoAnswer>() {
+        return DiskCopyFailure::NoAnswer;
+    }
+    if e.is::<SlowAnswer>() {
+        return DiskCopyFailure::SlowAnswer;
+    }
     let seal = e.downcast_ref::<jkbase_backup::Error>();
     match (e.downcast_ref::<Ended>(), e.downcast_ref::<Stage>()) {
         (Some(Ended::TooBig), _) => DiskCopyFailure::TooBig,
@@ -184,6 +192,8 @@ pub(crate) struct DiskState {
     put_off_said: RefCell<HashMap<(ItemId, Skip), Instant>>,
     /// The lane of each disk that was found due, until it is copied.
     sizes: RefCell<HashMap<ItemId, Size>>,
+    /// Why a disk's VM wasn't moved when last asked, until it is copied: said once.
+    refused: RefCell<HashMap<ItemId, Refused>>,
     /// The large lane was handed a disk.
     handed_over: Notify,
     stuck: Cell<Option<Stuck>>,
@@ -359,6 +369,12 @@ impl Worker {
                             return Ok(());
                         }
                         Outcome::Skipped(Skip::Grown) => state.hand_over(item),
+                        Outcome::Skipped(Skip::Refused(why)) => {
+                            if state.is_new(item, why) {
+                                info!(project = %pid, item = %item, %why, "off-host disk copy: put off while the VM runs");
+                            }
+                            state.put_off(item, self.tick);
+                        }
                         Outcome::Skipped(
                             why @ (Skip::Off | Skip::NoDisk | Skip::Allowance | Skip::InBetween),
                         ) => {
@@ -561,6 +577,7 @@ impl DiskState {
         let live: HashSet<ItemId> = on.iter().map(|d| d.item).collect();
         self.waits.borrow_mut().retain(|i, _| live.contains(i));
         self.sizes.borrow_mut().retain(|i, _| live.contains(i));
+        self.refused.borrow_mut().retain(|i, _| live.contains(i));
         let mut said = self.put_off_said.borrow_mut();
         said.retain(|(i, _), _| live.contains(i));
         let mut stamps = self.shared.stamps.borrow_mut();
@@ -571,6 +588,12 @@ impl DiskState {
     fn copied(&self, item: &ItemId) {
         self.waits.borrow_mut().remove(item);
         self.sizes.borrow_mut().remove(item);
+        self.refused.borrow_mut().remove(item);
+    }
+
+    /// Whether that isn't why the disk was put off before.
+    fn is_new(&self, item: ItemId, why: Refused) -> bool {
+        self.refused.borrow_mut().insert(item, why) != Some(why)
     }
 
     pub(super) fn hand_over(&self, item: ItemId) {

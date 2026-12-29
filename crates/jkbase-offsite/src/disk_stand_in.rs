@@ -3,6 +3,7 @@
 //! at two snapshots at once, and at a device still open where it must be closed.
 
 use super::config::Setup;
+use super::disk_answers::NoAnswer;
 use super::disk_copy::{Devices, Disk, Frozen, Hold, NotFrozen, Stamp, Whose};
 use super::disk_limits::{DiskLimits, FsRoom};
 use super::keys::BackupKeys;
@@ -44,6 +45,8 @@ pub(super) struct Said {
     /// Projects whose freeze always fails.
     pub(super) broken: HashSet<String>,
     pub(super) not_exact: bool,
+    /// The guest, after its move.
+    pub(super) hangs: bool,
     pub(super) end_fails: bool,
     pub(super) memory: Option<Whose>,
     /// A read may still be under way when a snapshot is ended.
@@ -243,6 +246,12 @@ impl Hold for StandInHold {
         assert!(!is_open(&self.view), "the device is still being read");
         let not = self.said.lock().unwrap().not_exact;
         async move { if not { Err(anyhow!("torn")) } else { Ok(()) } }.boxed()
+    }
+
+    fn guest_was_well(&self) -> BoxFuture<'_, Result<()>> {
+        self.note("well?");
+        let not = self.said.lock().unwrap().hangs;
+        async move { if not { Err(NoAnswer.into()) } else { Ok(()) } }.boxed()
     }
 
     fn end(mut self: Box<Self>) -> BoxFuture<'static, Result<()>> {

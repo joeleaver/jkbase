@@ -77,7 +77,7 @@ async fn hear(checks: &mut Checks, id: &str, incarnation: u64, verdict: Verdict)
 
 async fn hear_at(checks: &mut Checks, id: &str, incarnation: u64, verdict: Verdict, now: Instant) {
     let o = found(verdict);
-    let task = checks.asked.spawn(async move { o });
+    let task = checks.asked.spawn(async move { Heard::Check(o, None) });
     checks.askers.insert(task.id(), (id.into(), incarnation));
     until("it ends", async || {
         checks.collect_at(now);
@@ -86,10 +86,38 @@ async fn hear_at(checks: &mut Checks, id: &str, incarnation: u64, verdict: Verdi
     .await;
 }
 
-/// Nobody but Firecracker's `GET /` hears of a verdict: the VM, its process, its lock, its disk and the
-/// platform's account of it are as before.
+/// The last questions may end with "guest" after the check was turned off.
 #[tokio::test]
-async fn no_verdict_does_anything_to_a_vm() {
+async fn turned_off_it_begins_no_step() {
+    let host = Host::new();
+    let _fc = host.run_vm(APP).await;
+    let guest = host.guest(APP, &[]).await;
+    let mut checks = Checks::new(Arc::new(vms_of(&host)));
+    checks.round().await;
+    let n = host.plat().await.vm_incarnations.current(APP).unwrap();
+    let log = Kept::default();
+    let _log = log.capture();
+    checks.vms.turn(true);
+    hear(&mut checks, APP, n, Verdict::Guest).await;
+    assert_eq!(log.count("the check was turned off"), 1);
+    assert!(!guest.was_asked("disk="));
+    // No step is taken without the hang's report, which is written meanwhile.
+    until("the report is written", async || {
+        checks.collect();
+        checks.reports.is_empty()
+    })
+    .await;
+    // As it would have.
+    checks.vms.turn(false);
+    hear(&mut checks, APP, n, Verdict::Guest).await;
+    assert!(guest.was_asked("disk="));
+}
+
+/// Only "guest" has the VM looked at once more, for a step, and as this guest doesn't hang, none is taken.
+/// Nobody but Firecracker's `GET /` hears of any other verdict. The VM, its process, its lock, its disk and
+/// the platform's account of it are as before.
+#[tokio::test]
+async fn no_verdict_but_guest_comes_near_a_step_and_none_restarts() {
     let host = Host::new();
     for id in [APP, "vmops-a.db"] {
         let mut fc = host.run_vm(id).await;
@@ -100,12 +128,15 @@ async fn no_verdict_does_anything_to_a_vm() {
         let log = Kept::default();
         let logs = log.capture();
         let mut now = Instant::now();
+        let mut may_ask = false;
         for verdict in every_verdict() {
+            may_ask |= verdict == Verdict::Guest;
             // Long enough for each rule that waits ten minutes.
             for _ in 0..5 {
                 now += records::LASTS / 2;
                 hear_at(&mut checks, id, before, verdict.clone(), now).await;
             }
+            assert_eq!(guest.was_asked("disk="), may_ask, "{id}: {verdict:?}");
         }
         drop(logs);
         // Once for "guest" and "silent", which follow each other.
@@ -130,7 +161,7 @@ async fn no_verdict_does_anything_to_a_vm() {
         }
         assert_eq!(host.starts(), 0);
         let _ = std::fs::remove_dir_all(dir);
-        assert!(!fc.killed(), "{id}");
+        assert!(!fc.killed_within(Duration::from_millis(100)), "{id}");
     }
 }
 
@@ -194,6 +225,31 @@ async fn a_vm_that_stalls_holds_up_no_other() {
     assert_eq!(checks.records.sizes().0, 1);
 }
 
+/// Another number would begin the mover's question anew.
+#[tokio::test]
+async fn a_vm_that_a_move_asks_is_left_out() {
+    let host = Host::new();
+    let _fc = host.run_vm(APP).await;
+    let guest = host.guest(APP, &[]).await;
+    let mut checks = Checks::new(Arc::new(vms_of(&host)));
+    let turn = checks.vms.turns.take(APP).await;
+    let round = async |checks: &mut Checks| {
+        checks.round().await;
+        checks.records.hurry();
+        checks.round().await;
+        until("it is done", async || {
+            checks.collect();
+            checks.askers.is_empty()
+        })
+        .await;
+    };
+    round(&mut checks).await;
+    assert!(!guest.was_asked("disk="));
+    drop(turn);
+    round(&mut checks).await;
+    assert!(guest.was_asked("disk="));
+}
+
 /// While the file is there, or can't be looked for, no VM is asked. A question on its way goes on to its
 /// end, and until then its VM isn't asked again.
 #[tokio::test]
@@ -224,14 +280,14 @@ async fn a_file_turns_it_off_and_on_again() {
         checks.askers.len() == 1
     })
     .await;
-    assert!(checks.is_off);
+    assert!(checks.vms.is_off());
     std::fs::remove_file(&file).unwrap();
     checks.round().await;
-    assert!(checks.is_off && checks.askers.len() == 1);
+    assert!(checks.vms.is_off() && checks.askers.len() == 1);
     checks.asked.abort_all();
     until("it is on again", async || {
         checks.round().await;
-        !checks.is_off
+        !checks.vms.is_off()
     })
     .await;
 }
@@ -284,7 +340,7 @@ async fn a_host_whose_disk_hangs_hangs_nothing_else() {
     let dir = host.dir.path().join("diagnostics/vmops-a");
     let write = || report::write(vms.clone(), APP.into(), n, found(Verdict::Guest));
     // Under way is not hanging.
-    assert!(write().await);
+    assert!(write().await.is_some());
     assert_eq!(reports(&dir), 1);
     assert!(began.elapsed() < Duration::from_secs(1));
     until("the host is in doubt", async || {
@@ -293,7 +349,7 @@ async fn a_host_whose_disk_hangs_hangs_nothing_else() {
     .await;
     let log = Kept::default();
     let _log = log.capture();
-    assert!(!write().await);
+    assert!(write().await.is_none());
     assert_eq!((reports(&dir), log.count("no report now")), (1, 1));
     assert!(matches!(
         vms.own_disk.ask(Instant::now()),
@@ -310,11 +366,17 @@ async fn a_report_is_of_the_vm_that_was_looked_at() {
     let vms = Arc::new(vms_of(&host));
     let n = host.plat().await.vm_incarnations.current(APP).unwrap();
     let dir = host.dir.path().join("diagnostics/vmops-a");
-    assert!(!report::write(vms.clone(), APP.into(), n + 1, found(Verdict::Guest)).await);
+    let other = report::write(vms.clone(), APP.into(), n + 1, found(Verdict::Guest));
+    assert_eq!(other.await, None);
     assert_eq!(reports(&dir), 0);
-    assert!(report::write(vms, APP.into(), n, found(Verdict::Guest)).await);
-    let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
-    let text = std::fs::read_to_string(file.path()).unwrap();
+    let path = report::write(vms.clone(), APP.into(), n, found(Verdict::Guest));
+    let path = path.await.unwrap();
+    report::add(&vms.aside, APP, path.clone(), "a step".into()).await;
+    let gone = dir.join("gone");
+    report::add(&vms.aside, APP, gone.clone(), "a step".into()).await;
+    assert!(!gone.exists());
+    let text = std::fs::read_to_string(path).unwrap();
+    assert!(text.ends_with(" a step\n"), "{text}");
     for part in [
         "(App)",
         "Guest",
@@ -344,7 +406,9 @@ async fn each_vm_of_a_project_has_its_own_report() {
     let _log = log.capture();
     let write = async |id: &str| {
         let n = host.plat().await.vm_incarnations.current(id).unwrap();
-        report::write(vms.clone(), id.into(), n, found(Verdict::Guest)).await
+        report::write(vms.clone(), id.into(), n, found(Verdict::Guest))
+            .await
+            .is_some()
     };
     assert!(write(db).await, "it waits for the app's");
     assert!(!write(APP).await);
@@ -444,35 +508,51 @@ fn one_alert_for_all_vms_that_the_host_holds_up() {
 }
 
 #[test]
-fn each_kind_has_its_line_and_says_that_nothing_was_done() {
+fn each_kind_has_its_line_and_says_what_is_done() {
     let say = |line| Say {
         line,
         ..Say::default()
     };
-    let told = |v: Verdict, s: Say| {
+    let told_with = |v: Verdict, s: Say, no_steps| {
         let log = Kept::default();
         let _log = log.capture();
-        tell("shop.db", &found(v), &s);
+        tell("shop.db", &found(v), &s, no_steps);
         String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
     };
+    let told = |v, s| told_with(v, s, None);
     assert_eq!(told(Verdict::Guest, Say::default()), "");
-    for (kind, v, level, what) in [
+    let had = told_with(
+        Verdict::Guest,
+        say(Some(Some(Kind::Guest))),
+        Some("had them"),
+    );
+    assert!(had.contains("had them") && !had.contains("pause"), "{had}");
+    let nothing = "nothing is done";
+    for (kind, v, level, what, then) in [
         (
             Kind::Host,
             Verdict::Host { own: false },
             "INFO",
             "the host holds up",
+            nothing,
         ),
-        (Kind::Guest, Verdict::Guest, "ERROR", "disk doesn't answer"),
+        (
+            Kind::Guest,
+            Verdict::Guest,
+            "ERROR",
+            "disk doesn't answer",
+            "a pause and resume",
+        ),
         (
             Kind::Silent,
             Verdict::Silent,
             "WARN",
             "agent doesn't answer",
+            nothing,
         ),
     ] {
         let line = told(v, say(Some(Some(kind))));
-        for part in [level, what, "shop.db", "Db", kind.word(), "nothing is done"] {
+        for part in [level, what, "shop.db", "Db", kind.word(), then] {
             assert!(line.contains(part), "{part}: {line}");
         }
         assert_eq!(line.lines().count(), 1);

@@ -41,7 +41,10 @@ async fn a_copy_goes_step_by_step() {
     let image = std::fs::read(r.devices.image("p")).unwrap();
     let before = now_unix();
     assert_eq!(copy(&r, &p, &limits()).await.unwrap(), Outcome::Copied);
-    assert_eq!(r.log(), ["freeze p 0", "exact? p 0", "end p 0"]);
+    assert_eq!(
+        r.log(),
+        ["freeze p 0", "exact? p 0", "well? p 0", "end p 0"]
+    );
     r.assert_nothing_left();
 
     // The provider mints its ids in order.
@@ -92,7 +95,7 @@ async fn a_key_that_cannot_be_confirmed_stops_it_before_the_disk() {
 #[tokio::test]
 async fn a_failure_leaves_nothing_behind() {
     type Break = fn(&Rig);
-    let cases: [(&str, Break, &[&str]); 5] = [
+    let cases: [(&str, Break, &[&str]); 6] = [
         (
             "frozen",
             |r| {
@@ -112,6 +115,11 @@ async fn a_failure_leaves_nothing_behind() {
             &["freeze p 0", "exact? p 0", "end p 0"],
         ),
         (
+            "its guest hangs",
+            |r| r.devices.said().hangs = true,
+            &["freeze p 0", "exact? p 0", "well? p 0", "end p 0"],
+        ),
+        (
             "sealed",
             |r| {
                 let work = r.worker.setup.work_dir.clone();
@@ -126,7 +134,7 @@ async fn a_failure_leaves_nothing_behind() {
                 let mut s3 = r.s3.state();
                 (s3.puts_allowed, s3.refuse_puts_after) = (1, true);
             },
-            &["freeze p 0", "exact? p 0", "end p 0"],
+            &["freeze p 0", "exact? p 0", "well? p 0", "end p 0"],
         ),
     ];
     for (what, broken, steps) in cases {
@@ -174,7 +182,10 @@ async fn a_dropped_copy_leaves_nothing_behind() {
         _ = copy(&r, &p, &limits) => panic!("it can't end"),
         () = arrived.notified() => {}
     }
-    assert_eq!(r.log(), ["freeze p 0", "exact? p 0", "end p 0"]);
+    assert_eq!(
+        r.log(),
+        ["freeze p 0", "exact? p 0", "well? p 0", "end p 0"]
+    );
     r.assert_no_copy(&p.1);
 }
 
@@ -244,7 +255,10 @@ async fn turned_off_as_the_reading_ends_nothing_is_sent() {
     };
     let copied = copy(&r, &p, &limits).await.unwrap();
     assert_eq!(copied, Outcome::Skipped(Skip::Off));
-    assert_eq!(r.log(), ["freeze p 0", "exact? p 0", "end p 0"]);
+    assert_eq!(
+        r.log(),
+        ["freeze p 0", "exact? p 0", "well? p 0", "end p 0"]
+    );
     assert_eq!(r.held("o/"), 0);
     r.assert_no_copy(&p.1);
 }
@@ -336,7 +350,7 @@ async fn a_file_missing_at_the_provider_is_sent_once_more() {
     r.log();
     r.s3.state().miss_heads = 1;
     assert_eq!(copy(&r, &p, &limits()).await.unwrap(), Outcome::Copied);
-    assert_eq!(r.log().len(), 3, "frozen once");
+    assert_eq!(r.log().len(), 4, "frozen once");
     let record = &r.records()[0];
     let name = format!("o/{}", record.files[0].id.to_hex());
     let versions = r.s3.state().objects[&name].clone();
@@ -603,7 +617,7 @@ async fn a_disk_that_may_have_changed_is_copied_whole() {
         let log = r.log();
         let asks = log.iter().filter(|l| l.starts_with("unchanged?")).count();
         assert_eq!(asks, asked, "{what}");
-        assert_eq!(log.len(), asks + 3, "{what}");
+        assert_eq!(log.len(), asks + 4, "{what}");
     }
 }
 

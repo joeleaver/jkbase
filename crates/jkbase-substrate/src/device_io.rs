@@ -44,6 +44,12 @@ pub fn of_vm(copies: &Copies, id: &str, pid: u32) -> Result<Option<DeviceIo>> {
     among(Path::new(DEVICES), &open, &live, &copies.img(id))
 }
 
+/// The writes that device number `dev` has completed since it is there.
+pub(crate) fn writes_of(dev: u64) -> Result<u64> {
+    let number = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    Ok(read(&Path::new(DEVICES).join(&number), &number, false)?.writes)
+}
+
 /// The one of `numbers` that is called `live` or, if none is, a loop on `img`.
 fn among(
     devices: &Path,

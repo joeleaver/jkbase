@@ -19,10 +19,12 @@ mod removal;
 mod steps;
 mod watch;
 
+use crate::device_io::writes_of;
 use crate::dm::{self, Device, Target};
 use crate::localloop_disk::validate_id;
 use crate::loop_dev::{self, backing};
 use crate::loops::{Loops, identity};
+use crate::page_cache::pages;
 use crate::{Result, SubstrateError};
 pub use doubt::Doubt;
 pub use leftovers::{Leftover, has_open, has_open_still, loop_open_by};
@@ -512,6 +514,15 @@ impl CopyDevices {
             Some(d) if d == self.live => Ok(()),
             d => err(format!("{} is not as it was made: {d:?}", self.live_name)),
         }
+    }
+
+    /// Whether any write came to the live device. The VM alone writes to it, and it had none before the
+    /// move, so this is known without asking the guest. Opened only for the look.
+    pub fn was_written(&self) -> Result<bool> {
+        self.check_live()?;
+        // In this order: a page is unwritten until its write is counted.
+        let unwritten = pages(&File::open(&self.node)?)?.unwritten;
+        Ok(unwritten != 0 || writes_of(self.live.dev)? != 0)
     }
 
     fn check_frozen(&self) -> Result<Device> {

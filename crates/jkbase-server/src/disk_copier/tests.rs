@@ -2,10 +2,14 @@
 
 use super::*;
 use crate::data_disk::DisksByRole;
+use crate::disk_health::moved::tests::counted;
+use crate::disk_health::mover::Look;
+use crate::offsite::disk_answers::{NoAnswer, Refused};
 use crate::offsite::disk_copy::Hold;
 use crate::vm_test_host::Host;
 use jkbase_orch::vm::{JailConfig, VmInstance};
 use jkbase_substrate::FlockLease;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 const ID: &str = "vmops-a";
@@ -191,6 +195,67 @@ fn only_a_held_loop_is_worth_another_try_at_once() {
     assert!(matches!(other, NotFrozen::Failed(_)));
 }
 
+/// `ID`'s VM as one that was just asked, and whose agent knows of no disk.
+async fn asked(h: &Host) -> Option<Baseline> {
+    let incarnation = h.plat().await.vm_incarnations.current(ID)?;
+    let known = Known::Unsaid;
+    Some(Baseline { incarnation, known })
+}
+
+/// Asked again under the lock, as what was asked for before it may be another VM's.
+#[tokio::test]
+async fn only_the_vm_that_was_asked_is_moved() {
+    let h = Host::new();
+    let c = copier(&h).await;
+    let _vm = h.run_vm(ID).await;
+    let fc = h.plat().await.vms[ID].process().unwrap();
+    let take = async |before| {
+        let (c, lock) = (c.clone(), h.plat().await.vm_locks.try_lock(ID).unwrap());
+        spawn_blocking(move || c.take(&lock, before)).await.unwrap()
+    };
+    let before = asked(&h).await;
+    let far = |e: anyhow::Error| assert!(!e.is::<NoAnswer>(), "{e:#}");
+    far(take(before).await.err().expect("it is on no loop"));
+    assert!(take(None).await.unwrap().is_none(), "nobody asked it");
+    h.plat().await.vm_incarnations.commit(ID);
+    assert!(take(before).await.unwrap().is_none(), "another VM");
+
+    // It hung after an earlier move: neither asked nor given devices, and refused under the lock too.
+    let checks = h.plat().await.disk_checks.clone();
+    crate::disk_health::mover::tests::hung(&checks, ID, &fc);
+    let e = take(asked(&h).await).await.err().unwrap();
+    assert_eq!(e.downcast_ref(), Some(&Refused::Hung), "{e:#}");
+    let guest = h.guest(ID, &[]).await;
+    let Err(NotFrozen::Refused(Refused::Hung)) = c.freeze(ID).await else {
+        panic!("moved again, or a failure");
+    };
+    assert!(!guest.was_asked("disk="));
+    // Asleep, it is copied as any other: as far as it gets here.
+    h.plat().await.vms.remove(ID);
+    h.plat().await.disk_tokens.remove(ID);
+    far(take(None).await.err().unwrap());
+}
+
+/// An agent that knows nothing of disks is no reason not to copy. Its guest is flushed as before.
+#[tokio::test]
+async fn an_older_agent_stops_no_copy() {
+    let h = Host::new();
+    let c = copier(&h).await;
+    let _vm = h.run_vm(ID).await;
+    let guest = h.guest(ID, &[]).await;
+    let before = c.before_the_move(ID, Instant::now()).await.unwrap();
+    assert_eq!(before, asked(&h).await);
+    assert!(guest.was_asked("disk=") && guest.was_asked("/_jkbase/sync"));
+    // Nor is one that nobody can ask.
+    h.unallocate(ID).await;
+    let before = c.before_the_move(ID, Instant::now()).await.unwrap();
+    assert_eq!(before.unwrap().known, Known::CutOff);
+    // In somebody's hands: later.
+    let _lock = h.plat().await.vm_locks.try_lock(ID);
+    let busy = c.before_the_move(ID, Instant::now()).await.unwrap_err();
+    assert!(matches!(why_not(busy, false), NotFrozen::InUse(_)));
+}
+
 /// By the look before anything is prepared, and by the one under the lock: a jail changes neither.
 #[tokio::test]
 async fn a_jailed_vm_is_taken_on_as_any_other() {
@@ -199,7 +264,8 @@ async fn a_jailed_vm_is_taken_on_as_any_other() {
     let vm = h.run_vm(ID).await;
     let take = async || {
         let (c, lock) = (c.clone(), h.plat().await.vm_locks.try_lock(ID).unwrap());
-        let taken = spawn_blocking(move || c.take(&lock)).await.unwrap();
+        let before = asked(&h).await;
+        let taken = spawn_blocking(move || c.take(&lock, before)).await.unwrap();
         format!("{:#}", taken.err().unwrap())
     };
     let (agent, plain) = (c.agent_of(ID).await.unwrap(), take().await);
@@ -233,7 +299,7 @@ async fn a_disk_that_may_be_in_use_isnt_taken_for_a_sleeping_one() {
     asleep(&h, b"disk");
     let take = async || {
         let (c, lock) = (c.clone(), h.plat().await.vm_locks.try_lock(ID).unwrap());
-        let taken = spawn_blocking(move || c.take(&lock)).await.unwrap();
+        let taken = spawn_blocking(move || c.take(&lock, None)).await.unwrap();
         taken.err().unwrap()
     };
     let in_use = |e: anyhow::Error, says: &str| {
@@ -319,6 +385,13 @@ fn is_on_main() -> bool {
 
 /// A holding that says on `ended` that its end came to its end, on the right threads.
 fn holding(main: &tokio::runtime::Runtime) -> (Box<Holding>, mpsc::Receiver<bool>) {
+    holding_with(main, None)
+}
+
+fn holding_with(
+    main: &tokio::runtime::Runtime,
+    look: Option<Look>,
+) -> (Box<Holding>, mpsc::Receiver<bool>) {
     let (say, ended) = mpsc::channel();
     let end = async move {
         let here = is_on_main();
@@ -330,7 +403,10 @@ fn holding(main: &tokio::runtime::Runtime) -> (Box<Holding>, mpsc::Receiver<bool
         true => Ok(()),
         false => bail!("on the job's thread"),
     };
-    (Box::new(Holding::new(main.handle(), ID, exact, end)), ended)
+    (
+        Box::new(Holding::new(main.handle(), ID, exact, look, end)),
+        ended,
+    )
 }
 
 /// Ended, dropped, or its end not waited for: it ends once, on the main runtime.
@@ -363,6 +439,60 @@ fn a_snapshot_ends_once_whatever_becomes_of_the_copy() {
     }));
     assert!(panicked.is_err());
     once(ended, "panicked");
+}
+
+/// It says how the guest was, and ends all the same. One that slept was asked nothing.
+#[test]
+fn a_guest_that_hangs_voids_its_copy_and_not_its_end() {
+    let (main, job) = (main_runtime(), tokio::runtime::Runtime::new().unwrap());
+    let (hold, _ended) = holding(&main);
+    job.block_on(hold.guest_was_well()).unwrap();
+    let look = main.block_on(async { crate::disk_health::mover::tests::hangs() });
+    let (hold, ended) = holding_with(&main, Some(look));
+    let e = job.block_on(hold.guest_was_well()).unwrap_err();
+    assert!(e.is::<NoAnswer>(), "{e:#}");
+    job.block_on(hold.end()).unwrap();
+    assert_eq!(ended.recv_timeout(SOON), Ok(true));
+}
+
+/// The way back can heal a hang. It waits until that is told, whether or not anybody asked how the guest
+/// was: a disk read in no time, and one whose reading failed.
+#[tokio::test(start_paused = true)]
+async fn a_hang_that_the_way_back_heals_is_still_told() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let sub = tracing_subscriber::fmt().with_writer(Arc::new(log.reopen().unwrap()));
+    let _on = jkbase_test_log::capture(sub.finish());
+    let pid = std::process::id();
+    let starttime = crate::adoption::proc_starttime(pid).unwrap();
+    let fc = FcProcess { pid, starttime };
+    let copy = async |is_asked: bool| {
+        let (_dir, shared) = crate::disk_health::mover::tests::shared();
+        let healed = Arc::new(AtomicBool::new(false));
+        let look = crate::disk_health::mover::tests::hangs_until(&shared, ID, fc, healed.clone());
+        let began = tokio::time::Instant::now();
+        let way_back = async move {
+            healed.store(true, Ordering::SeqCst);
+            Ok(())
+        };
+        let main = Handle::current();
+        let hold = Box::new(Holding::new(&main, ID, || Ok(()), Some(look), way_back));
+        if is_asked {
+            let e = hold.guest_was_well().await.unwrap_err();
+            assert!(e.is::<NoAnswer>(), "{e:#}");
+        }
+        hold.end().await.unwrap();
+        assert!(began.elapsed() <= SETTLES);
+        let moves = crate::disk_health::mover::tests::moves_of(&shared);
+        assert_eq!(moves.may_move(&fc), Err(Refused::Hung));
+        assert_eq!(counted(moves), 1);
+    };
+    let both = async {
+        copy(true).await;
+        copy(false).await;
+    };
+    tokio::task::LocalSet::new().run_until(both).await;
+    let said = std::fs::read_to_string(log.path()).unwrap();
+    assert_eq!(said.matches("doesn't answer since it was moved").count(), 2);
 }
 
 /// What a caller that is gone, or tired of waiting, asked for is made all the same and then dropped,

@@ -183,7 +183,12 @@ fn the_view_stays_and_the_live_disk_goes_on() {
     assert!(d.open_frozen().is_err(), "nothing to read before the move");
     lab.there(&d).unwrap();
     assert!(d.there(&b, &lab.doubt()).is_err(), "one move per copy");
+    assert!(!d.was_written().unwrap(), "by the move itself");
+    let vm = lab.vm.as_ref().unwrap();
+    vm.write_all_at(&[3; 4096], (MB / 2) as u64).unwrap();
+    assert!(d.was_written().unwrap(), "in the cache");
     lab.write(3, MB / 2, MB);
+    assert!(d.was_written().unwrap(), "written down");
     let v = view(&d).unwrap();
     assert!(v[..MB].iter().all(|b| *b == 2) && v[MB..].iter().all(|b| *b == 1));
     d.still_exact().unwrap();

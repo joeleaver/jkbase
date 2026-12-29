@@ -45,6 +45,11 @@ impl HostDisk {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn dir(&self) -> &Path {
+        self.file.parent().unwrap()
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }

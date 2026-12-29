@@ -39,7 +39,17 @@ pub(crate) async fn lock_vm(
     VmLocks::queue(queued, wait).await
 }
 
-type Entries = Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
+type Entries = Mutex<HashMap<String, Entry>>;
+
+#[derive(Default)]
+struct Entry {
+    lock: Weak<tokio::sync::Mutex<()>>,
+    /// Whoever holds it has it by [`VmLocks::try_look`].
+    is_looked_at: bool,
+}
+
+/// How often a holder has the lock's `Arc`: in the held lock and in the seat.
+const HOLDER: usize = 2;
 
 /// The locks somebody holds or waits for. An id nobody asks for costs nothing, deleted or not.
 #[derive(Clone, Default)]
@@ -57,17 +67,20 @@ struct Seat {
     entries: Arc<Entries>,
     id: String,
     lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    only_looks: bool,
 }
 
 impl VmLocks {
     fn seat(&self, id: &str) -> (Seat, Arc<tokio::sync::Mutex<()>>) {
         let mut entries = self.0.lock().unwrap();
-        let lock = entries.get(id).and_then(Weak::upgrade).unwrap_or_default();
-        entries.insert(id.to_string(), Arc::downgrade(&lock));
+        let entry = entries.entry(id.to_string()).or_default();
+        let lock = entry.lock.upgrade().unwrap_or_default();
+        entry.lock = Arc::downgrade(&lock);
         let seat = Seat {
             entries: self.0.clone(),
             id: id.to_string(),
             lock: Some(lock.clone()),
+            only_looks: false,
         };
         (seat, lock)
     }
@@ -81,11 +94,14 @@ impl VmLocks {
         Some(VmGuard { _held, seat })
     }
 
-    /// Whether somebody has `id`'s lock or queues for it. Unlike [`Self::try_lock`] it takes no seat, which
-    /// a sleep would see and be called off for.
+    /// Whether somebody has `id`'s lock or queues for it, but for [`Self::try_look`]. Unlike
+    /// [`Self::try_lock`] it takes no seat, which a sleep would see and be called off for.
     pub(crate) fn is_taken(&self, id: &str) -> bool {
         let entries = self.0.lock().unwrap();
-        entries.get(id).is_some_and(|lock| lock.strong_count() > 0)
+        entries.get(id).is_some_and(|e| {
+            let looks = if e.is_looked_at { HOLDER } else { 0 };
+            e.lock.strong_count() > looks
+        })
     }
 
     /// `id`'s lock if it is free: for loops that serve every app and may not wait for one.
@@ -93,6 +109,15 @@ impl VmLocks {
         let (seat, lock) = self.seat(id);
         let _held = lock.try_lock_owned().ok()?;
         Some(VmGuard { _held, seat })
+    }
+
+    /// [`Self::try_lock`] for whoever only keeps others off, and never pauses, stops or moves the VM: it
+    /// doesn't count as taken.
+    pub(crate) fn try_look(&self, id: &str) -> Option<VmGuard> {
+        let mut vm = self.try_lock(id)?;
+        vm.seat.only_looks = true;
+        self.0.lock().unwrap().get_mut(id)?.is_looked_at = true;
+        Some(vm)
     }
 }
 
@@ -104,8 +129,7 @@ impl VmGuard {
 
     /// Whether somebody else queues for it, or just looked whether it is free.
     pub(crate) fn waited_for(&self) -> bool {
-        // The held lock and the seat have one each.
-        self.seat.lock.as_ref().map_or(0, Arc::strong_count) > 2
+        self.seat.lock.as_ref().map_or(0, Arc::strong_count) > HOLDER
     }
 }
 
@@ -114,8 +138,11 @@ impl Drop for Seat {
         // Under the map's lock, so that nobody can take a seat between the count and the removal.
         let mut entries = self.entries.lock().unwrap();
         self.lock = None;
-        if entries.get(&self.id).is_some_and(|w| w.strong_count() == 0) {
-            entries.remove(&self.id);
+        if let Some(entry) = entries.get_mut(&self.id) {
+            entry.is_looked_at &= !self.only_looks;
+            if entry.lock.strong_count() == 0 {
+                entries.remove(&self.id);
+            }
         }
     }
 }
@@ -159,6 +186,22 @@ mod tests {
         assert!(!a.waited_for());
         drop(a);
         assert!(!l.is_taken("a"));
+    }
+
+    /// It keeps others off like any holder. Whoever wants the VM meanwhile counts, and so does the next.
+    #[tokio::test]
+    async fn one_that_only_looks_doesnt_take_it() {
+        let l = VmLocks::default();
+        let look = l.try_look("a").unwrap();
+        assert!(l.try_lock("a").is_none() && l.try_look("a").is_none());
+        assert!(!l.is_taken("a"));
+        let next = l.seat("a");
+        assert!(l.is_taken("a"));
+        drop(look);
+        let next = VmLocks::queue(next, SHORT).await.unwrap();
+        assert!(l.is_taken("a"));
+        drop(next);
+        assert_eq!(entries(&l), 0);
     }
 
     /// Nothing is kept for an id once the last holder or waiter is gone, whichever leaves last.

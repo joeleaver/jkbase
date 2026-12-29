@@ -12,8 +12,8 @@
 //!    no snapshot left over, no more in use than can be read in time, and room with a fifth of the disk
 //!    still free, all by what the disk takes up now.
 //! 4. Freeze, read and seal to a temp file ([`super::disk_read`]), ask whether what was read was
-//!    exact, and end the snapshot. **Only then upload**: the snapshot lives for the reading, never
-//!    for the network.
+//!    exact and the VM's guest was well after its move, and end the snapshot. **Only then upload**: the
+//!    snapshot lives for the reading, never for the network.
 //! 5. The provider must hold the file, or it is sent once more; then the record, then its row, with
 //!    what the disk takes up, which it is billed on. **The upload counts against the allowance from its
 //!    start**, whatever comes of it: turning backups off and on would else buy any number of them.
@@ -36,6 +36,7 @@
 //!   that, and the next copy waits for it.
 
 use super::copy_job::catalogue_file;
+use super::disk_answers::Refused;
 use super::disk_limits::{DiskLimits, check_room};
 use super::disk_read::{DiskReader, Ended};
 use super::part_lists::file_ref;
@@ -126,6 +127,11 @@ pub trait Hold: Send {
     /// that moment? An error if it wasn't, or can't be told.
     fn still_exact(&self) -> BoxFuture<'_, Result<()>>;
 
+    /// Asked after [`Self::still_exact`]: was the VM's guest well after the move that the copy began
+    /// with? An error if it wasn't, or can't be told in time. Whatever is said, the snapshot still ends:
+    /// [`Self::end`] waits for the same, and no longer.
+    fn guest_was_well(&self) -> BoxFuture<'_, Result<()>>;
+
     /// End the snapshot, bring the app back to its plain loop and remove what was made for it. By then
     /// `image` and `view` are closed, but for a read that hangs in the kernel. An error means the
     /// sweeper goes on with it.
@@ -167,6 +173,8 @@ pub enum NotFrozen {
     Briefly(anyhow::Error),
     /// Somebody else has the disk, or may have: a boot, a sleep, a deploy, a VM not proven dead.
     InUse(anyhow::Error),
+    /// The VM runs and isn't to be moved for now. Its disk is as good as any.
+    Refused(Refused),
     Failed(anyhow::Error),
 }
 
@@ -253,6 +261,8 @@ pub(crate) enum Skip {
     Grown,
     /// The server is going down.
     Stopping,
+    /// The VM isn't to be moved for as long as it runs, or as the operator says.
+    Refused(Refused),
     /// A mail disk that is half of one state and half of the next: its server's upgrade is under way, or
     /// its restore isn't through ([`MailboxPlane::disk_in_between`], [`Devices::being_restored`]).
     InBetween,
@@ -496,6 +506,7 @@ impl Worker {
                 Ok(frozen) => return Ok(Ok((taken_unix, frozen))),
                 Err(NotFrozen::NoDisk) => return Ok(Err(Skip::NoDisk)),
                 Err(NotFrozen::Stopping) => return Ok(Err(Skip::Stopping)),
+                Err(NotFrozen::Refused(why)) => return Ok(Err(Skip::Refused(why))),
                 Err(NotFrozen::Briefly(e)) if tries < FREEZE_TRIES => {
                     info!(project = %pid, error = %format!("{e:#}"),
                         "off-host disk copy: a device was held; trying again");
@@ -545,7 +556,14 @@ impl Worker {
         let read = match read {
             Err(e) if !failed_source(&e) => Err(e),
             read => match (hold.still_exact().await, read) {
-                (Ok(()), read) => read,
+                (Ok(()), Ok(read)) => {
+                    let well = hold
+                        .guest_was_well()
+                        .await
+                        .context("the copy doesn't count");
+                    well.context(Stage::Exact).map(|()| read)
+                }
+                (Ok(()), Err(e)) => Err(e),
                 (Err(not), Ok(_)) => Err(not
                     .context("what was read may not be the disk as it was at one moment")
                     .context(Stage::Exact)),

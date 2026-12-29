@@ -208,6 +208,8 @@ pub(crate) struct PlatformState {
     /// The proxy's version table (shared with the control plane): a project marked
     /// needs-redeploy leaves it ([`PlatformState::mark_needs_redeploy`]).
     pub(crate) served_deployments: ServedDeployments,
+    /// What is known of the VMs' disks, for whoever moves them ([`crate::disk_health`]).
+    pub(crate) disk_checks: crate::disk_health::Shared,
 }
 
 /// Parent cgroup-v2 dir for runtime Firecrackers. Every runtime FC is migrated into a
@@ -254,6 +256,7 @@ impl PlatformState {
             platform_egress: PlatformEgress::default(),
             layer_caches: None,
             served_deployments: ServedDeployments::default(),
+            disk_checks: crate::disk_health::Shared::new(data_dir, data_dir),
         }
     }
 }

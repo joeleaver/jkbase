@@ -21,11 +21,14 @@
 mod hold;
 
 use crate::agent_client::sync_agent;
+use crate::disk_health::moved::Known;
+use crate::disk_health::mover::{Baseline, Mover, NoBaseline, SETTLES, owner};
 use crate::disk_moves::{LEAVING, On, Vm, doubt, there};
 use crate::disk_recovery::Site;
 use crate::disk_sweep::{Running, not_left_paused, sweep_disk};
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::offsite::Offsite;
+use crate::offsite::disk_answers::{Refused, SlowAnswer};
 use crate::offsite::disk_copy::{Devices, Disk, Frozen, NotFrozen, Stamp, Whose};
 use crate::platform::PlatformState;
 use crate::sleeps::Writing;
@@ -36,9 +39,10 @@ use futures_util::future::BoxFuture;
 use hold::{Holding, on_main};
 use jkbase_common::storage::app_disk_bytes;
 use jkbase_common::vm_paths;
-use jkbase_control::store::MailboxPlane;
+use jkbase_control::store::{MailboxPlane, Store};
 use jkbase_mail_disk::restore_mark;
 use jkbase_orch::pause;
+use jkbase_orch::vm::FcProcess;
 use jkbase_substrate::disk_copy::{AtWork, Copies, CopyDevices, loop_open_by, still_exact};
 use jkbase_substrate::{FenceToken, Lease, SubstrateError};
 use std::fs::File;
@@ -57,9 +61,12 @@ use tracing::{info, warn};
 /// its snapshot is in the way of the next.
 const LOOK_LIMIT: Duration = Duration::from_secs(30);
 /// Allocating the area and binding a loop can each take a minute on a busy disk.
-const FREEZE_LIMIT: Duration = Duration::from_secs(4 * 60);
-const END_LIMIT: Duration = Duration::from_secs(90);
-/// The guest's flush only adds data that nobody asked to have made safe.
+/// A mail VM that hangs is asked for a minute and a half before.
+const FREEZE_LIMIT: Duration = Duration::from_secs(6 * 60);
+/// The look at the guest first, if that isn't over.
+const END_LIMIT: Duration = SETTLES.saturating_add(Duration::from_secs(90));
+/// For an agent that isn't asked about its disk, or can't say. The guest's flush only adds data that
+/// nobody asked to have made safe.
 const SYNC: Duration = Duration::from_secs(3);
 /// For whoever has the VM: a sleep, a boot, a deploy.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
@@ -118,6 +125,7 @@ pub(crate) struct DiskCopier {
     writing: Writing,
     data_dir: PathBuf,
     runtime: Handle,
+    mover: Mover,
 }
 
 /// A disk as it was at one moment, and the devices that show it. No share in them: a boot that ends the
@@ -127,6 +135,8 @@ struct Taken {
     view: File,
     asleep: Option<Stamp>,
     devices: Weak<CopyDevices>,
+    /// The VM that was moved, and how it was before.
+    moved: Option<(FcProcess, Baseline)>,
 }
 
 impl DiskCopier {
@@ -136,6 +146,7 @@ impl DiskCopier {
         if sites.is_empty() {
             return None;
         }
+        let mover = Mover::of(platform).await;
         let plat = platform.lock().await;
         Some(Self {
             platform: platform.clone(),
@@ -143,6 +154,7 @@ impl DiskCopier {
             writing: plat.sleeps.writing.clone(),
             data_dir: plat.data_dir.clone(),
             runtime: Handle::current(),
+            mover,
         })
     }
 
@@ -243,19 +255,22 @@ impl DiskCopier {
     }
 
     async fn try_freeze(&self, pid: &str) -> Result<Frozen> {
-        let agent = self.agent_of(pid).await?;
-        let (copies, id) = (self.copies(pid).clone(), pid.to_string());
-        let at_work = spawn_blocking(move || copies.prepare(&id)).await??;
-        let taken = async {
-            if let Some(ip) = agent {
-                sync_agent(&ip, SYNC).await;
+        let (this, id) = (self.clone(), pid.to_string());
+        let at_work = spawn_blocking(move || {
+            // Before any device is made. It is asked again under the VM's lock.
+            let fc = this
+                .platform
+                .blocking_lock()
+                .vms
+                .get(&id)
+                .map(|vm| vm.process());
+            if let Some(Some(fc)) = fc {
+                this.mover.moves().may_move(&fc)?;
             }
-            let lock = self.lock(pid, LOCK_WAIT).await?;
-            let this = self.clone();
-            // The thread owns the lock: it is held until the VM runs again, whoever waits for that.
-            spawn_blocking(move || this.take(&lock)).await?
-        };
-        let e = match taken.await {
+            anyhow::Ok(this.copies(&id).prepare(&id)?)
+        });
+        let at_work = at_work.await??;
+        let e = match self.take_in_turn(pid).await {
             Ok(taken) => return Ok(self.hold(pid, at_work, taken)),
             Err(e) => e,
         };
@@ -263,6 +278,51 @@ impl DiskCopier {
             Ok(()) => e,
             Err(left) => e.context(format!("and its devices stay for now: {left:#}")),
         })
+    }
+
+    /// Ask the guest, then take the VM's lock; again if it is another VM by then. The guest isn't asked
+    /// under the lock: whoever wants the VM would wait for it.
+    async fn take_in_turn(&self, pid: &str) -> Result<Taken> {
+        let until = Instant::now() + LOCK_WAIT;
+        loop {
+            let before = self.before_the_move(pid, until).await?;
+            let lock = self.lock(pid, LOCK_WAIT).await?;
+            let this = self.clone();
+            // The thread owns the lock: it is held until the VM runs again, whoever waits for that.
+            let taken = spawn_blocking(move || this.take(&lock, before)).await??;
+            if let Some(taken) = taken {
+                return Ok(taken);
+            }
+            if Instant::now() > until {
+                return Err(InUse("the VM is started or stopped again and again").into());
+            }
+        }
+    }
+
+    /// How the VM is that is to be moved. `None` if none runs. An error: there is no move now.
+    async fn before_the_move(&self, pid: &str, until: Instant) -> Result<Option<Baseline>> {
+        loop {
+            if !self.platform.lock().await.vms.contains_key(pid) {
+                return Ok(None);
+            }
+            match self.mover.before(pid).await {
+                Ok(before) => {
+                    if matches!(before.known, Known::Unsaid | Known::CutOff)
+                        && let Some(ip) = self.agent_of(pid).await?
+                    {
+                        sync_agent(&ip, SYNC).await;
+                    }
+                    return Ok(Some(before));
+                }
+                Err(NoBaseline::Late) => {
+                    return Err(anyhow!(SlowAnswer).context("before its move"));
+                }
+                Err(NoBaseline::Changes) if self.is_stopping() || Instant::now() > until => {
+                    return Err(InUse("the VM is busy").into());
+                }
+                Err(NoBaseline::Changes) => tokio::time::sleep(LOCK_POLL).await,
+            }
+        }
     }
 
     /// Where the agent of `pid`'s VM is, if that runs.
@@ -275,15 +335,21 @@ impl DiskCopier {
         Ok(alloc.map(|a| a.ip))
     }
 
-    /// The moment of the copy. Blocks, and may pause the VM.
-    fn take(&self, lock: &VmGuard) -> Result<Taken> {
+    /// The moment of the copy. Blocks, and may pause the VM. `None` if the VM that runs isn't the one
+    /// that `before` is of.
+    fn take(&self, lock: &VmGuard, before: Option<Baseline>) -> Result<Option<Taken>> {
         let id = lock.id();
         // Under the VM's lock, so that it is still so when it is used.
         let plat = self.platform.blocking_lock();
         let runtime_dir = self.site(id).runtime_dir.clone();
         if let Some(running) = Running::of(&plat, id, runtime_dir, self.runtime.clone()) {
+            let incarnation = plat.vm_incarnations.current(id);
+            let store = plat.store.clone();
             drop(plat);
-            return self.take_running(lock, &running);
+            let Some(before) = before.filter(|b| Some(b.incarnation) == incarnation) else {
+                return Ok(None);
+            };
+            return self.take_running(lock, &running, &store, before).map(Some);
         }
         if has_vm(&plat, id) {
             return Err(InUse("its last VM may still write to it").into());
@@ -297,10 +363,21 @@ impl DiskCopier {
             |token| copies.keep(id, token),
             || self.take_asleep(id),
         )
+        .map(Some)
     }
 
-    fn take_running(&self, lock: &VmGuard, r: &Running) -> Result<Taken> {
+    fn take_running(
+        &self,
+        lock: &VmGuard,
+        r: &Running,
+        store: &Store,
+        before: Baseline,
+    ) -> Result<Taken> {
         let (id, img) = (lock.id(), self.copies(lock.id()).img(lock.id()));
+        let moves = self.mover.moves();
+        // Under the lock, so that nothing of the last move is found after this.
+        moves.may_move(&r.fc)?;
+        let owner = owner(store, id);
         let from = loop_open_by(r.fc.pid, &img)?.context("the VM is on no loop of its disk")?;
         let devices = self.copies(id).build(id)?;
         let d = devices.upgrade().ok_or(SubstrateError::CopyGaveWay)?;
@@ -316,6 +393,10 @@ impl DiskCopier {
             at: &|_| {},
         };
         let moved = there(lock, &d, &from, &vm);
+        // Also if it failed: the VM comes back from there, and is looked at then.
+        if moved.on != On::Old {
+            moves.moved(id, &r.fc, before.known, owner);
+        }
         if moved.on == On::Lost {
             not_left_paused(id, r);
         }
@@ -327,6 +408,7 @@ impl DiskCopier {
             view: d.open_frozen()?,
             asleep: None,
             devices,
+            moved: Some((r.fc, before)),
         })
     }
 
@@ -344,11 +426,21 @@ impl DiskCopier {
             view: d.open_frozen()?,
             asleep: Some(stamp),
             devices,
+            moved: None,
         })
     }
 
     fn hold(&self, pid: &str, at_work: AtWork, taken: Taken) -> Frozen {
         let devices = taken.devices;
+        // The VM's lock is free again: an answer can be of use.
+        let look = taken.moved.map(|(fc, before)| {
+            let devices = devices.clone();
+            let arrived = move || {
+                let d = devices.upgrade().ok_or(SubstrateError::CopyGaveWay)?;
+                Ok(d.was_written()?)
+            };
+            self.mover.after_there(pid, fc, before, arrived)
+        });
         let (this, id) = (self.clone(), pid.to_string());
         Frozen {
             image: taken.image,
@@ -358,6 +450,7 @@ impl DiskCopier {
                 &self.runtime,
                 pid,
                 move || Ok(still_exact(&devices)?),
+                look,
                 async move { this.clear(&id, at_work).await },
             )),
         }
@@ -409,6 +502,9 @@ fn has_vm(plat: &PlatformState, id: &str) -> bool {
 fn why_not(e: anyhow::Error, stopping: bool) -> NotFrozen {
     if stopping {
         return NotFrozen::Stopping;
+    }
+    if let Some(why) = e.downcast_ref::<Refused>() {
+        return NotFrozen::Refused(*why);
     }
     if e.is::<InUse>() {
         return NotFrozen::InUse(e);

@@ -57,8 +57,13 @@ impl StandIn {
     }
 
     pub(crate) fn killed(&mut self) -> bool {
+        self.killed_within(Duration::from_secs(2))
+    }
+
+    /// Short is enough where nobody is at work on it any more: a kill was sent by then.
+    pub(crate) fn killed_within(&mut self, wait: Duration) -> bool {
         let asked = Instant::now();
-        while asked.elapsed() < Duration::from_secs(2) {
+        while asked.elapsed() < wait {
             if self.0.try_wait().unwrap().is_some() {
                 return true;
             }

@@ -3,17 +3,22 @@
 //! No VM's lock is taken or queued for, as a sleep would be called off for it, and no lock is held while
 //! anything is waited for. Whatever may touch a disk goes [`Aside`].
 
+use super::Shared;
 use super::aside::Aside;
 use super::ask;
 use super::check::{NotNow, World};
+use super::hands::VmHands;
 use super::judge::{Answer, CpuTime, OwnDisk, Signals};
+use super::ledger::Ledger;
+use super::moved::Moves;
 use super::own_disk::HostDisk;
+use super::turns::Turns;
 use crate::adoption::proc_alive_at;
 use crate::agent_watchdog::diagnostics::cpu_usage_usec;
 use crate::disk_sweep::waits_for_a_disk;
 use crate::mail_vm::watch::is_down;
 use crate::metering::OwnTraffic;
-use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
+use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle, unix_now};
 use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_launch::Launcher;
 use jkbase_control::store::{PlaneState, Store};
@@ -24,6 +29,7 @@ use jkbase_substrate::device_io::{self, DeviceIo};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::{Instant, timeout};
@@ -41,9 +47,13 @@ pub(super) struct Vms {
     platform: Arc<Mutex<PlatformState>>,
     pub(super) aside: Aside,
     pub(super) own_disk: HostDisk,
+    pub(super) turns: Turns,
+    pub(super) moves: Arc<Moves>,
+    ledger: Arc<Ledger>,
+    off: AtomicBool,
 }
 
-/// The platform's state, to read: this check can't as much as name a way to change it.
+/// The platform's state, to read: what looks can't as much as name a way to change it ([`VmHands`] can).
 struct Seen<'a>(MutexGuard<'a, PlatformState>);
 
 impl Deref for Seen<'_> {
@@ -71,17 +81,44 @@ pub(super) struct Vm {
 }
 
 impl Vms {
+    /// With nothing shared, for a test.
+    #[cfg(test)]
     pub(super) fn new(platform: Arc<Mutex<PlatformState>>, own_disk: HostDisk) -> Self {
         Self {
             platform,
+            ledger: Arc::new(Ledger::new(own_disk.dir())),
+            moves: Arc::new(Moves::new(own_disk.dir(), own_disk.dir())),
             aside: Aside::default(),
             own_disk,
+            turns: Turns::default(),
+            off: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn shared(platform: Arc<Mutex<PlatformState>>, with: &Shared) -> Self {
+        Self {
+            platform,
+            aside: with.aside.clone(),
+            own_disk: with.own_disk.clone(),
+            turns: with.turns.clone(),
+            moves: with.moves.clone(),
+            ledger: with.ledger.clone(),
+            off: AtomicBool::new(false),
         }
     }
 
     async fn plat(&self) -> Option<Seen<'_>> {
         let plat = timeout(LOCK_WAIT, self.platform.lock()).await;
         plat.ok().map(Seen)
+    }
+
+    /// As the last look for the switch left it.
+    pub(super) fn is_off(&self) -> bool {
+        self.off.load(SeqCst)
+    }
+
+    pub(super) fn turn(&self, off: bool) {
+        self.off.store(off, SeqCst);
     }
 
     /// Whether the operator turned the check off. An error is a yes: off is the safe side. `None` if there
@@ -114,6 +151,11 @@ fn runs(plat: &PlatformState, id: &str) -> Option<u64> {
 /// The VM's incarnation, if it runs with a data disk and nobody is at work on it: a deploy, a sleep, a
 /// move, an upgrade and the steps after a restore each say so before they begin.
 fn at_rest(plat: &PlatformState, id: &str) -> Option<u64> {
+    undisturbed(plat, id).filter(|_| !plat.vm_locks.is_taken(id))
+}
+
+/// [`at_rest`], for who has the VM's lock itself.
+pub(super) fn undisturbed(plat: &PlatformState, id: &str) -> Option<u64> {
     let (project, role) = split_vm_id(id);
     let in_steps = match role {
         VmRole::App | VmRole::Db => false,
@@ -121,7 +163,6 @@ fn at_rest(plat: &PlatformState, id: &str) -> Option<u64> {
     };
     let in_hands = in_steps
         || plat.closing
-        || plat.vm_locks.is_taken(id)
         || plat.deploying.contains(project)
         || plat.fc_stopping.contains_key(id)
         || !plat.disk_tokens.contains_key(id);
@@ -173,18 +214,33 @@ impl World for Vms {
         };
         vm.ip = match self.address(&vm).await {
             None => return Err(NotNow::Hangs),
-            Some(None) => return Err(NotNow::Changes),
+            Some(None) => return Err(NotNow::CutOff(vm.incarnation)),
             Some(Some(ip)) => ip,
         };
         Ok(vm)
+    }
+
+    fn incarnation(&self, vm: &Vm) -> u64 {
+        vm.incarnation
+    }
+
+    /// Waits for the platform's lock however long: "none" would be taken for the VM's end.
+    async fn current(&self, id: &str) -> Option<u64> {
+        let plat = Seen(self.platform.lock().await);
+        let has_vm = plat.vms.contains_key(id);
+        plat.vm_incarnations.current(id).filter(|_| has_vm)
     }
 
     async fn is_same(&self, vm: &Vm) -> bool {
         (self.plat().await).is_some_and(|p| at_rest(&p, &vm.id) == Some(vm.incarnation))
     }
 
-    async fn is_unchanged(&self, vm: &Vm) -> bool {
-        self.address(vm).await.flatten().as_ref() == Some(&vm.ip) && self.is_same(vm).await
+    async fn is_unchanged(&self, vm: &Vm) -> Option<bool> {
+        let address = self.address(vm).await;
+        if !self.is_same(vm).await {
+            return Some(false);
+        }
+        address.map(|ip| ip.as_ref() == Some(&vm.ip))
     }
 
     async fn ask(&self, vm: &Vm, number: u64) -> Answer {
@@ -240,6 +296,39 @@ impl World for Vms {
 }
 
 impl Vms {
+    /// What may be done to `id` after a "guest", whose report is at `path`.
+    pub(super) fn hands(self: Arc<Self>, id: &str, path: PathBuf) -> VmHands {
+        VmHands {
+            platform: self.platform.clone(),
+            ledger: self.ledger.clone(),
+            aside: self.aside.clone(),
+            vms: self,
+            id: id.into(),
+            path,
+        }
+    }
+
+    /// Why no step may follow a "guest" about this VM, if none may.
+    pub(super) async fn no_steps(&self, id: &str, incarnation: u64) -> Option<&'static str> {
+        let fc = match self.vm(id).await {
+            Ok(vm) if vm.incarnation == incarnation => vm.fc,
+            _ => return Some("the VM is changing"),
+        };
+        let (ledger, vm) = (self.ledger.clone(), id.to_string());
+        let ask = move || ledger.refuses(&vm, &fc, unix_now());
+        let asked = (self.aside).run(format!("steps {id}"), READ_WAIT, ask);
+        asked.await.unwrap_or(Some("its steps can't be looked up"))
+    }
+
+    /// Its disk answers.
+    pub(super) async fn hang_is_over(&self, id: &str) {
+        let (ledger, vm) = (self.ledger.clone(), id.to_string());
+        let note = move || ledger.over(&vm);
+        (self.aside)
+            .run(format!("steps {id}"), READ_WAIT, note)
+            .await;
+    }
+
     /// `None`: it can't be read in time.
     async fn address(&self, vm: &Vm) -> Option<Option<String>> {
         let (store, id) = (vm.store.clone(), vm.id.clone());

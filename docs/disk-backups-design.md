@@ -43,9 +43,9 @@ they agree. The snapshot doesn't see writes through loop A, so it can be ready l
 ### Taking a copy
 
 1. **Prepare, app running.** Check free space, preallocate the snapshot area, bind loops B and C, create both dm devices, already active. All that is slow happens here.
-2. **Ask the agent to sync** (`/_jkbase/sync`), for at most 3 s. No answer, or a lie: go on.
-3. **Move there** (below).
-4. **Read** the frozen device with `O_DIRECT`, compress, and seal to a temp file. Drop the snapshot and its area. **Only then upload**, so the snapshot
+2. **Ask the agent to write to the disk** ([the disk check](hung-guest-design.md#when-it-is-asked)), for at most 3 s. An agent that can't tell of its disk, as an older one, is asked to sync instead (`/_jkbase/sync`), 3 s too, and whatever it says: go on. If the answer is slow in coming, nothing is moved, and the disk is tried again later.
+3. **Move there** (below). From then on the guest is asked again, beside the reading.
+4. **Read** the frozen device with `O_DIRECT`, compress, and seal to a temp file. **The copy counts only if the guest was well after the move.** Drop the snapshot and its area. **Only then upload**, so the snapshot
    lives for the reading, never for the network.
 5. **Move on to loop B**, then remove the origin device. There is no hurry: without a snapshot the origin only passes requests through.
 
@@ -64,6 +64,7 @@ the app goes back to loop B and the devices go, by the same steps as [the sweep]
 
 - A disk whose VM is busy (being started, stopped or deployed) for 30 s, or whose last VM isn't proven dead.
 - Any disk, while another's snapshot is in place, also one that a crash or a failed way back left.
+- The disk of a running VM that hung after an earlier move, until the VM boots anew; and of any running VM, once that happened to several tenants in a night and until the operator says so ([the brake](hung-guest-design.md#when-it-is-asked)). Asleep, both are copied.
 - If a foreign loop holds the image for a moment, the job tries again twice, 2 s apart. For anything else it waits for the [usual retry](#when-a-copy-fails).
 
 ### Who else could write: one condition
@@ -128,6 +129,7 @@ So a pause can last longer than the budget. What is done about it for a jailed V
 - **A jailed VM's Firecracker logs warnings and errors only.** At its default level it writes a line per API request, one of them with the VM already paused, and its log is a file on the same disk: by its source, a slow write there keeps the VM paused. A pause was once cut off because Firecracker took 3 s to begin it. That fits, but wasn't seen again with either level, so the cause isn't proven.
 - **A disk that is too slow just now costs no pause.** Ahead of it Firecracker must answer and the pages be pushed down within half the budget, in one of three tries. Else nothing is paused, the move fails with its reason as any other, and is tried again later.
 - **A move that failed.** There: no copy is made, the VM runs on where it was, and the disk is tried again after 5 minutes, then at doubling intervals. Back: the frozen view and its area go first, so nothing fills up, and the sweep asks again every minute. After an hour the log has an error.
+- **A guest that hangs after a move.** There: the copy is void. In any case the VM is moved back once the reading ends and it is told how the guest is, and then no later than 40 s after the move. It is not moved again until it boots anew. What was found is in the log, as an error with the VM's name.
 - **A jailed VM that is only slow is waited for.** One that doesn't resume is asked for up to 2 minutes while its threads wait for a disk, and only then stopped and cold-booted.
 
 **The guest's I/O runs on until the pause,** a jailed VM's as an app's. In the pause none of it is done: Firecracker's API adapter keeps the event loop to itself until the resume, and the drives are served only from that loop (v1.15.1, `ApiServerAdapter::process`). So nothing is written while a paused VM changes its device, falling asleep too: what waits in the guest's queue goes to the device it resumes or wakes on. The on-box test `a_jailed_vms_sleep_is_called_off_during_its_copy` checks this with writes that wait in the queue; run it before taking another version of Firecracker.
@@ -194,6 +196,7 @@ Fencing stays as it is: `adopt_writer` still demands that Firecracker has exactl
 | It tries to | What stops it |
 |---|---|
 | Lie about, stall or refuse the sync | Nothing depends on it. 3 s deadline |
+| Lie about its disk, or say nothing | It loses its own copies, no one else's. If it says it wrote and no write arrived at the new device, the copy is void |
 | Dirty its cache to stretch the pause | The hard budget. Its own copy is void and it is tried again later |
 | Write flat out to fill the snapshot area | The area is preallocated: the disk's size plus 2%, at most 2 GiB. A disk up to about 2 GB can't overflow it. A bigger one that does loses **its copy**; its app runs on |
 | Fill the server | One snapshot at a time on the whole server, and at most two sealed disks waiting to be sent. No copy starts unless the area and the sealed file fit with 20% of the server's disk still free |
@@ -235,7 +238,7 @@ A sealed file over 1 GiB goes up in parts. The upload is given up when backups a
 
 Four rules decide everything here:
 
-- **An app without a device of a copy is started as if this feature didn't exist.** A copy pauses a VM only while its devices exist, so the names of the host's dm devices tell; nothing else is looked at, waited for or written.
+- **An app without a device of a copy is started as if this feature didn't exist.** A copy pauses a VM only while its devices exist, so the names of the host's dm devices tell; nothing else is looked at, waited for or written. The one exception is a VM that [the disk check](hung-guest-design.md#2-getting-out) took a step for: it is asked whether it is paused.
 - **No app is stopped because a disk is slow.** Nothing is written before a VM is adopted. One is stopped only if it stays paused, or if it is on a live device that can't be recognised.
 - **Only a live device somebody has open can delay or fail a boot,** as that may be a writer. A frozen view, its reader or a failing table can't.
 - **No confirmed write is lost, no failed one hidden, there are never two writers,** and the sweep leaves no VM paused.
@@ -366,7 +369,7 @@ The disk of every mail VM ([managed-mailboxes-design.md](managed-mailboxes-desig
 - **No setting.** Every project whose mail server came up once has an item, `ItemKind::Mail`, `mail-disk:<mbx_id>`, made and retired by the mailboxes' own life (`store/mail_disk_copy.rs`). `jkbase backup disk off` doesn't reach it, nor does `offer_disk_backups` in the server's config: with off-site backups configured at all, mail is copied. It isn't billed, and its copies count against no quota nor against the app disk's two a day; it has two a day of its own.
 - **Turns of its own.** A tenant's mail disks and its apps' disks take turns as if two owners had them. So a slow or broken app disk never delays its owner's mail, and mail delays an app by one turn at most.
 - **More than about 27 GB in use is never copied,** as with an app's disk (30 MB/s for 15 minutes). A state of its own, `too-big`, for owner and operator. A mail disk is 512 MiB and 1.25 times the sum of its mailboxes' sizes, and counts in full against the project's storage. So it gets there only if the operator raises that quota well above the default of 16 GiB. Lifting it takes a faster read or a snapshot that lives longer, with more room for what is written meanwhile and for the sealed file; or copying only what changed.
-- **The VM isn't asked.** It is told to flush for at most 3 seconds, as an app is, and nothing depends on the answer. A copy is there once the provider holds the file; whether it can be read, only the keeper says. The host never mounts the disk.
+- **The VM is asked about its disk before and after the move,** as an app's is ([the disk check](hung-guest-design.md#when-it-is-asked)), but waited for longer before it, as one that hangs is copied too (the table below). An agent that can't tell of its disk is told to flush, for at most 3 seconds, and nothing depends on that answer. A copy is there once the provider holds the file; whether it can be read, only the keeper says. The host never mounts the disk.
 
 | When | Then |
 |---|---|
@@ -374,7 +377,7 @@ The disk of every mail VM ([managed-mailboxes-design.md](managed-mailboxes-desig
 | A restored disk is being placed, or the steps after that are outstanding ([managed-mailboxes-design.md](managed-mailboxes-design.md) §7) | No copy is begun, as in an upgrade, nor kept if this turned out during the freeze: it would be the newest, and taken for a good one. By the mailboxes' row **or** the mark beside the disk, as a control store put back from before knows nothing of the restore. State `on-hold`. The last copy stays what it was, and two days after it owner and operator are told it is late, so a restore nobody finishes is noticed. A copy under way never meets a disk being placed: that is done with the server stopped, so the copy is gone |
 | The file beside the disk is missing or damaged, or names other mailboxes | A failure, tried again as below, and no copy: whose disk it is, or whether a restore is through, can't be told |
 | The VM sleeps | The sleeping disk is copied, without waking it. Unchanged since the last copy: a new record of the same file, nothing uploaded. After a restart of the server each disk is copied whole once |
-| The VM hangs | Copied all the same. If the VM can't be moved to the copy's device, that is a failure: tried again after 5 minutes, then twice as long each time, up to 12 hours |
+| The VM hangs | Copied all the same, if it hung before: it is asked for a minute and a half at most to tell that from a slow disk. **Not if it is silent and may be short of CPU:** then it can't be told, and that try has no copy. It is a failure like any other, tried again as below, and reported from the second in a row on. If it was well and hangs since the move, the copy is void, and it isn't moved again until it boots anew: until then its disk is looked at every 15 minutes, which is no failure. If the VM can't be moved to the copy's device, that is a failure: tried again after 5 minutes, then twice as long each time, up to 12 hours |
 | Mailboxes are switched off, or the approval is revoked | The disk stays, so its copies go on as for a sleeping VM. **Not if it was put back from a copy and isn't through:** nothing carries on a restore while mailboxes are off or revoked, so it stays `on-hold`, and is late after two days, until they are on again. The last good copy is kept |
 | The project's mailboxes are deleted by themselves, or with the project | The item is retired in the same transaction. A copy under way ends and isn't recorded. The keeper deletes the copies about 30 days later |
 | Mailboxes are made anew | Another `mbx_id`, so another item, without the old one's copies |
@@ -491,7 +494,7 @@ A project that didn't opt in gets an empty disk and is listed.
 - Normally up to a day's changes can be lost. If copies fail it is more: two days' when it is one night's, and as long as it lasts when it goes on, which the backup's state then says. Deleted files can stay in copies.
 - Never the keeper's raw reason text, which may quote other bytes.
 
-**The last attempt** is kept on the disk's item when the disk lane ends one (`DiskAttempt`: when, and if it failed why), so it outlives a restart and goes with the item when backups are turned off. The reason is one of a few fixed words, never an error's own text, which can name paths and devices: no room, too big, too slow to read, disk in use (being started, stopped or deployed, too), couldn't be read, couldn't be sent, or the server couldn't make the copy. **"Couldn't be read" is said only if the disk was at fault**: a freeze that failed, or a snapshot that ended under its reader, is the server's. A client that doesn't know a word shows the last of these. A copy that was called off, or found nothing to do, is no attempt; one that works clears the reason. Keeping it is a single write after the copy is over: if it fails, that is logged and nothing else changes. Older servers send no attempt, older clients ignore it, and an older server's rewrite of the item drops it.
+**The last attempt** is kept on the disk's item when the disk lane ends one (`DiskAttempt`: when, and if it failed why), so it outlives a restart and goes with the item when backups are turned off. The reason is one of a few fixed words, never an error's own text, which can name paths and devices: no room, too big, too slow to read, disk in use (being started, stopped or deployed, too), couldn't be read, couldn't be sent, the app didn't answer after its disk was moved, the disk took too long to answer, or the server couldn't make the copy. **"Couldn't be read" is said only if the disk was at fault**: a freeze that failed, or a snapshot that ended under its reader, is the server's. A client that doesn't know a word shows the last of these. A copy that was called off, or found nothing to do, is no attempt; one that works clears the reason. Keeping it is a single write after the copy is over: if it fails, that is logged and nothing else changes. Older servers send no attempt, older clients ignore it, and an older server's rewrite of the item drops it.
 
 ## What the first version needs now
 

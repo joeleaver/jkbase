@@ -175,6 +175,26 @@ fn a_path_that_cant_be_set_costs_no_pause_and_one_that_cant_be_put_back_is_told(
     assert!(e.contains("still leads") && e.contains("400"), "{e}");
 }
 
+/// Paused and resumed once and nothing else; and not even that if it can't be counted or doesn't fit.
+#[test]
+fn a_pause_without_a_move_ends_with_the_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = crate::vm_lock::VmLocks::default().try_lock("shop").unwrap();
+    let did = Arc::new(Mutex::new(Vec::new()));
+    let api = firecracker_tells(dir.path(), 204, did.clone());
+    let m = pause_and_resume(&lock, &api, || bail!("had its steps"));
+    assert!(m.pause.is_none() && m.error.is_some() && did.lock().unwrap().is_empty());
+    let m = pause_and_resume(&lock, &api, || Ok(()));
+    assert!(m.on == On::Old && m.pause.is_some() && m.error.is_none());
+    assert_eq!(*did.lock().unwrap(), ["pause", "resume"]);
+    let nobody = Api {
+        socket: dir.path().join("none"),
+        pid: None,
+    };
+    let m = pause_and_resume(&lock, &nobody, || panic!("counted"));
+    assert!(m.pause.is_none() && m.on == On::Old && m.error.is_some());
+}
+
 /// The copy job tells it from every other failure, whatever was said on top.
 #[test]
 fn a_held_loop_is_known_by_its_kind_in_the_end() {

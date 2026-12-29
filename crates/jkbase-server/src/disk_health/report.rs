@@ -1,7 +1,7 @@
 //! The file an operator reads after a hang, beside the agent watchdog's: what each look saw, the state of
 //! Firecracker's threads, and the end of the console, which the guest wrote.
 
-use super::aside::NotDone;
+use super::aside::{Aside, NotDone};
 use super::check::{DOUBT, Outcome, World};
 use super::judge::Verdict;
 use super::vms::{Vm, Vms};
@@ -24,18 +24,23 @@ pub(super) fn slot(id: &str) -> String {
     format!("report {id}")
 }
 
-/// Write one, if `id` still is the VM that was looked at. `false`: there is none, and the log says why.
-pub(super) async fn write(vms: Arc<Vms>, id: String, incarnation: u64, o: Outcome) -> bool {
+/// Write one, if `id` still is the VM that was looked at. `None`: there is none, and the log says why.
+pub(super) async fn write(
+    vms: Arc<Vms>,
+    id: String,
+    incarnation: u64,
+    o: Outcome,
+) -> Option<PathBuf> {
     // It would hang as well. One that was just begun, for another VM's sake, says nothing yet.
     if let Some(waits) = vms.own_disk.waits().filter(|w| *w >= DOUBT) {
         warn!(vm = %id, ?waits, "disk check: no report now, the host's own write waits");
-        return false;
+        return None;
     }
     let vm = match vms.vm(&id).await {
         Ok(vm) if vm.incarnation == incarnation => vm,
         _ => {
             info!(vm = %id, "disk check: no report now, the VM is changing or can't be looked up");
-            return false;
+            return None;
         }
     };
     // Waited for to its end: whoever tries again while it goes on would have two of one hang.
@@ -51,7 +56,7 @@ pub(super) async fn write(vms: Arc<Vms>, id: String, incarnation: u64, o: Outcom
     match done {
         Ok(Ok(path)) => {
             info!(vm = %id, report = %path.display(), "disk check: report written");
-            return true;
+            return Some(path);
         }
         Ok(Err(e)) => warn!(vm = %id, error = %e, "disk check: no report, its write failed"),
         Err(NotDone::Taken) => {
@@ -61,7 +66,23 @@ pub(super) async fn write(vms: Arc<Vms>, id: String, incarnation: u64, o: Outcom
             warn!(vm = %id, "disk check: no report, its writer is gone")
         }
     }
-    false
+    None
+}
+
+/// What was done about it, at the end of the report at `path`. Never makes a file: that one may have been
+/// one too many meanwhile.
+pub(super) async fn add(aside: &Aside, id: &str, path: PathBuf, line: String) {
+    let work = move || {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+        writeln!(file, "{} {line}", crate::platform::unix_now())
+    };
+    let done = aside.try_run(slot(id), WRITE_WAIT, work).await;
+    let why = match done {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e.to_string(),
+        Err(e) => format!("{e:?}"),
+    };
+    warn!(vm = %id, error = %why, "disk check: a step isn't in the report");
 }
 
 fn save(vm: &Vm, o: &Outcome) -> std::io::Result<PathBuf> {
@@ -82,7 +103,10 @@ fn text(id: &str, o: &Outcome, process: &str, console: &str) -> String {
             "the agent didn't answer, which says nothing about the disk"
         );
     }
-    let _ = writeln!(r, "nothing was done about it\n\n== looks (oldest first) ==");
+    let _ = writeln!(
+        r,
+        "what was done about it, if anything, is at the end\n\n== looks (oldest first) =="
+    );
     let begun = o.looks.first().map(|l| l.at);
     for l in &o.looks {
         let at = begun.map(|b| l.at.duration_since(b)).unwrap_or_default();
@@ -98,6 +122,8 @@ fn text(id: &str, o: &Outcome, process: &str, console: &str) -> String {
     }
     let _ = writeln!(r, "\n== firecracker process ==\n{process}");
     let _ = writeln!(r, "== console.log tail (the guest's words) ==\n{console}");
+    // Also of a silence, which gets no step: it may turn into a hang that does.
+    let _ = writeln!(r, "\n== steps, if any (unix time) ==");
     r
 }
 
