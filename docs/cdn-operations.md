@@ -96,7 +96,7 @@ jkbase cdn --project NAME                      # what the owner sees too
   cut off, it serves again before the command returns, with its cache; only if a changed or deleted file was still to
   be purged is the cache emptied first. If the provider can't be reached the command fails and says so: the budget is
   recorded, and tried again at every look.
-- For scale: a game of 2.1 GB is 1 TB for about 475 installs.
+- For scale: a game of 1.22 GB is 1 TB for about 820 installs.
 - Owners are warned at 50, 80 and 95%, and at 100% when service stops, and when the budget ends within 24, 6 or 1
   hours at the latest speed. Each once per month, and again after a raise. Every warning says how old its figures
   are. **When the provider's figures stand still there is no speed**, and it says "no fresh figures": that is not "no
@@ -127,8 +127,12 @@ In the server's log, all starting with `cdn:`:
 | `ALARM: THE ZONE STILL SERVES` | Neither the block nor the lower cap was taken. Block it in the provider's dashboard now |
 | `ALARM: a zone's row can't be read` | "Damaged records" |
 | `ALARM: a zone's purges can't be read` | Deleted files may still be served from it: purge the whole zone in the dashboard |
-| `ALARM: our records call a zone free that isn't` | It is parked. "After restoring the control store", step 3 |
-| `ALARM: zone … is out of use by our records` or `isn't in service by our records` | It serves, nobody meters it, and it may not be ours, so the server left it alone. Find out whose it is; stop it as in "After restoring the control store", step 3. Said every 5 minutes until then |
+| `ALARM: the CDN is held` or `the CDN is held after a restore` | "After restoring the control store" |
+| `ALARM: the mark that shows a restore can't be written` | Free the disk or mend the permissions of the data directory. It goes on by itself |
+| `ALARM: a zone's cap is above the restored budget` | Its budget was raised since the copy, or somebody set the cap by hand. Set the budget |
+| `ALARM: a zone had no limit at all when the records were restored` | It got the restored budget's. Find out who removed it |
+| `ALARM: our records call a zone free that isn't` | It is parked. "After restoring the control store", step 2 |
+| `ALARM: zone … is out of use by our records`, or `isn't blocked or has a hostname` | It may not be ours, so the server left it alone, and nobody meters it. Find out whose it is; stop it as in "After restoring the control store", step 2. Said every 5 minutes until then |
 | `a zone was open that by our records isn't in service` | It was ours and is stopped. After a restore: switch that project's CDN on again. Otherwise find out who opened it |
 | `is the key another account's?` | No zone tried can be found with this key. Nothing was parked for it. Install the right key and restart |
 | `part of this month's use can't be read` | "Damaged records" |
@@ -152,14 +156,15 @@ project's name can't be registered again; whoever deletes it is told so, with th
 information, not as a failure. A restart begins the ten minutes anew. A hostname taken off while DNS still names the zone
 could be claimed by another customer of the provider.
 
-`jkbase cdn zones` lists parked zones. Delete those at the provider when convenient, never earlier, and then take them off the
+**A pool can run out this way**, as a parked zone is never used again: make new ones, a new key for the pool, and enter them. `jkbase cdn zones`
+lists parked zones. Delete those at the provider when convenient, never earlier, and then take them off the
 operator's record, or no new key can be made:
 
 ```bash
 tools/cdn-zones.py --account-key-file KEYFILE forget --zone ID --apply
 ```
 
-It forgets only zones on the record that the provider says are gone.
+It forgets only zones on the record that the provider says are gone. The server notices too, at its next look, and stops asking for them.
 
 A zone whose first check failed was never ours to change: the server writes nothing to it, and parks it if its project is
 deleted. Look what it is before deleting it.
@@ -181,43 +186,63 @@ what is known reaches its budget, but gets no higher cap and isn't opened again 
 
 ## After restoring the control store
 
-A copy doesn't know what happened after it was made. So **no record is believed without a look**: at the start, then every hour (in
-service: every minute or so), and before a stop is reported, the server reads each zone on record and compares it with what its record
-allows. One that does more is stopped if it is surely ours: found unused when it was taken, and holding the token key made for it
-then. Otherwise it is left alone and reported.
+A copy doesn't know what happened after it was made: zones given out, stopped or deleted, budgets lowered, files deleted. So the server
+notices that its store is a copy, and **holds the CDN until you say `jkbase cdn resume`**. While held:
 
-What the first look does, by what the copy says and what the zone does by now:
+- **An honest project goes on.** Its zone serves if everything about it is right at the provider: open, with the key made for it, the project's
+  files address as its only hostname, and our settings. Its cache is emptied first.
+- **Nothing is opened, given out, raised or let go.** `on` is refused; a higher budget is recorded and in force after the resume; hostnames stay
+  on their zones, and a deleted project's name stays taken.
+- **What stops or lowers acts at once:** the budget's end, `budget --set` to less or to 0, `off`, and deleting the project.
+- A zone found blocked stays blocked. One that is ours and open, but not as it should be, or whose project is off by the copy, is stopped, and
+  its visitors are led back to jkbase.
+- **A zone that isn't surely ours is left alone**, serves on, and nobody meters it. You have to stop it (step 2).
 
-| The copy says | Allowed | The zone was put in service since | It was switched off, or its project deleted, since |
-|---|---|---|---|
-| Free; or taken and not checked, switched off since or not | Unused | **Left alone**, parked, alarm until it is blocked. Nobody meters it | Left alone and parked |
-| Being set up | Blocked, or unused | Stopped, its use read, then set up again within the budget | Set up again |
-| Ready, serving | Open, cap at most what is left of the budget | Use read, held to the budget | **Opened again**, within the budget. DNS isn't changed for one "serving": switch it off and on |
-| Switching off | The same, until DNS is clear | Held to the budget, DNS led away, then closed | Closed |
-| Off | Blocked, cap of 1 byte, no hostname | **Stopped**, its use read, DNS led away, then the hostname comes off | Nothing to do |
-| Project deleted | Blocked | Can't be | Blocked again if need be, parked |
-| Parked | Blocked, or unused | Can't be, but by hand: left alone, alarm | Nothing to do |
-| Nothing: entered later | - | **Not seen**: the server can't know of it. Step 2 | Not seen |
-| A damaged record | - | Left alone, alarm: "Damaged records" | The same |
+A project may spend what its zone's cap shows: the server always sets the cap to the budget less what was used elsewhere, so that is never more
+than the last budget, and may be more or less than the copy's. If it is more, or the zone had no cap, the log has an `ALARM`.
 
-`budget --set 0` answers "in force" only after the project's zone was read, and every zone that by the records is nobody's or off. If one of
-those serves or can't be read, it says so, as it may be the project's. It can't speak for zones entered after the copy.
+**You learn of a hold** from the server's log (`ALARM: the CDN is held`, at the start and every 5 minutes), `jkbase cdn zones` and `jkbase cdn`.
+Nobody is mailed.
 
-The budgets are as old as the copy too. **A project stopped since by `--set 0`, or by hand in the dashboard, is opened again** if the copy
-gives it a budget. So **before the server runs with the key again**:
+### Ending it
 
-1. Start it with both CDN settings removed, and list what it knows: `jkbase cdn zones`. Go through `jkbase cdn --project NAME` for each
-   project, and set the budgets that changed since. Without the settings that only records them, and the command says so.
-2. Compare the list with the operator's record (`~/.config/jkbase/cdn-zones.json`). In the provider's dashboard, look at every
-   zone on the record that the server lists as free or not at all. One with a hostname or rules is in use.
-3. Stop each of those: switch on its block rule, and set its cap to 1 byte. Never 0, which is no limit. Note its usage this
-   month: the restored records lack it, and its project's budget doesn't count it.
-4. Put the settings back and restart. Enter what is missing with `zones --add`; it refuses those in use.
-5. For a project that had one of them, take its files address off that zone in DNS, wait ten minutes, then remove the hostname
-   there. Then switch its CDN on again; it gets another zone. Lower its budget by what the old zone used. Delete the old
-   zone and `forget` it.
-6. Switch the CDN on or off for projects where that changed since the copy. Purges asked for since then and not done are lost: when in doubt,
-   switch the project's CDN off and on, which empties the cache. What zones fetched from us since the copy isn't counted.
+1. `jkbase cdn zones`, and compare with the operator's own record (`~/.config/jkbase/cdn-zones.json`). Zones entered after the copy are
+   missing: **the server can't see those, not even if they serve.** Enter them with `zones --add`; it refuses those in use, which go to step 2.
+2. Look in the provider's dashboard at every zone that the server reports as not surely ours, and at those refused in step 1. One in use by us:
+   - Switch on its block rule and set its cap to 1 byte. Never 0, which is no limit.
+   - Note its usage this month: the restored records lack it.
+   - Take its hostname out of DNS, wait ten minutes, then remove the hostname. Its project gets another zone later (step 5).
+3. For **each** project with a zone, set its budget again, also if it is the same: `jkbase cdn budget --project NAME --set SIZE`. The copy's may be
+   from before you lowered it. 0 for one that was stopped. Less for one with a zone from step 2, by what that used; what zones fetched from
+   jkbase since the copy isn't counted either.
+4. `jkbase cdn off --project NAME` for those switched off since the copy, and delete again the projects deleted since. Then:
+   ```bash
+   jkbase cdn resume
+   ```
+   It reads every zone, and refuses, saying why, while one is in doubt or can't be read, a record is damaged, or a budget is the copy's.
+5. `jkbase cdn on` for those switched on since the copy. Then delete the zones from step 2 at the provider and `forget` them.
+
+What was stopped or blocked opens by itself after the resume, within the budget from step 3.
+
+### What counts as a restore
+
+The database has a mark, and a file beside it, `<data-dir>/cdn-mark`, has the same. Every write to the CDN's records changes both.
+
+| What happened | Held? |
+|---|---|
+| `restore-control`, on this machine or a new one | Yes |
+| A copy put in the database's place, however new; also while held, or a second time | Yes, unless nothing of the CDN changed since the copy |
+| The mark file is missing, damaged or another database's | Yes |
+| A restart, a crash at any moment, an upgrade, an older server version for a while and back | No |
+| A first start, or one on a server that never used the CDN | No |
+| **The whole disk or data directory put back, database and mark together** | **No: it can't be told.** Delete the mark file before the start |
+| A crash within the moment between the two writes, and then a restore of the copy made just before that write | No |
+
+Whatever isn't noticed is still caught in part: at the start, every hour, and before a stop is reported, the server reads each zone on record.
+One that does more than its record allows is stopped if it is surely ours, else reported. But then the copy's budgets count at once.
+
+**The mark file can't be written** (disk full, permissions): the records are current, so everything serves on, but nothing is opened, given out,
+raised or let go until it can. The log says `ALARM`, and it ends by itself.
 
 ## Going back
 
