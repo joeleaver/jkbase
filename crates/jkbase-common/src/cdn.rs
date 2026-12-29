@@ -14,6 +14,23 @@ use std::collections::BTreeMap;
 /// fetch, over whatever a visitor sent under that name.
 pub const ORIGIN_SECRET_HEADER: &str = "x-jkbase-cdn-origin";
 
+/// The one spelling under which the CDN may cache an object, and a purge finds it there: the path of
+/// its files address, with everything percent-encoded that a browser or the provider may not leave
+/// as it is. A file can be asked for in many spellings, and each would be cached apart.
+pub fn file_path(bucket: &str, key: &str) -> String {
+    let mut path = String::with_capacity(bucket.len() + key.len() + 2);
+    for part in ["/", bucket, "/", key] {
+        for b in part.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => path.push(b.into()),
+                _ if b"/-._~!$&'()+,;=:@".contains(&b) => path.push(b.into()),
+                _ => path.push_str(&format!("%{b:02X}")),
+            }
+        }
+    }
+    path
+}
+
 /// One gigabyte, decimal: what the prices are per.
 pub const GB: u64 = 1_000_000_000;
 
