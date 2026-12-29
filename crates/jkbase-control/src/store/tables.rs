@@ -393,6 +393,21 @@ pub(super) const MAILBOX_LOG: TableDefinition<&str, &[u8]> = TableDefinition::ne
 pub(super) const MAILBOX_PURGED: TableDefinition<&str, &[u8]> =
     TableDefinition::new("mailbox_purged");
 
+/// The CDN's zone pool (docs/cdn-operations.md): zone id, 20 digits → [`super::CdnZoneRow`]. The
+/// only place the server learns a zone id from. A row is never removed: a zone never comes back.
+pub(super) const CDN_ZONES: TableDefinition<&str, &[u8]> = TableDefinition::new("cdn_zones");
+/// project → the zone assigned to it, written with [`CDN_ZONES`]. For the calls every file write
+/// makes, nearly all of them for projects without one.
+pub(super) const CDN_ZONE_OF_PROJECT: TableDefinition<&str, u64> =
+    TableDefinition::new("cdn_zone_of_project");
+/// project → [`super::CdnBudgetRow`].
+pub(super) const CDN_BUDGETS: TableDefinition<&str, &[u8]> = TableDefinition::new("cdn_budgets");
+/// `{zone id, 20 digits}|{YYYY-MM}` → [`super::CdnUsageRow`]. By zone, as a zone never changes
+/// hands and a project's name does. Outlives the project: it is what the provider bills us.
+pub(super) const CDN_USAGE: TableDefinition<&str, &[u8]> = TableDefinition::new("cdn_usage");
+/// Zone id, 20 digits → what is still to be purged there ([`super::CdnPurges`]).
+pub(super) const CDN_PURGES: TableDefinition<&str, &[u8]> = TableDefinition::new("cdn_purges");
+
 /// Every `&str → &[u8]` table. [`super::Store::open`] creates them all and
 /// [`super::Store::snapshot_to`] copies them all: a table missing here is neither, and a snapshot
 /// of a store holding one it doesn't know fails rather than leave it out of a backup.
@@ -498,6 +513,10 @@ pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     MAILBOXES,
     MAILBOX_LOG,
     MAILBOX_PURGED,
+    CDN_ZONES,
+    CDN_BUDGETS,
+    CDN_USAGE,
+    CDN_PURGES,
 ];
 
 /// Every `&str → u64` table (see [`BYTES_TABLES`]).
@@ -508,4 +527,5 @@ pub(super) const U64_TABLES: &[TableDefinition<&str, u64>] = &[
     BACKUP_STATE,
     INDEX_BACKUP_CONFIRMED,
     BACKUP_TAIL_SEEN,
+    CDN_ZONE_OF_PROJECT,
 ];

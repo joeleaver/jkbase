@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 jkbase-common = { workspace = true }
+jkbase-cdn = { workspace = true }
 jkbase-routing = { workspace = true }
 jkbase-seal = { workspace = true }
 jkbase-backup = { workspace = true }
@@ -47,6 +48,7 @@ test-support = []
 # hooks for them (`Store::fail_slow_set_writes`). Dev-only, so never in a binary.
 jkbase-control = { path = ".", features = ["test-support"] }
 jkbase-pace = { workspace = true, features = ["test-support"] }
+jkbase-cdn = { workspace = true, features = ["test-support"] }
 # Paused-clock tests of the mail reconciler loop (`tokio::time::pause`).
 tokio = { workspace = true, features = ["test-util"] }
 # The mail edge router driven in-process (`mail::attest` tests).

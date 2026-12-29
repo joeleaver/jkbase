@@ -1,0 +1,185 @@
+//! What is still to be purged from the CDN. A purge that is lost leaves a deleted or no longer
+//! public file at the edge, so each is on record before the change it follows is reported done,
+//! and stays until the provider has taken it.
+//!
+//! The provider limits purges for the whole account. A tenant rewriting files in a loop is kept
+//! from using that up by folding: past [`FILES_KEPT`] waiting files, a zone waits for one purge
+//! of everything instead, however many more are asked for.
+
+use super::*;
+use std::collections::BTreeMap;
+
+const FILES_KEPT: usize = 64;
+/// Longer than any object key once encoded.
+const LONGEST_PATH: usize = 4096;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdnPurges {
+    /// Numbers the requests, so that finishing one doesn't take a later one for the same file off.
+    next: u64,
+    #[serde(default)]
+    all: Option<u64>,
+    #[serde(default)]
+    files: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CdnPurge {
+    Everything,
+    /// The path as visitors send it, percent-encoded.
+    File(String),
+}
+
+impl CdnPurges {
+    fn add(&mut self, what: CdnPurge) {
+        self.next += 1;
+        match what {
+            CdnPurge::File(p) if self.all.is_none() && p.len() <= LONGEST_PATH => {
+                self.files.insert(p, self.next);
+                if self.files.len() > FILES_KEPT {
+                    self.add(CdnPurge::Everything);
+                }
+            }
+            // Asked for after a purge of everything that hasn't gone out: that one covers it, if
+            // it goes out later than now.
+            _ => {
+                self.all = Some(self.next);
+                self.files.clear();
+            }
+        }
+    }
+
+    /// The next to do, with its number.
+    fn first(&self) -> Option<(CdnPurge, u64)> {
+        match self.all {
+            Some(n) => Some((CdnPurge::Everything, n)),
+            None => self
+                .files
+                .iter()
+                .min_by_key(|(_, n)| **n)
+                .map(|(p, n)| (CdnPurge::File(p.clone()), *n)),
+        }
+    }
+
+    fn done(&mut self, n: u64) {
+        if self.all == Some(n) {
+            self.all = None;
+        }
+        self.files.retain(|_, of| *of != n);
+    }
+}
+
+fn row_in(
+    t: &impl ReadableTable<&'static str, &'static [u8]>,
+    key: &str,
+) -> Result<Option<CdnPurges>> {
+    let v = t.get(key)?;
+    v.map(|v| serde_json::from_slice(v.value()).context("a CDN purge row can't be read"))
+        .transpose()
+}
+
+fn add_in(txn: &redb::WriteTransaction, zone_id: u64, what: CdnPurge) -> Result<()> {
+    let key = format!("{zone_id:020}");
+    let mut t = txn.open_table(CDN_PURGES)?;
+    let mut row = row_in(&t, &key)?.unwrap_or_default();
+    row.add(what);
+    t.insert(key.as_str(), serde_json::to_vec(&row)?.as_slice())?;
+    Ok(())
+}
+
+/// Everything, in every zone that is somebody's.
+pub(super) fn everything_in(txn: &redb::WriteTransaction) -> Result<()> {
+    let zones: Vec<u64> = txn
+        .open_table(CDN_ZONE_OF_PROJECT)?
+        .iter()?
+        .map(|e| Ok(e?.1.value()))
+        .collect::<Result<_>>()?;
+    for z in zones {
+        add_in(txn, z, CdnPurge::Everything)?;
+    }
+    Ok(())
+}
+
+impl Store {
+    /// Note a purge for `project_id`'s zone. `false`: it has none, so nothing is cached.
+    pub fn cdn_add_purge(&self, project_id: &str, what: CdnPurge) -> Result<bool> {
+        // Most projects have none: don't make each file write wait for the store's writer.
+        let read = self.db.begin_read()?;
+        if read
+            .open_table(CDN_ZONE_OF_PROJECT)?
+            .get(project_id)?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        drop(read);
+        let txn = self.db.begin_write()?;
+        let zone = txn
+            .open_table(CDN_ZONE_OF_PROJECT)?
+            .get(project_id)?
+            .map(|v| v.value());
+        let Some(zone) = zone else { return Ok(false) };
+        add_in(&txn, zone, what)?;
+        txn.commit()?;
+        Ok(true)
+    }
+
+    /// For each zone with something to purge: the next of it, and its number.
+    pub fn cdn_next_purges(&self) -> Result<Vec<(u64, CdnPurge, u64)>> {
+        let txn = self.db.begin_read()?;
+        let mut out = Vec::new();
+        for e in txn.open_table(CDN_PURGES)?.iter()? {
+            let (k, v) = e?;
+            let zone = k.value().parse().context("a CDN purge row's key")?;
+            let row: CdnPurges =
+                serde_json::from_slice(v.value()).context("a CDN purge row can't be read")?;
+            if let Some((what, n)) = row.first() {
+                out.push((zone, what, n));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The number of the latest purge asked for in `zone_id`, if any hasn't gone out.
+    pub fn cdn_purges_upto(&self, zone_id: u64) -> Result<Option<u64>> {
+        let txn = self.db.begin_read()?;
+        let row = row_in(&txn.open_table(CDN_PURGES)?, &format!("{zone_id:020}"))?;
+        Ok(row.filter(|r| r.first().is_some()).map(|r| r.next))
+    }
+
+    /// The whole zone was purged after request `n` was on record.
+    pub fn cdn_purges_done_upto(&self, zone_id: u64, n: u64) -> Result<()> {
+        self.cdn_change_purges(zone_id, |row| {
+            row.all = row.all.filter(|of| *of > n);
+            row.files.retain(|_, of| *of > n);
+        })
+    }
+
+    pub fn cdn_purge_done(&self, zone_id: u64, n: u64) -> Result<()> {
+        self.cdn_change_purges(zone_id, |row| row.done(n))
+    }
+
+    fn cdn_change_purges(&self, zone_id: u64, f: impl FnOnce(&mut CdnPurges)) -> Result<()> {
+        let key = format!("{zone_id:020}");
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(CDN_PURGES)?;
+            let Some(mut row) = row_in(&t, &key)? else {
+                return Ok(());
+            };
+            f(&mut row);
+            // The row stays, or the numbers would start again under a purge still going out.
+            t.insert(key.as_str(), serde_json::to_vec(&row)?.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Whether anything asked for `project_id` hasn't gone out yet.
+    pub fn cdn_purges_waiting(&self, project_id: &str) -> Result<bool> {
+        let Some((zone, _)) = self.cdn_zone_of(project_id)? else {
+            return Ok(false);
+        };
+        Ok(self.cdn_purges_upto(zone)?.is_some())
+    }
+}

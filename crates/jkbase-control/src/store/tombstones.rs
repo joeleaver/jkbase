@@ -69,6 +69,8 @@ impl Store {
                 tombs.insert(id, serde_json::to_vec(&tomb)?.as_slice())?;
             }
         }
+        // From here the project's CDN zone is on its way out, and nobody else ever gets it.
+        cdn_zones::retire_in(&txn, id, auth::timestamp())?;
         project_owners::remove_in(&txn, &project)?;
         db_incarnation::forget_in(&txn, id)?;
         db_restores::forget_in(&txn, id)?;

@@ -1,0 +1,488 @@
+//! The CDN's zone pool (docs/static-edge-cdn-design.md, "Zones and the server's key").
+//!
+//! The provider account holds other projects' zones too, so **P0-CDN-3: the server acts only on
+//! zone ids in this table**, which the platform admin entered, and never finds one by its name.
+//!
+//! **P0-CDN-4: a zone belongs to one incarnation of one project, once.** Its cache, usage and
+//! token key are that project's, so it goes free → assigned → retiring → parked and never back;
+//! the operator deletes parked zones at the provider. Assigning, and retiring at project delete,
+//! are each one transaction with the project's row, so neither a race nor a crash can give one
+//! zone to two projects or leave one behind.
+
+use super::*;
+use std::fmt;
+
+/// A secret as stored: never printed.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StoredSecret(pub String);
+
+impl fmt::Debug for StoredSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StoredSecret(..)")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdnZoneRow {
+    pub zone_id: u64,
+    pub added_unix: u64,
+    pub state: CdnZoneState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "is", rename_all = "snake_case")]
+pub enum CdnZoneState {
+    Free,
+    Assigned(CdnAssignment),
+    Retiring(CdnRetirement),
+    /// Done with. `owner` is whose usage it holds; none if it was never anybody's.
+    Parked {
+        at_unix: u64,
+        #[serde(default)]
+        owner: Option<CdnOwner>,
+        #[serde(default)]
+        note: Option<String>,
+    },
+}
+
+/// One incarnation of a project ([`Project::generation`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdnOwner {
+    pub project_id: String,
+    pub generation: String,
+}
+
+/// How far a zone is. Every step may be done again; what is recorded here has been read back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CdnPhase {
+    /// Assigned. Nothing at the provider was touched yet.
+    Taken,
+    /// It was found unused, so from here on what is in it is ours. Blocked until it is ready.
+    SettingUp,
+    /// Hostname and certificate are on and it answers; DNS may not lead there yet.
+    Ready,
+    /// DNS leads there.
+    Serving,
+    /// DNS leads away, once `dns_clear_unix` is set nobody is told of the zone any more.
+    Leaving { dns_clear_unix: Option<u64> },
+    /// Switched off: no hostname, blocked. It waits for the same project to switch on again.
+    Off,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdnAssignment {
+    pub owner: CdnOwner,
+    pub taken_unix: u64,
+    pub phase: CdnPhase,
+    /// 128 bits, hex. With the zone's id it is what the zone sends to origin
+    /// ([`Self::origin_header`]).
+    pub origin_secret: StoredSecret,
+    /// 128 bits as 32 hex characters, the most Bunny takes.
+    pub token_key: StoredSecret,
+    /// Recorded before the zone is given it, so a crash can't leave one nobody takes off.
+    #[serde(default)]
+    pub hostname: Option<String>,
+    /// SHA-256 of the certificate the zone has.
+    #[serde(default)]
+    pub certificate: Option<String>,
+    /// Every request is refused because the budget is used up. Recorded before the zone is
+    /// blocked, and cleared after it answers again.
+    #[serde(default)]
+    pub over_budget: bool,
+    /// The provider had stopped the zone by itself when last read, and why.
+    #[serde(default)]
+    pub stopped: Option<CdnStop>,
+    /// What the last pass waits for, for the owner.
+    #[serde(default)]
+    pub waiting_for: Option<String>,
+    /// What it failed on, for the operator: it may be about the provider's account.
+    #[serde(default)]
+    pub failing: Option<String>,
+    #[serde(default)]
+    pub usage_read_unix: Option<u64>,
+    /// The provider's figures as they moved lately, oldest first ([`crate::cdn::pace`]).
+    #[serde(default)]
+    pub figures: Vec<CdnFigure>,
+}
+
+/// Why a zone doesn't serve though jkbase lets it. The provider only says that it doesn't.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CdnStop {
+    /// Its use is at its cap.
+    Cap,
+    /// It isn't: the account has no funds, or the provider suspended it.
+    Account,
+}
+
+/// A figure of the provider's, and how long it stood.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdnFigure {
+    pub from_unix: u64,
+    pub until_unix: u64,
+    pub delivered: u64,
+    /// `delivered` and what was fetched from us, at `from_unix`.
+    pub spent: u64,
+}
+
+impl CdnAssignment {
+    /// The header value: the zone's id, which finds the row, and the secret, which proves it.
+    pub fn origin_header(&self, zone_id: u64) -> String {
+        format!("{zone_id}.{}", self.origin_secret.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdnRetirement {
+    pub owner: CdnOwner,
+    pub since_unix: u64,
+    /// `false`: it was never found to be ours to touch.
+    pub touched: bool,
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub dns_clear_unix: Option<u64>,
+}
+
+/// Why a project gets no zone. For people.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CdnRefusal {
+    NoProject,
+    NoBudget,
+    PoolEmpty,
+    StillRetiring,
+}
+
+impl fmt::Display for CdnRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NoProject => "there is no such project",
+            Self::NoBudget => {
+                "the project has no CDN budget: the platform admin has to set one first"
+            }
+            Self::PoolEmpty => {
+                "no CDN zone is free, so the CDN can't be switched on now. Files are still served \
+                 by jkbase. The platform admin has to add zones to the pool"
+            }
+            Self::StillRetiring => {
+                "an earlier project's CDN zone is still being taken off this name; try again in a \
+                 while"
+            }
+        })
+    }
+}
+
+fn key(zone_id: u64) -> String {
+    format!("{zone_id:020}")
+}
+
+fn get_in(
+    t: &impl ReadableTable<&'static str, &'static [u8]>,
+    zone_id: u64,
+) -> Result<Option<CdnZoneRow>> {
+    t.get(key(zone_id).as_str())?
+        .map(|v| decode(v.value()))
+        .transpose()
+}
+
+fn decode(bytes: &[u8]) -> Result<CdnZoneRow> {
+    serde_json::from_slice(bytes).context("a CDN zone's row can't be read")
+}
+
+fn all_in(t: &impl ReadableTable<&'static str, &'static [u8]>) -> Result<Vec<CdnZoneRow>> {
+    t.iter()?.map(|e| decode(e?.1.value())).collect()
+}
+
+fn put_in(txn: &redb::WriteTransaction, row: &CdnZoneRow) -> Result<()> {
+    txn.open_table(CDN_ZONES)?.insert(
+        key(row.zone_id).as_str(),
+        serde_json::to_vec(row)?.as_slice(),
+    )?;
+    Ok(())
+}
+
+/// Start taking `project_id`'s zone out of use, whichever incarnation has it, and drop its
+/// budget, so a later project of that name starts without one.
+pub(super) fn retire_in(txn: &redb::WriteTransaction, project_id: &str, now: u64) -> Result<()> {
+    txn.open_table(CDN_BUDGETS)?.remove(project_id)?;
+    let zone = txn
+        .open_table(CDN_ZONE_OF_PROJECT)?
+        .remove(project_id)?
+        .map(|v| v.value());
+    let Some(zone) = zone else { return Ok(()) };
+    let row = get_in(&txn.open_table(CDN_ZONES)?, zone)?;
+    if let Some(mut row) = row
+        && let CdnZoneState::Assigned(a) = row.state
+    {
+        row.state = CdnZoneState::Retiring(CdnRetirement {
+            owner: a.owner,
+            since_unix: now,
+            touched: a.phase != CdnPhase::Taken,
+            hostname: a.hostname,
+            dns_clear_unix: None,
+        });
+        put_in(txn, &row)?;
+    }
+    Ok(())
+}
+
+/// The project's present generation, read in `txn`.
+pub(super) fn generation_in(
+    txn: &redb::WriteTransaction,
+    project_id: &str,
+) -> Result<Option<String>> {
+    let t = txn.open_table(PROJECTS)?;
+    let Some(v) = t.get(project_id)? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_slice::<Project>(v.value())?.generation)
+}
+
+impl Store {
+    pub fn cdn_zones(&self) -> Result<Vec<CdnZoneRow>> {
+        all_in(&self.db.begin_read()?.open_table(CDN_ZONES)?)
+    }
+
+    pub fn cdn_zone(&self, zone_id: u64) -> Result<Option<CdnZoneRow>> {
+        get_in(&self.db.begin_read()?.open_table(CDN_ZONES)?, zone_id)
+    }
+
+    /// The zone assigned to `project_id`, whatever its phase. Never one of an earlier project of
+    /// that name.
+    pub fn cdn_zone_of(&self, project_id: &str) -> Result<Option<(u64, CdnAssignment)>> {
+        let txn = self.db.begin_read()?;
+        let zone = txn.open_table(CDN_ZONE_OF_PROJECT)?.get(project_id)?;
+        let Some(zone) = zone.map(|v| v.value()) else {
+            return Ok(None);
+        };
+        let Some(CdnZoneRow {
+            state: CdnZoneState::Assigned(a),
+            ..
+        }) = get_in(&txn.open_table(CDN_ZONES)?, zone)?
+        else {
+            return Ok(None);
+        };
+        let generation = match txn.open_table(PROJECTS)?.get(project_id)? {
+            Some(p) => serde_json::from_slice::<Project>(p.value())?.generation,
+            None => None,
+        };
+        Ok((generation.as_ref() == Some(&a.owner.generation)).then_some((zone, a)))
+    }
+
+    /// Enter a zone the operator made. `false`: it is on record already, in whatever state, and
+    /// stays as it is.
+    pub fn cdn_add_zone(&self, zone_id: u64, now: u64) -> Result<bool> {
+        let txn = self.db.begin_write()?;
+        if get_in(&txn.open_table(CDN_ZONES)?, zone_id)?.is_some() {
+            return Ok(false);
+        }
+        let row = CdnZoneRow {
+            zone_id,
+            added_unix: now,
+            state: CdnZoneState::Free,
+        };
+        put_in(&txn, &row)?;
+        txn.commit()?;
+        Ok(true)
+    }
+
+    /// Give `project_id` a zone, or its own back if it has one. Its budget must not be 0.
+    pub fn cdn_take_zone(
+        &self,
+        project_id: &str,
+        now: u64,
+    ) -> Result<std::result::Result<u64, CdnRefusal>> {
+        let txn = self.db.begin_write()?;
+        let Some(generation) = generation_in(&txn, project_id)? else {
+            return Ok(Err(CdnRefusal::NoProject));
+        };
+        let owner = CdnOwner {
+            project_id: project_id.into(),
+            generation,
+        };
+        if cdn_budget::budget_in(&txn, &owner)? == 0 {
+            return Ok(Err(CdnRefusal::NoBudget));
+        }
+        let rows = all_in(&txn.open_table(CDN_ZONES)?)?;
+        let old = |r: &CdnZoneRow| match &r.state {
+            // An older server deleted the project without knowing of the zone.
+            CdnZoneState::Assigned(a) => a.owner.project_id == project_id && a.owner != owner,
+            CdnZoneState::Retiring(t) => t.owner.project_id == project_id,
+            _ => false,
+        };
+        if rows.iter().any(old) {
+            return Ok(Err(CdnRefusal::StillRetiring));
+        }
+        let mine =
+            |r: &&CdnZoneRow| matches!(&r.state, CdnZoneState::Assigned(a) if a.owner == owner);
+        let mut row = match rows.iter().find(mine) {
+            Some(r) => r.clone(),
+            None => match rows.iter().find(|r| r.state == CdnZoneState::Free) {
+                Some(r) => r.clone(),
+                None => return Ok(Err(CdnRefusal::PoolEmpty)),
+            },
+        };
+        match &mut row.state {
+            CdnZoneState::Assigned(a) => {
+                if matches!(a.phase, CdnPhase::Leaving { .. } | CdnPhase::Off) {
+                    // Still serving, if it has its certificate: only DNS has to lead there again.
+                    let ready = a.hostname.is_some() && a.certificate.is_some();
+                    a.phase = [CdnPhase::SettingUp, CdnPhase::Ready][usize::from(ready)];
+                    a.waiting_for = None;
+                }
+            }
+            state => {
+                *state = CdnZoneState::Assigned(CdnAssignment {
+                    owner,
+                    taken_unix: now,
+                    phase: CdnPhase::Taken,
+                    origin_secret: StoredSecret(random_hex()),
+                    token_key: StoredSecret(random_hex()),
+                    hostname: None,
+                    certificate: None,
+                    over_budget: false,
+                    stopped: None,
+                    waiting_for: None,
+                    failing: None,
+                    usage_read_unix: None,
+                    figures: Vec::new(),
+                });
+            }
+        }
+        put_in(&txn, &row)?;
+        txn.open_table(CDN_ZONE_OF_PROJECT)?
+            .insert(project_id, row.zone_id)?;
+        txn.commit()?;
+        Ok(Ok(row.zone_id))
+    }
+
+    /// Change `owner`'s assignment, if the zone is still theirs: the project may have been deleted
+    /// while the provider was asked. Returns it as changed.
+    pub fn cdn_change(
+        &self,
+        zone_id: u64,
+        owner: &CdnOwner,
+        f: impl FnOnce(&mut CdnAssignment),
+    ) -> Result<CdnAssignment> {
+        let txn = self.db.begin_write()?;
+        let row = get_in(&txn.open_table(CDN_ZONES)?, zone_id)?;
+        let Some(CdnZoneRow {
+            added_unix,
+            state: CdnZoneState::Assigned(was),
+            ..
+        }) = row
+        else {
+            anyhow::bail!("CDN zone {zone_id} is no longer assigned");
+        };
+        anyhow::ensure!(was.owner == *owner, "CDN zone {zone_id} is another's");
+        let mut a = was.clone();
+        f(&mut a);
+        if a != was {
+            let row = CdnZoneRow {
+                zone_id,
+                added_unix,
+                state: CdnZoneState::Assigned(a.clone()),
+            };
+            put_in(&txn, &row)?;
+            txn.commit()?;
+        }
+        Ok(a)
+    }
+
+    /// While the zone is being retired, nobody can be told of it any more since `at`.
+    pub fn cdn_retiring_dns_clear(&self, zone_id: u64, at: Option<u64>) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        let row = get_in(&txn.open_table(CDN_ZONES)?, zone_id)?;
+        if let Some(mut row) = row
+            && let CdnZoneState::Retiring(t) = &mut row.state
+        {
+            t.dns_clear_unix = at;
+            put_in(&txn, &row)?;
+            txn.commit()?;
+        }
+        Ok(())
+    }
+
+    /// The zone is out of use for good: its secrets go, whose it was stays.
+    pub fn cdn_park(&self, zone_id: u64, note: Option<&str>, now: u64) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        let row = get_in(&txn.open_table(CDN_ZONES)?, zone_id)?;
+        let Some(mut row) = row else { return Ok(()) };
+        let owner = match row.state {
+            CdnZoneState::Assigned(a) => {
+                let mut of = txn.open_table(CDN_ZONE_OF_PROJECT)?;
+                of.remove(a.owner.project_id.as_str())?;
+                // It was found in use by somebody else: its traffic isn't this project's.
+                (a.phase != CdnPhase::Taken).then_some(a.owner)
+            }
+            CdnZoneState::Retiring(t) => t.touched.then_some(t.owner),
+            CdnZoneState::Free => None,
+            CdnZoneState::Parked { .. } => return Ok(()),
+        };
+        row.state = CdnZoneState::Parked {
+            at_unix: now,
+            owner,
+            note: note.map(Into::into),
+        };
+        put_in(&txn, &row)?;
+        txn.open_table(CDN_PURGES)?.remove(key(zone_id).as_str())?;
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Retire every zone whose project is gone or another incarnation by now: a server from before
+    /// the CDN deleted it. Returns how many.
+    pub fn cdn_retire_orphans(&self, now: u64) -> Result<usize> {
+        let txn = self.db.begin_write()?;
+        let mut n = 0;
+        // Read first: in the loop's head the table would stay open, and retiring opens it again.
+        let rows = all_in(&txn.open_table(CDN_ZONES)?)?;
+        for row in rows {
+            if let CdnZoneState::Assigned(a) = &row.state {
+                let id = a.owner.project_id.as_str();
+                if generation_in(&txn, id)?.as_ref() != Some(&a.owner.generation) {
+                    // Keep a budget the new project may have been given meanwhile.
+                    let budget = txn
+                        .open_table(CDN_BUDGETS)?
+                        .get(id)?
+                        .map(|v| v.value().to_vec());
+                    retire_in(&txn, id, now)?;
+                    if let Some(b) = budget {
+                        txn.open_table(CDN_BUDGETS)?.insert(id, b.as_slice())?;
+                    }
+                    n += 1;
+                }
+            }
+        }
+        if n > 0 {
+            txn.commit()?;
+        }
+        Ok(n)
+    }
+}
+
+/// 128 random bits as 32 hex characters.
+pub(crate) fn random_hex() -> String {
+    let bytes = auth::generate_secret_bytes();
+    bytes[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+impl Store {
+    /// A zone's assignment as a server without this code leaves it at a delete.
+    pub(crate) fn put_cdn_assignment(&self, zone_id: u64, a: CdnAssignment) {
+        let txn = self.db.begin_write().unwrap();
+        let of = a.owner.project_id.clone();
+        let row = CdnZoneRow {
+            zone_id,
+            added_unix: 0,
+            state: CdnZoneState::Assigned(a),
+        };
+        put_in(&txn, &row).unwrap();
+        (txn.open_table(CDN_ZONE_OF_PROJECT).unwrap())
+            .insert(of.as_str(), zone_id)
+            .unwrap();
+        txn.commit().unwrap();
+    }
+}

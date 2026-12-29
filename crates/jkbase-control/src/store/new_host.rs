@@ -297,6 +297,8 @@ pub(super) fn move_rows(txn: &redb::WriteTransaction) -> Result<Vec<String>> {
     rewrite(txn, BACKUP_ITEMS, |_, i: &mut BackupItem| {
         Ok(std::mem::take(&mut i.noted))
     })?;
+    // What was purged since the copy was made is not on record in it.
+    cdn_purges::everything_in(txn)?;
     clear(txn, DB_INCARNATIONS)?;
     db_incarnation::backfill(txn)?;
     let mut state = txn.open_table(BACKUP_STATE)?;
