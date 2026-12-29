@@ -1,16 +1,19 @@
 //! The whole check against one real microVM, its image on a device that the test makes slow or stops.
+//! Every part has its turn whatever the ones before it showed; what was wrong is told at the end.
 
 use super::check::{Before, Outcome, World, check};
-use super::judge::{OWN_WRITES, OwnDisk, Verdict};
+use super::judge::{Answer, HANG, OWN_WRITES, OwnDisk, Signals, Verdict, cpu_between};
 use super::own_disk::HostDisk;
 use super::report;
 use super::vms::Vms;
 use crate::build_orchestrator::onbox::disk_check::{GUEST, TAP, app, app_does, boot, up};
 use crate::disk_copier::onbox::jailed::slow::Slow;
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
+use futures_util::FutureExt;
 use jkbase_control::store::{Store, VmAllocation};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -18,9 +21,17 @@ const ID: &str = "jkdisk";
 /// A commit of the guest's file system and the host's own writeback, with time to spare.
 const WRITTEN_BACK: Duration = Duration::from_secs(45);
 const HANGS_FOR: Duration = Duration::from_secs(180);
+/// All parts together: about 10 minutes, 18 at worst. Whoever runs the test ends it after 25.
+const LONGEST_RUN: Duration = Duration::from_secs(20 * 60);
+/// How long the VM's CPU is watched for a number.
+const WATCHED: Duration = Duration::from_secs(20);
 
 /// Writes until told to stop, more than the host lets anybody leave unwritten.
 const WRITER: &str = "rm -f /data/stop; (while ! test -e /data/stop; do dd if=/dev/zero of=/data/f bs=1M count=64 conv=fsync; done) </dev/null >/dev/null 2>&1 &";
+
+/// Has the guest's CPU for itself until told to stop, and nothing to do with the disk.
+const SPINNER: &str =
+    "rm -f /tmp/still; (while ! test -e /tmp/still; do :; done) </dev/null >/dev/null 2>&1 &";
 
 /// The VM's loop takes little that is unwritten, as the disk below it does (`Slow::mount`): its writers
 /// would else go on in the host's memory, of which the whole image is a small part. Until it is dropped,
@@ -50,7 +61,8 @@ impl Drop for TakesLittle {
 /// Decides whether the steps that a verdict may lead to can be built on it, or the rules need another
 /// signal first: a host's disk that stops gives "host", a slow one never "guest", a guest that hangs on a
 /// host with nothing to do "guest"; the check's own write stays within what is allowed for it. And that
-/// nothing at all happens to the VM.
+/// nothing at all happens to the VM. The CPU it uses and waits for in each state is printed: the limits in
+/// `judge` rest on it.
 ///
 ///   As `the_agent_tells_of_its_disk`, with dmsetup and losetup; as root:
 ///   tools/onbox-ns.sh <test-bin> --ignored --nocapture a_real_disk_that_hangs_is_told_from_a_slow_one
@@ -63,8 +75,8 @@ async fn a_real_disk_that_hangs_is_told_from_a_slow_one() {
         .unwrap();
     let on = dir.path().join("jkdh");
     std::fs::create_dir(&on).unwrap();
-    // Dropped last: resumed and quick again, whatever fails.
-    let slow = Slow::mount(&on);
+    // Dropped after all that has a file on it.
+    let slow = Arc::new(StdMutex::new(Slow::mount(&on)));
     let has_parent = Path::new(RUNTIME_CGROUP_PARENT).exists();
 
     let store = Store::open(&dir.path().join("db.redb")).unwrap();
@@ -101,123 +113,313 @@ async fn a_real_disk_that_hangs_is_told_from_a_slow_one() {
     let incarnation = plat.vm_incarnations.current(ID).unwrap();
     let platform = Arc::new(Mutex::new(plat));
 
-    let slow = Arc::new(StdMutex::new(slow));
-    // Its own task, so that the VM is stopped whatever fails.
-    let looked = look(
-        platform.clone(),
-        slow.clone(),
-        dir.path().into(),
+    let run = Arc::new(Run {
+        // Its own writes go to a disk that is well, so that only the VM's own signals tell.
+        by_signals: Arc::new(Vms::new(platform.clone(), HostDisk::new(dir.path()))),
+        // As the server's: in the data directory, on the same disk as the images.
+        as_served: Vms::new(platform.clone(), HostDisk::new(&on)),
+        slow: slow.clone(),
         on,
-        disk.path,
-    );
-    let looked = tokio::spawn(looked).await;
-    {
-        let slow = slow.lock().unwrap_or_else(|e| e.into_inner());
-        slow.goes_on();
-        slow.delay(0);
+        disk: disk.path,
+        incarnation,
+        wrong: StdMutex::default(),
+    });
+    // Its own task, so that the VM is stopped whatever fails.
+    let look = {
+        let run = run.clone();
+        async move { tokio::time::timeout(LONGEST_RUN, run.look()).await }
+    };
+    match tokio::spawn(look).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => run.note("the parts took too long, some weren't tried"),
+        Err(e) => run.note(&format!("the test itself: {e}")),
     }
+    run.tried("the device", async { run.device_is_well() })
+        .await;
     let mut plat = platform.lock().await;
     let same = plat.vm_incarnations.current(ID) == Some(incarnation)
         && plat.vm_states.get(ID) == Some(&VmLifecycle::Running)
         && plat.vms[ID].pid() == pid;
-    plat.vms.get_mut(ID).unwrap().stop().await.unwrap();
-    plat.data_disk.detach(ID).await.unwrap();
+    if !same {
+        run.note("something was done to the VM");
+    }
+    if let Err(e) = plat.vms.get_mut(ID).unwrap().stop().await {
+        run.note(&format!("the VM doesn't stop: {e:#}"));
+    }
+    if let Err(e) = plat.data_disk.detach(ID).await {
+        run.note(&format!("its disk isn't let go: {e:#}"));
+    }
     if !has_parent {
         let _ = std::fs::remove_dir(RUNTIME_CGROUP_PARENT);
     }
-    looked.unwrap();
-    assert!(same, "something was done to the VM");
+    let wrong = std::mem::take(&mut *run.wrong());
+    // The lease's files are on the slow file system, which goes only without them.
+    drop((run, plat));
+    drop(platform);
+    drop(slow);
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// What a look saw, and the VM's CPU since the one before.
+fn signs(o: &Outcome) -> String {
+    let mut said = String::new();
+    let mut before: Option<&Signals> = None;
+    for (answer, s) in (o.looks.iter()).filter_map(|l| Some((&l.answer, l.signals.as_ref()?))) {
+        let cpu = before.map(|b| cpu_said(b, s)).unwrap_or_default();
+        said += &format!("\n    {answer:?} {cpu} {s:?}");
+        before = Some(s);
+    }
+    said
+}
+
+fn cpu_said(a: &Signals, b: &Signals) -> String {
+    match cpu_between(a, b) {
+        Some(c) => format!(
+            "[of a CPU: used {:.1}%, waited for {:.1}%]",
+            c.used * 100.0,
+            c.waited * 100.0
+        ),
+        None => "[its CPU can't be told]".into(),
+    }
 }
 
 async fn asked(vms: &Vms, when: &str) -> Outcome {
     let o = check(vms, ID, &Before::default()).await;
-    println!("[check] {when}: {:?} after {:?}", o.verdict, o.took);
-    for l in o.looks.iter().filter(|l| l.signals.is_some()) {
-        println!("[check]   {:?} {:?}", l.answer, l.signals);
-    }
+    println!(
+        "[check] {when}: {:?} after {:?}{}",
+        o.verdict,
+        o.took,
+        signs(&o)
+    );
     o
 }
 
-async fn is_well_again(vms: &Vms, after: &str) {
-    let until = Instant::now() + Duration::from_secs(120);
-    while asked(vms, after).await.verdict != Verdict::Well {
-        assert!(Instant::now() < until, "not well after {after}");
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
-}
-
-async fn look(
-    platform: Arc<Mutex<PlatformState>>,
+struct Run {
+    by_signals: Arc<Vms>,
+    as_served: Vms,
     slow: Arc<StdMutex<Slow>>,
-    sound: PathBuf,
     on: PathBuf,
     disk: PathBuf,
-) {
-    up().await;
-    // Its own writes go to a disk that is well, so that only the VM's own signals tell.
-    let by_signals = Arc::new(Vms::new(platform.clone(), HostDisk::new(&sound)));
-    // As the server's: in the data directory, on the same disk as the images.
-    let as_served = Vms::new(platform.clone(), HostDisk::new(&on));
-    let vms = &*by_signals;
+    incarnation: u64,
+    wrong: StdMutex<Vec<String>>,
+}
 
-    // An idle guest, and what the question alone costs its device.
-    app_does("sync").await;
-    tokio::time::sleep(WRITTEN_BACK).await;
-    let vm = vms.vm(ID).await.unwrap();
-    let before = vms.device(&vm).await.expect("the VM's device");
-    assert_eq!(asked(vms, "idle").await.verdict, Verdict::Well);
-    tokio::time::sleep(WRITTEN_BACK).await;
-    let after = vms.device(&vm).await.unwrap();
-    let cost = after.completed - before.completed;
-    println!("[check] one question cost {cost} requests: {before:?} {after:?}");
-    assert!((1..=OWN_WRITES).contains(&cost), "{cost}");
+impl Run {
+    fn wrong(&self) -> MutexGuard<'_, Vec<String>> {
+        self.wrong.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
-    // The guest hangs, the host has nothing to do.
-    app_does("fsfreeze --freeze /data").await;
-    let o = asked(vms, "frozen").await;
-    assert_eq!(o.verdict, Verdict::Guest);
-    assert!(o.is_quiet);
-    let incarnation = platform.lock().await.vm_incarnations.current(ID).unwrap();
-    report::write(by_signals.clone(), ID.into(), incarnation, o).await;
-    let mut reports = std::fs::read_dir(on.join("diagnostics").join(ID)).unwrap();
-    let report = std::fs::read_to_string(reports.next().unwrap().unwrap().path()).unwrap();
-    println!("{}", &report[..report.len().min(4000)]);
-    app_does("fsfreeze --unfreeze /data").await;
-    is_well_again(vms, "the thaw").await;
+    fn slow(&self) -> MutexGuard<'_, Slow> {
+        self.slow.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
-    // Slow, under a steady writer.
-    let _little = TakesLittle::of(&disk);
-    app_does(WRITER).await;
-    for ms in [50, 500, 3000] {
-        slow.lock().unwrap().delay(ms);
-        for _ in 0..2 {
-            let o = asked(vms, &format!("{ms} ms a request")).await;
-            assert_ne!(o.verdict, Verdict::Guest, "{ms} ms");
+    /// Said at once too, should the test be killed.
+    fn note(&self, what: &str) {
+        println!("[check] WRONG: {what}");
+        self.wrong().push(what.into());
+    }
+
+    fn expect(&self, when: &str, o: &Outcome, is_right: bool, expected: &str) {
+        if !is_right {
+            let (is, signs) = (&o.verdict, signs(o));
+            self.note(&format!("{when}: {is:?}, not {expected}{signs}"));
         }
-        slow.lock().unwrap().delay(0);
-        is_well_again(vms, "the slow disk").await;
     }
 
-    // The host's disk stops under the same writer.
-    slow.lock().unwrap().hangs();
-    // Until the host's cache takes no more: up to then its device still completes what the guest writes.
-    tokio::time::sleep(Duration::from_secs(15)).await;
-    let until = Instant::now() + HANGS_FOR;
-    while Instant::now() < until {
-        let (a, b) = tokio::join!(
-            asked(vms, "stopped, by its signals"),
-            asked(&as_served, "stopped, as served")
-        );
-        assert_eq!(a.verdict, Verdict::Host { own: false });
-        assert_eq!(b.verdict, Verdict::Host { own: true });
-        assert!(matches!(
-            as_served.own_disk(tokio::time::Instant::now()),
-            OwnDisk::Waits(_)
-        ));
+    /// Whether `work` came to its end; what it panicked with is noted.
+    async fn tried(&self, name: &str, work: impl Future<Output = ()>) -> bool {
+        let Err(why) = AssertUnwindSafe(work).catch_unwind().await else {
+            return true;
+        };
+        let text = why.downcast_ref::<String>().map(String::as_str);
+        let text = text.or_else(|| why.downcast_ref::<&str>().copied());
+        self.note(&format!("{name}: {}", text.unwrap_or("a panic")));
+        false
     }
-    slow.lock().unwrap().goes_on();
-    is_well_again(vms, "the host's hang").await;
-    is_well_again(&as_served, "the host's hang").await;
-    app_does("touch /data/stop").await;
-    println!("{}", app("ls -l /data").await);
+
+    /// One part, after which the VM is as before it, whatever came of it.
+    async fn part(&self, name: &str, work: impl Future<Output = ()>) {
+        println!("[check] == {name}");
+        self.tried(name, work).await;
+        let after = format!("after {name}");
+        self.tried(&after, async { self.device_is_well() }).await;
+        // Fails if it isn't frozen.
+        let thaw = async { drop(app("fsfreeze --unfreeze /data").await) };
+        self.tried(&after, thaw).await;
+        self.tried(&after, app_does("touch /tmp/still")).await;
+        self.is_well_again(&self.by_signals, &after).await;
+    }
+
+    fn device_is_well(&self) {
+        let slow = self.slow();
+        slow.goes_on();
+        slow.delay(0);
+    }
+
+    async fn is_well_again(&self, vms: &Vms, after: &str) {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let o = asked(vms, after).await;
+            if o.verdict == Verdict::Well {
+                return;
+            }
+            if Instant::now() >= until {
+                return self.expect(after, &o, false, "well");
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
+    /// The VM's CPU for a while, during which it is asked `number` as a check asks, or nothing.
+    async fn cpu(&self, when: &str, number: Option<u64>) {
+        let vms = &self.by_signals;
+        let vm = vms.vm(ID).await.unwrap();
+        let before = vms.signals(&vm).await.expect("signals");
+        let until = Instant::now() + WATCHED;
+        while Instant::now() < until {
+            if let Some(number) = number {
+                let answer = vms.ask(&vm, number).await;
+                assert_ne!(answer, Answer::Silent, "{when}");
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let after = vms.signals(&vm).await.expect("signals");
+        println!("[check] cpu, {when}: {}", cpu_said(&before, &after));
+    }
+
+    async fn look(&self) {
+        if !self.tried("the boot", up()).await {
+            return;
+        }
+        self.part("idle", self.idle()).await;
+        self.part("spinning", self.spinning()).await;
+        self.part("frozen", self.frozen()).await;
+        self.part("frozen and spinning", self.frozen_and_spinning())
+            .await;
+        // For the rest: slow, then stopped, under a steady writer.
+        let mut little = None;
+        let begins = async {
+            little = Some(TakesLittle::of(&self.disk));
+            app_does(WRITER).await;
+        };
+        if self.tried("the writer", begins).await {
+            for ms in [50, 500, 3000] {
+                self.part(&format!("{ms} ms a request"), self.slow_disk(ms))
+                    .await;
+            }
+            self.part("the host's hang", self.hosts_hang()).await;
+            let after = "after the host's hang, as served";
+            self.is_well_again(&self.as_served, after).await;
+        }
+        let ends = async {
+            app_does("touch /data/stop").await;
+            app("ls -l /data").await;
+        };
+        self.tried("the end", ends).await;
+    }
+
+    /// And what the question alone costs its device.
+    async fn idle(&self) {
+        let vms = &*self.by_signals;
+        app_does("sync").await;
+        tokio::time::sleep(WRITTEN_BACK).await;
+        self.cpu("idle and unasked", None).await;
+        let vm = vms.vm(ID).await.unwrap();
+        let before = vms.device(&vm).await.expect("the VM's device");
+        let o = asked(vms, "idle").await;
+        self.expect("idle", &o, o.verdict == Verdict::Well, "well");
+        tokio::time::sleep(WRITTEN_BACK).await;
+        let after = vms.device(&vm).await.unwrap();
+        let cost = after.completed - before.completed;
+        println!("[check] one question cost {cost} requests: {before:?} {after:?}");
+        if !(1..=OWN_WRITES).contains(&cost) {
+            self.note(&format!("one question cost {cost} requests"));
+        }
+        // Written once, then answered from memory.
+        self.cpu("idle and asked", Some(1)).await;
+    }
+
+    /// Well: the guest's kernel gives the agent its turn beside whatever spins.
+    async fn spinning(&self) {
+        app_does(SPINNER).await;
+        self.cpu("spinning and asked", Some(2)).await;
+        let o = asked(&self.by_signals, "spinning").await;
+        self.expect("spinning", &o, o.verdict == Verdict::Well, "well");
+    }
+
+    /// The guest hangs, the host has nothing to do.
+    async fn frozen(&self) {
+        app_does("fsfreeze --freeze /data").await;
+        let o = asked(&self.by_signals, "frozen").await;
+        self.expect("frozen", &o, o.verdict == Verdict::Guest, "the guest");
+        if !o.is_quiet {
+            self.note(&format!("frozen: not quiet{}", signs(&o)));
+        }
+        let vms = self.by_signals.clone();
+        if !report::write(vms, ID.into(), self.incarnation, o).await {
+            return self.note("frozen: no report");
+        }
+        let mut reports = std::fs::read_dir(self.on.join("diagnostics").join(ID)).unwrap();
+        let report = std::fs::read_to_string(reports.next().unwrap().unwrap().path()).unwrap();
+        println!("{}", &report[..report.len().min(4000)]);
+    }
+
+    /// Slow, though it is the guest that hangs: the host can't tell this from a guest that is short of CPU,
+    /// or whose kernel works at what the write waits for. Such a hang is missed for as long as it spins.
+    async fn frozen_and_spinning(&self) {
+        app_does(SPINNER).await;
+        app_does("fsfreeze --freeze /data").await;
+        let o = asked(&self.by_signals, "frozen and spinning").await;
+        let is_right = o.verdict == Verdict::Slow && !o.is_quiet;
+        self.expect("frozen and spinning", &o, is_right, "slow");
+    }
+
+    /// The agent answers from memory all the while, so it isn't silent either.
+    async fn slow_disk(&self, ms: u32) {
+        self.slow().delay(ms);
+        for _ in 0..2 {
+            let when = format!("{ms} ms a request");
+            let o = asked(&self.by_signals, &when).await;
+            let is_right = !matches!(o.verdict, Verdict::Guest | Verdict::Silent);
+            self.expect(&when, &o, is_right, "well, slow or the host");
+        }
+    }
+
+    async fn hosts_hang(&self) {
+        let vms = &*self.by_signals;
+        self.slow().hangs();
+        // Until the host's cache takes no more: up to then its device still completes what the guest writes.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let until = Instant::now() + HANGS_FOR;
+        while Instant::now() < until {
+            let (a, b) = tokio::join!(
+                asked(vms, "stopped, by its signals"),
+                asked(&self.as_served, "stopped, as served")
+            );
+            let host = |own| Verdict::Host { own };
+            self.expect(
+                "stopped, by its signals",
+                &a,
+                a.verdict == host(false),
+                "the host",
+            );
+            self.expect(
+                "stopped, as served",
+                &b,
+                b.verdict == host(true),
+                "the host's own",
+            );
+            let own = self.as_served.own_disk(tokio::time::Instant::now());
+            if !matches!(own, OwnDisk::Waits(w) if w >= HANG) {
+                self.note(&format!("the host's own write: {own:?}"));
+            }
+            // A wrong verdict may come at once.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
 }
