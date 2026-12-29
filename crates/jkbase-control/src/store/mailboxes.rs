@@ -13,6 +13,7 @@ use super::mailbox_log::MAIL_DELETED;
 use super::mailbox_plane::{Purged, entry, under};
 use super::mailbox_rules::{Book, Refusable};
 use super::*;
+use jkbase_common::needs::MAILBOXES as MAILBOXES_NEED;
 use jkbase_common::storage::StorageInUse;
 use std::collections::HashSet;
 
@@ -345,6 +346,14 @@ impl Store {
             let end = (0..=4096).rev().find(|i| e.detail.is_char_boundary(*i));
             e.detail.truncate(end.unwrap_or(0));
             Self::log_mailbox_change_in(&txn, &plane.mbx_id, e)?;
+            // Before the first mailbox there is, and only with it. Last, for the file is written
+            // before the commit.
+            if what == "add" && !Self::needs_in(&txn, &MAILBOXES_NEED)? {
+                let Some(file) = by.first else {
+                    return Ok(Err(MailboxRefusal::First));
+                };
+                Self::add_need_in(&txn, file, &MAILBOXES_NEED, now)?;
+            }
             txn.commit()?;
         }
         Ok(Ok(book.rows.swap_remove(i)))
@@ -352,6 +361,9 @@ impl Store {
 
     /// Add a mailbox, if the disk it needs fits the project's storage quota beside `storage`. One
     /// that is there with the same quota (or none asked) is returned as it is.
+    ///
+    /// **The first of all is one-way**: it comes with the need `mailboxes`, and no build that can't
+    /// do them starts on this store again. So it takes [`By::first`].
     pub fn add_mailbox(
         &self,
         project_id: &str,

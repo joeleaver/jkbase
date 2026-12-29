@@ -9,13 +9,38 @@ use super::backup_catalogue::read_item;
 use super::*;
 use crate::mail::dkim::{DkimKey, Selector};
 
-/// `tenant_id` changing its mailboxes, without the operator's token.
+/// A needs file for this thread's test, gone with it.
+struct NeedsDir(&'static Path);
+
+impl NeedsDir {
+    fn new() -> Self {
+        static NTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let nth = NTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("jkbase-test-needs-{}-{nth}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(Box::leak(dir.join(NEEDS_FILE).into_boxed_path()))
+    }
+}
+
+impl Drop for NeedsDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+    }
+}
+
+/// `tenant_id` changing its mailboxes, without the operator's token. It may make the first one.
 pub fn by(tenant_id: &str) -> By<'_> {
     By {
         tenant_id,
         platform_domain: "jkbase.app",
         operator: false,
+        first: Some(NEEDS_DIR.with(|d| d.0)),
     }
+}
+
+thread_local! {
+    static NEEDS_DIR: NeedsDir = NeedsDir::new();
 }
 
 /// Project `p` of tenant `t` with a verified mail domain `host` and a mail key; approved and

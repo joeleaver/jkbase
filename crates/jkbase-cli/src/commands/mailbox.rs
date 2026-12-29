@@ -31,10 +31,12 @@ impl At {
 }
 
 /// The operator's token, sent along only when asked: it lets a mailbox have the names on the
-/// platform's own domain that only an operator gives (postmaster, admin, …).
+/// platform's own domain that only an operator gives (postmaster, admin, …), and makes the first
+/// mailbox of the whole platform.
 #[derive(Args)]
 pub struct AsOperator {
-    /// Act as the platform's operator too, to give an official name on its own domain
+    /// Act as the platform's operator too, to give an official name on its own domain or to make
+    /// the platform's first mailbox (after it no older jkbase starts there)
     #[arg(long, requires = "admin_token")]
     as_operator: bool,
     #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]

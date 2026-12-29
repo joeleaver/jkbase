@@ -247,6 +247,7 @@ pub(super) fn refusal(id: &str, r: MailboxRefusal) -> Response {
             StatusCode::FORBIDDEN,
             format!("'{a}' speaks for the platform: only an operator gives it"),
         ),
+        First => first_mailbox::operator_only(),
         RoleNeeded(a) => conflict(format!(
             "mail to '{a}' must reach somebody: add it to another mailbox first"
         )),
@@ -389,6 +390,8 @@ pub(super) enum Gives {
     Something,
     /// A larger mail disk, which its storage quota must have room for.
     Storage,
+    /// That, and maybe the first mailbox of all.
+    Mailbox,
 }
 
 /// What every change does around its rule.
@@ -407,7 +410,14 @@ pub(super) async fn change(
         return not_available();
     }
     let mut storage = StorageInUse::default();
-    if gives == Gives::Storage {
+    let mut first = None;
+    if gives == Gives::Mailbox {
+        first = match first_mailbox::may_be(state, headers).await {
+            Ok(file) => file,
+            Err(no) => return *no,
+        };
+    }
+    if matches!(gives, Gives::Storage | Gives::Mailbox) {
         let (dir, project) = (data_dir(state).to_path_buf(), id.to_string());
         storage = match tokio::task::spawn_blocking(move || storage_in_use(&dir, &project)).await {
             Ok(s) => s,
@@ -418,9 +428,14 @@ pub(super) async fn change(
         tenant_id: &tenant.id,
         platform_domain: &jkbase_common::routing::normalize_host(&state.platform_domain),
         operator: state.is_admin_request(headers),
+        first,
     };
     match rule(by, storage, crate::auth::timestamp()) {
         Ok(Ok(m)) => {
+            if first.is_some() {
+                tracing::warn!(project = %id, address = %m.address, "FIRST MAILBOX: from now on \
+                    no build of the server or the mail edge without mailboxes starts here");
+            }
             // Written already; from here on it is only about how soon.
             if m.closing.is_some()
                 && let Some(access) = state.mail_access.get()
@@ -449,7 +464,7 @@ pub(super) async fn add_mailbox(
         &tenant,
         &headers,
         &id,
-        Gives::Storage,
+        Gives::Mailbox,
         |by, storage, now| {
             let s = &state.store;
             s.add_mailbox(&id, by, &b.address, b.quota_bytes, storage, now)

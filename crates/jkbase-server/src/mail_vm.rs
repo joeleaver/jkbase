@@ -4,8 +4,7 @@
 //! [`keeper`] is the loop that makes, changes and removes them; [`reconcile`] the one that gives those
 //! that run the accounts the store has, and [`passwords`] what is done at one for app passwords.
 //!
-//! **None can run yet**: the build's switch is off ([`available`]). Every path that would start or
-//! keep one asks [`may_run`].
+//! Every path that would start or keep one asks [`may_run`].
 
 pub(crate) mod adopt;
 mod after_restore;
@@ -51,13 +50,17 @@ use tracing::error;
 /// The mail server's name in the agent's health answer; `MAIL_SERVER_NAME` in jkbase-agent.
 pub(crate) const HEALTH_NAME: &str = "stalwart.mail";
 
-/// Whether this build can take mail for mailboxes: the switch over all of it, the API's too.
+/// Whether this build can take mail for mailboxes.
 pub(crate) fn available() -> bool {
-    #[cfg(test)]
-    if onbox::is_server() {
-        return true;
-    }
     SERVER_CAPABILITIES.contains(&MAILBOXES)
+}
+
+/// Whether this server offers them, to projects, the edge and mail programs: once the operator has
+/// given their VMs memory, and for good where the store knows of any. Those would lose their mail
+/// to a `550` otherwise, so taking the memory away again only stops new ones. Until then nothing of
+/// them shows, and nothing is made for them at the mail provider.
+pub(crate) fn switched_on(store: &Store, budget_mib: u64) -> Result<bool> {
+    Ok(available() && (budget_mib > 0 || store.knows_mailboxes()?))
 }
 
 /// Whether the project's mail VM may run now, asked by whatever starts one (first boot, wake) or
@@ -278,10 +281,7 @@ mod tests {
         places::claim(_d.path(), &plane, true).unwrap();
         may_run_if(true, &store, _d.path(), "shop", None).unwrap();
         assert!(may_run_if(false, &store, _d.path(), "shop", None).is_err());
-        assert!(
-            may_run(&PlatformState::for_test(_d.path(), store.clone()), "shop").is_err(),
-            "off in every build yet"
-        );
+        may_run(&PlatformState::for_test(_d.path(), store.clone()), "shop").unwrap();
         assert!(may_run_if(true, &store, _d.path(), "blog", None).is_err());
         store.revoke_mail("shop", "", 2).unwrap();
         assert!(may_run_if(true, &store, _d.path(), "shop", None).is_err());

@@ -3,8 +3,9 @@
 For the operator. The design is [managed-mailboxes-design.md](managed-mailboxes-design.md) §3, the mail layer
 [mail-layer.md](mail-layer.md), the ports clients use [mailbox-client-ports.md](mailbox-client-ports.md).
 
-**No build runs one yet.** The switch is the name `mailboxes` in `SERVER_CAPABILITIES`
-(`jkbase-common/src/needs.rs`); the PR that makes mailboxes work adds it.
+**Off until you give them memory.** With `JKBASE_MAIL_VM_BUDGET_MIB` at 0 and no project that has mailboxes, the server
+offers none, starts no mail VM, and makes nothing for them at the mail provider. Once there are any, setting it back to 0 only
+stops new ones.
 
 ## What must be there before the first one
 
@@ -18,6 +19,22 @@ For the operator. The design is [managed-mailboxes-design.md](managed-mailboxes-
 | The mail layer in the store | `tools/ship-stalwart-layer.sh <host>`; `runtimes.stalwart` in `<data-dir>/baselayers/platform.json` |
 | `JKBASE_MAIL_SOURCE_URL` | Where users get the source of the mail server that runs (design §8.4). Plain `https`. Without it no VM starts |
 | `JKBASE_MAIL_VM_BUDGET_MIB` | Memory for all of them together, 640 for each. 0, the default, lets no project have mailboxes |
+
+## The first mailbox
+
+**It can't be undone.** With it the store needs `mailboxes`, and no build of the server or the mail edge without them starts
+on this machine again ([start-check.md](start-check.md)). So it takes the operator's token, whoever's project it is in:
+
+```bash
+jkbase mail mailbox add jo@example.com --as-operator   # with JKBASE_ADMIN_TOKEN set
+```
+
+Before it: the check before each start is installed, and the server **and the edge** that run are builds with mailboxes. The
+server asks the edge itself (`JKBASE_MAIL_EDGE_ADDR`). If that one can't do them or doesn't answer, nothing is made and nothing
+is needed. The log then says `FIRST MAILBOX`. From there on projects with mail approved make their own.
+
+Everything before that step can be taken back, with one limit: a project that has switched mailboxes on may have a row
+that builds from before 2026-12-25 can't read.
 
 ## Where things are
 
@@ -121,7 +138,7 @@ The log names a trouble of a run once, not at each run, after `mail accounts:`
 
 ## Mail on its way in
 
-Not connected yet: no mailbox address is accepted. `jkbase-mail-admin/src/lmtp.rs` is how the server will hand one letter to one
+`jkbase-mail-admin/src/lmtp.rs` is how the server hands one letter to one
 mailbox. Only a `250` to the whole letter counts as stored; every other end says at which step it came, as that decides who has to
 wait (design §5.4). The program says `250` for a full mailbox too and keeps the letter in its queue, so the host has to know the room itself.
 

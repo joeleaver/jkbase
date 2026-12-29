@@ -2,6 +2,7 @@ use super::*;
 use crate::mail_vm::unproven_tests::vm_of;
 use jkbase_common::mailbox::MailboxFacts;
 use jkbase_control::store::PlaneEnable;
+use jkbase_control::store::test_support::mail_sender;
 use serde_json::json;
 
 pub(in crate::mail_vm) struct Rig {
@@ -84,22 +85,41 @@ impl Rig {
     }
 }
 
+/// A server that can do mailboxes, on a host where nobody has any: as before it could.
 #[tokio::test]
-async fn nothing_happens_while_mailboxes_are_off_in_the_build() {
-    assert!(
-        !available(),
-        "then this test has to go, and the on-box pass be green"
-    );
-    let r = rig();
-    let before = r.plane();
-    r.round(available()).await;
-    assert_eq!(r.plane(), before);
+async fn nothing_happens_while_nobody_has_mailboxes() {
+    assert!(available());
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("t.redb")).unwrap();
+    mail_sender(&store, "shop", "t1", "shop.example", false, 1);
+    let r = rig_of(dir, store);
+    r.round(true).await;
+    // The loops themselves, for a while.
+    let loops = run(r.keeper.clone());
+    let _ = tokio::time::timeout(Duration::from_millis(300), loops).await;
+    assert_eq!(r.vm().await, None);
     let disks = vm_paths::data_disks(r.dir.path(), VmRole::Mail);
     assert_eq!(std::fs::read_dir(disks).unwrap().count(), 0);
-    // And the loop itself ends at once.
-    tokio::time::timeout(Duration::from_secs(5), run(r.keeper.clone()))
-        .await
-        .unwrap();
+    assert!(r.store.list_mailbox_planes().unwrap().is_empty());
+    assert!(r.store.needs().unwrap().is_empty());
+}
+
+/// Offered once they have memory, and for good where there are any: with the memory taken away
+/// again, an edge told "no mailboxes" would send their mail back.
+#[test]
+fn offered_with_memory_or_where_somebody_has_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str| Store::open(&dir.path().join(name)).unwrap();
+    let on = |store: &Store, budget| crate::mail_vm::switched_on(store, budget).unwrap();
+    let store = open("plane");
+    mail_sender(&store, "shop", "t1", "shop.example", false, 1);
+    assert!(!on(&store, 0) && on(&store, 1));
+    enable(&store);
+    assert!(on(&store, 0));
+    let store = open("need");
+    let need = jkbase_common::needs::MAILBOXES;
+    store.add_need(&dir.path().join("needs"), &need, 1).unwrap();
+    assert!(on(&store, 0));
 }
 
 #[tokio::test]

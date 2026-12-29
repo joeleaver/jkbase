@@ -23,14 +23,15 @@ pub(crate) fn app_state(
     routing_table: &jkbase_proxy::RoutingTable,
     domain_map: &DomainMap,
     tls: &Tls,
-) -> AppState {
+) -> anyhow::Result<AppState> {
     let Tls {
         acme_delegation_zone,
         acme_budget,
         cert_manager,
     } = tls;
     let mut state = AppState::new(store.clone(), log_store.clone(), deploy_dir);
-    state.mailboxes = crate::mail_vm::available();
+    state.mailboxes = crate::mail_vm::switched_on(store, args.mail_vm_budget_mib)?;
+    state.mail_edge_addr = super::mail::edge_http_addr(args)?;
     state.mail_vm_budget_mib = args.mail_vm_budget_mib;
     state.needs_file = Some(args.data_dir.join(jkbase_control::store::NEEDS_FILE));
     state.routing_table = Some(routing_table.clone());
@@ -67,7 +68,7 @@ pub(crate) fn app_state(
     } else {
         jkbase_control::api::WildcardSupport::PlainHttp
     };
-    state
+    Ok(state)
 }
 
 pub(crate) fn wire_lifecycle_callbacks(state: &mut AppState, planes: &Planes) {

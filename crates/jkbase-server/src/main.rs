@@ -357,7 +357,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         &routing_table,
         &domain_map,
         &tls,
-    );
+    )?;
     let planes = boot::Planes {
         platform: platform.clone(),
         routing: routing_table.clone(),
@@ -437,7 +437,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         &mail_clients,
     );
     // Mail programs are told the servers' names only where those answer.
-    proxy_config.mail_setup = proxy_config.mail_dav.is_some() && mail_vm::available();
+    proxy_config.mail_setup = proxy_config.mail_dav.is_some() && state.mailboxes;
     let proxy_port = proxy_config.http_port;
     let proxy_routes = routing_table.clone();
 
