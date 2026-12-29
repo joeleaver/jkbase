@@ -16,7 +16,8 @@ ordered.
 | `--files-read-mibps` | `JKBASE_FILES_READ_MIBPS` | 32: MiB a second read from disk, per project |
 | `--files-read-iops` | `JKBASE_FILES_READ_IOPS` | 128: disk reads a second, per project |
 
-The two limits count only what isn't in memory already, and are apart from the static edge's own. 0 lifts one.
+The two limits count only what isn't in memory already, lookups included, and come on top of the static edge's own
+(sums under "Limits"). 0 lifts one.
 It works whatever `--static-edge` says.
 
 ## Before: does anybody have the name?
@@ -28,42 +29,46 @@ It works whatever `--static-edge` says.
 for n in files signed; do curl -s "https://$n.<platform>/"; echo; done
 ```
 
-- `project not found: 'files'`: nobody has it.
-- Anything else: a project of that id has it, or one that added it as a domain. Its DNS record below is then
-  what keeps it working. A page there can set cookies that browsers also send to the names below it. The files
+- `project not found: 'files'`: nobody has it, and nobody can take it any more.
+- Anything else: a project of that id has it, or one that added it as a domain. It then needs a DNS record of its
+  own, created first (below), to keep working. A page there can set cookies that browsers also send to the names below it. The files
   address reads and sets none, but ask the owner to move before switching on.
 
 On the host, `<data-dir>/hosting/files` and `<data-dir>/objectstore/files` (and `signed`) exist only if a
 project of that id was deployed or stored something.
 
-## DNS records, in this order
+## The DNS record
 
-All `A`, to the server's public IPv4, **not proxied**, no `AAAA`:
+`*.files.<platform>`: an `A` record to the server's public IPv4, **not proxied**, no `AAAA`.
 
-| | Name | Why |
-|---|---|---|
-| 1 | `files.<platform>` | As soon as anything exists below `files.`, the platform's own `*.<platform>` record no longer answers for `files.<platform>`. Without its own record, whoever has that name loses it |
-| 2 | `*.files.<platform>` | The files addresses |
+**Only if somebody has `files.<platform>`**, create that same record for `files.<platform>` itself **first**. As
+soon as anything exists below `files.`, the platform's own `*.<platform>` no longer answers for it, and its owner
+would lose the name.
 
-Then check both, from outside:
+Then check from outside:
 
 ```bash
-dig +short A files.<platform>; dig +short A any-name.files.<platform>
+dig +short A any-name.files.<platform>
 ```
 
-**The certificate comes after the records, never before.** The server orders `*.files.<platform>` by a DNS
+**The certificate comes after the record, never before.** The server orders `*.files.<platform>` by a DNS
 challenge at `_acme-challenge.files.<platform>`, which is itself a name below `files.`. So it first asks the DNS
-provider for both records, and orders nothing until both are there. A DNS provider that can't list its records
-(RFC 2136) can't be asked, so with it nothing is ordered.
+provider for the `*.files.` record, and orders nothing until it is there. A DNS provider that can't list its records
+(RFC 2136) can't be asked, so with it nothing is ordered. If `files.<platform>` has no record of its own, the log
+says so in a warning, and the order goes ahead: that is fine when nobody has the name.
 
-A failed or hanging order holds up no other certificate. It is tried again every few minutes, backing off as it fails.
+A failed or hanging order holds up no other certificate. One that hangs is given up after five minutes. It is tried
+again every few minutes, backing off as it fails. A certificate due for renewal serves until the new one is there, also
+after a restart.
 
-`*.signed.<platform>` works the same way, but nothing switches it on yet. Don't create its records now.
+`*.signed.<platform>` works the same way, but nothing switches it on yet. Don't create its record now.
 
 ## Switching on
 
-1. The two records, checked as above.
+1. The record, checked as above.
 2. Set `JKBASE_FILES_ADDRESS=true` and restart the server. **A restart ends running builds:** look for some first.
+   Every later restart also cuts downloads that take more than 5 seconds longer, and up to a minute of bytes sent
+   may go uncounted.
 3. The log says `files address on`. `files address off` comes with the reason; everything else runs as before.
 4. Wait for the certificate:
 
@@ -71,7 +76,7 @@ A failed or hanging order holds up no other certificate. It is tried again every
 curl -sI "https://any-name.files.<platform>/"     # 404 over a valid certificate
 ```
 
-Until it is there, browsers refuse the name's certificate. The log names a missing record.
+Until it is there, browsers refuse the name's certificate. The log names the record if it is missing.
 
 ## Checks after
 
@@ -88,7 +93,8 @@ curl -s "$F/assets/pub/a.txt?x=1" -D -        # 400
 
 The project's VM must still be asleep if it was, and its usage must show the bytes a minute later. The log line
 `files address counters (tick)` gives, per minute, how many answers were `served`, `limited` (refused at a
-limit), `failed` (the store or disk; must be 0) and `too_slow` (visitors cut off).
+limit), `failed` (the store or disk; must be 0), `too_slow` (visitors cut off) and `replaced` (slow downloads ended to
+let another in).
 
 Other names must answer as before: a project's site, `api.`, `storage.`, and `files.<platform>` if somebody has it.
 
@@ -96,19 +102,43 @@ Other names must answer as before: a project's site, `api.`, `storage.`, and `fi
 
 1. Set `JKBASE_FILES_ADDRESS=false` and restart. The names are nobody's again, and nothing renews the
    certificate. Nothing is written anywhere, so there is nothing to undo.
-2. Leave the DNS records. To remove them after all, take `*.files.<platform>` away first and
-   `files.<platform>` last, once no `_acme-challenge.files.<platform>` record is left either.
+2. Leave the DNS records. To remove them after all, take `*.files.<platform>` away first, and
+   `files.<platform>`, if there is one, last, once no `_acme-challenge.files.<platform>` record is left either.
 
 To take one project's files off, its owner removes the prefix from `[storage.public]` and deploys. The address
 refuses them from then on, and downloads under way end within seconds. Browsers keep what they have for as long as its
 `Cache-Control` said.
+
+Deleting a file does the same without a deploy: new requests get 404, and downloads of it end within seconds. Overwriting
+one doesn't end anything: downloads under way finish with the version they started with.
 
 ## Limits
 
 | Limit | Value | Past it |
 |---|---|---|
 | Requests, per project | 500 a second, 5000 at once after a quiet spell; 404s count | 429 |
-| Downloads at once | 1024 per project, 8192 in all | 503 |
-| Wait for the store and the disk | 10 s | 503 |
+| Downloads at once | 1024 per project, fewer as the 8192 in all fill | a slow one ends, or 503 |
+| Lookups at once | 4 in all, projects in turn; one project has 4 lookups and reads waiting or running | they wait |
+| Memory for the lists of parts of the files being sent | 32 MiB per project, less as the 256 MiB in all fill | 503 |
+| Wait for the store and the disk | 30 s | 503 |
 | The visitor takes | at least 64 KiB a minute | the connection is closed |
 | The project's monthly bandwidth | its cap; these bytes count towards it | 402, and running downloads end |
+
+- **Downloads at once.** A project may hold the same part of its 1024 as is free of the 8192: with half of all taken, 512.
+  At that point, a new download takes the place of the project's slowest one that took less than 32 KiB a second over
+  the last 30 seconds it kept the server waiting. If the project has none, the place comes from the project with the
+  most downloads, if that has over twice as many. Without a slow one the answer is 503. While there is room, nobody is
+  ended for being slow, down to the 64 KiB a minute.
+- **With the static edge on, a project has both sets of limits.** Together: 64 MiB and 256 reads a second from disk
+  (32 and 128 each), 32 MiB of chunks in memory (16 each). For all projects: 256 MiB of chunks (128 each) and 36 threads
+  reading (16 each, and 4 for lookups).
+
+## Before a project's launch
+
+- **Its installer must retry 429 and 503**, after the seconds in `Retry-After`, and resume with `Range` and
+  `If-Range` what broke off.
+- **Its bandwidth cap must fit.** 100 GiB is about 48 installs of 2.1 GiB; past the cap everything gets 402.
+- **Warm up.** Nothing is in memory after a restart or an upload, and the first of many downloads at once wait for a
+  hard disk at 128 reads a second; past 30 s they get 503. Download each file once beforehand.
+- **A stranger can use up the project's 500 requests a second**, with made-up names too, and its visitors then get
+  429. Other projects don't notice.

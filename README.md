@@ -749,9 +749,14 @@ https://<project>.files.jkbase.app/assets/game/level-1.pak
   A file you overwrite or make private stays in browsers for that long. For files whose name changes with their
   content, upload with `public, max-age=31536000, immutable`.
 - **Making files private again** takes a deploy. New requests are refused at once, and running downloads end
-  within seconds.
+  within seconds. Deleting a file does the same without one. Overwriting a file lets running downloads finish with
+  the old version.
 - **It counts towards your bandwidth.** Over the monthly cap, downloads end and requests get 402. Per project:
-  500 requests a second (429 past that) and 1024 downloads at once (503); both say when to retry.
+  500 requests a second (429 past that) and up to 1024 downloads at once (503), fewer when the server is busy.
+  Anyone can use these up, so **an installer must retry 429 and 503** after the seconds in `Retry-After`, and resume
+  what breaks off: a restart of the server ends downloads, and so may a very slow connection when all places are taken.
+- **Before a launch,** make sure the cap fits (100 GiB is about 48 installs of 2.1 GiB), and download each file once
+  so that it is in memory.
 
 ### Slow storage tier
 
