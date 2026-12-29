@@ -280,6 +280,17 @@ impl Store {
         Ok(items)
     }
 
+    /// What the provider has for `mail_id`, if it takes its marketing mail now.
+    fn marketing_taken_in(
+        txn: &redb::WriteTransaction,
+        mail_id: &str,
+    ) -> Result<Option<MailProvisioned>> {
+        let row = txn.open_table(MAIL_PROVISIONED)?;
+        let row = row.get(mail_id)?;
+        let row = row.map(|v| decode::<MailProvisioned>(v.value()));
+        Ok(row.transpose()?.filter(|p| p.takes(Stream::Marketing)))
+    }
+
     /// Lease `mk`'s due confirmations into `items` until it holds `limit`. `true` = stopped at
     /// `limit` with more of this project's possibly due.
     fn lease_project_in(
@@ -302,15 +313,8 @@ impl Store {
         }) else {
             return Ok(false);
         };
-        let ready = txn
-            .open_table(MAIL_PROVISIONED)?
-            .get(mk.mail_id.as_str())?
-            .map(|v| decode::<MailProvisioned>(v.value()))
-            .transpose()?
-            .is_some_and(|p| {
-                p.streams.contains(&Stream::Marketing)
-                    && p.confirm_identity.as_deref() == Some(confirm_domain)
-            });
+        let ready = Self::marketing_taken_in(txn, &mk.mail_id)?
+            .is_some_and(|p| p.confirm_identity.as_deref() == Some(confirm_domain));
         if !ready {
             return Ok(false);
         }
@@ -528,7 +532,9 @@ impl Store {
     }
 
     /// The edge couldn't send a leased confirmation. Transient: the entry keeps its place and is
-    /// served again; permanent: the request is dropped. Either way its link never goes live.
+    /// served again; permanent: the request is dropped, unless a pause reached the provider while
+    /// the confirmation was on its way, which looks the same to the edge. Either way its link never
+    /// goes live.
     pub fn confirm_failed(
         &self,
         conf_id: &str,
@@ -544,6 +550,7 @@ impl Store {
             ConfirmState::Failed { .. } => return Ok(ReportOutcome::AlreadyDone),
             ConfirmState::Submitted { .. } => return Ok(ReportOutcome::Rejected),
         }
+        let permanent = permanent && Self::marketing_taken_in(&txn, &c.mail_id)?.is_some();
         c.state = ConfirmState::Failed { at: now };
         Self::put_confirm_in(&txn, &c)?;
         txn.open_table(MAIL_CONFIRM_TOKENS)?

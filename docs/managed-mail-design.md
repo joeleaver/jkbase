@@ -749,7 +749,9 @@ better one):**
   verified domain with MAIL FROM `bounce.<domain>` (the private key sent as base64 PKCS#1 DER),
   association, and the provider pause mirrored from ours. Each step is recorded as it succeeds, so a
   failed call resumes next pass; an identity a domain's new owner still uses is dissociated, not
-  deleted. An identity is recorded (and so sendable) only once it is associated. A provider
+  deleted. An identity is recorded (and so sendable) only once it is associated, and an identity or
+  tenant stops counting before its removal starts, so an approval given again after a teardown that
+  stopped halfway makes it anew. A provider
   NotFound on a key switch or a pause (the identity or tenant gone at SES) drops what was recorded,
   so the next pass re-creates it rather than retry against nothing.
 - **D11 gates DNS too:** records are published only for approved projects (outbound and mail
@@ -792,6 +794,16 @@ better one):**
   type, counts.
 - **Pauses stop spooled mail too.** The edge asks `/v1/check` before every copy: a
   pause holds the message (it still expires at 24 h), a lost approval or project drops it.
+- **A pause ends for mail only once SES has it lifted.** Lifting one changes our record at once and
+  SES's tenant at the next provisioning pass (they start at least 30 s apart), and a paused tenant refuses
+  with `MessageRejected`, the code of a bad message. So `/v1/check` also holds what is accepted until
+  the provisioner has SES's answer to "sending enabled" on record (`provider_paused`), and, after a
+  revoke and a new approval, until the tenant and identity are there again. The record is cleared
+  before SES is asked to change anything, so a crash or a lost answer means that mail waits. The edge
+  asks a held message's question again after as long as it has waited, 30 s to 5 min.
+- **A refusal is final only if the server would still let the message go.** The edge asks
+  `/v1/check` again first: a pause may have reached SES while the copy was on its way. "Not verified"
+  is retried like a temporary failure, as a re-created identity takes minutes to verify.
 - **A recipient suppressed while a message waits is dropped from it** (both streams; decided
   2026-12-17), and the others still get it. The server takes them off the send record at
   `/v1/check`, returns their share of the daily cap, and answers with the recipients left; the edge

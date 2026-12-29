@@ -297,7 +297,7 @@ impl Store {
             Ok(p) => p,
             Err(refusal) => return Ok(refusal),
         };
-        let verified = Self::sendable_domains_in(&txn, project_id, &provisioned)?;
+        let verified = Self::sendable_domains_in(&txn, project_id, Some(&provisioned))?;
         let aligned = |addr: &str| {
             policy::outbound_address(addr)
                 .filter(|a| policy::sending_domain(a, &verified, ctx.mail_suffix).is_some())
@@ -549,13 +549,13 @@ impl Store {
     }
 
     /// The mail domains an app of `project_id` may send from now: verified, still bound, and
-    /// registered with the provider (in `provisioned`). Never the platform's own, which is for
+    /// registered with the provider (in `provisioned`; `None` doesn't ask). Never the platform's own, which is for
     /// people ([`Self::letter_sender_in`]): an app that could use it could write as any customer's
     /// `<name>.<platform>` too, since an app's sender may be below its mail domain.
     pub(super) fn sendable_domains_in(
         txn: &redb::WriteTransaction,
         project_id: &str,
-        provisioned: &MailProvisioned,
+        provisioned: Option<&MailProvisioned>,
     ) -> Result<Vec<String>> {
         let index = txn.open_table(MAIL_DOMAINS_BY_PROJECT)?;
         let mail = txn.open_table(MAIL_DOMAINS)?;
@@ -574,10 +574,10 @@ impl Store {
             if md.project_id == project_id
                 && md.status == MailDomainStatus::Verified
                 && app_bound_in(&domains, &projects, &md)?
-                && provisioned
-                    .identities
-                    .get(&md.domain)
-                    .is_some_and(|i| i.dom_id == md.dom_id)
+                && provisioned.is_none_or(|p| {
+                    let id = p.identities.get(&md.domain);
+                    id.is_some_and(|i| i.dom_id == md.dom_id)
+                })
             {
                 out.push(md.domain);
             }

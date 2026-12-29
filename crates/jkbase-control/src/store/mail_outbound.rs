@@ -140,7 +140,8 @@ pub struct MailProvisioned {
     /// Registered identities: domain → the `dom_id` and the selector the provider signs with.
     #[serde(default)]
     pub identities: BTreeMap<String, ProvisionedIdentity>,
-    /// The paused state last pushed to the provider, per stream.
+    /// The paused state the provider confirmed last, per stream: off the record from before a change
+    /// is asked for until it's answered. An entry without its stream is a tenant being deleted.
     #[serde(default)]
     pub provider_paused: BTreeMap<Stream, bool>,
     /// jkbase's confirmation identity (`unsub.{suffix}`) associated with this project's marketing
@@ -173,6 +174,12 @@ pub struct PersonalIdentity {
 }
 
 impl MailProvisioned {
+    /// Whether the provider is known to take `stream`'s mail. A pause ends there some time after it
+    /// ends here, and until then the provider refuses for good, so mail waits for this. Unknown = no.
+    pub fn takes(&self, stream: Stream) -> bool {
+        self.streams.contains(&stream) && self.provider_paused.get(&stream) == Some(&false)
+    }
+
     /// Whether the provider takes a letter from `domain`: its identity is in the `personal` tenant
     /// and verified with the key it signs with now. Before that the provider refuses for good what
     /// it would take minutes later, so until then letters wait.
@@ -202,6 +209,16 @@ impl MailProvisioned {
         }
     }
 
+    /// `domain`'s identity is about to leave the row's tenants: nothing counts on it any more, yet it
+    /// stays on record to be removed, or made again. `true` if that is new.
+    pub fn let_go(&mut self, domain: &str) -> bool {
+        let app = match self.identities.get_mut(domain) {
+            Some(id) => !std::mem::take(&mut id.dom_id).is_empty(),
+            None => false,
+        };
+        self.forget_personal(domain) || app
+    }
+
     /// `domain`'s identity is gone at the provider, and its place in every tenant with it.
     pub fn forget_identity(&mut self, domain: &str) {
         self.identities.remove(domain);
@@ -214,11 +231,15 @@ impl MailProvisioned {
         personal.is_some_and(|p| p.identities.remove(domain).is_some())
     }
 
-    /// Every stream whose tenant may exist, a half-made `personal` one included.
+    /// Every stream whose tenant may exist, a half-made `personal` one and half-deleted ones
+    /// included.
     pub fn streams_to_remove(&self) -> Vec<Stream> {
         let mut streams = self.streams.clone();
-        if self.personal.is_some() && !streams.contains(&Stream::Personal) {
-            streams.push(Stream::Personal);
+        let half = self.provider_paused.keys().copied();
+        for s in half.chain(self.personal.as_ref().map(|_| Stream::Personal)) {
+            if !streams.contains(&s) {
+                streams.push(s);
+            }
         }
         streams
     }
@@ -226,6 +247,7 @@ impl MailProvisioned {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProvisionedIdentity {
+    /// Empty = on its way out ([`MailProvisioned::let_go`]).
     pub dom_id: String,
     pub selector: crate::mail::dkim::Selector,
     /// Public key of the key the provider signs with: a rotation switches it before promotion.

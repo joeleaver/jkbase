@@ -34,8 +34,8 @@ pub enum SubmitError {
     /// Throttled, a 5xx, a network failure: retry with backoff.
     #[error("temporary: {0}")]
     Temporary(String),
-    /// The provider doesn't have the sender's domain verified (yet, or for the moment). An app is
-    /// told like any refusal; a letter waits, as its writer can do nothing about it.
+    /// The provider doesn't have the sender's domain verified (yet, or for the moment). It is
+    /// retried like a temporary failure: a new identity takes minutes to verify.
     #[error("sender not verified: {0}")]
     NotVerified(String),
     /// The provider will never take this message (bad request, message refused).

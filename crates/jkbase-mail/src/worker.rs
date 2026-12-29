@@ -15,7 +15,8 @@
 //! - once a provider id is recorded in the envelope, that copy is **never resubmitted**; only the
 //!   `submitted` report is retried, and no other copy goes before the server has it;
 //! - a pause (admin, gate, global) holds mail already spooled, because every copy asks `check`
-//!   first;
+//!   first, until the provider has lifted it too; and a refusal asks it again before it counts, as
+//!   the provider refuses a paused project's mail like a bad message;
 //! - nothing waits forever: a copy not handed off within [`HORIZON_SECS`] of the message's
 //!   creation is reported `failed "expired"`;
 //! - a server that is down or answers 5xx never costs mail: the envelope stays and the report is
@@ -42,8 +43,11 @@ pub const BACKOFF_BASE_SECS: u64 = 30;
 pub const BACKOFF_MAX_SECS: u64 = 3600;
 /// From creation; past this an unsent message fails (§4(d): "up to 24 h").
 pub const HORIZON_SECS: u64 = 24 * 3600;
-/// A held (paused) message asks again after this.
+/// A held (paused) message asks again after this at most.
 pub const HOLD_SECS: u64 = 300;
+/// And at least: most of what is held this young only waits for the provider to hear that a pause
+/// is over.
+pub const HOLD_MIN_SECS: u64 = 30;
 /// The server was unreachable or answered 5xx: ask again after this.
 pub const SERVER_RETRY_SECS: u64 = 30;
 /// Submissions in flight at once.
@@ -62,6 +66,13 @@ const POLL: Duration = Duration::from_secs(1);
 pub fn backoff(attempts: u32) -> u64 {
     let shift = attempts.saturating_sub(1).min(16);
     (BACKOFF_BASE_SECS << shift).min(BACKOFF_MAX_SECS)
+}
+
+/// How long a held message waits before it asks again: as long as it has waited already, within
+/// [`HOLD_MIN_SECS`] and [`HOLD_SECS`].
+pub fn hold(env: &Envelope, now: u64) -> u64 {
+    now.saturating_sub(env.created_unix)
+        .clamp(HOLD_MIN_SECS, HOLD_SECS)
 }
 
 /// When to try a not-yet-sent message next: `now + delay`, but never past its horizon, so expiry
@@ -351,7 +362,7 @@ impl Inner {
             }
             Ok(CheckResponse::Hold { reason }) => {
                 tracing::info!(send_id = %env.send_id, %reason, "mail held");
-                HOLD_SECS
+                hold(&env, now)
             }
             Ok(CheckResponse::Drop { reason }) => {
                 // A person wrote a letter, and its record is what can tell them why it failed. If
@@ -404,7 +415,9 @@ impl Inner {
                 self.record(&mut env, &r).await;
                 r
             }
-            Err(SubmitError::Temporary(code)) => {
+            // Not verified (yet) is the domain's trouble, not the message's: an identity made anew,
+            // as after an approval that was taken back and given again, takes minutes to verify.
+            Err(SubmitError::Temporary(code) | SubmitError::NotVerified(code)) => {
                 env.attempts = env.attempts.saturating_add(1);
                 // Next time start with somebody else, in case it's this recipient's copy that
                 // keeps failing.
@@ -415,7 +428,8 @@ impl Inner {
                     "mail submit failed temporarily");
                 return Err(self.defer(env, next).await);
             }
-            Err(SubmitError::Permanent(code) | SubmitError::NotVerified(code)) => {
+            Err(SubmitError::Permanent(code)) => {
+                env = self.refused(env, &code, clock.now()).await?;
                 tracing::warn!(send_id = %env.send_id, %code, "mail refused by the provider");
                 Report::Refused {
                     recipient,
@@ -425,6 +439,14 @@ impl Inner {
         };
         env.attempts = 0;
         self.report(env, outcome, clock.now()).await
+    }
+
+    /// The provider refused, `code`: for good if the server would still let it go. A pause that
+    /// reached the provider while this was on its way there is refused alike; nothing was accepted,
+    /// so it can wait and go again.
+    async fn refused(&self, env: Envelope, code: &str, now: u64) -> Result<Envelope, Outcome> {
+        tracing::info!(send_id = %env.send_id, %code, "mail refused; asking the server again");
+        self.check(env, now).await
     }
 
     /// Keep an accepted submission's id before reporting it: from here on it's never repeated.

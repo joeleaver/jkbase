@@ -71,6 +71,7 @@ pub(super) async fn converge_personal(
         }
         report.tenants_created += 1;
         row.streams.push(Stream::Personal);
+        row.provider_paused.remove(&Stream::Personal);
         save(store, &row).await?;
     }
     // The pause before anything can be sent.
@@ -107,13 +108,16 @@ async fn push_pause(
     if row.provider_paused.get(&Stream::Personal) == Some(&paused) {
         return Ok(true);
     }
+    // Unknown from here to the answer, as for the apps' streams.
+    if row.provider_paused.remove(&Stream::Personal).is_some() {
+        save(store, row).await?;
+    }
     if let Err(e) = provider.set_paused(tenant, paused).await {
         let gone = is_gone(&e);
         failed(report, "set_paused", tenant, e);
         if gone {
             // The next pass makes it again, and puts every identity back in.
             row.streams.retain(|s| *s != Stream::Personal);
-            row.provider_paused.remove(&Stream::Personal);
             row.personal = Some(Default::default());
             save(store, row).await?;
         }

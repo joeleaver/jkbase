@@ -18,7 +18,7 @@ use jkbase_mail::backend::capture::Fail;
 use jkbase_mail::backend::{DeliveryBackend, Submission, SubmitError};
 use jkbase_mail::policy::{PolicyClient, PolicyError, UdsPolicyClient};
 use jkbase_mail::spool::Report;
-use jkbase_mail::worker::{HOLD_SECS, HORIZON_SECS};
+use jkbase_mail::worker::{HOLD_MIN_SECS, HOLD_SECS, HORIZON_SECS, Worker};
 use serde_json::json;
 
 fn state(store: &jkbase_control::store::Store, id: &str) -> SendState {
@@ -373,7 +373,7 @@ async fn pause_holds_spooled_mail() {
     assert_eq!(stats.deferred, 1);
     assert!(edge.capture.captured().is_empty());
     let env = edge.spool.all().await.unwrap();
-    assert!(soon_after(env[0].next_attempt_unix, t0 + HOLD_SECS));
+    assert!(soon_after(env[0].next_attempt_unix, t0 + HOLD_MIN_SECS));
     // Not due yet; then due and still paused.
     assert_eq!(edge.worker.tick(t0 + 10).await.unwrap().deferred, 0);
     edge.worker.tick(t0 + HOLD_SECS).await.unwrap();
@@ -383,6 +383,51 @@ async fn pause_holds_spooled_mail() {
     h.store.unpause_mail_outbound(PROJECT, None, now()).unwrap();
     edge.worker.tick(t0 + 2 * HOLD_SECS).await.unwrap();
     assert_eq!(edge.capture.captured().len(), 1);
+    assert!(matches!(state(&h.store, &id), SendState::Submitted { .. }));
+}
+
+/// A lifted pause ends at the provider only later (production, 2026-12-29: what was sent between
+/// was refused for good). Mail waits for that, across a restart, and stays put if paused again.
+#[tokio::test]
+async fn mail_after_a_resume_waits_for_the_provider() {
+    let h = Harness::new().await;
+    let pause = |on| h.store.set_global_mail_pause(on, "", now()).unwrap();
+    provider_paused(&h.store, true);
+    pause(true);
+    pause(false);
+    let edge = h.edge().await;
+    let id = send_ok(&edge, &h.secret, &["a@example.org"]).await;
+    let t = now();
+    assert_eq!(edge.worker.tick(t).await.unwrap().deferred, 1);
+    pause(true);
+    provider_paused(&h.store, false);
+    assert_eq!(edge.worker.tick(t + 100).await.unwrap().deferred, 1);
+    assert!(edge.capture.captured().is_empty());
+    assert_eq!(state(&h.store, &id), SendState::Authorized);
+    pause(false);
+    drop(edge);
+    let edge = h.edge().await;
+    assert_eq!(edge.worker.tick(t + 1000).await.unwrap().settled, 1);
+    edge.worker.tick(t + 2000).await.unwrap();
+    assert_eq!(edge.capture.captured().len(), 1);
+    assert!(matches!(state(&h.store, &id), SendState::Submitted { .. }));
+}
+
+/// A pause overtakes a copy on its way to the provider: refused there, it goes once, later.
+#[tokio::test]
+async fn a_copy_overtaken_by_a_pause_goes_later() {
+    let h = Harness::new().await;
+    let edge = h.edge().await;
+    let id = send_ok(&edge, &h.secret, &["a@example.org", "b@example.org"]).await;
+    let provider = Arc::new(Overtaken(h.store.clone()));
+    let w = Worker::new(edge.spool.clone(), h.policy.clone(), provider);
+    let t = now();
+    assert_eq!(w.tick(t).await.unwrap().deferred, 1);
+    assert_eq!(state(&h.store, &id), SendState::Authorized);
+    h.store.unpause_mail_outbound(PROJECT, None, now()).unwrap();
+    provider_paused(&h.store, false);
+    assert_eq!(edge.worker.tick(t + 100).await.unwrap().settled, 1);
+    assert_eq!(edge.capture.captured().len(), 2);
     assert!(matches!(state(&h.store, &id), SendState::Submitted { .. }));
 }
 

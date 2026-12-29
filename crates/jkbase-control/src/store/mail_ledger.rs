@@ -97,8 +97,8 @@ impl Store {
     }
 
     /// What stops a letter that was accepted: the gate's own rule asked again
-    /// ([`Self::letter_sender_in`]), and that it is still the letter of the same mailbox: an
-    /// address that moved to a colleague takes no mail along.
+    /// ([`Self::letter_sender_in`]), that it is still the letter of the same mailbox (an address
+    /// that moved to a colleague takes no mail along), and a pause the provider may still have.
     fn letter_stopped_in(
         txn: &redb::WriteTransaction,
         rec: &SendRecord,
@@ -114,12 +114,36 @@ impl Store {
                 Ok(s) if rec.mailbox.as_ref() != Some(&s.mailbox) => Some(CheckResponse::Drop {
                     reason: "the sender's address is another mailbox's now".into(),
                 }),
-                Ok(_) => None,
+                Ok(_) => match Self::provider_row_in(txn, rec)? {
+                    Some(p) if p.takes(rec.stream) => None,
+                    _ => Some(Self::provider_not_ready()),
+                },
             },
         )
     }
 
-    /// What stops an app's send that waited: a pause holds it, anything else is for good.
+    /// What the provider has for `rec`'s project.
+    fn provider_row_in(
+        txn: &redb::WriteTransaction,
+        rec: &SendRecord,
+    ) -> Result<Option<MailProvisioned>> {
+        let table = txn.open_table(MAIL_PROVISIONED)?;
+        let row: Option<MailProvisioned> = match table.get(rec.mail_id.as_str())? {
+            Some(v) => Some(decode(v.value())?),
+            None => None,
+        };
+        Ok(row.filter(|p| p.project_id == rec.project_id))
+    }
+
+    /// Ours to mend, by the provisioner: the mail waits for it.
+    fn provider_not_ready() -> CheckResponse {
+        CheckResponse::Hold {
+            reason: "the mail provider isn't ready for this project's mail yet".into(),
+        }
+    }
+
+    /// What stops an app's send that waited: a pause holds it, here or still at the provider, and
+    /// so does what the provisioner has yet to make (again); anything else is for good.
     fn app_send_stopped_in(
         txn: &redb::WriteTransaction,
         rec: &SendRecord,
@@ -167,26 +191,15 @@ impl Store {
                 reason: "the mail key was revoked".into(),
             }));
         }
-        let provisioned: Option<MailProvisioned> = match txn
-            .open_table(MAIL_PROVISIONED)?
-            .get(rec.mail_id.as_str())?
-        {
-            Some(v) => Some(decode(v.value())?),
-            None => None,
+        let all_within = |domains: &[String]| {
+            std::iter::once(rec.from.as_str())
+                .chain(rec.sender.as_deref())
+                .all(|addr| policy::sending_domain(addr, domains, mail_suffix).is_some())
         };
-        let verified = match provisioned
-            .filter(|p| p.project_id == rec.project_id && p.streams.contains(&rec.stream))
-        {
-            Some(p) => Self::sendable_domains_in(txn, &rec.project_id, &p)?,
-            None => Vec::new(),
-        };
-        let senders = std::iter::once(rec.from.as_str()).chain(rec.sender.as_deref());
-        for addr in senders {
-            if policy::sending_domain(addr, &verified, mail_suffix).is_none() {
-                return Ok(Some(CheckResponse::Drop {
-                    reason: "the From domain is no longer this project's".into(),
-                }));
-            }
+        if !all_within(&Self::sendable_domains_in(txn, &rec.project_id, None)?) {
+            return Ok(Some(CheckResponse::Drop {
+                reason: "the From domain is no longer this project's".into(),
+            }));
         }
         // A marketing send has one recipient, who may have left since the gate: an unsubscribe must
         // stop mail already waiting in the spool too (P0-MAIL-11).
@@ -197,7 +210,15 @@ impl Store {
                 reason: format!("the recipient unsubscribed from {what}"),
             }));
         }
-        Ok(None)
+        // Last: a verdict above is one whatever the provider has. A pause lifted here is lifted
+        // there by the next provisioning pass, and until then it refuses for good.
+        let ready = match Self::provider_row_in(txn, rec)? {
+            Some(p) if p.takes(rec.stream) => {
+                all_within(&Self::sendable_domains_in(txn, &rec.project_id, Some(&p))?)
+            }
+            _ => false,
+        };
+        Ok((!ready).then(Self::provider_not_ready))
     }
 
     /// The owner's delivery log, newest first (envelope metadata only). `failed_only` keeps the

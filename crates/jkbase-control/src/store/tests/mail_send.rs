@@ -61,6 +61,7 @@ pub(super) fn provision(store: &Store, p: &str, host: &str, dom_id: &str) {
     prov.mail_id = o.mail_id.clone();
     prov.project_id = p.into();
     prov.streams = vec![Stream::Transactional];
+    prov.provider_paused.insert(Stream::Transactional, false);
     prov.identities.insert(
         host.into(),
         ProvisionedIdentity {
@@ -549,6 +550,15 @@ fn pauses_stop_new_sends_and_spooled_ones() {
         store.check_mail_send(&queued, SUFFIX, NOW).unwrap(),
         CheckResponse::Proceed { .. }
     ));
+    // Approved again after a revoke: until the provider has it all again, it waits.
+    let id = store.get_mail_outbound("a").unwrap().unwrap().mail_id;
+    let had = store.get_mail_provisioned(&id).unwrap().unwrap();
+    store.delete_mail_provisioned(&id).unwrap();
+    assert!(matches!(
+        store.check_mail_send(&queued, SUFFIX, NOW).unwrap(),
+        CheckResponse::Hold { .. }
+    ));
+    store.put_mail_provisioned(&had).unwrap();
     // A settled send, or one whose project lost its approval, is dropped.
     store
         .submitted_mail_send(&queued, "x@d.example", "p1", NOW)

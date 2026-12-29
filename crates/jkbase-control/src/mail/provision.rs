@@ -326,7 +326,8 @@ pub(super) fn failed(report: &mut ProvisionReport, what: &str, target: &str, e: 
 }
 
 /// Take `domain` off every one of the row's tenants. `false` = a call failed (logged, counted).
-/// `personal` stops counting on it first, so a pass that ends halfway leaves letters waiting.
+/// Nothing counts on it from before the first call, so after a pass that ends halfway mail waits,
+/// and a project approved again meanwhile gets it back in.
 async fn dissociate_all(
     store: &Store,
     provider: &dyn MailProvider,
@@ -334,7 +335,7 @@ async fn dissociate_all(
     domain: &str,
     report: &mut ProvisionReport,
 ) -> Result<bool> {
-    if row.forget_personal(domain) {
+    if row.let_go(domain) {
         save(store, row).await?;
     }
     for stream in row.streams_to_remove() {
@@ -397,18 +398,22 @@ async fn teardown(
     }
     for stream in row.streams_to_remove() {
         let tenant = provider_tenant_name(&row.mail_id, stream);
+        // Not there from before it goes: a deletion that stops halfway leaves a tenant that takes
+        // no mail, which a project approved again needs made anew. The entry has it deleted still.
+        row.streams.retain(|s| *s != stream);
+        row.provider_paused.insert(stream, true);
+        if stream == Stream::Marketing {
+            row.confirm_identity = None;
+        }
+        save(store, &row).await?;
         if let Err(e) = provider.delete_tenant(&tenant).await {
             failed(report, "delete_tenant", &tenant, e);
             return Ok(());
         }
         report.tenants_deleted += 1;
-        if stream == Stream::Marketing {
-            row.confirm_identity = None;
-        }
         if stream == Stream::Personal {
             row.personal = None;
         }
-        row.streams.retain(|s| *s != stream);
         row.provider_paused.remove(&stream);
         save(store, &row).await?;
     }
@@ -447,6 +452,7 @@ async fn converge(
         }
         report.tenants_created += 1;
         row.streams.push(stream);
+        row.provider_paused.remove(&stream);
         save(store, &row).await?;
     }
     // jkbase's confirmation identity joins the marketing tenant (§4(l)).
@@ -486,8 +492,10 @@ async fn converge(
     // Wanted identities: create, or switch the signing key.
     for (domain, (dom_id, state)) in &d.domains {
         let key = signing_key_now(state, now);
-        let mut create = !row.identities.contains_key(*domain);
-        if let Some(id) = row.identities.get(*domain) {
+        let had = row.identities.get(*domain);
+        let had = had.filter(|id| !id.dom_id.is_empty());
+        let mut create = had.is_none();
+        if let Some(id) = had {
             if id.public_spki_b64 == key.public_spki_b64 {
                 continue;
             }
@@ -546,6 +554,10 @@ async fn converge(
             continue;
         }
         let tenant = provider_tenant_name(&row.mail_id, *stream);
+        // Unknown from here to the answer: it may take effect though the answer is lost.
+        if row.provider_paused.remove(stream).is_some() {
+            save(store, &row).await?;
+        }
         match provider.set_paused(&tenant, *paused).await {
             Ok(()) => {}
             // The tenant is gone at the provider: forget the stream, so the next pass re-creates
@@ -553,7 +565,6 @@ async fn converge(
             Err(e) if is_gone(&e) => {
                 failed(report, "set_paused", &tenant, e);
                 row.streams.retain(|s| s != stream);
-                row.provider_paused.remove(stream);
                 if *stream == Stream::Marketing {
                     row.confirm_identity = None;
                 }

@@ -19,6 +19,7 @@ pub(super) fn mk_sender(store: &Store, p: &str, t: &str, host: &str) -> String {
     let o = store.get_mail_outbound(p).unwrap().unwrap();
     let mut prov = store.get_mail_provisioned(&o.mail_id).unwrap().unwrap();
     prov.streams.push(Stream::Marketing);
+    prov.provider_paused.insert(Stream::Marketing, false);
     prov.confirm_identity = Some(format!("unsub.{SUFFIX}"));
     store.put_mail_provisioned(&prov).unwrap();
     secret

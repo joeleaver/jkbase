@@ -98,21 +98,27 @@ async fn an_app_vm_sends_no_letters() {
 }
 
 /// While the project may not send, the mail server hears that it should try again, not that its
-/// letters are undeliverable.
+/// letters are undeliverable. One that the pause overtook on its way to the provider waits too, and
+/// all do until the provider has the pause lifted.
 #[tokio::test]
 async fn a_pause_keeps_letters_waiting() {
     let s = mailboxes().await;
     let store = &s.h.store;
     let waiting = letter(&s, &["x@example.org"]).await;
-    store.pause_mail_outbound(PROJECT, None, "", now()).unwrap();
+    let overtaken = Arc::new(Overtaken(store.clone()));
+    let w = Worker::letters(s.edge.spool.clone(), s.h.policy.clone(), overtaken);
+    assert_eq!(w.tick(now()).await.unwrap().deferred, 1);
     let mut c = connect(&s, MAIL).await;
     let r = write(&mut c, JO, &["x@example.org"], &message(JO, "")).await;
     assert_eq!(r.0, 451, "{}", r.1);
     assert_eq!(from(APP, s.addr).await.code().await, 554, "an app is told");
-    assert_eq!(s.edge.letters.tick(now()).await.unwrap().deferred, 1);
-    assert!(s.edge.capture.captured().is_empty());
+    assert_eq!(s.edge.letters.tick(now() + 60).await.unwrap().deferred, 1);
     store.unpause_mail_outbound(PROJECT, None, now()).unwrap();
     let later = now() + 600;
+    assert_eq!(s.edge.letters.tick(later).await.unwrap().deferred, 1);
+    assert!(s.edge.capture.captured().is_empty());
+    provider_paused(store, false);
+    let later = later + 600;
     assert_eq!(s.edge.letters.tick(later).await.unwrap().settled, 1);
     let rec = send_record(store, &waiting);
     assert!(matches!(rec.state, SendState::Submitted { .. }));
@@ -419,10 +425,9 @@ async fn a_recipient_refused_since_is_left_off() {
     assert_eq!(rec.sent.keys().collect::<Vec<_>>(), ["bob@example.org"]);
 }
 
-/// The provider lost a domain's verification: its letters wait, and an app hears of it at once, as
-/// ever.
+/// The provider hasn't verified a domain (yet, or any more): letters and app mail wait.
 #[tokio::test]
-async fn an_unverified_sender_keeps_letters_but_not_app_mail() {
+async fn an_unverified_sender_keeps_mail_waiting() {
     let s = mailboxes().await;
     let id = letter(&s, &["x@example.org"]).await;
     s.edge.capture.fail_next(1, Fail::NotVerified);
@@ -436,9 +441,12 @@ async fn an_unverified_sender_keeps_letters_but_not_app_mail() {
     let mut app = connect(&s, APP).await;
     let id = queued(write(&mut app, JO, &["x@example.org"], &message(JO, "")).await);
     s.edge.capture.fail_next(1, Fail::NotVerified);
-    assert_eq!(s.edge.worker.tick(now()).await.unwrap().settled, 1);
+    let t = now();
+    assert_eq!(s.edge.worker.tick(t).await.unwrap().deferred, 1);
+    let later = t + 2 * BACKOFF_BASE_SECS;
+    assert_eq!(s.edge.worker.tick(later).await.unwrap().settled, 1);
     let rec = send_record(&s.h.store, &id);
-    assert!(matches!(rec.state, SendState::Failed { .. }), "{rec:?}");
+    assert!(matches!(rec.state, SendState::Submitted { .. }), "{rec:?}");
 }
 
 /// The id is on disk before the server hears of it: a letter whose report failed, or that a crash
