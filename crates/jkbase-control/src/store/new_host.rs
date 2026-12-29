@@ -118,7 +118,8 @@ pub(super) fn facts(db: &Database) -> Result<SnapshotFacts> {
     };
     if let Some(t) = have.iter().find(|h| !known(h)) {
         anyhow::bail!(
-            "it has a table {t:?} this jkbase-server doesn't know: use the version that made it"
+            "it has a table {t:?} this jkbase-server doesn't know: use a newer one, at least as new \
+             as the newest that ever ran on the store it was made from"
         );
     }
     anyhow::ensure!(
