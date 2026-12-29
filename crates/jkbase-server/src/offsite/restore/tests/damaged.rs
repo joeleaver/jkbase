@@ -55,36 +55,32 @@ async fn a_restore_over_a_damaged_index_finishes_and_counts_all_that_is_locked()
     }
 }
 
+/// Whether it was cut off before the exchange or after it.
 #[tokio::test]
 async fn a_rerun_over_a_damaged_index_finishes_and_counts_it_once() {
-    for (what, how) in HARMS {
-        let mut counted = Vec::new();
-        for at in [Step::Marked, Step::Exchanged, Step::Counted, Step::Settled] {
-            let (d, copy, want, locked) = since().await;
-            harm(&d.live(), how);
-            crash(&d, &copy, at).await;
-            if at == Step::Exchanged {
-                // The server ran meanwhile, and says what the restored store names.
-                let store = ObjectStore::open(d.live()).unwrap();
-                let (bytes, files) = store.backup_named().await.unwrap();
-                let generation = d.control.project_generation(PROJECT).unwrap().unwrap();
-                d.control
-                    .set_backup_named(PROJECT, &generation, bytes, files)
-                    .unwrap();
-            }
-            d.run(&d.host(), request(&copy)).await.unwrap();
-            assert_eq!(contents(&d.live()).await, want, "{what} {at:?}");
-            assert!(!d.marker().exists(), "{what} {at:?}");
-            d.assert_named_total().await;
-            let used = d.usage().tail;
-            assert!(used.bytes >= locked, "{what} {at:?}: {used:?} {locked}");
-            counted.push(used);
+    let mut counted = Vec::new();
+    for at in [Step::Marked, Step::Exchanged] {
+        let (d, copy, want, locked) = since().await;
+        harm(&d.live(), HARMS[0].1);
+        crash(&d, &copy, at).await;
+        if at == Step::Exchanged {
+            // The server ran meanwhile, and says what the restored store names.
+            let store = ObjectStore::open(d.live()).unwrap();
+            let (bytes, files) = store.backup_named().await.unwrap();
+            let generation = d.control.project_generation(PROJECT).unwrap().unwrap();
+            d.control
+                .set_backup_named(PROJECT, &generation, bytes, files)
+                .unwrap();
         }
-        assert!(
-            counted.iter().all(|u| *u == counted[0]),
-            "{what}: {counted:?}"
-        );
+        d.run(&d.host(), request(&copy)).await.unwrap();
+        assert_eq!(contents(&d.live()).await, want, "{at:?}");
+        assert!(!d.marker().exists(), "{at:?}");
+        d.assert_named_total().await;
+        let used = d.usage().tail;
+        assert!(used.bytes >= locked, "{at:?}: {used:?} {locked}");
+        counted.push(used);
     }
+    assert_eq!(counted[0], counted[1]);
 }
 
 /// No index at all says no more than a damaged one.

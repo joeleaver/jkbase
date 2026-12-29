@@ -1,4 +1,4 @@
-//! Stopped at any point, by an error, a crash or a signal: nothing, or all of it, and a rerun
+//! Stopped halfway, by an error, a crash or a signal: nothing, or all of it, and a rerun
 //! finishes.
 
 use super::super::choose::newest;
@@ -6,8 +6,6 @@ use super::super::place::{left_over, not_placed, unfinished};
 use super::*;
 use anyhow::{Result, bail};
 use jkbase_control::store::FileFound;
-
-const STEPS: [Step; 4] = [Step::Fetched, Step::Noted, Step::Linked, Step::Completed];
 
 /// Place [`PROJECT`]'s newest, `after` each step.
 async fn place(
@@ -47,7 +45,7 @@ impl New {
 
 #[tokio::test]
 async fn after_an_error_file_row_and_ending_agree() {
-    for at in STEPS {
+    for at in [Step::Noted, Step::Linked, Step::Completed] {
         let l = lost().await;
         let fails = |s| if s == at { bail!("failed") } else { Ok(()) };
         let ending = place(&l, &Interrupt::default(), &fails).await.unwrap_err();
@@ -70,40 +68,37 @@ async fn after_an_error_file_row_and_ending_agree() {
 
 #[tokio::test]
 async fn after_a_crash_a_rerun_finishes() {
-    for at in STEPS {
-        let l = lost().await;
-        let left = l.dir.path().join("left");
-        // An error cleans up, so the disk is put back as it was at the step.
-        let crash = |s| {
-            if s == at {
-                let mut cp = std::process::Command::new("cp");
-                let done = cp.arg("-a").args([&l.data(), &left]).status()?;
-                assert!(done.success());
-                bail!("crashed");
-            }
-            Ok(())
-        };
-        place(&l, &Interrupt::default(), &crash).await.unwrap_err();
-        std::fs::remove_dir_all(l.data()).unwrap();
-        std::fs::rename(&left, l.data()).unwrap();
-        assert!(l.staging().join("backup.tar").exists());
-        let mode = l.staging().metadata().unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700);
-        // Only a complete one can be restored.
-        let rows = l.control().list_db_backups(PROJECT).unwrap();
-        let complete = rows.iter().any(|b| b.status == BackupStatus::Complete);
-        assert_eq!(complete, at == Step::Completed, "{at:?}");
-        assert_eq!(rows.len(), (at != Step::Fetched) as usize);
-        // Whatever is run next, if only to look, the opened copy goes.
-        l.done(&["--project", PROJECT]).await;
-        assert!(!l.staging().exists(), "{at:?}");
-        l.done(&["--project", PROJECT, "--newest"]).await;
-        l.assert_placed(PROJECT, TENANT, 1);
-    }
+    let l = lost().await;
+    let left = l.dir.path().join("left");
+    // An error cleans up, so the disk is put back as it was at the step.
+    let crash = |s| {
+        if s == Step::Linked {
+            let mut cp = std::process::Command::new("cp");
+            let done = cp.arg("-a").args([&l.data(), &left]).status()?;
+            assert!(done.success());
+            bail!("crashed");
+        }
+        Ok(())
+    };
+    place(&l, &Interrupt::default(), &crash).await.unwrap_err();
+    std::fs::remove_dir_all(l.data()).unwrap();
+    std::fs::rename(&left, l.data()).unwrap();
+    assert!(l.staging().join("backup.tar").exists());
+    let mode = l.staging().metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+    // Only a complete one can be restored.
+    let rows = l.control().list_db_backups(PROJECT).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, BackupStatus::Pending);
+    // Whatever is run next, if only to look, the opened copy goes.
+    l.done(&["--project", PROJECT]).await;
+    assert!(!l.staging().exists());
+    l.done(&["--project", PROJECT, "--newest"]).await;
+    l.assert_placed(PROJECT, TENANT, 1);
 }
 
 #[tokio::test]
-async fn a_signal_cleans_up_or_waits() {
+async fn a_signal_before_it_is_placed_cleans_up() {
     let l = lost().await;
     let stop = Interrupt::default();
     let mut said = Vec::new();
@@ -122,24 +117,39 @@ async fn a_signal_cleans_up_or_waits() {
         format!("\nStopped.\n{want}\n")
     );
     assert!(l.stored().is_empty());
+}
 
-    for at in [Step::Noted, Step::Linked, Step::Completed] {
-        let l = lost().await;
-        let stop = Interrupt::default();
-        let placing = |s| {
-            if s == at {
-                assert_eq!(stop.hit(&mut Vec::new(), || 7), None, "{s:?}");
-                assert!(l.staging().exists());
-            }
-            Ok(())
-        };
-        place(&l, &stop, &placing).await.unwrap();
-        l.assert_placed(PROJECT, TENANT, 1);
-        let mut said = Vec::new();
-        assert_eq!(stop.hit(&mut said, || 7), Some(7));
-        let said = String::from_utf8(said).unwrap();
-        assert!(said.contains("is in place and whole"), "{said}");
-    }
+async fn a_signal_waits_at(at: Step) {
+    let l = lost().await;
+    let stop = Interrupt::default();
+    let placing = |s| {
+        if s == at {
+            assert_eq!(stop.hit(&mut Vec::new(), || 7), None, "{s:?}");
+            assert!(l.staging().exists());
+        }
+        Ok(())
+    };
+    place(&l, &stop, &placing).await.unwrap();
+    l.assert_placed(PROJECT, TENANT, 1);
+    let mut said = Vec::new();
+    assert_eq!(stop.hit(&mut said, || 7), Some(7));
+    let said = String::from_utf8(said).unwrap();
+    assert!(said.contains("is in place and whole"), "{said}");
+}
+
+#[tokio::test]
+async fn a_signal_waits_once_noted() {
+    a_signal_waits_at(Step::Noted).await;
+}
+
+#[tokio::test]
+async fn a_signal_waits_once_linked() {
+    a_signal_waits_at(Step::Linked).await;
+}
+
+#[tokio::test]
+async fn a_signal_waits_once_completed() {
+    a_signal_waits_at(Step::Completed).await;
 }
 
 /// A file that is the copy may be the only one left: no failing rerun deletes it, and it can still

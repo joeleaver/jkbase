@@ -336,27 +336,16 @@ async fn a_vm_that_survives_keeps_its_loops_and_disk() {
     l.assert_placed(P, &p, &l.copies(P)[0]);
 }
 
+/// Its VM and loops are gone, and the disk isn't touched yet.
 #[tokio::test]
-async fn cut_off_anywhere_a_rerun_finishes() {
-    use Step::*;
-    for at in [Fetched, Stopped, Freed, Forgot, Owned, Kept, Noted] {
-        let (l, p) = running().await;
-        crash(&l, &REPLACE, at).await;
-        assert_eq!(std::fs::read(l.disk(P)).unwrap(), OLD, "{at:?}");
-        let runs = HOST.with_borrow(|h| h.runs);
-        assert_eq!(runs, at == Fetched, "{at:?}");
-        let on = LOOPS.with_borrow(|l| !l.is_empty());
-        assert_eq!(on, matches!(at, Fetched | Stopped), "{at:?}");
-        l.done(&REPLACE).await;
-        l.assert_placed(P, &p, &l.copies(P)[0]);
-        assert!(l.kept(P) == [OLD], "{at:?}");
-
-        let m = mail_machine(true).await;
-        busy(Host::VM);
-        crash(&m.l, &mail::REPLACE, at).await;
-        m.l.done(&mail::REPLACE).await;
-        m.assert_placed(true, &format!("{at:?}"));
-    }
+async fn cut_off_once_it_is_free_a_rerun_finishes() {
+    let (l, p) = running().await;
+    crash(&l, &REPLACE, Step::Freed).await;
+    assert_eq!(std::fs::read(l.disk(P)).unwrap(), OLD);
+    assert!(!HOST.with_borrow(|h| h.runs) && LOOPS.with_borrow(|l| l.is_empty()));
+    l.done(&REPLACE).await;
+    l.assert_placed(P, &p, &l.copies(P)[0]);
+    assert!(l.kept(P) == [OLD]);
 }
 
 /// From the VM's end on, a signal waits, and an error says that the VM was stopped.

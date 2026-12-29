@@ -11,10 +11,10 @@ sys.path.insert(0, HERE)
 import gate  # noqa: E402
 
 
-def needs(scope=("false", "true", "true"), **results):
-    """A run whose scope said (docs_only, rust, substrate), all jobs green but for `results`."""
+def needs(scope=("false", "true", "true", "true"), **results):
+    """A run whose scope said (docs_only, rust, substrate, slow), all jobs green but for `results`."""
     n = {j: {"result": "success", "outputs": {}} for j in gate.JOBS}
-    n["scope"]["outputs"] = dict(zip(("docs_only", "rust", "substrate"), scope))
+    n["scope"]["outputs"] = dict(zip(("docs_only", "rust", "substrate", "slow"), scope))
     for job, r in results.items():
         n[job.replace("_", "-")]["result"] = r
     return n
@@ -28,18 +28,18 @@ class Gate(unittest.TestCase):
                 self.assertTrue(gate.problems(needs(**{job.replace("-", "_"): r})), (job, r))
 
     def test_docs_only_passes_with_nothing_built(self):
-        off = dict.fromkeys(("lint", "substrate", "tests_build", "tests"), "skipped")
-        self.assertEqual(gate.problems(needs(("true", "false", "false"), **off)), [])
-        self.assertTrue(gate.problems(needs(("false", "false", "false"), **off)), "no lint")
+        off = dict.fromkeys(("lint", "substrate", "tests"), "skipped")
+        self.assertEqual(gate.problems(needs(("true", "false", "false", "false"), **off)), [])
+        self.assertTrue(gate.problems(needs(("false", "false", "false", "false"), **off)), "no lint")
 
     def test_jobs_scope_leaves_out(self):
         off = {"substrate": "skipped"}
-        self.assertEqual(gate.problems(needs(("false", "true", "false"), **off)), [])
-        off |= {"tests_build": "skipped", "tests": "skipped"}
-        self.assertEqual(gate.problems(needs(("false", "false", "false"), **off)), [])
+        self.assertEqual(gate.problems(needs(("false", "true", "false", "false"), **off)), [])
+        off |= {"tests": "skipped"}
+        self.assertEqual(gate.problems(needs(("false", "false", "false", "false"), **off)), [])
 
     def test_unknown_scope_or_job_list_fails(self):
-        self.assertTrue(gate.problems(needs(("", "true", "true"))))
+        self.assertTrue(gate.problems(needs(("", "true", "true", "true"))))
         n = needs()
         del n["tests"]
         self.assertTrue(gate.problems(n))
@@ -51,6 +51,7 @@ class Gate(unittest.TestCase):
         listed = re.search(r"needs: \[(.*)\]", job).group(1)
         self.assertEqual(set(listed.split(", ")), gate.JOBS)
         self.assertIn("if: always()", job)
+        self.assertIn("name: ${{ github.event.pull_request.draft && 'draft-lint' || 'build-test-lint' }}", job)
 
 
 if __name__ == "__main__":

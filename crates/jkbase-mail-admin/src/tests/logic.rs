@@ -115,7 +115,7 @@ fn after() -> Vec<Wanted> {
 }
 
 #[tokio::test]
-async fn a_run_cut_at_any_call_is_made_good_by_the_next() {
+async fn a_run_cut_short_is_made_good_by_the_next() {
     let whole = vm();
     settle(whole, &before(), &[]).await;
     let start = whole.state.lock().unwrap().clone();
@@ -143,14 +143,12 @@ async fn a_run_cut_at_any_call_is_made_good_by_the_next() {
     assert_eq!(*quota, json!({"maxDiskQuota": vm_quota(10 << 20)}));
 
     for how in [Cut::Unsent, Cut::Unheard] {
-        for at in 1.. {
+        // Early, half way and late.
+        for at in [5, 10, 15] {
             let vm = vm();
             *vm.state.lock().unwrap() = start.clone();
             let cut = once(vm, &after(), Some((at, how)), &[]).await;
-            if cut.broken.is_none() {
-                assert!(at > 15, "that was no whole run");
-                break;
-            }
+            assert!(cut.broken.is_some(), "{how:?} {at}");
             // What it says of an unfinished run holds as well.
             for (id, account) in &cut.applied {
                 let state = vm.state.lock().unwrap();

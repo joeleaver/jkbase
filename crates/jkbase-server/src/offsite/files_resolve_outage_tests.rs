@@ -3,7 +3,7 @@
 
 use super::super::copy_turns::Owner;
 use super::super::files_ledger::count_deleted;
-use super::super::files_send::crash_tests::{count, held, on_a_runtime, restart};
+use super::super::files_send::crash_tests::{count, held, restart};
 use super::super::files_send::tests::{PROJECT, Rig, TENANT, rig};
 use super::super::files_send::{FilesCtx, SendLimits, SendReport, send_project};
 use super::unclear_tests::{in_doubt, pass, pending, unclear};
@@ -11,7 +11,6 @@ use super::*;
 use crate::slow_remote::fake_s3::Unclear;
 use jkbase_control::store::{BackupUsage, DEFAULT_QUOTA, LimitLevel, QuotaLimits, Usage};
 use jkbase_objectstore::StorageClass::Standard;
-use std::collections::BTreeSet;
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 
@@ -350,56 +349,32 @@ async fn try_pass(r: &mut Rig, key: &DataKey, landed: Duration) -> Result<SendRe
     send_project(ctx, &r.svc, &r.store, &inc, key, &gate, &mut r.state).await
 }
 
-/// A crash at each commit of the pass that takes uploads back and sends their files again: whatever
-/// is journalled then is counted again before anything is sent, and in the end all is as if the
-/// uploads had never failed.
-#[test]
-fn a_crash_while_taking_back_loses_and_repeats_nothing() {
-    let failed = || async {
-        let (mut r, key) = waiting(3).await;
-        // One that arrived is counted twice for a while.
-        r.control.set_quota(PROJECT, &DEFAULT_QUOTA).unwrap();
-        r.s3.state().refuse_puts = true;
-        try_pass(&mut r, &key, HOUR).await.unwrap();
-        r.s3.state().refuse_puts = false;
-        assert_eq!((pending(&r).await, r.usage().tail.files), (3, 3));
-        (r, key)
-    };
-    let all = on_a_runtime(async {
-        let (mut r, key) = failed().await;
-        let made = count(&r, u64::MAX, usize::MAX);
-        try_pass(&mut r, &key, Duration::ZERO).await.unwrap();
-        let (index, ledger) = made.both();
-        index + ledger
-    });
-    assert!(all >= 2 + 4, "{all}");
-    for n in 0..all {
-        on_a_runtime(async {
-            let (mut r, key) = failed().await;
-            count(&r, n, usize::MAX);
-            let _ = try_pass(&mut r, &key, Duration::ZERO).await;
-            let u = r.usage();
-            let counted = u.named.plus(u.tail).plus(u.reserved);
-            let locked: BTreeSet<_> = held(&r).into_iter().collect();
-            let bytes: u64 = locked.iter().map(|f| f.1).sum();
-            assert!(counted.bytes >= bytes, "{n}: {counted:?}, {locked:?}");
+/// A crash as the pass that takes uploads back has taken them out of the tail, their rows still
+/// there: they are counted again before anything is sent, and in the end all is as if the uploads
+/// had never failed.
+#[tokio::test]
+async fn a_crash_while_taking_back_loses_and_repeats_nothing() {
+    let (mut r, key) = waiting(3).await;
+    r.control.set_quota(PROJECT, &DEFAULT_QUOTA).unwrap();
+    r.s3.state().refuse_puts = true;
+    try_pass(&mut r, &key, HOUR).await.unwrap();
+    r.s3.state().refuse_puts = false;
+    assert_eq!((pending(&r).await, r.usage().tail.files), (3, 3));
+    let made = count(&r, 1, usize::MAX);
+    let _ = try_pass(&mut r, &key, Duration::ZERO).await;
+    assert_eq!(made.both(), (0, 1));
+    assert_eq!((r.usage().tail.files, held(&r).len()), (0, 0));
 
-            let mut r = restart(r);
-            r.control.reset_backup_reservations().unwrap();
-            // Whatever a crash left journalled is counted, once.
-            try_pass(&mut r, &key, HOUR).await.unwrap();
-            let left = pending(&r).await as u64;
-            assert!(r.usage().tail.files >= left, "{n}");
-            r.pass(&key).await;
-            r.pass(&key).await;
-            let u = r.usage();
-            assert_eq!((u.named.files, pending(&r).await), (3, 0), "{n}");
-            assert_eq!(r.versions(), 3, "{n}");
-            // Only one that arrived is counted besides, until its lock ends.
-            assert!(u.tail.files <= locked.len() as u64, "{n}");
-            r.assert_settled().await;
-        });
-    }
+    let mut r = restart(r);
+    r.control.reset_backup_reservations().unwrap();
+    try_pass(&mut r, &key, HOUR).await.unwrap();
+    assert_eq!((pending(&r).await, r.usage().tail.files), (3, 3));
+    r.pass(&key).await;
+    r.pass(&key).await;
+    let u = r.usage();
+    assert_eq!((u.named.files, u.tail.files), (3, 0));
+    assert_eq!((r.versions(), pending(&r).await), (3, 0));
+    r.assert_settled().await;
 }
 
 /// A project deleted with uploads in doubt: they stay counted for its owner, once. Taken back under

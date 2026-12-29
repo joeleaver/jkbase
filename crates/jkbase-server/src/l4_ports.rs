@@ -184,7 +184,7 @@ mod l4_port_decl_tests {
 
     /// Write a `_l4_ports.json` sidecar under a scratch data-dir and return `(data_dir, project)`.
     fn stage_sidecar(tag: &str, json: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("jkb-l4decl-{tag}"));
+        let dir = std::env::temp_dir().join(format!("jkb-l4decl-{tag}-{}", std::process::id()));
         let live = dir.join("hosting").join("proj").join("live");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&live).unwrap();
@@ -229,7 +229,7 @@ mod l4_port_decl_tests {
     fn missing_sidecar_yields_no_decls() {
         // A project with no sidecar (and thus resolve_spec's `.unwrap_or((60, 0))` fallback) is the
         // clamp-OFF default, never a re-armed clamp.
-        let dir = std::env::temp_dir().join("jkb-l4decl-none-xyz");
+        let dir = std::env::temp_dir().join(format!("jkb-l4decl-none-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(read_l4_port_decls(&dir.join("hosting/proj/live")).is_empty());
     }

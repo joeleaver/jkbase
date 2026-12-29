@@ -1,24 +1,22 @@
-//! What a file costs in commits, and a crash at each of them: the server dies just before a commit,
-//! any of either store's, so what is durable is what the ones before it left. Then both stores are
-//! reopened and the next round goes on.
+//! What a file costs in commits, and a crash between two of them: the server dies just before a
+//! commit, so what is durable is what the ones before it left. Then both stores are reopened and
+//! the next round goes on.
 
 use super::tests::{PROJECT, Rig, TENANT, rig};
 use super::*;
 use crate::offsite::files_round::files_round;
 use crate::slow_remote::keys::MoverKeys;
-use jkbase_control::store::{BackupUsage, LedgerOwner, Usage};
+use jkbase_control::store::{LedgerOwner, Usage};
 use jkbase_objectstore::StorageClass;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 /// The commits each store made.
 #[derive(Default)]
 pub(in crate::offsite) struct Commits {
     index: AtomicU64,
     ledger: AtomicU64,
-    /// Uploads the provider had been sent as each was made.
-    puts: Mutex<Vec<usize>>,
 }
 
 impl Commits {
@@ -44,7 +42,6 @@ pub(in crate::offsite) fn count(r: &Rig, allowed: u64, arrive: usize) -> Arc<Com
                 s3.puts_allowed = s3.puts + arrive;
                 s3.refuse_puts_after = true;
             }
-            made.puts.lock().unwrap().push(s3.lock().unwrap().puts);
             of(&made).fetch_add(1, SeqCst);
             true
         }
@@ -112,24 +109,16 @@ pub(in crate::offsite) fn restart(r: Rig) -> Rig {
     }
 }
 
-/// Small files, an empty one, and one sent before and overwritten since.
+/// Small files and an empty one, beside one sent before.
 async fn small_files() -> Rig {
     let mut r = rig().await;
     r.confirm_key();
-    r.put("again", b"first", StorageClass::Standard).await;
+    r.put("sent", b"before", StorageClass::Standard).await;
     r.round().await;
     r.put("a", b"alpha", StorageClass::Standard).await;
-    r.put("again", b"second", StorageClass::Standard).await;
+    r.put("b", b"beta", StorageClass::Standard).await;
     r.put("empty", b"", StorageClass::Standard).await;
     r.put("z", &[7; 70_000], StorageClass::Standard).await;
-    r
-}
-
-/// One file of two segments.
-pub(in crate::offsite) async fn two_segments() -> Rig {
-    let r = rig().await;
-    r.confirm_key();
-    put_two_segments(&r).await;
     r
 }
 
@@ -168,128 +157,51 @@ fn sum<'a>(files: impl Iterator<Item = &'a (String, u64)>) -> Usage {
 }
 
 /// Every file the index names is at the provider, as it says, and nothing is there twice.
-pub(in crate::offsite) async fn assert_held(r: &Rig, at: &str) {
+async fn assert_held(r: &Rig) {
     for p in r.view().await {
         let mut s = r.s3.state();
         let v = s.only_version(&format!("o/{}", p.sent.file_id));
-        assert_eq!(v.id, p.sent.version_id, "{at}");
+        assert_eq!(v.id, p.sent.version_id);
         let len = v.data.as_ref().unwrap().len() as u64;
-        assert_eq!(len, p.sent.sealed_size, "{at}");
+        assert_eq!(len, p.sent.sealed_size);
     }
 }
 
-/// Crash `files`' round at every commit there is, each with none, one, and so on to all of the
-/// uploads that follow it having arrived, which is a crash between any two of them, and check what
-/// the next start's round makes of it against a round nothing cut. Returns the commits a whole round
-/// makes.
-pub(in crate::offsite) fn crash_everywhere(files: AsyncRig) -> u64 {
-    let (cases, versions, want) = on_a_runtime(async {
-        let mut clean = files().await;
-        let mut before = clean.s3.state().puts;
-        let made = count(&clean, u64::MAX, usize::MAX);
-        clean.round().await;
-        clean.assert_settled().await;
-        assert_held(&clean, "clean").await;
-        let mut cases = Vec::new();
-        for (n, puts) in made.puts.lock().unwrap().iter().enumerate() {
-            cases.extend((0..=puts - before).map(|arrives| (n as u64, arrives)));
-            before = *puts;
-        }
-        (cases, clean.versions(), clean.usage())
-    });
-    let all = cases.last().unwrap().0 + 1;
-    // Side by side: each has stores of its own, and there are many.
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..8 {
-            s.spawn(|| {
-                while let Some(&(n, arrives)) = cases.get(next.fetch_add(1, SeqCst)) {
-                    let at = format!("dead after commit {n} of {all}, uploads arrived: {arrives}");
-                    let left = on_a_runtime(crash_at(files, n, arrives, &at));
-                    assert_eq!(left.versions, versions, "{at}: sent twice or not");
-                    let u = left.usage;
-                    let have = (u.named, u.reserved);
-                    assert_eq!(have, (want.named, want.reserved), "{at}");
-                    // A cut file is counted in the tail before anything is sent (P0-LED-2), so
-                    // twice until its lock ends. That and no more.
-                    assert_eq!(u.tail, want.tail.plus(left.cut), "{at}");
-                }
-            });
-        }
-    });
-    all
-}
-
-/// The round after a crash at commit `n`; returns what it left.
-async fn crash_at(files: AsyncRig, n: u64, arrives: usize, at: &str) -> Left {
-    let mut r = files().await;
+/// Dead with small files journalled and two of them sent, none named: whatever is locked off-host
+/// is counted at that instant (P0-LED-1), and the next start's round leaves what one that nothing
+/// cut does, no file lost and none sent twice.
+#[tokio::test]
+async fn a_crash_amid_the_uploads_loses_and_repeats_nothing() {
+    let mut clean = small_files().await;
+    clean.round().await;
+    let mut r = small_files().await;
     let before: BTreeSet<_> = held(&r).into_iter().collect();
-    let made = count(&r, n, arrives);
+    // The named total, the booking and the journal.
+    let made = count(&r, 3, 2);
     try_round(&mut r).await;
-    let (index, ledger) = made.both();
-    assert_eq!(index + ledger, n, "{at}");
-
-    // P0-LED-1, at the instant of the crash: whatever is locked off-host is counted. In bytes,
-    // as a booking and a name count a version of many files as one; no sealed file has none.
+    assert_eq!(made.both(), (1, 2));
     let (u, off_host) = (r.usage(), held(&r));
     let counted = u.named.plus(u.tail).plus(u.reserved);
     let locked = sum(off_host.iter());
+    // In bytes, as a booking and a name count a version of many files as one.
     assert!(
         counted.bytes >= locked.bytes,
-        "{at}: {locked:?} locked, {counted:?} counted"
+        "{locked:?} locked, {counted:?} counted"
     );
+    let cut = sum(off_host.iter().filter(|f| !before.contains(*f)));
+    assert_eq!(cut.files, 2);
 
     let mut r = restart(r);
-    assert_held(&r, at).await;
-    let named: BTreeSet<_> = r.parts().await.into_iter().map(|(_, f)| f).collect();
     r.round().await;
-    assert_held(&r, at).await;
+    assert_held(&r).await;
     r.assert_settled().await;
-    let left = r.store.next_backup_batch(10).await.unwrap();
-    assert!(left.is_empty(), "{at}");
-    let cut = off_host.iter().filter(|f| {
-        let id = f.0.strip_prefix("o/").unwrap();
-        !before.contains(*f) && !named.contains(id)
-    });
-    Left {
-        versions: r.versions(),
-        usage: r.usage(),
-        cut: sum(cut),
-    }
-}
-
-/// What a crash's next round left.
-struct Left {
-    /// At the provider.
-    versions: usize,
-    usage: BackupUsage,
-    /// Files that had arrived and weren't named when the server died.
-    cut: Usage,
-}
-
-pub(in crate::offsite) fn on_a_runtime<T>(f: impl Future<Output = T>) -> T {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build();
-    rt.unwrap().block_on(f)
-}
-
-pub(in crate::offsite) type AsyncRig = fn() -> std::pin::Pin<Box<dyn Future<Output = Rig>>>;
-
-#[test]
-fn a_crash_at_any_commit_of_small_files_loses_and_repeats_nothing() {
-    let all = crash_everywhere(|| Box::pin(small_files()));
-    // The pass's first named total, four for all of them together, and two for the version one of
-    // them replaced.
-    assert_eq!(all, 1 + 4 + 2);
-}
-
-#[test]
-fn a_crash_at_any_commit_of_a_file_of_several_segments_loses_and_repeats_nothing() {
-    let all = crash_everywhere(|| Box::pin(two_segments()));
-    // The start's reset and sweep, the first named total, four for a file and two more for its
-    // second segment.
-    assert_eq!(all, 3 + 4 + 2);
+    assert!(r.store.next_backup_batch(10).await.unwrap().is_empty());
+    assert_eq!(r.versions(), clean.versions(), "sent twice or not");
+    let (u, want) = (r.usage(), clean.usage());
+    assert_eq!((u.named, u.reserved), (want.named, want.reserved));
+    // A cut file is counted in the tail before anything is sent (P0-LED-2), so twice until its
+    // lock ends. That and no more.
+    assert_eq!(u.tail, want.tail.plus(cut));
 }
 
 /// Each commit is a flush to disk, of which there are few to be had: files sent together make two

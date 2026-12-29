@@ -15,7 +15,6 @@
 use crate::growth::{Baseline, Growth};
 use crate::line::Spot;
 use crate::rules::{Known, Looks, Verdicts};
-use crate::steps::step;
 use crate::view::{DAY, Inventory, ListState};
 use anyhow::{Context, Result};
 use jkbase_backup::report::{CopyName, Subject};
@@ -253,7 +252,6 @@ impl Store {
     /// (not in a dry run, which changes nothing).
     pub fn load(&self, keep_aside: bool) -> Result<(Notes, Option<String>)> {
         let path = self.dir.join("notes");
-        step("read the notes").context("reading the keeper's notes")?;
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -288,7 +286,6 @@ impl Store {
 
     /// `None` if there is none, or it is damaged: then only a new one ends that.
     pub fn load_baseline(&self) -> Result<Option<Baseline>> {
-        step("read the baseline")?;
         let bytes = match std::fs::read(self.dir.join("baseline")) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -386,15 +383,12 @@ fn unwrap(bytes: &[u8]) -> Option<&[u8]> {
 pub fn replace(path: &Path, mode: u32, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("no directory")?;
     let tmp = path.with_extension("new");
-    let put = write_synced(&tmp, mode, bytes)
-        .and_then(|()| step("put a file in place"))
-        .and_then(|()| std::fs::rename(&tmp, path));
+    let put = write_synced(&tmp, mode, bytes).and_then(|()| std::fs::rename(&tmp, path));
     if let Err(e) = put {
         // On a full disk what was written of it is in the way of everything else.
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
-    step("sync a directory")?;
     std::fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
@@ -409,8 +403,6 @@ fn write_synced(path: &Path, mode: u32, bytes: &[u8]) -> std::io::Result<()> {
         .open(path)?;
     // Whatever the umask takes away.
     f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
-    // As on a disk that fills up: the file is there, and not what was to be in it.
-    step("write a file")?;
     f.write_all(bytes)?;
     f.sync_all()
 }
@@ -445,7 +437,6 @@ const LOST: u32 = 1 << 31;
 const LOST_DAYS: u32 = 40;
 
 fn read_log(path: &Path) -> std::io::Result<Vec<u8>> {
-    step("read the log of parts")?;
     match std::fs::read(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
         read => read,
@@ -453,7 +444,6 @@ fn read_log(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 fn remove_log(path: &Path) -> Result<()> {
-    step("remove the log of parts")?;
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
@@ -471,7 +461,6 @@ fn entries(bytes: &[u8]) -> impl Iterator<Item = ([u8; 16], [u8; 16], u32)> + '_
 }
 
 fn mark(path: &Path, new: &[usize], day: u32) -> std::io::Result<()> {
-    step("change the log of parts")?;
     let f = std::fs::OpenOptions::new().write(true).open(path)?;
     for n in new {
         f.write_all_at(&day.to_le_bytes(), (n * ENTRY + 32) as u64)?;
@@ -523,7 +512,6 @@ impl PartLog {
     }
 
     pub fn add(&mut self, id: [u8; 16], file: [u8; 16]) -> Result<()> {
-        step("add to the log of parts")?;
         self.log.write_all(&entry(&id, &file, self.today))?;
         self.read.insert(id, (file, self.today));
         Ok(())
