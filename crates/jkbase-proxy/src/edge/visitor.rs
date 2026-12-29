@@ -17,7 +17,7 @@
 //! [`ReadLimitsConfig::visitor_min_bytes`]: super::ReadLimitsConfig::visitor_min_bytes
 //! [`ReadLimitsConfig::visitor_window`]: super::ReadLimitsConfig::visitor_window
 
-use super::{EdgeInner, EdgeStats, StaticEdge};
+use super::ReadLimitsConfig;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::pin::Pin;
@@ -48,6 +48,12 @@ impl Drop for Sending {
     }
 }
 
+/// Who sets the pace of a watched connection, and counts the visitors that don't keep it.
+pub(crate) trait Pace: Send + Sync {
+    fn limits(&self) -> &ReadLimitsConfig;
+    fn too_slow(&self);
+}
+
 /// An accepted connection. See the module docs.
 pub struct VisitorStream {
     tcp: TcpStream,
@@ -55,7 +61,7 @@ pub struct VisitorStream {
 }
 
 struct Watch {
-    edge: Arc<EdgeInner>,
+    pace: Arc<dyn Pace>,
     visitor: Visitor,
     /// Bytes given to the socket so far.
     written: u64,
@@ -70,11 +76,11 @@ struct Slow {
 }
 
 impl VisitorStream {
-    /// The connection, and the mark to put in the extensions of its requests (`None` without an
-    /// edge: nothing is watched).
-    pub(crate) fn new(tcp: TcpStream, edge: Option<&StaticEdge>) -> (Self, Option<Visitor>) {
-        let watch = edge.map(|edge| Watch {
-            edge: edge.inner.clone(),
+    /// The connection, and the mark to put in the extensions of its requests (`None` without a
+    /// pace: nothing is watched).
+    pub(crate) fn new(tcp: TcpStream, pace: Option<Arc<dyn Pace>>) -> (Self, Option<Visitor>) {
+        let watch = pace.map(|pace| Watch {
+            pace,
             visitor: Visitor::default(),
             written: 0,
             slow: None,
@@ -116,7 +122,7 @@ impl VisitorStream {
                 if watch.poll_too_slow(cx, &self.tcp).is_pending() {
                     return Poll::Pending;
                 }
-                EdgeStats::bump(&watch.edge.stats.too_slow);
+                watch.pace.too_slow();
                 // What it didn't take goes now, not when the kernel gives up on it.
                 let _ = self.tcp.set_zero_linger();
                 Poll::Ready(Err(io::Error::new(
@@ -131,7 +137,7 @@ impl VisitorStream {
 impl Watch {
     /// Ready once a whole window has passed in which the visitor took too little.
     fn poll_too_slow(&mut self, cx: &mut Context<'_>, tcp: &TcpStream) -> Poll<()> {
-        let limits = self.edge.limits.config();
+        let limits = self.pace.limits();
         loop {
             let slow = match &mut self.slow {
                 Some(slow) => {

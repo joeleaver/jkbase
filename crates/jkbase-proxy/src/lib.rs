@@ -214,6 +214,11 @@ struct SharedState {
 }
 
 impl SharedState {
+    /// The pace every visitor must keep while the host itself sends it a file.
+    fn pace(&self) -> Option<Arc<dyn edge::visitor::Pace>> {
+        self.static_edge.as_ref().map(edge::StaticEdge::pace)
+    }
+
     /// A visit reached the app of `project_id`: its idle clock starts over. Only for one that did. A
     /// visit that is refused or whose wake fails used nothing, and if it counted, visitors would keep
     /// a VM that can't serve them from ever being put to sleep and started afresh.

@@ -56,7 +56,7 @@ pub(crate) async fn serve_http(
         let permit = conn_tx.clone(); // held for the task's life = drain-barrier membership
         tokio::spawn(async move {
             let _permit = permit;
-            let (stream, visitor) = VisitorStream::new(stream, shared.static_edge.as_ref());
+            let (stream, visitor) = VisitorStream::new(stream, shared.pace());
             let io = TokioIo::new(stream);
             let client = ClientInfo {
                 ip: peer.ip(),
@@ -107,7 +107,7 @@ pub(crate) async fn serve_https(
         let permit = conn_tx.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let (stream, visitor) = VisitorStream::new(stream, shared.static_edge.as_ref());
+            let (stream, visitor) = VisitorStream::new(stream, shared.pace());
             let tls_stream = match acceptor.accept(stream).await {
                 Ok(s) => s,
                 Err(e) => {

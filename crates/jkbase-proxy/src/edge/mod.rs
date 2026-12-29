@@ -21,13 +21,13 @@
 //! wake if it sleeps, or the wake gate's refusal (402 over quota).
 
 mod beneath;
-mod body;
+pub(crate) mod body;
 mod compare;
-mod disk;
-mod limits;
+pub(crate) mod disk;
+pub(crate) mod limits;
 mod meter;
-mod pool;
-mod read;
+pub(crate) mod pool;
+pub(crate) mod read;
 mod request;
 mod resolve;
 mod room;
@@ -35,7 +35,7 @@ mod sleeping;
 mod tables;
 #[cfg(test)]
 mod tests;
-mod visitor;
+pub(crate) mod visitor;
 
 pub use limits::ReadLimitsConfig;
 pub use meter::{DeclinedSnapshot, EdgeMeter, EdgeStats, EdgeStatsSnapshot};
@@ -61,7 +61,7 @@ use std::time::Duration;
 use tables::TableCache;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::error;
-use visitor::Visitor;
+use visitor::{Pace, Visitor};
 
 /// Longest a request waits for its lookup (the project's turn, its disk budget, the disk
 /// itself) before the VM answers instead.
@@ -115,7 +115,7 @@ pub(crate) struct EdgeInner {
     tables: TableCache,
     compares: Arc<Semaphore>,
     limits: ReadLimits,
-    pool: ReadPool,
+    pool: Arc<ReadPool>,
     counter: AtomicU64,
     pub(crate) stats: EdgeStats,
     meter: EdgeMeter,
@@ -147,7 +147,7 @@ impl StaticEdge {
                 hosting,
                 tables: TableCache::default(),
                 compares: Arc::new(Semaphore::new(config.max_compares)),
-                pool: ReadPool::new(config.limits.threads)?,
+                pool: Arc::new(ReadPool::new(config.limits.threads)?),
                 limits: ReadLimits::new(config.limits),
                 counter: AtomicU64::new(0),
                 stats: EdgeStats::default(),
@@ -164,6 +164,10 @@ impl StaticEdge {
 
     pub fn stats(&self) -> &EdgeStats {
         &self.inner.stats
+    }
+
+    pub(crate) fn pace(&self) -> Arc<dyn Pace> {
+        self.inner.clone()
     }
 
     /// Whether the edge was told `project_id` is over its bandwidth cap.
@@ -199,6 +203,16 @@ enum Plan {
     Pass,
     Serve(ServedDeployment, EdgeRequest),
     Compare(Sampled),
+}
+
+impl Pace for EdgeInner {
+    fn limits(&self) -> &ReadLimitsConfig {
+        self.limits.config()
+    }
+
+    fn too_slow(&self) {
+        EdgeStats::bump(&self.stats.too_slow);
+    }
 }
 
 impl EdgeInner {
@@ -352,7 +366,7 @@ impl EdgeInner {
 }
 
 /// Bytes of a request's head as sent: request line and headers.
-fn request_head_bytes<B>(req: &Request<B>) -> u64 {
+pub(crate) fn request_head_bytes<B>(req: &Request<B>) -> u64 {
     let line = req.method().as_str().len() + req.uri().to_string().len() + 12;
     line as u64 + headers_bytes(req.headers())
 }
@@ -362,7 +376,7 @@ fn response_head_bytes(answer: &resolve::EdgeAnswer) -> u64 {
     19 + headers_bytes(&answer.headers)
 }
 
-fn headers_bytes(h: &hyper::HeaderMap) -> u64 {
+pub(crate) fn headers_bytes(h: &hyper::HeaderMap) -> u64 {
     h.iter()
         .map(|(k, v)| (k.as_str().len() + v.len() + 4) as u64)
         .sum()

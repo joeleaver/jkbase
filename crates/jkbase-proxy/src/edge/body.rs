@@ -188,7 +188,7 @@ pub(crate) fn metered(
     permit: BodyPermit,
     sending: Option<Sending>,
 ) -> ProxyBody {
-    let inner: ProxyBody = match body {
+    let inner = match body {
         AnswerBody::Empty => crate::body::full_body(Bytes::new()),
         AnswerBody::Text(t) => crate::body::full_body(t),
         AnswerBody::File { file, start, len } => FileBody {
@@ -203,9 +203,20 @@ pub(crate) fn metered(
         }
         .boxed(),
     };
+    counted(inner, edge.meter.clone(), project_id, permit, sending)
+}
+
+/// `inner`, counted into `meter` and holding `permit` and the visitor's pace, whoever made it.
+pub(crate) fn counted(
+    inner: ProxyBody,
+    meter: EdgeMeter,
+    project_id: &Arc<str>,
+    permit: BodyPermit,
+    sending: Option<Sending>,
+) -> ProxyBody {
     MeteredBody {
         inner,
-        meter: edge.meter.clone(),
+        meter,
         project_id: project_id.clone(),
         hold: Arc::new(Hold {
             _permit: permit,
