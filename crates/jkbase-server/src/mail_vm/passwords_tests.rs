@@ -204,7 +204,9 @@ async fn a_mailbox_the_vm_doesnt_have_yet_gets_none() {
 #[tokio::test(start_paused = true)]
 async fn cut_short_anywhere_it_leaves_none_the_store_doesnt_list() {
     for how in [None, Some(Cut::Unsent), Some(Cut::Unheard)] {
-        for at in 1.. {
+        // The first connection asks nothing, so it has no answer to lose.
+        let first = if how == Some(Cut::Unheard) { 2 } else { 1 };
+        for at in first.. {
             let r = with_jo().await;
             let made = match how {
                 Some(how) => {
@@ -236,7 +238,7 @@ async fn cut_short_anywhere_it_leaves_none_the_store_doesnt_list() {
             assert_eq!(r.tags(), r.listed(), "{how:?} {at}");
             if let Some(made) = made {
                 assert!(r.lets_in(&made));
-                assert!(at > 2, "it was never cut");
+                assert!(at > MAKES, "it was never cut");
                 break;
             }
         }
