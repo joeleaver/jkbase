@@ -316,7 +316,9 @@ Check:
   `dig +short MX unsub.<SUFFIX> @9.9.9.9`, run from another machine (prod reaches
   no outside resolver over UDP), returns `10 mx.jkbase.app.`
 Undo: `sudo rm /etc/systemd/system/jkbase.service.d/50-mail.conf`, `daemon-reload`, then restart
-`jkbase` (step 0.3 first). The records already published stay in the zone, harmless, until you
+`jkbase` (step 0.3 first). Before a second try, leave the server running without the settings for at least 6 minutes, or
+the first pass asks SES for an identity under the default suffix (`unsub.m.jkbase.app`; SES only, never DNS). Once a
+project is approved, use step 11's "server side" instead. The records already published stay in the zone, harmless, until you
 delete the `unsub.`/`dkim`/`bounce` records under `SUFFIX` by hand. The `mx.` cert stays in
 `certs/`.
 
@@ -554,10 +556,19 @@ back to `OK`. Undo: `DeleteAlarms`, `Unsubscribe`, `DeleteTopic`.
 | Inbound, from outside | `sudo ufw delete allow in on eno1 to any port 25 proto tcp` | New :25 connections from the internet are dropped. Senders retry for days, so nothing is lost; mailto unsubscribes wait with them. If :25 stays shut for long, drop `JKBASE_MAIL_INBOUND_MX` (restart) so new marketing mail stops naming the mailto address. |
 | The whole edge | `sudo systemctl stop jkbase-mail-smtp.socket jkbase-mail-submission.socket jkbase-mail.service` | Stop the **sockets too**. A socket left running starts the service again on the next connection. The spool stays in `/var/lib/jkbase-mail/spool`. |
 | Keep it off across reboots | `sudo systemctl disable jkbase-mail.service jkbase-mail-smtp.socket jkbase-mail-submission.socket` | |
-| Server side | remove `50-mail.conf`, `daemon-reload`, restart `jkbase` (step 0.3 first) | No edge socket, no publishing. |
+| Server side | in `/var/jkbase/mail.env`, take out `JKBASE_MAIL_SOCKET`, `_EDGE_UID`, `_EDGE_ADDR`, `_DNS_ZONE_ID` and `_DNS_TOKEN_FILE`; restart `jkbase` (step 0.3 first) | No edge socket, no publishing. SES set-up stays in step with the store, and jkbase's own mail identity keeps its key. |
+| Server side, SES too | also take out the two `JKBASE_MAIL_SES_CONTROL…`/`_EVENTS…` lines, but **keep `JKBASE_MAIL_DNS_SUFFIX`** | Until SES is back, change no approval, pause or mail domain: see below. |
 | DNS token | roll or delete it in Cloudflare | The reconciler retries with backoff; nothing breaks. |
 
-Turn it back on in the reverse order: enable and start the sockets, then the service, then ufw.
+Turn it back on in the reverse order: the server's settings, then enable and start the sockets, then the service, then ufw.
+
+**Why not simply remove `50-mail.conf`?** Two side effects, read from the code (2026-12-29), to be fixed there:
+- Without the suffix the server falls back to `m.<domain>` and replaces its one stored mail identity
+  (`ensure_platform_identity`). Switching on again makes a new DKIM key. SES gets it within about 5 minutes and DNS is
+  updated in its own loop, and resolvers may hold the old key for its TTL (300 s). In between, jkbase's own letters from
+  `unsub.<SUFFIX>` (re-subscribe confirmations, notices about held mail) can fail DKIM. Apps' mail has its own keys and isn't affected.
+- Without the SES settings a stand-in provider records every set-up step as done without calling SES. A domain
+  added then is never created at SES; a project revoked then leaves its tenant there; a pause set then holds in jkbase but not at SES.
 
 ## After activation
 
@@ -598,6 +609,9 @@ All times UTC, 2026-12-29.
 | 3.5 | Events queue retention (04:50) | 1209600, read back. The queue and its DLQ were empty. |
 | 5 | A record for `mx.jkbase.app` | In place. |
 | 7.1 | Project `mail-smoke`, `SMOKE_TOKEN`, DNS records (A, ownership, DMARC), domain verified (about 04:43) | Domain active. App not deployed. |
-| Rehearsal | Steps 3.4 and 6.1 on a test machine (systemd 259) | Units verified; the sockets opened; the edge didn't start (key file mode, above). Step 4 wasn't reached. To be repeated with the fix. |
+| Rehearsal 1 | Steps 3.4 and 6.1 on a test machine (systemd 259) | Units verified; the sockets opened; the edge didn't start (key file mode, fixed in PR 347). |
+| Rehearsal 2 | Step 4 in the release lab, with dummy keys and no way out | The server started with the settings, refused a loose token file, went back, on again, and off again. About 7,850 visits, none failed. |
+| Rehearsal 3 | Step 6.1 and the whole edge's switch-off, against that server (05:46) | The edge started, answered on :25 through the server, outlived a restart of the server, restarted, and stopped cleanly. Not covered: AWS, a VM on :587, systemd 255. |
+| 10 | SNS topic and both alarms | Created and read back. The e-mail subscription waits for Joe's click. |
 
-Not run yet: 1, 3.4, 4, 6 (ufw and the edge), the rest of 7, 8 to 11.
+Not run yet: 1, 3.4, 4, 6 (ufw and the edge), the rest of 7, 8, 9, the test alarm, 11.
