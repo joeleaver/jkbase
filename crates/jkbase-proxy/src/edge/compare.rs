@@ -11,13 +11,13 @@
 //!
 //! `ETag` and `Last-Modified` differ on purpose (the edge's come from the deployment, the VM's
 //! from file times), so they aren't compared, and the edge resolves the request without its
-//! validators: a VM 304 is compared as the 200 it confirms.
+//! validators: a VM 304 is compared as the 200 it confirms, even when the request had a range.
 
 use super::disk::{Charge, Disk};
 use super::limits::ProjectLimits;
 use super::meter::EdgeStats;
 use super::read::{SLOW_CHUNK, read_chunk};
-use super::resolve::{AnswerBody, EdgeAnswer, Resolved, resolve};
+use super::resolve::{AnswerBody, Declined, EdgeAnswer, Resolved, resolve};
 use super::{EdgeInner, Sampled};
 use crate::body::ProxyBody;
 use http_body_util::BodyExt;
@@ -195,7 +195,7 @@ async fn run(
     let edge_side = {
         let edge = edge.clone();
         let (project_id, served) = (project_id.clone(), served.clone());
-        let request = request.without_validators();
+        let request = request.for_comparison(vm_status == StatusCode::NOT_MODIFIED);
         tokio::spawn(tokio::time::timeout(DEADLINE, async move {
             let project = edge.limits.project(&project_id);
             let slot = project.try_read().ok_or(Skipped::Busy)?;
@@ -210,7 +210,7 @@ async fn run(
             match resolved {
                 Resolved::Vm(why) => {
                     debug!(target: "static_edge", project = %project_id, ?why, "edge declines");
-                    Err(Skipped::Declined)
+                    Err(Skipped::Declined(why))
                 }
                 Resolved::Answer(answer) => {
                     let pid: Arc<str> = Arc::from(project_id.as_str());
@@ -226,7 +226,7 @@ async fn run(
     let stats = &edge.stats;
     let ours = match edge_side.await {
         Ok(Ok(Ok(ours))) => ours,
-        Ok(Ok(Err(Skipped::Declined))) => return EdgeStats::bump(&stats.declined),
+        Ok(Ok(Err(Skipped::Declined(why)))) => return stats.declined.bump(why),
         Ok(Ok(Err(Skipped::Busy))) => return EdgeStats::bump(&stats.busy),
         _ => return EdgeStats::bump(&stats.incomplete),
     };
@@ -287,7 +287,7 @@ async fn drain(mut rx: mpsc::Receiver<Tap>) -> Option<(u64, Option<[u8; 32]>)> {
 /// Why the edge's side of a comparison has nothing to compare.
 enum Skipped {
     /// The edge would leave the request to the VM.
-    Declined,
+    Declined(Declined),
     /// The project's pool queue was full.
     Busy,
     /// The resolution didn't finish.
