@@ -23,6 +23,9 @@
 //! project it activated is private until this server deploys it. Hence too a map can't come back
 //! with a version alone; a version the row doesn't name is private besides.
 //!
+//! Servers from before that table existed (#191, 2026-12-17) don't touch the id, so this doesn't cover
+//! a downgrade to one: deploy every project with public or signed files again after it.
+//!
 //! The row is bound to the project's generation, so a recreated slug starts private. No row: every
 //! key is private.
 

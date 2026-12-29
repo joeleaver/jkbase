@@ -590,6 +590,18 @@ pub(super) async fn db_schema_apply(
         // rather than claiming a clean rollback. [adversarial-review: swallowed rollback error]
         let tail = match do_rollback(&state, &mut project, &prev_deploy_path, prev_version).await {
             Ok(()) => format!("rolled back to v{prev_version}."),
+            // `live` moved and the version write after it failed: the files are the old ones, the
+            // record and the running database aren't.
+            Err(e)
+                if project.current_version != Some(prev_version)
+                    && std::fs::read_link(proj_dir.join("live"))
+                        .is_ok_and(|live| live == prev_deploy_path) =>
+            {
+                format!(
+                    "rolling back to v{prev_version} stopped halfway ({e}) — roll back or redeploy \
+                     explicitly."
+                )
+            }
             // It never moved the pointer, or put it back.
             Err(e) if project.current_version != Some(prev_version) => format!(
                 "rolling back to v{prev_version} was refused ({e}) — the new schema is still live; \
