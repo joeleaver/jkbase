@@ -100,6 +100,8 @@ never happened. Instead:
   compressed copies before its name can be claimed again.
 - No entry means no static answer from the proxy. Suspended, deleted and needs-redeploy projects have no
   entry and take today's path.
+- An entry withdrawn for an activation or a needed redeploy leaves its ID in the store, serving nothing. The
+  access map is bound to it (Part B, "When the map changes").
 - Pruning an old version while a file is being sent is safe: the open file stays readable.
 
 ### Opening tenant files on the host
@@ -334,19 +336,31 @@ Every other path acts with the owner's authority, and the map doesn't limit it: 
 decides only what strangers may read. A new path must be one of the two kinds: it serves exactly one class and
 asks the map on every request, or it needs the owner's authority.
 
-**When the map changes.** A deploy widens it at its commit point, never earlier. It narrows it as soon as the
-project moves to the new version, up to about 80 seconds before the commit point:
+**When the map changes.** A deploy widens it at its commit point, never earlier. It narrows it before the
+switch-over, up to about 80 seconds before the commit point:
 
-- Before the switch-over, the new version's map is stored beside the one in force. If that can't be written, the
-  deploy is refused. From the switch-over to the commit point, a key has a class only if both maps give it.
-- At the commit point the new map alone is in force.
-- So a crash in between, or a failed write at the commit point, leaves the narrower of the two until the next
-  deploy. Once the project is on the new version, no failure leaves a key open that this version closes.
-- A refused deploy leaves the map as it was. One refused after the switch-over may have been narrower for that
-  moment, never wider.
+- **Staging.** Before anything moves, the new version's map is stored beside the one in force. From then on, a key
+  has a class only if both maps give it, whether the project is still on the old version or already on the new one.
+  If the map can't be stored, the deploy is refused. Narrowing can't wait for the version to move: the files on
+  disk and the version number change one after the other, and a crash between them would leave the old, wider map
+  over the new version.
+- **Commit point.** The new map alone comes into force, in the same write that records the deployment the project
+  now serves. Both are written or neither.
+- So a crash anywhere, or any failed write, leaves the narrower of the two until the next deploy. It can close a
+  file for longer than needed, never leave one open that the new version closes.
+- A refused deploy puts the old map back, last of all: after the old version, and after the old slow set. A file
+  is never slow and public at once. Until then the map may have been narrower, never wider.
 - A schema push brings no map of its own and carries over the one in force, the narrower of the two included.
-- Each stored map names the version it is for. On any other version every key is private, so a deploy made while
-  an older server was running can't bring back a map it may have narrowed: the project deploys again.
+
+**The map is bound to the deployment that set it, not only to a version number.** An older server knows nothing of
+the map. It could deploy a version that closes files, then roll back to the one the map was made for, and the
+number alone would look right again. So the map names the never-reused deployment ID (Part A) of its activation,
+and is in force only while that ID is the one stored for the project. An older server's deploy or rollback
+replaces the ID, and one that it doesn't finish removes it. Every key is then private until the project is deployed
+again. An older server that only ran, slept and woke the project changes nothing.
+
+While an activation is under way, or the project needs a redeploy, the project serves no deployment but its ID stays
+stored as withdrawn, so the map holds. If an older server starts in that state, it deletes the ID, and the map ends.
 
 The map in force is stored on its own, not read from the live version. It is bound to the project, so a project
 that takes a deleted one's name starts with everything private. **It is cleared when the control store is restored
