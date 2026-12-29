@@ -2,7 +2,7 @@
 
 use super::check::{Before, Outcome, World, check};
 use super::judge::{OWN_WRITES, OwnDisk, Verdict};
-use super::moved::NoAnswer;
+use super::moved::Refused;
 use super::own_disk::HostDisk;
 use super::report;
 use super::vms::Vms;
@@ -263,9 +263,8 @@ async fn copied(platform: &Arc<Mutex<PlatformState>>, vms: &Vms) {
     }
     app_does("fsfreeze -u /data").await;
     is_well_again(vms, "the thaw after a copy").await;
-    let Err(NotFrozen::Failed(e)) = c.freeze(ID).await else {
-        panic!("moved again");
+    let Err(NotFrozen::Refused(Refused::Hung)) = c.freeze(ID).await else {
+        panic!("moved again, or a failure");
     };
-    assert!(e.is::<NoAnswer>(), "{e:#}");
     assert!(is_on_a_loop());
 }

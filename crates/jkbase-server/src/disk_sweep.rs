@@ -4,7 +4,7 @@
 //! In the background from a server's start on. A try holds only that app's lock, and only briefly, so
 //! no boot waits for it; a boot that is first removes the same by itself (`Copies::attach`).
 
-use crate::disk_health::mover::Mover;
+use crate::disk_health::mover::{Mover, owner};
 use crate::disk_moves::held::Pinned;
 use crate::disk_moves::records::DiskRecords;
 use crate::disk_moves::{On, Vm, back, doubt};
@@ -207,7 +207,7 @@ pub(crate) async fn sweep_disk(
         let plat = vms.blocking_lock();
         let running = Running::of(&plat, lock.id(), runtime_dir, runtime);
         let incarnation = plat.vm_incarnations.current(lock.id());
-        let launcher = Launcher::of(&plat);
+        let (launcher, store) = (Launcher::of(&plat), plat.store.clone());
         drop(plat);
         if copies.is_clear(lock.id())? {
             return Ok(false);
@@ -228,7 +228,7 @@ pub(crate) async fn sweep_disk(
         if let Some(r) = &running {
             let left = || {
                 if let Some(incarnation) = incarnation {
-                    let _ = note.set((r.fc, incarnation));
+                    let _ = note.set((r.fc, incarnation, owner(&store, lock.id())));
                 }
             };
             come_back(lock, d, r, &mut jail, &left)?;
@@ -243,9 +243,9 @@ pub(crate) async fn sweep_disk(
     })
     .await;
     // Also after an error, and with the VM's lock free again. Nothing here waits for it.
-    if let Some((fc, incarnation)) = went.get() {
+    if let Some((fc, incarnation, owner)) = went.get() {
         let mover = Mover::of(platform).await;
-        mover.after_back(id, *fc, *incarnation);
+        mover.after_back(id, *fc, *incarnation, owner.clone());
     }
     done
 }

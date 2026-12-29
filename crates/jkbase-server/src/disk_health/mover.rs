@@ -1,7 +1,8 @@
 //! What a move of a VM's disk asks of the check: how the guest was before, and whether it is well after.
 //!
-//! **It can only cost a copy.** Nothing in here is asked before the way back or waited for by it, so a VM
-//! on a copy's device always comes back, whatever is found.
+//! **It can only cost a copy.** The way back asks nothing in here. It waits for the look after the move
+//! there, as it may heal a hang that nobody would then hear of, but never past [`SETTLES`] from the move.
+//! So a VM on a copy's device always comes back, whatever is found.
 //!
 //! **What can't be told is no hang.** A guest that never spoke of its disk, as an older agent doesn't, is
 //! moved and copied, and only its silence after the move counts against it.
@@ -9,11 +10,12 @@
 use super::Shared;
 use super::check::{Before, NotNow, World, check};
 use super::judge::{HANG, LONGEST, Verdict, Why};
-use super::moved::{Known, Moves, NoAnswer, Way};
+use super::moved::{Known, Moves, NoAnswer, SlowAnswer, Way};
 use super::vms::Vms;
 use crate::platform::PlatformState;
 use crate::vm_identity::{VmRole, split_vm_id};
 use anyhow::{Result, bail};
+use jkbase_control::store::Store;
 use jkbase_orch::vm::FcProcess;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,9 +30,10 @@ const BASELINE: Duration = Duration::from_secs(3);
 /// that is told from a slow one.
 const BASELINE_MAIL: Duration = LONGEST.saturating_add(Duration::from_secs(30));
 const AGAIN: Duration = Duration::from_secs(1);
-/// From the move, how long its copy waits at the end of the reading for a guest that isn't well yet. A
-/// commit of a sound guest may stall for up to 14 s.
-const SETTLES: Duration = Duration::from_secs(20);
+/// From the move, how long its copy and its way back wait at most for what the look finds. Only a guest
+/// that isn't well yet is waited for, and that it hangs is told by then: after [`HANG`], and a few seconds
+/// for the last question.
+pub(crate) const SETTLES: Duration = HANG.saturating_add(Duration::from_secs(10));
 /// How long a guest is looked at after the way back.
 const AFTERWARDS: Duration = Duration::from_secs(10 * 60);
 const _: () = assert!(AFTERWARDS.as_secs() > 2 * HANG.as_secs());
@@ -145,11 +148,43 @@ async fn has_written(after: &After<'_>) -> Seen {
     }
 }
 
-/// After a hang: no second move, and the operator hears of it.
-fn blame(moves: &Moves, id: &str, fc: &FcProcess, way: Way) {
-    if moves.hung(id, fc) {
-        let role = split_vm_id(id).1;
-        error!(vm = %id, ?role, ?way, "disk check: the VM's disk doesn't answer since it was moved for a copy; it isn't moved again until the VM boots anew");
+/// After a hang: no second move, and the operator hears of it. Waits for no disk.
+fn blame(moves: &Arc<Moves>, id: &str, fc: &FcProcess, way: Way) {
+    let Some(news) = moves.hung(id, fc) else {
+        return;
+    };
+    let role = split_vm_id(id).1;
+    error!(vm = %id, ?role, ?way, "disk check: the VM's disk doesn't answer since it was moved for a copy; it isn't moved again until the VM boots anew");
+    let moves = moves.clone();
+    // Nor does anybody wait for this.
+    spawn_blocking(move || moves.keep(news));
+}
+
+/// The look after a move there, to its end.
+async fn look_there<W: World>(
+    world: &W,
+    shared: &Shared,
+    after: &After<'_>,
+    fc: &FcProcess,
+    say: watch::Sender<Option<Seen>>,
+) {
+    let found = look(world, shared, after).await;
+    // All of it or, if the look is ended before, nothing.
+    if found == Seen::Hangs {
+        blame(&shared.moves, after.id, fc, Way::There);
+    }
+    shared.moves.told(after.id, fc);
+    say.send_replace(Some(found));
+}
+
+/// By whom hangs after moves are counted: the tenant, or the project if it has none.
+pub(crate) fn owner(store: &Store, id: &str) -> String {
+    let project = split_vm_id(id).0;
+    let found = store.get_project(project).ok().flatten();
+    let tenant = found.and_then(|p| p.tenant_id);
+    match tenant {
+        Some(t) => format!("tenant {t}"),
+        None => format!("project {project}"),
     }
 }
 
@@ -206,27 +241,25 @@ impl Mover {
                 before,
                 arrived: Some(Arc::new(arrived)),
             };
-            let found = look(&*this.vms, &this.shared, &after).await;
-            if found == Seen::Hangs {
-                let moves = this.shared.moves.clone();
-                let _ = spawn_blocking(move || blame(&moves, &id, &fc, Way::There)).await;
-            }
-            say.send_replace(Some(found));
+            look_there(&*this.vms, &this.shared, &after, &fc, say).await;
         });
         Look { task, seen, moved }
     }
 
-    /// After the way back, however it went. Nobody waits for it; it ends with the VM.
-    pub(crate) fn after_back(&self, id: &str, fc: FcProcess, incarnation: u64) {
+    /// After the way back, however it went and whoever made it. Nobody waits for it; it ends with the VM.
+    /// `owner`: [`owner`].
+    pub(crate) fn after_back(&self, id: &str, fc: FcProcess, incarnation: u64, owner: String) {
+        let back = self.shared.moves.back(id, &fc, owner);
+        if back.in_doubt {
+            warn!(vm = %id, "disk check: the VM's disk was moved back before it was told whether it answers since it was moved for a copy; that copy doesn't count");
+        }
+        let known = back.known;
         let (this, id) = (self.clone(), id.to_string());
         tokio::spawn(async move {
             // Nobody can ask it, now or in ten minutes.
             if let Err(NotNow::CutOff(_)) = this.vms.vm(&id).await {
                 return;
             }
-            let known = this.shared.moves.known(&id, &fc);
-            // A server before this one moved it: what is seen now is all there is to go by.
-            let known = known.unwrap_or(Known::Unsaid);
             let after = After {
                 id: &id,
                 before: Baseline { incarnation, known },
@@ -234,10 +267,7 @@ impl Mover {
             };
             let found = timeout(AFTERWARDS, look(&*this.vms, &this.shared, &after)).await;
             match found {
-                Ok(Seen::Hangs) => {
-                    let moves = this.shared.moves.clone();
-                    let _ = spawn_blocking(move || blame(&moves, &id, &fc, Way::Back)).await;
-                }
+                Ok(Seen::Hangs) => blame(&this.shared.moves, &id, &fc, Way::Back),
                 Ok(Seen::Counts) => {}
                 Ok(Seen::Not(why)) => {
                     tracing::debug!(vm = %id, why, "disk check: nothing is known after the way back");
@@ -258,23 +288,32 @@ pub(crate) struct Look {
 }
 
 impl Look {
-    /// Whether the copy counts. Waits for a guest that was moved only just now.
-    pub(crate) async fn was_well(&self) -> Result<()> {
+    /// What it found, once that is told. `None` if it isn't by [`SETTLES`] from the move, or the look
+    /// panicked.
+    async fn found(&self) -> Option<Seen> {
         let mut seen = self.seen.clone();
         let until = self.moved + SETTLES;
         let told = tokio::time::timeout_at(until, seen.wait_for(Option::is_some)).await;
-        let found = match told {
+        match told {
             Ok(Ok(found)) => *found,
-            // Not in time, or the look panicked.
-            Ok(Err(_)) => None,
-            Err(_) => *self.seen.borrow(),
-        };
-        match found {
+            Ok(Err(_)) | Err(_) => *self.seen.borrow(),
+        }
+    }
+
+    /// Whether the copy counts. Waits for a guest that was moved only just now.
+    pub(crate) async fn was_well(&self) -> Result<()> {
+        match self.found().await {
             Some(Seen::Counts) => Ok(()),
             Some(Seen::Hangs) => Err(NoAnswer.into()),
             Some(Seen::Not(why)) => bail!("{why}"),
-            None => bail!("its guest wasn't well yet when the disk was read"),
+            None if self.task.is_finished() => bail!("the look at its guest ended early"),
+            None => Err(SlowAnswer.into()),
         }
+    }
+
+    /// Before the way back, whatever became of the copy.
+    pub(crate) async fn over(&self) {
+        self.found().await;
     }
 }
 

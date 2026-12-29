@@ -251,6 +251,34 @@ async fn retries_are_timed_by_failures_in_a_row() {
     assert!(state.state.waits.borrow().is_empty() && state.state.shared.stamps.borrow().is_empty());
 }
 
+/// A running VM that isn't to be moved is no failure: looked at every tick, whatever failed before, with
+/// one line in the log, and copied as soon as it may be.
+#[tokio::test]
+async fn a_vm_that_isnt_to_be_moved_waits_without_a_failure() {
+    use crate::disk_health::moved::Refused;
+    let r = rig().await;
+    let (_, item) = r.project("p", "t");
+    let mut state = state();
+    let failed = NotFrozen::Failed(anyhow!("no"));
+    r.devices.said().refuse.push_back(failed);
+    round(&r, &mut state).await;
+    for _ in 0..3 {
+        let why = NotFrozen::Refused(Refused::Hung);
+        r.devices.said().refuse.push_back(why);
+        waited(&mut state);
+        let report = round(&r, &mut state).await;
+        assert!(report.failed.is_empty() && copied(&report).is_empty());
+        let wait = state.state.waits.borrow()[&item].until - Instant::now();
+        assert!(wait <= r.worker.tick && wait > r.worker.tick / 2);
+        assert_eq!(state.state.waits.borrow()[&item].failures, 1);
+        assert_eq!(last_try(&r, &item), Some(Some(DiskCopyFailure::Other)));
+        assert!(!state.state.is_new(item, Refused::Hung), "told");
+    }
+    waited(&mut state);
+    assert_eq!(copied(&round(&r, &mut state).await), ["p"]);
+    assert!(state.state.is_new(item, Refused::Hung));
+}
+
 /// What waits and may be tried by now, but isn't due, is nothing to wake up for.
 #[tokio::test]
 async fn a_wait_that_is_over_does_not_wake_the_lane() {
@@ -612,6 +640,9 @@ fn an_error_is_told_by_what_ended_it_or_where() {
         assert_eq!(why(&e.context(Stage::Read)), want);
     }
     assert_eq!(why(&Ended::Unwritten.into()), Other);
+    let slow = || anyhow::Error::from(crate::disk_health::moved::SlowAnswer);
+    assert_eq!(why(&slow().context("x").context(Stage::Freeze)), SlowAnswer);
+    assert_eq!(why(&slow().context(Stage::Exact)), SlowAnswer);
     // Sealing reads the disk and writes our file: whose failure it was is told apart.
     use jkbase_backup::Error as Sealing;
     use std::io::{Error as Io, ErrorKind};

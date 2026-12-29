@@ -40,6 +40,7 @@ use super::disk_limits::{DiskLimits, check_room};
 use super::disk_read::{DiskReader, Ended};
 use super::part_lists::file_ref;
 use super::worker::{Worker, now_unix};
+use crate::disk_health::moved::Refused;
 use crate::vm_identity::{VmRole, vm_id};
 use anyhow::{Context, Result, bail};
 use futures_util::future::BoxFuture;
@@ -127,7 +128,8 @@ pub(crate) trait Hold: Send {
     fn still_exact(&self) -> BoxFuture<'_, Result<()>>;
 
     /// Asked after [`Self::still_exact`]: was the VM's guest well after the move that the copy began
-    /// with? An error if it wasn't, or can't be told in time. Whatever is said, the snapshot still ends.
+    /// with? An error if it wasn't, or can't be told in time. Whatever is said, the snapshot still ends:
+    /// [`Self::end`] waits for the same, and no longer.
     fn guest_was_well(&self) -> BoxFuture<'_, Result<()>>;
 
     /// End the snapshot, bring the app back to its plain loop and remove what was made for it. By then
@@ -171,6 +173,8 @@ pub(crate) enum NotFrozen {
     Briefly(anyhow::Error),
     /// Somebody else has the disk, or may have: a boot, a sleep, a deploy, a VM not proven dead.
     InUse(anyhow::Error),
+    /// The VM runs and isn't to be moved for now. Its disk is as good as any.
+    Refused(Refused),
     Failed(anyhow::Error),
 }
 
@@ -257,6 +261,8 @@ pub(crate) enum Skip {
     Grown,
     /// The server is going down.
     Stopping,
+    /// The VM isn't to be moved for as long as it runs, or as the operator says.
+    Refused(Refused),
     /// A mail disk that is half of one state and half of the next: its server's upgrade is under way, or
     /// its restore isn't through ([`MailboxPlane::disk_in_between`], [`Devices::being_restored`]).
     InBetween,
@@ -500,6 +506,7 @@ impl Worker {
                 Ok(frozen) => return Ok(Ok((taken_unix, frozen))),
                 Err(NotFrozen::NoDisk) => return Ok(Err(Skip::NoDisk)),
                 Err(NotFrozen::Stopping) => return Ok(Err(Skip::Stopping)),
+                Err(NotFrozen::Refused(why)) => return Ok(Err(Skip::Refused(why))),
                 Err(NotFrozen::Briefly(e)) if tries < FREEZE_TRIES => {
                     info!(project = %pid, error = %format!("{e:#}"),
                         "off-host disk copy: a device was held; trying again");

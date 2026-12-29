@@ -51,7 +51,17 @@ impl Dirs {
 /// The VM of `owner` is moved, and hangs.
 fn hangs(m: &Moves, fc: &FcProcess, owner: &str) -> bool {
     m.moved(owner, fc, Known::Well, owner.into());
-    m.hung(owner, fc)
+    hung(m, owner, fc)
+}
+
+/// It hangs, and that is written down. Whether it was news.
+fn hung(m: &Moves, id: &str, fc: &FcProcess) -> bool {
+    m.hung(id, fc).map(|news| m.keep(news)).is_some()
+}
+
+/// How many hangs count.
+pub(crate) fn counted(m: &Moves) -> usize {
+    m.state().night.iter().filter(|m| m.hung).count()
 }
 
 #[tokio::test]
@@ -60,8 +70,8 @@ async fn one_that_hung_isnt_moved_again_until_it_boots() {
     let m = dirs.moves();
     m.may_move(&fcs.fc(0)).unwrap();
     assert!(hangs(&m, &fcs.fc(0), "a"));
-    assert!(!m.hung("a", &fcs.fc(0)), "told once");
-    assert!(m.may_move(&fcs.fc(0)).unwrap_err().is::<NoAnswer>());
+    assert!(!hung(&m, "a", &fcs.fc(0)), "told once");
+    assert_eq!(m.may_move(&fcs.fc(0)), Err(Refused::Hung));
     // Neither another's nor its own next one.
     m.may_move(&fcs.fc(1)).unwrap();
     let next = FcProcess {
@@ -71,7 +81,7 @@ async fn one_that_hung_isnt_moved_again_until_it_boots() {
     m.may_move(&next).unwrap();
     // Nor does a server's restart forget it.
     let m = dirs.moves();
-    assert!(m.may_move(&fcs.fc(0)).unwrap_err().is::<NoAnswer>());
+    assert_eq!(m.may_move(&fcs.fc(0)), Err(Refused::Hung));
     // A move that goes on meanwhile doesn't either.
     m.moved("b", &fcs.fc(1), Known::Well, "b".into());
     assert!(m.is_marked(&fcs.fc(0)));
@@ -94,10 +104,66 @@ async fn what_was_known_is_of_the_vm_that_was_moved() {
     let (dirs, fcs) = (Dirs::new(), Fcs::new(2));
     let m = dirs.moves();
     m.moved("a", &fcs.fc(0), Known::Hung, "t".into());
-    assert_eq!(m.known("a", &fcs.fc(0)), Some(Known::Hung));
-    assert_eq!(m.known("a", &fcs.fc(1)), None);
-    assert_eq!(m.known("b", &fcs.fc(0)), None);
-    assert_eq!(dirs.moves().known("a", &fcs.fc(0)), None);
+    let known = |id: &str, fc: &FcProcess| m.back(id, fc, "t".into()).known;
+    assert_eq!(known("a", &fcs.fc(0)), Known::Hung);
+    assert_eq!(known("b", &fcs.fc(0)), Known::Unsaid);
+    assert_eq!(known("a", &fcs.fc(1)), Known::Unsaid);
+}
+
+/// A VM that woke on the copy's device was moved by nobody, and leaves it like any other. One that an
+/// earlier server moved counts for nobody.
+#[tokio::test]
+async fn a_vm_that_woke_there_counts_from_the_way_back() {
+    let (dirs, fcs) = (Dirs::new(), Fcs::new(1));
+    let m = dirs.moves();
+    m.back("woke", &fcs.fc(0), "t".into());
+    assert!(hung(&m, "woke", &fcs.fc(0)));
+    assert_eq!((counted(&m), m.state().tenants()), (1, (1, 1)));
+    let pid = std::process::id();
+    let starttime = m.began.unwrap() - 1;
+    let adopted = FcProcess { pid, starttime };
+    m.back("adopted", &adopted, "u".into());
+    assert!(hung(&m, "adopted", &adopted));
+    assert_eq!((counted(&m), m.state().tenants()), (1, (1, 1)));
+}
+
+#[tokio::test]
+async fn one_that_came_back_untold_is_in_doubt_once() {
+    let (dirs, fcs) = (Dirs::new(), Fcs::new(1));
+    let (m, fc) = (dirs.moves(), fcs.fc(0));
+    let is_in_doubt = || m.back("a", &fc, "t".into()).in_doubt;
+    m.moved("a", &fc, Known::Well, "t".into());
+    assert!(is_in_doubt() && !is_in_doubt());
+    m.moved("a", &fc, Known::Well, "t".into());
+    m.told("a", &fc);
+    assert!(!is_in_doubt());
+    // It hung before: nothing was to be told.
+    m.moved("a", &fc, Known::Hung, "t".into());
+    assert!(!is_in_doubt());
+}
+
+/// The data directory's disk may stall: the brake is on before its file is, one thread writes that, and
+/// nobody takes its absence for the operator's word. A hang meanwhile counts once he gave it.
+#[tokio::test]
+async fn the_brake_waits_for_no_disk_and_loses_no_hang() {
+    let (dirs, fcs) = (Dirs::new(), Fcs::new(6));
+    let m = dirs.moves();
+    let news = |n: usize| {
+        m.moved(&n.to_string(), &fcs.fc(n), Known::Well, n.to_string());
+        m.hung(&n.to_string(), &fcs.fc(n)).unwrap()
+    };
+    let (first, second, third) = (news(0), news(1), news(2));
+    assert_eq!(m.may_move(&fcs.fc(5)), Err(Refused::Held));
+    m.keep(first);
+    m.keep(second);
+    m.keep(news(3));
+    assert!(!dirs.held().exists(), "it is another's to write");
+    assert_eq!(m.may_move(&fcs.fc(5)), Err(Refused::Held));
+    m.keep(third);
+    assert!(dirs.held().exists());
+    std::fs::remove_file(dirs.held()).unwrap();
+    assert_eq!(m.may_move(&fcs.fc(5)), Ok(()));
+    assert_eq!(counted(&m), 1, "the one that nobody had seen");
 }
 
 /// One tenant with any number of VMs that hang, or say so, holds up nobody else's copies.
@@ -107,12 +173,12 @@ async fn one_tenant_never_holds_the_moves() {
     let m = dirs.moves();
     for n in 0..5 {
         m.moved(&n.to_string(), &fcs.fc(n), Known::Well, "one".into());
-        assert!(m.hung(&n.to_string(), &fcs.fc(n)));
+        assert!(hung(&m, &n.to_string(), &fcs.fc(n)));
     }
     m.may_move(&fcs.fc(5)).unwrap();
     // One that this server didn't move is marked, and counts for nobody.
-    assert!(m.hung("x", &fcs.fc(5)));
-    assert_eq!(m.state().night.iter().filter(|m| m.hung).count(), 5);
+    assert!(hung(&m, "x", &fcs.fc(5)));
+    assert_eq!(counted(&m), 5);
 }
 
 #[tokio::test(start_paused = true)]
@@ -124,8 +190,8 @@ async fn three_tenants_hold_the_moves_until_the_operator_goes_on() {
     }
     m.may_move(&fcs.fc(4)).unwrap();
     hangs(&m, &fcs.fc(2), "2");
-    let e = m.may_move(&fcs.fc(4)).unwrap_err();
-    assert!(!e.is::<NoAnswer>(), "it didn't hang itself");
+    let why = m.may_move(&fcs.fc(4));
+    assert_eq!(why, Err(Refused::Held), "it didn't hang itself");
     let says = std::fs::read_to_string(dirs.held()).unwrap();
     assert!(says.contains("Remove this file"));
     // Not by itself, nor with the server.

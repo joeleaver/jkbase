@@ -113,6 +113,8 @@ pub enum DiskCopyFailure {
     Unsent,
     /// Its guest hung after the move that a copy begins with.
     NoAnswer,
+    /// Its guest took too long to say that its disk works, before that move or after it.
+    SlowAnswer,
     #[serde(other)]
     Other,
 }
@@ -128,6 +130,7 @@ impl DiskCopyFailure {
             Self::Unreadable => "the disk couldn't be read",
             Self::Unsent => "the copy couldn't be sent",
             Self::NoAnswer => "the app didn't answer after its disk was moved",
+            Self::SlowAnswer => "the disk took too long to answer",
             Self::Other => "the server couldn't make the copy",
         }
     }
@@ -235,6 +238,19 @@ mod tests {
         let read: DiskBackup = serde_json::from_str(&new).unwrap();
         let failed = read.last_attempt.unwrap().failed;
         assert_eq!(failed, Some(DiskCopyFailure::Other));
+    }
+
+    /// The console and other clients go by these words.
+    #[test]
+    fn how_the_guest_was_is_told_in_words_of_its_own() {
+        use DiskCopyFailure::{NoAnswer, Other, SlowAnswer};
+        for (why, word) in [
+            (NoAnswer, r#""no-answer""#),
+            (SlowAnswer, r#""slow-answer""#),
+        ] {
+            assert_eq!(serde_json::to_string(&why).unwrap(), word);
+            assert_ne!(why.text(), Other.text());
+        }
     }
 
     /// Only the part inside the month counts, each span at its own bytes and price; the rest of the

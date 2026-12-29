@@ -21,8 +21,8 @@
 mod hold;
 
 use crate::agent_client::sync_agent;
-use crate::disk_health::moved::Known;
-use crate::disk_health::mover::{Baseline, Mover, NoBaseline};
+use crate::disk_health::moved::{Known, Refused, SlowAnswer};
+use crate::disk_health::mover::{Baseline, Mover, NoBaseline, SETTLES, owner};
 use crate::disk_moves::{LEAVING, On, Vm, doubt, there};
 use crate::disk_recovery::Site;
 use crate::disk_sweep::{Running, not_left_paused, sweep_disk};
@@ -62,7 +62,8 @@ const LOOK_LIMIT: Duration = Duration::from_secs(30);
 /// Allocating the area and binding a loop can each take a minute on a busy disk.
 /// A mail VM that hangs is asked for a minute and a half before.
 const FREEZE_LIMIT: Duration = Duration::from_secs(6 * 60);
-const END_LIMIT: Duration = Duration::from_secs(90);
+/// The look at the guest first, if that isn't over.
+const END_LIMIT: Duration = SETTLES.saturating_add(Duration::from_secs(90));
 /// For an agent that isn't asked about its disk, or can't say. The guest's flush only adds data that
 /// nobody asked to have made safe.
 const SYNC: Duration = Duration::from_secs(3);
@@ -312,7 +313,9 @@ impl DiskCopier {
                     }
                     return Ok(Some(before));
                 }
-                Err(NoBaseline::Late) => bail!("the VM's disk doesn't answer in time to move it"),
+                Err(NoBaseline::Late) => {
+                    return Err(anyhow!(SlowAnswer).context("before its move"));
+                }
                 Err(NoBaseline::Changes) if self.is_stopping() || Instant::now() > until => {
                     return Err(InUse("the VM is busy").into());
                 }
@@ -488,17 +491,6 @@ impl DiskCopier {
     }
 }
 
-/// By whom hangs after moves are counted: the tenant, or the project if it has none.
-fn owner(store: &Store, id: &str) -> String {
-    let project = split_vm_id(id).0;
-    let found = store.get_project(project).ok().flatten();
-    let tenant = found.and_then(|p| p.tenant_id);
-    match tenant {
-        Some(t) => format!("tenant {t}"),
-        None => format!("project {project}"),
-    }
-}
-
 /// Whether a VM of this server has the disk or, not proven dead, may have it.
 fn has_vm(plat: &PlatformState, id: &str) -> bool {
     plat.vms.contains_key(id)
@@ -509,6 +501,9 @@ fn has_vm(plat: &PlatformState, id: &str) -> bool {
 fn why_not(e: anyhow::Error, stopping: bool) -> NotFrozen {
     if stopping {
         return NotFrozen::Stopping;
+    }
+    if let Some(why) = e.downcast_ref::<Refused>() {
+        return NotFrozen::Refused(*why);
     }
     if e.is::<InUse>() {
         return NotFrozen::InUse(e);

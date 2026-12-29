@@ -2,12 +2,13 @@
 
 use super::*;
 use crate::data_disk::DisksByRole;
-use crate::disk_health::moved::NoAnswer;
+use crate::disk_health::moved::{NoAnswer, Refused, tests::counted};
 use crate::disk_health::mover::Look;
 use crate::offsite::disk_copy::Hold;
 use crate::vm_test_host::Host;
 use jkbase_orch::vm::{JailConfig, VmInstance};
 use jkbase_substrate::FlockLease;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 const ID: &str = "vmops-a";
@@ -222,12 +223,11 @@ async fn only_the_vm_that_was_asked_is_moved() {
     let checks = h.plat().await.disk_checks.clone();
     crate::disk_health::mover::tests::hung(&checks, ID, &fc);
     let e = take(asked(&h).await).await.err().unwrap();
-    assert!(e.is::<NoAnswer>(), "{e:#}");
+    assert_eq!(e.downcast_ref(), Some(&Refused::Hung), "{e:#}");
     let guest = h.guest(ID, &[]).await;
-    let Err(NotFrozen::Failed(e)) = c.freeze(ID).await else {
-        panic!("moved again");
+    let Err(NotFrozen::Refused(Refused::Hung)) = c.freeze(ID).await else {
+        panic!("moved again, or a failure");
     };
-    assert!(e.is::<NoAnswer>(), "{e:#}");
     assert!(!guest.was_asked("disk="));
     // Asleep, it is copied as any other: as far as it gets here.
     h.plat().await.vms.remove(ID);
@@ -452,6 +452,46 @@ fn a_guest_that_hangs_voids_its_copy_and_not_its_end() {
     assert!(e.is::<NoAnswer>(), "{e:#}");
     job.block_on(hold.end()).unwrap();
     assert_eq!(ended.recv_timeout(SOON), Ok(true));
+}
+
+/// The way back can heal a hang. It waits until that is told, whether or not anybody asked how the guest
+/// was: a disk read in no time, and one whose reading failed.
+#[tokio::test(start_paused = true)]
+async fn a_hang_that_the_way_back_heals_is_still_told() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let sub = tracing_subscriber::fmt().with_writer(Arc::new(log.reopen().unwrap()));
+    let _on = crate::test_log::capture(sub.finish());
+    let pid = std::process::id();
+    let starttime = crate::adoption::proc_starttime(pid).unwrap();
+    let fc = FcProcess { pid, starttime };
+    let copy = async |is_asked: bool| {
+        let (_dir, shared) = crate::disk_health::mover::tests::shared();
+        let healed = Arc::new(AtomicBool::new(false));
+        let look = crate::disk_health::mover::tests::hangs_until(&shared, ID, fc, healed.clone());
+        let began = tokio::time::Instant::now();
+        let way_back = async move {
+            healed.store(true, Ordering::SeqCst);
+            Ok(())
+        };
+        let main = Handle::current();
+        let hold = Box::new(Holding::new(&main, ID, || Ok(()), Some(look), way_back));
+        if is_asked {
+            let e = hold.guest_was_well().await.unwrap_err();
+            assert!(e.is::<NoAnswer>(), "{e:#}");
+        }
+        hold.end().await.unwrap();
+        assert!(began.elapsed() <= SETTLES);
+        let moves = crate::disk_health::mover::tests::moves_of(&shared);
+        assert_eq!(moves.may_move(&fc), Err(Refused::Hung));
+        assert_eq!(counted(moves), 1);
+    };
+    let both = async {
+        copy(true).await;
+        copy(false).await;
+    };
+    tokio::task::LocalSet::new().run_until(both).await;
+    let said = std::fs::read_to_string(log.path()).unwrap();
+    assert_eq!(said.matches("doesn't answer since it was moved").count(), 2);
 }
 
 /// What a caller that is gone, or tired of waiting, asked for is made all the same and then dropped,

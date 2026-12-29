@@ -2,15 +2,21 @@
 
 use super::super::check::tests::Fake;
 use super::super::judge::{Answer, OwnDisk};
+use super::super::moved::Refused;
 use super::*;
 use crate::adoption::proc_starttime;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `id` hung after a move of a server before this one.
 pub(crate) fn hung(shared: &Shared, id: &str, fc: &FcProcess) {
-    shared.moves.hung(id, fc);
+    shared.moves.keep(shared.moves.hung(id, fc).unwrap());
 }
 
-fn shared() -> (tempfile::TempDir, Shared) {
+pub(crate) fn moves_of(shared: &Shared) -> &Moves {
+    &shared.moves
+}
+
+pub(crate) fn shared() -> (tempfile::TempDir, Shared) {
     let dir = tempfile::tempdir().unwrap();
     let shared = Shared::new(dir.path(), dir.path());
     (dir, shared)
@@ -163,6 +169,36 @@ pub(crate) fn hangs() -> Look {
     look_that(Some(Seen::Hangs), Duration::ZERO)
 }
 
+/// The look at a guest that was well, and hangs since its move until `healed`. In a `LocalSet`.
+pub(crate) fn hangs_until(
+    shared: &Shared,
+    id: &'static str,
+    fc: FcProcess,
+    healed: Arc<AtomicBool>,
+) -> Look {
+    let known = Known::Well;
+    shared.moves.moved(id, &fc, known, "tenant t".into());
+    let (say, seen) = watch::channel(None);
+    let (shared, moved) = (shared.clone(), Instant::now());
+    let task = tokio::task::spawn_local(async move {
+        let w = Fake::new(move |_| match healed.load(Ordering::SeqCst) {
+            true => Answer::Done,
+            false => Answer::Silent,
+        });
+        let before = Baseline {
+            incarnation: 1,
+            known,
+        };
+        let after = After {
+            id,
+            before,
+            arrived: Some(Arc::new(|| Ok(true))),
+        };
+        look_there(&w, &shared, &after, &fc, say).await;
+    });
+    Look { task, seen, moved }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_copy_waits_for_its_guest_but_not_long() {
     let soon = SETTLES / 2;
@@ -180,12 +216,23 @@ async fn a_copy_waits_for_its_guest_but_not_long() {
         let began = Instant::now();
         let e = look_that(found, late).was_well().await.unwrap_err();
         assert!(!e.is::<NoAnswer>());
+        assert_eq!(e.is::<SlowAnswer>(), late > SETTLES);
         assert!(began.elapsed() <= SETTLES + AGAIN);
     }
     // Read for longer than that: it is known, and nobody waits.
     let look = look_that(Some(Seen::Counts), soon);
     sleep(SETTLES * 3).await;
     look.was_well().await.unwrap();
+    // The way back waits for the same, and not once more.
+    for (late, waits) in [(soon, soon), (SETTLES * 2, SETTLES)] {
+        let look = look_that(Some(Seen::Hangs), late);
+        let began = Instant::now();
+        look.over().await;
+        let _ = look.was_well().await;
+        look.over().await;
+        let took = began.elapsed();
+        assert!(took >= waits && took <= waits + AGAIN, "{took:?}");
+    }
     // It ends with its copy.
     let look = look_that(Some(Seen::Counts), soon);
     let mut seen = look.seen.clone();
@@ -202,5 +249,5 @@ async fn a_hang_is_blamed_once() {
     shared.moves.may_move(&fc).unwrap();
     blame(&shared.moves, "shop", &fc, Way::There);
     blame(&shared.moves, "shop", &fc, Way::Back);
-    assert!(shared.moves.may_move(&fc).unwrap_err().is::<NoAnswer>());
+    assert_eq!(shared.moves.may_move(&fc), Err(Refused::Hung));
 }
