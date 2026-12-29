@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use jkbase_control::store::DEFAULT_QUOTA;
-use jkbase_objectstore::sigv4;
+use jkbase_objectstore::{sigv4, unsupported_write_header};
 use tower::ServiceExt; // oneshot
 use tracing::warn;
 
@@ -84,6 +84,17 @@ impl ObjectStoreService {
                 StatusCode::BAD_REQUEST,
                 "InvalidArgument",
                 &format!("query parameter {name} given more than once"),
+            );
+        }
+
+        // Before anything is reserved or changed: a condition nobody checks is a write the client
+        // asked not to make.
+        let has_key = path_has_key(&path);
+        if let Some(name) = unsupported_write_header(req.method(), has_key, &query, req.headers()) {
+            return s3_error(
+                StatusCode::NOT_IMPLEMENTED,
+                "NotImplemented",
+                &format!("{name} is not supported on this request"),
             );
         }
 

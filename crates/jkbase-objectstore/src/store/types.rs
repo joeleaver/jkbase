@@ -39,9 +39,38 @@ pub struct ObjectMeta {
     /// written before the field existed and standard rows written now are the same bytes.
     #[serde(default, skip_serializing_if = "StorageClass::is_standard")]
     pub storage_class: StorageClass,
+    /// SHA-256 of the whole content, lowercase hex: always worked out here, never a client's word.
+    /// `None` in rows from before the field, and in a multipart object until its bytes were read
+    /// back ([`ObjectStore::object_sha256`](super::ObjectStore::object_sha256)). A server from
+    /// before the field drops it from the rows it rewrites, so it never outlives its content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 impl ObjectMeta {
+    /// Whether both are the same write of the key. The SHA-256 is left out: it may be recorded
+    /// after the write, and a sent version doesn't become another for it.
+    pub(crate) fn same_version(&self, other: &Self) -> bool {
+        // Every field is named: a new one is compared too, or left out here on purpose.
+        let Self {
+            key,
+            size,
+            etag,
+            content_type,
+            last_modified,
+            cache_control,
+            storage_class,
+            sha256: _,
+        } = self;
+        *key == other.key
+            && *size == other.size
+            && *etag == other.etag
+            && *content_type == other.content_type
+            && *last_modified == other.last_modified
+            && *cache_control == other.cache_control
+            && *storage_class == other.storage_class
+    }
+
     /// Whether segments of these MD5s, in order, are the bytes the object was stored with, as its
     /// etag tells; `None` where it can't: a multipart object migrated from layout 1 is one
     /// segment, whatever its parts were. Nor can an etag that is no MD5 at all.
@@ -107,6 +136,20 @@ pub struct PutOptions {
     /// Set by the S3 header, or forced by the embedding server (a project's slow
     /// prefixes).
     pub storage_class: StorageClass,
+    /// Only if nothing has the name when the write commits (S3's `If-None-Match: *`); else
+    /// [`ObjectError::AlreadyExists`](super::ObjectError::AlreadyExists), and nothing changed.
+    pub create_only: bool,
+}
+
+/// The conditions a multipart completion is held to, checked in its commit.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CompleteOptions {
+    /// Refuse ([`ObjectError::SlowAllowanceExceeded`](super::ObjectError::SlowAllowanceExceeded))
+    /// a slow-class upload whose object would be larger than this: what the embedding server
+    /// charged the request against its slow budget. `None`: no limit (the engine on its own).
+    pub slow_allowance: Option<u64>,
+    /// As [`PutOptions::create_only`]. A refused upload stays, as in S3, until aborted or swept.
+    pub create_only: bool,
 }
 
 impl Default for PutOptions {
@@ -117,6 +160,7 @@ impl Default for PutOptions {
             expected_sha256: None,
             declared_len: None,
             storage_class: StorageClass::Standard,
+            create_only: false,
         }
     }
 }

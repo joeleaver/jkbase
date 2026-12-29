@@ -677,6 +677,13 @@ jkbase access-key rm JKBA...            # revoke
 - **Objects** — `PUT` / `GET` / `HEAD` / `DELETE`, with MD5 ETags, content-type, last-modified, and
   cache-control.
 - **Multipart uploads** — initiate / upload part / complete / abort / list, for large objects.
+- **Create-only writes** — `If-None-Match: *` on a `PUT` or on completing a multipart upload stores the
+  object only if nothing has its name, and answers `412 PreconditionFailed` if something does. Of several
+  writers at once, one succeeds. Any other condition on a write (`If-Match`, an ETag in `If-None-Match`,
+  the `x-amz-if-match-*` headers, also in a presigned URL) is refused with `501 NotImplemented`, never ignored.
+  A presigned URL can't enforce create-only: whoever has it chooses whether to send the header.
+- **Not supported: server-side copy.** A `PUT` with `x-amz-copy-source` is refused with
+  `501 NotImplemented`; download the object and upload it under the new name.
 - **Presigned URLs** — time-limited GET/PUT links, no SDK on the client.
 - **Listing** — `ListObjects` v1 + v2 with prefix, **delimiter** (folder-style common-prefix
   folding), and pagination (continuation tokens / markers); `max_keys` clamps to 1000.

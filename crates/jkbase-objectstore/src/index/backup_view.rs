@@ -348,7 +348,7 @@ fn copy_objects(r: &ReadTransaction, w: &WriteTransaction) -> Result<Named> {
             named.not_backed_up(bucket, key, &meta, false);
             continue;
         };
-        if sent.meta != meta || sent.manifest != segments {
+        if !sent.meta.same_version(&meta) || sent.manifest != segments {
             named.not_backed_up(bucket, key, &meta, true);
         }
         // `mark_sent` names only this incarnation's versions, and nothing newer than live.

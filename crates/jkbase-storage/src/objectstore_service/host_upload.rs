@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use jkbase_control::project_gate::ProjectWriteGuard;
 use jkbase_control::store::QuotaLimits;
-use jkbase_objectstore::{ObjectError, StorageClass};
+use jkbase_objectstore::{CompleteOptions, ObjectError, StorageClass};
 use std::sync::Arc;
 
 /// Of every part but the last; held in memory.
@@ -257,10 +257,15 @@ impl HostUpload {
                 );
                 allowed = staged;
             }
+            let opts = CompleteOptions {
+                slow_allowance: Some(allowed),
+                ..Default::default()
+            };
             let id = &self.id;
             store
-                .complete_multipart_within(&to.bucket, &to.key, id, &parts, Some(allowed))
+                .complete_multipart_with(&to.bucket, &to.key, id, &parts, opts)
                 .await?;
+            store.hash_later(&to.bucket, &to.key);
             Ok(())
         };
         let done: Result<(), UploadError> = done.await;

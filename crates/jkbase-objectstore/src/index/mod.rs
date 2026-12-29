@@ -61,8 +61,8 @@ mod tier;
 
 use crate::cors::CorsConfig;
 use crate::store::{
-    ListV2Page, MoveJob, MultipartUpload, ObjectError, ObjectMeta, RemoteCopy, RemoteGarbage,
-    RemotePlacement, StorageClass, TierUsage, UploadInfo,
+    CompleteOptions, ListV2Page, MoveJob, MultipartUpload, ObjectError, ObjectMeta, RemoteCopy,
+    RemoteGarbage, RemotePlacement, StorageClass, TierUsage, UploadInfo,
 };
 use jkbase_pace::blocking::off_the_runtime;
 use jkbase_pace::priority::{AtNormal, DropAtNormal, Normal};

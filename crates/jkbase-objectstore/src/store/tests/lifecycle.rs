@@ -73,6 +73,7 @@ async fn crashed_writes_are_reclaimed_after_the_orphan_age() {
             last_modified: now,
             cache_control: None,
             storage_class: StorageClass::Standard,
+            sha256: None,
         },
         segments: vec![SegRef::local(dead, 5)],
     };
@@ -152,17 +153,19 @@ async fn a_request_cancelled_mid_commit_keeps_its_bytes() {
     let s = ObjectStore::open(&dir).unwrap();
     s.create_bucket("bkt").await.unwrap();
     let mut body: &[u8] = b"precious bytes";
-    let (pending, size, md5) = s.write_segment(&mut body, None, None).await.unwrap();
+    let (pending, written) = s.write_segment(&mut body, None, None).await.unwrap();
+    let size = written.size;
     let id = pending.id().to_string();
     let row = ObjectRow {
         meta: ObjectMeta {
             key: "k".into(),
             size,
-            etag: hex(&md5),
+            etag: hex(&written.md5),
             content_type: "t".into(),
             last_modified: now_secs(),
             cache_control: None,
             storage_class: StorageClass::Standard,
+            sha256: None,
         },
         segments: vec![SegRef::local(id.clone(), size)],
     };

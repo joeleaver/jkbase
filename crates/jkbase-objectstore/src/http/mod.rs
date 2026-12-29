@@ -6,15 +6,18 @@
 //! with per-project filesystem-root isolation as the sole tenant boundary.
 //!
 //! Split by responsibility: this module routes and serves objects (PUT/GET/HEAD/DELETE,
-//! multipart initiate/complete); `listing` serves buckets and listings; `util` holds the
-//! header, range, date and XML helpers and the S3 error mapping.
+//! multipart initiate/complete); `conditions` refuses the conditional writes it doesn't
+//! support; `listing` serves buckets and listings; `util` holds the header, range, date and XML helpers and the S3 error mapping.
 
+mod conditions;
 mod listing;
 #[cfg(test)]
 mod tests;
 mod util;
 
-use crate::{ObjectBody, ObjectError, ObjectMeta, ObjectStore, PutOptions, StorageClass};
+use crate::{
+    CompleteOptions, ObjectBody, ObjectError, ObjectMeta, ObjectStore, PutOptions, StorageClass,
+};
 use axum::{
     Extension, Router,
     body::Body,
@@ -28,6 +31,8 @@ use futures_util::TryStreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use conditions::*;
+pub use conditions::{conditional_header, unsupported_write_header};
 use listing::*;
 use tokio_util::io::StreamReader;
 use util::*;
@@ -51,6 +56,7 @@ pub fn router(store: Arc<ObjectStore>) -> Router {
                 .head(head_object)
                 .delete(delete_dispatch),
         )
+        .layer(middleware::from_fn(refuse_unsupported_writes))
         .layer(middleware::from_fn(refuse_repeated_dispatch_params))
         .with_state(store)
 }
@@ -129,6 +135,7 @@ async fn put_dispatch(
         expected_sha256: sha256,
         declared_len: declared,
         storage_class,
+        create_only: create_only(&headers),
     };
     let reader = StreamReader::new(body.into_data_stream().map_err(std::io::Error::other));
     match store.put_object_with(&bucket, &key, reader, opts).await {
@@ -266,20 +273,26 @@ async fn post_dispatch(
             Err(_) => return s3_error(ObjectError::InvalidArgument("parts list too large".into())),
         };
         let parts = parse_part_numbers(&String::from_utf8_lossy(&bytes));
-        let allowance = allowance.map(|Extension(SlowAllowance(n))| n);
+        let opts = CompleteOptions {
+            slow_allowance: allowance.map(|Extension(SlowAllowance(n))| n),
+            create_only: create_only(&headers),
+        };
         return match store
-            .complete_multipart_within(&bucket, &key, uid, &parts, allowance)
+            .complete_multipart_with(&bucket, &key, uid, &parts, opts)
             .await
         {
-            Ok(meta) => xml_ok(format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-                 <CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
-                 <Bucket>{}</Bucket><Key>{}</Key><ETag>{}</ETag>\
-                 </CompleteMultipartUploadResult>",
-                xml_escape(&bucket),
-                xml_escape(&key),
-                xml_escape(&quoted(&meta.etag))
-            )),
+            Ok(meta) => {
+                store.hash_later(&bucket, &key);
+                xml_ok(format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                     <CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                     <Bucket>{}</Bucket><Key>{}</Key><ETag>{}</ETag>\
+                     </CompleteMultipartUploadResult>",
+                    xml_escape(&bucket),
+                    xml_escape(&key),
+                    xml_escape(&quoted(&meta.etag))
+                ))
+            }
             Err(e) => s3_error(e),
         };
     }

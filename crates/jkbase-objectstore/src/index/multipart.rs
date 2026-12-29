@@ -107,7 +107,7 @@ impl Index {
         key: &str,
         upload_id: &str,
         part_numbers: &[u32],
-        slow_allowance: Option<u64>,
+        opts: CompleteOptions,
         now: u64,
     ) -> Result<(ObjectMeta, Retired)> {
         self.write(|w| {
@@ -116,6 +116,9 @@ impl Index {
                 return Err(ObjectError::InvalidArgument(
                     "key does not match upload".into(),
                 ));
+            }
+            if opts.create_only {
+                objects::free_name(&w.open_table(OBJECTS)?, bucket, key)?;
             }
             if part_numbers.is_empty() {
                 return Err(ObjectError::InvalidArgument("no parts".into()));
@@ -149,7 +152,7 @@ impl Index {
             // Checked in the commit's own transaction, so a part landing after the embedding
             // server read the upload's total can't slip past what it charged.
             let size: u64 = segments.iter().map(|s| s.size).sum();
-            if let Some(allowed) = slow_allowance
+            if let Some(allowed) = opts.slow_allowance
                 && !info.storage_class.is_standard()
                 && size > allowed
             {
@@ -172,6 +175,7 @@ impl Index {
                 last_modified: now,
                 cache_control: info.cache_control,
                 storage_class: info.storage_class,
+                sha256: None,
             };
             let old = replace_object(w, &obj_key(bucket, key), Some((&meta, &segments)))?;
             retire_segments(w, &old, now, &mut retired)?;

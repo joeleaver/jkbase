@@ -44,16 +44,24 @@ pub(super) fn upload_deadline(declared_len: Option<u64>) -> Duration {
     }
 }
 
+/// A body that was written whole: its size and what it hashed to.
+pub(super) struct Written {
+    pub(super) size: u64,
+    pub(super) md5: Vec<u8>,
+    /// Lowercase hex.
+    pub(super) sha256: String,
+}
+
 /// Shared write loop for `put_object` and `upload_part`. Streams `reader` into `w`,
 /// enforcing the per-read idle timeout and the total upload deadline, computing MD5
-/// (etag) and SHA-256 (content binding) as it goes, and commits the segment only once
-/// the body is complete and verified. Returns `(size, raw_md5)`.
+/// (etag) and SHA-256 (kept, and checked against a signed one) as it goes, and commits the segment only once
+/// the body is complete and verified.
 pub(super) async fn write_stream<R: AsyncRead + Unpin>(
     mut w: Box<dyn SegmentWriter>,
     reader: &mut R,
     expected_sha256: Option<&str>,
     declared_len: Option<u64>,
-) -> Result<(u64, Vec<u8>)> {
+) -> Result<Written> {
     let mut md5_hasher: Md5 = Md5::new();
     let mut sha_hasher: Sha256 = Sha256::new();
     let mut size = 0u64;
@@ -78,12 +86,14 @@ pub(super) async fn write_stream<R: AsyncRead + Unpin>(
         size += n as u64;
     }
 
-    if let Some(exp) = expected_sha256 {
-        let actual = hex(&sha_hasher.finalize());
-        if actual != exp.to_lowercase() {
-            return Err(ObjectError::ContentSha256Mismatch);
-        }
+    let sha256 = hex(&sha_hasher.finalize());
+    if expected_sha256.is_some_and(|exp| sha256 != exp.to_lowercase()) {
+        return Err(ObjectError::ContentSha256Mismatch);
     }
     w.commit().await?;
-    Ok((size, md5_hasher.finalize().to_vec()))
+    Ok(Written {
+        size,
+        md5: md5_hasher.finalize().to_vec(),
+        sha256,
+    })
 }

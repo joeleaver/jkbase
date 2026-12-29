@@ -262,6 +262,7 @@ pub(super) fn s3_error(e: ObjectError) -> Response {
     let (status, code) = match &e {
         ObjectError::NoSuchBucket(_) => (StatusCode::NOT_FOUND, "NoSuchBucket"),
         ObjectError::NoSuchKey(_) => (StatusCode::NOT_FOUND, "NoSuchKey"),
+        ObjectError::AlreadyExists(_) => (StatusCode::PRECONDITION_FAILED, "PreconditionFailed"),
         ObjectError::BucketAlreadyExists(_) => (StatusCode::CONFLICT, "BucketAlreadyExists"),
         ObjectError::BucketNotEmpty(_) => (StatusCode::CONFLICT, "BucketNotEmpty"),
         ObjectError::InvalidBucketName(_) => (StatusCode::BAD_REQUEST, "InvalidBucketName"),
@@ -279,6 +280,7 @@ pub(super) fn s3_error(e: ObjectError) -> Response {
         ObjectError::InvalidPartOrder => (StatusCode::BAD_REQUEST, "InvalidPartOrder"),
         ObjectError::EntityTooSmall(_) => (StatusCode::BAD_REQUEST, "EntityTooSmall"),
         ObjectError::InvalidStorageClass(_) => (StatusCode::BAD_REQUEST, "InvalidStorageClass"),
+        ObjectError::NotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "NotImplemented"),
         ObjectError::SlowTierUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable"),
         // As the server refuses a slow write over its owner's cap.
         ObjectError::SlowAllowanceExceeded { .. } => {

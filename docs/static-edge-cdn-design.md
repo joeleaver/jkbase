@@ -289,10 +289,15 @@ Any of three ways, and they can be mixed. Every one counts against the storage q
      content hash in their name, which also lets browsers and the CDN keep them forever. So the copy can
      never change what visitors already get, and never overwrite a file an app or the CLI stored.
    - **"Only if absent" is checked when the write commits,** in the same index transaction, not before it.
-     The object store can only overwrite today, so this is a new create-only write. An app writing the same
+     The object store has a create-only write for it (S3's `If-None-Match: *`). An app writing the same
      name during the copy then wins, and the deploy is refused. "Same content" means the same SHA-256 of the
-     whole file. The store keeps only an MD5 ETag today, so it starts recording the SHA-256 on every write,
-     multipart included. An object stored before that has none, and gets hashed when a deploy first compares it.
+     whole file. The store records it on every write, always worked out from the bytes it stored. For a
+     multipart upload that takes reading the parts back, since their hashes don't add up to the whole's: it
+     happens in the background after the upload completes, so for a while the object has none. Such an object,
+     and one stored before the field existed, gets hashed when a deploy first compares it
+     (`ObjectStore::object_sha256`). Sizes are compared first, so that a different file is never read for it.
+   - **Going back to an older server is safe.** The hash is an optional field of the object's index row, which
+     an older server ignores. A row it rewrites loses the hash, so a hash never outlives its content.
    - **It runs before the switch-over, inside the deploy,** under the project's deploy lock, with the bytes
      reserved in the storage quota first. If they don't fit, the deploy is refused before anything is written.
      So the new page never asks for a file that isn't there yet, and a restart needs no catch-up: the deploy

@@ -8,6 +8,7 @@
 //! - `pending`: a segment recorded pending whose row is not committed yet.
 //! - `multipart`: the multipart-upload operations (a second `impl ObjectStore`).
 //! - `upload`: the streaming write loop and its time budgets.
+//! - `content_hash`: the SHA-256 of an object stored without one.
 //! - `ids`, `validate`: id/time helpers and bucket/key/upload-id validation.
 //! - `restore`: what a hand restore from the off-host backup asks of a staged root.
 //! - `tier`, `tier_types`: the slow tier's API and types; `backup`, `backup_types`: the
@@ -17,6 +18,7 @@
 mod backup;
 mod backup_types;
 mod body;
+mod content_hash;
 mod error;
 mod ids;
 mod multipart;
@@ -52,7 +54,9 @@ pub use tier_types::{
     SwapOutcome, TierUsage,
 };
 pub(crate) use types::UploadInfo;
-pub use types::{ListPage, ListV2Page, MultipartUpload, ObjectMeta, PutOptions, StorageClass};
+pub use types::{
+    CompleteOptions, ListPage, ListV2Page, MultipartUpload, ObjectMeta, PutOptions, StorageClass,
+};
 
 /// A fresh segment id, for the mover to name a remote segment before its first byte (the
 /// id is bound into the copies' encryption). Unique on this host; never derived from
@@ -74,7 +78,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncRead;
-use upload::write_stream;
+use upload::{Written, write_stream};
 use validate::validate_upload_id;
 
 /// The index file and segment directory under a project's store root. Dot-prefixed: a
@@ -248,13 +252,13 @@ impl ObjectStore {
     // ---- segments ---------------------------------------------------------
 
     /// Stream `reader` into a new segment (recorded pending before its first byte).
-    /// Returns the pending segment, its size and raw md5. On failure it is discarded.
+    /// Returns the pending segment and what was written. On failure it is discarded.
     async fn write_segment<R: AsyncRead + Unpin>(
         &self,
         reader: &mut R,
         expected_sha256: Option<&str>,
         declared_len: Option<u64>,
-    ) -> Result<(PendingSegment, u64, Vec<u8>)> {
+    ) -> Result<(PendingSegment, Written)> {
         let id = new_id();
         let pid = id.clone();
         self.inner
@@ -269,7 +273,7 @@ impl ObjectStore {
             Err(e) => Err(e.into()),
         };
         match written {
-            Ok((size, md5)) => Ok((pending, size, md5)),
+            Ok(written) => Ok((pending, written)),
             Err(e) => {
                 pending.discard().await;
                 Err(e)
@@ -363,7 +367,7 @@ impl ObjectStore {
             cache_control: cache_control.map(str::to_string),
             expected_sha256: expected_sha256.map(str::to_string),
             declared_len,
-            storage_class: StorageClass::Standard,
+            ..Default::default()
         };
         self.put_object_with(bucket, key, reader, opts).await
     }
@@ -382,7 +386,12 @@ impl ObjectStore {
         validate_key(key)?;
         validate_bucket(bucket)?;
         self.require_bucket(bucket).await?;
-        let (pending, size, md5) = self
+        if opts.create_only {
+            // Before the body is read, to spare the client sending it. What counts is the commit's.
+            let (b, k) = (bucket.to_string(), key.to_string());
+            self.inner.ix(move |ix| ix.refuse_existing(&b, &k)).await?;
+        }
+        let (pending, written) = self
             .write_segment(
                 &mut reader,
                 opts.expected_sha256.as_deref(),
@@ -392,22 +401,33 @@ impl ObjectStore {
         let row = ObjectRow {
             meta: ObjectMeta {
                 key: key.to_string(),
-                size,
-                etag: hex(&md5),
+                size: written.size,
+                etag: hex(&written.md5),
                 content_type: opts.content_type,
                 last_modified: now_secs(),
                 cache_control: opts.cache_control,
                 storage_class: opts.storage_class,
+                sha256: Some(written.sha256),
             },
-            segments: vec![SegRef::local(pending.id(), size)],
+            segments: vec![SegRef::local(pending.id(), written.size)],
         };
         let meta = row.meta.clone();
         let bucket = bucket.to_string();
         // The bucket can be deleted while the body streams; then the segment is let go.
         let inner = self.inner.clone();
+        let create_only = opts.create_only;
         self.commit_with(pending, move |ix| {
+            if create_only {
+                // No other write runs beside this one, so a refused one tells the server of no
+                // change: nothing is purged for it.
+                ix.refuse_existing(&bucket, &row.meta.key)?;
+            }
             let retired = inner.changing(&bucket, &row.meta.key, || {
-                ix.commit_object(&bucket, &row, now_secs())
+                if create_only {
+                    ix.create_object(&bucket, &row, now_secs())
+                } else {
+                    ix.commit_object(&bucket, &row, now_secs())
+                }
             })?;
             Ok(((), retired))
         })
