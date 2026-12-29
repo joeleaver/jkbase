@@ -19,8 +19,9 @@ Wants=network-online.target jkbase.service
 #   AWS_ACCESS_KEY_ID=...
 #   AWS_SECRET_ACCESS_KEY=...
 # It reaches the process as a systemd credential (LoadCredential below): systemd, as root, copies
-# it to a private 0400 path under $CREDENTIALS_DIRECTORY owned by the unit's user, so the source
-# stays root-only and jkbase-mail's group/other-readable check passes on its copy.
+# it to $CREDENTIALS_DIRECTORY, which only root and the unit's user can read, so the source stays
+# root-only. The copy is root:root and shows as 0440: the ACL that lets the user in, not a group
+# (jkbase-mail's check on the file knows the case).
 #
 # The matching jkbase-server settings go in /var/jkbase/.env (jkbase.service's EnvironmentFile;
 # every flag has a JKBASE_* env twin, so its ExecStart doesn't change):

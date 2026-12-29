@@ -9,7 +9,7 @@
 //! STS or IMDS in this sandbox). The SDK's own retries are off: the worker owns backoff and the
 //! 24 h horizon, and an SDK retry inside one attempt would only hide throttling from it.
 
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -31,10 +31,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` from an env-style file: one `KEY=VALUE` per line,
 /// blank lines and `#` comments allowed, anything else refused. The same format `jkbase-server`'s
-/// provisioner reads. A file group or others can read is refused: it's a credential.
+/// provisioner reads. A file group or others can read is refused: it's a credential
+/// ([`is_private`]).
 pub fn load_credentials(path: &Path) -> anyhow::Result<Credentials> {
     let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
-    if meta.permissions().mode() & 0o077 != 0 {
+    let handed_over = std::env::var_os("CREDENTIALS_DIRECTORY");
+    let by_systemd = handed_over.is_some_and(|dir| path.parent() == Some(Path::new(&dir)));
+    if !is_private(meta.mode(), meta.uid(), meta.gid(), by_systemd) {
         bail!(
             "{} is readable by group or others; chmod 600 it",
             path.display()
@@ -43,6 +46,21 @@ pub fn load_credentials(path: &Path) -> anyhow::Result<Credentials> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     parse_credentials(&text).with_context(|| format!("in {}", path.display()))
+}
+
+/// Whether only its owner, and root, can read a file.
+///
+/// `by_systemd`: it lies in the unit's `$CREDENTIALS_DIRECTORY`. There systemd leaves a
+/// `LoadCredential=` file to root:root and lets the unit's user read it by an ACL, whose mask is what
+/// `stat` shows as the group's bits: 0440, though no group was let in. So a root:root file there may
+/// show the group reading, and nothing more. (Where it can't set an ACL it gives the user a 0400 file.)
+fn is_private(mode: u32, uid: u32, gid: u32, by_systemd: bool) -> bool {
+    let acl_mask = if by_systemd && (uid, gid) == (0, 0) {
+        0o040
+    } else {
+        0
+    };
+    mode & 0o077 & !acl_mask == 0
 }
 
 fn parse_credentials(text: &str) -> anyhow::Result<Credentials> {
@@ -221,6 +239,8 @@ impl DeliveryBackend for SesBackend {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
     use aws_sdk_sesv2::types::error::{
         MailFromDomainNotVerifiedException, MessageRejected, NotFoundException,
@@ -255,6 +275,18 @@ mod tests {
         assert!(load_credentials(&p).is_err());
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(load_credentials(&p).is_ok());
+    }
+
+    #[test]
+    fn a_file_systemd_hands_over_may_show_its_acl_mask() {
+        assert!(is_private(0o100440, 0, 0, true));
+        assert!(is_private(0o100400, 990, 990, true));
+        // Not elsewhere, not another owner's or group's, and never more than reading by the group.
+        assert!(!is_private(0o100440, 0, 0, false));
+        assert!(!is_private(0o100440, 990, 0, true));
+        assert!(!is_private(0o100440, 0, 990, true));
+        assert!(!is_private(0o100460, 0, 0, true));
+        assert!(!is_private(0o100444, 0, 0, true));
     }
 
     #[test]
