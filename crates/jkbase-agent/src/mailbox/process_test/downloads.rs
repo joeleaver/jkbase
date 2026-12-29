@@ -90,9 +90,12 @@ impl Bait {
                 let mut all = Vec::new();
                 for _ in 0..each {
                     let mut c = Line::imap_as(&user).await;
-                    assert!(c.imap(&select).await.contains("a1 OK"));
+                    let said = c.imap(&select).await;
+                    let nth = all.len();
+                    assert!(said.contains("a1 OK"), "{}, {nth}: {said:?}", user.address);
                     if compressed {
-                        assert!(c.imap("COMPRESS DEFLATE").await.contains("a1 OK"));
+                        let said = c.imap("COMPRESS DEFLATE").await;
+                        assert!(said.contains("a1 OK"), "{}, {nth}: {said:?}", user.address);
                     }
                     c.send_bytes(&packet(&ask, compressed)).await;
                     all.push(c);
