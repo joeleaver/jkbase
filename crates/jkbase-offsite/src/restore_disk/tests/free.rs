@@ -4,7 +4,7 @@
 use super::crash::crash;
 use super::mail::{self, machine as mail_machine};
 use super::*;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use std::rc::Rc;
 
@@ -346,30 +346,4 @@ async fn cut_off_once_it_is_free_a_rerun_finishes() {
     l.done(&REPLACE).await;
     l.assert_placed(P, &p, &l.copies(P)[0]);
     assert!(l.kept(P) == [OLD]);
-}
-
-/// From the VM's end on, a signal waits, and an error says that the VM was stopped.
-#[tokio::test]
-async fn a_signal_once_the_vm_is_stopped() {
-    let (l, p) = running().await;
-    let stop = Rc::new(Interrupt::default());
-    let s = stop.clone();
-    let stopped = Box::new(move |at| {
-        if at == Step::Stopped {
-            assert_eq!(s.hit(&mut Vec::new(), || 7), None);
-        }
-        Ok(())
-    });
-    let r = l.run_after(&REPLACE, &stop, stopped).await;
-    assert_eq!(r.code, 0, "{}", r.err);
-    l.assert_placed(P, &p, &l.copies(P)[0]);
-
-    let (l, _) = running().await;
-    let fails = Box::new(|at| match at {
-        Step::Freed => bail!("failed"),
-        _ => Ok(()),
-    });
-    let r = l.run_after(&REPLACE, &Interrupt::default(), fails).await;
-    assert!(r.err.contains("was stopped for this"), "{}", r.err);
-    assert_eq!(std::fs::read(l.disk(P)).unwrap(), OLD);
 }

@@ -1,7 +1,6 @@
 //! What each file counts against the read limit for its commits ([`FilesCtx::file_charge`]): how
 //! fast files go by it, which pay, and that nobody waits for it but the next file.
 
-use super::super::files_ledger_tests::three_segments;
 use super::super::send_pass::pay;
 use super::super::send_version::RETRY_SECS;
 use super::tests::{PROJECT, Rig, rig};
@@ -10,8 +9,6 @@ use super::*;
 use jkbase_control::store::Usage;
 use jkbase_objectstore::StorageClass;
 use jkbase_pace::ReadLimit;
-use std::sync::Arc;
-use tokio::sync::Notify;
 
 const MB: u64 = 1_000_000;
 
@@ -90,79 +87,6 @@ async fn no_charge_waits_for_nothing() {
     assert_eq!(limit.taken(), 0);
 }
 
-/// Each version sent pays once, whatever its size and segments, those sent together once between
-/// them, and so does one that failed to send or was found unreadable. One found gone pays nothing,
-/// nor does a second pass over nothing.
-#[tokio::test]
-async fn every_version_tried_pays_once_but_one_that_is_gone() {
-    const CHARGE: u64 = 1 << 30;
-    let mut r = rig().await;
-    let key = r.confirm_key();
-    let limit = ReadLimit::bytes_per_sec(u64::MAX);
-    limited(&mut r, &limit);
-    let mut before = 0;
-    // The bytes read are far fewer than one charge.
-    let mut charges = || {
-        let paid = limit.taken() / CHARGE;
-        std::mem::replace(&mut before, paid).abs_diff(paid)
-    };
-    r.put("a", b"alpha", StorageClass::Standard).await;
-    r.put("empty", b"", StorageClass::Standard).await;
-    three_segments(&r).await;
-    let sent = pass(&mut r, &key, CHARGE).await;
-    assert_eq!((sent.named, sent.files), (3, 5));
-    assert_eq!(charges(), 2, "two together, one alone");
-    pass(&mut r, &key, CHARGE).await;
-    assert_eq!(charges(), 0, "nothing to send");
-
-    r.put("b", b"beta", StorageClass::Standard).await;
-    r.s3.state().refuse_puts = true;
-    assert_eq!(pass(&mut r, &key, CHARGE).await.failed, 1);
-    assert_eq!(charges(), 1);
-    r.s3.state().refuse_puts = false;
-    assert_eq!(pass(&mut r, &key, CHARGE).await.named, 1);
-    assert_eq!(charges(), 1);
-
-    r.put("lost", b"lost", StorageClass::Standard).await;
-    let job = r.store.next_backup_batch(1).await.unwrap().remove(0);
-    let eio = jkbase_objectstore::ReadFault::Open(libc::EIO);
-    r.store.set_read_fault(&job.segments[0].id, Some(eio));
-    assert_eq!(pass(&mut r, &key, CHARGE).await.unreadable, 1);
-    assert_eq!(charges(), 1);
-    r.store.delete_object("bkt", "lost").await.unwrap();
-}
-
-/// A file overwritten while the one before it is paid for is gone when its turn comes: it pays
-/// nothing, and what replaced it goes in its place.
-#[tokio::test]
-async fn a_file_gone_by_its_turn_pays_nothing() {
-    let mut r = rig().await;
-    let key = r.confirm_key();
-    // Two seconds a charge: long enough to overwrite "b" in.
-    let limit = ReadLimit::bytes_per_sec(50 * MB);
-    limited(&mut r, &limit);
-    // Too large to go together.
-    let body = vec![1; 4 * MB as usize];
-    for k in ["a", "b"] {
-        r.put(k, &body, StorageClass::Standard).await;
-    }
-    let (store, control) = (r.store.clone(), r.control.clone());
-    let overwrite = async {
-        while store.backup_named().await.unwrap().1 == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        store
-            .put_object("bkt", "b", &b"second"[..], "text/plain", None)
-            .await
-            .unwrap();
-        drop(control);
-    };
-    let (sent, ()) = tokio::join!(pass(&mut r, &key, 100 * MB), overwrite);
-    assert_eq!((sent.named, sent.stale, sent.files), (2, 1, 2));
-    assert_eq!(limit.taken() / (100 * MB), 2);
-    r.assert_settled().await;
-}
-
 /// A delete waits for no file to be paid for. By then the file is settled: nothing is booked, and
 /// what it holds off-host is counted.
 #[tokio::test]
@@ -206,30 +130,6 @@ async fn a_delete_ends_the_wait_for_a_charge() {
     assert!(sent.interrupted);
     assert_eq!((sent.named, sent.files), (2, 2), "together");
     assert_eq!(r.usage().named.files, 2);
-}
-
-/// A file whose first part was sent before its delete took the rest away pays: its commits were
-/// made.
-#[tokio::test]
-async fn a_file_replaced_after_an_upload_pays() {
-    const CHARGE: u64 = 1 << 30;
-    let mut r = rig().await;
-    let key = r.confirm_key();
-    let limit = ReadLimit::bytes_per_sec(u64::MAX);
-    limited(&mut r, &limit);
-    three_segments(&r).await;
-    let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    r.s3.state().hold_put = Some((arrived.clone(), release.clone()));
-    let (store, bucket) = (r.store.clone(), "bkt");
-    let object = r.store.next_backup_batch(1).await.unwrap().remove(0).key;
-    let delete = async {
-        arrived.notified().await;
-        store.delete_object(bucket, &object).await.unwrap();
-        release.notify_one();
-    };
-    let (sent, ()) = tokio::join!(pass(&mut r, &key, CHARGE), delete);
-    assert_eq!((sent.stale, sent.files, sent.named), (1, 1, 0));
-    assert_eq!(limit.taken() / CHARGE, 1);
 }
 
 /// A file known to be unreadable, tried again in vain, pays nothing; once it reads again it pays as

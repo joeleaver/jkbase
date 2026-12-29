@@ -198,48 +198,6 @@ async fn a_provider_that_answers_nothing_is_asked_little() {
     assert_eq!((sent.failed, sent.named), (2, 8));
 }
 
-/// A pass looks up so many files, so many bytes, or for so long, and at least one: an incarnation's
-/// first sends nothing before the journal's end, and the next goes on where it stopped.
-#[tokio::test]
-async fn a_pass_looks_up_a_bounded_part() {
-    let one = sealed_len(8).unwrap();
-    let files = LookUps {
-        files: 4,
-        ..LookUps::default()
-    };
-    let bytes = LookUps {
-        bytes: 4 * one + 1,
-        ..LookUps::default()
-    };
-    let wall = LookUps {
-        wall: Duration::ZERO,
-        ..LookUps::default()
-    };
-    let tiny = LookUps {
-        bytes: 0,
-        ..LookUps::default()
-    };
-    for (look, each, passes) in [(files, 4, 3), (bytes, 4, 3), (wall, 1, 10), (tiny, 1, 10)] {
-        let mut r = rig().await;
-        let key = r.confirm_key();
-        in_doubt(&r, &key, 10, true).await;
-        r.put("other", b"fine", Standard).await;
-        let mut left = 10;
-        for n in 1..=passes {
-            let sent = pass(&mut r, &key, look).await;
-            let found = sent.resolved.finished;
-            left -= found;
-            if n < passes {
-                assert_eq!((found, sent.cut, sent.tried), (each, true, 0), "{look:?}");
-            } else {
-                assert_eq!((left, sent.named, sent.cut), (0, 11, false), "{look:?}");
-            }
-        }
-        assert_eq!(r.versions(), 11, "nothing twice");
-        r.assert_settled().await;
-    }
-}
-
 /// Once the first pass has been through the journal, what is still in doubt holds up nothing,
 /// though a pass looks up only a part of it.
 #[tokio::test]

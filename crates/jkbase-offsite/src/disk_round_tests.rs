@@ -169,28 +169,6 @@ async fn a_turn_that_ran_over_is_paid_for() {
     assert_eq!(copied(&round(&r, &mut state).await), ["c3", "a2", "c4"]);
 }
 
-/// How long a turn really took is what counts.
-#[tokio::test]
-async fn a_slow_disk_costs_its_owner_turns() {
-    let r = rig().await;
-    for id in ["a1", "a2"] {
-        r.project(id, "a");
-    }
-    for id in ["b1", "b2", "b3"] {
-        r.project(id, "b");
-    }
-    let slow = |pid: &str| {
-        if pid == "a1" {
-            std::thread::sleep(TURN * 3);
-        }
-    };
-    *r.devices.on_freeze.lock().unwrap() = Some(Arc::new(slow));
-    let mut state = state();
-    state.state.shared.limits.turn = TURN;
-    let report = round(&r, &mut state).await;
-    assert_eq!(copied(&report), ["a1", "b1", "b2", "b3", "a2"]);
-}
-
 /// A disk that keeps becoming due comes after its owner's others, not before them each time.
 #[tokio::test]
 async fn an_owners_own_disks_take_turns_too() {

@@ -5,11 +5,13 @@
 //! register the slug (a fresh deploy reopens `{id}.img`, the deploy path injects `{id}`'s
 //! secrets, …). Delete therefore swaps the project row for a tombstone in one transaction
 //! ([`Store::tombstone_project`]) BEFORE any cleanup; registration refuses a tombstoned id; and
-//! the tombstone is cleared only when [`run_cleanup`] reports every step succeeded. A failed
+//! the tombstone is cleared only when [`run_cleanup`] reports every step done. A failed
 //! cleanup is logged loudly and retried by [`retry_pending_project_deletes`] (at boot and on a
-//! timer, driven by the server).
+//! timer, driven by the server). One that only has to wait for a time (a CDN zone, until no
+//! resolver leads there any more) is gone on with the same way, and is no failure.
 
 use super::*;
+use crate::cdn::Retired;
 use crate::project_gate::ProjectDrainGuard;
 use jkbase_common::vm_role::{VmRole, vm_id};
 
@@ -18,6 +20,19 @@ use jkbase_common::vm_role::{VmRole, vm_id};
 /// bounds one already writing (a `git receive-pack` of up to `PACK_MAX_BYTES`). On timeout the
 /// cleanup fails — the tombstone stays and the retry drains again.
 const WRITER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How far a delete is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reaped {
+    /// The id is free again.
+    Wholly,
+    /// Nothing failed; what is left can be done from about then on.
+    Until(u64),
+    /// Nor here; the platform admin has to end the CDN's hold first.
+    Held,
+    Failed,
+}
+
 /// Collects the failures of a cleanup pass; every step runs even after one fails, so a retry
 /// has as little left to do as possible.
 #[derive(Default)]
@@ -232,14 +247,22 @@ pub(super) async fn purge_control_state(
 }
 
 /// One full cleanup pass for a tombstoned id. Idempotent: every step treats "already gone" as
-/// success, so a retry re-runs the whole list.
-async fn run_cleanup(state: &AppState, id: &str) -> std::result::Result<(), String> {
+/// success, so a retry re-runs the whole list. `Ok` says how far the CDN zone is, the one step that
+/// may have to wait though nothing failed.
+async fn run_cleanup(state: &AppState, id: &str) -> std::result::Result<Retired, String> {
     let mut f = Failures::default();
     revoke_credentials(state, id, &mut f);
     // [R5] Drop any LIVE managed-DB relay now that its credentials are gone.
     if let Some(cb) = &state.db_revoke_callback {
         cb(DbRevokeScope::Project(id.to_string()));
     }
+    let cdn = match super::cdn::finish_retiring(state, id).await {
+        Ok(how_far) => how_far,
+        Err(e) => {
+            f.note::<(), _>("cdn zone", Err(e));
+            Retired::Done
+        }
+    };
     // The row is already tombstoned, so a writer entering from here on fails its ownership
     // re-check; this waits out (or aborts) the ones already inside.
     let drained = drain_writers(state, id, &mut f).await;
@@ -286,22 +309,30 @@ async fn run_cleanup(state: &AppState, id: &str) -> std::result::Result<(), Stri
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(id);
-    f.into_result()
+    f.into_result().map(|()| cdn)
 }
 
 /// Run cleanup for a tombstoned id (caller holds its deploy lock) and clear the tombstone iff
-/// every step succeeded. `true` = fully reaped; the id is free again.
-pub(super) async fn finish_project_delete(state: &AppState, id: &str) -> bool {
+/// every step is done.
+pub(super) async fn finish_project_delete(state: &AppState, id: &str) -> Reaped {
     match run_cleanup(state, id).await {
-        Ok(()) => match state.store.clear_project_tombstone(id) {
+        Ok(Retired::Until(until)) => {
+            info!(project_id = %id, until, "project deleted; its CDN zone is being taken out of use, and the id stays tombstoned until it is");
+            Reaped::Until(until)
+        }
+        Ok(Retired::Held) => {
+            info!(project_id = %id, "project deleted; the CDN is held after a restore, and the id stays tombstoned until it is resumed");
+            Reaped::Held
+        }
+        Ok(Retired::Done) => match state.store.clear_project_tombstone(id) {
             Ok(_) => {
                 info!(project_id = %id, "project deleted; all per-project state reaped");
-                true
+                Reaped::Wholly
             }
             Err(e) => {
                 tracing::error!(project_id = %id, error = %e,
                     "project cleanup succeeded but its tombstone could not be cleared; the id stays reserved until a retry clears it");
-                false
+                Reaped::Failed
             }
         },
         Err(errors) => {
@@ -317,14 +348,15 @@ pub(super) async fn finish_project_delete(state: &AppState, id: &str) -> bool {
             if let Err(e) = state.store.record_tombstone_failure(id, &errors) {
                 tracing::error!(project_id = %id, error = %e, "failed to record the cleanup failure");
             }
-            false
+            Reaped::Failed
         }
     }
 }
 
 /// Retry cleanup for every tombstoned id (a delete whose cleanup failed, or one interrupted by
 /// a crash). The server runs this at boot and on a timer. Ids whose deploy lock is held (their
-/// delete is still running) are skipped this round. Returns how many ids remain tombstoned.
+/// delete is still running) are skipped this round. Returns how many ids remain tombstoned,
+/// without those that only wait for a time to come.
 pub async fn retry_pending_project_deletes(state: &Arc<AppState>) -> usize {
     let tombs = match state.store.list_project_tombstones() {
         Ok(t) => t,
@@ -340,7 +372,7 @@ pub async fn retry_pending_project_deletes(state: &Arc<AppState>) -> usize {
             continue;
         };
         info!(project_id = %t.project_id, failed_attempts = t.failed_attempts, "retrying project delete cleanup");
-        if !finish_project_delete(state, &t.project_id).await {
+        if finish_project_delete(state, &t.project_id).await == Reaped::Failed {
             remaining += 1;
         }
     }

@@ -73,6 +73,7 @@ export function renderConsoleView() {
       renderProfileIcon()
     );
     mainContent = h("div", { className: "content" },
+      state.success ? h("div", { className: "success-banner" }, state.success) : null,
       state.error ? h("div", { className: "error-banner" }, state.error) : null,
       state.loading
         ? h("div", { className: "loading" }, "Loading...")

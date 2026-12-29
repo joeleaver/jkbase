@@ -114,8 +114,12 @@ pub async fn run(command: ProjectCommand) -> Result<()> {
         } => {
             let id = slug(&name);
             let input = &mut std::io::stdin().lock();
-            super::mailbox_off::delete_project(&client, &api, &id, delete_mailboxes, input).await?;
-            println!("Deleted project '{name}'");
+            let deleted =
+                super::mailbox_off::delete_project(&client, &api, &id, delete_mailboxes, input);
+            match deleted.await? {
+                Some(note) => println!("Deleted: {note}"),
+                None => println!("Deleted project '{name}'"),
+            }
         }
         ProjectCommand::Info { name, api } => {
             let id = name.unwrap_or_else(|| "unknown".to_string());

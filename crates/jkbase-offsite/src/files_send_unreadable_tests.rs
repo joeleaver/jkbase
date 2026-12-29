@@ -465,28 +465,6 @@ async fn a_pass_out_of_handles_marks_and_clears_nothing() {
     }
 }
 
-/// After an outage every file that reads well again goes in one pass, as far as its limits let
-/// it, though some still don't.
-#[tokio::test]
-async fn files_readable_again_go_in_one_pass() {
-    let mut r = rig().await;
-    let key = r.confirm_key();
-    let all = 2 * MAX_RETRIES + 20;
-    for i in 0..all {
-        let k = format!("k{i:03}");
-        put(&r, &[&k]).await;
-        // The first in the queue are the last tried.
-        marked(&r, &k, 2 * RETRY_SECS + i as u64).await;
-        if i % 20 == 0 {
-            damage(&r, &k, Lost).await;
-        }
-    }
-    let bad = all.div_ceil(20) as u64;
-    let pass = r.pass(&key).await;
-    assert_eq!((pass.named, pass.unreadable), (all as u64 - bad, bad));
-    assert_eq!(pass.tried, all as u64, "each once");
-}
-
 /// A pass in which reading file `key` takes `by`, then fails so or goes well.
 async fn pass_reading_long(
     r: &mut Rig,

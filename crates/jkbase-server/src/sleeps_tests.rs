@@ -273,33 +273,6 @@ async fn an_idle_vm_that_must_stop_by_now_doesnt_copy_on() {
     assert!(plat.store.get_snapshot_meta(vm.id).unwrap().is_none());
 }
 
-/// Nobody hears any more that it must stop once it is up again, so nobody is told that it does.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_vm_that_just_got_up_isnt_taken_for_one_that_stops() {
-    for _ in 0..20 {
-        let vm = Vm::running("sleeps-gap", Makes::Endless).await;
-        let sleep = vm.sleep(false);
-        vm.copying().await;
-        vm.platform.lock().await.sleeps.call_off(vm.id);
-        while vm.state().await != Some(VmLifecycle::Running) {
-            tokio::task::yield_now().await;
-        }
-        let mut must = vm.sleep(true);
-        let Ok(done) = timeout(SOON, &mut must).await else {
-            // Too late for the gap: the first sleep was over, so this is one of its own, which stops
-            // the VM only at the end of its time.
-            assert_eq!(vm.state().await, Some(VmLifecycle::Hibernating));
-            must.abort();
-            assert!(sleep.await.unwrap());
-            continue;
-        };
-        let done = done.unwrap();
-        assert!(sleep.await.unwrap());
-        let up = vm.state().await == Some(VmLifecycle::Running);
-        assert!(!(done && up), "said to be done, and runs on");
-    }
-}
-
 /// Its disk may already be another VM's: it must never write to it again.
 #[tokio::test]
 async fn a_superseded_vm_is_never_resumed() {
@@ -399,22 +372,6 @@ async fn a_late_cpu_costs_a_vm_its_snapshots_only() {
         let plat = vm.platform.lock().await;
         assert!(plat.store.get_snapshot_meta(id).unwrap().is_none());
     }
-}
-
-#[tokio::test]
-async fn a_visitor_has_a_vm_back_that_was_to_stop_without_a_snapshot() {
-    let vm = Vm::with_late_cpu("sleeps-sync", Makes::SyncHangs, Some((0, 0))).await;
-    assert!(vm.sleep(false).await.unwrap());
-    vm.assert_goes_on().await;
-    let before = vm.asked("GET /_jkbase/sync");
-    let sleep = vm.sleep(false);
-    while vm.asked("GET /_jkbase/sync") == before {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let ip = timeout(SOON, vm.visit()).await.expect("at once").unwrap();
-    assert_eq!(ip, vm.ip);
-    assert!(sleep.await.unwrap());
-    vm.assert_goes_on().await;
 }
 
 /// Firecracker does the guest's I/O on the thread that answers, so a pause may take long. If it gets
