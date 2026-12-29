@@ -565,7 +565,8 @@ Turn it back on in the reverse order: the server's settings, then enable and sta
 **After lifting a pause** mail is accepted at once, but goes only when SES knows too: the server tells it up to about 30 s
 later (one provisioning pass per 30 s). Until then the mail waits, usually for less than a minute. Mail that was held longer
 is asked about less often, every 5 min at most, so it can go up to 5 min after SES is ready. `jkbase mail log` says
-`waiting:` and why (with a CLI from before the fix: only `authorized`). The pass has run when `jkbase`'s log shows
+`waiting:` and why (with a CLI from before the fix: only `authorized`); that reason is as old as the last time the edge asked,
+so it can still say `paused` for up to 5 min after the lift. The pass has run when `jkbase`'s log shows
 `mail provisioning pass` with `pause_changes` above 0. **Needs edge and server at `3ec61d18` or later** (production since
 2026-12-29, 12:23 UTC). Going back before it brings the fault back: mail sent in that first half minute fails for good with
 `MessageRejected`, so wait a minute before sending.
