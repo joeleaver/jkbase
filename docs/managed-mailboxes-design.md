@@ -807,7 +807,7 @@ first check of each four weeks and in any after a bad one.
 
 - *Whole project:* the exchange of files in that design, then boot with the gate closed.
 - **What is built:** the hold on the plane's row (`store/mailbox_restore.rs`), the mark on the disk (`mail_vm/restore_mark.rs`), placing a copy
-  (`restore-disk --mail`), and the driver of the steps below (`mail_vm/after_restore.rs`). Runbook: [restore-control.md](restore-control.md),
+  (`restore-disk --mail`, which with `--replace` ends the mail VM that still runs on the disk), and the driver of the steps below (`mail_vm/after_restore.rs`). Runbook: [restore-control.md](restore-control.md),
   "Mail disks" and "After a mail disk was put back".
 - **The driver** is the keeper's: it starts by itself once the server runs. Held start; the mailboxes whose accounts the copy lacks are listed;
   accounts, states and app passwords as the host's table says; the results are noted, and nothing goes on unless they are; the queue is cancelled for

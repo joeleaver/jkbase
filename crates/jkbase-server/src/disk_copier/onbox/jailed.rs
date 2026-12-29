@@ -4,7 +4,7 @@
 
 mod moves;
 mod slow;
-mod world;
+pub(crate) mod world;
 
 use super::*;
 use crate::disk_moves::onbox::{ms, read_frozen, worst};

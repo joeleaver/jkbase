@@ -4,10 +4,12 @@
 mod choose;
 mod crash;
 mod database;
+mod free;
 mod mail;
 mod mail_apart;
 mod mail_left;
 mod onbox;
+mod onbox_replace;
 mod owner;
 mod place;
 mod refuse;
@@ -22,6 +24,8 @@ use super::super::restore::tests::command::{Logs, private};
 use super::super::restore_db;
 use super::choose::Kind;
 use super::cli::run_with;
+use super::free::{Holders, OpenElsewhere};
+use super::holders::Machine;
 use super::mark::{self, FileIs, Mark};
 use super::place::{Places, Step};
 use crate::slow_remote::tests::fake_s3::FakeS3;
@@ -51,6 +55,8 @@ thread_local! {
     static LOOPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Ask the kernel for them after all: on-box only.
     static REAL_LOOPS: Cell<bool> = const { Cell::new(false) };
+    /// Whoever is on those loops.
+    static HOST: RefCell<free::Host> = const { RefCell::new(free::Host::STRANGERS) };
     /// The images they were asked for.
     static ASKED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     /// Bytes free, if not what there really are.
@@ -69,6 +75,14 @@ pub(super) fn loops_on(image: &Path) -> anyhow::Result<Vec<String>> {
     }
     ASKED.with_borrow_mut(|a| a.push(image.into()));
     Ok(LOOPS.with_borrow(Clone::clone))
+}
+
+/// Real ones for the real loops.
+pub(super) fn holders(machine: &Machine) -> &dyn Holders {
+    match REAL_LOOPS.get() {
+        true => machine,
+        false => &free::Fake,
+    }
 }
 
 pub(super) fn free(at: &Path) -> anyhow::Result<Free> {

@@ -327,7 +327,8 @@ jkbase-server restore-disk --backup-config <file> --project <id> --record <name>
   `jkbase db restore` then replaces what the disk has. If there is any doubt that the disk holds it, `restore-db` places the backup,
   which changes nothing by itself.
 
-**One app's disk, on a server that works** (say the app destroyed its data). This stops every project's app:
+**One app's disk, on a server that works** (say the app destroyed its data). Nobody's app can be reached while the server is stopped, but
+only this project's VM is ended for it. The machine isn't restarted:
 
 1. Stop the server, and keep it from starting by taking its unit away:
 
@@ -335,20 +336,31 @@ jkbase-server restore-disk --backup-config <file> --project <id> --record <name>
    sudo systemctl stop 'jkbase-proxy-*.socket' 'jkbase-mailbox-*.socket' jkbase.service
    sudo mv /etc/systemd/system/jkbase.service /etc/systemd/system/jkbase.service.off
    sudo systemctl daemon-reload
+   systemctl is-active jkbase.service                          # must not say "active": else stop it again
    ```
 
-   `disable` isn't enough: the mail edge's unit and the mailbox ports' sockets would start it at the reboot. And `systemctl mask`
-   refuses a unit whose file is in `/etc/systemd/system`, where `tools/provision.sh` puts it. Until step 4 those sockets fail
-   to start, which is as it should be.
-2. **Restart the machine.** Stopping the server leaves the VMs running, and one that runs still writes to its disk. The command refuses a disk
-   that is in use, and says so.
-3. List the copies, choose, and replace. It asks for the project's id (`--yes` skips that). A database that shares the disk goes back
+   Stopping alone isn't enough: the mail edge runs on, and its unit starts the server whenever it starts anew itself, as would the mailbox
+   ports' sockets at a reboot. `disable` doesn't help against that, and `systemctl mask` refuses a unit whose file is in
+   `/etc/systemd/system`, where `tools/provision.sh` puts it. Until step 4 those sockets fail to start, which is as it should be.
+2. List the copies, choose, and replace. It asks for the project's id (`--yes` skips that). A database that shares the disk goes back
    with it.
 
    ```bash
    jkbase-server restore-disk --backup-config <file> --project <id>
    jkbase-server restore-disk --backup-config <file> --project <id> --newest --replace
    ```
+
+   A VM can outlive the server and still write to its disk. With `--replace` the command ends that one VM, once the copy is fetched and
+   checked, and frees its disk. No other VM is touched. Until then an error leaves it running; after that the command says that it
+   was stopped, and it runs again only once the server does. What the app hadn't written to its disk by then is lost, also to the kept disk.
+3. **See that no VM is on a deleted disk,** here and before every other start of the server or restart of the machine in this section:
+
+   ```bash
+   sudo losetup -a | grep '\.img.*(deleted)'
+   ```
+
+   Each line is a disk, of any project, whose file was deleted or replaced. What is on it is nowhere else, and **a start or a restart destroys
+   it.** Unless you know that nobody needs it, save it first, as below. Go on once that is done for every line.
 4. Put the unit back, and start the server. That starts its sockets too, the mailbox ports' as well:
 
    ```bash
@@ -357,6 +369,56 @@ jkbase-server restore-disk --backup-config <file> --project <id> --record <name>
    sudo systemctl start jkbase
    ```
 
+**If it says "the disk's VM is stopped, but the disk is still in use"** (or "is in use"): the project's VM is gone, all else runs on, and its disk
+is the one it had. Run the command again: the end of a VM can take long on a slow disk. If it says so again, restart the machine as below.
+If it says **"the disk's VM couldn't be stopped"**, do the same.
+
+**If it says "the disk is in use" and "Nothing was stopped", or that there is no disk under its name:** something but the project's own VM has
+the disk, or that couldn't be told. It says what:
+
+- **A disk that was deleted or replaced** ("there is none under its name any more", or a device "is on another file"): a VM may still run on it,
+  and what is on it is nowhere else. **Neither start the server nor restart the machine before it is saved.** Look first, which changes nothing.
+  `/dev/loop<n>` is the device that the command, or step 3, names; `<id>` is the file's name without `.img`, and for a mail disk without `.mail` too.
+
+  ```bash
+  pgrep -af '/<id>/firecracker\.sock'                         # the app's VM; the mail server's: /sys/fs/cgroup/jkbase-mail/<id>/cgroup.procs
+  sudo ls -lL /proc/<pid>/fd | grep '^b'                      # the devices it has open
+  ls /sys/block/loop<n>/holders                               # what is on top of the device
+  ```
+
+  **Go on only if** one device is named for the disk, there is one process, its devices include `7, <n>` (`ls` may put more spaces between), and the last command prints nothing.
+  **Else stop:** the newest data may be in another device, and a copy of this one can lack it and still compare as the same. Leave all as it is,
+  the server stopped and the machine on, and get help from somebody who knows Linux block devices. Nothing is lost while you wait.
+
+  Copy the device to a file. It is a tenant's file system: never mount it. `<another path>` is a new directory for each disk, on a real drive (`df` must not say
+  `tmpfs`), **not in `<data-dir>`, `/tmp`, `/run` or `/dev/shm`**: a restart or the server's start deletes what is there. It needs more room than the size
+  that `blockdev` prints, and twice that on the file system of `<data-dir>`, as every project's disk grows there.
+
+  ```bash
+  sudo blockdev --getsize64 /dev/loop<n>
+  df -hT <the directory that the new one goes in>
+  sudo mkdir -m 700 <another path>
+  sudo kill -STOP <pid>                                       # hold the VM, and leave it held
+  sudo dd if=/dev/loop<n> of=<another path>/<id>.img bs=4M conv=sparse,fsync status=progress &&
+    sudo cmp /dev/loop<n> <another path>/<id>.img && echo same
+  ```
+
+  The copy is as after a power cut. **Only when it says "same" is the disk saved:** then the restart below. After any error of `dd` it isn't, whatever `cmp`
+  would say by itself: the drive may not have taken what memory still shows. Until then nothing is lost: delete the file and copy again, elsewhere if
+  there was no room or the drive failed, or get help. If `mkdir` says that the directory exists, take another: it may hold a disk saved before. Afterwards the file is the only one: keep it until its owner has what they need.
+- **A backup of it was cut short** (the server was killed during one): the server clears that away in the background once it runs, and tries
+  again if it can't at first. So do steps 3 and 4, wait until neither of these shows anything of the project, then step 1 and the command again:
+
+  ```bash
+  ls -d <data-dir>/disk-areas/<id>                            # the mail disk's: <data-dir>/mail/disk-areas/<id>.mail
+  sudo dmsetup ls | grep -E ':<id>(\.mail)?[[:space:]]'
+  ```
+- **A process by its number, or a mount:** somebody works on the disk by hand. End that, and run it again. After "couldn't be stopped" the process
+  may be the VM itself, still exiting: wait a few minutes and run it again.
+- **Anything else, or it says so again: restart the machine.** That stops the VMs of every project. **First the check of step 3:** every disk it lists must
+  be saved, whichever project's it is, unless nobody needs it. The server's unit is still away since step 1, so the server doesn't start by itself.
+  `sudo reboot`, run the command again, then steps 3 and 4.
+
 **The replaced disk is kept** as `<data-dir>/disk-restore/<id>/replaced-<time>.img`, and the command says where: it alone has what was written since the
 copy. Only the project's deletion removes it, so delete it yourself once nobody needs it.
 
@@ -364,7 +426,8 @@ copy. Only the project's deletion removes it, so delete it yourself once nobody 
 project left at its next start, and the command never names it. **"No record that can be read of whose it is":** no run leaves a disk
 without one, so somebody changed the directory, or the disk is failing. It may be a former tenant's: move the directory away, give it to nobody.
 
-**Mail disks: `--mail`.** With it every form of the command is about the disk of the project's mail server instead of its app's. What differs:
+**Mail disks: `--mail`.** With it every form of the command is about the disk of the project's mail server instead of its app's. With
+`--replace` it ends the mail server's VM and leaves the app's running, and the other way round without `--mail`. What differs:
 
 - **The copy goes only to the very mailboxes it is of.** One of mailboxes that were deleted, and enabled again since, is refused.
 - **Its mail server doesn't start afterwards,** by anything, until the steps after a restore are done: letters that the copy still holds may
