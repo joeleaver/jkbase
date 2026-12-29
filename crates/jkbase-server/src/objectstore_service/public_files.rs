@@ -1,57 +1,56 @@
 //! What the public files address reads (`jkbase_proxy::files`): a stranger's lookup of one object,
 //! which only ever ends in a file the project's access map in force calls public.
+//!
+//! Everything here blocks, on the address's own few threads, where what the disk reads is measured
+//! and charged to the project. Nothing may move to the runtime's blocking pool: strangers choose
+//! the keys, a large index reads the disk for each, and that pool is what the API and every
+//! tenant's own requests run on.
 
-use super::{ObjectStoreService, is_valid_project_id};
-use anyhow::{Context, Result};
-use async_trait::async_trait;
+use super::{ObjectStoreService, ProjectEntry, is_valid_project_id};
+use anyhow::{Context, Result, bail};
 use jkbase_common::config::AccessClass;
-use jkbase_control::store::Store;
+use jkbase_control::project_gate::ProjectWriteGuard;
+use jkbase_control::store::ProjectAccess;
 use jkbase_objectstore::ObjectError;
-use jkbase_proxy::files::{Found, PublicFile, PublicFiles};
+use jkbase_proxy::files::{Found, MapStamp, PublicFile, PublicFiles};
+use std::sync::Arc;
 
-/// `None`: there is no such project.
-async fn class_of(
-    control: &Store,
-    project: &str,
-    bucket: &str,
-    key: &str,
-) -> Result<Option<AccessClass>> {
-    let control = control.clone();
-    let [project, bucket, key] = [project, bucket, key].map(str::to_string);
-    // The row is read and decoded each time; a map can be large.
-    let read = move || {
-        if control.get_project(&project)?.is_none() {
-            return Ok(None);
-        }
-        let map = control.project_access_map(&project)?;
-        anyhow::Ok(Some(map.class(&bucket, &key)))
-    };
-    (tokio::task::spawn_blocking(read).await?).context("reading the access map")
+/// Lookups that may start over because the access map changed under them.
+const TRIES: usize = 4;
+
+fn is_public(access: &ProjectAccess, bucket: &str, key: &str) -> bool {
+    access.map.class(bucket, key) == AccessClass::Public
 }
 
-#[async_trait]
-impl PublicFiles for ObjectStoreService {
-    async fn open(&self, project: &str, bucket: &str, key: &str) -> Result<Found> {
-        if !is_valid_project_id(project) {
-            return Ok(Found::NoProject);
-        }
-        // Held for the lookup, not the download: a delete waits for it, then ends the download.
-        // One that is under way already is as good as done.
-        let Some(_gate) = self.gates.try_enter(project) else {
-            return Ok(Found::Nothing);
-        };
-        match class_of(&self.control, project, bucket, key).await? {
-            Some(AccessClass::Public) => {}
-            Some(_) => return Ok(Found::Nothing),
-            None => return Ok(Found::NoProject),
-        }
-        // Opening a store creates its root, which a stranger's request must not.
+impl ObjectStoreService {
+    /// The project's store, unless there is none: opening one creates its root, which a stranger's
+    /// request must not. The caller holds the project's gate, so no delete removes it meanwhile.
+    fn store_there(
+        &self,
+        project: &str,
+        _gate: &ProjectWriteGuard,
+    ) -> Result<Option<Arc<ProjectEntry>>> {
         let root = self.data_dir.join("objectstore").join(project);
-        if !tokio::fs::try_exists(&root).await? {
-            return Ok(Found::Nothing);
+        if !root.try_exists()? {
+            return Ok(None);
         }
-        let entry = self.project_entry(project).await?;
-        let (meta, body) = match entry.store.get_object(bucket, key).await {
+        Ok(Some(self.project_entry_here(project)?))
+    }
+
+    /// The object, if there is one that may be sent: any but one on the slow tier, which is never
+    /// read for strangers, as each such read costs its owner.
+    fn find(
+        &self,
+        project: &str,
+        bucket: &str,
+        key: &str,
+        map: MapStamp,
+        gate: &ProjectWriteGuard,
+    ) -> Result<Option<PublicFile>> {
+        let Some(entry) = self.store_there(project, gate)? else {
+            return Ok(None);
+        };
+        let (meta, body) = match entry.store.get_object_here(bucket, key) {
             Ok(found) => found,
             Err(
                 ObjectError::NoSuchBucket(_)
@@ -59,34 +58,93 @@ impl PublicFiles for ObjectStoreService {
                 | ObjectError::InvalidBucketName(_)
                 | ObjectError::InvalidKey(_)
                 | ObjectError::SlowTierUnavailable,
-            ) => return Ok(Found::Nothing),
+            ) => return Ok(None),
             Err(e) => return Err(e).context("looking the object up"),
         };
-        // The slow tier is never read for strangers: each such read costs its owner.
         if !meta.storage_class.is_standard() {
-            return Ok(Found::Nothing);
+            return Ok(None);
         }
-        let Some(local) = body.local() else {
-            return Ok(Found::Nothing);
-        };
-        // This version may have been written after the key was closed: only a map that says public
-        // now, with the version in hand, speaks for it.
-        if !self.is_public(project, bucket, key).await? {
-            return Ok(Found::Nothing);
-        }
-        Ok(Found::File(PublicFile {
+        Ok(body.local().map(|mut local| PublicFile {
             size: meta.size,
             etag: meta.etag,
             content_type: meta.content_type,
             cache_control: meta.cache_control,
             last_modified: meta.last_modified,
-            parts: local.parts.clone(),
+            parts: std::mem::take(&mut local.parts),
             pin: Box::new(local),
+            map,
         }))
     }
 
-    async fn is_public(&self, project: &str, bucket: &str, key: &str) -> Result<bool> {
-        let class = class_of(&self.control, project, bucket, key).await?;
-        Ok(class == Some(AccessClass::Public))
+    /// [`PublicFiles::open`]; `looked` runs between finding a version and the last look at the map.
+    pub(super) fn open_public(
+        &self,
+        project: &str,
+        bucket: &str,
+        key: &str,
+        mut looked: impl FnMut(),
+    ) -> Result<Found> {
+        if !is_valid_project_id(project) {
+            return Ok(Found::NoProject);
+        }
+        // Held for the lookup, not the download: a delete waits for it, then ends the download.
+        // One that is under way already is as good as done.
+        let Some(gate) = self.gates.try_enter(project) else {
+            return Ok(Found::Nothing);
+        };
+        for _ in 0..TRIES {
+            let access = self.control.project_access(project);
+            let Some(access) = access.context("reading the access map")? else {
+                return Ok(Found::NoProject);
+            };
+            if !is_public(&access, bucket, key) {
+                return Ok(Found::Nothing);
+            }
+            let Some(file) = self.find(project, bucket, key, access.stamp, &gate)? else {
+                return Ok(Found::Nothing);
+            };
+            looked();
+            // This version may have been written after the key was closed, and gone before it was
+            // opened again. Only the very map that called the key public, still in force with the
+            // version in hand, speaks for it.
+            if self.control.project_access_stamp(project)? == Some(access.stamp) {
+                return Ok(Found::File(file));
+            }
+        }
+        bail!("the access map changes too fast to read")
+    }
+}
+
+impl PublicFiles for ObjectStoreService {
+    fn open(&self, project: &str, bucket: &str, key: &str) -> Result<Found> {
+        self.open_public(project, bucket, key, || {})
+    }
+
+    fn still_public(
+        &self,
+        project: &str,
+        bucket: &str,
+        key: &str,
+        map: MapStamp,
+    ) -> Result<Option<MapStamp>> {
+        let Some(gate) = self.gates.try_enter(project) else {
+            return Ok(None);
+        };
+        let mut now = self.control.project_access_stamp(project)?;
+        // Decoded only if it is another.
+        if now != Some(map) {
+            let access = self.control.project_access(project)?;
+            let public = access.filter(|access| is_public(access, bucket, key));
+            now = public.map(|access| access.stamp);
+        }
+        if now.is_none() {
+            return Ok(None);
+        }
+        // Of whichever version: an overwritten file is sent to its end.
+        let there = match self.store_there(project, &gate)? {
+            Some(entry) => entry.store.has_object_here(bucket, key)?,
+            None => false,
+        };
+        Ok(now.filter(|_| there))
     }
 }

@@ -64,16 +64,15 @@ pub(super) fn refuse_for_now(status: StatusCode) -> Response<ProxyBody> {
     resp
 }
 
-/// The answer to a request for `file`: `len` of its bytes from `start` go into `resp`'s body.
+/// The answer to a request for a file: `len` of its bytes from `start` go into `resp`'s body.
 pub(super) struct Answer {
     pub(super) resp: Response<ProxyBody>,
-    pub(super) file: PublicFile,
     pub(super) start: u64,
     /// 0: `resp` is whole as it is.
     pub(super) len: u64,
 }
 
-pub(super) fn decide(file: PublicFile, head: bool, req: &HeaderMap) -> Answer {
+pub(super) fn decide(file: &PublicFile, head: bool, req: &HeaderMap) -> Answer {
     let get = |name| req.get(name).and_then(|v: &HeaderValue| v.to_str().ok());
     let conds = Conditionals {
         // Defined for GET alone.
@@ -153,7 +152,6 @@ pub(super) fn decide(file: PublicFile, head: bool, req: &HeaderMap) -> Answer {
     *resp.headers_mut() = h;
     Answer {
         resp,
-        file,
         start,
         len: if head { 0 } else { len },
     }

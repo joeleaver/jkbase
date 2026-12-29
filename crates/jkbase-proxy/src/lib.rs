@@ -219,7 +219,8 @@ struct SharedState {
 
 impl SharedState {
     /// The pace every visitor must keep while the host itself sends it a file. A connection may ask
-    /// for both kinds and has one pace: with the static edge on, the edge's.
+    /// for both kinds and has one pace: with the static edge on, the edge's. Who is too slow is
+    /// counted by whoever was sending.
     fn pace(&self) -> Option<Arc<dyn edge::visitor::Pace>> {
         let edge = self.static_edge.as_ref().map(edge::StaticEdge::pace);
         edge.or_else(|| self.files.as_ref().map(files::FilesAddress::pace))

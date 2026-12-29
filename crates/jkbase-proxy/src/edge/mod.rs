@@ -346,7 +346,7 @@ impl EdgeInner {
         }
         let head_bytes = response_head_bytes(&answer);
         let pid: Arc<str> = Arc::from(project_id);
-        let sending = visitor.map(|v| v.sending());
+        let sending = visitor.map(|v| v.sending(self.clone()));
         let body = body::metered(
             self,
             answer.body,

@@ -4,40 +4,50 @@
 //!
 //! Every project and every visitor is hostile, and handing out a file that isn't public is the
 //! worst outcome here:
-//! - The access map in force is asked on EVERY request, before anything is looked up, and again
-//!   after ([`PublicFiles::open`]). Whatever isn't a public file gets one and the same 404:
+//! - The access map in force is asked on EVERY request, before anything is looked up, and must be
+//!   the same one after ([`PublicFiles::open`]). Whatever isn't a public file gets one and the same 404:
 //!   private, signed, on the slow tier, missing, or a project that doesn't exist.
 //! - The path is parsed once ([`path`]), and that one key is both what the map judges and what the
 //!   store looks up.
 //! - The answer is the version that was looked up, by its pinned bytes ([`PublicFile`]), and a
-//!   running download asks the map again every few seconds ([`body`]).
+//!   running download asks again every few seconds whether it is there and public ([`body`]).
 //! - The files are strangers' content on the platform's domain: every answer is sandboxed, and
 //!   there are no cookies and no credentials here to steal.
 //!
 //! The limits are the static edge's own machinery in an instance apart ([`crate::edge::limits`]):
-//! body permits, disk budget, round-robin pool, slow visitors, byte count. With them comes a limit
-//! on requests ([`rate`]). There is no VM to fall back on, so past a limit a visitor is told when
-//! to come back.
+//! disk budget, round-robin pools, slow visitors, byte count. With them come limits on requests
+//! ([`rate`]), on downloads at once ([`slots`]) and on what those hold ([`versions`]). There is no
+//! VM to fall back on, so past a limit a visitor is told when to come back.
+//!
+//! **Lookups** read the map and the project's index, for keys strangers make up, so each one, and
+//! each time a running download asks again, is a single job on a few threads of their own
+//! ([`FilesConfig::lookup_threads`]): that many at once over all projects, one project after the
+//! other, each charged with what the disk read for it. The runtime's blocking pool, which the API
+//! and everything else shares, does none of it.
 
 mod body;
 mod path;
 mod rate;
 mod response;
+mod slots;
 #[cfg(test)]
 mod tests;
+mod versions;
 
 use crate::body::ProxyBody;
 use crate::edge::body::counted;
-use crate::edge::disk::{TenantFile, accounting_available};
-use crate::edge::limits::{BodyPermit, ProjectLimits, ReadLimits};
+use crate::edge::disk::{Charge, Disk, TenantFile, accounting_available};
+use crate::edge::limits::{ProjectLimits, ReadLimits};
 use crate::edge::pool::ReadPool;
 use crate::edge::visitor::{Pace, Visitor};
 use crate::edge::{EdgeMeter, ReadLimitsConfig, headers_bytes, request_head_bytes};
 use body::FileBody;
+use hyper::header::HeaderMap;
 use hyper::{Method, Request, Response, StatusCode};
 use jkbase_common::served_deployment::{Lifetime, ServedDeployments};
 use rate::Requests;
 use response::{Answer, refuse, refuse_for_now};
+use slots::{Slot, Slots};
 use std::any::Any;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -45,6 +55,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use tracing::error;
+use versions::{Version, Versions};
+
+pub use slots::Slow;
 
 /// One version of a public object. Its bytes stay until this is dropped, whatever becomes of the
 /// key.
@@ -60,7 +73,12 @@ pub struct PublicFile {
     pub parts: Vec<(PathBuf, u64)>,
     /// Keeps `parts` from being deleted.
     pub pin: Box<dyn Any + Send + Sync>,
+    /// The access map that called it public.
+    pub map: MapStamp,
 }
+
+/// Names an access map in force: another map, or the same one put in force again, has another.
+pub type MapStamp = [u8; 32];
 
 /// What a lookup found. Only a [`Found::File`] is told apart by the visitor.
 pub enum Found {
@@ -71,29 +89,43 @@ pub enum Found {
 }
 
 /// The object store behind the address (the server's). An error means "can't tell", and nothing is
-/// served.
-#[async_trait::async_trait]
-pub trait PublicFiles: Send + Sync {
+/// served. Every call blocks, and must do all its reading on the calling thread, where it is
+/// measured.
+pub trait PublicFiles: Send + Sync + 'static {
     /// The file at `key` of `bucket`, if the project's access map in force calls it public.
-    async fn open(&self, project: &str, bucket: &str, key: &str) -> anyhow::Result<Found>;
-    /// Whether the map still calls it public.
-    async fn is_public(&self, project: &str, bucket: &str, key: &str) -> anyhow::Result<bool>;
+    fn open(&self, project: &str, bucket: &str, key: &str) -> anyhow::Result<Found>;
+    /// Whether there is still a file at `key`, of whichever version, and it is public: by the map
+    /// in force, which is `map` unless it changed.
+    fn still_public(
+        &self,
+        project: &str,
+        bucket: &str,
+        key: &str,
+        map: MapStamp,
+    ) -> anyhow::Result<Option<MapStamp>>;
 }
 
 #[derive(Clone)]
 pub struct FilesConfig {
     pub platform_domain: String,
     pub limits: ReadLimitsConfig,
+    /// Which downloads may be ended for a new one past the limit.
+    pub slow: Slow,
     /// Requests per second a project gets, refused ones included, and how many at once after a
     /// quiet spell.
     pub requests_per_sec: u32,
     pub request_burst: u32,
-    /// Lookups of one project in the store at once. They run on the runtime's blocking pool, which
-    /// everybody shares.
-    pub lookups_per_project: usize,
-    /// Longest a request waits for its lookup and the first file.
+    /// Lookups in the store at once, all projects together (one project's, with its reads:
+    /// [`ReadLimitsConfig::reads_per_project`]).
+    pub lookup_threads: usize,
+    /// Memory for the parts lists of the versions being sent, for one project (which shrinks as the
+    /// total fills) and for all together.
+    pub versions_per_project: usize,
+    pub versions: usize,
+    /// Longest a request waits for its lookup and the first file. It holds no thread meanwhile, and
+    /// a launch on a cold cache waits for a hard disk.
     pub lookup_wait: Duration,
-    /// How often a running download asks whether its file is still public.
+    /// How often a running download asks whether its file is still there and public.
     pub recheck: Duration,
 }
 
@@ -107,10 +139,16 @@ impl FilesConfig {
                 bodies_per_project: 1024,
                 ..ReadLimitsConfig::default()
             },
+            slow: Slow {
+                after: Duration::from_secs(30),
+                bytes_per_sec: 32 * 1024,
+            },
             requests_per_sec: 500,
             request_burst: 5000,
-            lookups_per_project: 32,
-            lookup_wait: Duration::from_secs(10),
+            lookup_threads: 4,
+            versions_per_project: 32 * 1024 * 1024,
+            versions: 256 * 1024 * 1024,
+            lookup_wait: Duration::from_secs(30),
             recheck: Duration::from_secs(5),
         }
     }
@@ -121,12 +159,14 @@ impl FilesConfig {
 pub struct FilesStats {
     /// Files sent, or answered with a 304 or 416.
     pub served: u64,
-    /// Refused at a limit: requests, bodies or the wait for the disk.
+    /// Refused at a limit: requests, downloads, memory or the wait for the disk.
     pub limited: u64,
     /// The store or the disk failed.
     pub failed: u64,
     /// Connections closed: the visitor took a file too slowly.
     pub too_slow: u64,
+    /// Slow downloads ended to let another in.
+    pub replaced: u64,
 }
 
 #[derive(Default)]
@@ -135,6 +175,7 @@ struct Counters {
     limited: AtomicU64,
     failed: AtomicU64,
     too_slow: AtomicU64,
+    replaced: AtomicU64,
 }
 
 fn bump(counter: &AtomicU64) {
@@ -155,7 +196,12 @@ struct Inner {
     /// For the projects' lifetimes, which a delete ends whether or not the static edge is on.
     served: ServedDeployments,
     limits: ReadLimits,
+    slots: Arc<Slots>,
+    versions: Arc<Versions>,
+    /// Reads the files.
     pool: Arc<ReadPool>,
+    /// Asks the store.
+    lookups: ReadPool,
     requests: Requests,
     meter: EdgeMeter,
     /// Projects over their bandwidth cap.
@@ -201,12 +247,15 @@ impl FilesAddress {
                 store,
                 served,
                 pool: Arc::new(ReadPool::new(cfg.limits.threads)?),
+                lookups: ReadPool::new(cfg.lookup_threads)?,
+                slots: Arc::new(Slots::new(
+                    cfg.limits.bodies_per_project,
+                    cfg.limits.max_bodies,
+                    cfg.slow,
+                )),
+                versions: Arc::new(Versions::new(cfg.versions_per_project, cfg.versions)),
                 limits: ReadLimits::new(cfg.limits.clone()),
-                requests: Requests::new(
-                    cfg.requests_per_sec,
-                    cfg.request_burst,
-                    cfg.lookups_per_project,
-                ),
+                requests: Requests::new(cfg.requests_per_sec, cfg.request_burst),
                 meter: EdgeMeter::default(),
                 over_quota: RwLock::default(),
                 counters: Counters::default(),
@@ -227,6 +276,7 @@ impl FilesAddress {
             limited: take(&c.limited),
             failed: take(&c.failed),
             too_slow: take(&c.too_slow),
+            replaced: take(&c.replaced),
         }
     }
 
@@ -268,12 +318,24 @@ fn is_project_label(label: &str) -> bool {
         && (label.bytes()).all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// A public file that was found, and the answer to the request for it.
+struct Looked {
+    answer: Answer,
+    version: Arc<Version>,
+    /// The first file the answer needs.
+    first: Option<Arc<TenantFile>>,
+    /// Just before the store was asked, and the map that spoke.
+    asked: (Instant, MapStamp),
+}
+
 /// Why a request got no file.
 enum Refused {
     /// At a limit; worth another try.
     Busy,
     /// The store or the disk failed.
     Failed,
+    Nothing,
+    NoProject,
 }
 
 impl Inner {
@@ -300,19 +362,21 @@ impl Inner {
         let (true, Some((bucket, key))) = (is_project_label(project), path) else {
             return refuse(StatusCode::NOT_FOUND);
         };
-        let Some(turn) = self.requests.turn(project) else {
+        if !self.requests.turn(project) {
             bump(&self.counters.limited);
             return refuse_for_now(StatusCode::TOO_MANY_REQUESTS);
-        };
+        }
         if self.is_over_quota(project) {
             return refuse(StatusCode::PAYMENT_REQUIRED);
         }
-        let limits = self.limits.project(project);
-        // Before any lookup and until the last byte is sent, so that the cap counts both.
-        let Some(permit) = self.limits.try_body(&limits) else {
+        // Before any lookup and until the last byte is sent, so that the limit counts both.
+        let Some(taken) = self.slots.take(project) else {
             bump(&self.counters.limited);
             return refuse_for_now(StatusCode::SERVICE_UNAVAILABLE);
         };
+        if taken.replaced {
+            bump(&self.counters.replaced);
+        }
         let subject = Arc::new(Subject {
             project: Arc::from(project),
             bucket,
@@ -320,85 +384,86 @@ impl Inner {
             // Before the project is looked up, so that a delete from here on ends it.
             lifetime: self.served.lifetime(project),
         });
-        let asked = Instant::now();
-        let found = self.look_up(&subject, turn, &limits, head, req);
+        let limits = self.limits.project(project);
+        let found = self.look_up(&subject, &limits, head, req.headers());
         let found = tokio::time::timeout(self.cfg.lookup_wait, found).await;
-        let found = found.unwrap_or(Err(Refused::Busy));
-        // It may have waited: a delete or the bandwidth cap since then counts.
-        let found = match found {
-            Ok(_) if subject.lifetime.is_over() => Ok(None),
-            Ok(Some(_)) if self.is_over_quota(project) => {
-                return refuse(StatusCode::PAYMENT_REQUIRED);
-            }
-            found => found,
-        };
-        let (answer, first) = match found {
-            Ok(Some((answer, first))) => {
+        let refused = match found.unwrap_or(Err(Refused::Busy)) {
+            // It may have waited: a delete or the bandwidth cap since then counts.
+            Ok(_) if subject.lifetime.is_over() => Refused::NoProject,
+            Ok(_) if self.is_over_quota(project) => return refuse(StatusCode::PAYMENT_REQUIRED),
+            Ok(found) => {
                 bump(&self.counters.served);
-                (answer, first)
+                return self.send(req, found, subject, limits, taken.slot);
             }
-            Ok(None) => return refuse(StatusCode::NOT_FOUND),
-            Err(Refused::Busy) => {
-                bump(&self.counters.limited);
-                return refuse_for_now(StatusCode::SERVICE_UNAVAILABLE);
-            }
-            Err(Refused::Failed) => {
-                bump(&self.counters.failed);
-                return refuse_for_now(StatusCode::SERVICE_UNAVAILABLE);
-            }
+            Err(refused) => refused,
         };
-        self.send(req, answer, first, subject, asked, limits, permit)
+        match refused {
+            Refused::Busy => bump(&self.counters.limited),
+            Refused::Failed => bump(&self.counters.failed),
+            Refused::Nothing => {
+                let answer = refuse(StatusCode::NOT_FOUND);
+                self.count(project, req, &answer);
+                return answer;
+            }
+            // Not counted: the name is the visitor's invention.
+            Refused::NoProject => return refuse(StatusCode::NOT_FOUND),
+        }
+        refuse_for_now(StatusCode::SERVICE_UNAVAILABLE)
     }
 
     /// The answer, and for a GET the first file it needs, open: a file that can't be opened is a
-    /// 503, not a download that breaks off.
-    async fn look_up<B>(
+    /// 503, not a download that breaks off. All in one job, which runs to its end and keeps its
+    /// place among the project's reads although the visitor may be gone.
+    async fn look_up(
         self: &Arc<Self>,
         subject: &Arc<Subject>,
-        turn: rate::Turn,
         limits: &Arc<ProjectLimits>,
         head: bool,
-        req: &Request<B>,
-    ) -> Result<Option<(Answer, Option<Arc<TenantFile>>)>, Refused> {
-        let lookup = turn.lookup().await;
-        let (store, of) = (self.store.clone(), subject.clone());
-        // On its own: a visitor who goes away doesn't free the project's turn while the blocking
-        // pool is still at it.
-        let found = tokio::spawn(async move {
-            let found = store.open(&of.project, &of.bucket, &of.key).await;
-            drop(lookup);
-            found
-        });
-        let file = match found.await {
-            Ok(Ok(Found::File(file))) => file,
-            Ok(Ok(Found::Nothing)) => {
-                self.count(&subject.project, req, &refuse(StatusCode::NOT_FOUND));
-                return Ok(None);
-            }
-            // Not counted: the name is the visitor's invention.
-            Ok(Ok(Found::NoProject)) => return Ok(None),
-            Ok(Err(e)) => {
-                error!(project = %subject.project, error = format!("{e:#}"), "files address: lookup failed");
-                return Err(Refused::Failed);
-            }
-            Err(_) => return Err(Refused::Failed),
+        headers: &HeaderMap,
+    ) -> Result<Looked, Refused> {
+        let place = limits.read().await;
+        let (files, of, headers) = (self.clone(), subject.clone(), headers.clone());
+        let look = move |d: &Disk| files.look(d, &of, head, &headers);
+        (self
+            .lookups
+            .run(&subject.project, place, Charge::Metadata, look)
+            .await)
+            .unwrap_or(Err(Refused::Failed))
+    }
+
+    fn look(
+        &self,
+        disk: &Disk,
+        of: &Subject,
+        head: bool,
+        headers: &HeaderMap,
+    ) -> Result<Looked, Refused> {
+        let failed = |why: String| {
+            error!(project = %of.project, error = why, "files address: lookup failed");
+            Refused::Failed
         };
-        let answer = response::decide(file, head, req.headers());
-        let mut first = None;
-        if answer.len > 0 {
-            let at = body::Position::of(&answer.file.parts, answer.start);
-            let open = body::open_part(
-                self.clone(),
-                subject.project.clone(),
-                limits.clone(),
-                answer.file.parts.get(at.part).cloned(),
-            );
-            first = Some(open.await.map_err(|e| {
-                error!(project = %subject.project, error = %e, "files address: file not readable");
-                Refused::Failed
-            })?);
-        }
-        Ok(Some((answer, first)))
+        let now = Instant::now();
+        let file = match self.store.open(&of.project, &of.bucket, &of.key) {
+            Ok(Found::File(file)) => file,
+            Ok(Found::Nothing) => return Err(Refused::Nothing),
+            Ok(Found::NoProject) => return Err(Refused::NoProject),
+            Err(e) => return Err(failed(format!("{e:#}"))),
+        };
+        let answer = response::decide(&file, head, headers);
+        let version = self
+            .versions
+            .hold(&of.project, &of.bucket, &of.key, file.parts, file.pin);
+        let version = version.ok_or(Refused::Busy)?;
+        let first = (answer.len > 0).then(|| {
+            let at = body::Position::of(&version.parts, answer.start);
+            body::open_part(disk, version.parts.get(at.part))
+        });
+        Ok(Looked {
+            answer,
+            first: first.transpose().map_err(|e| failed(e.to_string()))?,
+            version,
+            asked: (now, file.map),
+        })
     }
 
     /// Count an answer's head and its request's; the body counts itself.
@@ -408,42 +473,41 @@ impl Inner {
         self.meter.add(project, request_head_bytes(req), head);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn send<B>(
         self: &Arc<Self>,
         req: &Request<B>,
-        answer: Answer,
-        first: Option<Arc<TenantFile>>,
+        found: Looked,
         subject: Arc<Subject>,
-        asked: Instant,
         limits: Arc<ProjectLimits>,
-        permit: BodyPermit,
+        slot: Slot,
     ) -> Response<ProxyBody> {
         let project = subject.project.clone();
-        let sending = req
-            .extensions()
-            .get::<Visitor>()
-            .map(|visitor| visitor.sending());
+        let sending = req.extensions().get::<Visitor>().map(|visitor| {
+            let sending = visitor.sending(self.clone());
+            slot.sent_to(visitor);
+            sending
+        });
+        let slot = Arc::new(slot);
         let Answer {
             mut resp,
-            file,
             start,
             len,
-        } = answer;
+        } = found.answer;
         if len > 0 {
             let body = FileBody::new(
                 self.clone(),
                 subject,
                 limits,
-                file,
-                first,
+                slot.clone(),
+                found.version,
+                found.first,
                 start,
                 len,
-                asked,
+                found.asked,
             );
             *resp.body_mut() = body.boxed_body();
         }
         self.count(&project, req, &resp);
-        resp.map(|body| counted(body, self.meter.clone(), &project, permit, sending))
+        resp.map(|body| counted(body, self.meter.clone(), &project, slot, sending))
     }
 }

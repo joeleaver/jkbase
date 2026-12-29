@@ -239,7 +239,7 @@ pub(crate) async fn metering_loop(
                 info!(
                     target: "files_address",
                     served = st.served, limited = st.limited, failed = st.failed,
-                    too_slow = st.too_slow,
+                    too_slow = st.too_slow, replaced = st.replaced,
                     "files address counters (tick)"
                 );
             }

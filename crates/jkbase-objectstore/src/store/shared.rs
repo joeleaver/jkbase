@@ -1,5 +1,7 @@
+use super::body::ObjectBody;
 use super::error::{ObjectError, Result};
 use super::tier_types::OpenOptions;
+use super::types::ObjectMeta;
 use crate::index::{Index, Retired, SegRef};
 use crate::segments::{FileIdent, SegmentStore, file_ident};
 use jkbase_pace::priority::{self, DropAtNormal, Normal};
@@ -10,7 +12,7 @@ use tokio::runtime::Handle;
 
 /// In-process read pins: segment id → number of live [`ObjectBody`]s reading it. Reclaim
 /// skips a pinned segment (it stays garbage; the next sweep retries). The pin is taken
-/// and then re-validated against the index (see [`ObjectStore::get_object`]), so a
+/// and then re-validated against the index (see [`Shared::object`]), so a
 /// segment is either pinned before it can be retired, or the reader sees the newer
 /// manifest instead.
 #[derive(Default)]
@@ -96,6 +98,43 @@ pub(super) struct Shared {
 impl Shared {
     pub(super) fn is_current(&self) -> bool {
         file_ident(&self.index_path).is_ok_and(|id| id == self.ident)
+    }
+
+    /// An object as it is now, pinned. Blocking.
+    pub(super) fn object(
+        self: &Arc<Self>,
+        bucket: &str,
+        key: &str,
+    ) -> Result<(ObjectMeta, ObjectBody)> {
+        let _live = Normal::io();
+        let mut row = self.index.get_object(bucket, key)?;
+        // Pin, then confirm the manifest is still current: if it changed in between, the
+        // pinned segments may already be retired (and deleted), so pin the new one. Each
+        // retry means the object was rewritten meanwhile; a bound keeps a hot key from
+        // spinning a reader forever.
+        for _ in 0..16 {
+            let pin = PinGuard::new(self, &row.segments);
+            let now = self.index.get_object(bucket, key)?;
+            if now.segments == row.segments {
+                // Refused before a status line is sent: a body that fails on its first
+                // remote segment would already have promised the client a 200.
+                let remote = self.tier().remote_reader;
+                if remote.is_none() && now.segments.iter().any(|s| s.remote.is_some()) {
+                    return Err(ObjectError::SlowTierUnavailable);
+                }
+                let body = ObjectBody {
+                    segments: now.segments,
+                    store: self.segments.clone(),
+                    remote,
+                    pin,
+                };
+                return Ok((now.meta, body));
+            }
+            row = now;
+        }
+        Err(ObjectError::Io(std::io::Error::other(
+            "object is being rewritten too fast to read",
+        )))
     }
 
     /// Run `f` against the index on the blocking pool. In the normal I/O class, whoever calls: a

@@ -21,34 +21,64 @@ use super::ReadLimitsConfig;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, Sleep, sleep_until};
 
-/// A connection's mark, in its requests' extensions: how many edge bodies it is being sent.
+/// A connection's mark, in its requests' extensions.
 #[derive(Clone, Default)]
-pub(crate) struct Visitor(Arc<AtomicUsize>);
+pub(crate) struct Visitor(Arc<Mark>);
+
+#[derive(Default)]
+struct Mark {
+    /// How many edge bodies it is being sent.
+    bodies: AtomicUsize,
+    /// Whose the last of them is.
+    sender: Mutex<Option<Arc<dyn Pace>>>,
+    /// To be closed, whatever its pace.
+    cut: AtomicBool,
+    /// Its task, while it waits for the visitor.
+    task: Mutex<Option<Waker>>,
+}
 
 /// An edge body being sent on a [`Visitor`]'s connection, until dropped.
-pub(crate) struct Sending(Arc<AtomicUsize>);
+pub(crate) struct Sending(Arc<Mark>);
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 impl Visitor {
-    pub(crate) fn sending(&self) -> Sending {
-        self.0.fetch_add(1, Ordering::Relaxed);
+    /// `by`: who counts this visitor if it is too slow.
+    pub(crate) fn sending(&self, by: Arc<dyn Pace>) -> Sending {
+        *lock(&self.0.sender) = Some(by);
+        self.0.bodies.fetch_add(1, Ordering::Relaxed);
         Sending(self.0.clone())
+    }
+
+    /// Close the connection now if a body is being sent on it, although the visitor keeps the pace.
+    pub(crate) fn cut(&self) {
+        self.0.cut.store(true, Ordering::SeqCst);
+        if let Some(task) = lock(&self.0.task).take() {
+            task.wake();
+        }
     }
 }
 
 impl Drop for Sending {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        if self.0.bodies.fetch_sub(1, Ordering::Relaxed) == 1 {
+            // It was sent after all: the next answer is another matter.
+            self.0.cut.store(false, Ordering::SeqCst);
+        }
     }
 }
 
-/// Who sets the pace of a watched connection, and counts the visitors that don't keep it.
+/// Who sets the pace of a watched connection, and counts the visitors that don't keep it while it
+/// sends to them.
 pub(crate) trait Pace: Send + Sync {
     fn limits(&self) -> &ReadLimitsConfig;
     fn too_slow(&self);
@@ -105,9 +135,19 @@ impl VisitorStream {
         if let Poll::Ready(Ok(n)) = wrote {
             watch.written += n as u64;
         }
-        if watch.visitor.0.load(Ordering::Relaxed) == 0 {
+        let mark = &watch.visitor.0;
+        if mark.bodies.load(Ordering::Relaxed) == 0 {
             watch.slow = None;
             return wrote;
+        }
+        if wrote.is_pending() {
+            // Before `cut` is read, so that one from here on wakes the task.
+            *lock(&mark.task) = Some(cx.waker().clone());
+        }
+        if mark.cut.load(Ordering::SeqCst) {
+            let _ = self.tcp.set_zero_linger();
+            let why = "closed for another visitor's download";
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionAborted, why)));
         }
         match wrote {
             Poll::Ready(Ok(n)) => {
@@ -122,7 +162,9 @@ impl VisitorStream {
                 if watch.poll_too_slow(cx, &self.tcp).is_pending() {
                     return Poll::Pending;
                 }
-                watch.pace.too_slow();
+                if let Some(sender) = &*lock(&watch.visitor.0.sender) {
+                    sender.too_slow();
+                }
                 // What it didn't take goes now, not when the kernel gives up on it.
                 let _ = self.tcp.set_zero_linger();
                 Poll::Ready(Err(io::Error::new(

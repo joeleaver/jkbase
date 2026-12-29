@@ -1,7 +1,9 @@
 //! The public files address through the proxy itself: whose names it takes, that no VM is woken,
 //! many downloads at once, and visitors who don't take what they asked for.
 
-use jkbase_proxy::files::{FilesAddress, FilesConfig, Found, PublicFile, PublicFiles};
+use jkbase_proxy::files::{
+    FilesAddress, FilesConfig, Found, MapStamp, PublicFile, PublicFiles, Slow,
+};
 use jkbase_proxy::{
     ActivityTracker, DomainTarget, ProxyConfig, WakeCallback, new_domain_map, new_routing_table,
     serve,
@@ -17,12 +19,12 @@ use tokio::time::timeout;
 /// `app`'s one public file, `b/k`.
 struct OneFile(PathBuf, u64);
 
-#[async_trait::async_trait]
 impl PublicFiles for OneFile {
-    async fn open(&self, project: &str, bucket: &str, key: &str) -> anyhow::Result<Found> {
-        if !self.is_public(project, bucket, key).await? {
+    fn open(&self, project: &str, bucket: &str, key: &str) -> anyhow::Result<Found> {
+        let map = self.still_public(project, bucket, key, [0; 32])?;
+        let Some(map) = map else {
             return Ok(Found::Nothing);
-        }
+        };
         Ok(Found::File(PublicFile {
             size: self.1,
             etag: "e".into(),
@@ -31,11 +33,18 @@ impl PublicFiles for OneFile {
             last_modified: 0,
             parts: vec![(self.0.clone(), self.1)],
             pin: Box::new(()),
+            map,
         }))
     }
 
-    async fn is_public(&self, project: &str, bucket: &str, key: &str) -> anyhow::Result<bool> {
-        Ok((project, bucket, key) == ("app", "b", "k"))
+    fn still_public(
+        &self,
+        project: &str,
+        bucket: &str,
+        key: &str,
+        map: MapStamp,
+    ) -> anyhow::Result<Option<MapStamp>> {
+        Ok(((project, bucket, key) == ("app", "b", "k")).then_some(map))
     }
 }
 
@@ -205,4 +214,36 @@ async fn a_visitor_who_takes_nothing_is_cut_off() {
     .await
     .expect("still held");
     drop(stalled);
+}
+
+/// Two visitors who take nothing hold all a project may have: the next one gets a slot at once, and
+/// theirs are closed although they still have a minute to take something.
+#[tokio::test]
+async fn visitors_who_take_nothing_make_room_for_the_next() {
+    let s = setup(32 << 20, true, |c| {
+        c.limits.bodies_per_project = 2;
+        c.slow = Slow {
+            after: Duration::from_millis(300),
+            bytes_per_sec: 1 << 20,
+        };
+    })
+    .await;
+    let host = "app.files.test.local";
+    let mut stalled = [s.ask(host, "/b/k").await, s.ask(host, "/b/k").await];
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(s.get(host, "/b/k").await.0, "503", "too early to tell");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let next = [s.get(host, "/b/k").await, s.get(host, "/b/k").await];
+    assert_eq!(next[0], ("200".into(), 32 << 20));
+    // Which had a free slot, the first one's.
+    assert_eq!(next[1], ("200".into(), 32 << 20));
+    let st = s.files.drain_stats();
+    assert_eq!((st.replaced, st.too_slow), (1, 0));
+    let mut all = Vec::new();
+    let mut ended = 0;
+    for sock in &mut stalled {
+        let read = timeout(Duration::from_millis(500), sock.read_to_end(&mut all)).await;
+        ended += usize::from(matches!(read, Ok(Err(_))));
+    }
+    assert_eq!(ended, 1);
 }

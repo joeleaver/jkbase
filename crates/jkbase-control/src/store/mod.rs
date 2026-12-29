@@ -111,6 +111,7 @@ mod usage;
 mod vm_slots;
 
 pub use access_keys::*;
+pub use access_map::{AccessStamp, ProjectAccess};
 pub use auth_keys::*;
 pub use backup_catalogue::*;
 pub use backup_ledger::*;

@@ -4,7 +4,6 @@ use hyper::header::HeaderMap;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use tokio::sync::Semaphore;
 
 const HOST: &str = "app.files.example.test";
 /// 2023-11-14T22:13:20Z
@@ -20,8 +19,10 @@ struct Shelf {
     content_type: Mutex<String>,
     broken: AtomicBool,
     asked: AtomicUsize,
-    /// One permit per lookup.
-    go: Semaphore,
+    /// Lookups wait.
+    hang: AtomicBool,
+    /// The names of the threads that asked.
+    threads: Mutex<HashSet<String>>,
 }
 
 impl Shelf {
@@ -37,20 +38,32 @@ impl Shelf {
         self.public.lock().unwrap().insert(key.into());
     }
 
+    fn is_public(&self, key: &str) -> anyhow::Result<bool> {
+        anyhow::ensure!(!self.broken.load(Ordering::SeqCst), "broken");
+        Ok(self.public.lock().unwrap().contains(key))
+    }
+
+    fn on_which_thread(&self) {
+        let name = format!("{:?}", std::thread::current().id());
+        self.threads.lock().unwrap().insert(name);
+    }
+
     fn close(&self, key: &str) {
         self.public.lock().unwrap().remove(key);
     }
 }
 
-#[async_trait::async_trait]
 impl PublicFiles for Shelf {
-    async fn open(&self, project: &str, bucket: &str, key: &str) -> anyhow::Result<Found> {
+    fn open(&self, project: &str, bucket: &str, key: &str) -> anyhow::Result<Found> {
         self.asked.fetch_add(1, Ordering::SeqCst);
-        self.go.acquire().await?.forget();
+        self.on_which_thread();
+        while self.hang.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         if project != "app" {
             return Ok(Found::NoProject);
         }
-        if bucket != "b" || !self.is_public(project, bucket, key).await? {
+        if bucket != "b" || !self.is_public(key)? {
             return Ok(Found::Nothing);
         }
         let Some(parts) = self.objects.lock().unwrap().get(key).cloned() else {
@@ -64,12 +77,20 @@ impl PublicFiles for Shelf {
             last_modified: MODIFIED,
             parts,
             pin: Box::new(()),
+            map: [0; 32],
         }))
     }
 
-    async fn is_public(&self, _: &str, _: &str, key: &str) -> anyhow::Result<bool> {
-        anyhow::ensure!(!self.broken.load(Ordering::SeqCst), "broken");
-        Ok(self.public.lock().unwrap().contains(key))
+    fn still_public(
+        &self,
+        _: &str,
+        _: &str,
+        key: &str,
+        map: MapStamp,
+    ) -> anyhow::Result<Option<MapStamp>> {
+        self.on_which_thread();
+        let there = self.objects.lock().unwrap().contains_key(key);
+        Ok((there && self.is_public(key)?).then_some(map))
     }
 }
 
@@ -88,7 +109,8 @@ fn rig_with(change: impl FnOnce(&mut FilesConfig)) -> Rig {
         content_type: Mutex::new("text/html".into()),
         broken: AtomicBool::default(),
         asked: AtomicUsize::default(),
-        go: Semaphore::new(100_000),
+        hang: AtomicBool::default(),
+        threads: Mutex::default(),
     });
     let served = ServedDeployments::default();
     let mut cfg = FilesConfig::new("example.test");
@@ -375,21 +397,55 @@ async fn downloads_at_once_are_limited_and_freed() {
     assert_eq!(r.files.drain_stats().limited, 1);
 }
 
-/// A lookup that hangs: the visitor is told to come back, and the project's turn stays taken.
+/// A lookup that hangs: the visitor is told to come back, and the project's place stays taken.
 #[tokio::test]
 async fn a_lookup_that_hangs_ends_in_a_503() {
     let r = rig_with(|c| {
         c.lookup_wait = Duration::from_millis(50);
-        c.lookups_per_project = 1;
+        c.limits.reads_per_project = 1;
     });
     r.shelf.put("k", &[b"x"]);
-    r.shelf.go.forget_permits(100_000);
+    r.shelf.hang.store(true, Ordering::SeqCst);
     assert_refused(&read(r.get("/b/k").await).await, 503);
     assert_refused(&read(r.get("/b/k").await).await, 503);
     assert_eq!(r.shelf.asked.load(Ordering::SeqCst), 1);
-    r.shelf.go.add_permits(100);
+    r.shelf.hang.store(false, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(read(r.get("/b/k").await).await.0, 200);
+}
+
+/// Many projects' lookups at once, and the questions of running downloads: all on the address's own
+/// few threads, a few of each project's at a time, and none for a project in debt to the disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn lookups_have_a_few_threads_of_their_own_and_a_budget() {
+    let r = Arc::new(rig_with(|c| {
+        c.lookup_threads = 3;
+        c.recheck = Duration::ZERO;
+    }));
+    r.shelf.put("k", &[&big()]);
+    assert_eq!(read(r.get("/b/k").await).await.2.len(), 1 << 20);
+    r.shelf.hang.store(true, Ordering::SeqCst);
+    let mut all = tokio::task::JoinSet::new();
+    for n in 0..200 {
+        let r = r.clone();
+        all.spawn(async move {
+            let host = format!("p{}.files.example.test", n % 20);
+            r.ask("GET", &host, "/b/k", &[]).await.status()
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(r.shelf.asked.load(Ordering::SeqCst), 1 + 3);
+    r.shelf.hang.store(false, Ordering::SeqCst);
+    while let Some(got) = all.join_next().await {
+        assert_eq!(got.unwrap(), 404);
+    }
+    assert!(r.shelf.threads.lock().unwrap().len() <= 3);
+
+    let asked = r.shelf.asked.load(Ordering::SeqCst);
+    r.files.inner.limits.project("app").debit(0, 1_000_000);
+    let wait = tokio::time::timeout(Duration::from_millis(50), r.get("/b/k"));
+    assert!(wait.await.is_err());
+    assert_eq!(r.shelf.asked.load(Ordering::SeqCst), asked);
 }
 
 /// 1 MiB, so that a download is far from over after its first chunk.
@@ -434,7 +490,7 @@ async fn a_delete_ends_downloads_and_lookups() {
     r.served.end("app");
     assert_broke_off(read(running).await, "the project was deleted");
 
-    r.shelf.go.forget_permits(100_000);
+    r.shelf.hang.store(true, Ordering::SeqCst);
     let asked = r.shelf.asked.load(Ordering::SeqCst);
     let looking = tokio::spawn({
         let r = r.clone();
@@ -444,12 +500,12 @@ async fn a_delete_ends_downloads_and_lookups() {
         tokio::task::yield_now().await;
     }
     r.served.end("app");
-    r.shelf.go.add_permits(1);
+    r.shelf.hang.store(false, Ordering::SeqCst);
     assert_refused(&looking.await.unwrap(), 404);
 }
 
 #[tokio::test]
-async fn a_download_ends_once_its_key_is_closed_or_the_map_cannot_be_read() {
+async fn a_download_ends_once_its_file_is_closed_or_deleted_or_nobody_can_tell() {
     let r = rig_with(|c| c.recheck = Duration::from_millis(30));
     r.shelf.put("k", &[&big()]);
     let wait = || tokio::time::sleep(Duration::from_millis(40));
@@ -459,9 +515,20 @@ async fn a_download_ends_once_its_key_is_closed_or_the_map_cannot_be_read() {
     first_chunk(&mut running).await; // asked again, and still public
     r.shelf.close("k");
     wait().await;
-    assert_broke_off(read(running).await, "the file is no longer public");
+    let gone = "the file is gone or no longer public";
+    assert_broke_off(read(running).await, gone);
 
     r.shelf.public.lock().unwrap().insert("k".into());
+    let mut running = r.get("/b/k").await;
+    first_chunk(&mut running).await;
+    r.shelf.put("k", &[b"overwritten"]);
+    wait().await;
+    first_chunk(&mut running).await;
+    r.shelf.objects.lock().unwrap().remove("k");
+    wait().await;
+    assert_broke_off(read(running).await, gone);
+
+    r.shelf.put("k", &[&big()]);
     let mut running = r.get("/b/k").await;
     first_chunk(&mut running).await;
     r.shelf.broken.store(true, Ordering::SeqCst);

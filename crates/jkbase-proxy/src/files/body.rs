@@ -1,12 +1,14 @@
 //! A download: the pinned files of one object version, one after the other, each opened when it is
 //! its turn, read under the project's limits. Before each chunk goes out, the project must still
-//! exist, be within its bandwidth, and have called the file public within the last few seconds.
-//! Anything else breaks the download off: the visitor has a `Content-Length` and sees that it is
-//! short.
+//! exist, be within its bandwidth, and have had a file there, and called it public, within the last
+//! few seconds: a deleted file ends, an overwritten one is sent to its end. Anything else breaks the
+//! download off: the visitor has a `Content-Length` and sees that it is short.
 
-use super::{Inner, PublicFile, Subject};
+use super::slots::Slot;
+use super::versions::Version;
+use super::{Inner, MapStamp, Subject};
 use crate::body::ProxyBody;
-use crate::edge::disk::{Charge, TenantFile};
+use crate::edge::disk::{Charge, Disk, TenantFile};
 use crate::edge::limits::ProjectLimits;
 use crate::edge::read::{SLOW_CHUNK, read_in_pool, try_cached};
 use http_body_util::BodyExt;
@@ -43,55 +45,45 @@ impl Position {
     }
 }
 
-/// Open one of an object's files in the project's turn, charged to it. It must be as long as the
-/// index says: a shorter one is damaged.
-pub(super) async fn open_part(
-    files: Arc<Inner>,
-    project: Arc<str>,
-    limits: Arc<ProjectLimits>,
-    part: Option<(PathBuf, u64)>,
-) -> io::Result<Arc<TenantFile>> {
+/// Open one of an object's files. It must be as long as the index says: a shorter one is damaged.
+pub(super) fn open_part(_: &Disk, part: Option<&(PathBuf, u64)>) -> io::Result<Arc<TenantFile>> {
     let (path, size) = part.ok_or(io::ErrorKind::UnexpectedEof)?;
-    let slot = limits.read().await;
-    let open = move |_: &_| {
-        let file = File::open(path)?;
-        if file.metadata()?.len() != size {
-            return Err(io::Error::other("not as long as the index says"));
-        }
-        // As the static edge: no readahead past what the project pays for.
-        // SAFETY: plain syscall on a descriptor we own; its advice can't affect memory safety.
-        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
-        Ok(Arc::new(TenantFile::new(file)))
-    };
-    (files.pool.run(&project, slot, Charge::Metadata, open).await)
-        .unwrap_or_else(|| Err(io::Error::other("open panicked")))
+    let file = File::open(path)?;
+    if file.metadata()?.len() != *size {
+        return Err(io::Error::other("not as long as the index says"));
+    }
+    // As the static edge: no readahead past what the project pays for.
+    // SAFETY: plain syscall on a descriptor we own; its advice can't affect memory safety.
+    unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+    Ok(Arc::new(TenantFile::new(file)))
 }
 
 enum Step {
     Opened(Arc<TenantFile>),
     Read(Bytes),
-    /// The map was asked, at this moment, and still says public.
-    Public(Instant),
+    /// The store was asked, at this moment, and the file is there and public by this map.
+    Public(Instant, MapStamp),
 }
 
 type Pending = Pin<Box<dyn Future<Output = io::Result<Step>> + Send + Sync>>;
 
-/// `remaining` bytes of `file` from `at`.
+/// `remaining` bytes of `version` from `at`.
 pub(super) struct FileBody {
     files: Arc<Inner>,
     subject: Arc<Subject>,
     limits: Arc<ProjectLimits>,
-    file: PublicFile,
+    slot: Arc<Slot>,
+    version: Arc<Version>,
     at: Position,
     /// The one `at` is in, once open.
     open: Option<Arc<TenantFile>>,
     remaining: u64,
-    /// When the map was last asked.
-    asked: Instant,
+    /// When the store was last asked, and the map that spoke then.
+    asked: (Instant, MapStamp),
     pending: Option<Pending>,
     /// Read, and still to pass the checks.
     chunk: Option<Bytes>,
-    /// The map was asked for this very chunk: it goes out however long the answer took.
+    /// The store was asked for this very chunk: it goes out however long the answer took.
     chunk_is_public: bool,
 }
 
@@ -101,18 +93,20 @@ impl FileBody {
         files: Arc<Inner>,
         subject: Arc<Subject>,
         limits: Arc<ProjectLimits>,
-        file: PublicFile,
+        slot: Arc<Slot>,
+        version: Arc<Version>,
         first: Option<Arc<TenantFile>>,
         start: u64,
         len: u64,
-        asked: Instant,
+        asked: (Instant, MapStamp),
     ) -> Self {
         Self {
             files,
             subject,
             limits,
-            at: Position::of(&file.parts, start),
-            file,
+            slot,
+            at: Position::of(&version.parts, start),
+            version,
             open: first,
             remaining: len,
             asked,
@@ -130,40 +124,60 @@ impl FileBody {
         if self.files.is_over_quota(&self.subject.project) {
             return Some("the project went over its bandwidth limit");
         }
+        if self.slot.is_lost() {
+            return Some("the visitor was slow, and others were waiting");
+        }
         (self.subject.lifetime.is_over()).then_some("the project was deleted")
     }
 
-    fn ask_the_map(&self) -> Pending {
-        let (store, of) = (self.files.store.clone(), self.subject.clone());
-        let now = Instant::now();
-        let asked = tokio::spawn(async move {
-            let public = store.is_public(&of.project, &of.bucket, &of.key).await;
-            public.map_err(io::Error::other)
-        });
+    /// Ask whether the file is still there and public, on the threads and in the turn of the
+    /// project's lookups.
+    fn ask_again(&self) -> Pending {
+        let (files, of) = (self.files.clone(), self.subject.clone());
+        let (limits, (_, map)) = (self.limits.clone(), self.asked);
         Box::pin(async move {
-            match asked.await.map_err(io::Error::other)?? {
-                true => Ok(Step::Public(now)),
-                false => Err(io::Error::other("the file is no longer public")),
-            }
+            let store = files.store.clone();
+            let project = of.project.clone();
+            let ask = move |_: &Disk| {
+                let now = Instant::now();
+                let map = store.still_public(&of.project, &of.bucket, &of.key, map);
+                map.map(|map| map.map(|map| Step::Public(now, map)))
+            };
+            let slot = limits.read().await;
+            let asked = files.lookups.run(&project, slot, Charge::Metadata, ask);
+            let asked = asked.await.ok_or_else(|| io::Error::other("panicked"))?;
+            (asked.map_err(io::Error::other)?)
+                .ok_or_else(|| io::Error::other("the file is gone or no longer public"))
+        })
+    }
+
+    fn open_next(&self) -> Pending {
+        let (files, version) = (self.files.clone(), self.version.clone());
+        let (limits, part) = (self.limits.clone(), self.at.part);
+        let project = self.subject.project.clone();
+        Box::pin(async move {
+            let slot = limits.read().await;
+            let open = move |d: &Disk| open_part(d, version.parts.get(part));
+            let open = files.pool.run(&project, slot, Charge::Metadata, open);
+            let open = open.await.ok_or_else(|| io::Error::other("panicked"))?;
+            Ok(Step::Opened(open?))
         })
     }
 
     /// Get the next chunk of the open file, if it is cached; else what to wait for.
     fn fill(&mut self) -> io::Result<()> {
-        let part = self.file.parts.get(self.at.part).cloned();
-        let left = part.as_ref().map_or(0, |(_, size)| size - self.at.offset);
-        let project = self.subject.project.clone();
         let Some(open) = &self.open else {
-            let open = open_part(self.files.clone(), project, self.limits.clone(), part);
-            self.pending = Some(Box::pin(async { Ok(Step::Opened(open.await?)) }));
+            self.pending = Some(self.open_next());
             return Ok(());
         };
+        let part = self.version.parts.get(self.at.part);
+        let left = part.map_or(0, |(_, size)| size - self.at.offset);
         let want = self.remaining.min(left).min(SLOW_CHUNK as u64) as usize;
         self.chunk = try_cached(&self.limits, open, self.at.offset, want)?;
         if self.chunk.is_none() {
             let read = read_in_pool(
                 self.files.pool.clone(),
-                project,
+                self.subject.project.clone(),
                 self.limits.clone(),
                 open.clone(),
                 self.at.offset,
@@ -177,13 +191,18 @@ impl FileBody {
     fn advance(&mut self, by: u64) {
         self.remaining -= by;
         self.at.offset += by;
-        let size = self.file.parts.get(self.at.part).map_or(0, |p| p.1);
+        let size = self.version.parts.get(self.at.part).map_or(0, |p| p.1);
         if self.at.offset >= size {
             self.open = None;
             self.at.offset = 0;
             self.at.part += 1;
             // An empty one has no byte to read.
-            while self.file.parts.get(self.at.part).is_some_and(|p| p.1 == 0) {
+            while self
+                .version
+                .parts
+                .get(self.at.part)
+                .is_some_and(|p| p.1 == 0)
+            {
                 self.at.part += 1;
             }
         }
@@ -198,6 +217,8 @@ impl Body for FileBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        // Asked again, so the last chunk is out (`counted`).
+        self.slot.sent();
         loop {
             if let Some(pending) = &mut self.pending {
                 let step = ready!(pending.as_mut().poll(cx));
@@ -205,8 +226,8 @@ impl Body for FileBody {
                 match step {
                     Ok(Step::Opened(file)) => self.open = Some(file),
                     Ok(Step::Read(chunk)) => self.chunk = Some(chunk),
-                    Ok(Step::Public(when)) => {
-                        self.asked = when;
+                    Ok(Step::Public(when, map)) => {
+                        self.asked = (when, map);
                         self.chunk_is_public = true;
                     }
                     Err(e) => return Poll::Ready(Some(Err(e))),
@@ -225,13 +246,14 @@ impl Body for FileBody {
                 }
                 continue;
             };
-            if !self.chunk_is_public && self.asked.elapsed() >= self.files.cfg.recheck {
+            if !self.chunk_is_public && self.asked.0.elapsed() >= self.files.cfg.recheck {
                 self.chunk = Some(chunk);
-                self.pending = Some(self.ask_the_map());
+                self.pending = Some(self.ask_again());
                 continue;
             }
             self.chunk_is_public = false;
             self.advance(chunk.len() as u64);
+            self.slot.handed(chunk.len() as u64);
             return Poll::Ready(Some(Ok(Frame::data(chunk))));
         }
     }

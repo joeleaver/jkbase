@@ -109,7 +109,7 @@ impl Body for FileBody {
 /// What a response holds until it is sent: its body and each chunk has a share, as the server
 /// drops a body once it has the last chunk, long before a slow visitor has taken that.
 struct Hold {
-    _permit: BodyPermit,
+    _permit: Box<dyn Send + Sync>,
     _sending: Option<Sending>,
 }
 
@@ -211,7 +211,7 @@ pub(crate) fn counted(
     inner: ProxyBody,
     meter: EdgeMeter,
     project_id: &Arc<str>,
-    permit: BodyPermit,
+    permit: impl Send + Sync + 'static,
     sending: Option<Sending>,
 ) -> ProxyBody {
     MeteredBody {
@@ -219,7 +219,7 @@ pub(crate) fn counted(
         meter,
         project_id: project_id.clone(),
         hold: Arc::new(Hold {
-            _permit: permit,
+            _permit: Box::new(permit),
             _sending: sending,
         }),
         unsent: None,
