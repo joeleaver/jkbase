@@ -70,6 +70,16 @@ Joe chose the pace on 2026-12-28: Joe's own projects, then everyone after three 
 | 2 | The rest of Joe's: static-only ones, then those with an app, the console and landing page last | three clean hours, counted from the last switch |
 | 3 | `everyone: edge` | watched closely for an hour, then hourly for a day |
 
+A project with no recorded deployment stays on its VM in every step: one not deployed or rolled back
+since production first ran a server with #191 (2026-12-17). Its answers are right, no counter shows it,
+and its next deploy records it (a restart does not). An answer from the VM there is no reason to go back.
+After step 3 this also works the other way: a deploy of such a project puts it on the proxy by itself. The log
+names it (`served deployment committed`), and whoever watches adds it to the probe in the same round.
+
+Before switching a project, fetch all its pages and files and keep status, headers and a checksum of each body;
+fetch them again right after. Only `ETag`, `Last-Modified` and `Date` may differ. Any other difference: that
+project goes back to its VM until it is explained.
+
 By hand, right after each switch: a page, a script, a missing file and part of a large file are right, and
 `served` goes up. A project that sleeps answers without starting its VM; if it has an app, a page starts it.
 
@@ -106,7 +116,26 @@ An hour is clean when all of this holds. Anything else restarts the three hours,
 | The server's memory | at most 300 MiB over what it was before the switch, and level in the last hour |
 
 **Go back at once**, without waiting for an explanation: a wrong or stale page, another project's content, a
-panic, memory still climbing past the limit, or a rise in 5xx answers.
+panic, memory still climbing past the limit, or 5xx answers as in the last row of
+the next table.
+
+### What the rehearsal couldn't show: TLS and the hard disks
+
+The rehearsal used plain HTTP and an SSD. So step 1 is the first look at both, and its 15 minutes don't end
+before every row here was read once. "Usual" is production on 2026-12-26 to 28, before any switch.
+
+| What | How | Usual | Look into it, switch nothing more on | Go back |
+|---|---|---|---|---|
+| First byte of a page the proxy hasn't read yet | the probe's first round after each switch | not measured | over 1 s | over 5 s, on two addresses or twice on one |
+| First byte after that | the probe's later rounds | under 1 s | over 1 s for more than 1 in 100 | over 3 s for more than 1 in 20 of the last 30 minutes' answers (in step 1: of all so far) |
+| Disk busy (`%util` of `sda`, the busier one) | `iostat -dxy sda sdb 60`; today so far, in 10-minute averages: `sar -d -p` | median 15 to 18 %, 95 % of the time under 31 %, highest 52 % (10-minute averages) | over 60 % for 10 minutes | over 80 % for 10 minutes, with more read (`rkB/s`) than in the hour before the switch (`sar`) |
+| `TLS handshake failed` in the log | count over the last hour, and since the switch: a quarter of an hour may hold a quarter of the limits | 64, highest 176 (scanners) | over 200 in an hour | over 400 in an hour, or the probe fails a handshake twice in a row |
+| 5xx answers | the probe | none | one: ask that address again at once | two in a row on one address, or on two addresses in one round |
+
+The watching session reads all of these, in the same rounds as the rest ("Who").
+
+Before going back for the disks, see that no build or backup is running: those read and write far more than
+static files do. If one is, wait for its end and read again; if the sites are slow meanwhile, go back anyway.
 
 ### Who
 

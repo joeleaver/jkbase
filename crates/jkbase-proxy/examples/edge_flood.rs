@@ -105,8 +105,14 @@ fn prepare(a: &Args) {
     println!("prepared {}", a.dir.display());
 }
 
-/// GET `path` on `host`; `(latency, body bytes, answered by the VM)`.
-async fn get(port: u16, host: &str, path: &str) -> std::io::Result<(Duration, u64, bool)> {
+/// GET `path` on `host`; `(latency, answered by the VM)`. Adds to `bytes` as they arrive: a large
+/// file of a flood held to its budget may not finish while we measure.
+async fn get(
+    port: u16,
+    host: &str,
+    path: &str,
+    bytes: &AtomicU64,
+) -> std::io::Result<(Duration, bool)> {
     let started = Instant::now();
     let mut sock = TcpStream::connect(("127.0.0.1", port)).await?;
     sock.write_all(
@@ -114,7 +120,6 @@ async fn get(port: u16, host: &str, path: &str) -> std::io::Result<(Duration, u6
     )
     .await?;
     let mut buf = vec![0u8; 256 * 1024];
-    let mut total = 0u64;
     let mut head = Vec::new();
     loop {
         let n = sock.read(&mut buf).await?;
@@ -124,13 +129,13 @@ async fn get(port: u16, host: &str, path: &str) -> std::io::Result<(Duration, u6
         if head.len() < 4096 {
             head.extend_from_slice(&buf[..n.min(4096)]);
         }
-        total += n as u64;
+        bytes.fetch_add(n as u64, Ordering::Relaxed);
     }
     let text = String::from_utf8_lossy(&head);
     let vm = text
         .split_once("\r\n\r\n")
         .is_some_and(|(_, b)| b.starts_with("vm"));
-    Ok((started.elapsed(), total, vm))
+    Ok((started.elapsed(), vm))
 }
 
 fn report(label: &str, mut lat: Vec<Duration>, vm: usize) {
@@ -273,7 +278,9 @@ async fn run(a: Args) {
         async move {
             let (mut lat, mut vm) = (Vec::new(), 0);
             for i in range {
-                let (d, _, by_vm) = get(proxy_port, &host, &format!("/f{i}.bin")).await.unwrap();
+                let (d, by_vm) = get(proxy_port, &host, &format!("/f{i}.bin"), &AtomicU64::new(0))
+                    .await
+                    .unwrap();
                 lat.push(d);
                 vm += usize::from(by_vm);
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -299,9 +306,7 @@ async fn run(a: Args) {
                     break;
                 }
                 let host = format!("{HOSTILE}.test");
-                if let Ok((_, b, _)) = get(proxy_port, &host, &format!("/f{i}.bin")).await {
-                    bytes.fetch_add(b, Ordering::Relaxed);
-                }
+                let _ = get(proxy_port, &host, &format!("/f{i}.bin"), &bytes).await;
             }
         }));
     }
@@ -312,7 +317,7 @@ async fn run(a: Args) {
     stop.store(true, Ordering::Relaxed);
     report("flooded", lat, vm);
     println!(
-        "    flood: {:.1} MiB/s while measured, {} files started; edge limited={}",
+        "    flood: {:.1} MiB/s since it began, {} files started; edge limited={}",
         bytes.load(Ordering::Relaxed) as f64 / (1 << 20) as f64 / (secs + 2.0),
         next.load(Ordering::Relaxed),
         edge.stats().snapshot().limited
