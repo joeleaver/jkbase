@@ -1,6 +1,7 @@
 //! The health check for the data disk (`docs/hung-guest-design.md`) in a real microVM: the musl agent
 //! on a real disk, which its own guest then freezes and makes read-only. While it is frozen a server
-//! ends, and its next start hangs on its volume.
+//! ends, and its next start hangs: a layered server's makes the directory of its volume, and `mkdir`
+//! waits for a frozen filesystem even if the directory is there.
 
 use super::*;
 use jkbase_common::disk_check::DiskAnswer;
@@ -13,7 +14,8 @@ pub(crate) const TAP: &str = "jkdisk0";
 /// What the host allows any health answer.
 const AT_ONCE: Duration = Duration::from_secs(1);
 
-/// The server that ends while the disk is frozen.
+/// The server that ends while the disk is frozen. A layered one: the start of a flat server touches
+/// no volume.
 const ENDS: &str = "ends";
 
 /// An app that does as the test says: one line in, a shell command, its output back.
@@ -87,6 +89,30 @@ async fn threads() -> usize {
     said.lines().next().unwrap().trim().parse().unwrap()
 }
 
+/// The agent's threads that are starting a server, each as `<id> <state>`.
+async fn starts() -> Vec<String> {
+    let look = "for t in /proc/1/task/*; do c=; read -r c < $t/comm; [ \"$c\" != start-server ] || \
+                echo \"start ${t##*/} $(grep State $t/status)\"; done";
+    let said = app(look).await;
+    let lines = said.lines().filter_map(|l| l.strip_prefix("start "));
+    lines.map(str::to_string).collect()
+}
+
+/// The processes of [`ENDS`] there have been, by what each wrote as it began.
+async fn began() -> Vec<String> {
+    let said = app("cat /data/ends.pids").await;
+    let pids = said.lines().filter(|l| !l.starts_with("exit"));
+    pids.map(str::to_string).collect()
+}
+
+/// Those that run now.
+async fn running() -> Vec<String> {
+    let said = app("ps | grep '[n]c -ll -p 9001'").await;
+    let lines = said.lines().filter(|l| l.contains("9001"));
+    let pid = |l: &str| l.split_whitespace().next().unwrap().to_string();
+    lines.map(pid).collect()
+}
+
 ///   JKB_DATA with vmlinux.bin, JKB_FC_RELEASE, JKB_AGENT (musl), a static /usr/bin/busybox; as root:
 ///   tools/onbox-ns.sh <test-bin> --ignored --nocapture the_agent_tells_of_its_disk
 #[tokio::test]
@@ -127,30 +153,54 @@ pub(crate) async fn boot(
         std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755)).unwrap();
     };
 
-    // The deployment: an app and the server that is to end, each with the volume and a root of its own.
+    // The deployment: an app in a root of its own, and the server that is to end as a layer.
     let staged = dir.join("staged");
+    let layer = dir.join("layer");
     std::fs::write(dir.join("answer"), APP).unwrap();
-    for (name, port) in [("app", 9000), (ENDS, 9001)] {
-        let root = staged.join("_servers").join(name);
+    let flat = staged.join("_servers/app");
+    for root in [&flat, &layer] {
         program(Path::new("/usr/bin/busybox"), root.join("bin/busybox"));
         program(&dir.join("answer"), root.join("answer"));
-        for d in ["data", "proc", "tmp"] {
+        for d in ["data", "proc", "sys", "dev", "tmp"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
+    }
+    let blob = dir.join("layer.erofs");
+    sh(
+        "mkfs.erofs",
+        &["--quiet", blob.to_str().unwrap(), layer.to_str().unwrap()],
+    )
+    .await
+    .unwrap();
+    let digest = crate::build_orchestrator::collect::sha256_hex(&blob).unwrap();
+    let app_layer = format!("sha256-{digest}.erofs");
+    std::fs::create_dir(staged.join("_layers")).unwrap();
+    std::fs::rename(&blob, staged.join("_layers").join(&app_layer)).unwrap();
+    let mounts = "$B mount -t proc proc /proc; $B mount -t tmpfs tmp /tmp;";
+    for (name, port, first) in [("app", 9000, mounts), (ENDS, 9001, "")] {
         let start = format!(
-            "B=/bin/busybox; $B mount -t proc proc /proc; $B mount -t tmpfs tmp /tmp; \
-             echo $$ >> /data/{name}.pids; exec $B nc -ll -p {port} -e /answer"
+            "B=/bin/busybox; {first} echo $$ >> /data/{name}.pids; \
+             exec $B nc -ll -p {port} -e /answer"
         );
-        let manifest = serde_json::json!({
+        let mut manifest = serde_json::json!({
             "port": port,
             "cmd": ["/bin/busybox", "sh", "-c", start],
             "env": {},
             "volumes": [{"name": "data", "mount": "/data"}],
         });
+        if name == ENDS {
+            manifest["app_layer"] = app_layer.as_str().into();
+            manifest["runtime"] = crate::layer_plan::IMAGE_SELF_RUNTIME.into();
+        }
         let file = staged.join(format!("_servers/{name}.json"));
         std::fs::write(file, manifest.to_string()).unwrap();
     }
     let plan = crate::layer_plan::compute_layer_plan(&staged, &data, true, true).unwrap();
+    assert_eq!(
+        plan.runtime_layers.data_device.as_deref(),
+        Some("/dev/vdd"),
+        "look() mounts it"
+    );
     let meta = dir.join("meta.ext4");
     let none = Default::default();
     crate::layer_plan::build_metadata_image(
@@ -217,9 +267,9 @@ pub(crate) async fn up() {
 async fn look() {
     up().await;
     // Unasked nothing is made; asked, the block is on the disk. Its root is mounted once more to see.
-    app_does("mkdir /tmp/root; set -- $(grep 'vdc$' /proc/partitions); mknod /tmp/vdc b $1 $2")
+    app_does("mkdir /tmp/root; set -- $(grep 'vdd$' /proc/partitions); mknod /tmp/vdd b $1 $2")
         .await;
-    app_does("mount -t ext4 /tmp/vdc /tmp/root").await;
+    app_does("mount -t ext4 /tmp/vdd /tmp/root").await;
     assert_eq!(health("").await, None);
     app_does("test ! -e /tmp/root/.jkbase-disk-check").await;
     let last = done(7).await;
@@ -234,17 +284,25 @@ async fn look() {
     }
     assert_eq!(done(7).await, last);
 
-    // Frozen: each answer comes at once, the wait grows, and one thread is added: that of the start,
-    // which hangs. The agent looks for ended servers every 5 s, so it does for most of the 20 s.
-    let pids = app("cat /data/ends.pids").await;
-    let pid = pids.lines().next().unwrap().to_string();
+    // Frozen: each answer comes at once, and the wait grows.
+    let first = began().await;
+    assert_eq!((first.len(), &running().await), (1, &first));
     app_does("fsfreeze -f /data").await;
     let open = health("?disk=8").await.unwrap().open.expect("it is open");
     assert_eq!(open.number, 8);
     let before = threads().await;
-    assert!(runs(ENDS).await);
-    app_does(&format!("kill -9 {pid}")).await;
+    assert!(runs(ENDS).await && starts().await.is_empty());
+    app_does(&format!("kill -9 {}", first[0])).await;
+    // The agent looks for ended servers every 5 s.
+    let until = Instant::now() + Duration::from_secs(15);
+    while starts().await.is_empty() {
+        assert!(Instant::now() < until, "no start of the server that ended");
+        health("").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // That start hangs, the same one for several more of the agent's looks.
     let mut waited = open.waited_ms;
+    let mut hangs = None;
     for number in 0..40 {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let answer = health(&format!("?disk={}", 100 + number)).await.unwrap();
@@ -253,8 +311,12 @@ async fn look() {
         assert!(open.number == 8 && open.waited_ms > waited, "{open:?}");
         waited = open.waited_ms;
         assert_eq!(health("").await, None);
+        assert!(!runs(ENDS).await && runs("app").await);
+        let starts = starts().await;
+        assert!(starts.len() == 1 && starts[0].contains("D (disk sleep)"));
+        assert_eq!(hangs.get_or_insert(starts.clone()), &starts);
+        assert!(running().await.is_empty(), "it has a process");
     }
-    assert!(!runs(ENDS).await && runs("app").await);
     // Others may have ended meanwhile.
     assert!(threads().await <= before + 1);
     app_does("fsfreeze -u /data").await;
@@ -271,13 +333,12 @@ async fn look() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    // Started once, not once for each look.
-    let pids = app("cat /data/ends.pids").await;
-    assert_eq!(
-        pids.lines().count(),
-        3,
-        "two starts and the exit code: {pids}"
-    );
+    // Started once, not once for each look, and not again at the next.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let began = began().await;
+    assert!(began.len() == 2 && began[0] == first[0], "{began:?}");
+    assert_eq!(running().await, began[1..]);
+    assert!(runs(ENDS).await && starts().await.is_empty());
 
     app_does("mount -o remount,ro /tmp/root").await;
     let error = done(9).await.error.expect("read-only");

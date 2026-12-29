@@ -334,9 +334,11 @@ impl ContainerSupervisor {
         for (name, generation, port) in to_probe {
             let healthy = tcp_health_check(&format!("127.0.0.1:{port}")).await;
             let mut servers = self.servers();
-            // Of another process than the one probed, or one about to go, it says nothing.
+            // Of another process than the one probed, one that is gone or one about to go, it says
+            // nothing: while the next is started, and if that fails, the generation is still the old.
             let probed = |s: &&mut ManagedServer| {
-                s.name == name && s.generation == generation && !s.replacing
+                let same = s.generation == generation && s.process.is_some();
+                s.name == name && same && !s.replacing
             };
             if let Some(server) = servers.iter_mut().find(probed) {
                 server.probed(healthy);

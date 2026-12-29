@@ -82,6 +82,21 @@ async fn a_failed_start_is_tried_again_after_its_backoff() {
     assert!(status(&containers, "app").running);
 }
 
+/// Else it would count as under way for good.
+#[tokio::test]
+async fn a_start_that_panics_has_failed() {
+    let containers = supervising(&[("app", free_port().await)]).starting_by(|_| panic!("as asked"));
+    containers.end("app");
+    containers.run_health_checks().await;
+    until("its end", || !containers.servers()[0].starting).await;
+    let failed = containers.servers()[0].start_error.take().unwrap();
+    assert_eq!(failed.to_string(), "the start panicked");
+    let containers = containers.starting_by(|_| Ok(alive_child()));
+    due(&containers, "app");
+    containers.run_health_checks().await;
+    until("the next one", || containers.pid("app").is_some()).await;
+}
+
 /// With the supervisor gone nobody would ever stop it.
 #[tokio::test]
 async fn what_is_started_for_a_supervisor_that_is_gone_is_killed() {
@@ -162,4 +177,42 @@ async fn a_probe_counts_only_for_the_process_it_was_of() {
     containers.servers()[0].replacing = false;
     containers.run_health_checks().await;
     assert!(status(&containers, "app").healthy);
+}
+
+/// Nor of the next one while it is started, or if that fails, though no process came between.
+#[tokio::test]
+async fn a_late_probe_doesnt_speak_for_a_start() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (containers, disk) = Hanging::start_of("app", supervising(&[("app", port)]));
+    let mut disk = Some(disk);
+    for fails in [false, true] {
+        let pass = containers.run_health_checks();
+        tokio::pin!(pass);
+        assert!(futures_util::poll!(&mut pass).is_pending());
+        containers.end("app");
+        {
+            let mut servers = containers.servers();
+            let app = &mut servers[0];
+            app.process = None;
+            app.restart_count = 3;
+            containers.begin_start(app);
+        }
+        if fails {
+            drop(disk.take());
+            // Not `until`, which would let the probe go on.
+            while containers.servers()[0].starting {
+                std::thread::yield_now();
+            }
+        }
+        pass.await;
+        assert_eq!(containers.servers()[0].starting, !fails);
+        let app = status(&containers, "app");
+        assert!(!app.healthy && !app.running, "{app:?}");
+        assert_eq!(containers.servers()[0].restart_count, 3);
+        if let Some(disk) = &disk {
+            disk.let_one_through();
+            until("its end", || containers.pid("app").is_some()).await;
+        }
+    }
 }

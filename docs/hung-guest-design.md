@@ -1,6 +1,6 @@
 # A health check for disks
 
-Status: approved. The agent's part (PR 1 below) is built, and so is the server's check (PR 2, `jkbase-server/src/disk_health/`), which **acts on nothing**: it logs, counts and writes reports. The steps in section 2 and the looks after a move aren't built. It adds a question about the data disk to the health checks there are, and says what may follow from the answer.
+Status: approved, built in the [steps below](#7-tests-and-order-of-work): first the agent's answer, then the server's question (`jkbase-server/src/disk_health/`), which **acts on nothing**: it logs, counts and writes reports. What follows from it comes in the later steps. It adds a question about the data disk to the health checks there are, and says what may follow from the answer.
 It covers every VM with a data disk: an app's, a dedicated database's, a mail server's. **[FC]** marks what was read in Firecracker 1.15.1's source or documents.
 
 ## In short
@@ -42,9 +42,9 @@ An error that came before anything was asked of the disk has `"untried": true` b
 - **The answer waits for nothing.** It comes from memory, and whatever else the agent does on the disk, such as starting a server that ended, happens on threads of its own, without a lock that the answer needs.
 - **Any number but the last one done is a new question,** a lower one too. The last one done is answered from memory and not written again. What isn't one whole number of 64 bits gets a 400 and starts nothing.
 - **The host picks its numbers at random** and has one question open per VM. Nobody can then have an answer ready before the question, and a number from before a restart of the server never passes for a new one.
-- **An old agent ignores the query** and answers without `disk`: "can't tell", never "hung". So does a VM without a data disk. The protocol number stays, as a higher one would recycle every VM at adoption. Turned down: a path of its own. An old agent hands unknown `/_jkbase/…` paths to the tenant's routes, whose app could answer.
+- **An old agent ignores the query** and answers without `disk`: "can't tell", never "hung". So does a VM without a data disk. The protocol number stays, as a higher one would recycle every VM at adoption. Turned down: a path of its own. A field that is left out already says that the question isn't known.
 - **Nothing is made or started before the first question.**
-- Turned down: `/_jkbase/sync`. With nothing to write it proves nothing, it waits for every writer's data, and each call takes a thread.
+- Turned down: `/_jkbase/sync`. With nothing to write it asks nothing of the disk.
 
 **Who may ask.** The host alone: `/_jkbase/health` is refused by the proxy, and by the agent for whatever comes over loopback, from the VM's own addresses or with the proxy's headers. A tenant with full rights in its VM is a match for anything inside it, the agent too; that is why the answer decides about that VM alone.
 
@@ -134,7 +134,7 @@ Only from the verdict "guest", under the VM's lock, which is tried for and never
 ## 3. Managed databases
 
 **A database beside its app** (the default) is in the app's VM, so the app's rules hold, with one more: **the restart for a disk hang waits as long as a database VM's would.**
-**A dedicated database VM** isn't moved, as its disk isn't copied. It is asked like any other VM.
+**A dedicated database VM** is asked like any other VM.
 
 Three things are asked apart, and only the first two can ever lead to a restart: does the agent answer, does the disk answer, does the engine answer (its port, and its status through the agent).
 
@@ -148,7 +148,7 @@ Three things are asked apart, and only the first two can ever lead to a restart:
 
 A recovery, compaction or query can't pass the last row: each uses the CPU or the disk, and none keeps a 4 KiB write waiting for 10 minutes with nothing going on. An idle database passes the disk question.
 
-What a restart risks: confirmed transactions no more than any kill does, as the engine syncs its log before it confirms (a condition of PR 7); writes in flight end unanswered, and clients can't tell whether they took; connections break; the engine replays its log, longer the more there is.
+What a restart risks: confirmed transactions no more than any kill does; writes in flight end unanswered, and clients can't tell whether they took; connections break; the engine replays its log, longer the more there is.
 **A restart in the middle of a recovery begins it anew**, so a wrong one can loop: hence 10 minutes, and one restart per 24 h for a database.
 
 **Report only at first,** and count what the last row *would* have done. Step 3 is switched on once that count had no false one for a month. Turned down: the app's two minutes; asking the engine for a write of our own (it is the tenant's data, and a full or busy engine would fail it).
@@ -156,7 +156,7 @@ What a restart risks: confirmed transactions no more than any kill does, as the 
 ## 4. Mail VMs
 
 The keeper stays the only one that restarts them. `watch::look` asks the disk question too, and gets one more answer, `DiskHangs`, by the verdict above. After step 1, and step 2 if a copy is on, it leads to `Revive`, with the pace there is.
-For its 12 silences as well: **not while the host's disk hangs.**
+Whatever leads there, **not while the host's disk hangs.**
 
 | It is | Why it isn't taken for a hang |
 |---|---|
@@ -202,12 +202,12 @@ Unit: every row of the verdict and copy tables; an old agent; a VM replaced betw
 
 | PR | What | Safe by itself, because |
 |---|---|---|
-| 1 | Agent: the question | Nobody asks yet |
+| 1 | Agent: the answer | It answers from memory and decides nothing |
 | 2 | Server: signals, verdict, the check every 5 minutes, the count of what the strict rule for databases would have done, **logs and reports only** | It acts on nothing |
 | 3 | Moves: baseline, look after, void, no second move, the brake | It can only lead to fewer copies |
 | 4 | Steps 1 and 2 | Only after "guest"; both are what a copy does anyway |
-| 5 | Apps: step 3 for a disk hang, one VM only; the look at the host before a silent agent's restart | The watchdog's limits. The second half only prevents restarts |
-| 6 | Mail keeper: `DiskHangs`, and the look at the host | The keeper's own pace |
+| 5 | Apps: step 3 for a disk hang, one VM only, after the look at the host | The watchdog's limits, and never while the host's disk hangs |
+| 6 | Mail keeper: `DiskHangs`, after the look at the host | The keeper's own pace |
 | 7 | Databases: engine asked, would-have count, owner's line; step 3 by a switch that is off | Reports only |
 
 ## Decided
@@ -215,5 +215,5 @@ Unit: every row of the verdict and copy tables; an old agent; a VM replaced betw
 1. **An app is restarted** if its disk hangs, within the watchdog's limits.
 2. **A dedicated database VM is only reported at first;** the strict rule follows after a month without a false verdict.
 3. **Owners are told of each restart and hang in the app's log,** by e-mail only for a database.
-4. **A running VM with an old agent isn't copied until it boots anew;** asleep its disk is copied. It is told as late like any other.
+4. **Without an answer about the disk a running VM isn't moved;** its disk is copied when it sleeps, and told as late like any other.
 5. **A void copy means a night without one.**
