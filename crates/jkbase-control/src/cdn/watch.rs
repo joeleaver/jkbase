@@ -119,6 +119,9 @@ impl Cdn {
     fn begin_pass(self: &Arc<Self>, now: u64) -> JoinSet<()> {
         let mut looks = JoinSet::new();
         self.report_hold(now);
+        if let Err(e) = self.store.cdn_keep_alarms() {
+            tracing::error!(error = %e, "cdn: can't put the alarms on record");
+        }
         match self.store.cdn_retire_orphans(now) {
             Ok(0) => {}
             Ok(n) => tracing::warn!(

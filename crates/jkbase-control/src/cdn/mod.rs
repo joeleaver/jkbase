@@ -23,6 +23,7 @@
 //! - **P0-CDN-11: after a restore nothing is given out or let go before the platform admin says
 //!   so.** Till then only a zone found right at the provider goes on serving ([`held`]).
 
+mod alarms;
 mod held;
 pub mod pace;
 mod purge;
@@ -36,14 +37,15 @@ mod tests;
 mod wait;
 mod watch;
 
+pub use alarms::alarms_told;
 pub use purge::purge_loop;
 pub use seam::{FilesAddress, OriginZone, OriginZones};
 pub use spend::{pool, set_budget, summary};
 pub use wait::DNS_WAIT_SECS;
 
 use crate::store::{
-    CdnAssignment, CdnHeld, CdnHold, CdnOwner, CdnPhase, CdnRefusal, CdnZoneRow, CdnZoneState,
-    Store,
+    CdnAlarm, CdnAssignment, CdnHeld, CdnHold, CdnOwner, CdnPhase, CdnRefusal, CdnZoneRow,
+    CdnZoneState, Store,
 };
 use jkbase_cdn::{Cap, CdnProvider, Secret, TokenKey, Wanted, Zone, ZoneId};
 use std::collections::{HashMap, HashSet};
@@ -400,17 +402,21 @@ impl Cdn {
     }
 }
 
-/// `project_id`'s zones that are still on their way out, and since when. An error while a zone's
-/// row can't be read: it may be one of them, and the name must stay taken then.
+/// `project_id`'s zones that are still on their way out, and since when. An error while the row
+/// of one can't be read: the name must stay taken then.
 pub fn retiring(store: &Store, project_id: &str) -> anyhow::Result<Vec<(u64, u64)>> {
-    let bad = store.cdn_unreadable_zones()?;
-    let bad: Vec<u64> = bad.into_iter().map(|(z, _)| z).collect();
-    anyhow::ensure!(bad.is_empty(), "can't read the rows of CDN zones {bad:?}");
+    let (rows, bad) = store.cdn_zones_and_damaged()?;
+    if let Some((zone, _)) = (bad.iter()).find(|(_, of)| of.as_deref() == Some(project_id)) {
+        anyhow::bail!(
+            "the record of its CDN zone {zone} is damaged: the platform admin has to set the zone \
+             aside (docs/cdn-operations.md, \"Damaged records\")"
+        );
+    }
     let of_it = |r: &CdnZoneRow| match &r.state {
         CdnZoneState::Retiring(t) if t.owner.project_id == project_id => {
             Some((r.zone_id, t.since_unix))
         }
         _ => None,
     };
-    Ok(store.cdn_zones()?.iter().filter_map(of_it).collect())
+    Ok(rows.iter().filter_map(of_it).collect())
 }

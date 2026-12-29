@@ -49,9 +49,6 @@ pub enum CdnZoneState {
     },
 }
 
-/// A zone whose row can't be read, and the project it is assigned to, if any.
-pub type CdnDamaged = (u64, Option<String>);
-
 /// One incarnation of a project ([`Project::generation`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CdnOwner {
@@ -219,11 +216,11 @@ impl fmt::Display for CdnRefusal {
     }
 }
 
-fn key(zone_id: u64) -> String {
+pub(super) fn key(zone_id: u64) -> String {
     format!("{zone_id:020}")
 }
 
-fn get_in(
+pub(super) fn get_in(
     t: &impl ReadableTable<&'static str, &'static [u8]>,
     zone_id: u64,
 ) -> Result<Option<CdnZoneRow>> {
@@ -232,20 +229,9 @@ fn get_in(
         .transpose()
 }
 
-/// The project `zone_id` is assigned to.
-fn project_in(t: &impl ReadableTable<&'static str, u64>, zone_id: u64) -> Result<Option<String>> {
-    for e in t.iter()? {
-        let (k, v) = e?;
-        if v.value() == zone_id {
-            return Ok(Some(k.value().into()));
-        }
-    }
-    Ok(None)
-}
-
 /// Every row that can be read, and the ids of those that can't. One bad row must not leave the
 /// other zones unwatched.
-fn readable_in(
+pub(super) fn readable_in(
     t: &impl ReadableTable<&'static str, &'static [u8]>,
 ) -> Result<(Vec<CdnZoneRow>, Vec<u64>)> {
     let (mut rows, mut bad) = (Vec::new(), Vec::new());
@@ -267,7 +253,7 @@ fn all_in(t: &impl ReadableTable<&'static str, &'static [u8]>) -> Result<Vec<Cdn
     t.iter()?.map(|e| decode(e?.1.value())).collect()
 }
 
-fn put_in(txn: &redb::WriteTransaction, row: &CdnZoneRow) -> Result<()> {
+pub(super) fn put_in(txn: &redb::WriteTransaction, row: &CdnZoneRow) -> Result<()> {
     txn.open_table(CDN_ZONES)?.insert(
         key(row.zone_id).as_str(),
         serde_json::to_vec(row)?.as_slice(),
@@ -286,7 +272,9 @@ pub(super) fn retire_in(txn: &redb::WriteTransaction, project_id: &str, now: u64
     let Some(zone) = zone else {
         return Ok(had_budget);
     };
-    let row = get_in(&txn.open_table(CDN_ZONES)?, zone)?;
+    // A damaged one stays as it is: the note below holds this name until it is set aside.
+    let row =
+        (txn.open_table(CDN_ZONES)?.get(key(zone).as_str())?).and_then(|v| decode(v.value()).ok());
     if let Some(mut row) = row
         && let CdnZoneState::Assigned(a) = row.state
     {
@@ -300,6 +288,7 @@ pub(super) fn retire_in(txn: &redb::WriteTransaction, project_id: &str, now: u64
         });
         put_in(txn, &row)?;
     }
+    cdn_damaged::note_in(txn, project_id, zone)?;
     Ok(true)
 }
 
@@ -320,54 +309,6 @@ impl Store {
     /// watch reports at each pass.
     pub fn cdn_zones(&self) -> Result<Vec<CdnZoneRow>> {
         Ok(readable_in(&self.db.begin_read()?.open_table(CDN_ZONES)?)?.0)
-    }
-
-    /// The zones whose row is damaged, and the project each is assigned to, if any is.
-    pub fn cdn_unreadable_zones(&self) -> Result<Vec<CdnDamaged>> {
-        Ok(self.cdn_zones_and_damaged()?.1)
-    }
-
-    /// Both, as of one moment.
-    pub fn cdn_zones_and_damaged(&self) -> Result<(Vec<CdnZoneRow>, Vec<CdnDamaged>)> {
-        let txn = self.db.begin_read()?;
-        let (rows, bad) = readable_in(&txn.open_table(CDN_ZONES)?)?;
-        let of = txn.open_table(CDN_ZONE_OF_PROJECT)?;
-        let bad = bad.into_iter().map(|z| Ok((z, project_in(&of, z)?)));
-        Ok((rows, bad.collect::<Result<_>>()?))
-    }
-
-    /// Put a zone whose row is damaged out of use for good. What it used stays its project's, if
-    /// it is still known whose it was.
-    pub fn cdn_set_aside_damaged(&self, zone_id: u64, now: u64) -> Result<()> {
-        let txn = self.cdn_write()?;
-        anyhow::ensure!(
-            get_in(&txn.open_table(CDN_ZONES)?, zone_id).is_err(),
-            "the record of CDN zone {zone_id} isn't damaged"
-        );
-        let project = project_in(&txn.open_table(CDN_ZONE_OF_PROJECT)?, zone_id)?;
-        let mut owner = None;
-        if let Some(project_id) = project {
-            txn.open_table(CDN_ZONE_OF_PROJECT)?
-                .remove(project_id.as_str())?;
-            owner = generation_in(&txn, &project_id)?.map(|generation| CdnOwner {
-                project_id,
-                generation,
-            });
-        }
-        let row = CdnZoneRow {
-            zone_id,
-            added_unix: now,
-            state: CdnZoneState::Parked {
-                at_unix: now,
-                owner,
-                note: Some("its record was damaged".into()),
-                gone: false,
-            },
-        };
-        put_in(&txn, &row)?;
-        txn.open_table(CDN_PURGES)?.remove(key(zone_id).as_str())?;
-        txn.commit()?;
-        Ok(())
     }
 
     pub fn cdn_zone(&self, zone_id: u64) -> Result<Option<CdnZoneRow>> {

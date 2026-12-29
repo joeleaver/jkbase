@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::cdn::{self, CdnTrouble, Retired, retiring};
-use crate::store::{CdnHold, CdnRefusal, CdnZoneState};
+use crate::store::{CdnAlarm, CdnHold, CdnRefusal, CdnZoneState};
 use axum::routing::put;
 use jkbase_common::cdn::{AddCdnZones, CdnBudgetSet, SetCdnBudget, SwitchCdn};
 
@@ -188,23 +188,42 @@ async fn admin_add_zones(
     }
 }
 
-/// `POST /cdn/zones/{id}/set-aside`: for a zone whose record is damaged.
+#[derive(serde::Deserialize)]
+struct SetAside {
+    /// The admin has seen that the zone serves nobody and has no hostname.
+    #[serde(default)]
+    checked_by_hand: bool,
+}
+
+/// `POST /cdn/zones/{id}/set-aside`: for a zone whose record is damaged. A server with a key looks
+/// at the zone itself, whatever the admin says.
 async fn admin_set_aside(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
+    Query(q): Query<SetAside>,
     headers: HeaderMap,
 ) -> Response {
     if !state.is_admin_request(&headers) {
         return error(StatusCode::NOT_FOUND, "not found");
     }
-    let Some(cdn) = &state.cdn else {
-        return not_offered();
+    let done = match &state.cdn {
+        Some(cdn) => cdn.set_aside(id, auth::timestamp()).await,
+        None if q.checked_by_hand => {
+            let done = state.store.cdn_set_aside_damaged(id, auth::timestamp());
+            done.map_err(|e| e.to_string())
+        }
+        None => Err(
+            "this server has no provider key, so it can't look at the zone. In the provider's \
+             dashboard, switch on its block rule, set its cap to 1 byte and take its hostname off \
+             (DNS first), or see that it is gone; then ask again with --checked-by-hand"
+                .into(),
+        ),
     };
-    if let Err(why) = cdn.set_aside(id, auth::timestamp()).await {
+    if let Err(why) = done {
         return error(StatusCode::CONFLICT, why);
     }
     info!(zone = id, "cdn: a zone with a damaged record was set aside");
-    match cdn::pool(&state.store, true) {
+    match cdn::pool(&state.store, state.cdn.is_some()) {
         Ok(p) => Json(p).into_response(),
         Err(e) => internal(e),
     }
@@ -232,9 +251,32 @@ pub(super) async fn finish_retiring(
     state: &AppState,
     id: &str,
 ) -> std::result::Result<Retired, String> {
-    if let Some(cdn) = &state.cdn {
-        return cdn.finish_retiring(id, auth::timestamp()).await;
+    let how_far = match &state.cdn {
+        Some(cdn) => cdn.finish_retiring(id, auth::timestamp()).await?,
+        None => retired_without_key(state, id)?,
+    };
+    if how_far == Retired::Done {
+        // Whose each is stands in two places, so this takes an older server's delete, or a zone of
+        // nobody's. Every delete would wait for it otherwise, and nothing says it is about this one.
+        let bad = (state.store.cdn_unreadable_zones()).map_err(|e| e.to_string())?;
+        let unknown: Vec<u64> = (bad.iter().filter(|(_, of)| of.is_none()))
+            .map(|(z, _)| *z)
+            .collect();
+        if !unknown.is_empty() {
+            state.store.cdn_alarm(CdnAlarm::NameFreed);
+            tracing::error!(project_id = %id, zones = ?unknown, "cdn: ALARM: a deleted project's \
+                name is free again while the records of these zones are damaged, and whose they were \
+                isn't known: look whether one answers to it (docs/cdn-operations.md, \"Damaged \
+                records\")");
+        }
     }
+    if let Err(e) = state.store.cdn_keep_alarms() {
+        tracing::error!(error = %e, "cdn: can't put the alarms on record");
+    }
+    Ok(how_far)
+}
+
+fn retired_without_key(state: &AppState, id: &str) -> std::result::Result<Retired, String> {
     let read = || {
         let used = !retiring(&state.store, id)?.is_empty();
         let held = matches!(state.store.cdn_hold()?, CdnHold::Restored { .. });
@@ -255,6 +297,7 @@ pub(super) async fn finish_retiring(
     // record, only one that is free by the copy can have become this project's since: the others are
     // somebody's for good, or parked (P0-CDN-4). So can one entered after the copy was made.
     if held && !zones.is_empty() {
+        state.store.cdn_alarm(CdnAlarm::NameFreed);
         let free = zones.iter().filter(|r| r.state == CdnZoneState::Free);
         let free: Vec<_> = free.map(|r| r.zone_id).collect();
         tracing::error!(project_id = %id, ?free, "cdn: ALARM: a deleted project's name is free \

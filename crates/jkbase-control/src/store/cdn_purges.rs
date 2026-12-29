@@ -337,6 +337,7 @@ impl Store {
                 k.value().parse(),
                 serde_json::from_slice::<CdnPurges>(v.value()),
             ) else {
+                self.cdn_alarm(CdnAlarm::PurgesUnread);
                 tracing::error!(
                     zone = k.value(),
                     "cdn: ALARM: a zone's purges can't be read; \
