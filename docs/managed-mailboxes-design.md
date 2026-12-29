@@ -880,16 +880,20 @@ first check of each four weeks and in any after a bad one.
   From the start of `restore-disk` to a sign-in it took 134 s, 102 s of them `restore-disk`, for a nearly empty mailbox. That is the full run
   that passed, on commit `b2b9e742`, before `restore-disk --replace` could end a VM. With the hold's guard in the copy job taken out on
   purpose, a run failed at that round: a copy had begun in the hold.
-- **What that didn't show:**
+- **`--mail --replace`, which needs no restart when the disk's file is still there,** is in the rehearsal as steps 7 and 8. All eight steps
+  passed in one run on 2026-12-29, on commit `6bbb2673`, with a small disk:
+  - 7: every byte of a second project's disk was written over from the host while its VM ran, which needs no mount. The command ended that VM
+    and no other, kept that disk and placed the copy. From its start to a sign-in it took 117 s, 97 s of them the command;
+  - 8: the server was killed during a nightly copy, then the disk's file was deleted. The runbook's look said stop, and the command refused
+    both before and after the deletion, and changed nothing.
+
+  Before step 7 the times at which copies were sent were set a day back in the store, or that day's allowance would have been used up.
+- **What those runs didn't show:**
   - the server as it is shipped: what `main.rs` starts, in which order and with what, isn't covered, as the test's process starts the copy
     job, the keeper of the VMs and the ports itself. The checks of senders and the delivery provider were stand-ins;
   - a machine that really restarts. The run deleted the disk's file, and `restore-disk` rightly refused while the dead VM's loop device still
     had it; the run let that go by hand (`losetup -d`). For a deleted disk the runbook says: save what is on it, then restart the machine.
     The dead VM's network device, cgroup and rules stayed as well;
-  - `--mail --replace`, which does it without a restart when the disk's file is still there. The rehearsal has it now, as steps 7 and 8, and
-    these haven't run yet. In 7 every byte of a second project's disk is written over from the host while its VM runs, which needs no mount; the
-    command must end that VM and no other, keep that disk and place the copy. In 8 the server is killed during a nightly copy, then the disk's file
-    is deleted: the runbook's look must say stop, and the command must refuse both before and after the deletion, and change nothing;
   - a provider's own bucket: the copies were in a stand-in on the same machine;
   - a mailbox of real size, and how long that takes;
   - a mail program that had the mail before the loss: that the numbers below change wasn't looked at, nor what a client does then;
@@ -1340,7 +1344,7 @@ else's.
 | 10 | 10a: **DAV through the proxy**. Built, off. 10b: SRV checks, autoconfig, autodiscover, Apple profile. Built, off; not tried with real programs | 4, 7 | 10a: test. 10b: customers |
 | 11 | **Console** Mail section (§8.3). Built. Not yet: last good backup, blocked sign-ins (no API), operator actions (CLI only; §8.3) | 2, 5 | customers |
 | 12 | **Upgrade** with copy and way back | 4 | customers |
-| 13 | **Backups for `.mail`**: copy job and its status, keeper's check, restore. Built; rehearsed once from end to end on a test machine (§7 has what that leaves open: `--replace` under a running VM, a real restart of the machine, a provider's bucket, a mailbox of real size, mail programs with old state) | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
+| 13 | **Backups for `.mail`**: copy job and its status, keeper's check, restore. Built; rehearsed from end to end on a test machine, `--replace` under a running VM too (§7 has what that leaves open: a real restart of the machine, a provider's bucket, a mailbox of real size, mail programs with old state) | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
 | 14 | **Export**, in three PRs. 14a: one mailbox read into a tar archive (`jkbase-mail-admin/src/export/`). Built. 14b: the job, its API and command. Built, off. 14c: calendars and contacts in it. Built, off | 5 | customers |
 | 15 | **Source archive** and its URL | 3 | customers |
 | 16 | Holiday replies | 8b | later |
