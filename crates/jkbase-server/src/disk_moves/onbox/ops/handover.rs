@@ -149,6 +149,7 @@ fn leave(lab: &Lab, way: Way) {
             Default::default(),
             Default::default(),
             Default::default(),
+            Default::default(),
         ));
         while !handles_sigterm() {
             tokio::time::sleep(Duration::from_millis(1)).await;

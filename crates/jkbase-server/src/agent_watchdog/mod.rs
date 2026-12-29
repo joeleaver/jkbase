@@ -11,8 +11,8 @@
 //! wedges too, and starting at most [`RESTARTS_PER_ROUND`] per probe round if many wedge at once.
 
 mod decide;
-mod diagnostics;
-mod probe;
+pub(crate) mod diagnostics;
+pub(crate) mod probe;
 #[cfg(test)]
 mod tests;
 

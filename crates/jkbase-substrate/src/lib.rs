@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 // ---- Backend implementations (per-role cards) -------------------------------
+pub mod device_io;
 pub mod disk_copy;
 mod dm;
 pub mod flock_lease;

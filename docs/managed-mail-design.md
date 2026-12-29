@@ -1,6 +1,6 @@
 # jkbase — managed mail design (inbound to apps, outbound transactional + marketing, mailboxes)
 
-> Status: **design, not built**, except step zero (§2.1, shipped in PR #150). Decisions are marked
+> Status: **phase 1 is built and live since 2026-12-29** (§9, M6); mailboxes (§12) aren't. Decisions are marked
 > **(D#)**; §11 records what Joe decided on 2026-12-14. Phase 2 (mailboxes, §12) has its own open
 > decisions (**MB#**). Threat-model invariants are **P0-MAIL-#**.
 > Siblings: `docs/managed-turn-design.md` (branch `docs/managed-turn-design`; the "sandboxed host
@@ -749,7 +749,9 @@ better one):**
   verified domain with MAIL FROM `bounce.<domain>` (the private key sent as base64 PKCS#1 DER),
   association, and the provider pause mirrored from ours. Each step is recorded as it succeeds, so a
   failed call resumes next pass; an identity a domain's new owner still uses is dissociated, not
-  deleted. An identity is recorded (and so sendable) only once it is associated. A provider
+  deleted. An identity is recorded (and so sendable) only once it is associated, and an identity or
+  tenant stops counting before its removal starts, so an approval given again after a teardown that
+  stopped halfway makes it anew. A provider
   NotFound on a key switch or a pause (the identity or tenant gone at SES) drops what was recorded,
   so the next pass re-creates it rather than retry against nothing.
 - **D11 gates DNS too:** records are published only for approved projects (outbound and mail
@@ -792,6 +794,25 @@ better one):**
   type, counts.
 - **Pauses stop spooled mail too.** The edge asks `/v1/check` before every copy: a
   pause holds the message (it still expires at 24 h), a lost approval or project drops it.
+- **A pause ends for mail only once SES has it lifted.** Lifting one changes our record at once and
+  SES's tenant at the next provisioning pass (they start at least 30 s apart), and a paused tenant refuses
+  with `MessageRejected`, the code of a bad message. So `/v1/check` also holds what is accepted until
+  the provisioner has SES's answer to "sending enabled" on record (`provider_paused`), and, after a
+  revoke and a new approval, until the tenant and identity are there again. The record is cleared
+  before SES is asked to change anything, so a crash or a lost answer means that mail waits. The edge
+  asks a held message's question again after as long as it has waited, 30 s to 5 min.
+- **A refusal is final unless something just changed at SES.** The edge asks `/v1/check` again first,
+  saying that the copy was refused (`refused`). The server holds the message if a pause reached SES
+  while the copy was on its way. It also holds it if, in the last 30 min, SES confirmed that it takes
+  the stream again, or the sending domain's identity was made or given another key (`changed`,
+  `changed_unix`, recorded by the provisioner): SES may refuse for some moments after the first and
+  "not verified" for minutes after the second. Such a message is tried again at 30 s to 5 min apart
+  for 15 min from its first refusal (on the send record, so a restart doesn't reset it), then fails
+  with SES's code. Any other refusal, "not verified" included, fails at once: a domain whose DNS broke
+  later is told apart by having no recent change. A re-subscribe confirmation follows the same rule.
+- **The owner sees why a message waits.** `/v1/check` puts the reason on the send record when it
+  changes, in words that name neither the platform nor other projects, and `jkbase mail log` shows it
+  until the message is through (`waiting` in the API).
 - **A recipient suppressed while a message waits is dropped from it** (both streams; decided
   2026-12-17), and the others still get it. The server takes them off the send record at
   `/v1/check`, returns their share of the daily cap, and answers with the recipients left; the edge
@@ -1487,7 +1508,7 @@ per junk connection near zero.
 | M4 | Inbound MX: socket-activated `:25`, SMTP-in, `mail-auth`, recipient rules, inbound spool, signed dispatch, `[mail.*]` config | **done**: merged in PR #161 (2026-12-15, `07df3f7`), not deployed, `:25` not opened (as built in §4(h)) |
 | M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), Undo nonce, recipient-started re-subscribe page + jkbase-sent confirmation (per-project queue and cap; first check SES lets one identity join thousands of tenants), per-list unsubscribe store with "all" exceptions, gate check, events | **done**: PR #160 (2026-12-15), not deployed. The live SES sandbox proof covered the -mk tenant, one-click unsubscribe, the PoW re-subscribe, a confirmation sent on -mk from `unsub.`, and per-stream events (as built in §4(l)). The mailto address and its MX wait for M4 (`--mail-inbound-mx`); the MX receives the mailto unsubscribe since PR #168 (§4(h) "As built in M4") |
 | M5 | Console Mail tab, JS SDK, docs page | PR |
-| M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, the zone-scoped Cloudflare token, DNS (`mx` A record), the AWS event path exactly as listed in §4(f) "As built in M2": topic `jkbase-mail-events` with `SignatureVersion=2` (the edge refuses v1), queue `jkbase-mail-events` (policy: `sqs:SendMessage` only from the topic via `aws:SourceArn`) with 14-day retention (raise it from the 4 it was created with) and DLQ `jkbase-mail-events-dlq` (`maxReceiveCount` 5), the `jkbase-mail-send` SQS statement, and the unit's `--sqs-queue-url`, plus alarms on the DLQ's depth and on the events queue's `ApproximateAgeOfOldestMessage`, first tenants (Joe's projects, lost-conn). Turn on `--mail-inbound-mx` only once the MX is up and reachable on `:25`: from then on every marketing message names `u-{token}@unsub.<suffix>` and the reconciler publishes its MX, and the MX records those unsubscribes; with the flag on and the MX down, mailto unsubscribes wait in senders' queues. Steps, checks and undo: `docs/mail-activation-runbook.md` | ops |
+| M6 | **Live since 2026-12-29**, for the test project only; what was run is in the Record of `docs/mail-activation-runbook.md`. Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, the zone-scoped Cloudflare token, DNS (`mx` A record), the AWS event path exactly as listed in §4(f) "As built in M2": topic `jkbase-mail-events` with `SignatureVersion=2` (the edge refuses v1), queue `jkbase-mail-events` (policy: `sqs:SendMessage` only from the topic via `aws:SourceArn`) with 14-day retention (raise it from the 4 it was created with) and DLQ `jkbase-mail-events-dlq` (`maxReceiveCount` 5), the `jkbase-mail-send` SQS statement, and the unit's `--sqs-queue-url`, plus alarms on the DLQ's depth and on the events queue's `ApproximateAgeOfOldestMessage`, first tenants (Joe's projects, lost-conn). Turn on `--mail-inbound-mx` only once the MX is up and reachable on `:25`: from then on every marketing message names `u-{token}@unsub.<suffix>` and the reconciler publishes its MX, and the MX records those unsubscribes; with the flag on and the MX down, mailto unsubscribes wait in senders' queues. Steps, checks and undo: `docs/mail-activation-runbook.md` | ops |
 
 M1 → M2 → M3 are sequential; M2b follows M2. M4 depends only on M1 and can run beside M2.
 Phase 2 (mailboxes) is outlined in §12 and starts after M6.

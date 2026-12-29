@@ -110,11 +110,12 @@ impl Backups {
         match command {
             "api" => json!(self.api),
             "round" => self.round().await,
-            // A night goes by: the last copy is a day older, so the next one is due. Works once a copy: its key
-            // keeps the old time.
-            "a day later" => {
-                let plane = self.store.mailbox_plane("shop").unwrap().unwrap();
-                let project = self.store.get_project("shop").unwrap().unwrap();
+            // A night goes by for this project: its last copy is a day older, so the next one is due. Works once a
+            // copy: its key keeps the old time.
+            later if later.starts_with("a day later ") => {
+                let project = &later["a day later ".len()..];
+                let plane = self.store.mailbox_plane(project).unwrap().unwrap();
+                let project = self.store.get_project(project).unwrap().unwrap();
                 let row = self.store.mail_disk_row(&project, &plane.mbx_id).unwrap();
                 let (item, _) = row.expect("its item");
                 let last = CopySchedule::Nightly;
@@ -126,6 +127,8 @@ impl Backups {
                 test_support::edit_backup_copy(&self.store, &item, &last.record.name, |c| {
                     c.taken_unix -= 86_400;
                 });
+                // Else a project deleted today would leave its tenant's others none of the day's copies.
+                test_support::copies_sent_a_day_earlier(&self.store);
                 Value::Null
             }
             other => panic!("{other:?}"),

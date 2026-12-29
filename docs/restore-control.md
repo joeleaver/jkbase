@@ -41,6 +41,14 @@ only copy**, on one disk ("If an owner can't be reached" below).
 - A `jkbase-server` **at least as new as** the server that sent the copies. The records of newer copies say whose
   they are, and an older build refuses such a record as one it can't read. The copy is fine: use a newer build.
   This goes for `restore-disk`, `restore-db` and `restore-files`.
+- **For the control store itself, at least as new as the newest server that ever ran on it,** which may be newer than the one that made
+  the copy: after going back, the older server copies tables it doesn't know and marks the copy. `restore-control` refuses
+  a copy with a table it doesn't know, or knows as another kind, names the table and writes nothing: what is in it may be about the
+  lost machine, and leaving it out would lose it. No option overrides that. The copy is fine: use a newer build. (A build from before copies
+  were marked says "use the version that made it" instead; that one may be too old as well.) With a build that knows
+  them all, it says how many tables the copy's maker didn't know.
+- **Such copies may not have been checked,** and only the last good one is kept longer than 30 days ([keeper.md](keeper.md),
+  "After going back to an older server").
 - What the server needs to run projects, which no copy has and any new server gets: `base-rootfs.ext4`, `baselayers/` and
   `toolchains/` in the data directory, and the kernel and Firecracker in `--fc-dir`.
 - The data directory on one filesystem, `objectstore/` in it included: things are put in place by renames.
@@ -64,11 +72,15 @@ Run every command as the server's user (root in production).
    Why: once a day the server deletes slow-tier objects that no index on *its* disk names and that are more than
    24 hours old. If the old machine comes back with working credentials, the files this one has moved to the slow
    tier are such objects, and it **deletes the only copy of them**. It would also run every project a second time.
-2. Make sure nothing starts the server here meanwhile:
+2. Make sure nothing starts the server here meanwhile, and that no mail is judged against a store that is being replaced:
 
    ```bash
-   sudo systemctl stop jkbase-proxy-http.socket jkbase-proxy-https.socket jkbase.service
+   sudo systemctl stop jkbase-mail-smtp.socket jkbase-mail-submission.socket jkbase-mail.service   # the mail edge
+   sudo systemctl stop 'jkbase-proxy-*.socket' 'jkbase-mailbox-*.socket' jkbase.service
    ```
+
+   "Unit … not loaded" means that this machine has no mail edge: go on. Sending servers try again for days, so stopping it loses
+   nothing.
 3. List the copies, newest first. This changes nothing and needs no key.
 
    ```bash
@@ -174,7 +186,8 @@ Run every command as the server's user (root in production).
 9. Make sure the check before each start is there (`ls /usr/local/sbin/jkbase-start-check`; if not, run
     `sudo tools/install-start-check.sh`), and that the server and the mail edge are builds at least as new as the lost
     machine's: an older one can lose mail that the restored store promises, and the check refuses it (`docs/start-check.md`).
-    Start the server: `sudo systemctl start jkbase` (its sockets start with it).
+    Start the server: `sudo systemctl start jkbase` (its sockets start with it). Once it answers, start the mail
+    edge if this machine has one: `sudo systemctl start jkbase-mail-smtp.socket jkbase-mail-submission.socket jkbase-mail.service`.
 10. Have the listed projects deployed again. Their built images were on the lost disk. A database starts **empty**, and so does
     the disk of an app, unless `restore-disk` put it back: then the app starts as after a power cut when the copy was taken.
 

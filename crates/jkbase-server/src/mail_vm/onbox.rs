@@ -389,7 +389,12 @@ impl Server {
 
 /// The VMM's pid, read from its jail's cgroup.
 fn vmm() -> Option<u32> {
-    let procs = std::fs::read_to_string(format!("{LEAF}/cgroup.procs")).ok()?;
+    vmm_of("shop")
+}
+
+fn vmm_of(project: &str) -> Option<u32> {
+    let leaf = Path::new(LEAF).with_file_name(project);
+    let procs = std::fs::read_to_string(leaf.join("cgroup.procs")).ok()?;
     procs.lines().next()?.parse().ok()
 }
 

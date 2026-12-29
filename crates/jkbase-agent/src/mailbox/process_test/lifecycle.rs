@@ -9,8 +9,9 @@ use std::time::Duration;
 /// Design §3.3: a crash at any moment of the first boot costs nothing but doing it again.
 pub async fn first_boot_survives_being_cut_short_and_is_done_once(mail: &mut Mail) {
     for after in [150, 500] {
-        let cut = crate::mailbox::first_boot::prepare(&mail.facts, &mail.paths, |m| {
-            let child = mail.launch(m)?;
+        let mail = &*mail;
+        let cut = crate::mailbox::first_boot::prepare(&mail.facts, &mail.paths, |m| async move {
+            let child = mail.launch(&m)?;
             let pid = child.id().unwrap() as libc::pid_t;
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(after)).await;
@@ -61,12 +62,13 @@ pub async fn any_recovery_password_lets_in(mail: &mut Mail) {
 /// A start that can't work says so at once, and the next one isn't held back by it.
 pub async fn a_refused_recovery_administrator_is_an_error_at_once(mail: &mut Mail) {
     let began = std::time::Instant::now();
-    let refused = crate::mailbox::first_boot::prepare(&mail.facts, &mail.paths, |m| {
-        let mut m = m.clone();
-        m.env
-            .insert("STALWART_RECOVERY_ADMIN".into(), "admin:another".into());
-        mail.launch(&m)
-    });
+    let mail = &*mail;
+    let refused =
+        crate::mailbox::first_boot::prepare(&mail.facts, &mail.paths, |mut m| async move {
+            m.env
+                .insert("STALWART_RECOVERY_ADMIN".into(), "admin:another".into());
+            mail.launch(&m)
+        });
     let e = format!("{:#}", refused.await.expect_err("not its administrator"));
     assert!(e.contains("refuses its recovery administrator"), "{e}");
     assert!(began.elapsed() < WAIT, "{:?}", began.elapsed());

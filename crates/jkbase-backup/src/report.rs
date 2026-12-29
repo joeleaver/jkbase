@@ -52,6 +52,9 @@ pub const MAX_LINE: usize = 1500;
 const MAX_EMAIL: usize = 16 << 10;
 
 /// One run's report. See the module docs for what the server must check.
+///
+/// **A new field here, or in a struct it holds, makes older servers refuse the reports that have
+/// it:** say so in that release's notes on going back (docs/keeper.md, "After going back").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeeperReport {

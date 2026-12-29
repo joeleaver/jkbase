@@ -81,6 +81,13 @@ impl VmLocks {
         Some(VmGuard { _held, seat })
     }
 
+    /// Whether somebody has `id`'s lock or queues for it. Unlike [`Self::try_lock`] it takes no seat, which
+    /// a sleep would see and be called off for.
+    pub(crate) fn is_taken(&self, id: &str) -> bool {
+        let entries = self.0.lock().unwrap();
+        entries.get(id).is_some_and(|lock| lock.strong_count() > 0)
+    }
+
     /// `id`'s lock if it is free: for loops that serve every app and may not wait for one.
     pub(crate) fn try_lock(&self, id: &str) -> Option<VmGuard> {
         let (seat, lock) = self.seat(id);
@@ -139,6 +146,19 @@ mod tests {
         assert!(l.try_lock("a.db").is_some());
         drop(a);
         assert!(l.try_lock("a").is_some());
+    }
+
+    /// Whoever only looks is no one a sleep would be called off for.
+    #[tokio::test]
+    async fn a_look_whether_it_is_taken_is_no_seat() {
+        let l = VmLocks::default();
+        assert!(!l.is_taken("a"));
+        assert_eq!(entries(&l), 0);
+        let a = l.lock("a", SHORT).await.unwrap();
+        assert!(l.is_taken("a") && !l.is_taken("a.db"));
+        assert!(!a.waited_for());
+        drop(a);
+        assert!(!l.is_taken("a"));
     }
 
     /// Nothing is kept for an id once the last holder or waiter is gone, whichever leaves last.

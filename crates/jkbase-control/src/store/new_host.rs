@@ -4,7 +4,8 @@
 //!
 //! - **A copy is checked before it is opened** ([`inspect_snapshot`]). [`Store::open`] makes every
 //!   table it misses, so it would turn any redb file, an object store's index say, into an empty
-//!   control store.
+//!   control store. One with a table this version doesn't know needs a newer server: such a table
+//!   may hold rows about the lost machine, so it is neither dropped nor kept unasked (P0-NEWHOST-1).
 //! - **Rows about the lost machine go** ([`Store::move_to_new_host`]): its VMs, their addresses and
 //!   snapshots, its deployments' files, its local database backups. Left in, they name things a
 //!   new machine doesn't have, or has under another meaning (P0-NEWHOST-1). So does each access
@@ -13,6 +14,7 @@
 //!   files limit counts stay: they are about the provider, which still holds it all.
 //! - **All of it or none**: one transaction, data keys included.
 
+use super::snapshot::{UNKNOWN_TABLES, needs_newer, newer_table, unknown};
 use super::*;
 use jkbase_pace::scratch::ScratchDb;
 use redb::{ReadableTableMetadata, TableHandle};
@@ -63,6 +65,8 @@ pub struct SnapshotFacts {
     pub projects: u64,
     pub tenants: u64,
     pub data_keys: u64,
+    /// Tables that whoever made it copied without knowing them; this version does.
+    pub unknown_to_maker: u64,
 }
 
 /// Write into the snapshot at `path` when it was taken. A copy's upload date is the provider's
@@ -113,21 +117,15 @@ pub(super) fn facts(db: &Database) -> Result<SnapshotFacts> {
             "not a control store: it has no table {name:?}"
         );
     }
-    let known = |n: &str| {
-        BYTES_TABLES.iter().any(|d| d.name() == n) || U64_TABLES.iter().any(|d| d.name() == n)
-    };
-    if let Some(t) = have.iter().find(|h| !known(h)) {
-        anyhow::bail!(
-            "it has a table {t:?} this jkbase-server doesn't know: use the version that made it"
-        );
+    if let Some(t) = newer_table(&txn)? {
+        anyhow::bail!(needs_newer(&t));
     }
-    anyhow::ensure!(
-        txn.list_multimap_tables()?.next().is_none(),
-        "not a control store: it has a multimap table"
-    );
-    let taken_unix = match txn.open_table(BACKUP_STATE) {
-        Ok(t) => t.get(SNAPSHOT_TAKEN)?.map(|v| v.value()),
-        Err(redb::TableError::TableDoesNotExist(_)) => None,
+    let (taken_unix, unknown_to_maker) = match txn.open_table(BACKUP_STATE) {
+        Ok(t) => {
+            let number = |key| anyhow::Ok(t.get(key)?.map(|v| v.value()));
+            (number(SNAPSHOT_TAKEN)?, number(UNKNOWN_TABLES)?)
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => (None, None),
         Err(e) => return Err(e.into()),
     };
     Ok(SnapshotFacts {
@@ -135,6 +133,7 @@ pub(super) fn facts(db: &Database) -> Result<SnapshotFacts> {
         projects: txn.open_table(PROJECTS)?.len()?,
         tenants: txn.open_table(TENANTS)?.len()?,
         data_keys: txn.open_table(PROJECT_DATA_KEYS)?.len()?,
+        unknown_to_maker: unknown_to_maker.unwrap_or(0),
     })
 }
 
@@ -255,6 +254,10 @@ fn keep_version_numbers(txn: &redb::WriteTransaction) -> Result<()> {
 /// (`copy_check`) runs it too, so a table that is decoded here from now on is one a good copy has
 /// been decoded from.
 pub(super) fn move_rows(txn: &redb::WriteTransaction) -> Result<Vec<String>> {
+    // Whoever calls this without having inspected the store.
+    if let Some(t) = unknown(txn.list_tables()?) {
+        anyhow::bail!(needs_newer(&t));
+    }
     let mut to_redeploy = Vec::new();
     keep_version_numbers(txn)?;
     for def in OF_THE_OLD_HOST {
@@ -305,6 +308,7 @@ pub(super) fn move_rows(txn: &redb::WriteTransaction) -> Result<Vec<String>> {
     db_incarnation::backfill(txn)?;
     let mut state = txn.open_table(BACKUP_STATE)?;
     state.remove(SNAPSHOT_TAKEN)?;
+    state.remove(UNKNOWN_TABLES)?;
     state.remove(control_copy::CONTROL_STORE_SENT)?;
     txn.open_table(KEEPER_STATE)?
         .remove(control_copy::CONTROL_STORE_VERSION)?;

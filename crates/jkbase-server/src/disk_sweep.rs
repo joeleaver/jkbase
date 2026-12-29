@@ -16,6 +16,7 @@ use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use jkbase_orch::pause::{self, Api};
 use jkbase_orch::vm::{DataDrive, FcProcess};
+use jkbase_proxy::VmEnds;
 use jkbase_substrate::disk_copy::{CopyDevices, has_open_still};
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -155,6 +156,7 @@ pub(crate) struct Running {
     pub drive: DataDrive,
     pub records: DiskRecords,
     pub held: Pinned,
+    pub ends: VmEnds,
 }
 
 impl Running {
@@ -181,6 +183,7 @@ impl Running {
                 copies: plat.data_disk.copies_of(id)?.clone(),
                 id: id.to_string(),
             },
+            ends: plat.vm_ends.clone(),
         })
     }
 }
@@ -347,7 +350,7 @@ fn resumed_in_the_end(
 
 /// Whether a thread of `pid` is in the kernel's uninterruptible wait, at some moment of one second: between
 /// two requests it isn't.
-fn waits_for_a_disk(pid: u32) -> bool {
+pub(crate) fn waits_for_a_disk(pid: u32) -> bool {
     let waits = |task: std::io::Result<std::fs::DirEntry>| {
         let stat = std::fs::read_to_string(task.ok()?.path().join("stat")).ok()?;
         // The name before it may hold anything but ends at the last bracket.
@@ -362,7 +365,7 @@ fn waits_for_a_disk(pid: u32) -> bool {
 
 /// After [`On::Lost`], on either way. Resuming is safe at every instant of a move. A VM that can't be is
 /// killed: its app then boots anew as after any crash, which waits for its loops, so nothing written is
-/// lost.
+/// lost. Its visits end now: that boot may take the watchdog minutes.
 pub(crate) fn not_left_paused(id: &str, r: &Running) {
     let begun = Instant::now();
     let slow = || begun.elapsed() < SLOW_VM_WAIT && waits_for_a_disk(r.fc.pid);
@@ -370,6 +373,7 @@ pub(crate) fn not_left_paused(id: &str, r: &Running) {
     if let Err(e) = resumed_in_the_end(r.drive.is_jailed(), ask, slow) {
         error!(project = %id, error = %format!("{e:#}"), "a VM doesn't resume after its move off a disk copy: killed");
         r.fc.kill();
+        r.ends.over(id);
     }
 }
 

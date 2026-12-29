@@ -142,6 +142,7 @@ async fn control_namespace_is_refused_on_every_tenant_host_without_waking() {
         db_max_per_project: 64,
         static_edge: None,
         mail_setup: false,
+        vm_ends: Default::default(),
         mail_dav: None,
     };
     tokio::spawn(async move {
@@ -158,6 +159,7 @@ async fn control_namespace_is_refused_on_every_tenant_host_without_waking() {
         "/_jkbase/logs?since=18446744073709551615",
         "/_jkbase/logs",
         "/_jkbase/health",
+        "/_jkbase/health?disk=7",
         "/_jkbase/sync",
         "/_jkbase/resync-clock",
         "/_jkbase/db/status",

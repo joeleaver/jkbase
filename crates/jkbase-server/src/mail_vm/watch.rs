@@ -32,7 +32,7 @@ pub(super) fn is_up(plat: &PlatformState, id: &str) -> bool {
 }
 
 /// Whether the TAP is there, but down. One that isn't there never comes back by itself.
-fn is_down(tap: &str) -> bool {
+pub(crate) fn is_down(tap: &str) -> bool {
     let flags = std::fs::read_to_string(format!("/sys/class/net/{tap}/flags"));
     flags.is_ok_and(|f| !says_up(&f))
 }

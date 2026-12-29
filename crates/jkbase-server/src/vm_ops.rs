@@ -87,8 +87,10 @@ pub(crate) async fn deploy_locked(
     // Until every VM is up and routed, or what the failed deploy leaves is seen to.
     let _deploying = planes.platform.lock().await.deploying.begin(vm.id());
     let mut slots = NewSlots::default();
+    // Until a failure is settled, or its visitors would look for a VM at the route it still has.
+    let mut gap = None;
     // One that panics after it took the old VM would leave its route, which visitors then keep fresh.
-    let deploy = handle_deploy(vm, planes, tree, generation, commit, &mut slots);
+    let deploy = handle_deploy(vm, planes, tree, generation, commit, &mut slots, &mut gap);
     let done = AssertUnwindSafe(deploy)
         .catch_unwind()
         .await

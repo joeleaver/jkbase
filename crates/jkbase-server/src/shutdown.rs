@@ -29,6 +29,10 @@ pub(crate) const UPGRADE_FLAG_FRESHNESS_SECS: u64 = 300;
 /// `docs/zero-bounce-phase2-design.md`.
 pub(crate) const DRAIN_GRACE: Duration = Duration::from_secs(5);
 
+/// No storage index is made ready for the successor after this much of an upgrade restart
+/// ([`ready_indexes`]): enough before [`DRAIN_GRACE`] to say how it went.
+const INDEXES_READY_BY: Duration = Duration::from_millis(4500);
+
 /// Path of the upgrade-in-progress flag `deploy-server.sh` writes immediately before
 /// `systemctl restart`. Its first line is the epoch second it was written (a second optional
 /// line carries the deploy pid, for diagnostics only).
@@ -64,6 +68,7 @@ pub(crate) async fn shutdown_signal(
     storage_shutdown: tokio_util::sync::CancellationToken,
     auth_shutdown: tokio_util::sync::CancellationToken,
     upgrade_kind: Arc<std::sync::atomic::AtomicBool>,
+    indexes_ready: tokio_util::sync::CancellationToken,
     l4_registry: l4_runtime::L4PortRegistry,
 ) {
     let ctrl_c = tokio::signal::ctrl_c();
@@ -86,10 +91,16 @@ pub(crate) async fn shutdown_signal(
     // jkbase-runtime cgroup, untouched by KillMode=mixed. A real shutdown (no fresh flag) falls
     // through and drains/hibernates as before.
     let data_dir = { platform.lock().await.data_dir.clone() };
+    let upgrade = upgrade_in_progress(&data_dir);
+    if upgrade {
+        // Before anything that takes time: it has only what is left of DRAIN_GRACE.
+        let by = (sigterm_at + INDEXES_READY_BY).into_std();
+        ready_indexes(by, indexes_ready, jkbase_objectstore::ready_open_indexes);
+    }
     // Who is falling asleep gets up first: up, a VM survives the restart, or gets its turn in the
     // pass below. Its half-made snapshot is worth nothing to the next process.
     sleeps::end_all(&platform).await;
-    if upgrade_in_progress(&data_dir) {
+    if upgrade {
         let n = platform.lock().await.vms.len();
         info!(
             running_vms = n,
@@ -184,6 +195,33 @@ pub(crate) async fn shutdown_signal(
     // One of those may be on its way off a copy's live device: not left paused in the middle of it.
     crate::disk_moves::no_more_pauses().await;
     std::process::exit(0);
+}
+
+/// The successor reads every storage index left open by `exit(0)` from end to end, for minutes if it
+/// is large, unless this process prepares it. Beside the drain, on a thread of its own: a panic
+/// there ends that thread, where an unwind into `main` would kill the tenants' VMs. `done` is
+/// cancelled when it ends, however it does.
+fn ready_indexes(
+    by: std::time::Instant,
+    done: tokio_util::sync::CancellationToken,
+    make_ready: fn(std::time::Instant) -> jkbase_objectstore::Readied,
+) {
+    let done = done.drop_guard();
+    let spawned = sleeps::off_runtime(move || {
+        let _done = done;
+        let began = std::time::Instant::now();
+        let got = make_ready(by);
+        let took_ms = began.elapsed().as_millis() as u64;
+        info!(
+            ready = got.ready,
+            left = got.left,
+            took_ms,
+            "storage indexes made ready for the restart; those left are repaired when next opened"
+        );
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "no storage index made ready for the restart");
+    }
 }
 
 /// Hibernate every running VM, within the stop's budget from `sigterm_at`. Returns how many there were.
@@ -460,6 +498,24 @@ mod tests {
         assert_eq!(started.load(Ordering::SeqCst), 0);
         assert_eq!(out.left_running, ids(3));
         assert_eq!(out.unsettled, 0);
+    }
+
+    /// The restart goes on whatever becomes of the indexes.
+    #[tokio::test]
+    async fn the_wait_for_the_indexes_ends_even_by_a_panic() {
+        fn fine(_: std::time::Instant) -> jkbase_objectstore::Readied {
+            Default::default()
+        }
+        fn panics(_: std::time::Instant) -> jkbase_objectstore::Readied {
+            panic!("on purpose")
+        }
+        for make_ready in [fine, panics] {
+            let done = tokio_util::sync::CancellationToken::new();
+            ready_indexes(std::time::Instant::now(), done.clone(), make_ready);
+            let ended = tokio::time::timeout(Duration::from_secs(20), done.cancelled());
+            ended.await.expect("ended");
+        }
+        assert!(INDEXES_READY_BY < DRAIN_GRACE);
     }
 
     /// The constants keep their reason: a hibernation started at the edge of the window

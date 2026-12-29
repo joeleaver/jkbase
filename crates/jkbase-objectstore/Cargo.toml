@@ -33,3 +33,4 @@ jkbase-objectstore = { path = ".", features = ["test-support"] }
 jkbase-pace = { workspace = true, features = ["test-support"] }
 tower = { workspace = true }
 http-body-util = { workspace = true }
+tracing-subscriber = { workspace = true }

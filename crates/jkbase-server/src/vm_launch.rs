@@ -205,17 +205,22 @@ impl Launcher {
         }
     }
 
+    /// Where the kernel counts what the mail VM `id` uses.
+    pub(crate) fn jail_cgroup(&self, id: &str) -> PathBuf {
+        (self.cgroup_mount.join(MAIL_CGROUP)).join(split_vm_id(id).0)
+    }
+
     /// `Ok` if no process can be in the jail of the mail VM `id`, as [`reap`](Self::reap) tells it,
     /// but without a kill or a wait.
     pub(crate) fn jail_is_clear(&self, id: &str) -> Result<()> {
-        let leaf = self.cgroup_mount.join(MAIL_CGROUP).join(split_vm_id(id).0);
+        let leaf = self.jail_cgroup(id);
         ensure!(!leaf.try_exists()?, "its jail is still there");
         Ok(())
     }
 
     /// What runs in the jail of the mail VM `id`, by its cgroup: that says the project, not the data dir.
     pub(crate) fn jail_processes(&self, id: &str) -> Result<Vec<u32>> {
-        let leaf = self.cgroup_mount.join(MAIL_CGROUP).join(split_vm_id(id).0);
+        let leaf = self.jail_cgroup(id);
         if !leaf.try_exists()? {
             return Ok(Vec::new());
         }

@@ -175,8 +175,9 @@ pub struct Inventory {
     pub notes: Vec<NoteView>,
     pub unreadable: Vec<Unreadable>,
     pub markers: Vec<Marker>,
-    /// Names no program of ours writes: left alone, and reported.
-    pub strangers: Vec<String>,
+    /// Names no program of ours writes, each with its version: left alone, and reported unless
+    /// the operator expects the name.
+    pub strangers: Vec<(String, String)>,
     /// What couldn't be read. Any at all, and nothing is deleted.
     pub gaps: Vec<String>,
     /// Records and notes among the gaps: listed, and the provider wouldn't serve them.
