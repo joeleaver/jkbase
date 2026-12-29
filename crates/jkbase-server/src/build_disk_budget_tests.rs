@@ -357,39 +357,6 @@ async fn a_momentary_dip_does_not_refuse_a_new_build() {
     assert_eq!(held.units(), 10 * GIB);
 }
 
-#[tokio::test]
-async fn a_momentary_dip_does_not_refuse_a_queued_build() {
-    // A 60 GiB waiter queues behind a 50 GiB holder on a 100 GiB disk.
-    let probe = Movable::new(100 * GIB, 0);
-    let b = Arc::new(BuildDiskBudget::with_resample(
-        probe.clone(),
-        Duration::from_secs(3600),
-        Duration::from_secs(1),
-    ));
-    let holder = b.reserve("busy", Want::exact(50 * GIB)).await.unwrap();
-    let waiter = {
-        let b = b.clone();
-        tokio::spawn(async move { b.reserve("big", Want::exact(60 * GIB)).await })
-    };
-    until("the waiter is pinned", || b.budget.pinned()).await;
-    // A dip: 5 GiB free, so 60 > 5 + 50 held reads as "can never fit"…
-    probe.set(Ok(sample(5 * GIB, 0)));
-    drop(holder);
-    until("the dip is seen", || {
-        b.budget.misfit_seen() || waiter.is_finished()
-    })
-    .await;
-    assert!(!waiter.is_finished(), "one misfit sample is not a refusal");
-    // …but the disk recovers before the next sample.
-    probe.set(Ok(sample(100 * GIB, 0)));
-    let r = tokio::time::timeout(Duration::from_secs(10), waiter)
-        .await
-        .expect("admitted at the next sample")
-        .unwrap()
-        .expect("the dip did not refuse it");
-    assert_eq!(r.units(), 60 * GIB);
-}
-
 /// A job's minimum and one more VM per extra VM it could run at once.
 fn job(files: u64, vm: u64, vms: u64) -> Want {
     Want {

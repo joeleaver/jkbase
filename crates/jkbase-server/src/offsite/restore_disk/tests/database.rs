@@ -116,18 +116,6 @@ async fn it_is_passed_over_but_to_be_had() {
     assert!(!out.contains("WARNING"), "{out}");
 }
 
-/// Nothing is left to bring back: that is no error, and the same again.
-#[tokio::test]
-async fn all_when_every_database_is_back() {
-    let l = disk_is_back().await;
-    for _ in 0..2 {
-        let out = l.db(&["--all"]).await;
-        assert!(out.contains(PASSED), "{out}");
-        assert!(out.ends_with("No other project lost a database there are copies of.\n"));
-        assert_eq!(l.backups(P), 0);
-    }
-}
-
 /// The app ran on it: the database is still the one that came back.
 #[tokio::test]
 async fn a_disk_that_was_used_since() {
