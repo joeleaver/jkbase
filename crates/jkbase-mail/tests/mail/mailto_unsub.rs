@@ -4,7 +4,7 @@
 //! verifies, never with a tenant's recipients in one transaction, never spools it or checks its
 //! sender, and answers `451` (so the sender retries) when the server can't record it.
 
-mod common;
+use crate::common;
 
 use std::net::IpAddr;
 use std::sync::Arc;

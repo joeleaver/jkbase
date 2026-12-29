@@ -27,7 +27,9 @@ mod backup_verdict;
 mod bandwidth_block;
 mod builds;
 mod catalogue_read;
+mod cdn_alarms;
 mod cdn_budget;
+mod cdn_damaged;
 mod cdn_fetches;
 mod cdn_mark;
 mod cdn_purges;
@@ -128,7 +130,10 @@ pub use backup_notices::*;
 pub use backup_verdict::*;
 pub use builds::*;
 pub use catalogue_read::*;
+pub use cdn_alarms::CdnAlarm;
+pub(crate) use cdn_alarms::TOLD_SECS;
 pub use cdn_budget::*;
+pub use cdn_damaged::CdnDamaged;
 pub use cdn_fetches::CdnFetch;
 pub use cdn_mark::{CDN_MARK_FILE, CdnHold};
 pub use cdn_purges::*;
@@ -220,6 +225,8 @@ pub struct Store {
     cdn_asked: Arc<cdn_purges::Asked>,
     /// See [`Store::cdn_fetch`].
     cdn_fetches: Arc<cdn_fetches::Fetches>,
+    /// See [`Store::cdn_alarm`].
+    cdn_alarms: Arc<cdn_alarms::Raised>,
     /// Test-only: makes the next slow-set writes fail, to prove the deploy's commit point
     /// undoes itself when the store refuses the write ([`Store::fail_slow_set_writes`]).
     #[cfg(any(test, feature = "test-support"))]
@@ -305,6 +312,7 @@ impl Store {
             cdn_mark: Default::default(),
             cdn_asked: Default::default(),
             cdn_fetches: Default::default(),
+            cdn_alarms: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             slow_set_write_fault: Default::default(),
             #[cfg(any(test, feature = "test-support"))]

@@ -16,6 +16,8 @@ pub struct UsageSample {
     /// The gauge now, not a delta.
     pub storage_bytes: u64,
     pub warm_seconds: u64,
+    /// [`UsageBucket::storage_download_bytes`].
+    pub storage_download_bytes: u64,
 }
 
 impl UsageSample {
@@ -28,10 +30,18 @@ impl UsageSample {
             tx_bytes,
             storage_bytes,
             warm_seconds,
+            storage_download_bytes,
         } = self;
-        [cpu_jiffies, rx_bytes, tx_bytes, storage_bytes, warm_seconds]
-            .into_iter()
-            .all(|n| *n == 0)
+        [
+            cpu_jiffies,
+            rx_bytes,
+            tx_bytes,
+            storage_bytes,
+            warm_seconds,
+            storage_download_bytes,
+        ]
+        .into_iter()
+        .all(|n| *n == 0)
     }
 
     /// Add it to its row's bucket for the hour. A bucket that can't be read stays as it is.
@@ -57,6 +67,10 @@ impl UsageSample {
             (&mut bucket.tx_bytes, self.tx_bytes),
             (&mut bucket.storage_byte_seconds, stored),
             (&mut bucket.warm_seconds, self.warm_seconds),
+            (
+                &mut bucket.storage_download_bytes,
+                self.storage_download_bytes,
+            ),
         ] {
             *sum = sum.saturating_add(more);
         }

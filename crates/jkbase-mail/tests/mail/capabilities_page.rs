@@ -1,6 +1,6 @@
 //! What the edge that runs says it can do: to the server on its machine, and to nobody else.
 
-mod common;
+use crate::common;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};

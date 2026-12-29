@@ -28,6 +28,7 @@ fn round(store: &Store, hour_epoch: u64, rows: &[&str]) -> UsageRound {
         tx_bytes: 1,
         storage_bytes: 1,
         warm_seconds: 1,
+        storage_download_bytes: 1,
     };
     UsageRound {
         hour_epoch,

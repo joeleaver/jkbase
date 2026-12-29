@@ -28,7 +28,8 @@ surviving the loss of the host. The last belongs to the HA arc.
 - The files a VM serves are also ordinary files on the host: the live version's tree,
   `hosting/<project>/live/` (the staged root, or `_site_<name>/` per site).
 - Bandwidth is metered on the VM's TAP device. The object store (`storage.`) runs in the server process,
-  so **its downloads are not counted** against the bandwidth cap.
+  so **its downloads are not counted** against the bandwidth cap. (Since then they are counted and shown;
+  see "Metering, quota and waking".)
 - The object store has no public reads. Every GET needs a key or a signed link.
 
 Measured from the dev box on 2026-12-17, a few requests each, so examples rather than statistics:
@@ -207,7 +208,19 @@ On the Overboard card's figures, Playweft's engine drops from 37.8 MB to 9.1 MB 
 - Count `storage.` downloads too, except those from the platform's own VMs, which already cross the VM's
   network device and would count twice. They count against the bandwidth quota (decided 2026-12-17). As this is
   a change for tenants, each project sees its number for one month before it is enforced, so no one is cut off
-  without warning.
+  without warning. **Built: counted and shown, not enforced.**
+  - The proxy counts, as it sends: `crates/jkbase-proxy/src/storage.rs`. A download broken off counts for
+    what was sent (and at most what was still buffered).
+  - Counted: the answers to every `GET` and `HEAD` made with a valid key, signed link or console session:
+    files, ranges, listings, and refusals such as a 404, as at the files address, head and body. Not counted:
+    uploads and other changes, requests without valid credentials (anyone could run up the figure), and
+    failures of our own (5xx).
+  - Our own VMs are told by the address of the connection itself, which nobody outside the bridge can take
+    on and no VM can swap for another's, never by a header. A build's downloads do count: they come through
+    the host's egress proxy, and a build VM's network device isn't metered.
+  - It is a figure of its own (`storage_download_bytes`) in the usage records, the API, `jkbase usage` and the
+    console. `MonthToDate::bandwidth_bytes`, what the cap is held against, leaves it out; enforcing means
+    adding it there.
 - A static-only project no longer needs waking at all. Later, it may not need a VM.
 - For a project that also has servers, an HTML page starts the wake in the background while the proxy
   answers, since the page's first call to the app follows. Other files don't, nor do error pages; a page still
@@ -757,7 +770,7 @@ ferropress's scheduled posts need a timer that wakes it when one is due, not the
 | 2 | Memory cache, read limits, background wake | |
 | 3 | Compression job and content-hash `ETag` | Card `cmrcm5ses0003k4f3gkh49x7b` |
 | 4 | Header settings per site | Card `cmr2j82ne00l3k4f31g1sivl7` |
-| 5 | Count `storage.` downloads: shown for a month, then enforced | |
+| 5 | Count `storage.` downloads: shown for a month, then enforced | **Built:** counting and showing. Enforcing is a separate change |
 | 6 | Access map; public and signed files: `[storage.public]`, `[storage.private]`, `[storage.signed]`, `[[storage.upload]]`, CLI `storage cp/ls/rm`, `*.files.jkbase.app`, tenant domains | |
 | 7 | `CdnProvider`, zone pool, budgets and usage counting (`cdn-operations.md`); then join them to the files address of 6 | |
 | 8 | Send-object header | Only if needed |

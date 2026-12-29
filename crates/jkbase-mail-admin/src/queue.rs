@@ -30,7 +30,7 @@ use std::time::Duration;
 pub(crate) const PARKED: &str = "2200-01-01T00:00:00Z";
 const PARKED_UNIX: i64 = 7_258_118_400;
 /// After whatever is due, the parked too.
-const TOP: i64 = 1 << 34;
+pub(crate) const TOP: i64 = 1 << 34;
 /// Ids told at once: as many as Stalwart tells at most. All of one answer are of one moment.
 const PAGE: usize = 5000;
 /// Letters that are listed, and then cancelled, at once at most: what a kill in between can make be
@@ -46,7 +46,7 @@ const MAX_KEPT: usize = 2 << 20;
 const MAX_TO: usize = 50;
 /// Looks at the queue in one run, and portions read, and so the writes of `list` too. 100,000 letters
 /// that are all for outside and for us take some 4,000.
-const MAX_STEPS: usize = 10_000;
+pub(crate) const MAX_STEPS: usize = 10_000;
 /// Times that a portion is cancelled, if some of it is still there.
 const TRIES: usize = 5;
 /// Before each but the first.
@@ -144,7 +144,7 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
-    fn of(restored_at: u64) -> Self {
+    pub(crate) fn of(restored_at: u64) -> Self {
         let (secs, micros) = (restored_at / 1_000_000, restored_at % 1_000_000);
         Self {
             // Below `TOP`, and another for 136 years.
@@ -434,7 +434,7 @@ pub(crate) struct Run<'a, D, L> {
     client: &'a Client<D>,
     whom: Whom<'a>,
     list: L,
-    steps: usize,
+    pub(crate) steps: usize,
     changed: bool,
     done: Cancelled,
 }

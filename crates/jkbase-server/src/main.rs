@@ -91,6 +91,7 @@ use crate::boot_reconcile::{
 use crate::cli::{Args, resolve_guest_kernel, resolve_hostname, validate_substrate_selection};
 use crate::data_disk::migrate_legacy_data_disks;
 use crate::log_shipper::LogShipper;
+use crate::metering_loop::SentByProxy;
 use crate::orphan_allocs::cleanup_orphans;
 use crate::platform::{Incarnations, PlatformState};
 use crate::shutdown::{DRAIN_GRACE, shutdown_signal, upgrade_flag_path};
@@ -104,6 +105,7 @@ use jkbase_control::store::{CDN_MARK_FILE, Store};
 use jkbase_egress::{self as egress, build_ca, mirror, peers as egress_peers};
 use jkbase_layer_plan as layer_plan;
 use jkbase_offsite::{self as offsite, db_backup_store, db_retention};
+use jkbase_proxy::storage::{StorageDownloads, StorageHost};
 use jkbase_proxy::{self, ActivityTracker, DomainMap, new_domain_map, new_routing_table};
 use jkbase_secret_file::{self as secret_file, key_pair as key_pair_file};
 use jkbase_storage::{objectstore_service, slow_remote};
@@ -446,6 +448,11 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         files_address = Some(boot::cdn::join(cdn, files_address, files, served)?);
     }
     proxy_config.files = files_address.clone();
+    let storage_downloads = StorageDownloads::new(served_deployments.clone());
+    proxy_config.storage = Some(StorageHost {
+        addr: format!("127.0.0.1:{}", args.storage_port),
+        downloads: storage_downloads.clone(),
+    });
     proxy_config.vm_ends = vm_ends;
     let proxy_port = proxy_config.http_port;
     let proxy_routes = routing_table.clone();
@@ -563,8 +570,11 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
             l4_plane: l4_plane.clone(),
             mail: mailbox_ports.sessions.clone(),
         },
-        static_edge,
-        files_address,
+        SentByProxy {
+            static_edge,
+            files_address,
+            storage_downloads,
+        },
     );
 
     boot::egress_proxies::spawn_egress_proxies(&args, &data_dir, public_any_proxy, build_peers);

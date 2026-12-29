@@ -74,7 +74,7 @@ fn config(proxy_port: u16, backend_port: u16, mail_addr: Option<String>) -> Prox
         platform_domain: "test.local".to_string(),
         cert_manager: None,
         api_addr: None,
-        storage_addr: None,
+        storage: None,
         auth_addr: None,
         mail_addr,
         domains: None,

@@ -108,12 +108,26 @@ fn a_projects_month_adds_up_its_vms() {
     for (row, n) in [("p", 1), ("p.db", 2), ("p-db", 100), ("p2", 100), ("o", 100), ("q.db", 100)] {
         let row = row.to_string();
         let (rx_bytes, tx_bytes, storage_bytes) = (10 * n, 100 * n, 1000 * n);
-        let s = UsageSample { row, generation: None, cpu_jiffies: n, rx_bytes, tx_bytes, storage_bytes, warm_seconds: n };
+        let s = UsageSample {
+            row,
+            generation: None,
+            cpu_jiffies: n,
+            rx_bytes,
+            tx_bytes,
+            storage_bytes,
+            warm_seconds: n,
+            storage_download_bytes: 5 * n,
+        };
         store.add_sample(&s, h0, 60);
     }
     let mtd = store.project_month_to_date("p", h0).unwrap();
     assert_eq!((mtd.cpu_jiffies, mtd.rx_bytes, mtd.tx_bytes, mtd.warm_seconds), (3, 30, 300, 3));
-    assert_eq!(mtd.bandwidth_bytes(), 330);
+    assert_eq!(mtd.storage_download_bytes, 15);
+    assert_eq!(
+        mtd.bandwidth_bytes(),
+        330,
+        "storage downloads are only shown"
+    );
     assert_eq!(mtd.storage_bytes, 1000);
     assert_eq!(store.sum_month_to_date("p", h0).unwrap().rx_bytes, 10, "one row");
 }

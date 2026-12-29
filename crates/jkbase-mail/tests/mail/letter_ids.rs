@@ -1,7 +1,7 @@
 //! Letters' `Message-ID`s, which the provider replaces, end to end against the real server side:
 //! follow-ups name the ids that their recipients have, and replies are matched to the writer's.
 
-mod common;
+use crate::common;
 
 use common::events::{Flaky, Ids};
 use common::gateway::*;

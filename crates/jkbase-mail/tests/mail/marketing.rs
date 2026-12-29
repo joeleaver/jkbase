@@ -3,7 +3,7 @@
 //! drops what was unsubscribed, and the re-subscribe form leads to a confirmation the edge sends
 //! on the project's own marketing tenant, whose link lifts only the ticked scopes.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

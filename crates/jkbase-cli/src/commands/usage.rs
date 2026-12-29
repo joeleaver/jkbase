@@ -35,6 +35,16 @@ fn bandwidth_line(usage: &serde_json::Value) -> String {
     )
 }
 
+/// Its own line, never part of the bandwidth: the server doesn't hold the cap against it. An older
+/// server has no such figure.
+fn storage_downloads_line(usage: &serde_json::Value) -> Option<String> {
+    let sent = usage["storage_download_bytes"].as_u64()?;
+    Some(format!(
+        "  Storage downloads: {} (shown only: not counted towards the bandwidth limit yet)",
+        fmt_bytes(sent)
+    ))
+}
+
 pub(super) const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 pub(super) async fn run_usage(project: Option<String>, api: String) -> anyhow::Result<()> {
@@ -63,6 +73,9 @@ pub(super) async fn run_usage(project: Option<String>, api: String) -> anyhow::R
     println!("Usage for '{project_id}' (month-to-date):");
     println!("  CPU:       {cpu:.1} cpu-seconds");
     println!("{}", bandwidth_line(&v));
+    if let Some(line) = storage_downloads_line(&v) {
+        println!("{line}");
+    }
     match storage_reserved {
         Some(r) => println!(
             "  Storage:   {} toward quota (data disks at full size; {} in use, billed)",
@@ -94,12 +107,18 @@ mod tests {
             bandwidth_line(&old),
             "  Bandwidth: 2.00 KiB (rx 1.00 KiB + tx 1.00 KiB)"
         );
+        assert_eq!(storage_downloads_line(&old), None);
         let new = json!({
-            "rx_bytes": 1024, "tx_bytes": 1024, "mail_bytes": 2048, "bandwidth_bytes": 4096
+            "rx_bytes": 1024, "tx_bytes": 1024, "mail_bytes": 2048, "bandwidth_bytes": 4096,
+            "storage_download_bytes": 8192
         });
         assert_eq!(
             bandwidth_line(&new),
             "  Bandwidth: 4.00 KiB (rx 1.00 KiB + tx 1.00 KiB + mail 2.00 KiB)"
+        );
+        assert_eq!(
+            storage_downloads_line(&new).unwrap(),
+            "  Storage downloads: 8.00 KiB (shown only: not counted towards the bandwidth limit yet)"
         );
     }
 }

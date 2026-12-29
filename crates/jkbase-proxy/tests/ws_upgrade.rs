@@ -114,7 +114,7 @@ fn base_config(proxy_port: u16) -> ProxyConfig {
         platform_domain: "test.local".to_string(),
         cert_manager: None,
         api_addr: None,
-        storage_addr: None,
+        storage: None,
         auth_addr: None,
         mail_addr: None,
         domains: None,

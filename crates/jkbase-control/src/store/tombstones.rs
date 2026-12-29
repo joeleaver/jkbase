@@ -34,6 +34,10 @@ pub struct ProjectTombstone {
     /// incarnation set later (a version named as the delete began) adds only what exceeds it.
     #[serde(default)]
     pub backup_retired: Usage,
+    /// The CDN zone it had, which holds the name until it is out of use. Its own record says that
+    /// too, unless it is damaged ([`cdn_damaged`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdn_zone: Option<u64>,
 }
 
 impl Store {
@@ -73,6 +77,7 @@ impl Store {
                     last_error: None,
                     generation: project.generation.clone(),
                     backup_retired: retired,
+                    cdn_zone: None,
                 };
                 tombs.insert(id, serde_json::to_vec(&tomb)?.as_slice())?;
             }

@@ -1,7 +1,7 @@
 name: CI
 
 # Two tiers from one workflow (docs/ci-tiers.md):
-# - per PR: clippy + build checks over the whole workspace, but only the fast tests of the crates
+# - per PR: clippy + build checks over the whole workspace, but only the tests of the crates
 #   the PR changes, not of those depending on them (tools/ci/scope.py, slow.py). A docs-only PR passes every required job
 #   without building: the check runs and succeeds, it is never skipped or path-filtered, because
 #   a path-filtered required check stays pending forever.
@@ -41,6 +41,8 @@ jobs:
       slow: ${{ steps.scope.outputs.slow }}
       ops: ${{ steps.scope.outputs.ops }}
       tests: ${{ steps.scope.outputs.tests }}
+      packages: ${{ steps.scope.outputs.packages }}
+      slow_packages: ${{ steps.scope.outputs.slow_packages }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -152,8 +154,9 @@ jobs:
           cargo clippy -p jkbase-substrate --features ceph --all-targets -- -D warnings
           cargo test -p jkbase-substrate --features ceph
 
-  # The fast tests: on a PR those of the crates `scope` names, on a push all. Always built for the
-  # whole workspace, because `-p` would give the dependencies other features than the cached build has.
+  # The fast tests: on a PR those of the crates `scope` names, on a push all. Always `--workspace`,
+  # because `-p` would give the dependencies other features than the cached build has; on a PR, TARGETS
+  # leaves out the test programs it doesn't run (tools/ci/targets.py). Every nextest call here takes it.
   # Each test is a process of its own. KVM/root/network-gated tests are #[ignore]d, so they are
   # skipped here. No retries: a test that fails now and then has a cause to fix.
   tests:
@@ -169,15 +172,20 @@ jobs:
         with:
           cache: tests
       - uses: ./.github/actions/nextest
+      - name: Which test programs
+        env:
+          PACKAGES: ${{ needs.scope.outputs.packages }}
+        run: |
+          targets="$(python3 tools/ci/targets.py $PACKAGES)"
+          echo "TARGETS=$targets" | tee -a "$GITHUB_ENV"
       - name: Build the tests
-        id: build
-        run: cargo nextest run --workspace --no-run --timings
+        run: cargo nextest run --workspace $TARGETS --no-run --timings
       - uses: ./.github/actions/rust-save
         with:
           cache: tests
       - name: Fast tests
         run: |
-          cargo nextest run --workspace --profile ci \
+          cargo nextest run --workspace $TARGETS --profile ci \
             -E "($WHICH) - ($(python3 tools/ci/slow.py filter)) - binary_id(jkbase-substrate::trybuild)"
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
@@ -195,34 +203,38 @@ jobs:
         run: python3 tools/ci/slow.py limit target/nextest/ci/junit.xml
       - name: Doctests
         run: cargo test --workspace --doc
-      # Those of the same crates that are not quick yet (tools/ci/slow-tests.txt), on PRs; after a merge `slow-tests` runs them all. It prints
-      # every test's time: one that has become quick can leave the list.
-      - name: Slow tests
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.scope.outputs.slow != 'false' }}
-        run: |
-          cargo nextest run --workspace --profile ci --no-tests warn --final-status-level pass \
-            -E "($WHICH) & ($(python3 tools/ci/slow.py filter))"
 
-  # Every crate's slow tests, after a merge: a PR runs only those of the crates it changes, and some guard
-  # restores and logins against a change in a crate underneath. `landing-gate` needs this job; it fails
-  # for a failed test, never for a slow one (the timeout is for one that hangs). When the list is empty,
-  # this job goes: nextest fails a run without tests.
+  # The tests that are not quick yet (tools/ci/slow-tests.txt), beside the quick ones: on a PR those of the
+  # crates it changes, after a merge all of them, because some guard restores and logins against a change in a
+  # crate underneath. It fails for a failed test, never for a slow one (the timeout is for one that hangs),
+  # and when the list names no test that is there. It builds its test programs itself: waiting for those of
+  # `tests` would put the two one after the other again. It prints every test's time: one that has become
+  # quick can leave the list. When the list is empty, this job goes.
   slow-tests:
-    if: github.event_name == 'push'
+    needs: scope
+    if: needs.scope.outputs.slow == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      WHICH: ${{ needs.scope.outputs.tests }}
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/rust
         with:
           cache: tests
       - uses: ./.github/actions/nextest
+      - name: Which test programs
+        env:
+          PACKAGES: ${{ needs.scope.outputs.slow_packages }}
+        run: |
+          targets="$(python3 tools/ci/targets.py $PACKAGES)"
+          echo "TARGETS=$targets" | tee -a "$GITHUB_ENV"
       - name: Build the tests
-        run: cargo nextest run --workspace --no-run
+        run: cargo nextest run --workspace $TARGETS --no-run
       - name: Slow tests
         run: |
-          cargo nextest run --workspace --profile ci --final-status-level pass \
-            -E "$(python3 tools/ci/slow.py filter)"
+          cargo nextest run --workspace $TARGETS --profile ci --final-status-level pass \
+            -E "($WHICH) & ($(python3 tools/ci/slow.py filter))"
 
   # The required check for the jobs in its `needs`. It runs whatever happened to them (a skipped required
   # check would count as passed) and is green only if each one ended as `scope` says it should.
@@ -230,7 +242,7 @@ jobs:
   # its being marked ready and the full run.
   build-test-lint:
     name: ${{ github.event.pull_request.draft && 'draft-lint' || 'build-test-lint' }}
-    needs: [scope, lint, substrate, tests]
+    needs: [scope, lint, substrate, tests, slow-tests]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -329,9 +341,9 @@ jobs:
       - name: CI scope selection (tools/ci/scope.py)
         if: steps.scope.outputs.docs_only != 'true'
         run: python3 tools/ci/scope.test.py
-      - name: CI limit and gate (tools/ci/slow.py, gate.py)
+      - name: CI test programs, limit and gate (tools/ci/targets.py, slow.py, gate.py)
         if: steps.scope.outputs.docs_only != 'true'
-        run: python3 tools/ci/slow.test.py && python3 tools/ci/gate.test.py
+        run: python3 tools/ci/targets.test.py && python3 tools/ci/slow.test.py && python3 tools/ci/gate.test.py
       # The console's index.html names every module and sheet by content hash; a stale hash
       # would let a browser mix module versions across a deploy.
       - name: console asset hashes current
@@ -344,25 +356,26 @@ jobs:
       - name: runtime bridge egress policy (netns)
         if: steps.scope.outputs.ops != 'false'
         run: sudo tools/setup-bridge.test.sh
-      # The real units, armed over a made-up server: does the watcher read the journal in its sandbox?
-      # Before the next step, which leaves a jkbase.service behind; this one takes all of its own away.
-      - name: backup watcher, armed (systemd)
+      # The backup watcher and its switch-off (docs/backup-watch.md), side by side: each waits far more than it works.
+      # First the real units, armed over a made-up server: does the watcher read the journal in its sandbox? It
+      # comes before the next step, which leaves a jkbase.service behind; this one takes all of its own away.
+      # The others, on made-up journals and with the switch-off cut off at every step, keep to a temporary
+      # directory for each test.
+      - name: backup watcher and its switch-off
         if: steps.scope.outputs.ops != 'false'
-        run: sudo tools/install-backup-watch.test.sh --systemd
+        run: |
+          tools/ci/together.sh \
+            "sudo tools/install-backup-watch.test.sh --systemd" \
+            "python3 tools/backup-watch/off.test.py" \
+            "python3 tools/backup-watch/ctl.test.py" \
+            "python3 tools/backup-watch/watch.test.py" \
+            "python3 tools/backup-watch/rule.test.py"
+          tools/install-backup-watch.test.sh
       # The script alone as an ordinary user (root can read everything), then with its drop-ins
       # under the mail edge's real sandbox settings.
       - name: check before each start (systemd)
         if: steps.scope.outputs.ops != 'false'
         run: tools/start-check.test.sh && sudo tools/start-check.test.sh --systemd
-      # The stop rule on made-up journals, and the switch-off cut off at every step (docs/backup-watch.md).
-      - name: backup watcher and its switch-off
-        if: steps.scope.outputs.ops != 'false'
-        run: |
-          python3 tools/backup-watch/rule.test.py
-          python3 tools/backup-watch/watch.test.py
-          python3 tools/backup-watch/off.test.py
-          python3 tools/backup-watch/ctl.test.py
-          tools/install-backup-watch.test.sh
       # Installs the rule on the runner and checks it against that Ubuntu release's own udev rules,
       # plus bcache-tools' (part of a server install): its rule probes disks by itself. `data-disks` is a
       # link here, so both of the rule's paths are checked.

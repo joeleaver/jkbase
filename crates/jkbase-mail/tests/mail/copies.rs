@@ -1,7 +1,7 @@
 //! One copy per recipient, end to end against the real server side: each recipient's copy is its
 //! own submission, with its own id, outcome and complaint.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};

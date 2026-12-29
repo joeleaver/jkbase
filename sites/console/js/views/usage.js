@@ -40,7 +40,11 @@ export function renderUsageView(project) {
         h("div", { style: "font-size:11px;color:#888;margin-top:3px" },
           "rx " + fmtBytes(u.rx_bytes) + " · tx " + fmtBytes(u.tx_bytes) +
           (u.mail_bytes ? " · mail " + fmtBytes(u.mail_bytes) : "") +
-          " · a dedicated database's traffic included")
+          " · a dedicated database's traffic included"),
+        // Older servers lack it.
+        u.storage_download_bytes != null ? h("div", { style: "font-size:11px;color:#888;margin-top:3px" },
+          "Storage downloads: " + fmtBytes(u.storage_download_bytes) +
+          " · shown only, not counted towards the bandwidth limit yet") : null
       ),
       h("div", {},
         h("div", { className: "section-desc" },
