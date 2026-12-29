@@ -22,6 +22,7 @@ async fn a_chunk_is_read_once_the_one_before_is_sent() {
         hosting_dir: h.dir.clone(),
         mode: EdgeMode::Serve,
         serve_projects: Default::default(),
+        switch: Default::default(),
         sample_one_in: 0,
         max_compares: 1,
         limits,
@@ -37,7 +38,8 @@ async fn a_chunk_is_read_once_the_one_before_is_sent() {
     };
     let project = edge.limits.project("p");
     let permit = edge.limits.try_body(&project).unwrap();
-    let mut body = metered(&edge, answer, &Arc::from("p"), &project, permit, None);
+    let lifetime = edge.served.lifetime("p");
+    let mut body = metered(&edge, answer, &Arc::from("p"), lifetime, &project, permit, None);
 
     let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(first.len(), MIN_CHUNK, "no memory for more");

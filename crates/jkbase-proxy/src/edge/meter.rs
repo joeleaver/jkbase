@@ -20,7 +20,7 @@ pub struct EdgeMeter {
 }
 
 impl EdgeMeter {
-    pub(crate) fn add(&self, project_id: &str, rx: u64, tx: u64) {
+    pub fn add(&self, project_id: &str, rx: u64, tx: u64) {
         if rx == 0 && tx == 0 {
             return;
         }

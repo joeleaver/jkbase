@@ -48,6 +48,7 @@ use crate::{ClientInfo, SharedState};
 use disk::{Charge, HostingRoot};
 use hyper::{Request, Response};
 use jkbase_common::served_deployment::{ServedDeployment, ServedDeployments};
+use jkbase_common::static_edge_switch::{Answers, Rule, StaticEdgeSwitch};
 use limits::ReadLimits;
 use pool::ReadPool;
 use request::EdgeRequest;
@@ -87,6 +88,8 @@ pub struct EdgeConfig {
     /// Projects the edge serves for real under [`EdgeMode::Compare`]. [`EdgeMode::Off`] still
     /// turns them off.
     pub serve_projects: HashSet<String>,
+    /// The operator's switch, over `mode` and `serve_projects`.
+    pub switch: StaticEdgeSwitch,
     /// Compare one request in this many (0: never).
     pub sample_one_in: u32,
     /// Comparisons in flight at once; a request finding none free isn't sampled.
@@ -105,6 +108,7 @@ pub struct StaticEdge {
 pub(crate) struct EdgeInner {
     mode: EdgeMode,
     serve_projects: HashSet<String>,
+    switch: StaticEdgeSwitch,
     sample_one_in: u32,
     served: ServedDeployments,
     hosting: HostingRoot,
@@ -137,6 +141,7 @@ impl StaticEdge {
             inner: Arc::new(EdgeInner {
                 mode: config.mode,
                 serve_projects: config.serve_projects,
+                switch: config.switch,
                 sample_one_in: config.sample_one_in,
                 served,
                 hosting,
@@ -198,9 +203,15 @@ enum Plan {
 
 impl EdgeInner {
     fn mode_for(&self, project_id: &str) -> EdgeMode {
-        match self.mode {
-            EdgeMode::Compare if self.serve_projects.contains(project_id) => EdgeMode::Serve,
-            mode => mode,
+        if self.mode == EdgeMode::Off {
+            return EdgeMode::Off;
+        }
+        match self.switch.rule(project_id) {
+            Rule::Stopped => EdgeMode::Off,
+            Rule::Set(Answers::Edge) => EdgeMode::Serve,
+            Rule::Set(Answers::Vm) => EdgeMode::Compare,
+            Rule::Flags if self.serve_projects.contains(project_id) => EdgeMode::Serve,
+            Rule::Flags => self.mode,
         }
     }
 
@@ -290,6 +301,7 @@ impl EdgeInner {
         let edge = self.clone();
         let pid = project_id.to_string();
         let looked_up = served.deployment_id.clone();
+        let lifetime = self.served.lifetime(project_id);
         let job = move |d: &disk::Disk| {
             resolve::resolve(edge.hosting.fd(d), &edge.tables, &pid, &served, &request)
         };
@@ -321,7 +333,15 @@ impl EdgeInner {
         let head_bytes = response_head_bytes(&answer);
         let pid: Arc<str> = Arc::from(project_id);
         let sending = visitor.map(|v| v.sending());
-        let body = body::metered(self, answer.body, &pid, &project, permit, sending);
+        let body = body::metered(
+            self,
+            answer.body,
+            &pid,
+            lifetime,
+            &project,
+            permit,
+            sending,
+        );
         self.meter.add(project_id, request_bytes, head_bytes);
         EdgeStats::bump(&self.stats.served);
         let mut resp = Response::new(body);
