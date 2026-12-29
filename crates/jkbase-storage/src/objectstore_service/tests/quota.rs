@@ -276,14 +276,14 @@ async fn overwrite_churn_stays_within_the_byte_cap() {
     ));
     let app = svc.into_router();
     let body = "x".repeat(1 << 20);
-    let put = |path: &str| {
-        let req = signed("PUT", path, &a.access_key_id, &a.secret_key, &body);
+    let put = |path: &str, body: &str| {
+        let req = signed("PUT", path, &a.access_key_id, &a.secret_key, body);
         let app = app.clone();
         async move { status_body(app.oneshot(req).await.unwrap()).await }
     };
-    assert_eq!(put("/bkt").await.0, StatusCode::OK);
+    assert_eq!(put("/bkt", "").await.0, StatusCode::OK);
     for i in 0..6 {
-        let (st, b) = put("/bkt/o1").await;
+        let (st, b) = put("/bkt/o1", &body).await;
         assert_eq!(st, StatusCode::OK, "overwrite {i}: {b}");
     }
     let root = dir.join("data").join("objectstore").join("proj");
@@ -299,7 +299,7 @@ async fn overwrite_churn_stays_within_the_byte_cap() {
     );
     // Past the quota sample TTL, so the gate re-measures the disk.
     tokio::time::sleep(QUOTA_TTL + Duration::from_millis(100)).await;
-    let (st, b) = put("/bkt/o2").await;
+    let (st, b) = put("/bkt/o2", &body).await;
     assert_eq!(st, StatusCode::OK, "{b}");
     let _ = std::fs::remove_dir_all(&dir);
 }
