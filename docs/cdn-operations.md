@@ -128,7 +128,9 @@ In the server's log, all starting with `cdn:`:
 | `ALARM: a zone's row can't be read` | "Damaged records" |
 | `ALARM: a zone's purges can't be read` | Deleted files may still be served from it: purge the whole zone in the dashboard |
 | `ALARM: the CDN is held` or `the CDN is held after a restore` | "After restoring the control store" |
-| `ALARM: the mark that shows a restore can't be written` | Free the disk or mend the permissions of the data directory. It goes on by itself |
+| `ALARM: the mark that shows a restore can't be written` | Mend the disk or the permissions of the data directory, **before the next restart**, which would hold the CDN. It goes on by itself |
+| `ALARM: a deleted project's name is free again` | "Deleting a project", the last paragraph |
+| `a zone can't be kept while held` | The text says what couldn't be told or done. The zone is stopped until the resume |
 | `ALARM: a zone's cap is above the restored budget` | Its budget was raised since the copy, or somebody set the cap by hand. Set the budget |
 | `ALARM: a zone had no limit at all when the records were restored` | It got the restored budget's. Find out who removed it |
 | `ALARM: our records call a zone free that isn't` | It is parked. "After restoring the control store", step 2 |
@@ -151,7 +153,8 @@ changed file may then still be served from the cache: renew in time.
 ## Deleting a project
 
 Its zone refuses everything at once. DNS is pointed away, and after ten minutes, when no resolver has the old answer,
-the hostname comes off; the zone is emptied, gets new secrets and the lowest cap, and is parked. Until then the
+the hostname comes off; the zone is emptied, gets a new secret for fetching from jkbase and the lowest cap, and is parked. Its token key stays:
+if this breaks off, it still tells that the zone is ours. Until then the
 project's name can't be registered again; whoever deletes it is told so, with the time. This wait is planned and logged as
 information, not as a failure. A restart begins the ten minutes anew. A hostname taken off while DNS still names the zone
 could be claimed by another customer of the provider.
@@ -167,7 +170,12 @@ tools/cdn-zones.py --account-key-file KEYFILE forget --zone ID --apply
 It forgets only zones on the record that the provider says are gone. The server notices too, at its next look, and stops asking for them.
 
 A zone whose first check failed was never ours to change: the server writes nothing to it, and parks it if its project is
-deleted. Look what it is before deleting it.
+deleted. If it serves, the log says so at once. Look what it is before deleting it.
+
+**Without a CDN key on the server,** a deleted project that has a zone keeps its name until the key is back; one without is deleted as ever. After a
+restore, a zone that is free by the copy may have been given to the deleted project since and answer to its name. Nobody can look without the key, so
+the name is freed all the same, and the log has an `ALARM` with those zones: look at them in the provider's dashboard, and stop one in use as in
+"After restoring the control store", step 2. With the key back, the server reports them itself.
 
 ## Damaged records
 
@@ -190,7 +198,7 @@ A copy doesn't know what happened after it was made: zones given out, stopped or
 notices that its store is a copy, and **holds the CDN until you say `jkbase cdn resume`**. While held:
 
 - **An honest project goes on.** Its zone serves if everything about it is right at the provider: open, with the key made for it, the project's
-  files address as its only hostname, and our settings. Its cache is emptied first.
+  files address as its only hostname, and our settings. Its cache is emptied first. If one of these can't be told or done, it is stopped.
 - **Nothing is opened, given out, raised or let go.** `on` is refused; a higher budget is recorded and in force after the resume; hostnames stay
   on their zones, and a deleted project's name stays taken.
 - **What stops or lowers acts at once:** the budget's end, `budget --set` to less or to 0, `off`, and deleting the project.
@@ -200,6 +208,7 @@ notices that its store is a copy, and **holds the CDN until you say `jkbase cdn 
 
 A project may spend what its zone's cap shows: the server always sets the cap to the budget less what was used elsewhere, so that is never more
 than the last budget, and may be more or less than the copy's. If it is more, or the zone had no cap, the log has an `ALARM`.
+Once lowered while held, it isn't raised again before the resume.
 
 **You learn of a hold** from the server's log (`ALARM: the CDN is held`, at the start and every 5 minutes), `jkbase cdn zones` and `jkbase cdn`.
 Nobody is mailed.
@@ -234,6 +243,7 @@ The database has a mark, and a file beside it, `<data-dir>/cdn-mark`, has the sa
 | A copy put in the database's place, however new; also while held, or a second time | Yes, unless nothing of the CDN changed since the copy |
 | The mark file is missing, damaged or another database's | Yes |
 | A restart, a crash at any moment, an upgrade, an older server version for a while and back | No |
+| A restart while the mark file can't be written (see below) | Yes |
 | A first start, or one on a server that never used the CDN | No |
 | **The whole disk or data directory put back, database and mark together** | **No: it can't be told.** Delete the mark file before the start |
 | A crash within the moment between the two writes, and then a restore of the copy made just before that write | No |
@@ -241,8 +251,10 @@ The database has a mark, and a file beside it, `<data-dir>/cdn-mark`, has the sa
 Whatever isn't noticed is still caught in part: at the start, every hour, and before a stop is reported, the server reads each zone on record.
 One that does more than its record allows is stopped if it is surely ours, else reported. But then the copy's budgets count at once.
 
-**The mark file can't be written** (disk full, permissions): the records are current, so everything serves on, but nothing is opened, given out,
-raised or let go until it can. The log says `ALARM`, and it ends by itself.
+**The mark file can't be written** (permissions, a failing disk; a full one doesn't stop it, except where files aren't changed in place, or the
+file isn't there yet): the records are current, so everything serves on, but nothing is opened, given out, raised or let go until it can. The log says
+`ALARM`, and it ends by itself once the cause is mended. **Mend it before you restart the server:** a file that is behind would hide a restore, so it
+was removed, and a start without it holds the CDN until `jkbase cdn resume`.
 
 ## Going back
 
