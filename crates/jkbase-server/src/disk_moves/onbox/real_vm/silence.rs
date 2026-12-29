@@ -120,11 +120,7 @@ impl Silent {
         }
         let paused = self.api("PATCH", "/vm", r#"{"state":"Paused"}"#);
         let resumed = self.api("PATCH", "/vm", r#"{"state":"Resumed"}"#);
-        let went = match self.goes_on(AWAKE) {
-            true => "went on",
-            false => "did not go on",
-        };
-        format!("the writes {went} after a pause ({paused}) and a resume ({resumed})")
+        woken(self.goes_on(AWAKE), &paused, &resumed)
     }
 
     fn goes_on(&self, within: Duration) -> bool {
@@ -202,6 +198,31 @@ impl Silent {
         let state = state.append(true).create(true);
         let mut state = state.open(self.dir.join("state")).unwrap();
         state.write_all(text.as_bytes()).unwrap();
+    }
+}
+
+/// What a pause and a resume did, by what each call answered. One without an answer may be carried out late
+/// or never, so that a silence after it may be the pause's own.
+fn woken(went_on: bool, paused: &str, resumed: &str) -> String {
+    let went = match went_on {
+        true => "went on",
+        false => "did not go on",
+    };
+    let calls = format!("a pause (answer: {paused}) and a resume (answer: {resumed})");
+    if [paused, resumed].iter().all(|a| a.starts_with("204 ")) {
+        return format!("the writes {went} after {calls}");
+    }
+    format!("unclear, as not both calls were done: the writes {went} after {calls}")
+}
+
+#[test]
+fn a_pause_without_an_answer_leaves_it_unclear() {
+    let (done, none) = ("204 in 0.001 s", "curl: (28) timed out 000 in 4.001 s");
+    let said = woken(false, done, done);
+    assert!(said.starts_with("the writes did not go on"), "{said}");
+    for (paused, resumed) in [(none, none), (none, done), (done, none)] {
+        let said = woken(false, paused, resumed);
+        assert!(said.starts_with("unclear") && said.contains(none), "{said}");
     }
 }
 
