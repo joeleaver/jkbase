@@ -75,9 +75,11 @@ fn server_unavailable(body: &'static str) -> Response<AgentBody> {
 /// A just-spawned server gets its startup window to start accepting (see
 /// `container_supervisor::readiness`): the request parks on the server's shared readiness signal
 /// — no connect polling of its own — so the first visitor after a cold boot is served, not 502'd.
-/// - process exited (crashed, or in restart backoff) and nothing accepts → 503 + `Retry-After`, at
-///   once. Still one connect first: a start command that daemonizes (`pm2 start`, `server &`)
-///   exits while its orphaned child serves the port, and that must keep being served;
+/// One who comes while a process is being started waits for that first, no longer than a window.
+/// - process exited (crashed, or in restart backoff) or its start failed, and nothing accepts →
+///   503 + `Retry-After`, at once. Still one connect first: a start command that daemonizes
+///   (`pm2 start`, `server &`) exits while its orphaned child serves the port, and that must keep
+///   being served;
 /// - still not accepting when the window ends → 503 + `Retry-After` (later requests don't wait);
 /// - was seen accepting, now refused → a real outage: 502, at once.
 ///
@@ -86,12 +88,13 @@ pub(crate) async fn connect_to_server(
     port: u16,
     readiness: &Readiness,
 ) -> Result<TcpStream, Response<AgentBody>> {
-    let phase = readiness.settled().await;
+    let seen = readiness.settled().await;
+    let phase = seen.phase;
     match TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await {
         Ok(stream) => {
             // A late binder past its window is promoted by its first successful connect (a no-op
             // after `Exited`: a daemonized orphan is served, but the phase stays terminal).
-            readiness.mark_ready();
+            readiness.connected(seen);
             Ok(stream)
         }
         Err(e) if phase == Phase::Exited => {
@@ -490,12 +493,17 @@ mod tests {
         let mut child = Command::new("true").spawn().unwrap();
         let r = Readiness::track("app", port, child.id(), Duration::from_secs(20));
         let _ = child.wait().await;
-        assert_eq!(r.settled().await, Phase::Exited);
+        assert_eq!(r.settled().await.phase, Phase::Exited);
         serve_app(port).await; // the "orphan"
         let agent = agent_in_front_of(port, r.clone()).await;
         let (status, _, body, _) = get(agent).await;
         assert_eq!((status, body.as_str()), (200, "hello"));
         assert_eq!(r.phase(), Phase::Exited, "Exited stays terminal");
+        // The supervisor starts the command again, which takes as long as the disk does.
+        r.next("app", port, None, Duration::from_secs(20));
+        let (status, _, body, took) = get(agent).await;
+        assert_eq!((status, body.as_str()), (200, "hello"));
+        assert!(took < AT_ONCE, "{took:?}");
     }
 
     /// Once an app has been seen accepting, a refused connect is a real outage: fail fast, 502.
@@ -506,7 +514,7 @@ mod tests {
         let r = Readiness::track("app", port, child.id(), Duration::from_secs(20));
         {
             let _l = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-            assert_eq!(r.settled().await, Phase::Ready);
+            assert_eq!(r.settled().await.phase, Phase::Ready);
         }
         until_refused(port).await;
         let agent = agent_in_front_of(port, r).await;
