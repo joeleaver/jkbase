@@ -24,6 +24,9 @@ members = [
     "crates/jkbase-s3",
     "crates/jkbase-backup",
     "crates/jkbase-keeper",
+    "crates/jkbase-storage",
+    "crates/jkbase-supervise",
+    "crates/jkbase-secret-file",
 ]
 
 # Shared package metadata; crates opt in with `license.workspace = true`.
@@ -49,6 +52,9 @@ jkbase-mail-admin = { path = "crates/jkbase-mail-admin" }
 jkbase-s3 = { path = "crates/jkbase-s3" }
 jkbase-backup = { path = "crates/jkbase-backup" }
 jkbase-objectstore = { path = "crates/jkbase-objectstore" }
+jkbase-storage = { path = "crates/jkbase-storage" }
+jkbase-supervise = { path = "crates/jkbase-supervise" }
+jkbase-secret-file = { path = "crates/jkbase-secret-file" }
 jkbuild-types = { path = "crates/jkbuild-types" }
 jkbuild = { path = "crates/jkbuild" }
 
@@ -115,8 +121,41 @@ opt-level = 3
 [profile.dev.package.rsa]
 opt-level = 3
 
-# The keeper's simulations open tens of thousands of age envelopes: minutes at opt-level 0,
-# most of it in the header parser.
+# Where the tests' time went (profiled 2026-12-29): the control store's free-page bitmaps and page
+# checksums, password hashes, content hashes, the envelopes' ciphers and JSON, each many times slower
+# at opt-level 0. Only the optimisation changes: overflow checks and debug assertions stay on.
+[profile.dev.package.redb]
+opt-level = 3
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.md-5]
+opt-level = 3
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.poly1305]
+opt-level = 3
+
+[profile.dev.package.serde_json]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+# Backup tests open many age envelopes, slow at opt-level 0:
+# most of the time goes in the header parser.
 [profile.dev.package.age]
 opt-level = 3
 

@@ -20,7 +20,7 @@ async fn a_refused_deploy_is_undone_after_the_client_hung_up() {
         .unwrap();
     let token = auth::generate_token();
     store
-        .save_api_token(&ApiToken {
+        .save_api_token(&auth::ApiToken {
             id: auth::generate_id(),
             tenant_id: "t1".into(),
             name: "default".into(),

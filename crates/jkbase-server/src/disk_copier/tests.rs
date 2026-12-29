@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::data_disk::DisksByRole;
-use crate::disk_health::moved::{NoAnswer, Refused, tests::counted};
+use crate::disk_health::moved::tests::counted;
 use crate::disk_health::mover::Look;
+use crate::offsite::disk_answers::{NoAnswer, Refused};
 use crate::offsite::disk_copy::Hold;
 use crate::vm_test_host::Host;
 use jkbase_orch::vm::{JailConfig, VmInstance};

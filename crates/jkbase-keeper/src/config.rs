@@ -322,7 +322,6 @@ impl RunLock {
     pub fn take(state_dir: &Path) -> Result<Self> {
         use std::os::fd::AsRawFd;
         let path = state_dir.join("run.lock");
-        crate::steps::step("take the lock")?;
         let f = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)

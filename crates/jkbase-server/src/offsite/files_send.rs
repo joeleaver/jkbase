@@ -64,7 +64,7 @@
 //! [`sealing_key`]: crate::slow_remote::keys::sealing_key
 
 use super::copy_turns::Turns;
-use super::files_ledger::{SWEEP, hand_over, sweep_page};
+use super::files_ledger::{Incarnation, SWEEP, hand_over, sweep_page};
 use super::files_resolve::{Doubts, LookUps, Resolved, resolve};
 use super::now_unix;
 use super::send_pass::Pass;
@@ -75,7 +75,7 @@ use anyhow::{Context, Result};
 use jkbase_backup::Sender;
 use jkbase_common::backup::WaitingWhy;
 use jkbase_control::project_gate::ProjectWriteGuard;
-use jkbase_control::store::{LedgerOwner, Store};
+use jkbase_control::store::Store;
 use jkbase_objectstore::{BackupJob, MarkOutcome, ObjectStore};
 use jkbase_seal::DataKey;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -126,25 +126,6 @@ impl Default for SendLimits {
             sweep: SWEEP,
             look: LookUps::default(),
         }
-    }
-}
-
-/// The incarnation a pass sends for: read under the gate, carried by every ledger write so a
-/// stale pass can't book onto a recreated slug.
-#[derive(Debug, Clone)]
-pub(crate) struct Incarnation {
-    pub(crate) id: String,
-    pub(crate) generation: String,
-    pub(crate) tenant: Option<String>,
-}
-
-impl Incarnation {
-    pub(crate) fn owner(&self) -> LedgerOwner<'_> {
-        LedgerOwner::of(self.tenant.as_deref(), &self.id)
-    }
-
-    pub(super) fn tag(&self) -> String {
-        format!("{}\0{}", self.id, self.generation)
     }
 }
 

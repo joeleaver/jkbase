@@ -3,7 +3,6 @@
 
 use super::check::{Before, Outcome, World, check};
 use super::judge::{Answer, HANG, OWN_WRITES, OwnDisk, Signals, Verdict, cpu_between};
-use super::moved::Refused;
 use super::own_disk::HostDisk;
 use super::report;
 use super::vms::Vms;
@@ -12,6 +11,7 @@ use crate::disk_copier::DiskCopier;
 use crate::disk_copier::onbox::jailed::slow::Slow;
 use crate::disk_recovery::onbox::record;
 use crate::handoff;
+use crate::offsite::disk_answers::Refused;
 use crate::offsite::disk_copy::{Devices, NotFrozen};
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
 use futures_util::FutureExt;

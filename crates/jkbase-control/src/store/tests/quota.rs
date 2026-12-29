@@ -33,8 +33,10 @@ fn tenant_quota_and_warm_usage_roundtrip() {
 
     // Warm-seconds accrue additively into the hour bucket and month-to-date.
     let hour = 1_000_000u64 / 3600 * 3600;
-    store.add_warm_usage("p", hour, 60).unwrap();
-    store.add_warm_usage("p", hour, 30).unwrap();
+    for warm_seconds in [60, 30] {
+        let held = UsageSample { row: "p".into(), warm_seconds, ..Default::default() };
+        store.add_sample(&held, hour, warm_seconds);
+    }
     assert_eq!(store.sum_month_to_date("p", hour).unwrap().warm_seconds, 90);
     let _ = std::fs::remove_file(path);
 }
@@ -86,6 +88,8 @@ fn quota_default_override_and_status() {
                 mail_received_per_day: 2000,
                 slow_storage_bytes_max: 5 << 30,
                 slow_read_bytes_per_month: 0,
+                files_requests_per_sec: None,
+                files_downloads: None,
             },
         )
         .unwrap();
@@ -167,5 +171,28 @@ fn quota_override_is_sparse_so_defaults_still_reach_it() {
     assert_eq!(q.bandwidth_bytes_per_month, DEFAULT_QUOTA.bandwidth_bytes_per_month);
     assert_eq!(q.build_seconds_per_month, DEFAULT_QUOTA.build_seconds_per_month);
     assert_eq!(q.build_vcpus, None);
+    let _ = std::fs::remove_file(path);
+}
+
+// An owner's write under way while the operator grants something must not put the old row back.
+#[test]
+fn a_quota_change_keeps_what_another_one_set_meanwhile() {
+    let (store, path) = tmp_db();
+    project(&store, "p", "t");
+    let db = &store;
+    std::thread::scope(|s| {
+        let owners = |current: &QuotaLimits| {
+            s.spawn(move || {
+                let grant = |q: &QuotaLimits| QuotaLimits { files_downloads: Some(4096), ..*q };
+                db.update_quota("p", |_| true, grant).unwrap().unwrap();
+            });
+            // Time for it to commit, if it could.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            QuotaLimits { max_buckets: 5, ..*current }
+        };
+        db.update_quota("p", |_| true, owners).unwrap().unwrap();
+    });
+    let q = store.get_quota("p").unwrap();
+    assert_eq!((q.max_buckets, q.files_downloads), (5, Some(4096)));
     let _ = std::fs::remove_file(path);
 }

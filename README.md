@@ -718,6 +718,46 @@ let body = s3.get_object_bytes("assets", "hello.txt").await?;
 Both speak the same SigV4 canonicalization the server verifies — no AWS SDK bloat. (Any AWS SDK also
 works: set path-style addressing and region `us-east-1`.)
 
+### Public files
+
+Objects are private unless you say otherwise. Name a bucket, or prefixes in it, in `jkbase.toml`, and from the
+next deploy anyone can download them, without a key and without waking your app:
+
+```toml
+[storage.public]
+assets = ["game/", "img/"]    # just these prefixes; [""] is the whole bucket
+
+[storage.private]
+assets = ["game/drafts/"]     # a private hole in a public prefix
+```
+
+```
+https://<project>.files.jkbase.app/assets/game/level-1.pak
+```
+
+(If the platform's operator has switched this address on.)
+
+- **`GET` and `HEAD` of one file.** No listing, no query strings. Anything not public answers the same 404 as a
+  file that doesn't exist. Slow-tier objects are never public.
+- **Paths are taken as written.** Encode spaces and other special characters as usual. A key with a `.` or `..`
+  segment, `//`, `\`, `%` or a control character has no public address: the request gets 400.
+- **Resuming works:** `Range` with `If-Range` and the `ETag`, and `If-None-Match` for a 304.
+- **Any site may load them** (`Access-Control-Allow-Origin: *`), including one that needs
+  cross-origin isolation. They are data, not pages: every answer has `Content-Security-Policy: sandbox`, so an HTML or SVG
+  file runs no scripts here. Put pages on your site.
+- **Caching is up to you.** An object's own `Cache-Control` is sent along; without one it is `public, max-age=60`.
+  A file you overwrite or make private stays in browsers for that long. For files whose name changes with their
+  content, upload with `public, max-age=31536000, immutable`.
+- **Making files private again** takes a deploy. New requests are refused at once, and running downloads end
+  within seconds. Deleting a file does the same without one. Overwriting a file lets running downloads finish with
+  the old version.
+- **It counts towards your bandwidth.** Over the monthly cap, downloads end and requests get 402. Per project:
+  500 requests a second (429 past that) and up to 1024 downloads at once (503), fewer when the server is busy.
+  Anyone can use these up, so **an installer must retry 429 and 503** after the seconds in `Retry-After`, and resume
+  what breaks off: a restart of the server ends downloads, and so may a very slow connection when all places are taken.
+- **Before a launch,** make sure the cap fits (100 GiB is about 48 installs of 2.1 GiB), and download each file once
+  so that it is in memory.
+
 ### Slow storage tier
 
 Cheap storage for files you rarely read: usually a fraction of a second slower to the first byte,
@@ -1084,7 +1124,7 @@ guest_port   = 9987              # REQUIRED — the loopback port your service b
 | `jkbase project create <name>` | Create a project |
 | `jkbase project list` | List your projects |
 | `jkbase project info <name>` | Show a project's details |
-| `jkbase project delete <name>` | Delete a project (and purge its data + secrets) |
+| `jkbase project delete <name> [--delete-mailboxes]` | Delete a project (and purge its data + secrets). One that has mailboxes asks for its name first, or takes the flag |
 | `jkbase deploy [--json]` | Build + deploy the current project |
 | `jkbase restart [--force] [--json]` | Restart the server, re-injecting secrets, **without** a rebuild |
 | `jkbase rollback [--version N] [--force]` | Roll back to a previous deployment |
@@ -1118,8 +1158,10 @@ grant up. With the admin
 token, `jkbase quota --set-build-mem-mib N` sizes a project's build VMs (1024–32768 MiB; `0` returns
 it to the server default). `--set-build-timeout SECS` gives its build VMs longer to run
 (1800–3600 s; default 1800, which is 30 minutes) and `--set-build-vcpus N` more CPUs (1–16;
-default 4); `0` clears either. The timeout only lengthens the offline compile: the network window
-before the seal stays a fixed 600 s for every project. Tenants can't set any of the three. A longer
+default 4); `0` clears either. `--set-files-requests-per-sec N` (default 500) and
+`--set-files-downloads N` (default 1024) are the operator's too: a project's limits at the public files
+address (`docs/files-address.md`). The timeout only lengthens the offline compile: the network window
+before the seal stays a fixed 600 s for every project. Tenants can't set any of these. A longer
 timeout holds its memory longer: the build next in line may wait for a running one to end, about
 30 minutes behind default builds and 60 behind a project granted more. Every build VM on the host
 reserves its memory (guest RAM plus VMM headroom) from one shared budget (`jkbase-server --build-mem-budget-mib`, default 18432 — four

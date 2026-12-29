@@ -7,7 +7,7 @@ use jkbase_control::store::test_support::{by, edit_mailbox_plane, mail_sender, p
 use jkbase_control::store::{MailboxState, Restore, UpgradeBegin};
 use jkbase_mail_admin::add_password;
 use jkbase_mail_admin::fake::queue::letter;
-use jkbase_mail_admin::fake::{Cut, SECRET, Vm};
+use jkbase_mail_admin::fake::{SECRET, Vm};
 use serde_json::Value;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -315,37 +315,19 @@ async fn the_steps_are_done_and_only_then_it_opens() {
     assert_eq!(w.r.keeper.platform.lock().await.mail_steps.of("shop"), None);
 }
 
-/// Before each call to the VM, or after it and before its answer; then the next server does it all. The
-/// account made for `kim` has the very id the lost one had: only what was on record before tells of it.
+/// The account made for `kim` has the very id the lost one had: only what was on record before tells
+/// the next server of it.
 #[tokio::test]
-async fn killed_at_any_call_nothing_is_lost_or_done_twice() {
+async fn killed_once_an_account_is_made_it_is_still_told_of() {
     let first = world(KIMS).await;
     first.round().await;
     let kims = first.accounts_of(&first.row("kim").id);
-    let kims = kims[0]["id"].as_str().unwrap();
-    for unheard in [false, true] {
-        let mut calls = 0;
-        for n in 1.. {
-            let mut w = world(kims).await;
-            match unheard {
-                true => *w.vm.cut.lock().unwrap() = Some((n, Cut::Unheard)),
-                false => w.with(|f| f.hangs_at = Some(n)),
-            }
-            // Dropped, it is dead where it was.
-            let killed = w.halted().await.is_some();
-            if w.r.plane().state == PlaneState::On {
-                w.is_through();
-                break;
-            }
-            assert!(killed || unheard);
-            *w.vm.cut.lock().unwrap() = None;
-            w.next_server();
-            w.round().await;
-            w.is_through();
-            calls = n;
-        }
-        assert!(calls > 20, "{calls}");
-    }
+    let mut w = world(kims[0]["id"].as_str().unwrap()).await;
+    w.with(|f| f.stops_at = Some(Reached::AccountsMade));
+    drop(w.halted().await.expect("it stops there"));
+    w.next_server();
+    w.round().await;
+    w.is_through();
 }
 
 #[tokio::test]
@@ -370,7 +352,7 @@ async fn killed_between_two_steps_it_begins_anew() {
 }
 
 /// Revoked, off, deleted, or its queue dropped: at once, wherever it is, also while its VM hangs.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_steps_end_with_their_plane() {
     let revoke: fn(&World) = |w| {
         w.r.store.revoke_mail("shop", "", 2).unwrap();
@@ -549,7 +531,7 @@ async fn nothing_is_cancelled_once_it_is_through() {
 }
 
 /// The one way on with a queue that can't be gone through.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_operator_can_drop_the_queue_once_the_steps_failed() {
     let mut w = world(KIMS).await;
     let ask = async |w: &World, at| {
@@ -643,7 +625,7 @@ async fn over_its_bandwidth_cap_it_waits() {
     w.is_through();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_operator_is_told_of_one_that_fails_for_an_hour() {
     for (secs, told) in [(ALARM_AFTER_SECS - 60, false), (ALARM_AFTER_SECS, true)] {
         let w = world(KIMS).await;

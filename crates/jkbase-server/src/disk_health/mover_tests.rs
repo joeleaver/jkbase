@@ -2,10 +2,10 @@
 
 use super::super::check::tests::Fake;
 use super::super::judge::{Answer, OwnDisk, Signals};
-use super::super::moved::Refused;
 use super::super::moved::tests::counted;
 use super::*;
 use crate::adoption::proc_starttime;
+use crate::offsite::disk_answers::Refused;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `id` hung after a move of a server before this one.

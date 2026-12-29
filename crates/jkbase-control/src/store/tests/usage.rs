@@ -106,8 +106,10 @@ fn a_projects_month_adds_up_its_vms() {
     let (store, _p) = tmp_db();
     let h0 = month_start_epoch(1_700_000_000);
     for (row, n) in [("p", 1), ("p.db", 2), ("p-db", 100), ("p2", 100), ("o", 100), ("q.db", 100)] {
-        store.add_usage(row, h0, n, 10 * n, 100 * n, 1000 * n, 60).unwrap();
-        store.add_warm_usage(row, h0, n).unwrap();
+        let row = row.to_string();
+        let (rx_bytes, tx_bytes, storage_bytes) = (10 * n, 100 * n, 1000 * n);
+        let s = UsageSample { row, generation: None, cpu_jiffies: n, rx_bytes, tx_bytes, storage_bytes, warm_seconds: n };
+        store.add_sample(&s, h0, 60);
     }
     let mtd = store.project_month_to_date("p", h0).unwrap();
     assert_eq!((mtd.cpu_jiffies, mtd.rx_bytes, mtd.tx_bytes, mtd.warm_seconds), (3, 30, 300, 3));

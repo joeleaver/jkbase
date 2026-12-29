@@ -28,7 +28,7 @@ use super::free::{Holders, OpenElsewhere};
 use super::holders::Machine;
 use super::mark::{self, FileIs, Mark};
 use super::place::{Places, Step};
-use crate::slow_remote::tests::fake_s3::FakeS3;
+use crate::slow_remote::fake_s3::FakeS3;
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::vm_paths;
 use jkbase_control::store::{BackupCopy, Project, SentObject, SnapshotMeta, Store};
@@ -129,7 +129,11 @@ async fn old() -> Old {
 
 /// Copies are told apart by the second they were taken in.
 fn next_second() {
-    let now = now_unix();
+    past(now_unix());
+}
+
+/// Wait until the second `now` is over.
+fn past(now: u64) {
     while now_unix() == now {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -147,7 +151,10 @@ impl Old {
     /// Copy `project`'s disk, with `n` on it.
     async fn copy(&self, project: &str, n: u8) -> (BackupCopy, Vec<u8>) {
         let image = self.write(project, n);
-        next_second();
+        let items = self.r.store.list_backup_items(project).unwrap();
+        for c in items.iter().flat_map(|(id, _)| self.r.copies(id)) {
+            past(c.taken_unix);
+        }
         let (p, item) = &self.of[project];
         let (devices, turn) = (self.r.devices(), Turn::default());
         let done = (self.r.worker)

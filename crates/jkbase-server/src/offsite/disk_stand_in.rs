@@ -3,13 +3,13 @@
 //! at two snapshots at once, and at a device still open where it must be closed.
 
 use super::config::Setup;
+use super::disk_answers::NoAnswer;
 use super::disk_copy::{Devices, Disk, Frozen, Hold, NotFrozen, Stamp, Whose};
 use super::disk_limits::{DiskLimits, FsRoom};
 use super::keys::BackupKeys;
 use super::worker::Worker;
-use crate::disk_health::moved::NoAnswer;
 use crate::mail_vm::restore_mark;
-use crate::slow_remote::tests::fake_s3::{FakeS3, FakeState};
+use crate::slow_remote::fake_s3::{FakeS3, FakeState};
 use anyhow::{Result, anyhow};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;

@@ -21,7 +21,7 @@
 mod hold;
 
 use crate::agent_client::sync_agent;
-use crate::disk_health::moved::{Known, Refused, SlowAnswer};
+use crate::disk_health::moved::Known;
 use crate::disk_health::mover::{Baseline, Mover, NoBaseline, SETTLES, owner};
 use crate::disk_moves::{LEAVING, On, Vm, doubt, there};
 use crate::disk_recovery::Site;
@@ -29,6 +29,7 @@ use crate::disk_sweep::{Running, not_left_paused, sweep_disk};
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::mail_vm::restore_mark;
 use crate::offsite::Offsite;
+use crate::offsite::disk_answers::{Refused, SlowAnswer};
 use crate::offsite::disk_copy::{Devices, Disk, Frozen, NotFrozen, Stamp, Whose};
 use crate::platform::PlatformState;
 use crate::sleeps::Writing;

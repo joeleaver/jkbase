@@ -30,12 +30,9 @@ pub mod reread;
 pub mod rules;
 pub mod run;
 pub mod scan;
-mod steps;
 pub mod tell;
 pub mod view;
 pub mod vm;
 
 #[cfg(test)]
 mod fake_s3;
-#[cfg(test)]
-mod sim;

@@ -1,6 +1,5 @@
-//! Tenants, their API tokens and token authentication.
+//! Tenants.
 
-use super::token_replace::TokenRow;
 use super::*;
 
 impl Store {
@@ -36,17 +35,6 @@ impl Store {
         Ok(tenants)
     }
 
-    pub fn save_api_token(&self, token: &ApiToken) -> Result<()> {
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(API_TOKENS)?;
-            let data = serde_json::to_vec(token)?;
-            table.insert(token.id.as_str(), data.as_slice())?;
-        }
-        txn.commit()?;
-        Ok(())
-    }
-
     pub fn find_tenant_by_email(&self, email: &str) -> Result<Option<Tenant>> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(TENANTS)?;
@@ -72,32 +60,5 @@ impl Store {
             }
         }
         Ok(projects)
-    }
-
-    pub fn authenticate(&self, raw_token: &str) -> Result<Option<Tenant>> {
-        Ok(self
-            .authenticate_token(raw_token)?
-            .map(|(tenant, _)| tenant))
-    }
-
-    /// Whose token `raw_token` is, and the token's id. The first use of one that replaces another
-    /// ends that other.
-    pub fn authenticate_token(&self, raw_token: &str) -> Result<Option<(Tenant, String)>> {
-        let txn = self.db.begin_read()?;
-        let tokens_table = txn.open_table(API_TOKENS)?;
-        let tenants_table = txn.open_table(TENANTS)?;
-
-        for entry in tokens_table.iter()? {
-            let (_key, value) = entry?;
-            let row: TokenRow = serde_json::from_slice(value.value())?;
-            if auth::verify_token(raw_token, &row.token.token_hash)
-                && let Some(tenant_data) = tenants_table.get(row.token.tenant_id.as_str())?
-            {
-                let tenant: Tenant = serde_json::from_slice(tenant_data.value())?;
-                return Ok(self.admit(row)?.map(|id| (tenant, id)));
-            }
-        }
-
-        Ok(None)
     }
 }

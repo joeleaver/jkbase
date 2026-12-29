@@ -1,0 +1,28 @@
+name: Save the build cache
+description: Saves what action `rust` restores under the same name. Develop only.
+inputs:
+  cache:
+    description: the cache's name
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
+      # Compiler state is kept only for the crates that take long: that of a hundred small test programs
+      # would double the cache and saves nothing.
+      run: |
+        python3 tools/ci/mtimes.py save
+        find target/debug/incremental -mindepth 1 -maxdepth 1 \
+          ! -name 'jkbase_server-*' ! -name 'jkbase_control-*' ! -name 'jkbase_agent-*' -exec rm -rf {} +
+        du -sh target/debug/*
+    - uses: actions/cache/save@v5
+      if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
+      continue-on-error: true
+      with:
+        path: |
+          target
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: ${{ inputs.cache }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'sdk/rust/Cargo.toml', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}-${{ github.sha }}

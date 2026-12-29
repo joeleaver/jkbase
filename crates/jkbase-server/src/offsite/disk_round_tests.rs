@@ -255,7 +255,7 @@ async fn retries_are_timed_by_failures_in_a_row() {
 /// one line in the log, and copied as soon as it may be.
 #[tokio::test]
 async fn a_vm_that_isnt_to_be_moved_waits_without_a_failure() {
-    use crate::disk_health::moved::Refused;
+    use crate::offsite::disk_answers::Refused;
     let r = rig().await;
     let (_, item) = r.project("p", "t");
     let mut state = state();
@@ -644,7 +644,7 @@ fn an_error_is_told_by_what_ended_it_or_where() {
         assert_eq!(why(&e.context(Stage::Read)), want);
     }
     assert_eq!(why(&Ended::Unwritten.into()), Other);
-    let slow = || anyhow::Error::from(crate::disk_health::moved::SlowAnswer);
+    let slow = || anyhow::Error::from(crate::offsite::disk_answers::SlowAnswer);
     assert_eq!(why(&slow().context("x").context(Stage::Freeze)), SlowAnswer);
     assert_eq!(why(&slow().context(Stage::Exact)), SlowAnswer);
     // Sealing reads the disk and writes our file: whose failure it was is told apart.

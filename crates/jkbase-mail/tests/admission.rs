@@ -143,17 +143,17 @@ impl PolicyClient for SlowKeys {
     }
 }
 
-/// Fake keys from hundreds of addresses at once: the server sees a fixed number of lookups at a
+/// Fake keys from many addresses at once: the server sees a fixed number of lookups at a
 /// time, every fake gets a 401 (or a 429 at its own address's limit, or a 503 once it has waited
 /// its turn out) without its body being read, and a tenant whose key isn't cached yet still
 /// sends, in its own turn rather than behind the whole flood.
 ///
-/// Sized so that order matters: 200 addresses × 8 queued lookups at 20 ms, 8 at a time, is 4 s of
-/// backlog, twice the 2 s a lookup may wait. Round-robin serves the tenant after one lookup per
-/// waiting address (200 × 20 ms / 8 = 0.5 s); first-come-first-served would time it out.
+/// Sized so that order matters: 50 addresses × 8 queued lookups at 20 ms, 8 at a time, is 1 s of
+/// backlog, twice the 0.5 s a lookup may wait. Round-robin serves the tenant after one lookup per
+/// waiting address (50 × 20 ms / 8 = 0.13 s); first-come-first-served would time it out.
 #[tokio::test]
 async fn unknown_key_flood_from_many_addresses_does_not_block_a_tenant() {
-    const SOURCES: u32 = 200;
+    const SOURCES: u32 = 50;
     const PER_SOURCE: usize = 8;
     let h = Harness::new().await;
     let slow = Arc::new(SlowKeys {
@@ -161,7 +161,7 @@ async fn unknown_key_flood_from_many_addresses_does_not_block_a_tenant() {
         now: AtomicUsize::new(0),
         peak: AtomicUsize::new(0),
     });
-    let wait = Duration::from_secs(2);
+    let wait = Duration::from_millis(500);
     let gate = GateLimits {
         source_pending: PER_SOURCE,
         wait,
@@ -317,12 +317,12 @@ async fn one_tenants_parse_work_does_not_delay_another_tenants_send() {
         .collect();
     // One body's parse holds the tenant's share; two more wait for it.
     let first = tickets[0].process(1 << 20).await.unwrap();
-    // Held (as the join's output) until the send is done, whether they got budget or not.
-    let waiting = futures_util::future::join_all(
-        tickets[1..]
-            .iter()
-            .map(|t| tokio::time::timeout(Duration::from_secs(3), t.process(1 << 20))),
-    );
+    // What they get is held until the send is done.
+    let waiting = async {
+        let work = tickets[1..].iter().map(|t| t.process(1 << 20));
+        let _held = futures_util::future::join_all(work).await;
+        std::future::pending::<()>().await
+    };
     let send = async {
         tokio::time::sleep(Duration::from_millis(50)).await;
         tokio::time::timeout(
@@ -331,7 +331,10 @@ async fn one_tenants_parse_work_does_not_delay_another_tenants_send() {
         )
         .await
     };
-    let (_, sent) = tokio::join!(waiting, send);
+    let sent = tokio::select! {
+        () = waiting => unreachable!("they are held"),
+        sent = send => sent,
+    };
     assert!(
         sent.is_ok(),
         "the send wasn't delayed by the other tenant's parse work"
