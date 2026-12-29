@@ -1,7 +1,7 @@
 //! The loop that makes what runs match what the store says of each project's mailboxes: first boot
 //! and retries, a larger disk, other facts, and the end of a plane that is off, revoked, deleted
-//! or replaced; and a VM that died or hangs is started again. One step at a time per project; the
-//! projects don't wait for each other, and an end never waits for a boot.
+//! or replaced; and a VM that died or hangs, be it only on its disk, is started again. One step at a
+//! time per project; the projects don't wait for each other, and an end never waits for a boot.
 //!
 //! **The order of an end:** the state changes first (in the store, by whoever ends it), then the
 //! client sessions are cut, the VM is proven dead, what belongs to it is removed, and only then is
@@ -17,6 +17,7 @@ use super::watch::{self, Seen};
 use super::{available, forward, places, restored, stop, upgrade};
 use crate::boot::Planes;
 use crate::cli::Args;
+use crate::disk_health::left::{StillHung, last_look};
 use crate::layer_plan;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle, unix_now};
@@ -31,7 +32,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Semaphore};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 const EVERY: Duration = Duration::from_secs(5);
 /// How often the log says that a restore keeps a mail VM down.
@@ -116,6 +117,8 @@ enum Next {
 #[derive(Clone, Copy, Default)]
 struct Differs {
     dead: bool,
+    /// By the disk check, which has done for it what it can.
+    disk_hangs: bool,
     /// Never of one that runs: what it has open is the last there is of the mail.
     disk_lost: bool,
     disk_grows: bool,
@@ -150,7 +153,7 @@ fn next(left: bool, plane: Option<&MailboxPlane>, differs: Differs) -> Next {
         _ if upgrade::to_undo(plane) => Next::Undo,
         PlaneState::Starting => Next::Boot,
         PlaneState::Failed => Next::Retry,
-        PlaneState::On if differs.dead => Next::Revive,
+        PlaneState::On if differs.dead || differs.disk_hangs => Next::Revive,
         PlaneState::On if differs.disk_lost => Next::Lost,
         // Before the disk, whose room may never come: it can be what ends a restore's hold.
         PlaneState::On if differs.facts => Next::Tell,
@@ -274,13 +277,20 @@ impl Keeper {
         }
     }
 
-    /// Whether the VM of `plane`, which is `on`, died or hasn't answered for too long.
-    async fn dead(&self, plane: &MailboxPlane) -> bool {
+    /// Whether the VM of `plane`, which is `on`, is to be started again: it died, hasn't answered for too
+    /// long, or hangs on its disk.
+    async fn to_revive(&self, plane: &MailboxPlane) -> Option<Differs> {
         let id = vm_id(&plane.project_id, VmRole::Mail);
         let seen = watch::look(&self.platform, &id).await;
-        self.pace(|p| match seen {
+        let disk_hangs = seen == Seen::DiskHangs;
+        let dead = self.pace(|p| match seen {
             Seen::Dead => true,
             Seen::Silent => p.silent(&plane.mbx_id),
+            // Its answers make up for nothing.
+            Seen::DiskHangs => {
+                p.rests(&plane.mbx_id);
+                false
+            }
             Seen::Answers => {
                 p.answered(&plane.mbx_id);
                 false
@@ -289,6 +299,11 @@ impl Keeper {
                 p.rests(&plane.mbx_id);
                 false
             }
+        });
+        (dead || disk_hangs).then_some(Differs {
+            dead,
+            disk_hangs,
+            ..Differs::default()
         })
     }
 
@@ -301,11 +316,8 @@ impl Keeper {
         if plane.state != PlaneState::On {
             return Ok(Differs::default());
         }
-        if self.dead(plane).await {
-            return Ok(Differs {
-                dead: true,
-                ..Differs::default()
-            });
+        if let Some(differs) = self.to_revive(plane).await {
+            return Ok(differs);
         }
         let wanted = store.mail_disk_mib(&plane.project_id)?;
         let has = places::disk_mib(data_dir, &plane.project_id)?;
@@ -319,6 +331,7 @@ impl Keeper {
         };
         Ok(Differs {
             dead: false,
+            disk_hangs: false,
             disk_lost: sleeps && has.is_none(),
             disk_grows: has.is_some_and(|has| wanted > has),
             facts: self.facts_differ(store, data_dir, plane),
@@ -373,6 +386,17 @@ impl Keeper {
         if !may {
             return Ok(());
         }
+        // It takes seconds, so before it gets one of the few places.
+        let hung = match differs.disk_hangs {
+            true => match last_look(&self.platform, &id).await {
+                Ok(hung) => Some(hung),
+                Err(why) => {
+                    debug!(%project, why, "mail VM isn't started again for its disk now");
+                    return Ok(());
+                }
+            },
+            false => None,
+        };
         let Ok(_slot) = slots.try_acquire() else {
             return Ok(());
         };
@@ -407,6 +431,9 @@ impl Keeper {
                 undone?;
             }
             (Next::Revive, Some(plane)) => {
+                if let Some(hung) = hung {
+                    return self.revive_hung(&store, &plane, hung).await;
+                }
                 error!(%project, "mail VM died or doesn't answer; starting it again from cold");
                 self.pace(|p| p.died(&plane.mbx_id));
                 // The state first, so that no client wakes it before its boot.
@@ -462,6 +489,30 @@ impl Keeper {
             }
             (Next::Nothing, _) | (_, None) => {}
         }
+        Ok(())
+    }
+
+    /// Under the lock that the last look was taken with, so that it is that VM that goes down.
+    async fn revive_hung(
+        &self,
+        store: &Store,
+        plane: &MailboxPlane,
+        hung: StillHung,
+    ) -> Result<()> {
+        let project = &plane.project_id;
+        // Switched off meanwhile, or it has other work to do first: this VM isn't ours to end here.
+        if (store.step_mailbox_plane(plane, PlaneStep::Starting)?).is_none() {
+            return Ok(());
+        }
+        self.pace(|p| p.died(&plane.mbx_id));
+        error!(
+            %project, no_steps = hung.no_steps, report = %hung.report.display(),
+            "mail VM's disk doesn't answer, and the disk check has no step left for it; starting it again from cold"
+        );
+        self.sessions.cut_vm(hung.vm.id());
+        hung.note("the mail keeper starts the VM again from cold")
+            .await;
+        stop::stop_held(&self.platform, hung.vm).await?; // or else the boot sees to it
         Ok(())
     }
 

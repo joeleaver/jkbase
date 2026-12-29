@@ -279,12 +279,12 @@ fn what_comes_next() {
     assert_eq!(of("on", lost), Next::Lost);
     assert_eq!(of("on", grows), Next::Grow);
     assert_eq!(of("on", facts), Next::Tell);
-    let dead = Differs {
-        dead: true,
-        ..grows
-    };
-    assert_eq!(of("on", dead), Next::Revive);
-    assert_eq!(of("revoked", dead), Next::Stop);
+    let (mut dead, mut hangs) = (grows, facts);
+    (dead.dead, hangs.disk_hangs) = (true, true);
+    for d in [dead, hangs] {
+        let then = ["on", "starting", "upgrading", "revoked"].map(|s| of(s, d));
+        assert_eq!(then, [Next::Revive, Next::Boot, Next::Nothing, Next::Stop]);
+    }
     assert_eq!(
         next(true, Some(&plane("starting", false, 640)), same),
         Next::Remove
