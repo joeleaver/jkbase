@@ -125,6 +125,10 @@ impl Hands for VmHands {
         self.vms.moves.known(&vm.id, &vm.fc) == Some(Known::Hung)
     }
 
+    fn is_off(&self) -> bool {
+        self.vms.is_off()
+    }
+
     async fn report(&self, line: String) {
         report::add(&self.aside, &self.id, self.path.clone(), line).await;
     }

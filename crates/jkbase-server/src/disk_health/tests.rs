@@ -97,12 +97,12 @@ async fn turned_off_it_begins_no_step() {
     let n = host.plat().await.vm_incarnations.current(APP).unwrap();
     let log = Kept::default();
     let _log = log.capture();
-    checks.is_off = true;
+    checks.vms.turn(true);
     hear(&mut checks, APP, n, Verdict::Guest).await;
     assert_eq!(log.count("the check was turned off"), 1);
     assert!(!guest.was_asked("disk="));
     // As it would have.
-    checks.is_off = false;
+    checks.vms.turn(false);
     hear(&mut checks, APP, n, Verdict::Guest).await;
     assert!(guest.was_asked("disk="));
 }
@@ -274,14 +274,14 @@ async fn a_file_turns_it_off_and_on_again() {
         checks.askers.len() == 1
     })
     .await;
-    assert!(checks.is_off);
+    assert!(checks.vms.is_off());
     std::fs::remove_file(&file).unwrap();
     checks.round().await;
-    assert!(checks.is_off && checks.askers.len() == 1);
+    assert!(checks.vms.is_off() && checks.askers.len() == 1);
     checks.asked.abort_all();
     until("it is on again", async || {
         checks.round().await;
-        !checks.is_off
+        !checks.vms.is_off()
     })
     .await;
 }

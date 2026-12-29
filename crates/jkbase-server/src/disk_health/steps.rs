@@ -15,6 +15,8 @@ use tracing::{debug, error, info, warn};
 pub(super) const TAKES_EFFECT: Duration = Duration::from_secs(30);
 /// For the look before a step.
 const LOOK_WAIT: Duration = Duration::from_secs(10);
+/// Why no step follows.
+pub(super) const TURNED_OFF: &str = "the check was turned off";
 const ASK_AGAIN: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +57,8 @@ pub(super) trait Hands {
     /// The VM hung before its disk was moved, and the copy was begun all the same: it may be the last
     /// there is.
     fn is_copied_hung(&self, vm: &Vm<Self>) -> bool;
+    /// The operator turned the check off.
+    fn is_off(&self) -> bool;
     /// A line for the hang's report.
     async fn report(&self, line: String);
 }
@@ -93,6 +97,10 @@ pub(super) async fn run<H: Hands>(h: &H, id: &str, incarnation: u64, found: &Out
             h.report("its copy goes on: it was begun although the VM hung".into())
                 .await;
             break;
+        }
+        // It may have been since the hang was found, or since the step before.
+        if h.is_off() {
+            return ended(went, h, id, TURNED_OFF).await;
         }
         let did = match step {
             Step::PauseAndResume => h.pause_and_resume(&vm).await,

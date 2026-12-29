@@ -104,7 +104,8 @@ struct Checks {
     reports: JoinSet<(String, u64, Option<PathBuf>)>,
     host: HostAlert,
     held_up: HeldUp,
-    is_off: bool,
+    /// It was said that the check waits to be on again.
+    is_wait_said: bool,
 }
 
 impl Checks {
@@ -117,7 +118,7 @@ impl Checks {
             reports: JoinSet::new(),
             host: HostAlert::new(Instant::now()),
             held_up: HeldUp::new(Instant::now()),
-            is_off: false,
+            is_wait_said: false,
         }
     }
 
@@ -142,7 +143,7 @@ impl Checks {
             );
         }
         self.look_for_the_switch().await;
-        if self.is_off {
+        if self.vms.is_off() {
             return;
         }
         self.held_up.look(self.records.held_up(), Instant::now());
@@ -176,12 +177,25 @@ impl Checks {
 
     async fn look_for_the_switch(&mut self) {
         // With no answer in time, as while the host's disk hangs, it stays as it was.
-        let is_off = self.vms.is_turned_off().await.unwrap_or(self.is_off);
-        // The last questions go on to their end, and only then are there new ones: never two for one VM.
-        if is_off == self.is_off || (self.is_off && !self.askers.is_empty()) {
+        let was_off = self.vms.is_off();
+        let is_off = self.vms.is_turned_off().await.unwrap_or(was_off);
+        if is_off == was_off {
+            self.is_wait_said = false;
             return;
         }
-        self.is_off = is_off;
+        // The last questions go on to their end, and only then are there new ones: never two for one VM.
+        if was_off && !self.askers.is_empty() {
+            if !std::mem::replace(&mut self.is_wait_said, true) {
+                let vms = self.askers.len();
+                info!(
+                    vms,
+                    "disk check: to be on again, once its last questions are through"
+                );
+            }
+            return;
+        }
+        self.is_wait_said = false;
+        self.vms.turn(is_off);
         if is_off {
             warn!(
                 "disk check: off, as {} is in the data directory or can't be looked for",
@@ -230,8 +244,7 @@ impl Checks {
                     (last, Some("this hang had its steps"))
                 }
             };
-            // Steps that have begun go on: half a pause would be worse.
-            let no_steps = no_steps.or(self.is_off.then_some("the check was turned off"));
+            let no_steps = no_steps.or(self.vms.is_off().then_some(steps::TURNED_OFF));
             let say = self.records.note(&id, &o, now, spread);
             tell(&id, &o, &say, no_steps);
             let vms = self.vms.clone();

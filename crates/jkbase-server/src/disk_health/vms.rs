@@ -29,6 +29,7 @@ use jkbase_substrate::device_io::{self, DeviceIo};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::{Instant, timeout};
@@ -49,6 +50,7 @@ pub(super) struct Vms {
     pub(super) turns: Turns,
     pub(super) moves: Arc<Moves>,
     ledger: Arc<Ledger>,
+    off: AtomicBool,
 }
 
 /// The platform's state, to read: what looks can't as much as name a way to change it ([`VmHands`] can).
@@ -89,6 +91,7 @@ impl Vms {
             aside: Aside::default(),
             own_disk,
             turns: Turns::default(),
+            off: AtomicBool::new(false),
         }
     }
 
@@ -100,12 +103,22 @@ impl Vms {
             turns: with.turns.clone(),
             moves: with.moves.clone(),
             ledger: with.ledger.clone(),
+            off: AtomicBool::new(false),
         }
     }
 
     async fn plat(&self) -> Option<Seen<'_>> {
         let plat = timeout(LOCK_WAIT, self.platform.lock()).await;
         plat.ok().map(Seen)
+    }
+
+    /// As the last look for the switch left it.
+    pub(super) fn is_off(&self) -> bool {
+        self.off.load(SeqCst)
+    }
+
+    pub(super) fn turn(&self, off: bool) {
+        self.off.store(off, SeqCst);
     }
 
     /// Whether the operator turned the check off. An error is a yes: off is the safe side. `None` if there

@@ -21,6 +21,8 @@ struct Test {
     did: RefCell<Vec<Step>>,
     refuses: bool,
     is_copied_hung: bool,
+    /// Turned off after so many steps.
+    off_after: Option<u32>,
     told: RefCell<String>,
 }
 
@@ -38,6 +40,7 @@ impl Test {
             did: Default::default(),
             refuses: false,
             is_copied_hung: false,
+            off_after: None,
             told: Default::default(),
         }
     }
@@ -88,6 +91,9 @@ impl Hands for Test {
     fn is_copied_hung(&self, (): &()) -> bool {
         self.is_copied_hung
     }
+    fn is_off(&self) -> bool {
+        self.off_after.is_some_and(|n| self.now.steps.get() >= n)
+    }
     async fn report(&self, line: String) {
         self.told.borrow_mut().push_str(&line);
     }
@@ -119,6 +125,17 @@ async fn only_guest_leads_to_a_step() {
         let t = Test::new(true, |_| Answer::Open);
         assert!(t.after(verdict, 6).await.last.is_none());
         assert!(t.did.borrow().is_empty() && t.world.asked.borrow().is_empty());
+    }
+}
+
+/// Also after the hang was found, or between the two.
+#[tokio::test(start_paused = true)]
+async fn turned_off_no_further_step_is_taken() {
+    for (off_after, did) in [(0, &BOTH[..0]), (1, &FIRST[..]), (2, &BOTH[..])] {
+        let mut t = Test::new(true, |_| Answer::Open);
+        t.off_after = Some(off_after);
+        assert_eq!(t.after_guest().await.steps, did);
+        assert_eq!(*t.did.borrow(), did);
     }
 }
 
