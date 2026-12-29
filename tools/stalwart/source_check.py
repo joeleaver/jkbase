@@ -5,9 +5,7 @@
 
 Looks for what must not get out: code under Stalwart's enterprise licence alone, libraries that may
 not be passed on, secrets, and names from the private list (one a line, whole words, `#` for a
-remark), which is the operator's own and never in this repository. It can't judge whether a change
-shows how to attack other people's servers: docs/mail-layer.md, "Publish the source". Prints every
-fault.
+remark), which is the operator's own and never in this repository. Prints every fault.
 """
 import json
 import os

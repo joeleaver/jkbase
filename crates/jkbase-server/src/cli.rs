@@ -336,10 +336,17 @@ pub(crate) struct Args {
     #[arg(long, env = "JKBASE_MAIL_VM_BUDGET_MIB", default_value_t = 0)]
     pub(crate) mail_vm_budget_mib: u64,
 
-    /// Where the source of the mail server that runs is offered to its users (AGPL section 13), a
-    /// plain https URL. Without it no mail VM is started.
+    /// Where the source of the mail server that runs is offered to its users (AGPL section 13): a
+    /// plain https URL with `{tag}` in it, which becomes the version of the layer each mail VM has.
+    /// Without it no mail VM is started on a published layer.
     #[arg(long, env = "JKBASE_MAIL_SOURCE_URL")]
     pub(crate) mail_source_url: Option<String>,
+
+    /// `<project>=<https URL>`: the operator's own project, whose mail VM alone may run a layer whose
+    /// source isn't published, and the page that says so, offered in place of the source. For every
+    /// other project such a layer isn't started.
+    #[arg(long, env = "JKBASE_MAIL_UNPUBLISHED_SOURCE")]
+    pub(crate) mail_unpublished_source: Option<String>,
 
     /// The platform's own public/uplink IP(s) (comma-separated) — where the proxy /
     /// control API / object-store terminate. Stamped into each VM's `_platform.json` as the

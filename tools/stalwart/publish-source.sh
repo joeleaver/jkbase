@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Publish the source of one version of the mail server: one commit and one tag in the public
 # repository, and a release with the whole archive. Read docs/mail-layer.md, "Publish the source",
-# first: whether a change shows how to attack other people's servers is for a person to say.
+# first: the operator says yes to each version.
 #
 #   tools/stalwart/publish-source.sh [--dry-run] <archive> <build.json>
 #

@@ -456,10 +456,10 @@ pub(super) fn read_regular(path: &Path) -> Result<Option<Vec<u8>>> {
 mod mail;
 mod metadata;
 #[cfg(test)]
-pub(crate) use mail::tests::store as mail_layer_store;
+pub(crate) use mail::tests::{store as mail_layer_store, write as mail_image_from_store};
 pub(crate) use mail::{
-    mail_facts_of, newer_mail_layers, sweep_mail_temp, write_mail_image, write_new_mail_image,
-    write_newest_mail_image,
+    mail_facts_of, mail_plan, newer_mail_layers, plan_of_image as mail_plan_of, sweep_mail_temp,
+    write_mail_image, write_new_mail_image,
 };
 #[cfg(test)]
 pub use metadata::build_metadata_image;

@@ -1111,12 +1111,12 @@ Everyone who uses the service over the network is offered the source of the runn
 - **HTTP:** a `Link: <…>; rel="source"` header on DAV answers.
 - The setup page, the automatic-setup answers' documentation link, and the console's Mail pages.
 
-The URL leads to a public repository with a release for each version (Joe, 2026-12-29;
+The URL leads to the running version's release in a public repository (Joe, 2026-12-29;
 [mail-layer.md](mail-layer.md), "Publish the source"). Each has an archive by fork commit, which the layer names: our source with every dependency's, and the build
 instructions. rhypedb is MIT or Apache-2.0, so linking it is fine. **Files under Stalwart's enterprise licence alone (77
 [M]), and the parts of other files marked so, are left out**, and the bake builds *from the archive*, which proves it is complete without them. An old archive stays
-as long as a VM runs its layer. The licence needs it published before the first user other than the operator; a layer isn't
-shipped to a server before that either (`tools/ship-stalwart-layer.sh`). The fork's own history is never published: upstream's
+as long as a VM runs its layer. The licence needs it published before the first user other than the operator. Until a
+layer's source is, the server starts it for the operator's own project alone ([mail-vm.md](mail-vm.md#the-address-of-the-source)). The fork's own history is never published: upstream's
 has files under the enterprise licence alone.
 
 ### 8.5 Export

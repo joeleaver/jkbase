@@ -1,5 +1,6 @@
 use super::*;
 use crate::mail_vm::unproven_tests::vm_of;
+use jkbase_common::layers::RuntimeLayers;
 use jkbase_common::mailbox::MailboxFacts;
 use jkbase_control::store::PlaneEnable;
 use jkbase_control::store::test_support::mail_sender;
@@ -30,7 +31,10 @@ pub(in crate::mail_vm) fn rig_of(dir: tempfile::TempDir, store: Store) -> Rig {
     plat.data_disk = Arc::new(crate::data_disk::DisksByRole::open(dir.path()).unwrap());
     let about = Platform {
         domain: "example.com".into(),
-        source_url: Some("https://example.com/source".into()),
+        source: SourceOffer {
+            published: None,
+            unpublished: Some("shop=https://example.com/source".into()),
+        },
     };
     let keeper = Keeper::for_test(Arc::new(Mutex::new(plat)), dir.path(), about);
     Rig { dir, store, keeper }
@@ -262,15 +266,27 @@ fn what_comes_next() {
 }
 
 impl Rig {
+    fn facts(&self) -> MailboxFacts {
+        let about = &self.keeper.about;
+        about
+            .facts(&self.store, &self.plane(), &a_plan(), None)
+            .unwrap()
+    }
+
     /// An image that says what the server would now, changed by `change`.
     fn bake(&self, change: impl FnOnce(&mut MailboxFacts)) {
-        let mut facts = self.keeper.about.facts(&self.store, &self.plane()).unwrap();
+        let mut facts = self.facts();
         change(&mut facts);
         let image = vm_paths::metadata_image(self.dir.path(), "shop.mail");
         std::fs::create_dir_all(image.parent().unwrap()).unwrap();
         let stage = tempfile::tempdir().unwrap();
         let json = serde_json::to_vec(&facts).unwrap();
         std::fs::write(stage.path().join(facts.file()), json).unwrap();
+        let (paths, layers) = (a_plan().layer_paths, a_plan().runtime_layers);
+        let json = serde_json::to_vec(&paths).unwrap();
+        std::fs::write(stage.path().join("_layerpaths.json"), json).unwrap();
+        let json = serde_json::to_vec(&layers).unwrap();
+        std::fs::write(stage.path().join(RuntimeLayers::FILE), json).unwrap();
         let _ = std::fs::remove_file(&image);
         let class = jkbase_orch::host_io::IoClass::Service;
         jkbase_orch::build_image::build_ro_ext4_from_dir(stage.path(), &image, 1, class).unwrap();
@@ -318,7 +334,7 @@ const RESTORED: u64 = 1_798_000_000_000_000;
 #[tokio::test]
 async fn the_facts_hold_the_queue_for_as_long_as_the_hold_lasts() {
     let r = rig();
-    let facts = || r.keeper.about.facts(&r.store, &r.plane()).unwrap();
+    let facts = || r.facts();
     let before = facts();
     assert_eq!((before.restored_at, before.hold_queue), (None, false));
 
@@ -663,5 +679,14 @@ async fn a_boot_after_the_deletion_makes_nothing() {
         if reused {
             assert!(!r.plane().vm_recorded, "the new one's isn't made either");
         }
+    }
+}
+
+/// Layers whose source nobody said is published: `shop` is the operator's own. All that is asked of the
+/// blobs is that they are there.
+fn a_plan() -> layer_plan::LayerPlan {
+    layer_plan::LayerPlan {
+        layer_paths: vec!["/dev/zero".into(), "/dev/null".into()],
+        runtime_layers: RuntimeLayers::new(),
     }
 }

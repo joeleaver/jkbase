@@ -5,15 +5,15 @@
 
 use super::{
     HEALTH_NAME, holds_queue, keeper::Keeper, mail_server_up, may_run, places, room::Reserved,
-    stop, watch,
+    source::SourceOffer, stop, watch,
 };
 use crate::agent_client::agent_health;
-use crate::layer_plan;
+use crate::layer_plan::{self, LayerPlan};
 use crate::platform::PlatformState;
 use crate::vm_identity::{VmRole, vm_id};
 use crate::vm_lock::VmGuard;
 use crate::vm_ops::wake_locked;
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use jkbase_common::mailbox::MailboxFacts;
 use jkbase_common::vm_paths;
 use jkbase_control::store::{MailboxPlane, Store};
@@ -29,15 +29,21 @@ const SERVER_POLL: Duration = Duration::from_secs(1);
 #[derive(Clone)]
 pub(crate) struct Platform {
     pub(crate) domain: String,
-    pub(crate) source_url: Option<String>,
+    pub(crate) source: SourceOffer,
 }
 
 impl Platform {
-    pub(super) fn facts(&self, store: &Store, plane: &MailboxPlane) -> Result<MailboxFacts> {
-        let source_url = self
-            .source_url
-            .clone()
-            .context("the server has no --mail-source-url")?;
+    /// For its VM with the layers of `plan`. `kept`: what its image says, if it has those layers.
+    pub(super) fn facts(
+        &self,
+        store: &Store,
+        plane: &MailboxPlane,
+        plan: &LayerPlan,
+        kept: Option<&MailboxFacts>,
+    ) -> Result<MailboxFacts> {
+        let source_url =
+            self.source
+                .address_or(plan, &plane.project_id, kept.map(|f| f.source_url.as_str()))?;
         let secret = store.mail_management_secret(&plane.project_id, &plane.mbx_id)?;
         Ok(MailboxFacts {
             // The name its clients connect to.
@@ -145,7 +151,20 @@ async fn prepare(
         let steps = plat.mail_steps.of(&plane.project_id);
         (plat.store.clone(), plat.data_dir.clone(), steps)
     };
-    let facts = k.about.facts(&store, plane)?;
+    let image = vm_paths::metadata_image(&data_dir, vm.id());
+    let (layers, has, newest) = (
+        data_dir.join("baselayers"),
+        image.clone(),
+        plane.in_restore(),
+    );
+    let read = move || {
+        let plan = layer_plan::mail_plan(&layers, &has, newest)?;
+        let same = matches!(layer_plan::mail_plan_of(&has), Ok(Some(p)) if p.layer_paths == plan.layer_paths);
+        let kept = same.then(|| layer_plan::mail_facts_of(&has).ok().flatten());
+        anyhow::Ok((vm, plan, kept.flatten()))
+    };
+    let (vm, plan, kept) = tokio::task::spawn_blocking(read).await??;
+    let facts = k.about.facts(&store, plane, &plan, kept.as_ref())?;
     let recorded = store.record_mail_vm(plane)?;
     places::claim(&data_dir, &recorded.plane, recorded.first)?;
     places::check_for(&data_dir, &recorded.plane, steps)?;
@@ -157,14 +176,8 @@ async fn prepare(
             Some(k.room.reserve(&data_dir, &plane.project_id, mib)?)
         }
     };
-    let image = vm_paths::metadata_image(&data_dir, vm.id());
-    let layers = data_dir.join("baselayers");
     let vm = tokio::task::spawn_blocking(move || {
-        let write = match facts.hold_queue {
-            true => layer_plan::write_newest_mail_image,
-            false => layer_plan::write_mail_image,
-        };
-        write(&layers, &facts, &image).map(|()| vm)
+        layer_plan::write_mail_image(&plan, &facts, &image).map(|()| vm)
     })
     .await??;
     k.platform.lock().await.allocate_vm(vm.id())?;
@@ -195,8 +208,13 @@ mod tests {
         let layers = r.dir.path().join("baselayers");
         let image = vm_paths::metadata_image(r.dir.path(), "shop.mail");
         layer_store(&layers, b"base", Some(b"one"), true);
-        let facts = r.keeper.about.facts(&r.store, &r.plane()).unwrap();
-        layer_plan::write_mail_image(&layers, &facts, &image).unwrap();
+        let plan = layer_plan::mail_plan(&layers, &image, false).unwrap();
+        let facts = r
+            .keeper
+            .about
+            .facts(&r.store, &r.plane(), &plan, None)
+            .unwrap();
+        layer_plan::write_mail_image(&plan, &facts, &image).unwrap();
         layer_store(&layers, b"base", Some(b"two"), true);
         assert!(newer_mail_layers(&layers, &image).unwrap().is_some());
         let prepared = async || {
