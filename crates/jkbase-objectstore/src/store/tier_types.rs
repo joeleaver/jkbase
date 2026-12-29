@@ -159,6 +159,12 @@ pub trait RemoteReader: Send + Sync {
 /// returns them, so a ledger keyed by segment id stays exact across a crash.
 pub type RemoteRetiredHook = Arc<dyn Fn(&[RemoteGarbage]) + Send + Sync>;
 
+/// Called on the committing thread with the bucket and key, after a commit that may have changed or
+/// removed what is read there and before the caller is told: for copies kept elsewhere, which have
+/// to go. An error fails the request, though the change stands: its client then asks again. So a
+/// delete of what isn't there calls it too, as an earlier one may have got no further.
+pub type ObjectChangedHook = Arc<dyn Fn(&str, &str) -> io::Result<()> + Send + Sync>;
+
 /// What the embedding server plugs into a store. One store per root per process, so
 /// options given to any open apply to every handle on that root; `None` leaves what an
 /// earlier open installed.
@@ -168,4 +174,5 @@ pub struct OpenOptions {
     /// [`ObjectError::SlowTierUnavailable`](crate::ObjectError::SlowTierUnavailable).
     pub remote_reader: Option<Arc<dyn RemoteReader>>,
     pub on_remote_retired: Option<RemoteRetiredHook>,
+    pub on_object_changed: Option<ObjectChangedHook>,
 }

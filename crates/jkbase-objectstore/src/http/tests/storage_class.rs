@@ -157,7 +157,7 @@ async fn a_lost_remote_copy_is_an_internal_error_not_an_empty_body() {
     let _ = std::fs::remove_dir_all(&dir);
     let opts = crate::OpenOptions {
         remote_reader: Some(Arc::new(LostRemote)),
-        on_remote_retired: None,
+        ..Default::default()
     };
     let s = Arc::new(ObjectStore::open_with(&dir, opts).unwrap());
     let app = router(s.clone());

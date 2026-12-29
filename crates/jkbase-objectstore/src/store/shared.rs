@@ -220,6 +220,18 @@ impl Shared {
         if opts.on_remote_retired.is_some() {
             t.on_remote_retired = opts.on_remote_retired;
         }
+        if opts.on_object_changed.is_some() {
+            t.on_object_changed = opts.on_object_changed;
+        }
+    }
+
+    /// Tell the server that `bucket/key` was changed. In the closure that committed it: that runs
+    /// to its end even if the client leaves.
+    pub(super) fn changed(&self, bucket: &str, key: &str) -> Result<()> {
+        match self.tier().on_object_changed {
+            Some(hook) => Ok(hook(bucket, key)?),
+            None => Ok(()),
+        }
     }
 
     /// Hand remote segments a commit retired to the server's hook, then delete the bytes

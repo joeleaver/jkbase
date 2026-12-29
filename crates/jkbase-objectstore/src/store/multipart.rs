@@ -154,9 +154,14 @@ impl ObjectStore {
         self.check_names(bucket, None, Some(upload_id)).await?;
         let (b, k, u) = (bucket.to_string(), key.to_string(), upload_id.to_string());
         let pns = part_numbers.to_vec();
+        let inner = self.inner.clone();
         let (meta, retired) = self
             .inner
-            .ixw(move |ix| ix.complete_upload(&b, &k, &u, &pns, slow_allowance, now_secs()))
+            .ixw(move |ix| {
+                let done = ix.complete_upload(&b, &k, &u, &pns, slow_allowance, now_secs())?;
+                inner.changed(&b, &k)?;
+                Ok(done)
+            })
             .await?;
         let _ = self.inner.reclaim(retired).await;
         Ok(meta)
