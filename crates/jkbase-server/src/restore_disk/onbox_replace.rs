@@ -14,8 +14,8 @@ use crate::disk_moves::onbox::real_vm::{boot, check, check_found, confirmed, sh,
 use jkbase_offsite::restore_disk::free::{Holders, OpenElsewhere};
 use jkbase_substrate::loops_using;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 #[test]
 #[ignore = "on-box: needs KVM + root + a static busybox"]

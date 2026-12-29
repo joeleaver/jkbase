@@ -3611,6 +3611,7 @@ dependencies = [
  "jkbase-control",
  "jkbase-objectstore",
  "jkbase-pace",
+ "jkbase-proxy",
  "jkbase-s3",
  "jkbase-seal",
  "jkbase-secret-file",

@@ -31,7 +31,7 @@ mod copies;
 mod disk;
 mod ending;
 mod fetch;
-pub(crate) mod hold;
+pub mod hold;
 mod install;
 mod machine;
 #[cfg(test)]

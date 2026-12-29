@@ -12,6 +12,7 @@ use futures_util::StreamExt;
 use jkbase_control::store::Store;
 use jkbase_proxy::db_relay::DbRelayRegistry;
 use jkbase_proxy::edge::StaticEdge;
+use jkbase_proxy::files::FilesAddress;
 use jkbase_proxy::mail_ports::sessions::MailSessions;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -26,6 +27,8 @@ pub(crate) struct Clients<'a> {
     pub(crate) mail: &'a MailSessions,
     /// Its static files need no VM: the edge is told, and ends the downloads itself.
     pub(crate) static_edge: Option<&'a StaticEdge>,
+    /// Nor do its public files, and it is told whether or not there is a static edge.
+    pub(crate) files_address: Option<&'a FilesAddress>,
 }
 
 /// Set or clear the block of every project, and put to sleep whatever a blocked one still runs.
@@ -41,8 +44,13 @@ pub(crate) async fn enforce_bandwidth_caps(
     let mut over = Vec::new();
     for id in projects {
         let blocked = store.update_bandwidth_block(id, now);
-        if let (Some(edge), Ok(over)) = (clients.static_edge, &blocked) {
-            edge.set_over_quota(id, *over);
+        if let Ok(over) = blocked {
+            if let Some(edge) = clients.static_edge {
+                edge.set_over_quota(id, over);
+            }
+            if let Some(files) = clients.files_address {
+                files.set_over_quota(id, over);
+            }
         }
         match blocked {
             // Every tick, not only when the block begins: a VM may have been busy or waking then.
@@ -134,6 +142,7 @@ mod tests {
         relays: Arc<DbRelayRegistry>,
         mail: Arc<MailSessions>,
         edge: Option<StaticEdge>,
+        files: Option<FilesAddress>,
         store: Store,
         projects: Vec<String>,
     }
@@ -167,6 +176,7 @@ mod tests {
                 relays: DbRelayRegistry::new(),
                 mail: MailSessions::new(),
                 edge: None,
+                files: None,
                 projects: projects.iter().map(|p| p.to_string()).collect(),
                 store,
                 dir,
@@ -222,6 +232,7 @@ mod tests {
                     db_relays: Some(&self.relays),
                     mail: &self.mail,
                     static_edge: self.edge.as_ref(),
+                    files_address: self.files.as_ref(),
                 },
                 &self.store,
                 &self.projects,
@@ -396,6 +407,30 @@ mod tests {
         h.cap("bwedge", 1000);
         h.tick(*NOW + 60).await;
         assert!(!edge.is_over_quota("bwedge"));
+    }
+
+    /// The public files address too, with no static edge at all.
+    #[tokio::test]
+    async fn the_files_address_is_told_without_a_static_edge() {
+        use jkbase_control::project_gate::ProjectWriteGates;
+        use jkbase_proxy::files::FilesConfig;
+        let mut h = Host::new(&["bwfiles", "bwother"]);
+        let objects = crate::objectstore_service::ObjectStoreService::new(
+            h.dir.path().join("data"),
+            h.store.clone(),
+            "storage.test".into(),
+            Arc::new(ProjectWriteGates::default()),
+        );
+        let config = FilesConfig::new("example.test");
+        let files = FilesAddress::new(config, Arc::new(objects), Default::default()).unwrap();
+        h.files = Some(files.clone());
+        h.moved("bwfiles", 50);
+        h.cap("bwfiles", 10);
+        h.tick(*NOW).await;
+        assert!(files.is_over_quota("bwfiles") && !files.is_over_quota("bwother"));
+        h.cap("bwfiles", 1000);
+        h.tick(*NOW + 60).await;
+        assert!(!files.is_over_quota("bwfiles"));
     }
 
     /// One that came up as the block began, or was deployed since, is put to sleep on a later tick.
