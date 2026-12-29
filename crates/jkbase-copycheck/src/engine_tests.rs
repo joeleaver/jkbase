@@ -125,6 +125,12 @@ fn judged(how: &str) -> (&'static str, String) {
         log,
         at: HTTP,
         served: false,
+        // One that lives on is waited for in full.
+        dying: if how.starts_with("short") {
+            Duration::from_secs(1)
+        } else {
+            DYING
+        },
     };
     if !how.starts_with("start=") {
         let end = Instant::now() + Duration::from_secs(60);

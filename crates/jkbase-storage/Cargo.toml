@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 # The in-process S3 (`slow_remote::fake_s3`), and small pages in the ledger. Enabled by dependents'
 # dev-dependencies ONLY.
-test-support = []
+test-support = ["jkbase-s3/test-support"]
 
 [dependencies]
 jkbase-common = { workspace = true }
@@ -42,5 +42,6 @@ tracing = { workspace = true }
 jkbase-control = { workspace = true, features = ["test-support"] }
 jkbase-objectstore = { workspace = true, features = ["test-support"] }
 jkbase-pace = { workspace = true, features = ["test-support"] }
+jkbase-s3 = { workspace = true, features = ["test-support"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
