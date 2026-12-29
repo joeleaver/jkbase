@@ -19,10 +19,7 @@ use tracing::{error, info, warn};
 mod by_role;
 mod sizing;
 pub(crate) use by_role::DisksByRole;
-pub(crate) use sizing::{DiskBudget, data_disk_mib, disk_cap_bytes};
-
-/// Data disk size (MiB) created on first use for projects that declare volumes.
-pub(crate) const DATA_DISK_MIB: u64 = 1024;
+pub(crate) use sizing::{DiskBudget, data_disk_mib};
 
 /// How long a boot waits for the disk lease: the attach of one that panicked may still be ending.
 const LEASE_WAIT: Duration = Duration::from_secs(5);
@@ -562,9 +559,10 @@ mod tests {
         (got.map(|d| d.0), busy.asked.load(Ordering::SeqCst))
     }
 
-    #[tokio::test]
+    /// By a paused clock: the real commands of the reaping have no time limit it could run past.
+    #[tokio::test(start_paused = true)]
     async fn a_disk_that_stays_in_use_is_an_error_after_one_wait() {
-        let began = std::time::Instant::now();
+        let began = tokio::time::Instant::now();
         let (got, asked) = attach_busy("disk-stays-busy", None).await;
         assert!(got.is_err());
         assert_eq!(asked, 1);

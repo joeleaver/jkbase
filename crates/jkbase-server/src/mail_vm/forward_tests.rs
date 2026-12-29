@@ -6,7 +6,10 @@ use super::super::places::disk_mib;
 use super::super::upgrade::tests::{copied_asleep, copy_is_over};
 use super::super::versions::Versions;
 use super::*;
-use crate::layer_plan::{mail_facts_of, mail_layer_store, newer_mail_layers, write_mail_image};
+use crate::layer_plan::{
+    mail_facts_of, mail_image_from_store, mail_layer_store, mail_plan, mail_plan_of,
+    newer_mail_layers,
+};
 use crate::platform::{PlatformState, VmLifecycle};
 use jkbase_control::store::{PlaneState, QuotaLimits, UpgradeBegin, UpgradeStep};
 use jkbase_mail_admin::Holds;
@@ -64,7 +67,12 @@ impl Versions for Fake {
         store.mail_vm_may_run("shop")?;
         let kept = Kept::of(&dir, "shop");
         let facts = mail_facts_of(&kept.image)?.unwrap();
-        assert_eq!(facts, k.about.facts(&store, plane)?, "its secret");
+        let plan = mail_plan_of(&kept.image)?.unwrap();
+        assert_eq!(
+            facts,
+            k.about.facts(&store, plane, &plan, None)?,
+            "its secret"
+        );
         let is_new = newer_mail_layers(&dir.join("baselayers"), &kept.image)?.is_none();
         self.started
             .lock()
@@ -140,8 +148,13 @@ async fn begun(fake: Fake) -> (Rig, Kept, Arc<Fake>) {
     write(&k.disk, OLD);
     let layers = r.dir.path().join("baselayers");
     mail_layer_store(&layers, b"base", Some(b"one"), true);
-    let facts = r.keeper.about.facts(&r.store, &r.plane()).unwrap();
-    write_mail_image(&layers, &facts, &k.image).unwrap();
+    let plan = mail_plan(&layers, &k.image, false).unwrap();
+    let facts = r
+        .keeper
+        .about
+        .facts(&r.store, &r.plane(), &plan, None)
+        .unwrap();
+    mail_image_from_store(&layers, &facts, &k.image).unwrap();
     mail_layer_store(&layers, b"base", Some(b"two"), true);
     let begun = r.store.begin_mail_upgrade(&r.plane(), false, 1).unwrap();
     assert!(matches!(begun, UpgradeBegin::Begun(_)));

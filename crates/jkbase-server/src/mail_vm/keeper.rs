@@ -18,11 +18,11 @@ use super::{available, forward, places, restored, stop, upgrade};
 use crate::boot::Planes;
 use crate::cli::Args;
 use crate::disk_health::left::{StillHung, last_look};
-use crate::layer_plan;
+use crate::layer_plan::{self, SourceOffer};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle, unix_now};
 use crate::vm_identity::{VmRole, vm_id};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use jkbase_common::vm_paths;
 use jkbase_control::store::{MailboxPlane, PlaneState, PlaneStep, Store, UpgradeStep};
 use jkbase_proxy::DomainMap;
@@ -184,7 +184,11 @@ impl Keeper {
             sessions,
             about: Platform {
                 domain: args.domain.clone(),
-                source_url: args.mail_source_url.clone(),
+                source: SourceOffer::new(
+                    args.mail_source_url.as_deref(),
+                    args.mail_source_template.clone(),
+                    args.mail_unpublished_source.clone(),
+                ),
             },
             room: Arc::default(),
             versions: Arc::new(Guest(Tcp)),
@@ -259,10 +263,14 @@ impl Keeper {
             }
         }
         let image = vm_paths::metadata_image(data_dir, &vm_id(&plane.project_id, VmRole::Mail));
-        match (
-            layer_plan::mail_facts_of(&image),
-            self.about.facts(store, plane),
-        ) {
+        let is = layer_plan::mail_facts_of(&image);
+        let should = || {
+            let plan = layer_plan::mail_plan_of(&image)?.context("no image")?;
+            let kept = is.as_ref().ok().and_then(|f| f.as_ref());
+            self.about.facts(store, plane, &plan, kept)
+        };
+        let should = should();
+        match (is, should) {
             (Ok(Some(is)), Ok(should)) if is != should => true,
             (Ok(Some(_)), Ok(_)) => {
                 let mut notes = self.notes.lock().unwrap();

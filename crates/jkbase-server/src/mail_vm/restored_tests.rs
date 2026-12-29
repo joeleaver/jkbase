@@ -2,7 +2,7 @@ use super::super::keeper::tests::{Rig, rig};
 use super::super::places::{self, check, check_for};
 use super::super::restore_mark::{Mark, put, say_through, stands};
 use super::*;
-use crate::offsite::restore_disk::mark::FileIs;
+use jkbase_mail_disk::FileIs;
 
 pub(in crate::mail_vm) const AT: u64 = 1_790_000_000_000_000;
 

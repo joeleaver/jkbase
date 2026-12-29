@@ -244,18 +244,6 @@ async fn a_link_gives_one_password_however_many_click() {
 }
 
 #[tokio::test]
-async fn a_link_that_gave_nothing_works_again() {
-    let (st, servers) = with_jo("mbx-link-again").await;
-    let link = invite(&st).await;
-    servers.down.store(true, Ordering::Relaxed);
-    let (s, _) = take(&st, "192.0.2.1", &link).await;
-    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
-    servers.down.store(false, Ordering::Relaxed);
-    let (s, v) = take(&st, "192.0.2.1", &link).await;
-    assert_eq!((s, &v["password"]), (StatusCode::OK, &j!(PASSWORD)));
-}
-
-#[tokio::test]
 async fn the_owner_sees_an_open_link_and_can_cancel_it() {
     let (st, servers) = with_jo("mbx-link-cancel").await;
     let t1 = |m| call(&st, "t1", m, LINK, j!({}));

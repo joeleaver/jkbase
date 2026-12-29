@@ -47,8 +47,9 @@ pub use ready::{Readied, ready_open_indexes};
 pub use restore::NamedObject;
 pub use shared::let_go;
 pub use tier_types::{
-    MoveJob, OpenOptions, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord,
-    RemoteRetiredHook, RemoteState, RestoreOutcome, SwapOutcome, TierUsage,
+    MoveJob, ObjectChange, ObjectChangedHook, OpenOptions, RemoteCopy, RemoteGarbage,
+    RemotePlacement, RemoteReader, RemoteRecord, RemoteRetiredHook, RemoteState, RestoreOutcome,
+    SwapOutcome, TierUsage,
 };
 pub(crate) use types::UploadInfo;
 pub use types::{ListPage, ListV2Page, MultipartUpload, ObjectMeta, PutOptions, StorageClass};
@@ -403,8 +404,12 @@ impl ObjectStore {
         let meta = row.meta.clone();
         let bucket = bucket.to_string();
         // The bucket can be deleted while the body streams; then the segment is let go.
+        let inner = self.inner.clone();
         self.commit_with(pending, move |ix| {
-            Ok(((), ix.commit_object(&bucket, &row, now_secs())?))
+            let retired = inner.changing(&bucket, &row.meta.key, || {
+                ix.commit_object(&bucket, &row, now_secs())
+            })?;
+            Ok(((), retired))
         })
         .await?;
         Ok(meta)
@@ -456,15 +461,23 @@ impl ObjectStore {
     /// Idempotent (S3 DELETE returns success even if the key is absent). An absent key
     /// costs a read, never a write transaction.
     pub async fn delete_object(&self, bucket: &str, key: &str) -> Result<()> {
-        match self.head_object(bucket, key).await {
-            Err(ObjectError::NoSuchKey(_)) => return Ok(()),
+        let there = match self.head_object(bucket, key).await {
+            Err(ObjectError::NoSuchKey(_)) => false,
             Err(e) => return Err(e),
-            Ok(_) => {}
+            Ok(_) => true,
+        };
+        let (inner, bucket, key) = (self.inner.clone(), bucket.to_string(), key.to_string());
+        if !there {
+            let told = move |_: &Index| inner.tell(ObjectChange::Made, &bucket, &key);
+            return self.inner.ix(told).await;
         }
-        let (bucket, key) = (bucket.to_string(), key.to_string());
         let retired = self
             .inner
-            .ixw(move |ix| ix.delete_object(&bucket, &key, now_secs()))
+            .ixw(move |ix| {
+                inner.changing(&bucket, &key, || {
+                    ix.delete_object(&bucket, &key, now_secs())
+                })
+            })
             .await?;
         let _ = self.inner.reclaim(retired).await;
         Ok(())

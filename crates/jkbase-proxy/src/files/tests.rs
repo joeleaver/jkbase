@@ -1,3 +1,5 @@
+mod cdn;
+
 use super::*;
 use http_body_util::BodyExt;
 use hyper::header::HeaderMap;

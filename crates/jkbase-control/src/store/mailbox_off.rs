@@ -125,14 +125,13 @@ impl Store {
     /// [`Store::tombstone_project`] for whoever asks from outside: a project with mail only if
     /// `mail_too`.
     pub fn tombstone_project_with(&self, id: &str, mail_too: bool) -> Result<ProjectDelete> {
-        let txn = self.db.begin_write()?;
-        if !mail_too && let Some(mailboxes) = Self::mail_kept_in(&txn, id)? {
+        let txn = self.cdn_write()?;
+        if !mail_too && let Some(mailboxes) = Self::mail_kept_in(&*txn, id)? {
             return Ok(ProjectDelete::HasMail(mailboxes));
         }
-        let Some(project) = Self::tombstone_in(&txn, id)? else {
-            return Ok(ProjectDelete::NotFound);
-        };
-        txn.commit()?;
-        Ok(ProjectDelete::Deleted(project))
+        Ok(match Self::tombstone_in(txn, id)? {
+            Some(project) => ProjectDelete::Deleted(project),
+            None => ProjectDelete::NotFound,
+        })
     }
 }

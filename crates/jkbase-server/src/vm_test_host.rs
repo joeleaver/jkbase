@@ -509,6 +509,15 @@ pub(crate) fn make_unbootable(live: &std::path::Path) {
     std::fs::write(live.join("_servers/web.json"), b"{").unwrap();
 }
 
+/// Let `by` pass at once, in a wait that nothing real would end sooner. What does begin meanwhile (a
+/// process to wait for, say) has at most `by` less for it: the clock is the real one again after this, so
+/// stop a little short of the limit a test is about.
+pub(crate) async fn skip(by: Duration) {
+    tokio::time::pause();
+    tokio::time::sleep(by).await;
+    tokio::time::resume();
+}
+
 pub(crate) async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
     let asked = Instant::now();
     while !done().await {

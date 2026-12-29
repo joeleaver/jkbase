@@ -63,7 +63,7 @@ async fn a_lost_copy_puts_the_object_back_on_its_local_segments() {
     let remote = Arc::new(MemRemote::default());
     let opts = OpenOptions {
         remote_reader: Some(remote.clone()),
-        on_remote_retired: None,
+        ..Default::default()
     };
     let s = ObjectStore::open_with(&dir, opts).unwrap();
     s.create_bucket("bkt").await.unwrap();

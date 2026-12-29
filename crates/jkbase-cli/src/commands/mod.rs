@@ -5,6 +5,7 @@ mod backup;
 mod backup_disk;
 mod backup_mail;
 mod backup_status;
+mod cdn;
 mod db;
 mod db_proxy;
 mod db_restore;
@@ -161,6 +162,8 @@ pub enum Command {
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
     },
+    /// Show the project's files on the CDN: this month's use of the budget, and warnings
+    Cdn(cdn::CdnArgs),
     /// Show or set per-project resource quotas. Set values are capped at the platform
     /// default, or at the project's current cap where an operator granted more; build
     /// memory and the slow storage tier are operator-only.
@@ -358,6 +361,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             admin_token,
             api,
         } => backup_status::run_backup_status(json, admin_token, api).await,
+        Command::Cdn(args) => cdn::run_cdn(args).await,
         Command::SlowTier { project, api } => slow_tier::run_slow_tier(project, api).await,
         Command::Quota {
             project,

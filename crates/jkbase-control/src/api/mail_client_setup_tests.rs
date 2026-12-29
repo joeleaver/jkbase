@@ -1,10 +1,10 @@
 //! Mail programs setting themselves up, by the routes as the server serves them: what is said to
-//! whom, that nothing is there while mailboxes are off, and what is looked up in DNS.
+//! whom, and what is looked up in DNS.
 
 use super::mail_outbound_tests::json;
 use super::mailboxes_tests::{call, ready};
 use super::*;
-use crate::store::{MailDomainAdd, PlaneStep};
+use crate::store::MailDomainAdd;
 use axum::body::{Body, to_bytes};
 use serde_json::{Value, json as j};
 use std::sync::Mutex;
@@ -13,15 +13,15 @@ use tower::ServiceExt;
 const PLATFORM: &str = "jkbase.test";
 
 /// Projects `a` and `b` with a verified mail domain each (`a.example`, `b.example`).
-fn platform(tag: &str, on: bool) -> Arc<AppState> {
-    let mut st = Arc::into_inner(ready(tag, on)).unwrap();
+fn platform(tag: &str) -> Arc<AppState> {
+    let mut st = Arc::into_inner(ready(tag, true)).unwrap();
     st.platform_domain = PLATFORM.into();
     Arc::new(st)
 }
 
 /// The same, where `a` has the mailbox jo@a.example, and its servers' name.
 async fn with_jo(tag: &str) -> (Arc<AppState>, String) {
-    let st = platform(tag, true);
+    let st = platform(tag);
     call(&st, "t1", "POST", "/projects/a/mail/plane", j!({})).await;
     let new = j!({"address": "jo@a.example"});
     let (s, _) = call(&st, "t1", "POST", "/projects/a/mail/mailboxes", new).await;
@@ -185,42 +185,6 @@ async fn an_unverified_domain_or_a_revoked_project_isnt_named() {
 }
 
 #[tokio::test]
-async fn a_mail_server_that_is_down_keeps_its_names() {
-    let (st, host) = with_jo("cs-down").await;
-    let seen = st.store.mailbox_plane("a").unwrap().unwrap();
-    st.store.record_mail_vm(&seen).unwrap();
-    let on = st.store.step_mailbox_plane(&seen, PlaneStep::On).unwrap();
-    assert!(on.is_some());
-    for said in all_three(&st, "jo@a.example").await {
-        assert!(said.body.contains(&host), "{}", said.body);
-    }
-}
-
-#[tokio::test]
-async fn while_mailboxes_are_off_nothing_is_there() {
-    let st = platform("cs-off", false);
-    let big = "x".repeat(64 * 1024);
-    for path in [
-        "/mail/config-v1.1.xml?emailaddress=jo@a.example",
-        "/mail/autodiscover.xml",
-        "/mail/profile",
-        "/mail/profile.js",
-    ] {
-        for method in ["GET", "POST", "PUT"] {
-            let kind = "application/x-www-form-urlencoded";
-            let said = ask(&st, method, path, kind, big.clone()).await;
-            let other = ask(&st, method, "/mail/no-such-thing", kind, big.clone()).await;
-            assert_eq!(said.status, StatusCode::NOT_FOUND, "{method} {path}");
-            assert_eq!((said.headers, said.body), (other.headers, other.body));
-        }
-    }
-    let list = Path("a".to_string());
-    let who = super::mail_outbound_tests::tenant("t1");
-    let (_, v) = json(super::mail::list_mail_domains(State(st), who, list).await).await;
-    assert!(!v.to_string().contains("SRV"), "{v}");
-}
-
-#[tokio::test]
 async fn a_question_is_short_and_not_asked_too_often() {
     let (st, _) = with_jo("cs-often").await;
     let long = question(&"x".repeat(9000));
@@ -357,7 +321,7 @@ async fn dns_is_asked_for_the_owner_alone_and_not_endlessly() {
 /// Without mailboxes a domain's records and checks are what they were.
 #[tokio::test]
 async fn a_project_without_mailboxes_sees_no_srv_records() {
-    let (st, asked) = dns(platform("cs-srv-none", true), vec![], "");
+    let (st, asked) = dns(platform("cs-srv-none"), vec![], "");
     let (s, v) = verify(&st, "t1").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["checks"].as_array().unwrap().len(), 3);

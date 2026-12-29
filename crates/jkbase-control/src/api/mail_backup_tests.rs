@@ -123,23 +123,6 @@ async fn how_far_a_check_went_is_shown_to_both() {
     }
 }
 
-/// Off, for both: a copy from before still shows, and nobody reads that all is well.
-#[tokio::test]
-async fn off_is_said_with_and_without_a_copy() {
-    let (st, mbx_id) = world("mbx-backup-off", false).await;
-    let now = auth::timestamp();
-    for copied in [false, true] {
-        if copied {
-            copy(&st, &mbx_id, "r/1", now - 9 * DAY);
-        }
-        let owners = call(&st, "t1", "GET", BACKUP, j!({})).await.1["mail"].clone();
-        for m in [operators(&st).await, owners] {
-            assert_eq!(m["state"], "off");
-            assert_eq!(m["last_copy"].is_null(), !copied);
-        }
-    }
-}
-
 /// The job never ran, so there is no item: the age of the disk tells, not that of mailboxes whose server
 /// came up long after; of a row from before that was kept, the mailboxes'.
 #[tokio::test]

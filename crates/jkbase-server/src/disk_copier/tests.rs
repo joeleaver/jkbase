@@ -461,7 +461,7 @@ fn a_guest_that_hangs_voids_its_copy_and_not_its_end() {
 async fn a_hang_that_the_way_back_heals_is_still_told() {
     let log = tempfile::NamedTempFile::new().unwrap();
     let sub = tracing_subscriber::fmt().with_writer(Arc::new(log.reopen().unwrap()));
-    let _on = crate::test_log::capture(sub.finish());
+    let _on = jkbase_test_log::capture(sub.finish());
     let pid = std::process::id();
     let starttime = crate::adoption::proc_starttime(pid).unwrap();
     let fc = FcProcess { pid, starttime };
