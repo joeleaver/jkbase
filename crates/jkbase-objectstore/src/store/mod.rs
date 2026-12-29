@@ -139,7 +139,7 @@ impl ObjectStore {
             segments: local,
             pins: Pins::default(),
             list_permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_LISTS),
-            write_permit: tokio::sync::Semaphore::new(1),
+            write_permit: Arc::new(tokio::sync::Semaphore::new(1)),
             index_path,
             ident,
             tier: Default::default(),

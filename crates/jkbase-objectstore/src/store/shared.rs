@@ -79,7 +79,7 @@ pub(super) struct Shared {
     /// Index writes queue here, in async land, one at a time per project (redb has a
     /// single writer anyway). Without it a flood of writes would park a blocking-pool
     /// thread each on this project's write lock and starve every other project's work.
-    pub(super) write_permit: tokio::sync::Semaphore,
+    pub(super) write_permit: Arc<tokio::sync::Semaphore>,
     pub(super) index_path: PathBuf,
     /// Identity of the index file this handle opened — see [`ObjectStore::is_current`].
     pub(super) ident: FileIdent,
@@ -142,8 +142,14 @@ impl Shared {
             return done.map_err(|e| ObjectError::Io(std::io::Error::other(e)))?;
         }
         // Never closed, so this only ever waits.
-        let _permit = self.write_permit.acquire().await;
-        self.ix(f).await
+        let permit = self.write_permit.clone().acquire_owned().await;
+        // Held by the write, not by whoever waits for it: a client that leaves drops the wait, and
+        // the next write would park a thread behind this one, as many as it cares to leave.
+        self.ix(move |ix| {
+            let _permit = permit;
+            f(ix)
+        })
+        .await
     }
 
     pub(super) fn tier(&self) -> OpenOptions {

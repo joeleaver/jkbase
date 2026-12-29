@@ -255,10 +255,15 @@ async fn out_of_time(dir: &Path) {
     let [held, stuck, _] = open.last_chunk().unwrap();
     let ((held_begun, held_is), (stuck_begun, stuck_is)) = (oneshot::channel(), oneshot::channel());
     let (held, stuck) = (held.inner.clone(), stuck.inner.clone());
-    tokio::spawn(async move { held.ixw(|ix| never_ends(ix, held_begun)).await });
+    let theirs = held.clone();
+    let client = tokio::spawn(async move { theirs.ixw(|ix| never_ends(ix, held_begun)).await });
     tokio::spawn(async move { stuck.ix(|ix| never_ends(ix, stuck_begun)).await });
     held_is.await.unwrap();
     stuck_is.await.unwrap();
+    // Its client leaves, and it goes on: still a write that no thread may wait behind.
+    client.abort();
+    assert!(client.await.unwrap_err().is_cancelled());
+    assert!(held.write_permit.try_acquire().is_err());
     let _opening = with_object(&dir.join("opening"), "before").await;
     let opening = slot("opening");
     let _being_opened = opening.lock().unwrap();

@@ -31,12 +31,14 @@ pub struct Readied {
 
 struct Job {
     slot: Slot,
-    first_seen: Option<Instant>,
+    seen: bool,
+    /// Since when every look found it being opened.
+    opening_since: Option<Instant>,
 }
 
 enum Seen {
     Ready,
-    /// Closed, or its project deleted: nothing to make ready.
+    /// Closed or closing, which leaves it ready if the exit lets it end; or its project deleted.
     Closed,
     Failed,
     /// Somebody writes to it.
@@ -60,7 +62,8 @@ pub fn ready_open_indexes(until: Instant) -> Readied {
         let open = OPEN.lock().unwrap_or_else(|p| p.into_inner());
         let job = |slot: &Slot| Job {
             slot: slot.clone(),
-            first_seen: None,
+            seen: false,
+            opening_since: None,
         };
         open.values().map(job).collect()
     };
@@ -102,7 +105,7 @@ fn work(queue: &Mutex<VecDeque<Job>>, until: Instant, say: &Sender<Seen>) {
         let Some(mut job) = queue().pop_front() else {
             return;
         };
-        if job.first_seen.is_some() {
+        if job.seen {
             std::thread::sleep(LOOK_AGAIN);
         }
         let now = Instant::now();
@@ -114,10 +117,13 @@ fn work(queue: &Mutex<VecDeque<Job>>, until: Instant, say: &Sender<Seen>) {
             error!("making a storage index ready panicked");
             Seen::Failed
         });
-        let first_seen = *job.first_seen.get_or_insert(now);
+        job.seen = true;
         let again = match seen {
-            Seen::Busy => true,
-            Seen::Opening => now - first_seen < OPENING_WAIT,
+            Seen::Busy => {
+                job.opening_since = None;
+                true
+            }
+            Seen::Opening => now - *job.opening_since.get_or_insert(now) < OPENING_WAIT,
             Seen::Ready | Seen::Closed | Seen::Failed => false,
         };
         if again {
