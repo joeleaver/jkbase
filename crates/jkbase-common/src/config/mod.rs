@@ -2,6 +2,7 @@
 //! deploy path bakes. Each target kind lives in its own module; everything is re-exported
 //! here so `jkbase_common::config::*` paths are unchanged.
 
+mod access;
 mod database;
 mod facts;
 mod function;
@@ -12,6 +13,7 @@ mod server;
 mod site;
 mod storage;
 
+pub use access::{AccessClass, AccessMap};
 pub use database::{DatabaseConfig, DatabaseEngine, DatabaseTier};
 pub use facts::{
     DB_GATEWAY_HTTP_PORT, DB_GATEWAY_IP, DB_GATEWAY_WIRE_PORT, DbReachFacts, L4Facts, L4PortFact,
@@ -69,7 +71,9 @@ pub struct ProjectConfig {
     pub mail: Option<MailConfig>,
     /// `[storage.*]` — how the project's buckets are kept: `[storage.slow]` names the key
     /// prefixes whose new writes go to the slow tier (docs/cold-storage-tier-design.md). Takes
-    /// effect at the deploy's commit point, through the `_slow.json` sidecar.
+    /// effect at the deploy's commit point, through the `_slow.json` sidecar. `[storage.public]`,
+    /// `[storage.signed]` and `[storage.private]` say who may read a file ([`AccessMap`]), through
+    /// `_access.json`.
     pub storage: Option<StorageConfig>,
 }
 
@@ -307,6 +311,15 @@ impl ProjectConfig {
     pub fn slow_json(&self) -> Result<Option<String>> {
         match &self.storage {
             Some(s) => s.slow_json(),
+            None => Ok(None),
+        }
+    }
+
+    /// `_access.json` sidecar: who may read the project's stored files, as an [`AccessMap`].
+    /// `None` (no sidecar) means every key is private.
+    pub fn access_json(&self) -> Result<Option<String>> {
+        match &self.storage {
+            Some(s) => s.access_json(),
             None => Ok(None),
         }
     }
