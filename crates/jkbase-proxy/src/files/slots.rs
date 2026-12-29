@@ -39,7 +39,8 @@ pub struct Slow {
 }
 
 /// How fast the visitor takes a download: whole windows of [`Slow::after`], in time spent waiting
-/// for it. Not the average since the start, which one fast minute would raise for hours.
+/// for it, or shorter ones in which it took as much as a whole one asks, so that one who has sped up
+/// is soon fast. Not the average since the start, which one fast minute would raise for hours.
 #[derive(Default)]
 struct Taking {
     /// A chunk was handed out then, and isn't sent yet.
@@ -233,8 +234,11 @@ impl Slot {
         };
         taking.waited += now.saturating_duration_since(at);
         taking.bytes += bytes;
-        if taking.waited >= self.slots.slow.after {
-            taking.last = taking.pace(&self.slots.slow, now);
+        let slow = &self.slots.slow;
+        let enough = slow.bytes_per_sec as f64 * slow.after.as_secs_f64();
+        if taking.waited >= slow.after || taking.bytes as f64 >= enough {
+            let waited = taking.waited.as_secs_f64().max(f64::MIN_POSITIVE);
+            taking.last = Some(taking.bytes as f64 / waited);
             (taking.waited, taking.bytes) = (Duration::ZERO, 0);
         }
     }
