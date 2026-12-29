@@ -405,9 +405,12 @@ pub(crate) async fn answer_running(
             None
         }
     };
-    let resp = visit::answer(shared, app, backend, req).await;
+    // A later VM may run another deployment than the one sampled.
+    let (resp, by_backend) = visit::answer(shared, app, backend, req).await;
     match (sampled, &shared.static_edge) {
-        (Some(sampled), Some(edge)) => compare::observe(edge.inner.clone(), sampled, resp),
+        (Some(sampled), Some(edge)) if by_backend => {
+            compare::observe(edge.inner.clone(), sampled, resp)
+        }
         _ => resp,
     }
 }

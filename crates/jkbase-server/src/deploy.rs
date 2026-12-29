@@ -23,6 +23,7 @@ use crate::vm_runtime::{started, write_handoff_record};
 use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
 use jkbase_orch::vm::VmConfig;
+use jkbase_proxy::Gap;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -35,7 +36,9 @@ const LAST_LOGS: Duration = Duration::from_secs(3);
 
 /// Boot the project's VM(s) from `tree`, never from `live`, which may be another version by now (only a
 /// disk's size is read there, as at every wake). The caller holds the VM's lock and runs this to its end
-/// ([`crate::vm_ops`]), marks it, and sees to the `slots` that a failure leaves unused.
+/// ([`crate::vm_ops`]), marks it, and sees to the `slots` that a failure leaves unused. `gap` is
+/// open from the old app VM's end until the new one is routed, or after a failure until the caller has
+/// settled what is left.
 pub(crate) async fn handle_deploy(
     vm_guard: &VmGuard,
     planes: &Planes,
@@ -43,6 +46,7 @@ pub(crate) async fn handle_deploy(
     generation: Option<&str>,
     commit: jkbase_control::api::DeployCommit,
     slots: &mut NewSlots,
+    gap: &mut Option<Gap>,
 ) -> Result<()> {
     let (project_id, platform) = (vm_guard.id(), &planes.platform);
     let mut plat = platform.lock().await;
@@ -97,6 +101,8 @@ pub(crate) async fn handle_deploy(
         let _ = plat.store.remove_snapshot_meta(project_id);
     }
 
+    // Its route stays, and visits wait at it.
+    *gap = Some(plat.vm_ends.gap(project_id));
     let old_vm = take_handle(&mut plat, vm_guard);
     let old_ip = plat.store.get_vm_allocation(project_id).ok().flatten();
     drop(plat);
@@ -490,6 +496,7 @@ pub(crate) async fn handle_deploy(
     )
     .await?;
 
+    *gap = None;
     info!(project = %project_id, ip = %alloc.ip, "VM ready, routing active");
 
     // A dedicated project runs its managed DB in a SIBLING VM (`{project_id}.db`); boot it now that

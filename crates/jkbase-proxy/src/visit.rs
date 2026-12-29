@@ -1,7 +1,8 @@
 //! A visit to a tenant's app: which VM it goes to, and what becomes of it when that VM ends under it.
 //!
-//! It is given to another VM once at most, and only if that can't do anything twice: nothing of it was
-//! sent yet, or it is a GET or HEAD without a body and no answer has begun.
+//! It goes to another VM only if that can't do anything twice. While no connection was made, any visit
+//! does, for [`NEXT_VM_WAIT`] at most. After one was made, only a GET or HEAD without a body that has no
+//! answer yet, and once.
 
 use crate::body::{ProxyBody, full_body};
 use crate::forward::{bad_gateway, forward_request, not_found, payment_required};
@@ -12,7 +13,12 @@ use http_body_util::BodyExt;
 use hyper::body::{Body, Incoming};
 use hyper::upgrade::OnUpgrade;
 use hyper::{Method, Request, Response, StatusCode, http};
+use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
 use tracing::{error, info};
+
+/// How long a visit that reaches no VM looks for the next. As long as one may queue for a wake.
+const NEXT_VM_WAIT: Duration = Duration::from_secs(30);
 
 /// The app a request is for, and who sent it.
 pub(crate) struct App<'a> {
@@ -30,7 +36,9 @@ pub(crate) struct Backend {
 
 /// Why there is no answer from a VM.
 pub(crate) enum Failed {
-    /// The VM ended first.
+    /// No connection was made, as the VM ended first or the next isn't up yet.
+    Unreached(anyhow::Error),
+    /// The VM ended after a connection was made.
     Stopped,
     Other(anyhow::Error),
 }
@@ -66,16 +74,12 @@ impl Outgoing {
         }
     }
 
-    /// The body, to be sent now. Only a request that [`Self::may_go_again`] is sent twice, and it has none.
+    /// The body, to be sent now. Only a `harmless` request is sent twice, and it has none.
     pub(crate) fn send_body(&mut self) -> ProxyBody {
         match self.body.take() {
             Some(body) => body.map_err(std::io::Error::other).boxed(),
             None => full_body(""),
         }
-    }
-
-    fn may_go_again(&self) -> bool {
-        self.body.is_some() || self.harmless
     }
 }
 
@@ -111,6 +115,11 @@ pub(crate) async fn woken(
     };
     match (cb)(project_id.to_string()).await {
         Ok(ip) => {
+            // Its route and life in one look, as it may have ended since. One without a route (any more)
+            // is tried where it was.
+            if let Some(backend) = routed(shared, app).await {
+                return Ok(backend);
+            }
             shared.record_activity(project_id).await;
             let life = shared.vm_ends.life(project_id);
             Ok(Backend { ip, life })
@@ -144,38 +153,48 @@ pub(crate) async fn woken(
     }
 }
 
-/// The answer of `backend`, or of the VM after it.
+/// The answer to a visit, and whether it is `backend`'s own: not a later VM's, nor the proxy's.
 pub(crate) async fn answer(
     shared: &SharedState,
     app: &App<'_>,
     mut backend: Backend,
     req: Request<Incoming>,
-) -> Response<ProxyBody> {
+) -> (Response<ProxyBody>, bool) {
     let project_id = app.project_id;
     let mut out = Outgoing::new(req);
-    let mut moved = false;
+    let (mut first, mut moved) = (true, false);
+    let mut give_up: Option<Instant> = None;
     loop {
         match forward_request(shared, &backend, app, &mut out).await {
-            Ok(resp) => return resp,
+            Ok(resp) => return (resp, first),
             Err(Failed::Other(e)) => {
                 error!(project = %project_id, error = %e, "backend request failed");
-                return bad_gateway();
+                return (bad_gateway(), false);
+            }
+            Err(Failed::Unreached(e)) => {
+                let until = *give_up.get_or_insert_with(|| Instant::now() + NEXT_VM_WAIT);
+                let next = timeout_at(until, backend.life.gap_over()).await;
+                if next.is_err() || Instant::now() >= until {
+                    error!(project = %project_id, error = %e, "no next VM in time");
+                    return (bad_gateway(), false);
+                }
             }
             // Once: an app that sleeps while it still owes an answer must not be woken over and over.
-            Err(Failed::Stopped) if !moved && out.may_go_again() => {
+            Err(Failed::Stopped) if !moved && out.harmless => {
                 info!(project = %project_id, "the VM was stopped before it answered; asking the next");
-                moved = true;
+                (moved, give_up) = (true, None);
             }
             Err(Failed::Stopped) => {
                 info!(project = %project_id, "the VM was stopped before it answered");
-                return stopped();
+                return (stopped(), false);
             }
         }
+        first = false;
         backend = match routed(shared, app).await {
             Some(next) => next,
             None => match woken(shared, app).await {
                 Ok(next) => next,
-                Err(refusal) => return refusal,
+                Err(refusal) => return (refusal, false),
             },
         };
     }

@@ -37,6 +37,15 @@ async fn read_head(sock: &mut TcpStream) -> String {
 }
 
 impl Vms {
+    fn run_at(self: Arc<Self>, address: TcpListener) {
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = address.accept().await {
+                let v = self.clone();
+                tokio::spawn(async move { v.handle(sock).await });
+            }
+        });
+    }
+
     async fn handle(&self, mut sock: TcpStream) {
         let head = read_head(&mut sock).await;
         let answers = self.answer.load(Ordering::SeqCst);
@@ -63,6 +72,7 @@ struct Lab {
     routes: RoutingTable,
     wakes: Arc<AtomicUsize>,
     port: u16,
+    backend_port: u16,
 }
 
 /// Projects `a` and `b`, both up.
@@ -70,13 +80,7 @@ async fn lab() -> Lab {
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend_port = backend.local_addr().unwrap().port();
     let vms = Arc::new(Vms::default());
-    let v = vms.clone();
-    tokio::spawn(async move {
-        while let Ok((sock, _)) = backend.accept().await {
-            let v = v.clone();
-            tokio::spawn(async move { v.handle(sock).await });
-        }
-    });
+    vms.clone().run_at(backend);
     let (domains, routes) = (new_domain_map(), new_routing_table());
     for project in ["a", "b"] {
         let host = format!("{project}.example.com");
@@ -134,6 +138,7 @@ async fn lab() -> Lab {
         routes,
         wakes,
         port,
+        backend_port,
     }
 }
 
@@ -189,6 +194,39 @@ async fn a_held_get_goes_to_the_next_vm_and_a_held_post_ends() {
     assert!(refused.starts_with("HTTP/1.1 502"), "{refused}");
     // The POST only once.
     assert_eq!(lab.vms.asked.load(Ordering::SeqCst), 3);
+}
+
+/// While a deploy boots the next VM, its address refuses. Visits of before and of meanwhile wait for it,
+/// whatever their method, and only then: an app that is up and refuses fails at once.
+#[tokio::test]
+async fn visits_wait_for_the_vm_a_deploy_boots() {
+    let lab = lab().await;
+    let mut held = lab.visit("a", "GET /", "").await;
+    lab.asked(1).await;
+    lab.vms.answer.store(true, Ordering::SeqCst);
+    let next = "127.0.0.2";
+    let host = "a.example.com".to_string();
+    lab.routes.write().await.insert(host, next.into());
+    let gap = lab.ends.gap("a");
+    lab.ends.over("a");
+    let mut post = lab.visit("a", "POST /", "Content-Length: 2\r\n").await;
+    post.write_all(b"hi").await.unwrap();
+    for sock in [&mut held, &mut post] {
+        assert!(timeout(SOON, sock.read_u8()).await.is_err(), "no wait");
+    }
+    let up = TcpListener::bind((next, lab.backend_port)).await.unwrap();
+    lab.vms.clone().run_at(up);
+    drop(gap);
+    for sock in [&mut held, &mut post] {
+        let served = read_until(sock, "new").await;
+        assert!(served.starts_with("HTTP/1.1 200"), "{served}");
+    }
+    assert_eq!(lab.wakes.load(Ordering::SeqCst), 0);
+
+    let host = "b.example.com".to_string();
+    lab.routes.write().await.insert(host, "127.0.0.3".into());
+    let mut refused = lab.visit("b", "GET /", "").await;
+    read_until(&mut refused, "bad gateway").await;
 }
 
 /// An app that never answers and goes to sleep over it is woken by the same visit once, not for ever.

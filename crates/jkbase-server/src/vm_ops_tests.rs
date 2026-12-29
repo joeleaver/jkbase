@@ -367,9 +367,12 @@ async fn visits_end_with_their_vm() {
         h.stopping("vmops-a").await;
         tokio::time::sleep(SOON).await;
         assert!(!visits.has_stopped(), "{op}: it isn't dead yet");
+        // Only a deploy has a next one to wait for.
+        assert_eq!(ends.life("vmops-a").in_gap(), op == "deploy");
         drop(child);
         let _ = ended.await.unwrap();
         assert!(visits.has_stopped() && visits.over().is_cancelled(), "{op}");
-        assert!(!ends.life("vmops-a").has_stopped() && !others.has_stopped());
+        let next = ends.life("vmops-a");
+        assert!(!next.in_gap() && !next.has_stopped() && !others.has_stopped());
     }
 }

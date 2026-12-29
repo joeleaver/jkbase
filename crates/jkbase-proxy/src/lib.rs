@@ -28,7 +28,7 @@ pub use headers::ClientInfo;
 use host::{extract_subdomain, is_platform_host, request_hostname, resolve_domain};
 use listen::{serve_http, serve_http_redirect, serve_https};
 use visit::App;
-pub use vm_ends::{Life, VmEnds};
+pub use vm_ends::{Gap, Life, VmEnds};
 
 use anyhow::Result;
 use hyper::{Request, Response};
@@ -496,7 +496,7 @@ async fn proxy_request(
 
     // Wake the owning project, then forward.
     Ok(match visit::woken(&shared, &app).await {
-        Ok(backend) => visit::answer(&shared, &app, backend, req).await,
+        Ok(backend) => visit::answer(&shared, &app, backend, req).await.0,
         Err(refusal) => refusal,
     })
 }

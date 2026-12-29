@@ -4,12 +4,14 @@
 use crate::body::{ActivityBody, ProxyBody, UntilOver, activity_stamp, full_body};
 use crate::headers::{ClientInfo, build_forward_headers};
 use crate::visit::{App, Backend, Failed, Outgoing};
+use crate::vm_ends::Life;
 use crate::{SITE_HEADER, SharedState};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use http_body_util::BodyExt;
 use hyper::body::Bytes;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use std::future::Future;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::error;
@@ -186,6 +188,32 @@ pub(crate) async fn forward_to_api(
     Ok(builder.body(body).unwrap())
 }
 
+/// The connection to the VM of `life`. Its own result comes first: one that was made counts as made,
+/// whenever the VM ended. One from around then may be to either VM, so it isn't used.
+async fn reached<T>(
+    connect: impl Future<Output = std::io::Result<T>>,
+    life: &Life,
+) -> Result<T, Failed> {
+    use std::io::ErrorKind::{ConnectionRefused, HostUnreachable};
+    let connected = tokio::select! {
+        biased;
+        r = connect => r,
+        () = life.stopped() => return Err(Failed::Unreached(anyhow!("the VM was stopped"))),
+    };
+    match connected {
+        Ok(_) if life.has_stopped() => Err(Failed::Stopped),
+        Ok(stream) => Ok(stream),
+        // The next VM has no network yet, or its agent doesn't listen yet.
+        Err(e)
+            if life.has_stopped()
+                || life.in_gap() && matches!(e.kind(), ConnectionRefused | HostUnreachable) =>
+        {
+            Err(Failed::Unreached(e.into()))
+        }
+        Err(e) => Err(Failed::Other(e.into())),
+    }
+}
+
 /// Hand `out` to the tenant VM `backend`. Nothing bounds how long the app may take, only the end of
 /// its VM ([`crate::vm_ends`]).
 pub(crate) async fn forward_request(
@@ -199,16 +227,9 @@ pub(crate) async fn forward_request(
     let path_and_query = (out.head.uri.path_and_query()).map_or("/", |pq| pq.as_str());
     let uri = format!("http://{backend_ip}:{port}{path_and_query}");
 
-    let connect = async {
-        let stream = tokio::net::TcpStream::connect(format!("{backend_ip}:{port}")).await?;
-        anyhow::Ok(hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?)
-    };
-    // The end first: a connection from around then may be to either VM.
-    let (mut sender, conn) = tokio::select! {
-        biased;
-        () = life.stopped() => return Err(Failed::Stopped),
-        r = connect => r?,
-    };
+    let connect = tokio::net::TcpStream::connect(format!("{backend_ip}:{port}"));
+    let stream = reached(connect, life).await?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
     spawn_backend_conn(conn, out.client_upgrade.is_some());
 
     // Drops any inbound site header (a client must not pick the served site) and any inbound
@@ -266,4 +287,34 @@ pub(crate) async fn forward_request(
         builder = builder.header(key, value);
     }
     Ok(builder.body(body).unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VmEnds;
+    use std::future::{pending, ready};
+
+    /// Whether any request may still go to another VM hangs on this alone.
+    #[tokio::test]
+    async fn a_connection_that_was_made_counts_though_its_vm_ended() {
+        let refused = || ready(Err::<(), _>(std::io::ErrorKind::ConnectionRefused.into()));
+        let ends = VmEnds::default();
+        let up = ends.life("a");
+        assert!(reached(ready(Ok(())), &up).await.is_ok());
+        assert!(matches!(
+            reached(refused(), &up).await,
+            Err(Failed::Other(_))
+        ));
+        let gap = ends.gap("a");
+        let between = ends.life("a");
+        drop(gap);
+        let r = reached(refused(), &between).await;
+        assert!(matches!(r, Err(Failed::Unreached(_))));
+        ends.over("a");
+        let made = reached(ready(Ok(())), &up).await;
+        assert!(matches!(made, Err(Failed::Stopped)));
+        let r = reached(pending::<std::io::Result<()>>(), &up).await;
+        assert!(matches!(r, Err(Failed::Unreached(_))));
+    }
 }

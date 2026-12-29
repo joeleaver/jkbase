@@ -87,7 +87,7 @@ pub(crate) async fn settle_failed_deploy(
         return;
     }
     drop_routes(routing, id).await;
-    // Who came while it was deployed is still connecting to nobody: they may look again.
+    // Who came while it was deployed may still be connecting to nobody: they look again.
     plat.vm_ends.over(id);
     plat.vm_states
         .insert(id.to_string(), VmLifecycle::Hibernated);
