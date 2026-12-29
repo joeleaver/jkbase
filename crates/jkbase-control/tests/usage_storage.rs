@@ -78,6 +78,7 @@ async fn usage_reports_reserved_storage_with_disks_at_full_size() {
             tx_bytes: tx,
             storage_bytes: storage,
             warm_seconds: warm,
+            storage_download_bytes: 7000 * rx,
         };
         store.add_sample(&sample, hour, 60);
     }
@@ -111,6 +112,7 @@ async fn usage_reports_reserved_storage_with_disks_at_full_size() {
     assert_eq!(body["rx_bytes"].as_u64(), Some(3));
     assert_eq!(body["tx_bytes"].as_u64(), Some(30));
     assert_eq!(body["bandwidth_bytes"].as_u64(), Some(33));
+    assert_eq!(body["storage_download_bytes"].as_u64(), Some(21000));
     assert_eq!(body["warm_seconds"].as_u64(), Some(11));
     // No storage sample on the project's row yet → billed is 0; the disk's reservation is reported regardless.
     assert_eq!(body["storage_bytes"].as_u64(), Some(0));

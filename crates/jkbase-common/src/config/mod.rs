@@ -17,7 +17,7 @@ pub use access::{AccessClass, AccessMap};
 pub use database::{DatabaseConfig, DatabaseEngine, DatabaseTier};
 pub use facts::{
     DB_GATEWAY_HTTP_PORT, DB_GATEWAY_IP, DB_GATEWAY_WIRE_PORT, DbReachFacts, L4Facts, L4PortFact,
-    PlatformEgress,
+    PlatformEgress, VM_BRIDGE, on_vm_bridge,
 };
 pub use function::{EgressPolicy, FunctionConfig, ResolvedEgress, resolve_egress};
 pub use headers::{HeaderSetting, HeadersConfig, MAX_HEADER_PATHS, MAX_HEADERS};

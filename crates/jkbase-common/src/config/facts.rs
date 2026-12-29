@@ -3,6 +3,7 @@
 //! them — plus the well-known host DB-gateway address they point at.
 
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr};
 
 /// Host-asserted platform egress facts, delivered to the in-VM agent via the per-VM
 /// metadata image as `_platform.json` — a host-written region the tenant CANNOT author
@@ -131,6 +132,22 @@ impl L4Facts {
 /// (P2 §7.6) binds here; a dedicated app VM's agent dials it over eth0. Must match
 /// `tools/setup-bridge.sh`'s `GW_IP` and the boot-time `gateway_ip`.
 pub const DB_GATEWAY_IP: &str = "172.16.0.1";
+
+/// The runtime bridge: where the VMs live (`tap::slot_identity`), the gateway among them.
+pub const VM_BRIDGE: (Ipv4Addr, u8) = (Ipv4Addr::new(172, 16, 0, 0), 24);
+
+/// Whether `ip` is a VM's on the runtime bridge, given that it is the peer of an accepted TCP
+/// connection (never something a client wrote). The gateway is the host itself.
+pub fn on_vm_bridge(ip: IpAddr) -> bool {
+    // A listener on `[::]` reports an IPv4 peer as `::ffff:a.b.c.d`.
+    let IpAddr::V4(ip) = ip.to_canonical() else {
+        return false;
+    };
+    let (net, bits) = VM_BRIDGE;
+    let mask = u32::MAX << (32 - bits);
+    ip.to_bits() & mask == net.to_bits() && DB_GATEWAY_IP.parse::<Ipv4Addr>() != Ok(ip)
+}
+
 /// Host DB-gateway port that host-mediates the native rhypedb TCP wire: a dedicated app VM's
 /// `127.0.0.1:4201` loopback proxy dials `172.16.0.1:DB_GATEWAY_WIRE_PORT`, the gateway
 /// source-IP-authenticates + splices to the DB VM agent's `/_jkbase/db` → its `127.0.0.1:4201`.
