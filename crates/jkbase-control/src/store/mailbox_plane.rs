@@ -18,6 +18,7 @@ use jkbase_common::needs::MAILBOXES as MAILBOXES_NEED;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PlaneState {
+    /// Switched off by its owner ([`super::mailbox_off`]). Nothing is deleted.
     Off,
     /// Asked for; the VM isn't up yet.
     Starting,
@@ -327,7 +328,8 @@ impl Store {
                     silent: None,
                     upgrade: None,
                     restore: None,
-                    max_mailboxes: Self::DEFAULT_MAX_MAILBOXES,
+                    max_mailboxes: Self::kept_mailbox_limit_in(&txn, project_id)?
+                        .unwrap_or(Self::DEFAULT_MAX_MAILBOXES),
                     created_unix: now,
                 }
             }
@@ -391,7 +393,7 @@ impl Store {
     }
 
     /// Whatever plane the row names, bound or not.
-    fn drop_plane_in(txn: &redb::WriteTransaction, project_id: &str, now: u64) -> Result<bool> {
+    pub(super) fn drop_plane_in(txn: &redb::WriteTransaction, project_id: &str, now: u64) -> Result<bool> {
         /// All that a teardown needs, so that a row it can't read otherwise doesn't stop it.
         #[derive(Deserialize)]
         struct Named {

@@ -50,6 +50,10 @@ pub struct MailApproval {
     /// The admin's note on the last approve or revoke.
     #[serde(default)]
     pub admin_note: String,
+    /// How many mailboxes the project could have when it deleted them, for those it makes next. An
+    /// older server that writes the row drops it: then it is the default again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_mailboxes: Option<usize>,
 }
 
 impl MailApproval {
@@ -174,6 +178,7 @@ impl Store {
                 approved_unix: None,
                 revoked_unix: None,
                 admin_note: String::new(),
+                max_mailboxes: None,
             },
         };
         txn.open_table(MAIL_APPROVALS)?
@@ -214,6 +219,7 @@ impl Store {
                 approved_unix: Some(now),
                 revoked_unix: None,
                 admin_note: note,
+                max_mailboxes: None,
             },
         };
         txn.open_table(MAIL_APPROVALS)?
@@ -251,6 +257,30 @@ impl Store {
         Self::revoke_plane_in(&txn, project_id, now)?;
         txn.commit()?;
         Ok(ApprovalWrite::Done)
+    }
+
+    /// Without a row there is no approval either, and nothing to keep it for.
+    pub(super) fn keep_mailbox_limit_in(
+        txn: &redb::WriteTransaction,
+        project_id: &str,
+        max: usize,
+    ) -> Result<()> {
+        let mut approvals = txn.open_table(MAIL_APPROVALS)?;
+        let bound = Self::approval_bound_in(&approvals, &txn.open_table(PROJECTS)?, project_id)?;
+        if let Some(mut a) = bound {
+            a.max_mailboxes = Some(max);
+            approvals.insert(project_id, serde_json::to_vec(&a)?.as_slice())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn kept_mailbox_limit_in(
+        txn: &redb::WriteTransaction,
+        project_id: &str,
+    ) -> Result<Option<usize>> {
+        let approvals = txn.open_table(MAIL_APPROVALS)?;
+        let bound = Self::approval_bound_in(&approvals, &txn.open_table(PROJECTS)?, project_id)?;
+        Ok(bound.and_then(|a| a.max_mailboxes))
     }
 
     /// Every still-bound approval row, any state (the admin's queue and overview).
