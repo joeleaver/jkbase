@@ -165,6 +165,7 @@ jobs:
         run: cargo nextest archive ${{ needs.scope.outputs.test_args }} --archive-file "$RUNNER_TEMP/tests.tar.zst"
       - name: List the tests, plan the parts
         id: plan
+        shell: bash # with pipefail, unlike the default
         run: |
           cargo nextest list ${{ needs.scope.outputs.test_args }} --message-format json > "$RUNNER_TEMP/tests.json"
           python3 tools/ci/parts.py "$RUNNER_TEMP/tests.json" | tee -a "$GITHUB_OUTPUT"
