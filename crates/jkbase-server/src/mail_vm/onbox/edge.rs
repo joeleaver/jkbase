@@ -183,6 +183,16 @@ impl Edge {
         self.out = Some((stop, tokio::spawn(serves)));
     }
 
+    /// What went out by now, and what the gate said, for whoever asks from a thread of its own.
+    pub(super) fn outward(&self) -> impl Fn() -> Value + Send + 'static {
+        let (provider, gate) = (self.provider.clone(), self.gate.clone());
+        move || {
+            let sent = provider.captured().into_iter();
+            let sent = sent.map(|c| String::from_utf8_lossy(&c.raw).into_owned());
+            json!({"sent": sent.collect::<Vec<_>>(), "gate": *gate.lock().unwrap()})
+        }
+    }
+
     pub(super) async fn does(&mut self, command: &str) -> Value {
         match command {
             "out on" => {
@@ -197,13 +207,9 @@ impl Edge {
             }
             "state" => {
                 let waiting = self.spool.all().await.unwrap();
-                let sent = self.provider.captured().into_iter();
-                let sent = sent.map(|c| String::from_utf8_lossy(&c.raw).into_owned());
-                json!({
-                    "waiting": waiting.iter().map(|e| e.copies.len()).sum::<usize>(),
-                    "sent": sent.collect::<Vec<_>>(),
-                    "gate": *self.gate.lock().unwrap(),
-                })
+                let mut state = self.outward()();
+                state["waiting"] = json!(waiting.iter().map(|e| e.copies.len()).sum::<usize>());
+                state
             }
             subject => json!(self.receives(subject).await),
         }
