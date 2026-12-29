@@ -3239,7 +3239,6 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "jkbase-objectstore",
- "jkbase-pace",
  "libc",
  "rustix 1.1.4",
  "serde",

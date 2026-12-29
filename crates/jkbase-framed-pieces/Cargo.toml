@@ -13,7 +13,6 @@ path = "src/main.rs"
 
 [dependencies]
 jkbase-objectstore = { workspace = true }
-jkbase-pace = { workspace = true }
 clap = { workspace = true }
 libc = "0.2"
 rustix = { version = "1", features = ["fs", "param", "process"] }

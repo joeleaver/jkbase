@@ -4,9 +4,12 @@
 //!
 //! ```text
 //! cargo build --release -p jkbase-framed-pieces
-//! find-framed-pieces /DATA/objectstore                                  counts names, reads nothing
-//! find-framed-pieces --read --position /root/framed.json /DATA/objectstore
+//! find-framed-pieces --position /root/framed.json /DATA/objectstore          counts names, reads nothing
+//! find-framed-pieces --read --position /root/framed.json /DATA/objectstore   goes on from that count
 //! ```
+//!
+//! Without `ionice` or `nice`: it sets its own priority. Each run first prints how busy others keep the
+//! disks, which is what to choose `--busy` by.
 //!
 //! It runs as root beside a live server, over files of tenants nobody trusts. So it:
 //! - **only reads.** The one file it writes is its position, which can't lie in the stores;
@@ -16,12 +19,14 @@
 //! - **stays out of the way:** see [`pace`].
 //!
 //! Exit codes: 0 finished, 1 failed, 2 wrong arguments, 3 the disks stayed busy, 4 the quiet window,
-//! 5 a signal. After 3, 4 and 5 the same command goes on from where it was.
+//! 5 a signal. After 3, 4 and 5 the same command goes on from where it was, counting or reading, if it
+//! has a `--position`.
 //!
 //! It doesn't see pieces that are only in the slow tier. It does count those of unfinished uploads
 //! and of deleted or replaced objects not removed yet: only the index, which the server has locked,
 //! tells them apart.
 
+mod disks;
 mod pace;
 mod position;
 #[cfg(test)]
@@ -32,10 +37,11 @@ use clap::Parser;
 use pace::{Host, Pace};
 use position::{Form, Place, Position};
 use std::io::Write;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Two seeks each, this is about all one hard disk can do.
+/// More than a hard disk can do; only what is in memory or on faster disks goes this fast.
 const MAX_RATE: u32 = 200;
 
 #[derive(Parser)]
@@ -53,11 +59,12 @@ struct Args {
     /// user can write to.
     #[arg(long)]
     position: Option<PathBuf>,
-    /// The most pieces a second.
-    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=MAX_RATE as i64))]
+    /// The most pieces a second. It also rests as long as it reads, whatever this says.
+    #[arg(long, default_value_t = 25, value_parser = clap::value_parser!(u32).range(1..=MAX_RATE as i64))]
     rate: u32,
-    /// Wait while others are held up by the disks for more than this share of the time, in percent.
-    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=90))]
+    /// Wait while others keep one of the stores' disks busy for more than this share of the time, in
+    /// percent. Meant for hard disks; each run prints the load it finds.
+    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=95))]
     busy: u32,
 }
 
@@ -65,7 +72,8 @@ struct Args {
 #[derive(Debug)]
 enum Stop {
     Failed(String),
-    Busy,
+    /// The last look at the disks, in percent.
+    Busy(u32),
     Window,
     Signal,
 }
@@ -74,18 +82,20 @@ impl Stop {
     fn code(&self) -> u8 {
         match self {
             Stop::Failed(_) => 1,
-            Stop::Busy => 3,
+            Stop::Busy(_) => 3,
             Stop::Window => 4,
             Stop::Signal => 5,
         }
     }
 
-    fn why(&self) -> &str {
+    fn why(&self) -> String {
         match self {
-            Stop::Failed(why) => why,
-            Stop::Busy => "the disks stayed busy with others' work",
-            Stop::Window => "nothing is read between 05:45 and 06:45 UTC",
-            Stop::Signal => "a signal",
+            Stop::Failed(why) => why.clone(),
+            Stop::Busy(share) => {
+                format!("the disks stayed busy with others' work, {share}% of the time at last")
+            }
+            Stop::Window => "nothing is read between 05:45 and 06:45 UTC".into(),
+            Stop::Signal => "a signal".into(),
         }
     }
 }
@@ -97,8 +107,7 @@ fn failed(what: &str, e: impl Into<std::io::Error>) -> Stop {
 
 fn main() -> std::process::ExitCode {
     pace::stop_on_signals();
-    // Its reads of pieces, which nobody writes or waits for. The rest raises itself again.
-    if let Err(e) = jkbase_pace::priority::lower_this_thread() {
+    if let Err(e) = pace::lower_priority() {
         eprintln!("can't lower its own priority: {}", e.kind());
         return 1.into();
     }
@@ -147,15 +156,42 @@ fn search(args: &Args, host: &Host, out: &mut dyn Write) -> Result<(), Stop> {
         return Ok(());
     }
 
-    let mut pace = Pace::new(host, args.rate, args.busy);
-    let mut position = match saved {
-        Some(p) => p,
-        None => {
-            let mut p = Position::new(&args.stores, (host.now)());
-            (p.pieces, p.listings) = walk::count(&stores, &mut pace)?;
-            p
+    let mut pace = Pace::new(host, walk::device(&stores)?, args.rate, args.busy);
+    let load = pace.load()?;
+    let _ = writeln!(
+        out,
+        "Others keep the stores' disks ({}) busy {}% of the time now, {}% to {}% from look to look. Above {}% \
+         (--busy) it waits, and stops after 10 minutes without a look below.",
+        load.disks.join(", "),
+        load.mean,
+        load.lowest,
+        load.highest,
+        args.busy,
+    );
+    if load.mean > args.busy {
+        let _ = writeln!(
+            out,
+            "If that is their usual load, it needs a higher --busy to finish."
+        );
+    }
+    let _ = out.flush();
+
+    let mut position = saved.unwrap_or_else(|| Position::new(&args.stores, (host.now)()));
+    if !position.counted {
+        let ended = phase(&stores, &mut pace, &mut position, place.as_ref());
+        if ended.is_err() {
+            let kept = match &place {
+                Some(_) => "The same command goes on from there",
+                None => "Without --position that is not kept",
+            };
+            let _ = writeln!(
+                out,
+                "Still counting names: {} pieces so far. {kept}.",
+                position.pieces
+            );
         }
-    };
+        ended?;
+    }
     let looked: u64 = position.projects.values().map(|c| c.looked).sum();
     let left = position.pieces.saturating_sub(looked);
     // Directories already gone through are not known: at worst they are all still to come.
@@ -163,8 +199,9 @@ fn search(args: &Args, host: &Host, out: &mut dyn Write) -> Result<(), Stop> {
     let _ = writeln!(
         out,
         "{} pieces, counted by name alone; {left} still to read.\n\
-         Two small reads a piece are two seeks (one, where the first bytes already rule it out). At {} \
-         pieces a second that takes about {}, longer if the disks get busy.",
+         A piece is two small reads, its inode and its first bytes, and a third where those look framed. With \
+         the directories, at most {} a second and resting as long as it reads, that takes about {} on hard \
+         disks, longer if they get busy.",
         position.pieces,
         args.rate,
         span(pace.estimate(steps)),
@@ -178,16 +215,31 @@ fn search(args: &Args, host: &Host, out: &mut dyn Write) -> Result<(), Stop> {
     };
     let _ = out.flush();
 
-    // The count is worth keeping too.
-    place.save(&position)?;
-    let ended = walk::read(&stores, &mut pace, &mut position, &place);
+    let ended = phase(&stores, &mut pace, &mut position, Some(&place));
+    print(&position, out);
+    ended
+}
+
+/// Counting, or once that is done, reading, from where it was to the end or a stop; and what came of
+/// it kept.
+fn phase(
+    stores: &OwnedFd,
+    pace: &mut Pace,
+    position: &mut Position,
+    place: Option<&Place>,
+) -> Result<(), Stop> {
+    let ended = walk::go_on(stores, pace, position, place);
     match &ended {
-        Ok(()) => position.done = true,
+        Ok(()) if position.counted => position.done = true,
+        Ok(()) => {
+            position.counted = true;
+            position.at = walk::START.to_vec();
+        }
         Err(_) => position.stops += 1,
     }
-    let saved = place.save(&position);
-    print(&position, out);
-    ended.and(saved)
+    // Not kept matters more than why it ended: the next run would not go on from here.
+    place.map_or(Ok(()), |place| place.save(position))?;
+    ended
 }
 
 fn print(p: &Position, out: &mut dyn Write) {

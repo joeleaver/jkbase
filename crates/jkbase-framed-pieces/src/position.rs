@@ -1,8 +1,8 @@
 //! Where a pass is and what it has counted, in one file replaced whole: the two always agree.
 
 use crate::{Path, Stop, failed};
-use jkbase_pace::priority::Normal;
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -59,10 +59,12 @@ pub struct Position {
     pub started: u64,
     pub stops: u64,
     pub done: bool,
-    /// Counted by name before the first was read, and the steps it took to list them.
+    /// All pieces are counted by name, which comes before the first is read.
+    pub counted: bool,
     pub pieces: u64,
+    /// The steps that listing the directories takes while the pieces are read.
     pub listings: u64,
-    /// The place, as [`crate::walk`] keeps it: hashes, no names.
+    /// The place in the counting or the reading, as [`crate::walk`] keeps it: hashes, no names.
     pub at: Vec<u64>,
     pub projects: BTreeMap<String, Counts>,
 }
@@ -74,6 +76,7 @@ impl Position {
             started: now,
             stops: 0,
             done: false,
+            counted: false,
             pieces: 0,
             listings: 0,
             at: crate::walk::START.to_vec(),
@@ -96,7 +99,6 @@ impl Position {
 pub struct Place {
     dir: OwnedFd,
     name: OsString,
-    scratch: OsString,
 }
 
 impl Place {
@@ -125,12 +127,9 @@ impl Place {
         if m.st_uid != rustix::process::geteuid().as_raw() || m.st_mode & 0o022 != 0 {
             return Err(Stop::Failed(format!("{what} can be written to by others")));
         }
-        let mut scratch = name.to_os_string();
-        scratch.push(".new");
         Ok(Self {
             dir,
             name: name.to_os_string(),
-            scratch,
         })
     }
 
@@ -140,7 +139,7 @@ impl Place {
         let what = "the position file";
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let file = match fs::openat(&self.dir, &self.name, flags, Mode::empty()) {
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(Errno::NOENT) => return Ok(None),
             f => f.map_err(|e| failed(what, e))?,
         };
         let m = fs::fstat(&file).map_err(|e| failed(what, e))?;
@@ -162,22 +161,33 @@ impl Place {
     }
 
     pub fn save(&self, p: &Position) -> Result<(), Stop> {
-        // Its commit is one that others' wait for.
-        let _normal = Normal::enter();
         self.replace(p)
             .map_err(|e| failed("saving the position", e))
     }
 
     fn replace(&self, p: &Position) -> std::io::Result<()> {
-        // One left by a run that was killed.
-        let _ = fs::unlinkat(&self.dir, &self.scratch, AtFlags::empty());
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mode = Mode::RUSR | Mode::WUSR;
-        let mut file = File::from(fs::openat(&self.dir, &self.scratch, flags, mode)?);
-        file.write_all(&serde_json::to_vec(p)?)?;
-        file.sync_all()?;
-        fs::renameat(&self.dir, &self.scratch, &self.dir, &self.name)?;
+        // A free name: what has it already is another's, or left by a run that was killed.
+        let mut n = 0;
+        let (scratch, mut file) = loop {
+            let mut scratch = self.name.clone();
+            scratch.push(format!(".new{n}"));
+            match fs::openat(&self.dir, &scratch, flags, mode) {
+                Err(Errno::EXIST) if n < 99 => n += 1,
+                file => break (scratch, File::from(file?)),
+            }
+        };
+        let replaced = serde_json::to_vec(p)
+            .map_err(std::io::Error::from)
+            .and_then(|bytes| file.write_all(&bytes))
+            .and_then(|()| file.sync_all())
+            .and_then(|()| Ok(fs::renameat(&self.dir, &scratch, &self.dir, &self.name)?));
+        if replaced.is_err() {
+            let _ = fs::unlinkat(&self.dir, &scratch, AtFlags::empty());
+        }
+        replaced?;
         Ok(fs::fsync(&self.dir)?)
     }
 }

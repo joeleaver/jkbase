@@ -3,7 +3,6 @@ use jkbase_objectstore::ObjectStore;
 use std::cell::Cell;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::time::Duration;
 
 const SIGNATURE: &str = "af0b18855948e00f8d29ee0fe16ea1feacc0748e40fd7d112237f237c26097b8";
@@ -32,7 +31,7 @@ fn signed(data: &[u8], trailer: &str) -> Vec<u8> {
 fn quiet() -> Host {
     let short = Duration::from_millis(2);
     Host {
-        waited: Box::new(|| Some(0)),
+        busy_ms: Box::new(|_| Some([("sda".to_string(), 0)].into())),
         now: Box::new(|| 12 * 3600),
         stop: Box::new(|| false),
         timing: Timing {
@@ -141,7 +140,8 @@ async fn framed_pieces_are_counted_and_nothing_else_is_told() {
     // Without --read it stops at the number of names: 14 and the link, and 2.
     let (code, out) = run(&quiet(), &[&stores]);
     assert_eq!(code, 0, "{out}");
-    assert!(out.starts_with("17 pieces, "), "{out}");
+    assert!(out.contains("\n17 pieces, "), "{out}");
+    assert!(out.starts_with("Others keep the stores' disks (sda) busy 0% "));
     assert!(row(&out, "shop").is_none());
 
     let (read, position) = (Path::new("--read"), Path::new("--position"));
@@ -161,24 +161,34 @@ async fn framed_pieces_are_counted_and_nothing_else_is_told() {
     assert_eq!(row(&whole, "old").unwrap(), old);
     assert_eq!(row(&whole, "linked").unwrap()[0], 0);
 
-    // Stopped again and again, it comes to the same.
+    // Stopped again and again, while counting and while reading, it comes to the same.
     let file = root.join("parts.json");
-    let mut stops = 0;
+    let (mut stops, mut counting) = (0, 0);
     let last = loop {
-        let (begun, asked) = (file.clone(), Rc::new(Cell::new(0)));
+        let asked = Cell::new(0);
         let mut host = quiet();
         host.stop = Box::new(move || {
-            asked.set(asked.get() + u32::from(begun.exists()));
-            asked.get() > 40
+            asked.set(asked.get() + 1);
+            asked.get() > 36
         });
         match run(&host, &[read, position, &file, &stores]) {
             (0, out) => break out,
-            (code, out) => assert_eq!(code, 5, "{out}"),
+            (code, out) => {
+                assert_eq!(code, 5, "{out}");
+                counting += u32::from(out.contains("Still counting"));
+            }
         }
         stops += 1;
         assert!(stops < 100, "it gets nowhere");
     };
-    assert!(stops > 1);
+    assert!(counting > 0 && stops > counting, "{counting} of {stops}");
+    let kept = |file: &Path| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+    };
+    let (parts, once) = (kept(&file), kept(&root.join("whole.json")));
+    for number in ["pieces", "listings"] {
+        assert_eq!(parts[number], once[number]);
+    }
     for project in ["shop", "old", "linked"] {
         assert_eq!(row(&last, project), row(&whole, project));
     }
@@ -214,9 +224,9 @@ fn it_stands_back_and_never_writes_in_the_stores() {
 
     let mut busy = quiet();
     let waited = Cell::new(0);
-    busy.waited = Box::new(move || {
+    busy.busy_ms = Box::new(move |_| {
         waited.set(waited.get() + 1_000_000_000);
-        Some(waited.get())
+        Some([("sda".to_string(), waited.get())].into())
     });
     assert_eq!(run(&busy, &[&stores]).0, 3);
 
