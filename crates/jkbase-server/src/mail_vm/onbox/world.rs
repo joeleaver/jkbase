@@ -196,13 +196,8 @@ impl World {
             || l2.contains(&format!("-i {} ", self.tap(ip)))
     }
 
-    /// The loop devices on `image`.
     pub(super) fn loops(&self, image: &Path) -> usize {
-        let (_, all) = output("losetup --list --noheadings --output BACK-FILE");
-        let image = image.to_string_lossy();
-        all.lines()
-            .filter(|l| l.trim().starts_with(&*image))
-            .count()
+        loops_on(image).len()
     }
 
     fn tap(&self, ip: &str) -> String {
@@ -244,6 +239,18 @@ impl World {
         walk(&self.data.join("mail"), &mut found);
         found
     }
+}
+
+/// The loop devices on `image`, also once its name is gone.
+pub(super) fn loops_on(image: &Path) -> Vec<String> {
+    let (ok, all) = output("losetup --list --noheadings --output NAME,BACK-FILE");
+    assert!(ok, "{all}");
+    let on = all.lines().filter_map(|l| {
+        let (dev, file) = l.trim().split_once(char::is_whitespace)?;
+        let its = file.trim().starts_with(&*image.to_string_lossy());
+        its.then(|| dev.to_string())
+    });
+    on.collect()
 }
 
 fn quietly(command: &str) -> bool {
@@ -294,6 +301,21 @@ pub(crate) fn clean_rules() {
     }
 }
 
+/// The devices of a copy cut short, which hold `loops`: those on none of them are somebody else's.
+fn clean_copies(loops: &[&str]) {
+    let Ok(names) = jkbase_substrate::disk_copy::Place::new("").devices() else {
+        return println!("cleaning: the devices of copies can't be listed");
+    };
+    for name in names {
+        // "1 dependencies  : (loop3)"
+        let (_, on) = output(&format!("dmsetup deps -o devname {name}"));
+        let is_on = |dev: &&str| on.contains(&format!("({})", dev.trim_start_matches("/dev/")));
+        if loops.iter().any(is_on) {
+            quietly(&format!("dmsetup remove --retry {name}"));
+        }
+    }
+}
+
 /// Remove everything a run in `data` made. Goes on after a step that fails, and says so.
 pub(super) fn clean(data: &Path) {
     assert!(
@@ -317,12 +339,14 @@ pub(super) fn clean(data: &Path) {
         println!("cleaning: {} stays", parent.display());
     }
     let (_, loops) = output("losetup --list --noheadings --output NAME,BACK-FILE");
-    for line in loops.lines() {
-        if let Some((dev, file)) = line.trim().split_once(char::is_whitespace)
-            && Path::new(file.trim()).starts_with(data)
-        {
-            quietly(&format!("losetup -d {dev}"));
-        }
+    let loops = loops.lines().filter_map(|line| {
+        let (dev, file) = line.trim().split_once(char::is_whitespace)?;
+        Path::new(file.trim()).starts_with(data).then_some(dev)
+    });
+    let loops: Vec<_> = loops.collect();
+    clean_copies(&loops);
+    for dev in loops {
+        quietly(&format!("losetup -d {dev}"));
     }
     for dev in TAPS.into_iter().chain(["jkbr0", "jkonbox0"]) {
         if Path::new("/sys/class/net").join(dev).exists() {

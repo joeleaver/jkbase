@@ -856,6 +856,36 @@ first check of each four weeks and in any after a bad one.
   upgrade whose version had passed its checks, but not yet in the row, ends there as done: its copy is among the kept disks.
 - **Apps' disks don't wait for mail.** `restore-disk` without `--mail` looks at mailboxes in one place (`restore_disk::mail_left`), after its work and its
   exit code are settled, and that place can't fail. With `--mail`, what is wrong with one project is said of that one, and the others get their disks.
+- **Rehearsed** on 2026-12-28, on a test machine with real microVMs (`tools/mail-rehearsal.sh`, `mail_vm/onbox/rehearsal.rs`).
+  `restore-disk`, the keeper and the CLI were the real programs, as debug builds, the first two with one more feature of `reqwest`.
+  The server was the test's own process around the product's code. The disk of a running mail VM was copied, checked by the keeper
+  in a VM of its own, lost, and put back with `restore-disk`; the steps above were gone through, the server killed once among them. Then:
+  - letters, a folder, an event and a contact were there, and an app password from before the copy still worked; one revoked after it didn't;
+  - the letter that waited in the copy for the outside was on the owner's list and wasn't sent again, also not after a restart of the server;
+  - until the steps were through both client ports said "later", what came in waited, nothing went out. A round of the copy job, run by the test
+    in the hold, found a copy due and left the disk alone for the hold's sake, and no copy's snapshot was there; once the hold was over
+    the same round went on to freezing the disk, where the test stops it;
+  - a mailbox made after the copy was there again, without the letter it had got; one that was due to be purged could be undeleted, with its letter;
+  - mail went in and out, and the next nightly copy was made.
+
+  Two things were made to look older in the store, as nobody waits for them: the last copy's time, a day back, so that the next was due in
+  the hold; and that deletion, 40 days back, so that its purge was overdue.
+
+  From the start of `restore-disk` to a sign-in it took 134 s, 102 s of them `restore-disk`, for a nearly empty mailbox. That is the full run
+  that passed, on commit `b2b9e742`, before `restore-disk --replace` could end a VM. With the hold's guard in the copy job taken out on
+  purpose, a run failed at that round: a copy had begun in the hold.
+- **What that didn't show:**
+  - the server as it is shipped: what `main.rs` starts, in which order and with what, isn't covered, as the test's process starts the copy
+    job, the keeper of the VMs and the ports itself. The checks of senders and the delivery provider were stand-ins;
+  - a machine that really restarts. The run deleted the disk's file, and `restore-disk` rightly refused while the dead VM's loop device still
+    had it; the run let that go by hand (`losetup -d`). For a deleted disk the runbook says: save what is on it, then restart the machine.
+    The dead VM's network device, cgroup and rules stayed as well;
+  - `--mail --replace`, which does it without a restart when the disk's file is still there: its rehearsal is a separate PR;
+  - a provider's own bucket: the copies were in a stand-in on the same machine;
+  - a mailbox of real size, and how long that takes;
+  - a mail program that had the mail before the loss: that the numbers below change wasn't looked at, nor what a client does then;
+  - at which side of the cancelling the server was killed: only that the letter was on the list by then;
+  - the same copy restored twice.
 - **IMAP clients cache by number.** A restored mailbox would hand out numbers the client already used for other
   messages, and the client would show the wrong ones or none. The restore must change every folder's `UIDVALIDITY`
   before the gate opens. Stalwart draws it at random once per folder and keeps it [R], so this is a small
@@ -1301,7 +1331,7 @@ else's.
 | 10 | 10a: **DAV through the proxy**. Built, off. 10b: SRV checks, autoconfig, autodiscover, Apple profile. Built, off; not tried with real programs | 4, 7 | 10a: test. 10b: customers |
 | 11 | **Console** Mail section (§8.3). Built. Not yet: last good backup, blocked sign-ins (no API), operator actions (CLI only; §8.3) | 2, 5 | customers |
 | 12 | **Upgrade** with copy and way back | 4 | customers |
-| 13 | **Backups for `.mail`**: copy job and its status (built; waits for copies of jailed VMs' disks), keeper's check, restore, rehearsal | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
+| 13 | **Backups for `.mail`**: copy job and its status, keeper's check, restore. Built; rehearsed once from end to end on a test machine (§7 has what that leaves open: a real restart of the machine, a provider's bucket, a mailbox of real size, mail programs with old state) | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
 | 14 | **Export**, in three PRs. 14a: one mailbox read into a tar archive (`jkbase-mail-admin/src/export/`). Built. 14b: the job, its API and command. Built, off. 14c: calendars and contacts in it. Built, off | 5 | customers |
 | 15 | **Source archive** and its URL | 3 | customers |
 | 16 | Holiday replies | 8b | later |

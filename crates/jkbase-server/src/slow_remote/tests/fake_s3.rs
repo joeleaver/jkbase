@@ -39,6 +39,8 @@ pub(crate) struct FakeState {
     /// key → versions, oldest first.
     pub(crate) objects: BTreeMap<String, Vec<FakeVersion>>,
     next: u64,
+    /// Until when a version is locked, if that was extended.
+    locks: HashMap<(String, String), u64>,
     /// Every PUT answers 403 (a copy that can't be written).
     pub(crate) refuse_puts: bool,
     /// Every GET and HEAD answers 403 (a copy that can't be read).
@@ -331,6 +333,9 @@ async fn handle(
         return list(&s, &q);
     }
     let version = q.get("versionId").cloned();
+    if q.contains_key("retention") {
+        return retention(&mut s, &method, (key, version.unwrap_or_default()), &body);
+    }
     match method {
         Method::PUT => {
             if s.refuse_puts || refuse_put {
@@ -438,6 +443,34 @@ async fn handle(
         }
         _ => error(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed"),
     }
+}
+
+/// A version is locked for the bucket's days from when it came, or as long as it was extended to.
+fn retention(s: &mut FakeState, method: &Method, of: (String, String), body: &[u8]) -> Response {
+    let found = s
+        .objects
+        .get(&of.0)
+        .and_then(|l| l.iter().find(|v| v.id == of.1));
+    let Some(found) = found else {
+        return error(StatusCode::NOT_FOUND, "NoSuchVersion");
+    };
+    let by_default = found.last_modified + s.lock_days * 86_400;
+    let until = s.locks.get(&of).copied().unwrap_or(by_default);
+    if method == Method::PUT {
+        let text = std::str::from_utf8(body).unwrap();
+        let date = text.split("RetainUntilDate>").nth(1).unwrap();
+        let to = jkbase_s3::time::from_iso8601(date.trim_end_matches("</")).unwrap();
+        if to < until {
+            return error(StatusCode::FORBIDDEN, "AccessDenied");
+        }
+        s.locks.insert(of, to);
+        return StatusCode::OK.into_response();
+    }
+    let until = jkbase_s3::time::to_iso8601(until).unwrap();
+    let xml = format!(
+        "<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>{until}</RetainUntilDate></Retention>"
+    );
+    (StatusCode::OK, xml).into_response()
 }
 
 /// One `?versions` page: keys under `prefix` from the markers on (`key-marker` alone: keys
