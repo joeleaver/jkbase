@@ -109,3 +109,5 @@ pub const EDGE_STAMPED_HEADERS: [&str; 4] = [
     "forwarded",
     "x-forwarded-proto",
 ];
+
+// CI timing trial.
