@@ -91,6 +91,7 @@ pub(in crate::tls) async fn manager(dir: &Path, zone: Arc<Zone>, ca: &str) -> Ar
         tenant_bucket: Mutex::new(TokenBucket::per_3h(1, 0, unix_now())),
         mx_enabled: AtomicBool::new(false),
         mail_enabled: AtomicBool::new(false),
+        mail_names: Default::default(),
         files_enabled: AtomicBool::new(false),
         signed_enabled: AtomicBool::new(false),
     })

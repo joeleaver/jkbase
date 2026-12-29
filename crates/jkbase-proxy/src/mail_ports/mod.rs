@@ -83,6 +83,19 @@ pub trait MailBackend: Send + Sync {
     /// Asked for each connection, and again once the session is registered. Must be cheap: a
     /// stranger can ask with any label.
     fn find(&self, mbx_id: &str) -> MailLookup;
+    /// The same for any other name, whole and normalized: a readable one of a project's mail
+    /// servers, or nobody's. Asked as often.
+    fn find_readable(&self, _name: &str) -> MailLookup {
+        MailLookup::Unknown
+    }
+    /// What the TLS server name `name`, normalized, leads to. `suffix`: `.mail.<domain>`.
+    fn find_name(&self, name: &str, suffix: &str) -> MailLookup {
+        match name.strip_suffix(suffix) {
+            Some(id) if !id.is_empty() && !id.contains('.') => self.find(id),
+            Some(_) => MailLookup::Unknown,
+            None => self.find_readable(name),
+        }
+    }
     /// Bring the mail VM up and return its private address.
     async fn wake(&self, vm_id: &str) -> Result<String, WakeError>;
     /// The mail VM if it runs now. Wakes nothing.

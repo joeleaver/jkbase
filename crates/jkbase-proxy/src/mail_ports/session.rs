@@ -42,15 +42,9 @@ async fn serve(
     };
 
     // The server name alone picks the project (P0-MBX-4).
-    let mbx_id = {
-        let name = client.get_ref().1.server_name().ok_or("no server name")?;
-        let name = normalize_host(name);
-        let id = name.strip_suffix(&shared.name_suffix);
-        id.filter(|id| !id.is_empty() && !id.contains('.'))
-            .ok_or("not a mail name")?
-            .to_string()
-    };
-    let route = match shared.backend.find(&mbx_id) {
+    let name = normalize_host(client.get_ref().1.server_name().ok_or("no server name")?);
+    let find = || shared.backend.find_name(&name, &shared.name_suffix);
+    let route = match find() {
         MailLookup::Serve(route) => route,
         MailLookup::TryAgain => return come_back_later(port, client, "closed for now").await,
         MailLookup::Unknown => return Err("unknown mail name"),
@@ -76,7 +70,7 @@ async fn serve(
     };
     // Asked again now that a cut reaches us: one made between the first answer and the slot missed
     // this session, but whatever it was made for shows here.
-    match shared.backend.find(&mbx_id) {
+    match find() {
         MailLookup::Serve(now) if now == route => {}
         MailLookup::TryAgain => return come_back_later(port, client, "closed for now").await,
         _ => return Err("closed while connecting"),

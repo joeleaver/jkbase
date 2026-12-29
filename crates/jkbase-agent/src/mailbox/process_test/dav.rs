@@ -113,6 +113,7 @@ impl Host {
             vm_ends: Default::default(),
             mail_dav: Some(MailDavConfig {
                 backend: Arc::new(Awake),
+                names: Default::default(),
                 sessions: MailSessions::new(),
                 standings: Arc::new(Standings::new(&DavLimits::default())),
                 limits: DavLimits::default(),

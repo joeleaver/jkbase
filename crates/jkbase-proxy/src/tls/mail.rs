@@ -12,6 +12,7 @@ use super::cert_files::needs_renewal;
 use super::resolver::{Resolver, WildcardKind, classify_wildcard};
 use crate::mail_ports::MAIL_ZONE_LABEL;
 use anyhow::{Context, Result};
+use jkbase_common::mail_names::{MailNames, is_platform_name};
 use jkbase_common::routing::normalize_host;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -19,10 +20,14 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert};
 use tokio_rustls::rustls::sign::CertifiedKey;
 
-/// The shared resolver, showing a mail client the mail certificate or none: no name, or any other
-/// name, and the handshake fails.
+/// The shared resolver, showing a mail client the certificate of a mail name or none: no name, or
+/// any other name, a website's included, and the handshake fails.
 #[derive(Debug)]
-struct MailOnly(Arc<Resolver>);
+struct MailOnly {
+    all: Arc<Resolver>,
+    /// The customers' readable names.
+    names: MailNames,
+}
 
 impl ResolvesServerCert for MailOnly {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
@@ -32,8 +37,17 @@ impl ResolvesServerCert for MailOnly {
 
 impl MailOnly {
     fn select(&self, sni: &str) -> Option<Arc<CertifiedKey>> {
-        match classify_wildcard(&normalize_host(sni), &self.0.platform_domain) {
-            WildcardKind::Mail => self.0.mail_wildcard.read().unwrap().clone(),
+        let sni = normalize_host(sni);
+        let platform = &self.all.platform_domain;
+        if is_platform_name(&sni, platform) {
+            return self.all.wildcard.read().unwrap().clone();
+        }
+        if self.names.has(&sni) {
+            // Its own, never a wildcard over it.
+            return self.all.hosts.read().unwrap().get(&sni).cloned();
+        }
+        match classify_wildcard(&sni, platform) {
+            WildcardKind::Mail => self.all.mail_wildcard.read().unwrap().clone(),
             _ => None,
         }
     }
@@ -76,7 +90,10 @@ impl CertManager {
     pub fn mail_server_config(&self, alpn: &[u8]) -> Arc<ServerConfig> {
         let mut cfg = ServerConfig::builder()
             .with_no_client_auth()
-            .with_cert_resolver(Arc::new(MailOnly(self.resolver.clone())));
+            .with_cert_resolver(Arc::new(MailOnly {
+                all: self.resolver.clone(),
+                names: self.mail_names.clone(),
+            }));
         cfg.alpn_protocols = vec![alpn.to_vec()];
         Arc::new(cfg)
     }

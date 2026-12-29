@@ -189,6 +189,7 @@ impl Host {
             vm_ends: Default::default(),
             mail_dav: limits.map(|limits| MailDavConfig {
                 backend: host.plane.clone(),
+                names: Default::default(),
                 sessions: host.sessions.clone(),
                 standings: host.standings.clone(),
                 limits,

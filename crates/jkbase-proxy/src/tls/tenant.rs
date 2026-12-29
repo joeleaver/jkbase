@@ -9,6 +9,7 @@ use super::precheck::{
 use super::{CertManager, OrderPermit, TlsConfig, unix_now};
 use anyhow::{Context, Result};
 use instant_acme::Identifier;
+use jkbase_common::mail_names::Points;
 use jkbase_common::routing::{WILDCARD_PREFIX, is_wildcard_key, normalize_host};
 use std::future::Future;
 use std::path::PathBuf;
@@ -116,7 +117,8 @@ impl CertManager {
     }
 
     /// Whether we're allowed to issue for `host`: it must be an Active custom
-    /// domain (present in the domain map and not a platform subdomain).
+    /// domain (present in the domain map and not a platform subdomain), or a mail server
+    /// name whose DNS leads here now, renewals included: else the order can only fail.
     async fn is_issuable(&self, host: &str) -> bool {
         if host == self.cfg.domain || host.ends_with(&format!(".{}", self.cfg.domain)) {
             return false; // covered by the wildcard
@@ -127,7 +129,7 @@ impl CertManager {
         if host.contains('*') {
             return false; // wildcards are DNS-01 only — see ensure_wildcard_cert
         }
-        self.domains.read().await.contains_key(host)
+        self.domains.read().await.contains_key(host) || self.mail_names.points(host) == Points::Here
     }
 
     /// Unload cached per-host / wildcard certs whose host is not an Active domain (a row
@@ -137,8 +139,9 @@ impl CertManager {
     /// Files stay on disk (a re-claim overwrites them); only serving stops.
     pub async fn unload_unmapped_certs(&self) {
         let map = self.domains.read().await;
+        let names = self.mail_names.held();
         self.resolver.hosts.write().unwrap().retain(|host, _| {
-            let keep = map.contains_key(host);
+            let keep = map.contains_key(host) || names.contains_key(host);
             if !keep {
                 info!(host = %host, "not an active domain; cached certificate not served");
             }
@@ -217,13 +220,18 @@ impl CertManager {
                 // Hold the domain map across the insert: a removal takes the map's WRITE
                 // lock before `forget_cert`, so it either happened already (we see it and
                 // drop what finalize_order wrote) or runs after our insert (and forgets it).
+                // The mail names are held the same way, for the same reason.
                 let map = self.domains.read().await;
-                if map.contains_key(host) {
-                    self.resolver
-                        .hosts
-                        .write()
-                        .unwrap()
-                        .insert(host.to_string(), Arc::new(ck));
+                let ours = {
+                    let names = self.mail_names.held();
+                    let ours = map.contains_key(host) || names.contains_key(host);
+                    if ours {
+                        let mut hosts = self.resolver.hosts.write().unwrap();
+                        hosts.insert(host.to_string(), Arc::new(ck));
+                    }
+                    ours
+                };
+                if ours {
                     drop(map);
                     self.with_health(|h| h.succeed(host));
                     info!(host = %host, "custom-domain certificate issued");
