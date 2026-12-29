@@ -3062,7 +3062,7 @@ dependencies = [
 
 [[package]]
 name = "jkbase-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3089,7 +3089,7 @@ dependencies = [
 
 [[package]]
 name = "jkbase-common"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "globset",
@@ -3197,7 +3197,7 @@ dependencies = [
 
 [[package]]
 name = "jkbase-mail"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
