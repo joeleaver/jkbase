@@ -164,6 +164,7 @@ async fn a_mail_vm_sleeps_once_its_disk_is_written_out() {
         while vm.alive() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        until("writing out", async || disk.closing.load(SeqCst) == 1).await;
         let free = timeout(Duration::from_millis(1500), vm.state()).await;
         assert_eq!(free.expect("locked"), Some(VmLifecycle::Hibernating));
         // The end of the stuck one tries again, which needn't take as long.
