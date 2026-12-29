@@ -98,8 +98,9 @@ and after 3 days (`inbound/dispatch.rs`) [R]. Releases can't be told apart by "h
   `<data-dir>/needs`, which every server start writes again from the store (temporary file, sync, rename). Nothing removes one by itself.
 - **The first mailbox is an operator's to make** (`mailbox add --as-operator`), as no older build starts after it. Mail approval doesn't
   say that: projects get it to send app mail. The server first asks the edge **that runs** what it can do (`GET /capabilities` on its
-  loopback listener, a `404` to whatever comes through the proxy). Can't, or no answer: no mailbox and no need. The need goes in with
-  the mailbox, in one transaction.
+  loopback listener, a `404` to whatever comes through the proxy). Can't, or no answer: no mailbox and no need. It asks again right
+  before the write. The need goes in with the mailbox, in one transaction. Until then switching a project's mailboxes on
+  (`mailboxes enable --as-operator`) is an operator's too: it takes memory and leaves a row that some older builds can't read.
 - **A build names what it can do:** `jkbase-server --capabilities` and `jkbase-mail --capabilities` print names and exit. A name is
   added by the PR that makes the thing *work*, not the one that adds its table.
 - **A check compares the two before every start**, as an `ExecStartPre=+` in a systemd drop-in of its own for both services. The `+` matters: the
@@ -1027,7 +1028,7 @@ All under the project's usual authorisation; "admin" is the project's.
 
 | API (`/projects/{id}/mail/…`) | CLI (`jkbase mail …`) | Who |
 |---|---|---|
-| `POST plane` · `GET plane` | `mailboxes enable`, `status` | admin of an approved project |
+| `POST plane` · `GET plane` | `mailboxes enable`, `status` | admin of an approved project; until the platform's first mailbox `POST` takes the operator's token too (`--as-operator`) |
 | `GET`, `POST mailboxes` | `mailbox list`, `add <address> [--quota 2G]` | admin |
 | `PATCH`, `DELETE mailboxes/{addr}` · `POST …/restore` | `mailbox set`, `suspend`, `rm`, `undelete` | admin |
 | `GET`, `POST`, `DELETE mailboxes/{addr}/passwords` | `mailbox password add <address> --name <name>`, `list <address>`, `rm <address> <tag>` | admin |

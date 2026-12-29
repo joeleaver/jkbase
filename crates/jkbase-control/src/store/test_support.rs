@@ -316,6 +316,17 @@ pub fn drop_mail_secret(store: &Store, project_id: &str) {
 }
 
 impl Store {
+    /// [`Self::enable_mailboxes_by`] an operator, as before the platform's first mailbox.
+    pub fn enable_mailboxes(
+        &self,
+        project_id: &str,
+        tenant_id: &str,
+        budget_mib: u64,
+        now: u64,
+    ) -> Result<PlaneEnable> {
+        self.enable_mailboxes_by(project_id, tenant_id, true, budget_mib, now)
+    }
+
     /// Mark `item` as only noted, or not: a copy of one that is can't be recorded, which is how a
     /// test fails that write alone.
     pub fn set_backup_item_noted(&self, item: &ItemId, noted: bool) -> Result<()> {

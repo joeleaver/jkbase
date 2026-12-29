@@ -12,18 +12,24 @@ use tower::ServiceExt;
 const NONE: &str = "jkbase-needs v1\nend 0\n";
 const NEEDED: &str = "jkbase-needs v1\nmailboxes server,edge\nend 1\n";
 
-/// What the edge at the address says, and how often it was asked.
+/// What the edge at the address says, and how often it was asked. Of several answers each is given
+/// once, and the last from then on.
 struct Edge {
     addr: String,
     asked: Arc<AtomicUsize>,
 }
 
 async fn edge(status: StatusCode, says: impl Into<String>) -> Edge {
-    let (asked, says) = (Arc::new(AtomicUsize::new(0)), says.into());
+    edge_in_turn(vec![(status, says.into())]).await
+}
+
+async fn edge_in_turn(says: Vec<(StatusCode, String)>) -> Edge {
+    let asked = Arc::new(AtomicUsize::new(0));
     let count = asked.clone();
     let page = get(move || {
-        count.fetch_add(1, Ordering::SeqCst);
-        std::future::ready((status, [("location", "/moved")], says.clone()))
+        let nth = count.fetch_add(1, Ordering::SeqCst).min(says.len() - 1);
+        let (status, text) = says[nth].clone();
+        std::future::ready((status, [("location", "/moved")], text))
     });
     let moved = get(|| async { capabilities_text(&[MAILBOXES]) });
     let app = Router::new()
@@ -39,7 +45,8 @@ async fn able() -> Edge {
     edge(StatusCode::OK, capabilities_text(&[MAILBOXES])).await
 }
 
-/// Two approved projects with mailboxes enabled and none made, as after a start.
+/// Two approved projects with mailboxes enabled and none made, as after a start, and memory for two
+/// more.
 struct Host {
     st: Arc<AppState>,
     dir: tempfile::TempDir,
@@ -53,7 +60,8 @@ fn host(tag: &str, edge: Option<&Edge>) -> Host {
     st.mailboxes = true;
     st.needs_file = Some(file);
     st.mail_edge_addr = edge.map(|e| e.addr.clone());
-    let room = 2 * MAIL_VM_SHARE_MIB as u64;
+    let room = 4 * MAIL_VM_SHARE_MIB as u64;
+    st.mail_vm_budget_mib = room;
     for (p, t) in [("a", "t1"), ("b", "t2")] {
         mail_sender(&st.store, p, t, &format!("{p}.example"), false, 1);
         st.store.enable_mailboxes(p, t, room, 1).unwrap();
@@ -65,14 +73,29 @@ fn host(tag: &str, edge: Option<&Edge>) -> Host {
 impl Host {
     async fn add(&self, who: &str, headers: HeaderMap, address: &str) -> (StatusCode, Value) {
         let project = if who == "t1" { "a" } else { "b" };
+        let path = format!("/projects/{project}/mail/mailboxes");
+        self.post(who, headers, &path, j!({ "address": address }))
+            .await
+    }
+
+    async fn enable(&self, who: &str, headers: HeaderMap, project: &str) -> (StatusCode, Value) {
+        let path = format!("/projects/{project}/mail/plane");
+        self.post(who, headers, &path, j!({})).await
+    }
+
+    async fn post(
+        &self,
+        who: &str,
+        headers: HeaderMap,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
         let app = mailboxes::routes()
             .layer(tenant(who))
             .with_state(self.st.clone());
-        let mut req = axum::http::Request::post(format!("/projects/{project}/mail/mailboxes"))
+        let mut req = axum::http::Request::post(path)
             .header("content-type", "application/json")
-            .body(axum::body::Body::from(
-                j!({ "address": address }).to_string(),
-            ))
+            .body(axum::body::Body::from(body.to_string()))
             .unwrap();
         req.headers_mut().extend(headers);
         json(app.oneshot(req).await.unwrap()).await
@@ -125,7 +148,56 @@ async fn the_first_is_an_operators_and_then_everybody_adds_their_own() {
     }
     assert_eq!((h.made("a"), h.made("b")), (1, 1));
     assert_eq!(h.st.store.needs().unwrap(), since);
-    assert_eq!(e.asked.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        e.asked.load(Ordering::SeqCst),
+        2,
+        "early, and before the write"
+    );
+}
+
+/// So it is with switching them on, which takes memory and leaves a row.
+#[tokio::test]
+async fn until_the_first_only_an_operator_switches_mailboxes_on() {
+    let e = able().await;
+    let h = host("first-enable", Some(&e));
+    for (p, t) in [("c", "t3"), ("d", "t4")] {
+        mail_sender(&h.st.store, p, t, &format!("{p}.example"), false, 1);
+    }
+    let s = &h.st.store;
+    let mut wrong = HeaderMap::new();
+    wrong.insert("x-admin-token", "guess".parse().unwrap());
+    let before = s.mail_vm_memory().unwrap();
+    for headers in [HeaderMap::new(), wrong] {
+        let (code, v) = h.enable("t3", headers, "c").await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        assert!(v["error"].as_str().unwrap().contains("operator"), "{v}");
+        assert_eq!(s.mailbox_plane("c").unwrap(), None);
+        assert_eq!(s.mail_vm_memory().unwrap(), before);
+    }
+    // What is on already stays a repeat, whoever asks.
+    let (code, _) = h.enable("t1", HeaderMap::new(), "a").await;
+    assert_eq!(code, StatusCode::OK);
+    // The operator's token opens no other owner's project, and needs the approval too.
+    let (code, _) = h.enable("t4", admin(), "c").await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    s.revoke_mail("c", "", 1).unwrap();
+    let (code, v) = h.enable("t3", admin(), "c").await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    assert!(v["error"].as_str().unwrap().contains("approval"), "{v}");
+    s.approve_mail("c", "", 1).unwrap();
+    assert_eq!(s.mailbox_plane("c").unwrap(), None);
+
+    let (code, _) = h.enable("t3", admin(), "c").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(s.mailbox_changes("c", 1).unwrap()[0].who, "operator");
+    h.untouched("switched on only");
+    let (code, _) = h.enable("t4", HeaderMap::new(), "d").await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "still none made");
+
+    assert_eq!(h.add("t1", admin(), "jo@a.example").await.0, StatusCode::OK);
+    let (code, _) = h.enable("t4", HeaderMap::new(), "d").await;
+    assert_eq!(code, StatusCode::OK, "from the first on, by itself");
+    assert_eq!(s.mailbox_changes("d", 1).unwrap()[0].who, "t4");
 }
 
 #[tokio::test]
@@ -163,6 +235,15 @@ async fn an_edge_that_cannot_or_does_not_say_gets_no_mailbox_and_no_need() {
         assert_eq!(e.asked.load(Ordering::SeqCst), 1, "{why}");
         h.untouched(why);
     }
+    // Able when asked first, and another one by the time of the write.
+    let old = (StatusCode::NOT_FOUND, String::new());
+    let e = edge_in_turn(vec![(ok, whole), old]).await;
+    let h = host("first-replaced", Some(&e));
+    let (s, v) = h.add("t1", admin(), "jo@a.example").await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(e.asked.load(Ordering::SeqCst), 2);
+    h.untouched("replaced meanwhile");
+
     // Nobody at the address, and no address.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();

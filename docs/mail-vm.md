@@ -5,7 +5,8 @@ For the operator. The design is [managed-mailboxes-design.md](managed-mailboxes-
 
 **Off until you give them memory.** With `JKBASE_MAIL_VM_BUDGET_MIB` at 0 and no project that has mailboxes, the server
 offers none, starts no mail VM, and makes nothing for them at the mail provider. Once there are any, setting it back to 0 only
-stops new ones.
+stops new ones. With memory, a project's VM starts when its mailboxes are switched on, before it has any mailbox. Until the
+platform has its first mailbox only an operator can switch them on.
 
 ## What must be there before the first one
 
@@ -18,20 +19,27 @@ stops new ones.
 | Kernel, rootfs and layers that every user can read and only root can write, on the filesystem of `<data-dir>` | They are hard-linked into the jail. A start names the file that isn't |
 | The mail layer in the store | `tools/ship-stalwart-layer.sh <host>`; `runtimes.stalwart` in `<data-dir>/baselayers/platform.json` |
 | `JKBASE_MAIL_SOURCE_URL` | Where users get the source of the mail server that runs (design §8.4). Plain `https`. Without it no VM starts |
+| `--smtp-hostname` on the mail edge | Without it the edge takes no mail from outside, for mailboxes either. **The server doesn't check it:** the edge says what its build can do, not how it is set up. Steps 3 and 6 of the [activation runbook](mail-activation-runbook.md) |
 | `JKBASE_MAIL_VM_BUDGET_MIB` | Memory for all of them together, 640 for each. 0, the default, lets no project have mailboxes |
 
 ## The first mailbox
 
 **It can't be undone.** With it the store needs `mailboxes`, and no build of the server or the mail edge without them starts
-on this machine again ([start-check.md](start-check.md)). So it takes the operator's token, whoever's project it is in:
+on this machine again ([start-check.md](start-check.md)). So it takes the operator's token. That token opens no
+other owner's project: sign in as the owner of the project it is to be in, which has mail approved and a verified mail domain.
+Until there is a first mailbox, switching a project's mailboxes on takes the token too; a customer gets a 403. In this order:
 
 ```bash
-jkbase mail mailbox add jo@example.com --as-operator   # with JKBASE_ADMIN_TOKEN set
+jkbase mail mailboxes enable --as-operator             # with JKBASE_ADMIN_TOKEN set
+jkbase mail mailboxes status                           # until it is on
+jkbase mail mailbox add jo@example.com --as-operator   # the step that can't be undone
 ```
 
 Before it: the check before each start is installed, and the server **and the edge** that run are builds with mailboxes. The
 server asks the edge itself (`JKBASE_MAIL_EDGE_ADDR`). If that one can't do them or doesn't answer, nothing is made and nothing
-is needed. The log then says `FIRST MAILBOX`. From there on projects with mail approved make their own.
+is needed. It asks twice, at once and right before it writes. **Don't restart or replace the edge until the command has answered:**
+one that came after the last question isn't seen. The log then says `FIRST MAILBOX`. From there on projects with mail approved
+switch mailboxes on and make their own.
 
 Everything before that step can be taken back, with one limit: a project that has switched mailboxes on may have a row
 that builds from before 2026-12-25 can't read.

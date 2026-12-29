@@ -32,11 +32,12 @@ impl At {
 
 /// The operator's token, sent along only when asked: it lets a mailbox have the names on the
 /// platform's own domain that only an operator gives (postmaster, admin, …), and makes the first
-/// mailbox of the whole platform.
+/// mailbox of the whole platform, before which it also switches a project's mailboxes on.
 #[derive(Args)]
 pub struct AsOperator {
-    /// Act as the platform's operator too, to give an official name on its own domain or to make
-    /// the platform's first mailbox (after it no older jkbase starts there)
+    /// Act as the platform's operator too: to give an official name on its own domain, to make the
+    /// platform's first mailbox (after it no older jkbase starts there), or to switch on a project's
+    /// mailboxes before that one
     #[arg(long, requires = "admin_token")]
     as_operator: bool,
     #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
@@ -54,8 +55,11 @@ impl AsOperator {
 
 #[derive(Subcommand)]
 pub enum MailboxesCommand {
-    /// Give this project mailboxes (an operator approves its mail first: jkbase mail approval)
+    /// Give this project mailboxes (an operator approves its mail first: jkbase mail approval).
+    /// Until the platform has its first mailbox, only an operator can (--as-operator)
     Enable {
+        #[command(flatten)]
+        operator: AsOperator,
         #[command(flatten)]
         at: At,
     },
@@ -318,7 +322,7 @@ fn print_plane(v: &Value) {
 pub(super) async fn run_mailboxes(cmd: MailboxesCommand) -> anyhow::Result<()> {
     let client = auth_client()?;
     let req = match cmd {
-        MailboxesCommand::Enable { at } => client.post(at.url("plane")?),
+        MailboxesCommand::Enable { operator, at } => operator.on(client.post(at.url("plane")?)),
         MailboxesCommand::Status { at } => client.get(at.url("plane")?),
         MailboxesCommand::Restored { at } => return run_restored(at).await,
     };

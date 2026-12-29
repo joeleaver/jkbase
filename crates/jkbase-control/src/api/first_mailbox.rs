@@ -84,6 +84,16 @@ pub(super) fn operator_only() -> Response {
     )
 }
 
+/// For a customer that switches its project's mailboxes on before there is a first one. The console
+/// shows it as it is.
+pub(super) fn operator_enables() -> Response {
+    answer(
+        StatusCode::FORBIDDEN,
+        "mailboxes aren't open to every project here yet: until this platform has its first \
+         mailbox, an operator switches them on (--as-operator)",
+    )
+}
+
 #[cfg(test)]
 #[path = "first_mailbox_tests.rs"]
 mod tests;

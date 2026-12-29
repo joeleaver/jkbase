@@ -321,9 +321,11 @@ pub(super) async fn get_mailbox_plane(
 }
 
 /// `POST /projects/{id}/mail/plane`: give the project mailboxes. Repeating it changes nothing.
+/// Until the platform's first mailbox it takes the operator's token too.
 pub(super) async fn enable_mailbox_plane(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
     if !owns_project(&state, &tenant, &id) {
@@ -333,7 +335,8 @@ pub(super) async fn enable_mailbox_plane(
         return not_available();
     }
     let (budget, now) = (state.mail_vm_budget_mib, crate::auth::timestamp());
-    match state.store.enable_mailboxes(&id, &tenant.id, budget, now) {
+    let (store, operator) = (&state.store, state.is_admin_request(&headers));
+    match store.enable_mailboxes_by(&id, &tenant.id, operator, budget, now) {
         Ok(PlaneEnable::Enabled(p)) => {
             // Its letters' stream at the provider.
             state.mail.changed();
@@ -342,6 +345,7 @@ pub(super) async fn enable_mailbox_plane(
         Ok(PlaneEnable::Already(p)) => Json(plane_status(&p, state.mailboxes)).into_response(),
         Ok(PlaneEnable::ProjectGone) => project_not_found(&id),
         Ok(PlaneEnable::NotApproved) => mail_not_approved(&id),
+        Ok(PlaneEnable::First) => first_mailbox::operator_enables(),
         // How full the host is, is the operator's to know: the customer hears what it hears when
         // the switch is off.
         Ok(PlaneEnable::NoRoom {
@@ -422,6 +426,14 @@ pub(super) async fn change(
         storage = match tokio::task::spawn_blocking(move || storage_in_use(&dir, &project)).await {
             Ok(s) => s,
             Err(e) => return internal_error(e),
+        };
+    }
+    // Again, right before the write: the walk of the disk took a while, and the edge that runs now
+    // must be one that can.
+    if first.is_some() {
+        first = match first_mailbox::may_be(state, headers).await {
+            Ok(file) => file,
+            Err(no) => return *no,
         };
     }
     let by = By {
