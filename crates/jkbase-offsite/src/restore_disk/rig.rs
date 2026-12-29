@@ -13,7 +13,7 @@ use super::free::HoldersOf;
 use super::mark::{self, Mark};
 use super::place::Places;
 use jkbase_storage::slow_remote::fake_s3::FakeS3;
-use jkbase_backup::{ItemId, ItemKind};
+use jkbase_backup::ItemId;
 use jkbase_common::vm_paths;
 use jkbase_control::store::{BackupCopy, Project, SentObject, SnapshotMeta, Store};
 use jkbase_seal::Identity;

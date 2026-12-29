@@ -12,27 +12,23 @@ mod owner;
 mod place;
 mod refuse;
 
-use super::super::disk_copy::{Outcome, Shared, Turn};
-use super::super::disk_stand_in::{MB, Rig, limits, rig};
+use super::super::disk_stand_in::Rig;
 use super::super::now_unix;
 use super::super::restore::interrupt::Interrupt;
 use super::super::restore::room::Free;
 use super::choose::Kind;
 use super::free::{Holders, OpenElsewhere};
-use super::mark::{self, Mark};
+use super::mark;
 use jkbase_mail_disk::FileIs;
-use super::place::{Places, Step};
+use super::place::Step;
 use super::rig::*;
 use jkbase_backup::{ItemId, ItemKind};
-use jkbase_common::vm_paths;
-use jkbase_control::store::{BackupCopy, Project, SentObject, SnapshotMeta, Store};
+use jkbase_control::store::{BackupCopy, SentObject, Store};
 use jkbase_seal::Identity;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
 use std::fs::{File, Metadata};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 type After = Box<dyn Fn(Step) -> anyhow::Result<()>>;
 

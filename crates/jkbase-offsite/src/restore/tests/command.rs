@@ -3,9 +3,9 @@
 use super::super::cli::{Console, run_with};
 use super::super::interrupt::Interrupt;
 use super::*;
+use crate::restore_disk::rig::private;
+use jkbase_test_log::Logs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::sync::Mutex;
 
 const SECRETS: [&str; 2] = ["nightly-secret-5b1d", "hourly-secret-9c7e"];
 
