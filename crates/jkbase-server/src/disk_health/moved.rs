@@ -305,6 +305,24 @@ impl Moves {
         s.hung.retain(|fc| !gone.contains(fc));
     }
 
+    /// What was known of `fc`'s VM before its last move.
+    pub(super) fn known(&self, id: &str, fc: &FcProcess) -> Option<Known> {
+        let s = self.state();
+        s.last.get(id).filter(|l| l.fc == key(fc)).map(|l| l.known)
+    }
+
+    /// The VM `id` that runs, if the look after its move there goes on.
+    pub(super) fn looked_at(&self, id: &str) -> Option<FcProcess> {
+        let (pid, starttime) = self.state().last.get(id).filter(|l| l.is_open)?.fc;
+        // Else another one has booted since.
+        proc_alive_at(pid, starttime).then_some(FcProcess { pid, starttime })
+    }
+
+    /// Whether it hung since a move, as far as this server knows.
+    pub(super) fn has_hung(&self, fc: &FcProcess) -> bool {
+        self.state().hung.contains(&key(fc))
+    }
+
     /// The look after `id`'s move there came to its end.
     pub(super) fn told(&self, id: &str, fc: &FcProcess) {
         let mut s = self.state();

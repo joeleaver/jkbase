@@ -10,6 +10,7 @@ use super::check::{NotNow, World};
 use super::hands::VmHands;
 use super::judge::{Answer, OwnDisk, Signals};
 use super::ledger::Ledger;
+use super::moved::Moves;
 use super::own_disk::HostDisk;
 use super::turns::Turns;
 use crate::adoption::proc_alive_at;
@@ -42,6 +43,7 @@ pub(super) struct Vms {
     pub(super) aside: Aside,
     pub(super) own_disk: HostDisk,
     pub(super) turns: Turns,
+    pub(super) moves: Arc<Moves>,
     ledger: Arc<Ledger>,
 }
 
@@ -78,6 +80,7 @@ impl Vms {
         Self {
             platform,
             ledger: Arc::new(Ledger::new(own_disk.dir())),
+            moves: Arc::new(Moves::new(own_disk.dir(), own_disk.dir())),
             aside: Aside::default(),
             own_disk,
             turns: Turns::default(),
@@ -90,6 +93,7 @@ impl Vms {
             aside: with.aside.clone(),
             own_disk: with.own_disk.clone(),
             turns: with.turns.clone(),
+            moves: with.moves.clone(),
             ledger: with.ledger.clone(),
         }
     }

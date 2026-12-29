@@ -160,6 +160,14 @@ fn blame(moves: &Arc<Moves>, id: &str, fc: &FcProcess, way: Way) {
     spawn_blocking(move || moves.keep(news));
 }
 
+/// The five-minute check found that `id` hangs. If the look after its move there goes on, that is what this
+/// comes to. For whoever has the VM's turn, so that the look says nothing before.
+pub(super) fn hangs_meanwhile(moves: &Arc<Moves>, id: &str) {
+    if let Some(fc) = moves.looked_at(id) {
+        blame(moves, id, &fc, Way::There);
+    }
+}
+
 /// The look after a move there, to its end.
 async fn look_there<W: World>(
     world: &W,
@@ -168,7 +176,11 @@ async fn look_there<W: World>(
     fc: &FcProcess,
     say: watch::Sender<Option<Seen>>,
 ) {
-    let found = look(world, shared, after).await;
+    let mut found = look(world, shared, after).await;
+    // Told by the five-minute check, whose step may have healed it before this look got its turn.
+    if shared.moves.has_hung(fc) {
+        found = Seen::Hangs;
+    }
     // All of it or, if the look is ended before, nothing.
     if found == Seen::Hangs {
         blame(&shared.moves, after.id, fc, Way::There);

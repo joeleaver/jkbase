@@ -240,6 +240,26 @@ async fn a_copy_waits_for_its_guest_but_not_long() {
     assert!(seen.changed().await.is_err());
 }
 
+/// The five-minute check had the VM's turn, and its step healed the hang before the look saw it.
+#[tokio::test(start_paused = true)]
+async fn a_hang_that_was_healed_meanwhile_voids_the_copy() {
+    let (_dir, shared) = shared();
+    let pid = std::process::id();
+    let starttime = proc_starttime(pid).unwrap();
+    let fc = FcProcess { pid, starttime };
+    let healed = Arc::new(AtomicBool::new(true));
+    let local = tokio::task::LocalSet::new();
+    let run = local.run_until(async {
+        hangs_meanwhile(&shared.moves, "shop");
+        let look = hangs_until(&shared, "shop", fc, healed);
+        assert!(!shared.moves.has_hung(&fc), "no move of it was known");
+        hangs_meanwhile(&shared.moves, "shop");
+        assert!(look.was_well().await.unwrap_err().is::<NoAnswer>());
+        assert_eq!(shared.moves.may_move(&fc), Err(Refused::Hung));
+    });
+    run.await;
+}
+
 #[tokio::test]
 async fn a_hang_is_blamed_once() {
     let (_dir, shared) = shared();
