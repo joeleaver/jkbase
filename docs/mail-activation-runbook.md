@@ -32,7 +32,7 @@ Values used below:
 
 **Joe's hands** (nobody can do it for him):
 
-- Create the Cloudflare token and put it on the server (step 3.1). Nothing from step 4 on runs without it.
+- Create the Cloudflare token and put it on the server (step 3.1): **done** 2026-12-29. Nothing from step 4 on runs without it.
 - Open TCP 25 in the OVH edge firewall (step 6.2). Without it outbound mail works, inbound doesn't.
 - Click the SNS e-mail confirmation (step 10).
 
@@ -44,14 +44,17 @@ approvals, the queue retention (3.5), and the alarm topic, subscription and alar
 
 ## Starting state (read-only checks, 2026-12-29 04:30 UTC)
 
+What has been done since is in "Record".
+
 Prod:
 
 - **Code:** prod runs `386c71c0`, which has all of phase 1 (sending, port 25, submission, approval). The mail
-  code has been there, inert, since 2026-12-18. Nothing in `crates/jkbase-mail` has changed on `develop` since.
+  code has been there, inert, since 2026-12-18. The edge of that commit can't start from its unit (it refuses the key
+  file as systemd hands it over): build one with [PR 347](https://github.com/joeleaver/jkbase/pull/347) merged (step 1).
 - **Projects:** 38 under `/var/jkbase/hosting`, none named `m`, `mail` or `mx`.
 - **Mail:** nothing installed. There is no `jkbase-mail` user, binary, unit or directory, and no `JKBASE_MAIL_*`
   setting. The journal says `mail DNS reconciler: no provider configured`.
-- **Secrets:** `/var/jkbase/secrets` doesn't exist, so there is no DNS token. `jkbase.service` keeps its settings in
+- **Secrets:** `/var/jkbase/secrets` didn't exist, so there was no DNS token. `jkbase.service` keeps its settings in
   drop-ins under `/etc/systemd/system/jkbase.service.d/`. From PR #340 on, the server checks the token file at boot
   ([server-secret-files.md](server-secret-files.md)): a regular file, one line, owned by root, closed to others.
   Step 3.1 makes it so.
@@ -87,8 +90,8 @@ AWS (account 315720995216, `ca-central-1`; **read 2026-12-16**, re-read before s
   matches `~/.jkbase/mail/ses-send.env` on Joe's machine.
 - IAM `jkbase-mail-control`: one inline policy (tenants, configuration sets and identities, all
   `prj-*` / `identity/*`; can't send). One active key, which matches
-  `~/.jkbase/mail/ses-control.env`. Before mailboxes are switched on it must also allow
-  `ses:GetEmailIdentity` on `identity/*`; without it every letter waits.
+  `~/.jkbase/mail/ses-control.env`. It allows `ses:GetEmailIdentity` on `identity/*`, which mailboxes need (re-read
+  2026-12-29 04:40 UTC).
 - SES: production access (above). No tenants or configuration sets (the sandbox proofs were cleaned up). One
   identity, `jkhost.app`, made for the production-access review.
 - CloudWatch: no alarms in the region.
@@ -195,7 +198,7 @@ sudo systemd-run --wait --pipe -q -p User=jkbase-mail \
 Check: Google's MX lines come back. (This is a transient unit; it leaves nothing behind.) If you'd
 rather not share resolved's cache with the host, use `--dns-server 213.186.33.99` (OVH's resolver,
 resolved's own upstream) in step 3.4 instead. No other resolver answers this box over UDP. The
-real proof is step 8's `spf=pass dkim=pass` on a Gmail message.
+real proof is step 8's `spf=pass dkim=pass`.
 
 3.4 **Units.** Install them, but don't enable them yet:
 ```bash
@@ -234,7 +237,7 @@ systemd-analyze verify /etc/systemd/system/jkbase-mail.service /etc/systemd/syst
 ```
 Before writing it, diff it against the `ExecStart` in `tools/units/jkbase-mail.service` on the day.
 If the unit's flags changed, carry the change over. Check: `systemd-analyze verify` prints no errors
-for these units, and `systemctl show -P Sockets jkbase-mail` names both sockets. Undo: remove the four files, then `daemon-reload`.
+for these units, and `systemctl show -P Wants jkbase-mail` names both sockets (there is no `Sockets` property to ask for). Undo: remove the four files, then `daemon-reload`.
 
 3.5 **Events queue retention: 4 → 14 days.** Since PR #166 the edge's freshness window
 and the server's replay memory assume 14 days (`sns::EVENTS_QUEUE_RETENTION_SECS`, §4(f)). The
@@ -269,9 +272,10 @@ JKBASE_MAIL_DNS_ZONE_ID=<ZONE_ID>
 JKBASE_MAIL_DNS_TOKEN_FILE=/var/jkbase/secrets/mail-dns-token
 EOF
 sudo sed -i "s/^JKBASE_MAIL_EDGE_UID=UID_HERE$/JKBASE_MAIL_EDGE_UID=$(id -u jkbase-mail)/" /var/jkbase/mail.env
-sudo grep -nE 'UID_HERE|<' /var/jkbase/mail.env && echo 'FIX THE PLACEHOLDERS ABOVE'   # must print nothing
-printf '[Service]\nEnvironmentFile=/var/jkbase/mail.env\n' | sudo tee /etc/systemd/system/jkbase.service.d/50-mail.conf >/dev/null
-sudo systemctl daemon-reload
+if sudo grep -nE 'UID_HERE|<|=$' /var/jkbase/mail.env; then echo 'FIX THE LINES ABOVE: nothing was switched on'; else
+  printf '[Service]\nEnvironmentFile=/var/jkbase/mail.env\n' | sudo tee /etc/systemd/system/jkbase.service.d/50-mail.conf >/dev/null
+  sudo systemctl daemon-reload; echo 'settings are in'
+fi
 ```
 `JKBASE_MAIL_INBOUND_MX` is the server's `--mail-inbound-mx`. From this restart on, every marketing
 message names `u-{token}@unsub.<SUFFIX>` and the reconciler publishes its MX (checked below), but
@@ -280,16 +284,21 @@ out before step 7, and `:25` answers from step 6.2. If step 6 is put off or undo
 marketing mail until `:25` answers again (or leave this line out and add it, with a restart, once it
 does): with the flag on and the MX down, mailto unsubscribes wait in senders' queues.
 
-4.2 **Restart.** If a release is due, its restart will do. Otherwise run step 0.3 again, then follow the `deploy-server.sh` pattern: write the upgrade
-marker so VMs are re-adopted and orphaned build VMs reaped the usual way, then restart:
+4.2 **Restart.** If a release is due, its restart will do; then the server is newer than the edge from step 1, so repeat
+step 1 before step 6. Otherwise run step 0.3 again, then follow the `deploy-server.sh` pattern: take the restart lock,
+write the upgrade marker so VMs are re-adopted and orphaned build VMs reaped the usual way, then restart:
 ```bash
-{ date +%s; echo $$; } | sudo tee /var/jkbase/.upgrading >/dev/null
-sudo systemctl restart jkbase; sudo rm -f /var/jkbase/.upgrading
-for i in $(seq 120); do
-  curl -sf --max-time 3 http://127.0.0.1:9090/health >/dev/null && { echo API up; break; }
-  systemctl is-active --quiet jkbase || { echo 'jkbase FAILED: read the journal, then undo step 4'; sudo journalctl -u jkbase -n 30 --no-pager; break; }
-  sleep 5
-done
+cd ~/jkbase && source tools/restart-lock.sh
+if jkbase_restart_lock; then
+  { date +%s; echo $$; } | sudo tee /var/jkbase/.upgrading >/dev/null
+  sudo systemctl restart jkbase; sudo rm -f /var/jkbase/.upgrading
+  for i in $(seq 120); do
+    curl -sf --max-time 3 http://127.0.0.1:9090/health >/dev/null && { echo API up; break; }
+    systemctl is-active --quiet jkbase || { echo 'jkbase FAILED: read the journal, then undo step 4'; sudo journalctl -u jkbase -n 30 --no-pager; break; }
+    sleep 5
+  done
+  jkbase_restart_unlock
+fi
 ```
 A local misconfiguration stops boot: a bad suffix, one of zone id and token file without the other,
 or an unreadable token file. The loop above stops when the unit fails. Then undo at once (below);
@@ -302,7 +311,8 @@ Check:
   checks the zone and starts publishing the platform records (the `unsub.` confirmation identity),
   and the cert manager logs `provisioning mx certificate via ACME DNS-01`.
 - After a minute or two: `sudo ls -l /var/jkbase/certs/mx-*.pem` (the `mx.` cert exists), and
-  `dig +short MX unsub.<SUFFIX> @9.9.9.9` returns `10 mx.jkbase.app.`
+  `dig +short MX unsub.<SUFFIX> @9.9.9.9`, run from another machine (prod reaches
+  no outside resolver over UDP), returns `10 mx.jkbase.app.`
 Undo: `sudo rm /etc/systemd/system/jkbase.service.d/50-mail.conf`, `daemon-reload`, then restart
 `jkbase` (step 0.3 first). The records already published stay in the zone, harmless, until you
 delete the `unsub.`/`dkim`/`bounce` records under `SUFFIX` by hand. The `mx.` cert stays in
@@ -314,7 +324,7 @@ delete the `unsub.`/`dkim`/`bounce` records under `SUFFIX` by hand. The `mx.` ce
 take the MX away. In Cloudflare, zone `jkbase.app`, add: type **A**, name **`mx`**, value
 **`54.39.17.150`**, **DNS only (grey cloud)**, TTL 300. A proxied record can't carry SMTP.
 
-Check: `dig +short mx.jkbase.app A @9.9.9.9` returns `54.39.17.150`, and the Cloudflare dashboard
+Check, from another machine: `dig +short mx.jkbase.app A @9.9.9.9` returns `54.39.17.150`, and the Cloudflare dashboard
 lists the record (not only the wildcard). Undo: delete the record. The wildcard still answers.
 
 There is no MX record for `jkbase.app` itself; none is needed. Tenants publish `MX 10 mx.jkbase.app`
@@ -350,7 +360,8 @@ any deny rule. On the box:
 sudo ufw allow in on eno1 to any port 25 proto tcp
 ```
 Check, from outside. Joe's home line blocks outgoing 25, so use a public checker:
-`https://check-host.net/check-tcp?host=54.39.17.150:25` connects from several countries. If it times out, see
+`https://check-host.net/check-tcp?host=54.39.17.150:25` connects from several countries. systemd holds the port, so a connection
+proves only the firewalls: `systemctl is-active jkbase-mail` and 6.1's `220` banner must hold too. If it times out, see
 whether the packets arrive: `sudo tcpdump -ni eno1 'tcp dst port 25'` during the check. None: the OVH rule is missing.
 Some: ufw or the socket. Undo: `sudo ufw delete allow in on eno1 to any port 25 proto tcp`, and
 remove the OVH rule.
@@ -366,9 +377,12 @@ cd tools/mail-smoke
 jkbase project create mail-smoke
 jkbase domain add mailtest.joeleaver.com --project mail-smoke       # prints the ownership TXT record
 jkbase domain verify mailtest.joeleaver.com --project mail-smoke    # once the TXT is there
+(umask 077; openssl rand -hex 32 > ~/.jkbase/mail/smoke-token)
+jkbase secret set SMOKE_TOKEN="$(cat ~/.jkbase/mail/smoke-token)" --project mail-smoke
 jkbase deploy
 ```
-Set the secret `SMOKE_TOKEN` to a random value, kept outside the repository. Check: `https://mailtest.joeleaver.com/health`
+The secret comes before the deploy: a VM gets its secrets on a deploy or `jkbase restart`. Optional: a real inbox in the
+secret `SMOKE_TO`, for step 9's `to=inbox`. Check: `https://mailtest.joeleaver.com/health`
 answers `ok`. Undo: delete the project and its DNS records.
 
 7.2 **Mail approval.** Every kind of mail needs it first; without it `domain add`
@@ -403,7 +417,7 @@ jkbase mail outbound status --project mail-smoke
 ```
 Check: approved. Within a few passes, the provisioner creates the SES tenants and configuration sets
 (`prj-<mail_id>-tx` / `-mk`) and the BYODKIM identity, and the reconciler publishes the domain's
-records under `SUFFIX`: `dig +short TXT jk1.<dom-id>.dkim.<SUFFIX> @9.9.9.9`. Read-only on AWS
+records under `SUFFIX`: `dig +short TXT jk1.<dom-id>.dkim.<SUFFIX> @9.9.9.9` (from another machine). Read-only on AWS
 (AWS MCP `run_script`, never the AWS CLI): `sesv2 GetEmailIdentity` on the domain shows DKIM
 `SUCCESS` and MAIL FROM `SUCCESS`. Undo: `JKBASE_ADMIN_TOKEN=$(cat ~/.jkbase/admin-token) jkbase mail outbound pause mail-smoke`, then remove the
 domain (`jkbase mail domain remove`). Teardown removes the SES resources.
@@ -427,10 +441,10 @@ events queue drains back to 0 and the DLQ stays at 0.
 `success@simulator.amazonses.com`. Check: the message carries `List-Unsubscribe` and
 `List-Unsubscribe-Post`.
 
-7.7 **The whole circle.** Send to a real inbox and read the received headers: `dkim=pass` with
-`d=mailtest.joeleaver.com`, `spf=pass` for `bounce.mailtest.joeleaver.com`, and `dmarc=pass`. Once step 8.1 is done,
-the app can be its own inbox, with no mail to anyone: `send smoke@mailtest.joeleaver.com`. SES delivers it to our own
-port 25, and the app logs the three results.
+7.7 **The whole circle.** Once step 8.1 is done, the app is its own inbox, with no mail to anyone else:
+`send smoke@mailtest.joeleaver.com`. SES delivers it to our own port 25, and the app logs SPF, DKIM and DMARC: all three
+must pass. Optional, Joe's own step: send one to his inbox and read the received headers: `dkim=pass` with
+`d=mailtest.joeleaver.com`, `spf=pass` for `bounce.mailtest.joeleaver.com`, and `dmarc=pass`.
 
 ## 8. Inbound test
 
@@ -438,10 +452,10 @@ port 25, and the app logs the three results.
 project's `jkbase.toml` has `[mail.inbound]` with `route = "/_jkbase/mail"` and
 `recipients = ["smoke"]`, and is deployed.
 
-8.2 Send as in 7.7, and from a Gmail account, to `smoke@mailtest.joeleaver.com`.
+8.2 Send as in 7.7. Optional, Joe's own step: one from a Gmail account to `smoke@mailtest.joeleaver.com`.
 
 Check:
-- `sudo journalctl -u jkbase-mail --since -5min` shows the session from a Google IP, `250` after
+- `sudo journalctl -u jkbase-mail --since -5min` shows the session from an Amazon SES address (Google's, for the Gmail one), `250` after
   DATA, and the dispatch.
 - The app's log (`jkbase logs`, run in the project's directory) shows the POST, with `Jkbase-Mail-Auth`
   containing `spf=pass`, `dkim=pass` and `dmarc=pass`. That proves the resolver. A `temperror`
@@ -449,7 +463,7 @@ Check:
 - The app logs `sig ok` (the smoke app checks `Jkbase-Signature` against
   `JKBASE_MAIL_SIGNING_SECRET`).
 - A message to an address not in `recipients` gets `550` at RCPT.
-- The TLS line in Gmail's "show original" shows the session used STARTTLS.
+- For the Gmail one, the TLS line in Gmail's "show original" shows the session used STARTTLS.
 
 Undo: remove the MX record.
 
@@ -566,4 +580,16 @@ Turn it back on in the reverse order: enable and start the sockets, then the ser
 
 ## Record
 
-Nothing has been run on prod yet.
+All times UTC, 2026-12-29.
+
+| Step | What | Result |
+|---|---|---|
+| 0 | Pre-checks, read-only (04:26) | Passed. |
+| 3.1 | Cloudflare token on the server (04:31) | `600 root:root`, active, sees only `jkhost.app`, no expiry, works only from the host's two addresses. A write hasn't been tried. |
+| 3.2 | User `jkbase-mail` (uid 995), the two SES key files | Both `600 root`, 2 `AWS_` lines each. |
+| 3.3 | The resolver under the edge's sandbox | Gmail's MX came back. |
+| 6.2 | Port 25 from outside, before anything was opened (about 04:35) | Three places timed out and no packet arrived: the OVH rule was not in effect. |
+| 7.1 | Project `mail-smoke`, domain added, `SMOKE_TOKEN` set | The domain waits for its DNS records. Not deployed. |
+| Rehearsal | Steps 3.4 and 6.1 on a test machine (systemd 259) | Units verified; the sockets opened; the edge didn't start (key file mode, above). Step 4 wasn't reached. To be repeated with the fix. |
+
+Not run yet: 1, 3.4, 3.5, 4, 5, 6, the rest of 7, 8 to 11.
