@@ -171,6 +171,31 @@ mod tests {
         }
     }
 
+    /// As a server that was gone back to sends it, to a check VM no newer.
+    #[test]
+    fn a_control_store_with_a_table_of_a_newer_server_is_not_judged() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        drop(jkbase_control::store::Store::open(f.path()).unwrap());
+        let db = redb::Database::create(f.path()).unwrap();
+        let txn = db.begin_write().unwrap();
+        let new = redb::TableDefinition::<&str, &[u8]>::new("from_the_future");
+        txn.open_table(new).unwrap();
+        txn.commit().unwrap();
+        drop(db);
+        let q = Question {
+            kind: Kind::ControlStore,
+            len: f.as_file().metadata().unwrap().len(),
+            index_seq: None,
+            parts: 0,
+        };
+        let r = judge_redb(&q, &[], f.reopen().unwrap(), tempfile::tempfile().unwrap());
+        match r {
+            Err(Stop::CouldNotTell(why)) => assert!(why.contains("from_the_future"), "{why}"),
+            Err(Stop::Bad(why)) => panic!("bad: {why}"),
+            Ok(()) => panic!("good"),
+        }
+    }
+
     #[test]
     fn rubbish_is_bad_and_does_not_panic_out() {
         for bytes in [vec![], vec![0; 4096], vec![0xff; 64 << 10]] {

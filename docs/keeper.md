@@ -104,6 +104,20 @@ can open. That costs money, as old copies stay, but loses nothing. The alert nam
 A copy that can't be checked (below) no longer counts as unchecked, and isn't tried again. The control store's copies can
 be named too: `control-store@version`.
 
+**Objects you know of.** An object under a name none of our programs writes is left alone, never deleted, and fails every
+run. For one you put there yourself (a locked test object), name it in the config, at the end of the file:
+
+```toml
+[[expected_names]]
+name = "setup-test/hello"   # the exact name, in either bucket
+until = "2027-01-23"        # a UTC day, required: from then on it is reported again
+```
+
+Until that day the log only says it is there. Any other unknown name is reported as before. **The name covers every
+version of it in both buckets,** and the server's key can upload more: the log's count of versions is the only sign, so keep
+the day near. A keeper from before this
+setting refuses a config that has it: take it out before going back to one.
+
 **A copy that never gets a verdict:** its check hangs, dies, runs out of memory, or the copy is of a format newer than this
 keeper. It is never called good or bad, and nothing is concluded from how often it was tried.
 
@@ -270,6 +284,30 @@ tables of the version it was built from, and answers "could not tell" about newe
 machine that has the keeper. While the keeper runs, the script changes nothing, says so and exits with 75: then run it by hand
 afterwards. It holds the keeper's own lock and stops its timer meanwhile, so no run starts on half an install; one that came due
 starts right after. `tools/install-keeper-check-test.sh` tries this under made-up names.
+
+### After going back to an older server
+
+The control store then has tables the older server doesn't know. It copies them whole and marks the copy with how many there were
+(`snapshot_unknown_tables` in the copy's `backup_state` table), so backups go on. Two limits:
+
+- **Only tables of text keys to bytes or to whole numbers,** the two kinds jkbase has so far. With any other kind, or a multimap table,
+  there is **no control-store copy at all** until a newer server runs: the log names the table, and after two days the server
+  alerts. (With a table it knows as another kind, the older server doesn't even start.) The same goes for a server from before it could copy unknown tables.
+- **A check VM as old as that server can't judge such copies.** The report says every day that the newest one tried "couldn't be
+  checked: it has a table …", and none of them counts as good. The last good copy stays however long that lasts. **The newer ones don't: with a good copy there, they
+  go at their time, 30 days after their upload (2 days in the hourly bucket).** So after a long time on the older server the only copy
+  sure to stay is the last one found good. If that one was checked while the newer server ran, it has the table too, and only
+  a server that knows it restores it.
+
+So **leave the newer keeper and check VM in place when going back:** they know the tables, and check the copies as always.
+`tools/deploy-server.sh` installs those of the commit it deploys, also an older one: afterwards run `tools/install-keeper-check.sh` from a
+checkout of the newer one.
+
+- **Will the older server take the newer keeper's reports?** Surely if `git diff <older> <newer> -- crates/jkbase-backup/src/report.rs` is
+  empty. If it refuses them, it says so, no copy is lost or called good by that, and the older keeper must do.
+- **Between the two installs the older keeper may start a run that was due.** The second install then changes nothing and exits 75:
+  repeat it once that run is over. If the older keeper couldn't read the newer one's notes, it has set them aside as
+  `notes.damaged` and checks every copy again, deleting nothing meanwhile. That looks alarming, but is safe.
 
 **Disk:** while a copy is checked, `/var/lib/jkbase-keeper/work` holds the copy and the VM's scratch disk: three times the copy and
 512 MiB for a database, its full size (holes included) and 16 MiB for an app's disk, one and a quarter of a mail VM's and 1 GiB, and one and a quarter of it and 256 MiB for the others. Without that much above `keep_free_gib` the copy isn't checked.

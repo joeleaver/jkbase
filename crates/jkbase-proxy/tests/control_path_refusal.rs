@@ -143,6 +143,7 @@ async fn control_namespace_is_refused_on_every_tenant_host_without_waking() {
         static_edge: None,
         mail_setup: false,
         files: None,
+        vm_ends: Default::default(),
         mail_dav: None,
     };
     tokio::spawn(async move {

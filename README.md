@@ -1340,6 +1340,13 @@ A single `jkbase-server` process is the control plane, the reverse proxy, and th
   any branch), rollbacks, restarts, and database schema changes, restores, backups and queries are
   refused. The cap counts the traffic of all its VMs
   plus the mail it sent, the figure `jkbase usage` shows.
+- **Requests when a VM stops** (deploy, restart, rollback, sleep, delete). A `GET` or `HEAD` that has no
+  answer yet goes to the next VM, once; any other request the VM was handed gets a `502`, as the app may
+  have acted on it already. Requests that arrive while a deploy, restart or rollback swaps the VM wait up to
+  30 seconds for the new one. A `GET` that takes the app longer than the idle timeout runs again after the
+  sleep, and gets a `502` if the app falls asleep over it a second time. A response that
+  has begun is cut off so that the client sees it is incomplete, and WebSockets close. Going to sleep leaves
+  those two open: they go on when the snapshot wakes.
 - **Static files without the VM.** Where the operator has switched it on (`/static-edge`, per project or for
   everyone), the proxy answers static requests itself from the live deployment, so a sleeping site needs no
   wake. A page of a project that also has an app wakes it in the background. These bytes count towards the

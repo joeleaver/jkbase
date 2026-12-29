@@ -12,11 +12,11 @@ use crate::notes::{self, Notes, Store};
 use crate::rules::{self, Plan};
 use crate::steps::step;
 use crate::tell::{self, Intent, Said};
-use crate::view::{CLOCK_SLACK, Inventory, Side, plain};
+use crate::view::{CLOCK_SLACK, Inventory, Side, at, plain};
 use crate::{alerts, checks, due, growth, line, losses, outbox, reread, scan};
 use anyhow::{Context, Result, ensure};
 use jkbase_backup::report::{CopyName, Deletion, KeeperReport, Subject, Versions};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 /// What a run came to.
@@ -184,13 +184,7 @@ pub(crate) async fn run_by(
     last.extend(alerts::overdue(&plan, &notes, now));
     last.extend(rules::unread(&inv, &verdicts, now).given_up);
     last.extend(odd_locks(&inv, now));
-    if !inv.strangers.is_empty() {
-        last.push(format!(
-            "{} names no program of ours writes, left alone; the first is {}",
-            inv.strangers.len(),
-            inv.strangers[0]
-        ));
-    }
+    last.extend(strangers(&inv, &s.expected, now));
     last.append(&mut heard);
 
     // From here on the order is what matters. Nothing goes, and no email counts as sent, before
@@ -436,6 +430,35 @@ fn listed(inv: &Inventory) -> HashMap<CopyName, u64> {
 
 fn subjects(plan: &Plan) -> Vec<Subject> {
     plan.items.keys().copied().collect()
+}
+
+/// The problem line for the objects of no program of ours. Those still expected are only
+/// logged, or one known object would fail every run while its lock holds it there.
+fn strangers(inv: &Inventory, expected: &BTreeMap<String, u64>, now: u64) -> Option<String> {
+    let still = |name: &String| expected.get(name).filter(|until| now < **until);
+    let (known, unknown): (Vec<_>, Vec<_>) =
+        inv.strangers.iter().partition(|(n, _)| still(n).is_some());
+    if !known.is_empty() {
+        let names: BTreeMap<_, _> = known
+            .iter()
+            .filter_map(|(n, _)| Some((n, still(n)?)))
+            .collect();
+        let until = names.iter().map(|(n, t)| {
+            let day = jkbase_s3::time::to_iso8601(**t).unwrap_or_default();
+            format!("{n:?} until {}", day.get(..10).unwrap_or_default())
+        });
+        tracing::info!(
+            "{} versions of expected names, left alone: {}",
+            known.len(),
+            until.collect::<Vec<_>>().join(", ")
+        );
+    }
+    let (name, version) = unknown.first()?;
+    Some(format!(
+        "{} names no program of ours writes, left alone; the first is {}",
+        unknown.len(),
+        at(name, version)
+    ))
 }
 
 /// Locks further ahead than this program ever sets one: someone else holds a key that can.

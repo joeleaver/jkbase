@@ -56,6 +56,7 @@ fn working() -> (tempfile::TempDir, Store, String, MailDomain) {
     let id = s.get_mail_outbound("a").unwrap().unwrap().mail_id;
     let mut p = s.get_mail_provisioned(&id).unwrap().unwrap();
     p.streams = Stream::ALL.to_vec();
+    p.provider_paused = Stream::ALL.map(|s| (s, false)).into();
     s.put_mail_provisioned(&p).unwrap();
     (d, s, app_key, md)
 }

@@ -74,6 +74,35 @@ fn unsafe_files_and_settings_are_refused() {
     load_text(&d, &text, 0o600).unwrap();
 }
 
+#[test]
+fn expected_names_are_exact_foreign_and_dated() {
+    let (d, text) = dir();
+    let with = |entries: &[(&str, &str)]| {
+        let tables = entries.iter().map(|(name, until)| {
+            format!("[[expected_names]]\nname = {name:?}\nuntil = {until:?}\n")
+        });
+        load_text(&d, &(text.clone() + &tables.collect::<String>()), 0o600)
+    };
+    let s = with(&[("setup-test/hello", "1970-01-02")]).unwrap();
+    assert_eq!(s.expected["setup-test/hello"], 86_400);
+    assert!(why(with(&[("", "2027-01-23")])).contains("empty"));
+    let object = jkbase_backup::names::object(&jkbase_seal::ObjectId::random());
+    let store = jkbase_backup::names::CONTROL_STORE;
+    for ours in [object.as_str(), "r/x", "t/x", store] {
+        assert!(
+            why(with(&[(ours, "2027-01-23")])).contains("our own"),
+            "{ours}"
+        );
+    }
+    for day in ["", "soon", "2027-02-30", "2027-01-23T12:00:00Z"] {
+        assert!(why(with(&[("a", day)])).contains("isn't a day"), "{day}");
+    }
+    let twice = [("a", "2027-01-23"), ("a", "2027-01-24")];
+    assert!(why(with(&twice)).contains("twice"));
+    let undated = format!("{text}[[expected_names]]\nname = \"a\"\n");
+    assert!(why(load_text(&d, &undated, 0o600)).contains("until"));
+}
+
 /// More hours than a run has are cut, and the run goes on: locks can't wait for a person.
 #[test]
 fn too_many_hours_are_lowered() {

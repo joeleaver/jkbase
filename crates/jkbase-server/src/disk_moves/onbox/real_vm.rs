@@ -1,7 +1,10 @@
 //! The same with a real Firecracker, whose guest is a static busybox: no network, no layers.
 
+pub(crate) mod silence;
+
 use super::*;
 use jkbase_orch::vm::{VmConfig, VmInstance};
+use silence::Silent;
 
 /// Files the guest writes in turn.
 const FILES: usize = 40;
@@ -71,35 +74,68 @@ pub(crate) fn sh(cmd: &str) -> String {
 pub(crate) fn confirmed(log: &Path) -> usize {
     let log = std::fs::read(log).unwrap_or_default();
     let log = String::from_utf8_lossy(&log);
-    let last = log
-        .lines()
-        .rev()
-        .find_map(|l| l.trim().strip_prefix("GUEST ok ")?.parse().ok());
+    // Cut off within its number, a line would tell of another.
+    let lines = log.split_inclusive(['\r', '\n']).rev();
+    let mut whole = lines.filter(|l| l.ends_with(['\r', '\n']));
+    let last = whole.find_map(|l| l.trim().strip_prefix("GUEST ok ")?.parse().ok());
     last.unwrap_or(0)
 }
 
 pub(crate) fn wait_for(log: &Path, n: usize) {
-    let until = Instant::now() + Duration::from_secs(60);
-    while confirmed(log) < n {
-        let tail = || String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
-        assert!(Instant::now() < until, "the guest is silent:\n{}", tail());
-        std::thread::sleep(Duration::from_millis(5));
+    if let Err(s) = heard_within(log, n, Duration::from_secs(60)) {
+        let (said, dir) = (&s.said, s.dir.display());
+        panic!("the guest is silent: {said}. What was seen of it is in {dir}");
     }
+}
+
+/// Until `n` is confirmed, or what is kept of the guest otherwise.
+pub(crate) fn heard_within(log: &Path, n: usize, time: Duration) -> Result<(), Silent> {
+    let until = Instant::now() + time;
+    let mut last = (confirmed(log), Instant::now());
+    while last.0 < n {
+        if Instant::now() >= until {
+            let mut s = Silent::kept(log, last.0);
+            let quiet = last.1.elapsed();
+            s.said = format!(
+                "{} of {n} confirmed, the last {quiet:.1?} ago; {}",
+                last.0, s.said
+            );
+            return Err(s);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        let now = confirmed(log);
+        if now > last.0 {
+            last = (now, Instant::now());
+        }
+    }
+    Ok(())
 }
 
 /// `img`, as after a power cut, is a sound filesystem with everything confirmed by `n`. It is this
 /// test's own guest, so its filesystem may be read here.
 pub(crate) fn check(img: &Path, n: usize) {
+    let (said, wrong) = look(img, n);
+    assert!(wrong.is_empty(), "{n} confirmed, but {wrong:?}\n{said}");
+}
+
+/// What the tools say of `img`, and all that is wrong with it by [`check`]'s measure. Replays its journal.
+pub(crate) fn look(img: &Path, n: usize) -> (String, Vec<String>) {
     let i = img.display();
     let replayed = sh(&format!("e2fsck -E journal_only -y {i}"));
     let fsck = sh(&format!("e2fsck -fn {i}; echo exit $?"));
-    assert!(fsck.contains("exit 0"), "{replayed}\n{fsck}");
     let has = |slot: usize| {
         let cmd = format!("debugfs -R 'cat /f{slot}' {i} 2>/dev/null | uniq");
         // One number throughout, or the file was being written.
         sh(&cmd).trim().parse::<usize>().ok()
     };
-    whole((0..FILES).map(has).collect(), n);
+    let files: Vec<_> = (0..FILES).map(has).collect();
+    let mut wrong = lacks(&files, n);
+    if !fsck.contains("exit 0") {
+        wrong.insert(0, "e2fsck finds errors".into());
+    }
+    let ls = sh(&format!("debugfs -R 'ls -l' {i}"));
+    let said = format!("{replayed}\n{fsck}\n{ls}\nf0 to f39: {files:?}\nwrong: {wrong:?}\n");
+    (said, wrong)
 }
 
 /// The same of a disk that a guest was started on: what it found there, before it wrote.
@@ -113,17 +149,20 @@ pub(crate) fn check_found(log: &Path, n: usize) {
         let (slot, has) = l.split_once(' ').unwrap_or((l, ""));
         files[slot.parse::<usize>().unwrap()] = has.trim().parse().ok();
     }
-    whole(files, n);
+    let wrong = lacks(&files, n);
+    assert!(wrong.is_empty(), "{n} confirmed, but {wrong:?}");
 }
 
-/// `files`, by slot, are all that was confirmed by `n`.
-fn whole(files: Vec<Option<usize>>, n: usize) {
-    let last = files.iter().flatten().max().copied().unwrap_or(0);
-    assert!(last >= n, "{n} was confirmed, the disk has {last}");
+/// Each of `files`, by slot, that isn't what was confirmed by `n`.
+fn lacks(files: &[Option<usize>], n: usize) -> Vec<String> {
+    let last = files.iter().flatten().max().map_or(n, |last| n.max(*last));
     // All before it were synced; only the one after it may be half written.
-    for k in last + 2 - FILES..=last {
-        assert_eq!(files[k % FILES], Some(k), "file {} of {last}", k % FILES);
-    }
+    let wrong = (last + 2 - FILES..=last).filter(|k| files[k % FILES] != Some(*k));
+    let named = wrong.map(|k| match files[k % FILES] {
+        Some(has) => format!("f{} has {has}, not {k}", k % FILES),
+        None => format!("f{} is missing or mixed, not {k}", k % FILES),
+    });
+    named.collect()
 }
 
 /// A VM at work on a 256 MiB disk.
@@ -177,7 +216,7 @@ pub(crate) fn boot(tag: &str) -> Option<Real> {
 pub(crate) async fn start(s: &Scratch, on: &Path, run: &str) -> VmInstance {
     let var = |k: &str| PathBuf::from(std::env::var(k).unwrap());
     let config = VmConfig {
-        firecracker_bin: var("JKB_FC_RELEASE").join("firecracker-v1.15.1-x86_64"),
+        firecracker_bin: silence::firecracker_in(&s.dir),
         kernel_path: var("JKB_DATA").join("vmlinux.bin"),
         rootfs_path: s.dir.join("rootfs.ext4"),
         metadata_image_path: None,

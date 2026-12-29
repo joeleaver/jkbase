@@ -306,6 +306,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     let lease_for_ha = lease.clone();
     let host_id_for_ha = host_id.clone();
 
+    let vm_ends = jkbase_proxy::VmEnds::default();
     let platform = Arc::new(Mutex::new(PlatformState {
         vms: HashMap::new(),
         vm_states: HashMap::new(),
@@ -318,6 +319,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         closing: false,
         sleeps: Default::default(),
         deploying: Default::default(),
+        vm_ends: vm_ends.clone(),
         store: store.clone(),
         firecracker_bin: args
             .fc_dir
@@ -448,6 +450,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         cert_manager.as_ref(),
     );
     proxy_config.files = files_address.clone();
+    proxy_config.vm_ends = vm_ends;
     let proxy_port = proxy_config.http_port;
     let proxy_routes = routing_table.clone();
 

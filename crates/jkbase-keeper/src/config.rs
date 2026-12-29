@@ -8,7 +8,7 @@ use jkbase_backup::report::ReportKey;
 use jkbase_s3::{S3Client, S3Config};
 use jkbase_seal::{Identity, read_private_file};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
@@ -53,6 +53,19 @@ struct File {
     /// otherwise stop all deletion, as nobody knows what it names or why it is so.
     #[serde(default)]
     discard_records: BTreeSet<String>,
+    /// Objects of no program of ours that the operator knows of (a locked test object): left
+    /// alone as any such, but not a problem until their day.
+    #[serde(default)]
+    expected_names: Vec<Expected>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Expected {
+    /// The exact name: a pattern could hide what nobody has seen.
+    name: String,
+    /// `YYYY-MM-DD`, UTC, from which it is reported again. Required, so that nobody forgets it.
+    until: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -101,6 +114,8 @@ pub struct Setup {
     pub check_socket: PathBuf,
     pub check_mem_mib: u32,
     pub discard: BTreeSet<String>,
+    /// Name to the moment it stops being expected.
+    pub expected: BTreeMap<String, u64>,
 }
 
 /// Read the config at `path` and everything it names.
@@ -161,6 +176,22 @@ fn resolve(f: File) -> Result<Setup> {
             names::CONTROL_STORE
         );
     }
+    let mut expected = BTreeMap::new();
+    for Expected { name, until } in f.expected_names {
+        ensure!(!name.is_empty(), "expected_names: an empty name");
+        ensure!(
+            !crate::scan::is_ours(&name),
+            "expected_names: {name:?} is a name our own programs write"
+        );
+        let day = jkbase_s3::time::from_iso8601(&format!("{until}T00:00:00Z"));
+        let day = day.with_context(|| {
+            format!("expected_names: {name:?}: until = {until:?} isn't a day (YYYY-MM-DD)")
+        })?;
+        ensure!(
+            expected.insert(name.clone(), day).is_none(),
+            "expected_names: {name:?} is given twice"
+        );
+    }
     private_dir(&f.state_dir, 0o077)?;
     // The server reads reports; nobody else may add one's file or take it away.
     private_dir(&f.report_dir, 0o022)?;
@@ -180,6 +211,7 @@ fn resolve(f: File) -> Result<Setup> {
         check_socket: f.check_socket,
         check_mem_mib: f.check_mem_mib,
         discard: f.discard_records,
+        expected,
     })
 }
 

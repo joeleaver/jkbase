@@ -248,6 +248,7 @@ pub(crate) fn proxy_config(
         static_edge,
         mail_setup: false,
         files: None, // `files_address`
+        vm_ends: Default::default(), // the platform's, set by `main`
         mail_dav: None, // `mailbox_ports::dav`
     })
 }

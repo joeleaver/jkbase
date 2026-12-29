@@ -75,6 +75,7 @@ fn config(proxy_port: u16, backend_port: u16) -> ProxyConfig {
         static_edge: None,
         mail_setup: false,
         files: None,
+        vm_ends: Default::default(),
         mail_dav: None,
     }
 }

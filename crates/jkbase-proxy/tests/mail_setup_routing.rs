@@ -93,6 +93,7 @@ async fn proxy(mail_setup: bool) -> Proxy {
         static_edge: None,
         mail_setup,
         files: None,
+        vm_ends: Default::default(),
         mail_dav: None,
     };
     let stop = CancellationToken::new();

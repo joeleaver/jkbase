@@ -186,6 +186,7 @@ impl Host {
             static_edge: None,
             mail_setup: false,
             files: None,
+            vm_ends: Default::default(),
             mail_dav: limits.map(|limits| MailDavConfig {
                 backend: host.plane.clone(),
                 sessions: host.sessions.clone(),

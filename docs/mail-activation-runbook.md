@@ -550,7 +550,7 @@ back to `OK`. Undo: `DeleteAlarms`, `Unsubscribe`, `DeleteTopic`.
 
 | What | Command | Effect |
 |---|---|---|
-| All outbound, now | `JKBASE_ADMIN_TOKEN=$(cat ~/.jkbase/admin-token) jkbase mail outbound global-pause on --note "<why>"` | Every send is refused or held. Spooled mail waits (it expires at 24 h). `off` resumes, but **mail sent in the first half minute or so is lost**: see below. |
+| All outbound, now | `JKBASE_ADMIN_TOKEN=$(cat ~/.jkbase/admin-token) jkbase mail outbound global-pause on --note "<why>"` | Every send is refused or held. Spooled mail waits (it expires at 24 h). `off` resumes, but until the fix is released, **mail sent in the first half minute or so is lost**: see below. |
 | One project | `… jkbase mail outbound pause <project> [--stream marketing]` | Just that project. |
 | One project, all mail | `… jkbase mail approval revoke <project> --note "<why>"` | Its records leave DNS, its SES tenant is torn down, sends and new inbound are refused, accepted inbound is held (unless the app no longer takes it). Nothing is deleted; `approve` restores it. |
 | Inbound, from outside | `sudo ufw delete allow in on eno1 to any port 25 proto tcp` | New :25 connections from the internet are dropped. Senders retry for days, so nothing is lost; mailto unsubscribes wait with them. If :25 stays shut for long, drop `JKBASE_MAIL_INBOUND_MX` (restart) so new marketing mail stops naming the mailto address. |
@@ -564,8 +564,12 @@ Turn it back on in the reverse order: the server's settings, then enable and sta
 
 **After lifting a pause, wait a minute before sending.** The server accepts mail at once, but tells SES up to about 30 s
 later (one provisioning pass per 30 s). Until then SES answers `MessageRejected`, which the edge takes as final: the
-mail log says `failed`, and nothing is retried. Seen on production on 2026-12-29 with two test messages; to be fixed in
-the code. The pass has run when `jkbase`'s log shows `mail provisioning pass` with `pause_changes` above 0.
+mail log says `failed`, and nothing is retried. Seen on production on 2026-12-29 with two test messages. **Fixed in the
+code, but production (`9f597abb`) keeps the fault until a release with the fix**, server included: a new edge alone doesn't
+cure it. From then on such mail waits for SES and goes out by itself, within a minute or two if it hasn't waited long.
+Mail that was held longer is asked about less often, every 5 min at most, so it can go up to 5 min after SES is ready.
+Meanwhile `jkbase mail log` says `waiting:` and why. The pass has run when `jkbase`'s log shows `mail provisioning pass`
+with `pause_changes` above 0.
 
 **Why not simply remove `50-mail.conf`?** Two side effects, read from the code (2026-12-29), to be fixed there:
 - Without the suffix the server falls back to `m.<domain>` and replaces its one stored mail identity

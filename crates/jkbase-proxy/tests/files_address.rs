@@ -116,6 +116,7 @@ async fn setup(size: usize, on: bool, change: impl FnOnce(&mut FilesConfig)) -> 
         db_max_per_project: 64,
         static_edge: None,
         mail_setup: false,
+        vm_ends: Default::default(),
         mail_dav: None,
         files: on.then(|| files.clone()),
     };

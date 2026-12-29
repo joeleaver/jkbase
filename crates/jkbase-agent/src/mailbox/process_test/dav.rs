@@ -110,6 +110,7 @@ impl Host {
             static_edge: None,
             mail_setup: false,
             files: None,
+            vm_ends: Default::default(),
             mail_dav: Some(MailDavConfig {
                 backend: Arc::new(Awake),
                 sessions: MailSessions::new(),

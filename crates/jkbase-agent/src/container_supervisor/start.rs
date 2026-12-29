@@ -80,7 +80,7 @@ impl ContainerSupervisor {
         server.starting = true;
         server.replacing = false;
         server.start_error = None;
-        server.readiness.mark_exited();
+        server.next_turn(None); // visitors wait for the start
         let spec = Spec {
             name: server.name.clone(),
             manifest: server.manifest.clone(),
@@ -167,6 +167,7 @@ impl ManagedServer {
             Err(e) => {
                 error!(server = %self.name, attempt = self.restart_count, error = %e, "failed to restart server; retrying after backoff");
                 self.start_error = Some(e);
+                self.readiness.mark_exited(); // lets those waiting go
             }
         }
     }

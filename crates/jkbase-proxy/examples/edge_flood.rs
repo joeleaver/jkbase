@@ -257,6 +257,7 @@ async fn run(a: Args) {
         static_edge: Some(edge.clone()),
         mail_setup: false,
         files: None,
+        vm_ends: Default::default(),
         mail_dav: None,
     };
     tokio::spawn(async move {

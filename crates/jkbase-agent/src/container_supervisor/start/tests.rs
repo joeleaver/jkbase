@@ -27,7 +27,7 @@ async fn a_start_that_hangs_is_the_only_one_and_holds_up_no_other_server() {
     }
     until("the start", || disk.begun() == 1).await;
     let app = status(&containers, "app");
-    assert!(!app.running && app.phase == Phase::Exited, "{app:?}");
+    assert!(!app.running && app.phase == Phase::Starting, "{app:?}");
 
     let old = containers.pid("other").unwrap();
     containers.end("other");

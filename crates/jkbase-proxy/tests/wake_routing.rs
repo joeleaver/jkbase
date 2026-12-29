@@ -139,6 +139,7 @@ async fn http_wake_uses_the_app_seam_never_the_db_seam() {
         static_edge: None,
         mail_setup: false,
         files: None,
+        vm_ends: Default::default(),
         mail_dav: None,
     };
     let routes = new_routing_table();
@@ -212,6 +213,7 @@ async fn only_a_visit_that_reaches_the_app_counts_as_activity() {
         static_edge: None,
         mail_setup: false,
         files: None,
+        vm_ends: Default::default(),
         mail_dav: None,
     };
     tokio::spawn(async move {

@@ -331,6 +331,7 @@ async fn wake_on_ws_restamp_e2e() {
         static_edge: None,
         mail_setup: false,
         files: None,
+        vm_ends: Default::default(),
         mail_dav: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();

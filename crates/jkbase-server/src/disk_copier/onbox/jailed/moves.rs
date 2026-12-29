@@ -2,6 +2,7 @@
 
 use super::world::Platform;
 use super::*;
+use crate::disk_moves::onbox::real_vm::heard_within;
 use crate::disk_sleep::Sleeper;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -77,6 +78,80 @@ fn a_jailed_vm_moves_there_and_back() {
     worst("jailed, back", home.clone());
     let budget = pause::BUDGET.as_secs_f64() * 1e3;
     assert!(out.iter().chain(&home).all(|ms| *ms < budget));
+    j.end_and_check();
+}
+
+/// A device that stands still, by its name: `dmsetup` finds none by its node in `/dev`. It goes on also
+/// when the test fails: nothing that waits for it can be killed.
+struct Suspended(String);
+
+impl Suspended {
+    fn at(node: &Path) -> Self {
+        let dm = node.file_name().unwrap().to_str().unwrap();
+        let name = std::fs::read_to_string(format!("/sys/class/block/{dm}/dm/name")).unwrap();
+        let device = Self(name.trim().into());
+        let said = sh(&format!("dmsetup suspend '{}' && echo done", device.0));
+        assert!(said.contains("done"), "{said}");
+        device
+    }
+}
+
+impl Drop for Suspended {
+    fn drop(&mut self) {
+        sh(&format!("dmsetup resume '{}'", self.0));
+    }
+}
+
+/// Decides whether a guest that falls silent leaves what tells why, however stuck it is: here its disk's
+/// device is suspended.
+#[test]
+#[ignore = "on-box: needs KVM + root + a static busybox + a network of its own"]
+fn what_a_silent_guest_leaves() {
+    let Some(j) = Jailed::boot("q") else { return };
+    let (trip, d, _) = j.copied();
+    let suspended = Suspended::at(d.node());
+    let begun = Instant::now();
+    let n = confirmed(&j.log) + 50;
+    let s = heard_within(&j.log, n, Duration::from_secs(5)).unwrap_err();
+    let took = begun.elapsed();
+    let file = |name: &str| {
+        let text = std::fs::read(s.dir.join(name));
+        String::from_utf8_lossy(&text.unwrap()).into_owned()
+    };
+    let state = file("state");
+    eprintln!("[jailed] after {took:.1?}: {}", s.said);
+    assert!(took < Duration::from_secs(120), "{took:?}");
+    assert!(s.said.contains("the writes did not go on"), "{}", s.said);
+    for has in [
+        "state D",
+        "SUSPENDED",
+        "memory.pressure",
+        "/proc/pressure/io",
+    ] {
+        assert!(state.contains(has), "no {has}: {state}");
+    }
+    assert!(file("console").contains("GUEST ok "));
+
+    drop(suspended);
+    let said = s.wake();
+    eprintln!("[jailed] resumed: {said}");
+    assert!(said.contains("the writes went on"), "{said}");
+    assert!(file("metrics").contains("flush_count"));
+    std::fs::remove_dir_all(&s.dir).unwrap();
+
+    d.drop_frozen().unwrap();
+    loop {
+        let before = confirmed(&j.log);
+        let on = trip.back(&d, &|_| {}).on;
+        let after = confirmed(&j.log);
+        eprintln!("[jailed] back, on {on:?}: {before} confirmed right before, {after} right after");
+        if on == On::New {
+            break;
+        }
+    }
+    drop(d);
+    trip.sweep_clear();
+    wait_for(&j.log, confirmed(&j.log) + 3);
     j.end_and_check();
 }
 
