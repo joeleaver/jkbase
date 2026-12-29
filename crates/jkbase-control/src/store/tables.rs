@@ -359,6 +359,10 @@ pub(super) const PROJECTS_BY_OWNER: TableDefinition<&str, &[u8]> =
 /// rollback never touches it. Kept out of the deployment tree so it doesn't follow `live`.
 /// Absent = nothing slow. Purged on teardown.
 pub(super) const SLOW_SETS: TableDefinition<&str, &[u8]> = TableDefinition::new("slow_sets");
+/// Who may read each project's stored files, `project_id` → `access_map::AccessRow`: the map in
+/// force, and beside it the one an activation staged. Absent = every key private. Purged on
+/// teardown, and cleared on a new host: a restored copy may hold an older, wider map.
+pub(super) const ACCESS_MAPS: TableDefinition<&str, &[u8]> = TableDefinition::new("access_maps");
 /// Early-deletion ledger, `{owner}\0{write_day:010}\0{project_id}` → [`super::LedgerRow`]: slow
 /// bytes deleted before their 30-day minimum, still counted until write time + 30 days. Keyed by
 /// OWNER (the tenant, see [`super::ledger_owner`]) so it outlives the project. Never purged with
@@ -476,6 +480,7 @@ pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     PROJECT_TOMBSTONES,
     PROJECT_DATA_KEYS,
     SLOW_SETS,
+    ACCESS_MAPS,
     SLOW_LEDGER,
     REMOTE_DELETE_QUEUE,
     REMOTE_DELETE_DUE,
