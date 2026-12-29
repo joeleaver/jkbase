@@ -231,8 +231,10 @@ impl Cdn {
     /// not be registered again before it is [`Retired::Done`]: a zone still answers to it.
     pub async fn finish_retiring(&self, project_id: &str, now: u64) -> Result<Retired, String> {
         // One that a server from before the CDN deleted: or the zone would be looked after as if it
-        // were still in service.
-        (self.store.cdn_retire_orphans(now)).map_err(|e| e.to_string())?;
+        // were still in service. Failing at another project's record must not hold this name.
+        if let Err(e) = self.store.cdn_retire_orphans(now) {
+            tracing::error!(error = %e, "cdn: can't look for zones of deleted projects");
+        }
         let held = self.held_line().map_err(|e| e.to_string())?.is_some();
         let mut until = None;
         for (zone, since) in retiring(&self.store, project_id).map_err(|e| e.to_string())? {
