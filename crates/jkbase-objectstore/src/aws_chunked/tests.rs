@@ -53,6 +53,14 @@ fn recorded_uploads_decode_however_they_are_split() {
         // The end is found with more behind it, as in a file joined from several streams.
         assert_eq!(decode(decoder(), &[body, body]), whole);
     }
+    // minio-go's line end after the checksum, in both forms that have one.
+    for (body, decoder) in [RECORDED[2], RECORDED[4]] {
+        let (start, checksum) = body.split_at(body.find("x-amz-checksum").unwrap());
+        let body = format!("{start}{}", checksum.replacen("\r\n", "\n\r\n", 1));
+        let bytes: Vec<&[u8]> = body.as_bytes().chunks(1).collect();
+        assert_eq!(decode(decoder(), &bytes).unwrap().0, DATA.as_bytes());
+        assert!(closing(body.as_bytes()).is_some());
+    }
     // A stored file: no declared length, no request to check signatures against.
     let stored = Decoder::new(None, Some(Algorithm::Crc32), Signatures::Unchecked);
     let body = JAVA_TRAILER.body.as_bytes();
@@ -94,6 +102,7 @@ fn malformed_streams_are_refused() {
         "9\r\n123456789\r\n0\r\n\r\n".to_string(),
         "9\r\n123456789\r\n0\r\nx-amz-checksum-crc32c:4waSgw==\r\n\r\n".to_string(),
         format!("9\r\n123456789\r\n0\r\n{crc}{crc}\r\n"),
+        "9\r\n123456789\r\n0\r\nx-amz-checksum-crc32:y/Q5Jg==\n\n\r\n\r\n".to_string(),
         "9\r\n123456789\r\n0\r\nx-amz-checksum-crc32:?\r\n\r\n".to_string(),
     ] {
         malformed(body);

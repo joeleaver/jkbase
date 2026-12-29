@@ -4,7 +4,7 @@
 //! ```text
 //! <hex size>[;chunk-signature=<64 hex>]\r\n<data>\r\n        any number of times
 //! 0[;chunk-signature=<64 hex>]\r\n
-//! [x-amz-checksum-<algorithm>:<base64>\r\n]
+//! [x-amz-checksum-<algorithm>:<base64>\r\n]                   minio-go: `\n\r\n`
 //! [x-amz-trailer-signature:<64 hex>\r\n]                      signed, with a checksum
 //! \r\n
 //! ```
@@ -188,6 +188,11 @@ impl Decoder {
             if self.line.len() > MAX_LINE {
                 return Err(ChunkedError::Malformed("line too long"));
             }
+            self.line.push(byte);
+            return Ok(());
+        }
+        // minio-go sends the checksum's line as it signs it, its `\n` included, before the line end.
+        if matches!(self.state, State::Checksum) && is_checksum_unended(&self.line) {
             self.line.push(byte);
             return Ok(());
         }
@@ -378,6 +383,11 @@ fn checksum_line(line: &[u8]) -> Option<(Algorithm, &str)> {
     let (name, value) = std::str::from_utf8(line).ok()?.split_once(':')?;
     let (algorithm, value) = (Algorithm::from_header(name)?, value.trim());
     algorithm.is_value(value).then_some((algorithm, value))
+}
+
+/// A whole checksum line so far without any line end.
+fn is_checksum_unended(line: &[u8]) -> bool {
+    !line.ends_with(b"\r") && !line.ends_with(b"\n") && checksum_line(line).is_some()
 }
 
 fn trailer_signature(line: &[u8]) -> Option<&str> {

@@ -682,7 +682,8 @@ jkbase access-key rm JKBA...            # revoke
   without one. The checksum (CRC32, CRC32C, CRC64NVME, SHA-1 or SHA-256) and every chunk's signature are
   verified, and an upload that is incomplete or doesn't match is refused and nothing is stored. Signed
   chunks need an `Authorization` header, so they don't work with a presigned URL. The other
-  `STREAMING-…` forms (SigV4A, for one) and other trailing checksums get `501 NotImplemented`.
+  `STREAMING-…` forms (SigV4A, for one) and other trailing checksums get `501 NotImplemented`. A large
+  upload sent in chunks of only a few bytes each is refused.
 - **Create-only writes** — `If-None-Match: *` on a `PUT` or on completing a multipart upload stores the
   object only if nothing has its name, and answers `412 PreconditionFailed` if something does. Of several
   writers at once, one succeeds. Any other condition on a write (`If-Match`, an ETag in `If-None-Match`,
