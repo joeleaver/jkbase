@@ -346,7 +346,15 @@ only this project's VM is ended for it. The machine isn't restarted:
    A VM can outlive the server and still write to its disk. With `--replace` the command ends that one VM, once the copy is fetched and
    checked, and frees its disk. No other VM is touched. Until then an error leaves it running; after that the command says that it
    was stopped, and it runs again only once the server does. What the app hadn't written to its disk by then is lost, also to the kept disk.
-3. Start the server: `sudo systemctl start jkbase`. That starts its sockets too, the mailbox ports' as well.
+3. **See that no VM is on a deleted disk,** here and before every other start of the server or restart of the machine in this section:
+
+   ```bash
+   sudo losetup -a | grep '\.img.*(deleted)'
+   ```
+
+   Each line is a disk, of any project, whose file was deleted or replaced. What is on it is nowhere else, and **a start or a restart destroys
+   it.** Unless you know that nobody needs it, save it first, as below. Go on once that is done for every line.
+4. Start the server: `sudo systemctl start jkbase`. That starts its sockets too, the mailbox ports' as well.
 
 **If it says "the disk's VM is stopped, but the disk is still in use"** (or "is in use"): the project's VM is gone, all else runs on, and its disk
 is the one it had. Run the command again: the end of a VM can take long on a slow disk. If it says so again, restart the machine as below.
@@ -356,34 +364,45 @@ If it says **"the disk's VM couldn't be stopped"**, do the same.
 the disk, or that couldn't be told. It says what:
 
 - **A disk that was deleted or replaced** ("there is none under its name any more", or a device "is on another file"): a VM may still run on it,
-  and what is on it is nowhere else. **Neither start the server nor restart the machine before it is saved: both end that VM, and the disk is
-  gone with it.** If anybody may need it, copy the device that the command names, `/dev/loop<n>`, to a file. It is a tenant's file system:
-  never mount it. The file needs the disk's full size free, on another path than the disks.
+  and what is on it is nowhere else. **Neither start the server nor restart the machine before it is saved.** Look first, which changes nothing.
+  `/dev/loop<n>` is the device that the command, or step 3, names; `<id>` is the file's name without `.img`, and for a mail disk without `.mail` too.
 
   ```bash
   pgrep -af '/<id>/firecracker\.sock'                         # the app's VM; the mail server's: /sys/fs/cgroup/jkbase-mail/<id>/cgroup.procs
-  sudo kill -STOP <pid>                                       # hold it, if there is one
+  sudo ls -lL /proc/<pid>/fd | grep '^b'                      # the devices it has open
+  ls /sys/block/loop<n>/holders                               # what is on top of the device
+  ```
+
+  **Go on only if** one device is named for the disk, there is one process, its devices include `7, <n>`, and the last command prints nothing.
+  **Else stop:** the newest data may be in another device, and a copy of this one can lack it and still compare as the same. Leave all as it is,
+  the server stopped and the machine on, and get help from somebody who knows Linux block devices. Nothing is lost while you wait.
+
+  Copy the device to a file. It is a tenant's file system: never mount it. `<another path>` is a new directory for each disk, on a real drive (`df` must not say
+  `tmpfs`), **not in `<data-dir>`, `/tmp`, `/run` or `/dev/shm`**: a restart or the server's start deletes what is there. It needs more room than the size
+  that `blockdev` prints, and twice that on the file system of `<data-dir>`, as every project's disk grows there.
+
+  ```bash
   sudo blockdev --getsize64 /dev/loop<n>
+  df -hT <the directory that the new one goes in>
+  sudo mkdir -m 700 <another path>
+  sudo kill -STOP <pid>                                       # hold the VM, and leave it held
   sudo dd if=/dev/loop<n> of=<another path>/<id>.img bs=4M conv=sparse,fsync status=progress
   sudo cmp /dev/loop<n> <another path>/<id>.img && echo same
   ```
 
-  Held, the VM leaves a copy as after a power cut. Of one that runs on, the copy is of no one moment, may be unusable, and `cmp` finds
-  differences. Only when it says "same": the restart below.
+  The copy is as after a power cut. **Only when it says "same" is the disk saved:** then the restart below. Until then nothing is lost: delete the file and
+  copy again, elsewhere if there was no room, or get help. Afterwards the file is the only one: keep it until its owner has what they need.
 - **A backup of it was cut short** (the server was killed during one): the server clears that away in the background once it runs, and tries
-  again if it can't at first. So start it, wait until neither of these shows anything of the project, stop it, and run the command again:
+  again if it can't at first. So do steps 3 and 4, wait until neither of these shows anything of the project, stop the server, and run the command again:
 
   ```bash
   ls -d <data-dir>/disk-areas/<id>                            # the mail disk's: <data-dir>/mail/disk-areas/<id>.mail
   sudo dmsetup ls | grep -E ':<id>(\.mail)?[[:space:]]'
   ```
-
-  The log says `removed what was left of a disk copy` for the project, unless a start of its VM did it first. While it says
-  `what is left of a disk copy stays for now`, it isn't done.
-- **A process by its number, or a mount:** somebody works on the disk by hand. End that, and run it again.
+- **A process by its number, or a mount:** somebody works on the disk by hand. End that, and run it again. After "couldn't be stopped" the process
+  may be the VM itself, still exiting: wait a few minutes and run it again.
 - **Anything else, or it says so again: restart the machine.** That stops the VMs of every project. Keep the server from starting meanwhile by
-  taking its unit away. First see that no other project's VM runs on a deleted disk, which would be lost too: `losetup -a | grep deleted`
-  lists those.
+  taking its unit away. **First the check of step 3:** every disk it lists must be saved, whichever project's it is, unless nobody needs it.
 
   ```bash
   sudo mv /etc/systemd/system/jkbase.service /etc/systemd/system/jkbase.service.off
