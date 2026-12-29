@@ -3234,6 +3234,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "jkbase-framed-pieces"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "jkbase-objectstore",
+ "libc",
+ "rustix 1.1.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "jkbase-keeper"
 version = "0.1.0"
 dependencies = [
