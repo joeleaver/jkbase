@@ -259,7 +259,8 @@ async fn async_main() -> Result<()> {
         Ok(n) => info!(projects = n, "served-deployment table rebuilt"),
         Err(e) => tracing::error!(error = %e, "served-deployment table not rebuilt; left empty"),
     }
-    let static_edge = boot::proxy::static_edge(&args, &deploy_dir, &served_deployments);
+    let (static_edge, edge_switch) =
+        boot::proxy::static_edge(&args, &deploy_dir, &served_deployments, &store).unzip();
     let domain_map: DomainMap = new_domain_map();
     let activity_tracker: ActivityTracker = Arc::new(RwLock::new(HashMap::new()));
 
@@ -360,6 +361,7 @@ async fn async_main() -> Result<()> {
     };
     boot::control::wire_lifecycle_callbacks(&mut state, &planes);
     state.served_deployments = served_deployments;
+    state.static_edge = edge_switch;
     let mail_boot = boot::mail::prepare(&args)?;
     state.mail = mail_boot.settings.clone();
     state.project_gates = project_gates;

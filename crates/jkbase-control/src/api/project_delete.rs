@@ -202,6 +202,15 @@ async fn purge_data(
             .served_deployments
             .sync(id, || s.remove_served_deployment(id).map(|_| None)),
     );
+    // The operator's word on the static edge was about this project, not the slug's next one.
+    let forget = || s.forget_static_edge(id);
+    f.note(
+        "static edge switch",
+        match &state.static_edge {
+            Some(switch) => switch.forget(id, forget),
+            None => forget(),
+        },
+    );
     // The server teardown quarantines + frees the ports first (threat M1); these are the
     // backstop when it didn't run (no orchestrator) and are no-ops after it.
     f.note("l4 port allocations", s.remove_all_port_allocations(id));

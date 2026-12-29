@@ -17,6 +17,7 @@ use axum::{Extension, Json, Router};
 use http_body_util::BodyExt;
 use jkbase_common::routing::DomainTarget;
 pub use jkbase_common::served_deployment::{ServedDeployment, ServedDeployments};
+pub use jkbase_common::static_edge_switch::StaticEdgeSwitch;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
@@ -77,6 +78,7 @@ mod served;
 mod signups;
 mod slow_tier_stats;
 mod slow_tier_usage;
+mod static_edge;
 mod state;
 mod storage_sidecars;
 mod tenant_bucket;
@@ -332,6 +334,7 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         .route("/mail/outbound", get(admin_list_mail_outbound))
         .route("/mail/pause", post(admin_global_mail_pause))
         .route("/mail/digest", get(admin_mail_digest))
+        .merge(static_edge::routes())
         .route(
             "/slow-tier/stats",
             get(slow_tier_stats::admin_slow_tier_stats),
