@@ -47,8 +47,8 @@ only copy**, on one disk ("If an owner can't be reached" below).
 - More than 1 GiB free where the data directory is, plus a few times the size of the control store; and room for every disk
   at its full size ("Disks").
 - **What no copy has, kept elsewhere or made again by hand:**
-  - The server's environment (`/var/jkbase/.env` and any other `EnvironmentFile`: DNS provider token, ACME email, admin token,
-    mail settings) and its unit drop-ins (`/etc/systemd/system/jkbase*.service.d/`).
+  - The server's environment (`/var/jkbase/.env` and any other `EnvironmentFile`: ACME email, mail
+    settings), the secret files it names (`/var/jkbase/secrets/`: DNS provider token, admin token) and its unit drop-ins (`/etc/systemd/system/jkbase*.service.d/`).
   - `/etc/jkbase*`: the backup and slow-tier configs above, with new keys, and the mail sender's key if mail is used.
   - With `--build-mirror`, the mirror's CA: make a new one with `tools/gen-build-ca.sh`, put its key in `<data-dir>/build-ca/`,
     then rebake the toolchains with it (`tools/rebake-toolchains.sh --ca <ca.crt>`): baked for the old CA, they can't fetch packages.
