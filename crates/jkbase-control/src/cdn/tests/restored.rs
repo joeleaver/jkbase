@@ -1,9 +1,10 @@
-//! P0-CDN-10: the records are from before what the zones do.
+//! P0-CDN-10: the records are from before what the zones do. Here nothing shows it, as the mark was
+//! put back with them; [`super::held`] has the rest.
 
 use super::*;
 
 /// As long after the copy as it takes for every DNS answer to run out.
-const LATER: u64 = NOW + 2 * DNS_WAIT_SECS;
+pub(super) const LATER: u64 = NOW + 2 * DNS_WAIT_SECS;
 
 const PHASES: [&str; 7] = [
     "free",
@@ -17,7 +18,7 @@ const PHASES: [&str; 7] = [
 
 impl World {
     /// `a` and its zone 11, brought to `phase`.
-    async fn at(phase: &str) -> Self {
+    pub(super) async fn at(phase: &str) -> Self {
         let w = World::new(1);
         w.files
             .missing
@@ -44,11 +45,40 @@ impl World {
         w
     }
 
-    /// Go on to `then` with 1 TB delivered, and put the store back as it was before.
+    /// Go on to `then` with 1 TB delivered, and put the store back as it was before, and the mark.
     async fn restored(phase: &str, then: &str) -> Self {
         let mut w = Self::at(phase).await;
-        let copy = w._dir.path().join("copy.redb");
-        w.store.snapshot_to(&copy).unwrap();
+        let mark = w.mark();
+        let old = std::fs::read(&mark).unwrap();
+        let copy = w.copy();
+        w.go_on_to(then).await;
+        std::fs::write(&mark, old).unwrap();
+        w.restore(&copy);
+        assert_eq!(w.store.cdn_hold().unwrap(), CdnHold::No);
+        w
+    }
+
+    pub(super) fn mark(&self) -> std::path::PathBuf {
+        self._dir.path().join("mark")
+    }
+
+    pub(super) fn copy(&self) -> std::path::PathBuf {
+        let copy = self._dir.path().join("copy.redb");
+        let _ = std::fs::remove_file(&copy);
+        self.store.snapshot_to(&copy).unwrap();
+        copy
+    }
+
+    /// The server starts with the copy.
+    pub(super) fn restore(&mut self, copy: &std::path::Path) {
+        self.store = Store::open(copy).unwrap();
+        self.store.cdn_use_mark(&self.mark(), LATER).unwrap();
+        self.restart();
+        self.bunny.calls();
+    }
+
+    pub(super) async fn go_on_to(&self, then: &str) {
+        let w = self;
         w.on("a").await.unwrap();
         w.delivered(11, TB);
         assert_eq!(w.phase("a"), Some(CdnPhase::Serving));
@@ -66,10 +96,6 @@ impl World {
             }
             _ => {}
         }
-        w.store = Store::open(&copy).unwrap();
-        w.restart();
-        w.bunny.calls();
-        w
     }
 
     fn used(&self) -> u64 {

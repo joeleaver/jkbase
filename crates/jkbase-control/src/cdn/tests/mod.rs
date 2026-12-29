@@ -7,6 +7,7 @@ use jkbase_common::cdn::GB;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod budget;
+mod held;
 mod lifecycle;
 mod purges;
 mod restored;
@@ -77,6 +78,7 @@ impl World {
     fn new(zones: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("db.redb")).unwrap();
+        (store.cdn_use_mark(&dir.path().join("mark"), NOW)).unwrap();
         let bunny = Arc::new(StandIn::default());
         for z in 11..11 + zones {
             bunny.add_zone(z);

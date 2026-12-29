@@ -28,6 +28,8 @@ pub(super) enum Reaped {
     Wholly,
     /// Nothing failed; what is left can be done from about then on.
     Until(u64),
+    /// Nor here; the platform admin has to end the CDN's hold first.
+    Held,
     Failed,
 }
 
@@ -245,21 +247,20 @@ pub(super) async fn purge_control_state(
 }
 
 /// One full cleanup pass for a tombstoned id. Idempotent: every step treats "already gone" as
-/// success, so a retry re-runs the whole list. `Some`: nothing failed, and the rest has to wait
-/// until then.
-async fn run_cleanup(state: &AppState, id: &str) -> std::result::Result<Option<u64>, String> {
+/// success, so a retry re-runs the whole list. `Ok` says how far the CDN zone is, the one step that
+/// may have to wait though nothing failed.
+async fn run_cleanup(state: &AppState, id: &str) -> std::result::Result<Retired, String> {
     let mut f = Failures::default();
     revoke_credentials(state, id, &mut f);
     // [R5] Drop any LIVE managed-DB relay now that its credentials are gone.
     if let Some(cb) = &state.db_revoke_callback {
         cb(DbRevokeScope::Project(id.to_string()));
     }
-    let until = match super::cdn::finish_retiring(state, id).await {
-        Ok(Retired::Done) => None,
-        Ok(Retired::Until(at)) => Some(at),
+    let cdn = match super::cdn::finish_retiring(state, id).await {
+        Ok(how_far) => how_far,
         Err(e) => {
             f.note::<(), _>("cdn zone", Err(e));
-            None
+            Retired::Done
         }
     };
     // The row is already tombstoned, so a writer entering from here on fails its ownership
@@ -308,18 +309,22 @@ async fn run_cleanup(state: &AppState, id: &str) -> std::result::Result<Option<u
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(id);
-    f.into_result().map(|()| until)
+    f.into_result().map(|()| cdn)
 }
 
 /// Run cleanup for a tombstoned id (caller holds its deploy lock) and clear the tombstone iff
 /// every step is done.
 pub(super) async fn finish_project_delete(state: &AppState, id: &str) -> Reaped {
     match run_cleanup(state, id).await {
-        Ok(Some(until)) => {
+        Ok(Retired::Until(until)) => {
             info!(project_id = %id, until, "project deleted; its CDN zone is being taken out of use, and the id stays tombstoned until it is");
             Reaped::Until(until)
         }
-        Ok(None) => match state.store.clear_project_tombstone(id) {
+        Ok(Retired::Held) => {
+            info!(project_id = %id, "project deleted; the CDN is held after a restore, and the id stays tombstoned until it is resumed");
+            Reaped::Held
+        }
+        Ok(Retired::Done) => match state.store.clear_project_tombstone(id) {
             Ok(_) => {
                 info!(project_id = %id, "project deleted; all per-project state reaped");
                 Reaped::Wholly

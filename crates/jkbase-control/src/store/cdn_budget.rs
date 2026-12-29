@@ -26,6 +26,9 @@ pub struct CdnBudgetRow {
     pub generation: String,
     pub bytes: u64,
     pub set_unix: u64,
+    /// It is a restored copy's, and hasn't been set since: it may have been changed, to 0 too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outdated: bool,
     /// The month `warned` is about, `YYYY-MM`.
     #[serde(default)]
     pub month: String,
@@ -81,8 +84,28 @@ fn row_in(
     Ok((row.generation == owner.generation).then_some(row))
 }
 
-pub(super) fn budget_in(txn: &redb::WriteTransaction, owner: &CdnOwner) -> Result<u64> {
-    Ok(row_in(&txn.open_table(CDN_BUDGETS)?, owner)?.map_or(0, |r| r.bytes))
+pub(super) fn budget_in(
+    txn: &redb::WriteTransaction,
+    owner: &CdnOwner,
+) -> Result<Option<CdnBudgetRow>> {
+    row_in(&txn.open_table(CDN_BUDGETS)?, owner)
+}
+
+/// Mark every budget [`CdnBudgetRow::outdated`]. One that can't be read has to be set again anyway.
+pub(super) fn outdate_in(txn: &redb::WriteTransaction) -> Result<()> {
+    let mut t = txn.open_table(CDN_BUDGETS)?;
+    let mut rows: Vec<(String, CdnBudgetRow)> = Vec::new();
+    for e in t.iter()? {
+        let (k, v) = e?;
+        if let Ok(row) = serde_json::from_slice(v.value()) {
+            rows.push((k.value().into(), row));
+        }
+    }
+    for (k, mut row) in rows {
+        row.outdated = true;
+        t.insert(k.as_str(), serde_json::to_vec(&row)?.as_slice())?;
+    }
+    Ok(())
 }
 
 fn usage_key(zone_id: u64, month: &str) -> String {
@@ -103,7 +126,7 @@ impl Store {
         spend: u64,
         now: u64,
     ) -> Result<Option<CdnOwner>> {
-        let txn = self.db.begin_write()?;
+        let txn = self.cdn_write()?;
         let Some(generation) = generation_in(&txn, project_id)? else {
             return Ok(None);
         };
@@ -113,16 +136,18 @@ impl Store {
         };
         {
             let mut t = txn.open_table(CDN_BUDGETS)?;
-            let mut row = row_in(&t, &owner)?.unwrap_or(CdnBudgetRow {
+            // One that can't be read is replaced: only its warnings are lost.
+            let mut row = row_in(&t, &owner).ok().flatten().unwrap_or(CdnBudgetRow {
                 generation,
                 bytes: 0,
                 set_unix: now,
+                outdated: false,
                 month: String::new(),
                 warned: 0,
                 warned_hours: None,
                 notices: Vec::new(),
             });
-            (row.bytes, row.set_unix) = (bytes, now);
+            (row.bytes, row.set_unix, row.outdated) = (bytes, now, false);
             // Below a threshold again: it is to warn once more. Lowering warns with the next look.
             row.warned = row.warned.min(level(spend, bytes));
             row.warned_hours = None;
@@ -134,12 +159,14 @@ impl Store {
 
     /// Note a warning if `spend` has reached a threshold the owner wasn't told of this month, or
     /// the budget ends sooner than they were told. Of several at once, the most urgent is told,
-    /// a share before a speed. `ends_unix`: when the budget ends at the present speed.
+    /// a share before a speed. `bound`: what they may spend, if that isn't the budget on record.
+    /// `ends_unix`: when the budget ends at the present speed.
     /// `figures_unix`: when `spend` was read. Returns the new notice.
     pub fn cdn_note_spend(
         &self,
         owner: &CdnOwner,
         spend: u64,
+        bound: Option<u64>,
         ends_unix: Option<u64>,
         figures_unix: Option<u64>,
         now: u64,
@@ -151,12 +178,13 @@ impl Store {
                 true => (r.warned, r.warned_hours),
                 false => (0, None),
             };
-            let level = level(spend, r.bytes);
+            let bytes = bound.unwrap_or(r.bytes);
+            let level = level(spend, bytes);
             let left = ends_unix.map(|e| e.saturating_sub(now));
             let within = |h: &&u64| left.is_some_and(|s| s <= **h * 3600);
             let sooner = (HOURS_LEFT.iter().rev().find(within).copied())
                 .filter(|h| hours.is_none_or(|told| *h < told) && level < 100);
-            if r.bytes == 0 {
+            if bytes == 0 {
                 None
             } else if level > warned {
                 Some((level, hours, None))
@@ -168,7 +196,7 @@ impl Store {
         if self.cdn_budget(owner)?.as_ref().and_then(due).is_none() {
             return Ok(None);
         }
-        let txn = self.db.begin_write()?;
+        let txn = self.cdn_write()?;
         let notice = {
             let mut t = txn.open_table(CDN_BUDGETS)?;
             let Some(mut row) = row_in(&t, owner)? else {
@@ -177,7 +205,8 @@ impl Store {
             let Some((warned, warned_hours, hours_left)) = due(&row) else {
                 return Ok(None);
             };
-            let share = u128::from(spend) * 100 / u128::from(row.bytes.max(1));
+            let bytes = bound.unwrap_or(row.bytes);
+            let share = u128::from(spend) * 100 / u128::from(bytes.max(1));
             let notice = CdnNotice {
                 at_unix: now,
                 month: month.clone(),
@@ -186,7 +215,7 @@ impl Store {
                     None => warned,
                 },
                 used_bytes: spend,
-                budget_bytes: row.bytes,
+                budget_bytes: bytes,
                 hours_left,
                 figures_unix,
             };
@@ -211,7 +240,7 @@ impl Store {
         f: impl FnOnce(&mut CdnUsageRow),
     ) -> Result<()> {
         let key = usage_key(zone_id, month);
-        let txn = self.db.begin_write()?;
+        let txn = self.cdn_write()?;
         {
             let mut t = txn.open_table(CDN_USAGE)?;
             let was: CdnUsageRow = match t.get(key.as_str())? {

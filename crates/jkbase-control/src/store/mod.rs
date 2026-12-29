@@ -27,6 +27,7 @@ mod bandwidth_block;
 mod builds;
 mod catalogue_read;
 mod cdn_budget;
+mod cdn_mark;
 mod cdn_purges;
 mod cdn_zones;
 mod copy_check;
@@ -123,6 +124,7 @@ pub use backup_verdict::*;
 pub use builds::*;
 pub use catalogue_read::*;
 pub use cdn_budget::*;
+pub use cdn_mark::{CDN_MARK_FILE, CdnHold};
 pub use cdn_purges::*;
 pub use cdn_zones::*;
 pub(crate) use cdn_zones::random_hex;
@@ -200,6 +202,8 @@ pub struct Store {
     db: Arc<Db>,
     /// See [`Store::claim_retired`].
     claimed_slot: vm_slots::Claimed,
+    /// See [`Store::cdn_use_mark`].
+    cdn_mark: Arc<cdn_mark::Mark>,
     /// Test-only: makes the next slow-set writes fail, to prove the deploy's commit point
     /// undoes itself when the store refuses the write ([`Store::fail_slow_set_writes`]).
     #[cfg(any(test, feature = "test-support"))]
@@ -275,6 +279,7 @@ impl Store {
         Ok(Store {
             db: Arc::new(db),
             claimed_slot: Default::default(),
+            cdn_mark: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             slow_set_write_fault: Default::default(),
             #[cfg(any(test, feature = "test-support"))]

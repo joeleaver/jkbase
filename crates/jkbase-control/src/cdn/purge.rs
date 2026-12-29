@@ -33,6 +33,10 @@ impl Cdn {
             else {
                 continue;
             };
+            // One that isn't kept open while held is purged whole before it opens.
+            if !self.is_kept(zone_id, &a) {
+                continue;
+            }
             let whole = what == CdnPurge::Everything;
             let sent = match (&a.hostname, what) {
                 // No hostname: nothing is served, and setting one up begins with a purge.

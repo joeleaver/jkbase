@@ -21,6 +21,8 @@ pub trait FilesAddress: Send + Sync {
     /// Make `host` lead to jkbase again, or nowhere. `true` once public DNS answers so: from then
     /// on this waits out the TTL ([`super::DNS_WAIT_SECS`]) before the zone lets go of
     /// the name. For a tenant's own domain, `false` for as long as their record names the zone.
+    /// An error for a name that is no files address: it is asked for whatever a deleted project's
+    /// zone has.
     async fn point_away(&self, host: &str) -> Result<bool, String>;
 }
 
@@ -78,17 +80,16 @@ impl Cdn {
             return None;
         }
         Some(OriginZone {
-            may_fetch: self.may_fetch(&a, now),
+            may_fetch: self.may_fetch(zone_id, &a, now),
             project_id: a.owner.project_id,
             zone_id,
         })
     }
 
-    fn may_fetch(&self, a: &CdnAssignment, now: u64) -> bool {
-        let left = || {
-            let budget = self.store.cdn_budget(&a.owner)?.map_or(0, |b| b.bytes);
-            anyhow::Ok(self.store.cdn_spent(&a.owner, now)?.used_bytes() < budget)
-        };
-        !a.over_budget && a.phase != CdnPhase::Off && left().unwrap_or(false)
+    fn may_fetch(&self, zone_id: u64, a: &CdnAssignment, now: u64) -> bool {
+        let left =
+            || anyhow::Ok(self.store.cdn_spent(&a.owner, now)?.used_bytes() < self.budget(a)?);
+        let serves = !a.over_budget && a.phase != CdnPhase::Off;
+        serves && self.is_kept(zone_id, a) && left().unwrap_or(false)
     }
 }

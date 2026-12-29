@@ -56,6 +56,12 @@ enum CdnCommand {
         #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
         admin_token: String,
     },
+    /// After a restore of the control store: go on with the CDN, once its zones and budgets were
+    /// gone through. Refused, with what is missing, until then (platform admin only)
+    Resume {
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: String,
+    },
 }
 
 pub(super) async fn run_cdn(args: CdnArgs) -> anyhow::Result<()> {
@@ -99,6 +105,10 @@ pub(super) async fn run_cdn(args: CdnArgs) -> anyhow::Result<()> {
                 (None, true) => client.get(url),
                 (None, false) => client.post(url).json(&AddCdnZones { zone_ids: add }),
             };
+            pool(&send(req, Some(admin_token)).await?)
+        }
+        Some(CdnCommand::Resume { admin_token }) => {
+            let req = client.post(format!("{api}/cdn/resume"));
             pool(&send(req, Some(admin_token)).await?)
         }
     };
@@ -176,7 +186,10 @@ fn show(s: &CdnSummary, now: u64) -> Vec<String> {
     let state = match s.state {
         CdnState::Off if !s.offered => "not offered by this server",
         CdnState::Off => "off",
-        CdnState::SettingUp => "being set up; files come from jkbase meanwhile",
+        CdnState::SettingUp if s.hostname.is_none() => {
+            "being set up; files come from jkbase meanwhile"
+        }
+        CdnState::SettingUp => "being set up",
         CdnState::On => "on",
         CdnState::OverBudget => "STOPPED: the month's budget is used up",
         CdnState::Stopped => "STOPPED by the CDN provider: contact the platform operator",
@@ -252,6 +265,20 @@ fn show(s: &CdnSummary, now: u64) -> Vec<String> {
 
 fn pool(p: &CdnPool) -> Vec<String> {
     let mut out = vec![format!("{} of {} zones free", p.free, p.zones.len())];
+    if p.held_since_unix.is_some() {
+        out.push(
+            "HELD: the control store was restored from a copy, and nothing is opened, given out or \
+             let go. Go through docs/cdn-operations.md, \"After restoring the control store\", \
+             then `jkbase cdn resume`"
+                .into(),
+        );
+    }
+    if let Some(why) = &p.mark_problem {
+        out.push(format!(
+            "HELD: the server can't write its mark beside the control store, and gives out nothing \
+             new until it can: {why}"
+        ));
+    }
     for z in &p.zones {
         let of = z.project_id.as_deref().unwrap_or("-");
         let note = z.note.as_deref().unwrap_or_default();

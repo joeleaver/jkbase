@@ -87,6 +87,13 @@ fn add_in(txn: &redb::WriteTransaction, zone_id: u64, what: CdnPurge) -> Result<
     Ok(())
 }
 
+/// Forget rows that can't be read. Only where everything is purged after it.
+pub(super) fn drop_damaged_in(txn: &redb::WriteTransaction) -> Result<()> {
+    let ok = |v: &[u8]| serde_json::from_slice::<CdnPurges>(v).is_ok();
+    txn.open_table(CDN_PURGES)?.retain(|_, v| ok(v))?;
+    Ok(())
+}
+
 /// Everything, in every zone that is somebody's.
 pub(super) fn everything_in(txn: &redb::WriteTransaction) -> Result<()> {
     let zones: Vec<u64> = txn
@@ -113,7 +120,7 @@ impl Store {
             return Ok(false);
         }
         drop(read);
-        let txn = self.db.begin_write()?;
+        let txn = self.cdn_write()?;
         let zone = txn
             .open_table(CDN_ZONE_OF_PROJECT)?
             .get(project_id)?
@@ -170,7 +177,7 @@ impl Store {
 
     fn cdn_change_purges(&self, zone_id: u64, f: impl FnOnce(&mut CdnPurges)) -> Result<()> {
         let key = format!("{zone_id:020}");
-        let txn = self.db.begin_write()?;
+        let txn = self.cdn_write()?;
         {
             let mut t = txn.open_table(CDN_PURGES)?;
             let Some(mut row) = row_in(&t, &key)? else {

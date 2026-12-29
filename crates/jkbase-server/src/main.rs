@@ -114,7 +114,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use jkbase_control::api;
 use jkbase_control::logstore::LogStore;
-use jkbase_control::store::Store;
+use jkbase_control::store::{CDN_MARK_FILE, Store};
 use jkbase_proxy::{self, ActivityTracker, DomainMap, new_domain_map, new_routing_table};
 use jkbase_substrate::{DataDiskProvider, FlockLease, Lease};
 use std::collections::HashMap;
@@ -224,6 +224,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
 
     let store = Store::open(&db_path)?;
     boot::needs::enforce(&store, &data_dir)?;
+    store.cdn_use_mark(&data_dir.join(CDN_MARK_FILE), jkbase_control::auth::timestamp())?;
     // Off-host backups and the slow tier's provider copies, if configured: checked now so a bad
     // config stops the boot early.
     let slow_wiring = boot::slow_tier::Wiring::load(&args, &store)?;

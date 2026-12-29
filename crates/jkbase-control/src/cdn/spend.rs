@@ -7,6 +7,7 @@
 //! **None is exact.** The cap was seen to cut off 17 minutes late (one measurement, not a bound),
 //! so nothing here may tell anyone that a budget is a hard limit.
 
+use super::held::why_held;
 use super::setup::{UNSURE, as_wanted, only_ours};
 use super::*;
 use crate::store::{CdnStop, cdn_month};
@@ -25,6 +26,9 @@ const REVIVES_SECS: u32 = 15;
 /// and it isn't called stopped by the provider for this long.
 const SLOW_TO_REVIVE_SECS: u64 = 600;
 
+const HELD_AT_CAP: &str = "the CDN stopped the files address, and its limit can't be raised before \
+                           the platform operator has checked the CDN's records";
+
 /// All an owner is told of a failure: the operator has the rest.
 const FAILING: &str = "something at the CDN failed; jkbase tries again every few minutes";
 
@@ -36,6 +40,10 @@ pub(super) struct Left {
     pub spent: u64,
     /// What this zone delivered.
     here: u64,
+    /// What the rest was: fetched from us, or delivered by an earlier zone.
+    pub elsewhere: u64,
+    /// The month's budget ([`Cdn::budget`]).
+    pub budget: u64,
     /// All of the month's use is known. If not, `spent` is the least it can be: enough to stop a
     /// zone on, not to raise its cap or open it.
     pub sure: bool,
@@ -45,7 +53,7 @@ impl Cdn {
     /// The provider holds its cap against what this zone delivered alone, so the cap is that and
     /// what is left; what was fetched from us, or delivered by an earlier zone, comes off it.
     pub(super) fn left(&self, zone: ZoneId, a: &CdnAssignment, now: u64) -> Step<Left> {
-        let budget = self.store.cdn_budget(&a.owner)?.map_or(0, |b| b.bytes);
+        let budget = self.budget(a)?;
         let month = self.store.cdn_spent(&a.owner, now)?;
         let (spent, sure) = (month.used_bytes(), !month.incomplete);
         let here = match self.store.cdn_usage(zone.get(), &month.month) {
@@ -63,6 +71,8 @@ impl Cdn {
             bytes: budget.saturating_sub(spent),
             spent,
             here,
+            elsewhere,
+            budget,
             sure,
         })
     }
@@ -180,7 +190,10 @@ impl Cdn {
         };
         let read_unix = a.usage_read_unix;
         let project_id = &a.owner.project_id;
-        match (self.store).cdn_note_spend(&a.owner, left.spent, ends, read_unix, now) {
+        let hold = self.store.cdn_hold()?;
+        let held = matches!(hold, CdnHold::Restored { .. });
+        let bound = held.then_some(left.budget);
+        match (self.store).cdn_note_spend(&a.owner, left.spent, bound, ends, read_unix, now) {
             Ok(None) => {}
             Ok(Some(n)) => tracing::warn!(%project_id, percent = n.percent, "cdn: {}", n.text()),
             // No reason not to hold the zone to it.
@@ -193,14 +206,27 @@ impl Cdn {
                 // Before the block, or a crash between them would leave it on for good.
                 self.change(zone, &a.owner, |a| a.over_budget = true)?;
             }
-            self.stop(zone, left.cap).await?;
+            // No cap is raised while held, not even a blocked zone's.
+            let cap = match hold {
+                CdnHold::No => left.cap,
+                _ => Cap::LOWEST,
+            };
+            self.stop(zone, cap).await?;
             let blocked = self.wanted(zone, a, true)?;
             return Ok(self.provider.read(zone, Some(&blocked)).await?);
         }
         let wanted = self.wanted(zone, a, a.over_budget)?;
         let mut read = self.provider.read(zone, Some(&wanted)).await?;
-        if !left.sure && (a.over_budget || (read.cap != 0 && left.cap.get() > read.cap)) {
+        let mut cap = left.cap;
+        let raise = read.cap != 0 && cap.get() > read.cap;
+        if !left.sure && (a.over_budget || raise) {
             return failed(UNSURE);
+        }
+        if a.over_budget {
+            self.may_give()?;
+        }
+        if raise && hold != CdnHold::No {
+            cap = Cap::at_most(read.cap);
         }
         if a.over_budget || !read.live {
             // Before the cap: raising it alone may bring the zone back, with its cache.
@@ -208,13 +234,13 @@ impl Cdn {
         }
         let was = read.cap;
         let mut raised = a.raised_unix;
-        if left.cap.get() > was {
+        if cap.get() > was {
             // Before it is: the answer may be lost.
             raised = Some(now);
             self.change(zone, &a.owner, |a| a.raised_unix = raised)?;
         }
-        if left.cap.get() != was {
-            read = self.confirm_cap(zone, &wanted, left.cap).await?;
+        if cap.get() != was {
+            read = self.confirm_cap(zone, &wanted, cap).await?;
         }
         let reviving = raised.is_some_and(|at| now.saturating_sub(at) < SLOW_TO_REVIVE_SECS);
         for _ in 0..REVIVES_SECS {
@@ -225,7 +251,7 @@ impl Cdn {
             read = self.provider.read(zone, Some(&wanted)).await?;
         }
         if a.over_budget {
-            read = self.open(zone, a, left.cap).await?;
+            read = self.open(zone, a, cap).await?;
             self.change(zone, &a.owner, |a| a.over_budget = false)?;
         }
         if !read.live && reviving {
@@ -252,25 +278,26 @@ impl Cdn {
                 a.raised_unix = a.raised_unix.filter(|_| !read.live);
             })?;
         }
+        if stopped == Some(CdnStop::Account) {
+            tracing::error!(%zone, "cdn: ALARM: the provider stopped a zone that is below its cap");
+        }
         match stopped {
             None => Ok(read),
+            // Whose zone it is isn't in doubt, so it is nothing to keep the hold for.
+            Some(_) if held => Err(CdnTrouble::Waiting(HELD_AT_CAP.into())),
             Some(CdnStop::Cap) => failed(
                 "the provider stopped the zone at its monthly cap, though by our figures the \
                  budget has room: they may be behind, or its counter still last month's",
             ),
-            Some(CdnStop::Account) => {
-                tracing::error!(%zone, "cdn: ALARM: the provider stopped a zone that is below its cap");
-                failed(
-                    "the provider stopped the zone, and not for its cap: look at the account's \
-                     balance",
-                )
-            }
+            Some(CdnStop::Account) => failed(
+                "the provider stopped the zone, and not for its cap: look at the account's balance",
+            ),
         }
     }
 
     /// A zone that stood still for its budget keeps its cache, so nobody waits for it to fill
     /// again; but nothing that was to be purged meanwhile may come back with it.
-    async fn settle_purges(&self, zone: ZoneId) -> Step {
+    pub(super) async fn settle_purges(&self, zone: ZoneId) -> Step {
         if let Some(n) = self.store.cdn_purges_upto(zone.get())? {
             self.provider.purge_zone(zone).await?;
             self.store.cdn_purges_done_upto(zone.get(), n)?;
@@ -284,14 +311,20 @@ impl Cdn {
         let Some((_, a)) = self.store.cdn_zone_of(&was.owner.project_id)? else {
             return Ok(());
         };
+        // Before anything is written: a zone with another's name on it may be another's.
+        only_ours(&read, a.hostname.as_deref())?;
         let wanted = self.wanted(zone, &a, a.over_budget)?;
         if !read.differences.is_empty() {
+            if self.held_line()?.is_some() {
+                // Changed since it was found right: the next look decides.
+                return self.may_give();
+            }
             tracing::error!(%zone, differences = ?read.differences, "cdn: a zone isn't as we set it; setting it again");
             self.provider.configure(zone, &wanted).await?;
             read = self.provider.read(zone, Some(&wanted)).await?;
             as_wanted(&read)?;
+            only_ours(&read, a.hostname.as_deref())?;
         }
-        only_ours(&read, a.hostname.as_deref())?;
         // On its way out: the name is taken off soon.
         if matches!(a.phase, CdnPhase::Leaving { .. }) {
             return Ok(());
@@ -311,7 +344,7 @@ impl Cdn {
         let Some((owner, used_bytes)) = set_budget(&self.store, project_id, bytes, now)? else {
             return Ok(None);
         };
-        let mut problem = self.enforce_budget(project_id, &owner, now).await?;
+        let mut problem = self.enforce_budget(project_id, &owner, bytes, now).await?;
         // A stop: whatever of theirs may serve.
         if problem.is_none() && bytes <= used_bytes {
             problem = self.none_astray(now).await.err();
@@ -335,8 +368,11 @@ impl Cdn {
         &self,
         project_id: &str,
         owner: &CdnOwner,
+        bytes: u64,
         now: u64,
     ) -> Step<Option<CdnTrouble>> {
+        let hold = self.store.cdn_hold()?;
+        let (held, why) = (matches!(hold, CdnHold::Restored { .. }), why_held(&hold));
         while let Some((zone_id, _)) = self.store.cdn_zone_of(project_id)? {
             let _one_at_a_time = self.lock(zone_id).await;
             // As it is now that it's our turn.
@@ -346,10 +382,17 @@ impl Cdn {
             };
             let problem = match (ZoneId::new(zone_id), a.phase) {
                 (Some(zone), CdnPhase::Ready | CdnPhase::Serving | CdnPhase::Leaving { .. })
-                    if a.checked && a.owner == *owner =>
+                    if a.checked && a.owner == *owner && !held =>
                 {
                     // Without polling: a raise doesn't wait for the statistics.
-                    self.enforce(zone, &a, now).await.err()
+                    match self.enforce(zone, &a, now).await {
+                        Ok(z) => {
+                            let left = self.left(zone, &a, now)?;
+                            let short = !left.over && left.cap.get() > z.cap;
+                            why.filter(|_| short).map(raise_waits)
+                        }
+                        Err(e) => Some(e),
+                    }
                 }
                 // Not open to anyone by its record. Waiting for something else than the provider
                 // is no problem of the budget's.
@@ -359,12 +402,20 @@ impl Cdn {
                 },
             };
             // Else it was parked, and that trouble isn't this project's: on with what it has now.
-            if its(self.store.cdn_zone_of(project_id)?).is_some() {
-                return Ok(problem);
+            if let Some((_, a)) = its(self.store.cdn_zone_of(project_id)?) {
+                let open = matches!(a.phase, CdnPhase::Ready | CdnPhase::Serving);
+                let short = a.over_budget || self.budget(&a)? < bytes;
+                let used = self.store.cdn_spent(owner, now)?.used_bytes();
+                let waits = held && open && short && bytes > used;
+                return Ok(problem.or_else(|| why.filter(|_| waits).map(raise_waits)));
             }
         }
         Ok(None)
     }
+}
+
+fn raise_waits(why: &str) -> CdnTrouble {
+    CdnTrouble::Waiting(format!("the zone's limit isn't raised yet: {why}"))
 }
 
 /// Record a budget. With what was spent of it this month.
@@ -458,10 +509,24 @@ pub fn pool(store: &Store, offered: bool) -> anyhow::Result<CdnPool> {
             let (state, owner, note) = match r.state {
                 CdnZoneState::Free => ("free", None, None),
                 CdnZoneState::Assigned(a) => {
-                    ("assigned", Some(a.owner), a.failing.or(a.waiting_for))
+                    let notes = [
+                        (!a.checked).then(|| "taken, but not found unused yet".to_string()),
+                        (store.cdn_budget(&a.owner).ok().flatten())
+                            .is_none_or(|b| b.outdated)
+                            .then(|| "its budget is from before the restore: set it again".into()),
+                        a.failing.or(a.waiting_for),
+                    ];
+                    let notes: Vec<String> = notes.into_iter().flatten().collect();
+                    let note = (!notes.is_empty()).then(|| notes.join("; "));
+                    ("assigned", Some(a.owner), note)
                 }
                 CdnZoneState::Retiring(t) => ("retiring", Some(t.owner), None),
-                CdnZoneState::Parked { owner, note, .. } => ("parked", owner, note),
+                CdnZoneState::Parked {
+                    owner, note, gone, ..
+                } => {
+                    let deleted = gone.then(|| "deleted at the provider".to_string());
+                    ("parked", owner, deleted.or(note))
+                }
             };
             CdnZoneInfo {
                 zone_id: r.zone_id,
@@ -478,8 +543,17 @@ pub fn pool(store: &Store, offered: bool) -> anyhow::Result<CdnPool> {
         project_id,
         note: Some("its row can't be read, so nobody watches it".into()),
     }));
+    let hold = store.cdn_hold()?;
     Ok(CdnPool {
         offered,
+        held_since_unix: match hold {
+            CdnHold::Restored { since_unix, .. } => Some(since_unix),
+            _ => None,
+        },
+        mark_problem: match hold {
+            CdnHold::Unwritten(why) => Some(why),
+            _ => None,
+        },
         free: zones.iter().filter(|z| z.state == "free").count(),
         zones,
     })

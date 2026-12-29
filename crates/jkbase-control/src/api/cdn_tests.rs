@@ -28,6 +28,7 @@ fn site(cdn: bool) -> Site {
         generation: None,
     };
     store.create_project(&p).unwrap();
+    store.cdn_use_mark(&dir.path().join("mark"), 1).unwrap();
     let bunny = Arc::new(StandIn::default());
     bunny.add_zone(11);
     let logs = LogStore::new(dir.path().join("logs"));
@@ -74,6 +75,7 @@ async fn only_the_admin_sets_and_only_the_owner_sees() {
         ("GET", "/cdn/zones", Value::Null),
         ("POST", "/cdn/zones", js!({"zone_ids": [11]})),
         ("POST", "/cdn/zones/11/set-aside", Value::Null),
+        ("POST", "/cdn/resume", Value::Null),
     ];
     for (method, uri, body) in calls {
         // The project's owner too.

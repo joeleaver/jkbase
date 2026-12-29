@@ -8,7 +8,7 @@ import { usageBar } from "./usage.js";
 
 var STATES = {
   off: "Off",
-  setting_up: "Being set up; files come from jkbase meanwhile",
+  setting_up: "Being set up",
   on: "On",
   over_budget: "Stopped: the month's budget is used up",
   stopped: "Stopped by the CDN provider: contact the platform operator",
@@ -59,7 +59,9 @@ export function renderCdnPanel(project) {
   } else {
     var now = s.this_month;
     content = [
-      h("div", { style: "margin-bottom:12px" }, STATES[s.state] || s.state),
+      h("div", { style: "margin-bottom:12px" }, (STATES[s.state] || s.state) +
+        // With an address, DNS may still lead to the CDN.
+        (s.state === "setting_up" && !s.hostname ? "; files come from jkbase meanwhile" : "")),
       s.waiting_for ? h("div", { className: "domain-hint" }, s.waiting_for) : null
     ];
     // This month's warnings stand out; older ones are history.

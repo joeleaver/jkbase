@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::cdn::{self, CdnTrouble, Retired, retiring};
-use crate::store::CdnRefusal;
+use crate::store::{CdnHold, CdnRefusal};
 use axum::routing::put;
 use jkbase_common::cdn::{AddCdnZones, CdnBudgetSet, SetCdnBudget, SwitchCdn};
 
@@ -20,6 +20,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .route("/projects/{id}/cdn/switch", put(admin_switch))
         .route("/cdn/zones", get(admin_get_pool).post(admin_add_zones))
         .route("/cdn/zones/{id}/set-aside", post(admin_set_aside))
+        .route("/cdn/resume", post(admin_resume))
 }
 
 fn error(status: StatusCode, error: impl Into<String>) -> Response {
@@ -209,21 +210,43 @@ async fn admin_set_aside(
     }
 }
 
+/// `POST /cdn/resume`: act on the records again after a restore, or 409 with what is in the way.
+async fn admin_resume(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !state.is_admin_request(&headers) {
+        return error(StatusCode::NOT_FOUND, "not found");
+    }
+    let Some(cdn) = &state.cdn else {
+        return not_offered();
+    };
+    if let Err(why) = cdn.resume(auth::timestamp()).await {
+        return error(StatusCode::CONFLICT, why);
+    }
+    match cdn::pool(&state.store, true) {
+        Ok(p) => Json(p).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
 /// The delete's step: the id stays taken until its zone serves nothing and has none of its names.
 pub(super) async fn finish_retiring(
     state: &AppState,
     id: &str,
 ) -> std::result::Result<Retired, String> {
-    match &state.cdn {
-        Some(cdn) => cdn.finish_retiring(id, auth::timestamp()).await,
-        None if retiring(&state.store, id)
-            .map_err(|e| e.to_string())?
-            .is_empty() =>
-        {
-            Ok(Retired::Done)
-        }
-        None => {
-            Err("the project has a CDN zone, and this server isn't configured to reach it".into())
-        }
+    if let Some(cdn) = &state.cdn {
+        return cdn.finish_retiring(id, auth::timestamp()).await;
+    }
+    let read = || {
+        let held = matches!(state.store.cdn_hold()?, CdnHold::Restored { .. });
+        let mut used = !retiring(&state.store, id)?.is_empty();
+        // One the records don't know of may answer to the name.
+        used |= held && !state.store.cdn_zones()?.is_empty();
+        anyhow::Ok(used)
+    };
+    match read().map_err(|e| e.to_string())? {
+        false => Ok(Retired::Done),
+        true => Err(
+            "the project has, or may have, a CDN zone, and this server isn't configured to reach it"
+                .into(),
+        ),
     }
 }

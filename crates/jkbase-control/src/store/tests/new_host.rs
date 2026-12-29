@@ -306,7 +306,8 @@ const FATES: &[(&str, Fate)] = {
         // The provider still has the zones, and still bills them.
         ("cdn_zones", Kept),
         ("cdn_zone_of_project", Kept),
-        ("cdn_budgets", Kept),
+        // Kept, and marked as an older copy's ([`CdnHold`]).
+        ("cdn_budgets", Rewritten),
         ("cdn_usage", Kept),
         // Everything is purged once.
         ("cdn_purges", Rewritten),

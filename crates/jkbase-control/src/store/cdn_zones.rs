@@ -43,6 +43,9 @@ pub enum CdnZoneState {
         owner: Option<CdnOwner>,
         #[serde(default)]
         note: Option<String>,
+        /// The provider has it no more, so nobody looks at it again.
+        #[serde(default)]
+        gone: bool,
     },
 }
 
@@ -119,6 +122,22 @@ pub struct CdnAssignment {
     /// The provider's figures as they moved lately, oldest first ([`crate::cdn::pace`]).
     #[serde(default)]
     pub figures: Vec<CdnFigure>,
+    /// What the hold after a restore found out about it.
+    #[serde(default)]
+    pub held: Option<CdnHeld>,
+}
+
+/// Of one hold ([`CdnHold::Restored`]); it says nothing in a later one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdnHeld {
+    pub line: u64,
+    /// The most the project may have been given, by the cap its zone had
+    /// ([`crate::cdn`], `held`). None: not worked out.
+    #[serde(default)]
+    pub budget: Option<u64>,
+    /// The zone is stopped, and visitors are led back to jkbase.
+    #[serde(default)]
+    pub away: bool,
 }
 
 /// Why a zone doesn't serve though jkbase lets it. The provider only says that it doesn't.
@@ -154,6 +173,8 @@ pub struct CdnRetirement {
     pub since_unix: u64,
     /// [`CdnAssignment::checked`] of what it was. `false`: not ours to touch.
     pub checked: bool,
+    /// [`CdnAssignment::token_key`]: a zone that holds it is surely the one given to them.
+    pub token_key: StoredSecret,
     pub hostname: Option<String>,
     #[serde(default)]
     pub dns_clear_unix: Option<u64>,
@@ -166,6 +187,9 @@ pub enum CdnRefusal {
     NoBudget,
     PoolEmpty,
     StillRetiring,
+    /// The records may not be acted on ([`CdnHold`]).
+    Held,
+    OutdatedBudget,
 }
 
 impl fmt::Display for CdnRefusal {
@@ -182,6 +206,14 @@ impl fmt::Display for CdnRefusal {
             Self::StillRetiring => {
                 "an earlier project's CDN zone is still being taken off this name; try again in a \
                  while"
+            }
+            Self::Held => {
+                "the CDN is held, so nothing new is put on it: `jkbase cdn zones` says why \
+                 (docs/cdn-operations.md, \"After restoring the control store\")"
+            }
+            Self::OutdatedBudget => {
+                "the project's CDN budget is from before the control store was restored: set it \
+                 again first"
             }
         })
     }
@@ -244,14 +276,16 @@ fn put_in(txn: &redb::WriteTransaction, row: &CdnZoneRow) -> Result<()> {
 }
 
 /// Start taking `project_id`'s zone out of use, whichever incarnation has it, and drop its
-/// budget, so a later project of that name starts without one.
-pub(super) fn retire_in(txn: &redb::WriteTransaction, project_id: &str, now: u64) -> Result<()> {
-    txn.open_table(CDN_BUDGETS)?.remove(project_id)?;
+/// budget, so a later project of that name starts without one. `false`: it had neither.
+pub(super) fn retire_in(txn: &redb::WriteTransaction, project_id: &str, now: u64) -> Result<bool> {
+    let had_budget = txn.open_table(CDN_BUDGETS)?.remove(project_id)?.is_some();
     let zone = txn
         .open_table(CDN_ZONE_OF_PROJECT)?
         .remove(project_id)?
         .map(|v| v.value());
-    let Some(zone) = zone else { return Ok(()) };
+    let Some(zone) = zone else {
+        return Ok(had_budget);
+    };
     let row = get_in(&txn.open_table(CDN_ZONES)?, zone)?;
     if let Some(mut row) = row
         && let CdnZoneState::Assigned(a) = row.state
@@ -260,12 +294,13 @@ pub(super) fn retire_in(txn: &redb::WriteTransaction, project_id: &str, now: u64
             owner: a.owner,
             since_unix: now,
             checked: a.checked,
+            token_key: a.token_key,
             hostname: a.hostname,
             dns_clear_unix: None,
         });
         put_in(txn, &row)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The project's present generation, read in `txn`.
@@ -304,7 +339,7 @@ impl Store {
     /// Put a zone whose row is damaged out of use for good. What it used stays its project's, if
     /// it is still known whose it was.
     pub fn cdn_set_aside_damaged(&self, zone_id: u64, now: u64) -> Result<()> {
-        let txn = self.db.begin_write()?;
+        let txn = self.cdn_write()?;
         anyhow::ensure!(
             get_in(&txn.open_table(CDN_ZONES)?, zone_id).is_err(),
             "the record of CDN zone {zone_id} isn't damaged"
@@ -326,6 +361,7 @@ impl Store {
                 at_unix: now,
                 owner,
                 note: Some("its record was damaged".into()),
+                gone: false,
             },
         };
         put_in(&txn, &row)?;
@@ -363,7 +399,7 @@ impl Store {
     /// Enter a zone the operator made. `false`: it is on record already, in whatever state, and
     /// stays as it is.
     pub fn cdn_add_zone(&self, zone_id: u64, now: u64) -> Result<bool> {
-        let txn = self.db.begin_write()?;
+        let txn = self.cdn_write()?;
         if get_in(&txn.open_table(CDN_ZONES)?, zone_id)?.is_some() {
             return Ok(false);
         }
@@ -383,16 +419,22 @@ impl Store {
         project_id: &str,
         now: u64,
     ) -> Result<std::result::Result<u64, CdnRefusal>> {
-        let txn = self.db.begin_write()?;
+        let hold = self.cdn_hold()?;
+        let txn = self.cdn_write()?;
         let Some(generation) = generation_in(&txn, project_id)? else {
             return Ok(Err(CdnRefusal::NoProject));
         };
+        if hold != CdnHold::No {
+            return Ok(Err(CdnRefusal::Held));
+        }
         let owner = CdnOwner {
             project_id: project_id.into(),
             generation,
         };
-        if cdn_budget::budget_in(&txn, &owner)? == 0 {
-            return Ok(Err(CdnRefusal::NoBudget));
+        match cdn_budget::budget_in(&txn, &owner)? {
+            Some(b) if b.outdated => return Ok(Err(CdnRefusal::OutdatedBudget)),
+            Some(b) if b.bytes > 0 => {}
+            _ => return Ok(Err(CdnRefusal::NoBudget)),
         }
         // All of them: a damaged one may be this project's, or an earlier one's of its name.
         let rows = all_in(&txn.open_table(CDN_ZONES)?)?;
@@ -444,6 +486,7 @@ impl Store {
                     failing: None,
                     usage_read_unix: None,
                     figures: Vec::new(),
+                    held: None,
                 });
             }
         }
@@ -462,7 +505,7 @@ impl Store {
         owner: &CdnOwner,
         f: impl FnOnce(&mut CdnAssignment),
     ) -> Result<CdnAssignment> {
-        let txn = self.db.begin_write()?;
+        let txn = self.cdn_write()?;
         let row = get_in(&txn.open_table(CDN_ZONES)?, zone_id)?;
         let Some(CdnZoneRow {
             added_unix,
@@ -487,18 +530,42 @@ impl Store {
         Ok(a)
     }
 
-    /// While the zone is being retired, nobody can be told of it any more since `at`.
-    pub fn cdn_retiring_dns_clear(&self, zone_id: u64, at: Option<u64>) -> Result<()> {
-        let txn = self.db.begin_write()?;
+    /// Change the record of a zone that is being retired. Returns it as changed; `None`: it isn't
+    /// any more.
+    pub fn cdn_change_retiring(
+        &self,
+        zone_id: u64,
+        f: impl FnOnce(&mut CdnRetirement),
+    ) -> Result<Option<CdnRetirement>> {
+        let txn = self.cdn_write()?;
         let row = get_in(&txn.open_table(CDN_ZONES)?, zone_id)?;
-        if let Some(mut row) = row
-            && let CdnZoneState::Retiring(t) = &mut row.state
-        {
-            t.dns_clear_unix = at;
+        let Some(mut row) = row else { return Ok(None) };
+        let CdnZoneState::Retiring(t) = &mut row.state else {
+            return Ok(None);
+        };
+        let was = t.clone();
+        f(t);
+        let now = t.clone();
+        if now != was {
             put_in(&txn, &row)?;
             txn.commit()?;
         }
-        Ok(())
+        Ok(Some(now))
+    }
+
+    /// The provider has the parked zone no more. `false`: it isn't parked.
+    pub fn cdn_parked_gone(&self, zone_id: u64) -> Result<bool> {
+        let txn = self.cdn_write()?;
+        let row = get_in(&txn.open_table(CDN_ZONES)?, zone_id)?;
+        let Some(mut row) = row else { return Ok(false) };
+        let CdnZoneState::Parked { gone, .. } = &mut row.state else {
+            return Ok(false);
+        };
+        if !std::mem::replace(gone, true) {
+            put_in(&txn, &row)?;
+            txn.commit()?;
+        }
+        Ok(true)
     }
 
     /// The zone is out of use for good: its secrets go, whose it was stays.
@@ -518,7 +585,7 @@ impl Store {
         now: u64,
         only_unchecked: bool,
     ) -> Result<bool> {
-        let txn = self.db.begin_write()?;
+        let txn = self.cdn_write()?;
         let row = get_in(&txn.open_table(CDN_ZONES)?, zone_id)?;
         let unchecked = |r: &CdnZoneRow| match &r.state {
             CdnZoneState::Free => true,
@@ -543,6 +610,7 @@ impl Store {
             at_unix: now,
             owner,
             note: note.map(Into::into),
+            gone: false,
         };
         put_in(&txn, &row)?;
         txn.open_table(CDN_PURGES)?.remove(key(zone_id).as_str())?;
@@ -553,7 +621,7 @@ impl Store {
     /// Retire every zone whose project is gone or another incarnation by now: a server from before
     /// the CDN deleted it. Returns how many.
     pub fn cdn_retire_orphans(&self, now: u64) -> Result<usize> {
-        let txn = self.db.begin_write()?;
+        let txn = self.cdn_write()?;
         let mut n = 0;
         // Read first: in the loop's head the table would stay open, and retiring opens it again.
         let (rows, _) = readable_in(&txn.open_table(CDN_ZONES)?)?;

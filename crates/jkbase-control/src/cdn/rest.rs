@@ -9,6 +9,7 @@
 //!   in doubt.
 //! - A stop is reported only on the strength of a read made for that report.
 
+use super::held::{in_doubt, left_alone};
 use super::*;
 use futures_util::future::join_all;
 use jkbase_cdn::CdnError;
@@ -18,6 +19,8 @@ use std::sync::atomic::Ordering;
 const TRIED: usize = 10;
 /// Zones read at once for a report.
 const READ_AT_ONCE: usize = 8;
+/// All of them together, which whoever stops a project waits for.
+const READ_WITHIN: Duration = Duration::from_secs(60);
 
 /// By its record nothing is done with the zone, so only a look finds out.
 pub(super) fn at_rest(state: &CdnZoneState) -> bool {
@@ -53,7 +56,8 @@ impl Cdn {
             return Ok(true);
         }
         let mut rows = self.store.cdn_zones()?;
-        rows.retain(|r| r.zone_id != but.get());
+        let gone = |r: &CdnZoneRow| matches!(r.state, CdnZoneState::Parked { gone: true, .. });
+        rows.retain(|r| r.zone_id != but.get() && !gone(r));
         // Parked ones may be deleted.
         rows.sort_by_key(|r| matches!(r.state, CdnZoneState::Parked { .. }));
         for zone in rows
@@ -91,15 +95,20 @@ impl Cdn {
         Ok(false)
     }
 
-    /// A parked zone: its secrets are gone from the record, so whose it is can't be told.
+    /// A parked zone: its secrets are gone from the record, so whose it is can't be told. Once the
+    /// provider has it no more, it is looked at no more.
     pub(super) async fn parked(&self, zone: ZoneId) -> Step {
         match self.look(zone, None).await? {
-            Some(z) if !z.serves_nobody() => failed(format!(
-                "ALARM: zone {zone} is out of use by our records, but isn't blocked, and nobody \
-                 meters it. It may not be ours, so it was left alone: look at it"
-            )),
-            _ => Ok(()),
+            None => self.store.cdn_parked_gone(zone.get()).map(drop)?,
+            Some(z) if !z.serves_nobody() => {
+                return failed(format!(
+                    "ALARM: zone {zone} is out of use by our records, but isn't blocked, and \
+                     nobody meters it. It may not be ours, so it was left alone: look at it"
+                ));
+            }
+            Some(_) => {}
         }
+        Ok(())
     }
 
     /// Make sure that a zone of ours that isn't in service refuses every request, and count what
@@ -117,22 +126,24 @@ impl Cdn {
         if read.unused().is_ok() {
             return Ok(Some(read));
         }
+        if in_doubt(&read) {
+            return left_alone(zone);
+        }
         if !read.serves_nobody() {
-            if !read.has_key {
-                return failed(format!(
-                    "ALARM: zone {zone} isn't in service by our records, but isn't blocked, and \
-                     nobody meters it. It hasn't the key we gave it, so it may not be ours and \
-                     was left alone: look at it"
-                ));
-            }
             tracing::error!(%zone, "cdn: a zone was open that by our records isn't in service; stopping it");
             // Its cap stays if the block works, for the setting up that may follow.
             self.stop(zone, Cap::at_most(read.cap)).await?;
         }
+        self.count(zone, now).await;
+        Ok(Some(read))
+    }
+
+    /// Read what a zone that isn't in service delivered, for the bill. That is no reason to stop
+    /// at.
+    pub(super) async fn count(&self, zone: ZoneId, now: u64) {
         if let Err(e) = self.poll_figures(zone, now).await {
             tracing::warn!(%zone, "cdn: the usage of a zone not in service can't be read: {e}");
         }
-        Ok(Some(read))
     }
 
     /// Before saying that a project is stopped: no zone at rest serves. One could be this
@@ -145,13 +156,18 @@ impl Cdn {
         let ids: Vec<u64> = (rows.iter().filter(|r| at_rest(&r.state)))
             .map(|r| r.zone_id)
             .collect();
-        for some in ids.chunks(READ_AT_ONCE) {
-            let looks = join_all(some.iter().map(|z| self.advance(*z, now))).await;
-            for e in looks.into_iter().filter_map(Result::err) {
-                if let CdnTrouble::Failed(why) = e {
-                    wrong.push(why);
+        let looks = async {
+            for some in ids.chunks(READ_AT_ONCE) {
+                let looks = join_all(some.iter().map(|z| self.advance(*z, now))).await;
+                for e in looks.into_iter().filter_map(Result::err) {
+                    if let CdnTrouble::Failed(why) = e {
+                        wrong.push(why);
+                    }
                 }
             }
+        };
+        if tokio::time::timeout(READ_WITHIN, looks).await.is_err() {
+            wrong.push("reading them all took too long".into());
         }
         if wrong.is_empty() {
             return Ok(());

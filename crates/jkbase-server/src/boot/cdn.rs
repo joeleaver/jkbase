@@ -6,7 +6,7 @@ use crate::secret_file::read_secret;
 use jkbase_cdn::Secret;
 use jkbase_cdn::bunny::Bunny;
 use jkbase_control::cdn::{Cdn, NoFilesAddress, purge_loop};
-use jkbase_control::store::Store;
+use jkbase_control::store::{CdnHold, Store};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,6 +26,9 @@ pub(crate) fn prepare(args: &Args, store: &Store) -> anyhow::Result<Option<Arc<C
                     "cdn: zones are in use and no --cdn-key-file is given: \
                     nobody watches what they spend, only their caps hold"
                 );
+                if store.cdn_hold()? != CdnHold::No {
+                    tracing::error!("cdn: ALARM: the CDN is held besides (docs/cdn-operations.md)");
+                }
             }
             return Ok(None);
         }

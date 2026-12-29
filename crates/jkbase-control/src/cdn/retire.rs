@@ -1,10 +1,14 @@
 //! Taking a zone out of service: when the owner switches the CDN off, and when the project is
 //! deleted. DNS goes first (P0-CDN-7), the hostname after it, and at the end the zone is blocked,
-//! empty and at the lowest cap there is.
+//! empty and at the lowest cap there is. **A zone is only touched if it is surely ours**, or
+//! nobody's.
 
+use super::held::{in_doubt, left_alone, why_held};
 use super::setup::{as_wanted, only_ours};
 use super::*;
 use crate::store::{CdnRetirement, random_hex};
+
+const GONE: &str = "the provider has no such zone any more";
 
 impl Cdn {
     /// Switching off. The zone goes on serving, within the budget, until nobody is sent there.
@@ -40,6 +44,13 @@ impl Cdn {
             };
             self.dns_away(zone, host, clear, now, note).await?;
         }
+        if let Some(why) = why_held(&self.store.cdn_hold()?) {
+            // Nobody needs it any more, but its hostname isn't let go of now.
+            if a.hostname.is_some() {
+                self.stop(zone, Cap::LOWEST).await?;
+            }
+            return Err(CdnTrouble::Waiting(why.into()));
+        }
         // From here on it isn't ready any more, should it be switched on again half-way.
         let a = &self.change(zone, &a.owner, |a| a.certificate = None)?;
         if !matches!(a.phase, CdnPhase::Leaving { .. }) {
@@ -49,8 +60,7 @@ impl Cdn {
         match self.close(zone, a.hostname.as_deref(), &wanted).await? {
             Closed::Empty => {}
             Closed::Gone => {
-                let note = "the provider has no such zone any more";
-                self.store.cdn_park(zone.get(), Some(note), now)?;
+                self.store.cdn_park(zone.get(), Some(GONE), now)?;
                 return Ok(());
             }
         }
@@ -91,37 +101,57 @@ impl Cdn {
             self.store.cdn_park(zone.get(), Some(note), now)?;
             return Ok(());
         }
-        match self.look(zone, None).await {
-            // Its name may still be in DNS, so what follows is the same.
-            Ok(None) => {}
-            _ => self.stop(zone, Cap::LOWEST).await?,
+        // Its own key stays: should this break off, it still tells that the zone is ours. The
+        // secret it had for origin was this project's; nobody has this one.
+        let wanted = Wanted {
+            origin_host: self.origin_host.clone(),
+            origin_secret: Secret::new(random_hex()),
+            token_key: TokenKey::new(&t.token_key.0)
+                .ok_or(CdnTrouble::Failed("the zone's token key is damaged".into()))?,
+            signed_only: true,
+            blocked: true,
+        };
+        let read = self.look(zone, Some(&wanted)).await?;
+        if let Some(read) = &read {
+            // The record may be an older copy's, and the zone another project's by now.
+            if in_doubt(read) {
+                return left_alone(zone);
+            }
+            if !read.serves_nobody() {
+                self.stop(zone, Cap::LOWEST).await?;
+            }
+            // Its last bytes, for the bill.
+            if read.has_key {
+                self.count(zone, now).await;
+            }
         }
-        // Its last bytes, for the bill. They are no reason to keep it.
-        if let Err(e) = self.poll_figures(zone, now).await {
-            tracing::warn!(%zone, "cdn: a retiring zone's usage can't be read: {e}");
-        }
+        let t = match (&t.hostname, read.as_ref().map(|z| &z.hostnames[..])) {
+            // A copy from before it was named. DNS may lead there, so the name goes the same way.
+            (None, Some([only])) => {
+                let name = Some(only.name.clone());
+                let named = (self.store).cdn_change_retiring(zone.get(), |t| t.hostname = name)?;
+                &named.ok_or(CdnTrouble::Failed("the zone isn't being retired".into()))?
+            }
+            _ => t,
+        };
+        // Also if the zone is gone: its name may still be in DNS.
         if let Some(host) = &t.hostname {
             let note = |clear| {
-                if clear != t.dns_clear_unix {
-                    self.store.cdn_retiring_dns_clear(zone.get(), clear)?;
-                }
+                let id = zone.get();
+                (self.store).cdn_change_retiring(id, |t| t.dns_clear_unix = clear)?;
                 Ok(())
             };
             self.dns_away(zone, host, t.dns_clear_unix, now, note)
                 .await?;
         }
-        // Secrets nobody has: the ones it had were this project's.
-        let wanted = Wanted {
-            origin_host: self.origin_host.clone(),
-            origin_secret: Secret::new(random_hex()),
-            token_key: TokenKey::new(&random_hex())
-                .ok_or(CdnTrouble::Failed("no random token key".into()))?,
-            signed_only: true,
-            blocked: true,
-        };
-        let note = match self.close(zone, t.hostname.as_deref(), &wanted).await? {
-            Closed::Empty => None,
-            Closed::Gone => Some("the provider has no such zone any more"),
+        self.may_give()?;
+        let note = match read {
+            // Nothing of ours is in it, so nothing is written to it either.
+            Some(z) if !z.has_key => Some("it hadn't the key we gave it, and served nobody"),
+            _ => match self.close(zone, t.hostname.as_deref(), &wanted).await? {
+                Closed::Empty => None,
+                Closed::Gone => Some(GONE),
+            },
         };
         self.store.cdn_park(zone.get(), note, now)?;
         tracing::info!(%zone, project_id = %t.owner.project_id, "cdn: zone parked; it can be deleted at the provider");
@@ -129,9 +159,12 @@ impl Cdn {
     }
 
     async fn close(&self, zone: ZoneId, host: Option<&str>, wanted: &Wanted) -> Step<Closed> {
-        let Some(read) = self.look(zone, None).await? else {
+        let Some(read) = self.look(zone, Some(wanted)).await? else {
             return Ok(Closed::Gone);
         };
+        if in_doubt(&read) {
+            return left_alone(zone);
+        }
         only_ours(&read, host)?;
         if !read.blocked {
             self.provider.set_blocked(zone, true).await?;

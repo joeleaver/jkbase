@@ -41,7 +41,7 @@ impl Store {
     /// nothing written) if the project doesn't exist. A tombstone already present (an earlier
     /// delete's cleanup still pending) is kept as is.
     pub fn tombstone_project(&self, id: &str) -> Result<Option<Project>> {
-        let txn = self.db.begin_write()?;
+        let txn = self.cdn_write()?;
         let project = {
             let mut projects = txn.open_table(PROJECTS)?;
             let removed = projects.remove(id)?;
@@ -70,14 +70,17 @@ impl Store {
             }
         }
         // From here the project's CDN zone is on its way out, and nobody else ever gets it.
-        cdn_zones::retire_in(&txn, id, auth::timestamp())?;
+        let had_cdn = cdn_zones::retire_in(&txn, id, auth::timestamp())?;
         project_owners::remove_in(&txn, &project)?;
         db_incarnation::forget_in(&txn, id)?;
         db_restores::forget_in(&txn, id)?;
         // The served deployment goes with the row: the deleted incarnation serves nothing from
         // here on, and nothing of it is left for whoever registers the id next.
         txn.open_table(SERVED_DEPLOYMENTS)?.remove(id)?;
-        txn.commit()?;
+        match had_cdn {
+            true => txn.commit()?,
+            false => txn.commit_uncounted()?,
+        }
         Ok(Some(project))
     }
 

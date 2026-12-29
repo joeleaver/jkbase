@@ -171,7 +171,8 @@ impl CdnNotice {
 #[serde(rename_all = "snake_case")]
 pub enum CdnState {
     Off,
-    /// A zone is taken and being set up; files still come from jkbase.
+    /// A zone is taken and being set up. Files still come from jkbase, but where the CDN is being
+    /// set up again: then DNS may still lead there.
     SettingUp,
     On,
     /// The month's budget is used up: the CDN refuses every request.
@@ -270,6 +271,12 @@ pub struct CdnZoneInfo {
 pub struct CdnPool {
     pub offered: bool,
     pub free: usize,
+    /// Since when it is held after a restore, until `POST /cdn/resume`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_since_unix: Option<u64>,
+    /// Why the mark that shows a restore can't be written. Nothing new is given out meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_problem: Option<String>,
     pub zones: Vec<CdnZoneInfo>,
 }
 

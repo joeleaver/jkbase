@@ -20,7 +20,10 @@
 //!   from before DNS is pointed at it until nobody is sent there any more.
 //! - **P0-CDN-10: a record isn't believed without a look at the zone**, whatever its phase: at
 //!   start, every hour, and before a stop is reported ([`rest`]).
+//! - **P0-CDN-11: after a restore nothing is given out or let go before the platform admin says
+//!   so.** Till then only a zone found right at the provider goes on serving ([`held`]).
 
+mod held;
 pub mod pace;
 mod purge;
 mod rest;
@@ -39,10 +42,11 @@ pub use spend::{pool, set_budget, summary};
 pub use wait::DNS_WAIT_SECS;
 
 use crate::store::{
-    CdnAssignment, CdnOwner, CdnPhase, CdnRefusal, CdnZoneRow, CdnZoneState, Store,
+    CdnAssignment, CdnHeld, CdnHold, CdnOwner, CdnPhase, CdnRefusal, CdnZoneRow, CdnZoneState,
+    Store,
 };
 use jkbase_cdn::{Cap, CdnProvider, Secret, TokenKey, Wanted, Zone, ZoneId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -66,6 +70,8 @@ pub struct Cdn {
     purges: Notify,
     dns: wait::DnsWaits,
     watch: watch::Watch,
+    /// Zones found right since the start, while the CDN is held ([`held`]).
+    kept: Mutex<HashSet<u64>>,
     /// The key has opened a zone of the pool since the start.
     right_account: AtomicBool,
 }
@@ -109,6 +115,9 @@ pub enum Retired {
     Done,
     /// Nothing is wrong: resolvers may have the old answer until about then.
     Until(u64),
+    /// Nothing is served any more, but the name isn't let go of while the CDN is held: a zone
+    /// that isn't on record may answer to it.
+    Held,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -135,6 +144,7 @@ impl Cdn {
             purges: Notify::new(),
             dns: Default::default(),
             watch: Default::default(),
+            kept: Default::default(),
             right_account: Default::default(),
         }
     }
@@ -191,11 +201,20 @@ impl Cdn {
     }
 
     /// Serve `project_id`'s files from jkbase again. The zone stays theirs, for the next time.
+    /// While the CDN is held it is stopped at once, as it can't be known when that ends.
     pub async fn switch_off(&self, project_id: &str, now: u64) -> Step {
         let Some((zone, a)) = self.store.cdn_zone_of(project_id)? else {
             return Ok(());
         };
+        let line = self.held_line()?;
         self.store.cdn_change(zone, &a.owner, |a| {
+            if let Some(line) = line {
+                a.held = Some(CdnHeld {
+                    line,
+                    budget: a.held.filter(|h| h.line == line).and_then(|h| h.budget),
+                    away: true,
+                });
+            }
             if !matches!(a.phase, CdnPhase::Leaving { .. } | CdnPhase::Off) {
                 (a.phase, a.waiting_for) = (
                     CdnPhase::Leaving {
@@ -212,11 +231,13 @@ impl Cdn {
     /// Take a deleted project's zones out of use, as far as it goes now. The project's name must
     /// not be registered again before it is [`Retired::Done`]: a zone still answers to it.
     pub async fn finish_retiring(&self, project_id: &str, now: u64) -> Result<Retired, String> {
+        let held = self.held_line().map_err(|e| e.to_string())?.is_some();
         let mut until = None;
         for (zone, since) in retiring(&self.store, project_id).map_err(|e| e.to_string())? {
             let what = format!("CDN zone {zone} is still being taken out of use");
             match self.advance(zone, now).await {
                 Ok(()) => {}
+                Err(CdnTrouble::Until(..) | CdnTrouble::Waiting(_)) if held => {}
                 Err(CdnTrouble::Until(_, at))
                     if now.saturating_sub(since) <= RETIRED_WITHIN_SECS =>
                 {
@@ -225,6 +246,9 @@ impl Cdn {
                 Err(CdnTrouble::Failed(why)) => return Err(format!("{what}: {why}")),
                 Err(slow) => return Err(format!("{what}, longer than it should take: {slow}")),
             }
+        }
+        if held {
+            return Ok(Retired::Held);
         }
         if let Some(at) = until {
             return Ok(Retired::Until(at));
@@ -287,6 +311,7 @@ impl Cdn {
                         return Ok(());
                     }
                 }
+                CdnZoneState::Parked { gone: true, .. } => return Ok(()),
                 CdnZoneState::Parked { .. } => return self.parked(zone).await,
                 CdnZoneState::Retiring(t) => return self.retire(zone, &t, now).await,
                 // P0-CDN-8: past here everything writes.
@@ -300,27 +325,32 @@ impl Cdn {
                     CdnPhase::Leaving { .. } => self.go(zone, &a, CdnPhase::Off)?,
                     _ => self.check_unused(zone, &a, now).await?,
                 },
-                CdnZoneState::Assigned(a) => match a.phase {
-                    CdnPhase::Taken => self.go(zone, &a, CdnPhase::SettingUp)?,
-                    CdnPhase::SettingUp => self.set_up(zone, &a, now).await?,
-                    CdnPhase::Ready => self.make_public(zone, &a, now).await?,
-                    CdnPhase::Serving => return self.keep(zone, &a, now).await,
-                    CdnPhase::Leaving { dns_clear_unix } => {
-                        self.leave(zone, &a, dns_clear_unix, now).await?
+                CdnZoneState::Assigned(a) => {
+                    if let Some(line) = self.held_line()? {
+                        return self.hold(zone, &a, line, now).await;
                     }
-                    CdnPhase::Off => {
-                        let read = self.shut(zone, &a, now).await?;
-                        if read.is_some_and(|z| z.closed()) {
-                            return Ok(());
+                    match a.phase {
+                        CdnPhase::Taken => self.go(zone, &a, CdnPhase::SettingUp)?,
+                        CdnPhase::SettingUp => self.set_up(zone, &a, now).await?,
+                        CdnPhase::Ready => self.make_public(zone, &a, now).await?,
+                        CdnPhase::Serving => return self.keep(zone, &a, now).await,
+                        CdnPhase::Leaving { dns_clear_unix } => {
+                            self.leave(zone, &a, dns_clear_unix, now).await?
                         }
-                        // It was on since this record was made, and DNS may lead there: out of
-                        // service the same way as ever.
-                        let leaving = CdnPhase::Leaving {
-                            dns_clear_unix: None,
-                        };
-                        self.go(zone, &a, leaving)?
+                        CdnPhase::Off => {
+                            let read = self.shut(zone, &a, now).await?;
+                            if read.is_some_and(|z| z.closed()) {
+                                return Ok(());
+                            }
+                            // It was on since this record was made, and DNS may lead there: out of
+                            // service the same way as ever.
+                            let leaving = CdnPhase::Leaving {
+                                dns_clear_unix: None,
+                            };
+                            self.go(zone, &a, leaving)?
+                        }
                     }
-                },
+                }
             }
         }
     }

@@ -1,9 +1,9 @@
 //! The timer: every zone in use looked at every minute or so, the others every hour, each on its
 //! own.
 
+use super::held::why_held;
 use super::rest::at_rest;
 use super::*;
-use std::collections::HashSet;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -26,6 +26,15 @@ pub(super) struct Watch {
     /// When each zone at rest was last looked at, and for how long that will do. In memory: after
     /// a start, which may follow a restore, all are looked at.
     looked: Mutex<HashMap<u64, (u64, u64)>>,
+    /// When the hold was last reported.
+    alarmed: Mutex<Option<u64>>,
+}
+
+impl Watch {
+    /// Look at every zone at the next pass.
+    pub fn forget(&self) {
+        lock(&self.looked).clear();
+    }
 }
 
 impl Default for Watch {
@@ -35,6 +44,7 @@ impl Default for Watch {
             at_rest_slots: Semaphore::new(AT_REST_AT_ONCE),
             looking: Default::default(),
             looked: Default::default(),
+            alarmed: Default::default(),
         }
     }
 }
@@ -67,7 +77,7 @@ impl Look {
         // Its trouble is on record and in the log.
         let done = self.cdn.advance(self.zone_id, now).await;
         if self.at_rest {
-            let good_for = if done.is_ok() {
+            let good_for = if done.is_ok() && self.cdn.may_give().is_ok() {
                 AT_REST_SECS
             } else {
                 REST_SECS
@@ -108,6 +118,7 @@ impl Cdn {
 
     fn begin_pass(self: &Arc<Self>, now: u64) -> JoinSet<()> {
         let mut looks = JoinSet::new();
+        self.report_hold(now);
         match self.store.cdn_retire_orphans(now) {
             Ok(0) => {}
             Ok(n) => tracing::warn!(
@@ -136,7 +147,7 @@ impl Cdn {
             let due = match &row.state {
                 _ if resting => (lock(&self.watch.looked).get(&row.zone_id))
                     .is_none_or(|(at, good_for)| now.abs_diff(*at) >= *good_for),
-                CdnZoneState::Assigned(a) => !self.resting(a, now),
+                CdnZoneState::Assigned(a) => !self.is_kept(row.zone_id, a) || !self.resting(a, now),
                 _ => true,
             };
             if due && let Some(look) = Look::begin(self, row.zone_id, resting) {
@@ -144,6 +155,25 @@ impl Cdn {
             }
         }
         looks
+    }
+
+    /// Say that the CDN is held, now and then, and try to end what can end by itself.
+    fn report_hold(&self, now: u64) {
+        if let Err(e) = self.store.cdn_mend_mark() {
+            tracing::error!(error = %e, "cdn: ALARM: can't read the mark in the control store");
+        }
+        let why = match self.store.cdn_hold() {
+            Ok(CdnHold::No) => return,
+            Ok(hold) => why_held(&hold).unwrap_or_default().to_string(),
+            Err(e) => format!("whether the CDN is held can't be read: {e:#}"),
+        };
+        let mut last = lock(&self.watch.alarmed);
+        if last.is_none_or(|at| now.abs_diff(at) >= REST_SECS) {
+            *last = Some(now);
+            tracing::error!(
+                "cdn: ALARM: {why} (docs/cdn-operations.md, \"After restoring the control store\")"
+            );
+        }
     }
 
     /// Nothing moved in it for an hour and nothing is wrong: it is looked at less often, for the

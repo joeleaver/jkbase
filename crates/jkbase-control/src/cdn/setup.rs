@@ -64,6 +64,7 @@ impl Cdn {
         if !left.sure {
             return failed(UNSURE);
         }
+        self.may_give()?;
         // Asked first: without it there is nothing to set up for, and nothing is touched.
         let (host, cert) = self.files_host(a).await?;
         let blocked = self.wanted(zone, a, true)?;
@@ -155,6 +156,7 @@ impl Cdn {
         if self.change(zone, &a.owner, |_| ())?.over_budget {
             return Err(CdnTrouble::Waiting(OVER.into()));
         }
+        self.may_give()?;
         let read = self.provider.read(zone, None).await?;
         self.dns.forget(zone);
         let pointed = self.files.point_at_zone(host, &read.cname).await;
