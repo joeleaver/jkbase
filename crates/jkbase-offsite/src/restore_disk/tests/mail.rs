@@ -2,12 +2,12 @@
 
 use super::super::mail::remove_kept;
 use super::*;
-use jkbase_mail_disk::places;
-use jkbase_mail_disk::restore_mark::{Stands, say_through, stands, unmark};
 use anyhow::bail;
 use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
 use jkbase_control::store::test_support::edit_backup_item;
 use jkbase_control::store::{MailboxPlane, PlaneState, PlaneStep, UpgradeMove, mail_disk_what};
+use jkbase_mail_disk::places;
+use jkbase_mail_disk::restore_mark::{Stands, say_through, stands, unmark};
 
 pub(super) const VM: &str = "shop.mail";
 pub(super) const OLD: &[u8] = b"the one in use";

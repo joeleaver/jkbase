@@ -605,12 +605,14 @@ async fn a_round_that_sends_nothing_still_notes_and_reports_late_copies() {
     h.project_with_tar("p");
     let data = h.dir.path().join("data");
     drop(jkbase_objectstore::ObjectStore::open(data.join("objectstore/p")).unwrap());
-    let svc = Arc::new(jkbase_storage::objectstore_service::ObjectStoreService::new(
-        data,
-        h.store.clone(),
-        "storage.test".into(),
-        Default::default(),
-    ));
+    let svc = Arc::new(
+        jkbase_storage::objectstore_service::ObjectStoreService::new(
+            data,
+            h.store.clone(),
+            "storage.test".into(),
+            Default::default(),
+        ),
+    );
     assert!(h.worker.files.set(svc).is_ok());
 
     h.worker.round(vec![]).await;

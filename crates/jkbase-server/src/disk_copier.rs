@@ -1,5 +1,5 @@
 //! The real devices of disk copies ([`Devices`]): snapshots of the disks of the VMs this server runs,
-//! and of those asleep or stopped. What a copy does with them is `offsite/disk_copy.rs`'s, what must
+//! and of those asleep or stopped. What a copy does with them is `jkbase_offsite::disk_copy`'s, what must
 //! hold about them `jkbase_substrate::disk_copy`'s (docs/disk-backups-design.md).
 //!
 //! **All of it runs on the server's main runtime.** The job that asks is on a thread of the lowest

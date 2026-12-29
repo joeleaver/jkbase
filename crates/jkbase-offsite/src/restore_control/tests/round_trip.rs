@@ -7,8 +7,8 @@ use super::super::super::restore::{
 use super::*;
 use crate::config::Setup;
 use crate::worker::Worker;
-use jkbase_storage::slow_remote::config::{SlowTargets, Target};
 use jkbase_control::store::{Project, ProjectState};
+use jkbase_storage::slow_remote::config::{SlowTargets, Target};
 
 /// Bring back the project's files with `restore-files`, by the restored catalogue.
 pub(super) async fn restore_files(l: &Lost, control: &Store, opener: Opener) -> FilesReport {

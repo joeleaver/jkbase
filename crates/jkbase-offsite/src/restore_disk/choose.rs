@@ -161,11 +161,7 @@ pub(super) fn copies(control: &Store, project: &str, kind: Kind) -> Result<Vec<F
 
 /// Whether the copy of `project`'s disk whose record is named `record` is in the catalogue with
 /// nothing found wrong with what it holds. One that is gone since still held it.
-pub(crate) fn none_found_bad(
-    control: &Store,
-    project: &str,
-    record: &str,
-) -> Result<bool> {
+pub(crate) fn none_found_bad(control: &Store, project: &str, record: &str) -> Result<bool> {
     let found = copies(control, project, Kind::App)?;
     let mut of = found.iter().filter(|f| f.copy.record.name == record);
     Ok(of.next().is_some_and(|f| !f.known_bad()))

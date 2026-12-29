@@ -26,8 +26,6 @@ pub(crate) mod slow;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use jkbase_storage::objectstore_service::is_valid_project_id;
-use jkbase_storage::slow_remote::config::SlowTargets;
 use anyhow::{Context, Result, ensure};
 use fetch::Staging;
 use install::Places;
@@ -35,6 +33,8 @@ use jkbase_control::store::{BackupCopy, Store};
 use jkbase_objectstore::{BackupCopyReader, NamedObject, ObjectStore};
 use jkbase_s3::S3Client;
 use jkbase_seal::{HostKey, Identity};
+use jkbase_storage::objectstore_service::is_valid_project_id;
+use jkbase_storage::slow_remote::config::SlowTargets;
 use room::Free;
 use slow::SlowReport;
 use std::collections::HashSet;

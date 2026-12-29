@@ -16,6 +16,7 @@ them together at boot.
 | `jkbase-mail-disk` | whose a mail disk is, and how its restore stands (P0-MBX-HOST, P0-MBX-RESTORE) | leaves |
 | `jkbase-supervise` | background loops that are restarted when they die | nothing |
 | `jkbase-secret-file` | reading secrets and key pairs from root-only files | nothing |
+| `jkbase-test-log` | for tests only: what was logged, caught | nothing |
 
 To come: the build orchestrator, then the mail VMs (`mail_vm`).
 

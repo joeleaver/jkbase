@@ -11,14 +11,14 @@ use super::super::restore::interrupt::{self, Interrupt};
 use super::super::restore::pick::{Picked, checked};
 use super::choose::{self, Kind, Newest, Stands};
 use super::free::{Holders, HoldersOf};
-#[cfg(not(test))]
-use jkbase_mail_disk::FileIs;
 use super::place::{Here, Placer, clear, not_placed};
 use super::say::{list, next, none_lost, report, say};
 use super::{mail, mail_left};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use jkbase_control::store::Store;
+#[cfg(not(test))]
+use jkbase_mail_disk::FileIs;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
@@ -139,7 +139,15 @@ async fn command(
     // Before anything else: a run that was cut off may have left a tenant's disk.
     clear(&args.data_dir)?;
     let mut told = false;
-    let done = with_disks(args, c, stop, &control, &*holders_of(&args.data_dir), &mut told).await;
+    let done = with_disks(
+        args,
+        c,
+        stop,
+        &control,
+        &*holders_of(&args.data_dir),
+        &mut told,
+    )
+    .await;
     if told && args.kind() == Kind::App {
         mail_left::say(c.out, &control, &args.data_dir);
     }

@@ -1,12 +1,12 @@
 //! The slow-tier copies a restored index names. The backup never held those bytes: the slow
 //! tier is their only off-host home, so the restore can only look, and say what is gone.
 
-use jkbase_storage::slow_remote::config::{SlowTargets, check_name};
-use jkbase_storage::slow_remote::remote_key;
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use jkbase_control::store::Store;
 use jkbase_objectstore::{NamedObject, ObjectStore, RemoteCopy, RemoteState};
+use jkbase_storage::slow_remote::config::{SlowTargets, check_name};
+use jkbase_storage::slow_remote::remote_key;
 use std::collections::HashSet;
 
 const CHECKS: usize = 16;

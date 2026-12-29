@@ -84,12 +84,12 @@
 
 use super::keys::BackupKeys;
 use super::watch::ReportsSetup;
-use jkbase_secret_file::key_pair::read_key_pair;
 use anyhow::{Context, Result, bail};
 use jkbase_backup::{ItemId, Sender};
 use jkbase_pace::ReadLimit;
 use jkbase_s3::{S3Client, S3Config, StorageClass};
 use jkbase_seal::{HostKey, Recipient};
+use jkbase_secret_file::key_pair::read_key_pair;
 use serde::Deserialize;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};

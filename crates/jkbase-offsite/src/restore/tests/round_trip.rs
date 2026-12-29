@@ -1,9 +1,9 @@
 //! What a good copy gives back.
 
 use super::*;
-use jkbase_storage::slow_remote::reader::RemoteSegments;
 use jkbase_control::store::RemoteDeleteRequest;
 use jkbase_objectstore::OpenOptions;
+use jkbase_storage::slow_remote::reader::RemoteSegments;
 
 /// Restore `copy` over a store written to since, and compare byte for byte.
 async fn gives_back(d: &Down, opener: &Opener, copy: &BackupCopy, want: &Contents) {

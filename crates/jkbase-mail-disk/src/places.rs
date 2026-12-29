@@ -59,10 +59,7 @@ pub fn sync_parent(path: &Path) -> Result<()> {
 
 /// The plane the disk of `project` was made for, and the mark of its restore. A mark that can't be read
 /// is an error: it may say that the disk must not boot.
-pub fn owner_and_mark(
-    data_dir: &Path,
-    project: &str,
-) -> Result<Option<(String, Option<Mark>)>> {
+pub fn owner_and_mark(data_dir: &Path, project: &str) -> Result<Option<(String, Option<Mark>)>> {
     let path = marker(data_dir, project);
     let Some(text) = read(&path)? else {
         return Ok(None);

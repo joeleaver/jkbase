@@ -2,14 +2,14 @@
 
 use super::super::super::restore::cli::Console;
 use super::super::super::restore::interrupt::Interrupt;
-use crate::restore_disk::rig::private;
-use jkbase_test_log::Logs;
 use super::super::cli::run_with;
 use super::super::ending::UNTOUCHED;
 use super::*;
+use crate::restore_disk::rig::private;
 use jkbase_backup::ItemKind;
 use jkbase_common::disk_backup::PRICING;
 use jkbase_control::store::SentObject;
+use jkbase_test_log::Logs;
 use std::io::ErrorKind;
 
 const SECRETS: [&str; 2] = ["nightly-secret-5b1d", "hourly-secret-9c7e"];

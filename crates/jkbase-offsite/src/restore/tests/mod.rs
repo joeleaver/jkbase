@@ -13,12 +13,6 @@ use super::super::files_copy::{self, CopyCtx, FILES_ITEM};
 use super::super::files_send::tests::{PROJECT, Rig, TENANT, rig};
 use super::super::now_unix;
 use super::*;
-use jkbase_storage::slow_remote::config::Target;
-use jkbase_storage::slow_remote::fake_s3::FakeS3;
-use jkbase_storage::slow_remote::keys::MoverKeys;
-use jkbase_storage::slow_remote::mover::{MoverCtx, PassLimits, move_project};
-use jkbase_storage::slow_remote::provider_check::RESTORE_MARKER;
-use jkbase_storage::slow_remote::stats::SlowStats;
 use futures_util::TryStreamExt;
 use jkbase_backup::names::OBJECTS;
 use jkbase_backup::record::open_record;
@@ -28,6 +22,12 @@ use jkbase_control::store::{BackupCopy, BackupUsage, CopySchedule, Project, Proj
 use jkbase_objectstore::{BackupCopyReader, StorageClass};
 use jkbase_s3::StorageClass as S3Class;
 use jkbase_seal::DataKey;
+use jkbase_storage::slow_remote::config::Target;
+use jkbase_storage::slow_remote::fake_s3::FakeS3;
+use jkbase_storage::slow_remote::keys::MoverKeys;
+use jkbase_storage::slow_remote::mover::{MoverCtx, PassLimits, move_project};
+use jkbase_storage::slow_remote::provider_check::RESTORE_MARKER;
+use jkbase_storage::slow_remote::stats::SlowStats;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

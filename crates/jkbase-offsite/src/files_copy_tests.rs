@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::files_send::tests::{PROJECT, Rig, TENANT, copy_parts, rig};
-use jkbase_storage::slow_remote::fake_s3::FakeS3;
 use jkbase_backup::names::{OBJECTS, RECORDS};
 use jkbase_backup::record::open_record;
 use jkbase_backup::{CopyRecord, FileRef, FileRole, OwnerId};
@@ -14,6 +13,7 @@ use jkbase_control::store::SentObject;
 use jkbase_objectstore::StorageClass;
 use jkbase_s3::StorageClass as S3Class;
 use jkbase_seal::Identity;
+use jkbase_storage::slow_remote::fake_s3::FakeS3;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -305,13 +305,7 @@ async fn a_nightly_copy_restores_with_the_recovery_key() {
 }
 
 /// A catalogue row for `item`, taken `age` seconds ago, as a copy sent then would leave.
-pub(crate) fn backdated(
-    c: &CopyRig,
-    item: &ItemId,
-    name: &str,
-    age: u64,
-    schedule: CopySchedule,
-) {
+pub(crate) fn backdated(c: &CopyRig, item: &ItemId, name: &str, age: u64, schedule: CopySchedule) {
     let sent = SentObject {
         name: name.into(),
         version_id: "v".into(),

@@ -187,7 +187,8 @@ async fn no_room_or_too_large() {
     let e = p.place(&n.picked).await.unwrap_err();
     assert!(format!("{:#}", e.cause).contains("bytes free"), "{e:?}");
     p.disk = &Free::at;
-    n.picked.copy.main.as_mut().unwrap().data_size = crate::db_backup_store::MAX_DB_BACKUP_BYTES + 1;
+    n.picked.copy.main.as_mut().unwrap().data_size =
+        crate::db_backup_store::MAX_DB_BACKUP_BYTES + 1;
     let e = p.place(&n.picked).await.unwrap_err();
     assert!(
         format!("{:#}", e.cause).contains("no database backup is larger"),

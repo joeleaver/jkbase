@@ -12,11 +12,11 @@
 //! replaced, a run that fails leaves the old one with the files it had.
 
 use super::super::restore::install::{contained, remove_tree, sync_dir};
-use jkbase_storage::objectstore_service::is_valid_project_id;
-use jkbase_common::vm_role::base_project_id;
 use anyhow::{Context, Result, bail, ensure};
+use jkbase_common::vm_role::base_project_id;
 use jkbase_control::store::Registered;
 use jkbase_objectstore::ObjectStore;
+use jkbase_storage::objectstore_service::is_valid_project_id;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};

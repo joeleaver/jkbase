@@ -3,10 +3,10 @@
 
 use super::mail::{BEFORE, Mail, NEWEST, OLD, REPLACE, VM, machine};
 use super::*;
-use jkbase_mail_disk::places;
-use jkbase_mail_disk::restore_mark::Stands;
 use jkbase_control::store::PlaneState;
 use jkbase_control::store::test_support::{edit_backup_copy, edit_mailbox_plane};
+use jkbase_mail_disk::places;
+use jkbase_mail_disk::restore_mark::Stands;
 use std::rc::Rc;
 
 const GIVE_UP: [&str; 4] = ["--mail", "--project", P, "--give-up"];

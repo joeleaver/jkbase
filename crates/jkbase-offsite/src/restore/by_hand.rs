@@ -46,11 +46,7 @@ impl Opened {
 }
 
 /// Say how things stand, and hand on why.
-pub(crate) fn ended(
-    c: &mut Console<'_>,
-    ending: &str,
-    cause: anyhow::Error,
-) -> anyhow::Error {
+pub(crate) fn ended(c: &mut Console<'_>, ending: &str, cause: anyhow::Error) -> anyhow::Error {
     // Nowhere left to say that this failed.
     let _ = writeln!(c.err, "\n{ending}\n");
     cause

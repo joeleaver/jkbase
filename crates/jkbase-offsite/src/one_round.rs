@@ -44,12 +44,7 @@ impl Devices for UpToTheFreeze {
 /// What the round did, in the words of its report: `in_the_way` is whose copy's snapshot is there, the running
 /// job's too. `config` needs a `work_dir` of its own, as loading one sweeps that. Blocks, and not on a runtime's
 /// thread.
-pub fn run(
-    config: &Path,
-    domain: &str,
-    store: &Store,
-    devices: Arc<dyn Devices>,
-) -> Result<Value> {
+pub fn run(config: &Path, domain: &str, store: &Store, devices: Arc<dyn Devices>) -> Result<Value> {
     let worker = Worker::new(
         config::load(config, domain)?,
         store.clone(),

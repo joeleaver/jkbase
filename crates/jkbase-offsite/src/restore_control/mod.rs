@@ -44,7 +44,6 @@ use super::restore::room::{Free, Room};
 use super::restore::slow;
 use super::restore_db::choose::lost_one;
 use super::restore_disk::choose::{Offer, offer};
-use jkbase_storage::objectstore_service::is_valid_project_id;
 use anyhow::{Context, Result, bail, ensure};
 use copies::ControlCopy;
 use disk::Stranger;
@@ -58,6 +57,7 @@ use jkbase_control::store::{
 use jkbase_objectstore::ObjectStore;
 use jkbase_s3::S3Client;
 use jkbase_seal::{HostKey, Identity};
+use jkbase_storage::objectstore_service::is_valid_project_id;
 use machine::Machine;
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::DirBuilderExt;

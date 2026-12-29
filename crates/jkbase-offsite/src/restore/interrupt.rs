@@ -84,11 +84,7 @@ impl Interrupt {
     /// not return to a run that has lost its staging. `None`: not now, as things are being put in
     /// place and none came before. `then` is called with the lock held, so the run can't begin
     /// or end placing things meanwhile.
-    pub(crate) fn hit<T>(
-        &self,
-        err: &mut dyn Write,
-        then: impl FnOnce() -> T,
-    ) -> Option<T> {
+    pub(crate) fn hit<T>(&self, err: &mut dyn Write, then: impl FnOnce() -> T) -> Option<T> {
         let mut s = self.state();
         match &s.at {
             At::Placing(halfway) if s.asked => {

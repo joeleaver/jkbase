@@ -13,8 +13,8 @@
 //!
 //! Stopping leaves whole parts in staging, which a rerun reuses, and changes nothing live.
 
-use jkbase_substrate::fs_room::{blocks_to_bytes, statvfs};
 use anyhow::{Result, bail};
+use jkbase_substrate::fs_room::{blocks_to_bytes, statvfs};
 use std::path::Path;
 use std::time::Duration;
 
@@ -121,10 +121,7 @@ pub(crate) struct Room<'a> {
 }
 
 impl<'a> Room<'a> {
-    pub(crate) fn new(
-        probe: &'a dyn Fn(&Path) -> Result<Free>,
-        root: &'a Path,
-    ) -> Result<Self> {
+    pub(crate) fn new(probe: &'a dyn Fn(&Path) -> Result<Free>, root: &'a Path) -> Result<Self> {
         Ok(Self {
             probe,
             root,

@@ -19,9 +19,7 @@ jkbase-objectstore = { workspace = true }
 # Off-host backups (docs/cold-storage-tier-design.md) and the slow tier's remote side
 # (`slow_remote`): sealing, the S3 client, the copy format.
 jkbase-seal = { workspace = true }
-jkbase-s3 = { workspace = true }
 jkbase-pace = { workspace = true }
-jkbase-backup = { workspace = true }
 jkbase-mail-admin = { workspace = true }
 jkbase-storage = { workspace = true }
 jkbase-offsite = { workspace = true }
@@ -76,7 +74,7 @@ rsa = { workspace = true }
 base64 = { workspace = true }
 zeroize = "1"
 # The off-host backup config file (`--backup-config`) and the slow tier's root-owned
-# target list (`slow_remote/config.rs`).
+# target list (`jkbase_storage::slow_remote`).
 toml = { workspace = true }
 
 [dev-dependencies]

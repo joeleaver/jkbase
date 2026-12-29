@@ -7,8 +7,8 @@
 //! replaced, deletes nothing there; the cost is storage, if the operator goes on with the old one.
 
 use super::super::restore::install::write_durable;
-use jkbase_storage::slow_remote::provider_check::NEW_HOST_HOLD;
 use anyhow::Result;
+use jkbase_storage::slow_remote::provider_check::NEW_HOST_HOLD;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::{error, warn};
@@ -84,8 +84,8 @@ pub fn watch(data_dir: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use jkbase_test_log::Logs;
     use super::*;
+    use jkbase_test_log::Logs;
 
     /// What is logged for a hold `age` old, or for none.
     fn said(age: Option<Duration>) -> String {

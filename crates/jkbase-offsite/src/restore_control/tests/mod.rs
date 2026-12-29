@@ -17,12 +17,12 @@ use super::super::restore::tests::{Contents, Up, contents, up};
 use super::fetch::MAX_AGE_GAP;
 use super::machine::run_on;
 use super::*;
-use jkbase_storage::slow_remote::fake_s3::FakeS3;
-use jkbase_storage::slow_remote::provider_check::NEW_HOST_HOLD;
 use jkbase_backup::Sender;
 use jkbase_backup::names::CONTROL_STORE;
 use jkbase_control::store::{BackupCopy, CopySchedule, DataKeyState, stamp_snapshot};
 use jkbase_seal::{DataKey, ObjectId};
+use jkbase_storage::slow_remote::fake_s3::FakeS3;
+use jkbase_storage::slow_remote::provider_check::NEW_HOST_HOLD;
 use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
 

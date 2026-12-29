@@ -12,11 +12,11 @@ use super::cli::run_with;
 use super::free::HoldersOf;
 use super::mark::{self, Mark};
 use super::place::Places;
-use jkbase_storage::slow_remote::fake_s3::FakeS3;
 use jkbase_backup::ItemId;
 use jkbase_common::vm_paths;
 use jkbase_control::store::{BackupCopy, Project, SentObject, SnapshotMeta, Store};
 use jkbase_seal::Identity;
+use jkbase_storage::slow_remote::fake_s3::FakeS3;
 use jkbase_test_log::Logs;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -92,7 +92,10 @@ impl Old {
     pub async fn copy_from(&self, devices: &Arc<dyn Devices>, project: &str) -> Result<(), String> {
         let (p, item) = &self.of[project];
         let turn = Turn::default();
-        let done = self.r.worker.copy_disk(devices, &self.shared, p, *item, &turn);
+        let done = self
+            .r
+            .worker
+            .copy_disk(devices, &self.shared, p, *item, &turn);
         match done.await {
             Ok(Outcome::Copied) => Ok(()),
             other => Err(format!("{other:?}")),
@@ -173,7 +176,6 @@ impl Old {
         l
     }
 }
-
 
 pub struct Ran {
     pub code: i32,

@@ -21,12 +21,12 @@
 //! very restore is right, whatever the files say. A row is held and ended under the VM's lock: an undo of
 //! an upgrade that already runs has it.
 
-use super::places::{check, disk, marker, owner, owner_and_mark, read, write};
 use super::places::sync_parent;
+use super::places::{check, disk, marker, owner, owner_and_mark, read, write};
 use crate::FileIs;
-use jkbase_common::vm_role::{VmRole, vm_id};
 use anyhow::{Context, Result, bail, ensure};
 use jkbase_common::vm_paths;
+use jkbase_common::vm_role::{VmRole, vm_id};
 use jkbase_control::store::MailboxPlane;
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
