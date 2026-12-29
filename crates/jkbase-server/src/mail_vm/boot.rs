@@ -41,15 +41,25 @@ impl Platform {
         plan: &LayerPlan,
         kept: Option<&MailboxFacts>,
     ) -> Result<MailboxFacts> {
+        let secret = store.mail_management_secret(&plane.project_id, &plane.mbx_id)?;
+        self.facts_with(secret.expose(), plane, plan, kept)
+    }
+
+    fn facts_with(
+        &self,
+        admin_secret: &str,
+        plane: &MailboxPlane,
+        plan: &LayerPlan,
+        kept: Option<&MailboxFacts>,
+    ) -> Result<MailboxFacts> {
         let source_url =
             self.source
                 .address_or(plan, &plane.project_id, kept.map(|f| f.source_url.as_str()))?;
-        let secret = store.mail_management_secret(&plane.project_id, &plane.mbx_id)?;
         Ok(MailboxFacts {
             // The name its clients connect to.
             hostname: format!("{}.mail.{}", plane.mbx_id, self.domain),
             source_url,
-            admin_secret: secret.expose().to_string(),
+            admin_secret: admin_secret.to_string(),
             // Stays when the restore is through, or the VM would start once more for it.
             restored_at: plane.restore.as_ref().map(|r| r.restored_at),
             hold_queue: plane.in_restore(),
@@ -151,6 +161,8 @@ async fn prepare(
         let steps = plat.mail_steps.of(&plane.project_id);
         (plat.store.clone(), plat.data_dir.clone(), steps)
     };
+    // While its plane is there: one deleted from here on is for the end of the boot to find.
+    let secret = store.mail_management_secret(&plane.project_id, &plane.mbx_id)?;
     let recorded = store.record_mail_vm(plane)?;
     places::claim(&data_dir, &recorded.plane, recorded.first)?;
     places::check_for(&data_dir, &recorded.plane, steps)?;
@@ -174,7 +186,7 @@ async fn prepare(
         anyhow::Ok((vm, plan, kept))
     };
     let (vm, plan, kept) = tokio::task::spawn_blocking(read).await??;
-    let facts = k.about.facts(&store, plane, &plan, kept.as_ref())?;
+    let facts = (k.about).facts_with(secret.expose(), plane, &plan, kept.as_ref())?;
     let vm = tokio::task::spawn_blocking(move || {
         layer_plan::write_mail_image(&plan, &facts, &image).map(|()| vm)
     })
