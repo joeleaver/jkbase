@@ -247,6 +247,7 @@ pub(super) fn refusal(id: &str, r: MailboxRefusal) -> Response {
             StatusCode::FORBIDDEN,
             format!("'{a}' speaks for the platform: only an operator gives it"),
         ),
+        First => first_mailbox::operator_only(),
         RoleNeeded(a) => conflict(format!(
             "mail to '{a}' must reach somebody: add it to another mailbox first"
         )),
@@ -320,9 +321,11 @@ pub(super) async fn get_mailbox_plane(
 }
 
 /// `POST /projects/{id}/mail/plane`: give the project mailboxes. Repeating it changes nothing.
+/// Until the platform's first mailbox it takes the operator's token too.
 pub(super) async fn enable_mailbox_plane(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
     if !owns_project(&state, &tenant, &id) {
@@ -332,7 +335,8 @@ pub(super) async fn enable_mailbox_plane(
         return not_available();
     }
     let (budget, now) = (state.mail_vm_budget_mib, crate::auth::timestamp());
-    match state.store.enable_mailboxes(&id, &tenant.id, budget, now) {
+    let (store, operator) = (&state.store, state.is_admin_request(&headers));
+    match store.enable_mailboxes_by(&id, &tenant.id, operator, budget, now) {
         Ok(PlaneEnable::Enabled(p)) => {
             // Its letters' stream at the provider.
             state.mail.changed();
@@ -341,6 +345,7 @@ pub(super) async fn enable_mailbox_plane(
         Ok(PlaneEnable::Already(p)) => Json(plane_status(&p, state.mailboxes)).into_response(),
         Ok(PlaneEnable::ProjectGone) => project_not_found(&id),
         Ok(PlaneEnable::NotApproved) => mail_not_approved(&id),
+        Ok(PlaneEnable::First) => first_mailbox::operator_enables(),
         // How full the host is, is the operator's to know: the customer hears what it hears when
         // the switch is off.
         Ok(PlaneEnable::NoRoom {
@@ -389,6 +394,8 @@ pub(super) enum Gives {
     Something,
     /// A larger mail disk, which its storage quota must have room for.
     Storage,
+    /// That, and maybe the first mailbox of all.
+    Mailbox,
 }
 
 /// What every change does around its rule.
@@ -407,20 +414,40 @@ pub(super) async fn change(
         return not_available();
     }
     let mut storage = StorageInUse::default();
-    if gives == Gives::Storage {
+    let mut first = None;
+    if gives == Gives::Mailbox {
+        first = match first_mailbox::may_be(state, headers).await {
+            Ok(file) => file,
+            Err(no) => return *no,
+        };
+    }
+    if matches!(gives, Gives::Storage | Gives::Mailbox) {
         let (dir, project) = (data_dir(state).to_path_buf(), id.to_string());
         storage = match tokio::task::spawn_blocking(move || storage_in_use(&dir, &project)).await {
             Ok(s) => s,
             Err(e) => return internal_error(e),
         };
     }
+    // Again, right before the write: the walk of the disk took a while, and the edge that runs now
+    // must be one that can.
+    if first.is_some() {
+        first = match first_mailbox::may_be(state, headers).await {
+            Ok(file) => file,
+            Err(no) => return *no,
+        };
+    }
     let by = By {
         tenant_id: &tenant.id,
         platform_domain: &jkbase_common::routing::normalize_host(&state.platform_domain),
         operator: state.is_admin_request(headers),
+        first,
     };
     match rule(by, storage, crate::auth::timestamp()) {
         Ok(Ok(m)) => {
+            if first.is_some() {
+                tracing::warn!(project = %id, address = %m.address, "FIRST MAILBOX: from now on \
+                    no build of the server or the mail edge without mailboxes starts here");
+            }
             // Written already; from here on it is only about how soon.
             if m.closing.is_some()
                 && let Some(access) = state.mail_access.get()
@@ -449,7 +476,7 @@ pub(super) async fn add_mailbox(
         &tenant,
         &headers,
         &id,
-        Gives::Storage,
+        Gives::Mailbox,
         |by, storage, now| {
             let s = &state.store;
             s.add_mailbox(&id, by, &b.address, b.quota_bytes, storage, now)
