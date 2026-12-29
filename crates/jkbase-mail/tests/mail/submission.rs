@@ -3,7 +3,7 @@
 //! source-guarded VM's), the edge's submission listener, the real server side of the edge
 //! protocol, the spool, the worker and a capture backend.
 
-mod common;
+use crate::common;
 
 use common::gateway::*;
 use common::*;

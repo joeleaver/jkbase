@@ -2,7 +2,7 @@
 //! the real poller into the REAL server side. Each test fails if its outcome (module table in
 //! `jkbase_mail::events`) is wrong: a message deleted that should wait, or kept that should go.
 
-mod common;
+use crate::common;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};

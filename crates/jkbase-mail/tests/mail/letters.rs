@@ -2,7 +2,7 @@
 //! side. The VM's address and role say who writes, one submission carries every recipient, and
 //! apps' mail is neither changed nor held up.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;

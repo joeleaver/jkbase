@@ -2,7 +2,7 @@
 //! project can't send, is refused before its body is read; a flood of them can't block a tenant;
 //! and a tenant's requests and bytes in flight are capped per tenant, however many projects it has.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
