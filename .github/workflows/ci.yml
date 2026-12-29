@@ -17,9 +17,10 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
 
 # Supersede in-flight runs on the same ref: on `develop`, a quick run of merges makes one landing run
-# cover several (an older commit just never gets promoted).
+# cover several (an older commit just never gets promoted). A draft's runs are a group of their own:
+# pushed and marked ready at once, the two runs start in any order, and the draft's could cancel the full one.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: true
 
 env:
@@ -204,7 +205,8 @@ jobs:
 
   # Every crate's slow tests, after a merge: a PR runs only those of the crates it changes, and some guard
   # restores and logins against a change in a crate underneath. `landing-gate` needs this job; it fails
-  # for a failed test, never for a slow one.
+  # for a failed test, never for a slow one (the timeout is for one that hangs). When the list is empty,
+  # this job goes: nextest fails a run without tests.
   slow-tests:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest

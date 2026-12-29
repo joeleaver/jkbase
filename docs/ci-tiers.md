@@ -65,7 +65,7 @@ none of them is required by name, so they may be split or renamed without touchi
   gate.py's `JOBS`; the gate refuses a list that differs.
 
 **The kept build.** `lint` and `tests` each start from the `target` directory of the last landing run
-(`.github/actions/rust`), workspace crates included, so only the changed crates and their dependents
+(`.github/actions/rust`; `slow-tests` takes that of `tests`), workspace crates included, so only the changed crates and their dependents
 compile. Cargo goes by file times and a checkout makes every file new, so `tools/ci/mtimes.py` gives
 the files whose content is the same an old time. Only landing runs save it. After a change to
 `Cargo.lock`, a `Cargo.toml`, the toolchain or `ci.yml`, the next landing run builds from nothing: a build
@@ -106,8 +106,8 @@ only another crate's tests notice turns `develop` red, and is reverted (below).
 - An empty diff runs everything, and one that can't be computed fails the check.
 
 **A PR run should take 2 to 3 minutes** (Joe, 2026-12-29). `build-test-lint` prints each run's duration
-and its ten slowest tests on the run's page, with a warning over 3 minutes (10 for a landing run); it
-never fails for it. The `test-times` artifact has every test's time and cargo's build timings.
+and its ten slowest tests on the run's page, with a warning over 3 minutes (10 for a landing run,
+where it doesn't count `slow-tests`); it never fails for it. The `test-times` artifact has every test's time and cargo's build timings.
 
 Retargeting a PR (`gh pr edit --base`) does not rerun its checks; close and reopen it so they run
 against the new base.
