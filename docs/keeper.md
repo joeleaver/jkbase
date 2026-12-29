@@ -110,7 +110,8 @@ name = "setup-test/hello"   # the exact name, in either bucket
 until = "2027-01-23"        # a UTC day, required: from then on it is reported again
 ```
 
-Until that day the log only says it is there. Any other unknown name is reported as before.
+Until that day the log only says it is there. Any other unknown name is reported as before. A keeper from before this
+setting refuses a config that has it: take it out before going back to one.
 
 A copy that can't be checked (below) no longer counts as unchecked, and isn't tried again. The control store's copies can
 be named too: `control-store@version`.
