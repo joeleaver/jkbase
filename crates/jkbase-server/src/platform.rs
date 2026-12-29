@@ -158,6 +158,8 @@ pub(crate) struct PlatformState {
     pub(crate) vm_locks: VmLocks,
     /// Mail VMs that are up for the steps after a restore of their disk, and may be.
     pub(crate) mail_steps: crate::mail_vm::restored::AtSteps,
+    /// The disk check's questions, which no customer pays for.
+    pub(crate) own_traffic: crate::metering::OwnTraffic,
     /// The Firecrackers whose handle the holder of the VM's lock has taken out of `vms`, until it
     /// lets go of the disk: a self-fence kills them without the handle ([`crate::vm_retire`]).
     pub(crate) fc_stopping: HashMap<String, FcProcess>,
@@ -229,6 +231,7 @@ impl PlatformState {
             vm_incarnations: Incarnations::default(),
             vm_locks: VmLocks::default(),
             mail_steps: Default::default(),
+            own_traffic: Default::default(),
             fc_stopping: HashMap::new(),
             closing: false,
             sleeps: Sleeps::default(),

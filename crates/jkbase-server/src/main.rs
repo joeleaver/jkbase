@@ -316,6 +316,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         wake_failures: HashMap::new(),
         vm_locks: Default::default(),
         mail_steps: Default::default(),
+        own_traffic: Default::default(),
         fc_stopping: HashMap::new(),
         closing: false,
         sleeps: Default::default(),
