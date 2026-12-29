@@ -218,8 +218,22 @@ fn change_in(
 ) -> Result<()> {
     let key = format!("{zone_id:020}");
     let mut t = txn.open_table(CDN_PURGES)?;
-    let mut row = row_in(&t, &key)?.unwrap_or_default();
-    f(&mut row, crate::auth::timestamp());
+    let now = crate::auth::timestamp();
+    // What a damaged one asked for isn't known, and everything covers it. Its numbers begin above
+    // any it can have given out, as one of those may be under way.
+    let mut row = row_in(&t, &key).unwrap_or_else(|e| {
+        tracing::error!(
+            zone_id,
+            "cdn: {e:#}; everything in the zone is purged instead"
+        );
+        let mut all = CdnPurges {
+            next: now,
+            ..Default::default()
+        };
+        all.add(CdnPurge::Everything, now);
+        Some(all)
+    });
+    f(row.get_or_insert_default(), now);
     t.insert(key.as_str(), serde_json::to_vec(&row)?.as_slice())?;
     Ok(())
 }
@@ -302,7 +316,7 @@ impl Store {
         Ok(of.get(project_id)?.is_some())
     }
 
-    /// In one transaction. A damaged row fails its own project's alone.
+    /// In one transaction.
     fn cdn_write_purges(&self, asks: &[Arc<Ask>]) -> Result<Vec<Result<bool>>> {
         let txn = self.cdn_write()?;
         let mut done = Vec::new();
@@ -326,9 +340,29 @@ impl Store {
         Ok(done)
     }
 
-    /// For each zone with something to purge: the next of it, and its number. A damaged row holds
-    /// up its own zone's purges alone, and is reported each time.
+    /// Purge everything in a zone whose row can't be read.
+    fn cdn_mend_purges(&self) -> Result<()> {
+        let mut bad: Vec<u64> = Vec::new();
+        for e in (self.db.begin_read()?.open_table(CDN_PURGES)?).iter()? {
+            let (k, v) = e?;
+            if serde_json::from_slice::<CdnPurges>(v.value()).is_err() {
+                bad.extend(k.value().parse::<u64>());
+            }
+        }
+        if bad.is_empty() {
+            return Ok(());
+        }
+        let txn = self.cdn_write()?;
+        for zone in bad {
+            change_in(&txn, zone, |_, _| {})?;
+        }
+        txn.commit()
+    }
+
+    /// For each zone with something to purge: the next of it, and its number. A row that is damaged
+    /// all the same holds up its own zone's purges alone, and is reported each time.
     pub fn cdn_next_purges(&self, now: u64) -> Result<Vec<(u64, CdnPurge, u64)>> {
+        self.cdn_mend_purges()?;
         let txn = self.db.begin_read()?;
         let mut out = Vec::new();
         for e in txn.open_table(CDN_PURGES)?.iter()? {
@@ -337,6 +371,7 @@ impl Store {
                 k.value().parse(),
                 serde_json::from_slice::<CdnPurges>(v.value()),
             ) else {
+                self.cdn_alarm(CdnAlarm::PurgesUnread);
                 tracing::error!(
                     zone = k.value(),
                     "cdn: ALARM: a zone's purges can't be read; \

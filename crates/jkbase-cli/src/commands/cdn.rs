@@ -53,6 +53,10 @@ enum CdnCommand {
         /// Put a zone shown as `damaged` out of use for good. Refused while it may still serve
         #[arg(long, conflicts_with = "add", value_name = "ID")]
         set_aside: Option<u64>,
+        /// With --set-aside, on a server without the provider's key: you have seen in the provider's
+        /// dashboard that the zone is blocked with a cap of 1 byte and has no hostname, or is gone
+        #[arg(long, requires = "set_aside")]
+        checked_by_hand: bool,
         #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
         admin_token: String,
     },
@@ -97,11 +101,14 @@ pub(super) async fn run_cdn(args: CdnArgs) -> anyhow::Result<()> {
         Some(CdnCommand::Zones {
             add,
             set_aside,
+            checked_by_hand,
             admin_token,
         }) => {
             let url = format!("{api}/cdn/zones");
             let req = match (set_aside, add.is_empty()) {
-                (Some(id), _) => client.post(format!("{url}/{id}/set-aside")),
+                (Some(id), _) => client.post(format!(
+                    "{url}/{id}/set-aside?checked_by_hand={checked_by_hand}"
+                )),
                 (None, true) => client.get(url),
                 (None, false) => client.post(url).json(&AddCdnZones { zone_ids: add }),
             };

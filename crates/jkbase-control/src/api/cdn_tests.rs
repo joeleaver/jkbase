@@ -214,3 +214,33 @@ async fn a_delete_holds_the_name_until_its_zone_is_out_of_use() {
     assert!(store.get_project_tombstone("a").unwrap().is_none());
     // It never had a name, so nothing had to wait for DNS.
 }
+
+/// A zone's damaged record holds the name of the project it belongs to, on a server with or without
+/// a provider key, and nobody else's.
+#[tokio::test]
+async fn a_damaged_zone_holds_only_its_own_projects_name() {
+    let s = site(false);
+    let store = &s.state.store;
+    let mut b = store.get_project("a").unwrap().unwrap();
+    (b.id, b.name) = ("b".into(), "b".into());
+    store.create_project(&b).unwrap();
+    store.cdn_add_zone(11, 1).unwrap();
+    store.cdn_set_budget("a", 5, 0, 1).unwrap();
+    store.cdn_take_zone("a", 1).unwrap().unwrap();
+    store.damage_cdn_zone(11);
+    store.tombstone_project("a").unwrap().unwrap();
+    store.tombstone_project("b").unwrap().unwrap();
+    assert_eq!(retry_pending_project_deletes(&s.state).await, 1);
+    assert!(store.get_project_tombstone("a").unwrap().is_some());
+    assert!(store.get_project_tombstone("b").unwrap().is_none());
+    let told = crate::cdn::alarms_told(store, false, auth::timestamp());
+    assert!(told.iter().any(|l| l.contains("damaged")), "{told:?}");
+
+    let aside = |q: &str| format!("/cdn/zones/11/set-aside{q}");
+    let (status, _) = s.ask("t:op", "POST", &aside(""), Value::Null).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let by_hand = aside("?checked_by_hand=true");
+    let (status, _) = s.ask("t:op", "POST", &by_hand, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(retry_pending_project_deletes(&s.state).await, 0);
+}

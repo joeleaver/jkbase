@@ -9,7 +9,7 @@
 //!   in doubt.
 //! - A stop is reported only on the strength of a read made for that report.
 
-use super::held::{in_doubt, left_alone};
+use super::held::in_doubt;
 use super::*;
 use futures_util::future::join_all;
 use jkbase_cdn::CdnError;
@@ -89,6 +89,7 @@ impl Cdn {
         };
         // Unless a project took it meanwhile, and that looks at it too.
         if self.store.cdn_park_unchecked(zone.get(), &why, now)? {
+            self.store.cdn_alarm(CdnAlarm::NotSurelyOurs);
             tracing::error!(%zone, "cdn: ALARM: our records call a zone free that isn't ({why}); \
                 it is parked (docs/cdn-operations.md, \"After restoring the control store\")");
         }
@@ -101,6 +102,7 @@ impl Cdn {
         match self.look(zone, None).await? {
             None => self.store.cdn_parked_gone(zone.get()).map(drop)?,
             Some(z) if !z.serves_nobody() => {
+                self.store.cdn_alarm(CdnAlarm::NotSurelyOurs);
                 return failed(format!(
                     "ALARM: zone {zone} is out of use by our records, but isn't blocked, and \
                      nobody meters it. It may not be ours, so it was left alone: look at it"
@@ -127,7 +129,7 @@ impl Cdn {
             return Ok(Some(read));
         }
         if in_doubt(&read) {
-            return left_alone(zone);
+            return self.left_alone(zone);
         }
         if !read.serves_nobody() {
             tracing::error!(%zone, "cdn: a zone was open that by our records isn't in service; stopping it");
