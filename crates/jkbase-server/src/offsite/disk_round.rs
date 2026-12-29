@@ -601,7 +601,7 @@ impl DiskState {
     fn to_say(&self, item: ItemId, why: Skip, now: Instant) -> Option<&'static str> {
         let words = match why {
             Skip::Allowance => {
-                "the day's copies, of this disk or of all its owner's, deleted ones included, are sent"
+                "the day's copies are sent, of this disk or of all its owner's of its kind, those turned off or deleted included"
             }
             Skip::InBetween => "an upgrade or a restore of its mail server isn't through",
             _ => return None,

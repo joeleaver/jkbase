@@ -150,7 +150,8 @@ pub fn edit_backup_copy(
 }
 
 /// A day goes by for what counts against the copies a day, of every item: all of it was sent
-/// a day and a second earlier, as what was sent just a day ago still counts.
+/// a day and a second earlier, as what was sent just a day ago still counts. An upload
+/// that never became a copy is among it, so nobody waits for that one's end any more.
 pub fn copies_sent_a_day_earlier(store: &Store) {
     let txn = store.db.begin_write().unwrap();
     {
