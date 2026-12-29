@@ -3,7 +3,7 @@
 //! empty and at the lowest cap there is. **A zone is only touched if it is surely ours**, or
 //! nobody's.
 
-use super::held::{in_doubt, why_held};
+use super::held::{in_doubt, left_alone, why_held};
 use super::setup::{as_wanted, only_ours};
 use super::*;
 use crate::store::{CdnRetirement, random_hex};
@@ -120,7 +120,7 @@ impl Cdn {
         if let Some(read) = &read {
             // The record may be an older copy's, and the zone another project's by now.
             if in_doubt(read) {
-                return self.left_alone(zone);
+                return left_alone(zone);
             }
             if !read.serves_nobody() {
                 self.stop(zone, Cap::LOWEST).await?;
@@ -168,7 +168,7 @@ impl Cdn {
             return Ok(Closed::Gone);
         };
         if in_doubt(&read) {
-            return self.left_alone(zone);
+            return left_alone(zone);
         }
         only_ours(&read, host)?;
         if !read.blocked {

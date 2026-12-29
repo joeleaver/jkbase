@@ -449,8 +449,7 @@ curl -sS --max-time 30 -w '\n%{http_code}\n' -H "Authorization: Bearer $WATCH_TO
 Only a `200` with an empty `alerts` is good. A first look that takes over 15 minutes becomes a `200` with an alert.
 
 The alerts are the server's own fixed sentences with counts and times in them, never a project, a name or the keeper's words:
-those are in the server's log and in `jkbase backup-status`. The CDN's alarms are among them, each beginning with "the CDN:"
-([cdn-operations.md](cdn-operations.md), "Alarms"). Make the token with `openssl rand -hex 32`, keep it only where the
+those are in the server's log and in `jkbase backup-status`. Make the token with `openssl rand -hex 32`, keep it only where the
 check runs, and give the server its hash (`printf %s "$WATCH_TOKEN" | sha256sum`). It opens nothing else.
 
 ## Living with it

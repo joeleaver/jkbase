@@ -124,13 +124,7 @@ Run daily, on the operator's machine:
 tools/cdn-zones.py --account-key-file KEYFILE check    # exit code 1 if anything needs you
 ```
 
-**The server's own alarms are mailed** by the check outside the server that also asks for the backups' ([keeper.md](keeper.md),
-"How a person hears"): it asks once a day, so allow for a day, and it hears nothing while backups are off. It is told what is wrong,
-never which zone or project: those are in the log and in `jkbase cdn zones`. `jkbase backup-status` shows the same. What
-the records show (a hold, damaged records, zones in use without a key) is told until it is put right; what was seen once, and a restore
-on a server without a key, for three days. A zone whose project is switched off isn't in use.
-
-The script reports few free zones, a zone without a cap, a key about to expire or older than the newest zones, a low balance
+It reports few free zones, a zone without a cap, a key about to expire or older than the newest zones, a low balance
 and a failed top-up. After a restore, see also "After restoring the control store". **A balance below zero stops every zone in the account, other projects' included.**
 
 In the server's log, all starting with `cdn:`:
@@ -145,11 +139,10 @@ In the server's log, all starting with `cdn:`:
 | `a zone isn't as we set it` | It was set again. If it comes back, compare the provider's settings with `bunny/settings.rs` |
 | `ALARM: THE ZONE STILL SERVES` | Neither the block nor the lower cap was taken. Block it in the provider's dashboard now |
 | `ALARM: a zone's row can't be read` | "Damaged records" |
-| `everything in the zone is purged instead` | Nothing: the list of its purges was damaged, and is made anew |
-| `ALARM: a zone's purges can't be read` | They couldn't be made anew either. Deleted files may still be served from it: purge the whole zone in the dashboard, and mend the store |
+| `ALARM: a zone's purges can't be read` | Deleted files may still be served from it: purge the whole zone in the dashboard |
 | `ALARM: the CDN is held` or `the CDN is held after a restore` | "After restoring the control store" |
 | `ALARM: the mark that shows a restore can't be written` | Mend the disk or the permissions of the data directory, **before the next restart**, which would hold the CDN. It goes on by itself |
-| `ALARM: a deleted project's name is free` | "Deleting a project", the last paragraph; if it names damaged records, "Damaged records" |
+| `ALARM: a deleted project's name is free again` | "Deleting a project", the last paragraph |
 | `a zone can't be kept while held` | The text says what couldn't be told or done. The zone is stopped until the resume |
 | `ALARM: a zone's cap is above the restored budget` | Its budget was raised since the copy, or somebody set the cap by hand. Set the budget |
 | `ALARM: a zone had no limit at all when the records were restored` | It got the restored budget's. Find out who removed it |
@@ -192,8 +185,6 @@ It forgets only zones on the record that the provider says are gone. The server 
 A zone whose first check failed was never ours to change: the server writes nothing to it, and parks it if its project is
 deleted. If it serves, the log says so at once. Look what it is before deleting it.
 
-**If the zone's record is damaged,** the name stays taken until you set the zone aside ("Damaged records"). No other delete waits for it.
-
 **Without a CDN key on the server,** a deleted project that has a zone keeps its name until the key is back; one without is deleted as ever. After a
 restore, a zone that is free by the copy, or was entered after it was made, may have been given to the deleted project since and answer to its name.
 Nobody can look without the key, so the name is freed all the same, and the log has an `ALARM` with the free ones (a warning if the copy has no zones
@@ -202,16 +193,13 @@ store", step 2. With the key back, the server reports those on its records itsel
 
 ## Damaged records
 
-**A zone's record.** Nobody watches that zone; the others go on. While there is one, no project gets a zone. If its project is deleted,
-that name stays taken until the zone is set aside; other deletes go on. Whose it is stands beside the record too. Where that is missing,
-as after a delete by an older server, any name freed meanwhile may be the one the zone answers to: the log has an `ALARM` with the zones'
-numbers each time. `jkbase cdn zones` shows it as `damaged`. If no good copy of the store is at hand:
+**A zone's record.** Nobody watches that zone; the others go on. While there is one, no project gets a zone and no deleted project's
+name is free again, as it may be about them. `jkbase cdn zones` shows it as `damaged`. If no good copy of the store is at hand:
 
 1. In the provider's dashboard, look whether the zone is in use. If it is ours: switch on its block rule, set its cap to 1 byte, take
    its hostname out of DNS, wait ten minutes, and remove the hostname.
 2. `jkbase cdn zones --set-aside ID`. The server reads the zone and refuses while it isn't blocked with a cap of 1 byte, or still has a
-   hostname; it changes nothing there. A server without a CDN key can't look: there, add `--checked-by-hand` once step 1 is done or the
-   provider has the zone no more. The zone is then parked for good and never used again. What it used still counts for its project,
+   hostname; it changes nothing there. The zone is then parked for good and never used again. What it used still counts for its project,
    if that is known.
 3. Switch the project's CDN on again; it gets another zone.
 
@@ -236,8 +224,8 @@ A project may spend what its zone's cap shows: the server always sets the cap to
 than the last budget, and may be more or less than the copy's. If it is more, or the zone had no cap, the log has an `ALARM`.
 Once lowered while held, it isn't raised again before the resume.
 
-**You learn of a hold** from the server's log (`ALARM: the CDN is held`, at the start and every 5 minutes), `jkbase cdn zones` and `jkbase cdn`,
-and by mail ("Alarms").
+**You learn of a hold** from the server's log (`ALARM: the CDN is held`, at the start and every 5 minutes), `jkbase cdn zones` and `jkbase cdn`.
+Nobody is mailed.
 
 ### Ending it
 

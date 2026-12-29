@@ -3,7 +3,7 @@
 //!
 //! **The outside check holds a token for this alone**, whose SHA-256 is in the backup config: it
 //! runs on another company's machines, so it must not hold the operator's. Its answer has no
-//! project, owner or name in it, and costs a few small reads, so whoever holds it may ask as often as the
+//! project, owner or name in it, and costs a lock and a clone, so anyone may ask as often as the
 //! proxy lets them.
 //!
 //! **A look that stopped is an alert**: the answer is what the backup watch last saw, and one that
@@ -73,10 +73,10 @@ impl BackupBoard {
     }
 
     /// What the outside check is told.
-    fn answer(&self, now: Instant, others: Vec<String>) -> Response {
+    fn answer(&self, now: Instant) -> Response {
         let status = self.after(now);
         if status.looked_unix.is_some() || !status.alerts.is_empty() {
-            let alerts = [status.alerts, others].concat();
+            let alerts = status.alerts;
             return Json(WatchAnswer { alerts }).into_response();
         }
         // An alert too, for a check that reads only the body.
@@ -100,22 +100,13 @@ impl BackupBoard {
     }
 }
 
-/// The CDN's go the same way: there is one check outside, and one place it asks.
-fn cdn_alarms(state: &AppState) -> Vec<String> {
-    crate::cdn::alarms_told(&state.store, state.cdn.is_some(), auth::timestamp())
-}
-
 /// `GET /backup/status` (admin). 404 for anyone else, and while backups are off.
 pub(super) async fn admin_backup_status(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
     match &state.backup_board {
-        Some(b) if state.is_admin_request(&headers) => {
-            let mut status = b.get();
-            status.alerts.extend(cdn_alarms(&state));
-            Json(status).into_response()
-        }
+        Some(b) if state.is_admin_request(&headers) => Json(b.get()).into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -126,7 +117,7 @@ pub(super) async fn backup_watch(
     headers: axum::http::HeaderMap,
 ) -> Response {
     match &state.backup_board {
-        Some(b) if b.admits(&headers) => b.answer(Instant::now(), cdn_alarms(&state)),
+        Some(b) if b.admits(&headers) => b.answer(Instant::now()),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -213,14 +204,11 @@ mod tests {
         );
         let b = BackupBoard::new(token);
         let start = Instant::now();
-        let r = b.answer(
-            start + FIRST_LOOK_WITHIN - Duration::from_secs(60),
-            Vec::new(),
-        );
+        let r = b.answer(start + FIRST_LOOK_WITHIN - Duration::from_secs(60));
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(r.headers()["retry-after"], "60");
         let late = start + FIRST_LOOK_WITHIN + Duration::from_secs(1);
-        assert_eq!(b.answer(late, Vec::new()).status(), StatusCode::OK);
+        assert_eq!(b.answer(late).status(), StatusCode::OK);
         assert!(b.after(late).alerts[0].contains("still hasn't looked"));
 
         b.put(BackupStatus {

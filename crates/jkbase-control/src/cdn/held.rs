@@ -47,15 +47,14 @@ pub(super) fn in_doubt(read: &Zone) -> bool {
     !read.has_key && (!read.serves_nobody() || !read.hostnames.is_empty())
 }
 
-impl Cdn {
-    pub(super) fn left_alone<T>(&self, zone: ZoneId) -> Step<T> {
-        self.store.cdn_alarm(CdnAlarm::NotSurelyOurs);
-        failed(format!(
-            "ALARM: zone {zone} isn't blocked or has a hostname, and hasn't the key we gave it. It \
-             may not be ours, so it was left alone, and nobody meters it: look at it"
-        ))
-    }
+pub(super) fn left_alone<T>(zone: ZoneId) -> Step<T> {
+    failed(format!(
+        "ALARM: zone {zone} isn't blocked or has a hostname, and hasn't the key we gave it. It may \
+         not be ours, so it was left alone, and nobody meters it: look at it"
+    ))
+}
 
+impl Cdn {
     /// Before anything is opened, raised or let go.
     pub(super) fn may_give(&self) -> Step {
         match why_held(&self.store.cdn_hold()?) {
@@ -126,7 +125,7 @@ impl Cdn {
         }
         lock(&self.kept).remove(&zone.get());
         match read {
-            Some(read) if in_doubt(&read) => self.left_alone(zone),
+            Some(read) if in_doubt(&read) => left_alone(zone),
             read => self.keep_shut(zone, a, read, line, now).await,
         }
     }
@@ -224,14 +223,12 @@ impl Cdn {
     ) -> Step<u64> {
         let on_record = self.store.cdn_budget(&a.owner)?.map_or(0, |b| b.bytes);
         if read.cap == 0 {
-            self.store.cdn_alarm(CdnAlarm::CapAboveBudget);
             tracing::error!(%zone, "cdn: ALARM: a zone had no limit at all when the records were \
                 restored; it gets that of the restored budget");
             return Ok(on_record);
         }
         let shown = elsewhere.saturating_add(read.cap);
         if shown > on_record {
-            self.store.cdn_alarm(CdnAlarm::CapAboveBudget);
             tracing::error!(%zone, project_id = %a.owner.project_id, on_record, shown,
                 "cdn: ALARM: a zone's cap is above the restored budget, so that was raised since, or \
                  somebody set the cap by hand; the zone goes on up to its cap");

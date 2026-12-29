@@ -110,7 +110,6 @@ impl Cdn {
             Err(e) => {
                 let since = a.usage_read_unix.unwrap_or(a.taken_unix);
                 if now.saturating_sub(since) > USAGE_STALE_SECS {
-                    self.store.cdn_alarm(CdnAlarm::UsageUnread);
                     tracing::error!(%zone, since, "cdn: ALARM: usage can't be read; only the \
                         provider's cap holds the zone now");
                 }
@@ -168,14 +167,11 @@ impl Cdn {
                 "the zone isn't blocked and its cap isn't lowered, but the provider has stopped it"
                     .into()
             }
-            Ok(z) => {
-                self.store.cdn_alarm(CdnAlarm::StillServes);
-                format!(
-                    "ALARM: THE ZONE STILL SERVES, neither blocked nor at its new cap; the \
-                     provider's cap of {} bytes this month is all that holds it",
-                    z.cap
-                )
-            }
+            Ok(z) => format!(
+                "ALARM: THE ZONE STILL SERVES, neither blocked nor at its new cap; the provider's \
+                 cap of {} bytes this month is all that holds it",
+                z.cap
+            ),
             Err(e) => {
                 wrong.push(e.to_string());
                 "whether the zone is stopped isn't known".into()
@@ -283,7 +279,6 @@ impl Cdn {
             })?;
         }
         if stopped == Some(CdnStop::Account) {
-            self.store.cdn_alarm(CdnAlarm::StoppedByProvider);
             tracing::error!(%zone, "cdn: ALARM: the provider stopped a zone that is below its cap");
         }
         match stopped {

@@ -64,8 +64,12 @@ pub(crate) fn prepare(
 fn settings(args: &Args, store: &Store) -> anyhow::Result<Option<Settings>> {
     let (file, origin) = match (&args.cdn_key_file, &args.cdn_origin_host) {
         (None, None) => {
+            let used = |r: &jkbase_control::store::CdnZoneRow| {
+                use jkbase_control::store::CdnZoneState::{Assigned, Retiring};
+                matches!(r.state, Assigned(_) | Retiring(_))
+            };
             let zones = store.cdn_zones()?;
-            let n = zones.iter().filter(|r| r.is_in_use()).count();
+            let n = zones.iter().filter(|r| used(r)).count();
             if n > 0 {
                 tracing::error!(
                     zones = n,
