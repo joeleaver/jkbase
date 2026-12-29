@@ -7,7 +7,7 @@ license.workspace = true
 # Off-host backups and the `restore-*` commands: docs/server-crates.md.
 [features]
 # The rigs of the server's on-box tests: stand-in devices, a lost machine, one round of the disk lane.
-# They add to the crate and change nothing in it. Enabled by dependents' dev-dependencies ONLY.
+# They add to the crate and change nothing in it (`jkbase-storage`'s has shorter waits). Enabled by dependents' dev-dependencies ONLY.
 test-support = [
     "dep:jkbase-test-log",
     "dep:tempfile",
