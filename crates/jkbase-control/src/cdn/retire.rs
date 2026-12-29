@@ -7,10 +7,6 @@ use super::*;
 use crate::store::{CdnRetirement, random_hex};
 use jkbase_cdn::CdnError;
 
-/// From when DNS no longer names the zone until its hostname comes off: twice the TTL the record
-/// may have ([`FilesAddress::point_at_zone`]).
-pub const DNS_WAIT_SECS: u64 = 600;
-
 impl Cdn {
     /// Switching off. The zone goes on serving, within the budget, until nobody is sent there.
     pub(super) async fn leave(
@@ -21,16 +17,25 @@ impl Cdn {
         now: u64,
     ) -> Step {
         if let Some(host) = &a.hostname {
-            if let Err(e) = self.keep(zone, a, now).await {
+            // One that was never opened stays shut; looking after it would open it.
+            let shut = !a.over_budget
+                && (self.provider.read(zone, None).await).is_ok_and(|read| read.blocked);
+            let kept = match shut {
+                true => self.poll(zone, a, now).await.map(drop),
+                false => self.keep(zone, a, now).await,
+            };
+            if let Err(e) = kept {
                 tracing::error!(%zone, "cdn: while switching off: {e}");
             }
-            let clear = self.dns_away(host, clear, now).await?;
-            self.change(zone, &a.owner, |a| {
-                if let CdnPhase::Leaving { dns_clear_unix } = &mut a.phase {
-                    *dns_clear_unix = clear;
-                }
-            })?;
-            waited(clear, now)?;
+            let note = |clear| {
+                let noted = self.change(zone, &a.owner, |a| {
+                    if let CdnPhase::Leaving { dns_clear_unix } = &mut a.phase {
+                        *dns_clear_unix = clear;
+                    }
+                });
+                noted.map(drop)
+            };
+            self.dns_away(zone, host, clear, now, note).await?;
         }
         // From here on it isn't ready any more, should it be switched on again half-way.
         let a = &self.change(zone, &a.owner, |a| a.certificate = None)?;
@@ -60,28 +65,29 @@ impl Cdn {
     /// The project is gone. Origin feeds the zone no more since that moment
     /// ([`Cdn::origin_zone`]); the zone refuses what it has cached from the first step on.
     pub(super) async fn retire(&self, zone: ZoneId, t: &CdnRetirement, now: u64) -> Step {
-        if !t.touched {
+        if !t.checked {
             let note = "taken for a project that was deleted before the zone was used";
             self.store.cdn_park(zone.get(), Some(note), now)?;
             return Ok(());
         }
         match self.provider.read(zone, None).await {
-            Ok(z) if z.blocked => {}
-            Ok(_) => self.provider.set_blocked(zone, true).await?,
             // Its name may still be in DNS, so what follows is the same.
             Err(CdnError::NotFound { .. }) => {}
-            Err(e) => return Err(e.into()),
+            _ => self.stop(zone, Cap::LOWEST).await?,
         }
         // Its last bytes, for the bill. They are no reason to keep it.
         if let Err(e) = self.poll_figures(zone, now).await {
             tracing::warn!(%zone, "cdn: a retiring zone's usage can't be read: {e}");
         }
         if let Some(host) = &t.hostname {
-            let clear = self.dns_away(host, t.dns_clear_unix, now).await?;
-            if clear != t.dns_clear_unix {
-                self.store.cdn_retiring_dns_clear(zone.get(), clear)?;
-            }
-            waited(clear, now)?;
+            let note = |clear| {
+                if clear != t.dns_clear_unix {
+                    self.store.cdn_retiring_dns_clear(zone.get(), clear)?;
+                }
+                Ok(())
+            };
+            self.dns_away(zone, host, t.dns_clear_unix, now, note)
+                .await?;
         }
         // Secrets nobody has: the ones it had were this project's.
         let wanted = Wanted {
@@ -99,16 +105,6 @@ impl Cdn {
         self.store.cdn_park(zone.get(), note, now)?;
         tracing::info!(%zone, project_id = %t.owner.project_id, "cdn: zone parked; it can be deleted at the provider");
         Ok(())
-    }
-
-    /// Since when nobody can be told of the zone by asking for `host`. Asked again each time: a
-    /// record that came back starts the wait anew.
-    async fn dns_away(&self, host: &str, clear: Option<u64>, now: u64) -> Step<Option<u64>> {
-        let away = self.files.point_away(host).await;
-        Ok(match away.map_err(CdnTrouble::Failed)? {
-            true => Some(clear.unwrap_or(now)),
-            false => None,
-        })
     }
 
     async fn close(&self, zone: ZoneId, host: Option<&str>, wanted: &Wanted) -> Step<Closed> {
@@ -136,16 +132,4 @@ impl Cdn {
 enum Closed {
     Empty,
     Gone,
-}
-
-fn waited(clear: Option<u64>, now: u64) -> Step {
-    match clear {
-        Some(at) if now >= at.saturating_add(DNS_WAIT_SECS) => Ok(()),
-        Some(_) => Err(CdnTrouble::Waiting(
-            "DNS leads away from the CDN; waiting for the old answers to run out".into(),
-        )),
-        None => Err(CdnTrouble::Waiting(
-            "DNS still sends visitors to the CDN".into(),
-        )),
-    }
 }

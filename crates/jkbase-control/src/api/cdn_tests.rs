@@ -149,7 +149,8 @@ async fn without_a_provider_it_is_off_and_no_zone_is_forgotten() {
         (s, v)
     };
     // No zone, so a delete has nothing to wait for.
-    assert_eq!(cdn::finish_retiring(&s.state, "a").await, Ok(()));
+    let done = Ok(crate::cdn::Retired::Done);
+    assert_eq!(cdn::finish_retiring(&s.state, "a").await, done);
     let store = s.state.store.clone();
     store.cdn_add_zone(11, 1).unwrap();
     store.cdn_set_budget("a", 5, 0, 1).unwrap();
@@ -173,7 +174,7 @@ async fn a_delete_holds_the_name_until_its_zone_is_out_of_use() {
     // As if it had been set up as far as this.
     store
         .cdn_change(11, &a.owner, |a| {
-            a.phase = crate::store::CdnPhase::SettingUp
+            (a.phase, a.checked) = (crate::store::CdnPhase::SettingUp, true)
         })
         .unwrap();
     store.tombstone_project("a").unwrap();

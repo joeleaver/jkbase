@@ -57,9 +57,9 @@ pub struct CdnOwner {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CdnPhase {
-    /// Assigned. Nothing at the provider was touched yet.
+    /// Assigned, and not looked at yet.
     Taken,
-    /// It was found unused, so from here on what is in it is ours. Blocked until it is ready.
+    /// Blocked until it is ready.
     SettingUp,
     /// Hostname and certificate are on and it answers; DNS may not lead there yet.
     Ready,
@@ -67,7 +67,8 @@ pub enum CdnPhase {
     Serving,
     /// DNS leads away, once `dns_clear_unix` is set nobody is told of the zone any more.
     Leaving { dns_clear_unix: Option<u64> },
-    /// Switched off: no hostname, blocked. It waits for the same project to switch on again.
+    /// Switched off: no hostname, and blocked if it was ever `checked`. It waits for the same
+    /// project to switch on again.
     Off,
 }
 
@@ -76,6 +77,11 @@ pub struct CdnAssignment {
     pub owner: CdnOwner,
     pub taken_unix: u64,
     pub phase: CdnPhase,
+    /// The provider's zone was read after it was assigned, and was unused: what is in it since is
+    /// ours. **Until then nothing is written to it on any path, nor is its use anybody's**
+    /// (P0-CDN-8): records and provider can disagree, as after restoring an older control store.
+    /// Of its own, as the phase goes back and forth when the CDN is switched off and on.
+    pub checked: bool,
     /// 128 bits, hex. With the zone's id it is what the zone sends to origin
     /// ([`Self::origin_header`]).
     pub origin_secret: StoredSecret,
@@ -94,6 +100,10 @@ pub struct CdnAssignment {
     /// The provider had stopped the zone by itself when last read, and why.
     #[serde(default)]
     pub stopped: Option<CdnStop>,
+    /// When its cap was raised last, until the zone is seen serving after that: the provider takes
+    /// a while to bring one back, which is no stop.
+    #[serde(default)]
+    pub raised_unix: Option<u64>,
     /// What the last pass waits for, for the owner.
     #[serde(default)]
     pub waiting_for: Option<String>,
@@ -138,8 +148,8 @@ impl CdnAssignment {
 pub struct CdnRetirement {
     pub owner: CdnOwner,
     pub since_unix: u64,
-    /// `false`: it was never found to be ours to touch.
-    pub touched: bool,
+    /// [`CdnAssignment::checked`] of what it was. `false`: not ours to touch.
+    pub checked: bool,
     pub hostname: Option<String>,
     #[serde(default)]
     pub dns_clear_unix: Option<u64>,
@@ -186,6 +196,22 @@ fn get_in(
         .transpose()
 }
 
+/// Every row that can be read, and the keys of those that can't. One bad row must not leave the
+/// other zones unwatched.
+fn readable_in(
+    t: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<(Vec<CdnZoneRow>, Vec<String>)> {
+    let (mut rows, mut bad) = (Vec::new(), Vec::new());
+    for e in t.iter()? {
+        let (k, v) = e?;
+        match decode(v.value()) {
+            Ok(r) => rows.push(r),
+            Err(_) => bad.push(k.value().trim_start_matches('0').to_string()),
+        }
+    }
+    Ok((rows, bad))
+}
+
 fn decode(bytes: &[u8]) -> Result<CdnZoneRow> {
     serde_json::from_slice(bytes).context("a CDN zone's row can't be read")
 }
@@ -218,7 +244,7 @@ pub(super) fn retire_in(txn: &redb::WriteTransaction, project_id: &str, now: u64
         row.state = CdnZoneState::Retiring(CdnRetirement {
             owner: a.owner,
             since_unix: now,
-            touched: a.phase != CdnPhase::Taken,
+            checked: a.checked,
             hostname: a.hostname,
             dns_clear_unix: None,
         });
@@ -240,8 +266,15 @@ pub(super) fn generation_in(
 }
 
 impl Store {
+    /// Every zone whose row can be read. [`Self::cdn_unreadable_zones`] has the others, which the
+    /// watch reports at each pass.
     pub fn cdn_zones(&self) -> Result<Vec<CdnZoneRow>> {
-        all_in(&self.db.begin_read()?.open_table(CDN_ZONES)?)
+        Ok(readable_in(&self.db.begin_read()?.open_table(CDN_ZONES)?)?.0)
+    }
+
+    /// The ids of the zones whose row is damaged.
+    pub fn cdn_unreadable_zones(&self) -> Result<Vec<String>> {
+        Ok(readable_in(&self.db.begin_read()?.open_table(CDN_ZONES)?)?.1)
     }
 
     pub fn cdn_zone(&self, zone_id: u64) -> Result<Option<CdnZoneRow>> {
@@ -304,6 +337,7 @@ impl Store {
         if cdn_budget::budget_in(&txn, &owner)? == 0 {
             return Ok(Err(CdnRefusal::NoBudget));
         }
+        // All of them: a damaged one may be this project's, or an earlier one's of its name.
         let rows = all_in(&txn.open_table(CDN_ZONES)?)?;
         let old = |r: &CdnZoneRow| match &r.state {
             // An older server deleted the project without knowing of the zone.
@@ -328,7 +362,11 @@ impl Store {
                 if matches!(a.phase, CdnPhase::Leaving { .. } | CdnPhase::Off) {
                     // Still serving, if it has its certificate: only DNS has to lead there again.
                     let ready = a.hostname.is_some() && a.certificate.is_some();
-                    a.phase = [CdnPhase::SettingUp, CdnPhase::Ready][usize::from(ready)];
+                    a.phase = match a.checked {
+                        false => CdnPhase::Taken,
+                        true if ready => CdnPhase::Ready,
+                        true => CdnPhase::SettingUp,
+                    };
                     a.waiting_for = None;
                 }
             }
@@ -337,12 +375,14 @@ impl Store {
                     owner,
                     taken_unix: now,
                     phase: CdnPhase::Taken,
+                    checked: false,
                     origin_secret: StoredSecret(random_hex()),
                     token_key: StoredSecret(random_hex()),
                     hostname: None,
                     certificate: None,
                     over_budget: false,
                     stopped: None,
+                    raised_unix: None,
                     waiting_for: None,
                     failing: None,
                     usage_read_unix: None,
@@ -406,19 +446,30 @@ impl Store {
 
     /// The zone is out of use for good: its secrets go, whose it was stays.
     pub fn cdn_park(&self, zone_id: u64, note: Option<&str>, now: u64) -> Result<()> {
+        self.park(zone_id, note, now, false).map(drop)
+    }
+
+    /// Put a free zone aside, unless a project has taken it since. `true`: done.
+    pub fn cdn_park_free(&self, zone_id: u64, note: &str, now: u64) -> Result<bool> {
+        self.park(zone_id, Some(note), now, true)
+    }
+
+    fn park(&self, zone_id: u64, note: Option<&str>, now: u64, only_free: bool) -> Result<bool> {
         let txn = self.db.begin_write()?;
         let row = get_in(&txn.open_table(CDN_ZONES)?, zone_id)?;
-        let Some(mut row) = row else { return Ok(()) };
+        let Some(mut row) = row.filter(|r| !only_free || r.state == CdnZoneState::Free) else {
+            return Ok(false);
+        };
         let owner = match row.state {
             CdnZoneState::Assigned(a) => {
                 let mut of = txn.open_table(CDN_ZONE_OF_PROJECT)?;
                 of.remove(a.owner.project_id.as_str())?;
                 // It was found in use by somebody else: its traffic isn't this project's.
-                (a.phase != CdnPhase::Taken).then_some(a.owner)
+                a.checked.then_some(a.owner)
             }
-            CdnZoneState::Retiring(t) => t.touched.then_some(t.owner),
+            CdnZoneState::Retiring(t) => t.checked.then_some(t.owner),
             CdnZoneState::Free => None,
-            CdnZoneState::Parked { .. } => return Ok(()),
+            CdnZoneState::Parked { .. } => return Ok(false),
         };
         row.state = CdnZoneState::Parked {
             at_unix: now,
@@ -428,7 +479,7 @@ impl Store {
         put_in(&txn, &row)?;
         txn.open_table(CDN_PURGES)?.remove(key(zone_id).as_str())?;
         txn.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Retire every zone whose project is gone or another incarnation by now: a server from before
@@ -437,7 +488,7 @@ impl Store {
         let txn = self.db.begin_write()?;
         let mut n = 0;
         // Read first: in the loop's head the table would stay open, and retiring opens it again.
-        let rows = all_in(&txn.open_table(CDN_ZONES)?)?;
+        let (rows, _) = readable_in(&txn.open_table(CDN_ZONES)?)?;
         for row in rows {
             if let CdnZoneState::Assigned(a) = &row.state {
                 let id = a.owner.project_id.as_str();

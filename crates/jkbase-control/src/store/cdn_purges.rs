@@ -124,15 +124,24 @@ impl Store {
         Ok(true)
     }
 
-    /// For each zone with something to purge: the next of it, and its number.
+    /// For each zone with something to purge: the next of it, and its number. A damaged row holds
+    /// up its own zone's purges alone, and is reported each time.
     pub fn cdn_next_purges(&self) -> Result<Vec<(u64, CdnPurge, u64)>> {
         let txn = self.db.begin_read()?;
         let mut out = Vec::new();
         for e in txn.open_table(CDN_PURGES)?.iter()? {
             let (k, v) = e?;
-            let zone = k.value().parse().context("a CDN purge row's key")?;
-            let row: CdnPurges =
-                serde_json::from_slice(v.value()).context("a CDN purge row can't be read")?;
+            let (Ok(zone), Ok(row)) = (
+                k.value().parse(),
+                serde_json::from_slice::<CdnPurges>(v.value()),
+            ) else {
+                tracing::error!(
+                    zone = k.value(),
+                    "cdn: ALARM: a zone's purges can't be read; \
+                    deleted files may still be served from it"
+                );
+                continue;
+            };
             if let Some((what, n)) = row.first() {
                 out.push((zone, what, n));
             }

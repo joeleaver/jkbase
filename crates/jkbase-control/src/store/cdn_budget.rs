@@ -265,7 +265,8 @@ impl Store {
         )
     }
 
-    /// Every month `owner` used the CDN in, newest first, over every zone it ever had.
+    /// Every month `owner` used the CDN in, newest first, over every zone it ever had whose row
+    /// can be read.
     pub fn cdn_months(&self, owner: &CdnOwner) -> Result<Vec<CdnMonth>> {
         let zones = self.cdn_zones()?.into_iter().filter(|r| {
             Some(owner)

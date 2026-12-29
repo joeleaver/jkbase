@@ -254,7 +254,7 @@ pub struct CdnBudgetSet {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CdnZoneInfo {
     pub zone_id: u64,
-    /// `free`, `assigned`, `retiring` or `parked`.
+    /// `free`, `assigned`, `retiring` or `parked`; `damaged` if its row can't be read.
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,

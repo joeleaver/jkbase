@@ -5,10 +5,11 @@ use super::*;
 use jkbase_cdn::{CdnError, Certificate};
 use sha2::{Digest, Sha256};
 
+const OVER: &str = "this month's CDN budget is used up, or 0";
+
 impl Cdn {
-    /// Look at a zone just taken. **Nothing is changed in one that isn't unused**: records and
-    /// provider can disagree, as after restoring an older control store, and then it may be
-    /// serving somebody.
+    /// Look at a zone just taken. **Nothing is changed in one that isn't unused** (P0-CDN-8): it
+    /// may be serving somebody.
     pub(super) async fn check_unused(&self, zone: ZoneId, a: &CdnAssignment, now: u64) -> Step {
         let why = match self.provider.read(zone, None).await {
             Ok(z) => z.unused().err(),
@@ -16,11 +17,24 @@ impl Cdn {
             Err(e) => return Err(e.into()),
         };
         let Some(why) = why else {
-            // From here on what is in the zone is ours, a half-done setup included.
-            return self.go(zone, a, CdnPhase::SettingUp);
+            // From here on what is in the zone is ours, a half-done setup included. On record
+            // whatever was chosen since: it stays true.
+            self.change(zone, &a.owner, |a| {
+                a.checked = true;
+                if a.phase == CdnPhase::Taken {
+                    a.phase = CdnPhase::SettingUp;
+                }
+            })?;
+            return Ok(());
         };
         tracing::error!(%zone, "cdn: a free zone can't be used ({why}); it is parked, look at it");
+        let left = |a: &CdnAssignment| matches!(a.phase, CdnPhase::Leaving { .. } | CdnPhase::Off);
+        let wants = (self.store.cdn_zone_of(&a.owner.project_id)?)
+            .is_some_and(|(z, a)| z == zone.get() && !left(&a));
         self.store.cdn_park(zone.get(), Some(&why), now)?;
+        if !wants {
+            return Ok(());
+        }
         // The project still wants one. `Cdn::switch_on` goes on with it, or the next pass.
         if let Err(refusal) = self.store.cdn_take_zone(&a.owner.project_id, now)? {
             tracing::error!(project_id = %a.owner.project_id, "cdn: no other zone: {refusal}");
@@ -40,21 +54,30 @@ impl Cdn {
     }
 
     pub(super) async fn set_up(&self, zone: ZoneId, a: &CdnAssignment, now: u64) -> Step {
+        if a.hostname.is_some() {
+            // Set up before, and that broke off or was undone half-way: it may be open, and DNS
+            // may lead there. Before anything that may end this early.
+            self.shut(zone, now).await?;
+        }
         let left = self.left(zone, a, now)?;
         if left.over {
-            return Err(CdnTrouble::Waiting(
-                "this month's CDN budget is used up, or 0".into(),
-            ));
+            return Err(CdnTrouble::Waiting(OVER.into()));
         }
         // Asked first: without it there is nothing to set up for, and nothing is touched.
         let (host, cert) = self.files_host(a).await?;
         let blocked = self.wanted(zone, a, true)?;
+        // Found unused once, which may be a while ago.
+        only_ours(
+            &self.provider.read(zone, None).await?,
+            a.hostname.as_deref(),
+        )?;
         self.provider.configure(zone, &blocked).await?;
         // On record before the zone has it, so that switching off or deleting takes it off again
         // whatever happens in between.
         self.change(zone, &a.owner, |a| a.hostname = Some(host.clone()))?;
         // Whatever an earlier time of service left.
         self.provider.purge_zone(zone).await?;
+        self.change(zone, &a.owner, |a| a.raised_unix = Some(now))?;
         let read = self.confirm_cap(zone, &blocked, left.cap).await?;
         only_ours(&read, Some(&host))?;
         as_wanted(&read)?;
@@ -64,6 +87,17 @@ impl Cdn {
             (a.over_budget, a.stopped) = (false, None)
         })?;
         self.go(zone, a, CdnPhase::Ready)
+    }
+
+    /// Refuse every request to a zone that isn't set up, and read what it had delivered.
+    async fn shut(&self, zone: ZoneId, now: u64) -> Step {
+        if !self.provider.read(zone, None).await?.blocked {
+            self.provider.set_blocked(zone, true).await?;
+        }
+        if let Err(e) = self.poll_figures(zone, now).await {
+            tracing::warn!(%zone, "cdn: the usage of a zone being set up can't be read: {e}");
+        }
+        Ok(())
     }
 
     /// The files hostname and its certificate, now.
@@ -123,12 +157,19 @@ impl Cdn {
         Ok(read)
     }
 
-    /// Everything is ready: let visitors come.
-    pub(super) async fn point_here(&self, zone: ZoneId, a: &CdnAssignment) -> Step {
+    /// Everything is ready: let visitors come, if the budget lets them (P0-CDN-9). They may be
+    /// coming already: DNS was changed and the answer lost, or never led away since the CDN was
+    /// last on.
+    pub(super) async fn make_public(&self, zone: ZoneId, a: &CdnAssignment, now: u64) -> Step {
         let Some(host) = &a.hostname else {
             return self.go(zone, a, CdnPhase::SettingUp);
         };
+        self.keep(zone, a, now).await?;
+        if self.change(zone, &a.owner, |_| ())?.over_budget {
+            return Err(CdnTrouble::Waiting(OVER.into()));
+        }
         let read = self.provider.read(zone, None).await?;
+        self.dns.forget(zone);
         let pointed = self.files.point_at_zone(host, &read.cname).await;
         pointed.map_err(CdnTrouble::Failed)?;
         tracing::info!(project_id = %a.owner.project_id, %zone, "cdn: serving");

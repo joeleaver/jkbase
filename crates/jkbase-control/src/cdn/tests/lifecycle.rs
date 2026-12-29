@@ -78,7 +78,7 @@ async fn deleting_survives_a_crash_at_every_call() {
             w.restart();
             let _ = w.cdn.finish_retiring("a", NOW + 2 * DNS_WAIT_SECS).await;
             let last = w.cdn.finish_retiring("a", NOW + 3 * DNS_WAIT_SECS).await;
-            assert_eq!(last, Ok(()), "call {n}, {done}");
+            assert_eq!(last, Ok(Retired::Done), "call {n}, {done}");
             assert!(w.parked(11));
             let z = w.zone(11);
             assert!(z.blocked && z.cap == 1 && z.hostnames.is_empty());
@@ -104,22 +104,25 @@ async fn deleting_blocks_at_once_and_keeps_the_name_until_dns_is_clear() {
     w.store.tombstone_project("a").unwrap();
     // Origin feeds it nothing from that moment on.
     assert_eq!(w.cdn.origin_zone(&header, NOW), None);
-    assert!(w.cdn.finish_retiring("a", NOW).await.is_err());
+    let first = w.cdn.finish_retiring("a", NOW).await;
+    assert_eq!(first, Ok(Retired::Until(NOW + DNS_WAIT_SECS)));
     assert!(w.zone(11).blocked);
-    // However long it takes.
-    assert!(w.cdn.finish_retiring("a", NOW + 86400).await.is_err());
+    // However long it takes; and by then somebody has to look. A delete is dated by the clock.
+    let late = crate::auth::timestamp() + 86400;
+    assert!(w.cdn.finish_retiring("a", late).await.is_err());
     assert_eq!(w.zone(11).hostnames.len(), 1);
     w.files.slow.store(false, Ordering::Relaxed);
-    assert!(w.cdn.finish_retiring("a", NOW + 86400).await.is_err());
+    assert!(w.cdn.finish_retiring("a", late).await.is_err());
     // Its record is back, so the wait starts anew.
     w.files.slow.store(true, Ordering::Relaxed);
-    assert!(w.cdn.finish_retiring("a", NOW + 90000).await.is_err());
+    assert!(w.cdn.finish_retiring("a", late + 3600).await.is_err());
     w.files.slow.store(false, Ordering::Relaxed);
-    assert!(w.cdn.finish_retiring("a", NOW + 90001).await.is_err());
+    assert!(w.cdn.finish_retiring("a", late + 3601).await.is_err());
     assert_eq!(w.zone(11).hostnames.len(), 1);
     w.check();
-    let end = NOW + 90001 + DNS_WAIT_SECS;
-    w.cdn.finish_retiring("a", end).await.unwrap();
+    let end = late + 3601 + DNS_WAIT_SECS;
+    let last = w.cdn.finish_retiring("a", end).await;
+    assert_eq!(last, Ok(Retired::Done));
     assert!(w.parked(11));
     // Never anybody's again, not even the same name's.
     w.store.clear_project_tombstone("a").unwrap();
@@ -272,8 +275,62 @@ async fn without_a_files_address_nothing_is_touched() {
     assert_eq!(s.waiting_for.as_deref(), Some("no files address"));
     // Deleted before it had a name: nothing to wait for.
     w.store.tombstone_project("a").unwrap();
-    w.cdn.finish_retiring("a", NOW).await.unwrap();
+    let done = w.cdn.finish_retiring("a", NOW).await;
+    assert_eq!(done, Ok(Retired::Done));
     assert!(w.parked(11));
+}
+
+/// Our records call the zone free and it is somebody's; the first look at it fails. Whatever is
+/// done with the project then, nothing is written there and nobody else is given it.
+#[tokio::test]
+async fn nothing_is_written_to_a_zone_that_wasnt_found_unused() {
+    for then in ["on", "restart", "delete", "budget"] {
+        let mut w = World::new(1);
+        // No hostname that would give it away later.
+        w.change(11, |z| z.foreign_rules = 1);
+        w.bunny.down();
+        w.on("a").await.unwrap();
+        w.cdn.switch_off("a", NOW).await.unwrap();
+        w.on("a").await.unwrap();
+        w.cdn.switch_off("a", NOW).await.unwrap();
+        w.bunny.mend();
+        match then {
+            "delete" => {
+                w.store.tombstone_project("a").unwrap();
+                let done = w.cdn.finish_retiring("a", NOW).await;
+                assert_eq!(done, Ok(Retired::Done));
+            }
+            "budget" => {
+                w.cdn.set_budget("a", 5 * TB, NOW).await.unwrap();
+                w.cdn.set_budget("a", 0, NOW).await.unwrap();
+            }
+            _ => {
+                if then == "restart" {
+                    w.restart();
+                }
+                assert_eq!(w.on("a").await, Err(CdnRefusal::PoolEmpty));
+            }
+        }
+        w.cdn.pass(NOW + DNS_WAIT_SECS).await;
+        let calls = w.bunny.calls();
+        assert!(calls.iter().all(|c| c == "read 11"), "{then}: {calls:?}");
+        assert_eq!(w.on("b").await, Err(CdnRefusal::PoolEmpty), "{then}");
+        assert_eq!(w.parked(11), then != "budget", "{then}");
+    }
+}
+
+#[tokio::test]
+async fn a_zone_is_worked_on_by_one_at_a_time() {
+    let w = World::new(1);
+    let (x, y, ()) = tokio::join!(w.on("a"), w.on("a"), w.cdn.pass(NOW));
+    x.unwrap();
+    y.unwrap();
+    let calls = w.bunny.calls();
+    for once in ["configure 11", "add hostname 11", "unblock 11"] {
+        let n = calls.iter().filter(|c| *c == once).count();
+        assert_eq!(n, 1, "{once}: {calls:?}");
+    }
+    assert_eq!(w.phase("a"), Some(CdnPhase::Serving));
 }
 
 #[tokio::test]

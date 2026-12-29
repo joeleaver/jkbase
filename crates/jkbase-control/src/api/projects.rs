@@ -220,7 +220,8 @@ pub(super) async fn get_project(
 /// `DELETE /projects/{id}`. The row is swapped for a tombstone FIRST (one transaction), so the
 /// id can't be re-registered — by anyone — until every piece of its state is gone; then the
 /// cleanup runs (see `project_delete`). 204 = fully reaped; 202 = the project is deleted but
-/// part of its cleanup failed and will be retried (the id stays reserved meanwhile).
+/// part of its cleanup failed and will be retried, or has to wait (the id stays reserved
+/// meanwhile). What it says is for its owner.
 pub(super) async fn delete_project(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
@@ -246,19 +247,18 @@ pub(super) async fn delete_project(
     // cleanup, and so long before the id can be registered again.
     resync_served(&state, &id);
     info!(project_id = %id, "project tombstoned; reaping its state");
-    if finish_project_delete(&state, &id).await {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        (
-            StatusCode::ACCEPTED,
-            Json(ErrorResponse {
-                error: format!(
-                    "project '{id}' is deleted; some of its cleanup failed and is being retried"
-                ),
-            }),
-        )
-            .into_response()
-    }
+    let error = match finish_project_delete(&state, &id).await {
+        Reaped::Wholly => return StatusCode::NO_CONTENT.into_response(),
+        Reaped::Until(at) => format!(
+            "project '{id}' is deleted. Its files address is being taken off the CDN, finished \
+             in about {} minutes; until then the name can't be used again",
+            at.saturating_sub(auth::timestamp()).div_ceil(60).max(1)
+        ),
+        Reaped::Failed => {
+            format!("project '{id}' is deleted; some of its cleanup failed and is being retried")
+        }
+    };
+    (StatusCode::ACCEPTED, Json(ErrorResponse { error })).into_response()
 }
 
 fn project_exists(id: &str) -> Response {

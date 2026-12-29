@@ -310,3 +310,69 @@ async fn an_owner_hears_how_long_the_budget_lasts_at_this_speed() {
     w.cdn.pass(now + 7200).await;
     assert!(matches!(pace(now + 7200), CdnPace::NoFreshFigures { .. }));
 }
+
+/// DNS may lead to a zone before that is on record: the answer to pointing it there was lost, or
+/// it was switched off and on again. It is held to the budget all the same, and isn't pointed at
+/// with nothing left to spend.
+#[tokio::test]
+async fn a_zone_visitors_may_reach_is_held_to_the_budget() {
+    for off_and_on in [false, true] {
+        let w = World::new(1);
+        w.files.lost.store(!off_and_on, Ordering::Relaxed);
+        w.on("a").await.unwrap();
+        if off_and_on {
+            w.files.slow.store(true, Ordering::Relaxed);
+            w.cdn.switch_off("a", NOW).await.unwrap();
+            w.files.lost.store(true, Ordering::Relaxed);
+            w.on("a").await.unwrap();
+        }
+        assert_eq!(w.phase("a"), Some(CdnPhase::Ready));
+        assert!(w.files.led("a.files.test").is_some() && !w.zone(11).blocked);
+        w.delivered(11, 2 * TB);
+        w.cdn.pass(NOW + 60).await;
+        assert!(w.zone(11).blocked, "{off_and_on}");
+        assert_eq!(told(&w)[0].1, 100);
+    }
+    let w = World::new(1);
+    w.on("a").await.unwrap();
+    w.cdn.switch_off("a", NOW).await.unwrap();
+    assert!(w.files.led("a.files.test").is_none());
+    w.delivered(11, 2 * TB);
+    w.on("a").await.unwrap();
+    assert!(w.files.led("a.files.test").is_none() && w.zone(11).blocked);
+}
+
+#[tokio::test]
+async fn a_raise_and_a_stop_at_once_end_as_the_record_says() {
+    for (x, y) in [(5 * TB, 0), (0, 5 * TB)] {
+        let w = World::new(1);
+        w.on("a").await.unwrap();
+        w.delivered(11, TB);
+        w.cdn.pass(NOW).await;
+        let (a, b) = tokio::join!(w.cdn.set_budget("a", x, NOW), w.cdn.set_budget("a", y, NOW));
+        a.unwrap();
+        b.unwrap();
+        let (_, a) = w.store.cdn_zone_of("a").unwrap().unwrap();
+        let bytes = w.store.cdn_budget(&a.owner).unwrap().unwrap().bytes;
+        assert_eq!(bytes, y);
+        assert_eq!((w.zone(11).blocked, a.over_budget), (y == 0, y == 0));
+        assert_eq!(w.zone(11).cap, y.max(1));
+    }
+}
+
+#[tokio::test]
+async fn a_failed_purge_on_reopening_keeps_the_zone_closed() {
+    let w = World::new(1);
+    w.on("a").await.unwrap();
+    w.delivered(11, 2 * TB);
+    w.cdn.pass(NOW).await;
+    w.cdn.purge("a", CdnPurge::File("/gone".into())).unwrap();
+    // The zone is read, then purged.
+    w.bunny.fail_in(1, false);
+    let set = w.cdn.set_budget("a", 5 * TB, NOW).await.unwrap().unwrap();
+    assert!(!set.in_force && set.problem.unwrap().starts_with("purge"));
+    assert!(w.zone(11).blocked && w.zone(11).cap == 2 * TB);
+    w.cdn.pass(NOW).await;
+    assert!(!w.zone(11).blocked && w.zone(11).cap == 5 * TB);
+    assert!(!w.store.cdn_purges_waiting("a").unwrap());
+}

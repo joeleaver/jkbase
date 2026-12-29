@@ -32,8 +32,8 @@ impl fmt::Display for ZoneId {
 pub struct Cap(NonZeroU64);
 
 impl Cap {
-    /// For a zone that should deliver nothing. The block rule is what stops it; this is the limit
-    /// if the rule fails.
+    /// For a zone that should deliver nothing. The block rule is what stops it; this does if the
+    /// rule fails: a cap of one byte is accepted, and stopped a zone at once (measured).
     pub const LOWEST: Cap = Cap(NonZeroU64::MIN);
 
     /// The cap for `bytes` left to spend: with nothing left, the lowest, never "no limit".

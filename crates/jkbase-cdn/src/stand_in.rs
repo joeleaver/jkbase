@@ -1,5 +1,6 @@
 //! A provider in memory. It keeps what it is told as Bunny does, can fail or "crash" at any chosen
 //! call, before or after doing it, and keeps a list of what was asked, so a test can check order.
+//! Each call lets others run first, as one over a network does.
 
 use crate::*;
 use async_trait::async_trait;
@@ -166,6 +167,7 @@ fn differences(z: &StandInZone, want: &Wanted) -> Vec<String> {
 #[async_trait]
 impl CdnProvider for StandIn {
     async fn read(&self, zone: ZoneId, wanted: Option<&Wanted>) -> Result<Zone, CdnError> {
+        tokio::task::yield_now().await;
         self.call("read", Some(zone), |z| Zone {
             id: zone,
             cname: format!("z{zone}.cdn.test"),
@@ -185,6 +187,7 @@ impl CdnProvider for StandIn {
     }
 
     async fn configure(&self, zone: ZoneId, wanted: &Wanted) -> Result<(), CdnError> {
+        tokio::task::yield_now().await;
         self.call("configure", Some(zone), |z| {
             z.wanted = Some(wanted.clone());
             z.blocked = wanted.blocked;
@@ -194,11 +197,13 @@ impl CdnProvider for StandIn {
     }
 
     async fn set_blocked(&self, zone: ZoneId, on: bool) -> Result<(), CdnError> {
+        tokio::task::yield_now().await;
         let what = if on { "block" } else { "unblock" };
         self.call(what, Some(zone), |z| z.blocked = on)
     }
 
     async fn set_cap(&self, zone: ZoneId, cap: Cap) -> Result<(), CdnError> {
+        tokio::task::yield_now().await;
         self.call("cap", Some(zone), |z| {
             z.cap = cap.get();
             z.live = z.usage.delivered < z.cap;
@@ -206,6 +211,7 @@ impl CdnProvider for StandIn {
     }
 
     async fn add_hostname(&self, zone: ZoneId, host: &str) -> Result<(), CdnError> {
+        tokio::task::yield_now().await;
         if self
             .lock()
             .zones
@@ -233,6 +239,7 @@ impl CdnProvider for StandIn {
         host: &str,
         _cert: &Certificate,
     ) -> Result<(), CdnError> {
+        tokio::task::yield_now().await;
         self.call("certificate", Some(zone), |z| {
             for h in z.hostnames.iter_mut().filter(|h| h.name == host) {
                 (h.certificate, h.force_https) = (true, true);
@@ -241,22 +248,26 @@ impl CdnProvider for StandIn {
     }
 
     async fn remove_hostname(&self, zone: ZoneId, host: &str) -> Result<(), CdnError> {
+        tokio::task::yield_now().await;
         self.call("remove hostname", Some(zone), |z| {
             z.hostnames.retain(|h| h.name != host)
         })
     }
 
     async fn purge_zone(&self, zone: ZoneId) -> Result<(), CdnError> {
+        tokio::task::yield_now().await;
         self.call("purge", Some(zone), |_| ())
     }
 
     async fn purge_file(&self, host: &str, path: &str) -> Result<(), CdnError> {
+        tokio::task::yield_now().await;
         self.call("purge file", None, |_| ())?;
         self.lock().calls.push(format!("  {host}{path}"));
         Ok(())
     }
 
     async fn usage(&self, zone: ZoneId, _month: &Month) -> Result<ZoneUsage, CdnError> {
+        tokio::task::yield_now().await;
         self.call("usage", Some(zone), |z| z.usage.clone())
     }
 }

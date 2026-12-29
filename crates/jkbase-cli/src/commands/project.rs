@@ -114,7 +114,11 @@ pub async fn run(command: ProjectCommand) -> Result<()> {
                 .await
                 .context("failed to connect to platform API")?;
 
-            if resp.status().is_success() {
+            if resp.status() == reqwest::StatusCode::ACCEPTED {
+                // Deleted, and something of it takes longer: what, the server says.
+                let note: ErrorResponse = resp.json().await?;
+                println!("Deleted: {}", note.error);
+            } else if resp.status().is_success() {
                 println!("Deleted project '{name}'");
             } else {
                 let err: ErrorResponse = resp.json().await?;

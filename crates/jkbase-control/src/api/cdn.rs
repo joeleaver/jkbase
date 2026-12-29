@@ -5,7 +5,7 @@
 //! isn't theirs does.
 
 use super::*;
-use crate::cdn::{self, CdnTrouble, retiring};
+use crate::cdn::{self, CdnTrouble, Retired, retiring};
 use crate::store::CdnRefusal;
 use axum::routing::put;
 use jkbase_common::cdn::{AddCdnZones, CdnBudgetSet, SetCdnBudget, SwitchCdn};
@@ -178,14 +178,17 @@ async fn admin_add_zones(
 }
 
 /// The delete's step: the id stays taken until its zone serves nothing and has none of its names.
-pub(super) async fn finish_retiring(state: &AppState, id: &str) -> std::result::Result<(), String> {
+pub(super) async fn finish_retiring(
+    state: &AppState,
+    id: &str,
+) -> std::result::Result<Retired, String> {
     match &state.cdn {
         Some(cdn) => cdn.finish_retiring(id, auth::timestamp()).await,
         None if retiring(&state.store, id)
             .map_err(|e| e.to_string())?
             .is_empty() =>
         {
-            Ok(())
+            Ok(Retired::Done)
         }
         None => {
             Err("the project has a CDN zone, and this server isn't configured to reach it".into())

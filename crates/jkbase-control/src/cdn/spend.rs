@@ -10,6 +10,7 @@
 use super::setup::{as_wanted, only_ours};
 use super::*;
 use crate::store::{CdnStop, cdn_month};
+use jkbase_cdn::Month;
 use jkbase_common::cdn::{
     CdnBudgetSet, CdnMonth, CdnPace, CdnPool, CdnState, CdnSummary, CdnZoneInfo, LATE, PRICING,
 };
@@ -18,8 +19,11 @@ use jkbase_common::cdn::{
 const LATE_FIGURES_SECS: u64 = 2 * 86400;
 /// Usage unread for longer than this is an alarm.
 const USAGE_STALE_SECS: u64 = 15 * 60;
-/// A zone stopped at its cap is back this soon after a raise (seen: 5).
+/// A zone stopped at its cap comes back within 5 seconds of a raise (measured). One look waits
+/// this long for it, so that a raise can say that it is in force,
 const REVIVES_SECS: u32 = 15;
+/// and it isn't called stopped by the provider for this long.
+const SLOW_TO_REVIVE_SECS: u64 = 600;
 
 /// All an owner is told of a failure: the operator has the rest.
 const FAILING: &str = "something at the CDN failed; jkbase tries again every few minutes";
@@ -91,12 +95,62 @@ impl Cdn {
         let month = cdn_month(now);
         if now - month.start_unix < LATE_FIGURES_SECS {
             let last = cdn_month(month.start_unix - 1);
-            let usage = self.provider.usage(zone, &last).await?;
-            self.store.cdn_note_usage(zone.get(), &last.name, &usage)?;
+            // For the bill alone, and asked again at the next look: the budget is this month's.
+            if let Err(e) = self.poll_month(zone, &last).await {
+                tracing::error!(%zone, month = last.name, "cdn: last month's usage can't be read: {e}");
+            }
         }
-        let usage = self.provider.usage(zone, &month).await?;
+        self.poll_month(zone, &month).await
+    }
+
+    async fn poll_month(&self, zone: ZoneId, month: &Month) -> Step {
+        let usage = self.provider.usage(zone, month).await?;
         self.store.cdn_note_usage(zone.get(), &month.name, &usage)?;
         Ok(())
+    }
+
+    /// Make the zone refuse everything, by the block and by its cap, `cap` or the lowest there is
+    /// if the block fails. Each is a stop of its own at the provider, so one that fails must not
+    /// keep the other from being tried. Read back; an error says what holds.
+    pub(super) async fn stop(&self, zone: ZoneId, cap: Cap) -> Step {
+        let was = self.provider.read(zone, None).await;
+        if was.as_ref().is_ok_and(|z| z.cap == 0) {
+            tracing::error!(%zone, "cdn: a zone had no limit at all; setting it again");
+        }
+        let mut wrong = Vec::new();
+        let is_blocked = was.as_ref().is_ok_and(|z| z.blocked);
+        if !is_blocked && let Err(e) = self.provider.set_blocked(zone, true).await {
+            wrong.push(e.to_string());
+        }
+        let cap = if wrong.is_empty() { cap } else { Cap::LOWEST };
+        let is_capped = was.as_ref().is_ok_and(|z| z.cap == cap.get());
+        if !is_capped && let Err(e) = self.provider.set_cap(zone, cap).await {
+            wrong.push(e.to_string());
+        }
+        let holds = match self.provider.read(zone, None).await {
+            Ok(z) if z.blocked && z.cap == cap.get() => return Ok(()),
+            Ok(z) if z.blocked => {
+                "the zone refuses every request, but its monthly cap isn't what it should be".into()
+            }
+            // A cap of a byte stops one at once (measured), if anything was sent.
+            Ok(z) if z.cap == Cap::LOWEST.get() => "the zone isn't blocked; its monthly cap is at \
+                the lowest there is, which stops it soon"
+                .into(),
+            Ok(z) if !z.live => {
+                "the zone isn't blocked and its cap isn't lowered, but the provider has stopped it"
+                    .into()
+            }
+            Ok(z) => format!(
+                "ALARM: THE ZONE STILL SERVES, neither blocked nor at its new cap; the provider's \
+                 cap of {} bytes this month is all that holds it",
+                z.cap
+            ),
+            Err(e) => {
+                wrong.push(e.to_string());
+                "whether the zone is stopped isn't known".into()
+            }
+        };
+        failed(format!("{holds} ({})", wrong.join("; ")))
     }
 
     /// Make the zone's cap and block what the budget says now, from the figures we have.
@@ -109,23 +163,23 @@ impl Cdn {
             CdnPace::NoFreshFigures { .. } => None,
         };
         let read_unix = a.usage_read_unix;
-        if let Some(n) = (self.store).cdn_note_spend(&a.owner, spent, ends, read_unix, now)? {
-            tracing::warn!(project_id = %a.owner.project_id, percent = n.percent, "cdn: {}", n.text());
+        let project_id = &a.owner.project_id;
+        match (self.store).cdn_note_spend(&a.owner, spent, ends, read_unix, now) {
+            Ok(None) => {}
+            Ok(Some(n)) => tracing::warn!(%project_id, percent = n.percent, "cdn: {}", n.text()),
+            // No reason not to hold the zone to it.
+            Err(e) => {
+                tracing::error!(%project_id, "cdn: can't note what the owner is to hear: {e:#}")
+            }
         }
         if left.over {
             if !a.over_budget {
                 // Before the block, or a crash between them would leave it on for good.
                 self.change(zone, &a.owner, |a| a.over_budget = true)?;
             }
+            self.stop(zone, left.cap).await?;
             let blocked = self.wanted(zone, a, true)?;
-            if !self.provider.read(zone, None).await?.blocked {
-                self.provider.set_blocked(zone, true).await?;
-            }
-            let read = self.confirm_cap(zone, &blocked, left.cap).await?;
-            if !read.blocked {
-                return failed("the budget is used up and the provider doesn't block the zone");
-            }
-            return Ok(read);
+            return Ok(self.provider.read(zone, Some(&blocked)).await?);
         }
         let wanted = self.wanted(zone, a, a.over_budget)?;
         let mut read = self.provider.read(zone, Some(&wanted)).await?;
@@ -134,21 +188,33 @@ impl Cdn {
             self.settle_purges(zone).await?;
         }
         let was = read.cap;
+        let mut raised = a.raised_unix;
+        if left.cap.get() > was {
+            // Before it is: the answer may be lost.
+            raised = Some(now);
+            self.change(zone, &a.owner, |a| a.raised_unix = raised)?;
+        }
         if left.cap.get() != was {
             read = self.confirm_cap(zone, &wanted, left.cap).await?;
         }
-        if left.cap.get() > was {
-            for _ in 0..REVIVES_SECS {
-                if read.live {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                read = self.provider.read(zone, Some(&wanted)).await?;
+        let reviving = raised.is_some_and(|at| now.saturating_sub(at) < SLOW_TO_REVIVE_SECS);
+        for _ in 0..REVIVES_SECS {
+            if read.live || !reviving {
+                break;
             }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            read = self.provider.read(zone, Some(&wanted)).await?;
         }
         if a.over_budget {
             read = self.open(zone, a, left.cap).await?;
             self.change(zone, &a.owner, |a| a.over_budget = false)?;
+        }
+        if !read.live && reviving {
+            return Err(CdnTrouble::Waiting(
+                "the monthly limit at the CDN was raised, and the CDN is still bringing the files \
+                 address back"
+                    .into(),
+            ));
         }
         let here = self.store.cdn_usage(zone.get(), &cdn_month(now).name)?;
         let stopped = match read.live {
@@ -162,8 +228,11 @@ impl Cdn {
         if read.live && a.stopped == Some(CdnStop::Account) {
             self.provider.purge_zone(zone).await?;
         }
-        if stopped != a.stopped {
-            self.change(zone, &a.owner, |a| a.stopped = stopped)?;
+        if stopped != a.stopped || (read.live && raised.is_some()) {
+            self.change(zone, &a.owner, |a| {
+                a.stopped = stopped;
+                a.raised_unix = a.raised_unix.filter(|_| !read.live);
+            })?;
         }
         match stopped {
             None => Ok(read),
@@ -240,6 +309,7 @@ impl Cdn {
                 Some((z, a))
                     if z == zone_id
                         && a.owner == owner
+                        && a.checked
                         && matches!(
                             a.phase,
                             CdnPhase::Ready | CdnPhase::Serving | CdnPhase::Leaving { .. }
@@ -252,7 +322,12 @@ impl Cdn {
                     }
                 }
                 Some((_, a)) if a.phase == CdnPhase::Off => None,
-                Some((z, _)) => self.steps(z, now).await.err(),
+                // Not open to anyone yet. Waiting for something else than the provider is no
+                // problem of the budget's.
+                Some((z, _)) => match self.steps(z, now).await {
+                    Err(e @ CdnTrouble::Failed(_)) => Some(e),
+                    Ok(()) | Err(CdnTrouble::Waiting(_) | CdnTrouble::Until(..)) => None,
+                },
                 None => None,
             }
         };
@@ -350,7 +425,7 @@ pub fn summary(
 
 /// The pool, for the operator.
 pub fn pool(store: &Store, offered: bool) -> anyhow::Result<CdnPool> {
-    let zones: Vec<CdnZoneInfo> = (store.cdn_zones()?.into_iter())
+    let mut zones: Vec<CdnZoneInfo> = (store.cdn_zones()?.into_iter())
         .map(|r| {
             let (state, owner, note) = match r.state {
                 CdnZoneState::Free => ("free", None, None),
@@ -368,6 +443,15 @@ pub fn pool(store: &Store, offered: bool) -> anyhow::Result<CdnPool> {
             }
         })
         .collect();
+    let bad = store.cdn_unreadable_zones()?.into_iter();
+    zones.extend(bad.filter_map(|id| {
+        Some(CdnZoneInfo {
+            zone_id: id.parse().ok()?,
+            state: "damaged".into(),
+            project_id: None,
+            note: Some("its row can't be read, so nobody watches it".into()),
+        })
+    }));
     Ok(CdnPool {
         offered,
         free: zones.iter().filter(|z| z.state == "free").count(),

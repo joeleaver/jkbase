@@ -14,6 +14,10 @@
 //!   what is sent until either happens is billed (docs/cdn-operations.md).
 //! - **P0-CDN-7: DNS first.** A hostname comes off a zone only once nobody is told of the zone any
 //!   more: another customer of the provider could claim the name and answer in our place.
+//! - **P0-CDN-8: nothing is written to a zone before it was found unused**
+//!   ([`CdnAssignment::checked`]), whatever happens to the project meanwhile.
+//! - **P0-CDN-9: wherever visitors may reach a zone, its use is read and held to the budget**:
+//!   from before DNS is pointed at it until nobody is sent there any more.
 
 pub mod pace;
 mod purge;
@@ -23,30 +27,28 @@ mod setup;
 mod spend;
 #[cfg(test)]
 mod tests;
+mod wait;
+mod watch;
 
 pub use purge::purge_loop;
-pub use retire::DNS_WAIT_SECS;
 pub use seam::{FilesAddress, NoFilesAddress, OriginZone};
 pub use spend::{pool, set_budget, summary};
+pub use wait::DNS_WAIT_SECS;
 
 use crate::store::{
     CdnAssignment, CdnOwner, CdnPhase, CdnRefusal, CdnZoneRow, CdnZoneState, Store,
 };
-use futures_util::StreamExt;
 use jkbase_cdn::{Cap, CdnProvider, Secret, TokenKey, Wanted, Zone, ZoneId};
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::Notify;
 
-/// Zones looked at at once, so that one the provider is slow about doesn't hold up the others'
-/// cut-off.
-const AT_ONCE: usize = 8;
-/// How often a zone without traffic is looked at.
-const REST_SECS: u64 = 300;
 /// Free zones at which the log starts asking for more.
 const POOL_LOW: usize = 3;
+/// A deleted project's zone that takes longer than this is a failure, whatever it waits for.
+const RETIRED_WITHIN_SECS: u64 = 3600;
 
 pub struct Cdn {
     store: Store,
@@ -58,6 +60,8 @@ pub struct Cdn {
     busy: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
     /// There is something to purge.
     purges: Notify,
+    dns: wait::DnsWaits,
+    watch: watch::Watch,
 }
 
 /// Why a zone isn't further.
@@ -65,6 +69,8 @@ pub struct Cdn {
 pub enum CdnTrouble {
     /// Nothing is wrong; it takes time or something that isn't there yet. The owner is told.
     Waiting(String),
+    /// The same, until about this time: nothing but time is missing.
+    Until(String, u64),
     /// For the operator alone: it may be about the provider's account.
     Failed(String),
 }
@@ -72,7 +78,7 @@ pub enum CdnTrouble {
 impl fmt::Display for CdnTrouble {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Waiting(s) | Self::Failed(s) => f.write_str(s),
+            Self::Waiting(s) | Self::Until(s, _) | Self::Failed(s) => f.write_str(s),
         }
     }
 }
@@ -90,6 +96,18 @@ impl From<anyhow::Error> for CdnTrouble {
 }
 
 type Step<T = ()> = Result<T, CdnTrouble>;
+
+/// How far a deleted project's zones are out of use. That something failed is an error instead.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Retired {
+    Done,
+    /// Nothing is wrong: resolvers may have the old answer until about then.
+    Until(u64),
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn failed<T>(why: impl Into<String>) -> Step<T> {
     Err(CdnTrouble::Failed(why.into()))
@@ -109,6 +127,8 @@ impl Cdn {
             origin_host,
             busy: Default::default(),
             purges: Notify::new(),
+            dns: Default::default(),
+            watch: Default::default(),
         }
     }
 
@@ -150,7 +170,8 @@ impl Cdn {
                 Ok(z) => z,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-            self.advance(zone, now).await;
+            // What stops it is on record for them.
+            let _ = self.advance(zone, now).await;
             if (self.store.cdn_zone_of(project_id)?).is_some_and(|(z, _)| z == zone) {
                 break;
             }
@@ -177,97 +198,49 @@ impl Cdn {
                 );
             }
         })?;
-        self.advance(zone, now).await;
+        let _ = self.advance(zone, now).await;
         Ok(())
     }
 
-    /// Take a deleted project's zones out of use, as far as it goes now. `Err` until it is done:
-    /// the project's name must not be registered again while a zone still answers to it.
-    pub async fn finish_retiring(&self, project_id: &str, now: u64) -> Result<(), String> {
-        for zone in retiring(&self.store, project_id).map_err(|e| e.to_string())? {
-            self.advance(zone, now).await;
-        }
-        let left = retiring(&self.store, project_id).map_err(|e| e.to_string())?;
-        if left.is_empty() {
-            return Ok(());
-        }
-        Err(format!(
-            "CDN zone {} is still being taken out of use",
-            left[0]
-        ))
-    }
-
-    /// Look at every zone in use, now and `every` so often. It bounds how much is sent past a
-    /// budget, along with how late the provider's figures are.
-    pub async fn run(self: Arc<Self>, every: Duration) {
-        let mut tick = tokio::time::interval(every);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            self.pass(crate::auth::timestamp()).await;
-        }
-    }
-
-    pub async fn pass(&self, now: u64) {
-        match self.store.cdn_retire_orphans(now) {
-            Ok(0) => {}
-            Ok(n) => tracing::warn!(
-                zones = n,
-                "cdn: taking zones of deleted projects out of use"
-            ),
-            Err(e) => tracing::error!(error = %e, "cdn: can't look for deleted projects' zones"),
-        }
-        let zones = match self.store.cdn_zones() {
-            Ok(z) => z,
-            Err(e) => {
-                tracing::error!(error = %e, "cdn: can't read the zones; the provider's caps hold");
-                return;
+    /// Take a deleted project's zones out of use, as far as it goes now. The project's name must
+    /// not be registered again before it is [`Retired::Done`]: a zone still answers to it.
+    pub async fn finish_retiring(&self, project_id: &str, now: u64) -> Result<Retired, String> {
+        let mut until = None;
+        for (zone, since) in retiring(&self.store, project_id).map_err(|e| e.to_string())? {
+            let what = format!("CDN zone {zone} is still being taken out of use");
+            match self.advance(zone, now).await {
+                Ok(()) => {}
+                Err(CdnTrouble::Until(_, at))
+                    if now.saturating_sub(since) <= RETIRED_WITHIN_SECS =>
+                {
+                    until = until.max(Some(at));
+                }
+                Err(CdnTrouble::Failed(why)) => return Err(format!("{what}: {why}")),
+                Err(slow) => return Err(format!("{what}, longer than it should take: {slow}")),
             }
-        };
-        let used = zones.iter().filter(|r| match &r.state {
-            CdnZoneState::Assigned(a) => !self.resting(a, now),
-            CdnZoneState::Retiring(_) => true,
-            CdnZoneState::Free | CdnZoneState::Parked { .. } => false,
-        });
-        let ids: Vec<u64> = used.map(|r| r.zone_id).collect();
-        futures_util::stream::iter(ids.into_iter().map(|id| self.advance(id, now)))
-            .buffer_unordered(AT_ONCE)
-            .collect::<()>()
-            .await;
-    }
-
-    /// Nothing moved in it for an hour and nothing is wrong: it is looked at less often, for the
-    /// account's API limits. One past half its budget never rests.
-    fn resting(&self, a: &CdnAssignment, now: u64) -> bool {
-        let ago = |t: Option<u64>| t.and_then(|t| now.checked_sub(t));
-        let quiet = a.phase == CdnPhase::Serving
-            && a.waiting_for.is_none()
-            && a.failing.is_none()
-            && ago(a.figures.last().map(|f| f.from_unix)).is_some_and(|s| s > 3600)
-            && ago(a.usage_read_unix).is_some_and(|s| s < REST_SECS);
-        quiet
-            && match (
-                self.store.cdn_budget(&a.owner),
-                self.store.cdn_spent(&a.owner, now),
-            ) {
-                (Ok(Some(b)), Ok(spent)) => spent < b.bytes / 2,
-                _ => false,
-            }
+        }
+        if let Some(at) = until {
+            return Ok(Retired::Until(at));
+        }
+        match retiring(&self.store, project_id).map_err(|e| e.to_string())? {
+            left if left.is_empty() => Ok(Retired::Done),
+            left => Err(format!("CDN zone {} is still in use", left[0].0)),
+        }
     }
 
     /// Take `zone_id` as far as it goes now, and record what stops it.
-    pub async fn advance(&self, zone_id: u64, now: u64) {
+    pub async fn advance(&self, zone_id: u64, now: u64) -> Step {
         let _one_at_a_time = self.lock(zone_id).await;
         let result = self.steps(zone_id, now).await;
-        let (waiting, failing) = match result {
+        let (waiting, failing) = match &result {
             Ok(()) => (None, None),
-            Err(CdnTrouble::Waiting(w)) => {
+            Err(CdnTrouble::Waiting(w) | CdnTrouble::Until(w, _)) => {
                 tracing::info!(zone_id, "cdn: waiting: {w}");
-                (Some(w), None)
+                (Some(w.clone()), None)
             }
             Err(CdnTrouble::Failed(w)) => {
                 tracing::error!(zone_id, "cdn: {w}");
-                (None, Some(w))
+                (None, Some(w.clone()))
             }
         };
         if let Ok(Some(CdnZoneRow {
@@ -281,11 +254,12 @@ impl Cdn {
                 (a.waiting_for, a.failing) = (waiting, failing)
             });
         }
+        result
     }
 
     async fn lock(&self, zone_id: u64) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
-            let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut busy = lock(&self.busy);
             busy.entry(zone_id).or_default().clone()
         };
         lock.lock_owned().await
@@ -303,10 +277,17 @@ impl Cdn {
             match row.state {
                 CdnZoneState::Free | CdnZoneState::Parked { .. } => return Ok(()),
                 CdnZoneState::Retiring(t) => return self.retire(zone, &t, now).await,
+                // P0-CDN-8: past here everything writes.
+                CdnZoneState::Assigned(a) if !a.checked => match a.phase {
+                    CdnPhase::Off => return Ok(()),
+                    // Nothing of ours is in it to take out.
+                    CdnPhase::Leaving { .. } => self.go(zone, &a, CdnPhase::Off)?,
+                    _ => self.check_unused(zone, &a, now).await?,
+                },
                 CdnZoneState::Assigned(a) => match a.phase {
-                    CdnPhase::Taken => self.check_unused(zone, &a, now).await?,
+                    CdnPhase::Taken => self.go(zone, &a, CdnPhase::SettingUp)?,
                     CdnPhase::SettingUp => self.set_up(zone, &a, now).await?,
-                    CdnPhase::Ready => self.point_here(zone, &a).await?,
+                    CdnPhase::Ready => self.make_public(zone, &a, now).await?,
                     CdnPhase::Serving => return self.keep(zone, &a, now).await,
                     CdnPhase::Leaving { dns_clear_unix } => {
                         self.leave(zone, &a, dns_clear_unix, now).await?
@@ -337,8 +318,8 @@ impl Cdn {
         })
     }
 
-    /// Set the zone's cap if it isn't `cap`, and return the zone as read after that. No other
-    /// place sets one.
+    /// Set the zone's cap if it isn't `cap`, and return the zone as read after that. Only
+    /// [`Cdn::stop`] sets one too.
     async fn confirm_cap(&self, zone: ZoneId, wanted: &Wanted, cap: Cap) -> Step<Zone> {
         let read = self.provider.read(zone, Some(wanted)).await?;
         if read.cap == cap.get() {
@@ -365,13 +346,16 @@ impl Cdn {
     }
 }
 
-/// `project_id`'s zones that are still on their way out.
-pub fn retiring(store: &Store, project_id: &str) -> anyhow::Result<Vec<u64>> {
-    let of_it = |r: &CdnZoneRow| matches!(&r.state, CdnZoneState::Retiring(t) if t.owner.project_id == project_id);
-    let zones = store.cdn_zones()?;
-    Ok(zones
-        .iter()
-        .filter(|r| of_it(r))
-        .map(|r| r.zone_id)
-        .collect())
+/// `project_id`'s zones that are still on their way out, and since when. An error while a zone's
+/// row can't be read: it may be one of them, and the name must stay taken then.
+pub fn retiring(store: &Store, project_id: &str) -> anyhow::Result<Vec<(u64, u64)>> {
+    let bad = store.cdn_unreadable_zones()?;
+    anyhow::ensure!(bad.is_empty(), "can't read the rows of CDN zones {bad:?}");
+    let of_it = |r: &CdnZoneRow| match &r.state {
+        CdnZoneState::Retiring(t) if t.owner.project_id == project_id => {
+            Some((r.zone_id, t.since_unix))
+        }
+        _ => None,
+    };
+    Ok(store.cdn_zones()?.iter().filter_map(of_it).collect())
 }

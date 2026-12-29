@@ -22,6 +22,8 @@ struct Files {
     /// DNS answers with the old record still, whatever it was changed to.
     slow: AtomicBool,
     missing: AtomicBool,
+    /// DNS is changed, and that it was, isn't heard.
+    lost: AtomicBool,
 }
 
 impl Files {
@@ -45,7 +47,10 @@ impl FilesAddress for Files {
 
     async fn point_at_zone(&self, host: &str, cname: &str) -> Result<(), String> {
         (self.dns.lock().unwrap()).insert(host.into(), cname.into());
-        Ok(())
+        match self.lost.load(Ordering::Relaxed) {
+            true => Err("no answer".into()),
+            false => Ok(()),
+        }
     }
 
     async fn point_away(&self, host: &str) -> Result<bool, String> {
@@ -83,6 +88,7 @@ impl World {
             cert: Mutex::new("one".into()),
             slow: false.into(),
             missing: false.into(),
+            lost: false.into(),
         });
         let cdn = new_cdn(&store, &bunny, &files);
         let w = Self {
@@ -180,10 +186,7 @@ impl World {
 
 fn new_cdn(store: &Store, bunny: &Arc<StandIn>, files: &Arc<Files>) -> Arc<Cdn> {
     let origin = "origin.test".to_string();
-    Arc::new(Cdn::new(
-        store.clone(),
-        bunny.clone(),
-        files.clone(),
-        origin,
-    ))
+    let mut cdn = Cdn::new(store.clone(), bunny.clone(), files.clone(), origin);
+    cdn.dns.as_told = true;
+    Arc::new(cdn)
 }
