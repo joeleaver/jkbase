@@ -70,8 +70,12 @@ pub(super) fn certified_key_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<
     CertifiedKey::from_der(certs, key, provider).context("invalid cert/key pair")
 }
 
-/// Whether `ck` is good for the names one label below `zone`.
+/// Whether `ck` is good for the names one label below `zone`. Not known, so taken to be, for a
+/// `zone` of one label (`localhost`): the check refuses its wildcards, which no public CA issues.
 pub(super) fn covers_names_below(ck: &CertifiedKey, zone: &str) -> bool {
+    if !zone.contains('.') {
+        return true;
+    }
     let name = ServerName::try_from(format!("any.{zone}"));
     let cert = ck.end_entity_cert().and_then(ParsedCertificate::try_from);
     matches!((cert, name), (Ok(cert), Ok(name)) if verify_server_name(&cert, &name).is_ok())

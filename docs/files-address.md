@@ -134,14 +134,17 @@ one doesn't end anything: downloads under way finish with the version they start
   before its first 30 seconds are over, keep all 1024 of its places, as none of them counts as slow yet. Nor does
   anything end a visitor who still waits for a lookup. That project's visitors then get 503; other projects keep their
   own places.
-- **Opening a store.** A project's index is opened at its first request after a restart. A planned restart leaves the
-  open ones needing no repair. After a crash or a power loss, or for one the restart had no time for, a large index is
-  read from end to end first, which can take minutes. That happens apart from the lookups, so others don't notice, and
+- **Opening a store.** A project's index is opened at its first request after a restart. An upgrade
+  (`tools/deploy-server.sh`) leaves the open ones needing no repair. After a crash or a power loss, for one the upgrade
+  had no time for, or after any other restart that didn't get all VMs to sleep in time, a large index is read from end
+  to end first, which can take minutes. That happens apart from the lookups, so others don't notice, and
   costs the project nothing of its disk allowance. Its own visitors wait, up to the 30 s, then get 503; its running
   downloads end after the same wait. One that can't be opened is tried again after 30 seconds to 10 minutes; one that is
   only just being closed, after a second.
 - **One owner's slow stores hold up that owner's others, not anybody else's.** With two of them being repaired, visitors
-  of its other projects *whose store isn't open yet* wait their turn, first asked, first served, and get 503 after 30 s.
+  of its other projects *whose store isn't open yet* wait their turn, first asked, first served, and get 503 after 30 s. So a stranger can
+  hold back one of them by asking for the others first. A store that never finishes opening, as on a failing disk, keeps
+  its place until the next restart.
   To hold up other owners' projects, 20 owners must each have two long repairs running at the same moment. Owners are
   accounts: somebody with 20 of them, all with huge indexes, can still do it after a crash. Open stores are never
   affected, and a project's own S3 requests open its store without waiting for a turn.
