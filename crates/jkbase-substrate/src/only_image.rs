@@ -25,9 +25,9 @@ pub fn loops_on_only(img: &Path) -> Result<Vec<String>> {
     OnlyImage::new(Loops::new(), img)?.look()
 }
 
-/// Unbind every loop that is on `img`, and wait at most `wait` until there is none. An error, and that loop left as it
-/// is, if one is on any other file, whatever number or name it has. No look comes first: a loop that goes
-/// with its last user may be going just then, which would fail that.
+/// Unbind every loop that is on `img`, and wait at most `wait` until there is none. An error, and that
+/// loop left as it is, if one is on any other file, whatever number or name it has. No look comes first:
+/// a loop that goes with its last user may be going just then, which would fail that.
 pub async fn release_only(img: &Path, wait: Duration) -> Result<()> {
     let mut loops = Loops::new();
     loops.wait = wait;
