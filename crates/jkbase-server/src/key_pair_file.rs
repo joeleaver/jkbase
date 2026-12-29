@@ -5,7 +5,8 @@
 //! (no one else could have planted or edited it), and readable by no one else (0600 or tighter), checked on the opened file itself so nothing
 //! can swap it between the check and the read. Errors name the file and the line number,
 //! never a line's content.
-//! Used for SES (managed mail) and the off-host backup bucket.
+//! Used for SES (managed mail) and the off-host backup bucket; [`read_secret`], with the same rules
+//! for the file, for the CDN provider's key.
 
 use anyhow::{Context, Result, bail};
 use std::io::Read;
@@ -28,7 +29,28 @@ impl std::fmt::Debug for KeyPair {
 
 /// Read the key pair at `path`; `what` names it in errors ("SES", "backup S3").
 pub(crate) fn read_key_pair(path: &Path, what: &str) -> Result<KeyPair> {
-    let ctx = || format!("reading {what} credentials file {}", path.display());
+    let what = format!("{what} credentials file");
+    let text = read_private(path, &what)?;
+    parse(&text).with_context(|| format!("{what} {}", path.display()))
+}
+
+/// The one-line secret in the file at `path`, without the newline an editor or `echo` leaves.
+/// `what` names it in errors.
+pub(crate) fn read_secret(path: &Path, what: &str) -> Result<Zeroizing<String>> {
+    let text = read_private(path, what)?;
+    let value = text.trim();
+    if value.is_empty() {
+        bail!("{what} {} is empty", path.display());
+    }
+    if value.chars().any(char::is_control) {
+        bail!("{what} {} must hold one line and nothing else", path.display());
+    }
+    Ok(Zeroizing::new(value.to_string()))
+}
+
+/// The text of the file at `path`, if it is as this module's rules want it.
+fn read_private(path: &Path, what: &str) -> Result<Zeroizing<String>> {
+    let ctx = || format!("reading {what} {}", path.display());
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -37,26 +59,26 @@ pub(crate) fn read_key_pair(path: &Path, what: &str) -> Result<KeyPair> {
     let meta = file.metadata().with_context(ctx)?;
     if !meta.file_type().is_file() {
         bail!(
-            "{what} credentials file {} is not a regular file",
+            "{what} {} is not a regular file",
             path.display()
         );
     }
     // SAFETY: geteuid has no preconditions and can't fail.
     if !owner_trusted(meta.uid(), unsafe { libc::geteuid() }) {
         bail!(
-            "{what} credentials file {} must be owned by root or this server's user",
+            "{what} {} must be owned by root or this server's user",
             path.display()
         );
     }
     if meta.mode() & 0o077 != 0 {
         bail!(
-            "{what} credentials file {} is readable by group or other; chmod 0600 it",
+            "{what} {} is readable by group or other; chmod 0600 it",
             path.display()
         );
     }
     let mut text = Zeroizing::new(String::new());
     file.read_to_string(&mut text).with_context(ctx)?;
-    parse(&text).with_context(|| format!("{what} credentials file {}", path.display()))
+    Ok(text)
 }
 
 /// Only root or the server itself may own the file: anyone else who owns it can rewrite it.

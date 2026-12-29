@@ -362,6 +362,7 @@ async fn async_main() -> Result<()> {
     state.served_deployments = served_deployments;
     let mail_boot = boot::mail::prepare(&args)?;
     state.mail = mail_boot.settings.clone();
+    state.cdn = boot::cdn::prepare(&args, &store)?;
     state.project_gates = project_gates;
     state.objectstore = Some(objectstore_svc.clone());
 
@@ -526,6 +527,10 @@ async fn async_main() -> Result<()> {
         &host_id,
         mail_deliveries,
     );
+
+    if let Some(cdn) = &state.cdn {
+        boot::cdn::spawn(cdn, args.cdn_poll_secs);
+    }
 
     // Retry the cleanup of every project whose delete didn't finish (failed step or crash): the
     // id stays tombstoned — unregistrable — until it does. After the reconcilers + adoption above,
