@@ -15,6 +15,7 @@ use super::visitor::Sending;
 use crate::body::ProxyBody;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame, SizeHint};
+use jkbase_common::served_deployment::Lifetime;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -27,6 +28,7 @@ type Pending = Pin<Box<dyn Future<Output = std::io::Result<Bytes>> + Send + Sync
 struct FileBody {
     edge: Arc<EdgeInner>,
     project_id: Arc<str>,
+    lifetime: Lifetime,
     project: Arc<ProjectLimits>,
     file: Arc<TenantFile>,
     offset: u64,
@@ -67,6 +69,9 @@ impl Body for FileBody {
             return Poll::Ready(Some(Err(std::io::Error::other(
                 "the project went over its bandwidth limit",
             ))));
+        }
+        if self.lifetime.is_over() {
+            return Poll::Ready(Some(Err(std::io::Error::other("the project was deleted"))));
         }
         if self.pending.is_none() {
             // A file shorter than its length said fails the response (an error here) rather
@@ -178,6 +183,7 @@ pub(crate) fn metered(
     edge: &Arc<EdgeInner>,
     body: AnswerBody,
     project_id: &Arc<str>,
+    lifetime: Lifetime,
     project: &Arc<ProjectLimits>,
     permit: BodyPermit,
     sending: Option<Sending>,
@@ -188,6 +194,7 @@ pub(crate) fn metered(
         AnswerBody::File { file, start, len } => FileBody {
             edge: edge.clone(),
             project_id: project_id.clone(),
+            lifetime,
             project: project.clone(),
             file: Arc::new(file),
             offset: start,

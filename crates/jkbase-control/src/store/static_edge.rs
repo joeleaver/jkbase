@@ -136,9 +136,18 @@ fn read_settings(
         let Some(id) = key.value().strip_prefix(PROJECT) else {
             break;
         };
-        let set: Named = serde_json::from_slice(row.value())?;
-        if generation_of(projects, id)?.as_ref() == Some(&set.generation) {
-            named.insert(id.to_string(), set.answers);
+        // One damaged row mustn't keep the operator from stopping the edge: its project goes to
+        // the VM, which is always a correct answer.
+        let set = serde_json::from_slice::<Named>(row.value()).map_err(anyhow::Error::from);
+        match set.and_then(|set| Ok((generation_of(projects, id)?, set))) {
+            Ok((now, set)) if now.as_ref() == Some(&set.generation) => {
+                named.insert(id.to_string(), set.answers);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!(project_id = id, error = %e, "static edge setting unreadable; the VM answers");
+                named.insert(id.to_string(), Answers::Vm);
+            }
         }
     }
     Ok(SwitchSettings {

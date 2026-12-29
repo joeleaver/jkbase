@@ -39,6 +39,17 @@ There is no data to undo: the edge writes nothing but the switch. That is kept i
 which older servers have too, so they start on this store and go on copying it off the host. They ignore the
 switch; after the next upgrade it holds again, except for projects deleted in between.
 
+## A sleeping site at the edge's limits is woken, not refused
+
+The first plan was to answer 503 there, so that a flood at the edge can't become a flood of wakes. Waking won:
+
+- The limit on open answers is partly shared: 512 per project, 8192 in all. With 503, sixteen projects full of
+  slow downloads would take every other tenant's sleeping site down.
+- It gives an attacker nothing new. Anyone can wake any site today, and still can with a request the edge leaves
+  to the VM, such as a `POST`. Each project's VM boots once at a time, waits 5 s after a failed boot, and isn't
+  woken over its bandwidth cap (402). There is no limit on wakes across the host, today or after this.
+- One flooded project stays within its own share, so the others' sites are still served asleep.
+
 ## Steps
 
 Each step waits for the one before to have run cleanly for the time given, busy hours included.

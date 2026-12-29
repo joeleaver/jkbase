@@ -301,6 +301,7 @@ impl EdgeInner {
         let edge = self.clone();
         let pid = project_id.to_string();
         let looked_up = served.deployment_id.clone();
+        let lifetime = self.served.lifetime(project_id);
         let job = move |d: &disk::Disk| {
             resolve::resolve(edge.hosting.fd(d), &edge.tables, &pid, &served, &request)
         };
@@ -332,7 +333,15 @@ impl EdgeInner {
         let head_bytes = response_head_bytes(&answer);
         let pid: Arc<str> = Arc::from(project_id);
         let sending = visitor.map(|v| v.sending());
-        let body = body::metered(self, answer.body, &pid, &project, permit, sending);
+        let body = body::metered(
+            self,
+            answer.body,
+            &pid,
+            lifetime,
+            &project,
+            permit,
+            sending,
+        );
         self.meter.add(project_id, request_bytes, head_bytes);
         EdgeStats::bump(&self.stats.served);
         let mut resp = Response::new(body);

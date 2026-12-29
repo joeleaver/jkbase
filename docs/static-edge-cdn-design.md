@@ -153,7 +153,8 @@ process with far more access opens it. A raw `POST /deploy` upload can contain s
     128 MiB and one project gets at most 16 MiB of it, less as it fills (`edge/room.rs`).
   - A visitor who keeps an answer waiting must take 64 KiB a minute, or the connection is closed
     (`edge/visitor.rs`). So a paused download ends; the browser resumes it with a range.
-  - Downloads of a project that goes over its bandwidth cap end within a minute.
+  - Downloads of a project that goes over its bandwidth cap end within a minute, those of a deleted project at
+    once. A deploy lets running downloads finish with the old version: the new one's bytes would spoil the file.
   - `tools/edge-flood.sh` load-tests this on a loop device capped like a hard disk.
 - Large files still come from the hard disks on a cache miss. Part B is what takes that load away.
 

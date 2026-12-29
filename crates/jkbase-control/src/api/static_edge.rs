@@ -72,7 +72,7 @@ async fn change(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    // Before the body is read, so nobody else learns from its errors that this exists.
+    // Before the body is parsed: its errors name the fields.
     if !state.is_admin_request(&headers) {
         return StatusCode::NOT_FOUND.into_response();
     }

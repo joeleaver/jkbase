@@ -133,3 +133,29 @@ async fn a_project_over_its_bandwidth_gets_nothing_more_from_the_edge() {
     s.edge.set_over_quota(PROJECT, false);
     assert_eq!(send(s.proxy_port, "GET", "/").await.2, "edge");
 }
+
+/// A deploy lets a download of the old version finish; a delete doesn't.
+#[tokio::test]
+async fn a_download_ends_with_its_project() {
+    let s = setup("deleted", EdgeMode::Serve, &[], true).await;
+    let t = tree(&s.hosting, 1);
+    let len = 64 * 1024 * 1024;
+    std::fs::write(t.join("big.bin"), vec![7u8; len]).unwrap();
+    serve_entry(&s.served, 1);
+
+    let mut finishes = start(s.proxy_port, "/big.bin").await;
+    s.served.sync::<()>(PROJECT, || Ok(None)).unwrap();
+    let mut rest = Vec::new();
+    let end = timeout(Duration::from_secs(30), finishes.read_to_end(&mut rest));
+    end.await.expect("it ends").unwrap();
+    assert!(rest.len() >= len, "all of it");
+
+    serve_entry(&s.served, 1);
+    let mut cut = start(s.proxy_port, "/big.bin").await;
+    s.served.sync::<()>(PROJECT, || Ok(None)).unwrap();
+    s.served.end(PROJECT);
+    let mut rest = Vec::new();
+    let end = timeout(Duration::from_secs(30), cut.read_to_end(&mut rest));
+    let _ = end.await.expect("it ends");
+    assert!(rest.len() < len, "cut short");
+}
