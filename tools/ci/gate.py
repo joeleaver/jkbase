@@ -11,7 +11,7 @@ import json
 import os
 import sys
 
-JOBS = {"scope", "lint", "substrate", "tests"}
+JOBS = {"scope", "lint", "substrate", "tests", "slow-tests"}
 
 
 def wanted(scope):
@@ -23,6 +23,8 @@ def wanted(scope):
     jobs = {"scope", "lint"}
     if scope["rust"] == "true":
         jobs.add("tests")
+    if scope["slow"] == "true":
+        jobs.add("slow-tests")
     if scope["substrate"] == "true":
         jobs.add("substrate")
     return jobs
