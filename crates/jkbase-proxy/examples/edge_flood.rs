@@ -317,7 +317,7 @@ async fn run(a: Args) {
     stop.store(true, Ordering::Relaxed);
     report("flooded", lat, vm);
     println!(
-        "    flood: {:.1} MiB/s while measured, {} files started; edge limited={}",
+        "    flood: {:.1} MiB/s since it began, {} files started; edge limited={}",
         bytes.load(Ordering::Relaxed) as f64 / (1 << 20) as f64 / (secs + 2.0),
         next.load(Ordering::Relaxed),
         edge.stats().snapshot().limited
