@@ -83,15 +83,32 @@ impl Drop for TakesLittle<'_> {
 /// nothing at all happens to the VM. The CPU it uses and waits for in each state is printed: the limits in
 /// `judge` rest on it.
 ///
-/// Last, that a copy goes by it: one of a well guest counts, and one that hangs comes back and isn't moved
-/// again.
-///
 ///   As `the_agent_tells_of_its_disk`, with dmsetup and losetup; as root:
 ///   tools/onbox-ns.sh <test-bin> --ignored --nocapture a_real_disk_that_hangs_is_told_from_a_slow_one
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "on-box: needs KVM + root + a static busybox + the musl agent + dmsetup + a netns"]
 async fn a_real_disk_that_hangs_is_told_from_a_slow_one() {
     with_a_vm(|run| async move { run.look().await }).await;
+}
+
+/// That a copy goes by the check: one of a well guest counts, and one that hangs comes back and isn't moved
+/// again. A test of its own, as the other's parts take long.
+///
+///   As that one; as root:
+///   tools/onbox-ns.sh <test-bin> --ignored --nocapture a_copy_goes_by_the_disk_check
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "on-box: needs KVM + root + a static busybox + the musl agent + dmsetup + a netns"]
+async fn a_copy_goes_by_the_disk_check() {
+    with_a_vm(|run| async move {
+        if !run.tried("the boot", up()).await {
+            return;
+        }
+        // What the boot wrote is on the device by then, or a freeze would look slow.
+        app_does("sync").await;
+        tokio::time::sleep(WRITTEN_BACK).await;
+        run.part("copied", run.copied(false)).await;
+    })
+    .await;
 }
 
 /// `parts` with a VM of their own, whose image is on a device that can be slowed and stopped. Fails at the
@@ -383,9 +400,7 @@ impl Run {
         self.tried("the end", ends).await;
         self.is_well_again(&self.by_signals, "after the writer")
             .await;
-        // The copy's way back is to another loop.
         drop(little);
-        self.part("copied", self.copied(false)).await;
     }
 
     /// And what the question alone costs its device.
