@@ -1,6 +1,6 @@
 //! On-box: large letters that come in at once, a disk that is full of letters that don't end, and a VM
 //! that dies meanwhile. Run as the whole life is (the header of `onbox.rs`), by the name
-//! `mail_vm::onbox::uploads::what_comes_at_once_fits`; about 10 minutes.
+//! `mail_vm::onbox::uploads::what_comes_at_once_fits`; about 25 minutes.
 //!
 //! What the mail server has in memory for each kind of load is tested without a VM, by
 //! `tools/stalwart/process-test.sh`.
@@ -162,14 +162,14 @@ fn filled(pass: &Pass, users: &[User]) -> Filled {
         open: Vec::new(),
         bytes: 0,
     };
-    let mut text = &large;
+    // Not to be told by a letter's length: it ends with a whole line, so it has a little more.
+    let mut is_small = false;
     loop {
+        let text = if is_small { &small } else { &large };
         let n = all.open.len();
         let user = users.get(n / EACH).expect("the disk isn't full");
         let mut imap = pass.mail.imap(user);
-        // The large ones only have to come in; what one of them is told late is heard below.
-        let soon = if text.len() == LARGEST { 100 } else { 3000 };
-        let Some(said) = imap.begin_append(text, Duration::from_millis(soon)) else {
+        let Some(said) = imap.begin_append(text, Duration::from_secs(3)) else {
             all.open.push((imap, text.len()));
             all.bytes += text.len();
             continue;
@@ -181,7 +181,6 @@ fn filled(pass: &Pass, users: &[User]) -> Filled {
         );
         assert!(said.starts_with(FULL), "{said}");
         // The others are still there and hold their room, but for those that were told so late.
-        let was_small = text.len() == SMALL;
         all.open.retain_mut(|(imap, size)| {
             let Some(said) = imap.hears(Duration::from_millis(20)) else {
                 return true;
@@ -190,9 +189,9 @@ fn filled(pass: &Pass, users: &[User]) -> Filled {
             all.bytes -= *size;
             false
         });
-        if was_small && all.open.len() == n {
+        if is_small && all.open.len() == n {
             return all;
         }
-        text = &small;
+        is_small = true;
     }
 }
