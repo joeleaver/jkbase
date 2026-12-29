@@ -599,6 +599,10 @@ async fn a_copy_our_catalogue_refuses_is_told_and_one_put_off_is_not() {
     let put_off = ("a1".to_string(), Outcome::Skipped(Skip::Allowance));
     assert_eq!(round(&r, &mut state).await.done, [put_off]);
     assert_eq!(last_try(&r, &item), Some(Some(DiskCopyFailure::Other)));
+    // The log had it, and has it again a day later.
+    let say = |at| state.state.to_say(item, Skip::Allowance, at).is_some();
+    let now = Instant::now();
+    assert!(!say(now) && say(now + SAY_PUT_OFF) && !say(now + SAY_PUT_OFF));
 }
 
 /// Turned off while it is frozen, the copy is called off: that is no failure.

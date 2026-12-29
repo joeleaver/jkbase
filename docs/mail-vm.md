@@ -228,5 +228,6 @@ it sleeps, and right before it is killed; `upgrade.rs`: upgrades, forward and ba
 `letters.rs`: letters on their way meanwhile; `guesses.rs`: who guesses passwords is refused; `export.rs`: a mailbox read
 into a bucket; `export_cut.rs`: exports cut in the middle, one of a mailbox in use, and how long a large one takes;
 `memory.rs`: letters full of new words, and a VM that is killed before they are indexed; `rehearsal.rs`: the nightly copy, its
-check, the disk's loss and the way back, by `tools/mail-rehearsal.sh`, which builds what it needs (about 25 minutes).
+check, the disk's loss and the way back (steps 1 to 6), a ruined disk replaced under its running VM (7), and a copy cut short, where the runbook
+says stop (8), by `tools/mail-rehearsal.sh`, which builds what it needs. All eight took 26 minutes.
 `crates/jkbase-server/src/tap/mail_fence_onbox.rs`: the fence alone. Run them through `tools/onbox-ns.sh`, which gives them a network and mounts of their own, so that the machine's rules stay as they are.
