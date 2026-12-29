@@ -100,7 +100,12 @@ async fn no_verdict_does_anything_to_a_vm() {
             }
         }
         let dir = host.dir.path().join("diagnostics/vmops-a");
-        until("the report", async || reports(&dir) > 0).await;
+        until("the reports' end", async || {
+            checks.collect();
+            checks.reports.is_empty()
+        })
+        .await;
+        assert!(reports(&dir) > 0);
         let plat = host.plat().await;
         assert_eq!(plat.vm_states.get(id), Some(&VmLifecycle::Running));
         assert_eq!(plat.vm_incarnations.current(id), Some(before));
