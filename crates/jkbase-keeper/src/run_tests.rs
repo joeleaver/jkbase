@@ -363,3 +363,79 @@ async fn a_verdict_comes_only_from_what_was_read() {
     w.provider.lock().objects.push(altered);
     assert_eq!(said(&w.go().await.unwrap(), &good), Some(false));
 }
+
+/// The switch: nothing goes, while every lock is still kept up.
+#[tokio::test]
+async fn with_deletion_off_nothing_goes_and_locks_are_still_extended() {
+    let Due {
+        mut w, old, new, ..
+    } = with_one_due().await;
+    w.setup.deletion = false;
+    let done = w.go().await.unwrap();
+    assert_eq!(done.report.deletion, Deletion::Off);
+    assert!(w.provider.lock().deleted.is_empty() && w.whole(&old));
+    {
+        let s = w.provider.lock();
+        let kept = s.objects.iter().find(|o| o.key == new.record.0).unwrap();
+        assert!(kept.until > s.now + 29 * DAY);
+    }
+    w.setup.deletion = true;
+    w.go().await.unwrap();
+    assert!(!w.there(&old.record) && w.whole(&new));
+}
+
+/// A project's files are only as good as each of them: one altered makes the copy bad, and one that
+/// was gone and is back altered keeps it so, also if the list went with it or the notes were lost.
+#[tokio::test]
+async fn a_copy_with_a_lost_or_altered_part_is_never_good() {
+    fn alter(o: &mut crate::fake_s3::Object) {
+        o.body.iter_mut().for_each(|b| *b ^= 0x55);
+    }
+    let said = |done: &Outcome, c: &Sent| {
+        let mut all = done.report.verdicts.iter();
+        let v = all.find(|v| v.copy.record == c.record.0);
+        v.map(|v| v.good)
+    };
+    let w = World::new().await;
+    let part = w.file("part", FileRole::Part).await;
+    let c = w.files(ItemId::random(), 1, &[part]).await;
+    {
+        let mut s = w.provider.lock();
+        alter(
+            s.objects
+                .iter_mut()
+                .find(|o| o.key == c.files[2].0)
+                .unwrap(),
+        );
+    }
+    assert_eq!(said(&w.go().await.unwrap(), &c), Some(false));
+
+    for (with_list, lost_notes) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("list {with_list}, notes {lost_notes}");
+        let w = World::new().await;
+        let part = w.file("part", FileRole::Part).await;
+        let c = w.files(ItemId::random(), 1, &[part]).await;
+        assert_eq!(said(&w.go().await.unwrap(), &c), Some(true), "{what}");
+        let take = |(key, _): &Name| {
+            let mut s = w.provider.lock();
+            let at = s.objects.iter().position(|o| o.key == *key);
+            s.objects.remove(at.unwrap())
+        };
+        let mut part = take(&c.files[2]);
+        let list = with_list.then(|| take(&c.files[1]));
+        assert_eq!(said(&w.go().await.unwrap(), &c), Some(false), "{what}");
+        if lost_notes {
+            std::fs::remove_file(w.setup.state_dir.join("notes")).unwrap();
+        }
+        alter(&mut part);
+        w.provider
+            .lock()
+            .objects
+            .extend(list.into_iter().chain([part]));
+        for day in 0..3 {
+            w.tick(DAY);
+            let done = w.go().await.unwrap();
+            assert_eq!(said(&done, &c), Some(false), "{what}, day {day}");
+        }
+    }
+}

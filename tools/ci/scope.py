@@ -169,7 +169,7 @@ def scope(mode, base, root):
     files = changed_files(base)
     if not files:
         # An empty diff is not "docs only": it is a state this script doesn't expect. Run it all.
-        return {"docs_only": False, "packages": None, "slow": False, "ops": True}
+        return {"docs_only": False, "packages": None, "slow": True, "ops": True}
     compiled_md = included_markdown(root)
     code = [f for f in files if not is_doc(f, compiled_md, root)]
     if not code:

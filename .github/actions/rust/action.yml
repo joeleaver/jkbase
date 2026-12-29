@@ -25,7 +25,8 @@ runs:
       if: inputs.cache == ''
       with:
         save-if: ${{ github.ref == 'refs/heads/develop' }}
-    # develop takes up only a build of the same dependencies, or old ones would pile up in its cache.
+    # develop takes up only a build of the same dependencies, features and settings. Old ones would pile up,
+    # and one made with a feature since switched off would pass for new when it is switched on again.
     - uses: actions/cache/restore@v5
       if: inputs.cache != ''
       with:
@@ -34,9 +35,9 @@ runs:
           ~/.cargo/registry/index
           ~/.cargo/registry/cache
           ~/.cargo/git/db
-        key: ${{ inputs.cache }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
+        key: ${{ inputs.cache }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'sdk/rust/Cargo.toml', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}-${{ github.sha }}
         restore-keys: |
-          ${{ inputs.cache }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}-
+          ${{ inputs.cache }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'sdk/rust/Cargo.toml', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}-
           ${{ github.event_name == 'pull_request' && format('{0}-', inputs.cache) || '' }}
     - name: Unchanged files keep their age
       if: inputs.cache != ''
