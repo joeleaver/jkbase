@@ -22,6 +22,8 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// tenant-wildcard orders per tick (concurrently), so a pile of them can't starve
 /// custom-domain and platform renewals.
 const MAX_WILDCARD_ORDERS_PER_TICK: usize = 4;
+/// Longest the question whether a name may be ordered takes (DNS provider calls).
+const ALLOWED_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl CertManager {
     /// Provision/renew the wildcard cert if missing or near expiry, and load it
@@ -70,6 +72,7 @@ impl CertManager {
     /// Provision/renew `*.{label}.{domain}` and load it into `slot`. BEST-EFFORT: unlike the
     /// apex wildcard a failure must NOT down the platform — the slot stays as it is and
     /// reconcile retries. `allowed` is asked before every order; its `Err` means none is made.
+    /// A cached cert serves at once, also one due for renewal: the order may take minutes, or fail.
     pub(super) async fn ensure_zone_wildcard(
         &self,
         label: &str,
@@ -77,7 +80,14 @@ impl CertManager {
         allowed: impl Future<Output = Result<()>>,
     ) {
         let (cert_path, key_path) = self.zone_wildcard_paths(label);
+        let load = || match read_certified_key(&cert_path, &key_path) {
+            Ok(ck) => *slot.write().unwrap() = Some(Arc::new(ck)),
+            Err(e) => warn!(label, error = %e, "failed to load platform wildcard cert"),
+        };
         let have_cached = cert_path.exists() && key_path.exists();
+        if have_cached {
+            load();
+        }
         let fresh = have_cached && !needs_renewal(&cert_path);
         if !fresh {
             // Single-SAN order — its one authorization validates at
@@ -85,7 +95,9 @@ impl CertManager {
             let name = format!("*.{label}.{}", self.cfg.domain);
             let identifiers = [Identifier::Dns(name.clone())];
             let challenge = format!("_acme-challenge.{label}.{}", self.cfg.domain);
-            let ordered = match allowed.await {
+            let allowed = tokio::time::timeout(ALLOWED_TIMEOUT, allowed).await;
+            let allowed = allowed.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer from DNS")));
+            let ordered = match allowed {
                 Err(e) => Some(Err(e)),
                 Ok(()) => {
                     // Under the platform-cert backoff (Let's Encrypt's failed-validation limit).
@@ -101,22 +113,16 @@ impl CertManager {
                 }
             };
             match ordered {
-                Some(Ok(())) => {}
+                Some(Ok(())) => load(),
                 Some(Err(e)) if have_cached => {
                     warn!(name, error = %e, "platform wildcard not renewed; using existing cert, will retry");
                 }
                 Some(Err(e)) => {
                     warn!(name, error = %e, "platform wildcard not issued; names under it are unreachable until it is, will retry");
-                    return;
                 }
-                // Backing off: serve the cached cert if there is one.
-                None if have_cached => {}
-                None => return,
+                // Backing off.
+                None => {}
             }
-        }
-        match read_certified_key(&cert_path, &key_path) {
-            Ok(ck) => *slot.write().unwrap() = Some(Arc::new(ck)),
-            Err(e) => warn!(label, error = %e, "failed to load platform wildcard cert"),
         }
     }
 

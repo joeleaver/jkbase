@@ -10,26 +10,57 @@ fn slot(r: &Resolver, label: &str) -> bool {
     }
 }
 
-/// The names below `files.` would lose their address: no order unless the zone surely has both.
+/// The names below `files.` would lose their address: no order unless the zone surely has it.
+/// Nobody needs `files.` itself.
 #[tokio::test]
-async fn no_order_unless_the_zone_has_both_address_records() {
+async fn no_order_unless_the_zone_has_the_address_record() {
+    let (all, base) = ("*.files.example.test", "files.example.test");
     for (answer, asked, orders) in [
-        (None, 1, false),
-        (Some(false), 1, false),
-        (Some(true), 2, true),
+        (None, &[all][..], false),
+        (Some(false), &[all], false),
+        (Some(true), &[all, base], true),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let zone = Arc::new(Zone::default());
+        zone.has_not.lock().unwrap().push(base.into());
         *zone.has_address.lock().unwrap() = answer;
         let (ca, calls) = silent_ca().await;
         let m = manager(dir.path(), zone.clone(), &ca).await;
         let order = m.ensure_file_wildcard(FILES_LABEL);
         let _ = tokio::time::timeout(Duration::from_secs(5), order).await;
-        let names = ["files.example.test", "*.files.example.test"];
-        assert_eq!(*zone.asked.lock().unwrap(), names[..asked]);
+        assert_eq!(*zone.asked.lock().unwrap(), asked);
         assert_eq!(calls.load(Ordering::SeqCst) > 0, orders, "{answer:?}");
         assert!(!slot(&m.resolver, FILES_LABEL));
     }
+}
+
+/// The CA takes the connection and never says a word. The certificate at hand, due but valid,
+/// serves meanwhile, and the order is over in the end: another may be made.
+#[tokio::test(start_paused = true)]
+async fn an_order_that_hangs_ends_and_the_old_certificate_serves_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let zone = Arc::new(Zone::default());
+    *zone.has_address.lock().unwrap() = Some(true);
+    let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ca = format!("https://{}/", mute.local_addr().unwrap());
+    let m = manager(dir.path(), zone, &ca).await;
+    let (chain, key, _) = cert("*.files.example.test");
+    let path = dir.path().join("files-fullchain.pem");
+    std::fs::write(&path, chain).unwrap();
+    std::fs::write(dir.path().join("files-privkey.pem"), key).unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(61 * 24 * 3600);
+    let file = std::fs::File::options().append(true).open(&path).unwrap();
+    file.set_modified(old).unwrap();
+
+    let order = m.ensure_file_wildcard(FILES_LABEL);
+    tokio::pin!(order);
+    let early = tokio::time::timeout(Duration::from_secs(60), &mut order).await;
+    assert!(early.is_err() && slot(&m.resolver, FILES_LABEL));
+    let name = "platform:*.files.example.test";
+    let tomorrow = crate::tls::unix_now() + 24 * 3600;
+    assert!(!m.health.lock().unwrap().due(name, tomorrow), "in flight");
+    let done = tokio::time::timeout(Duration::from_secs(600), order).await;
+    assert!(done.is_ok() && m.health.lock().unwrap().due(name, tomorrow));
 }
 
 #[tokio::test]

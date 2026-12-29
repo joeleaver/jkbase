@@ -2,17 +2,19 @@
 //! `*.signed.{domain}` (files behind signed links): docs/static-edge-cdn-design.md, Part B. Each
 //! is only ordered once its address is on, by its own switch.
 //!
-//! **Never ordered before the zone holds the address records.** The challenge is published at
+//! **Never ordered before the zone holds the address record.** The challenge is published at
 //! `_acme-challenge.files.{domain}`, and a name with something below it exists, so from that moment
-//! `*.{domain}` answers neither for `files.{domain}` (a project may have it from before it was
-//! reserved) nor for anything below it (RFC 4592 §2.2.2). So both `files.{domain}` and
-//! `*.files.{domain}` must have records of their own first.
+//! `*.{domain}` answers for nothing below `files.{domain}` (RFC 4592 §2.2.2): `*.files.{domain}`
+//! must have a record of its own first. Nor does it answer for `files.{domain}` itself any more.
+//! That name is reserved, so only a project that had it before misses it, and there a record is
+//! needed too: without one there is a warning, and the order is made.
 
 use super::CertManager;
 use super::cert_files::needs_renewal;
 use anyhow::{Context, Result};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use tracing::warn;
 
 pub(crate) const FILES_LABEL: &str = "files";
 pub(crate) const SIGNED_LABEL: &str = "signed";
@@ -71,11 +73,20 @@ impl CertManager {
 
     async fn has_its_addresses(&self, label: &str) -> Result<()> {
         let zone = format!("{label}.{}", self.cfg.domain);
-        for name in [zone.clone(), format!("*.{zone}")] {
-            let has = self.cfg.dns_provider.has_address_record(&name).await;
-            if !has.with_context(|| format!("asking whether {name} has an address record"))? {
-                anyhow::bail!("{name} has no A or AAAA record of its own; create it first");
-            }
+        let name = format!("*.{zone}");
+        let has = self.cfg.dns_provider.has_address_record(&name).await;
+        if !has.with_context(|| format!("asking whether {name} has an address record"))? {
+            anyhow::bail!("{name} has no A or AAAA record of its own; create it first");
+        }
+        if !matches!(
+            self.cfg.dns_provider.has_address_record(&zone).await,
+            Ok(true)
+        ) {
+            warn!(
+                name = zone,
+                "no address record of its own was found for this name; with the certificate's \
+                 challenge it stops resolving, which only matters if a project has it"
+            );
         }
         Ok(())
     }

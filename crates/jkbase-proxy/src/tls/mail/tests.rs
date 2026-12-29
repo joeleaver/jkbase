@@ -14,6 +14,8 @@ use std::sync::{Mutex, RwLock};
 #[derive(Default)]
 pub(in crate::tls) struct Zone {
     pub(in crate::tls) has_address: Mutex<Option<bool>>,
+    /// Those that have none, whatever `has_address` says.
+    pub(in crate::tls) has_not: Mutex<Vec<String>>,
     pub(in crate::tls) asked: Mutex<Vec<String>>,
 }
 
@@ -27,7 +29,8 @@ impl DnsProvider for Zone {
     }
     async fn has_address_record(&self, name: &str) -> Result<bool> {
         self.asked.lock().unwrap().push(name.into());
-        self.has_address.lock().unwrap().context("no answer")
+        let has = self.has_address.lock().unwrap().context("no answer")?;
+        Ok(has && !self.has_not.lock().unwrap().iter().any(|n| n == name))
     }
 }
 
