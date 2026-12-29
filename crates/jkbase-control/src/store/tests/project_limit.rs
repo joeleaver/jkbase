@@ -1,6 +1,7 @@
 //! How many projects an account may have, and how fast accounts may be made.
 
 use super::*;
+use crate::auth::NewApiToken;
 
 fn new_project(id: &str, tenant: Option<&str>) -> Project {
     Project {
@@ -169,7 +170,8 @@ fn sign_up(s: &Store, n: u64, created_at: u64, pace: Option<SignupPace>) -> Resu
         token_hash: "-".into(),
         created_at,
     };
-    s.sign_up(&tenant, &token, pace)
+    let raw = format!("raw{n}");
+    s.sign_up(&tenant, &NewApiToken { raw, token }, pace)
 }
 
 fn why(r: Result<()>) -> SignupRefused {

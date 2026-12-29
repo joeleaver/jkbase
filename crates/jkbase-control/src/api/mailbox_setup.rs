@@ -68,9 +68,9 @@ impl Limits {
     }
 }
 
-/// The caller's address as our own proxy names it, which takes off what a client says: the API
-/// listens on loopback alone. Those without share one count.
-pub(super) fn caller(headers: &HeaderMap) -> Option<IpAddr> {
+/// The caller's address as our own proxy names it, which takes off what a client says: the API and
+/// the object store listen on loopback alone. Those without share one count.
+pub(crate) fn caller(headers: &HeaderMap) -> Option<IpAddr> {
     let ip = headers.get("x-real-ip")?.to_str().ok()?.parse().ok()?;
     Some(match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {

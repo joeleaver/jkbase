@@ -75,7 +75,13 @@ impl Accounts {
                 Value::Null
             }
             ("accounts", "off") => {
-                self.running.take().expect("accounts on").1.abort();
+                let (r, running) = self.running.take().expect("accounts on");
+                running.abort();
+                let _ = running.await;
+                // A round that is under way goes on by itself, and has the plane's turn.
+                if let Some(plane) = self.store.mailbox_plane("shop").unwrap() {
+                    drop(r.turns.of(&plane.mbx_id).lock().await);
+                }
                 Value::Null
             }
             ("mailbox", address) => {

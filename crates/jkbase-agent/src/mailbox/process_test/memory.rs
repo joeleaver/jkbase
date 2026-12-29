@@ -3,6 +3,7 @@
 
 use super::delivery;
 use super::harness::*;
+use jkbase_common::mailbox::IMAP_PORT;
 use jkbase_mail_admin::Delivery;
 use serde_json::json;
 use std::fmt::Write;
@@ -132,11 +133,56 @@ impl Watch {
         watch
     }
 
+    /// How many mail programs are connected, with neither side having ended it. The sockets the
+    /// program listens on, and any it has for itself, are none of them.
+    pub fn connections(&self) -> usize {
+        let table = std::fs::read_to_string(format!("/proc/{}/net/tcp", self.pid));
+        established(&table.expect("the program runs"), IMAP_PORT)
+    }
+
+    /// The most since the last call of [`Self::most`], in MiB.
+    pub fn so_far(&self) -> usize {
+        self.most.load(Ordering::Relaxed)
+    }
+
     /// The most since the last call, and what it is now, in MiB.
     pub fn most(&self) -> (usize, usize) {
         let now = held(self.pid).expect("the program runs");
         (self.most.swap(now, Ordering::Relaxed).max(now), now)
     }
+}
+
+/// Of the connections in `table`, as `/proc/net/tcp` has them, the open ones to the local `port`.
+fn established(table: &str, port: u16) -> usize {
+    const ESTABLISHED: &str = "01";
+    let port = format!(":{port:04X}");
+    let rows = table.lines().skip(1).map(|row| row.split_whitespace());
+    rows.filter(|row| {
+        let mut row = row.clone().skip(1);
+        let (local, _, state) = (row.next(), row.next(), row.next());
+        local.is_some_and(|local| local.ends_with(&port)) && state == Some(ESTABLISHED)
+    })
+    .count()
+}
+
+#[test]
+fn only_open_connections_of_mail_programs_count() {
+    let row = |local: &str, other: &str, state: &str| {
+        format!("   0: 020010AC:{local} 010010AC:{other} {state} 00000000:00000000 00:0 0 0 0 7\n")
+    };
+    let table = [
+        "  sl  local_address rem_address   st tx_queue rx_queue\n".to_string(),
+        row("0477", "0000", "0A"),
+        row("0477", "C350", "01"),
+        row("0477", "C351", "01"),
+        // The client's end, one it has closed, one the server has closed, and another port's.
+        row("C350", "0477", "01"),
+        row("0477", "C352", "08"),
+        row("0477", "C353", "04"),
+        row("1F90", "C354", "01"),
+    ];
+    assert_eq!(IMAP_PORT, 0x477);
+    assert_eq!(established(&table.concat(), IMAP_PORT), 2);
 }
 
 impl Drop for Watch {
@@ -337,7 +383,7 @@ pub async fn many_words_keep_to_it(mail: &mut Mail) {
     keeps_to_it(&watch, "deleted");
 }
 
-fn keeps_to_it(watch: &Watch, what: &str) {
+pub fn keeps_to_it(watch: &Watch, what: &str) {
     let (most, now) = watch.most();
     println!("{what}: at most {most} MiB, now {now}");
     assert!(most <= MOST, "{what}: {most} MiB");

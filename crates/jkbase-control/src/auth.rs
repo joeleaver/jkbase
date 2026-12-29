@@ -22,6 +22,34 @@ pub struct ApiToken {
     pub created_at: u64,
 }
 
+/// A token being made: as its owner gets it, this once, and as the store keeps it.
+pub struct NewApiToken {
+    pub raw: String,
+    pub token: ApiToken,
+}
+
+impl NewApiToken {
+    /// Runs Argon2 ([`hash_token`]): the hash is what a server from before fingerprints checks.
+    pub fn make(tenant_id: &str, name: &str) -> Result<Self> {
+        let raw = generate_token();
+        let token = ApiToken {
+            id: generate_id(),
+            tenant_id: tenant_id.to_string(),
+            name: name.to_string(),
+            token_hash: hash_token(&raw)?,
+            created_at: timestamp(),
+        };
+        Ok(Self { raw, token })
+    }
+
+    /// What the store finds the token by.
+    pub fn fingerprint(&self) -> String {
+        token_fingerprint(&self.raw)
+    }
+}
+
+/// `jkb_` and 256 bits from the OS CSPRNG: enough to be found by a fast hash
+/// ([`token_fingerprint`]).
 pub fn generate_token() -> String {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);

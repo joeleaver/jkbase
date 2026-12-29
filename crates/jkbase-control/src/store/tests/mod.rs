@@ -3,6 +3,7 @@ use crate::jose::{self, Claims, VerifyOptions};
 
 mod access_keys;
 mod access_map;
+mod api_tokens;
 mod auth_keys;
 mod backup_catalogue;
 mod backup_ledger;
@@ -80,6 +81,7 @@ mod slow_set;
 mod snapshot;
 mod token_replace;
 mod usage;
+mod usage_round;
 mod vm_slots;
 
 fn tmp_db() -> (Store, std::path::PathBuf) {

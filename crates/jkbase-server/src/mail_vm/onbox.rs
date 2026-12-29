@@ -32,8 +32,9 @@
 //! `upgrade.rs` a third: the mail server's upgrades, forward and back; `letters.rs` letters on their way
 //! meanwhile; `guesses.rs` wrong passwords at the ports; `export.rs` a mailbox read into a bucket,
 //! `export_cut.rs` what cuts that short; `memory.rs` letters full of new words, which the search
-//! index takes in steps; `off.rs` mailboxes switched off and on again; `first.rs` the first mailbox of a
-//! platform; `rehearsal.rs` the nightly copy of the disk, its check, its loss and the way back.
+//! index takes in steps; `uploads.rs` large letters at once, a full disk and a VM that dies; `off.rs`
+//! mailboxes switched off and on again; `first.rs` the first mailbox of a platform; `rehearsal.rs` the
+//! nightly copy of the disk, its check, its loss and the way back.
 //!
 //! Not covered: a client on another machine, space that comes back by
 //! Stalwart's own hourly cleanup, a power cut, a Firecracker upgrade.
@@ -66,6 +67,7 @@ mod ports;
 mod probe;
 mod rehearsal;
 mod upgrade;
+mod uploads;
 pub(crate) mod world;
 
 use client::Mail;

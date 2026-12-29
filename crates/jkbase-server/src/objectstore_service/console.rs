@@ -54,10 +54,10 @@ impl ObjectStoreService {
 
     /// Authenticate a console (Bearer) request and resolve the OWNED project's store.
     /// Mirrors the SigV4 path's owner re-check and fails closed: a bad/absent token is
-    /// 401; a project that is absent OR owned by a different tenant is 404 (never 403),
-    /// so the API can't be used to probe another tenant's project ids. Returns the
-    /// project's write gate (hold it until the last write) and store entry, or a JSON error
-    /// `Response` to return verbatim.
+    /// 401, one that was not checked 429 or 503 (`jkbase_control::sign_in`); a project that is
+    /// absent OR owned by a different tenant is 404 (never 403), so the API can't be used to
+    /// probe another tenant's project ids. Returns the project's write gate (hold it until the
+    /// last write) and store entry, or a JSON error `Response` to return verbatim.
     // The Err is a ready-to-return `Response` (the file's pattern for fail-closed
     // handler helpers); boxing it would only churn the 7 call sites.
     #[allow(clippy::result_large_err)]
@@ -73,8 +73,12 @@ impl ObjectStoreService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| json_error(StatusCode::UNAUTHORIZED, "missing bearer token"))?;
-        let tenant = match self.control.authenticate(token) {
-            Ok(Some(t)) => t,
+        let found = match self.control.sign_in(headers, token).await {
+            Ok(found) => found,
+            Err(not_checked) => return Err(not_checked.into_response()),
+        };
+        let tenant = match found {
+            Ok(Some((tenant, _))) => tenant,
             Ok(None) => return Err(json_error(StatusCode::UNAUTHORIZED, "invalid token")),
             Err(e) => {
                 warn!(error = %e, "console: authenticate failed");
@@ -488,3 +492,7 @@ pub(super) async fn console_delete_object(
         Err(e) => console_internal("object api", e),
     }
 }
+
+#[cfg(test)]
+#[path = "console_sign_in_tests.rs"]
+mod sign_in_tests;
