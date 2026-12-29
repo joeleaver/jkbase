@@ -9,6 +9,7 @@ NAMED is what a quick test should stay under; LIMIT leaves room for a slow machi
 makes a fast test look slow. It passed already; this is a second measurement, not a second chance.
 """
 
+import os
 import pathlib
 import subprocess
 import sys
@@ -42,8 +43,9 @@ def alone(tests, junit):
     """The same tests' times, one after the other."""
     pathlib.Path(junit).unlink()
     which = " | ".join(f"(binary_id(={b}) & test(={t}))" for b, t in sorted(tests))
+    built = os.environ.get("TARGETS", "").split()  # what the job built (targets.py)
     subprocess.run(
-        ["cargo", "nextest", "run", "--workspace", "--profile", "ci", "--test-threads", "1", "-E", which],
+        ["cargo", "nextest", "run", "--workspace", *built, "--profile", "ci", "--test-threads", "1", "-E", which],
         check=True,
     )
     again = times(junit)

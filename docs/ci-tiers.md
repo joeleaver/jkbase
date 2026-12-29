@@ -55,10 +55,12 @@ none of them is required by name, so they may be split or renamed without touchi
 
 - `scope` runs the test selection below.
 - `lint`: clippy, the check without test-support, the I-2/I-3 gates.
-- `tests`: builds the whole workspace's tests, runs the fast ones `scope` names with `cargo nextest`
+- `tests`: builds the test programs of the crates `scope` names (`tools/ci/targets.py`; after a merge the
+  whole workspace's), runs their fast tests with `cargo nextest`
   (pinned with its checksum in `.github/actions/nextest`), names the slow ones, and runs every
-  crate's doctests. Always `--workspace`: `-p` would give the dependencies other features, so none of
-  the kept build would fit.
+  crate's doctests. Always `--workspace`, with cargo's target flags to leave programs out: `-p` would
+  give the dependencies other features, so none of the kept build would fit. A PR to a crate the server is built
+  on so doesn't compile the server's test program; that it still compiles shows in `lint`.
 - `substrate`, when selected: the feature-gated backends, and the trybuild test, which needs cargo.
 - `build-test-lint` runs `tools/ci/gate.py` with `if: always()`: green only if each job above
   succeeded, or was skipped because `scope` said so. A new part goes in its `needs` **and** in

@@ -9,6 +9,7 @@ Prints `key=value` lines for $GITHUB_OUTPUT:
              the crates whose files changed, plus ALSO and READ_BY below. The crates that depend on a
              changed one are left to the landing run (Joe's decision, 2026-12-29: a PR waits only for
              the tests of what it changes); clippy still compiles the whole workspace on every PR.
+  packages   the same crates by name, for targets.py; empty when every test runs.
   rust       false when no Rust crate is selected: no test is built, while clippy still runs.
   substrate  true when jkbase-substrate is selected, so its feature-gated backends run too.
   slow       true on a PR that selects a crate with slow tests (slow-tests.txt): they run too.
@@ -197,7 +198,8 @@ def render(s):
         "ops": s["ops"],
     }
     tests = "all()" if pkgs is None else " | ".join(f"package(={p})" for p in sorted(pkgs))
-    return {k: str(v).lower() for k, v in out.items()} | {"tests": tests}
+    names = "" if pkgs is None else " ".join(sorted(pkgs))
+    return {k: str(v).lower() for k, v in out.items()} | {"tests": tests, "packages": names}
 
 
 def main(argv):
