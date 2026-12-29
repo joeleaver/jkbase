@@ -4,9 +4,9 @@
 
 use super::*;
 use crate::slow_remote::config::Target;
+use crate::slow_remote::fake_s3::FakeS3;
 use crate::slow_remote::provider_check::NEW_HOST_HOLD;
 use crate::slow_remote::runner::Schedule;
-use crate::slow_remote::tests::fake_s3::FakeS3;
 use jkbase_control::api::ObjectStoreHooks;
 use jkbase_control::logstore::LogStore;
 use jkbase_control::project_gate::ProjectWriteGates;

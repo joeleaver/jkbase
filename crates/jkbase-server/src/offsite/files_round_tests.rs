@@ -4,7 +4,7 @@
 //! `files_send_tests`'.
 
 use super::*;
-use crate::offsite::files_ledger::tests::three_segments;
+use crate::offsite::files_ledger_tests::three_segments;
 use crate::offsite::files_send::SendLimits;
 use crate::offsite::files_send::tests::{PROJECT, Rig, rig, with_held_put};
 use jkbase_objectstore::StorageClass;

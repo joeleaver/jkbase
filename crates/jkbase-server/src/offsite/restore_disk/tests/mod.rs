@@ -28,7 +28,7 @@ use super::free::{Holders, OpenElsewhere};
 use super::holders::Machine;
 use super::mark::{self, FileIs, Mark};
 use super::place::{Places, Step};
-use crate::slow_remote::tests::fake_s3::FakeS3;
+use crate::slow_remote::fake_s3::FakeS3;
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::vm_paths;
 use jkbase_control::store::{BackupCopy, Project, SentObject, SnapshotMeta, Store};

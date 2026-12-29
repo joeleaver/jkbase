@@ -114,7 +114,7 @@ def failures(t, n):
 
 FORCED = framed("ERROR", "hibernate failed, force-stopping", "jkbase_server::hibernate", project="p", error='"x"')
 WEDGED = framed("WARN", "agent unreachable/wedged (or a mail VM not ready), force-stopping instead of hibernating", project="p")
-LOOP = framed("ERROR", "background loop PANICKED; restarting", "jkbase_server::boot::supervise", task='"idle"', panic="x")
+LOOP = framed("ERROR", "background loop PANICKED; restarting", "jkbase_supervise", task='"idle"', panic="x")
 BEAT = framed("INFO", "still logging", "jkbase_server::log_lines")
 PANIC = "thread 'tokio-runtime-worker' (77) panicked at crates/x.rs:1:2:"
 USUAL = {"wakes": 100, "wake": 1.0, "slow": 0.01, "failed": 2, "forced": 1, "hours": 4.0}

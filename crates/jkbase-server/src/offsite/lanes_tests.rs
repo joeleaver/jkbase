@@ -5,7 +5,7 @@ use crate::offsite::config::Setup;
 use crate::offsite::files_copy::tests::{CopyRig, backdated, copy_rig};
 use crate::offsite::files_send::tests::PROJECT;
 use crate::offsite::worker::{DbCopy, Worker, now_unix};
-use crate::slow_remote::tests::fake_s3::FakeS3;
+use crate::slow_remote::fake_s3::FakeS3;
 use jkbase_backup::{ItemKind, Sender};
 use jkbase_common::backup::WaitingWhy;
 use jkbase_control::api::ObjectStoreHooks;

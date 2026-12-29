@@ -1,7 +1,7 @@
 //! What stands in for the provider: the tests' own bucket, behind TLS with a certificate made for the run,
 //! as the real programs speak to nothing else. It lives in the pass's process, so it outlives the server.
 
-use crate::slow_remote::tests::fake_s3::FakeS3;
+use crate::slow_remote::fake_s3::FakeS3;
 use rustls::ServerConfig;
 use rustls::pki_types::PrivateKeyDer;
 use std::path::Path;

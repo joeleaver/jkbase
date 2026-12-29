@@ -6,7 +6,7 @@ use super::tests::{PROJECT, Rig, TENANT, rig};
 use super::*;
 use crate::offsite::files_round::files_round;
 use crate::slow_remote::keys::MoverKeys;
-use jkbase_control::store::Usage;
+use jkbase_control::store::{LedgerOwner, Usage};
 use jkbase_objectstore::StorageClass;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -137,7 +137,7 @@ pub(in crate::offsite) async fn put_two_segments(r: &Rig) {
 /// What the provider holds: name and size.
 pub(in crate::offsite) fn held(r: &Rig) -> Vec<(String, u64)> {
     let s = r.s3.state();
-    let size = |v: &crate::slow_remote::tests::fake_s3::FakeVersion| {
+    let size = |v: &crate::slow_remote::fake_s3::FakeVersion| {
         let data = v.data.as_ref().expect("no delete markers");
         data.len() as u64
     };

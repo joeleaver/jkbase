@@ -1,7 +1,7 @@
 //! Which database copy to bring back, and whose database it is of: from the catalogue's rows, which
 //! are ours, never from what a copy says.
 
-use super::super::files_send::Incarnation;
+use super::super::files_ledger::Incarnation;
 use super::super::restore::cli::{age, utc};
 use super::super::restore::pick::{Picked, absent, owned, registered, same_owner};
 use super::super::restore_disk::choose::none_found_bad;
