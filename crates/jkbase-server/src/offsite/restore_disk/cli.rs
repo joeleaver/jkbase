@@ -10,6 +10,7 @@ use super::super::restore::install::check_owner;
 use super::super::restore::interrupt::{self, Interrupt};
 use super::super::restore::pick::{Picked, checked};
 use super::choose::{self, Kind, Newest, Stands};
+use super::holders::Machine;
 #[cfg(not(test))]
 use super::mark::FileIs;
 use super::place::{Here, Placer, clear, not_placed};
@@ -66,7 +67,8 @@ struct Args {
     #[arg(long, requires = "record", conflicts_with_all = ["newest", "all"])]
     accept_bad: bool,
 
-    /// Put the copy in the place of the disk the project has here, which is kept.
+    /// Put the copy in the place of the disk the project has here, which is kept. The VM that still runs
+    /// on that disk, if any, is stopped, and no other.
     #[arg(long, requires = "project", conflicts_with = "all")]
     replace: bool,
 
@@ -76,7 +78,7 @@ struct Args {
         conflicts_with_all = ["newest", "record", "all", "replace"])]
     give_up: bool,
 
-    /// Don't ask before replacing a disk. Needed where there is no terminal to ask on.
+    /// Don't ask before replacing a disk and stopping its VM. Needed where there is no terminal to ask on.
     #[arg(long, requires = "replace", conflicts_with = "all")]
     yes: bool,
 
@@ -169,7 +171,8 @@ async fn with_disks(
         Ok(d) => d,
         Err(e) => return Err(ended(c, &before, e)),
     };
-    let placer = placer(args, &with, control, stop, now);
+    let machine = Machine::new(&args.data_dir);
+    let placer = placer(args, &with, control, &machine, stop, now);
     let (placed, done) = one(c, &placer, &newest, args.replace).await;
     if !placed {
         return done;
@@ -214,13 +217,18 @@ fn ready(
         writeln!(
             c.err,
             "Project {project} has a {} here. A copy taken {}, {} ago, takes its place: what {} since \
-             is then only on the disk that is here now, which is kept.",
+             is then only on the disk that is here now, which is kept. {} is stopped for this if it still \
+             runs, and no other project's.",
             args.kind().disk(),
             utc(taken),
             age(now.saturating_sub(taken)),
             match args.kind() {
                 Kind::App => "the app wrote",
                 Kind::Mail => "came or was written",
+            },
+            match args.kind() {
+                Kind::App => "The app's VM",
+                Kind::Mail => "The mail server's VM",
             }
         )?;
         ensure!(
@@ -241,19 +249,22 @@ fn placer<'a>(
     args: &'a Args,
     with: &'a Opened,
     control: &'a Store,
+    machine: &'a Machine,
     interrupt: &'a Interrupt,
     now: u64,
 ) -> Placer<'a> {
     #[cfg(not(test))]
-    let (disk, loops, born) = (
+    let (disk, loops, holders, born) = (
         &super::super::restore::room::Free::at,
         &loops_on,
+        machine,
         &FileIs::of,
     );
     #[cfg(test)]
-    let (disk, loops, born) = (
+    let (disk, loops, holders, born) = (
         &super::tests::free,
         &super::tests::loops_on,
+        super::tests::holders(machine),
         &super::tests::born,
     );
     Placer {
@@ -267,6 +278,7 @@ fn placer<'a>(
         now,
         disk,
         loops,
+        holders,
         born,
         #[cfg(test)]
         after: &super::tests::after,
@@ -347,7 +359,8 @@ async fn all(
         return none_lost(c.out, args.kind());
     }
     let with = open(args, c)?;
-    let placer = placer(args, &with, control, stop, now);
+    let machine = Machine::new(&args.data_dir);
+    let placer = placer(args, &with, control, &machine, stop, now);
     let fit: Vec<&Picked> = (chosen.iter())
         .filter_map(|(_, n)| Some(&n.as_ref().ok()?.picked))
         .collect();
