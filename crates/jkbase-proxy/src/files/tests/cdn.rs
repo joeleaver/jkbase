@@ -75,7 +75,10 @@ async fn a_secret_opens_its_projects_public_files_and_nothing_else() {
 
     let (status, headers, body) = read(fetch(&r, Some("right"), "/b/a%20b").await).await;
     assert_eq!((status, &body[..]), (200, &b"public"[..]));
-    assert_eq!(header(&headers, "cache-control"), "public, max-age=60");
+    assert_eq!(
+        header(&headers, "cache-control"),
+        "public, max-age=60, s-maxage=60"
+    );
     // Another spelling isn't purged with the file, so it isn't kept.
     let (status, headers, _) = read(fetch(&r, Some("right"), "/b/a%20%62").await).await;
     assert_eq!(status, 200);

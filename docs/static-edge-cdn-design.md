@@ -485,7 +485,7 @@ provider and seen token checking on; it reads them again daily, and stops servin
 A visitor reaching origin directly needs a valid link, as without the CDN.
 
 **Caching.** Toward browsers, signed files get `Cache-Control: private`. Toward the CDN, origin sends a header
-the zone uses for its own cache time (on Bunny, the edge-only `CDN-Cache-Control`), so the edge still caches.
+the zone uses for its own cache time (Bunny ignores `CDN-Cache-Control` and follows `s-maxage`, not tried beside `private`), so the edge still caches.
 The signature and expiry are not in the cache key (measured), so every visitor's link hits the same cached copy.
 
 **Limits, said plainly to tenants:**
@@ -539,7 +539,8 @@ Bytes are counted as for public files: by us without the CDN, against the CDN bu
 - No cookies in either direction, only GET and HEAD, and errors aren't cached. Origin sends
   `private, no-store` on anything that isn't a public or signed file.
 - Overwriting or deleting a file, or changing its class, purges it. A project delete or an abuse takedown removes the
-  zone. Files named by content hash never need a purge for being overwritten. Nothing can recall a copy already in a browser.
+  zone. **The provider guarantees no time for a purge**, so the zone is told, with `s-maxage`, to keep any file for at most five minutes
+  before it asks again. Its two layers add up, so a missed purge leaves a deleted file up for ten minutes at most. Files named by content hash never need a purge for being overwritten. Nothing can recall a copy already in a browser.
 - A `CdnProvider` trait (read, configure, set cap, block, hostnames, purge, usage; no create or delete) keeps the provider swappable. With
   none configured, the files address is served by us directly.
 - The provider key can empty and reconfigure every zone of the pool, so it stays on the host and never reaches a VM. Card
@@ -601,6 +602,8 @@ Measured on real zones, 2026-12-28:
   `Enabled: false`. The zone's own usage counter reads 0 until then. `/statistics` was complete 63 seconds after a small
   burst (one test), but only without `hourly`, which leaves its total at 0. So the server polls that and blocks the zone
   itself; the cap is the backstop.
+- `private, no-store` is honoured, and nothing is kept of a download that broke off. `s-maxage` bounds the edge's copy and leaves the browser's alone;
+  `CDN-Cache-Control` is ignored.
 - Bunny counts more than the bodies: about 11% for files of 5 KB. Budgets go by its figure.
 - Raising the cap brings a zone stopped by it back within 5 seconds, cache kept. Lowering the cap below the use on record stops
   a zone within 20 seconds. A cap of 1 byte is accepted and stops a zone at once, if anything was sent this month.
@@ -611,8 +614,7 @@ Measured on real zones, 2026-12-28:
 
 Still to settle:
 
-- Whether `private` and `no-store` are honoured, whether `CDN-Cache-Control` lets the edge cache a file the browser gets
-  as `private`, and whether `.wasm` arrives with Brotli intact.
+- Whether the edge keeps a file the browser gets as `private`, and whether `.wasm` arrives with Brotli intact.
 - Whether the cap resets on the 1st, and whether a purge reaches a zone the provider has stopped (one we blocked: yes).
 - How files of several hundred MB behave on a cache miss.
 - Whether the terms allow reselling to our tenants and distributing games. Not found in the docs.
