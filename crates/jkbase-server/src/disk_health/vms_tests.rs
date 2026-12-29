@@ -201,10 +201,31 @@ async fn signals_come_from_the_vms_process_alone() {
     let vm = vms.vm(APP).await.unwrap();
     let s = vms.signals(&vm).await.expect("it lives");
     assert!(s.firecracker_answers && !s.waits_for_disk);
-    assert_eq!((s.device, s.cpu_usec), (None, None));
+    assert_eq!((s.device, s.cpu), (None, None));
     vm.fc.kill();
     assert!(fc.killed());
     assert_eq!(vms.signals(&vm).await, None);
+}
+
+/// Without the kernel's count of the waiting there is no CPU signal, and so no hang.
+#[test]
+fn cpu_time_is_what_it_had_and_what_it_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let is = |name, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    is(
+        "cpu.stat",
+        "usage_usec 1476093\nuser_usec 900000\nsystem_usec 576093\n",
+    );
+    assert_eq!(cpu(dir.path()), None);
+    is(
+        "cpu.pressure",
+        "some avg10=7.35 avg60=3.30 avg300=1.32 total=27865\n\
+         full avg10=0.00 avg60=0.00 avg300=0.00 total=10068\n",
+    );
+    let (used, waited) = (1_476_093, 27_865);
+    assert_eq!(cpu(dir.path()), Some(CpuTime { used, waited }));
+    is("cpu.stat", "");
+    assert_eq!(cpu(dir.path()), None);
 }
 
 #[tokio::test]
