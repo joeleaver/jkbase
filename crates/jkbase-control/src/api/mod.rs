@@ -63,6 +63,7 @@ mod mail_platform_domain;
 mod mailbox_access;
 mod mailbox_export;
 mod mailbox_held;
+mod mailbox_off;
 mod mailbox_restored;
 mod mailbox_setup;
 mod mailbox_disks;
@@ -418,6 +419,8 @@ mod mailbox_access_tests;
 mod mailbox_export_tests;
 #[cfg(test)]
 mod mailbox_held_tests;
+#[cfg(test)]
+mod mailbox_off_tests;
 #[cfg(test)]
 mod mailbox_upgrade_tests;
 #[cfg(test)]

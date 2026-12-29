@@ -22,8 +22,6 @@ use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use jkbase_cdn::{Certificate, Secret};
 use jkbase_control::cdn::FilesAddress;
-use jkbase_control::store::Store;
-use jkbase_objectstore::ObjectChangedHook;
 use jkbase_proxy::tls::{CertManager, DnsLookup};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -340,13 +338,4 @@ fn plain(name: &str) -> String {
 
 fn text(e: anyhow::Error) -> String {
     format!("{e:#}")
-}
-
-/// Tells the CDN of every object of `project_id` that is written or deleted. The write fails if
-/// that can't be put on record, or the old file would stay in the cache unnoticed.
-pub(crate) fn changed_hook(control: Store, project_id: String) -> ObjectChangedHook {
-    Arc::new(move |bucket, key| {
-        let told = control.cdn_file_changed(&project_id, bucket, key);
-        told.map_err(|e| std::io::Error::other(format!("{e:#}")))
-    })
 }

@@ -22,9 +22,13 @@ pub enum ProjectCommand {
     Delete {
         /// Project name
         name: String,
-        /// Skip confirmation prompt
+        /// Skip confirmation prompt (not the one about mailboxes: see --delete-mailboxes)
         #[arg(long)]
         force: bool,
+        /// Delete the project's mailboxes and ALL their mail with it, for good, without asking. A
+        /// project that has mailboxes isn't deleted without this or its name typed when asked
+        #[arg(long)]
+        delete_mailboxes: bool,
         /// Platform API URL
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
@@ -105,24 +109,16 @@ pub async fn run(command: ProjectCommand) -> Result<()> {
         ProjectCommand::Delete {
             name,
             force: _,
+            delete_mailboxes,
             api,
         } => {
             let id = slug(&name);
-            let resp = client
-                .delete(format!("{api}/projects/{id}"))
-                .send()
-                .await
-                .context("failed to connect to platform API")?;
-
-            if resp.status() == reqwest::StatusCode::ACCEPTED {
-                // Deleted, and something of it takes longer: what, the server says.
-                let note: ErrorResponse = resp.json().await?;
-                println!("Deleted: {}", note.error);
-            } else if resp.status().is_success() {
-                println!("Deleted project '{name}'");
-            } else {
-                let err: ErrorResponse = resp.json().await?;
-                anyhow::bail!("failed to delete project: {}", err.error);
+            let input = &mut std::io::stdin().lock();
+            let deleted =
+                super::mailbox_off::delete_project(&client, &api, &id, delete_mailboxes, input);
+            match deleted.await? {
+                Some(note) => println!("Deleted: {note}"),
+                None => println!("Deleted project '{name}'"),
             }
         }
         ProjectCommand::Info { name, api } => {

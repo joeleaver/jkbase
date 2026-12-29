@@ -1,13 +1,13 @@
 //! Uploads the provider gives no clear answer for: none is ever recorded, none holds up another
 //! file or project, and a pass asks for so many at most.
 
-use super::super::files_ledger::tests::three_segments;
+use super::super::files_ledger_tests::three_segments;
 use super::super::files_send::tests::{PROJECT, Rig, TENANT, rig};
 use super::super::files_send::unreadable_tests::{job, left};
 use super::super::files_send::{FilesCtx, FilesState, SendLimits, SendReport, send_project};
 use super::tests::upload_unrecorded;
 use super::*;
-use crate::slow_remote::tests::fake_s3::Unclear;
+use crate::slow_remote::fake_s3::Unclear;
 use jkbase_common::backup::WaitingWhy;
 use jkbase_objectstore::StorageClass::Standard;
 use jkbase_seal::sealed_len;

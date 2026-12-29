@@ -55,7 +55,7 @@ use rate::Requests;
 use response::{Answer, refuse, refuse_for_now};
 use slots::{Slot, Slots};
 use std::any::Any;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -140,7 +140,8 @@ pub struct FilesConfig {
     /// Which downloads may be ended for a new one past the limit.
     pub slow: Slow,
     /// Requests per second a project gets, refused ones included, and how many at once after a
-    /// quiet spell.
+    /// quiet spell. The default, as `limits.bodies_per_project` is for downloads at once: see
+    /// [`OwnLimits`].
     pub requests_per_sec: u32,
     pub request_burst: u32,
     /// Lookups in the store at once, all projects together (one project's, with its reads:
@@ -181,6 +182,14 @@ impl FilesConfig {
             recheck: Duration::from_secs(5),
         }
     }
+}
+
+/// A project's own limits, where the operator set some; `None` is the default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OwnLimits {
+    /// And ten times as many at once.
+    pub requests_per_sec: Option<u32>,
+    pub downloads: Option<u32>,
 }
 
 /// Counters since the last [`FilesAddress::drain_stats`].
@@ -340,6 +349,29 @@ impl FilesAddress {
             set.insert(project_id.to_string());
         } else {
             set.remove(project_id);
+        }
+    }
+
+    /// Tell the address every project that has limits of its own; the others have the defaults.
+    pub fn set_own_limits(&self, all: impl IntoIterator<Item = (String, OwnLimits)>) {
+        let (mut requests, mut downloads) = (HashMap::new(), HashMap::new());
+        for (project, own) in all {
+            if let Some(n) = own.requests_per_sec {
+                requests.insert(project.clone(), n);
+            }
+            if let Some(n) = own.downloads {
+                downloads.insert(project, n as usize);
+            }
+        }
+        self.inner.requests.set_own(requests);
+        self.inner.slots.set_own(downloads);
+    }
+
+    /// What the address was told last of one project.
+    pub fn own_limits(&self, project: &str) -> OwnLimits {
+        OwnLimits {
+            requests_per_sec: self.inner.requests.own(project),
+            downloads: self.inner.slots.own(project).map(|n| n as u32),
         }
     }
 

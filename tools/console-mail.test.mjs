@@ -238,6 +238,70 @@ test("with mailboxes switched off nothing new is offered", async () => {
   assert.equal(buttons("Deliver again").length, 0);
 });
 
+const planeIs = (s) => ({ "GET /mail/plane": [200, { state: s, available: true, max_mailboxes: 10 }] });
+
+test("mailboxes are switched off after a question, and on again", async () => {
+  await open(normal({ "POST /mail/plane/disable": [200, { state: "off" }], "POST /mail/plane": [200, { state: "starting" }] }));
+  assert.equal(buttons("Delete all mail").length, 0);
+  calls = [];
+  await click("Switch mailboxes off");
+  assert.deepEqual(asked(), []);
+  Object.assign(routes, planeIs("off"));
+  await click("Switch off");
+  assert.equal(asked()[0], "POST /mail/plane/disable");
+  assert.match(page(), /Nothing was deleted\..*switched off for this project/);
+  assert.match(page(), /alex@example\.test/);
+  assert.equal(buttons("Add mailbox").length, 0);
+  calls = [];
+  Object.assign(routes, planeIs("starting"));
+  await click("Switch mailboxes on");
+  assert.equal(asked()[0], "POST /mail/plane");
+  assert.match(page(), /mail server is starting/);
+});
+
+test("a project approved again can switch its mailboxes on", async () => {
+  await open(normal(planeIs("revoked")));
+  assert.equal(buttons("Switch mailboxes on").length, 1);
+});
+
+test("all mail is deleted only once the project's name is typed", async () => {
+  const FIELD = "The project's name, to delete its mail";
+  await open(normal({ ...planeIs("off"), "DELETE /mail/plane": [204, null] }));
+  calls = [];
+  for (const typed of ["", "alph", "ALPHA"]) await send(FIELD, typed);
+  assert.deepEqual(asked(), []);
+  assert.match(page(), /Nothing was deleted: type alpha to confirm/);
+  delete routes["GET /mail/plane"];
+  await send(FIELD, "alpha");
+  assert.deepEqual(calls[0], { call: "DELETE /mail/plane", body: { confirm: "alpha" } });
+  assert.match(page(), /their mail are deleted.*no mailboxes yet/);
+  assert.equal(buttons("Manage").length, 0);
+  assert.doesNotMatch(page(), /Mail program settings/);
+});
+
+test("a project with mailboxes is deleted only after a second question, about them", async () => {
+  await open(normal({
+    "DELETE ": [409, { error: "it has mail", code: "has_mailboxes", mailboxes: 2 }],
+    "DELETE ?delete_mailboxes=true": [204, null],
+  }));
+  setProjectTab("settings");
+  await settle();
+  const all = () => read(root);
+  const press = async (label) => {
+    find(root, (n) => n.tag === "button" && read(n) === label)[0].on.click();
+    await settle();
+  };
+  const remove = async () => { await press("Delete Project"); await press("Confirm Delete"); };
+  await remove();
+  assert.match(all(), /Nothing was deleted yet\. This project has 2 mailboxes\..*ALL mail/);
+  assert.ok(state.currentProject);
+  await press("Cancel");
+  assert.doesNotMatch(all(), /2 mailboxes/);
+  await remove();
+  await press("Delete the project and its mail");
+  assert.equal(state.currentProject, null);
+});
+
 test("an error that isn't JSON says the status, and can be tried again", async () => {
   await open(normal({ "GET /mail/domains": [502, "not json"] }));
   assert.match(page(), /Request failed \(502\) Try again/);

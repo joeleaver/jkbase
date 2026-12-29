@@ -1,7 +1,7 @@
 //! What each file counts against the read limit for its commits ([`FilesCtx::file_charge`]): how
 //! fast files go by it, which pay, and that nobody waits for it but the next file.
 
-use super::super::files_ledger::tests::three_segments;
+use super::super::files_ledger_tests::three_segments;
 use super::super::send_pass::pay;
 use super::super::send_version::RETRY_SECS;
 use super::tests::{PROJECT, Rig, rig};

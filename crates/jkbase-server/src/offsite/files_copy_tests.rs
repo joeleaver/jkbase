@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::offsite::files_send::tests::{PROJECT, Rig, TENANT, copy_parts, rig};
-use crate::slow_remote::tests::fake_s3::FakeS3;
+use crate::slow_remote::fake_s3::FakeS3;
 use jkbase_backup::names::{OBJECTS, RECORDS};
 use jkbase_backup::record::open_record;
 use jkbase_backup::{CopyRecord, FileRef, FileRole, OwnerId};

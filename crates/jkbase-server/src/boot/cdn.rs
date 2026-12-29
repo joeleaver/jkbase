@@ -1,6 +1,5 @@
 //! The CDN (docs/cdn-operations.md): off unless a provider key file is given.
 
-use super::supervise::spawn_supervised;
 use crate::cdn_files::origin::{Gate, count};
 use crate::cdn_files::{CdnFiles, Cloudflare, Names};
 use crate::cli::Args;
@@ -13,6 +12,7 @@ use jkbase_control::cdn::{Cdn, purge_loop};
 use jkbase_control::store::{CDN_ORIGIN_LABEL, CdnHold, Store};
 use jkbase_proxy::files::{FilesAddress, PublicFiles};
 use jkbase_proxy::tls::CertManager;
+use jkbase_supervise::spawn_supervised;
 use std::sync::Arc;
 use std::time::Duration;
 

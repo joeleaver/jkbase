@@ -321,7 +321,7 @@ left gets 503. The zones are held in memory and read anew every second; if that 
 | Memory for lists of parts | 32 MiB per project, 128 MiB in all | 503 |
 | Disk reads, per project | as for visitors (`--files-read-mibps`, `--files-read-iops`), on top of theirs | they wait, then 503 |
 
-They are apart from the visitors' own (`files-address.md`), so a flood through the CDN takes nothing from those who come directly. **A
+They are apart from the visitors' own (`files-address.md`), and a project's own limits set by the operator there don't change these. So a flood through the CDN takes nothing from those who come directly. **A
 stranger can still use up one project's share** with made-up names, as those are never cached; its files that aren't in the cache then give 503.
 
 **Bytes** sent to a zone, also in downloads that broke off, count against the CDN budget, not the bandwidth. They are written down every 10

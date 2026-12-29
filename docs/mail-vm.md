@@ -35,6 +35,9 @@ jkbase mail mailboxes status                           # until it is on
 jkbase mail mailbox add jo@example.com --as-operator   # the step that can't be undone
 ```
 
+Which project: the one its website and domain are in. Mail doesn't need a project of its own, as it can be switched off and deleted
+by itself ([below](#switching-off-and-deleting)). Neither takes the needs back.
+
 Before it: the check before each start is installed, and the server **and the edge** that run are builds with mailboxes. The
 server asks the edge itself (`JKBASE_MAIL_EDGE_ADDR`). If that one can't do them or doesn't answer, nothing is made and nothing
 is needed. It asks twice, at once and right before it writes. **Don't restart or replace the edge until the command has answered:**
@@ -80,7 +83,9 @@ proven dead, or when the jails can't be listed at a server's start.
 | `on` | Runs, or sleeps and is woken by a client |
 | `failed` | Stopped. Tried again after 30 s, then twice as long each time, up to an hour; at once after a server restart. Keeps disk and memory |
 | `off`, `revoked` | Stopped. The memory is given back once it is proven dead; the disk stays. Tried until it is: after 15 s, then twice as long each time, up to 4 minutes |
-| deleted | VM, disk and all files go. Until they have, the project's next mailboxes wait. Tried as often |
+| deleted (the mail alone, or the project) | VM, disk and all files go. Until they have, the project's next mailboxes wait. Tried as often |
+
+`off` is the project admin's doing, `revoked` an operator's. Neither ends by an approval: the project's admin runs `mailboxes enable`.
 
 One that runs is asked every 5 seconds whether it is well. If its Firecracker is gone, or it hasn't answered 12 times in a
 row, it is started again from cold: the first time at once, then after 30 s, and twice as long each time it dies again. Ten
@@ -100,6 +105,21 @@ A project over its monthly bandwidth cap has its mail VM put to sleep with the r
 client wakes it until the month turns or the cap is raised. One that is `starting` stays so till then.
 
 An existing VM keeps its layer. A new one in the store is for new VMs only.
+
+## Switching off and deleting
+
+By the project's admin, not the operator; design §8.7 says what each keeps.
+
+```bash
+jkbase mail mailboxes disable                    # deletes nothing; `enable` brings everything back
+jkbase mail mailboxes delete                     # only while off: ALL mail of the project, for good
+jkbase project delete <name> --delete-mailboxes  # the project and its mail; without the flag it asks
+```
+
+While a project's mailboxes are off, mail to them gets `451`. On again needs 640 MiB free in the budget. After `delete` the mail
+disk goes within a round of the keeper, and the log says `mailboxes and their mail deleted by their owner` with the project and `mbx_id`. The nightly copies made
+so far are kept about 30 days more. **Neither takes back a need**: `mailboxes` and `platform-mail-domain` stay on the list, so an older build
+still doesn't start here ([start-check.md](start-check.md)).
 
 ## Its accounts
 
@@ -275,7 +295,9 @@ refuses a machine with a jkbase on it. `mail_vm/onbox/access.rs` beside it: app 
 it sleeps, and right before it is killed; `upgrade.rs`: upgrades, forward and back, and how long the copy takes;
 `letters.rs`: letters on their way meanwhile; `guesses.rs`: who guesses passwords is refused; `export.rs`: a mailbox read
 into a bucket; `export_cut.rs`: exports cut in the middle, one of a mailbox in use, and how long a large one takes;
-`memory.rs`: letters full of new words, and a VM that is killed before they are indexed; `first.rs`: the
+`memory.rs`: letters full of new words, and a VM that is killed before they are indexed; `uploads.rs`: large
+letters at once, a full disk and a VM that dies meanwhile; `off.rs`: mailboxes switched off and on
+again, beside the project's website, which answers all the time; `first.rs`: the
 first mailbox with the real mail edge, and which builds may start after it; `rehearsal.rs`: the nightly copy, its
 check, the disk's loss and the way back (steps 1 to 6), a ruined disk replaced under its running VM (7), and a copy cut short, where the runbook
 says stop (8), by `tools/mail-rehearsal.sh`, which builds what it needs. All eight took 26 minutes.
