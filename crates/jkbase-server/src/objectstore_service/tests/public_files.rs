@@ -253,8 +253,7 @@ async fn stores_that_take_long_to_open_hold_up_no_other_project() {
 
     let others = async {
         assert_eq!(get("proj", "pub/a").await.status(), 200);
-        let chunk = running.next().await.unwrap().unwrap();
-        got += chunk.len();
+        got += running.next().await.unwrap().unwrap().len();
         r.svc.invalidate("proj");
         assert_eq!(get("proj", "pub/a").await.status(), 200);
         while let Some(chunk) = running.next().await {
