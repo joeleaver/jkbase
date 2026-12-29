@@ -13,7 +13,11 @@ fn slot(r: &Resolver, label: &str) -> bool {
 /// The names below `files.` would lose their address: no order unless the zone surely has both.
 #[tokio::test]
 async fn no_order_unless_the_zone_has_both_address_records() {
-    for (answer, asked, orders) in [(None, 1, false), (Some(false), 1, false), (Some(true), 2, true)] {
+    for (answer, asked, orders) in [
+        (None, 1, false),
+        (Some(false), 1, false),
+        (Some(true), 2, true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let zone = Arc::new(Zone::default());
         *zone.has_address.lock().unwrap() = answer;

@@ -2,6 +2,7 @@ pub mod db_ingress;
 pub mod db_preamble;
 pub mod db_relay;
 pub mod edge;
+pub mod files;
 pub mod l4_egress;
 pub mod l4_ingress;
 pub mod l4_plane;
@@ -190,6 +191,8 @@ pub struct ProxyConfig {
     /// Mail programs may ask `autoconfig.` and `autodiscover.{domain}` how to set themselves up; the
     /// API at `api_addr` answers. `false`: these are names like any other.
     pub mail_setup: bool,
+    /// The public files address, `<project>.files.{domain}`. `None`: these are names nobody has.
+    pub files: Option<files::FilesAddress>,
 }
 
 struct SharedState {
@@ -211,12 +214,15 @@ struct SharedState {
     static_edge: Option<edge::StaticEdge>,
     mail_dav: Option<mail_dav::MailDav>,
     mail_setup: bool,
+    files: Option<files::FilesAddress>,
 }
 
 impl SharedState {
-    /// The pace every visitor must keep while the host itself sends it a file.
+    /// The pace every visitor must keep while the host itself sends it a file. A connection may ask
+    /// for both kinds and has one pace: with the static edge on, the edge's.
     fn pace(&self) -> Option<Arc<dyn edge::visitor::Pace>> {
-        self.static_edge.as_ref().map(edge::StaticEdge::pace)
+        let edge = self.static_edge.as_ref().map(edge::StaticEdge::pace);
+        edge.or_else(|| self.files.as_ref().map(files::FilesAddress::pace))
     }
 
     /// A visit reached the app of `project_id`: its idle clock starts over. Only for one that did. A
@@ -287,6 +293,7 @@ pub async fn serve(
         static_edge: config.static_edge,
         mail_dav,
         mail_setup: config.mail_setup,
+        files: config.files,
     });
 
     // [R-drain] A raw DB relay never EOFs on its own, so on shutdown force-close every live
@@ -440,6 +447,14 @@ async fn proxy_request(
         && dav.owns(hostname)
     {
         return Ok(dav.answer(hostname, client, req).await);
+    }
+
+    // `<project>.files.{domain}`: the project's public files, out of the object store. Never its site
+    // or its VM.
+    if let Some(files) = &shared.files
+        && files.owns(hostname)
+    {
+        return Ok(files.answer(hostname, &req).await);
     }
 
     // Before the domain registry: a project that had one of these names from before they were

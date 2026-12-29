@@ -109,6 +109,7 @@ impl Host {
             db_max_per_project: 64,
             static_edge: None,
             mail_setup: false,
+            files: None,
             mail_dav: Some(MailDavConfig {
                 backend: Arc::new(Awake),
                 sessions: MailSessions::new(),

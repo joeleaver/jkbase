@@ -34,6 +34,7 @@ mod resolver;
 mod rfc2136;
 mod tenant;
 
+pub(crate) use files::FILES_LABEL;
 pub use dns_provider::{CloudflareProvider, DnsProvider};
 pub use precheck::DnsLookup;
 pub use rfc2136::Rfc2136Provider;

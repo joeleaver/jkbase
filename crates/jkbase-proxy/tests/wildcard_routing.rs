@@ -74,6 +74,7 @@ fn config(proxy_port: u16, backend_port: u16) -> ProxyConfig {
         db_max_per_project: 64,
         static_edge: None,
         mail_setup: false,
+        files: None,
         mail_dav: None,
     }
 }
