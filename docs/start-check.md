@@ -58,4 +58,5 @@ Don't remove the drop-in to get a start through: that is the mail loss it preven
    runs (`api/first_mailbox.rs`); the file in its place may be another build already.
 5. It can't be undone, so no customer's call may be what adds it: ask for the operator's token.
 
-Nothing removes a need by itself.
+Nothing removes a need by itself. Switching a project's mailboxes off, deleting their mail and deleting the project don't
+either, also when it was the last with mailboxes: `mailboxes` and `platform-mail-domain` stay.
