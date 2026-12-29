@@ -14,6 +14,7 @@ use std::path::Path;
 use tokio::net::TcpListener;
 
 mod disk;
+mod hanging;
 mod site_headers;
 
 /// Serve `serve_dir` through the agent's real request handler on a loopback port.
@@ -56,6 +57,7 @@ fn agent_state(serve_dir: &Path, containers: ContainerSupervisor) -> AgentState 
     AgentState {
         serve_dir: serve_dir.to_path_buf(),
         functions_dir: serve_dir.join("_functions"),
+        functions_dir_exists: serve_dir.join("_functions").exists(),
         functions: FunctionRuntime::new(egress),
         containers: Arc::new(containers),
         log_sink,

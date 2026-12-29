@@ -32,6 +32,10 @@ pub struct Finished {
     /// Why the block isn't written: the disk is full, read-only, … Left out if it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// `error` came before anything was asked of the disk, as when the check's file name is taken by
+    /// something else: it says neither that the disk is well nor that it hangs. Left out if false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untried: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +56,12 @@ mod tests {
             number,
             took_ms,
             error: Some("full".into()),
+            untried: false,
+        };
+        let untried = Finished {
+            error: Some("taken".into()),
+            untried: true,
+            ..failed.clone()
         };
         let done = Finished {
             error: None,
@@ -62,6 +72,7 @@ mod tests {
             waited_ms: 9,
         };
         let full = r#"{"number":18446744073709551615,"took_ms":4,"error":"full"}"#;
+        let taken = r#"{"number":18446744073709551615,"took_ms":4,"error":"taken","untried":true}"#;
         for (last, open, json) in [
             (None, None, r#"{"last":null,"open":null}"#.to_string()),
             (
@@ -70,6 +81,7 @@ mod tests {
                 r#"{"last":{"number":18446744073709551615,"took_ms":4},"open":{"number":0,"waited_ms":9}}"#.into(),
             ),
             (Some(failed), None, format!(r#"{{"last":{full},"open":null}}"#)),
+            (Some(untried), None, format!(r#"{{"last":{taken},"open":null}}"#)),
         ] {
             let answer = DiskAnswer { last, open };
             assert_eq!(serde_json::to_string(&answer).unwrap(), json);

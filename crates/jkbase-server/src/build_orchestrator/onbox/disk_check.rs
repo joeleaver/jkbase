@@ -1,5 +1,6 @@
 //! The health check for the data disk (`docs/hung-guest-design.md`) in a real microVM: the musl agent
-//! on a real disk, which its own guest then freezes and makes read-only.
+//! on a real disk, which its own guest then freezes and makes read-only. While it is frozen a server
+//! ends, and its next start hangs on its volume.
 
 use super::*;
 use jkbase_common::disk_check::DiskAnswer;
@@ -10,6 +11,9 @@ const HOST: &str = "172.23.1.1";
 const GUEST: &str = "172.23.1.2";
 /// What the host allows any health answer.
 const AT_ONCE: Duration = Duration::from_secs(1);
+
+/// The server that ends while the disk is frozen.
+const ENDS: &str = "ends";
 
 /// An app that does as the test says: one line in, a shell command, its output back.
 const APP: &str = r#"#!/bin/busybox sh
@@ -27,16 +31,28 @@ async fn ask(port: u16, text: &str) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&said).into_owned())
 }
 
-/// `None`: an answer that doesn't speak of the disk.
-async fn health(query: &str) -> Option<DiskAnswer> {
+/// The whole answer.
+async fn told(query: &str) -> serde_json::Value {
     let head = format!("GET /_jkbase/health{query} HTTP/1.0\r\nHost: jkbase\r\n\r\n");
     let said = tokio::time::timeout(AT_ONCE, ask(80, &head)).await;
     let said = said.expect("the health answer hangs").unwrap();
     let (head, body) = said.split_once("\r\n\r\n").unwrap();
     assert!(head.contains(" 200 "), "{said}");
-    let mut body: serde_json::Value = serde_json::from_str(body).unwrap();
-    let disk = body.as_object_mut().unwrap().remove("disk")?;
+    serde_json::from_str(body).unwrap()
+}
+
+/// `None`: an answer that doesn't speak of the disk.
+async fn health(query: &str) -> Option<DiskAnswer> {
+    let disk = told(query).await.as_object_mut().unwrap().remove("disk")?;
     Some(serde_json::from_value(disk).unwrap())
+}
+
+/// Whether the agent says that the server `name` runs.
+async fn runs(name: &str) -> bool {
+    let told = told("").await;
+    let servers = told["servers"].as_array().unwrap();
+    let server = servers.iter().find(|s| s["name"] == name).unwrap();
+    server["running"].as_bool().unwrap()
 }
 
 async fn done(number: u64) -> jkbase_common::disk_check::Finished {
@@ -91,22 +107,29 @@ async fn the_agent_tells_of_its_disk() {
         std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755)).unwrap();
     };
 
-    // The deployment: one app with a volume, in a root of its own.
-    let (staged, root) = (dir.join("staged"), dir.join("staged/_servers/app"));
-    program(Path::new("/usr/bin/busybox"), root.join("bin/busybox"));
+    // The deployment: an app and the server that is to end, each with the volume and a root of its own.
+    let staged = dir.join("staged");
     std::fs::write(dir.join("answer"), APP).unwrap();
-    program(&dir.join("answer"), root.join("answer"));
-    for d in ["data", "proc", "tmp"] {
-        std::fs::create_dir_all(root.join(d)).unwrap();
+    for (name, port) in [("app", 9000), (ENDS, 9001)] {
+        let root = staged.join("_servers").join(name);
+        program(Path::new("/usr/bin/busybox"), root.join("bin/busybox"));
+        program(&dir.join("answer"), root.join("answer"));
+        for d in ["data", "proc", "tmp"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let start = format!(
+            "B=/bin/busybox; $B mount -t proc proc /proc; $B mount -t tmpfs tmp /tmp; \
+             echo $$ >> /data/{name}.pids; exec $B nc -ll -p {port} -e /answer"
+        );
+        let manifest = serde_json::json!({
+            "port": port,
+            "cmd": ["/bin/busybox", "sh", "-c", start],
+            "env": {},
+            "volumes": [{"name": "data", "mount": "/data"}],
+        });
+        let file = staged.join(format!("_servers/{name}.json"));
+        std::fs::write(file, manifest.to_string()).unwrap();
     }
-    let start = "B=/bin/busybox; $B mount -t proc proc /proc; $B mount -t tmpfs tmp /tmp; exec $B nc -ll -p 9000 -e /answer";
-    let manifest = serde_json::json!({
-        "port": 9000,
-        "cmd": ["/bin/busybox", "sh", "-c", start],
-        "env": {},
-        "volumes": [{"name": "data", "mount": "/data"}],
-    });
-    std::fs::write(staged.join("_servers/app.json"), manifest.to_string()).unwrap();
     let plan = crate::layer_plan::compute_layer_plan(&staged, &data, true, true).unwrap();
     let meta = dir.join("meta.ext4");
     let none = Default::default();
@@ -171,9 +194,11 @@ async fn the_agent_tells_of_its_disk() {
 
 async fn look() {
     let until = Instant::now() + Duration::from_secs(45);
-    while ask(9000, "true\n").await.is_err() {
-        assert!(Instant::now() < until, "the VM doesn't come up");
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    for port in [9000, 9001] {
+        while ask(port, "true\n").await.is_err() {
+            assert!(Instant::now() < until, "the VM doesn't come up");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     // Unasked nothing is made; asked, the block is on the disk. Its root is mounted once more to see.
@@ -194,11 +219,16 @@ async fn look() {
     }
     assert_eq!(done(7).await, last);
 
-    // Frozen: each answer comes at once, the wait grows, no thread is added.
+    // Frozen: each answer comes at once, the wait grows, and one thread is added: that of the start,
+    // which hangs. The agent looks for ended servers every 5 s, so it does for most of the 20 s.
+    let pids = app("cat /data/ends.pids").await;
+    let pid = pids.lines().next().unwrap().to_string();
     app_does("fsfreeze -f /data").await;
     let open = health("?disk=8").await.unwrap().open.expect("it is open");
     assert_eq!(open.number, 8);
     let before = threads().await;
+    assert!(runs(ENDS).await);
+    app_does(&format!("kill -9 {pid}")).await;
     let mut waited = open.waited_ms;
     for number in 0..40 {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -209,13 +239,29 @@ async fn look() {
         waited = open.waited_ms;
         assert_eq!(health("").await, None);
     }
+    assert!(!runs(ENDS).await && runs("app").await);
     // Others may have ended meanwhile.
-    assert!(threads().await <= before);
+    assert!(threads().await <= before + 1);
     app_does("fsfreeze -u /data").await;
     let thawed = done(8).await;
     assert!(
         thawed.error.is_none() && thawed.took_ms >= waited,
         "{thawed:?}"
+    );
+    let until = Instant::now() + Duration::from_secs(20);
+    while !runs(ENDS).await || ask(9001, "true\n").await.is_err() {
+        assert!(
+            Instant::now() < until,
+            "the server that ended isn't started"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Started once, not once for each look.
+    let pids = app("cat /data/ends.pids").await;
+    assert_eq!(
+        pids.lines().count(),
+        3,
+        "two starts and the exit code: {pids}"
     );
 
     app_does("mount -o remount,ro /tmp/root").await;

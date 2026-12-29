@@ -17,11 +17,12 @@
 //! - **Whole, or refused**: the host says how long the archive is ([`DB_RESTORE_BYTES_QUERY`]).
 //! - **One at a time.** They share the staging directory, and the host may have given up on one that
 //!   still runs here.
+//! - **The disk is waited for off the runtime**, whose workers answer everything else meanwhile.
 
 use crate::AgentState;
 use crate::backends::{not_found_response, upgrade_permits};
 use crate::container_supervisor::{
-    ContainerSupervisor, RHYPEDB_DATA_DIR, RHYPEDB_RESTORE_DIR, snapshot_is_complete,
+    ContainerSupervisor, RHYPEDB_DATA_DIR, RHYPEDB_RESTORE_DIR, off_runtime, snapshot_is_complete,
 };
 use crate::db_reach::{RHYPEDB_HTTP_PORT, db_secret_ok, too_many_db_connections};
 use anyhow::{Context, Result};
@@ -210,10 +211,11 @@ impl<E: Engine> Restore<E> {
 
     async fn run(&self, io: &mut (impl AsyncRead + Unpin)) -> Result<()> {
         let (incoming, bytes) = self.unpack(io).await?;
-        self.stage(&incoming).await?;
+        self.stage(incoming).await?;
         let within = engine_deadline(bytes);
         self.engine.restart_on_snapshot(within).await?;
-        let taken = self.data.join(TAKEN).exists();
+        let marker = self.data.join(TAKEN);
+        let taken = off_runtime(move || marker.exists()).await?;
         self.engine.forget_snapshot().await;
         anyhow::ensure!(taken, "the database started without taking the backup");
         Ok(())
@@ -224,42 +226,36 @@ impl<E: Engine> Restore<E> {
     async fn unpack(&self, io: &mut (impl AsyncRead + Unpin)) -> Result<(PathBuf, u64)> {
         let incoming = self.staging.join(".incoming");
         let tar_path = self.staging.join(".incoming.tar");
-        std::fs::create_dir_all(&self.staging).context("create restore volume dir")?;
-        let _ = std::fs::remove_dir_all(&incoming);
-        let _ = std::fs::remove_file(&tar_path);
-        let bytes = match self.receive(io, &tar_path).await {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tar_path);
-                return Err(e);
-            }
-        };
-
-        // Untar traversal-safe (the `tar` crate refuses `..`/absolute escapes) on the blocking
-        // pool. Then require a complete snapshot before publishing it.
-        let incoming_c = incoming.clone();
-        let tar_c = tar_path.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            std::fs::create_dir_all(&incoming_c)?;
-            let f = std::fs::File::open(&tar_c)?;
-            let mut ar = tar::Archive::new(f);
-            ar.set_preserve_permissions(false);
-            ar.unpack(&incoming_c).context("untar restore snapshot")?;
-            Ok(())
+        let (staging, old, old_tar) = (self.staging.clone(), incoming.clone(), tar_path.clone());
+        off_runtime(move || {
+            std::fs::create_dir_all(staging).context("create restore volume dir")?;
+            let _ = std::fs::remove_dir_all(old);
+            let _ = std::fs::remove_file(old_tar);
+            anyhow::Ok(())
         })
-        .await
-        .context("untar task join")??;
-        let _ = std::fs::remove_file(&tar_path);
-        // Require a COMPLETE snapshot (MANIFEST.json + every listed SST + wal.log + schema.rhype),
-        // not just a MANIFEST.json — a stream truncated at a tar-entry boundary after MANIFEST but
-        // before an SST unpacks cleanly yet is unrestorable. Publishing it would brick the DB boot
-        // (rhypedb fail-closes, and db_manifest would re-arm the restore every boot). Refuse
-        // instead, so the DB simply boots its pre-restore data.
-        if !snapshot_is_complete(&incoming) {
-            let _ = std::fs::remove_dir_all(&incoming);
-            anyhow::bail!("pushed archive is not a complete backup (truncated / missing files)");
-        }
-        Ok((incoming, bytes))
+        .await??;
+        let received = self.receive(io, &tar_path).await;
+        off_runtime(move || {
+            let unpacked = received.and_then(|bytes| {
+                untar(&tar_path, &incoming)?;
+                Ok(bytes)
+            });
+            let _ = std::fs::remove_file(&tar_path);
+            let bytes = unpacked?;
+            // Require a COMPLETE snapshot (MANIFEST.json + every listed SST + wal.log + schema.rhype),
+            // not just a MANIFEST.json — a stream truncated at a tar-entry boundary after MANIFEST but
+            // before an SST unpacks cleanly yet is unrestorable. Publishing it would brick the DB boot
+            // (rhypedb fail-closes, and db_manifest would re-arm the restore every boot). Refuse
+            // instead, so the DB simply boots its pre-restore data.
+            if !snapshot_is_complete(&incoming) {
+                let _ = std::fs::remove_dir_all(&incoming);
+                anyhow::bail!(
+                    "pushed archive is not a complete backup (truncated / missing files)"
+                );
+            }
+            Ok((incoming, bytes))
+        })
+        .await?
     }
 
     /// `io` to its end (the host half-closes after the archive), into `tar_path`. Its length.
@@ -290,23 +286,50 @@ impl<E: Engine> Restore<E> {
         Ok(total)
     }
 
+    /// [`Place::stage`], off the runtime.
+    async fn stage(&self, incoming: PathBuf) -> Result<()> {
+        let place = Place {
+            staging: self.staging.clone(),
+            data: self.data.clone(),
+            sync: self.sync.clone(),
+        };
+        off_runtime(move || place.stage(&incoming)).await?
+    }
+}
+
+/// Untar traversal-safe (the `tar` crate refuses `..`/absolute escapes).
+fn untar(tar_path: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    let mut ar = tar::Archive::new(std::fs::File::open(tar_path)?);
+    ar.set_preserve_permissions(false);
+    ar.unpack(to).context("untar restore snapshot")
+}
+
+/// Where a snapshot is staged. All of it waits for the disk.
+struct Place {
+    staging: PathBuf,
+    data: PathBuf,
+    sync: SyncFn,
+}
+
+impl Place {
     /// Publish the complete snapshot `incoming` atomically: a partial one can never trigger a
     /// restore that would brick the DB boot. In this order: see the module's second to fourth rule.
-    async fn stage(&self, incoming: &Path) -> Result<()> {
+    fn stage(&self, incoming: &Path) -> Result<()> {
         const SYNC: &str = "write the backup to the disk";
-        self.sync(tree(incoming).context(SYNC)?)
-            .await
-            .context(SYNC)?;
+        for path in tree(incoming).context(SYNC)? {
+            (self.sync)(&path).context(SYNC)?;
+        }
         let snapshot = self.staging.join("snapshot");
         if snapshot.exists() && !self.data.join(TAKEN).exists() {
-            return self.swap(incoming, &snapshot).await.context(SYNC);
+            return self.swap(incoming, &snapshot).context(SYNC);
         }
         gone(std::fs::remove_dir_all(&snapshot)).context("clear the snapshot staged before")?;
         gone(std::fs::remove_file(self.data.join(TAKEN)))
             .context("clear the mark of the last restore")?;
-        self.sync(vec![self.data.clone()]).await.context(SYNC)?;
+        (self.sync)(&self.data).context(SYNC)?;
         std::fs::rename(incoming, &snapshot).context("publish restore snapshot")?;
-        let published = self.sync(vec![self.staging.clone()]).await;
+        let published = (self.sync)(&self.staging);
         if published.is_err() {
             // Said to have failed: no later respawn may take it.
             let _ = std::fs::remove_dir_all(&snapshot);
@@ -315,9 +338,9 @@ impl<E: Engine> Restore<E> {
     }
 
     /// Put the complete snapshot `incoming` in the place of the one staged: there is one at any time.
-    async fn swap(&self, incoming: &Path, snapshot: &Path) -> std::io::Result<()> {
+    fn swap(&self, incoming: &Path, snapshot: &Path) -> std::io::Result<()> {
         exchange(incoming, snapshot)?;
-        let published = self.sync(vec![self.staging.clone()]).await;
+        let published = (self.sync)(&self.staging);
         if published.is_err() {
             // Said to have failed: what was staged before is again.
             exchange(incoming, snapshot)?;
@@ -325,11 +348,6 @@ impl<E: Engine> Restore<E> {
         // The other one, before the engine needs the room. If it stays, the next restore clears it.
         let _ = std::fs::remove_dir_all(incoming);
         published
-    }
-
-    async fn sync(&self, paths: Vec<PathBuf>) -> std::io::Result<()> {
-        let sync = self.sync.clone();
-        tokio::task::spawn_blocking(move || paths.iter().try_for_each(|p| sync(p))).await?
     }
 }
 

@@ -8,7 +8,7 @@
 use jkbase_common::disk_check::{DISK_ERROR_MAX, DiskAnswer, Finished, Open};
 use std::ffi::CStr;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -20,7 +20,41 @@ const BLOCK: usize = 4096;
 /// How the file begins, by which it is known as the agent's.
 const MARK: &[u8] = b"jkbase disk check. The platform overwrites this file.\n";
 
-type Write = dyn Fn(u64) -> Result<(), String> + Send + Sync;
+type Write = dyn Fn(u64) -> Result<(), Failed> + Send + Sync;
+
+/// Why the block isn't written.
+#[derive(Debug, PartialEq)]
+struct Failed {
+    error: String,
+    /// See [`Finished::untried`].
+    untried: bool,
+}
+
+impl Failed {
+    fn untried(error: String) -> Self {
+        Self {
+            error,
+            untried: true,
+        }
+    }
+
+    /// Before the write. The disk refused it all the same if it is full, read-only or broken.
+    fn before(what: &str, e: io::Error) -> Self {
+        let disk = [libc::ENOSPC, libc::EDQUOT, libc::EROFS, libc::EIO];
+        Self {
+            untried: !e.raw_os_error().is_some_and(|code| disk.contains(&code)),
+            error: format!("{what}: {e}"),
+        }
+    }
+
+    /// By the write itself.
+    fn at(what: &str, e: io::Error) -> Self {
+        Self {
+            error: format!("{what}: {e}"),
+            untried: false,
+        }
+    }
+}
 
 /// `disk=` is in the query, but not once with a whole number that fits 64 bits.
 #[derive(Debug, PartialEq)]
@@ -39,12 +73,14 @@ struct State {
 }
 
 impl State {
-    fn finish(&mut self, written: Result<(), String>) {
+    fn finish(&mut self, written: Result<(), Failed>) {
         if let Some((number, since)) = self.open.take() {
+            let failed = written.err();
             self.last = Some(Finished {
                 number,
                 took_ms: millis(since),
-                error: written.err().map(bounded),
+                untried: failed.as_ref().is_some_and(|f| f.untried),
+                error: failed.map(|f| bounded(f.error)),
             });
         }
     }
@@ -57,7 +93,10 @@ impl DiskCheck {
         Self::writing(root.map(|root| -> Arc<Write> {
             match root {
                 Ok(root) => Arc::new(move |number| write_block(&root, number)),
-                Err(e) => Arc::new(move |_| Err(format!("the data disk isn't mounted: {e}"))),
+                Err(e) => Arc::new(move |_| {
+                    let error = format!("the data disk isn't mounted: {e}");
+                    Err(Failed::untried(error))
+                }),
             }
         }))
     }
@@ -92,7 +131,8 @@ impl DiskCheck {
                     lock(&shared).finish(written);
                 });
             if let Err(e) = thread {
-                state.finish(Err(format!("no thread to write with: {e}")));
+                let error = format!("no thread to write with: {e}");
+                state.finish(Err(Failed::untried(error)));
             }
         }
         DiskAnswer {
@@ -136,54 +176,64 @@ fn number_in(query: &str) -> Result<Option<u64>, NotANumber> {
 }
 
 /// Write `number` to the file and have the disk confirm it. May hang for as long as the disk does.
-fn write_block(root: &File, number: u64) -> Result<(), String> {
-    let file = own_file(root)?;
+fn write_block(root: &File, number: u64) -> Result<(), Failed> {
+    write_block_once(root, number, || ())
+}
+
+/// `looked` is called between the look at the file and its opening, for the tests.
+fn write_block_once(root: &File, number: u64, looked: impl FnOnce()) -> Result<(), Failed> {
+    let file = own_file(root, looked)?;
     let mut block = [0; BLOCK];
     let text = [MARK, format!("{number}\n").as_bytes()].concat();
     block[..text.len()].copy_from_slice(&text);
-    file.write_all_at(&block, 0).map_err(|e| said("write", e))?;
-    file.sync_all().map_err(|e| said("sync", e))
-}
-
-fn said(what: &str, e: io::Error) -> String {
-    format!("{what}: {e}")
+    file.write_all_at(&block, 0)
+        .map_err(|e| Failed::at("write", e))?;
+    file.sync_all().map_err(|e| Failed::at("sync", e))
 }
 
 /// The agent's file in `root`, made if there is nothing of its name. The tenant can reach the disk's
 /// root and put anything there, at any time: whatever isn't the agent's own is neither followed,
 /// written, removed nor even opened, as opening alone can block (a FIFO) or act (a device).
-fn own_file(root: &File) -> Result<File, String> {
-    let taken = || "the check's file name is taken by something else".to_string();
+fn own_file(root: &File, looked: impl FnOnce()) -> Result<File, Failed> {
+    let taken = || Failed::untried("the check's file name is taken by something else".into());
     // `O_PATH` finds without opening.
     let found = match open_at(root, libc::O_PATH) {
         Ok(found) => found,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return open_at(root, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)
-                .map_err(|e| said("create", e));
+                .map_err(|e| Failed::before("create", e));
         }
-        Err(e) => return Err(said("open", e)),
+        Err(e) => return Err(Failed::before("open", e)),
     };
-    let md = found.metadata().map_err(|e| said("open", e))?;
+    let md = found.metadata().map_err(|e| Failed::before("open", e))?;
     if !md.is_file() || md.nlink() != 1 || md.len() > BLOCK as u64 {
         return Err(taken());
     }
+    looked();
     // The very file just looked at, whatever has its name by now. Not blocking: a lease on it would.
     let file = File::options()
         .read(true)
         .write(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(format!("/proc/self/fd/{}", found.as_raw_fd()))
-        .map_err(|e| said("open", e))?;
-    // Empty: made, but the write after it failed.
-    if md.len() > 0 {
-        let mut head = [0; MARK.len()];
-        match file.read_exact_at(&mut head, 0) {
-            Ok(()) if head == MARK => {}
-            Err(e) if e.kind() != io::ErrorKind::UnexpectedEof => return Err(said("read", e)),
-            _ => return Err(taken()),
-        }
+        .map_err(|e| Failed::before("open", e))?;
+    let mut held = Vec::with_capacity(BLOCK + 1);
+    (&file)
+        .take(BLOCK as u64 + 1)
+        .read_to_end(&mut held)
+        .map_err(|e| Failed::before("read", e))?;
+    if is_own(&held) {
+        Ok(file)
+    } else {
+        Err(taken())
     }
-    Ok(file)
+}
+
+/// What the agent's file can hold: its words, or, if its first write was cut short, nothing or only
+/// zeros. No more than that: the words are within the first sector, which a disk writes whole or not
+/// at all, so there is no beginning of them. Zeros hold nothing that anybody could lose.
+fn is_own(held: &[u8]) -> bool {
+    held.len() <= BLOCK && (held.starts_with(MARK) || held.iter().all(|b| *b == 0))
 }
 
 /// Open [`FILE`] in `root`, never through a link.

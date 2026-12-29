@@ -54,7 +54,7 @@ pub(crate) async fn handle_request(
             Decision::Platform(endpoint) => control_endpoint(state.clone(), endpoint, req).await,
             // A SERVER route with no running backend falls through to whatever is next.
             Decision::Server { name, resume } => {
-                match state.containers.get_server_for_route(name).await {
+                match state.containers.get_server_for_route(name) {
                     Some(target) => Ok(proxy_to_server(target, req).await),
                     None => {
                         decision = state.tables.resume(&request, resume);
@@ -120,7 +120,7 @@ async fn control_endpoint(
     req: Request<hyper::body::Incoming>,
 ) -> Result<Response<AgentBody>, hyper::Error> {
     Ok(match endpoint {
-        ControlEndpoint::Health => box_full(health_response(&state, &req).await),
+        ControlEndpoint::Health => box_full(health_response(&state, &req)),
         ControlEndpoint::Db => box_full(handle_db_splice(state, req).await),
         ControlEndpoint::DbBackup => box_full(handle_db_backup(state, req).await),
         ControlEndpoint::DbRestore => box_full(handle_db_restore(state, req).await),
@@ -178,7 +178,8 @@ pub(crate) fn control_request_refused(
 
 /// The agent's own state, from memory. Asked with `?disk=<number>` also the data disk's
 /// ([`crate::disk_check`]); without it, or in a VM that has none, nothing more is said or done.
-async fn health_response<B>(state: &AgentState, req: &Request<B>) -> Response<Full<Bytes>> {
+/// Not `async`, and without a look at any disk: whatever hangs in this VM, the host gets its answer.
+fn health_response<B>(state: &AgentState, req: &Request<B>) -> Response<Full<Bytes>> {
     let asked = match *req.method() {
         hyper::Method::GET => state.disk.asked(req.uri().query()),
         _ => Ok(None),
@@ -193,13 +194,13 @@ async fn health_response<B>(state: &AgentState, req: &Request<B>) -> Response<Fu
         }
     };
     let functions = state.functions.list_functions();
-    let servers = state.containers.status().await;
+    let servers = state.containers.status();
     let mut body = serde_json::json!({
         "status": "ok",
         "pid": std::process::id(),
         "serve_dir": state.serve_dir.display().to_string(),
         "functions_loaded": functions,
-        "functions_dir_exists": state.functions_dir.exists(),
+        "functions_dir_exists": state.functions_dir_exists,
         "functions_dir": state.functions_dir.display().to_string(),
         "servers": servers,
         // Echoed so the host's VM re-adoption path can detect agent-protocol skew at adopt

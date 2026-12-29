@@ -12,7 +12,7 @@
 use super::jmap::{Client, HttpStatus};
 use super::settings::{self, Ids, Settings};
 use super::{Paths, Run, manifest};
-use crate::container_supervisor::ServerManifest;
+use crate::container_supervisor::{ServerManifest, off_runtime};
 use anyhow::{Context, Result, bail};
 use hyper::StatusCode;
 use jkbase_common::mailbox::{
@@ -46,7 +46,7 @@ const RESTORE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const ACCOUNTS_VERSION: u32 = 1;
 
 /// What this disk has had done to it, in the agent's own directory on it.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
     /// [`Wanted::hash`] of the settings applied; `None` from before they are touched until they
     /// are whole again.
@@ -69,6 +69,12 @@ impl State {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
+    }
+
+    /// [`Self::write`], which waits for the disk, off the runtime.
+    async fn record(&self, dir: &Path) -> Result<()> {
+        let (state, dir) = (self.clone(), dir.to_path_buf());
+        off_runtime(move || state.write(&dir)).await?
     }
 
     /// On disk when it returns, whole or not at all.
@@ -124,29 +130,35 @@ impl Wanted {
 
 /// Bring the disk to where Stalwart may serve from it. `launch` starts the program with a
 /// manifest; at most one runs at a time, and none when this returns.
-pub(crate) async fn prepare(
+pub(crate) async fn prepare<L>(
     facts: &MailboxFacts,
     paths: &Paths,
-    launch: impl Fn(&ServerManifest) -> Result<Child>,
-) -> Result<()> {
-    let wanted = Wanted::read(facts, paths)?;
+    launch: impl Fn(ServerManifest) -> L,
+) -> Result<()>
+where
+    L: Future<Output = Result<Child>>,
+{
+    let (wanted, mut state) = {
+        let (facts, paths) = (facts.clone(), paths.clone());
+        let read = move || (Wanted::read(&facts, &paths), State::read(&paths.state_dir));
+        off_runtime(read).await?
+    };
+    let wanted = wanted?;
     // The program would only log that it lacks the role, and send what the copy's queue has.
     if facts.hold_queue && !wanted.settings.can_hold_queue() {
         let version = wanted.settings.version;
         bail!("this mail layer (settings {version}) can't hold a restored disk's queue");
     }
-    let mut state = State::read(&paths.state_dir);
-
     if state.applied.as_deref() != Some(&wanted.hash) {
         let version = wanted.settings.version;
         info!(version, "applying mail settings");
         state.applied = None;
-        state.write(&paths.state_dir)?;
+        state.record(&paths.state_dir).await?;
 
         let run = Run::Recovery {
             admin_password: random_secret()?,
         };
-        let mut child = launch(&manifest(&run, facts, paths))?;
+        let mut child = launch(manifest(&run, facts, paths)).await?;
         let applied = apply(&mut child, &wanted.settings, &run, facts, paths).await;
         // Stopped either way, and applied only if it also wrote everything out.
         let stopped = stop(&mut child).await;
@@ -155,7 +167,7 @@ pub(crate) async fn prepare(
 
         state.applied = Some(wanted.hash);
         state.settings_version = Some(version);
-        state.write(&paths.state_dir)?;
+        state.record(&paths.state_dir).await?;
         info!(version, "mail settings applied");
     }
 
@@ -163,7 +175,7 @@ pub(crate) async fn prepare(
         && state.restored_at != Some(at)
     {
         info!("disk was restored: making mail clients start over");
-        let mut child = launch(&manifest(&Run::AfterRestore { at }, facts, paths))?;
+        let mut child = launch(manifest(&Run::AfterRestore { at }, facts, paths)).await?;
         let status = match tokio::time::timeout(RESTORE_TIMEOUT, child.wait()).await {
             Ok(status) => status?,
             Err(_) => {
@@ -175,7 +187,7 @@ pub(crate) async fn prepare(
             bail!("after-restore run failed: {status}");
         }
         state.restored_at = Some(at);
-        state.write(&paths.state_dir)?;
+        state.record(&paths.state_dir).await?;
     }
     Ok(())
 }
@@ -342,8 +354,8 @@ mod tests {
     struct Fake<'a>(RefCell<Vec<ServerManifest>>, &'a str);
 
     impl Fake<'_> {
-        fn launch(&self, m: &ServerManifest) -> Result<Child> {
-            self.0.borrow_mut().push(m.clone());
+        async fn launch(&self, m: ServerManifest) -> Result<Child> {
+            self.0.borrow_mut().push(m);
             let child = tokio::process::Command::new("sh")
                 .args(["-c", self.1])
                 .spawn()?;
@@ -381,6 +393,36 @@ mod tests {
         )
         .unwrap();
         differs(&facts(), "settings");
+    }
+
+    /// The record is read from the data disk, here a pipe that nothing comes out of for a while: the
+    /// one thread of this test's runtime has to go on for its end.
+    #[tokio::test]
+    async fn a_disk_that_hangs_holds_up_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        std::fs::create_dir(&paths.state_dir).unwrap();
+        let record = paths.state_dir.join(State::FILE);
+        let name = std::ffi::CString::new(record.to_str().unwrap()).unwrap();
+        // SAFETY: a live NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let facts = facts();
+        let state = State {
+            applied: Some(Wanted::read(&facts, &paths).unwrap().hash),
+            ..State::default()
+        };
+        // Lets go by itself after a while, so that this fails rather than hangs.
+        let (tell, told) = std::sync::mpsc::channel::<()>();
+        let disk = std::thread::spawn(move || {
+            let in_time = told.recv_timeout(Duration::from_secs(10)).is_ok();
+            std::fs::write(record, serde_json::to_vec(&state).unwrap()).unwrap();
+            in_time
+        });
+        let fake = Fake(Default::default(), "exit 1");
+        let meanwhile = async { tell.send(()) };
+        let (prepared, _) = tokio::join!(prepare(&facts, &paths, |m| fake.launch(m)), meanwhile);
+        prepared.unwrap();
+        assert!(disk.join().unwrap(), "the runtime waited for the disk");
     }
 
     /// A run that never got through must not look applied, not even if an earlier one did.

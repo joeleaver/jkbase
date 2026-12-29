@@ -6,6 +6,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 const NAME: &str = ".jkbase-disk-check";
+const TAKEN: &str = "the check's file name is taken by something else";
 
 /// A data disk's root as an app leaves it.
 fn disk() -> (tempfile::TempDir, DiskCheck) {
@@ -44,7 +45,7 @@ fn error(check: &DiskCheck, number: u64) -> String {
 /// A disk that ends a write only when told how.
 fn stuck() -> (
     DiskCheck,
-    mpsc::Sender<Result<(), String>>,
+    mpsc::Sender<Result<(), Failed>>,
     Arc<AtomicUsize>,
 ) {
     let (tell, told) = mpsc::channel();
@@ -173,8 +174,9 @@ fn a_hung_write_is_told_at_once_and_no_other_begins() {
     // The next one hangs too: the last answer stays beside it, and its end is told in its turn.
     let next = ask(&check, 2);
     assert_eq!((next.last, next.open.unwrap().number), (Some(last), 2));
-    tell.send(Err("full".into())).unwrap();
-    assert_eq!(error(&check, 2), "full");
+    tell.send(Err(Failed::at("write", io::Error::other("full"))))
+        .unwrap();
+    assert_eq!(error(&check, 2), "write: full");
     assert_eq!(begun.load(Ordering::SeqCst), 2);
 }
 
@@ -184,7 +186,7 @@ fn an_error_is_an_answer() {
     let full = Arc::new(Mutex::new(Some(libc::ENOSPC)));
     let disk = full.clone();
     let write = move |_| match *disk.lock().unwrap() {
-        Some(code) => Err(said("write", io::Error::from_raw_os_error(code))),
+        Some(code) => Err(Failed::at("write", io::Error::from_raw_os_error(code))),
         None => Ok(()),
     };
     let check = DiskCheck::writing(Some(Arc::new(write)));
@@ -205,7 +207,7 @@ fn an_error_is_an_answer() {
 #[test]
 fn an_error_is_cut_between_letters() {
     let long = "ü".repeat(DISK_ERROR_MAX);
-    let write = move |_| Err(format!("x{long}"));
+    let write = move |_| Err(Failed::untried(format!("x{long}")));
     let said = error(&DiskCheck::writing(Some(Arc::new(write))), 1);
     assert_eq!(said.len(), DISK_ERROR_MAX - 1);
 }
@@ -234,7 +236,6 @@ fn a_directory_that_takes_no_file_is_an_error() {
 /// an error in fixed words, and the thing itself is as it was.
 #[test]
 fn whatever_else_has_the_name_is_left_alone() {
-    const TAKEN: &str = "the check's file name is taken by something else";
     type Put = fn(&Path, &Path);
     let puts: [(&str, Put); 10] = [
         ("a link to a file", |at, theirs| {
@@ -289,7 +290,9 @@ fn whatever_else_has_the_name_is_left_alone() {
             };
             let before = (look(&at), look(&theirs));
             for number in [2, 3] {
-                assert_eq!(error(&check, number), TAKEN, "{what}, swapped: {swapped}");
+                let last = done(&check, number);
+                assert_eq!(last.error.as_deref(), Some(TAKEN), "{what}, {swapped}");
+                assert!(last.untried, "{what}, {swapped}");
             }
             assert_eq!((look(&at), look(&theirs)), before, "{what}");
             assert!(!dir.path().join("volumes/new").exists(), "{what}");
@@ -300,12 +303,117 @@ fn whatever_else_has_the_name_is_left_alone() {
     }
 }
 
-/// Made, and then the disk was full: the next question goes on with it.
+/// The first write was cut short, at whichever block of whatever size, or the disk was full: the
+/// next question goes on with the file.
 #[test]
-fn an_empty_file_is_the_agents() {
-    let (dir, check) = disk();
-    std::fs::write(dir.path().join(NAME), "").unwrap();
-    assert_eq!(done(&check, 1).error, None);
+fn a_file_whose_first_write_was_cut_short_is_the_agents() {
+    let words = [MARK, b"7\n"].concat();
+    let long = |head: &[u8], len: usize| {
+        let mut held = head.to_vec();
+        held.resize(len, 0);
+        held
+    };
+    let mut left = vec![words.clone()];
+    for len in [0, 1, 512, 1024, 2048, 3072, BLOCK] {
+        left.push(vec![0; len]);
+        if len >= 512 {
+            left.push(long(&words, len));
+        }
+    }
+    for held in left {
+        let (dir, check) = disk();
+        let at = dir.path().join(NAME);
+        std::fs::write(&at, &held).unwrap();
+        let inode = at.metadata().unwrap().ino();
+        assert_eq!(done(&check, 8).error, None, "{} bytes", held.len());
+        let now = std::fs::read(&at).unwrap();
+        assert!(now == long(&[MARK, b"8\n"].concat(), BLOCK));
+        assert_eq!(at.metadata().unwrap().ino(), inode);
+    }
+}
+
+/// Whatever else a file may hold is somebody's: nearly the agent's words, one byte among zeros.
+#[test]
+fn a_file_with_anything_else_in_it_is_not() {
+    let mut last = vec![0; BLOCK];
+    last[BLOCK - 1] = 1;
+    let mut first = vec![0; BLOCK];
+    first[0] = b'j';
+    let begun = [&MARK[..20], &[0; 100]].concat();
+    let shifted = [&[0], MARK].concat();
+    for held in [
+        last,
+        first,
+        begun,
+        shifted,
+        MARK[..20].to_vec(),
+        vec![0; BLOCK + 1],
+    ] {
+        let (dir, check) = disk();
+        let at = dir.path().join(NAME);
+        std::fs::write(&at, &held).unwrap();
+        let last = done(&check, 1);
+        assert_eq!(last.error.as_deref(), Some(TAKEN));
+        assert!(last.untried);
+        assert!(std::fs::read(&at).unwrap() == held);
+    }
+}
+
+/// Between the look and the opening the tenant puts something of its own in the file's place: what
+/// is written is the file looked at.
+#[test]
+fn a_swap_after_the_look_reaches_nothing_of_the_tenants() {
+    type Put = fn(&Path, &Path);
+    let puts: [(&str, Put); 3] = [
+        ("their file", |at, theirs| {
+            std::fs::rename(theirs, at).unwrap()
+        }),
+        ("a link to it", |at, theirs| symlink(theirs, at).unwrap()),
+        ("a hard link to it", |at, theirs| {
+            std::fs::hard_link(theirs, at).unwrap()
+        }),
+    ];
+    for (what, put) in puts {
+        let (dir, check) = disk();
+        assert_eq!(done(&check, 1).error, None);
+        let (at, theirs) = (dir.path().join(NAME), dir.path().join("volumes/theirs"));
+        let ours = File::open(&at).unwrap();
+        // Nothing in it tells it from the agent's.
+        let words = [MARK, b"and the tenant's own"].concat();
+        std::fs::write(&theirs, &words).unwrap();
+        let root = File::open(dir.path()).unwrap();
+        let swap = || {
+            std::fs::remove_file(&at).unwrap();
+            put(&at, &theirs);
+        };
+        assert_eq!(write_block_once(&root, 2, swap), Ok(()), "{what}");
+        assert_eq!(std::fs::read(&at).unwrap(), words, "{what}");
+        let mut held = vec![0; MARK.len() + 2];
+        ours.read_exact_at(&mut held, 0).unwrap();
+        assert_eq!(held, [MARK, b"2\n"].concat(), "{what}");
+    }
+}
+
+/// What the disk itself refuses is an answer of the disk; anything else before the write is none.
+#[test]
+fn an_error_says_whether_the_disk_was_asked() {
+    for (code, untried) in [
+        (libc::ENOSPC, false),
+        (libc::EDQUOT, false),
+        (libc::EROFS, false),
+        (libc::EIO, false),
+        (libc::EMFILE, true),
+        (libc::EACCES, true),
+        (libc::EAGAIN, true),
+    ] {
+        let e = || io::Error::from_raw_os_error(code);
+        assert_eq!(Failed::before("open", e()).untried, untried, "{code}");
+        assert!(!Failed::at("write", e()).untried, "{code}");
+    }
+    let unmounted = DiskCheck::new(Some(Err(io::Error::from_raw_os_error(libc::EIO))));
+    assert!(done(&unmounted, 1).untried);
+    let (_dir, check) = disk();
+    assert!(!done(&check, 1).untried);
 }
 
 /// The disk is held by its root: another directory in its place isn't asked instead.
@@ -335,12 +443,20 @@ fn a_lease_on_the_file_does_not_hold_the_check() {
             libc::fcntl(theirs.as_raw_fd(), libc::F_SETLEASE, kind)
         }
     };
-    assert_eq!(lease(libc::F_RDLCK), 0, "{}", io::Error::last_os_error());
+    // A process that another test starts has copies of all open files until its exec: the check's,
+    // which rules a lease out, and `theirs`, with which the lease would outlive a drop.
+    let until = Instant::now() + Duration::from_secs(20);
+    while lease(libc::F_RDLCK) != 0 {
+        let e = io::Error::last_os_error();
+        assert_eq!(e.raw_os_error(), Some(libc::EAGAIN), "{e}");
+        assert!(Instant::now() < until, "{e}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let said = error(&check, 2);
     assert!(
         said.starts_with("open: Resource temporarily unavailable"),
         "{said}"
     );
-    drop(theirs);
+    assert_eq!(lease(libc::F_UNLCK), 0);
     assert_eq!(done(&check, 3).error, None);
 }

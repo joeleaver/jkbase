@@ -1,12 +1,14 @@
 //! The in-VM process supervisor for a project's server apps (and the managed DB): spawn,
-//! reap, restart with backoff, health-probe, and route lookup. Spawning lives in [`spawn`],
-//! the managed-database specifics in [`database`], the mail server's in [`mail`].
+//! reap, restart with backoff, health-probe, and route lookup. Spawning lives in [`spawn`], on a
+//! thread of its own by [`start`]; the managed-database specifics in [`database`], the mail
+//! server's in [`mail`].
 
 mod database;
 pub(crate) mod log_pipe;
 pub(crate) mod mail;
 mod readiness;
 mod spawn;
+mod start;
 #[cfg(test)]
 pub(crate) mod test_support;
 
@@ -14,7 +16,9 @@ use database::DB_SERVER_NAME;
 pub(crate) use database::{RHYPEDB_DATA_DIR, RHYPEDB_RESTORE_DIR, snapshot_is_complete};
 use mail::MAIL_SERVER_NAME;
 pub(crate) use readiness::{Phase, Readiness};
-use spawn::{bind_mount, extract_tarball, remount_rw, spawn_server_chroot, spawn_server_layered};
+use spawn::{bind_mount, extract_tarball, remount_rw};
+pub(crate) use start::off_runtime;
+use start::{Servers, Spawn, Spec, spawner};
 
 use crate::log_sink::LogSink;
 use anyhow::{Context, Result};
@@ -24,7 +28,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::process::Child;
-use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,8 +63,14 @@ struct ManagedServer {
     /// `None` ⇒ legacy flat chroot server.
     layers: Option<Vec<PathBuf>>,
     process: Option<Child>,
-    /// `process` was killed to be replaced and may not be gone yet: until it is, nothing else is
-    /// started, and it isn't probed. Whoever sees it gone starts the next one.
+    /// How many processes it has had, so that what was learnt of one isn't taken for the next.
+    generation: u64,
+    /// A process is being started ([`start`]), and `process` is `None` until it is.
+    starting: bool,
+    /// Why the start begun last failed.
+    start_error: Option<anyhow::Error>,
+    /// `process`, or the one being started, is to be replaced and may not be gone yet: until it is,
+    /// nothing else is started, and it isn't probed. Whoever sees it gone starts the next one.
     replacing: bool,
     /// Whether the CURRENT `process` is accepting on `manifest.port` yet — the signal the request
     /// path waits on during a cold start instead of failing on the first refused connect. Replaced
@@ -78,13 +87,13 @@ struct ManagedServer {
 }
 
 impl ManagedServer {
-    fn new(
-        name: String,
-        manifest: ServerManifest,
-        rootfs_dir: PathBuf,
-        layers: Option<Vec<PathBuf>>,
-        process: Child,
-    ) -> Self {
+    fn new(spec: Spec, process: Child) -> Self {
+        let Spec {
+            name,
+            manifest,
+            rootfs_dir,
+            layers,
+        } = spec;
         let readiness = track(&name, &manifest, &process);
         Self {
             name,
@@ -92,6 +101,9 @@ impl ManagedServer {
             rootfs_dir,
             layers,
             process: Some(process),
+            generation: 0,
+            starting: false,
+            start_error: None,
             replacing: false,
             readiness,
             healthy: false,
@@ -107,8 +119,28 @@ impl ManagedServer {
         self.readiness.mark_exited();
         self.readiness = track(&self.name, &self.manifest, &process);
         self.process = Some(process);
+        self.generation += 1;
         self.replacing = false;
         self.healthy = false;
+    }
+
+    /// Whether a connect to the port of the process it has now succeeded.
+    fn probed(&mut self, healthy: bool) {
+        let was_healthy = std::mem::replace(&mut self.healthy, healthy);
+        if healthy && !was_healthy {
+            let check = self.manifest.health_check.as_ref();
+            let path = check.map_or("/", |h| h.path.as_str());
+            info!(server = %self.name, port = self.manifest.port, path = %path, "server is healthy");
+        } else if !healthy && was_healthy {
+            warn!(server = %self.name, "server health check failed");
+        }
+        // A healthy server clears its restart backoff so a later crash restarts promptly, and
+        // counts as ready (this is how a binder later than its startup window gets promoted).
+        if healthy {
+            self.readiness.mark_ready();
+            self.restart_count = 0;
+            self.next_restart_at = None;
+        }
     }
 }
 
@@ -124,16 +156,14 @@ pub(crate) struct RouteTarget {
 }
 
 pub struct ContainerSupervisor {
-    servers: RwLock<Vec<ManagedServer>>,
+    servers: Arc<Servers>,
+    spawn: Arc<Spawn>,
     servers_dir: PathBuf,
     extract_dir: PathBuf,
     /// `server name` → its erofs overlay stack (lowerdir mountpoints, app first),
     /// resolved at boot from `_layers.json`. A server present here is layered
     /// (overlay + pivot_root); absent ⇒ legacy flat chroot.
     layer_map: HashMap<String, Vec<PathBuf>>,
-    /// The process-wide shared log sink (owns the `seq` source + `boot_id`),
-    /// constructed in `main` and handed to every log producer. See [`LogSink`].
-    logs: Arc<LogSink>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -151,6 +181,8 @@ pub struct ServerStatus {
 }
 
 impl ContainerSupervisor {
+    /// `logs`: the process-wide shared sink, constructed in `main` and handed to every log
+    /// producer. See [`LogSink`].
     pub fn new(
         servers_dir: PathBuf,
         layer_map: HashMap<String, Vec<PathBuf>>,
@@ -158,15 +190,16 @@ impl ContainerSupervisor {
     ) -> Self {
         let extract_dir = PathBuf::from("/tmp/jkbase-servers");
         Self {
-            servers: RwLock::new(Vec::new()),
+            servers: Arc::default(),
+            spawn: spawner(logs),
             servers_dir,
             extract_dir,
             layer_map,
-            logs,
         }
     }
 
-    pub async fn start_all(&self) -> Result<()> {
+    /// At boot, before the agent listens: nobody waits for it yet, so it starts them in place.
+    pub fn start_all(&self) -> Result<()> {
         if !self.servers_dir.exists() {
             return Ok(());
         }
@@ -191,8 +224,6 @@ impl ContainerSupervisor {
             return Ok(());
         }
 
-        let mut servers = self.servers.write().await;
-
         for (name, manifest_path) in entries {
             let manifest_content = std::fs::read_to_string(&manifest_path)
                 .with_context(|| format!("failed to read manifest for server '{name}'"))?;
@@ -201,14 +232,13 @@ impl ContainerSupervisor {
 
             let layers = self.layer_map.get(&name).cloned();
 
-            let (rootfs_dir, process) = if let Some(ref lowerdirs) = layers {
+            let rootfs_dir = if let Some(ref lowerdirs) = layers {
                 // Layered server: the erofs overlay stack (app:runtime:base) provides
                 // the root; the server runs in its own mount namespace and pivots into
                 // the composed view. Volumes are bound inside that namespace by
                 // spawn_server_layered. No rootfs tree lives in the metadata image.
                 info!(server = %name, port = manifest.port, layers = lowerdirs.len(), "starting layered server (overlay+pivot_root)");
-                let process = spawn_server_layered(&name, &manifest, lowerdirs, &self.logs)?;
-                (PathBuf::from("/"), process)
+                PathBuf::from("/")
             } else {
                 // Legacy flat server: chroot into a self-contained rootfs tree.
                 let pre_extracted = self.servers_dir.join(&name);
@@ -247,21 +277,30 @@ impl ContainerSupervisor {
                 }
 
                 info!(server = %name, port = manifest.port, "starting server (chroot)");
-                let process = spawn_server_chroot(&name, &manifest, &rootfs_dir, &self.logs)?;
-                (rootfs_dir, process)
+                rootfs_dir
             };
 
-            servers.push(ManagedServer::new(
-                name, manifest, rootfs_dir, layers, process,
-            ));
+            let spec = Spec {
+                name,
+                manifest,
+                rootfs_dir,
+                layers,
+            };
+            let process = (self.spawn)(&spec)?;
+            self.supervise(spec, process);
         }
 
         Ok(())
     }
 
-    pub async fn status(&self) -> Vec<ServerStatus> {
-        let servers = self.servers.read().await;
-        servers
+    /// From here on `process` is restarted when it ends.
+    fn supervise(&self, spec: Spec, process: Child) {
+        self.servers().push(ManagedServer::new(spec, process));
+    }
+
+    /// From memory, whatever the disk or a server does.
+    pub fn status(&self) -> Vec<ServerStatus> {
+        self.servers()
             .iter()
             .map(|s| {
                 let running = s
@@ -282,100 +321,71 @@ impl ContainerSupervisor {
             .collect()
     }
 
+    /// One pass: see who has ended, begin the starts that are due, and probe the others. Waits for
+    /// no start, so one that hangs holds up neither the pass nor another server.
     pub async fn run_health_checks(&self) {
         let now = Instant::now();
-        let mut servers = self.servers.write().await;
-        for server in servers.iter_mut() {
-            // Reap an exited process so the (re)spawn path below treats it like any other
-            // server with no live process. Drop the handle (process = None) rather than
-            // respawning inline — the backoff gate decides whether/when to respawn.
-            if let Some(ref mut process) = server.process {
-                match process.try_wait() {
-                    Ok(Some(status)) => {
-                        warn!(server = %server.name, exit_code = ?status.code(), "server process exited");
-                        server.healthy = false;
-                        server.process = None;
-                        server.readiness.mark_exited();
-                    }
-                    Ok(None) if server.replacing => continue,
-                    Ok(None) => {}
-                    Err(e) => {
-                        error!(server = %server.name, error = %e, "failed to check server status");
-                        continue;
-                    }
-                }
-            }
-
-            // (Re)spawn any server with no live process — whether it just exited OR a prior
-            // respawn itself errored (which previously left `process = None` and was NEVER
-            // retried). Gated by an exponential backoff so a crash-looping server respawns
-            // at most once per capped interval instead of once per health pass.
-            if server.process.is_none() {
-                if server.next_restart_at.is_some_and(|at| now < at) {
-                    continue; // still backing off — retry on a later pass
-                }
-                let respawn = match &server.layers {
-                    Some(lowerdirs) => {
-                        spawn_server_layered(&server.name, &server.manifest, lowerdirs, &self.logs)
-                    }
-                    None => spawn_server_chroot(
-                        &server.name,
-                        &server.manifest,
-                        &server.rootfs_dir,
-                        &self.logs,
-                    ),
-                };
-                server.restart_count = server.restart_count.saturating_add(1);
-                server.next_restart_at = Some(now + restart_backoff(server.restart_count));
-                match respawn {
-                    Ok(new_process) => {
-                        info!(server = %server.name, attempt = server.restart_count, "restarted server");
-                        server.set_process(new_process);
-                    }
-                    Err(e) => {
-                        error!(server = %server.name, attempt = server.restart_count, error = %e, "failed to restart server; retrying after backoff");
-                    }
-                }
-                continue; // give the fresh (or still-absent) process a pass before probing
-            }
-
-            let check_path = server
-                .manifest
-                .health_check
-                .as_ref()
-                .map(|h| h.path.as_str())
-                .unwrap_or("/");
-
-            let addr = format!("127.0.0.1:{}", server.manifest.port);
-            let was_healthy = server.healthy;
-            server.healthy = tcp_health_check(&addr).await;
-
-            if server.healthy && !was_healthy {
-                info!(server = %server.name, port = server.manifest.port, path = %check_path, "server is healthy");
-            } else if !server.healthy && was_healthy {
-                warn!(server = %server.name, "server health check failed");
-            }
-
-            // A healthy server clears its restart backoff so a later crash restarts promptly, and
-            // counts as ready (this is how a binder later than its startup window gets promoted).
-            if server.healthy {
-                server.readiness.mark_ready();
-                server.restart_count = 0;
-                server.next_restart_at = None;
+        let mut to_probe = Vec::new();
+        for server in self.servers().iter_mut() {
+            if self.is_up(server, now) {
+                to_probe.push((server.name.clone(), server.generation, server.manifest.port));
             }
         }
+        for (name, generation, port) in to_probe {
+            let healthy = tcp_health_check(&format!("127.0.0.1:{port}")).await;
+            let mut servers = self.servers();
+            // Of another process than the one probed, or one about to go, it says nothing.
+            let probed = |s: &&mut ManagedServer| {
+                s.name == name && s.generation == generation && !s.replacing
+            };
+            if let Some(server) = servers.iter_mut().find(probed) {
+                server.probed(healthy);
+            }
+        }
+    }
+
+    /// Whether `server` has a process to probe. If it has none and one is due, that is begun.
+    fn is_up(&self, server: &mut ManagedServer, now: Instant) -> bool {
+        // Reap an exited process so the (re)spawn path below treats it like any other
+        // server with no live process. Drop the handle (process = None) rather than
+        // respawning inline — the backoff gate decides whether/when to respawn.
+        if let Some(ref mut process) = server.process {
+            match process.try_wait() {
+                Ok(Some(status)) => {
+                    warn!(server = %server.name, exit_code = ?status.code(), "server process exited");
+                    server.healthy = false;
+                    server.process = None;
+                    server.readiness.mark_exited();
+                }
+                Ok(None) => return !server.replacing,
+                Err(e) => {
+                    error!(server = %server.name, error = %e, "failed to check server status");
+                    return false;
+                }
+            }
+        }
+
+        // (Re)spawn any server with no live process — whether it just exited OR a prior
+        // respawn itself errored. Gated by an exponential backoff so a crash-looping server
+        // respawns at most once per capped interval instead of once per health pass.
+        let backing_off = server.next_restart_at.is_some_and(|at| now < at);
+        if !server.starting && !backing_off {
+            server.restart_count = server.restart_count.saturating_add(1);
+            server.next_restart_at = Some(now + restart_backoff(server.restart_count));
+            self.begin_start(server);
+        }
+        false // give the fresh (or still-absent) process a pass before probing
     }
 
     /// True when the supervisor manages at least one process — tenant servers AND/OR the
     /// managed DB. (Counts the DB, which is not a `_servers/` entry, so a DB-only project
     /// still gets the health/respawn loop.) Call after `start_all` + `start_database`.
-    pub async fn is_supervising(&self) -> bool {
-        !self.servers.read().await.is_empty()
+    pub fn is_supervising(&self) -> bool {
+        !self.servers().is_empty()
     }
 
-    pub(crate) async fn get_server_for_route(&self, route_name: &str) -> Option<RouteTarget> {
-        let servers = self.servers.read().await;
-        servers
+    pub(crate) fn get_server_for_route(&self, route_name: &str) -> Option<RouteTarget> {
+        self.servers()
             .iter()
             // The managed DB is loopback-only and never routed: exclude it so a stray
             // route named `rhypedb` can never be proxied to (defense in depth — the host
@@ -400,11 +410,9 @@ fn restart_backoff(attempt: u32) -> Duration {
     Duration::from_secs((1u64 << shift).min(60))
 }
 
-/// How long a health connect may take. Probes run under the `servers` write lock, which every
-/// routed request reads, and a loopback connect to a server whose accept backlog is full isn't
-/// refused — its SYN is dropped and retried for ~2 minutes. Unbounded, one wedged server stalled
-/// all routing (and status) for that long each pass; a loopback connect that's answered at all
-/// completes in microseconds.
+/// How long a health connect may take. A loopback connect to a server whose accept backlog is full
+/// isn't refused — its SYN is dropped and retried for ~2 minutes, which the pass would spend on
+/// that one server; a loopback connect that's answered at all completes in microseconds.
 const HEALTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 async fn tcp_health_check(addr: &str) -> bool {
@@ -460,10 +468,10 @@ mod tests {
             let containers = test_support::supervising(list);
             for &(name, port) in list {
                 let reserved = [DB, MAIL].contains(&(name, port));
-                let routed = containers.get_server_for_route(name).await.map(|t| t.port);
+                let routed = containers.get_server_for_route(name).map(|t| t.port);
                 assert_eq!(routed, (!reserved).then_some(port), "{name} in {list:?}");
             }
-            let unknown = containers.get_server_for_route("nope").await;
+            let unknown = containers.get_server_for_route("nope");
             assert!(unknown.is_none(), "{list:?}");
         }
     }
