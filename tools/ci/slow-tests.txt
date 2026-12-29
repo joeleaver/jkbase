@@ -171,7 +171,6 @@ jkbase-server disk_health::ask::tests::a_guest_that_stalls_or_floods_is_cut_off
 jkbase-server disk_health::ask::tests::no_connection_outlasts_the_question
 jkbase-server disk_health::tests::a_host_whose_disk_hangs_hangs_nothing_else
 jkbase-server disk_health::tests::a_vm_that_stalls_holds_up_no_other
-jkbase-server disk_health::tests::no_verdict_does_anything_to_a_vm
 jkbase-server disk_health::vms::tests::a_firecracker_that_doesnt_answer_is_seen
 jkbase-server disk_health::vms::tests::a_question_keeps_no_vm_awake_and_holds_no_lock
 jkbase-server disk_health::vms::tests::signals_come_from_the_vms_process_alone

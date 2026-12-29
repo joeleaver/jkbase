@@ -171,7 +171,7 @@ async fn no_verdict_but_guest_comes_near_a_step_and_none_restarts() {
         }
         assert_eq!(host.starts(), 0);
         let _ = std::fs::remove_dir_all(dir);
-        assert!(!fc.killed(), "{id}");
+        assert!(!fc.killed_within(Duration::from_millis(100)), "{id}");
     }
 }
 
