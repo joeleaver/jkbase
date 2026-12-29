@@ -348,6 +348,7 @@ impl Store {
                     requested_unix: Some(o.requested_unix),
                     approved_unix: o.approved_unix,
                     revoked_unix: None,
+                    max_mailboxes: None,
                     admin_note: "migrated: approved for outbound before mail approval existed"
                         .into(),
                 });

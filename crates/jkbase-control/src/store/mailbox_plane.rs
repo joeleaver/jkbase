@@ -393,7 +393,11 @@ impl Store {
     }
 
     /// Whatever plane the row names, bound or not.
-    pub(super) fn drop_plane_in(txn: &redb::WriteTransaction, project_id: &str, now: u64) -> Result<bool> {
+    pub(super) fn drop_plane_in(
+        txn: &redb::WriteTransaction,
+        project_id: &str,
+        now: u64,
+    ) -> Result<bool> {
         /// All that a teardown needs, so that a row it can't read otherwise doesn't stop it.
         #[derive(Deserialize)]
         struct Named {
