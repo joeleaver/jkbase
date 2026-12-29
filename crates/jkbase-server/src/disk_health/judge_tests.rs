@@ -173,6 +173,19 @@ fn a_guest_that_spins_or_waits_for_a_cpu_is_slow() {
     }
 }
 
+/// A VM that waits for a CPU all the time, on a host so short of it that all but two looks came to nothing:
+/// the kernel had counted 2 s of the 5 between them.
+#[test]
+fn two_looks_close_together_are_no_hang() {
+    let mut l = looks(Answer::Open, |n, s| {
+        cpu(s).waited += if n == 7 { 2_000_000 } else { 0 };
+    });
+    l[..6].iter_mut().for_each(|l| l.signals = None);
+    assert_eq!(at_35(&l), None);
+    assert_eq!(judge(&l, &OwnDisk::Answers, LONGEST), Some(UNCLEAR));
+    assert!(!quiet(&l));
+}
+
 #[test]
 fn what_the_host_keeps_is_the_hosts() {
     let cases: [fn(u32, &mut Signals); 4] = [

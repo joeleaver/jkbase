@@ -9,6 +9,11 @@ use tokio::time::Instant;
 pub(super) const HANG: Duration = Duration::from_secs(30);
 /// When a check ends that comes to no verdict.
 pub(super) const LONGEST: Duration = Duration::from_secs(60);
+/// What the looks at the host's signals must span before nothing seen in them means anything. The kernel
+/// counts a wait for a CPU up to 2 s late, and a host short of CPU reads it up to 5 s after `Signals::at`:
+/// a VM that waits all the time still shows 13 s of 20, more than [`SHORT_OF_CPU`]. A check's looks span
+/// about 25 s at its 30th second; if some came late or not at all, it goes on.
+const SEEN_FOR: Duration = Duration::from_secs(20);
 /// A VM that wants more of one CPU than this, what it had and what it waited for together, may be too
 /// short of it to get to its own write: something in it works or spins, or the host is overloaded. Of one
 /// CPU, however many it has: one thread is enough to keep the file system's journal, and has one at most.
@@ -146,8 +151,8 @@ pub(super) fn judge(looks: &[Look], own: &OwnDisk, asked: Duration) -> Option<Ve
         return Some(Verdict::Slow);
     }
     match last.answer {
-        Answer::Open => Some(Verdict::Guest),
-        // It answered a moment ago.
+        Answer::Open if moves.seen_for >= SEEN_FOR => Some(Verdict::Guest),
+        // Seen for too short a time, or it answered a moment ago.
         _ => unclear_in_the_end(asked),
     }
 }
@@ -157,6 +162,8 @@ fn unclear_in_the_end(asked: Duration) -> Option<Verdict> {
 }
 
 struct Moves {
+    /// From the first look to the last.
+    seen_for: Duration,
     completed: u64,
     /// Between two looks at least, as is the next.
     short_of_cpu: bool,
@@ -176,6 +183,7 @@ fn moves(signals: &[&Signals]) -> Option<Moves> {
     let device = |s: &Signals| s.device.clone();
     let (first, last) = (device(signals.first()?)?, device(signals.last()?)?);
     let mut moves = Moves {
+        seen_for: signals.last()?.at.duration_since(signals.first()?.at),
         completed: last.completed.checked_sub(first.completed)?,
         short_of_cpu: false,
         works: false,
@@ -212,10 +220,10 @@ pub(super) fn cpu_between(a: &Signals, b: &Signals) -> Option<CpuShare> {
     })
 }
 
-/// Whether nothing moved between two looks, the VM did next to nothing and nothing was wrong with the host
-/// at any: what the strict rule for databases asks for at every look.
+/// Whether nothing moved between two looks, over [`SEEN_FOR`] at least, the VM did next to nothing and
+/// nothing was wrong with the host at any: what the strict rule for databases asks for at every look.
 pub(super) fn is_quiet(signals: &[&Signals]) -> bool {
-    moves(signals).is_some_and(|m| !m.any() && !m.works && !m.is_open)
+    moves(signals).is_some_and(|m| m.seen_for >= SEEN_FOR && !m.any() && !m.works && !m.is_open)
         && (signals.iter()).all(|s| s.firecracker_answers && !s.waits_for_disk)
 }
 

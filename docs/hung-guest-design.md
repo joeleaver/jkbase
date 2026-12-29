@@ -80,9 +80,9 @@ A pure function over the samples, like `decide.rs`, one for all roles:
 | Well | The number is done, or the disk came back with an error, which is logged and counted apart | – |
 | Slow | Not done, but between two looks the device completed more requests than the check's own write costs (8 at most), or the VM wanted over half a CPU: what it used and what it waited for, together | Wait; say so once after 10 min |
 | Host | Firecracker doesn't answer or waits for a disk, or its device has open requests and completes none, or the host's own write hangs | **No VM is touched.** One alert for the host |
-| Guest | Not done for 30 s, nothing open on the host, Firecracker answers, the device completes nothing, CPU to spare | [Steps](#2-getting-out) |
+| Guest | Not done for 30 s, and in looks that span at least 20 s: nothing open on the host, Firecracker answers, the device completes nothing, CPU to spare | [Steps](#2-getting-out) |
 | Silent | No answer from the agent at all | The watchdog's rules for a silent agent, plus the look at the host |
-| Can't tell | Old agent, no data disk, an error without a write (`untried`), nonsense, signals that are missing or don't fit, VM being started, stopped, slept, moved, deployed or upgraded | Nothing |
+| Can't tell | Old agent, no data disk, an error without a write (`untried`), nonsense, signals that are missing, don't fit or span too little, VM being started, stopped, slept, moved, deployed or upgraded | Nothing |
 
 - **30 s:** single commits stalled for up to 14 s in the copy tests on a slow disk, for 9 s without a copy. Doubt always goes to the milder verdict.
 - **What the CPU is looked at for.** With nothing open and nothing completed for 30 s the disk isn't slow. But the write may not have reached it: the guest's kernel needs a little CPU to send it, and a guest at full load, or one that the host lets wait, may not get to it. That the agent and Firecracker answer speaks against it, but proves it only for their own threads.
@@ -91,6 +91,7 @@ A pure function over the samples, like `decide.rs`, one for all roles:
 - **Not less:** work in the guest says nothing about its disk. An idle VM with a frozen disk used 1.5 to 2.4% of a CPU on a host at load 25; a limit of 1% took that for work. An app that serves from memory below the limit doesn't hide a hang; one above it does, until it does less.
 - A guest that spins is "slow" by this table if its write isn't done, and stays so. If its disk is well it is "well": the guest's kernel gives the agent its turn. "Silent" is told by the agent alone, spinning or not.
 - **Late writes.** The guest syncs its own write at once, so its kernel's write-back delays don't matter. The host's do: what the guest wrote before may reach the device up to half a minute later, and makes one check "slow". The next one, 30 s later, sees none of it.
+- **20 s of looks, not two of any distance.** The kernel counts the wait for a CPU up to 2 s late, and on an overloaded host a look can take 5 s or come to nothing. Between two looks 5 s apart a VM that gets no CPU at all could then seem to have it to spare; over 20 s at least 13 of them show. A check's looks begin after 2 to 4 s and span about 25 s when it is 30 s old. If some were late it goes on for up to 60 s, and then can't tell. The strict rule for databases wants the same span, and counts from the end of the check before. The milder verdicts need no span.
 - Without `cpu.pressure` (a kernel without pressure counts) the signals are incomplete: "can't tell".
 - Turned down: the use alone (a guest that spins on an overloaded host looks idle); the average over all looks (a burst would hide less, but the doubt would go to "guest"); no CPU signal at all.
 - Every answer is used only if the VM's incarnation is the same before and after, as in `mail_vm/watch.rs`.
@@ -205,7 +206,7 @@ A restart costs clients a reconnect, and mail on its way waits at the edge. Turn
 Unit: every row of the verdict and copy tables; an old agent; a VM replaced between question and answer; the limits; that no verdict but "guest" or "silent" reaches a step. On the KVM test host, one pass each:
 
 - **Host hangs:** the VM's image on a filesystem over dm (as `onbox/jailed/slow.rs`), `dmsetup suspend` under a steady writer, 3 minutes, resume. Expected: "host", no step, no restart, and the guest goes on. Idle, the guest may well say "well": the test says so too.
-- **Slow:** `dm-delay` at 50 ms to 3 s per request, with a database replaying its log after a kill and one compacting. Expected: never "guest".
+- **Slow:** `dm-delay` at 50 ms to 3 s per request, with a database replaying its log after a kill and one compacting. Expected: "well", "slow" or "host", never "guest", and not "can't tell", which would show nothing.
 - **Guest hangs:** `fsfreeze` of the data disk inside the test's guest: writes hang, the host is idle. Expected: "guest"; with a busy loop in the guest too, "slow"; with the loop alone, "well". After a move there: copy void, steps 1 and 2, then a restart; confirmed writes are there. Thawed after step 1: no restart.
 - **Moves:** many round trips under steady writes, idle and busy, both ways, with the question after each.
 
