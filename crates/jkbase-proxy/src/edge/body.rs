@@ -2,6 +2,8 @@
 //! ([`super::read`]), counted into the [`EdgeMeter`] as each chunk is handed to the connection.
 //! Every body carries its [`BodyPermit`] until its last byte is sent, or the visitor goes; and it
 //! reads the next chunk only once the one before is sent, so it never holds more than one.
+//! "Sent" is handed to the kernel, or over TLS to rustls, which buffers up to 64 KiB of its own
+//! (as it does for a VM's answers).
 
 use super::EdgeInner;
 use super::disk::TenantFile;

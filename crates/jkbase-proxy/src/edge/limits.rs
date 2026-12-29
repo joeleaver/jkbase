@@ -22,7 +22,7 @@
 //! The per-project state is kept only while it matters: an entry nothing holds and whose budget
 //! has refilled is the same as a fresh one, so it is dropped.
 
-use super::room::{self, Room};
+use super::room::{Memory, Room};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -47,7 +47,7 @@ pub struct ReadLimitsConfig {
     pub project_read_iops: u64,
     /// Memory for chunks of files past the first 16 KiB of each, all projects together.
     pub chunk_memory: usize,
-    /// One project's part of `chunk_memory`.
+    /// The most of `chunk_memory` one project may hold, which shrinks as that fills.
     pub chunk_memory_per_project: usize,
     /// While a visitor keeps an edge answer waiting, it must take `visitor_min_bytes` in every
     /// `visitor_window`, or its connection is closed.
@@ -145,9 +145,9 @@ pub(crate) struct ProjectLimits {
     cfg: Arc<ReadLimitsConfig>,
     bodies: Arc<Semaphore>,
     reads: Arc<Semaphore>,
-    chunks: Arc<Semaphore>,
+    chunks: Memory,
     /// [`ReadLimits::chunks`].
-    all_chunks: Arc<Semaphore>,
+    all_chunks: Arc<Memory>,
     budget: Mutex<Budget>,
 }
 
@@ -180,7 +180,7 @@ const PRUNE_AT: usize = 1024;
 pub(crate) struct ReadLimits {
     cfg: Arc<ReadLimitsConfig>,
     bodies: Arc<Semaphore>,
-    chunks: Arc<Semaphore>,
+    chunks: Arc<Memory>,
     projects: Mutex<HashMap<String, Arc<ProjectLimits>>>,
 }
 
@@ -188,7 +188,7 @@ impl ReadLimits {
     pub(crate) fn new(cfg: ReadLimitsConfig) -> Self {
         Self {
             bodies: Arc::new(Semaphore::new(cfg.max_bodies)),
-            chunks: room::semaphore(cfg.chunk_memory),
+            chunks: Arc::new(Memory::new(cfg.chunk_memory)),
             projects: Mutex::new(HashMap::new()),
             cfg: Arc::new(cfg),
         }
@@ -221,7 +221,7 @@ impl ReadLimits {
             cfg: self.cfg.clone(),
             bodies: Arc::new(Semaphore::new(self.cfg.bodies_per_project)),
             reads: Arc::new(Semaphore::new(self.cfg.reads_per_project)),
-            chunks: room::semaphore(self.cfg.chunk_memory_per_project),
+            chunks: Memory::new(self.cfg.chunk_memory_per_project),
             all_chunks: self.chunks.clone(),
             budget: Mutex::new(Budget::full(&self.cfg, Instant::now())),
         });
