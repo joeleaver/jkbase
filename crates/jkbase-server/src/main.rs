@@ -29,6 +29,7 @@ mod deploy;
 mod deploy_gate;
 mod deploy_slots;
 mod disk_copier;
+mod disk_health;
 mod disk_io_priority;
 mod disk_leave;
 mod disk_moves;
@@ -513,6 +514,8 @@ async fn async_main() -> Result<()> {
 
     // Probe every Running VM's agent; record + restart one that stops answering (2026-12-11).
     agent_watchdog::spawn(planes.platform.clone(), state.clone());
+    // Beside it, and not part of it: this one only looks and tells.
+    disk_health::spawn(&planes.platform).await;
 
     // Managed mail: jkbase's own DNS records under `m.{domain}` and the delivery provider made to
     // match the control store, the send-ledger GC, and the mail edge's policy socket.

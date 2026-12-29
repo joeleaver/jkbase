@@ -21,7 +21,7 @@ mod cache_lineage;
 mod compile_cache;
 mod df_harness;
 mod df_layer_cache;
-mod disk_check;
+pub(crate) mod disk_check;
 mod dockerfile;
 mod fanout;
 mod fetch_seal;

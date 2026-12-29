@@ -347,7 +347,7 @@ fn resumed_in_the_end(
 
 /// Whether a thread of `pid` is in the kernel's uninterruptible wait, at some moment of one second: between
 /// two requests it isn't.
-fn waits_for_a_disk(pid: u32) -> bool {
+pub(crate) fn waits_for_a_disk(pid: u32) -> bool {
     let waits = |task: std::io::Result<std::fs::DirEntry>| {
         let stat = std::fs::read_to_string(task.ok()?.path().join("stat")).ok()?;
         // The name before it may hold anything but ends at the last bracket.

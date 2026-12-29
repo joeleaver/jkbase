@@ -12,7 +12,7 @@ const ROUNDS: usize = 4;
 /// How far the guest's clock and ours may be apart, and its tick.
 const JUST: Duration = Duration::from_millis(30);
 
-struct Slow {
+pub(crate) struct Slow {
     name: String,
     file: PathBuf,
     on: PathBuf,
@@ -24,7 +24,7 @@ struct Slow {
 impl Slow {
     /// A filesystem at `on`. Its writers wait for the device as soon as little is unwritten, as those of
     /// a busy host do, and not only once a share of the host's memory is.
-    fn mount(on: &Path) -> Self {
+    pub(crate) fn mount(on: &Path) -> Self {
         let file = on.with_extension("slow");
         let tag = on.file_name().unwrap().to_str().unwrap();
         let name = format!("{tag}-slow");
@@ -58,13 +58,27 @@ impl Slow {
         format!("0 {} delay {} 0 {ms}", self.sectors, self.lo)
     }
 
-    fn delay(&self, ms: u32) {
+    pub(crate) fn delay(&self, ms: u32) {
         let (name, table) = (&self.name, self.table(ms));
         let set = sh(&format!(
             "dmsetup reload {name} --table '{table}' && dmsetup suspend --nolockfs {name} && dmsetup resume {name} && echo set"
         ));
         assert!(set.contains("set"), "{set}");
         self.delay.set(ms);
+    }
+
+    /// Requests are taken and kept, until [`Self::goes_on`].
+    pub(crate) fn hangs(&self) {
+        let name = &self.name;
+        let said = sh(&format!(
+            "dmsetup suspend --nolockfs --noflush {name} && echo set"
+        ));
+        assert!(said.contains("set"), "{said}");
+    }
+
+    pub(crate) fn goes_on(&self) {
+        let said = sh(&format!("dmsetup resume {} && echo set", self.name));
+        assert!(said.contains("set"), "{said}");
     }
 }
 

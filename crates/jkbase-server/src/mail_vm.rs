@@ -27,7 +27,7 @@ mod room;
 mod stop;
 mod upgrade;
 mod versions;
-mod watch;
+pub(crate) mod watch;
 pub(crate) mod wrong_passwords;
 pub(crate) use end::{force_stop, self_fence};
 pub(crate) use stop::teardown;

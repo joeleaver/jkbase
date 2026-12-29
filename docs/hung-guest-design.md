@@ -1,6 +1,6 @@
 # A health check for disks
 
-Status: approved. The agent's part (PR 1 below) is built, the server's isn't. It adds a question about the data disk to the health checks there are, and says what may follow from the answer.
+Status: approved. The agent's part (PR 1 below) is built, and so is the server's check (PR 2, `jkbase-server/src/disk_health/`), which **acts on nothing**: it logs, counts and writes reports. The steps in section 2 and the looks after a move aren't built. It adds a question about the data disk to the health checks there are, and says what may follow from the answer.
 It covers every VM with a data disk: an app's, a dedicated database's, a mail server's. **[FC]** marks what was read in Firecracker 1.15.1's source or documents.
 
 ## In short
@@ -36,7 +36,7 @@ It covers every VM with a data disk: an app's, a dedicated database's, a mail se
 `last` and `open` are `null` if there is none, `error` is left out if the block was written (`jkbase_common::disk_check`).
 
 - So a hung disk never hangs the answer, "the disk hangs" and "the agent is silent" are told apart, and no threads pile up: while a write is open no other begins, whatever is asked.
-- **An error is an answer.** Disk full or read-only is reported to the owner in its own words, at most 200 bytes, never taken for a hang.
+- **An error is an answer,** at most 200 bytes, never taken for a hang. It isn't proof that the disk works either, as some come without a write: the verdict is "can't tell", and the host logs its words, escaped.
 - **Any number but the last one done is a new question,** a lower one too. The last one done is answered from memory and not written again. What isn't one whole number of 64 bits gets a 400 and starts nothing.
 - **The host picks its numbers at random** and has one question open per VM. Nobody can then have an answer ready before the question, and a number from before a restart of the server never passes for a new one.
 - **An old agent ignores the query** and answers without `disk`: "can't tell", never "hung". So does a VM without a data disk. The protocol number stays, as a higher one would recycle every VM at adoption. Turned down: a path of its own. An old agent hands unknown `/_jkbase/…` paths to the tenant's routes, whose app could answer.
@@ -61,6 +61,9 @@ The file is one block that is overwritten in place, so the disk's size on the ho
 | The VM's CPU time (cgroup) | It works at something | At what |
 | **The host's own disk:** a small synced write in the data directory, once a round and only if some VM is in doubt | Whether storage answers at all | |
 
+`cachestat` needs the device opened, which can hold up a loop's release: only the mover, who has it open, may ask (PR 3). The five-minute check does without. It looks at the host's signals only once a question is open for 2 s, and every 5 s from then on.
+It reads everything that may wait for a disk on threads of its own, one of each kind per VM at most, and waits for none without a limit.
+
 Neither side is enough: the host can't see a completion that never reached the guest, and the guest may lie. **The agent's answer decides "well", the host's signals decide between "slow", "host" and "guest".**
 Turned down: host signals alone (idle looks like hung); the answer alone (slow looks like hung).
 Turned down as a base: Firecracker's metrics. They must be set before boot **[FC]**, so running VMs have none, and the file is written by a process that may be the attacker's. Their queue counters are worth having in reports later.
@@ -71,22 +74,22 @@ A pure function over the samples, like `decide.rs`, one for all roles:
 
 | Verdict | When | Then |
 |---|---|---|
-| Well | The number is done, or an error came | – |
-| Slow | Not done, but since the last look the device completed requests, or the VM used over 1% of a CPU | Wait; say so once after 10 min |
+| Well | The number is done without an error | – |
+| Slow | Not done, but between two looks the device completed more requests than the check's own write costs (8 at most), or the VM used over 1% of a CPU | Wait; say so once after 10 min |
 | Host | Firecracker doesn't answer or waits for a disk, or its device has open requests and completes none, or the host's own write hangs | **No VM is touched.** One alert for the host |
 | Guest | Not done for 30 s, nothing open on the host, Firecracker answers, nothing moves | [Steps](#2-getting-out) |
 | Silent | No answer from the agent at all | The watchdog's rules for a silent agent, plus the look at the host |
-| Can't tell | Old agent, no data disk, VM being started, stopped, slept or moved | Nothing |
+| Can't tell | Old agent, no data disk, an error, nonsense, signals that are missing or don't fit, VM being started, stopped, slept, moved, deployed or upgraded | Nothing |
 
 - **30 s:** single commits stalled for up to 14 s in the copy tests on a slow disk, for 9 s without a copy. Doubt always goes to the milder verdict.
-- A guest that spins is "slow" by this table, and stays so. An app or mail VM whose *agent* is silent is restarted, spinning or not.
+- A guest that spins is "slow" by this table, and stays so. A silent *agent* is "silent", spinning or not.
 - Every answer is used only if the VM's incarnation is the same before and after, as in `mail_vm/watch.rs`.
 
 ### When it is asked
 
 1. **Before each move: the baseline.** It takes the place of the sync before a copy, with the same 3 s; a sleep keeps its sync.
 2. **After each move, both ways,** at once and then each second, without holding the VM's lock.
-3. **By the watchdog, every 5 minutes** per running VM with a data disk, spread out; not if its device completed writes since, but at least hourly. The first round after a server's start asks all it adopted. Turned down: with every probe (a synced write each 30 s per VM); after every wake.
+3. **Every 5 minutes** per running VM with a data disk, spread out; not if its device completed writes since, but at least hourly. The first round comes 1 to 6 minutes after the VM's or the server's start. After any verdict but "well" and "can't tell" it is asked again 30 s later. It is a loop of its own beside the watchdog, with its own connections, so that nothing about a disk can add to or delay the watchdog's and the keeper's probes. Turned down: with every probe (a synced write each 30 s per VM); after every wake.
 
 **A question is no activity.** It goes to the VM's address, never through the proxy, whose requests count as use. It is asked only of a VM that runs, wakes none, and puts off no sleep. The check's own write is among those its device completed, and is to be left out when asking whether the guest wrote.
 
@@ -181,7 +184,8 @@ A restart costs clients a reconnect, and mail on its way waits at the edge. Turn
 
 - **Operator:** an error line per hang with VM, role, verdict, whether and which way it was moved, steps and which one healed it; the report file; one alert "the host's disk doesn't answer" rather than one per VM; the brake; the count of restarts that would have been. For mail also in `GET /admin/mail/planes`.
 - **Owner:** in the app's own log, in fixed words: "the VM's disk stopped answering; it was restarted", with the time. For a database "doesn't answer, not restarted; `jkbase restart` does", and that this also restarts the app. For a copy one new reason, "the app didn't answer after its disk was moved" (`DiskAttempt`). Never a device, path or other VM.
-- **Not logged:** each good answer. A daily line has the counts and the slowest answer, to check the 30 s against.
+- **Limits:** a line per change of verdict, 6 an hour for each VM; what was kept back is counted in the next one. Ten report files a project. Reports are for "guest" and "silent", and one hang gets one report.
+- **Not logged:** each good answer, and "can't tell" unless the agent gave an error. A daily line has the counts and the slowest answer, to check the 30 s against.
 
 ## 7. Tests and order of work
 
@@ -195,7 +199,7 @@ Unit: every row of the verdict and copy tables; an old agent; a VM replaced betw
 | PR | What | Safe by itself, because |
 |---|---|---|
 | 1 | Agent: the question | Nobody asks yet |
-| 2 | Server: signals, verdict, watchdog asks all roles, **logs and reports only** | It acts on nothing |
+| 2 | Server: signals, verdict, the check every 5 minutes, the count of what the strict rule for databases would have done, **logs and reports only** | It acts on nothing |
 | 3 | Moves: baseline, look after, void, no second move, the brake | It can only lead to fewer copies |
 | 4 | Steps 1 and 2 | Only after "guest"; both are what a copy does anyway |
 | 5 | Apps: step 3 for a disk hang, one VM only; the look at the host before a silent agent's restart | The watchdog's limits. The second half only prevents restarts |
