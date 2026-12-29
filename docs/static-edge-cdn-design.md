@@ -539,7 +539,7 @@ Bytes are counted as for public files: by us without the CDN, against the CDN bu
 - No cookies in either direction, only GET and HEAD, and errors aren't cached. Origin sends
   `private, no-store` on anything that isn't a public or signed file.
 - Overwriting or deleting a file, or changing its class, purges it. A project delete or an abuse takedown removes the
-  zone. **A purge can miss single servers** (measured), so the zone is told, with `s-maxage`, to keep any file for at most five minutes
+  zone. **The provider guarantees no time for a purge**, so the zone is told, with `s-maxage`, to keep any file for at most five minutes
   before it asks again. Files named by content hash never need a purge for being overwritten. Nothing can recall a copy already in a browser.
 - A `CdnProvider` trait (read, configure, set cap, block, hostnames, purge, usage; no create or delete) keeps the provider swappable. With
   none configured, the files address is served by us directly.

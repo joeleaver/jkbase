@@ -342,9 +342,9 @@ seconds; a crash loses that much.
 **The cache.** Files keep the `Cache-Control` they have on the files address, and the zone is told besides, with `s-maxage`, to keep its copy
 for **at most five minutes** before it asks again. Browsers ignore that. An unchanged file costs a 304, whatever its size. If the owner's own lifetime
 is shorter, that one holds; with `no-cache`, `private`, a lifetime of 0 or one that can't be read, neither the zone nor a browser behind it keeps anything. Of the owner's
-value only `public`, `immutable`, `must-revalidate` and the lifetimes are passed on. Errors and refusals are `private, no-store`.
+value only `public`, `immutable`, `must-revalidate`, `no-transform` and the lifetimes are passed on. Errors and refusals are `private, no-store`.
 
-- **That limit, not the purge, is what ends a deleted file.** A purge can miss single servers of the provider, who promises no time for it either.
+- **That limit, not the purge, is what ends a deleted file.** The provider names about a minute for a purge, and guarantees no time.
 - So the CDN also carries files through an outage of this server only until their five minutes are over. There is no setting for a longer time.
 - Writing or deleting an object purges its address. A deploy that closes anything, or a restore of the project's object store, purges the
   whole zone. **Each purge is sent twice, the second normally one to three minutes later,** for a fetch whose last bytes were on their way at the first.
@@ -357,4 +357,6 @@ value only `public`, `immutable`, `must-revalidate` and the lifetimes are passed
 
 **Tried on a real zone (2026-12-29):** the provider honours `private, no-store`, keeps nothing of a download that broke off, and after `s-maxage` asks again with the
 `ETag` and takes a 304, for ranges too (files up to 10 MB). It ignores `CDN-Cache-Control`. Its own cache-time setting must stay off: with it, it kept a page sent as `no-cache`.
+When this server fails, visitors get the cached file until its time is over, then an error: ours as it is (404, 500), 502 for a broken connection, 504 after a minute without
+an answer. If the connection breaks in the middle of a file that is being fetched, the visitor's download fails too, and is never a short file that looks finished.
 **Taken on trust until tried:** that it asks for the path as the visitor sent it.

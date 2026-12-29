@@ -14,8 +14,8 @@
 //!   overwritten file's too. The direct address sends that one to its end.
 //! - **One spelling is kept.** A purge names one path, so an answer under any other goes out as not
 //!   to be cached ([`file_path`]).
-//! - **A purge can be missed**, by single servers of the CDN and without a word (measured). What ends
-//!   a deleted file is therefore its lifetime there, which is ours to set ([`bound`]).
+//! - **Nobody promises when a purge has reached every server of the CDN.** What ends a deleted file
+//!   for certain is therefore its lifetime there, which is ours to set ([`bound`]).
 
 use super::response::{no_store, refuse, refuse_for_now};
 use super::{FilesAddress, FilesConfig, FilesStats, Inner, PublicFiles, Requests, asked, bump};
@@ -46,8 +46,8 @@ fn bound(h: &mut HeaderMap) {
     let Some(owners) = owners.map(str::to_ascii_lowercase) else {
         return no_store(h);
     };
-    let (mut flags, mut browsers, mut shared) = ([false; 3], None::<u64>, None::<u64>);
-    const FLAGS: [&str; 3] = ["public", "immutable", "must-revalidate"];
+    let (mut flags, mut browsers, mut shared) = ([false; 4], None::<u64>, None::<u64>);
+    const FLAGS: [&str; 4] = ["public", "immutable", "must-revalidate", "no-transform"];
     for part in owners.split(',') {
         let (name, value) = part.split_once('=').unwrap_or((part, ""));
         // Unreadable is no lifetime at all.
