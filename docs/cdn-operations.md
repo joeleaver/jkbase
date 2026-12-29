@@ -125,9 +125,13 @@ In the server's log, all starting with `cdn:`:
 | `a zone had no limit at all` | It was set again. Find out who removed it |
 | `a zone isn't as we set it` | It was set again. If it comes back, compare the provider's settings with `bunny/settings.rs` |
 | `ALARM: THE ZONE STILL SERVES` | Neither the block nor the lower cap was taken. Block it in the provider's dashboard now |
-| `ALARM: a zone's row can't be read` | Nobody watches that zone; the others go on. Until it is repaired no project gets a zone and no deleted project's name is free again. Stop it in the dashboard, then restore or repair the record. `jkbase cdn zones` shows it as `damaged` |
+| `ALARM: a zone's row can't be read` | "Damaged records" |
 | `ALARM: a zone's purges can't be read` | Deleted files may still be served from it: purge the whole zone in the dashboard |
 | `ALARM: our records call a zone free that isn't` | It is parked. "After restoring the control store", step 3 |
+| `ALARM: zone … is out of use by our records` or `isn't in service by our records` | It serves, nobody meters it, and it may not be ours, so the server left it alone. Find out whose it is; stop it as in "After restoring the control store", step 3. Said every 5 minutes until then |
+| `a zone was open that by our records isn't in service` | It was ours and is stopped. After a restore: switch that project's CDN on again. Otherwise find out who opened it |
+| `is the key another account's?` | No zone tried can be found with this key. Nothing was parked for it. Install the right key and restart |
+| `part of this month's use can't be read` | "Damaged records" |
 | `zones are in use and no --cdn-key-file is given` | Put the key back, or finish "Going back" |
 | `PROJECT DELETE CLEANUP FAILED` naming `cdn zone` | The provider or DNS failed, or DNS has named the zone for over an hour. It is tried again; the text says what is wrong |
 
@@ -160,16 +164,51 @@ It forgets only zones on the record that the provider says are gone.
 A zone whose first check failed was never ours to change: the server writes nothing to it, and parks it if its project is
 deleted. Look what it is before deleting it.
 
+## Damaged records
+
+**A zone's record.** Nobody watches that zone; the others go on. While there is one, no project gets a zone and no deleted project's
+name is free again, as it may be about them. `jkbase cdn zones` shows it as `damaged`. If no good copy of the store is at hand:
+
+1. In the provider's dashboard, look whether the zone is in use. If it is ours: switch on its block rule, set its cap to 1 byte, take
+   its hostname out of DNS, wait ten minutes, and remove the hostname.
+2. `jkbase cdn zones --set-aside ID`. The server reads the zone and refuses while it isn't blocked with a cap of 1 byte, or still has a
+   hostname; it changes nothing there. The zone is then parked for good and never used again. What it used still counts for its project,
+   if that is known.
+3. Switch the project's CDN on again; it gets another zone.
+
+**A record of use.** What can't be read counts as unknown, and `jkbase cdn` says "at least". A project it may concern is still stopped when
+what is known reaches its budget, but gets no higher cap and isn't opened again until the month ends or the record is restored.
+
 ## After restoring the control store
 
-A copy doesn't know what happened after it was made. A zone given to a project since then reads as free, while it may be
-serving, and **nobody meters it**; only its last cap holds. A zone that was free in the copy and is given out again would be
-another project's. The server guards against both: at its first look after a start, and every hour, it reads each zone it
-calls free, and parks and reports any that isn't unused. It changes nothing at the provider, as it can't know whose the zone is.
-So, **before the server runs with the key again**:
+A copy doesn't know what happened after it was made. So **no record is believed without a look**: at the start, then every hour (in
+service: every minute or so), and before a stop is reported, the server reads each zone on record and compares it with what its record
+allows. One that does more is stopped if it is surely ours: found unused when it was taken, and holding the token key made for it
+then. Otherwise it is left alone and reported.
 
-1. Start it with both CDN settings removed, and list what it knows: `jkbase cdn zones`.
-2. Compare that with the operator's record (`~/.config/jkbase/cdn-zones.json`). In the provider's dashboard, look at every
+What the first look does, by what the copy says and what the zone does by now:
+
+| The copy says | Allowed | The zone was put in service since | It was switched off, or its project deleted, since |
+|---|---|---|---|
+| Free; or taken and not checked, switched off since or not | Unused | **Left alone**, parked, alarm until it is blocked. Nobody meters it | Left alone and parked |
+| Being set up | Blocked, or unused | Stopped, its use read, then set up again within the budget | Set up again |
+| Ready, serving | Open, cap at most what is left of the budget | Use read, held to the budget | **Opened again**, within the budget. DNS isn't changed for one "serving": switch it off and on |
+| Switching off | The same, until DNS is clear | Held to the budget, DNS led away, then closed | Closed |
+| Off | Blocked, cap of 1 byte, no hostname | **Stopped**, its use read, DNS led away, then the hostname comes off | Nothing to do |
+| Project deleted | Blocked | Can't be | Blocked again if need be, parked |
+| Parked | Blocked, or unused | Can't be, but by hand: left alone, alarm | Nothing to do |
+| Nothing: entered later | - | **Not seen**: the server can't know of it. Step 2 | Not seen |
+| A damaged record | - | Left alone, alarm: "Damaged records" | The same |
+
+`budget --set 0` answers "in force" only after the project's zone was read, and every zone that by the records is nobody's or off. If one of
+those serves or can't be read, it says so, as it may be the project's. It can't speak for zones entered after the copy.
+
+The budgets are as old as the copy too. **A project stopped since by `--set 0`, or by hand in the dashboard, is opened again** if the copy
+gives it a budget. So **before the server runs with the key again**:
+
+1. Start it with both CDN settings removed, and list what it knows: `jkbase cdn zones`. Go through `jkbase cdn --project NAME` for each
+   project, and set the budgets that changed since. Without the settings that only records them, and the command says so.
+2. Compare the list with the operator's record (`~/.config/jkbase/cdn-zones.json`). In the provider's dashboard, look at every
    zone on the record that the server lists as free or not at all. One with a hostname or rules is in use.
 3. Stop each of those: switch on its block rule, and set its cap to 1 byte. Never 0, which is no limit. Note its usage this
    month: the restored records lack it, and its project's budget doesn't count it.
@@ -177,8 +216,8 @@ So, **before the server runs with the key again**:
 5. For a project that had one of them, take its files address off that zone in DNS, wait ten minutes, then remove the hostname
    there. Then switch its CDN on again; it gets another zone. Lower its budget by what the old zone used. Delete the old
    zone and `forget` it.
-6. Budgets, and which zones were switched off, are also as old as the copy: go through `jkbase cdn --project NAME` for each.
-   Purges asked for since then and not done are lost: when in doubt, switch the project's CDN off and on, which empties the cache.
+6. Switch the CDN on or off for projects where that changed since the copy. Purges asked for since then and not done are lost: when in doubt,
+   switch the project's CDN off and on, which empties the cache. What zones fetched from us since the copy isn't counted.
 
 ## Going back
 
@@ -188,11 +227,13 @@ So, **before the server runs with the key again**:
 - An older server version ignores the CDN's records, and so has the same effect as removing the settings. **It also makes no
   backups of the control store:** its snapshots refuse tables they don't know, and the CDN's stay in the store once this
   version has run. That can't be changed in versions already released. So go back only for as long as it takes, and copy the
-  store by hand with the server stopped. From this version on, a snapshot copies unknown tables whole, so going back to it from
-  a later one keeps the backups.
+  store by hand with the server stopped. From this version on, a snapshot copies unknown tables whole, so after going back to it from
+  a later one, copies are still made. But the keeper's check, if built from the older version, answers "could not tell" about them, and
+  `restore-control` refuses them until it is run with a server at least as new as the newest that ever ran on the store.
 - Emergency, a zone must stop now: `jkbase cdn budget --project NAME --set 0`. It blocks the zone and sets the cap to 1 byte,
   each tried even if the other fails; either stops the zone. If one failed, the command says what holds. If neither
-  did, or the server is down, do it in the provider's dashboard.
+  did, or the server is down, do it in the provider's dashboard. **A server that runs opens a zone blocked by hand again** while its
+  project has budget: set the budget to 0 too, before or right after the start.
 - Stolen server key: delete it in the provider's dashboard first. It can raise caps and change the pool's zones, but
   touch no other. Then make a new one, install it and restart; differences are put right at the first look.
 
