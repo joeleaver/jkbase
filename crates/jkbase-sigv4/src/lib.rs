@@ -16,6 +16,9 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
+mod chunked;
+pub use chunked::ChunkSigner;
+
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 const SERVICE: &str = "s3";
 const AWS_REQUEST: &str = "aws4_request";

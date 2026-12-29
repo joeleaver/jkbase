@@ -59,6 +59,9 @@ pub enum ObjectError {
     /// Too much of it at once: to be tried again.
     #[error("{0}")]
     SlowDown(String),
+    /// An `aws-chunked` upload that is malformed, incomplete or not what it says.
+    #[error(transparent)]
+    Chunked(#[from] crate::aws_chunked::ChunkedError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

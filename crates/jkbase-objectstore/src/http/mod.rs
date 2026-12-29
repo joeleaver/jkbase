@@ -7,18 +7,20 @@
 //!
 //! Split by responsibility: this module routes and serves objects (PUT/GET/HEAD/DELETE,
 //! multipart initiate/complete); `conditions` refuses the conditional writes it doesn't
-//! support, `params` the query parameters; `copy` is CopyObject and UploadPartCopy; `listing`
-//! serves buckets and listings; `util` holds the header, range, date and XML helpers and the S3
-//! error mapping.
+//! support, `params` the query parameters; `framed` takes the `aws-chunked` framing off uploads;
+//! `copy` is CopyObject and UploadPartCopy; `listing` serves buckets and listings; `util` holds the
+//! header, range, date and XML helpers and the S3 error mapping.
 
 mod conditions;
 mod copy;
+mod framed;
 mod listing;
 mod params;
 #[cfg(test)]
 mod tests;
 mod util;
 
+use crate::sigv4::ChunkSigner;
 use crate::{
     CompleteOptions, ObjectBody, ObjectError, ObjectMeta, ObjectStore, PutOptions, StorageClass,
 };
@@ -31,17 +33,17 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, put},
 };
-use futures_util::TryStreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use conditions::*;
 pub use conditions::{conditional_header, is_copy, signed_only_header, unsupported_write_header};
 pub use copy::CopyRequest;
+use framed::body_reader;
+pub use framed::is_framed;
 use listing::*;
 use params::refuse_unsupported_params;
 pub use params::unsupported_param;
-use tokio_util::io::StreamReader;
 use util::*;
 
 /// Build the S3 router backed by `store`.
@@ -101,10 +103,12 @@ async fn refuse_repeated_dispatch_params(req: Request, next: Next) -> Response {
 
 /// PUT on the object path: a plain object put, or a multipart UploadPart when
 /// `?uploadId=..&partNumber=..` is present; either from a stored object, with `x-amz-copy-source`.
+/// The [`ChunkSigner`] is a request extension, so only the server that verified the request can set it.
 async fn put_dispatch(
     State(store): State<Arc<ObjectStore>>,
     Path((bucket, key)): Path<(String, String)>,
     Query(q): Query<HashMap<String, String>>,
+    signer: Option<Extension<ChunkSigner>>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -114,6 +118,11 @@ async fn put_dispatch(
             Err(refusal) => refusal,
         };
     }
+    // Streamed straight to disk, never buffered.
+    let reader = match body_reader(&headers, signer.map(|Extension(s)| s), body) {
+        Ok(r) => r,
+        Err(e) => return s3_error(e),
+    };
     let sha256 = extract_content_sha256(&headers);
     let declared = declared_len(&headers);
     if let (Some(uid), Some(pn)) = (q.get("uploadId"), q.get("partNumber")) {
@@ -121,7 +130,6 @@ async fn put_dispatch(
             Ok(n) => n,
             Err(_) => return s3_error(ObjectError::InvalidArgument(format!("partNumber {pn}"))),
         };
-        let reader = StreamReader::new(body.into_data_stream().map_err(std::io::Error::other));
         return match store
             .upload_part_capped(
                 &bucket,
@@ -137,8 +145,8 @@ async fn put_dispatch(
             Err(e) => s3_error(e),
         };
     }
-    // Plain object put — stream the body straight to disk, never buffered. (UploadPart
-    // ignores the class header, as S3 does: the upload's class was set at initiate.)
+    // Plain object put. (UploadPart ignores the class header, as S3 does: the upload's class was
+    // set at initiate.)
     let storage_class = match storage_class_of(&headers) {
         Ok(c) => c,
         Err(e) => return s3_error(e),
@@ -151,7 +159,6 @@ async fn put_dispatch(
         storage_class,
         create_only: create_only(&headers),
     };
-    let reader = StreamReader::new(body.into_data_stream().map_err(std::io::Error::other));
     match store.put_object_with(&bucket, &key, reader, opts).await {
         Ok(meta) => ([(header::ETAG, quoted(&meta.etag))], StatusCode::OK).into_response(),
         Err(e) => s3_error(e),

@@ -12,6 +12,7 @@ mod console_api;
 mod copy;
 mod delete_race;
 mod e2e;
+mod framed;
 mod public_files;
 mod quota;
 mod s3_api;

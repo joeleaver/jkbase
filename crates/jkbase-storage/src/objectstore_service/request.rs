@@ -1,7 +1,8 @@
 //! Request classification and wire helpers: body caps, write/multipart detection,
 //! path canonicalisation, header/query parsing and percent-decoding.
 
-use axum::{extract::Request, http::header};
+use axum::extract::Request;
+use jkbase_objectstore::{aws_chunked::max_framed_len, is_framed, sigv4::ChunkSigner};
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -127,17 +128,42 @@ pub(super) fn set_canonical_path(req: Request, decoded_path: &str) -> Request {
 
 /// Declared body length for a write: `Content-Length`, or the AWS streaming header
 /// `x-amz-decoded-content-length`. `None` => unknown (caller rejects with 411), so a
-/// client can't dodge the quota gate by omitting the length.
+/// client can't dodge the quota gate by omitting the length. Of a framed body only the latter
+/// counts: it is what gets stored, and the engine holds the body to it exactly.
 pub(super) fn write_len(req: &Request) -> Option<u64> {
-    let h = req.headers();
-    h.get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| {
-            h.get("x-amz-decoded-content-length")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-        })
+    let decoded = || len_header(req, "x-amz-decoded-content-length");
+    if is_framed(req.headers()) {
+        return decoded();
+    }
+    len_header(req, "content-length").or_else(decoded)
+}
+
+/// The most bytes the body of a write of `len` bytes may have on the wire.
+pub(super) fn wire_cap(req: &Request, len: u64) -> u64 {
+    if !is_framed(req.headers()) {
+        return len;
+    }
+    let sent = len_header(req, "content-length").unwrap_or(u64::MAX);
+    max_framed_len(len).min(sent)
+}
+
+fn len_header(req: &Request, name: &str) -> Option<u64> {
+    let value = req.headers().get(name)?;
+    value.to_str().ok()?.parse().ok()
+}
+
+/// Let the engine check signed chunks: their signatures start from the request's, and only this
+/// front has the key. For a request whose `authorization` header was verified with `secret`.
+pub(super) fn seed_chunk_signer(req: &mut Request, authorization: &str, secret: &str) {
+    if !is_framed(req.headers()) {
+        return;
+    }
+    // The same (last) `x-amz-date` the request was verified with.
+    let headers = lower_headers(req);
+    let date = headers.get("x-amz-date").map_or("", String::as_str);
+    if let Some(signer) = ChunkSigner::seeded_by(authorization, date, secret) {
+        req.extensions_mut().insert(signer);
+    }
 }
 
 pub(super) fn lower_headers(req: &Request) -> HashMap<String, String> {

@@ -1,6 +1,7 @@
 //! Header, range, date and XML helpers, and the S3 error mapping.
 
 use super::*;
+use crate::aws_chunked::ChunkedError;
 
 pub(super) fn quoted(etag: &str) -> String {
     format!("\"{etag}\"")
@@ -20,7 +21,7 @@ pub(super) fn declared_len(headers: &HeaderMap) -> Option<u64> {
 
 /// Extract `x-amz-content-sha256` only when it looks like a literal hex digest
 /// (64 lowercase hex chars). Sentinel values like `UNSIGNED-PAYLOAD` and
-/// `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` are treated as absent (no body check).
+/// `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` are treated as absent (`framed` checks the latter).
 pub(super) fn extract_content_sha256(headers: &HeaderMap) -> Option<String> {
     let v = headers.get("x-amz-content-sha256")?.to_str().ok()?;
     // Accept upper- or lower-case hex (some header-auth SDKs send uppercase); the
@@ -286,6 +287,15 @@ pub(super) fn s3_error(e: ObjectError) -> Response {
         ObjectError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "InvalidRequest"),
         ObjectError::SlowDown(_) => (StatusCode::SERVICE_UNAVAILABLE, "SlowDown"),
         ObjectError::NotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "NotImplemented"),
+        ObjectError::Chunked(e) => match e {
+            ChunkedError::Malformed(_) => (StatusCode::BAD_REQUEST, "InvalidRequest"),
+            ChunkedError::Truncated | ChunkedError::WrongLength { .. } => {
+                (StatusCode::BAD_REQUEST, "IncompleteBody")
+            }
+            ChunkedError::ChecksumMismatch(_) => (StatusCode::BAD_REQUEST, "BadDigest"),
+            ChunkedError::SignatureMismatch => (StatusCode::FORBIDDEN, "SignatureDoesNotMatch"),
+            ChunkedError::Unsupported(_) => (StatusCode::NOT_IMPLEMENTED, "NotImplemented"),
+        },
         ObjectError::SlowTierUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable"),
         // As the server refuses a slow write over its owner's cap.
         ObjectError::SlowAllowanceExceeded { .. } => {
