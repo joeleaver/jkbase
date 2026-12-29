@@ -61,11 +61,14 @@ Pass the recovery key on standard input with `-`, or as a file that belongs to t
 
 ## Steps
 
-1. Stop the server **and its sockets**, or the next web request starts it again:
+1. Stop the mail edge, if this machine has one, then the server **and its sockets**, or the next web request starts it again:
 
    ```bash
-   sudo systemctl stop jkbase-proxy-http.socket jkbase-proxy-https.socket jkbase.service
+   sudo systemctl stop jkbase-mail-smtp.socket jkbase-mail-submission.socket jkbase-mail.service   # the mail edge
+   sudo systemctl stop 'jkbase-proxy-*.socket' 'jkbase-mailbox-*.socket' jkbase.service
    ```
+
+   "Unit … not loaded" means that there is no mail edge: go on.
 2. List the copies. Hourly ones are listed for the 2 days their files last.
 
    ```bash
@@ -85,7 +88,8 @@ Pass the recovery key on standard input with `-`, or as a file that belongs to t
    script, or a key piped in) it refuses unless `--yes` is given.
 4. Read the report (below). After losing the whole server, go back to `docs/restore-control.md`, step 6, now: other
    projects' files, the databases (`restore-db`) and DNS come before the server. Otherwise start it: `sudo systemctl start jkbase` (its
-   sockets start with it).
+   sockets start with it). Once it answers, start the mail edge if you stopped one:
+   `sudo systemctl start jkbase-mail-smtp.socket jkbase-mail-submission.socket jkbase-mail.service`.
 5. Check the project's files. Then delete the replaced store, whose path the report gives. Nothing deletes
    it for you, and it isn't counted in anyone's quota.
 
