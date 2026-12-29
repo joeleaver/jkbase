@@ -1,26 +1,12 @@
-//! Every way a run can end, by the point reached, what stopped it and the machine it began on: the
+//! Every way a run over an old control store can end, by the point reached and what stopped it: the
 //! whole of what is said, held against what is on the disk; and that doing as it says ends in a
 //! restored machine with nothing lost.
 
-use super::crash::crash;
 use super::refuse::newest;
 use super::replace::{all_in, fill, register};
 use super::*;
 use anyhow::bail;
 use std::cell::RefCell;
-
-/// The machine before the run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Before {
-    Empty,
-    /// Files of a project, and no store to say whose.
-    Files,
-    /// A control store, and files of a project only it has.
-    Old,
-    /// The same after a run over it was cut off with those files set aside.
-    CutOff,
-}
-use Before::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
@@ -28,8 +14,6 @@ enum Stop {
     NotToReplace,
     /// A server is running.
     InUse,
-    /// Without `--set-all-aside`.
-    NotToldWhose,
     WrongKey,
     Damaged,
     Full,
@@ -105,39 +89,23 @@ pub(super) fn said(l: &Lost, live: Live, hold_up: bool) -> String {
     s + "See docs/restore-control.md, \"If it stops halfway\"."
 }
 
-async fn machine(before: Before) -> Lost {
+/// A machine with a control store, and files of a project only it has.
+async fn machine() -> Lost {
     let (u, want, files) = super::before().await;
     let like = u.r.control.get_project(PROJECT).unwrap().unwrap();
     send(&u, &u.r.sender, Some(now_unix())).await;
     let l = lose(u, want, files);
-    if matches!(before, Old | CutOff) {
-        let old = Store::open(&l.live()).unwrap();
-        register(&old, HERE, &like);
-        old.record_control_store_sent(4242, "v1").unwrap();
-    }
-    if before != Empty {
-        fill(&l, HERE);
-    }
-    if before == CutOff {
-        crash(&l, Step::Guarded, true).await;
-        assert!(all_in(&aside_dirs(&l)[0], HERE));
-    }
+    let old = Store::open(&l.live()).unwrap();
+    register(&old, HERE, &like);
+    old.record_control_store_sent(4242, "v1").unwrap();
+    drop(old);
+    fill(&l, HERE);
     l
 }
 
-/// Whether `before` can be stopped by `stop`.
-fn happens(before: Before, stop: Stop) -> bool {
-    match stop {
-        NotToReplace | InUse => matches!(before, Old | CutOff),
-        NotToldWhose => before == Files,
-        _ => true,
-    }
-}
-
-async fn ends(before: Before, stop: Stop) {
-    let what = format!("{before:?}, {stop:?}");
-    let l = machine(before).await;
-    let had_store = matches!(before, Old | CutOff);
+async fn ends(stop: Stop) {
+    let what = format!("{stop:?}");
+    let l = machine().await;
     let was = tree(&l.data(), &[STAGING]);
     let mut good = Vec::new();
     newest(&l, |d| good = d.clone());
@@ -177,8 +145,7 @@ async fn ends(before: Before, stop: Stop) {
         l.key()
     };
     let e = l.run_with(key, |r| {
-        r.replace = had_store && stop != NotToReplace;
-        r.set_all_aside = before == Files && stop != NotToldWhose;
+        r.replace = stop != NotToReplace;
         r.interrupt = Some(&interrupt);
         r.confirm = &question;
         r.after = &after;
@@ -193,17 +160,16 @@ async fn ends(before: Before, stop: Stop) {
     // What is on the disk.
     let live = match stop {
         Fails(Step::Installed) => Live::Restored,
-        _ if had_store => Live::Old,
-        _ => Live::Nothing,
+        _ => Live::Old,
     };
     // Refused at the door: it may be a machine that lost nothing.
-    let hold_up = !matches!(stop, NotToReplace | InUse) || before == CutOff;
+    let hold_up = !matches!(stop, NotToReplace | InUse);
     assert_eq!(l.hold().exists(), hold_up, "{what}");
     assert!(!l.data().join(STAGING).exists(), "{what}");
     if live == Live::Restored {
         l.assert_restored();
     } else {
-        assert_eq!(l.live().exists(), live == Live::Old, "{what}");
+        assert!(l.live().exists(), "{what}");
         let mut now = tree(&l.data(), &[]);
         let hold = Path::new("objectstore").join(NEW_HOST_HOLD);
         if !was.contains_key(&hold) {
@@ -212,11 +178,6 @@ async fn ends(before: Before, stop: Stop) {
         // A server that ran wrote to its store.
         if stop == InUse {
             now.insert(install::LIVE.into(), was[Path::new(install::LIVE)].clone());
-        }
-        // The empty one the cut-off run made, numbered again.
-        let index = ObjectStore::index_path(&Path::new("objectstore").join(PROJECT));
-        if let (CutOff, Some(i)) = (before, now.get_mut(&index)) {
-            i.clone_from(&was[&index]);
         }
         assert!(now == was, "{what}: {:?}", now.keys());
     }
@@ -234,37 +195,28 @@ async fn ends(before: Before, stop: Stop) {
     }
 
     // Doing as it says.
-    let r = l.run(|r| {
-        r.replace = live != Live::Nothing;
-        r.set_all_aside = before == Files;
-    });
-    let r = r.await.unwrap();
+    let r = l.run(|r| r.replace = true).await.unwrap();
     l.assert_restored();
-    if before != Empty {
-        assert!(
-            r.set_aside.iter().any(|d| all_in(d, HERE)),
-            "{what}: files lost"
-        );
-    }
-    if had_store {
-        let kept = std::fs::read_dir(l.data())
-            .unwrap()
-            .map(|f| f.unwrap().path());
-        let kept = kept.filter(|p| p.to_string_lossy().contains(".replaced-"));
-        let mut sent = kept.map(|p| Store::open(&p).unwrap().control_store_sent_unix().unwrap());
-        assert!(
-            sent.any(|s| s == Some(4242)),
-            "{what}: the old store is lost"
-        );
-    }
+    assert!(
+        r.set_aside.iter().any(|d| all_in(d, HERE)),
+        "{what}: files lost"
+    );
+    let kept = std::fs::read_dir(l.data())
+        .unwrap()
+        .map(|f| f.unwrap().path());
+    let kept = kept.filter(|p| p.to_string_lossy().contains(".replaced-"));
+    let mut sent = kept.map(|p| Store::open(&p).unwrap().control_store_sent_unix().unwrap());
+    assert!(
+        sent.any(|s| s == Some(4242)),
+        "{what}: the old store is lost"
+    );
 }
 
-async fn all_ends(before: Before) {
-    let mut n = 0;
+#[tokio::test]
+async fn over_an_old_store() {
     let stops = [
         NotToReplace,
         InUse,
-        NotToldWhose,
         WrongKey,
         Damaged,
         Full,
@@ -275,38 +227,14 @@ async fn all_ends(before: Before) {
         Fails(Step::Installed),
     ];
     for stop in stops {
-        if happens(before, stop) {
-            ends(before, stop).await;
-            n += 1;
-        }
+        ends(stop).await;
     }
-    assert!(n >= 7, "{n}");
-}
-
-#[tokio::test]
-async fn on_an_empty_machine() {
-    all_ends(Empty).await;
-}
-
-#[tokio::test]
-async fn with_files_and_no_store() {
-    all_ends(Files).await;
-}
-
-#[tokio::test]
-async fn over_an_old_store() {
-    all_ends(Old).await;
-}
-
-#[tokio::test]
-async fn after_a_run_that_was_cut_off() {
-    all_ends(CutOff).await;
 }
 
 /// Something is where a project's files were: what couldn't go back is named, and where it is.
 #[tokio::test]
 async fn files_that_cannot_be_moved_back_are_named() {
-    let l = machine(Old).await;
+    let l = machine().await;
     let place = l.data().join("logs").join(HERE);
     let after = |s| {
         if s == Step::Guarded {

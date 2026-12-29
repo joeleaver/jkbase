@@ -122,6 +122,7 @@ export function renderSecretsView(project) {
 // Settings
 export function renderSettingsView(project) {
   return h("div", { className: "feature-content-inner" },
+    state.error ? h("div", { className: "error-banner" }, state.error) : null,
 
     h("div", { className: "card" },
       h("div", { className: "card-static" },

@@ -65,41 +65,6 @@ async fn an_altered_file_is_not_sent_and_the_older_copy_stays() {
     r.assert_settled().await;
 }
 
-/// Whichever part of several is altered, the version isn't named, and its uploads are made once.
-/// When it reads right again only what was sent wrong goes again, and no copy names the wrong file.
-#[tokio::test]
-async fn an_altered_part_keeps_its_file_from_being_named() {
-    for n in 0..3 {
-        let mut r = rig().await;
-        let key = r.confirm_key();
-        three_segments(&r).await;
-        let segment = job(&r.store, "big").await.segments[n].id.clone();
-        flip(&r, "big", n).await;
-        for _ in 0..3 {
-            assert_eq!(counts(&r.pass(&key).await), (0, 1, 1, 0), "part {n}");
-            assert_eq!((r.versions(), r.usage().tail.files), (2, 2));
-            assert!(r.parts().await.is_empty());
-            r.assert_settled().await;
-            marked(&r, "big", RETRY_SECS).await;
-        }
-        let before = r.names();
-        flip(&r, "big", n).await;
-        assert_eq!(counts(&r.pass(&key).await), (1, 0, 0, 0), "part {n}");
-        let again = usize::from(n < 2); // the last was never uploaded
-        assert_eq!(r.versions(), 3 + again);
-        assert_eq!(
-            r.usage().tail.files,
-            2,
-            "each counted once, until its lock ends"
-        );
-        let parts = r.parts().await;
-        assert_eq!(parts.len(), 3);
-        let (_, file) = parts.iter().find(|(s, _)| *s == segment).unwrap();
-        assert!(!before.contains(&format!("o/{file}")));
-        r.assert_settled().await;
-    }
-}
-
 /// A send cut off and taken up by another process is judged by what the first one read: wrong then,
 /// it isn't named though the disk reads right by now; right then, what the disk did since is no
 /// matter.

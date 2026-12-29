@@ -64,8 +64,8 @@ fn write_file(file: &Path, needs: &[StoreNeed]) -> Result<()> {
 /// Temporary file, sync, rename, sync of the directory. A file that says it already isn't written,
 /// so a full disk doesn't stop an ordinary start; but its name may be from a try that failed at
 /// the last step, so the directory is synced even so.
-fn write_bytes(file: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = file.parent().context("the needs file has no directory")?;
+pub(super) fn write_bytes(file: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = file.parent().context("the file has no directory")?;
     let tmp = file.with_extension("tmp");
     let write = || -> std::io::Result<()> {
         if !std::fs::read(file).is_ok_and(|cur| cur == bytes) {
