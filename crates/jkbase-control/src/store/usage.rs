@@ -58,6 +58,35 @@ pub struct UsageBucket {
     pub slow_read_bytes: u64,
 }
 
+/// What one row used in one tick of the meter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageSample {
+    /// The project's id, or that of a VM with a row of its own.
+    pub row: String,
+    pub cpu_jiffies: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    /// The gauge now, not a delta.
+    pub storage_bytes: u64,
+    pub warm_seconds: u64,
+}
+
+impl UsageSample {
+    pub fn is_zero(&self) -> bool {
+        let Self {
+            row: _,
+            cpu_jiffies,
+            rx_bytes,
+            tx_bytes,
+            storage_bytes,
+            warm_seconds,
+        } = self;
+        [cpu_jiffies, rx_bytes, tx_bytes, storage_bytes, warm_seconds]
+            .into_iter()
+            .all(|n| *n == 0)
+    }
+}
+
 /// Summed month-to-date usage. Storage is the latest gauge, not summed.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct MonthToDate {
@@ -157,8 +186,58 @@ impl Store {
         format!("{project_id}:{hour_epoch:020}")
     }
 
-    /// Accumulate one sample's deltas into the project's current hour bucket.
-    #[allow(clippy::too_many_arguments)] // one flat sample row; a struct adds no clarity here
+    /// Add one tick's `samples`, the `elapsed_secs` before it, to their rows' buckets for the hour.
+    ///
+    /// All in one commit: each costs the disk several syncs, tens of milliseconds, and holds up
+    /// every other writer meanwhile. A row whose bucket can't be read is left as it is and returned,
+    /// so that one bad row costs nobody else's usage.
+    pub fn add_usage_samples(
+        &self,
+        hour_epoch: u64,
+        elapsed_secs: u64,
+        samples: &[UsageSample],
+    ) -> Result<Vec<(String, anyhow::Error)>> {
+        let mut unreadable = Vec::new();
+        if samples.is_empty() {
+            return Ok(unreadable);
+        }
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(USAGE)?;
+            for s in samples {
+                let key = Self::usage_key(&s.row, hour_epoch);
+                let existing = table.get(key.as_str())?.map(|d| d.value().to_vec());
+                let mut bucket: UsageBucket = match existing.map(|b| serde_json::from_slice(&b)) {
+                    Some(Ok(bucket)) => bucket,
+                    Some(Err(e)) => {
+                        unreadable.push((s.row.clone(), e.into()));
+                        continue;
+                    }
+                    None => UsageBucket {
+                        project_id: s.row.clone(),
+                        hour_epoch,
+                        ..Default::default()
+                    },
+                };
+                bucket.cpu_jiffies = bucket.cpu_jiffies.saturating_add(s.cpu_jiffies);
+                bucket.rx_bytes = bucket.rx_bytes.saturating_add(s.rx_bytes);
+                bucket.tx_bytes = bucket.tx_bytes.saturating_add(s.tx_bytes);
+                bucket.storage_byte_seconds = bucket
+                    .storage_byte_seconds
+                    .saturating_add(s.storage_bytes.saturating_mul(elapsed_secs));
+                bucket.storage_bytes_last = s.storage_bytes;
+                bucket.warm_seconds = bucket.warm_seconds.saturating_add(s.warm_seconds);
+                bucket.sample_count += 1;
+                let out = serde_json::to_vec(&bucket)?;
+                table.insert(key.as_str(), out.as_slice())?;
+            }
+        }
+        txn.commit()?;
+        Ok(unreadable)
+    }
+
+    /// One row's sample, without warm time ([`Self::add_usage_samples`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn add_usage(
         &self,
         project_id: &str,
@@ -169,32 +248,21 @@ impl Store {
         storage_bytes_sample: u64,
         elapsed_secs: u64,
     ) -> Result<()> {
-        let key = Self::usage_key(project_id, hour_epoch);
-        let txn = self.db.begin_write()?;
+        let sample = UsageSample {
+            row: project_id.to_string(),
+            cpu_jiffies,
+            rx_bytes,
+            tx_bytes,
+            storage_bytes: storage_bytes_sample,
+            warm_seconds: 0,
+        };
+        match self
+            .add_usage_samples(hour_epoch, elapsed_secs, &[sample])?
+            .pop()
         {
-            let mut table = txn.open_table(USAGE)?;
-            let existing = table.get(key.as_str())?.map(|d| d.value().to_vec());
-            let mut bucket: UsageBucket = match existing {
-                Some(bytes) => serde_json::from_slice(&bytes)?,
-                None => UsageBucket {
-                    project_id: project_id.to_string(),
-                    hour_epoch,
-                    ..Default::default()
-                },
-            };
-            bucket.cpu_jiffies = bucket.cpu_jiffies.saturating_add(cpu_jiffies);
-            bucket.rx_bytes = bucket.rx_bytes.saturating_add(rx_bytes);
-            bucket.tx_bytes = bucket.tx_bytes.saturating_add(tx_bytes);
-            bucket.storage_byte_seconds = bucket
-                .storage_byte_seconds
-                .saturating_add(storage_bytes_sample.saturating_mul(elapsed_secs));
-            bucket.storage_bytes_last = storage_bytes_sample;
-            bucket.sample_count += 1;
-            let out = serde_json::to_vec(&bucket)?;
-            table.insert(key.as_str(), out.as_slice())?;
+            Some((_, e)) => Err(e),
+            None => Ok(()),
         }
-        txn.commit()?;
-        Ok(())
     }
 
     /// Add `build_seconds` (build-VM WALL seconds) to a project's hourly bucket.
@@ -221,36 +289,6 @@ impl Store {
                 },
             };
             bucket.build_seconds = bucket.build_seconds.saturating_add(build_seconds);
-            let out = serde_json::to_vec(&bucket)?;
-            table.insert(key.as_str(), out.as_slice())?;
-        }
-        txn.commit()?;
-        Ok(())
-    }
-
-    /// Add `warm_seconds` (DB-attributable warm-time) to a project's hourly bucket.
-    /// Accrued by the metering loop for a `Running` VM held warm by a managed-DB
-    /// relay (`conn_count > 0`), so an idle external DB connection is billed.
-    pub fn add_warm_usage(
-        &self,
-        project_id: &str,
-        hour_epoch: u64,
-        warm_seconds: u64,
-    ) -> Result<()> {
-        let key = Self::usage_key(project_id, hour_epoch);
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(USAGE)?;
-            let existing = table.get(key.as_str())?.map(|d| d.value().to_vec());
-            let mut bucket: UsageBucket = match existing {
-                Some(bytes) => serde_json::from_slice(&bytes)?,
-                None => UsageBucket {
-                    project_id: project_id.to_string(),
-                    hour_epoch,
-                    ..Default::default()
-                },
-            };
-            bucket.warm_seconds = bucket.warm_seconds.saturating_add(warm_seconds);
             let out = serde_json::to_vec(&bucket)?;
             table.insert(key.as_str(), out.as_slice())?;
         }

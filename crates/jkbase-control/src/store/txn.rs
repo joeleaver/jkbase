@@ -5,6 +5,7 @@
 //! And [`Db`], through which alone the store writes.
 
 use anyhow::Result;
+use jkbase_pace::blocking::off_the_runtime;
 use jkbase_pace::priority::{AtNormal, Normal};
 use redb::{
     Database, Key, ReadTransaction, ReadableTable, TableDefinition, Value, WriteTransaction,
@@ -16,6 +17,9 @@ use std::ops::Deref;
 /// job, whose threads run at the lowest, would hold up everybody ([`jkbase_pace::priority`]).
 /// Nothing here hands out the [`Database`] itself, so no write can miss that. Reads are in the
 /// normal I/O class alone: a commit that writes a page waits for whoever is reading it.
+///
+/// Both ends of a write wait, for the lock and for the disk, and most writers are tasks of the
+/// runtime that serves every visitor: they wait off it ([`jkbase_pace::blocking`]).
 pub(super) struct Db(Database);
 
 impl Db {
@@ -29,8 +33,8 @@ impl Db {
     }
 
     pub(super) fn begin_write(&self) -> Result<WriteTxn> {
-        let txn = AtNormal::make(Normal::enter(), || anyhow::Ok(self.0.begin_write()?))?;
-        Ok(WriteTxn(txn))
+        let begin = || AtNormal::make(Normal::enter(), || anyhow::Ok(self.0.begin_write()?));
+        Ok(WriteTxn(off_the_runtime(begin)?))
     }
 
     #[cfg(test)]
@@ -44,7 +48,7 @@ pub(super) struct WriteTxn(AtNormal<WriteTransaction>);
 
 impl WriteTxn {
     pub(super) fn commit(self) -> Result<()> {
-        Ok(self.0.end(WriteTransaction::commit)?)
+        Ok(off_the_runtime(|| self.0.end(WriteTransaction::commit))?)
     }
 
     pub(super) fn abort(self) -> Result<()> {
