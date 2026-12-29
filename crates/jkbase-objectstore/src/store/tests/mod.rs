@@ -28,6 +28,7 @@ mod listing;
 mod migration;
 mod multipart;
 mod priority;
+mod ready;
 mod restore;
 mod snapshot;
 mod tier;
