@@ -17,6 +17,7 @@ jkbase-control api::first_mailbox::tests::the_first_is_an_operators_and_then_eve
 jkbase-control api::hang_up_tests::a_refused_deploy_is_undone_after_the_client_hung_up
 jkbase-control api::mail_approval_tests::an_unapproved_project_cannot_add_a_mail_domain
 jkbase-control api::mail_approval_tests::tenants_ask_and_see_only_their_own
+jkbase-control api::mail_backup_tests::a_mark_that_is_through_is_not_on_hold
 jkbase-control api::mail_backup_tests::an_unfinished_restore_is_on_hold_and_grows_late
 jkbase-control api::mail_backup_tests::how_far_a_check_went_is_shown_to_both
 jkbase-control api::mail_backup_tests::late_without_the_job_ever_looking
@@ -37,6 +38,7 @@ jkbase-control api::mailbox_access_tests::an_address_is_found_however_it_is_writ
 jkbase-control api::mailbox_access_tests::the_page_brings_everything_itself_and_tells_nobody
 jkbase-control api::mailbox_disks::tests::one_is_given_up_by_name_and_may_be_again
 jkbase-control api::mailbox_held_tests::the_owner_lists_asks_again_and_deletes
+jkbase-control api::mailbox_upgrade_tests::one_cut_short_by_a_restore_promises_no_copy
 jkbase-control api::mailboxes_tests::another_customer_gets_the_same_404_everywhere
 jkbase-control api::mailboxes_tests::they_are_served_behind_the_sign_in
 jkbase-control api::push_queue_tests::a_push_that_joins_too_late_is_built_too

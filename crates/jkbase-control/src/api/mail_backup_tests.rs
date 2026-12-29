@@ -1,6 +1,7 @@
 //! How a mail disk's copies stand, for its owner and for the operator.
 
 use super::mail_outbound_tests::{admin, json};
+use super::mailbox_disks::DiskOnHold;
 use super::mailboxes::admin_list_planes;
 use super::mailboxes_tests::{call, ready};
 use super::*;
@@ -186,6 +187,27 @@ async fn an_unfinished_restore_is_on_hold_and_grows_late() {
                 assert_eq!((m.late, m.last_copy.unwrap().data_unix), (late, now));
             }
         }
+    }
+}
+
+/// The status asks what the copy job asks: a mark left by a crash after its restore was through holds no
+/// copy, so it isn't said to. Where the job can't tell, any mark does.
+#[tokio::test]
+async fn a_mark_that_is_through_is_not_on_hold() {
+    let asks: [(Option<DiskOnHold>, &str); 4] = [
+        (Some(|_, _| Ok(false)), "copied"),
+        (Some(|_, _| Ok(true)), "on-hold"),
+        (Some(|_, _| anyhow::bail!("can't be told")), "on-hold"),
+        (None, "on-hold"),
+    ];
+    for (n, (asks, state)) in asks.into_iter().enumerate() {
+        let (st, mbx_id) = world(&format!("mbx-backup-through-{n}"), true).await;
+        copy(&st, &mbx_id, "r/1", auth::timestamp());
+        mark(&st, &mbx_id);
+        if let Some(asks) = asks {
+            st.disk_on_hold.set(asks).unwrap();
+        }
+        assert_eq!(operators(&st).await["state"], state, "{n}");
     }
 }
 
