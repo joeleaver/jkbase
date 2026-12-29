@@ -397,18 +397,21 @@ lists, because a key has one class.
   strings. So the signature travels in the query string only where query strings are allowed.
 - A valid link is not enough on its own: the signed address also asks the map on every request, so a link to a
   key that has left the signed class stops working at once.
-- **The signed text must be unambiguous.** If the provider's format joins path and expiry with no separator, a
-  visitor could move digits from the end of a path into the expiry, turning a link to `build-12` into a link to
-  `build-1` that never expires. A real zone confirms the exact format. If it has no separator, a key ending in a
-  digit can't be signed: the link API refuses it and the signed address answers 404 for it, so the edge never
-  caches one. Digits can then move in neither direction. Origin also refuses any expiry more than 7 days ahead.
+- **The signed text must be unambiguous.** Bunny's joins path, expiry and extra parameters with no separator, and
+  a real zone accepted a link with a digit moved from the path to the expiry. So a visitor could turn a link to
+  `build-12` into a link to `build-1` that never expires. A key ending in a digit can't be signed: the link API
+  refuses it and the signed address answers 404 for it, so the edge never caches one. Digits can then move in
+  neither direction. Origin also refuses any expiry more than 7 days ahead, but a cache hit never asks origin, and
+  the edge accepted ten years: only the link API limits those.
 - The format is the CDN provider's own (Bunny's token authentication, its HMAC-SHA256 method), so the CDN edge
-  can check it. jkbase's own origin checks the same format with the same key, so a link works whether or not
+  can check it. The signature is `HS256-` and the unpadded base64url of HMAC-SHA256(key, path + expiry + sorted
+  extra `name=value`). The edge also accepts Bunny's older MD5 and plain SHA-256 formats and can't be told not to.
+  That is harmless while only we hold the key, and we never hand out such a link. jkbase's own origin checks the same format with the same key, so a link works whether or not
   the CDN is on, and through any switch between them.
 - **The key is per project.** It is made when the project is made and destroyed when it is deleted, so a later
   project with the same name never accepts an old link. It never leaves the host and never reaches a VM. When
-  the CDN is switched on, jkbase sets the zone's token key to it. If the provider can't take a chosen key, the
-  project's key is replaced by the zone's at switch-on, which ends links already handed out (said at switch-on).
+  the CDN is switched on, jkbase sets the zone's token key to it. It is 32 hex characters: Bunny refuses 40 or
+  more.
   It stays the project's key after switch-off, so links keep working.
 - The link API is a new object-store call that only a key for that bucket may make. It refuses any key the
   access map doesn't call signed. The lifetime is capped at 7 days, and defaults to 1 hour.
@@ -420,7 +423,7 @@ A visitor reaching origin directly needs a valid link, as without the CDN.
 
 **Caching.** Toward browsers, signed files get `Cache-Control: private`. Toward the CDN, origin sends a header
 the zone uses for its own cache time (on Bunny, the edge-only `CDN-Cache-Control`), so the edge still caches.
-The signature is left out of the cache key, so every visitor's link hits the same cached copy.
+The signature and expiry are not in the cache key (measured), so every visitor's link hits the same cached copy.
 
 **Limits, said plainly to tenants:**
 - Anyone holding a link can share it until it expires. Short lifetimes are the defence. Binding a link to the
@@ -474,9 +477,9 @@ Bytes are counted as for public files: by us without the CDN, against the CDN bu
   `private, no-store` on anything that isn't a public or signed file.
 - Overwriting or deleting a file, or changing its class, purges it. A project delete or an abuse takedown removes the
   zone. Files named by content hash never need a purge for being overwritten. Nothing can recall a copy already in a browser.
-- A `CdnProvider` trait (create zone, set cap, purge, read usage, remove) keeps the provider swappable. With
+- A `CdnProvider` trait (read, configure, set cap, block, hostnames, purge, usage; no create or delete) keeps the provider swappable. With
   none configured, the files address is served by us directly.
-- The provider key can create and delete zones, so it stays on the host and never reaches a VM. Card
+- The provider key can empty and reconfigure every zone of the pool, so it stays on the host and never reaches a VM. Card
   `cmxqd7xyp0005k8f47cr68lwx` comes first.
 
 ### Provider
@@ -511,25 +514,41 @@ create zones:
   The operator deletes parked zones.
 - Bunny has no API call that disables a zone. Wherever this design says "disabled", the zone blocks every request
   by a rule.
-- To confirm on real zones: that a key limited to zone ids can make every call the server needs, and how many ids
-  one key takes. If it can't, the server needs a key for all zones, and the check on recorded ids is all that stands
-  between a bug of ours and other projects' zones.
+- Measured on real zones: a key limited to zone ids makes every call the server needs, and gets 403 for the whole
+  account's statistics. How many ids one key takes is not stated; to be checked before the pool grows.
 
-An unpaid balance or a suspension stops every zone in the account, other projects' included. The rollout needs a
-balance alarm, run with an operator's key.
+An unpaid balance or a suspension stops every zone in the account, other projects' included. `tools/cdn-zones.py check`
+is the balance alarm, run with an operator's key (`cdn-operations.md`).
 
 There is no separate trial (decided 2026-12-28): the provider code is the permanent one, and each question below is
 settled with it on real zones as its part is built. Until then the code makes the safe assumption.
 
-To settle on real zones:
+Measured on real zones, 2026-12-28:
 
-- Whether the cache key includes the query string. Bunny's own pages disagree.
-- For signed files: whether the signature is left out of the cache key, which signing method Bunny checks (its
-  pages describe two SHA-256 formulas), whether a zone's token key can be set through the API, and whether
-  `CDN-Cache-Control` lets the edge cache a file the browser gets as `private`.
-- Whether `private` and `no-store` are honoured, and whether `.wasm` arrives with Brotli intact.
-- How late the usage figures are, and how exactly the monthly cap cuts off.
-- How files of several hundred MB and range requests behave on a cache miss.
+- Query strings are in the cache key unless the zone ignores them (`IgnoreQueryStrings`), which ours always do. A
+  signed zone refuses any extra parameter that isn't signed.
+- The zone's token key can be set through the API.
+- `Cache-Control: no-cache` is honoured.
+- A range request for a file not in the cache gets the whole file with 200; for one in the cache, 206.
+- PUT and DELETE reach origin by default. A rule blocking everything but GET and HEAD answers 403.
+- A certificate can be uploaded before DNS points at the zone and is served within 10 seconds, so nobody meets a
+  wrong one at switch-on.
+- A cap given in the call that creates the zone holds from the start.
+- **The monthly cap cuts off late:** 17 minutes after it was passed, measured once. Then the zone answers 403 and reads
+  `Enabled: false`. The zone's own usage counter reads 0 until then. `/statistics` was complete 63 seconds after a small
+  burst (one test), but only without `hourly`, which leaves its total at 0. So the server polls that and blocks the zone
+  itself; the cap is the backstop.
+- Bunny counts more than the bodies: about 11% for files of 5 KB. Budgets go by its figure.
+- Raising the cap brings a zone stopped by it back within 5 seconds, cache kept. Lowering the cap below the use on record stops
+  a zone within 20 seconds.
+- Purges are limited for the whole account: by address or tag 5 a second, by prefix or whole zone one in 2 seconds.
+
+Still to settle:
+
+- Whether `private` and `no-store` are honoured, whether `CDN-Cache-Control` lets the edge cache a file the browser gets
+  as `private`, and whether `.wasm` arrives with Brotli intact.
+- Whether the cap resets on the 1st, and whether a purge reaches a zone the provider has stopped.
+- How files of several hundred MB behave on a cache miss.
 - Whether the terms allow reselling to our tenants and distributing games. Not found in the docs.
 - Account limits: 500 zones and 10 hostnames per zone by default, raised on request.
 
@@ -544,10 +563,17 @@ usage. Charging for it is left to whatever billing comes later.
   otherwise an owner could run up the provider's bill without limit.
 - **Metering:** poll each zone's usage and record it per project and month, by region if the provider reports
   that, because prices differ about sixfold between regions. Keep the records as long as billing needs them.
-- **The zone's own monthly cap** is the backstop if polling fails or lags. It is set to the budget, and changed
-  when the budget changes. Confirm on a real zone how the cap counts and when it resets.
-- **A disabled zone keeps no cache.** Before any zone is enabled again (after a new budget, or a tenant's domain
-  returning), its whole cache is purged, as classes may have changed while it was off.
+- **The zone's own monthly cap** is the backstop if polling fails. It is what the budget leaves for the zone: the
+  budget less what the zone fetched from us. It is set again when the budget changes, and as fetches add up.
+  It cuts off late, so a budget is no hard limit: jkbase blocks the zone itself from the usage figures, and what is
+  sent until either happens is billed. `cdn-operations.md`, "Past the budget", has the amounts.
+- **Warnings** at 50, 80 and 95% of the budget, and when it ends within 24, 6 or 1 hours at the
+  latest speed; once each per month and again after a raise, as a cut-off during a
+  launch is an outage. jkbase has no way to message owners yet: they stand in the console, the CLI and the API.
+- **A raise is one admin call,** in force at the zone when it returns, with no purge and no pause.
+- **A disabled zone keeps no cache,** as classes may have changed while it was off: before it is enabled again, its
+  whole cache is purged. One exception: a zone stopped only by its budget goes on receiving its purges, so it keeps its cache
+  if every one of them was confirmed.
 - **When the budget runs out,** the zone is disabled. The address can be pointed back at jkbase, but only
   explicitly, after which the bytes count against the bandwidth quota. It never happens silently.
 - **Origin fetches** (the CDN filling its cache from us) are counted by origin, per zone, and **count against
@@ -680,7 +706,7 @@ ferropress's scheduled posts need a timer that wakes it when one is due, not the
 | 4 | Header settings per site | Card `cmr2j82ne00l3k4f31g1sivl7` |
 | 5 | Count `storage.` downloads: shown for a month, then enforced | |
 | 6 | Access map; public and signed files: `[storage.public]`, `[storage.private]`, `[storage.signed]`, `[[storage.upload]]`, CLI `storage cp/ls/rm`, `*.files.jkbase.app`, tenant domains | |
-| 7 | Trial zone, then `CdnProvider` and usage counting | After 5 and 6 |
+| 7 | `CdnProvider`, zone pool, budgets and usage counting (`cdn-operations.md`); then join them to the files address of 6 | |
 | 8 | Send-object header | Only if needed |
 | 9 | Bucket-served sites (`[sites.x] bucket`, `fallback`) | After 1, 2 and 6. Needs a ferropress storage backend |
 
