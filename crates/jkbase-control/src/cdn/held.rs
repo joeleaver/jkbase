@@ -8,7 +8,7 @@
 //! restore had it open, which is newer than the copy. It is purged first: what was deleted since
 //! the copy isn't known. A zone found blocked stays blocked, as why isn't known either.
 //!
-//! Everything else that is surely ours is stopped. What isn't
+//! Everything else that is surely ours is stopped, and visitors are led back to jkbase. What isn't
 //! surely ours is left alone, reported, and in the way of the resume.
 //!
 //! **What bounds the spending.** A zone's cap is always set to the budget less what the month took
@@ -262,9 +262,25 @@ impl Cdn {
         if ours {
             self.count(zone, now).await;
         }
+        self.lead_back(zone, a, line).await;
         match a.phase == CdnPhase::Off && read.is_none_or(|z| z.closed()) {
             true => Ok(()),
             false => self.may_give(),
+        }
+    }
+
+    /// Visitors of a zone we stopped are served from jkbase meanwhile. The hostname stays on the
+    /// zone until the resume, whose own wait for DNS begins anew (P0-CDN-7).
+    async fn lead_back(&self, zone: ZoneId, a: &CdnAssignment, line: u64) {
+        let away = a.held.is_some_and(|h| h.line == line && h.away);
+        let leaving = matches!(a.phase, CdnPhase::Leaving { .. });
+        let Some(host) = a.hostname.as_ref().filter(|_| away || leaving) else {
+            return;
+        };
+        match self.files.point_away(host).await {
+            Ok(true) => {}
+            Ok(false) => tracing::info!(%zone, "cdn: DNS still leads to a zone that is stopped"),
+            Err(e) => tracing::error!(%zone, "cdn: DNS can't be led away from a stopped zone: {e}"),
         }
     }
 
