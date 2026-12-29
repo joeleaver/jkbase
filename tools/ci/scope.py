@@ -5,27 +5,29 @@ Prints `key=value` lines for $GITHUB_OUTPUT:
   docs_only  true when every changed path is documentation: the job then passes without
              building. Required checks must PASS on a docs-only PR, never sit skipped or pending,
              so this lives inside each job, never in a workflow-level `paths-ignore`.
-  full       true when the whole workspace is tested: every push (the landing tier).
-  test_args  the `cargo test` package selection: `--workspace`, or on a PR `-p` for each crate whose
-             files changed, plus ALSO and READ_BY below. The crates that depend on a changed one are
-             left to the landing run (Joe's decision, 2026-12-29: a PR waits only for the tests of
-             what it changes); clippy still compiles the whole workspace on every PR.
+  tests      the nextest filter of the tests to run: `all()` on every push (the landing tier); on a PR
+             the crates whose files changed, plus ALSO and READ_BY below. The crates that depend on a
+             changed one are left to the landing run (Joe's decision, 2026-12-29: a PR waits only for
+             the tests of what it changes); clippy still compiles the whole workspace on every PR.
   rust       false when no Rust crate is selected: no test is built, while clippy still runs.
   substrate  true when jkbase-substrate is selected, so its feature-gated backends run too.
+  slow       true on a PR that changes the backups' code: those crates' slow tests (slow.py) run too.
+  ops        true when a path outside the crates changed, and on every push: the tests of the host
+             scripts and systemd units run.
 
 A diff it can't compute is an error (the job goes red), and an empty one runs everything: neither is
 ever taken for "nothing changed".
 
 Usage: scope.py push              (landing / release runs: everything)
        scope.py pr <base-rev>     (diff <base-rev>..HEAD)
-       scope.py docs <base-rev>   (only `docs_only`; never runs cargo, for the non-Rust jobs)
+       scope.py docs <base-rev>   (only `docs_only`)
 """
 
-import json
 import os
 import re
 import subprocess
 import sys
+import tomllib
 
 # Documentation, per Joe's docs-only rule. A `.md` that Rust code `include_str!`s is NOT docs: it
 # compiles into a crate and its doctests run (see `included_markdown`).
@@ -56,6 +58,11 @@ READ_BY = (
     (".config/nextest.toml", "jkbase-routing"),
     ("tools/ci/", "jkbase-routing"),
 )
+
+# The backups, the keeper and restores: what the slow tests are mostly about.
+SLOW_RE = re.compile(r"^crates/(jkbase-(keeper|copycheck|backup|seal)/|.*/(offsite|\w*restore))")
+# Changed paths that no host script or unit has to do with.
+NOT_OPS = ("crates/", "sdk/", "sites/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
 
 INCLUDE_RE = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]+\.md)"\s*\)')
 
@@ -127,20 +134,17 @@ def is_doc(path, compiled_md, root=None):
     return path.endswith(".md") and not (root and named_in_crate(path, root))
 
 
+def toml(path):
+    with open(path, "rb") as fh:
+        return tomllib.load(fh)
+
+
 def workspace(root):
-    """Each package's name and its directory, repo-relative."""
-    meta = json.loads(
-        subprocess.run(
-            ["cargo", "metadata", "--format-version", "1", "--no-deps", "--offline"],
-            check=True,
-            capture_output=True,
-            text=True,
-            cwd=root,
-        ).stdout
-    )
+    """Each package's name and its directory, repo-relative. Read from the manifests, not by cargo: the
+    jobs that wait for this one then don't wait for a toolchain."""
     pkgs = {}
-    for p in meta["packages"]:
-        pkgs[p["name"]] = os.path.relpath(os.path.dirname(p["manifest_path"]), root) + "/"
+    for d in toml(os.path.join(root, "Cargo.toml"))["workspace"]["members"]:
+        pkgs[toml(os.path.join(root, d, "Cargo.toml"))["package"]["name"]] = d + "/"
     return pkgs
 
 
@@ -161,36 +165,38 @@ def docs_only(base, root):
 
 def scope(mode, base, root):
     if mode == "push":
-        return {"docs_only": False, "full": True, "packages": None}
+        return {"docs_only": False, "packages": None, "slow": False, "ops": True}
     files = changed_files(base)
     if not files:
         # An empty diff is not "docs only": it is a state this script doesn't expect. Run it all.
-        return {"docs_only": False, "full": True, "packages": None}
+        return {"docs_only": False, "packages": None, "slow": False, "ops": True}
     compiled_md = included_markdown(root)
     code = [f for f in files if not is_doc(f, compiled_md, root)]
     if not code:
-        return {"docs_only": True, "full": False, "packages": set()}
+        return {"docs_only": True, "packages": set(), "slow": False, "ops": False}
     pkgs = workspace(root)
     selected = {owner(f, pkgs) for f in code} - {None}
     selected |= {name for f in code for prefix, name in READ_BY if f.startswith(prefix)}
     selected |= {name for changed in set(selected) for name in ALSO.get(changed, ())}
-    return {"docs_only": False, "full": False, "packages": selected}
+    return {
+        "docs_only": False,
+        "packages": selected,
+        "slow": bool(selected) and any(SLOW_RE.search(f) for f in code),
+        "ops": any(not f.startswith(NOT_OPS) for f in code),
+    }
 
 
 def render(s):
-    if s["full"]:
-        test_args, substrate = "--workspace", True
-    else:
-        test_args = " ".join(f"-p {p}" for p in sorted(s["packages"]))
-        substrate = "jkbase-substrate" in s["packages"]
-    rust = s["full"] or bool(s["packages"])
-    return {
-        "docs_only": str(s["docs_only"]).lower(),
-        "rust": str(rust).lower(),
-        "full": str(s["full"]).lower(),
-        "test_args": test_args,
-        "substrate": str(substrate).lower(),
+    pkgs = s["packages"]  # None: all of them
+    out = {
+        "docs_only": s["docs_only"],
+        "rust": pkgs is None or bool(pkgs),
+        "substrate": pkgs is None or "jkbase-substrate" in pkgs,
+        "slow": s["slow"],
+        "ops": s["ops"],
     }
+    tests = "all()" if pkgs is None else " | ".join(f"package(={p})" for p in sorted(pkgs))
+    return {k: str(v).lower() for k, v in out.items()} | {"tests": tests}
 
 
 def main(argv):

@@ -56,7 +56,7 @@ class DocsOnly(unittest.TestCase):
     def test_compiled_markdown_is_code(self):
         out = run(["crates/jkbase-cli/README.md"], compiled_md={"crates/jkbase-cli/README.md"})
         self.assertEqual(out["docs_only"], "false")
-        self.assertEqual(out["test_args"], "-p jkbase-cli")
+        self.assertEqual(out["tests"], "package(=jkbase-cli)")
 
     def test_docs_mode_agrees_and_needs_no_cargo(self):
         orig = (scope.changed_files, scope.workspace, scope.included_markdown)
@@ -71,21 +71,30 @@ class DocsOnly(unittest.TestCase):
 
     def test_empty_diff_runs_everything(self):
         out = run([])
-        self.assertEqual((out["docs_only"], out["full"]), ("false", "true"))
+        self.assertEqual((out["docs_only"], out["tests"]), ("false", "all()"))
 
 
 class Selection(unittest.TestCase):
     def test_leaf_crate_alone(self):
         out = run(["crates/jkbase-cli/src/main.rs"])
-        self.assertEqual((out["full"], out["test_args"]), ("false", "-p jkbase-cli"))
+        self.assertEqual((out["slow"], out["tests"]), ("false", "package(=jkbase-cli)"))
         self.assertEqual(out["substrate"], "false")
 
     def test_dependents_are_left_to_the_landing_run(self):
-        self.assertEqual(run(["crates/jkbase-common/src/lib.rs"])["test_args"], "-p jkbase-common")
+        self.assertEqual(run(["crates/jkbase-common/src/lib.rs"])["tests"], "package(=jkbase-common)")
 
     def test_the_few_that_run_their_readers_too(self):
         out = run(["crates/jkbase-control/src/lib.rs"])
-        self.assertEqual(out["test_args"], "-p jkbase-control -p jkbase-copycheck")
+        self.assertEqual(out["tests"], "package(=jkbase-control) | package(=jkbase-copycheck)")
+
+    def test_slow_tests_run_where_the_backups_change(self):
+        for f, slow in (
+            ("crates/jkbase-server/src/offsite/worker.rs", "true"),
+            ("crates/jkbase-server/src/db_restore.rs", "true"),
+            ("crates/jkbase-server/src/l4_ports.rs", "false"),
+        ):
+            self.assertEqual(run([f])["slow"], slow, f)
+        self.assertEqual(run(["tools/start-check.sh"])["ops"], "true")
 
     def test_substrate_flag(self):
         self.assertEqual(run(["crates/jkbase-substrate/src/lib.rs"])["substrate"], "true")
@@ -96,32 +105,31 @@ class Selection(unittest.TestCase):
             ("rust-toolchain.toml", ""),
             ("tools/dev", ""),
             ("images/x", ""),
-            (".github/workflows/ci.yml", " -p jkbase-routing"),
+            (".github/workflows/ci.yml", " | package(=jkbase-routing)"),
         ):
             out = run(["crates/jkbase-cli/src/main.rs", f])
-            self.assertEqual((out["full"], out["test_args"]), ("false", "-p jkbase-cli" + also), f)
+            self.assertEqual((out["slow"], out["tests"]), ("false", "package(=jkbase-cli)" + also), f)
             self.assertEqual(run([f])["rust"], str(bool(also)).lower(), f)
             self.assertEqual(run([f])["docs_only"], "false", f)
-        self.assertEqual(run(["sites/www/install.sh"])["test_args"], "-p jkbase-cli")
+        self.assertEqual(run(["sites/www/install.sh"])["tests"], "package(=jkbase-cli)")
 
     def test_every_crate_named_here_exists(self):
         root = os.path.join(HERE, "../..")
         named = set(scope.ALSO) | {n for v in scope.ALSO.values() for n in v} | {n for _, n in scope.READ_BY}
-        for name in named - {"jkbase-objectstore-client"}:  # sdk/rust
-            self.assertTrue(os.path.exists(f"{root}/crates/{name}/Cargo.toml"), name)
+        self.assertLessEqual(named | {"jkbase-server"}, set(scope.workspace(root)))
         for path, _ in scope.READ_BY:
             self.assertTrue(os.path.exists(f"{root}/{path}"), path)
 
     def test_js_sdk_only_skips_rust_tests(self):
         out = run(["sdk/js/objectstore.mjs"])
-        self.assertEqual((out["docs_only"], out["full"], out["rust"]), ("false", "false", "false"))
+        self.assertEqual((out["docs_only"], out["ops"], out["rust"]), ("false", "false", "false"))
 
     def test_sdk_rust_is_a_crate_not_js(self):
-        self.assertEqual(run(["sdk/rust/src/lib.rs"])["test_args"], "-p jkbase-objectstore-client")
+        self.assertEqual(run(["sdk/rust/src/lib.rs"])["tests"], "package(=jkbase-objectstore-client)")
 
     def test_push_is_always_full(self):
         out = scope.render(scope.scope("push", None, "/repo"))
-        self.assertEqual((out["docs_only"], out["full"], out["test_args"]), ("false", "true", "--workspace"))
+        self.assertEqual((out["docs_only"], out["ops"], out["slow"], out["tests"]), ("false", "true", "false", "all()"))
 
 
 class RealGit(unittest.TestCase):
