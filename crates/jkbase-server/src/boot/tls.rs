@@ -64,13 +64,16 @@ pub(crate) async fn setup(
             .as_str()
         {
             "cloudflare" => {
-                let token = args.cloudflare_token.clone().ok_or_else(|| {
-                    anyhow::anyhow!("CLOUDFLARE_API_TOKEN (--cloudflare-token) required when --tls and ACME_DNS_PROVIDER=cloudflare")
+                let token = args.cloudflare_token.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("CLOUDFLARE_API_TOKEN_FILE (--cloudflare-token-file) required when --tls and ACME_DNS_PROVIDER=cloudflare")
                 })?;
                 let zone = args.cloudflare_zone_id.clone().ok_or_else(|| {
                     anyhow::anyhow!("CLOUDFLARE_ZONE_ID (--cloudflare-zone-id) required when --tls and ACME_DNS_PROVIDER=cloudflare")
                 })?;
-                Arc::new(jkbase_proxy::tls::CloudflareProvider::new(token, zone))
+                Arc::new(jkbase_proxy::tls::CloudflareProvider::new(
+                    token.expose().to_string(),
+                    zone,
+                ))
             }
             "rfc2136" => {
                 let ns = args.rfc2136_nameserver.clone().ok_or_else(|| {
@@ -94,14 +97,14 @@ pub(crate) async fn setup(
                 let key_name = args.rfc2136_tsig_name.clone().ok_or_else(|| {
                     anyhow::anyhow!("RFC2136_TSIG_NAME (--rfc2136-tsig-name) required when ACME_DNS_PROVIDER=rfc2136")
                 })?;
-                let secret = args.rfc2136_tsig_secret.clone().ok_or_else(|| {
-                    anyhow::anyhow!("RFC2136_TSIG_SECRET (--rfc2136-tsig-secret) required when ACME_DNS_PROVIDER=rfc2136")
+                let secret = args.rfc2136_tsig_secret.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("RFC2136_TSIG_SECRET_FILE (--rfc2136-tsig-secret-file) required when ACME_DNS_PROVIDER=rfc2136")
                 })?;
                 Arc::new(jkbase_proxy::tls::Rfc2136Provider::new(
                     &ns,
                     &zone,
                     &key_name,
-                    &secret,
+                    secret.expose(),
                     &args.rfc2136_tsig_algorithm,
                 )?)
             }
