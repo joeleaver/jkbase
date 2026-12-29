@@ -6,11 +6,12 @@ use super::*;
 /// What an activation commits besides the tree itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ActivationKind {
-    /// A real deploy (raw upload or build): also commits the tree's slow set.
+    /// A real deploy (raw upload or build): also commits the tree's slow set and access map.
     Deploy,
-    /// A schema push: the LIVE tree cloned with a new schema. Leaves the committed slow set
-    /// alone — the clone carries whatever `_slow.json` the live version had, which after a
-    /// rollback is an older deploy's; only a real deploy may move the slow set.
+    /// A schema push: the LIVE tree cloned with a new schema. Leaves the committed slow set and
+    /// the access map in force alone — the clone carries whatever sidecars the live version had,
+    /// which after a rollback are an older deploy's; only a real deploy may move the slow set, or
+    /// widen the map.
     SchemaPush,
 }
 
@@ -95,17 +96,17 @@ pub(super) async fn activate_deployment(
         let _ = tokio::fs::remove_dir_all(&deploy_path).await;
         return Err(e);
     }
-    // A deploy's slow set, read and validated now so a bad one refuses the deploy before
-    // anything moves; it takes effect at the commit point below. A schema push never reads it.
-    let slow_set = match kind {
-        ActivationKind::Deploy => match read_slow_sidecar(&deploy_path) {
-            Ok(set) => Some(set),
+    // A deploy's slow set and access map, read and validated now so a bad one refuses the deploy
+    // before anything moves; they take effect below. A schema push never reads them.
+    let (slow_set, access) = match kind {
+        ActivationKind::Deploy => match read_storage_sidecars(&deploy_path) {
+            Ok((slow, access)) => (Some(slow), Some(access)),
             Err(e) => {
                 let _ = tokio::fs::remove_dir_all(&deploy_path).await;
                 return Err(e);
             }
         },
-        ActivationKind::SchemaPush => None,
+        ActivationKind::SchemaPush => (None, None),
     };
     let layer_cache_note = if shed_layer_caches {
         match shed_layer_caches_to_fit(state, &project.id, &deploy_path).await {
@@ -142,7 +143,20 @@ pub(super) async fn activate_deployment(
         let _ = tokio::fs::remove_dir_all(&deploy_path).await;
         return Err(e);
     }
+    // The access map goes before `live` too, so that no failure from here on can widen it
+    // (`store::access_map`). One that can't be staged refuses the deploy, nothing swapped.
+    let staged = match &access {
+        Some(map) => state.store.stage_access(project, version, map),
+        None => state.store.settle_access(project),
+    };
+    if let Err(e) = staged {
+        before.reinstate_served(state, project);
+        let _ = tokio::fs::remove_dir_all(&deploy_path).await;
+        return Err(e.context("stage the deploy's access map"));
+    }
+    before.staged_access = Some(version);
     if let Err(e) = swap_live(&proj_dir, &deploy_path).await {
+        before.unstage_access(state, project);
         before.reinstate_served(state, project);
         let _ = tokio::fs::remove_dir_all(&deploy_path).await;
         return Err(e.into());
@@ -352,6 +366,9 @@ pub(super) struct PreActivation {
     /// rollback or a schema push). Raw, so a stored row that no longer decodes neither blocks the
     /// deploy that replaces it nor stops its undo from putting it back.
     slow_set: Option<crate::store::SlowSetRow>,
+    /// The version whose access map the caller staged: dropped once `current_version` is off it.
+    /// What was in force before it needs no putting back, as staging leaves that in place.
+    pub(super) staged_access: Option<u64>,
 }
 
 impl PreActivation {
@@ -382,6 +399,7 @@ impl PreActivation {
             }),
             served: None,
             slow_set,
+            staged_access: None,
         })
     }
 
@@ -400,6 +418,18 @@ impl PreActivation {
     pub(super) fn reinstate_served(&mut self, state: &AppState, project: &Project) {
         if let Some(entry) = self.served.take() {
             reinstate_served(state, project, entry);
+        }
+    }
+
+    /// Drop the staged access map (the swap didn't happen, or was undone). A failure is harmless:
+    /// it is in force only while the project is on its version, and a rollback to that version
+    /// stages it anew.
+    pub(super) fn unstage_access(&mut self, state: &AppState, project: &Project) {
+        if let Some(version) = self.staged_access.take()
+            && let Err(e) = state.store.unstage_access(project, version)
+        {
+            tracing::warn!(project_id = %project.id, version, error = format!("{e:#}"),
+                "refused deploy: its staged access map stays stored, not in force");
         }
     }
 
@@ -431,7 +461,10 @@ impl PreActivation {
             project.state = self.state;
         }
         match state.store.update_project(project) {
-            Ok(()) => self.reinstate_served(state, project),
+            Ok(()) => {
+                self.unstage_access(state, project);
+                self.reinstate_served(state, project);
+            }
             Err(e) => tracing::error!(project_id = %project.id, error = %e,
                 "refused deploy: failed to restore current_version"),
         }
@@ -455,34 +488,6 @@ impl PreActivation {
         }
         true
     }
-}
-
-/// Largest `_slow.json` read: 256 prefixes of up to 1 KiB, JSON-escaped, fit well inside it.
-const MAX_SLOW_SIDECAR: u64 = 1 << 20;
-
-/// The deployment's `_slow.json` as a validated [`SlowSet`]; empty when there is none. A raw
-/// artifact upload can author this file, so it is held to the full `[storage.slow]` rules and
-/// any failure refuses the deploy. `validate_deployment_tree` already refused a symlink here.
-fn read_slow_sidecar(
-    deploy_path: &std::path::Path,
-) -> anyhow::Result<jkbase_common::config::SlowSet> {
-    use std::io::Read;
-    let path = deploy_path.join("_slow.json");
-    let file = match std::fs::File::open(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(e) => return Err(e.into()),
-    };
-    if !file.metadata()?.is_file() {
-        return Err(DeployRefused("_slow.json is not a regular file".into()).into());
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_SLOW_SIDECAR + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_SLOW_SIDECAR {
-        return Err(DeployRefused("_slow.json is over its size bound".into()).into());
-    }
-    jkbase_common::config::SlowSet::from_sidecar(&bytes)
-        .map_err(|e| DeployRefused(format!("invalid _slow.json: {e:#}")).into())
 }
 
 /// Reconcile domains declared in a deploy (per-site `domain` in `_sites.json`

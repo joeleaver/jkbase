@@ -93,7 +93,8 @@ pub(super) async fn run_deploy_callback(
     CallbackOutcome { result, committed }
 }
 
-/// Persist `project`'s new served deployment and apply it to the table, off the async executor
+/// The commit point: put the version's staged access map in force, then persist `project`'s new
+/// served deployment and apply it to the table, off the async executor
 /// (a synchronous redb write). If the write fails, the project's entry is dropped from the table
 /// and (best effort) the store, so neither keeps pointing at the version just torn down: no entry
 /// is always safe (the VM answers), a stale one is not.
@@ -105,6 +106,13 @@ async fn commit_served(state: &AppState, project: &Project, version: u64) {
     );
     let id = project.id.clone();
     let recorded = tokio::task::spawn_blocking(move || {
+        // Failed, the staged map stays in force only where the previous one agrees: too narrow
+        // until the next deploy, never too wide. The activation can't be undone from here.
+        if let Err(e) = store.commit_access(&project, version) {
+            tracing::error!(project_id = %project.id, version, error = format!("{e:#}"),
+                "committing the access map failed; files this version opens stay private \
+                 until the next deploy");
+        }
         let recorded = table.sync(&project.id, || {
             store.record_served_deployment(&project, version).map(Some)
         });

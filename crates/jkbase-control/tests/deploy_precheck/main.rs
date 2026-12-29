@@ -9,12 +9,14 @@
 //!   3. a refused rollback likewise leaves `live` + `current_version` on the current version;
 //!   4. an upload whose routing tables the strict parsers refuse is refused the same way
 //!      ([`routing_tables`]);
-//!   5. the committed slow set moves only at a deploy's commit point (`slow_set`).
+//!   5. the committed slow set moves only at a deploy's commit point (`slow_set`);
+//!   6. nor does the access map widen anywhere else, whatever fails (`access_map`).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use jkbase_common::config::AccessMap;
 use jkbase_control::api::{AppState, DeployCommit, DeployRefused, HostFull, router};
 use jkbase_control::auth::{self, ApiToken};
 use jkbase_control::logstore::LogStore;
@@ -38,6 +40,8 @@ struct Harness {
     prechecked: Arc<Mutex<Vec<PathBuf>>>,
     /// Versions the deploy callback was called with, in order.
     deployed: Arc<Mutex<Vec<u64>>>,
+    /// The access map in force when the deploy callback last ran, before its commit point.
+    access_uncommitted: Arc<Mutex<AccessMap>>,
 }
 
 async fn spawn(tag: &str) -> Harness {
@@ -99,11 +103,14 @@ async fn spawn(tag: &str) -> Harness {
         })
     }));
     let dc = deployed.clone();
+    let access_uncommitted = Arc::new(Mutex::new(AccessMap::default()));
+    let (seen, reads) = (access_uncommitted.clone(), store.clone());
     let live = deploy_dir.join("app").join("live");
     state.deploy_callback = Some(Box::new(
         move |_id: String, version: u64, commit: DeployCommit| {
             let dc = dc.clone();
             let live = live.clone();
+            *seen.lock().unwrap() = reads.project_access_map("app").unwrap();
             Box::pin(async move {
                 // Like `handle_deploy`, the callback reads the tree through `live`.
                 if live.join(CB_REFUSE).exists() {
@@ -146,6 +153,7 @@ async fn spawn(tag: &str) -> Harness {
         deploy_dir,
         prechecked,
         deployed,
+        access_uncommitted,
     }
 }
 
@@ -257,6 +265,7 @@ fn same(a: &Path, b: &Path) -> bool {
     a.canonicalize().unwrap() == b.canonicalize().unwrap()
 }
 
+mod access_map;
 mod refusals;
 mod routing_tables;
 mod slow_set;

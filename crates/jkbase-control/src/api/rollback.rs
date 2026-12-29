@@ -93,14 +93,22 @@ pub(super) async fn do_rollback(
     // history, so a refusal leaves it in place.
     validate_deployment_tree(deploy_path)?;
     precheck_deployment(state, &project.id, deploy_path).await?;
+    let access = read_rollback_access(deploy_path)?;
 
     let proj_dir = state.deploy_dir.join(&project.id);
-    // A rollback leaves deploy-only state alone — schedules and the committed slow set.
+    // A rollback leaves deploy-only state alone — schedules and the committed slow set. The access
+    // map it may only narrow.
     let mut before =
         PreActivation::capture(state, project, &proj_dir.join("live"), false, false).await?;
     // Withdrawn before `live` moves, recorded again at the commit point (see `served.rs`).
     before.withdraw_served(state, &project.id)?;
+    if let Err(e) = state.store.stage_rollback_access(project, target, &access) {
+        before.reinstate_served(state, project);
+        return Err(e.context("stage the rollback's access map"));
+    }
+    before.staged_access = Some(target);
     if let Err(e) = swap_live(&proj_dir, deploy_path).await {
+        before.unstage_access(state, project);
         before.reinstate_served(state, project);
         return Err(e.into());
     }
