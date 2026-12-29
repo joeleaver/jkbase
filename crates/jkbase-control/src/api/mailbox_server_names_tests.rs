@@ -10,6 +10,7 @@ use jkbase_common::mail_names::Points;
 use serde_json::{Value, json as j};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use tower::ServiceExt;
 
 const OURS: &str = "192.0.2.10";
 
@@ -40,10 +41,12 @@ async fn world(tag: &str) -> World {
         })
     });
     st.cert_request = Some(Arc::new(move |h| orders.lock().unwrap().push(h)));
+    let kept = asked.clone();
+    st.cert_remove = Some(Arc::new(move |h| kept.lock().unwrap().retain(|c| *c != h)));
     st.cert_status = Some(Arc::new(move |h| {
         match certs.lock().unwrap().iter().any(|c| c == h) {
             true => CertState::Issued,
-            false => CertState::Pending,
+            false => CertState::Missing,
         }
     }));
     World {
@@ -240,7 +243,28 @@ async fn a_verified_website_has_its_name_first() {
     };
     w.at(MAIL, &[OURS]);
     w.set("t1", "a", MAIL).await;
-    // A claim nobody has proven shuts nothing.
+    // A stranger claims the host, proves nothing, and lets it go: the certificate stays.
+    let domains = Router::new()
+        .route("/projects/{id}/domains", post(domains::add_domain))
+        .route(
+            "/projects/{id}/domains/{domain}",
+            delete(domains::remove_domain),
+        )
+        .layer(super::mail_outbound_tests::tenant("t2"))
+        .with_state(w.st.clone());
+    let one = format!("/projects/b/domains/{MAIL}");
+    for (method, path) in [("POST", "/projects/b/domains"), ("DELETE", one.as_str())] {
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(j!({ "domain": MAIL }).to_string()));
+        let done = domains.clone().oneshot(req.unwrap()).await.unwrap();
+        assert!(done.status().is_success(), "{method}: {}", done.status());
+        assert_eq!(*w.asked.lock().unwrap(), [MAIL], "{method}");
+        assert_eq!(w.leads(MAIL).as_deref(), Some("a"));
+    }
+    // Such a claim shuts nothing while it stands, either.
     w.st.store
         .claim_domain(&web("b", "t2", DomainStatus::Pending))
         .unwrap();
@@ -300,6 +324,9 @@ async fn the_platforms_two_go_with_its_grant_alone() {
     );
     call(&w.st, "t2", "POST", "/projects/b/mail/plane", j!({})).await;
     grant("b");
+    // Not a website's either, on HTTPS.
+    super::mailbox_server_names::refresh_server_names(&w.st).await;
+    assert!(w.st.mail_names.has("imap.jkbase.test") && w.st.mail_names.has("smtp.jkbase.test"));
     for name in ["imap.jkbase.test", "smtp.jkbase.test"] {
         assert_eq!(w.leads(name), None);
         assert_eq!(w.set("t2", "b", name).await.0, StatusCode::CONFLICT);

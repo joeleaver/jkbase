@@ -311,7 +311,8 @@ mean somebody else. What happens:
 | The name never pointed here | is free: no client can have used it |
 
 What this can't prevent: whoever controls a domain's DNS can point the name at a server of their own and collect passwords there. That is
-so for every mail provider. The hold keeps jkbase from being the one that does it by itself.
+so for every mail provider. In the same way they can make the name a website on jkbase, which gets what old calendar programs send
+there; the mail ports never lead to a website. The hold keeps jkbase from passing a name's *mail* on by itself.
 
 *Certificates.* Exactly the name, by HTTP-01, into the same per-host store, renewals and budgets as a website's (`tls/tenant.rs`),
 charged to the project's owner. **None is ordered, or renewed, before public DNS leads here:** the name's addresses must be there and all be
@@ -1310,7 +1311,7 @@ renewal.
 
 **`imap.jkbase.app` and `smtp.jkbase.app` need no record:** `*.jkbase.app` answers for them, and its certificate covers them. They must get none
 below them either, or the wildcard stops answering. New projects can't have the labels (`RESERVED_LABELS`). One from before that would keep its
-website until the names are set (§4.1); from then on the platform answers there before any project, as for `autoconfig.`. The mail ports
+website until the names are set (§4.1); from then on, until they are given up, the platform answers there before any project. The mail ports
 never went by project names. Once they are set, the SRV records are `_imaps._tcp` `0 1 993 imap.jkbase.app`, `_submissions._tcp`
 `0 1 465 smtp.jkbase.app`, `_caldavs._tcp` and `_carddavs._tcp` `0 1 443 imap.jkbase.app`.
 

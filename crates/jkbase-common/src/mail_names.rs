@@ -41,8 +41,11 @@ impl MailNames {
         self.held().get(name).copied().unwrap_or_default()
     }
 
-    pub fn set(&self, name: &str, points: Points) {
-        self.0.write().unwrap().insert(name.to_string(), points);
+    /// Note where `name` leads, if it is still listed: DNS may have answered late.
+    pub fn note(&self, name: &str, points: Points) {
+        if let Some(p) = self.0.write().unwrap().get_mut(name) {
+            *p = points;
+        }
     }
 
     /// List `name`, keeping what is known of it.

@@ -64,11 +64,7 @@ fn works(state: &AppState, l: &Leading) -> bool {
     };
     let loaded = |name: &str| {
         // The platform's own wildcard covers its two, and is there before anything is served.
-        l.platform
-            || matches!(
-                certs(name),
-                CertState::Issued | CertState::RenewalFailed { .. }
-            )
+        l.platform || certs(name) == CertState::Issued
     };
     let here = |n: &String| state.mail_names.points(n) == Points::Here && loaded(n);
     names(l).iter().all(here)
@@ -128,11 +124,11 @@ async fn ask(state: &AppState, l: &Leading) {
             // Programs may be set up with it from here on. On record first; not at all if it
             // leads nowhere by now.
             Ok(Points::Here) => match state.store.note_server_name_used(&l.name.name()) {
-                Ok(true) => state.mail_names.set(name, Points::Here),
+                Ok(true) => state.mail_names.note(name, Points::Here),
                 Ok(false) => {}
                 Err(e) => tracing::warn!(error = %e, name, "mail server name not noted"),
             },
-            Ok(other) => state.mail_names.set(name, other),
+            Ok(other) => state.mail_names.note(name, other),
             Err(e) => tracing::warn!(error = %e, name, "mail server name not checked"),
         }
     }
@@ -157,13 +153,27 @@ fn drop_name(state: &AppState, name: &str) {
 /// before anything is served.
 pub fn load_server_names(state: &AppState) -> anyhow::Result<Vec<Leading>> {
     let leading = state.store.leading_server_names()?;
-    let now: HashSet<String> = leading.iter().flat_map(names).collect();
+    let mut now: HashSet<String> = leading.iter().flat_map(names).collect();
+    // The platform's two stay its own on HTTPS while they are kept for anyone: a project that had
+    // such a name before they were reserved is not to get the passwords old programs send there.
+    let platform = platform(state);
+    if state
+        .store
+        .server_name_kept(&format!("{PLATFORM_IMAP}.{platform}"))?
+    {
+        now.extend([PLATFORM_IMAP, PLATFORM_SMTP].map(|l| format!("{l}.{platform}")));
+    }
     let gone: Vec<String> = {
         let held = state.mail_names.held();
         let gone = held.keys().filter(|n| !now.contains(*n));
         gone.cloned().collect()
     };
-    gone.iter().for_each(|n| drop_name(state, n));
+    for n in &gone {
+        // Set since the names were read, it stays.
+        if state.store.mailbox_server_name(n)?.is_none() {
+            drop_name(state, n);
+        }
+    }
     now.iter().for_each(|n| state.mail_names.add(n));
     Ok(leading)
 }
@@ -274,7 +284,7 @@ fn reached(state: &AppState, l: &Leading, ours: &str) -> (&'static str, String) 
         return ("ready", "mail programs are told this name".into());
     }
     match state.cert_status.as_ref().map(|c| c(&names[0])) {
-        Some(CertState::Failed { .. }) => (
+        Some(CertState::Failed { .. } | CertState::RenewalFailed { .. }) => (
             "certificate_failed",
             "its certificate wasn't issued; it is tried again by itself, or by checking the name"
                 .into(),

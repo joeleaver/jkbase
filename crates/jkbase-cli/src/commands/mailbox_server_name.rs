@@ -72,7 +72,7 @@ pub(super) async fn run_server_name(cmd: ServerNameCommand) -> anyhow::Result<()
     match cmd {
         ServerNameCommand::Set { name, at } => {
             let req = client.post(at.url("server-names")?);
-            let n = api_json(req.json(&json!({ "name": name }))).await?;
+            let n = api_json(req.json(&json!({ "name": name })).send().await?).await?;
             println!("{}", name_lines(&n));
             if text(&n, "state") != "ready" {
                 println!(
@@ -84,11 +84,11 @@ pub(super) async fn run_server_name(cmd: ServerNameCommand) -> anyhow::Result<()
             let path = format!("server-names/{}/check", name_segment(&name)?);
             println!(
                 "{}",
-                name_lines(&api_json(client.post(at.url(&path)?)).await?)
+                name_lines(&api_json(client.post(at.url(&path)?).send().await?).await?)
             );
         }
         ServerNameCommand::List { at } => {
-            let all = api_json(client.get(at.url("server-names")?)).await?;
+            let all = api_json(client.get(at.url("server-names")?).send().await?).await?;
             println!("{}\n  always works", text(&all, "default"));
             for n in all["names"].as_array().into_iter().flatten() {
                 println!("{}", name_lines(n));
@@ -96,7 +96,7 @@ pub(super) async fn run_server_name(cmd: ServerNameCommand) -> anyhow::Result<()
         }
         ServerNameCommand::Remove { name, release, at } => {
             let path = format!("server-names/{}?release={release}", name_segment(&name)?);
-            let done = api_json(client.delete(at.url(&path)?)).await?;
+            let done = api_json(client.delete(at.url(&path)?).send().await?).await?;
             match done["kept"] == true {
                 true => println!("Removed {name}. It stays reserved for this project."),
                 false => println!("Removed {name}. It is free."),

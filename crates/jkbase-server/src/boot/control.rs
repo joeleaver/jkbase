@@ -48,7 +48,11 @@ pub(crate) fn app_state(
         state.cert_status = Some(Arc::new(move |host: &str| {
             use jkbase_control::api::CertState;
             use jkbase_proxy::tls::HostCertState;
+            // One that has expired is loaded still, and no use to anybody.
+            let live = cm_status.host_cert_live(host);
             match cm_status.cert_state(host) {
+                HostCertState::Issued if !live => CertState::Missing,
+                HostCertState::RenewalFailed { retry_at } if !live => CertState::Failed { retry_at },
                 HostCertState::Missing => CertState::Missing,
                 HostCertState::Issued => CertState::Issued,
                 HostCertState::Failed { retry_at } => CertState::Failed { retry_at },

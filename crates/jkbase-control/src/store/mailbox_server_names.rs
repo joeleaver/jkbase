@@ -213,6 +213,14 @@ impl Store {
         Ok(Self::leads_in(&txn, row)?.ok().filter(|l| l.platform))
     }
 
+    /// Whether `name` is tied to anyone's mail, leading there or not.
+    pub fn server_name_kept(&self, name: &str) -> Result<bool> {
+        let Some(k) = key(name) else {
+            return Ok(false);
+        };
+        Ok(Self::server_name_in(&self.db.begin_read()?, &k)?.is_some())
+    }
+
     /// Every name that leads somewhere.
     pub fn leading_server_names(&self) -> Result<Vec<Leading>> {
         self.leading(None)

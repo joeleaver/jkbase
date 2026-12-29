@@ -170,7 +170,7 @@ impl CertManager {
     }
 
     /// A cert for `host` is loaded and still inside its (assumed) lifetime.
-    fn host_cert_live(&self, host: &str) -> bool {
+    pub fn host_cert_live(&self, host: &str) -> bool {
         self.has_cert(host)
             && self
                 .host_cert_dir(host)

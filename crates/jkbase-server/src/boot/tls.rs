@@ -151,10 +151,10 @@ fn tenant_order_gate(
         let now = jkbase_control::auth::timestamp();
         let owner = match store.get_domain(host) {
             Ok(Some(rec)) if rec.status == DomainStatus::Active => Some(rec.tenant_id),
-            // Then it may be a mail server name; a claim nobody has proven doesn't pay for that.
-            Ok(rec) => match store.mailbox_server_name(host) {
-                Ok(Some(l)) => Some(l.plane.tenant_id),
-                _ => rec.map(|r| r.tenant_id),
+            // Then it is a mail server name; whoever claims the host without proof doesn't pay.
+            Ok(_) => match store.mailbox_server_name(host) {
+                Ok(name) => name.map(|l| l.plane.tenant_id),
+                Err(_) => None,
             },
             Err(_) => None,
         };

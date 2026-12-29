@@ -56,8 +56,11 @@ pub(super) async fn activate_domain(state: &AppState, record: &DomainRecord) {
 pub(super) async fn deactivate_host(state: &AppState, host: &str) {
     let taken_over = sync_host(state, host).await;
     // Bare labels are platform subdomains (covered by the platform wildcard) — no cert.
+    // Nor is one dropped that a mail server name has: anybody can claim that host, unproven, and
+    // let it go again.
     if !taken_over
         && host.contains('.')
+        && !state.mail_names.has(host)
         && let Some(ref remove) = state.cert_remove
     {
         remove(host.to_string());

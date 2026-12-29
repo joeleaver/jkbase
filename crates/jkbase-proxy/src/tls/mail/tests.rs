@@ -174,7 +174,10 @@ async fn nothing_is_due_until_the_ports_are_on_and_a_cached_cert_is_loaded() {
 async fn the_mail_ports_show_the_mail_certificate_or_none() {
     let dir = tempfile::tempdir().unwrap();
     let m = manager(dir.path(), Arc::default(), "https://127.0.0.1:1/").await;
-    let only = MailOnly(m.resolver.clone());
+    let only = MailOnly {
+        all: m.resolver.clone(),
+        names: m.mail_names(),
+    };
     assert!(
         only.select("mbx-0a.mail.example.test").is_none(),
         "not issued"
@@ -191,4 +194,43 @@ async fn the_mail_ports_show_the_mail_certificate_or_none() {
     ] {
         assert!(only.select(other).is_none(), "{other}");
     }
+
+    // A readable name: its own certificate, never a wildcard over it, and only while it is listed.
+    let (web, own) = (cert("*.a.test").2, cert("mail.a.test").2);
+    let show = |host: &str, c: &Arc<CertifiedKey>| {
+        let mut hosts = m.resolver.hosts.write().unwrap();
+        hosts.insert(host.into(), c.clone());
+    };
+    show("*.a.test", &web);
+    m.mail_names().add("mail.a.test");
+    assert!(only.select("mail.a.test").is_none(), "none of its own yet");
+    show("mail.a.test", &own);
+    assert!(Arc::ptr_eq(&only.select("mail.a.test").unwrap(), &own));
+    m.mail_names().remove("mail.a.test");
+    assert!(only.select("mail.a.test").is_none());
+
+    // The platform's two have its wildcard.
+    let apex = cert("*.example.test").2;
+    *m.resolver.wildcard.write().unwrap() = Some(apex.clone());
+    for name in ["imap.example.test", "smtp.example.test"] {
+        assert!(Arc::ptr_eq(&only.select(name).unwrap(), &apex));
+    }
+}
+
+#[tokio::test]
+async fn a_mail_name_is_ordered_for_only_while_dns_leads_here() {
+    use jkbase_common::mail_names::Points;
+    let dir = tempfile::tempdir().unwrap();
+    let zone: Arc<Zone> = Arc::default();
+    let (ca, calls) = silent_ca().await;
+    let m = manager(dir.path(), zone.clone(), &ca).await;
+    let names = m.mail_names();
+    names.add("mail.a.test");
+    for points in [Points::Unasked, Points::Nowhere, Points::Elsewhere] {
+        names.note("mail.a.test", points);
+        m.ensure_cert("mail.a.test").await;
+        // Not even its CAA is looked up.
+        assert!(zone.asked.lock().unwrap().is_empty(), "{points:?}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

@@ -239,7 +239,9 @@ impl MailBackend for Backend {
 
     fn find_readable(&self, name: &str) -> MailLookup {
         let leads = self.store.mailbox_server_name(name);
-        self.at(leads.map(|l| l.map(|l| l.plane)))
+        // Nobody signs in by a name before it is on record as used, and so kept from the domain's
+        // next owner. Calendars could come by one early, with a website's wildcard certificate.
+        self.at(leads.map(|l| l.filter(|l| l.name.used).map(|l| l.plane)))
     }
 
     async fn wake(&self, vm_id: &str) -> Result<String, WakeError> {
