@@ -172,6 +172,7 @@ impl FakeS3 {
         }
     }
 
+    /// Retries as often as in production, but sooner.
     pub fn client(&self) -> jkbase_s3::S3Client {
         jkbase_s3::S3Client::new(jkbase_s3::S3Config {
             endpoint: self.endpoint.clone(),
@@ -183,6 +184,7 @@ impl FakeS3 {
             forbid_host: None,
         })
         .unwrap()
+        .with_first_wait(std::time::Duration::from_millis(1))
     }
 
     pub fn state(&self) -> std::sync::MutexGuard<'_, FakeState> {

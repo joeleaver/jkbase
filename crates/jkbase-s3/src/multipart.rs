@@ -145,7 +145,7 @@ impl S3Client {
             }
             attempt += 1;
             tracing::debug!(error = %e, attempt, "multipart complete failed in a 200; retrying");
-            tokio::time::sleep(crate::backoff(attempt)).await;
+            tokio::time::sleep(crate::backoff(self.first_wait, attempt)).await;
         }
     }
 

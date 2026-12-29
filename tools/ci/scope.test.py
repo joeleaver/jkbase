@@ -92,8 +92,9 @@ class Selection(unittest.TestCase):
     def test_slow_tests_run_with_their_own_crate_only(self):
         orig, scope.slow.listed = scope.slow.listed, lambda: [("jkbase-server", "a::b")]
         try:
-            self.assertEqual(run(["crates/jkbase-server/src/main.rs"])["slow"], "true")
-            self.assertEqual(run(["crates/jkbase-cli/src/main.rs"])["slow"], "false")
+            for crates, want in ((["server", "cli"], ("true", "jkbase-server")), (["cli"], ("false", ""))):
+                out = run([f"crates/jkbase-{c}/src/main.rs" for c in crates])
+                self.assertEqual((out["slow"], out["slow_packages"]), want)
         finally:
             scope.slow.listed = orig
         self.assertEqual(run(["tools/start-check.sh"])["ops"], "true")
@@ -131,7 +132,8 @@ class Selection(unittest.TestCase):
 
     def test_push_is_always_full(self):
         out = scope.render(scope.scope("push", None, "/repo"))
-        self.assertEqual((out["docs_only"], out["ops"], out["slow"], out["tests"]), ("false", "true", "false", "all()"))
+        self.assertEqual((out["docs_only"], out["ops"], out["slow"], out["tests"]), ("false", "true", "true", "all()"))
+        self.assertEqual((out["packages"], out["slow_packages"]), ("", ""))
 
 
 class RealGit(unittest.TestCase):
