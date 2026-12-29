@@ -107,13 +107,11 @@ impl Drop for Slow {
             unmount,
             format!("dmsetup remove --retry {name}"),
             format!("losetup -d {lo}"),
+            format!("rm -f {}", self.file.display()),
+            format!("rmdir {on}"),
         ] {
             failed.extend(works(&step).err());
         }
-        eprint!(
-            "{}",
-            sh(&format!("rm -f {}; rmdir {on}", self.file.display()))
-        );
         if failed.is_empty() {
             return;
         }

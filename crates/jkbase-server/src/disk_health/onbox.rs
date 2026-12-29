@@ -44,23 +44,23 @@ const SPINNER: &str =
 /// The VM's loop takes little that is unwritten, as the disk below it does (`Slow::mount`): its writers
 /// would else go on in the host's memory, of which the whole image is a small part. Until it is dropped,
 /// as the loop is the next one's too.
-struct TakesLittle(PathBuf);
+struct TakesLittle<'a>(PathBuf, &'a Run);
 
-impl TakesLittle {
-    fn of(disk: &Path) -> Self {
-        let bdi = Path::new("/sys/block").join(disk.file_name().unwrap());
-        let takes = Self(bdi.join("bdi"));
+impl<'a> TakesLittle<'a> {
+    fn of(run: &'a Run) -> Self {
+        let bdi = Path::new("/sys/block").join(run.disk.file_name().unwrap());
+        let takes = Self(bdi.join("bdi"), run);
         std::fs::write(takes.0.join("strict_limit"), "1").unwrap();
         std::fs::write(takes.0.join("max_bytes"), (16 << 20).to_string()).unwrap();
         takes
     }
 }
 
-impl Drop for TakesLittle {
+impl Drop for TakesLittle<'_> {
     fn drop(&mut self) {
         for (what, usual) in [("strict_limit", "0"), ("max_ratio", "100")] {
             if let Err(e) = std::fs::write(self.0.join(what), usual) {
-                eprintln!("{what} of {}: {e}", self.0.display());
+                (self.1).note(&format!("{what} of {} stays: {e}", self.0.display()));
             }
         }
     }
@@ -345,7 +345,7 @@ impl Run {
         // For the rest: slow, then stopped, under a steady writer.
         let mut little = None;
         let begins = async {
-            little = Some(TakesLittle::of(&self.disk));
+            little = Some(TakesLittle::of(self));
             app_does(WRITER).await;
         };
         if self.tried("the writer", begins).await {

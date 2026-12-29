@@ -12,7 +12,8 @@ pub(super) const LONGEST: Duration = Duration::from_secs(60);
 /// What the looks at the host's signals must span before nothing seen in them means anything. The kernel
 /// counts a wait for a CPU up to 2 s late, and a host short of CPU reads it up to 5 s after `Signals::at`:
 /// a VM that waits all the time still shows 13 s of 20, more than [`SHORT_OF_CPU`]. A check's looks span
-/// about 25 s at its 30th second; if some came late or not at all, it goes on.
+/// about 25 s at its 30th second; if some came late or not at all, it goes on before it says "guest".
+/// "Silent" it says all the same: whoever acts on that asks [`had_cpu`], which wants this span.
 const SEEN_FOR: Duration = Duration::from_secs(20);
 /// A VM that wants more of one CPU than this, what it had and what it waited for together, may be too
 /// short of it to get to its own write: something in it works or spins, or the host is overloaded. Of one
@@ -221,7 +222,7 @@ pub(super) fn cpu_between(a: &Signals, b: &Signals) -> Option<CpuShare> {
 }
 
 /// Whether the VM had CPU to spare, over [`SEEN_FOR`] at least. [`Verdict::Silent`] doesn't say so, and a VM
-/// that waits for a CPU is silent too.
+/// that uses all its CPU or waits for one may be silent too.
 pub(super) fn had_cpu(signals: &[&Signals]) -> bool {
     moves(signals).is_some_and(|m| m.seen_for >= SEEN_FOR && !m.short_of_cpu)
 }
