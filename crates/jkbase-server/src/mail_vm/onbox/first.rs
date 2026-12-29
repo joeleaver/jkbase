@@ -251,8 +251,9 @@ fn from_no_mailbox_to_a_letter_read() {
     }
     println!("STEP 5 passed: older builds are refused at the start, these aren't");
 
-    assert!(letter(&data), "the edge took no letter");
+    // Until the VM has the mailbox the edge puts its mail off (451), and the sender tries again.
     let id = access::known(&mut server);
+    assert!(letter(&data), "the edge took no letter");
     let (_, jo) = access::password(&mut server, &id);
     let numbers: Vec<u16> = serde_json::from_value(server.ask("ports")).unwrap();
     let image = jkbase_common::vm_paths::metadata_image(&data, ID);
