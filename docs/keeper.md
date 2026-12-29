@@ -101,6 +101,9 @@ seen to name.
 **Junk can stop deletion.** The server's key can upload anything, so a broken or broken-into server can write records nobody
 can open. That costs money, as old copies stay, but loses nothing. The alert names each object (the first 20, and how many).
 
+A copy that can't be checked (below) no longer counts as unchecked, and isn't tried again. The control store's copies can
+be named too: `control-store@version`.
+
 **Objects you know of.** An object under a name none of our programs writes is left alone, never deleted, and fails every
 run. For one you put there yourself (a locked test object), name it in the config, at the end of the file:
 
@@ -110,11 +113,10 @@ name = "setup-test/hello"   # the exact name, in either bucket
 until = "2027-01-23"        # a UTC day, required: from then on it is reported again
 ```
 
-Until that day the log only says it is there. Any other unknown name is reported as before. A keeper from before this
+Until that day the log only says it is there. Any other unknown name is reported as before. **The name covers every
+version of it in both buckets,** and the server's key can upload more: the log's count of versions is the only sign, so keep
+the day near. A keeper from before this
 setting refuses a config that has it: take it out before going back to one.
-
-A copy that can't be checked (below) no longer counts as unchecked, and isn't tried again. The control store's copies can
-be named too: `control-store@version`.
 
 **A copy that never gets a verdict:** its check hangs, dies, runs out of memory, or the copy is of a format newer than this
 keeper. It is never called good or bad, and nothing is concluded from how often it was tried.

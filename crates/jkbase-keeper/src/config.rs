@@ -64,7 +64,7 @@ struct File {
 struct Expected {
     /// The exact name: a pattern could hide what nobody has seen.
     name: String,
-    /// `YYYY-MM-DD`, UTC, from which it is reported again: nothing is expected for good.
+    /// `YYYY-MM-DD`, UTC, from which it is reported again. Required, so that nobody forgets it.
     until: String,
 }
 
