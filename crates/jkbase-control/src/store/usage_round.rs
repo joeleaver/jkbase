@@ -90,7 +90,8 @@ impl UnsavedUsage {
         }
     }
 
-    /// Write them all, or keep them all. Returns the rows left out because their bucket can't be read.
+    /// Write them all, or keep them all. Returns the rows left out because their bucket
+    /// or project can't be read.
     pub fn save(&mut self, store: &Store) -> Result<Vec<(String, anyhow::Error)>> {
         let unreadable = store.add_usage_rounds(&self.0)?;
         self.0.clear();
@@ -105,7 +106,7 @@ impl UnsavedUsage {
 impl Store {
     /// Add `rounds` to their rows' buckets, in one commit: each costs the disk several syncs, tens of
     /// milliseconds, and holds up every other writer meanwhile. All or nothing, but for the rows
-    /// returned, whose bucket can't be read: a bad one costs nobody else their usage.
+    /// returned, whose bucket or project can't be read: a bad one costs nobody else their usage.
     ///
     /// A sample whose project was deleted meanwhile is dropped, or the id's next owner would find it
     /// on their bill. Asked in this transaction: a delete first takes the project's row and then its
@@ -121,15 +122,20 @@ impl Store {
             let mut usage = txn.open_table(USAGE)?;
             for round in rounds {
                 for s in &round.samples {
-                    let project = match projects.get(base_project_id(&s.row))? {
-                        Some(p) => serde_json::from_slice::<Project>(p.value())?,
-                        None => continue,
-                    };
-                    if project.generation != s.generation {
+                    let Some(project) = projects.get(base_project_id(&s.row))? else {
                         continue;
-                    }
-                    if let Err(e) = s.add_to(&mut usage, round.hour_epoch, round.elapsed_secs) {
-                        unreadable.push((s.row.clone(), e));
+                    };
+                    let added = match serde_json::from_slice::<Project>(project.value()) {
+                        Ok(p) if p.generation != s.generation => continue,
+                        Ok(_) => s.add_to(&mut usage, round.hour_epoch, round.elapsed_secs),
+                        Err(e) => Err(e.into()),
+                    };
+                    match added {
+                        Err(e) if e.is::<serde_json::Error>() => {
+                            unreadable.push((s.row.clone(), e))
+                        }
+                        // The disk's: the whole round waits for a better one.
+                        added => added?,
                     }
                 }
             }

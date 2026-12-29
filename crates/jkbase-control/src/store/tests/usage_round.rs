@@ -1,6 +1,7 @@
 use super::*;
 use jkbase_common::vm_role::base_project_id;
 use std::sync::Arc;
+use std::time::Duration;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 const HOUR: u64 = 3600;
@@ -106,18 +107,43 @@ fn the_cap_sees_the_round_just_written() {
     assert!(store.update_bandwidth_block("a", HOUR + 120).unwrap());
 }
 
-/// A row whose bucket can't be read is named and left as it is; the others are billed.
+/// A row whose bucket or project can't be read is named and left as it is; the others are billed.
 #[test]
-fn an_unreadable_bucket_costs_no_other_row_its_usage() {
+fn an_unreadable_row_costs_no_other_its_usage() {
     let (store, _p) = tmp_db();
-    register(&store, &["a", "bad", "c"]);
-    let key = Store::usage_key("bad", HOUR);
+    register(&store, &["a", "bucket", "c", "project"]);
+    let mut unsaved = UnsavedUsage::default();
+    unsaved.push(round(&store, HOUR, &["a", "bucket", "c", "project"]));
+    let key = Store::usage_key("bucket", HOUR);
     let txn = store.db.begin_write().unwrap();
     txn.open_table(USAGE).unwrap().insert(key.as_str(), b"{".as_slice()).unwrap();
+    txn.open_table(PROJECTS).unwrap().insert("project", b"{".as_slice()).unwrap();
     txn.commit().unwrap();
-    let mut unsaved = UnsavedUsage::default();
-    unsaved.push(round(&store, HOUR, &["a", "bad", "c"]));
     let unreadable = unsaved.save(&store).unwrap();
-    assert_eq!(unreadable.iter().map(|(row, _)| row.as_str()).collect::<Vec<_>>(), ["bad"]);
+    let named: Vec<_> = unreadable.iter().map(|(row, _)| row.as_str()).collect();
+    assert_eq!(named, ["bucket", "project"]);
     assert_eq!((billed(&store, "a", HOUR), billed(&store, "c", HOUR)), (times(1), times(1)));
+    assert_eq!(billed(&store, "project", HOUR), None);
+}
+
+/// The disk itself fails a commit. Whether that round reached it is unknown, so it must not be written
+/// again: the store refuses, until it is opened anew without what this process still held.
+#[test]
+fn a_round_the_disk_failed_is_never_billed_twice() {
+    let (_, path) = tmp_db();
+    let fails = Arc::new(AtomicBool::new(false));
+    let store = super::disk::store_on(&path, Duration::ZERO, fails.clone());
+    register(&store, &["a"]);
+    let mut unsaved = UnsavedUsage::default();
+    unsaved.push(round(&store, HOUR, &["a"]));
+    unsaved.save(&store).unwrap();
+    unsaved.push(round(&store, HOUR, &["a"]));
+    for disk_fails in [true, false] {
+        fails.store(disk_fails, SeqCst);
+        assert!(unsaved.save(&store).is_err());
+        assert_eq!(unsaved.rounds(), 1);
+    }
+    drop(store);
+    let billed = billed(&Store::open(&path).unwrap(), "a", HOUR);
+    assert!(billed == times(1) || billed == times(2), "{billed:?}");
 }

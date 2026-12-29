@@ -1,40 +1,58 @@
 use super::*;
 use redb::StorageBackend;
-use redb::backends::InMemoryBackend;
+use redb::backends::FileBackend;
 use std::io::{self, Read};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 /// What a busy hard disk takes to sync.
 const SYNC: Duration = Duration::from_millis(100);
 
-/// A disk that syncs slowly.
+/// A disk that syncs slowly, and not at all while it `fails`.
 #[derive(Debug)]
-struct SlowDisk(InMemoryBackend);
+struct Disk {
+    file: FileBackend,
+    sync: Duration,
+    fails: Arc<AtomicBool>,
+}
 
-impl StorageBackend for SlowDisk {
+impl StorageBackend for Disk {
     fn len(&self) -> io::Result<u64> {
-        self.0.len()
+        self.file.len()
     }
     fn read(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        self.0.read(offset, len)
+        self.file.read(offset, len)
     }
     fn set_len(&self, len: u64) -> io::Result<()> {
-        self.0.set_len(len)
+        self.file.set_len(len)
     }
     fn sync_data(&self, eventual: bool) -> io::Result<()> {
-        std::thread::sleep(SYNC);
-        self.0.sync_data(eventual)
+        std::thread::sleep(self.sync);
+        if self.fails.load(SeqCst) {
+            return Err(io::Error::other("the disk is broken"));
+        }
+        self.file.sync_data(eventual)
     }
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        self.0.write(offset, data)
+        self.file.write(offset, data)
     }
+}
+
+/// The store at `path`, on such a disk.
+pub(super) fn store_on(path: &Path, sync: Duration, fails: Arc<AtomicBool>) -> Store {
+    let file = std::fs::File::options().read(true).write(true).open(path).unwrap();
+    let file = FileBackend::new(file).unwrap();
+    let disk = Disk { file, sync, fails };
+    Store::start(redb::Builder::new().create_with_backend(disk).unwrap()).unwrap()
 }
 
 /// The longest that anybody waited for an answer while `writes` ran, begun by a timer as the
 /// server's loops are, and how long that took.
 fn longest_wait(writes: impl FnOnce(&Store) + Send + 'static) -> (Duration, Duration) {
-    let slow = SlowDisk(InMemoryBackend::new());
-    let store = Store::start(redb::Builder::new().create_with_backend(slow).unwrap()).unwrap();
+    let (_, path) = tmp_db();
+    let store = store_on(&path, SYNC, Arc::default());
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_all()

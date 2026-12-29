@@ -187,9 +187,6 @@ pub(crate) async fn metering_loop(
         }
         let now = jkbase_control::auth::timestamp();
         let hour_epoch = now / 3600 * 3600;
-        let elapsed = last_sample.elapsed().as_secs().max(1);
-        last_sample = Instant::now();
-
         // Snapshot everything we need under one platform lock, then release it
         // before any /proc, /sys, or filesystem I/O.
         let (running_pids, allocs, projects, data_dir, store, own_traffic) = {
@@ -205,17 +202,21 @@ pub(crate) async fn metering_loop(
                         .map(|pid| (id.clone(), pid))
                 })
                 .collect();
-            let allocs: Vec<(String, String)> = plat
-                .store
-                .list_vm_allocations()
-                .unwrap_or_default()
+            // Without both lists nothing is read: a meter that is read is reset, and this usage
+            // would have no row to go to. The next tick finds it still there.
+            let lists = (plat.store.list_vm_allocations())
+                .and_then(|allocs| Ok((allocs, plat.store.list_projects()?)));
+            let (allocs, projects) = match lists {
+                Ok(lists) => lists,
+                Err(e) => {
+                    tracing::warn!(error = %e, "metering: no list of projects; metered next time");
+                    continue;
+                }
+            };
+            let allocs: Vec<(String, String)> = allocs
                 .into_iter()
                 .map(|a| (a.project_id, a.tap_device))
                 .collect();
-            let projects: Vec<Project> = plat
-                .store
-                .list_projects()
-                .unwrap_or_default();
             (
                 running_pids,
                 allocs,
@@ -225,6 +226,9 @@ pub(crate) async fn metering_loop(
                 plat.own_traffic.clone(),
             )
         };
+
+        let elapsed = last_sample.elapsed().as_secs().max(1);
+        last_sample = Instant::now();
 
         // CPU deltas (only Running VMs have a live pid).
         let mut cpu: HashMap<String, u64> = HashMap::new();
