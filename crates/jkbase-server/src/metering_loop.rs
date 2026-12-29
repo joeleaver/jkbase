@@ -10,7 +10,7 @@ use crate::project_facts::db_reach_target_vm;
 use crate::vm_identity::VmRole;
 use crate::vm_lock::lock_vm;
 use crate::{metering, vm_identity};
-use jkbase_control::store::{Project, UnsavedUsage, UsageRound, UsageSample};
+use jkbase_control::store::{UnsavedUsage, UsageRound, UsageSample};
 use jkbase_pace::blocking::off_the_runtime;
 use jkbase_proxy::db_relay::DbRelayRegistry;
 use jkbase_proxy::l4_plane::L4Plane;
