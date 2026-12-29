@@ -22,6 +22,8 @@
 //! - **Slow tier** ([`slow`]): the write's class, the owner's slow budget, the slow-read cap,
 //!   the early-delete ledger and the delete handover of remote segments.
 //!
+//! Strangers' reads of public files don't come this way: [`public_files`].
+//!
 //! Per the no-S3-for-control-plane rule this never touches the control app's state;
 //! it runs as its own local listener that the proxy forwards `storage.{domain}` to.
 
@@ -46,6 +48,7 @@ mod backup_state;
 mod bucket_cors;
 mod console;
 pub(crate) mod host_upload;
+mod public_files;
 mod quota;
 mod request;
 mod s3;

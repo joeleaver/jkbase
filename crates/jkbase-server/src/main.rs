@@ -360,7 +360,7 @@ async fn async_main() -> Result<()> {
         shipper: log_shipper.clone(),
     };
     boot::control::wire_lifecycle_callbacks(&mut state, &planes);
-    state.served_deployments = served_deployments;
+    state.served_deployments = served_deployments.clone();
     state.static_edge = edge_switch;
     let mail_boot = boot::mail::prepare(&args)?;
     state.mail = mail_boot.settings.clone();
@@ -434,6 +434,14 @@ async fn async_main() -> Result<()> {
     );
     // Mail programs are told the servers' names only where those answer.
     proxy_config.mail_setup = proxy_config.mail_dav.is_some() && mail_vm::available();
+    let files_address = boot::proxy::files_address(
+        &args,
+        &store,
+        &objectstore_svc,
+        &served_deployments,
+        cert_manager.as_ref(),
+    );
+    proxy_config.files = files_address.clone();
     let proxy_port = proxy_config.http_port;
     let proxy_routes = routing_table.clone();
 
@@ -545,6 +553,7 @@ async fn async_main() -> Result<()> {
             mail: mailbox_ports.sessions.clone(),
         },
         static_edge,
+        files_address,
     );
 
     boot::egress_proxies::spawn_egress_proxies(&args, &data_dir, public_any_proxy, build_peers);

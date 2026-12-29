@@ -81,6 +81,8 @@ pub(crate) async fn metering_loop(
     // The static edge: bytes it served never cross a TAP, so its meter is drained into the same
     // rollups here; its compare-mode outcomes are logged per tick.
     static_edge: Option<jkbase_proxy::edge::StaticEdge>,
+    // The public files address: likewise.
+    files_address: Option<jkbase_proxy::files::FilesAddress>,
     // Cut when the bandwidth cap puts a mail VM to sleep.
     mail_sessions: Arc<MailSessions>,
 ) {
@@ -229,6 +231,19 @@ pub(crate) async fn metering_loop(
             }
         }
 
+        if let Some(files) = &files_address {
+            add_edge_bytes(&mut bw, files.meter().drain());
+            let st = files.drain_stats();
+            if st != Default::default() {
+                info!(
+                    target: "files_address",
+                    served = st.served, limited = st.limited, failed = st.failed,
+                    too_slow = st.too_slow,
+                    "files address counters (tick)"
+                );
+            }
+        }
+
         // A VM beside the app's (a dedicated DB VM, `{id}.db`) has its OWN alloc row but no project
         // row, so the per-project roll below skips it — accrue its usage under the rendered id (decision #3:
         // separate rows, added up by `Store::project_month_to_date`). cpu/bw are already keyed by
@@ -295,6 +310,7 @@ pub(crate) async fn metering_loop(
                 db_relays: db_registry.as_ref(),
                 mail: &mail_sessions,
                 static_edge: static_edge.as_ref(),
+                files_address: files_address.as_ref(),
             },
             &store,
             &projects,
