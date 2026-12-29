@@ -113,7 +113,6 @@ jkbase-server agent_client::tests::a_connect_outlasts_the_kernels_first_repeat
 jkbase-server build_orchestrator::tests::collect::a_reused_sites_tarball_cannot_expand_past_the_targets_cap
 jkbase-server build_orchestrator::tests::collect::an_upload_that_unpacks_past_the_storage_quota_is_refused
 jkbase-server build_orchestrator::workspace::tests::a_gzip_bomb_is_refused_before_it_is_written
-jkbase-server data_disk::tests::a_disk_that_stays_in_use_is_an_error_after_one_wait
 jkbase-server db_restore::tests::a_damaged_file_is_found_before_anything_is_touched
 jkbase-server disk_copier::tests::unchanged_is_a_disk_nobody_has_or_had
 jkbase-server disk_health::ask::tests::a_guest_that_stalls_or_floods_is_cut_off
@@ -125,7 +124,6 @@ jkbase-server disk_health::vms::tests::a_firecracker_that_doesnt_answer_is_seen
 jkbase-server disk_health::vms::tests::a_question_keeps_no_vm_awake_and_holds_no_lock
 jkbase-server disk_health::vms::tests::signals_come_from_the_vms_process_alone
 jkbase-server disk_sweep::said::a_jailed_vm_that_is_only_slow_is_waited_for
-jkbase-server hibernate::races::a_guest_that_does_not_answer_the_sync_still_hibernates
 jkbase-server hibernate::races::a_stuck_guest_does_not_stall_another_project
 jkbase-server hibernate::races::a_vm_in_use_stays_up_unless_it_must_sleep
 jkbase-server mail_vm::after_restore::tests::limits::all_steps_together_have_an_end
@@ -188,15 +186,10 @@ jkbase-server offsite::watch::tests::one_owner_hides_no_other
 jkbase-server shutdown::vm_tests::a_busy_vm_is_left_running
 jkbase-server shutdown::vm_tests::the_free_vms_are_hibernated_first
 jkbase-server sleeps::tests::a_firecracker_that_is_given_up_counts_as_a_writer_until_it_is_dead
-jkbase-server sleeps::tests::a_mail_vm_sleeps_once_its_disk_is_written_out
-jkbase-server sleeps::tests::a_resume_that_isnt_answered_holds_nobody_up
 jkbase-server sleeps::tests::a_sleep_lets_go_of_the_lock_at_any_stage
-jkbase-server sleeps::tests::an_idle_vm_that_must_stop_by_now_doesnt_copy_on
 jkbase-server sleeps::tests::copied_disk::a_disk_too_slow_to_leave_keeps_an_idle_vm_awake_and_stops_one_that_must
-jkbase-server sleeps::tests::copied_disk::a_switch_that_hangs_ends_the_vm_once_somebody_waits
 jkbase-server sleeps::tests::nobody_waits_long_for_a_firecracker_that_doesnt_answer
 jkbase-server vm_ops::tests::an_operation_whose_client_hangs_up_during_the_stop_still_ends
-jkbase-server vm_ops::wakes::a_busy_vm_without_a_route_is_not_restarted
 jkbase-server vm_ops::wakes::a_delete_waits_for_the_wake
 jkbase-server vm_ops::wakes::a_vm_of_an_undone_version_is_ended
 jkbase-server wake_vm::tests::a_cold_boot_that_keeps_failing_keeps_to_one_slot
