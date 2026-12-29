@@ -1,7 +1,7 @@
 //! Host-side metering reads. All signals are measured from the host (`/proc`,
 //! `/sys`, on-disk file sizes) — nothing is read from inside a (untrusted) VM.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Cumulative CPU jiffies (utime + stime) for `pid`, or `None` if unreadable.
@@ -91,12 +91,27 @@ impl SamplerState {
         delta
     }
 
-    /// What the next [`Self::tap_delta`]s leave out. A VM without an allocation is forgotten.
-    pub fn leave_out(
+    /// By VM id, what [`Self::tap_delta`] has for each of `allocs`, `(VM id, TAP)`, less `own`. A TAP that
+    /// can't be read has none.
+    pub fn tap_deltas(
         &mut self,
         own: HashMap<String, (u64, u64)>,
-        is_allocated: impl Fn(&str) -> bool,
-    ) {
+        allocs: &[(String, String)],
+        read: impl Fn(&str) -> Option<(u64, u64)>,
+    ) -> HashMap<String, (u64, u64)> {
+        let allocated: HashSet<&str> = allocs.iter().map(|(id, _)| id.as_str()).collect();
+        self.leave_out(own, |id| allocated.contains(id));
+        let mut deltas = HashMap::new();
+        for (id, tap) in allocs {
+            if let Some((rx, tx)) = read(tap) {
+                deltas.insert(id.clone(), self.tap_delta(id, tap, rx, tx));
+            }
+        }
+        deltas
+    }
+
+    /// What the next [`Self::tap_delta`]s leave out. A VM without an allocation is forgotten.
+    fn leave_out(&mut self, own: HashMap<String, (u64, u64)>, is_allocated: impl Fn(&str) -> bool) {
         for (id, (rx, tx)) in own {
             let o = self.own.entry(id).or_default();
             *o = (o.0.saturating_add(rx), o.1.saturating_add(tx));
@@ -171,6 +186,25 @@ mod tests {
         assert_eq!(s.tap_delta("shop", "tap2", 900, 900), (900, 900));
         assert_eq!(s.tap_delta(VM, "tap1", 6870, 1650), (100, 100));
         assert!(s.own.is_empty());
+    }
+
+    #[test]
+    fn a_tick_bills_each_vm_without_its_own_questions() {
+        let mut s = SamplerState::default();
+        let allocs = ["shop", VM, "gone"].map(|id| (id.to_string(), format!("tap-{id}")));
+        let tick = |s: &mut SamplerState, own: &OwnTraffic, bytes: u64| {
+            s.tap_deltas(own.take(), &allocs, |tap| {
+                (tap != "tap-gone").then_some((bytes, 2 * bytes))
+            })
+        };
+        let own = OwnTraffic::default();
+        tick(&mut s, &own, 1000);
+        own.add(VM, (700, 500));
+        let billed = tick(&mut s, &own, 2000);
+        assert_eq!(billed.len(), 2);
+        assert_eq!(billed["shop"], (1000, 2000));
+        assert_eq!(billed[VM], (300, 1500));
+        assert_eq!(tick(&mut s, &own, 3000)[VM], (1000, 2000));
     }
 
     /// A tick in the middle of a question bills its first part; the next one makes up for it.

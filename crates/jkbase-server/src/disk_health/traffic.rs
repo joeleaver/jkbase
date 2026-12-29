@@ -34,9 +34,9 @@ struct TcpInfo {
     bytes_sent: u64,
 }
 
-/// `(rx, tx)` as the VM's TAP has them, up to now and with the end that closing `socket` brings. Never
-/// more than crosses it: the last frames of a close, whose number is the guest's to choose, count as one
-/// each way, and ARP isn't counted.
+/// `(rx, tx)` as the VM's TAP has them, up to now and with the end that closing `socket` brings. An
+/// estimate, seldom more than crosses it, as with frames that a guest doesn't take: the last frames of a
+/// close, whose number is the guest's to choose, count as one each way, and ARP isn't counted.
 pub(super) fn of(socket: BorrowedFd<'_>) -> (u64, u64) {
     info(socket).map_or((0, 0), |i| cost(&i))
 }

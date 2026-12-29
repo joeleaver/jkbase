@@ -422,20 +422,25 @@ fn one_alert_for_all_vms_that_the_host_holds_up() {
     };
     assert_eq!(said(0, now), (0, 0));
     // As one check after the other finds it.
-    for (vms, alerts) in [(1, 1), (1, 1), (2, 2), (3, 2), (5, 3), (9, 3), (10, 4)] {
+    for (vms, alerts) in [(1, 1), (1, 1), (2, 2), (3, 3), (2, 3), (3, 3), (5, 4)] {
         assert_eq!(said(vms, now), (alerts, 0), "{vms}");
     }
     assert_eq!(said(0, now), (4, 1));
-    // On and off it is no news in the same hour, but more VMs than ever are.
+    // Begun again it is said again, also with fewer: the last line was that it is over.
+    assert_eq!(said(4, now), (5, 1));
+    assert_eq!(said(0, now), (5, 2));
+    // On and off it uses up the limit, but not the line for many more.
     for _ in 0..50 {
-        assert_eq!(said(1, now), (4, 1));
-        assert_eq!(said(0, now), (4, 1));
+        said(1, now);
+        said(0, now);
     }
-    assert_eq!(said(20, now), (5, 1));
+    let (alerts, overs) = said(9, now);
+    assert_eq!(alerts, 2 + records::LINES as usize);
+    assert_eq!(said(10, now), (alerts + 1, overs));
     let later = now + records::HOUR;
-    assert_eq!(said(1, later), (6, 1));
-    assert_eq!(said(1, later), (6, 1));
-    assert_eq!(said(0, later), (6, 2));
+    assert_eq!(said(1, later), (alerts + 2, overs));
+    assert_eq!(said(1, later), (alerts + 2, overs));
+    assert_eq!(said(0, later), (alerts + 2, overs + 1));
 }
 
 #[test]

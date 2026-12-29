@@ -256,7 +256,9 @@ struct HeldUp {
     since: Instant,
     /// The highest number said in this hour.
     most: usize,
-    is_said: bool,
+    /// The last number said, none since the line that it is over.
+    said: usize,
+    limit: Limit,
 }
 
 impl HeldUp {
@@ -264,15 +266,17 @@ impl HeldUp {
         Self {
             since: now,
             most: 0,
-            is_said: false,
+            said: 0,
+            limit: Limit::new(now),
         }
     }
 
-    /// Said once an hour, and at once when it is twice as many: a guest that looks held up on and off
-    /// can't use up the line of a host that holds up others.
+    /// Said once an hour, when it begins again and when it is more; the last two within a limit. Twice the
+    /// hour's highest number is said whatever the limit: guests that look held up on and off can use up
+    /// its lines, but not hide that the host holds up many more.
     fn look(&mut self, vms: usize, now: Instant) {
         if vms == 0 {
-            if std::mem::take(&mut self.is_said) {
+            if std::mem::take(&mut self.said) > 0 {
                 info!("disk check: the host holds up no VM's disk any more");
             }
             return;
@@ -280,13 +284,14 @@ impl HeldUp {
         if now.duration_since(self.since) >= records::HOUR {
             self.most = 0;
         }
-        if vms < (2 * self.most).max(1) {
+        let is_far_more = vms >= (2 * self.most).max(1);
+        if !is_far_more && (vms <= self.said || self.limit.may_say(now).is_none()) {
             return;
         }
         if self.most == 0 {
             self.since = now;
         }
-        (self.most, self.is_said) = (vms, true);
+        (self.most, self.said) = (self.most.max(vms), vms);
         error!(
             vms,
             "disk check: the host holds up VMs' disks; nothing is done about it"
