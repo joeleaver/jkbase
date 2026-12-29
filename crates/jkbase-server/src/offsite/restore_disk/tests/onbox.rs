@@ -5,15 +5,26 @@ use super::*;
 use crate::disk_copier::DiskCopier;
 use crate::disk_copier::onbox::{adopted, cleared, no_harm_done, write_record};
 use crate::disk_moves::onbox::losetup;
-use crate::disk_moves::onbox::real_vm::{boot, check_found, confirmed, start, wait_for};
+use crate::disk_moves::onbox::real_vm::{Real, boot, check_found, confirmed, start, wait_for};
 use jkbase_common::vm_role::VmRole;
 use std::sync::Arc;
 
-/// The loop of a restored disk; it goes with the test, after the VM on it.
-struct Attached(PathBuf);
+/// The loop of a restored disk, and that disk; it goes with the test, after the VM on it.
+pub(super) struct Attached(pub(super) PathBuf, PathBuf);
+
+impl Attached {
+    pub(super) fn to(disk: &Path) -> Self {
+        Self(losetup(disk), disk.into())
+    }
+}
 
 impl Drop for Attached {
     fn drop(&mut self) {
+        // The command may have released it: its number can be anybody's by now.
+        let on = jkbase_substrate::loops_using(&self.1).unwrap_or_default();
+        if !on.iter().any(|l| Path::new(l) == self.0) {
+            return;
+        }
         let _ = std::process::Command::new("losetup")
             .arg("-d")
             .arg(&self.0)
@@ -35,7 +46,32 @@ fn a_running_apps_disk_comes_back_on_an_empty_machine() {
     let Some(mut real) = boot("restore") else {
         return;
     };
-    write_record(&real);
+    let (l, heard) = restored(&mut real);
+    let id = real.s.id.clone();
+
+    let on = Attached::to(&l.disk(&id));
+    let mut vm = real.rt.block_on(start(&real.s, &on.0, "run-restored"));
+    let log = vm.log_path().to_path_buf();
+    wait_for(&log, 3);
+    check_found(&log, heard);
+
+    // No VM where this data directory's are: not the command's to stop.
+    let inode = || l.disk(&id).metadata().unwrap().ino();
+    let was = inode();
+    let replace = ["--project", &id, "--newest", "--replace", "--yes"];
+    let r = real.rt.block_on(l.run(&replace));
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert!(r.err.contains("the disk is in use (/dev/loop"), "{}", r.err);
+    assert_eq!((inode(), l.kept(&id).len()), (was, 0));
+    wait_for(&log, confirmed(&log) + 3);
+    no_harm_done(&log);
+    real.rt.block_on(vm.stop()).unwrap();
+}
+
+/// The disk of `real`, copied by the job while its VM runs, is put by the command onto an empty machine,
+/// under `real`'s directory. Also how much was confirmed before the copy. The VM is stopped.
+pub(super) fn restored(real: &mut Real) -> (New, usize) {
+    write_record(real);
     let (id, dir) = (real.s.id.clone(), real.s.dir.clone());
     // The lab's disk isn't where a server keeps it, and that is where the job looks for one.
     let disks = vm_paths::data_disks(&dir, VmRole::App);
@@ -78,21 +114,5 @@ fn a_running_apps_disk_comes_back_on_an_empty_machine() {
     assert!(out.contains(&format!("In place: {id}.")), "{out}");
     // Else restore-db would never pass over a database here.
     assert!(l.mark(&id).is_some(), "the mark doesn't hold");
-
-    let on = Attached(losetup(&l.disk(&id)));
-    let mut vm = real.rt.block_on(start(&real.s, &on.0, "run-restored"));
-    let log = vm.log_path().to_path_buf();
-    wait_for(&log, 3);
-    check_found(&log, heard);
-
-    let inode = || l.disk(&id).metadata().unwrap().ino();
-    let was = inode();
-    let replace = ["--project", &id, "--newest", "--replace", "--yes"];
-    let r = real.rt.block_on(l.run(&replace));
-    assert_eq!(r.code, 1, "{}", r.out);
-    assert!(r.err.contains("the disk is in use (/dev/loop"), "{}", r.err);
-    assert_eq!((inode(), l.kept(&id).len()), (was, 0));
-    wait_for(&log, confirmed(&log) + 3);
-    no_harm_done(&log);
-    real.rt.block_on(vm.stop()).unwrap();
+    (l, heard)
 }

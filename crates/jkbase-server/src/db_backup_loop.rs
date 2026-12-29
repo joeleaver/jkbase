@@ -34,8 +34,8 @@ struct Due {
 /// The deployed databases due at `now_ms`, but for those being backed up already (single-flight,
 /// shared with on-demand).
 fn all_due(store: &Store, now_ms: u64) -> Vec<Due> {
-    let projects = match store.list_projects() {
-        Ok(p) => p,
+    let projects = match store.projects_read() {
+        Ok(p) => p.read,
         Err(e) => {
             warn!(error = %e, "automatic db-backups: could not list projects");
             return Vec::new();

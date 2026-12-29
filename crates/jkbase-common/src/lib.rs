@@ -17,6 +17,8 @@ pub mod egress;
 pub mod l4_transit;
 pub mod layers;
 pub mod logs;
+/// How a project's mailboxes stand in the nightly copies.
+pub mod mail_backup;
 /// The canonical form of a mail address (suppression, events, inbound rows, dedup).
 pub mod mail_address;
 /// Submission peer attestation (M3): the accepted socket over `SCM_RIGHTS`, never an address.
@@ -43,6 +45,9 @@ pub mod source_globs;
 /// unchanged so every existing `jkbase_common::sigv4::…` call site still resolves
 /// and there remains exactly ONE implementation (byte-identical, no divergence).
 pub use jkbase_sigv4 as sigv4;
+/// The mail disks that restores replaced. Unix-only like [`storage`], which counts them.
+#[cfg(unix)]
+pub mod kept_mail_disks;
 /// Host-side disk accounting (allocated blocks, dev/ino hardlink dedup) — Unix-only, and only the
 /// server uses it; gated so the CLI still builds for Windows.
 #[cfg(unix)]

@@ -24,6 +24,7 @@ mod backup_take_back;
 mod backup_verdict;
 mod bandwidth_block;
 mod builds;
+mod catalogue_read;
 mod copy_check;
 mod copy_limit;
 mod control_copy;
@@ -42,6 +43,7 @@ mod index_backup;
 mod keeper_reports;
 mod l4_ports;
 mod mail_approval;
+mod mail_disk_copy;
 mod mail_domain_sweep;
 mod mail_domains;
 mod mail_events;
@@ -77,6 +79,7 @@ mod mailbox_plane;
 mod mailbox_probe;
 mod mailbox_rcpt;
 mod mailbox_restore;
+mod mailbox_restore_steps;
 mod mailbox_rules;
 mod mailbox_upgrade;
 mod mailbox_vm;
@@ -111,6 +114,7 @@ pub use backup_ledger::*;
 pub use backup_notices::*;
 pub use backup_verdict::*;
 pub use builds::*;
+pub use catalogue_read::*;
 pub use copy_presence::*;
 pub use data_keys::*;
 pub use db_access::*;
@@ -125,6 +129,7 @@ pub use hosts::*;
 pub use keeper_reports::*;
 pub use l4_ports::*;
 pub use mail_approval::*;
+pub use mail_disk_copy::*;
 pub use mail_domain_sweep::*;
 pub use mail_domains::*;
 pub use mail_events::*;
@@ -153,6 +158,7 @@ pub use mailbox_probe::*;
 pub use mailbox_rcpt::*;
 pub use mailbox_passwords::*;
 pub use mailbox_restore::*;
+pub use mailbox_restore_steps::*;
 pub use mailbox_rules::{By, MailboxRefusal, OFFICIAL_NAMES};
 pub use mailbox_upgrade::*;
 pub use mailbox_vm::*;
@@ -212,6 +218,7 @@ impl Store {
         let mail_approved = Store::backfill_mail_approvals_in(&txn)?;
         let incarnations = db_incarnation::backfill(&txn)?;
         let copies_indexed = backup_catalogue::backfill_copies_by_record(&txn)?;
+        let mail_disks_retired = mail_disk_copy::retire_orphans(&txn)?;
         let (owners_added, owners_dropped) = project_owners::reconcile(&txn)?;
         txn.commit()?;
         if backfilled > 0 {
@@ -224,6 +231,12 @@ impl Store {
             tracing::info!(
                 count = copies_indexed,
                 "indexed existing backup copies by record"
+            );
+        }
+        if mail_disks_retired > 0 {
+            tracing::info!(
+                count = mail_disks_retired,
+                "retired the backups of mail disks an older server deleted"
             );
         }
         if owners_added + owners_dropped > 0 {

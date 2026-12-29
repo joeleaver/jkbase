@@ -3,8 +3,10 @@
 //! Everything of a mail VM goes by its project's name, which can get another plane and another
 //! owner. So a file beside each disk names the plane it was made for (P0-MBX-HOST), written before
 //! the disk is: **a disk that names nobody, or somebody else, is never booted and never deleted**,
-//! whatever the store says. The store may have been put back from a backup and know less.
+//! whatever the store says. The store may have been put back from a backup and know less. For a disk
+//! that was itself put back, the file says that too ([`super::restore_mark`]).
 
+use super::restore_mark::{self, Mark};
 use crate::vm_identity::{VmRole, vm_id};
 use anyhow::{Context, Result, ensure};
 use jkbase_common::vm_paths;
@@ -12,34 +14,84 @@ use jkbase_control::store::{MailVmLeft, MailboxPlane};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-fn marker(data_dir: &Path, project: &str) -> PathBuf {
+pub(crate) fn marker(data_dir: &Path, project: &str) -> PathBuf {
     let id = vm_id(project, VmRole::Mail);
     vm_paths::data_disks(data_dir, VmRole::Mail).join(format!("{id}.mbx"))
 }
 
-pub(super) fn disk(data_dir: &Path, project: &str) -> PathBuf {
+pub(crate) fn disk(data_dir: &Path, project: &str) -> PathBuf {
     let id = vm_id(project, VmRole::Mail);
     vm_paths::data_disks(data_dir, VmRole::Mail).join(format!("{id}.img"))
 }
 
-/// The plane the disk of `project` was made for.
-fn owner(data_dir: &Path, project: &str) -> Result<Option<String>> {
-    let path = marker(data_dir, project);
-    match std::fs::read_to_string(&path) {
-        Ok(id) => Ok(Some(id)),
+pub(super) fn read(path: &Path) -> Result<Option<String>> {
+    match std::fs::read(path) {
+        // Whose it is must be told though what follows is damaged: or it could never be deleted.
+        Ok(text) => Ok(Some(String::from_utf8_lossy(&text).into_owned())),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
 }
 
-/// Whether the files in the places of its project are `plane`'s.
+/// `text` at `path`, whole or not at all, and for good.
+pub(super) fn write(path: &Path, text: &str) -> Result<()> {
+    let dir = path.parent().context("a marker is in a directory")?;
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let mut file = std::fs::File::create(&tmp)?;
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// The plane the disk of `project` was made for, and the mark of its restore. A mark that can't be read
+/// is an error: it may say that the disk must not boot.
+pub(super) fn owner_and_mark(
+    data_dir: &Path,
+    project: &str,
+) -> Result<Option<(String, Option<Mark>)>> {
+    let path = marker(data_dir, project);
+    let Some(text) = read(&path)? else {
+        return Ok(None);
+    };
+    // An id that is damaged is nobody's here; `restore-disk` names such a disk, with the way out.
+    let Some((id, mark)) = text.split_once('\n') else {
+        return Ok(Some((text, None)));
+    };
+    let mark = serde_json::from_str(mark);
+    let mark = mark.with_context(|| format!("the mark in {} can't be read", path.display()))?;
+    Ok(Some((id.into(), Some(mark))))
+}
+
+/// The plane the disk of `project` was made for.
+pub(crate) fn owner(data_dir: &Path, project: &str) -> Result<Option<String>> {
+    let text = read(&marker(data_dir, project))?;
+    Ok(text.map(|t| t.split('\n').next().unwrap_or_default().to_string()))
+}
+
+/// Whether the files in the places of its project are `plane`'s. `Err` while its disk is being put back:
+/// what the row says of an upgrade was of the disk before.
 pub(super) fn are_of(data_dir: &Path, plane: &MailboxPlane) -> Result<bool> {
+    ensure!(
+        restore_mark::unfinished(data_dir, plane)?.is_none(),
+        "the mail disk of {} was put back from a copy, and isn't through",
+        plane.project_id
+    );
     Ok(owner(data_dir, &plane.project_id)?.as_deref() == Some(&plane.mbx_id))
 }
 
 /// `Ok` if what is there is `plane`'s. One that was ever `on` has a disk: without it, its mail
-/// is gone, and an empty one must not take its place in silence, whatever its state is by now.
-pub(super) fn check(data_dir: &Path, plane: &MailboxPlane) -> Result<()> {
+/// is gone, and an empty one must not take its place in silence, whatever its state is by now. One that
+/// was put back has to be through ([`restore_mark::may_boot`]).
+pub(crate) fn check(data_dir: &Path, plane: &MailboxPlane) -> Result<()> {
+    check_for(data_dir, plane, None)
+}
+
+/// The same for a boot that carries out the steps after the restore `steps`, if there is one.
+pub(super) fn check_for(data_dir: &Path, plane: &MailboxPlane, steps: Option<u64>) -> Result<()> {
     let project = &plane.project_id;
     let owner = owner(data_dir, project)?;
     ensure!(
@@ -47,6 +99,7 @@ pub(super) fn check(data_dir: &Path, plane: &MailboxPlane) -> Result<()> {
         "the mail disk of {project} is of {owner:?}, not of {}",
         plane.mbx_id
     );
+    restore_mark::may_boot(data_dir, plane, steps)?;
     ensure!(
         !plane.had_disk() || disk(data_dir, project).try_exists()?,
         "the mail disk of {project} is missing"
@@ -71,15 +124,7 @@ pub(super) fn claim(data_dir: &Path, plane: &MailboxPlane, first: bool) -> Resul
             && !image.try_exists()?,
         "files of another mail VM ({owner:?}) are in the places of {project}'s"
     );
-    let path = marker(data_dir, project);
-    std::fs::create_dir_all(path.parent().context("a marker is in a directory")?)?;
-    let tmp = path.with_extension("mbx.tmp");
-    let mut file = std::fs::File::create(&tmp)?;
-    std::io::Write::write_all(&mut file, plane.mbx_id.as_bytes())?;
-    file.sync_all()?;
-    std::fs::rename(&tmp, &path)?;
-    std::fs::File::open(path.parent().context("a marker is in a directory")?)?.sync_all()?;
-    Ok(())
+    write(&marker(data_dir, project), &plane.mbx_id)
 }
 
 /// Whether the files in `project`'s places may be deleted for `left`, all the planes of that
@@ -104,6 +149,7 @@ pub(super) fn may_delete(data_dir: &Path, project: &str, left: &[MailVmLeft]) ->
 
 /// The last of a removal.
 pub(super) fn unclaim(data_dir: &Path, project: &str) -> Result<()> {
+    restore_mark::remove(data_dir, project)?;
     match std::fs::remove_file(marker(data_dir, project)) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e).context("remove the disk's marker"),
         _ => Ok(()),

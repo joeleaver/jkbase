@@ -129,7 +129,8 @@ fn render(s: &BackupSummary, now: u64) -> Vec<String> {
     } else {
         out.push(format!("Backups of '{id}' off the server: OFF."));
         let copied = |i: &BackedUp| i.nightly.is_some() || i.hourly.is_some();
-        let lost = match s.items.iter().any(copied) {
+        let mail = s.mail.as_ref().is_some_and(|m| m.last_copy.is_some());
+        let lost = match mail || s.items.iter().any(copied) {
             true => "what changed since the copies below is on its disks alone",
             false => "if its disks are lost, so is this project's data",
         };
@@ -141,7 +142,33 @@ fn render(s: &BackupSummary, now: u64) -> Vec<String> {
     for item in &s.items {
         copies(item, s.on, now, &mut out);
     }
-    if s.on && s.items.is_empty() {
+    if let Some(m) = &s.mail {
+        let lines = super::backup_mail::lines(m, now);
+        out.extend(lines.iter().enumerate().map(|(i, l)| match i {
+            0 => format!("  Mail:       {l}"),
+            _ => format!("{INDENT}{l}"),
+        }));
+    }
+    for kind in &s.unreadable {
+        let what = match kind.as_str() {
+            "files" => "files",
+            "database" => "the database",
+            "disk" => "the data disk",
+            "limit" => "the account's limit",
+            _ => {
+                "something of this project's; it may be any of the above, or what is missing there"
+            }
+        };
+        let but = match kind.as_str() {
+            "limit" => "",
+            _ => " It may be going without new copies.",
+        };
+        out.push(format!(
+            "  CAN'T TELL: {what}: the server can't read its own records of it.{but} The platform \
+             operator is told."
+        ));
+    }
+    if s.on && s.items.is_empty() && s.mail.is_none() && s.unreadable.is_empty() {
         out.push("  Copies:     none: the project has no object store or database to copy".into());
     }
     if s.on && !s.not_covered.is_empty() {
@@ -223,7 +250,6 @@ fn copies(item: &BackedUp, on: bool, now: u64, out: &mut Vec<String>) {
     let label = match item.kind.as_str() {
         "files" => "Files:".into(),
         "database" => "Database:".into(),
-        "mail" => "Mail:".into(),
         "disk" => "Data disk:".into(),
         other => format!("{}:", printable(other)),
     };
@@ -347,7 +373,7 @@ fn waiting(f: &FilesWaiting, last: Option<u64>, now: u64, out: &mut Vec<String>)
             "{INDENT}A restore brings files back {restored}, without those."
         )),
         LastCopy::Unknown => out.push(format!(
-            "{INDENT}Whether the last copy has every change, this version of jkbase can't tell."
+            "{INDENT}Whether the last copy has every change, jkbase can't tell."
         )),
         LastCopy::Current | LastCopy::NoStore => {}
     }

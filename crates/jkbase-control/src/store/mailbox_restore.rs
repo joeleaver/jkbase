@@ -18,7 +18,7 @@ use super::mail_marketing::sha256_hex;
 use super::mailbox_plane::entry;
 use super::*;
 use anyhow::ensure;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 /// A letter that waited in the copy's queue, to be shown to the project's admin. The guest's words,
 /// cut to a length and without control characters.
@@ -62,7 +62,8 @@ pub struct Restore {
     pub through_unix: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cancelled: Vec<CancelledLetter>,
-    /// So many letters beyond those listed.
+    /// About so many letters beyond those listed: one that comes back after hundreds of others is
+    /// counted again.
     #[serde(default)]
     pub cancelled_more: u64,
     /// The last of those, by a hash of the id: after a kill the last portion is listed again, and must
@@ -72,6 +73,22 @@ pub struct Restore {
     /// The mailboxes the copy didn't have, by id: made again, empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remade: Vec<String>,
+    /// While the hold lasts: why the steps didn't get through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<StepsFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_dropped: Option<QueueDropped>,
+    /// Since when no letter of the queue has a parked recipient. `None` once the hold is through: there
+    /// may be some. So also after an older server, which drops this field, and it is only asked again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_cleared_unix: Option<u64>,
+}
+
+impl Restore {
+    /// Whether letters may wait that nothing but the host's clearing removes.
+    pub fn may_have_parked(&self) -> bool {
+        self.through_unix.is_some() && self.parked_cleared_unix.is_none()
+    }
 }
 
 /// Outcome of [`Store::hold_restored_mail`].
@@ -84,14 +101,18 @@ pub enum RestoreHold {
     Through(MailboxPlane),
 }
 
-fn plain(said: &str) -> String {
+pub(super) fn plain(said: &str, most: usize) -> String {
     let plain = said.chars().filter(|c| !c.is_control());
-    plain.take(Store::RESTORE_WORD_MOST).collect()
+    plain.take(most).collect()
+}
+
+fn word(said: &str) -> String {
+    plain(said, Store::RESTORE_WORD_MOST)
 }
 
 /// Two ids never become one by being cut.
 fn plain_id(said: &str) -> String {
-    let id = plain(said);
+    let id = word(said);
     match id == said {
         true => id,
         false => format!("{id}~{}", &sha256_hex(said.as_bytes())[..16]),
@@ -106,6 +127,34 @@ fn mark(id: &str) -> String {
 /// What it takes on the plane's row.
 fn size(l: &CancelledLetter) -> usize {
     serde_json::to_vec(l).map_or(usize::MAX, |l| l.len())
+}
+
+/// `listed` came again, as `l`, maybe for others too: the queue was dropped since, or a mailbox deleted.
+/// Who can't be named, for the limits of a letter or of the `room` left, is counted: at least so many, as
+/// nobody knows whom an earlier count meant. The same again changes nothing. The room left.
+fn add_recipients(listed: &mut CancelledLetter, l: &CancelledLetter, room: usize) -> usize {
+    let count = |l: &CancelledLetter| l.to_more.saturating_add(l.to.len() as u64);
+    let (had, before) = (count(listed), size(listed));
+    let mut unnamed = 0;
+    for a in l.to.iter().map(|a| word(a)) {
+        if listed.to.contains(&a) {
+            continue;
+        }
+        if listed.to.len() >= Store::CANCELLED_TO {
+            unnamed += 1;
+            continue;
+        }
+        listed.to.push(a);
+        if size(listed).saturating_sub(before) > room {
+            listed.to.pop();
+            unnamed += 1;
+        }
+    }
+    let named = listed.to.len() as u64;
+    let all = had.max(count(l)).max(named + unnamed);
+    // Of a few bytes, whatever the room: `CANCELLED_LISTED` bounds how often.
+    listed.to_more = all - named;
+    room.saturating_sub(size(listed).saturating_sub(before))
 }
 
 impl Upgrade {
@@ -168,7 +217,7 @@ impl Store {
     const CANCELLED_TO: usize = 10;
     /// Letters in one portion. As many as `jkbase_mail_admin::QUEUE_PORTION`.
     pub const CANCELLED_AT_ONCE: usize = 100;
-    const RESTORE_WORD_MOST: usize = 100;
+    pub(super) const RESTORE_WORD_MOST: usize = 100;
 
     /// The disk of the plane `mbx_id` is the one restored at `restored_at`, or is about to be, and
     /// isn't through. May be said again: nothing changes then, and one that is through is never held
@@ -202,6 +251,9 @@ impl Store {
             cancelled_more: 0,
             cancelled_marks: Vec::new(),
             remade: Vec::new(),
+            failure: None,
+            queue_dropped: None,
+            parked_cleared_unix: None,
         });
         plane.upgrade = plane.upgrade.take().and_then(|u| u.after_restore(now));
         // An empty disk must never take its place.
@@ -220,10 +272,37 @@ impl Store {
         Ok(RestoreHold::Held(plane))
     }
 
+    /// The restore `restored_at` was given up before its disk was in place: the one from before stays, and
+    /// needs no steps. The row may still hold an earlier run of it that was cut short too. Nothing if it
+    /// holds a later one, or none.
+    pub fn give_up_mail_restore(
+        &self,
+        project_id: &str,
+        mbx_id: &str,
+        restored_at: u64,
+        now: u64,
+    ) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        let plane = Self::plane_bound_in(&txn, project_id)?.filter(|p| p.mbx_id == mbx_id);
+        let up_to =
+            |p: &MailboxPlane| (p.restore.as_ref()).is_some_and(|r| r.restored_at <= restored_at);
+        let Some(mut plane) = plane.filter(|p| p.in_restore() && up_to(p)) else {
+            return Ok(());
+        };
+        plane.restore = None;
+        plane.go(plane.state);
+        Self::put_plane_in(&txn, &plane)?;
+        Self::log_mailbox_change_in(&txn, mbx_id, entry(now, "operator", "restore given up"))?;
+        txn.commit()?;
+        Ok(())
+    }
+
     /// List a portion of the letters, **before** any of it is cancelled; the next one only when this
     /// one is gone from the queue. So after a kill the last portion alone can come again, in one or
     /// two, and each letter is in the list, with the `now` it first came, or counted in
-    /// `cancelled_more`, once. `None`: the plane changed since `seen`; then cancel nothing.
+    /// `cancelled_more`, there once unless hundreds of others came between. One that comes
+    /// again for more people is listed for them too.
+    /// `None`: the plane changed since `seen`; then cancel nothing.
     pub fn list_cancelled_mail(
         &self,
         seen: &MailboxPlane,
@@ -236,12 +315,19 @@ impl Store {
             letters.len()
         );
         self.note_restore(seen, |r| {
-            let mut seen: HashSet<String> = r.cancelled.iter().map(|c| c.id.clone()).collect();
+            let mut at: HashMap<String, usize> = HashMap::new();
+            at.extend(
+                r.cancelled
+                    .iter()
+                    .enumerate()
+                    .map(|(n, c)| (c.id.clone(), n)),
+            );
             let has: usize = r.cancelled.iter().map(size).sum();
             let mut room = Self::CANCELLED_BYTES.saturating_sub(has);
             for l in letters {
                 let (id, mark) = (plain_id(&l.id), mark(&l.id));
-                if seen.contains(&id) {
+                if let Some(n) = at.get(&id) {
+                    room = add_recipients(&mut r.cancelled[*n], l, room);
                     continue;
                 }
                 // It moves to the end: one that the VM won't let go comes in portion after portion.
@@ -253,9 +339,9 @@ impl Store {
                 let cut = l.to.len().saturating_sub(Self::CANCELLED_TO) as u64;
                 let l = CancelledLetter {
                     id: id.clone(),
-                    to: to.map(|a| plain(a)).collect(),
+                    to: to.map(|a| word(a)).collect(),
                     to_more: l.to_more.saturating_add(cut),
-                    from: l.from.as_deref().map(plain),
+                    from: l.from.as_deref().map(word),
                     queued_unix: l.queued_unix,
                     cancelled_unix: Some(now),
                 };
@@ -264,7 +350,7 @@ impl Store {
                     r.cancelled_marks.push(mark);
                     continue;
                 }
-                seen.insert(id);
+                at.insert(id, r.cancelled.len());
                 room -= size(&l);
                 r.cancelled.push(l);
             }
@@ -290,7 +376,7 @@ impl Store {
     }
 
     /// Not a change of state: whoever works on the plane goes on.
-    fn note_restore(
+    pub(super) fn note_restore(
         &self,
         seen: &MailboxPlane,
         note: impl FnOnce(&mut Restore),
@@ -329,6 +415,7 @@ impl Store {
         if let Some(r) = plane.restore.as_mut() {
             r.through_unix = Some(now);
             r.cancelled_marks = Vec::new();
+            r.failure = None;
         }
         plane.go(PlaneState::On);
         Self::put_plane_in(&txn, &plane)?;

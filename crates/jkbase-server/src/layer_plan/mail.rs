@@ -133,11 +133,10 @@ pub(crate) fn mail_facts_of(image: &Path) -> Result<Option<MailboxFacts>> {
     if !image.exists() {
         return Ok(None);
     }
-    let facts = read_baked(image, MailboxFacts::FILE)?.context("the mail image has no facts")?;
-    // Not the parser's words: they may quote the secret.
-    serde_json::from_slice(&facts)
+    MailboxFacts::find(|name| read_baked(image, name))?
+        .context("the mail image has no facts")?
         .map(Some)
-        .map_err(|_| anyhow::anyhow!("the mail image's facts can't be read"))
+        .map_err(|e| anyhow::anyhow!("the mail image: {e}"))
 }
 
 /// Make `image` say `facts`; nothing if it does. Only while its VM is down.
@@ -154,6 +153,23 @@ pub(crate) fn write_mail_image(store_dir: &Path, facts: &MailboxFacts, image: &P
         None => plan_from_store(store_dir)?,
     };
     write_new_mail_image(&plan, facts, image)
+}
+
+/// Make `image` say `facts` and have the store's layers, whatever it had, also if that can't be read any
+/// more; nothing if it is so. For a restored disk: an upgrade needs a plane that serves, so none could give
+/// it another version while an old one keeps it from serving. Only while its VM is down.
+pub(crate) fn write_newest_mail_image(
+    store_dir: &Path,
+    facts: &MailboxFacts,
+    image: &Path,
+) -> Result<()> {
+    let new = plan_from_store(store_dir)?;
+    let has = plan_of_image(image).ok().flatten();
+    let says = mail_facts_of(image).ok().flatten();
+    if has.is_some_and(|has| has.layer_paths == new.layer_paths) && says.as_ref() == Some(facts) {
+        return Ok(());
+    }
+    write_new_mail_image(&new, facts, image)
 }
 
 /// The store's layers, if they aren't those of `image`, which an upgrade is to give it.
@@ -180,7 +196,7 @@ pub(crate) fn write_new_mail_image(
     let (stage, tmp) = (work.join("stage"), work.join("image"));
     {
         private_dir(&stage)?;
-        write_fresh(&stage.join(MailboxFacts::FILE), &serde_json::to_vec(facts)?)?;
+        write_fresh(&stage.join(facts.file()), &serde_json::to_vec(facts)?)?;
         write_fresh(
             &stage.join(RuntimeLayers::FILE),
             &serde_json::to_vec_pretty(&plan.runtime_layers)?,

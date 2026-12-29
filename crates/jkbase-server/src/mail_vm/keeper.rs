@@ -7,13 +7,14 @@
 //! client sessions are cut, the VM is proven dead, what belongs to it is removed, and only then is
 //! the store told, which frees its memory and the project's name.
 
+use super::after_restore::{self, AfterRestore, ByVm};
 use super::boot::{self, Platform};
 use super::pace::{Pace, Try};
 use super::reconcile::Tcp;
 use super::room::Room;
 use super::versions::{Guest, Versions};
 use super::watch::{self, Seen};
-use super::{available, forward, places, stop, upgrade};
+use super::{available, forward, places, restored, stop, upgrade};
 use crate::boot::Planes;
 use crate::cli::Args;
 use crate::layer_plan;
@@ -25,14 +26,16 @@ use jkbase_common::vm_paths;
 use jkbase_control::store::{MailboxPlane, PlaneState, PlaneStep, Store, UpgradeStep};
 use jkbase_proxy::DomainMap;
 use jkbase_proxy::mail_ports::sessions::MailSessions;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex as SyncMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Semaphore};
 use tracing::{error, info, warn};
 
 const EVERY: Duration = Duration::from_secs(5);
+/// How often the log says that a restore keeps a mail VM down.
+const HOLD_TOLD_EVERY: Duration = Duration::from_secs(3600);
 /// Cold boots at once, on the whole host; and as many ends beside them. A boot may take minutes,
 /// as long as its guest likes.
 const AT_ONCE: usize = 2;
@@ -46,7 +49,11 @@ pub(crate) struct Keeper {
     pub(super) about: Platform,
     pub(super) room: Arc<Room>,
     pub(super) versions: Arc<dyn Versions>,
+    pub(super) after_restore: Arc<dyn AfterRestore>,
     notes: SyncMutex<Notes>,
+    /// Held from the last look at what the operator said of a restore until that is through, and while
+    /// the operator says it: so what is on record as asked for is carried out.
+    pub(super) restore_ends: Mutex<()>,
     pub(super) boots: Semaphore,
     pub(super) ends: Semaphore,
     /// The store has no more than one begin; its copy may take long, and no boot waits for it.
@@ -57,10 +64,28 @@ pub(crate) struct Keeper {
 struct Notes {
     /// Projects at a step.
     busy: HashSet<String>,
+    /// Projects whose parked letters are cleared, beside their steps.
+    clearing: HashSet<String>,
     pace: Pace,
-    /// Planes whose image was compared with the facts of this server.
-    facts_seen: HashSet<String>,
+    /// Planes whose image has the facts of this server, and what of a restore was in them.
+    facts_seen: HashMap<String, RestoreFacts>,
+    /// Of each plane kept down by a restore: which one was told, and when.
+    holds_told: HashMap<String, (Hold, Instant)>,
 }
+
+/// What the log says of a plane that a restore keeps down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hold {
+    /// The restore of then, by its name.
+    Lasts(u64),
+    /// Its steps have failed for too long.
+    TooLong(u64),
+    CantTell,
+}
+
+/// What the facts say of a restore: when it was, and whether its hold lasts. All of them that changes
+/// while this server runs.
+type RestoreFacts = (Option<u64>, bool);
 
 /// What a project needs next.
 #[derive(Debug, PartialEq, Eq)]
@@ -77,8 +102,10 @@ enum Next {
     Boot,
     /// It failed: back to `starting`.
     Retry,
-    /// Down and up again, for this.
-    Again(&'static str),
+    /// Down and up again, for a larger disk.
+    Grow,
+    /// Down and up again, for other facts.
+    Tell,
     /// It sleeps, and its disk is gone: `failed`, for no start can help.
     Lost,
     /// It should be running and isn't: down for good, then an ordinary boot.
@@ -125,8 +152,9 @@ fn next(left: bool, plane: Option<&MailboxPlane>, differs: Differs) -> Next {
         PlaneState::Failed => Next::Retry,
         PlaneState::On if differs.dead => Next::Revive,
         PlaneState::On if differs.disk_lost => Next::Lost,
-        PlaneState::On if differs.disk_grows => Next::Again("a larger disk"),
-        PlaneState::On if differs.facts => Next::Again("other facts"),
+        // Before the disk, whose room may never come: it can be what ends a restore's hold.
+        PlaneState::On if differs.facts => Next::Tell,
+        PlaneState::On if differs.disk_grows => Next::Grow,
         PlaneState::Upgrading if just_begun(plane) => Next::Upgrade,
         // A newer version's state isn't ours.
         PlaneState::On | PlaneState::Upgrading | PlaneState::Unknown => Next::Nothing,
@@ -157,7 +185,9 @@ impl Keeper {
             },
             room: Arc::default(),
             versions: Arc::new(Guest(Tcp)),
+            after_restore: Arc::new(ByVm(Tcp)),
             notes: SyncMutex::default(),
+            restore_ends: Mutex::default(),
             boots: Semaphore::new(AT_ONCE),
             ends: Semaphore::new(AT_ONCE),
             upgrades: Semaphore::new(1),
@@ -181,7 +211,9 @@ impl Keeper {
             about,
             room: Arc::default(),
             versions: Arc::new(Guest(Tcp)),
+            after_restore: Arc::new(ByVm(Tcp)),
             notes: SyncMutex::default(),
+            restore_ends: Mutex::default(),
             boots: Semaphore::new(AT_ONCE),
             ends: Semaphore::new(AT_ONCE),
             upgrades: Semaphore::new(1),
@@ -193,38 +225,51 @@ impl Keeper {
         (plat.store.clone(), plat.data_dir.clone())
     }
 
-    fn pace<T>(&self, ask: impl FnOnce(&mut Pace) -> T) -> T {
+    pub(super) fn pace<T>(&self, ask: impl FnOnce(&mut Pace) -> T) -> T {
         ask(&mut self.notes.lock().unwrap().pace)
     }
 
-    /// Whether the image says something else than this server would. Asked until it doesn't, then
-    /// not again: a running server's own facts don't change.
-    fn facts_differ(&self, store: &Store, data_dir: &Path, plane: &MailboxPlane) -> bool {
-        if self
-            .notes
-            .lock()
-            .unwrap()
-            .facts_seen
-            .contains(&plane.mbx_id)
-        {
+    /// Whether it is time to say `hold` of the plane `mbx_id` again.
+    pub(super) fn tell_hold(&self, mbx_id: &str, hold: Hold) -> bool {
+        let mut notes = self.notes.lock().unwrap();
+        let told = notes.holds_told.get(mbx_id);
+        if told.is_some_and(|(of, when)| *of == hold && when.elapsed() < HOLD_TOLD_EVERY) {
             return false;
         }
-        let settled = || {
-            let mut notes = self.notes.lock().unwrap();
-            notes.facts_seen.insert(plane.mbx_id.clone());
-            false
-        };
+        notes
+            .holds_told
+            .insert(mbx_id.into(), (hold, Instant::now()));
+        true
+    }
+
+    /// Whether the image says something else than this server would. Asked until it doesn't, then
+    /// not again before the plane's restore says something else. What can't be read is no answer: what
+    /// runs is left as it is, and it is asked again later.
+    fn facts_differ(&self, store: &Store, data_dir: &Path, plane: &MailboxPlane) -> bool {
+        let id = &plane.mbx_id;
+        let restore = plane.restore.as_ref();
+        let now: RestoreFacts = (restore.map(|r| r.restored_at), plane.in_restore());
+        {
+            let notes = self.notes.lock().unwrap();
+            if notes.facts_seen.get(id) == Some(&now) || !notes.pace.may(id, Try::Facts) {
+                return false;
+            }
+        }
         let image = vm_paths::metadata_image(data_dir, &vm_id(&plane.project_id, VmRole::Mail));
         match (
             layer_plan::mail_facts_of(&image),
             self.about.facts(store, plane),
         ) {
             (Ok(Some(is)), Ok(should)) if is != should => true,
-            (Ok(Some(_)), Ok(_)) => settled(),
-            // Keep what runs.
+            (Ok(Some(_)), Ok(_)) => {
+                let mut notes = self.notes.lock().unwrap();
+                notes.facts_seen.insert(id.clone(), now);
+                false
+            }
             (Ok(None), _) | (Err(_), _) | (_, Err(_)) => {
-                warn!(project = %plane.project_id, "mail VM's facts can't be compared; left as they are");
-                settled()
+                warn!(project = %plane.project_id, "mail VM's facts can't be compared; left as they are for now");
+                self.pace(|p| p.tried(id, Try::Facts));
+                false
             }
         }
     }
@@ -290,6 +335,17 @@ impl Keeper {
             true => None,
             false => store.mailbox_plane(project)?,
         };
+        let held = plane.as_ref().filter(|p| {
+            !matches!(
+                p.state,
+                PlaneState::Off | PlaneState::Revoked | PlaneState::Unknown
+            )
+        });
+        if let Some(plane) = held
+            && restored::look(self, plane).await?
+        {
+            return Ok(());
+        }
         if let Some(plane) = &plane
             && let Err(e) = upgrade::expire(&store, &data_dir, plane, unix_now()).await
         {
@@ -311,7 +367,8 @@ impl Keeper {
             Next::Upgrade => (&self.upgrades, self.pace(|p| p.may_end(project))),
             Next::Lost => (&self.ends, true),
             Next::Boot | Next::Retry => (&self.boots, self.pace(|p| p.may(mbx_id, Try::Boot))),
-            Next::Again(_) => (&self.boots, self.pace(|p| p.may(mbx_id, Try::Again))),
+            Next::Grow => (&self.boots, self.pace(|p| p.may(mbx_id, Try::Grow))),
+            Next::Tell => (&self.boots, self.pace(|p| p.may(mbx_id, Try::Facts))),
         };
         if !may {
             return Ok(());
@@ -374,16 +431,30 @@ impl Keeper {
                     self.boot(&store, &plane).await?;
                 }
             }
-            (Next::Again(why), Some(plane)) => {
+            (change @ (Next::Grow | Next::Tell), Some(plane)) => {
                 if blocked(&store, project) {
                     return Ok(());
                 }
+                let tells = change == Next::Tell;
                 // One that serves on without the change isn't restarted for it at every round.
-                self.pace(|p| p.tried(&plane.mbx_id, Try::Again));
+                let what = if tells { Try::Facts } else { Try::Grow };
+                self.pace(|p| p.tried(&plane.mbx_id, what));
                 store.mail_vm_records_readable()?;
                 let wanted = store.mail_disk_mib(project)?;
-                // Asked before it goes down: it serves on with the disk it has.
-                let _room = self.room.reserve(&data_dir, project, wanted)?;
+                // Asked before it goes down: it serves on with the disk it has. With other facts it
+                // starts on that disk if there is no room, as after a crash.
+                let _room = match self.room.reserve(&data_dir, project, wanted) {
+                    Err(e) if tells => {
+                        warn!(%project, error = %format!("{e:#}"), "mail VM restarts on its disk as it is");
+                        None
+                    }
+                    room => Some(room?),
+                };
+                let why = if tells {
+                    "other facts"
+                } else {
+                    "a larger disk"
+                };
                 info!(%project, why, "mail VM restarts");
                 if let Some(plane) = store.step_mailbox_plane(&plane, PlaneStep::Starting)? {
                     self.boot(&store, &plane).await?;
@@ -458,6 +529,17 @@ impl Keeper {
                 let Busy(k, project) = &busy;
                 if let Err(e) = k.step(project).await {
                     error!(%project, error = %format!("{e:#}"), "mail VM: trying again later");
+                    return;
+                }
+                // It takes as long as its VM likes: the next steps don't wait for it.
+                let (k, project) = (k.clone(), project.clone());
+                drop(busy);
+                if !k.notes.lock().unwrap().clearing.insert(project.clone()) {
+                    return;
+                }
+                let clearing = Clearing(k, project);
+                if let Err(e) = after_restore::clear(&clearing.0, &clearing.1).await {
+                    warn!(project = %clearing.1, error = %format!("{e:#}"), "parked letters can't be cleared yet");
                 }
             });
         }
@@ -476,6 +558,15 @@ struct Busy(Arc<Keeper>, String);
 impl Drop for Busy {
     fn drop(&mut self) {
         self.0.notes.lock().unwrap().busy.remove(&self.1);
+    }
+}
+
+/// The same of the clearing.
+struct Clearing(Arc<Keeper>, String);
+
+impl Drop for Clearing {
+    fn drop(&mut self) {
+        self.0.notes.lock().unwrap().clearing.remove(&self.1);
     }
 }
 

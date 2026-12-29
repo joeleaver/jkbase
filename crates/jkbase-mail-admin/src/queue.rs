@@ -16,6 +16,7 @@
 use crate::client::{Client, Dial, Error, broken};
 use crate::ops::{Kind, Op, sound};
 use crate::reconcile::{Access, Wanted};
+use crate::renew::Renewal;
 use chrono::{DateTime, SecondsFormat, Utc};
 use jkbase_common::mailbox::INTERNAL_DOMAIN;
 use serde::Deserialize;
@@ -52,7 +53,7 @@ const TRIES: usize = 5;
 const PAUSE: Duration = Duration::from_secs(1);
 /// For all of a restored queue: 100,000 letters, ten times what the settings let wait, are done if a
 /// call takes 40 ms on average. A VM can draw out every call.
-const PATIENCE: Duration = Duration::from_secs(3600);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(3600);
 /// For [`clear_parked`], which others wait for: as many letters, only read.
 const PATIENCE_PARKED: Duration = Duration::from_secs(15 * 60);
 
@@ -80,7 +81,7 @@ impl OutsideLetter {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Cancelled {
-    /// Letters that were listed by this run.
+    /// Letters that were listed, or renewed, by this run.
     pub letters: usize,
     /// Letters that still wait for a mailbox of ours, their outside recipients parked. If there are
     /// any, [`clear_parked`] has to be called later on.
@@ -89,19 +90,19 @@ pub struct Cancelled {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Waits {
-    id: String,
+pub(crate) struct Waits {
+    pub id: String,
     #[serde(default)]
     return_path: String,
     #[serde(default)]
     created_at: Option<String>,
     #[serde(default)]
-    recipients: BTreeMap<String, Recipient>,
+    pub recipients: BTreeMap<String, Recipient>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Recipient {
+pub(crate) struct Recipient {
     status: Status,
     #[serde(default)]
     retry_due: Option<String>,
@@ -120,6 +121,8 @@ struct Status {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct Expires {
+    #[serde(rename = "@type")]
+    kind: String,
     expires_at: Option<String>,
 }
 
@@ -128,14 +131,14 @@ fn time(said: &Option<String>) -> Option<DateTime<Utc>> {
     Some(time.to_utc())
 }
 
-fn date(unix: i64) -> String {
+pub(crate) fn date(unix: i64) -> String {
     let at = DateTime::from_timestamp(unix, 0).unwrap_or(DateTime::<Utc>::MAX_UTC);
     at.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
 /// The dates one restore parks at: its `restored_at`, in whole seconds as the VM keeps them. So who was
 /// parked after an earlier restore, and is still in the copy, is known from who was after this one.
-struct Stamp {
+pub(crate) struct Stamp {
     retry: i64,
     notify: i64,
 }
@@ -158,19 +161,25 @@ impl Stamp {
 
 impl Recipient {
     /// Not through with, one way or the other. A status we don't know counts.
-    fn is_pending(&self) -> bool {
+    pub fn is_pending(&self) -> bool {
         !matches!(&*self.status.kind, "Completed" | "PermanentFailure")
     }
 
-    /// Without those that never come: once its writer had the last notice the VM has the greatest number
-    /// there is for the next one, last in its index, and tells it as a moment before 1970 or as no date.
-    fn dates(&self) -> [Option<DateTime<Utc>>; 3] {
+    /// Given up after a number of tries, whatever date stands beside that.
+    pub fn ends_by_tries(&self) -> bool {
+        self.expires.kind == "Attempts"
+    }
+
+    /// Next try, next notice, end; without those that never come: once its writer had the last notice
+    /// the VM has the greatest number there is for the next one, last in its index, and tells it as a
+    /// moment before 1970 or as no date.
+    pub fn dates(&self) -> [Option<DateTime<Utc>>; 3] {
         let all = [&self.retry_due, &self.notify_due, &self.expires.expires_at];
         all.map(|at| time(at).filter(|at| at.timestamp() >= 0))
     }
 
     /// All three: any of them alone would let something out.
-    fn is_parked(&self) -> bool {
+    pub fn is_parked(&self) -> bool {
         let is = |at: Option<DateTime<Utc>>| at.is_some_and(|at| at.timestamp() >= PARKED_UNIX);
         self.dates().into_iter().all(is)
     }
@@ -208,7 +217,7 @@ impl AllMailboxes {
         Ok(Self(all))
     }
 
-    fn has(&self, address: &str) -> bool {
+    pub(crate) fn has(&self, address: &str) -> bool {
         let address = address.to_ascii_lowercase();
         let Some((local, domain)) = address.rsplit_once('@') else {
             return false;
@@ -220,11 +229,13 @@ impl AllMailboxes {
 }
 
 /// Whom a run is about.
-enum Whom<'a> {
+pub(crate) enum Whom<'a> {
     /// Everybody outside.
     Outside(&'a AllMailboxes, Stamp),
     /// Only who is parked, by any restore.
     Parked,
+    /// Ours, who are to have until then ([`crate::renew`]).
+    Ours(&'a AllMailboxes, DateTime<Utc>),
 }
 
 /// What is to be done about one letter.
@@ -235,10 +246,16 @@ enum Todo {
     Cancel(OutsideLetter),
     /// All were parked, and it waits for nobody any more.
     Finish(OutsideLetter),
+    /// Some of ours have less time than they are to have.
+    Renew(Renewal),
 }
 
 impl Whom<'_> {
     fn todo(&self, letter: Waits) -> Todo {
+        if let Self::Ours(ours, until) = self {
+            let renewal = Renewal::of(letter, ours, *until);
+            return renewal.map_or(Todo::Nothing { parked: false }, Todo::Renew);
+        }
         let (mut to, mut new, mut ours) = (Vec::new(), false, false);
         let all = letter.recipients.into_iter();
         for (address, r) in all.filter(|(_, r)| r.is_pending()) {
@@ -268,15 +285,32 @@ impl Whom<'_> {
             _ => Todo::Nothing { parked },
         }
     }
+}
 
-    /// The changes to a letter by path: what isn't named stays as it is.
-    fn wire(&self, letter: &OutsideLetter) -> Value {
+/// Where a recipient is in a change to its letter.
+pub(crate) fn path(address: &str) -> String {
+    let escaped = address.replace('~', "~0").replace('/', "~1");
+    format!("recipients/{escaped}")
+}
+
+/// A letter something is done about.
+pub(crate) trait Change {
+    fn id(&self) -> &str;
+    /// The changes to it by path: what isn't named stays as it is.
+    fn wire(&self, whom: &Whom) -> Value;
+}
+
+impl Change for OutsideLetter {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn wire(&self, whom: &Whom) -> Value {
         let mut patch = Map::new();
-        for address in &letter.to {
-            let escaped = address.replace('~', "~0").replace('/', "~1");
-            let at = format!("recipients/{escaped}");
-            match self {
-                Self::Outside(_, stamp) if letter.stays => {
+        for address in &self.to {
+            let at = path(address);
+            match whom {
+                Whom::Outside(_, stamp) if self.stays => {
                     let end = serde_json::json!({"@type": "Ttl", "expiresAt": PARKED});
                     patch.insert(format!("{at}/retryDue"), date(stamp.retry).into());
                     patch.insert(format!("{at}/notifyDue"), date(stamp.notify).into());
@@ -313,16 +347,7 @@ where
 {
     let whom = Whom::Outside(mailboxes, Stamp::of(restored_at));
     let mut run = Run::new(client, whom, list);
-    let work = async {
-        loop {
-            (run.changed, run.done.parked) = (false, 0);
-            run.pass(0).await?;
-            if !run.changed {
-                return Ok(run.done);
-            }
-        }
-    };
-    in_time(PATIENCE, work).await
+    in_time(PATIENCE, run.until_done(TOP)).await
 }
 
 /// Remove the letters whose outside recipients [`cancel_outside`] parked and that no mailbox of ours
@@ -333,16 +358,16 @@ pub async fn clear_parked<D: Dial>(client: &Client<D>) -> Result<usize, Error> {
     let mut run = Run::new(client, Whom::Parked, nothing);
     let work = async {
         // Those with a place of their own among the parked; then those that ours hide.
-        run.pass(PARKED_UNIX).await?;
+        run.pass(Span(PARKED_UNIX, TOP)).await?;
         if run.done.parked == 0 {
-            run.pass(0).await?;
+            run.pass(Span(0, TOP)).await?;
         }
         Ok(run.done.parked)
     };
     in_time(PATIENCE_PARKED, work).await
 }
 
-async fn in_time<T>(
+pub(crate) async fn in_time<T>(
     most: Duration,
     work: impl Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
@@ -399,12 +424,13 @@ struct Portion {
     read: usize,
     cancel: Vec<OutsideLetter>,
     finish: Vec<OutsideLetter>,
+    renew: Vec<Renewal>,
     /// Ids that keep their place: with nothing to do about them, or without a letter, as a crash can
     /// leave one.
     stay: usize,
 }
 
-struct Run<'a, D, L> {
+pub(crate) struct Run<'a, D, L> {
     client: &'a Client<D>,
     whom: Whom<'a>,
     list: L,
@@ -418,7 +444,7 @@ where
     L: FnMut(Arc<Vec<OutsideLetter>>) -> F + Send,
     F: Future<Output = anyhow::Result<()>> + Send,
 {
-    fn new(client: &'a Client<D>, whom: Whom<'a>, list: L) -> Self {
+    pub fn new(client: &'a Client<D>, whom: Whom<'a>, list: L) -> Self {
         Self {
             client,
             whom,
@@ -437,17 +463,28 @@ where
         }
     }
 
-    /// Everything due from then on, by spans short enough for one answer each. A letter is only ever put
+    /// All that is due up to then, until a pass over it finds nothing to do.
+    pub async fn until_done(&mut self, end: i64) -> Result<Cancelled, Error> {
+        loop {
+            (self.changed, self.done.parked) = (false, 0);
+            self.pass(Span(0, end)).await?;
+            if !self.changed {
+                return Ok(self.done);
+            }
+        }
+    }
+
+    /// Everything due then, by spans short enough for one answer each. A letter is only ever put
     /// off, never brought forward, so in a queue that is alive too none gets behind the pass unseen: a
     /// place counted from the queue's start would move with each letter that goes.
-    async fn pass(&mut self, start: i64) -> Result<(), Error> {
-        let (mut from, mut long) = (start, TOP);
+    async fn pass(&mut self, all: Span) -> Result<(), Error> {
+        let (mut from, mut long) = (all.0, all.1);
         loop {
-            let span = Span(from, from + long);
+            let span = Span(from, all.1.min(from + long));
             self.step()?;
             let mut page = self.client.waiting(span, 0).await?;
-            if page.full && long > 0 {
-                long /= 2;
+            if page.full && span.1 > span.0 {
+                long = (span.1 - span.0) / 2;
                 continue;
             }
             let mut at = self.settle(&page.ids, span).await?;
@@ -461,7 +498,7 @@ where
                 page = self.client.waiting(span, at).await?;
                 at += self.settle(&page.ids, span).await?;
             }
-            if span.is_last() {
+            if span.1 == all.1 {
                 return Ok(());
             }
             (from, long) = (span.1 + 1, (2 * long + 1).min(TOP));
@@ -485,6 +522,8 @@ where
             }
             self.change(cancel.iter().chain(&portion.finish).collect())
                 .await?;
+            self.done.letters += portion.renew.len();
+            self.change(portion.renew.iter().collect()).await?;
         }
         Ok(stay)
     }
@@ -509,6 +548,13 @@ where
                     }
                     Todo::Cancel(letter) => (&mut portion.cancel, letter),
                     Todo::Finish(letter) => (&mut portion.finish, letter),
+                    // Most keep their place, by the next try. Counted as gone they are only read once more.
+                    Todo::Renew(letter) => {
+                        kept += letter.bytes();
+                        portion.renew.push(letter);
+                        portion.stay -= 1;
+                        continue;
+                    }
                 };
                 kept += letter.bytes();
                 list.push(letter);
@@ -521,9 +567,9 @@ where
         Ok(portion)
     }
 
-    /// Cancel these. "Done" isn't believed: each is read again, and the next portion must not come
+    /// Cancel or renew these. "Done" isn't believed: each is read again, and the next portion must not come
     /// before this one is gone.
-    async fn change(&mut self, mut left: Vec<&OutsideLetter>) -> Result<(), Error> {
+    async fn change<C: Change + Sync>(&mut self, mut left: Vec<&C>) -> Result<(), Error> {
         self.changed |= !left.is_empty();
         for again in 0..TRIES {
             if left.is_empty() {
@@ -534,13 +580,15 @@ where
             }
             let mut still = BTreeSet::new();
             for some in left.chunks(BATCH) {
-                let changes = some.iter().map(|l| (l.id.clone(), self.whom.wire(l)));
+                let changes = some
+                    .iter()
+                    .map(|l| (l.id().to_string(), l.wire(&self.whom)));
                 match self.client.call(Op::ChangeWaiting(changes.collect())).await {
                     // One of them; the look says which.
                     Err(Error::Refused(_)) => {}
                     said => drop(said?),
                 }
-                let ids: Vec<String> = some.iter().map(|l| l.id.clone()).collect();
+                let ids: Vec<String> = some.iter().map(|l| l.id().to_string()).collect();
                 for letter in self.client.get::<Waits>(Kind::Waiting, &ids).await? {
                     let id = letter.id.clone();
                     if !matches!(self.whom.todo(letter), Todo::Nothing { .. }) {
@@ -548,10 +596,13 @@ where
                     }
                 }
             }
-            left.retain(|l| still.contains(&l.id));
+            left.retain(|l| still.contains(l.id()));
         }
         match left.is_empty() {
             true => Ok(()),
+            false if matches!(self.whom, Whom::Ours(..)) => {
+                Err(broken("letters to our own mailboxes still run out"))
+            }
             false => Err(broken("letters for outside still wait")),
         }
     }

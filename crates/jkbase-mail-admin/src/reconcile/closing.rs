@@ -165,8 +165,10 @@ impl<D: Dial> Run<'_, D> {
                 done = self.keep_out(a).await;
             }
             self.report.strangers += 1;
-            if let Err(e @ Error::Broken(_)) = done {
-                return Err(e);
+            match done {
+                Ok(()) => {}
+                Err(Error::Refused(_)) => self.report.strangers_in += 1,
+                Err(e) => return Err(e),
             }
         }
         self.forget(&destroyed);

@@ -254,7 +254,7 @@ pub(crate) async fn copy_round(
     svc: &ObjectStoreService,
     state: &mut CopyState,
 ) -> Result<CopyRoundReport> {
-    let projects = ctx.control.list_projects()?;
+    let projects = ctx.control.projects_read()?.read;
     let live: HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
     state.failures.retain(|pid, _| live.contains(pid.as_str()));
     let mut ring = state.turns.begin(&projects);

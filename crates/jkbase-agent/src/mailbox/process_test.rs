@@ -11,6 +11,7 @@ mod downloads;
 mod export;
 mod going;
 mod harness;
+mod hold;
 mod junk;
 mod lifecycle;
 mod management;
@@ -22,6 +23,7 @@ mod passwords;
 mod probe;
 mod queue;
 mod requests;
+mod restored;
 mod sign_ins;
 mod uploads;
 

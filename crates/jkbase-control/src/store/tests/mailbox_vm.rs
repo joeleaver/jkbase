@@ -283,6 +283,7 @@ fn the_secret_is_the_planes_own_and_shown_by_nothing() {
         source_url: "https://example.com/s".into(),
         admin_secret: secret.expose().into(),
         restored_at: None,
+        hold_queue: false,
     };
     facts.validate().unwrap();
     // It outlives every write of the row.

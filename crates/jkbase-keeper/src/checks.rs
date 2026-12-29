@@ -312,13 +312,18 @@ impl Day<'_> {
                 self.notes.undo(subject, &c.name, b, !turn.progress);
             }
             let too_long = full && matches!(step, Step::TookTooLong(_));
-            let mut newest_may_be_missing = false;
+            let (mut newest_may_be_missing, mut whole_store) = (false, false);
             let (good, why) = match step {
                 Step::Good(good) => {
                     if let Some(id) = reread::main_id(inv, c) {
                         log.add(id, id)?;
                     }
-                    newest_may_be_missing = good.newest_may_be_missing;
+                    // Of no other kind: a server from before them refuses a report that has one,
+                    // and a copy may have taken over the VM that says so.
+                    if c.kind == CopyKind::Item(ItemKind::Mail) {
+                        newest_may_be_missing = good.newest_may_be_missing;
+                        whole_store = good.whole_store;
+                    }
                     (true, (!good.what.is_empty()).then(|| clean_why(&good.what)))
                 }
                 Step::Bad(why) => (false, Some(clean_why(&why))),
@@ -351,6 +356,7 @@ impl Day<'_> {
                 unix: now,
                 why,
                 newest_may_be_missing,
+                whole_store,
             };
             self.notes.record(subject, &c.name, checked);
             self.open.remove(&subject);

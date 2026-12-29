@@ -4,6 +4,8 @@
 //! - [`resolve`] works out the edge's answer: the version table ([`ServedDeployments`], never
 //!   `live`) names the tree; `jkbase_routing` makes the agent's own decision; [`beneath`]
 //!   opens every tenant path with `openat2` confined beneath its folder.
+//! - [`tables`] keeps each deployment's parsed routing tables, so a request costs a decision
+//!   and a file lookup, not a re-read of them.
 //! - [`limits`], [`pool`] and [`read`] keep any one tenant to its share: body permits held
 //!   for each response's life, a per-project queue on the edge's own round-robin read pool, and
 //!   a per-project disk budget (the edge's `io.max`), charged by measuring every disk read in
@@ -27,11 +29,12 @@ mod pool;
 mod read;
 mod request;
 mod resolve;
+mod tables;
 #[cfg(test)]
 mod tests;
 
 pub use limits::ReadLimitsConfig;
-pub use meter::{EdgeMeter, EdgeStats, EdgeStatsSnapshot};
+pub use meter::{DeclinedSnapshot, EdgeMeter, EdgeStats, EdgeStatsSnapshot};
 
 use crate::body::ProxyBody;
 use crate::forward::{bad_gateway, forward_request};
@@ -47,8 +50,14 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tables::TableCache;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::error;
+
+/// Longest a request waits for its lookup (the project's turn, its disk budget, the disk
+/// itself) before the VM answers instead.
+const LOOKUP_WAIT: Duration = Duration::from_secs(1);
 
 /// What the edge does with a static request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +99,7 @@ pub(crate) struct EdgeInner {
     sample_one_in: u32,
     served: ServedDeployments,
     hosting: HostingRoot,
+    tables: TableCache,
     compares: Arc<Semaphore>,
     limits: ReadLimits,
     pool: ReadPool,
@@ -117,6 +127,7 @@ impl StaticEdge {
                 sample_one_in: config.sample_one_in,
                 served,
                 hosting,
+                tables: TableCache::default(),
                 compares: Arc::new(Semaphore::new(config.max_compares)),
                 pool: ReadPool::new(config.limits.threads)?,
                 limits: ReadLimits::new(config.limits),
@@ -209,6 +220,11 @@ impl EdgeInner {
         request: EdgeRequest,
         request_bytes: u64,
     ) -> Option<Response<ProxyBody>> {
+        // The app's own requests go on to it at once, and take nothing from the static ones.
+        if let Some(why) = resolve::declined_by_known(&self.tables, &served, &request) {
+            self.stats.declined.bump(why);
+            return None;
+        }
         let project = self.limits.project(project_id);
         // Taken before any I/O and held until the body is dropped, so the cap counts
         // responses still being sent, not just ones being worked out.
@@ -216,20 +232,28 @@ impl EdgeInner {
             EdgeStats::bump(&self.stats.limited);
             return None;
         };
-        let Some(slot) = project.try_read() else {
+        let edge = self.clone();
+        let pid = project_id.to_string();
+        let job = move |d: &disk::Disk| {
+            resolve::resolve(edge.hosting.fd(d), &edge.tables, &pid, &served, &request)
+        };
+        // A page asks for more files at once than a project has slots, so a request waits for
+        // one. How many wait is bounded: each holds a body permit.
+        let lookup = async {
+            let slot = project.read().await;
+            (self.pool.run(project_id, slot, Charge::Metadata, job)).await
+        };
+        let Ok(resolved) = tokio::time::timeout(LOOKUP_WAIT, lookup).await else {
             EdgeStats::bump(&self.stats.limited);
             return None;
         };
-        let edge = self.clone();
-        let pid = project_id.to_string();
-        let job =
-            move |d: &disk::Disk| resolve::resolve(edge.hosting.fd(d), &pid, &served, &request);
-        let resolved = self
-            .pool
-            .run(project_id, slot, Charge::Metadata, job)
-            .await?;
-        let Resolved::Answer(answer) = resolved else {
-            return None;
+        let resolved = resolved?;
+        let answer = match resolved {
+            Resolved::Answer(answer) => answer,
+            Resolved::Vm(why) => {
+                self.stats.declined.bump(why);
+                return None;
+            }
         };
         let head_bytes = response_head_bytes(&answer);
         let pid: Arc<str> = Arc::from(project_id);

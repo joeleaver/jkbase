@@ -11,7 +11,7 @@ use super::git::data_dir;
 use super::*;
 use crate::store::{
     By, MailVmMemory, Mailbox, MailboxChange, MailboxChangeEntry, MailboxPlane, MailboxRefusal,
-    MailboxState, PlaneEnable, PlaneState, Upgrade, UpgradeStep,
+    MailboxState, PlaneEnable, PlaneState, QueueDropped, StepsFailure, Upgrade, UpgradeStep,
 };
 use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
 use jkbase_common::storage::{StorageInUse, storage_in_use};
@@ -23,6 +23,9 @@ pub struct PlaneStatus {
     /// Whether this server has mailboxes on. While not, those there are get no mail, and what is
     /// held for them stays.
     pub available: bool,
+    /// Its mail was put back from a copy, and isn't open yet: nobody can read or send any, and what
+    /// arrives waits. What the restore changed: `GET .../mail/restore`.
+    pub restoring: bool,
     pub max_mailboxes: usize,
     pub created_unix: u64,
 }
@@ -45,9 +48,26 @@ pub struct AdminPlaneStatus {
     pub mailboxes: Option<usize>,
     /// It has mail on the platform's own domain, so it is upgraded before the others.
     pub platform_own: bool,
+    /// How the nightly copies of its disk stand, with why the last try failed; `None` before it has a disk.
+    pub backup: Option<jkbase_common::mail_backup::MailBackup>,
     /// The last upgrade of its mail server. `null`, not left out: by that a command line knows a
     /// server that can begin one.
     pub upgrade: Option<UpgradeStatus>,
+    /// Its disk was put back from a copy, and the steps after that are outstanding: its mail server
+    /// doesn't start until they are done.
+    pub restore_unfinished: Option<RestoreStatus>,
+    /// The disks that restores replaced; `None` if they can't be listed.
+    pub kept_disks: Option<Vec<super::mailbox_disks::KeptDiskStatus>>,
+}
+
+#[derive(Serialize)]
+pub struct RestoreStatus {
+    pub restored_unix: u64,
+    /// When the copy was taken.
+    pub taken_unix: u64,
+    /// The tries that failed so far. `null` too while none did.
+    pub failure: Option<StepsFailure>,
+    pub queue_dropped: Option<QueueDropped>,
 }
 
 /// How far an upgrade is, or how it ended. By whom the disk is found again is the store's alone.
@@ -132,6 +152,7 @@ fn plane_status(p: &MailboxPlane, available: bool) -> PlaneStatus {
     PlaneStatus {
         state: p.state,
         available,
+        restoring: p.in_restore(),
         max_mailboxes: p.max_mailboxes,
         created_unix: p.created_unix,
     }
@@ -269,6 +290,8 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .merge(super::mailbox_export::routes())
         .merge(super::mailbox_held::routes())
         .merge(super::mailbox_upgrade::routes())
+        .merge(super::mailbox_disks::routes())
+        .merge(super::mailbox_restored::routes())
         .route("/projects/{id}/mail/changes", get(list_mailbox_changes))
         .route("/admin/mail/planes", get(admin_list_planes))
         .route("/admin/mail/budget", get(admin_mail_budget))
@@ -547,6 +570,7 @@ fn admin_status(state: &AppState, p: &MailboxPlane, own: Option<&str>) -> AdminP
             .count()
     };
     let list = state.store.list_mailboxes(&p.project_id);
+    let project = state.store.get_project(&p.project_id).ok().flatten();
     AdminPlaneStatus {
         project_id: p.project_id.clone(),
         tenant_id: p.tenant_id.clone(),
@@ -558,8 +582,26 @@ fn admin_status(state: &AppState, p: &MailboxPlane, own: Option<&str>) -> AdminP
         disk_mib: state.store.mail_disk_mib(&p.project_id).ok(),
         mailboxes: list.ok().flatten().map(count),
         platform_own: own == Some(p.project_id.as_str()),
+        backup: project.and_then(|p| {
+            mail_backup::view(state, &p, state.backup_board.is_some(), auth::timestamp())
+        }),
         upgrade: p.upgrade.as_ref().map(upgrade_status),
+        restore_unfinished: (p.restore.as_ref().filter(|_| p.in_restore())).map(|r| {
+            RestoreStatus {
+                restored_unix: r.restored_at / 1_000_000,
+                taken_unix: r.taken_unix,
+                failure: r.failure.clone(),
+                queue_dropped: r.queue_dropped.clone(),
+            }
+        }),
+        kept_disks: super::mailbox_disks::kept(state, &p.project_id),
     }
+}
+
+#[cfg(test)]
+pub(super) fn admin_status_for_test(state: &AppState, project: &str) -> AdminPlaneStatus {
+    let plane = state.store.mailbox_plane(project).unwrap().unwrap();
+    admin_status(state, &plane, None)
 }
 
 /// `GET /admin/mail/planes` (operator): every project with mailboxes.

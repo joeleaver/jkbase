@@ -119,6 +119,15 @@ fn look(plane: &Value) -> Look {
              runs and nothing was deleted: the mail disk has to be found by hand"
         )),
         "back" => runs("it goes back to the old version"),
+        // Only one that a restore ended has a reason.
+        "kept" if upgrade["why"].is_string() => {
+            Look::Failed(match date(&upgrade["kept_until_unix"]) {
+                Some(until) => format!(
+                    "{why}. If a mail disk from before the upgrade was kept, it is deleted after {until}"
+                ),
+                None => why,
+            })
+        }
         "kept" => Look::Done(match date(&upgrade["kept_until_unix"]) {
             Some(until) => format!("done; the mail disk from before is kept until {until}"),
             None => "done".into(),

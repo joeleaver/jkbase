@@ -10,10 +10,59 @@ use std::sync::{Arc, Mutex};
 struct Fake {
     /// By account; the queue's under `None`.
     letters: HashMap<Option<&'static str>, Vec<Hash>>,
+    /// The second account's; a directory comes after them.
+    files: Vec<Hash>,
     bodies: HashMap<Hash, Vec<u8>>,
     /// Instead of the answer to this method, or to a download.
     instead: HashMap<&'static str, String>,
     read: Vec<String>,
+    /// Filter scripts, of each account.
+    scripts: Vec<Hash>,
+    /// What of [`DECODED`] was given out, and of [`AT_ONCE`].
+    listed: Vec<String>,
+    /// How many things it gives at once.
+    most: usize,
+    /// These it doesn't give even alone.
+    large: Vec<(&'static str, &'static str)>,
+    refuses: Refuses,
+    log: PathBuf,
+    /// How many questions it was asked.
+    asked: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum Refuses {
+    /// With a line of its log.
+    #[default]
+    NoMemory,
+    TooMany,
+    /// It answers with more than is read here, and says beforehand how much, or doesn't.
+    TooLong,
+    TooLongUnsaid,
+    /// Its own fault, of which it says no more.
+    Fault,
+}
+
+/// What is read of an answer here.
+const MOST: usize = 1 << 20;
+
+impl Refuses {
+    fn say(self, log: &Path) -> Vec<u8> {
+        let error = |kind| answered("error", json!({ "type": kind })).into_bytes();
+        match self {
+            Refuses::NoMemory => {
+                let mut f = File::options().append(true).open(log).unwrap();
+                writeln!(f, "WARN Memory budget exceeded (limit.memory-budget)").unwrap();
+                error("serverUnavailable")
+            }
+            Refuses::TooMany => error("requestTooLarge"),
+            Refuses::TooLong => http(200, &vec![b' '; MOST + 1]),
+            Refuses::TooLongUnsaid => {
+                [&b"HTTP/1.0 200 OK\r\n\r\n"[..], &vec![b' '; MOST + 1]].concat()
+            }
+            Refuses::Fault => error("serverUnavailable"),
+        }
+    }
 }
 
 fn sum(b: &[u8]) -> Hash {
@@ -21,7 +70,13 @@ fn sum(b: &[u8]) -> Hash {
 }
 
 fn mailbox() -> Fake {
-    let mut f = Fake::default();
+    let mut f = Fake {
+        most: 500,
+        ..Fake::default()
+    };
+    let script = b"keep;".to_vec();
+    f.scripts.push(sum(&script));
+    f.bodies.insert(sum(&script), script);
     for (of, n) in [(Some("b"), 5), (Some("c"), 1), (None, 1)] {
         for i in 0..n {
             let body = format!("letter {i} of {of:?}").into_bytes();
@@ -29,7 +84,18 @@ fn mailbox() -> Fake {
             f.bodies.insert(sum(&body), body);
         }
     }
+    for i in 0..3 {
+        let body = format!("file {i}").into_bytes();
+        f.files.push(sum(&body));
+        f.bodies.insert(sum(&body), body);
+    }
     f
+}
+
+/// An answer to a call that isn't `method`'s own.
+fn answered(method: &str, said: Value) -> String {
+    let v = json!({ "methodResponses": [[method, said, "0"]] });
+    String::from_utf8(http(200, v.to_string().as_bytes())).unwrap()
 }
 
 fn http(code: u16, body: &[u8]) -> Vec<u8> {
@@ -62,6 +128,13 @@ impl Fake {
         if let Some(said) = self.instead.get(method) {
             return said.clone().into_bytes();
         }
+        self.asked += 1;
+        if let Some(ids) = args["ids"].as_array() {
+            let large = |id: &Value| self.large.iter().any(|l| l.0 == method && l.1 == id);
+            if ids.len() > self.most || ids.iter().any(large) {
+                return self.refuses.say(&self.log);
+            }
+        }
         let page = |all: Vec<String>| {
             let from = args["position"].as_u64().unwrap_or(0) as usize;
             all.into_iter().skip(from).take(2).collect::<Vec<_>>()
@@ -83,7 +156,46 @@ impl Fake {
                 });
                 json!({ "list": list.collect::<Vec<_>>() })
             }
-            _ => panic!("{method}"),
+            "FileNode/query" if account == Some("c") => {
+                json!({ "ids": page((0..=self.files.len()).map(|i| i.to_string()).collect()) })
+            }
+            "FileNode/query" => json!({ "ids": [] }),
+            "FileNode/get" => {
+                let ids = args["ids"].as_array().unwrap().iter();
+                let list = ids.map(|id| {
+                    let n: usize = id.as_str().unwrap().parse().unwrap();
+                    match self.files.get(n) {
+                        Some(h) => json!({ "id": id, "@type": "File", "blobId": blob_id(h) }),
+                        None => json!({ "id": id, "@type": "Directory", "blobId": null }),
+                    }
+                });
+                json!({ "list": list.collect::<Vec<_>>() })
+            }
+            "SieveScript/query" => json!({ "ids": page(vec!["0".into()]) }),
+            "SieveScript/get" => {
+                json!({ "list": [{ "id": "0", "blobId": blob_id(&self.scripts[0]) }] })
+            }
+            "Identity/get" | "VacationResponse/get" => {
+                assert!(args["ids"].is_null(), "{args}");
+                self.listed.push(format!("{}{method}", account.unwrap()));
+                json!({ "list": [] })
+            }
+            _ => {
+                let (kind, what) = method.split_once('/').unwrap();
+                let asked = DECODED.iter().find(|(k, ..)| *k == kind);
+                let asked = asked.unwrap_or_else(|| panic!("{method}")).1;
+                match what {
+                    "query" => json!({ "ids": page(vec!["0".into(), "1".into(), "2".into()]) }),
+                    _ if args["properties"] != json!([asked]) => panic!("{args}"),
+                    _ => {
+                        let ids = args["ids"].as_array().unwrap();
+                        let of = account.unwrap();
+                        self.listed
+                            .extend(ids.iter().map(|id| format!("{of}{kind}{id}")));
+                        json!({ "list": ids.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>() })
+                    }
+                }
+            }
         };
         let v = json!({ "methodResponses": [[method, answer, "0"]] });
         http(200, v.to_string().as_bytes())
@@ -126,7 +238,11 @@ fn run(fake: Fake, process: &str) -> Run {
     let child = sh.args(["-c", process]).stdout(out).spawn().unwrap();
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = l.local_addr().unwrap();
-    let fake = Arc::new(Mutex::new(fake));
+    let log_of = log.clone();
+    let fake = Arc::new(Mutex::new(Fake {
+        log: log_of,
+        ..fake
+    }));
     let of = fake.clone();
     std::thread::spawn(move || {
         for s in l.incoming() {
@@ -142,6 +258,8 @@ fn run(fake: Fake, process: &str) -> Run {
         at,
         blobs: dir.path().join("blobs"),
         served: false,
+        most_said: MOST as u64,
+        refusals: Cell::new(0),
     };
     Run { server, fake, dir }
 }
@@ -169,6 +287,9 @@ fn a_whole_mailbox_is_good_and_each_body_was_read() {
         let fake = r.fake.lock().unwrap();
         let read: HashSet<_> = fake.read.iter().map(|id| hash_of(id).unwrap()).collect();
         assert_eq!(read, fake.bodies.keys().copied().collect());
+        // Every one of each kind, in both accounts, once.
+        let listed: HashSet<_> = fake.listed.iter().collect();
+        assert_eq!((listed.len(), fake.listed.len()), (34, 34));
     }
 }
 
@@ -220,7 +341,15 @@ fn a_body_that_does_not_unpack_is_bad_if_its_file_can_be_read() {
 fn a_failed_listing_is_bad_only_if_the_store_is_damaged() {
     let error = json!({ "methodResponses": [["error", {"type": "serverUnavailable"}, "0"]] });
     let error = String::from_utf8(http(200, error.to_string().as_bytes())).unwrap();
-    for method in ["Email/query", "Email/get", "x:QueuedMessage/query"] {
+    for method in [
+        "Email/query",
+        "Email/get",
+        "x:QueuedMessage/query",
+        "CalendarEvent/query",
+        "CalendarEvent/get",
+        "ContactCard/get",
+        "FileNode/query",
+    ] {
         let mut f = mailbox();
         f.instead.insert(method, error.clone());
         let mut r = run(f, UP);
@@ -228,6 +357,78 @@ fn a_failed_listing_is_bad_only_if_the_store_is_damaged() {
         std::fs::write(&r.server.log, "reason = \"SST corrupted: secret\"").unwrap();
         let (verdict, why) = r.read(true);
         assert!(verdict == "bad" && !why.contains("secret"), "{why}");
+        for said in NOT_DECODED {
+            std::fs::write(&r.server.log, format!("ERROR ({said}) secret")).unwrap();
+            let (verdict, why) = r.read(true);
+            assert!(verdict == "bad" && !why.contains("secret"), "{why}");
+            let newer = format!("ERROR ({said}) unknown compression dictionary 9");
+            std::fs::write(&r.server.log, newer).unwrap();
+            assert_eq!(r.read(true).0, "could not tell", "{method}");
+        }
+    }
+}
+
+#[test]
+fn a_calendar_entry_contact_or_file_listed_and_not_held_is_bad() {
+    for method in ["CalendarEvent/get", "ContactCard/get", "FileNode/get"] {
+        let mut f = mailbox();
+        let none = answered(method, json!({ "list": [] }));
+        f.instead.insert(method, none);
+        assert_eq!(run(f, UP).read(true).0, "bad", "{method}");
+    }
+}
+
+#[test]
+fn a_files_body_is_read_as_a_letters() {
+    let mut f = mailbox();
+    f.bodies.insert(f.files[2], b"file 3".to_vec());
+    assert_eq!(run(f, UP).read(true).0, "bad");
+    // One that says it is a file has a body.
+    let mut f = mailbox();
+    let bare = json!({ "list": [{ "id": "0", "@type": "File", "blobId": null }] });
+    f.instead
+        .insert("FileNode/get", answered("FileNode/get", bare));
+    assert_eq!(run(f, UP).read(true).0, "could not tell");
+}
+
+/// The server's log may have it later than the answer.
+#[test]
+fn damage_the_log_has_a_little_late_is_bad() {
+    let mut f = mailbox();
+    (f.most, f.refuses) = (0, Refuses::Fault);
+    let mut r = run(f, "sleep 0.3; echo SST corrupted; exec sleep 600");
+    assert_eq!(r.read(true).0, "bad");
+}
+
+/// No checksum was wrong, or there is none: it may be of another version.
+#[test]
+fn what_the_server_cannot_open_is_not_told_with_words_for_it() {
+    let mut f = mailbox();
+    (f.most, f.refuses) = (0, Refuses::Fault);
+    let mut r = run(
+        f,
+        "echo 'ERROR (store.deserialize-error) secret'; exec sleep 600",
+    );
+    let (verdict, why) = r.read(true);
+    assert_eq!(verdict, "could not tell");
+    assert!(why.contains("version") && !why.contains("secret"), "{why}");
+}
+
+#[test]
+fn a_filter_scripts_body_is_read_as_a_letters() {
+    let mut f = mailbox();
+    f.bodies.insert(f.scripts[0], b"discard;".to_vec());
+    assert_eq!(run(f, UP).read(true).0, "bad");
+}
+
+#[test]
+fn what_an_account_has_at_once_is_asked_for() {
+    for method in ["Identity/get", "VacationResponse/get"] {
+        let mut f = mailbox();
+        let failed = answered("error", json!({ "type": "serverUnavailable" }));
+        f.instead.insert(method, failed);
+        let mut r = run(f, "echo '(store.data-corruption)'; exec sleep 600");
+        assert_eq!(r.read(true).0, "bad", "{method}");
     }
 }
 
@@ -251,6 +452,7 @@ fn a_queue_entry_without_a_letter_is_counted_and_not_bad() {
     let want = Looked {
         every: true,
         unheld: 1,
+        too_large: 0,
     };
     assert_eq!(looked, want);
 }
@@ -258,19 +460,25 @@ fn a_queue_entry_without_a_letter_is_counted_and_not_bad() {
 #[test]
 fn a_good_copys_words_say_what_was_looked_at() {
     let mut looked = run(mailbox(), UP).server.read_all(false).ok().unwrap();
-    let some = "mail opened and listed, some of the letters read";
-    let whole = looked.told(&Log::Whole);
+    let some = "the whole store read; mail, calendars, contacts and files listed, \
+                some of the letters, files and filter scripts read";
+    let whole = looked.told(&Log::Whole, WholeRead::made_up());
     assert_eq!(
-        (whole.what.as_str(), whole.newest_may_be_missing),
-        (some, false)
+        (
+            whole.what.as_str(),
+            whole.newest_may_be_missing,
+            whole.whole_store
+        ),
+        (some, false, true)
     );
     looked.every = true;
     looked.unheld = 2;
-    let cut = looked.told(&Log::Cut(70));
-    assert!(cut.newest_may_be_missing);
+    let cut = looked.told(&Log::Cut(70), WholeRead::made_up());
+    assert!(cut.newest_may_be_missing && cut.whole_store);
     assert_eq!(
         cut.what,
-        "mail opened and listed, each of the letters read; 2 queue entries have no letter; \
+        "the whole store read; mail, calendars, contacts and files listed, \
+         each of the letters, files and filter scripts read; 2 queue entries have no letter; \
          the newest changes may be missing, amount unknown"
     );
 }
@@ -425,3 +633,6 @@ fn the_log_is_judged_beside_the_stores_files() {
     put("sst/00000001.sst", b"");
     assert!(is_bad(judged()), "no log");
 }
+
+#[path = "mail_list_tests.rs"]
+mod list;

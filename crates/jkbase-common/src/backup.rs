@@ -25,8 +25,15 @@ pub struct BackupSummary {
     /// `limit` and `files` are `None`; copies an earlier setting made still show.
     pub on: bool,
     /// What the project has that is copied, had a copy yet or not; while not `on`, what had one.
+    /// Not what is `unreadable`.
     pub items: Vec<BackedUp>,
-    /// Kinds nothing copies off this server, whether or not the project has any: `mail`, `disk`.
+    /// What the server's own records of can't be read, so nothing is told of it here and it may be going
+    /// uncopied: a kind as in `items`, `limit`, or `unknown`, which may be any of them. The operator is
+    /// alerted. An older server fails instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<String>,
+    /// Kinds nothing copies off this server, whether or not the project has any: `disk`, and `mail`
+    /// while not `on`.
     pub not_covered: Vec<String>,
     pub limit: Option<BackupLimit>,
     /// Its object store's files. `None` while `on`: the figures couldn't be read, which is not
@@ -35,6 +42,10 @@ pub struct BackupSummary {
     /// The app's data disk. Left out by a server that doesn't offer to back it up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<crate::disk_backup::DiskBackup>,
+    /// The mailboxes; left out if there are none, and by an older server. Apart from `items`: a command line
+    /// from before it calls any checked copy there "good", which one of mail never is without how far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<crate::mail_backup::MailBackup>,
 }
 
 /// What an owner is told when the newest copy of an app's disk was found bad. The verdict doesn't
@@ -47,7 +58,7 @@ pub const BAD_DISK_COPY: &str = "The newest copy can't be used. The last good on
 /// Something of the project's that is copied as one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackedUp {
-    /// `files`, `database`, `mail` or `disk`.
+    /// `files`, `database` or `disk`. Never `mail`, which is [`BackupSummary::mail`].
     pub kind: String,
     /// When it was first due a copy, or first had one (unix secs); `None` if neither was noted
     /// yet.
@@ -80,7 +91,8 @@ pub struct CopyTimes {
     /// What a restore of it brings back: the data as it was then.
     pub data_unix: u64,
     pub finished_unix: u64,
-    /// When it was checked and found good; `None` if it wasn't checked yet.
+    /// When it was checked and found good; `None` if it wasn't checked yet. Of a mail copy, how far
+    /// is [`CheckedCopy::read`](crate::mail_backup::CheckedCopy::read).
     pub checked_unix: Option<u64>,
 }
 

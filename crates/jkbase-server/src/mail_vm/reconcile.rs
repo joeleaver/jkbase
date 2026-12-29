@@ -50,7 +50,7 @@ const RETRY_MOST: Duration = Duration::from_secs(600);
 /// Each run still holds one task and no slot of another plane's.
 const RETRY_SHUT: Duration = RETRY_FIRST;
 /// No call begins later than this into a run. What was done until then counts.
-const RUN_MOST: Duration = Duration::from_secs(300);
+pub(super) const RUN_MOST: Duration = Duration::from_secs(300);
 /// How long the kernel says something again that the VM doesn't acknowledge.
 const UNHEARD_MOST: Duration = Duration::from_secs(2);
 /// The same for a letter, which may have to wait for the VM's disk. Its line is cut when the VM goes
@@ -95,7 +95,7 @@ pub(super) struct Door<'a, C> {
     pub(super) platform: &'a Mutex<PlatformState>,
     pub(super) store: &'a Store,
     pub(super) plane: &'a MailboxPlane,
-    /// `On`; and only for an upgrade's own calls, `Upgrading`.
+    /// `On`; and only for an upgrade's own calls `Upgrading`, for those after a restore `Starting`.
     pub(super) while_it_is: PlaneState,
     pub(super) incarnation: u64,
     /// No connection is begun later than this.
@@ -229,12 +229,14 @@ pub(crate) struct Reconciler {
 }
 
 /// How a run ended.
-struct Outcome {
+pub(super) struct Outcome {
     revisions: Revisions,
     /// What is wrong, for the operator.
-    says: Vec<String>,
+    pub(super) says: Vec<String>,
     /// Nothing is left that another run could do.
     done: bool,
+    /// The store has all that the VM confirmed, whatever that refused.
+    pub(super) written: bool,
 }
 
 impl Outcome {
@@ -243,6 +245,7 @@ impl Outcome {
             revisions: revisions(rows),
             says: vec![format!("{why:#}")],
             done: false,
+            written: false,
         }
     }
 }
@@ -468,7 +471,7 @@ impl Reconciler {
     }
 }
 
-fn wanted(plane: &MailboxPlane, m: &Mailbox, now: u64) -> Wanted {
+pub(super) fn wanted(plane: &MailboxPlane, m: &Mailbox, now: u64) -> Wanted {
     let access = match m.state {
         _ if !m.known() => Access::Leave,
         MailboxState::Active => Access::Open,
@@ -492,7 +495,7 @@ fn wanted(plane: &MailboxPlane, m: &Mailbox, now: u64) -> Wanted {
 
 /// Write down what the VM has, as far as the run got. `rows` is what it went by: a mailbox changed
 /// since then stays pending. `cut` ends the plane's client sessions.
-fn enter(
+pub(super) fn enter(
     store: &Store,
     mbx_id: &str,
     mut rows: Vec<Mailbox>,
@@ -501,10 +504,11 @@ fn enter(
     cut: impl Fn(),
 ) -> Outcome {
     let mut says = Vec::new();
-    let mut done = report.broken.is_none() && report.refused.is_empty();
+    let well = report.broken.is_none() && report.refused.is_empty();
+    let mut written = true;
     let mut failed = |e: anyhow::Error| {
         says.push(format!("not written down: {e:#}"));
-        done = false;
+        written = false;
     };
     for (id, account) in &report.applied {
         let Some(m) = rows.iter().find(|m| m.id == *id) else {
@@ -565,11 +569,16 @@ fn enter(
             "{n} accounts of no known mailbox; their mail stays"
         ));
     }
+    if report.strangers_in > 0 {
+        let n = report.strangers_in;
+        says.push(format!("{n} of those can't be kept from signing in"));
+    }
     says.extend(report.broken.map(|e| format!("{e:#}")));
     Outcome {
         revisions: revisions(&rows),
         says,
-        done,
+        done: well && written,
+        written,
     }
 }
 

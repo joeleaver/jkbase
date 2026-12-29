@@ -36,7 +36,9 @@ pub(super) async fn call(
     path: &str,
     body: Value,
 ) -> (StatusCode, Value) {
-    let app = routes().layer(tenant(who)).with_state(st.clone());
+    let backup = axum::routing::get(backup::get_project_backup);
+    let app = routes().route("/projects/{id}/backup", backup);
+    let app = app.layer(tenant(who)).with_state(st.clone());
     let req = axum::http::Request::builder()
         .method(method)
         .uri(path)

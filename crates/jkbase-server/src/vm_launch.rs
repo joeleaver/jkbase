@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
 /// Beside the Firecracker of the same release, as the builds find it (`boot/builds.rs`).
 const JAILER: &str = "jailer-v1.15.1-x86_64";
+/// A jail is under its Firecracker's name.
+const FIRECRACKER: &str = "firecracker-v1.15.1-x86_64";
 /// The mail jails' own parent, never below the tenants' one: a leaf is the bare project id. Never
 /// change it while VMs may run under the old one, they would look gone.
 const MAIL_CGROUP: &str = "jkbase-mail";
@@ -58,6 +60,15 @@ impl Launcher {
             data_dir: plat.data_dir.clone(),
             firecracker_bin: plat.firecracker_bin.clone(),
             cgroup_mount: Self::cgroup_mount(&plat.data_dir),
+        }
+    }
+
+    /// To end the VMs of a server that is stopped, and nothing else: it knows no Firecracker to start.
+    pub(crate) fn without_server(data_dir: &Path) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            firecracker_bin: FIRECRACKER.into(),
+            cgroup_mount: Self::cgroup_mount(data_dir),
         }
     }
 
@@ -200,6 +211,18 @@ impl Launcher {
         let leaf = self.cgroup_mount.join(MAIL_CGROUP).join(split_vm_id(id).0);
         ensure!(!leaf.try_exists()?, "its jail is still there");
         Ok(())
+    }
+
+    /// What runs in the jail of the mail VM `id`, by its cgroup: that says the project, not the data dir.
+    pub(crate) fn jail_processes(&self, id: &str) -> Result<Vec<u32>> {
+        let leaf = self.cgroup_mount.join(MAIL_CGROUP).join(split_vm_id(id).0);
+        if !leaf.try_exists()? {
+            return Ok(Vec::new());
+        }
+        let procs = std::fs::read_to_string(leaf.join("cgroup.procs"))
+            .with_context(|| format!("what runs in {}", leaf.display()))?;
+        let pid = |l: &str| l.parse().with_context(|| format!("no process id: {l:?}"));
+        procs.lines().map(pid).collect()
     }
 
     /// The chroots of a jail that is proven empty, under every Firecracker release that ever ran:

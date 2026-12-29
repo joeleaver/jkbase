@@ -85,6 +85,7 @@ impl Checker for Reader {
             Answer::Good(Good {
                 what: if mail { MAIL_SAID } else { "" }.into(),
                 newest_may_be_missing: main.starts_with(b"good, cut"),
+                whole_store: main.ends_with(b", whole"),
             })
         } else {
             Answer::Bad("it doesn't open\u{1b}".into())

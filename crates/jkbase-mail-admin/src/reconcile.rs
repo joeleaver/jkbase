@@ -76,6 +76,8 @@ pub struct Report {
     pub remade: Vec<String>,
     /// How many accounts no mailbox is known for.
     pub strangers: usize,
+    /// How many of those the VM won't shut: somebody may still sign in.
+    pub strangers_in: usize,
     pub usage: Vec<Usage>,
     /// How many changes it made.
     pub changes: usize,
@@ -133,16 +135,7 @@ pub async fn reconcile<D: Dial>(
     wanted: &[Wanted],
     purged: impl Fn(&str) -> Option<u64> + Send + Sync,
 ) -> Report {
-    let mut run = Run {
-        client,
-        wanted,
-        report: Report::default(),
-        domains: Vec::new(),
-        accounts: Vec::new(),
-        owner: HashMap::new(),
-        contested: HashSet::new(),
-        ajar: HashSet::new(),
-    };
+    let mut run = Run::new(client, wanted);
     if let Err(e) = run.all(purged).await {
         run.report.broken = Some(match e {
             Error::Broken(e) => e,
@@ -150,6 +143,21 @@ pub async fn reconcile<D: Dial>(
         });
     }
     run.report
+}
+
+/// The mailboxes of `wanted` that had an account once and have none now, by id: [`reconcile`] would make
+/// them again, empty. For whoever has to have that on record **before** it is done: afterwards nothing
+/// tells such an account from another. Changes nothing.
+pub async fn missing<D: Dial>(client: &Client<D>, wanted: &[Wanted]) -> Result<Vec<String>, Error> {
+    let mut run = Run::new(client, wanted);
+    run.look().await?;
+    let wanted = wanted.iter().enumerate();
+    let missing = wanted.filter(|(i, w)| {
+        !matches!(w.access, Access::Purge | Access::Leave)
+            && w.account_id.is_some()
+            && !run.owner.contains_key(i)
+    });
+    Ok(missing.map(|(_, w)| w.id.clone()).collect())
 }
 
 pub(crate) struct Run<'a, D> {
@@ -167,8 +175,24 @@ pub(crate) struct Run<'a, D> {
     pub(crate) ajar: HashSet<usize>,
 }
 
+impl<'a, D: Dial> Run<'a, D> {
+    fn new(client: &'a Client<D>, wanted: &'a [Wanted]) -> Self {
+        Self {
+            client,
+            wanted,
+            report: Report::default(),
+            domains: Vec::new(),
+            accounts: Vec::new(),
+            owner: HashMap::new(),
+            contested: HashSet::new(),
+            ajar: HashSet::new(),
+        }
+    }
+}
+
 impl<D: Dial> Run<'_, D> {
-    async fn all(&mut self, purged: impl Fn(&str) -> Option<u64>) -> Result<(), Error> {
+    /// What is there, and whose it is.
+    async fn look(&mut self) -> Result<(), Error> {
         self.domains = self.client.domains().await?;
         self.accounts = self.client.accounts().await?;
         let host = |a: &Account| {
@@ -186,7 +210,11 @@ impl<D: Dial> Run<'_, D> {
             .collect();
         self.accounts.retain(|a| !own.contains(&a.id));
         self.match_owners();
+        Ok(())
+    }
 
+    async fn all(&mut self, purged: impl Fn(&str) -> Option<u64>) -> Result<(), Error> {
+        self.look().await?;
         // First what someone may no longer do or have, and it waits for nothing else.
         self.close().await?;
         self.passwords().await?;

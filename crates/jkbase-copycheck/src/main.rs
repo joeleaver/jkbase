@@ -17,6 +17,8 @@ mod http;
 mod judge;
 mod mail;
 mod mail_log;
+mod mail_names;
+mod mail_store;
 mod overlay;
 mod reap;
 

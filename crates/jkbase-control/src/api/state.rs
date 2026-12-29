@@ -163,6 +163,18 @@ pub trait MailVersions: Send + Sync {
     async fn has_newest(&self, project_id: &str) -> anyhow::Result<bool>;
 }
 
+/// Whoever carries out the steps after a restore (jkbase-server `mail_vm/after_restore.rs`).
+#[async_trait::async_trait]
+pub trait MailRestores: Send + Sync {
+    /// `Store::drop_restored_queue`, and have it done soon.
+    async fn drop_queue(
+        &self,
+        project_id: &str,
+        restored_at: u64,
+        by: &str,
+    ) -> anyhow::Result<crate::store::QueueDrop>;
+}
+
 /// Inputs handed to the server-provided build orchestrator for one build job.
 pub struct BuildContext {
     pub project_id: String,
@@ -407,6 +419,12 @@ pub struct AppState {
     pub mail_access: std::sync::OnceLock<Arc<dyn MailAccess>>,
     /// Set once whoever upgrades the mail servers is there. Not set ⇒ no upgrade can begin (503).
     pub mail_versions: std::sync::OnceLock<Arc<dyn MailVersions>>,
+    /// Set once whoever does the steps after a restore is there. Not set ⇒ no queue is dropped (503).
+    pub mail_restores: std::sync::OnceLock<Arc<dyn MailRestores>>,
+    /// Who uses a disk's image; set at the start. Not set ⇒ no replaced mail disk is deleted (503).
+    pub disk_users: std::sync::OnceLock<super::mailbox_disks::DiskUsers>,
+    /// Whether a mail disk's restore isn't through; set at the start. Not set ⇒ any mark says so.
+    pub disk_on_hold: std::sync::OnceLock<super::mailbox_disks::DiskOnHold>,
     /// Set once whoever exports mailboxes is there. Not set ⇒ no export can begin (503).
     pub mail_exports: std::sync::OnceLock<Arc<dyn super::MailExport>>,
     /// How often setup links may be tried.
@@ -479,6 +497,9 @@ impl AppState {
             disk_backups_offered: AtomicBool::new(false),
             mail_access: Default::default(),
             mail_versions: Default::default(),
+            mail_restores: Default::default(),
+            disk_users: Default::default(),
+            disk_on_hold: Default::default(),
             mail_exports: Default::default(),
             setup_limits: Default::default(),
             signups: Default::default(),

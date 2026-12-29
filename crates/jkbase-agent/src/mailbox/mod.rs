@@ -11,7 +11,7 @@ mod settings;
 pub(crate) mod wrong_passwords;
 
 use crate::container_supervisor::{ServerManifest, VolumeMount};
-use jkbase_common::mailbox::{HTTP_PORT, IMAP_PORT, MailboxFacts, PREFIX};
+use jkbase_common::mailbox::{HTTP_PORT, IMAP_PORT, MailboxFacts, PREFIX, QUEUE_HELD_ROLE};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -19,14 +19,18 @@ use std::path::{Path, PathBuf};
 pub(crate) const DATA_VOLUME: &str = "mailbox";
 const DATA_MOUNT: &str = "/data";
 
-/// Read the host-written `_mailbox.json`. Absent, malformed or implausible ⇒ `Err`, and no mail
+/// Read the host-written [`MailboxFacts`]. Absent, malformed or implausible ⇒ `Err`, and no mail
 /// server is started: without a management secret it would have one nobody chose.
 pub(crate) fn load_facts(serve_dir: &Path) -> anyhow::Result<MailboxFacts> {
     use anyhow::Context;
-    let bytes = std::fs::read(serve_dir.join(MailboxFacts::FILE)).context("read mail facts")?;
-    // Not the parser's own message, which can quote what it read (P0-MBX-7).
-    let facts: MailboxFacts =
-        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("mail facts don't parse"))?;
+    let read = |name| match std::fs::read(serve_dir.join(name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        read => read.map(Some),
+    };
+    let facts = MailboxFacts::find(read)
+        .context("read mail facts")?
+        .context("no mail facts")?
+        .map_err(anyhow::Error::msg)?;
     facts.validate().map_err(anyhow::Error::msg)?;
     Ok(facts)
 }
@@ -69,6 +73,15 @@ pub(crate) enum Run {
     Serve,
 }
 
+/// Names the [`QUEUE_HELD_ROLE`]. Of a role it doesn't have the program only logs an error, and sends:
+/// [`first_boot::prepare`] sees to it that the settings have it.
+const ROLE: &str = "STALWART_ROLE";
+
+/// Whether the server of this manifest leaves its queue alone.
+pub(crate) fn holds_queue(m: &ServerManifest) -> bool {
+    m.env.get(ROLE).is_some_and(|r| r == QUEUE_HELD_ROLE)
+}
+
 /// The command, environment and volume of one run. The supervisor keeps the [`Run::Serve`] one
 /// for restarts, so no recovery password can come back with a crash.
 pub(crate) fn manifest(run: &Run, facts: &MailboxFacts, paths: &Paths) -> ServerManifest {
@@ -105,7 +118,12 @@ pub(crate) fn manifest(run: &Run, facts: &MailboxFacts, paths: &Paths) -> Server
             cmd.push(format!("--after-restore={at}"));
             HTTP_PORT
         }
-        Run::Serve => IMAP_PORT,
+        Run::Serve => {
+            if facts.hold_queue {
+                env.insert(ROLE.into(), QUEUE_HELD_ROLE.into());
+            }
+            IMAP_PORT
+        }
     };
     ServerManifest {
         port,
@@ -130,6 +148,7 @@ mod tests {
             source_url: "https://example.com/source".into(),
             admin_secret: "0123456789abcdef0123456789abcdef".into(),
             restored_at: None,
+            hold_queue: false,
         }
     }
 
@@ -166,6 +185,19 @@ mod tests {
         assert_eq!(restore.cmd[3..], ["--after-restore=7"]);
     }
 
+    /// `restored_at` stays when the hold is through, so it must not be what holds.
+    #[test]
+    fn the_queue_is_held_by_its_own_fact_alone() {
+        let paths = Paths::in_vm(Path::new("/layer"));
+        let mut facts = facts();
+        facts.restored_at = Some(7);
+        assert!(!holds_queue(&manifest(&Run::Serve, &facts, &paths)));
+        facts.hold_queue = true;
+        let m = manifest(&Run::Serve, &facts, &paths);
+        assert!(holds_queue(&m));
+        assert_eq!(m.env["STALWART_ROLE"], "queue-held");
+    }
+
     /// That the real program then takes any is in process_test/lifecycle.rs.
     #[test]
     fn the_recovery_password_is_said_to_be_one_and_not_a_hash() {
@@ -186,6 +218,16 @@ mod tests {
         assert!(load_facts(dir.path()).is_err());
         std::fs::write(&file, serde_json::to_vec(&facts()).unwrap()).unwrap();
         assert_eq!(load_facts(dir.path()).unwrap(), facts());
+
+        // Beside it the held ones count, and only if they hold.
+        let held = dir.path().join(MailboxFacts::HELD_FILE);
+        std::fs::write(&held, serde_json::to_vec(&facts()).unwrap()).unwrap();
+        assert!(load_facts(dir.path()).is_err());
+        let mut holds = facts();
+        holds.hold_queue = true;
+        std::fs::write(&held, serde_json::to_vec(&holds).unwrap()).unwrap();
+        assert_eq!(load_facts(dir.path()).unwrap(), holds);
+        std::fs::remove_file(&held).unwrap();
 
         std::fs::write(&file, r#"{"hostname":"a.b","admin_secret":["topsecret"]}"#).unwrap();
         let e = format!("{:#}", load_facts(dir.path()).unwrap_err());

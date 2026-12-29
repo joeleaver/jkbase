@@ -29,7 +29,7 @@ use super::files_copy::FILES_ITEM;
 use crate::objectstore_service::ObjectStoreService;
 use anyhow::Result;
 use jkbase_backup::{ItemId, ItemKind};
-use jkbase_control::store::{BackupItem, Project, Store};
+use jkbase_control::store::{BackupItem, Project, Store, Which};
 use std::collections::HashMap;
 use tracing::{error, warn};
 
@@ -65,21 +65,20 @@ impl LateCopy {
     }
 }
 
-/// `project`'s live Files item, if one was made.
+/// `project`'s live Files item, if one was made; an error if it can't be read.
 pub(super) fn files_item(
     control: &Store,
     project: &Project,
 ) -> Result<Option<(ItemId, BackupItem)>> {
     let items = control.live_backup_items(project)?;
-    Ok(items
-        .into_iter()
-        .find(|(_, i)| i.kind == ItemKind::Files && i.what == FILES_ITEM))
+    let files = items.find(Which::Named(ItemKind::Files, FILES_ITEM));
+    Ok(files.readable()?.map(|(id, i)| (id, i.clone())))
 }
 
 /// Make the Files item of every live project that has an object store and no item yet: from now
 /// on its first copy is due. One project's error leaves the others noted.
 pub(crate) async fn note_due(control: &Store, svc: &ObjectStoreService) -> Result<()> {
-    for project in control.list_projects()? {
+    for project in control.projects_read()?.read {
         if let Err(e) = note_project(control, svc, &project).await {
             warn!(project = %project.id, error = %format!("{e:#}"),
                 "off-host index copies: couldn't note since when the first is due");
@@ -100,11 +99,11 @@ async fn note_project(control: &Store, svc: &ObjectStoreService, project: &Proje
 }
 
 /// Every project whose nightly copy is late at `now`, longest first: what the off-host job
-/// reports ([`LateReports`]), and all an alert or the console needs. A project whose rows can't
-/// be read is logged and left out, so it hides no other.
+/// reports ([`LateReports`]), and all an alert or the console needs. One whose rows can't
+/// be read is logged and left out, so it hides no other; the alerts say so (`watch`).
 pub(crate) fn late_copies(control: &Store, now: u64) -> Result<Vec<LateCopy>> {
     let mut late = Vec::new();
-    for project in control.list_projects()? {
+    for project in control.projects_read()?.read {
         match late_copy(control, &project, now) {
             Ok(l) => late.extend(l),
             Err(e) => error!(project = %project.id, error = %format!("{e:#}"),

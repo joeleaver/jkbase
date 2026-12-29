@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use super::mailbox_access::{PasswordCommand, run_invite, run_password, run_settings};
 use super::mailbox_export::run_export;
 use super::mailbox_held::{HeldCommand, run_held};
+use super::mailbox_disks::{give_up_disk, restore_lines};
+use super::mailbox_restored::{plane_state, run_admin_restored, run_drop_queue, run_restored};
 use super::mailbox_upgrade::{Which, last_upgrade, run_upgrade};
 use super::mail_outbound::{admin_post, project_segment};
 use super::usage::fmt_bytes;
@@ -57,6 +59,12 @@ pub enum MailboxesCommand {
     },
     /// Whether this project has mailboxes, and how many it can have
     Status {
+        #[command(flatten)]
+        at: At,
+    },
+    /// What the last restore of this project's mail from a copy changed: the waiting letters that were
+    /// cancelled, and the mailboxes that were made again
+    Restored {
         #[command(flatten)]
         at: At,
     },
@@ -189,6 +197,37 @@ pub enum MailAdminCommand {
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
     },
+    /// Delete a mail disk that a restore replaced, or an upgrade's copy it kept: for good. All mail that
+    /// came between the restored copy and the restore is only there. `planes` shows the names
+    GiveUpDisk {
+        project: String,
+        /// Its name, as `planes` shows it
+        disk: String,
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: String,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// How the last restore of a project's mail stands: why it isn't through, and what it changed
+    Restored {
+        project: String,
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: String,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// Delete every letter that waits in the queue of a restored mail disk, also those to the project's own
+    /// mailboxes: for good. Only after the steps of the restore failed; the owner is shown it
+    DropRestoredQueue {
+        project: String,
+        /// Don't ask first
+        #[arg(short, long)]
+        yes: bool,
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: String,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
     /// Which project has mail on the platform's own domain, and its DNS records
     PlatformDomain {
         #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
@@ -271,7 +310,7 @@ fn mailbox_lines(m: &Value) -> String {
 }
 
 fn print_plane(v: &Value) {
-    println!("Mailboxes: {}, at most {}", text(v, "state"), v["max_mailboxes"]);
+    println!("Mailboxes: at most {}, {}", v["max_mailboxes"], plane_state(v));
 }
 
 pub(super) async fn run_mailboxes(cmd: MailboxesCommand) -> anyhow::Result<()> {
@@ -279,6 +318,7 @@ pub(super) async fn run_mailboxes(cmd: MailboxesCommand) -> anyhow::Result<()> {
     let req = match cmd {
         MailboxesCommand::Enable { at } => client.post(at.url("plane")?),
         MailboxesCommand::Status { at } => client.get(at.url("plane")?),
+        MailboxesCommand::Restored { at } => return run_restored(at).await,
     };
     print_plane(&api_json(req.send().await?).await?);
     Ok(())
@@ -365,10 +405,11 @@ pub(super) async fn run_mailbox(cmd: MailboxCommand) -> anyhow::Result<()> {
 }
 
 fn print_admin(p: &Value) {
-    println!("{}", admin_lines(p));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    println!("{}", admin_lines(p, now.map_or(0, |d| d.as_secs())));
 }
 
-fn admin_lines(p: &Value) -> String {
+fn admin_lines(p: &Value, now: u64) -> String {
     let mut out = format!(
         "{}  [{}]  {} of {} mailboxes  owner {}  {}",
         text(p, "project_id"),
@@ -385,6 +426,13 @@ fn admin_lines(p: &Value) -> String {
     if let Some(line) = last_upgrade(p) {
         out += &format!("\n    {line}");
     }
+    // Left out by an older server, and before there is a disk.
+    if let Some(b) = p.get("backup").filter(|b| !b.is_null()) {
+        let lines = serde_json::from_value(b.clone()).map(|b| super::backup_mail::lines(&b, now));
+        let lines = lines.unwrap_or_else(|_| vec!["UNKNOWN: this program can't read the answer".into()]);
+        out += &format!("\n    copies: {}", lines.join("\n      "));
+    }
+    out += &restore_lines(p);
     out
 }
 
@@ -423,6 +471,15 @@ pub(super) async fn run_mail_admin(cmd: MailAdminCommand) -> anyhow::Result<()> 
             if resp.status() != reqwest::StatusCode::NOT_FOUND {
                 println!("{}", budget_line(&api_json(resp).await?));
             }
+        }
+        MailAdminCommand::GiveUpDisk { project, disk, admin_token, api } => {
+            println!("{}", give_up_disk(&api, &admin_token, &project, &disk).await?)
+        }
+        MailAdminCommand::Restored { project, admin_token, api } => {
+            run_admin_restored(&api, &admin_token, &project).await?
+        }
+        MailAdminCommand::DropRestoredQueue { project, yes, admin_token, api } => {
+            run_drop_queue(&api, &admin_token, &project, yes).await?
         }
         MailAdminCommand::Limits {
             project,
@@ -513,11 +570,21 @@ mod tests {
             "tenant_id": "t1", "mbx_id": "m1", "failure": "no\u{1b}[2J disk",
         });
         let lines = "a  [failed]  1 of 5 mailboxes  owner t1  m1\n    failed: no\\u{1b}[2J disk";
-        assert_eq!(admin_lines(&p), lines);
+        assert_eq!(admin_lines(&p, 9), lines);
         p["upgrade"] = json!({"step": "went_back", "begun_unix": 0, "why": "no room", "refused": true});
-        let last = admin_lines(&p).replace(lines, "");
+        let last = admin_lines(&p, 9).replace(lines, "");
         assert!(last.starts_with("\n    upgrade of 1970-01-01"), "{last}");
         assert!(last.contains("no room") && last.lines().count() == 2, "{last}");
+        // Why a copy failed, and what is lost by it.
+        p["upgrade"] = Value::Null;
+        p["backup"] = json!({"state": "no-copy", "since_unix": 0, "last_copy": null, "last_checked": null,
+            "newer_copy_bad": false, "late": true, "last_attempt": {"at_unix": 0, "failed": "no-room"}});
+        let copies = admin_lines(&p, 7200);
+        for said in ["copies: NO good copy yet", "ALL mail is lost", "LATE", "2 hours ago, failed: the server had no room"] {
+            assert!(copies.contains(said), "{said}: {copies}");
+        }
+        p["backup"] = json!("else");
+        assert!(admin_lines(&p, 9).contains("copies: UNKNOWN"));
     }
 
     #[test]

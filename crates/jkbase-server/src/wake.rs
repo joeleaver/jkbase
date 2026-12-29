@@ -70,8 +70,9 @@ pub(crate) fn may_wake(plat: &PlatformState, id: &str) -> std::result::Result<()
     }
     match role {
         VmRole::App | VmRole::Db => Ok(()),
-        VmRole::Mail => mail_vm::may_run(&plat.store, &plat.data_dir, base)
-            .map_err(|e| WakeError::Unavailable(format!("{e:#}"))),
+        VmRole::Mail => {
+            mail_vm::may_run(plat, base).map_err(|e| WakeError::Unavailable(format!("{e:#}")))
+        }
     }
 }
 

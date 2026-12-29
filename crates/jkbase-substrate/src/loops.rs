@@ -27,7 +27,7 @@ const POLL: Duration = Duration::from_millis(10);
 pub(crate) struct Loops {
     /// `/sys/block`, except in tests.
     sys_block: PathBuf,
-    wait: Duration,
+    pub(crate) wait: Duration,
     kernel: Arc<dyn Kernel>,
 }
 
@@ -60,6 +60,16 @@ impl Pin {
     /// The loop stays bound when its last user closes it, unless that is asked for again.
     pub(crate) fn stay(&self) -> Result<()> {
         Ok(self.0.stay()?)
+    }
+
+    /// The file it is on, by device and inode number.
+    pub(crate) fn backing(&self) -> Result<(u64, u64)> {
+        Ok(self.0.backing()?)
+    }
+
+    /// Unbind it when its last user closes it.
+    pub(crate) fn clear(&self) -> Result<()> {
+        Ok(self.0.clear()?)
     }
 }
 
@@ -100,7 +110,7 @@ impl Loops {
 
     /// The loops bound to `img` or, there or not, to one that was there before it: whoever runs on
     /// one of those has a disk of that name open.
-    fn using(&self, img: &Path) -> Result<Vec<String>> {
+    pub(crate) fn using(&self, img: &Path) -> Result<Vec<String>> {
         let want = match identity(img) {
             Ok(i) => Some(i),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
@@ -296,7 +306,9 @@ pub(crate) fn deleted(img: &Path) -> Result<PathBuf> {
 }
 
 /// Opening, unbinding and closing a loop can wait for its pages.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+pub(crate) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| SubstrateError::Backend(format!("loop device: {e}")))?

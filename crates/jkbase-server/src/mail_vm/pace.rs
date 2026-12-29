@@ -22,8 +22,13 @@ const SILENT_MOST: u32 = 12;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Try {
     Boot,
-    /// Down and up again for a change.
-    Again,
+    /// Down and up again for a larger disk.
+    Grow,
+    /// The same for other facts, or to find out whether they are: the end of a restore's hold must
+    /// not wait for room.
+    Facts,
+    /// To clear the letters a restore parked.
+    Parked,
 }
 
 #[derive(Default)]
@@ -128,11 +133,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_failure_holds_up_only_its_own_plane_and_kind() {
         let mut p = Pace::default();
-        p.tried("old", Try::Again);
-        assert!(!p.may("old", Try::Again));
-        assert!(p.may("old", Try::Boot) && p.may("new", Try::Again));
+        p.tried("old", Try::Grow);
+        assert!(!p.may("old", Try::Grow));
+        assert!(p.may("old", Try::Boot) && p.may("new", Try::Grow));
+        assert!(p.may("old", Try::Facts));
         advance(RETRY_FIRST).await;
-        assert!(p.may("old", Try::Again));
+        assert!(p.may("old", Try::Grow));
     }
 
     /// Each start goes well, and still it can't spin.

@@ -335,6 +335,48 @@ async fn a_cut_ends_live_sessions_and_those_on_their_way() {
     assert_eq!(h.wakes(), 2);
 }
 
+/// The mail disk was put back from a copy: its VM starts at the same address, with its queue on hold.
+/// Neither the end of the old VM nor a cut hands a session from before on to it, and what the client
+/// goes on sending is lost with the session.
+#[tokio::test]
+async fn a_session_from_before_a_restore_never_gets_to_the_restored_vm() {
+    let mut h = Host::start(quick(), IMAP_HELLO).await;
+    let mut unheard = h.imaps(NAME).await;
+    expect(&mut unheard, IMAP_HELLO).await;
+    let (_, _, old) = soon(h.vm.recv()).await.unwrap();
+    let mut cut = h.imaps(NAME).await;
+    expect(&mut cut, IMAP_HELLO).await;
+    let _old_too = soon(h.vm.recv()).await.unwrap();
+    // One goes with its VM, which says nothing any more; the other by the host's cut.
+    old.set_zero_linger().unwrap();
+    drop(old);
+    assert_eq!(rest(&mut unheard).await, "");
+    until(|| h.sessions.conn_count(VM) == 1).await;
+    assert_eq!(h.sessions.cut_vm(VM), 1);
+    assert_eq!(rest(&mut cut).await, "");
+    h.no_sessions().await;
+
+    // The hold.
+    *h.plane.runs.lock().unwrap() = vm_at("127.0.0.1", 2);
+    *h.plane.answers.lock().unwrap() = Box::new(|_| MailLookup::TryAgain);
+    let _ = unheard.write_all(b"a1 APPEND Sent {5}\r\n").await;
+    let _ = cut.write_all(b"a1 APPEND Sent {5}\r\n").await;
+    assert_eq!(rest(&mut h.imaps(NAME).await).await, BYE);
+    assert!(h.vm.try_recv().is_err());
+
+    // After it only a new connection gets there, and the first bytes are its own.
+    *h.plane.answers.lock().unwrap() = Box::new(|_| shop());
+    let _ = unheard.write_all(b"a2 NOOP\r\n").await;
+    let _ = cut.write_all(b"a2 NOOP\r\n").await;
+    let mut new = h.imaps(NAME).await;
+    expect(&mut new, IMAP_HELLO).await;
+    let (_, _, mut vm) = soon(h.vm.recv()).await.unwrap();
+    new.write_all(b"b1 NOOP\r\n").await.unwrap();
+    expect(&mut vm, "b1 NOOP\r\n").await;
+    assert!(h.vm.try_recv().is_err());
+    assert_eq!(h.wakes(), 3);
+}
+
 /// A server upgrade: systemd holds the sockets, the old server stops accepting and ends its
 /// sessions within the grace, and who connects in between is served by the new one.
 #[tokio::test]

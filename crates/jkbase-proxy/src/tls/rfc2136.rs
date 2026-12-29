@@ -59,7 +59,8 @@ impl Rfc2136Provider {
         }
         let tsig_secret = base64::engine::general_purpose::STANDARD
             .decode(tsig_secret_b64.trim())
-            .context("RFC2136_TSIG_SECRET must be base64")?;
+            // Not the cause: it names a byte of the secret.
+            .map_err(|_| anyhow::anyhow!("RFC2136_TSIG_SECRET must be base64"))?;
         if tsig_secret.is_empty() {
             anyhow::bail!("RFC2136_TSIG_SECRET must not be empty");
         }
@@ -184,6 +185,14 @@ impl DnsProvider for Rfc2136Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bad_secret_is_not_quoted() {
+        let err = Rfc2136Provider::new("192.0.2.1:53", "example.com", "k", "c2Vj!mV0", "")
+            .err()
+            .unwrap();
+        assert_eq!(format!("{err:?}"), "RFC2136_TSIG_SECRET must be base64");
+    }
 
     #[test]
     fn rfc2136_config_validation() {

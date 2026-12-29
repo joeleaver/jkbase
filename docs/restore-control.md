@@ -47,8 +47,8 @@ only copy**, on one disk ("If an owner can't be reached" below).
 - More than 1 GiB free where the data directory is, plus a few times the size of the control store; and room for every disk
   at its full size ("Disks").
 - **What no copy has, kept elsewhere or made again by hand:**
-  - The server's environment (`/var/jkbase/.env` and any other `EnvironmentFile`: DNS provider token, ACME email, admin token,
-    mail settings) and its unit drop-ins (`/etc/systemd/system/jkbase*.service.d/`).
+  - The server's environment (`/var/jkbase/.env` and any other `EnvironmentFile`: ACME email, mail
+    settings), the secret files it names (`/var/jkbase/secrets/`: DNS provider token, admin token) and its unit drop-ins (`/etc/systemd/system/jkbase*.service.d/`).
   - `/etc/jkbase*`: the backup and slow-tier configs above, with new keys, and the mail sender's key if mail is used.
   - With `--build-mirror`, the mirror's CA: make a new one with `tools/gen-build-ca.sh`, put its key in `<data-dir>/build-ca/`,
     then rebake the toolchains with it (`tools/rebake-toolchains.sh --ca <ca.crt>`): baked for the old CA, they can't fetch packages.
@@ -106,6 +106,7 @@ Run every command as the server's user (root in production).
 
    ```bash
    jkbase-server restore-disk --backup-config <file> --all
+   jkbase-server restore-disk --backup-config <file> --mail --all   # the mail servers' disks
    ```
 
    **Databases**, all of them but those that came back with a disk, which it names and passes over. Keep what it prints: the last part has one command per project, for step 11.
@@ -326,7 +327,8 @@ jkbase-server restore-disk --backup-config <file> --project <id> --record <name>
   `jkbase db restore` then replaces what the disk has. If there is any doubt that the disk holds it, `restore-db` places the backup,
   which changes nothing by itself.
 
-**One app's disk, on a server that works** (say the app destroyed its data). This stops every project's app:
+**One app's disk, on a server that works** (say the app destroyed its data). Nobody's app can be reached while the server is stopped, but
+only this project's VM is ended for it. The machine isn't restarted:
 
 1. Stop the server, and keep it from starting by taking its unit away:
 
@@ -334,20 +336,31 @@ jkbase-server restore-disk --backup-config <file> --project <id> --record <name>
    sudo systemctl stop 'jkbase-proxy-*.socket' 'jkbase-mailbox-*.socket' jkbase.service
    sudo mv /etc/systemd/system/jkbase.service /etc/systemd/system/jkbase.service.off
    sudo systemctl daemon-reload
+   systemctl is-active jkbase.service                          # must not say "active": else stop it again
    ```
 
-   `disable` isn't enough: the mail edge's unit and the mailbox ports' sockets would start it at the reboot. And `systemctl mask`
-   refuses a unit whose file is in `/etc/systemd/system`, where `tools/provision.sh` puts it. Until step 4 those sockets fail
-   to start, which is as it should be.
-2. **Restart the machine.** Stopping the server leaves the VMs running, and one that runs still writes to its disk. The command refuses a disk
-   that is in use, and says so.
-3. List the copies, choose, and replace. It asks for the project's id (`--yes` skips that). A database that shares the disk goes back
+   Stopping alone isn't enough: the mail edge runs on, and its unit starts the server whenever it starts anew itself, as would the mailbox
+   ports' sockets at a reboot. `disable` doesn't help against that, and `systemctl mask` refuses a unit whose file is in
+   `/etc/systemd/system`, where `tools/provision.sh` puts it. Until step 4 those sockets fail to start, which is as it should be.
+2. List the copies, choose, and replace. It asks for the project's id (`--yes` skips that). A database that shares the disk goes back
    with it.
 
    ```bash
    jkbase-server restore-disk --backup-config <file> --project <id>
    jkbase-server restore-disk --backup-config <file> --project <id> --newest --replace
    ```
+
+   A VM can outlive the server and still write to its disk. With `--replace` the command ends that one VM, once the copy is fetched and
+   checked, and frees its disk. No other VM is touched. Until then an error leaves it running; after that the command says that it
+   was stopped, and it runs again only once the server does. What the app hadn't written to its disk by then is lost, also to the kept disk.
+3. **See that no VM is on a deleted disk,** here and before every other start of the server or restart of the machine in this section:
+
+   ```bash
+   sudo losetup -a | grep '\.img.*(deleted)'
+   ```
+
+   Each line is a disk, of any project, whose file was deleted or replaced. What is on it is nowhere else, and **a start or a restart destroys
+   it.** Unless you know that nobody needs it, save it first, as below. Go on once that is done for every line.
 4. Put the unit back, and start the server. That starts its sockets too, the mailbox ports' as well:
 
    ```bash
@@ -356,12 +369,121 @@ jkbase-server restore-disk --backup-config <file> --project <id> --record <name>
    sudo systemctl start jkbase
    ```
 
+**If it says "the disk's VM is stopped, but the disk is still in use"** (or "is in use"): the project's VM is gone, all else runs on, and its disk
+is the one it had. Run the command again: the end of a VM can take long on a slow disk. If it says so again, restart the machine as below.
+If it says **"the disk's VM couldn't be stopped"**, do the same.
+
+**If it says "the disk is in use" and "Nothing was stopped", or that there is no disk under its name:** something but the project's own VM has
+the disk, or that couldn't be told. It says what:
+
+- **A disk that was deleted or replaced** ("there is none under its name any more", or a device "is on another file"): a VM may still run on it,
+  and what is on it is nowhere else. **Neither start the server nor restart the machine before it is saved.** Look first, which changes nothing.
+  `/dev/loop<n>` is the device that the command, or step 3, names; `<id>` is the file's name without `.img`, and for a mail disk without `.mail` too.
+
+  ```bash
+  pgrep -af '/<id>/firecracker\.sock'                         # the app's VM; the mail server's: /sys/fs/cgroup/jkbase-mail/<id>/cgroup.procs
+  sudo ls -lL /proc/<pid>/fd | grep '^b'                      # the devices it has open
+  ls /sys/block/loop<n>/holders                               # what is on top of the device
+  ```
+
+  **Go on only if** one device is named for the disk, there is one process, its devices include `7, <n>` (`ls` may put more spaces between), and the last command prints nothing.
+  **Else stop:** the newest data may be in another device, and a copy of this one can lack it and still compare as the same. Leave all as it is,
+  the server stopped and the machine on, and get help from somebody who knows Linux block devices. Nothing is lost while you wait.
+
+  Copy the device to a file. It is a tenant's file system: never mount it. `<another path>` is a new directory for each disk, on a real drive (`df` must not say
+  `tmpfs`), **not in `<data-dir>`, `/tmp`, `/run` or `/dev/shm`**: a restart or the server's start deletes what is there. It needs more room than the size
+  that `blockdev` prints, and twice that on the file system of `<data-dir>`, as every project's disk grows there.
+
+  ```bash
+  sudo blockdev --getsize64 /dev/loop<n>
+  df -hT <the directory that the new one goes in>
+  sudo mkdir -m 700 <another path>
+  sudo kill -STOP <pid>                                       # hold the VM, and leave it held
+  sudo dd if=/dev/loop<n> of=<another path>/<id>.img bs=4M conv=sparse,fsync status=progress &&
+    sudo cmp /dev/loop<n> <another path>/<id>.img && echo same
+  ```
+
+  The copy is as after a power cut. **Only when it says "same" is the disk saved:** then the restart below. After any error of `dd` it isn't, whatever `cmp`
+  would say by itself: the drive may not have taken what memory still shows. Until then nothing is lost: delete the file and copy again, elsewhere if
+  there was no room or the drive failed, or get help. If `mkdir` says that the directory exists, take another: it may hold a disk saved before. Afterwards the file is the only one: keep it until its owner has what they need.
+- **A backup of it was cut short** (the server was killed during one): the server clears that away in the background once it runs, and tries
+  again if it can't at first. So do steps 3 and 4, wait until neither of these shows anything of the project, then step 1 and the command again:
+
+  ```bash
+  ls -d <data-dir>/disk-areas/<id>                            # the mail disk's: <data-dir>/mail/disk-areas/<id>.mail
+  sudo dmsetup ls | grep -E ':<id>(\.mail)?[[:space:]]'
+  ```
+- **A process by its number, or a mount:** somebody works on the disk by hand. End that, and run it again. After "couldn't be stopped" the process
+  may be the VM itself, still exiting: wait a few minutes and run it again.
+- **Anything else, or it says so again: restart the machine.** That stops the VMs of every project. **First the check of step 3:** every disk it lists must
+  be saved, whichever project's it is, unless nobody needs it. The server's unit is still away since step 1, so the server doesn't start by itself.
+  `sudo reboot`, run the command again, then steps 3 and 4.
+
 **The replaced disk is kept** as `<data-dir>/disk-restore/<id>/replaced-<time>.img`, and the command says where: it alone has what was written since the
 copy. Only the project's deletion removes it, so delete it yourself once nobody needs it.
 
 `owner.json` beside it says which project it is of, not only by its name: if the id is registered again, the server deletes what the former
 project left at its next start, and the command never names it. **"No record that can be read of whose it is":** no run leaves a disk
 without one, so somebody changed the directory, or the disk is failing. It may be a former tenant's: move the directory away, give it to nobody.
+
+**Mail disks: `--mail`.** With it every form of the command is about the disk of the project's mail server instead of its app's. With
+`--replace` it ends the mail server's VM and leaves the app's running, and the other way round without `--mail`. What differs:
+
+- **The copy goes only to the very mailboxes it is of.** One of mailboxes that were deleted, and enabled again since, is refused.
+- **Its mail server doesn't start afterwards,** by anything, until the steps after a restore are done: letters that the copy still holds may
+  have been sent long ago and would go out again (`docs/managed-mailboxes-design.md` §7). The server does them by itself once it runs, and
+  no option skips them. Mail that arrives waits. See "After a mail disk was put back" below. Deleting the mailboxes works as ever.
+- **Replaced disks are kept** as `disk-restore/<id>/mail-replaced-<mailboxes' id>-<time>.img`, and so is the copy an upgrade had made, with
+  `-upgrade` in its name. They count in the project's storage and are listed by `jkbase mail admin planes`. All mail that came since the copy is
+  only there. **They may put the project over its storage quota, and none can be given up before the restore is through.** Over it, deploys that
+  grow and new objects are refused. The command says so with the numbers; `jkbase quota --project <id> --set-storage-gib <GiB>`, with the
+  operator's token, raises the quota until then. Once nobody needs one, and the restore is through: `jkbase mail admin give-up-disk <project> <disk>` deletes it for good. The rest go when the
+  project's mailboxes or the project are deleted.
+- **An upgrade of the mail server that never ended is over:** its record goes, and the layers from before it come back.
+- **If it stops halfway, the mail server may not start,** not even on the disk from before, until the command is run again to its end: the list
+  without `--project` says `CUT SHORT`. This is so that the disk from before never passes for the copy. If no copy is to be had,
+  `restore-disk --mail --project <id> --give-up` lets the disk from before serve on. It is refused if there was none, or it was in the middle of an
+  upgrade or of an earlier restore, or if the disk isn't surely the very file that was here when the restore began.
+- **After the data directory was copied to another disk or machine while a restore was outstanding,** nobody can tell whether a mail disk is the
+  copy or the one from before, so it stays down and `--give-up` refuses. Put the copy back once more with `--newest --replace`: the disk that
+  is here is kept.
+- **`DAMAGED`** in the list is a file beside the disk that can't be understood. The mark: put a copy back with `--replace`. Only the record of the
+  last restore, `data-disks/<id>.mail.restored`: the message says so. If the store says that no restore is outstanding, stop the server and move
+  that file away; the disk then starts as any other. If it says that one is, follow the message: moving the file away has all steps done again, and on
+  a disk that has served since, that cancels letters people wrote.
+  What is lost with the record: mailboxes that were deleted before that restore count their 30 days from the deletion again, not from its end.
+  The owner file, `data-disks/<id>.mail.mbx`, with another owner or none: nobody can tell whose the disk is. With the server stopped, move all `data-disks/<id>.mail.*` away, keep them, and put a copy back with `--newest`.
+- **`--mail --all` passes over one that was cut short or has a damaged file,** names it and fails: only you know whether to replace its disk. It also
+  goes on past a project whose mail disk it can't find out about, names it at the end and fails.
+
+**After a mail disk was put back.** Start the server. Then, for each project:
+
+1. `jkbase mail admin restored <project>` says whether it is through, since when it fails and why, which waiting letters were cancelled and which
+   mailboxes were made again. `jkbase mail admin planes` has the state of all. With few letters it takes minutes; a try may take three hours.
+2. Once it says "Open again since": a mail app signs in and shows mail from before the copy; a letter to one of the mailboxes arrives; what waited
+   on the server since the loss arrives too (`jkbase mail mailbox held list`).
+3. Tell the owner to run `jkbase mail mailboxes restored`. **Each cancelled letter may or may not have been sent before:** its writer has to look. Mail
+   between the copy and the loss is gone, except on a replaced disk. Mailboxes made again are empty, and devices whose app password is newer than
+   the copy need a new one.
+
+**If it doesn't end:**
+
+- It fails, and `restored` says why. The server tries again by itself, with growing pauses; the log has each try. Remove the cause it names: no
+  room or memory, a base image without this version's agent (install it), a mailbox row that can't be read.
+- A restart of the server is safe at any moment: the steps begin anew.
+- The copy itself is the cause (its mail server doesn't start, or its answers are refused each time): put an older one back.
+  **First save what `jkbase mail admin restored <project>` prints:** the new restore begins its lists anew, and a letter cancelled now that the older
+  copy doesn't have is named nowhere else. Then, with the server stopped as for an app's disk above: `restore-disk --mail --project <id> --record <name> --replace`. The disk that is here is kept.
+- Only its queue is (the reason names letters or the queue, and mail matters more than what waits there): `jkbase mail admin drop-restored-queue <project>`.
+  **It deletes every letter still waiting in that queue, also those between the project's own mailboxes, for good.** It is refused before a try has failed and
+  after the end; it is on record with your account and the time, and the owner sees that it was done, and when.
+- Nothing opens the mailboxes without the steps. Don't move or edit the files beside the disk to get there: the old letters would go out.
+
+**Not covered:** a copy written by a newer mail server than the installed one isn't detected. After going back to an older layer, check when it was
+installed against the time of the copy, and take a copy from before the newer one. And the list of letters is what the project's own mail server told.
+
+Without `--mail` the command is about the apps' disks alone. Nothing about mail stops it or changes its exit code. When it is done, it names the mail
+disks that are still missing or don't start, and the projects of which that couldn't be found out.
 
 **If it stops halfway:** run the same command again, without `--replace`; if it then says that a disk is here, that is the one from before:
 add `--replace`. The disk's name leads to a whole disk at every moment, the old or the copy. While it fetches, the opened copy is

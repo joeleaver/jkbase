@@ -16,6 +16,9 @@ use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::backup::LATE_AFTER_SECS;
 use jkbase_common::disk_backup::{BilledSpan, DiskAttempt, FIRST_MICRO_USD_PER_GB_MONTH, PRICING};
 
+/// How a Disk item's `what` begins.
+pub(super) const DATA_DISK: &str = "data-disk:";
+
 /// How long the nightly bucket locks a copy.
 const LOCK_DAYS: u64 = 30;
 
@@ -38,6 +41,7 @@ pub struct DiskBackupOn {
     pub last_attempt: Option<DiskAttempt>,
 }
 
+/// An error if there is one, or may be, that can't be read: a second would be paid for twice.
 fn live_in(
     txn: &redb::WriteTransaction,
     project_id: &str,
@@ -47,19 +51,9 @@ fn live_in(
         db_incarnation::current_generation(txn, project_id)?.as_deref() == Some(generation),
         "project {project_id} was deleted or re-registered meanwhile"
     );
-    for id in backup_catalogue::project_items(txn, project_id)? {
-        let row = backup_catalogue::read_item(&txn.open_table(BACKUP_ITEMS)?, &id)?;
-        if let Some(row) = row
-            && is_live_disk(&row, generation)
-        {
-            return Ok(Some((id, row)));
-        }
-    }
-    Ok(None)
-}
-
-fn is_live_disk(row: &BackupItem, generation: &str) -> bool {
-    row.kind == ItemKind::Disk && row.retired_unix.is_none() && row.project_generation == generation
+    let live = catalogue_read::items_in(txn, project_id)?.live(Some(generation));
+    let disk = live.disk().readable()?;
+    Ok(disk.map(|(id, row)| (id, row.clone())))
 }
 
 impl Store {
@@ -84,7 +78,7 @@ impl Store {
                 return Ok(DiskBackupChange::OtherPrice);
             }
             (None, Some(price)) => {
-                let what = format!("data-disk:{}", projects::mint_generation());
+                let what = format!("{DATA_DISK}{}", projects::mint_generation());
                 let kind = ItemKind::Disk;
                 // Only noted: until a copy starts nothing off-host names it, so no note is owed.
                 let id = backup_catalogue::find_or_make(
@@ -97,7 +91,7 @@ impl Store {
                 DiskBackupChange::TurnedOn
             }
             (Some(_), None) => {
-                backup_catalogue::retire_in(&txn, project_id, Some(ItemKind::Disk))?;
+                backup_catalogue::retire_in(&txn, project_id, Which::Kind(ItemKind::Disk))?;
                 DiskBackupChange::TurnedOff
             }
             _ => return Ok(DiskBackupChange::None),
@@ -106,10 +100,10 @@ impl Store {
         Ok(change)
     }
 
-    /// `project`'s disk backups, if they are on.
+    /// `project`'s disk backups, if they are on; an error if that can't be told.
     pub fn disk_backup_on(&self, project: &Project) -> Result<Option<DiskBackupOn>> {
         let items = self.live_backup_items(project)?;
-        let disk = items.iter().find(|(_, i)| i.kind == ItemKind::Disk);
+        let disk = items.disk().readable()?;
         Ok(disk.map(|(_, i)| DiskBackupOn {
             since_unix: i.created_unix,
             micro_usd_per_gb_month: i.disk_price(),
@@ -132,13 +126,16 @@ impl Store {
         Ok(Some(id))
     }
 
-    /// Keep how the last try at `item`'s copy ended. Nothing to keep once it is retired.
+    /// Keep how the last try at `item`'s copy ended, an app's disk's or a mail disk's. Nothing to keep once
+    /// it is retired.
     pub fn note_disk_attempt(&self, item: &ItemId, attempt: DiskAttempt) -> Result<()> {
         let txn = self.db.begin_write()?;
         {
             let mut items = txn.open_table(BACKUP_ITEMS)?;
             let row = backup_catalogue::read_item(&items, item)?;
-            let live = |r: &BackupItem| r.kind == ItemKind::Disk && r.retired_unix.is_none();
+            let live = |r: &BackupItem| {
+                matches!(r.kind, ItemKind::Disk | ItemKind::Mail) && r.retired_unix.is_none()
+            };
             let Some(mut row) = row.filter(live) else {
                 return Ok(());
             };
@@ -188,6 +185,7 @@ impl Store {
     /// its item was agreed at, from when it was sent until the next was, the turn-off, or
     /// [`LATE_AFTER_SECS`] later, whichever comes first. Oldest first, never overlapping.
     ///
+    /// - **All or an error**: with an item or copy that can't be read the figure is unknown, not lower.
     /// - **Nights without a copy aren't billed**, whatever stopped them: that limit is when the
     ///   rest of the code calls a copy late.
     /// - **Nor is a copy found bad or lost** ([`BackupCopy::is_billable`]), and the one before it
@@ -205,10 +203,15 @@ impl Store {
     ///   minutes for copies that are kept a month. The daily limit on copies bounds what that costs
     ///   us.
     pub fn disk_billed(&self, project: &Project, now: u64) -> Result<Vec<BilledSpan>> {
+        let generation = project.generation.as_deref();
+        let all = catalogue_read::items_in(&self.db.begin_read()?, &project.id)?;
+        if let Some(u) = all.unread.iter().find(|u| u.may_bill(generation)) {
+            anyhow::bail!("the row of backup item {} can't be read", u.id);
+        }
         let mut items = Vec::new();
-        for (id, row) in self.list_backup_items(&project.id)? {
-            let ours = row.kind == ItemKind::Disk
-                && Some(&row.project_generation) == project.generation.as_ref();
+        for (id, row) in all.read {
+            let ours =
+                row.kind == ItemKind::Disk && Some(row.project_generation.as_str()) == generation;
             // Off before it was on: its times say nothing, so they mustn't cut another's either.
             if ours && row.retired_unix.is_none_or(|off| off > row.created_unix) {
                 items.push((self.list_backup_copies(&id)?, row));

@@ -294,7 +294,7 @@ async fn the_report_names_the_projects_with_disk_copies() {
         if id == "none-yet" {
             continue;
         }
-        let items = control.live_backup_items(&p).unwrap();
+        let items = control.live_backup_items(&p).unwrap().read;
         let disk = items.iter().find(|(_, i)| i.kind == ItemKind::Disk);
         let disk = disk.unwrap().0;
         control.set_backup_item_noted(&disk, false).unwrap();

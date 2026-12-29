@@ -82,11 +82,11 @@ pub async fn only_the_host_reaches_management(mail: &Mail, user: &Mailbox) {
     // The mail ports take no one's word but the host's for who is connecting: another's PROXY
     // header is noise in its session, and the log names the address it really has.
     let mut c = Line::on(connect(STRANGER, IMAP_PORT).await.unwrap());
-    c.send_bytes(&proxy_header(CLIENT)).await;
-    c.send("").await;
-    // The greeting, and what is said to the noise. What came in the same read as a command that
-    // can't be read isn't looked at, so the next one waits for that answer.
     c.line().await;
+    // In one piece, and its answer read first: with a line it can't read, the program throws away
+    // all that came in the same read, a command behind it included, and never answers that.
+    let noise = [&proxy_header(CLIENT)[..], b"\r\n"].concat();
+    c.send_bytes(&noise).await;
     let said = c.line().await;
     assert!(said.contains("BAD"), "{said}");
     let said = c.imap("LOGIN stranger@customer.example guess").await;

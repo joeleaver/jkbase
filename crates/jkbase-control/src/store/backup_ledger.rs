@@ -357,13 +357,15 @@ pub(super) fn used_parts(
 }
 
 /// Twice the quotas of the live projects of the owner keyed `owner`, found through
-/// [`PROJECTS_BY_OWNER`]. Deleted projects add nothing; their tail still counts against what's
-/// left.
+/// [`PROJECTS_BY_OWNER`]. Deleted projects add nothing; their tail still counts against
+/// what's left. One whose row can't be read lends its quota, which has a row of its own: or its owner's other
+/// projects might be backed up no more (P0-CAT-3).
 pub(super) fn limit_in(txn: &impl ReadTxn, owner: &str) -> Result<Usage> {
     let quotas = txn.read_table(QUOTAS)?;
     let mut limit = Usage::default();
-    for p in project_owners::projects_in(txn, owner)? {
-        let q: QuotaLimits = decode(quotas.get(p.id.as_str())?)?.unwrap_or(DEFAULT_QUOTA);
+    let Projects { read, unread } = project_owners::projects_in(txn, owner)?;
+    for id in read.into_iter().map(|p| p.id).chain(unread) {
+        let q: QuotaLimits = decode(quotas.get(id.as_str())?)?.unwrap_or(DEFAULT_QUOTA);
         limit = limit.plus(Usage {
             bytes: q.storage_bytes_max.saturating_mul(2),
             files: q.max_objects.saturating_mul(2),
