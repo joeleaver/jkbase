@@ -96,6 +96,20 @@ it is still in a file, so whoever reloads or restarts in between, the server get
 That is also why this needs no lock.
 
 `systemctl show -P NeedDaemonReload jkbase` must say `no`: else someone's edit is waiting, and the reload would bring it in too.
+
+A value that was changed in the unit without a restart since is not in the files, and this step would delete it. This
+compares the two by checksum and prints names only. It must print nothing; if it does, find out which value is right first:
+
+```bash
+PID=$(systemctl show -P MainPID jkbase)
+for f in $(systemctl show -P FragmentPath jkbase) $(systemctl show -P DropInPaths jkbase); do for n in $NAMES; do
+  sudo grep -qE "^Environment=\"?$n=" "$f" || continue
+  [ "$(sudo sh -c 'sed -nE "s/^Environment=\"?$1=([^\"[:space:]]*)\"?[[:space:]]*\$/\1/p" "$2" | sha256sum' _ "$n" "$f")" = \
+    "$(sudo sh -c 'tr "\0" "\n" < "/proc/$1/environ" | sed -n "s/^$2=//p" | sha256sum' _ "$PID" "$n")" ] ||
+    echo "$n in $f isn't the running value, or shares its line"
+done; done
+```
+
 Then:
 
 ```bash
@@ -221,5 +235,9 @@ sudo systemctl daemon-reload
 
 This works from any point of step 2 on. `printf` is built into the shell, so no value is in an argument. Don't look at the loop's output on a terminal: keep the pipe.
 Writing over `45-secret-files.conf` takes the `_FILE` settings and `UnsetEnvironment=` out, as both ways are refused. Restart as
-in step 3. If the server is down over a refused file, it starts by itself after the reload. Going forward again: write the
-drop-in as in step 2, restart, verify, and delete `server.env`.
+in step 3. If the server is down over a refused file, it starts by itself after the reload.
+
+**Moving again.** Skip step 1: the files are still there, and it refuses to write over them. If you went back because a file
+was refused, it is still as it was. Run step 1's check, and for a wrong mode or owner first
+`sudo chown root:root <file>` and `sudo chmod 600 <file>`, or the next start is refused too. Then steps 2 to 4. Once step 4
+passes, `sudo rm /var/jkbase/secrets/server.env`.
