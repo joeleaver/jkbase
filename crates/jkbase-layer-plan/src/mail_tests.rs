@@ -1,4 +1,4 @@
-use super::store::store;
+use super::store::{store, write};
 use super::*;
 use std::os::unix::fs::MetadataExt;
 
@@ -17,7 +17,7 @@ fn an_image_keeps_its_layers_when_the_store_has_newer_ones() {
     let dir = tempfile::tempdir().unwrap();
     let (layers, image) = (dir.path().join("l"), dir.path().join("i/shop.mail.ext4"));
     store(&layers, b"base", Some(b"mail 1"), true);
-    write_mail_image(&layers, &facts("a.example.com"), &image).unwrap();
+    write(&layers, &facts("a.example.com"), &image).unwrap();
     let first = plan_of_image(&image).unwrap().unwrap();
     let mail = first.runtime_layers.mail.as_ref().unwrap();
     assert_eq!(
@@ -34,13 +34,13 @@ fn an_image_keeps_its_layers_when_the_store_has_newer_ones() {
 
     store(&layers, b"base 2", Some(b"mail 2"), true);
     let before = std::fs::metadata(&image).unwrap().ino();
-    write_mail_image(&layers, &facts("a.example.com"), &image).unwrap();
+    write(&layers, &facts("a.example.com"), &image).unwrap();
     assert_eq!(
         std::fs::metadata(&image).unwrap().ino(),
         before,
         "same facts, same image"
     );
-    write_mail_image(&layers, &facts("b.example.com"), &image).unwrap();
+    write(&layers, &facts("b.example.com"), &image).unwrap();
     assert_eq!(mail_facts_of(&image).unwrap(), Some(facts("b.example.com")));
     let second = plan_of_image(&image).unwrap().unwrap();
     assert_eq!(second.layer_paths, first.layer_paths);
@@ -66,7 +66,7 @@ fn an_image_of_a_hold_has_no_facts_for_one_that_doesnt_know_it() {
     let mut wanted = facts("a.example.com");
     for held in [false, true, false] {
         wanted.hold_queue = held;
-        write_mail_image(&layers, &wanted, &image).unwrap();
+        write(&layers, &wanted, &image).unwrap();
         let older = read_baked(&image, "_mailbox.json").unwrap();
         assert_eq!(older.is_none(), held);
         assert_eq!(mail_facts_of(&image).unwrap().as_ref(), Some(&wanted));
@@ -78,7 +78,7 @@ fn no_image_without_a_whole_checked_mail_layer() {
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("i/shop.mail.ext4");
     let fails = |layers: &Path, why: &str| {
-        let e = write_mail_image(layers, &facts("a.example.com"), &image).unwrap_err();
+        let e = write(layers, &facts("a.example.com"), &image).unwrap_err();
         assert!(format!("{e:#}").contains(why), "{e:#}");
         assert!(!image.exists());
     };
@@ -103,7 +103,7 @@ fn facts_the_agent_would_refuse_make_no_image() {
     let dir = tempfile::tempdir().unwrap();
     let (layers, image) = (dir.path().join("l"), dir.path().join("i/shop.mail.ext4"));
     store(&layers, b"base", Some(b"mail"), true);
-    assert!(write_mail_image(&layers, &facts("nodots"), &image).is_err());
+    assert!(write(&layers, &facts("nodots"), &image).is_err());
     assert!(!image.exists());
 }
 
@@ -128,7 +128,8 @@ fn the_newest_layers_need_nothing_of_the_image_before() {
     store(&layers, b"base", Some(b"mail"), true);
     let mut wanted = facts("a.example.com");
     wanted.hold_queue = true;
-    let write = || write_newest_mail_image(&layers, &wanted, &image).unwrap();
+    let write =
+        || write_mail_image(&mail_plan(&layers, &image, true).unwrap(), &wanted, &image).unwrap();
     let inode = || std::fs::metadata(&image).unwrap().ino();
     write();
     let first = inode();

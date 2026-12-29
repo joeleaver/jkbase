@@ -49,6 +49,12 @@ pub(super) async fn machine_of(o: Old, here: bool) -> Mail {
         image,
     };
     m.l.sleep(VM);
+    jkbase_layer_plan::mail_layer_store(
+        &m.l.data().join("baselayers"),
+        b"base",
+        Some(b"mail"),
+        true,
+    );
     if here {
         m.put("data-disks/shop.mail.mbx", plane.mbx_id.as_bytes());
         m.put("data-disks/shop.mail.img", OLD);
@@ -259,6 +265,18 @@ async fn refused() {
     assert!(e.contains("in use (/dev/loop7)"), "{e}");
     let asked = ASKED.with_borrow(|a| a.last().cloned());
     assert_eq!(asked, Some(m.at("data-disks/shop.mail.img")));
+
+    // The newest layer isn't one it may run, and its image names none.
+    let layers = m.l.data().join("baselayers");
+    let blobs: Vec<_> = std::fs::read_dir(&layers).unwrap().flatten().collect();
+    for blob in blobs {
+        let record = blob.path().with_extension("source.json");
+        let published = r#"{"version": "1.3.1", "commit": "", "published": true}"#;
+        std::fs::write(record, published).unwrap();
+    }
+    let e = m.l.refused(&REPLACE).await;
+    assert!(e.contains("the disk that is here stays"), "{e}");
+    jkbase_layer_plan::mail_layer_store(&layers, b"base", Some(b"another"), true);
 
     let marker = m.at("data-disks/shop.mail.mbx");
     let id = std::fs::read(&marker).unwrap();

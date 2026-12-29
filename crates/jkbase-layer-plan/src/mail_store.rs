@@ -23,3 +23,8 @@ pub fn store(dir: &Path, base: &[u8], mail: Option<&[u8]>, verity: bool) {
     }
     std::fs::write(dir.join("platform.json"), manifest.to_string()).unwrap();
 }
+
+/// As a boot does it.
+pub fn write(store_dir: &Path, facts: &MailboxFacts, image: &Path) -> Result<()> {
+    write_mail_image(&mail_plan(store_dir, image, false)?, facts, image)
+}

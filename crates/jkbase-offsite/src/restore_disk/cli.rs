@@ -17,6 +17,7 @@ use super::{mail, mail_left};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use jkbase_control::store::Store;
+use jkbase_layer_plan::SourceOffer;
 #[cfg(not(test))]
 use jkbase_mail_disk::FileIs;
 use std::ffi::OsString;
@@ -41,6 +42,15 @@ struct Args {
     /// The server's --domain.
     #[arg(long, default_value = "jkbase.app")]
     domain: String,
+
+    /// The server's --mail-source-template. With --mail --replace it is asked whether the mail server could
+    /// start on the copy.
+    #[arg(long, env = "JKBASE_MAIL_SOURCE_TEMPLATE")]
+    mail_source_template: Option<String>,
+
+    /// The server's --mail-unpublished-source, for the same.
+    #[arg(long, env = "JKBASE_MAIL_UNPUBLISHED_SOURCE")]
+    mail_unpublished_source: Option<String>,
 
     /// The disk of the project's mail server instead of its app's: also with --all, and for the lists.
     #[arg(long)]
@@ -294,6 +304,10 @@ fn placer<'a>(
         disk,
         loops,
         holders,
+        source: SourceOffer {
+            published: args.mail_source_template.clone(),
+            unpublished: args.mail_unpublished_source.clone(),
+        },
         born,
         #[cfg(test)]
         after: &super::tests::after,
