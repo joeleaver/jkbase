@@ -48,15 +48,15 @@ use util::*;
 
 /// Build the S3 router backed by `store`.
 pub fn router(store: Arc<ObjectStore>) -> Router {
+    let bucket = put(create_bucket)
+        .delete(delete_bucket)
+        .get(list_objects)
+        .head(head_bucket);
     Router::new()
         .route("/", get(list_buckets))
-        .route(
-            "/{bucket}",
-            put(create_bucket)
-                .delete(delete_bucket)
-                .get(list_objects)
-                .head(head_bucket),
-        )
+        .route("/{bucket}", bucket.clone())
+        // The AWS JavaScript SDK and minio's clients ask for a bucket this way.
+        .route("/{bucket}/", bucket)
         .route(
             "/{bucket}/{*key}",
             put(put_dispatch)
