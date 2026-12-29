@@ -73,6 +73,12 @@ Joe chose the pace on 2026-12-28: Joe's own projects, then everyone after three 
 A project with no recorded deployment stays on its VM in every step: one not deployed or rolled back
 since production first ran a server with #191 (2026-12-17). Its answers are right, no counter shows it,
 and its next deploy records it (a restart does not). An answer from the VM there is no reason to go back.
+After step 3 this also works the other way: a deploy of such a project puts it on the proxy by itself. The log
+names it (`served deployment committed`), and whoever watches adds it to the probe in the same round.
+
+Before switching a project, fetch all its pages and files and keep status, headers and a checksum of each body;
+fetch them again right after. Only `ETag`, `Last-Modified` and `Date` may differ. Any other difference: that
+project goes back to its VM until it is explained.
 
 By hand, right after each switch: a page, a script, a missing file and part of a large file are right, and
 `served` goes up. A project that sleeps answers without starting its VM; if it has an app, a page starts it.
