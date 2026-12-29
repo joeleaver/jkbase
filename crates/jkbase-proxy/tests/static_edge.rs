@@ -415,6 +415,43 @@ async fn serve_mode_answers_from_the_tree_and_meters_it_once() {
 }
 
 #[tokio::test]
+async fn a_deployments_tables_are_read_once() {
+    let s = setup("tables", EdgeMode::Serve, &[], true).await;
+    let t = tree(&s.hosting, 1);
+    std::fs::write(t.join("index.html"), "edge").unwrap();
+    serve_entry(&s.served, 1);
+    s.vm.answer("/", "text/html; charset=utf-8", "vm");
+    assert_eq!(send(s.proxy_port, "GET", "/").await.2, "edge");
+
+    // A table the edge would refuse, if it read it again.
+    std::fs::write(t.join("_routes.json"), "not json").unwrap();
+    assert_eq!(send(s.proxy_port, "GET", "/").await.2, "edge");
+
+    // Another deployment's are its own: refused, so the VM answers, the second time from memory.
+    std::fs::write(tree(&s.hosting, 2).join("_routes.json"), "not json").unwrap();
+    serve_entry(&s.served, 2);
+    for n in 1..=2 {
+        assert_eq!(send(s.proxy_port, "GET", "/").await.2, "vm");
+        assert_eq!(s.edge.stats().snapshot().declined.tables, n);
+    }
+}
+
+/// A lookup that can't have its turn (here: there are none) doesn't hold the visitor up.
+#[tokio::test]
+async fn a_lookup_that_waits_too_long_goes_to_the_vm() {
+    let limits = ReadLimitsConfig {
+        reads_per_project: 0,
+        ..ReadLimitsConfig::default()
+    };
+    let s = setup_limited("wait", EdgeMode::Serve, &[], true, limits).await;
+    std::fs::write(tree(&s.hosting, 1).join("index.html"), "edge").unwrap();
+    serve_entry(&s.served, 1);
+    s.vm.answer("/", "text/html; charset=utf-8", "vm");
+    assert_eq!(send(s.proxy_port, "GET", "/").await.2, "vm");
+    assert_eq!(s.edge.stats().snapshot().limited, 1);
+}
+
+#[tokio::test]
 async fn off_does_nothing_and_a_hibernated_project_is_never_compared() {
     let s = setup("off", EdgeMode::Off, &[PROJECT], true).await;
     std::fs::write(tree(&s.hosting, 1).join("index.html"), "edge").unwrap();

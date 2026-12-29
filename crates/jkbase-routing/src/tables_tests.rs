@@ -345,7 +345,7 @@ fn only_headers_are_forgiven_in_the_vm() {
     }
 }
 
-/// The edge parses the table per request, so all sites together are bounded too, whatever the
+/// The edge keeps the parsed table, so all sites together are bounded too, whatever the
 /// headers are made of.
 #[test]
 fn headers_are_bounded_over_the_whole_table() {

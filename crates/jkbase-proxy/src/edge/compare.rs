@@ -201,7 +201,15 @@ async fn run(
             let slot = project.try_read().ok_or(Skipped::Busy)?;
             let job = {
                 let (edge, project_id) = (edge.clone(), project_id.clone());
-                move |d: &Disk| resolve(edge.hosting.fd(d), &project_id, &served, &request)
+                move |d: &Disk| {
+                    resolve(
+                        edge.hosting.fd(d),
+                        &edge.tables,
+                        &project_id,
+                        &served,
+                        &request,
+                    )
+                }
             };
             let resolved = (edge.pool)
                 .run(&project_id, slot, Charge::Metadata, job)

@@ -22,8 +22,8 @@ use std::collections::HashMap;
 pub const MAX_TABLE_BYTES: usize = 1 << 20;
 /// Most sites in `_sites.json`. A manifest declares a handful.
 pub const MAX_SITES: usize = 256;
-/// Most headers and paths with headers in `_sites.json`, over all sites. The edge parses the
-/// table per request, so this and [`MAX_TABLE_HEADER_BYTES`] bound what headers add to that.
+/// Most headers and paths with headers in `_sites.json`, over all sites. The edge keeps
+/// the parsed table, so this and [`MAX_TABLE_HEADER_BYTES`] bound what headers add to that.
 pub const MAX_TABLE_HEADERS: usize = 1024;
 /// Most bytes of header names, values and paths, over all sites.
 pub const MAX_TABLE_HEADER_BYTES: usize = 64 * 1024;
