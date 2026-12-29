@@ -211,12 +211,17 @@ impl Edge {
                 state["waiting"] = json!(waiting.iter().map(|e| e.copies.len()).sum::<usize>());
                 state
             }
-            subject => json!(self.receives(subject).await),
+            letter => {
+                let (subject, to) = letter
+                    .split_once(' ')
+                    .unwrap_or((letter, super::access::JO));
+                json!(self.receives(subject, to).await)
+            }
         }
     }
 
-    /// A letter from outside for jo: the code the sender is told.
-    async fn receives(&self, subject: &str) -> u16 {
+    /// A letter from outside: the code the sender is told.
+    async fn receives(&self, subject: &str, to: &str) -> u16 {
         let info = SessionInfo {
             peer: "192.0.2.7".parse().unwrap(),
             helo: "mail.else.example".into(),
@@ -231,7 +236,6 @@ impl Edge {
             recipients: Vec::new(),
             charge: None,
         };
-        let to = super::access::JO;
         let rcpt = match self.handler.rcpt(&(), &info, &envelope, to).await {
             Ok(rcpt) => rcpt,
             Err(no) => return no.code,

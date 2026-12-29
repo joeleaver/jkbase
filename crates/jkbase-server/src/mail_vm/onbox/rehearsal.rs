@@ -1,6 +1,8 @@
 //! On-box: a mail disk is copied at night while its VM runs, checked by the keeper in a VM of its own, lost,
 //! and put back with the runbook's commands (docs/restore-control.md, "Mail disks"); then the steps after a
 //! restore run, the server killed once among them, until a client signs in again (docs/managed-mailboxes-design.md §7).
+//! Then the disk of a second project is ruined while its VM runs, and replaced ([`replace`]); and one is met in a
+//! state in which the runbook says stop ([`stop`]).
 //!
 //! `tools/mail-rehearsal.sh` builds what it needs and runs it. Beside what `onbox.rs` names, in:
 //! - `JKB_BIN`: the directory with `jkbase-server`, `jkbase-keeper` and `jkbase`, built to believe `SSL_CERT_FILE`
@@ -16,7 +18,7 @@
 use super::access::{self, JO};
 use super::client::{self, Imap, Mail, User};
 use super::world::{self, World};
-use super::{ID, Server, input, ports, shop, vmm, wait_for};
+use super::{ID, Server, enabled, input, ports, shop, vmm, vmm_of, wait_for};
 use base64::Engine;
 use jkbase_common::mailbox::HTTP_PORT;
 use jkbase_control::store::Store;
@@ -29,9 +31,12 @@ use std::time::{Duration, Instant};
 
 mod bucket;
 mod hold;
+mod replace;
 pub(super) mod server;
+mod stop;
 
 use bucket::Bucket;
+use replace::BLOG;
 
 const ADMIN: &str = "made-for-the-run";
 const TOKEN: &str = "JKBASE_TOKEN";
@@ -88,7 +93,8 @@ fn keeper_runs(config: &Path) {
         of(&out.stderr)
     );
     let said = of(&out.stderr) + &of(&out.stdout);
-    assert_eq!(said.matches(" good=true").count(), 2, "{}", out.status);
+    // The control store's and two mail disks'.
+    assert_eq!(said.matches(" good=true").count(), 3, "{}", out.status);
     // The first run of all ends with 1: it had no notes, and so deletes nothing. Nothing else is wrong.
     assert_eq!(out.status.code(), Some(1));
     let wrong: Vec<_> = said.lines().filter(|l| l.contains(" ERROR ")).collect();
@@ -206,7 +212,19 @@ impl<'a> Pass<'a> {
     }
 
     fn facts(&self) -> jkbase_common::mailbox::MailboxFacts {
-        let image = jkbase_common::vm_paths::metadata_image(self.data, ID);
+        self.facts_of("shop")
+    }
+
+    /// The name by which `user`'s mail program finds its server.
+    fn host_of(&self, user: &User) -> String {
+        match user.address.ends_with("@shop.example") {
+            true => self.host.clone(),
+            false => self.facts_of(BLOG).hostname,
+        }
+    }
+
+    fn facts_of(&self, project: &str) -> jkbase_common::mailbox::MailboxFacts {
+        let image = jkbase_common::vm_paths::metadata_image(self.data, &format!("{project}.mail"));
         let read = || crate::layer_plan::mail_facts_of(&image).ok().flatten();
         wait_for("the facts of the VM", || read().is_some());
         read().unwrap()
@@ -216,19 +234,23 @@ impl<'a> Pass<'a> {
         // The port takes 60 sign-ins a minute.
         std::thread::sleep(Duration::from_secs(1));
         Imap::signs_in(
-            ports::tls(self.data, &self.host, ports::dial(self.ports[0])),
+            ports::tls(self.data, &self.host_of(user), ports::dial(self.ports[0])),
             user,
         )
     }
 
     /// One more mailbox may want a larger disk, and so a restart: until that is over.
     fn settled(&mut self, what: &str) {
+        self.settles("shop", what);
+    }
+
+    fn settles(&mut self, project: &str, what: &str) {
         let (begun, mut since) = (Instant::now(), Instant::now());
         let mut was = None;
         while since.elapsed() < Duration::from_secs(15) {
             assert!(begun.elapsed() < LONG, "{what}: its VM doesn't settle");
-            let plane = self.server.ask("step")["plane"].clone();
-            let now = (plane == "on").then(vmm).flatten();
+            let on = self.server.ask(&format!("address {project}")).is_string();
+            let now = on.then(|| vmm_of(project)).flatten();
             if now.is_none() || now != was {
                 (was, since) = (now, Instant::now());
             }
@@ -251,7 +273,11 @@ impl<'a> Pass<'a> {
         let begun = Instant::now();
         loop {
             let id = self.server.ask(&format!("row {address}"))["id"].clone();
-            let ask = format!("password {}", id.as_str().unwrap());
+            let project = match address.ends_with("@shop.example") {
+                true => "shop",
+                false => BLOG,
+            };
+            let ask = format!("password {} {project}", id.as_str().unwrap());
             let made = self.server.ask(&ask);
             if let Some(secret) = made["secret"].as_str() {
                 assert_eq!(made["address"], address);
@@ -273,7 +299,11 @@ impl<'a> Pass<'a> {
 
     /// What the owner is told of the last restore.
     fn restored(&self) -> Value {
-        self.api("/projects/shop/mail/restore")["restore"].clone()
+        self.restored_of("shop")
+    }
+
+    fn restored_of(&self, project: &str) -> Value {
+        self.api(&format!("/projects/{project}/mail/restore"))["restore"].clone()
     }
 
     fn edge(&mut self) -> Value {
@@ -312,7 +342,11 @@ impl<'a> Pass<'a> {
 
     /// How its copies stand, for the owner; the operator is told the same of the plane.
     fn backup(&self) -> Value {
-        self.api("/projects/shop/backup")["mail"].clone()
+        self.backup_of("shop")
+    }
+
+    fn backup_of(&self, project: &str) -> Value {
+        self.api(&format!("/projects/{project}/backup"))["mail"].clone()
     }
 
     fn operators(&self, command: &str) -> String {
@@ -368,6 +402,7 @@ fn mail_comes_back_from_its_nightly_copy() {
     // SAFETY: nothing else in this process reads or sets the environment now.
     unsafe { std::env::set_var("SSL_CERT_FILE", &ca) };
     shop(&data);
+    enabled(&data, BLOG, 2);
     let owner = owners_token(&data);
     // SAFETY: as above. The real CLI takes it from here too.
     unsafe { std::env::set_var(TOKEN, owner) };
@@ -420,6 +455,7 @@ fn mail_comes_back_from_its_nightly_copy() {
     pass.until("a letter goes out", LONG, |p| p.sent("out-0") == 1);
     pass.server.does("edge out off");
     ports::sends(&data, &pass.host, pass.ports[1], &jo, "out-1");
+    let bo = replace::mail_in(&mut pass);
     println!("STEP 1 passed: mail is in, one letter waits for the outside");
 
     // 2. The nightly copy, of the running VM, and its check.
@@ -428,7 +464,11 @@ fn mail_comes_back_from_its_nightly_copy() {
     let mut pass = pass.next();
     pass.server.does("edge out off");
     assert_eq!(pass.sent("out-1"), 0, "it went before the copy");
-    pass.until("copy", LONG, |p| !p.backup()["last_copy"].is_null());
+    for project in ["shop", BLOG] {
+        pass.until(&format!("copy of {project}"), LONG, |p| {
+            !p.backup_of(project)["last_copy"].is_null()
+        });
+    }
     assert_eq!(vmm(), runs, "copied without a restart");
     assert_eq!(pass.server.ask("state")["vm"], "Some(Running)");
     assert_eq!(pass.sent("out-1"), 0, "it is in the copy's queue");
@@ -439,8 +479,9 @@ fn mail_comes_back_from_its_nightly_copy() {
     // It looks for reports soon after a start, and then each quarter of an hour. The port to the outside
     // is open again from here on.
     let mut pass = pass.next();
-    pass.until("the check is known", LONG, |p| {
-        !p.backup()["last_checked"].is_null()
+    pass.until("the checks are known", LONG, |p| {
+        let known = |project| !p.backup_of(project)["last_checked"].is_null();
+        known("shop") && known(BLOG)
     });
     let known = pass.backup();
     println!("owner: {known}");
@@ -602,10 +643,19 @@ fn mail_comes_back_from_its_nightly_copy() {
     std::thread::sleep(LONG);
     assert_eq!(pass.sent("out-1"), 0, "sent again");
     println!("STEP 6 passed: the mail is back");
+
+    // 7. The other project's disk is ruined, and replaced while its VM runs.
+    let mut pass = replace::under_its_vm(pass, &machine, &jo, &bo, &restore);
+    println!("STEP 7 passed: a ruined disk was replaced, and nobody else noticed");
     pass.server.does("accounts off");
     pass.server.does("delete");
     pass.server
         .until("removed", |s| s["plane"].is_null() && s["left"] == 0);
     drop(pass);
+
+    // 8. Last, as nothing goes on from there: the runbook says to leave all as it is.
+    stop::a_copy_was_cut_short(&data, &bo, &refused);
+    println!("STEP 8 passed: the look says stop, and the command changed nothing");
     drop(machine);
+    stop::nothing_left(&data);
 }
