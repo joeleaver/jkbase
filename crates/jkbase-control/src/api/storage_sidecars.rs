@@ -4,11 +4,12 @@
 //! refusal of the deploy.
 
 use super::*;
-use jkbase_common::config::{AccessMap, SlowSet};
+use jkbase_common::config::{AccessMap, MAX_KEY_LEN, MAX_SLOW_PREFIXES, SlowSet};
 use std::path::Path as FsPath;
 
-/// Largest sidecar read: 256 prefixes of up to 1 KiB, JSON-escaped, fit well inside it.
-const MAX_SIDECAR: u64 = 1 << 20;
+/// Largest sidecar read. Every config within the caps fits: JSON spends at most 6 bytes on one of a
+/// prefix (`\u0001`), and well under 512 on the rest of its entry, bucket name included.
+const MAX_SIDECAR: u64 = (MAX_SLOW_PREFIXES * (6 * MAX_KEY_LEN + 512)) as u64;
 
 /// What a deploy's tree says of its stored files; a missing sidecar says nothing is slow, and
 /// everything private.
@@ -68,4 +69,46 @@ fn read_sidecar(deploy_path: &FsPath, name: &str) -> anyhow::Result<Option<Vec<u
         return Err(refuse("over its size bound"));
     }
     Ok(Some(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jkbase_common::config::{MAX_SLOW_PREFIXES_PER_BUCKET, StorageConfig};
+
+    /// The most a config may say, in the characters JSON spends most on.
+    #[test]
+    fn the_largest_config_fits() {
+        let prefix = |n: usize| {
+            let digits = (0..MAX_KEY_LEN - 1).map(|i| {
+                if n >> i.min(63) & 1 == 1 {
+                    '\u{2}'
+                } else {
+                    '\u{1}'
+                }
+            });
+            digits.chain(['/']).collect::<String>()
+        };
+        let table = |tag: &str| {
+            (0..MAX_SLOW_PREFIXES / MAX_SLOW_PREFIXES_PER_BUCKET)
+                .map(|b| {
+                    let prefixes = (0..MAX_SLOW_PREFIXES_PER_BUCKET).map(prefix).collect();
+                    (format!("{tag}{b}{}", "x".repeat(61)), prefixes)
+                })
+                .collect()
+        };
+        let config = StorageConfig {
+            slow: table("s"),
+            public: table("p"),
+            ..Default::default()
+        };
+        config.validate().unwrap();
+        let (slow, access) = (config.slow_json().unwrap(), config.access_json().unwrap());
+        assert!(access.as_ref().unwrap().len() > 1 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("_slow.json"), slow.unwrap()).unwrap();
+        std::fs::write(dir.path().join("_access.json"), access.unwrap()).unwrap();
+        let (slow, access) = read_storage_sidecars(dir.path()).unwrap();
+        assert!(!slow.is_empty() && !access.is_all_private());
+    }
 }

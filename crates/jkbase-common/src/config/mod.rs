@@ -26,8 +26,8 @@ pub use mail::{MailConfig, MailEventsConfig, MailInboundConfig, fold_local, is_l
 pub use server::{Builder, HealthCheckConfig, ServerConfig, VolumeConfig, rel_within};
 pub use site::{HostingConfig, ResolvedSite, SiteBuild, SiteConfig};
 pub use storage::{
-    MAX_SLOW_BUCKETS, MAX_SLOW_PREFIXES, MAX_SLOW_PREFIXES_PER_BUCKET, SlowSet, StorageConfig,
-    is_valid_bucket_name, overlaps, refuse_slow_overlap, validate_slow_table,
+    MAX_KEY_LEN, MAX_SLOW_BUCKETS, MAX_SLOW_PREFIXES, MAX_SLOW_PREFIXES_PER_BUCKET, SlowSet,
+    StorageConfig, is_valid_bucket_name, overlaps, refuse_slow_overlap, validate_slow_table,
 };
 
 use anyhow::{Context, Result};

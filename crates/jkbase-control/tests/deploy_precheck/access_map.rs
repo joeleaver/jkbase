@@ -135,7 +135,7 @@ async fn a_bad_access_sidecar_is_refused_and_the_map_stays() {
     .await;
 
     let with = |body: &str| artifact(&[("index.html", "v2"), ("_access.json", body)]);
-    let oversized = format!("{v1}{}", " ".repeat(1 << 20));
+    let oversized = format!("{v1}{}", " ".repeat(2 << 20));
     let slow = r#"{"buckets":{"assets":["c/raw/"]}}"#;
     for (what, body, says) in [
         ("not json", with("no"), "invalid _access.json"),
