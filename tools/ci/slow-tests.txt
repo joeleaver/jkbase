@@ -10,6 +10,10 @@ jkbase-agent disk_check::tests::whatever_else_has_the_name_is_left_alone
 jkbase-agent function_runtime::tests::component_executes_and_egress_is_denied
 jkbase-agent function_runtime::tests::component_reads_injected_env
 jkbase-backup part_list::tests::hostile_lists_are_refused
+jkbase-build build_disk_budget::tests::a_momentary_dip_does_not_refuse_a_queued_build
+jkbase-build tests::collect::a_reused_sites_tarball_cannot_expand_past_the_targets_cap
+jkbase-build tests::collect::an_upload_that_unpacks_past_the_storage_quota_is_refused
+jkbase-build workspace::tests::a_gzip_bomb_is_refused_before_it_is_written
 jkbase-control api::backup_status::tests::the_outside_check_is_let_in_by_its_own_token_alone
 jkbase-control api::domain_routing_tests::a_host_never_gets_the_route_of_another_projects_vm
 jkbase-control api::first_mailbox::tests::a_mailbox_that_is_refused_leaves_no_need
@@ -184,10 +188,6 @@ jkbase-s3 finds_exactly_the_versions_asked_for
 jkbase-s3 stall::tests::an_upload_may_take_longer_than_a_stall
 jkbase-server agent_client::tests::a_connect_outlasts_the_kernels_first_repeat
 jkbase-server agent_client::tests::waiting_for_an_agent_that_never_answers_ends
-jkbase-server build_disk_budget::tests::a_momentary_dip_does_not_refuse_a_queued_build
-jkbase-server build_orchestrator::tests::collect::a_reused_sites_tarball_cannot_expand_past_the_targets_cap
-jkbase-server build_orchestrator::tests::collect::an_upload_that_unpacks_past_the_storage_quota_is_refused
-jkbase-server build_orchestrator::workspace::tests::a_gzip_bomb_is_refused_before_it_is_written
 jkbase-server data_disk::tests::a_disk_that_stays_in_use_is_an_error_after_one_wait
 jkbase-server db_restore::tests::a_damaged_file_is_found_before_anything_is_touched
 jkbase-server disk_copier::tests::unchanged_is_a_disk_nobody_has_or_had
