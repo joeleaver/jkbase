@@ -1,12 +1,12 @@
 //! The CDN (docs/cdn-operations.md): off unless a provider key file is given.
 
-use super::supervise::spawn_supervised;
 use crate::cli::Args;
 use crate::secret_file::read_secret;
 use jkbase_cdn::Secret;
 use jkbase_cdn::bunny::Bunny;
 use jkbase_control::cdn::{Cdn, NoFilesAddress, purge_loop};
 use jkbase_control::store::{CdnHold, Store};
+use jkbase_supervise::spawn_supervised;
 use std::sync::Arc;
 use std::time::Duration;
 

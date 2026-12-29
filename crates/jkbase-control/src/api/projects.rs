@@ -252,7 +252,7 @@ pub(super) async fn delete_project(
         Reaped::Wholly => return StatusCode::NO_CONTENT.into_response(),
         Reaped::Until(at) => format!(
             "project '{id}' is deleted. Its files address is being taken off the CDN, finished \
-             in about {} minutes; until then the name can't be used again",
+             in about {} minutes; the name can be used again a few minutes after that",
             at.saturating_sub(auth::timestamp()).div_ceil(60).max(1)
         ),
         Reaped::Held => format!(
