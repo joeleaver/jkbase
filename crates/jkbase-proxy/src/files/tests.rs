@@ -107,13 +107,20 @@ fn rig() -> Rig {
 /// Status, headers and body; the error's text as the body if it broke off.
 type Got = (u16, HeaderMap, Vec<u8>);
 
+/// Each chunk is copied and dropped, as a connection does: the next one waits for that.
 async fn read(resp: Response<ProxyBody>) -> Got {
-    let (head, body) = resp.into_parts();
-    let body = match body.collect().await {
-        Ok(all) => all.to_bytes().to_vec(),
-        Err(e) => format!("BROKE OFF: {e}").into_bytes(),
-    };
-    (head.status.as_u16(), head.headers, body)
+    let (head, mut body) = resp.into_parts();
+    let mut all = Vec::new();
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(frame) => all.extend_from_slice(&frame.into_data().unwrap()),
+            Err(e) => {
+                all = format!("BROKE OFF: {e}").into_bytes();
+                break;
+            }
+        }
+    }
+    (head.status.as_u16(), head.headers, all)
 }
 
 impl Rig {
