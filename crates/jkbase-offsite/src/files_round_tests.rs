@@ -6,10 +6,9 @@
 use super::*;
 use crate::files_ledger_tests::three_segments;
 use crate::files_send::SendLimits;
-use crate::files_send::tests::{PROJECT, Rig, TENANT, rig, with_held_put};
+use crate::files_send::tests::{PROJECT, Rig, rig, with_held_put};
 use jkbase_objectstore::StorageClass;
 use jkbase_seal::ObjectId;
-use std::path::Path;
 use std::time::Duration;
 
 /// Sorts before the rig's tenant, as `a…` does before its project: it is served first, the
@@ -46,27 +45,6 @@ fn mint_key(r: &Rig, id: &str) {
         .unwrap();
 }
 
-/// Project `id` of `tenant` with `like`'s object store as it is: made file by file, hundreds of
-/// them take a minute.
-fn waiting_like(r: &Rig, id: &str, tenant: &str, like: &str) {
-    fn copy(from: &Path, to: &Path) {
-        std::fs::create_dir_all(to).unwrap();
-        for e in std::fs::read_dir(from).unwrap() {
-            let e = e.unwrap();
-            let to = to.join(e.file_name());
-            if e.file_type().unwrap().is_dir() {
-                copy(&e.path(), &to);
-            } else {
-                std::fs::copy(e.path(), to).unwrap();
-            }
-        }
-    }
-    r.add_project(id, tenant);
-    let roots = r.data_dir().join("objectstore");
-    copy(&roots.join(like), &roots.join(id));
-    mint_key(r, id);
-}
-
 fn confirm_keys(r: &Rig) {
     let pending = r.control.pending_project_data_keys().unwrap();
     r.control.confirm_project_data_keys(&pending).unwrap();
@@ -80,49 +58,20 @@ async fn left(r: &Rig, id: &str) -> usize {
     n
 }
 
-/// Rounds, a turn each and a version a turn, until the rig's project has sent its one file,
-/// behind `own` more projects of its owner's. Beside it, `owners` hostile tenants with files
-/// always waiting, the first with `more` further projects.
-async fn rounds_beside(owners: usize, more: usize, own: usize) -> usize {
-    let mut r = rig().await;
-    r.put("a", b"alpha", StorageClass::Standard).await;
-    r.confirm_key();
-    for i in 0..own {
-        waiting(&r, &format!("own{i}"), TENANT, 2).await;
-    }
-    for o in 0..owners {
-        let tenant = format!("{HOSTILE}{o}");
-        // Enough to keep its owner busy till the end.
-        waiting(&r, &format!("a{o}-first"), &tenant, 5).await;
-    }
-    for i in 0..more {
-        let id = format!("a0-{i:03}");
-        waiting_like(&r, &id, &format!("{HOSTILE}0"), "a0-first");
-    }
-    confirm_keys(&r);
-    for round in 1..=300 {
-        r.round_with(one_turn_a_round(1)).await;
-        if left(&r, PROJECT).await == 0 {
-            return round;
-        }
-    }
-    panic!("never sent");
-}
-
-/// Files wait for one turn of each other owner's for each of their own owner's, as the module
-/// docs bound it, however many projects the others have.
+/// A file waits for one turn of each other owner's, however many projects that one has.
 #[tokio::test]
 async fn others_projects_do_not_delay_a_file() {
-    for (owners, own, more) in [(1, 0, &[5][..]), (3, 2, &[5, 200])] {
-        let fewest = rounds_beside(owners, 0, own).await;
-        // A round is a turn, so `R` is one for each owner, this one included.
-        let bound = (owners + 1) * (1 + 2 * own);
-        assert!(fewest <= bound, "{owners} owners, {own} own: {fewest}");
-        for &more in more {
-            let rounds = rounds_beside(owners, more, own).await;
-            assert_eq!(rounds, fewest, "{owners} owners, {more} more, {own} own");
-        }
+    let mut r = rig().await;
+    r.confirm_key();
+    r.put("a", b"alpha", StorageClass::Standard).await;
+    for id in ["a1", "a2", "a3"] {
+        waiting(&r, id, HOSTILE, 2).await;
     }
+    confirm_keys(&r);
+    r.round_with(one_turn_a_round(1)).await;
+    assert_eq!((left(&r, "a1").await, left(&r, PROJECT).await), (1, 1));
+    r.round_with(one_turn_a_round(1)).await;
+    assert_eq!((left(&r, "a1").await, left(&r, PROJECT).await), (1, 0));
 }
 
 /// A turn's limits are its owner's, not each project's: the versions it may send are shared

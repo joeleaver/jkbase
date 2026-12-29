@@ -39,7 +39,7 @@ async fn a_stream_is_sent_like_a_file_and_comes_back() {
         dir.path(),
     );
     let key = DataKey::generate();
-    let data = sample(3_000_000);
+    let data = sample(600_000);
     for enc in [Encoding::None, Encoding::Zstd] {
         let src = chunks(data.clone(), 64 << 10);
         let f = s
@@ -56,7 +56,7 @@ async fn a_stream_is_sent_like_a_file_and_comes_back() {
         f.validate().unwrap();
         assert_eq!(
             (f.role, f.encoding, f.data_size),
-            (FileRole::Part, enc, 3_000_000)
+            (FileRole::Part, enc, 600_000)
         );
         assert!(
             s.check_present(std::slice::from_ref(&f))

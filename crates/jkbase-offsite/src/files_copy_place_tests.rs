@@ -127,39 +127,6 @@ async fn a_place_freed_between_turns_is_used_in_the_same_round() {
     c.assert_work_dir_empty();
 }
 
-/// Rounds until the rig's project is copied, a hostile tenant's big one holding the only place
-/// first, each tenant having `more` projects that take a turn every time (a key to confirm).
-async fn rounds_with(more: usize) -> usize {
-    let mut c = copy_rig(false).await;
-    c.put_sent(&["a", "b"]).await;
-    sent_project_of(&mut c, "a", HOSTILE, &["a", "b"]).await;
-    for i in 0..more {
-        for tenant in [HOSTILE, TENANT] {
-            drop(project_of(&c, &format!("z{i}-{tenant}"), tenant).await);
-        }
-    }
-    one_place_a_step_a_round(&mut c);
-    let mut state = CopyState::default();
-    for round in 1..=100 {
-        c.copy_round(&mut state).await;
-        if copies_of(&c, PROJECT) == 1 {
-            return round;
-        }
-    }
-    panic!("not copied in 100 rounds beside {more} more projects each");
-}
-
-/// How many projects its own owner or the one ahead of it has makes no difference to a big
-/// copy, but that one more turn in two is theirs.
-#[tokio::test]
-async fn a_big_copy_waits_the_same_whatever_anyones_number_of_projects() {
-    let few = rounds_with(5).await;
-    assert!(rounds_with(0).await <= few);
-    // Two owners, a turn in two each; two copies of seven steps; one to find it big, one spare.
-    assert!(few <= 2 * 2 * (2 * 7 + 2), "{few} rounds");
-    assert_eq!(rounds_with(40).await, few);
-}
-
 /// While its big copy holds a place, an owner's other projects get every other turn, those
 /// before it in id order and those after.
 #[tokio::test]

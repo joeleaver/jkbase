@@ -54,11 +54,8 @@ async fn serve(p: Arc<Provider>) -> String {
             let p = p.clone();
             async move {
                 if p.fail.load(Ordering::SeqCst) {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        HeaderMap::new(),
-                        Vec::new(),
-                    );
+                    // The one failure of its own the client doesn't wait to ask again.
+                    return (StatusCode::NOT_IMPLEMENTED, HeaderMap::new(), Vec::new());
                 }
                 if matches!(uri.query(), Some("object-lock" | "object-lock=")) {
                     if p.deny_lock.load(Ordering::SeqCst) {

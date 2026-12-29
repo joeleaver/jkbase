@@ -140,3 +140,33 @@ pub fn follow(notes: &mut Notes, inv: &Inventory, items: &BTreeMap<Subject, Item
     let owners: HashSet<Owner> = items.iter().map(|(s, i)| owner(inv, *s, i)).collect();
     notes.line.retain(|spot, _| owners.contains(&spot.owner));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::{self, tests::Make};
+    use jkbase_backup::ItemId;
+
+    /// However many items an owner has, the others wait for one turn of it.
+    #[test]
+    fn an_owners_items_have_one_place_and_a_turn_sends_it_to_the_back() {
+        let (mut m, mut notes) = (Make::default(), Notes::lost());
+        let [many, one] = ["many", "one"].map(OwnerId::of);
+        for (owner, age) in [(many, 3), (many, 3), (many, 3), (one, 1)] {
+            let i = m.nightly(ItemId::random(), age, None);
+            m.inv.copies[i as usize].owner = Some(owner);
+        }
+        let items = rules::items(&m.inv, &notes.verdicts());
+        let mut up = || {
+            let line = up(&m.inv, &items, &mut notes, rules::tests::NOW);
+            let first = line[0].spot;
+            to_back(&mut notes, first);
+            let of = |e: &Entry| (e.spot.owner, e.items.len());
+            line.iter().map(of).collect::<Vec<_>>()
+        };
+        let (many, one) = ((Owner::Tenant(many), 3), (Owner::Tenant(one), 1));
+        assert_eq!(up(), [many, one]);
+        assert_eq!(up(), [one, many]);
+        assert_eq!(up(), [many, one]);
+    }
+}

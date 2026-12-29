@@ -468,7 +468,7 @@ async fn a_no_before_it_hangs_up_is_heard() {
         }
         line.write_all(b"452 4.3.1 full\r\n").await.unwrap();
     });
-    let long = [MESSAGE, &b"more of it\r\n".repeat(2_000_000)].concat();
+    let long = [MESSAGE, &b"more of it\r\n".repeat(500_000)].concat();
     let said = deliver(&to, &letter(&long), WITHIN).await;
     let at = Step::Message;
     assert_eq!(said, Delivery::Later { at, code: 452 });

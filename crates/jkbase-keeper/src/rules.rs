@@ -466,4 +466,4 @@ pub fn shorten(mut all: Vec<String>, what: &str) -> Vec<String> {
 
 #[cfg(test)]
 #[path = "rules_tests.rs"]
-mod tests;
+pub(crate) mod tests;

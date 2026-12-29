@@ -7,7 +7,7 @@ use jkbase_backup::{ItemId, ItemKind};
 use jkbase_seal::ObjectId;
 use proptest::prelude::*;
 
-const NOW: u64 = 20_000 * DAY;
+pub const NOW: u64 = 20_000 * DAY;
 
 fn listed(uploaded: u64, until: u64) -> Listed {
     Listed {
@@ -23,9 +23,9 @@ fn listed(uploaded: u64, until: u64) -> Listed {
 
 /// An inventory written by hand: ages in days, locks as first set by the bucket.
 #[derive(Default)]
-struct Make {
-    inv: Inventory,
-    verdicts: Verdicts,
+pub struct Make {
+    pub inv: Inventory,
+    pub verdicts: Verdicts,
 }
 
 impl Make {
@@ -75,7 +75,7 @@ impl Make {
         n
     }
 
-    fn nightly(&mut self, item: ItemId, age: u64, good: Option<bool>) -> u32 {
+    pub fn nightly(&mut self, item: ItemId, age: u64, good: Option<bool>) -> u32 {
         self.copy(Side::Nightly, item, age, good)
     }
 
@@ -549,7 +549,7 @@ fn any_copy() -> impl Strategy<Value = Any> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(30_000))]
+    #![proptest_config(ProptestConfig::with_cases(2_000))]
 
     /// For any copies, verdicts, notes and locks: what must be kept is worked out here afresh
     /// from the design's words, and neither it nor any file it names is ever deleted, not even

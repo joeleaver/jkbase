@@ -70,7 +70,11 @@ pub(super) async fn old() -> Old {
 
 /// Copies are told apart by the second they were taken in.
 pub(super) fn next_second() {
-    let now = now_unix();
+    past(now_unix());
+}
+
+/// Wait until the second `now` is over.
+fn past(now: u64) {
     while now_unix() == now {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -113,7 +117,10 @@ impl Old {
     /// Copy `project`'s disk, with `n` on it.
     pub(super) async fn copy(&self, project: &str, n: u8) -> (BackupCopy, Vec<u8>) {
         let image = self.write(project, n);
-        next_second();
+        let items = self.r.store.list_backup_items(project).unwrap();
+        for c in items.iter().flat_map(|(id, _)| self.r.copies(id)) {
+            past(c.taken_unix);
+        }
         let (p, item) = &self.of[project];
         let (devices, turn) = (self.r.devices(), Turn::default());
         let done = (self.r.worker)
