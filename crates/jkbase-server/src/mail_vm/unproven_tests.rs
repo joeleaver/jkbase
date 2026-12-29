@@ -33,6 +33,8 @@ pub(crate) struct Disk {
     pub(crate) pinned: std::sync::Mutex<HashSet<String>>,
     /// How long closing a pin takes, in milliseconds.
     pub(crate) pages: AtomicU32,
+    /// How often one was begun, its time taken from `pages`.
+    pub(crate) closing: AtomicU32,
     /// After that time it isn't closed either.
     pub(crate) stuck: AtomicBool,
 }
@@ -70,6 +72,7 @@ impl DataDiskProvider for Disk {
     }
     async fn close_pin(&self, id: &str) -> jkbase_substrate::Result<()> {
         let wait = Duration::from_millis(self.pages.load(Ordering::SeqCst).into());
+        self.closing.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(wait).await;
         if self.stuck.load(Ordering::SeqCst) {
             return Err(SubstrateError::DiskInUse {

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::self_fence::{Fenced, self_fence_project};
-use crate::vm_test_host::{Host, SOON};
+use crate::vm_test_host::{Host, SOON, skip, until};
 use jkbase_control::api::DbDropOutcome;
 use jkbase_proxy::WakeError;
 use std::time::Instant;
@@ -232,11 +232,16 @@ async fn a_guest_that_does_not_answer_the_sync_still_hibernates() {
     let h = Host::new();
     let _reaper = h.run_vm(A).await.dies_when_killed();
     let guest = h.guest(A, &["/_jkbase/sync", "/_jkbase/logs"]).await;
-    let began = Instant::now();
+    // Tokio's clock, which counts what is skipped.
+    let began = tokio::time::Instant::now();
     let asleep = h.hibernating(A).await;
+    until("asked for both", async || {
+        guest.was_asked("/_jkbase/sync") && guest.was_asked("/_jkbase/logs")
+    })
+    .await;
+    skip(LAST_WORDS - Duration::from_millis(100)).await;
     assert!(asleep.await.unwrap());
     assert!(began.elapsed() < LAST_WORDS + Duration::from_secs(2));
-    assert!(guest.was_asked("/_jkbase/sync") && guest.was_asked("/_jkbase/logs"));
     h.assert_settled(A).await;
     assert!(h.has_snapshot(A).await);
 }
