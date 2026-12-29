@@ -284,16 +284,22 @@ fn from_no_mailbox_to_a_letter_read() {
     drop(imap);
     println!("STEP 6 passed: a letter came in by port 25, and jo signed in and read it");
 
-    // A client comes while the VM is being put to sleep. Whichever is first, it gets in.
+    // A client comes while the VM is being put to sleep. Whichever is first, it gets in, and at
+    // its first attempt: a second one would only find the VM asleep and wake it as usual.
     server.until("ready to sleep", |s| s["ready"] == true);
     let old = vmm();
     let begun = Instant::now();
     server.send("hibernate");
     std::thread::sleep(Duration::from_millis(50));
-    wait_for("a sign-in during the stop", || letters() == Some(1));
+    let first = signs_in().map(drop);
+    println!(
+        "a sign-in during the stop: {first:?}, {:.1?}",
+        begun.elapsed()
+    );
     let wait = Duration::from_secs(120);
     let stopped = server.answers.recv_timeout(wait).unwrap();
-    println!("in after {:.1?}; the stop: {stopped}", begun.elapsed());
+    println!("the stop: {stopped}, {:.1?}", begun.elapsed());
+    assert_eq!(first, Ok(()), "a sign-in during the stop");
     let another = || letters() == Some(1) && vmm().is_some() && vmm() != old;
     wait_for("a VM after the stop", another);
     println!("STEP 7 passed: a stop and a wake at once");
