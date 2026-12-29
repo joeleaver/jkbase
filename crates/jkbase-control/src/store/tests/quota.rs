@@ -33,8 +33,10 @@ fn tenant_quota_and_warm_usage_roundtrip() {
 
     // Warm-seconds accrue additively into the hour bucket and month-to-date.
     let hour = 1_000_000u64 / 3600 * 3600;
-    store.add_warm_usage("p", hour, 60).unwrap();
-    store.add_warm_usage("p", hour, 30).unwrap();
+    for warm_seconds in [60, 30] {
+        let held = UsageSample { row: "p".into(), warm_seconds, ..Default::default() };
+        store.add_sample(&held, hour, warm_seconds);
+    }
     assert_eq!(store.sum_month_to_date("p", hour).unwrap().warm_seconds, 90);
     let _ = std::fs::remove_file(path);
 }

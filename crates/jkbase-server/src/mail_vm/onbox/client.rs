@@ -5,7 +5,7 @@ use jkbase_common::mailbox::{
     APP_PASSWORD_PERMISSIONS, HOST_ACCOUNT, HTTP_PORT, IMAP_PORT, INTERNAL_DOMAIN,
 };
 use serde_json::{Map, Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -74,19 +74,27 @@ impl Mail {
         self.manage("x:Domain/query", json!({}))["ids"].is_array()
     }
 
+    /// The id of shop.example, which the host has made already if it made a mailbox there.
+    fn domain(&self) -> String {
+        let named = json!({"filter": {"name": "shop.example"}, "position": 0});
+        let there = self.manage("x:Domain/query", named);
+        let ids = there["ids"].as_array();
+        if let Some(id) = ids.unwrap_or_else(|| panic!("{there}")).first() {
+            return id.as_str().unwrap_or_else(|| panic!("{there}")).into();
+        }
+        let domain = json!({"name": "shop.example", "dkimManagement": {"@type": "Manual"}});
+        let made = self.manage("x:Domain/set", json!({"create": {"d": domain}}));
+        let id = made["created"]["d"]["id"].as_str();
+        id.unwrap_or_else(|| panic!("no domain: {made}")).into()
+    }
+
     /// A mailbox without a quota of its own, and an app password for it.
     pub(super) fn make_mailbox(&self, name: &str) -> User {
-        let domain = self.domain.get_or_init(|| {
-            let domain = json!({"name": "shop.example", "dkimManagement": {"@type": "Manual"}});
-            let made = self.manage("x:Domain/set", json!({"create": {"d": domain}}));
-            made["created"]["d"]["id"]
-                .as_str()
-                .expect("a domain")
-                .into()
-        });
+        let domain = self.domain.get_or_init(|| self.domain());
         let account = json!({"@type": "User", "name": name, "domainId": domain, "credentials": {}});
         let made = self.manage("x:Account/set", json!({"create": {"a": account}}));
-        let account = made["created"]["a"]["id"].as_str().expect("an account");
+        let account = made["created"]["a"]["id"].as_str();
+        let account = account.unwrap_or_else(|| panic!("no account: {made}"));
         let permissions: Map<String, Value> = APP_PASSWORD_PERMISSIONS
             .iter()
             .map(|p| (p.to_string(), true.into()))
@@ -102,7 +110,9 @@ impl Mail {
         let password = made["created"]["p"]["secret"].as_str();
         User {
             address: format!("{name}@shop.example"),
-            password: password.expect("an app password").into(),
+            password: password
+                .unwrap_or_else(|| panic!("no app password: {made}"))
+                .into(),
         }
     }
 
@@ -249,6 +259,12 @@ impl<S: Read + Write> Imap<S> {
         self.say("EXPUNGE").map(drop)
     }
 
+    /// Deletes the `nth` letter of the selected folder.
+    pub(super) fn delete(&mut self, nth: usize) -> Result<(), String> {
+        self.say(&format!("STORE {nth} +FLAGS.SILENT (\\Deleted)"))?;
+        self.say("EXPUNGE").map(drop)
+    }
+
     fn line(&mut self) -> Result<String, String> {
         let mut line = String::new();
         match self.0.read_line(&mut line) {
@@ -270,6 +286,34 @@ impl<S: Read + Write> Imap<S> {
             if line.starts_with("a ") {
                 return Err(said);
             }
+        }
+    }
+}
+
+impl Imap {
+    /// All but the last byte of `text`, to be stored, and what the server [says](Self::hears) to it.
+    pub(super) fn begin_append(&mut self, text: &str, soon: Duration) -> Option<String> {
+        let command = format!("a APPEND INBOX {{{}+}}\r\n", text.len());
+        let stream = self.0.get_mut();
+        stream.write_all(command.as_bytes()).unwrap();
+        // One that was refused may be closed, and then its answer is still there to read.
+        let _ = stream.write_all(&text.as_bytes()[..text.len() - 1]);
+        self.hears(soon)
+    }
+
+    /// What the server says within `soon`, and if it has ended the connection, that. `None`: the
+    /// connection is open and silent.
+    pub(super) fn hears(&mut self, soon: Duration) -> Option<String> {
+        let wait = |stream: &mut TcpStream, most| stream.set_read_timeout(Some(most)).unwrap();
+        wait(self.0.get_mut(), soon);
+        let mut line = String::new();
+        let read = self.0.read_line(&mut line);
+        wait(self.0.get_mut(), Duration::from_secs(120));
+        match read {
+            Ok(0) => Some("the connection ended".into()),
+            Ok(_) => Some(line),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => None,
+            Err(e) => Some(format!("the connection ended: {e}")),
         }
     }
 }

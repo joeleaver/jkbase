@@ -7,11 +7,16 @@ use crate::hibernate::{Why, hibernate_if_free, hibernate_project};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::project_facts::db_reach_target_vm;
+use crate::vm_identity::VmRole;
 use crate::vm_lock::lock_vm;
 use crate::{metering, vm_identity};
+use jkbase_control::store::{UnsavedUsage, UsageRound, UsageSample};
+use jkbase_pace::blocking::off_the_runtime;
+use jkbase_proxy::db_relay::DbRelayRegistry;
 use jkbase_proxy::l4_plane::L4Plane;
 use jkbase_proxy::mail_ports::sessions::MailSessions;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -64,6 +69,35 @@ fn add_edge_bytes(bw: &mut HashMap<String, (u64, u64)>, edge: HashMap<String, (u
     }
 }
 
+/// The rows whose VM a managed-DB reach-plane relay holds warm (`conn_count > 0`): they accrue
+/// DB-attributable warm-seconds. That is the resource an idle external DB connection consumes (the VM
+/// would otherwise hibernate), so it's metered (billable), complementing the per-tenant warm-VM cap
+/// enforced at relay registration.
+///
+/// Relays are keyed by the BASE project, and the warm VM is the reach TARGET (the DB VM when
+/// dedicated, else the app VM): only it, never both, so a dedicated project isn't double-billed. The
+/// in-VM app->DB path never registers a relay, so it's not double-counted here.
+fn rows_held_warm(
+    relays: Option<&DbRelayRegistry>,
+    running: &[(String, u32)],
+    data_dir: &Path,
+) -> HashSet<String> {
+    let Some(relays) = relays else {
+        return HashSet::new();
+    };
+    let held = |id: &str| {
+        let (base, role) = vm_identity::split_vm_id(id);
+        match role {
+            VmRole::App | VmRole::Db => {
+                relays.conn_count(base) > 0 && id == db_reach_target_vm(data_dir, base)
+            }
+            VmRole::Mail => false,
+        }
+    };
+    let running = running.iter().map(|(id, _)| id);
+    running.filter(|id| held(id)).cloned().collect()
+}
+
 /// Host-side metering + quota enforcement. Each tick: sample per-project CPU
 /// (/proc), bandwidth (TAP /sys, delta-accumulated), and storage (on-disk), roll
 /// them into the current hour bucket, then enforce the monthly bandwidth cap
@@ -74,7 +108,7 @@ pub(crate) async fn metering_loop(
     platform: Arc<Mutex<PlatformState>>,
     routing: jkbase_proxy::RoutingTable,
     shipper: Arc<LogShipper>,
-    db_registry: Option<Arc<jkbase_proxy::db_relay::DbRelayRegistry>>,
+    db_registry: Option<Arc<DbRelayRegistry>>,
     // The L4 plane's drop/event counters are drained + logged here (observability §8), and its
     // reflection kill-switch is enforced: a flow flagged reflection-suspected (sustained
     // egress:ingress above `amp_k`, or a destination-entropy spike) force-hibernates its VM.
@@ -88,6 +122,7 @@ pub(crate) async fn metering_loop(
     mail_sessions: Arc<MailSessions>,
 ) {
     let mut state = metering::SamplerState::default();
+    let mut unsaved = UnsavedUsage::default();
     let mut last_sample = Instant::now();
     let mut ticks: u64 = 0;
 
@@ -155,9 +190,6 @@ pub(crate) async fn metering_loop(
         }
         let now = jkbase_control::auth::timestamp();
         let hour_epoch = now / 3600 * 3600;
-        let elapsed = last_sample.elapsed().as_secs().max(1);
-        last_sample = Instant::now();
-
         // Snapshot everything we need under one platform lock, then release it
         // before any /proc, /sys, or filesystem I/O.
         let (running_pids, allocs, projects, data_dir, store, own_traffic) = {
@@ -173,19 +205,20 @@ pub(crate) async fn metering_loop(
                         .map(|pid| (id.clone(), pid))
                 })
                 .collect();
-            let allocs: Vec<(String, String)> = plat
-                .store
-                .list_vm_allocations()
-                .unwrap_or_default()
+            // Without both lists nothing is read: a meter that is read is reset, and this usage
+            // would have no row to go to. The next tick finds it still there.
+            let lists = (plat.store.list_vm_allocations())
+                .and_then(|allocs| Ok((allocs, plat.store.list_projects()?)));
+            let (allocs, projects) = match lists {
+                Ok(lists) => lists,
+                Err(e) => {
+                    tracing::warn!(error = %e, "metering: no list of projects; metered next time");
+                    continue;
+                }
+            };
+            let allocs: Vec<(String, String)> = allocs
                 .into_iter()
                 .map(|a| (a.project_id, a.tap_device))
-                .collect();
-            let projects: Vec<String> = plat
-                .store
-                .list_projects()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.id)
                 .collect();
             (
                 running_pids,
@@ -196,6 +229,9 @@ pub(crate) async fn metering_loop(
                 plat.own_traffic.clone(),
             )
         };
+
+        let elapsed = last_sample.elapsed().as_secs().max(1);
+        last_sample = Instant::now();
 
         // CPU deltas (only Running VMs have a live pid).
         let mut cpu: HashMap<String, u64> = HashMap::new();
@@ -253,52 +289,54 @@ pub(crate) async fn metering_loop(
             .filter(|id| vm_identity::split_vm_id(id).1.has_own_usage_row())
             .collect();
 
-        // Roll each VM's sample into its current hour bucket. Skip VMs with nothing to record (no
-        // storage, no deltas) to avoid empty rows.
-        let roll = |id: &str, bills_storage: bool| {
-            let cpu_j = cpu.get(id).copied().unwrap_or(0);
-            let (rx, tx) = bw.get(id).copied().unwrap_or((0, 0));
-            let storage = if bills_storage {
-                jkbase_common::storage::project_storage_bytes(&data_dir, id)
-            } else {
-                0
-            };
-            if cpu_j == 0 && rx == 0 && tx == 0 && storage == 0 {
-                return;
-            }
-            if let Err(e) = store.add_usage(id, hour_epoch, cpu_j, rx, tx, storage, elapsed) {
-                tracing::warn!(project = %id, error = %e, "metering: add_usage failed");
-            }
-        };
-        for id in &projects {
-            roll(id, true);
-        }
-        for id in &sibling_vm_ids {
-            roll(id, false);
-        }
+        // Whose usage this is. A delete meanwhile takes the bill with it: `UnsavedUsage::save` compares.
+        let generations: HashMap<&str, &Option<String>> = projects
+            .iter()
+            .map(|p| (p.id.as_str(), &p.generation))
+            .collect();
 
-        // DB-attributable warm-seconds: accrue for the VM a managed-DB reach-plane relay is holding
-        // warm (`conn_count > 0`). This is the resource an idle external DB connection consumes — the
-        // VM would otherwise hibernate — so it's metered (billable), complementing the per-tenant
-        // warm-VM cap enforced at relay registration. Relays are keyed by the BASE project, and the
-        // warm VM is the reach TARGET (the DB VM when dedicated, else the app VM) — attribute only to
-        // it, never both, so a dedicated project isn't double-billed. The in-VM app->DB path never
-        // registers a relay, so it's not double-counted here.
-        if let Some(reg) = &db_registry {
-            for (id, _pid) in &running_pids {
-                let (base, role) = vm_identity::split_vm_id(id);
-                let relays_hold_it = match role {
-                    vm_identity::VmRole::App | vm_identity::VmRole::Db => {
-                        reg.conn_count(base) > 0 && id == &db_reach_target_vm(&data_dir, base)
-                    }
-                    vm_identity::VmRole::Mail => false,
-                };
-                if relays_hold_it && let Err(e) = store.add_warm_usage(id, hour_epoch, elapsed) {
-                    tracing::warn!(project = %id, error = %e, "metering: add_warm_usage failed");
+        // Sizing the disks and the commit wait for the disk: off the runtime, all of it.
+        off_the_runtime(|| {
+            let held_warm = rows_held_warm(db_registry.as_deref(), &running_pids, &data_dir);
+            let sample = |id: &String, storage_bytes: u64| {
+                let base = vm_identity::base_project_id(id);
+                let (rx_bytes, tx_bytes) = bw.get(id).copied().unwrap_or((0, 0));
+                UsageSample {
+                    row: id.clone(),
+                    generation: generations.get(base).copied().cloned().flatten(),
+                    cpu_jiffies: cpu.get(id).copied().unwrap_or(0),
+                    rx_bytes,
+                    tx_bytes,
+                    storage_bytes,
+                    warm_seconds: if held_warm.contains(id) { elapsed } else { 0 },
                 }
+            };
+            let of_projects = projects.iter().map(|p| {
+                let stored = jkbase_common::storage::project_storage_bytes(&data_dir, &p.id);
+                sample(&p.id, stored)
+            });
+            let of_siblings = sibling_vm_ids.iter().map(|id| sample(id, 0));
+            let samples = of_projects.chain(of_siblings);
+            unsaved.push(UsageRound {
+                hour_epoch,
+                elapsed_secs: elapsed,
+                // Nothing to record: no empty rows.
+                samples: samples.filter(|s| !s.is_zero()).collect(),
+            });
+            match unsaved.save(&store) {
+                Ok(unreadable) => {
+                    for (row, e) in unreadable {
+                        tracing::warn!(project = %row, error = %e, "metering: usage not added");
+                    }
+                }
+                Err(e) => tracing::error!(
+                    rounds = unsaved.rounds(), error = %e,
+                    "metering: usage not written; it goes with the next round"
+                ),
             }
-        }
+        });
 
+        let project_ids: Vec<String> = projects.into_iter().map(|p| p.id).collect();
         enforce_bandwidth_caps(
             &platform,
             &routing,
@@ -310,7 +348,7 @@ pub(crate) async fn metering_loop(
                 files_address: files_address.as_ref(),
             },
             &store,
-            &projects,
+            &project_ids,
             now,
         )
         .await;

@@ -2,9 +2,9 @@ name: CI
 
 # Two tiers from one workflow (docs/ci-tiers.md):
 # - per PR: clippy + build checks over the whole workspace, but `cargo test` only for the crates the
-#   PR changes and their dependents (tools/ci/scope.py). A docs-only PR passes every job here
+#   PR changes and their dependents (tools/ci/scope.py). A docs-only PR passes every required job
 #   without building: the check runs and succeeds, it is never skipped or path-filtered, because
-#   these jobs are required on `develop` and a path-filtered required check stays pending forever.
+#   a path-filtered required check stays pending forever.
 # - per landing: every push to `develop` runs everything, then `landing-gate` posts the `landing`
 #   status. Only the Promote workflow (promote.yml) can move `main`, and only to a `develop`
 #   commit whose develop push run here had a successful `landing-gate`.
@@ -22,19 +22,25 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Backtraces keep their file and line; the rest of the debug info only costs build time and size.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
-  build-test-lint:
+  # What this run covers; every job of the Rust half reads it. Push (landing): everything. PR: the
+  # merge commit's diff against its base; fails closed (red) if that diff can't be computed.
+  # `cargo metadata` uses the runner's preinstalled rustup, which fetches the rust-toolchain.toml pin.
+  scope:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+      rust: ${{ steps.scope.outputs.rust }}
+      substrate: ${{ steps.scope.outputs.substrate }}
+      test_args: ${{ steps.scope.outputs.test_args }}
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 2 # a PR checks out its merge commit: HEAD^1 is the base it merges into
-
-      # What this run covers. Push (landing): everything. PR: the merge commit's diff against
-      # its base; fails closed (red) if that diff can't be computed. Runs before the toolchain step
-      # on purpose (docs-only PRs install nothing); a code PR's `cargo metadata` uses the runner's
-      # preinstalled rustup, which fetches the rust-toolchain.toml pin.
       - name: Scope
         id: scope
         run: |
@@ -47,23 +53,23 @@ jobs:
           fi
           printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
 
-      - name: System dependencies
-        if: steps.scope.outputs.docs_only != 'true'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
-
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.scope.outputs.docs_only != 'true'
+  # Everything that needs no running test: clippy, the invariant gates, and the doctests (nextest
+  # runs none; always the whole workspace's, there are only a handful).
+  lint:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust
         with:
           components: clippy
-
-      - uses: Swatinem/rust-cache@v2
-        if: steps.scope.outputs.docs_only != 'true'
 
       # NOTE: deliberately no `cargo fmt --check` — the tree carries heavy
       # pre-existing rustfmt drift that a format gate would flag wholesale.
 
       - name: Clippy (workspace, warnings = errors)
-        if: steps.scope.outputs.docs_only != 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       # `--all-targets` unifies dev-dependency features into the library build, which
@@ -71,7 +77,6 @@ jobs:
       # `DeployLockWitness::standalone()`). Check the server WITHOUT test targets so
       # production code that calls a test-only helper fails here, not at release build.
       - name: Check jkbase-server without test-support
-        if: steps.scope.outputs.docs_only != 'true'
         run: cargo check -p jkbase-server
 
       # Build-mirror CA isolation (invariant I-3): the build-mirror CA is baked ONLY
@@ -79,7 +84,6 @@ jobs:
       # image — neither the runtime apko configs nor the runtime-layer builder may
       # reference it, or a tenant app would trust a CA that can impersonate registries.
       - name: Build-mirror CA never in runtime path (I-3)
-        if: steps.scope.outputs.docs_only != 'true'
         run: |
           if grep -RnE 'jkbase-build-ca|BUILD_CA_CERT' \
                images/apko/run-*.apko.yaml tools/build-base-layer.sh; then
@@ -95,7 +99,6 @@ jobs:
       # trust the host OS store — which on a mirror host has the build CA appended. Fail
       # if reqwest ever resolves with native roots.
       - name: Mirror upstream leg uses webpki roots only (I-2)
-        if: steps.scope.outputs.docs_only != 'true'
         run: |
           # Capture the feature tree once and FAIL CLOSED: if cargo tree errors or
           # reqwest stops resolving (rename/removal/resolver change), an empty/garbled
@@ -113,24 +116,31 @@ jobs:
           fi
           echo "OK: reqwest upstream TLS resolves against webpki roots only"
 
-      # Runs the substrate neutrality grep gate + the trybuild role-trait
-      # compile-fail check too. KVM/root/network-gated tests are #[ignore]d, so
-      # they are skipped on the runner.
-      - name: Test (changed crates + dependents; workspace on landing)
-        if: steps.scope.outputs.docs_only != 'true' && steps.scope.outputs.rust == 'true'
-        run: cargo test ${{ steps.scope.outputs.test_args }}
+      - name: Doctests
+        run: cargo test --workspace --doc
 
-      # The substrate's optional cluster backends are feature-gated (off by
-      # default, so the line above never compiles them). Exercise each backend's
-      # lint + non-network unit tests, each feature ALONE (catches a feature that
-      # leans on another's deps), so they can't bit-rot. The live MinIO/etcd
-      # contract tests are #[ignore]d and run only with --ignored + a server.
-      # etcd-client compiles protobufs at build time, hence protoc.
-      - name: Install protoc (etcd backend builds protobufs)
-        if: steps.scope.outputs.docs_only != 'true' && steps.scope.outputs.substrate == 'true'
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+  # The substrate's optional cluster backends are feature-gated (off by
+  # default, so the workspace build never compiles them). Exercise each backend's
+  # lint + non-network unit tests, each feature ALONE (catches a feature that
+  # leans on another's deps), so they can't bit-rot. The live MinIO/etcd
+  # contract tests are #[ignore]d and run only with --ignored + a server.
+  # etcd-client compiles protobufs at build time, hence protoc.
+  # The trybuild role-trait compile-fail check runs here too, on default features: it calls cargo
+  # and the sources' dependencies, which the machines of the `tests` parts don't have.
+  substrate:
+    needs: scope
+    if: needs.scope.outputs.substrate == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust
+        with:
+          components: clippy
+          packages: protobuf-compiler
+      - name: Role traits can't be swapped (trybuild)
+        run: cargo test -p jkbase-substrate --test trybuild
       - name: Substrate cluster backends (feature-gated)
-        if: steps.scope.outputs.docs_only != 'true' && steps.scope.outputs.substrate == 'true'
         run: |
           cargo clippy -p jkbase-substrate --features s3 --all-targets -- -D warnings
           cargo test -p jkbase-substrate --features s3
@@ -138,6 +148,86 @@ jobs:
           cargo test -p jkbase-substrate --features etcd
           cargo clippy -p jkbase-substrate --features ceph --all-targets -- -D warnings
           cargo test -p jkbase-substrate --features ceph
+
+  # Builds every selected test once, into one archive the `tests` parts run from.
+  tests-build:
+    needs: scope
+    if: needs.scope.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      parts: ${{ steps.plan.outputs.parts }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust
+      - uses: ./.github/actions/nextest
+      - name: Build the tests
+        run: cargo nextest archive ${{ needs.scope.outputs.test_args }} --archive-file "$RUNNER_TEMP/tests.tar.zst"
+      - name: List the tests, plan the parts
+        id: plan
+        shell: bash # with pipefail, unlike the default
+        run: |
+          cargo nextest list ${{ needs.scope.outputs.test_args }} --message-format json > "$RUNNER_TEMP/tests.json"
+          python3 tools/ci/parts.py "$RUNNER_TEMP/tests.json" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tests
+          path: ${{ runner.temp }}/tests.tar.zst
+          compression-level: 0 # already zstd
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: test-list
+          path: ${{ runner.temp }}/tests.json
+          retention-days: 7
+
+  # The tests themselves, split over machines: part k runs every n-th test of the archive. Each test
+  # is a process of its own. KVM/root/network-gated tests are #[ignore]d, so they are skipped here.
+  # No retries: a test that fails now and then has a cause to fix.
+  tests:
+    needs: tests-build
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.tests-build.outputs.parts) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/nextest
+      - uses: actions/download-artifact@v8
+        with:
+          name: tests
+          path: ${{ runner.temp }}/archive
+      # Extracted over the checkout, so the build machine's paths compiled into the tests
+      # (CARGO_MANIFEST_DIR, CARGO_BIN_EXE_*) hold here too.
+      - name: Test (part ${{ matrix.part }} of ${{ strategy.job-total }})
+        run: |
+          cargo-nextest nextest run --profile ci \
+            --archive-file "$RUNNER_TEMP/archive/tests.tar.zst" --extract-to . --workspace-remap . \
+            -E 'not binary_id(jkbase-substrate::trybuild)' \
+            --partition "slice:${{ matrix.part }}/${{ strategy.job-total }}"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: test-times-${{ matrix.part }}
+          path: target/nextest/ci/junit.xml
+          retention-days: 7
+
+  # The required check for all of the above. It runs whatever happened to them (a skipped required
+  # check would count as passed) and is green only if each one ended as `scope` says it should.
+  build-test-lint:
+    needs: [scope, lint, substrate, tests-build, tests]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Every part passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 tools/ci/gate.py
 
   # The object-store JS SDK: cross-validates its SigV4 signatures against the Rust
   # server's vectors (so JS-signed requests verify server-side).
@@ -147,7 +237,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 2
-      # Docs-only PRs pass here without running anything (same rule as build-test-lint's Scope).
+      # Docs-only PRs pass here without running anything (same rule as the `scope` job).
       - name: Scope
         id: scope
         run: |
@@ -179,7 +269,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 2
-      # Docs-only PRs pass here without running anything (same rule as build-test-lint's Scope).
+      # Docs-only PRs pass here without running anything (same rule as the `scope` job).
       - name: Scope
         id: scope
         run: |
@@ -200,6 +290,9 @@ jobs:
       - name: CI scope selection (tools/ci/scope.py)
         if: steps.scope.outputs.docs_only != 'true'
         run: python3 tools/ci/scope.test.py
+      - name: CI parts and gate (tools/ci/parts.py, gate.py)
+        if: steps.scope.outputs.docs_only != 'true'
+        run: python3 tools/ci/parts.test.py && python3 tools/ci/gate.test.py
       # The console's index.html names every module and sheet by content hash; a stale hash
       # would let a browser mix module versions across a deploy.
       - name: console asset hashes current

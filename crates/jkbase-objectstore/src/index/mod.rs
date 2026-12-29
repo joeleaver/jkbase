@@ -64,6 +64,7 @@ use crate::store::{
     ListV2Page, MoveJob, MultipartUpload, ObjectError, ObjectMeta, RemoteCopy, RemoteGarbage,
     RemotePlacement, StorageClass, TierUsage, UploadInfo,
 };
+use jkbase_pace::blocking::off_the_runtime;
 use jkbase_pace::priority::{AtNormal, DropAtNormal, Normal};
 use jkbase_pace::scratch::ScratchDb;
 use md5::{Digest, Md5};
@@ -418,8 +419,13 @@ impl Index {
     }
 
     /// The one way to write to an open index. At normal priority, whoever calls: the tenant's own
-    /// writes wait for the writer lock ([`jkbase_pace::priority`]).
+    /// writes wait for the writer lock ([`jkbase_pace::priority`]). And off the runtime, as it waits
+    /// for that lock and for the disk ([`jkbase_pace::blocking`]).
     fn write<T>(&self, f: impl FnOnce(&WriteTransaction) -> Result<T>) -> Result<T> {
+        off_the_runtime(|| self.write_here(f))
+    }
+
+    fn write_here<T>(&self, f: impl FnOnce(&WriteTransaction) -> Result<T>) -> Result<T> {
         let mut ready = false;
         let w = AtNormal::make(Normal::enter(), || -> Result<_> {
             let (w, leaves_ready) = ready::begin_write(&self.db)?;
