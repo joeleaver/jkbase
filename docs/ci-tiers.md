@@ -26,8 +26,8 @@ says why and how the pieces fit.
   while work lands, and before every release or prod deploy. The jkbase master session owns
   watching `develop` and promoting. If merges arrive faster than a landing run, each run is cancelled
   by the next and nothing becomes promotable: hold merges briefly to let one run finish.
-  **Merge in bundles, and let a landing run get past `Build the tests` before the next one:** the step
-  after it saves the build every PR starts from. Until then each open PR builds again whatever was merged
+  **Merge in bundles, and let a landing run get past its builds before the next one** (`lint` done, `tests`
+  past `Build the tests`): each then saves what the same job of every PR starts from. Until then each open PR builds again whatever was merged
   since the last saved one (measured: 206 s for a PR that takes 127 s with an up-to-date one).
 
 ## Tiers
