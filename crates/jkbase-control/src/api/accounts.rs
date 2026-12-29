@@ -256,8 +256,7 @@ pub(super) async fn require_auth(
         .headers()
         .get("authorization")
         .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .map(str::to_string);
+        .and_then(|h| h.strip_prefix("Bearer "));
 
     let Some(token) = token else {
         return (
@@ -269,8 +268,7 @@ pub(super) async fn require_auth(
             .into_response();
     };
 
-    let address = mailbox_setup::caller(req.headers());
-    let found = match old_tokens::authenticate(&state, address, token).await {
+    let found = match state.store.sign_in(req.headers(), token).await {
         Ok(found) => found,
         Err(not_checked) => return not_checked.into_response(),
     };

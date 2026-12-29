@@ -1,6 +1,11 @@
 //! The gate in front of the old tokens, through the router.
 
 use super::*;
+use crate::api::{AppState, router};
+use crate::logstore::LogStore;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::Request;
 use tower::ServiceExt;
 
 const HOME: &str = "192.0.2.1";
@@ -16,8 +21,17 @@ struct Api {
 
 /// The account "t" with a new token, the old token "old" and an old one nobody has.
 fn api() -> Api {
+    api_until(None)
+}
+
+/// With an end to the scans.
+fn api_until(end: Option<u64>) -> Api {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(&dir.path().join("db.redb")).unwrap();
+    let mut store = Store::open(&dir.path().join("db.redb")).unwrap();
+    store.gate = Arc::new(Gate {
+        end,
+        ..Default::default()
+    });
     let tenant = Tenant {
         id: "t".into(),
         email: "t@example.com".into(),
@@ -136,21 +150,67 @@ async fn with_no_old_tokens_nothing_is_limited() {
     for i in 0..3 * FAILURES {
         assert_eq!(a.status(HOME, &format!("wrong-{i}")).await, 401);
     }
-    assert!(locked(&a.state.old_tokens.networks).turns.len() <= 1);
+    assert!(locked(&a.state.store.gate.networks).turns.len() <= 1);
 }
 
 /// While others take up every scan, only a token that needs one waits, and is told so.
 #[tokio::test(start_paused = true)]
 async fn only_old_tokens_wait_for_a_scan() {
     let a = api();
-    let scans = a.state.old_tokens.scans.clone();
-    let all = scans.acquire_many_owned(AT_ONCE as u32).await.unwrap();
+    let scans = &a.state.store.gate.scans;
+    let all = (
+        scans.anyone.acquire().await.unwrap(),
+        scans.kept.acquire().await.unwrap(),
+    );
     assert_eq!(a.status(HOME, &a.new).await, 200);
     let r = a.me(HOME, "old").await;
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(r.headers().contains_key(header::RETRY_AFTER));
     drop(all);
     assert_eq!(a.status(HOME, "old").await, 200);
+}
+
+/// One network fails and has the scan open to anyone taken up: another still gets its own.
+#[tokio::test(start_paused = true)]
+async fn networks_that_fail_do_not_hold_up_the_others() {
+    let a = api();
+    assert_eq!(a.status(ELSEWHERE, "wrong").await, 401);
+    let taken = a.state.store.gate.scans.anyone.acquire().await.unwrap();
+    let mut failing = Box::pin(a.status(ELSEWHERE, "wrong-2"));
+    assert!(futures_util::poll!(&mut failing).is_pending());
+    assert_eq!(a.status(HOME, "old").await, 200);
+    // It waits though the kept scan is free.
+    assert_eq!(failing.await, 503);
+    drop(taken);
+    assert_eq!(a.status(ELSEWHERE, "wrong-2").await, 401);
+}
+
+#[tokio::test]
+async fn a_network_without_failures_takes_whichever_scan_is_free() {
+    let a = api();
+    let _kept = a.state.store.gate.scans.kept.acquire().await.unwrap();
+    assert_eq!(a.status(HOME, "old").await, 200);
+}
+
+#[tokio::test]
+async fn from_the_end_date_an_old_token_is_unknown() {
+    let now = auth::timestamp();
+    let a = api_until(Some(now + 3600));
+    assert_eq!(a.status(HOME, "old").await, 200);
+
+    let a = api_until(Some(now));
+    assert_eq!(a.status(HOME, "old").await, 401);
+    assert_eq!(a.status(HOME, &a.new).await, 200);
+    // Nothing was scanned, and the rows are still there.
+    let gate = &a.state.store.gate;
+    assert!(locked(&gate.networks).turns.is_empty());
+    assert!(
+        a.state
+            .store
+            .authenticate_old_token("old")
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -160,7 +220,7 @@ async fn a_scan_counts_though_the_client_hung_up() {
     assert!(futures_util::poll!(&mut asked).is_pending());
     drop(asked);
     let home = network(Some(HOME.parse().unwrap()));
-    let turn = locked(&a.state.old_tokens.networks).turn(home, Instant::now());
+    let turn = locked(&a.state.store.gate.networks).turn(home, Instant::now());
     // Free once the scan is through.
     assert_eq!(turn.lock().await.len(), 1);
 }

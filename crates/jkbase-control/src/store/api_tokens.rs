@@ -110,7 +110,7 @@ impl Store {
 
     /// Whose token `raw_token` is, and the token's id, if its fingerprint is known. The first use
     /// of one that replaces another ends that other.
-    pub fn find_api_token(&self, raw_token: &str) -> Result<Option<(Tenant, String)>> {
+    pub(crate) fn find_api_token(&self, raw_token: &str) -> Result<Option<(Tenant, String)>> {
         let fingerprint = auth::token_fingerprint(raw_token);
         let (row, tenant) = {
             let txn = self.db.begin_read()?;
@@ -136,14 +136,17 @@ impl Store {
 
     /// Whether any token is left that [`Store::find_api_token`] can't find. Ask **before** looking
     /// there: a token that gets its entry in between is then seen by one or the other.
-    pub fn has_old_tokens(&self) -> bool {
+    pub(crate) fn has_old_tokens(&self) -> bool {
         self.old_tokens.count() > 0
     }
 
     /// [`Store::find_api_token`], and if that finds none, an Argon2 check against each old token in
-    /// turn. Slow: a request comes here through `api/old_tokens.rs` alone. The one found gets its
+    /// turn. Slow: a request comes here through [`Store::sign_in`] alone. The one found gets its
     /// entry, so this happens once for each.
-    pub fn authenticate_old_token(&self, raw_token: &str) -> Result<Option<(Tenant, String)>> {
+    pub(crate) fn authenticate_old_token(
+        &self,
+        raw_token: &str,
+    ) -> Result<Option<(Tenant, String)>> {
         // In this order: see `has_old_tokens`.
         let old = self.old_tokens.ids().clone();
         if let Some(found) = self.find_api_token(raw_token)? {

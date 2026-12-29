@@ -69,7 +69,6 @@ mod mailbox_upgrade;
 mod first_mailbox;
 mod mailboxes;
 mod objectstore_hooks;
-mod old_tokens;
 mod project_delete;
 mod projects;
 mod quota;
@@ -124,6 +123,7 @@ pub use state::*;
 use storage_sidecars::*;
 pub use tenant_bucket::TenantBucket;
 pub use tenant_quota::*;
+pub(crate) use mailbox_setup::caller;
 
 pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
     let cors = CorsLayer::new()

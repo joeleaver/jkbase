@@ -434,8 +434,6 @@ pub struct AppState {
     pub(super) setup_limits: super::mailbox_setup::Limits,
     /// Who made accounts lately.
     pub(super) signups: super::signups::Signups,
-    /// Who may have a token checked against the old ones.
-    pub(super) old_tokens: super::old_tokens::Gate,
     /// The host's memory for mail VMs, in MiB (jkbase-server `--mail-vm-budget-mib`): each plane
     /// reserves its VM's share when it is enabled. `0` ⇒ none can be.
     pub mail_vm_budget_mib: u64,
@@ -512,7 +510,6 @@ impl AppState {
             mail_exports: Default::default(),
             setup_limits: Default::default(),
             signups: Default::default(),
-            old_tokens: Default::default(),
             mailboxes: false,
             mail_vm_budget_mib: 0,
             needs_file: None,

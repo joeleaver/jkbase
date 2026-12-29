@@ -194,6 +194,8 @@ pub struct Store {
     db: Arc<Db>,
     /// See [`api_tokens`].
     old_tokens: api_tokens::OldTokens,
+    /// See [`crate::sign_in`].
+    pub(crate) gate: Arc<crate::sign_in::Gate>,
     /// See [`Store::claim_retired`].
     claimed_slot: vm_slots::Claimed,
     /// Test-only: makes the next slow-set writes fail, to prove the deploy's commit point
@@ -276,6 +278,7 @@ impl Store {
         Ok(Store {
             db: Arc::new(db),
             old_tokens,
+            gate: Default::default(),
             claimed_slot: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             slow_set_write_fault: Default::default(),
