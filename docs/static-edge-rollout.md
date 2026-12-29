@@ -108,6 +108,22 @@ An hour is clean when all of this holds. Anything else restarts the three hours,
 **Go back at once**, without waiting for an explanation: a wrong or stale page, another project's content, a
 panic, memory still climbing past the limit, or a rise in 5xx answers.
 
+### What the rehearsal couldn't show: TLS and the hard disks
+
+The rehearsal used plain HTTP and an SSD. So step 1 is the first look at both, and its 15 minutes don't end
+before every row here was read once. "Usual" is production on 2026-12-26 to 28, before any switch.
+
+| What | How | Usual | Look into it, switch nothing more on | Go back |
+|---|---|---|---|---|
+| First byte of a page the proxy hasn't read yet | the probe's first round after each switch | not measured | over 1 s | over 5 s, on two addresses or twice on one |
+| First byte after that | the probe's later rounds | under 1 s | over 1 s for more than 1 in 100 | over 3 s for more than 1 in 20, over 30 minutes |
+| Disk busy (`%util` of `sda`, the busier one) | `iostat -dx sda sdb 60`, `sar -d -p` | median 15 to 18 %, 95 % of the time under 31 %, highest 52 % (10-minute averages) | over 60 % for 10 minutes | over 80 % for 10 minutes, with reads (`rkB/s`) up since the switch |
+| `TLS handshake failed` in the log | count per hour | 64, highest 176 (scanners) | over 200 in an hour | over 400 in an hour, or the probe fails a handshake twice in a row |
+| 5xx answers | the probe | none | one | two in a row on one address, or on two addresses in one round |
+
+Before going back for the disks, see that no build or backup is running: those read and write far more than
+static files do. If one is, wait for its end and read again; if the sites are slow meanwhile, go back anyway.
+
 ### Who
 
 The operator's session flips the switch, and goes back when told. A second session watches: the probe every 5
