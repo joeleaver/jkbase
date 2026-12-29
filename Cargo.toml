@@ -149,7 +149,7 @@ opt-level = 3
 opt-level = 3
 
 # Backup tests open many age envelopes, slow at opt-level 0:
-# most of it in the header parser.
+# most of the time goes in the header parser.
 [profile.dev.package.age]
 opt-level = 3
 

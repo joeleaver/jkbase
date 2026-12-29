@@ -385,7 +385,8 @@ async fn with_deletion_off_nothing_goes_and_locks_are_still_extended() {
 }
 
 /// A project's files are only as good as each of them: one altered makes the copy bad, and one that
-/// was gone and is back altered keeps it so, also if the list went with it or the notes were lost.
+/// was gone and is back altered keeps it so, also if the list or the copy's record went with it, or
+/// the notes were lost.
 #[tokio::test]
 async fn a_copy_with_a_lost_or_altered_part_is_never_good() {
     fn alter(o: &mut crate::fake_s3::Object) {
@@ -410,8 +411,15 @@ async fn a_copy_with_a_lost_or_altered_part_is_never_good() {
     }
     assert_eq!(said(&w.go().await.unwrap(), &c), Some(false));
 
-    for (with_list, lost_notes) in [(false, false), (false, true), (true, false), (true, true)] {
-        let what = format!("list {with_list}, notes {lost_notes}");
+    let part_alone = (false, false, false);
+    for (with_record, with_list, lost_notes) in [
+        part_alone,
+        (false, false, true),
+        (false, true, false),
+        (false, true, true),
+        (true, false, false),
+    ] {
+        let what = format!("record {with_record}, list {with_list}, notes {lost_notes}");
         let w = World::new().await;
         let part = w.file("part", FileRole::Part).await;
         let c = w.files(ItemId::random(), 1, &[part]).await;
@@ -423,7 +431,10 @@ async fn a_copy_with_a_lost_or_altered_part_is_never_good() {
         };
         let mut part = take(&c.files[2]);
         let list = with_list.then(|| take(&c.files[1]));
-        assert_eq!(said(&w.go().await.unwrap(), &c), Some(false), "{what}");
+        let record = with_record.then(|| take(&c.record));
+        // Nobody can be told of a copy that isn't there.
+        let gone = (!with_record).then_some(false);
+        assert_eq!(said(&w.go().await.unwrap(), &c), gone, "{what}");
         if lost_notes {
             std::fs::remove_file(w.setup.state_dir.join("notes")).unwrap();
         }
@@ -431,7 +442,7 @@ async fn a_copy_with_a_lost_or_altered_part_is_never_good() {
         w.provider
             .lock()
             .objects
-            .extend(list.into_iter().chain([part]));
+            .extend(list.into_iter().chain(record).chain([part]));
         for day in 0..3 {
             w.tick(DAY);
             let done = w.go().await.unwrap();
