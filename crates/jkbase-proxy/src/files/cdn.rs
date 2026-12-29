@@ -14,11 +14,14 @@
 //!   overwritten file's too. The direct address sends that one to its end.
 //! - **One spelling is kept.** A purge names one path, so an answer under any other goes out as not
 //!   to be cached ([`file_path`]).
+//! - **A purge can be missed**, by single servers of the CDN and without a word (measured). What ends
+//!   a deleted file is therefore its lifetime there, which is ours to set ([`bound`]).
 
 use super::response::{no_store, refuse, refuse_for_now};
 use super::{FilesAddress, FilesConfig, FilesStats, Inner, PublicFiles, Requests, asked, bump};
 use crate::body::ProxyBody;
 use crate::edge::EdgeMeter;
+use hyper::header::{CACHE_CONTROL, HeaderMap, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use jkbase_common::cdn::file_path;
 use jkbase_common::served_deployment::ServedDeployments;
@@ -27,6 +30,49 @@ use std::sync::Arc;
 /// Fetches a second by all zones together, and at once after a quiet spell.
 const ALL_REQUESTS_PER_SEC: u32 = 2000;
 const ALL_REQUEST_BURST: u32 = 4000;
+
+/// The longest the CDN keeps a file without asking again, whatever the owner said. An unchanged one
+/// costs it a 304. Longer would mean fewer of those, and a deleted file served for longer.
+const CDN_KEEPS_SECS: u64 = 300;
+
+/// Bound the CDN's own copy, with `s-maxage`, which browsers ignore: theirs live as long as the
+/// owner said. An answer that shared caches may not keep as it is becomes one that nobody keeps,
+/// the only form the CDN was seen to respect.
+fn bound(h: &mut HeaderMap) {
+    let owners = h.get(CACHE_CONTROL).and_then(|v| v.to_str().ok());
+    let Some(owners) = owners.map(str::to_owned) else {
+        return no_store(h);
+    };
+    let (mut kept, mut browsers, mut shared) = (Vec::new(), None::<u64>, None::<u64>);
+    for part in owners.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (name, value) = part.split_once('=').unwrap_or((part, ""));
+        // Unreadable is no lifetime at all.
+        let secs = || value.trim().trim_matches('"').parse().unwrap_or(0);
+        let shortest = |of: Option<u64>| Some(of.map_or(secs(), |s| s.min(secs())));
+        match name.trim().to_ascii_lowercase().as_str() {
+            "no-store" | "no-cache" | "private" => return no_store(h),
+            "s-maxage" => {
+                shared = shortest(shared);
+                continue;
+            }
+            "max-age" => browsers = shortest(browsers),
+            // Would let it serve the old copy past its time.
+            "stale-while-revalidate" | "stale-if-error" => continue,
+            _ => {}
+        }
+        kept.push(part);
+    }
+    let secs = shared.or(browsers).unwrap_or(CDN_KEEPS_SECS);
+    if secs == 0 {
+        return no_store(h);
+    }
+    let ours = format!("s-maxage={}", secs.min(CDN_KEEPS_SECS));
+    kept.push(&ours);
+    match HeaderValue::from_str(&kept.join(", ")) {
+        Ok(v) => drop(h.insert(CACHE_CONTROL, v)),
+        Err(_) => no_store(h),
+    }
+}
 
 /// Whose zone sent a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,8 +169,9 @@ impl Origin {
         };
         let its = (bucket, key);
         let mut resp = self.files.serve(&zone.project, its, Some(fetch), req).await;
-        if !kept {
-            no_store(resp.headers_mut());
+        match kept {
+            true => bound(resp.headers_mut()),
+            false => no_store(resp.headers_mut()),
         }
         resp
     }
@@ -176,5 +223,44 @@ impl FilesAddress {
         let cdn = self.cdn.as_ref();
         cdn.map(|cdn| cdn.files.counters.drain())
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cdn_keeps_nothing_past_the_bound_whatever_the_owner_wrote() {
+        const NOBODY: &str = "private, no-store";
+        for (owners, sent) in [
+            (
+                "public, max-age=31536000, immutable",
+                "public, max-age=31536000, immutable, s-maxage=300",
+            ),
+            ("public, max-age=60", "public, max-age=60, s-maxage=60"),
+            ("max-age=9, S-MaxAge=99999", "max-age=9, s-maxage=300"),
+            ("max-age=9, max-age=5", "max-age=9, max-age=5, s-maxage=5"),
+            ("public", "public, s-maxage=300"),
+            (
+                "max-age=60, stale-if-error=86400",
+                "max-age=60, s-maxage=60",
+            ),
+            ("max-age=\"70\"", "max-age=\"70\", s-maxage=70"),
+            ("max-age=99999999999999999999999", NOBODY),
+            ("max-age=0", NOBODY),
+            ("max-age=60, s-maxage=0", NOBODY),
+            ("no-cache", NOBODY),
+            ("Private=\"x, y\", max-age=60", NOBODY),
+            ("max-age=60, No-Store", NOBODY),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(CACHE_CONTROL, HeaderValue::from_static(owners));
+            bound(&mut h);
+            assert_eq!(h[CACHE_CONTROL], sent, "{owners}");
+        }
+        let mut none = HeaderMap::new();
+        bound(&mut none);
+        assert_eq!(none[CACHE_CONTROL], NOBODY);
     }
 }

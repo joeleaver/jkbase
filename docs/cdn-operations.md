@@ -339,7 +339,12 @@ stranger can still use up one project's share** with made-up names, as those are
 **Bytes** sent to a zone, also in downloads that broke off, count against the CDN budget, not the bandwidth. They are written down every 10
 seconds; a crash loses that much.
 
-**The cache.** Files keep the `Cache-Control` they have on the files address. Errors and refusals are `private, no-store`.
+**The cache.** Files keep the `Cache-Control` they have on the files address, and the zone is told besides, with `s-maxage`, to keep its copy
+for **at most five minutes** before it asks again. Browsers ignore that. An unchanged file costs a 304, whatever its size. If the owner's own lifetime
+is shorter, that one holds; with `no-cache`, `private`, a lifetime of 0 or one that can't be read, the zone keeps nothing. Errors and refusals are `private, no-store`.
+
+- **That limit, not the purge, is what ends a deleted file.** A purge can miss single servers of the provider, who promises no time for it either.
+- So the CDN also carries files through an outage of this server only until their five minutes are over. There is no setting for a longer time.
 
 - Writing or deleting an object purges its address. A deploy that closes anything, or a restore of the project's object store, purges the
   whole zone. **Each purge is sent twice, the second normally one to three minutes later,** for a fetch whose last bytes were on their way at the first.
@@ -350,5 +355,6 @@ seconds; a crash loses that much.
 - While a project's purges can't be recorded (`ALARM: a zone's purges can't be read`), writing its files and deploys that close some
   fail: a deleted file would otherwise stay public unnoticed.
 
-**Taken on trust until tried on a real zone:** that the provider asks for the path as the visitor sent it, honours `private, no-store`, and keeps nothing of
-a download that broke off.
+**Tried on a real zone (2026-12-29):** the provider honours `private, no-store`, keeps nothing of a download that broke off, and after `s-maxage` asks again with the
+`ETag` and takes a 304, for ranges too (files up to 10 MB). It ignores `CDN-Cache-Control`. Its own cache-time setting must stay off: with it, it kept a page sent as `no-cache`.
+**Taken on trust until tried:** that it asks for the path as the visitor sent it.
