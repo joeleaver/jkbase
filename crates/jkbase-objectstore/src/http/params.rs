@@ -67,9 +67,10 @@ pub fn unsupported_param<'q>(
     let has = |name: &str| query.iter().any(|(k, _)| k == name);
     let read = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
     let supported = |name: &str, value: &str| match (target, method.as_str(), name) {
-        // The operation's name, which SDKs add for logs.
-        (_, _, "x-id") => true,
-        // Signatures, and the headers SDKs move into a signed link: heeded or refused as headers.
+        // The operation's name, which SDKs add for logs, and what a stray `&` leaves.
+        (_, _, "x-id" | "") => true,
+        // Signatures, and the headers SDKs move into a signed link. Those that ask for a copy or a
+        // condition are refused by `unsupported_write_header`; the rest have no effect here.
         _ if name
             .get(..6)
             .is_some_and(|p| p.eq_ignore_ascii_case("x-amz-")) =>

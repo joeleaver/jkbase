@@ -676,7 +676,7 @@ jkbase access-key rm JKBA...            # revoke
 - **Buckets** — create, delete (empty), head, list. Names are 3–63 chars, lowercase `[a-z0-9-]`.
 - **Objects** — `PUT` / `GET` / `HEAD` / `DELETE`, with MD5 ETags, content-type, last-modified, and
   cache-control.
-- **Multipart uploads** — initiate / upload part / complete / abort / list, for large objects.
+- **Multipart uploads** — initiate / upload part / complete / abort / list uploads (not their parts), for large objects.
 - **Create-only writes** — `If-None-Match: *` on a `PUT` or on completing a multipart upload stores the
   object only if nothing has its name, and answers `412 PreconditionFailed` if something does. Of several
   writers at once, one succeeds. Any other condition on a write (`If-Match`, an ETag in `If-None-Match`,
