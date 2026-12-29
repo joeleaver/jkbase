@@ -204,6 +204,8 @@ pub struct Store {
     claimed_slot: vm_slots::Claimed,
     /// See [`Store::cdn_use_mark`].
     cdn_mark: Arc<cdn_mark::Mark>,
+    /// See [`Store::cdn_add_purge`].
+    cdn_asked: Arc<cdn_purges::Asked>,
     /// Test-only: makes the next slow-set writes fail, to prove the deploy's commit point
     /// undoes itself when the store refuses the write ([`Store::fail_slow_set_writes`]).
     #[cfg(any(test, feature = "test-support"))]
@@ -280,6 +282,7 @@ impl Store {
             db: Arc::new(db),
             claimed_slot: Default::default(),
             cdn_mark: Default::default(),
+            cdn_asked: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             slow_set_write_fault: Default::default(),
             #[cfg(any(test, feature = "test-support"))]

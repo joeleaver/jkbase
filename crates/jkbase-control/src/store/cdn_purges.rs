@@ -4,10 +4,14 @@
 //!
 //! The provider limits purges for the whole account. A tenant rewriting files in a loop is kept
 //! from using that up by folding: past [`FILES_KEPT`] waiting files, a zone waits for one purge
-//! of everything instead, however many more are asked for.
+//! of everything instead, however many more are asked for. Nor do they hold up the reading of what
+//! zones spend, which writes to the same records: whatever is asked for at once is one write
+//! ([`Asked`]).
 
+use super::cdn_mark::lock;
 use super::*;
 use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
 
 const FILES_KEPT: usize = 64;
 /// Longer than any object key once encoded.
@@ -28,6 +32,21 @@ pub enum CdnPurge {
     Everything,
     /// The path as visitors send it, percent-encoded.
     File(String),
+}
+
+/// Purges asked for that aren't on record yet. Whoever has the turn writes them all, so however many
+/// ask, one of them at a time queues for the records.
+#[derive(Default)]
+pub(super) struct Asked {
+    waiting: Mutex<Vec<Arc<Ask>>>,
+    turn: Mutex<()>,
+}
+
+struct Ask {
+    project_id: String,
+    what: CdnPurge,
+    /// Once written: whether the project has a zone.
+    done: OnceLock<std::result::Result<bool, String>>,
 }
 
 impl CdnPurges {
@@ -120,15 +139,55 @@ impl Store {
             return Ok(false);
         }
         drop(read);
+        let ask = Arc::new(Ask {
+            project_id: project_id.into(),
+            what,
+            done: OnceLock::new(),
+        });
+        lock(&self.cdn_asked.waiting).push(ask.clone());
+        let turn = lock(&self.cdn_asked.turn);
+        // Unless whoever had the turn before did this one too.
+        if ask.done.get().is_none() {
+            let asks = std::mem::take(&mut *lock(&self.cdn_asked.waiting));
+            match self.cdn_write_purges(&asks) {
+                Ok(all) => {
+                    for (ask, done) in asks.iter().zip(all) {
+                        let _ = ask.done.set(done.map_err(|e| format!("{e:#}")));
+                    }
+                }
+                Err(e) => {
+                    for ask in &asks {
+                        let _ = ask.done.set(Err(format!("{e:#}")));
+                    }
+                }
+            }
+        }
+        drop(turn);
+        match ask.done.get() {
+            Some(Ok(has_zone)) => Ok(*has_zone),
+            Some(Err(e)) => anyhow::bail!("{e}"),
+            None => anyhow::bail!("writing down purges broke off"),
+        }
+    }
+
+    /// In one transaction. A damaged row fails its own project's alone.
+    fn cdn_write_purges(&self, asks: &[Arc<Ask>]) -> Result<Vec<Result<bool>>> {
         let txn = self.cdn_write()?;
-        let zone = txn
-            .open_table(CDN_ZONE_OF_PROJECT)?
-            .get(project_id)?
-            .map(|v| v.value());
-        let Some(zone) = zone else { return Ok(false) };
-        add_in(&txn, zone, what)?;
-        txn.commit()?;
-        Ok(true)
+        let mut done = Vec::new();
+        for ask in asks {
+            let zone = txn
+                .open_table(CDN_ZONE_OF_PROJECT)?
+                .get(ask.project_id.as_str())?
+                .map(|v| v.value());
+            done.push(match zone {
+                Some(zone) => add_in(&txn, zone, ask.what.clone()).map(|()| true),
+                None => Ok(false),
+            });
+        }
+        if done.iter().any(|d| matches!(d, Ok(true))) {
+            txn.commit()?;
+        }
+        Ok(done)
     }
 
     /// For each zone with something to purge: the next of it, and its number. A damaged row holds
