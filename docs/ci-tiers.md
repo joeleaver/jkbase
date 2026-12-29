@@ -86,8 +86,6 @@ process id. There are no retries: a test that fails now and then gets its cause 
 spent their time in dependencies built without optimisation; the root `Cargo.toml` builds those at
 `opt-level = 3` in dev and test builds.
 
-@@TIMES@@
-
 **Test selection** (`tools/ci/scope.py`, tests in `tools/ci/scope.test.py`) maps the PR's changed
 files to workspace crates and tests only those. The crates depending on them wait for the landing run,
 and so does everything else a PR can break from outside: `Cargo.lock`, the toolchain, `images/`, `tools/`
@@ -155,7 +153,7 @@ never starts stays pending and the PR cannot merge.
 - **Red landing run stops the line.** Revert the breaking merge (`git revert -m 1 <merge>`) in a PR
   that merges on per-PR green, then send the failure to its author for a new PR. No direct push, no
   fixing forward while others merge on top.
-- **Urgent prod fix:** a PR to `develop`, then promote once its landing run is green (11 to 14 minutes). There is deliberately no side door into `main`: it takes only
+- **Urgent prod fix:** a PR to `develop`, then promote once its landing run is green. There is deliberately no side door into `main`: it takes only
   commits with a green landing run, which only `develop` pushes produce. If `develop` holds work that must not ship yet,
   revert that work on `develop` (by PR) rather than going around it.
 

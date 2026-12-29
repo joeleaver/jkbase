@@ -84,7 +84,6 @@ jkbase-mail marketing::pow::tests::the_browser_solver_agrees
 jkbase-mail one_project_cannot_fill_the_hand
 jkbase-mail refused_addresses_do_not_retake_accept_slots
 jkbase-mail sns::tests::certs::forged_cert_urls_cannot_evict_the_trusted_cert
-jkbase-mail sns::tests::tampering_breaks_the_signature
 jkbase-mail two_failing_projects_are_not_an_outage
 jkbase-mail without_an_answer_a_letter_goes_as_it_is
 jkbase-mail-admin export::multistatus::tests::the_worst_answers_come_to_an_end
@@ -94,9 +93,11 @@ jkbase-mail-admin export::tests::hostile::a_list_without_an_end_ends
 jkbase-mail-admin export::tests::what_changes_meanwhile_makes_nothing_be_left_out
 jkbase-mail-admin tests::queue::a_liar_doesnt_keep_the_host
 jkbase-objectstore store::tests::backup_unreadable::a_standing_is_of_one_instant
+jkbase-objectstore store::tests::copy_check::what_a_restore_refuses_is_not_good
 jkbase-objectstore store::tests::multipart::multipart_is_a_manifest_and_ranges_span_segments
 jkbase-objectstore store::tests::ready::what_time_runs_out_for_is_repaired_as_ever_and_holds_nobody_up
 jkbase-objectstore store::tests::restore::copies_of_older_layouts_pass_and_open_as_a_store
+jkbase-objectstore store::tests::restore::one_rule_broken_refuses_the_whole_copy
 jkbase-objectstore store::tests::tier_totals::running_totals_match_a_recount_after_churn
 jkbase-orch build_vm::jail_tests::a_second_run_under_a_live_id_never_supplies_its_output
 jkbase-orch build_vm::jail_tests::a_second_run_under_a_live_id_never_takes_its_output
@@ -182,6 +183,7 @@ jkbase-server offsite::restore::tests::refuse::a_tampered_or_missing_part_list_l
 jkbase-server offsite::restore::tests::refuse::an_answer_that_says_nothing_of_the_part_is_no_lost_part
 jkbase-server offsite::restore_control::tests::crash::a_signal_cleans_up_or_waits
 jkbase-server offsite::restore_control::tests::crash::an_error_or_a_panic_takes_everything_back
+jkbase-server offsite::restore_control::tests::crash::over_an_existing_store
 jkbase-server offsite::restore_control::tests::crash::the_list_of_needs_goes_live_before_its_store
 jkbase-server offsite::restore_control::tests::endings::after_a_run_that_was_cut_off
 jkbase-server offsite::restore_control::tests::endings::on_an_empty_machine
@@ -191,15 +193,12 @@ jkbase-server offsite::restore_control::tests::replace::a_copy_without_the_key_a
 jkbase-server offsite::restore_control::tests::replace::files_of_another_project_of_the_same_name_are_set_aside
 jkbase-server offsite::restore_db::tests::refuse::a_copy_gone_or_damaged_at_the_provider
 jkbase-server offsite::restore_db::tests::refuse::another_projects_database
-jkbase-server offsite::restore_disk::tests::choose::a_file_known_bad_by_another_copy
-jkbase-server offsite::restore_disk::tests::choose::every_copy_known_bad
 jkbase-server offsite::restore_disk::tests::database::a_database_copy_newer_than_the_disk_copy
 jkbase-server offsite::restore_disk::tests::database::all_when_every_database_is_back
 jkbase-server offsite::restore_disk::tests::database::it_is_passed_over_but_to_be_had
 jkbase-server offsite::restore_disk::tests::database::one_of_two_lost_databases
 jkbase-server offsite::restore_disk::tests::database::whatever_leaves_a_doubt
 jkbase-server offsite::restore_disk::tests::free::a_passing_opener_is_waited_for
-jkbase-server offsite::restore_disk::tests::free::a_signal_once_the_vm_is_stopped
 jkbase-server offsite::restore_disk::tests::mail_apart::an_apps_disk_comes_back_whatever_is_wrong_with_mail
 jkbase-server offsite::restore_disk::tests::mail_left::a_restore_cut_short_is_given_up
 jkbase-server offsite::restore_disk::tests::mail_left::nothing_else_is_given_up
@@ -217,7 +216,6 @@ jkbase-server sleeps::tests::a_mail_vm_sleeps_once_its_disk_is_written_out
 jkbase-server sleeps::tests::a_resume_that_isnt_answered_holds_nobody_up
 jkbase-server sleeps::tests::a_sleep_lets_go_of_the_lock_at_any_stage
 jkbase-server sleeps::tests::a_visitor_has_a_vm_back_that_was_to_stop_without_a_snapshot
-jkbase-server sleeps::tests::a_vm_that_just_got_up_isnt_taken_for_one_that_stops
 jkbase-server sleeps::tests::an_idle_vm_that_must_stop_by_now_doesnt_copy_on
 jkbase-server sleeps::tests::copied_disk::a_disk_too_slow_to_leave_keeps_an_idle_vm_awake_and_stops_one_that_must
 jkbase-server sleeps::tests::copied_disk::a_switch_that_hangs_ends_the_vm_once_somebody_waits
