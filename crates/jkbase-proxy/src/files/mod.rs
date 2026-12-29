@@ -24,6 +24,11 @@
 //! ([`FilesConfig::lookup_threads`]): that many at once over all projects, one project after the
 //! other, each charged with what the disk read for it. The runtime's blocking pool, which the API
 //! and everything else shares, does none of it.
+//!
+//! So a lookup must never wait for what one project can draw out. Opening a store can take minutes:
+//! a lookup that finds it closed says so and ends, the store is opened elsewhere
+//! ([`PublicFiles::open_store`]), and that project's visitors wait for it meanwhile, holding no
+//! thread and no place among its reads ([`Inner::ask`]).
 
 mod body;
 mod path;
@@ -54,6 +59,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use tracing::error;
 use versions::{Version, Versions};
 
@@ -86,11 +92,27 @@ pub enum Found {
     /// The project is there; this isn't a public file of its.
     Nothing,
     NoProject,
+    /// Can't tell before the project's store is open ([`PublicFiles::open_store`]).
+    NotOpen,
 }
 
+/// What there is to say of a file that is being sent.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Still {
+    /// It is there and public, by this map.
+    Public(MapStamp),
+    Gone,
+    /// As [`Found::NotOpen`].
+    NotOpen,
+}
+
+/// Says once the store is open (`true`) or can't be opened. Closed without a word: it can't.
+pub type Opening = watch::Receiver<Option<bool>>;
+
 /// The object store behind the address (the server's). An error means "can't tell", and nothing is
-/// served. Every call blocks, and must do all its reading on the calling thread, where it is
-/// measured.
+/// served. [`open`](Self::open) and [`still_public`](Self::still_public) block, on threads that all
+/// projects share: they must do all their reading on the calling thread, where it is measured, and
+/// wait for nothing but the disk.
 pub trait PublicFiles: Send + Sync + 'static {
     /// The file at `key` of `bucket`, if the project's access map in force calls it public.
     fn open(&self, project: &str, bucket: &str, key: &str) -> anyhow::Result<Found>;
@@ -102,7 +124,10 @@ pub trait PublicFiles: Send + Sync + 'static {
         bucket: &str,
         key: &str,
         map: MapStamp,
-    ) -> anyhow::Result<Option<MapStamp>>;
+    ) -> anyhow::Result<Still>;
+    /// Have the project's store opened, however long it takes, on none of those threads. Doesn't
+    /// block; called in a runtime.
+    fn open_store(self: Arc<Self>, project: &str) -> Opening;
 }
 
 #[derive(Clone)]
@@ -122,8 +147,9 @@ pub struct FilesConfig {
     /// total fills) and for all together.
     pub versions_per_project: usize,
     pub versions: usize,
-    /// Longest a request waits for its lookup and the first file. It holds no thread meanwhile, and
-    /// a launch on a cold cache waits for a hard disk.
+    /// Longest a request waits for its lookup and the first file, and a running download for the
+    /// store to be opened. It holds no thread meanwhile, and a launch on a cold cache waits for a
+    /// hard disk.
     pub lookup_wait: Duration,
     /// How often a running download asks whether its file is still there and public.
     pub recheck: Duration,
@@ -307,7 +333,8 @@ impl FilesAddress {
         hostname.ends_with(&self.inner.suffix)
     }
 
-    pub(crate) async fn answer<B>(&self, hostname: &str, req: &Request<B>) -> Response<ProxyBody> {
+    /// The answer to `req` for `hostname`, one of its own ([`Self::owns`]).
+    pub async fn answer<B>(&self, hostname: &str, req: &Request<B>) -> Response<ProxyBody> {
         self.inner.answer(hostname, req).await
     }
 }
@@ -336,6 +363,11 @@ enum Refused {
     Failed,
     Nothing,
     NoProject,
+}
+
+fn failed(of: &Subject, why: String) -> Refused {
+    error!(project = %of.project, error = why, "files address: lookup failed");
+    Refused::Failed
 }
 
 impl Inner {
@@ -421,34 +453,69 @@ impl Inner {
         head: bool,
         headers: &HeaderMap,
     ) -> Result<Looked, Refused> {
-        let place = limits.read().await;
         let (files, of, headers) = (self.clone(), subject.clone(), headers.clone());
         let look = move |d: &Disk| files.look(d, &of, head, &headers);
-        (self
-            .lookups
-            .run(&subject.project, place, Charge::Metadata, look)
-            .await)
-            .unwrap_or(Err(Refused::Failed))
+        self.ask(&subject.project, limits, look).await?
     }
 
+    /// Ask the store: one job on the lookup threads, in the project's turn and charged to it. A
+    /// `None` from it means that the store isn't open; it is asked again once it is.
+    async fn ask<T: Send + 'static>(
+        &self,
+        project: &str,
+        limits: &Arc<ProjectLimits>,
+        ask: impl Fn(&Disk) -> Option<T> + Clone + Send + 'static,
+    ) -> Result<T, Refused> {
+        loop {
+            let place = limits.read().await;
+            let asked = self
+                .lookups
+                .run(project, place, Charge::Metadata, ask.clone());
+            if let Some(answer) = asked.await.ok_or(Refused::Failed)? {
+                return Ok(answer);
+            }
+            let mut opening = self.store.clone().open_store(project);
+            let opened = async {
+                let done = opening.wait_for(Option::is_some).await;
+                done.is_ok_and(|done| *done == Some(true))
+            };
+            match tokio::time::timeout(self.cfg.lookup_wait, opened).await {
+                Ok(true) => {}
+                Ok(false) => return Err(Refused::Failed),
+                Err(_) => return Err(Refused::Busy),
+            }
+        }
+    }
+
+    /// `None`: the store isn't open.
     fn look(
         &self,
         disk: &Disk,
         of: &Subject,
         head: bool,
         headers: &HeaderMap,
-    ) -> Result<Looked, Refused> {
-        let failed = |why: String| {
-            error!(project = %of.project, error = why, "files address: lookup failed");
-            Refused::Failed
-        };
+    ) -> Option<Result<Looked, Refused>> {
         let now = Instant::now();
-        let file = match self.store.open(&of.project, &of.bucket, &of.key) {
-            Ok(Found::File(file)) => file,
-            Ok(Found::Nothing) => return Err(Refused::Nothing),
-            Ok(Found::NoProject) => return Err(Refused::NoProject),
-            Err(e) => return Err(failed(format!("{e:#}"))),
+        let looked = match self.store.open(&of.project, &of.bucket, &of.key) {
+            Ok(Found::File(file)) => self.prepare(disk, of, file, now, head, headers),
+            Ok(Found::Nothing) => Err(Refused::Nothing),
+            Ok(Found::NoProject) => Err(Refused::NoProject),
+            Ok(Found::NotOpen) => return None,
+            Err(e) => Err(failed(of, format!("{e:#}"))),
         };
+        Some(looked)
+    }
+
+    /// The answer with `file`, which was asked for at `asked`.
+    fn prepare(
+        &self,
+        disk: &Disk,
+        of: &Subject,
+        file: PublicFile,
+        asked: Instant,
+        head: bool,
+        headers: &HeaderMap,
+    ) -> Result<Looked, Refused> {
         let answer = response::decide(&file, head, headers);
         let version = self
             .versions
@@ -460,9 +527,9 @@ impl Inner {
         });
         Ok(Looked {
             answer,
-            first: first.transpose().map_err(|e| failed(e.to_string()))?,
+            first: first.transpose().map_err(|e| failed(of, e.to_string()))?,
             version,
-            asked: (now, file.map),
+            asked: (asked, file.map),
         })
     }
 

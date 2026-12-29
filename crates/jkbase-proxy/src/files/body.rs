@@ -6,7 +6,7 @@
 
 use super::slots::Slot;
 use super::versions::Version;
-use super::{Inner, MapStamp, Subject};
+use super::{Inner, MapStamp, Still, Subject};
 use crate::body::ProxyBody;
 use crate::edge::disk::{Charge, Disk, TenantFile};
 use crate::edge::limits::ProjectLimits;
@@ -140,14 +140,17 @@ impl FileBody {
             let project = of.project.clone();
             let ask = move |_: &Disk| {
                 let now = Instant::now();
-                let map = store.still_public(&of.project, &of.bucket, &of.key, map);
-                map.map(|map| map.map(|map| Step::Public(now, map)))
+                match store.still_public(&of.project, &of.bucket, &of.key, map) {
+                    Ok(Still::NotOpen) => None,
+                    still => Some(still.map(|still| (now, still))),
+                }
             };
-            let slot = limits.read().await;
-            let asked = files.lookups.run(&project, slot, Charge::Metadata, ask);
-            let asked = asked.await.ok_or_else(|| io::Error::other("panicked"))?;
-            (asked.map_err(io::Error::other)?)
-                .ok_or_else(|| io::Error::other("the file is gone or no longer public"))
+            let asked = files.ask(&project, &limits, ask).await;
+            let asked = asked.map_err(|_| io::Error::other("the store can't be asked"))?;
+            match asked.map_err(io::Error::other)? {
+                (now, Still::Public(map)) => Ok(Step::Public(now, map)),
+                _ => Err(io::Error::other("the file is gone or no longer public")),
+            }
         })
     }
 

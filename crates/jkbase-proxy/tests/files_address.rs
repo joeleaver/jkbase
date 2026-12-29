@@ -2,7 +2,7 @@
 //! many downloads at once, and visitors who don't take what they asked for.
 
 use jkbase_proxy::files::{
-    FilesAddress, FilesConfig, Found, MapStamp, PublicFile, PublicFiles, Slow,
+    FilesAddress, FilesConfig, Found, MapStamp, Opening, PublicFile, PublicFiles, Slow, Still,
 };
 use jkbase_proxy::{
     ActivityTracker, DomainTarget, ProxyConfig, WakeCallback, new_domain_map, new_routing_table,
@@ -21,8 +21,8 @@ struct OneFile(PathBuf, u64);
 
 impl PublicFiles for OneFile {
     fn open(&self, project: &str, bucket: &str, key: &str) -> anyhow::Result<Found> {
-        let map = self.still_public(project, bucket, key, [0; 32])?;
-        let Some(map) = map else {
+        let still = self.still_public(project, bucket, key, [0; 32])?;
+        let Still::Public(map) = still else {
             return Ok(Found::Nothing);
         };
         Ok(Found::File(PublicFile {
@@ -43,8 +43,15 @@ impl PublicFiles for OneFile {
         bucket: &str,
         key: &str,
         map: MapStamp,
-    ) -> anyhow::Result<Option<MapStamp>> {
-        Ok(((project, bucket, key) == ("app", "b", "k")).then_some(map))
+    ) -> anyhow::Result<Still> {
+        Ok(match (project, bucket, key) {
+            ("app", "b", "k") => Still::Public(map),
+            _ => Still::Gone,
+        })
+    }
+
+    fn open_store(self: Arc<Self>, _: &str) -> Opening {
+        unreachable!("always open")
     }
 }
 

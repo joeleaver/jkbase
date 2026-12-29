@@ -2,25 +2,30 @@
 
 use super::slow_tier::{Rig, rig};
 use super::*;
+use futures_util::StreamExt;
 use jkbase_common::config::AccessMap;
-use jkbase_proxy::files::{Found, PublicFiles};
+use jkbase_proxy::files::{FilesAddress, FilesConfig, Found, PublicFiles, Still};
 use std::cell::Cell;
 
 /// `bkt/pub/` is public but for `pub/hole/`, `bkt/sig/` signed.
 fn open_up(rig: &Rig, version: u64, public: &[&str]) {
+    open_up_of(rig, "proj", version, public);
+}
+
+fn open_up_of(rig: &Rig, id: &str, version: u64, public: &[&str]) {
     let table = |prefixes: &[&str]| {
         let prefixes = prefixes.iter().map(|p| p.to_string()).collect::<Vec<_>>();
         [("bkt".to_string(), prefixes)].into()
     };
     let map = AccessMap::from_tables(&table(public), &table(&["sig/"]), &table(&["pub/hole/"]));
     let store = &rig.svc.control;
-    let project = store.get_project("proj").unwrap().unwrap();
-    store.withdraw_served_deployment("proj").unwrap();
+    let project = store.get_project(id).unwrap().unwrap();
+    store.withdraw_served_deployment(id).unwrap();
     store
         .stage_access(&project, version, &map.unwrap())
         .unwrap();
     store.activate_version(&project, version).unwrap();
-    let project = store.get_project("proj").unwrap().unwrap();
+    let project = store.get_project(id).unwrap().unwrap();
     store.record_served_deployment(&project, version).unwrap();
 }
 
@@ -40,6 +45,7 @@ async fn look(rig: &Rig, project: &str, bucket: &str, key: &str) -> String {
         }
         Ok(Found::Nothing) => "-".into(),
         Ok(Found::NoProject) => "no project".into(),
+        Ok(Found::NotOpen) => "not open".into(),
         Err(_) => "error".into(),
     }
 }
@@ -90,7 +96,11 @@ async fn a_file_is_public_until_it_is_closed_or_deleted() {
     let Ok(Found::File(found)) = open(&r, "proj", "bkt", "pub/a").await else {
         panic!("not found");
     };
-    let still = |map| r.svc.still_public("proj", "bkt", "pub/a", map).unwrap();
+    let still = |map| match r.svc.still_public("proj", "bkt", "pub/a", map) {
+        Ok(Still::Public(map)) => Some(map),
+        Ok(Still::Gone) => None,
+        other => panic!("{other:?}"),
+    };
     assert_eq!(still(found.map), Some(found.map));
     assert_eq!(r.put("/bkt/pub/a", "newer", None).await.0, StatusCode::OK);
     assert_eq!(still(found.map), Some(found.map), "overwritten");
@@ -199,7 +209,60 @@ async fn a_project_being_deleted_or_without_a_store_has_none() {
     std::fs::remove_dir_all(&root).unwrap();
     drop(drained);
     assert_eq!(look(&r, "proj", "bkt", "pub/a").await, "-");
-    assert!(!root.exists(), "a stranger creates nothing");
+    let opened = r.svc.open_in_turn("proj").await;
+    assert!(
+        opened.is_ok() && !root.exists(),
+        "a stranger creates nothing"
+    );
     r.svc.control.tombstone_project("proj").unwrap();
     assert_eq!(look(&r, "proj", "bkt", "pub/a").await, "no project");
+}
+
+/// Stores that take for ever to open, more of them than have a turn at once, each with as many
+/// visitors as a project may have lookups: another project's downloads go on, its files are found,
+/// and its own store is opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn stores_that_take_long_to_open_hold_up_no_other_project() {
+    let r = full_rig("pf-opening").await;
+    let big = "x".repeat(1 << 20);
+    assert_eq!(r.put("/bkt/pub/big", &big, None).await.0, StatusCode::OK);
+    open_up(&r, 1, &["pub/"]);
+    let mut cfg = FilesConfig::new("example.test");
+    cfg.recheck = Duration::ZERO;
+    let files = FilesAddress::new(cfg, r.svc.clone(), Default::default()).unwrap();
+    let get = |project: &str, key: &str| {
+        let (files, host) = (files.clone(), format!("{project}.files.example.test"));
+        let req = HttpRequest::get(format!("/bkt/{key}")).body(()).unwrap();
+        async move { files.answer(&host, &req).await }
+    };
+    let mut running = Body::new(get("proj", "pub/big").await.into_body()).into_data_stream();
+    let mut got = running.next().await.unwrap().unwrap().len();
+
+    let (mut stuck, mut visitors) = (Vec::new(), tokio::task::JoinSet::new());
+    for n in 0..12 {
+        let id = format!("stuck-{n}");
+        mk_project(&r.svc.control, &id, "tenant-y");
+        open_up_of(&r, &id, 1, &["pub/"]);
+        std::fs::create_dir_all(r.dir.join("data/objectstore").join(&id)).unwrap();
+        stuck.push(r.svc.opening_gate(&id).lock_owned().await);
+        for _ in 0..4 {
+            visitors.spawn(get(&id, "pub/a"));
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let others = async {
+        assert_eq!(get("proj", "pub/a").await.status(), 200);
+        let chunk = running.next().await.unwrap().unwrap();
+        got += chunk.len();
+        r.svc.invalidate("proj");
+        assert_eq!(get("proj", "pub/a").await.status(), 200);
+        while let Some(chunk) = running.next().await {
+            got += chunk.unwrap().len();
+        }
+    };
+    let others = tokio::time::timeout(Duration::from_secs(20), others).await;
+    assert!(others.is_ok(), "held up");
+    assert_eq!(got, big.len());
+    assert!(visitors.try_join_next().is_none(), "still waiting");
 }

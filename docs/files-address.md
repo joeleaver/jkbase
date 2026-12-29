@@ -119,6 +119,7 @@ one doesn't end anything: downloads under way finish with the version they start
 | Requests, per project | 500 a second, 5000 at once after a quiet spell; 404s count | 429 |
 | Downloads at once | 1024 per project, fewer as the 8192 in all fill | a slow one ends, or 503 |
 | Lookups at once | 4 in all, projects in turn; one project has 4 lookups and reads waiting or running | they wait |
+| Stores being opened for visitors | 8 at once, and 32 more that take over 2 s | they wait |
 | Memory for the lists of parts of the files being sent | 32 MiB per project, less as the 256 MiB in all fill | 503 |
 | Wait for the store and the disk | 30 s | 503 |
 | The visitor takes | at least 64 KiB a minute | the connection is closed |
@@ -129,6 +130,16 @@ one doesn't end anything: downloads under way finish with the version they start
   the last 30 seconds it kept the server waiting. If the project has none, the place comes from the project with the
   most downloads, if that has over twice as many. Without a slow one the answer is 503. While there is room, nobody is
   ended for being slow, down to the 64 KiB a minute.
+- **A stranger can still hold one project's downloads.** About 35 new stalled connections a second, each opened again
+  before its first 30 seconds are over, keep all 1024 of its places, as none of them counts as slow yet. Nor does
+  anything end a visitor who still waits for a lookup. That project's visitors then get 503; other projects keep their
+  own places.
+- **Opening a store.** A project's index is opened at its first request after a restart. If the server went down without
+  closing it, as in every upgrade, a large one is read from end to end first, which can take minutes. That happens apart
+  from the lookups, so others don't notice, and costs the project nothing of its disk allowance. Its own visitors wait,
+  up to the 30 s, then get 503; its running downloads end after the same wait. One that can't be opened is tried again
+  after 30 seconds to 10 minutes. Only with 40 such long openings at once do the visitors of other projects *whose store
+  isn't open yet* wait as well. Open stores are never affected.
 - **With the static edge on, a project has both sets of limits.** Together: 64 MiB and 256 reads a second from disk
   (32 and 128 each), 32 MiB of chunks in memory (16 each). For all projects: 256 MiB of chunks (128 each) and 36 threads
   reading (16 each, and 4 for lookups).

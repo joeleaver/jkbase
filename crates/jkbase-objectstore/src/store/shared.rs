@@ -31,7 +31,8 @@ impl Pins {
 pub(super) struct PinGuard(#[allow(dead_code)] Arc<PinSet>);
 
 struct PinSet {
-    shared: Arc<Shared>,
+    /// There until dropped.
+    shared: Option<Arc<Shared>>,
     ids: Vec<String>,
 }
 
@@ -44,7 +45,7 @@ impl PinGuard {
         }
         drop(pins);
         PinGuard(Arc::new(PinSet {
-            shared: shared.clone(),
+            shared: Some(shared.clone()),
             ids,
         }))
     }
@@ -52,7 +53,10 @@ impl PinGuard {
 
 impl Drop for PinSet {
     fn drop(&mut self) {
-        let mut pins = self.shared.pins.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(shared) = self.shared.take() else {
+            return;
+        };
+        let mut pins = shared.pins.0.lock().unwrap_or_else(|p| p.into_inner());
         for id in &self.ids {
             if let Some(n) = pins.get_mut(id) {
                 *n -= 1;
@@ -61,6 +65,18 @@ impl Drop for PinSet {
                 }
             }
         }
+        drop(pins);
+        // A download's end, on a thread that serves others.
+        let_go(shared);
+    }
+}
+
+/// Let go of a store, or of what holds one, on a thread that mustn't wait: if this was the last to
+/// hold it, it closes, which writes and syncs, so on a thread of its own.
+pub fn let_go<T: Send + Sync + 'static>(of: Arc<T>) {
+    if let Some(last) = Arc::into_inner(of) {
+        // Can't fail but for want of threads; then it closes here.
+        let _ = std::thread::Builder::new().spawn(move || drop(last));
     }
 }
 

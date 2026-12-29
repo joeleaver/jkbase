@@ -42,6 +42,7 @@ pub use body::{LocalObject, ObjectBody};
 pub use error::ObjectError;
 pub(crate) use ids::{new_id, now_secs};
 pub use restore::NamedObject;
+pub use shared::let_go;
 pub use tier_types::{
     MoveJob, OpenOptions, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord,
     RemoteRetiredHook, RemoteState, RestoreOutcome, SwapOutcome, TierUsage,

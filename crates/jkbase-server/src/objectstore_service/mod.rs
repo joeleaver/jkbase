@@ -36,7 +36,7 @@ use axum::{
 use jkbase_control::api::LayerCaches;
 use jkbase_control::project_gate::{ProjectWriteGates, ProjectWriteGuard};
 use jkbase_control::store::Store;
-use jkbase_objectstore::{ObjectStore, OpenOptions};
+use jkbase_objectstore::{ObjectStore, OpenOptions, let_go};
 use jkbase_pace::priority::Normal;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -48,6 +48,7 @@ mod backup_state;
 mod bucket_cors;
 mod console;
 pub(crate) mod host_upload;
+mod opener;
 mod public_files;
 mod quota;
 mod request;
@@ -128,6 +129,8 @@ pub struct ObjectStoreService {
     slow_tier: Option<slow::tier::SlowTier>,
     /// One remote reader per project (see `slow::tier`).
     readers: Mutex<HashMap<String, Arc<crate::slow_remote::reader::RemoteSegments>>>,
+    /// Opens stores for the public files address.
+    opener: opener::Opener,
     /// Why files wait to go off-host.
     backup_state: backup_state::BackupState,
 }
@@ -150,6 +153,7 @@ impl ObjectStoreService {
             slow_months: Arc::new(slow::read_meter::SlowReadMonths::new(control.clone())),
             slow_tier: None,
             readers: Mutex::new(HashMap::new()),
+            opener: Default::default(),
             backup_state: Default::default(),
             control,
         }
@@ -228,63 +232,40 @@ impl ObjectStoreService {
                 "invalid project id {project_id:?}"
             )));
         }
-        let stale = match self.current_entry(project_id) {
-            Ok(entry) => return Ok(entry),
-            Err(stale) => stale,
-        };
-        close_off_runtime(stale);
-        let gate = self.opening_gate(project_id);
-        let _opening = gate.lock().await;
+        if let Some(entry) = self.opened(project_id) {
+            return Ok(entry);
+        }
+        let gate = self.opening_gate(project_id).lock_owned().await;
         // Whoever held the gate before us may have opened it already.
-        if let Some(e) = self.projects.lock().unwrap().get(project_id)
-            && e.store.is_current()
-        {
-            return Ok(e.clone());
+        if let Some(entry) = self.opened(project_id) {
+            return Ok(entry);
         }
         let root = self.data_dir.join("objectstore").join(project_id);
         let opts = self.open_options(project_id);
-        let store = tokio::task::spawn_blocking(move || ObjectStore::open_with(&root, opts))
+        // The open goes on if this caller goes away, and keeps the gate (until the store is closed
+        // again): the next caller waits above, not on another thread of the pool.
+        let open = move || (ObjectStore::open_with(&root, opts), gate);
+        let (store, _opening) = tokio::task::spawn_blocking(open)
             .await
-            .map_err(std::io::Error::other)?
-            .map_err(|e| std::io::Error::other(format!("open object store: {e}")))?;
-        let (entry, evicted) = self.keep_entry(project_id, store);
-        close_off_runtime(evicted);
+            .map_err(std::io::Error::other)?;
+        let store = store.map_err(|e| std::io::Error::other(format!("open object store: {e}")))?;
+        let (entry, gone) = self.keep_entry(project_id, store);
+        close_off_runtime(gone);
         Ok(entry)
     }
 
-    /// [`project_entry`](Self::project_entry) on the calling thread, for the public files address:
-    /// it has threads of its own, and what they read is measured there. Blocking.
-    fn project_entry_here(&self, project_id: &str) -> std::io::Result<Arc<ProjectEntry>> {
-        // What is no longer needed is closed here, too.
-        if let Ok(entry) = self.current_entry(project_id) {
-            return Ok(entry);
+    /// The cached entry, if it is still good. Never opens a store, and never closes one here: for
+    /// threads that must wait for neither. A store is stateful (its index is open), so an entry is
+    /// only good while its index is still the one on disk: a project deleted and recreated under
+    /// the same id must not keep writing into the old incarnation's unlinked index.
+    fn opened(&self, project_id: &str) -> Option<Arc<ProjectEntry>> {
+        let entry = self.projects.lock().unwrap().get(project_id).cloned()?;
+        // Not under the lock, which every project's requests take: this asks the disk.
+        if entry.store.is_current() {
+            return Some(entry);
         }
-        let gate = self.opening_gate(project_id);
-        let _opening = gate.blocking_lock();
-        if let Ok(entry) = self.current_entry(project_id) {
-            return Ok(entry);
-        }
-        let root = self.data_dir.join("objectstore").join(project_id);
-        let store = ObjectStore::open_with(&root, self.open_options(project_id))
-            .map_err(|e| std::io::Error::other(format!("open object store: {e}")))?;
-        let (entry, _evicted) = self.keep_entry(project_id, store);
-        Ok(entry)
-    }
-
-    /// The cached entry, or the one no longer good, taken out for the caller to close: a store is
-    /// stateful (its index is open), so an entry is only good while its index is still the one on
-    /// disk. A project deleted and recreated under the same id must not keep writing into the old
-    /// incarnation's unlinked index.
-    fn current_entry(
-        &self,
-        project_id: &str,
-    ) -> Result<Arc<ProjectEntry>, Option<Arc<ProjectEntry>>> {
-        let mut map = self.projects.lock().unwrap();
-        match map.get(project_id) {
-            Some(e) if e.store.is_current() => Ok(e.clone()),
-            Some(_) => Err(map.remove(project_id)),
-            None => Err(None),
-        }
+        let_go(entry);
+        None
     }
 
     fn opening_gate(&self, project_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -292,7 +273,8 @@ impl ObjectStoreService {
         opening.entry(project_id.to_string()).or_default().clone()
     }
 
-    /// Cache `store`; with it comes the entry that had to go for it, for the caller to close.
+    /// Cache `store`, whose opening gate the caller holds; with it comes the entry that had to go
+    /// for it, for the caller to close.
     fn keep_entry(
         &self,
         project_id: &str,
@@ -315,13 +297,6 @@ impl ObjectStoreService {
             }),
         });
         let mut map = self.projects.lock().unwrap();
-        // Another request opened it meanwhile: same store (one per root), keep the
-        // entry already there so its usage reservations stay in one place.
-        if let Some(e) = map.get(project_id)
-            && e.store.is_current()
-        {
-            return (e.clone(), None);
-        }
         // Keep the cache bounded: evict an arbitrary entry once at capacity (cheap to
         // reopen). Never evicts the one we're about to insert.
         let victim = if map.len() >= PROJECT_CACHE_CAP && !map.contains_key(project_id) {
@@ -330,18 +305,16 @@ impl ObjectStoreService {
             None
         };
         let evicted = victim.and_then(|v| map.remove(&v));
-        map.insert(project_id.to_string(), entry.clone());
-        (entry, evicted)
+        // Or the one no longer good that was here.
+        let replaced = map.insert(project_id.to_string(), entry.clone());
+        (entry, evicted.or(replaced))
     }
 
     /// `project_id`'s cached store, if one is open and still current. Never opens one.
     fn cached_store(&self, project_id: &str) -> Option<Arc<ObjectStore>> {
         // Every object request takes this lock, on a thread that serves tenants.
         let _normal = Normal::enter();
-        let map = self.projects.lock().unwrap();
-        map.get(project_id)
-            .filter(|e| e.store.is_current())
-            .map(|e| e.store.clone())
+        self.opened(project_id).map(|e| e.store.clone())
     }
 
     /// Enter `project_id`'s write gate and confirm, while holding it, that the project still

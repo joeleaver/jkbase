@@ -57,7 +57,9 @@ impl PublicFiles for Shelf {
     fn open(&self, project: &str, bucket: &str, key: &str) -> anyhow::Result<Found> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         self.on_which_thread();
-        while self.hang.load(Ordering::SeqCst) {
+        // Not for ever: on the runtime's threads it would keep a failed test from ending.
+        let until = Instant::now() + Duration::from_secs(3);
+        while self.hang.load(Ordering::SeqCst) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(1));
         }
         if project != "app" {
@@ -81,16 +83,17 @@ impl PublicFiles for Shelf {
         }))
     }
 
-    fn still_public(
-        &self,
-        _: &str,
-        _: &str,
-        key: &str,
-        map: MapStamp,
-    ) -> anyhow::Result<Option<MapStamp>> {
+    fn still_public(&self, _: &str, _: &str, key: &str, map: MapStamp) -> anyhow::Result<Still> {
         self.on_which_thread();
         let there = self.objects.lock().unwrap().contains_key(key);
-        Ok((there && self.is_public(key)?).then_some(map))
+        Ok(match there && self.is_public(key)? {
+            true => Still::Public(map),
+            false => Still::Gone,
+        })
+    }
+
+    fn open_store(self: Arc<Self>, _: &str) -> Opening {
+        unreachable!("always open")
     }
 }
 
