@@ -73,6 +73,7 @@ async fn only_the_admin_sets_and_only_the_owner_sees() {
         ("PUT", "/projects/a/cdn/switch", js!({"on": true})),
         ("GET", "/cdn/zones", Value::Null),
         ("POST", "/cdn/zones", js!({"zone_ids": [11]})),
+        ("POST", "/cdn/zones/11/set-aside", Value::Null),
     ];
     for (method, uri, body) in calls {
         // The project's owner too.

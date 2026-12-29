@@ -130,6 +130,9 @@ pub struct Zone {
     pub rules: usize,
     /// Every request is refused by our rule.
     pub blocked: bool,
+    /// It holds the token key of the [`Wanted`] it was asked with, which nobody else could have
+    /// given it.
+    pub has_key: bool,
     /// Names of what isn't as wanted, when asked with a [`Wanted`]. Never values.
     pub differences: Vec<String>,
 }
@@ -157,6 +160,17 @@ impl Zone {
             return Err("it already has traffic this month".into());
         }
         Ok(())
+    }
+
+    /// Nobody gets anything from it: blocked, with a limit behind that, or never set up.
+    pub fn serves_nobody(&self) -> bool {
+        self.unused().is_ok() || (self.blocked && self.cap != 0)
+    }
+
+    /// As a zone is left when it goes out of service, or never set up.
+    pub fn closed(&self) -> bool {
+        let shut = self.blocked && self.cap == Cap::LOWEST.get() && self.hostnames.is_empty();
+        shut || self.unused().is_ok()
     }
 }
 

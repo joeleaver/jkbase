@@ -193,6 +193,9 @@ pub struct CdnMonth {
     pub by_region: ByRegion,
     /// `delivered_bytes` at list price.
     pub cost_micro_usd: u64,
+    /// A record of it can't be read: the figures are the least it can have been.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 impl CdnMonth {
@@ -243,8 +246,9 @@ pub struct SetCdnBudget {
 pub struct CdnBudgetSet {
     pub budget_bytes: u64,
     pub used_bytes: u64,
-    /// The provider has the new limit now, read back. `false` with no zone means nothing to do;
-    /// otherwise `problem` says what failed, and it is tried again until it holds.
+    /// The provider has the new limit now, read back, or the project has no zone. For a stop, no
+    /// zone nobody is on record for serves either. If `false`, `problem` says what failed or
+    /// can't be told, and it is tried again until it holds.
     pub in_force: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,

@@ -315,7 +315,7 @@ async fn nothing_is_written_to_a_zone_that_wasnt_found_unused() {
         let calls = w.bunny.calls();
         assert!(calls.iter().all(|c| c == "read 11"), "{then}: {calls:?}");
         assert_eq!(w.on("b").await, Err(CdnRefusal::PoolEmpty), "{then}");
-        assert_eq!(w.parked(11), then != "budget", "{then}");
+        assert!(w.parked(11), "{then}");
     }
 }
 

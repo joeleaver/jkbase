@@ -182,6 +182,10 @@ impl CdnProvider for StandIn {
                     usize::from(z.blocked)
                 },
             blocked: z.blocked,
+            has_key: match (&z.wanted, wanted) {
+                (Some(has), Some(w)) => has.token_key == w.token_key,
+                _ => false,
+            },
             differences: wanted.map(|w| differences(z, w)).unwrap_or_default(),
         })
     }

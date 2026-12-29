@@ -87,7 +87,7 @@ impl Cdn {
     fn may_fetch(&self, a: &CdnAssignment, now: u64) -> bool {
         let left = || {
             let budget = self.store.cdn_budget(&a.owner)?.map_or(0, |b| b.bytes);
-            anyhow::Ok(self.store.cdn_spent(&a.owner, now)? < budget)
+            anyhow::Ok(self.store.cdn_spent(&a.owner, now)?.used_bytes() < budget)
         };
         !a.over_budget && a.phase != CdnPhase::Off && left().unwrap_or(false)
     }

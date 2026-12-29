@@ -5,7 +5,6 @@
 use super::setup::{as_wanted, only_ours};
 use super::*;
 use crate::store::{CdnRetirement, random_hex};
-use jkbase_cdn::CdnError;
 
 impl Cdn {
     /// Switching off. The zone goes on serving, within the budget, until nobody is sent there.
@@ -16,6 +15,10 @@ impl Cdn {
         clear: Option<u64>,
         now: u64,
     ) -> Step {
+        let a = match a.hostname {
+            Some(_) => a,
+            None => &self.shut_and_named(zone, a, now).await?,
+        };
         if let Some(host) = &a.hostname {
             // One that was never opened stays shut; looking after it would open it.
             let shut = !a.over_budget
@@ -62,6 +65,24 @@ impl Cdn {
         Ok(())
     }
 
+    /// A zone that by its record was never given its hostname: shut, and with the name on record
+    /// if it has it after all, so that DNS is led away before it comes off (P0-CDN-7).
+    async fn shut_and_named(
+        &self,
+        zone: ZoneId,
+        a: &CdnAssignment,
+        now: u64,
+    ) -> Step<CdnAssignment> {
+        let read = self.shut(zone, a, now).await?;
+        let Some(read) = read.filter(|z| !z.hostnames.is_empty()) else {
+            return Ok(a.clone());
+        };
+        let (host, _) = self.files_host(a).await?;
+        self.change(zone, &a.owner, |a| {
+            a.hostname = read.host(&host).map(|_| host.clone())
+        })
+    }
+
     /// The project is gone. Origin feeds the zone no more since that moment
     /// ([`Cdn::origin_zone`]); the zone refuses what it has cached from the first step on.
     pub(super) async fn retire(&self, zone: ZoneId, t: &CdnRetirement, now: u64) -> Step {
@@ -70,9 +91,9 @@ impl Cdn {
             self.store.cdn_park(zone.get(), Some(note), now)?;
             return Ok(());
         }
-        match self.provider.read(zone, None).await {
+        match self.look(zone, None).await {
             // Its name may still be in DNS, so what follows is the same.
-            Err(CdnError::NotFound { .. }) => {}
+            Ok(None) => {}
             _ => self.stop(zone, Cap::LOWEST).await?,
         }
         // Its last bytes, for the bill. They are no reason to keep it.
@@ -108,10 +129,8 @@ impl Cdn {
     }
 
     async fn close(&self, zone: ZoneId, host: Option<&str>, wanted: &Wanted) -> Step<Closed> {
-        let read = match self.provider.read(zone, None).await {
-            Ok(z) => z,
-            Err(CdnError::NotFound { .. }) => return Ok(Closed::Gone),
-            Err(e) => return Err(e.into()),
+        let Some(read) = self.look(zone, None).await? else {
+            return Ok(Closed::Gone);
         };
         only_ours(&read, host)?;
         if !read.blocked {

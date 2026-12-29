@@ -74,10 +74,11 @@ impl RawZone {
                 force_https: h["ForceSSL"].as_bool() == Some(true),
             });
         }
-        let mut differences = Vec::new();
+        let (mut differences, mut has_key) = (Vec::new(), false);
         if let Some(w) = wanted {
             differences = settings::differences(&self.zone, w);
-            if self.token_key() != Some(w.token_key.expose()) {
+            has_key = self.token_key() == Some(w.token_key.expose());
+            if !has_key {
                 differences.push("ZoneSecurityKey".into());
             }
             differences.extend(rules::differences(self.rules(), w));
@@ -95,6 +96,7 @@ impl RawZone {
             hostnames,
             rules: self.rules().len(),
             blocked: rules::is_blocked(self.rules()),
+            has_key,
             differences,
         })
     }

@@ -265,10 +265,16 @@ impl Store {
         )
     }
 
-    /// Every month `owner` used the CDN in, newest first, over every zone it ever had whose row
-    /// can be read.
+    /// Every month `owner` used the CDN in, newest first, over every zone it ever had. A month
+    /// with a record that can't be read, or in a zone that may have been theirs and whose row
+    /// can't be read, is [`CdnMonth::incomplete`].
     pub fn cdn_months(&self, owner: &CdnOwner) -> Result<Vec<CdnMonth>> {
-        let zones = self.cdn_zones()?.into_iter().filter(|r| {
+        let (rows, bad) = self.cdn_zones_and_damaged()?;
+        // One that is another project's now was never theirs.
+        let maybe =
+            (bad.into_iter()).filter(|(_, of)| of.as_ref().is_none_or(|p| *p == owner.project_id));
+        let maybe = maybe.map(|(zone, _)| (zone, false));
+        let zones = rows.into_iter().filter(|r| {
             Some(owner)
                 == match &r.state {
                     CdnZoneState::Free => None,
@@ -280,15 +286,20 @@ impl Store {
         let txn = self.db.begin_read()?;
         let t = txn.open_table(CDN_USAGE)?;
         let mut months: BTreeMap<String, CdnMonth> = BTreeMap::new();
-        for z in zones {
-            let (from, to) = (usage_key(z.zone_id, ""), usage_key(z.zone_id, "~"));
+        for (zone, theirs) in zones.map(|r| (r.zone_id, true)).chain(maybe) {
+            let (from, to) = (usage_key(zone, ""), usage_key(zone, "~"));
             for e in t.range(from.as_str()..to.as_str())? {
                 let (k, v) = e?;
-                let row: CdnUsageRow =
-                    serde_json::from_slice(v.value()).context("a CDN usage row can't be read")?;
                 let name = k.value().rsplit('|').next().unwrap_or_default();
                 let m = months.entry(name.into()).or_default();
                 m.month = name.into();
+                let row = match serde_json::from_slice::<CdnUsageRow>(v.value()) {
+                    Ok(row) if theirs => row,
+                    _ => {
+                        m.incomplete = true;
+                        continue;
+                    }
+                };
                 m.delivered_bytes = m.delivered_bytes.saturating_add(row.delivered);
                 m.origin_bytes = m.origin_bytes.saturating_add(row.origin);
                 for (r, n) in row.by_region {
@@ -305,12 +316,12 @@ impl Store {
     }
 
     /// What `owner` has spent of its budget in the month `now` is in.
-    pub fn cdn_spent(&self, owner: &CdnOwner, now: u64) -> Result<u64> {
+    pub fn cdn_spent(&self, owner: &CdnOwner, now: u64) -> Result<CdnMonth> {
         let month = cdn_month(now).name;
-        let months = self.cdn_months(owner)?;
-        Ok(months
-            .iter()
-            .find(|m| m.month == month)
-            .map_or(0, CdnMonth::used_bytes))
+        let mut months = self.cdn_months(owner)?.into_iter();
+        Ok(months.find(|m| m.month == month).unwrap_or(CdnMonth {
+            month,
+            ..Default::default()
+        }))
     }
 }

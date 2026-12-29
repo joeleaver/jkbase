@@ -50,6 +50,9 @@ enum CdnCommand {
         /// Zone ids to enter
         #[arg(long, value_delimiter = ',')]
         add: Vec<u64>,
+        /// Put a zone shown as `damaged` out of use for good. Refused while it may still serve
+        #[arg(long, conflicts_with = "add", value_name = "ID")]
+        set_aside: Option<u64>,
         #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
         admin_token: String,
     },
@@ -85,11 +88,16 @@ pub(super) async fn run_cdn(args: CdnArgs) -> anyhow::Result<()> {
             let req = client.put(url("/switch")?).json(&SwitchCdn { on: false });
             show(&send(req, Some(admin_token)).await?, now())
         }
-        Some(CdnCommand::Zones { add, admin_token }) => {
+        Some(CdnCommand::Zones {
+            add,
+            set_aside,
+            admin_token,
+        }) => {
             let url = format!("{api}/cdn/zones");
-            let req = match add.is_empty() {
-                true => client.get(url),
-                false => client.post(url).json(&AddCdnZones { zone_ids: add }),
+            let req = match (set_aside, add.is_empty()) {
+                (Some(id), _) => client.post(format!("{url}/{id}/set-aside")),
+                (None, true) => client.get(url),
+                (None, false) => client.post(url).json(&AddCdnZones { zone_ids: add }),
             };
             pool(&send(req, Some(admin_token)).await?)
         }
@@ -151,8 +159,13 @@ fn budget_set(s: &CdnBudgetSet) -> anyhow::Result<Vec<String>> {
 }
 
 fn month(m: &CdnMonth) -> String {
+    let least = if m.incomplete {
+        "at least (a record of it can't be read) "
+    } else {
+        ""
+    };
     format!(
-        "{} delivered, {} fetched from jkbase, about {}",
+        "{least}{} delivered, {} fetched from jkbase, about {}",
         b(m.delivered_bytes),
         b(m.origin_bytes),
         usd(m.cost_micro_usd)

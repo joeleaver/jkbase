@@ -18,9 +18,12 @@
 //!   ([`CdnAssignment::checked`]), whatever happens to the project meanwhile.
 //! - **P0-CDN-9: wherever visitors may reach a zone, its use is read and held to the budget**:
 //!   from before DNS is pointed at it until nobody is sent there any more.
+//! - **P0-CDN-10: a record isn't believed without a look at the zone**, whatever its phase: at
+//!   start, every hour, and before a stop is reported ([`rest`]).
 
 pub mod pace;
 mod purge;
+mod rest;
 mod retire;
 mod seam;
 mod setup;
@@ -41,6 +44,7 @@ use crate::store::{
 use jkbase_cdn::{Cap, CdnProvider, Secret, TokenKey, Wanted, Zone, ZoneId};
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -62,6 +66,8 @@ pub struct Cdn {
     purges: Notify,
     dns: wait::DnsWaits,
     watch: watch::Watch,
+    /// The key has opened a zone of the pool since the start.
+    right_account: AtomicBool,
 }
 
 /// Why a zone isn't further.
@@ -129,6 +135,7 @@ impl Cdn {
             purges: Notify::new(),
             dns: Default::default(),
             watch: Default::default(),
+            right_account: Default::default(),
         }
     }
 
@@ -275,11 +282,20 @@ impl Cdn {
                 return Ok(());
             };
             match row.state {
-                CdnZoneState::Free | CdnZoneState::Parked { .. } => return Ok(()),
+                CdnZoneState::Free => {
+                    if self.unused_or_parked(zone, now).await? {
+                        return Ok(());
+                    }
+                }
+                CdnZoneState::Parked { .. } => return self.parked(zone).await,
                 CdnZoneState::Retiring(t) => return self.retire(zone, &t, now).await,
                 // P0-CDN-8: past here everything writes.
                 CdnZoneState::Assigned(a) if !a.checked => match a.phase {
-                    CdnPhase::Off => return Ok(()),
+                    CdnPhase::Off => {
+                        if self.unused_or_parked(zone, now).await? {
+                            return Ok(());
+                        }
+                    }
                     // Nothing of ours is in it to take out.
                     CdnPhase::Leaving { .. } => self.go(zone, &a, CdnPhase::Off)?,
                     _ => self.check_unused(zone, &a, now).await?,
@@ -292,7 +308,18 @@ impl Cdn {
                     CdnPhase::Leaving { dns_clear_unix } => {
                         self.leave(zone, &a, dns_clear_unix, now).await?
                     }
-                    CdnPhase::Off => return Ok(()),
+                    CdnPhase::Off => {
+                        let read = self.shut(zone, &a, now).await?;
+                        if read.is_some_and(|z| z.closed()) {
+                            return Ok(());
+                        }
+                        // It was on since this record was made, and DNS may lead there: out of
+                        // service the same way as ever.
+                        let leaving = CdnPhase::Leaving {
+                            dns_clear_unix: None,
+                        };
+                        self.go(zone, &a, leaving)?
+                    }
                 },
             }
         }
@@ -350,6 +377,7 @@ impl Cdn {
 /// row can't be read: it may be one of them, and the name must stay taken then.
 pub fn retiring(store: &Store, project_id: &str) -> anyhow::Result<Vec<(u64, u64)>> {
     let bad = store.cdn_unreadable_zones()?;
+    let bad: Vec<u64> = bad.into_iter().map(|(z, _)| z).collect();
     anyhow::ensure!(bad.is_empty(), "can't read the rows of CDN zones {bad:?}");
     let of_it = |r: &CdnZoneRow| match &r.state {
         CdnZoneState::Retiring(t) if t.owner.project_id == project_id => {

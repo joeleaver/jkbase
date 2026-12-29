@@ -19,6 +19,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .route("/projects/{id}/cdn/budget", put(admin_set_budget))
         .route("/projects/{id}/cdn/switch", put(admin_switch))
         .route("/cdn/zones", get(admin_get_pool).post(admin_add_zones))
+        .route("/cdn/zones/{id}/set-aside", post(admin_set_aside))
 }
 
 fn error(status: StatusCode, error: impl Into<String>) -> Response {
@@ -92,16 +93,25 @@ fn record_budget(
     let Some((_, used_bytes)) = cdn::set_budget(&state.store, id, bytes, now)? else {
         return Ok(None);
     };
-    let zone = state.store.cdn_zone_of(id)?;
+    let problem = if state.store.cdn_zone_of(id)?.is_some() {
+        Some(
+            "the project has a CDN zone, and this server isn't configured to reach it: its limit \
+             there is still the old one",
+        )
+    } else if bytes <= used_bytes && !cdn::pool(&state.store, false)?.zones.is_empty() {
+        // The records may be older than the zones (P0-CDN-10).
+        Some(
+            "the project has no CDN zone on record, but this server isn't configured to look \
+             whether one serves",
+        )
+    } else {
+        None
+    };
     Ok(Some(CdnBudgetSet {
         budget_bytes: bytes,
         used_bytes,
-        in_force: zone.is_none(),
-        problem: zone.map(|_| {
-            "the project has a CDN zone, and this server isn't configured to reach it: its limit \
-             there is still the old one"
-                .into()
-        }),
+        in_force: problem.is_none(),
+        problem: problem.map(Into::into),
     }))
 }
 
@@ -171,6 +181,28 @@ async fn admin_add_zones(
         let why = format!("not added, the others were: {}", why.join("; "));
         return error(StatusCode::CONFLICT, why);
     }
+    match cdn::pool(&state.store, true) {
+        Ok(p) => Json(p).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+/// `POST /cdn/zones/{id}/set-aside`: for a zone whose record is damaged.
+async fn admin_set_aside(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.is_admin_request(&headers) {
+        return error(StatusCode::NOT_FOUND, "not found");
+    }
+    let Some(cdn) = &state.cdn else {
+        return not_offered();
+    };
+    if let Err(why) = cdn.set_aside(id, auth::timestamp()).await {
+        return error(StatusCode::CONFLICT, why);
+    }
+    info!(zone = id, "cdn: a zone with a damaged record was set aside");
     match cdn::pool(&state.store, true) {
         Ok(p) => Json(p).into_response(),
         Err(e) => internal(e),

@@ -2,21 +2,19 @@
 //! until it has its settings, its cap, its hostname and its certificate, each read back.
 
 use super::*;
-use jkbase_cdn::{CdnError, Certificate};
+use jkbase_cdn::Certificate;
 use sha2::{Digest, Sha256};
 
 const OVER: &str = "this month's CDN budget is used up, or 0";
+/// What is known of the use is too little to give more on.
+pub(super) const UNSURE: &str = "part of this month's use can't be read, so the zone is given no \
+                                 more than it had (docs/cdn-operations.md, \"Damaged records\")";
 
 impl Cdn {
     /// Look at a zone just taken. **Nothing is changed in one that isn't unused** (P0-CDN-8): it
     /// may be serving somebody.
     pub(super) async fn check_unused(&self, zone: ZoneId, a: &CdnAssignment, now: u64) -> Step {
-        let why = match self.provider.read(zone, None).await {
-            Ok(z) => z.unused().err(),
-            Err(CdnError::NotFound { .. }) => Some("the provider has no such zone".into()),
-            Err(e) => return Err(e.into()),
-        };
-        let Some(why) = why else {
+        let Some(why) = self.why_used(zone).await? else {
             // From here on what is in the zone is ours, a half-done setup included. On record
             // whatever was chosen since: it stays true.
             self.change(zone, &a.owner, |a| {
@@ -54,23 +52,23 @@ impl Cdn {
     }
 
     pub(super) async fn set_up(&self, zone: ZoneId, a: &CdnAssignment, now: u64) -> Step {
-        if a.hostname.is_some() {
-            // Set up before, and that broke off or was undone half-way: it may be open, and DNS
-            // may lead there. Before anything that may end this early.
-            self.shut(zone, now).await?;
+        // Set up before, and that broke off or was undone half-way, or isn't on record at all: it
+        // may be open, and DNS may lead there. Before anything that may end this early.
+        if self.shut(zone, a, now).await?.is_none() {
+            return failed("the provider has no such zone any more: switch the CDN off and on");
         }
         let left = self.left(zone, a, now)?;
         if left.over {
             return Err(CdnTrouble::Waiting(OVER.into()));
         }
+        if !left.sure {
+            return failed(UNSURE);
+        }
         // Asked first: without it there is nothing to set up for, and nothing is touched.
         let (host, cert) = self.files_host(a).await?;
         let blocked = self.wanted(zone, a, true)?;
         // Found unused once, which may be a while ago.
-        only_ours(
-            &self.provider.read(zone, None).await?,
-            a.hostname.as_deref(),
-        )?;
+        only_ours(&self.provider.read(zone, None).await?, Some(&host))?;
         self.provider.configure(zone, &blocked).await?;
         // On record before the zone has it, so that switching off or deleting takes it off again
         // whatever happens in between.
@@ -87,17 +85,6 @@ impl Cdn {
             (a.over_budget, a.stopped) = (false, None)
         })?;
         self.go(zone, a, CdnPhase::Ready)
-    }
-
-    /// Refuse every request to a zone that isn't set up, and read what it had delivered.
-    async fn shut(&self, zone: ZoneId, now: u64) -> Step {
-        if !self.provider.read(zone, None).await?.blocked {
-            self.provider.set_blocked(zone, true).await?;
-        }
-        if let Err(e) = self.poll_figures(zone, now).await {
-            tracing::warn!(%zone, "cdn: the usage of a zone being set up can't be read: {e}");
-        }
-        Ok(())
     }
 
     /// The files hostname and its certificate, now.

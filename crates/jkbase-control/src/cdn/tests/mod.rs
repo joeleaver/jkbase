@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod budget;
 mod lifecycle;
 mod purges;
+mod restored;
 
 /// The middle of a month: 2026-09-21.
 const NOW: u64 = 1_790_000_000;
