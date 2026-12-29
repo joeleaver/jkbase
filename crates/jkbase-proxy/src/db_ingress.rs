@@ -10,6 +10,7 @@
 
 use crate::db_preamble::{self, DB_ALPN, EXPORTER_LABEL, EXPORTER_LEN};
 use crate::db_relay::DbRelayRegistry;
+use crate::edge::VisitorStream;
 use crate::{ActivityTracker, DbAuthCallback, DbWakeCallback, WakeError};
 use http_body_util::Full;
 use hyper::StatusCode;
@@ -122,13 +123,17 @@ impl DbIngress {
     /// socket's source address, used for the per-IP pre-auth cap ([R6]). The connection's
     /// task holds the graceful-drain barrier permit for its life (like the HTTP path); the
     /// drain deadline force-closes registered relays via [`DbRelayRegistry::cancel_all`].
-    pub async fn handle(self: Arc<Self>, tls: TlsStream<TcpStream>, peer_ip: IpAddr) {
+    pub async fn handle(self: Arc<Self>, tls: TlsStream<VisitorStream>, peer_ip: IpAddr) {
         if let Err(reason) = self.serve(tls, peer_ip).await {
             debug!(reason, "db reach connection dropped");
         }
     }
 
-    async fn serve(&self, mut tls: TlsStream<TcpStream>, peer_ip: IpAddr) -> Result<(), &'static str> {
+    async fn serve(
+        &self,
+        mut tls: TlsStream<VisitorStream>,
+        peer_ip: IpAddr,
+    ) -> Result<(), &'static str> {
         // [R6] Bound unauthenticated work up front — globally AND per source IP, so one host
         // can't hold every global slot for the full preamble deadline. Both permits are held
         // only across the unauthenticated preamble read and released the instant we auth.
@@ -149,7 +154,7 @@ impl DbIngress {
             if conn.alpn_protocol() != Some(DB_ALPN) {
                 return Err("not db alpn");
             }
-            let _ = set_relay_keepalive(io); // client leg keepalive [R9]
+            let _ = set_relay_keepalive(io.tcp()); // client leg keepalive [R9]
             let sni = conn.server_name().ok_or("no sni")?.to_string();
             let exp = conn
                 .export_keying_material([0u8; EXPORTER_LEN], EXPORTER_LABEL, None)

@@ -94,6 +94,7 @@ fn config(proxy_port: u16, backend_port: u16, mail_addr: Option<String>) -> Prox
         db_max_per_project: 64,
         static_edge: None,
         mail_setup: false,
+        vm_ends: Default::default(),
         mail_dav: None,
     }
 }

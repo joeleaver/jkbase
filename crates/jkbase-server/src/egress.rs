@@ -207,11 +207,12 @@ pub async fn serve(listener: TcpListener, cfg: Arc<EgressConfig>) {
         "egress proxy listening"
     );
     let sem = Arc::new(Semaphore::new(MAX_CONNS));
+    let mut errors = jkbase_proxy::accept::AcceptErrors::new("egress proxy");
     loop {
         let (client, peer) = match listener.accept().await {
             Ok(c) => c,
             Err(e) => {
-                warn!(error = %e, "egress accept failed");
+                errors.failed(&e).await;
                 continue;
             }
         };

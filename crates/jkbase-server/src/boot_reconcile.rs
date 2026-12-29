@@ -373,16 +373,16 @@ pub(crate) async fn backfill_domains(platform: &Arc<Mutex<PlatformState>>, domai
                             project = %project.id,
                             "registered project has no deployable artifacts (content + snapshot gone) — marking needs-redeploy"
                         );
-                        plat.mark_needs_redeploy(&mut project.clone());
+                        plat.mark_needs_redeploy(project);
                         // Drop the dangling snapshot pointer so nothing tries to restore it.
                         let _ = plat.store.remove_snapshot_meta(&project.id);
                     } else {
                         plat.vm_states
                             .insert(project.id.clone(), VmLifecycle::Hibernated);
                         if project.state == ProjectState::Active {
-                            let mut p = project.clone();
-                            p.state = ProjectState::Hibernated;
-                            let _ = plat.store.update_project(&p);
+                            let _ = plat
+                                .store
+                                .set_project_state(project, ProjectState::Hibernated);
                         }
                         // Any snapshot record left is safe to keep: records are single-use (a
                         // wake consumes it before booting — `snapshot_single_use`), so one that

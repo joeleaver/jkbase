@@ -333,6 +333,7 @@ async fn fall_asleep(
     // The VM is down (hibernate killed the FC). Its hold goes in the same breath as that check: a
     // fence after it finds no token.
     let hold = take_hold(&mut plat, vm);
+    plat.vm_ends.asleep(project_id);
     plat.vm_incarnations.retire(project_id);
     // Stamp the snapshot with what the restore will byte-depend on: the rootfs the VM was
     // ACTUALLY mapped against (NOT the process's current hash — a restored-then-rehibernated VM
@@ -371,10 +372,12 @@ async fn fall_asleep(
     publish_snapshot(&store, &snapshot_root, &meta).await;
 
     let mut plat = platform.lock().await;
-    if let Ok(Some(mut proj)) = plat.store.get_project(project_id) {
-        proj.state = ProjectState::Hibernated;
+    if let Ok(Some(proj)) = plat.store.get_project(project_id) {
         // A conflict (deleted / re-registered since the read) is dropped: never recreate the row.
-        if let Err(e) = plat.store.update_project(&proj) {
+        if let Err(e) = plat
+            .store
+            .set_project_state(&proj, ProjectState::Hibernated)
+        {
             tracing::warn!(project = %project_id, error = %e, "persisting Hibernated project state failed");
         }
     }

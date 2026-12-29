@@ -37,7 +37,7 @@ pub struct RelayHooks {
     /// Force-close BOTH directions when this fires. A raw DB relay never EOFs on its
     /// own, so the edge passes its drain token to tear the relay down at the
     /// `DRAIN_GRACE` deadline ([R-drain]); the same token (per-relay) is how a key
-    /// revocation drops a LIVE relay ([R5]).
+    /// revocation drops a LIVE relay ([R5]), and how a WebSocket ends with its VM.
     pub cancel: Option<CancellationToken>,
     /// Invoked (throttled to [`ACTIVITY_STAMP_INTERVAL`]) on byte flow in either
     /// direction. The reach plane stamps the `ActivityTracker` through this — a raw
@@ -265,7 +265,7 @@ pub async fn relay_bidirectional_hooked<A, B>(
     tokio::select! {
         _ = async { tokio::join!(to_backend, to_client) } => {}
         _ = idle => info!("upgrade relay idle timeout; closing"),
-        _ = cancelled => info!("relay force-closed (drain or revocation)"),
+        _ = cancelled => info!("relay force-closed (drain, revocation, or its VM is over)"),
     }
 }
 
@@ -325,12 +325,15 @@ pub enum UpgradeOutcome {
 /// without it a byte-active but request-quiet WebSocket's VM would be hibernated out from
 /// under the live socket (wake-on-WS, §5). Callers with no tracker (the in-VM agent,
 /// tests) pass `None` — behaviour is then identical to the un-hooked relay.
+///
+/// `cancel` ends the relay: the edge's backend is a VM, which sends nothing when it is stopped.
 pub fn spawn_upgrade_relay(
     client_upgrade: Option<OnUpgrade>,
     backend_resp: &mut Response<Incoming>,
     idle_timeout: Duration,
     relay_permits: &Arc<Semaphore>,
     on_activity: Option<Arc<dyn Fn() + Send + Sync>>,
+    cancel: Option<CancellationToken>,
 ) -> UpgradeOutcome {
     let Some(client_upgrade) = client_upgrade else {
         return UpgradeOutcome::Unsolicited;
@@ -348,7 +351,7 @@ pub fn spawn_upgrade_relay(
                     TokioIo::new(backend),
                     idle_timeout,
                     RelayHooks {
-                        cancel: None,
+                        cancel,
                         on_activity,
                     },
                 )

@@ -20,6 +20,7 @@ fn edge(h: &Hosting, limits: ReadLimitsConfig) -> Arc<EdgeInner> {
         hosting_dir: h.dir.clone(),
         mode: EdgeMode::Serve,
         serve_projects: Default::default(),
+        switch: Default::default(),
         sample_one_in: 0,
         max_compares: 1,
         limits,

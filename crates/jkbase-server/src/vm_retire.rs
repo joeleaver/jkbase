@@ -99,8 +99,12 @@ impl Hold {
 
 /// Let go of what a stopped VM held, for the next one to take. Unconditional: a failed `stop` or a
 /// missing handle must not leave the lease held, or the next boot fails on it. (Attaching refuses a
-/// disk that is still in use.)
+/// disk that is still in use.) The visits it was handed end here, before the next one starts.
 pub(crate) async fn release_hold(platform: &Mutex<PlatformState>, vm: &VmGuard) {
-    let hold = take_hold(&mut *platform.lock().await, vm);
+    let hold = {
+        let mut plat = platform.lock().await;
+        plat.vm_ends.over(vm.id());
+        take_hold(&mut plat, vm)
+    };
     hold.release().await;
 }

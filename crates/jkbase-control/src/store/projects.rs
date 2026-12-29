@@ -65,8 +65,8 @@ pub struct Project {
     /// with it and dropped on mismatch (P0-BC-1, design §6.2): a cache must never cross a
     /// delete/recreate of its slug. Read it through [`Store::project_generation`], never from a
     /// cached copy of the row. On a copy read from the store it is also the incarnation that
-    /// copy came from: [`Store::update_project`] compares it and refuses a write onto any other
-    /// incarnation (or onto a deleted row).
+    /// copy came from: every write to the row (`project_writes`) compares it and refuses any other
+    /// incarnation (or a deleted row).
     /// `#[serde(default)]` + skipped when absent: a legacy row reads back `None`, and an older
     /// binary ignores the key (its rewrite drops it → re-minted here → caches go cold: safe).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,7 +113,7 @@ pub(super) fn mint_generation() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Why [`Store::update_project`] refused a write. Carried inside the `anyhow::Error` (test with
+/// Why a write to a project's row was refused. Carried inside the `anyhow::Error` (test with
 /// [`is_project_write_conflict`]); the right response is to drop the write, never to retry it
 /// as a create: the project the caller read is gone, and its slug may now be someone else's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,7 +167,7 @@ pub fn is_project_exists(e: &anyhow::Error) -> bool {
 
 /// Give every legacy row (from before generations) one, inside the caller's write txn. Run at
 /// [`Store::open`], before any copy of a row can be read, so every copy a caller holds carries
-/// its incarnation and [`Store::update_project`]'s comparison is exact. A row that won't decode
+/// its incarnation and a write's comparison (`project_writes`) is exact. A row that won't decode
 /// is left as it is (and logged): it is unreadable anyway, and open must not fail on it.
 pub(super) fn backfill_generations(txn: &redb::WriteTransaction) -> Result<usize> {
     let mut table = txn.open_table(PROJECTS)?;
@@ -197,8 +197,7 @@ impl Store {
     /// and hand its build caches to whoever re-registered the slug — or by a delete tombstone
     /// whose cleanup hasn't finished (see `tombstones`), so the next owner can't inherit the
     /// leftovers. Also refuses ([`ProjectLimitReached`]) when its tenant may have no more
-    /// (`project_limit`). A read-modify-write of an existing row goes
-    /// through [`Self::update_project`] instead. The checks + the insert in one write txn: a
+    /// (`project_limit`). A change to an existing row goes through `project_writes` instead. The checks + the insert in one write txn: a
     /// concurrent delete or registration can't slip between check and write.
     pub fn create_project(&self, project: &Project) -> Result<()> {
         let txn = self.db.begin_write()?;
@@ -218,60 +217,6 @@ impl Store {
             let data = serde_json::to_vec(&row)?;
             table.insert(project.id.as_str(), data.as_slice())?;
             project_owners::add_in(&txn, &row)?;
-        }
-        txn.commit()?;
-        Ok(())
-    }
-
-    /// Write back a copy of an existing row, as a compare-and-swap on its generation: in one
-    /// write txn, refuse ([`ProjectWriteConflict`]) when the row is gone or is not the
-    /// incarnation the copy was read from. Without it a whole-row write from a stale copy
-    /// (wake, hibernate and the boot reconcile all read, then write) that lands after tenant A
-    /// deletes the slug and B re-registers it would keep B's generation but restore A's
-    /// `tenant_id` — handing A the slug — and one landing after a plain delete would resurrect
-    /// the row. Callers drop a refused write; they never recreate the project. A write the
-    /// project's served deployment no longer matches (needs-redeploy, or a moved
-    /// `current_version`) drops it too; the caller resyncs the in-memory table.
-    pub fn update_project(&self, project: &Project) -> Result<()> {
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(PROJECTS)?;
-            let stored = match table.get(project.id.as_str())? {
-                Some(data) => serde_json::from_slice::<Project>(data.value())?,
-                None => {
-                    let id = project.id.clone();
-                    return Err(ProjectWriteConflict::Deleted { id }.into());
-                }
-            };
-            // Both `None` only for a legacy row written behind `open`'s backfill (never in
-            // production): the copy then matches the only incarnation there has been.
-            if stored.generation != project.generation {
-                let id = project.id.clone();
-                return Err(ProjectWriteConflict::Superseded { id }.into());
-            }
-            // Ownership never moves through a whole-row write: no caller transfers a project,
-            // and the owner-keyed state (the off-host backup ledger, [`PROJECTS_BY_OWNER`])
-            // would be left under the old owner. A transfer would need its own operation.
-            anyhow::ensure!(
-                stored.tenant_id == project.tenant_id,
-                "project '{}': update_project cannot change its tenant",
-                project.id
-            );
-            let data = serde_json::to_vec(project)?;
-            table.insert(project.id.as_str(), data.as_slice())?;
-        }
-        // A served deployment the new row no longer serves (needs-redeploy, or `current_version`
-        // moved) goes in this transaction, so no reader sees the two disagree.
-        {
-            let mut served = txn.open_table(SERVED_DEPLOYMENTS)?;
-            let stale = match served.get(project.id.as_str())? {
-                Some(v) => serde_json::from_slice::<ServedDeployment>(v.value())
-                    .map_or(true, |e| !served_deployments::serves(project, &e)),
-                None => false,
-            };
-            if stale {
-                served.remove(project.id.as_str())?;
-            }
         }
         txn.commit()?;
         Ok(())

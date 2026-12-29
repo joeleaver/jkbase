@@ -136,6 +136,7 @@ impl Inner {
             }
             // Refused as one, as it was sent: for every recipient.
             Err(SubmitError::Permanent(code)) => {
+                let env = self.refused(env, &code, clock.now()).await?;
                 tracing::warn!(send_id = %env.send_id, %code, "letter refused by the provider");
                 self.fail_rest(env, &code, clock.now()).await
             }

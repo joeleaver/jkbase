@@ -47,6 +47,9 @@ impl Authenticator for Failed {
     }
 }
 
+#[path = "first_tests.rs"]
+mod first;
+
 type Host = dyn MailboxHost;
 
 /// The shop's VM is ill, or it is well.

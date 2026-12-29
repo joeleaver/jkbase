@@ -84,6 +84,7 @@ async fn reap_vm(vm: &VmGuard, platform: &Arc<Mutex<PlatformState>>) -> Result<V
     }
     // A Firecracker that somehow survived must not be re-adopted on a later start.
     handoff::remove(&vm_paths::run(&data_dir, id), id);
+    platform.lock().await.vm_ends.over(id);
     Ok(free_vm(vm, platform, errors).await)
 }
 
@@ -394,9 +395,10 @@ pub(crate) async fn force_stop_and_cleanup(
     let mut plat = platform.lock().await;
     // No stale or half-written snapshot for the next wake to restore.
     let _ = plat.store.remove_snapshot_meta(id);
-    if let Ok(Some(mut proj)) = plat.store.get_project(id) {
-        proj.state = ProjectState::Hibernated;
-        let _ = plat.store.update_project(&proj);
+    if let Ok(Some(proj)) = plat.store.get_project(id) {
+        let _ = plat
+            .store
+            .set_project_state(&proj, ProjectState::Hibernated);
     }
     // Last: a wake takes `Hibernated` for settled.
     plat.vm_states

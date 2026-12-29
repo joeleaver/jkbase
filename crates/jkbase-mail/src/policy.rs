@@ -95,6 +95,10 @@ pub trait PolicyClient: Send + Sync {
     async fn release(&self, send_id: &str) -> Result<(), PolicyError>;
     /// May this spooled send's next copy go now, and to whom?
     async fn check(&self, send_id: &str) -> Result<CheckResponse, PolicyError>;
+    /// The provider refused this send's copy: `Proceed` = for good.
+    async fn check_refused(&self, send_id: &str) -> Result<CheckResponse, PolicyError> {
+        self.check(send_id).await
+    }
     /// The provider accepted `recipient`'s copy under this id.
     async fn submitted(
         &self,
@@ -284,6 +288,15 @@ impl PolicyClient for UdsPolicyClient {
     async fn check(&self, send_id: &str) -> Result<CheckResponse, PolicyError> {
         let req = CheckRequest {
             send_id: send_id.into(),
+            refused: false,
+        };
+        self.call(PATH_CHECK, &req).await
+    }
+
+    async fn check_refused(&self, send_id: &str) -> Result<CheckResponse, PolicyError> {
+        let req = CheckRequest {
+            send_id: send_id.into(),
+            refused: true,
         };
         self.call(PATH_CHECK, &req).await
     }

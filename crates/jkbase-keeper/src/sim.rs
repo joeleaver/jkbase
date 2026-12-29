@@ -159,6 +159,7 @@ pub fn setup(url: &str, dir: &std::path::Path) -> Setup {
         check_socket: "/nonexistent".into(),
         check_mem_mib: 0,
         discard: BTreeSet::new(),
+        expected: Default::default(),
     }
 }
 

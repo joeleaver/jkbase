@@ -14,7 +14,7 @@ async fn a_late_binder_is_waited_for_and_becomes_ready() {
         TcpListener::bind(("127.0.0.1", port)).await.unwrap()
     });
     let t0 = std::time::Instant::now();
-    assert_eq!(r.settled().await, Phase::Ready);
+    assert_eq!(r.settled().await.phase, Phase::Ready);
     let waited = t0.elapsed();
     assert!(
         waited >= Duration::from_millis(350),
@@ -33,7 +33,7 @@ async fn a_server_that_never_binds_times_out_at_the_window_then_stops_waiting() 
     let child = alive_child();
     let r = Readiness::track("app", port, child.id(), Duration::from_millis(300));
     let t0 = std::time::Instant::now();
-    assert_eq!(r.settled().await, Phase::StartTimedOut);
+    assert_eq!(r.settled().await.phase, Phase::StartTimedOut);
     let waited = t0.elapsed();
     assert!(
         waited >= Duration::from_millis(250) && waited < Duration::from_secs(2),
@@ -41,7 +41,7 @@ async fn a_server_that_never_binds_times_out_at_the_window_then_stops_waiting() 
     );
     // Past the window nobody waits any more.
     let t1 = std::time::Instant::now();
-    assert_eq!(r.settled().await, Phase::StartTimedOut);
+    assert_eq!(r.settled().await.phase, Phase::StartTimedOut);
     assert!(t1.elapsed() < Duration::from_millis(50));
 }
 
@@ -56,7 +56,7 @@ async fn an_exiting_process_releases_waiters_at_once() {
     // A long window: only the pidfd can end the wait early.
     let r = Readiness::track("app", port, child.id(), Duration::from_secs(20));
     let t0 = std::time::Instant::now();
-    assert_eq!(r.settled().await, Phase::Exited);
+    assert_eq!(r.settled().await.phase, Phase::Exited);
     assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
     drop(child);
 }
@@ -68,7 +68,7 @@ async fn an_already_listening_server_is_ready_promptly() {
     let child = alive_child();
     let r = Readiness::track("app", port, child.id(), Duration::from_secs(10));
     let t0 = std::time::Instant::now();
-    assert_eq!(r.settled().await, Phase::Ready);
+    assert_eq!(r.settled().await.phase, Phase::Ready);
     assert!(t0.elapsed() < Duration::from_millis(500));
 }
 
@@ -77,19 +77,23 @@ async fn phases_only_move_forward() {
     let port = free_port().await;
     let child = alive_child();
     let r = Readiness::track("app", port, child.id(), Duration::from_millis(100));
-    assert_eq!(r.settled().await, Phase::StartTimedOut);
+    assert_eq!(r.settled().await.phase, Phase::StartTimedOut);
     // A late binder seen after the window is still promoted.
     r.mark_ready();
     assert_eq!(r.phase(), Phase::Ready);
     // Ready never goes back to a starting state; only a reap moves it on.
-    transition(&r.inner.tx, Phase::StartTimedOut);
-    transition(&r.inner.tx, Phase::Starting);
+    transition(&r.inner.tx, None, Phase::StartTimedOut);
+    transition(&r.inner.tx, None, Phase::Starting);
     assert_eq!(r.phase(), Phase::Ready);
     r.mark_exited();
     assert_eq!(r.phase(), Phase::Exited);
-    // Exited is terminal: a respawn gets a new handle.
+    // Exited lasts until the next turn, of which nothing learnt before says anything.
     r.mark_ready();
     assert_eq!(r.phase(), Phase::Exited);
+    let before = r.settled().await;
+    r.next("app", port, None, Duration::from_secs(10));
+    r.connected(before);
+    assert_eq!(r.phase(), Phase::Starting);
 }
 
 /// 200 requests parked on one starting server cost exactly one probe: the app sees a single
@@ -102,7 +106,7 @@ async fn many_waiters_share_one_probe_and_all_see_the_bind() {
     let waiters: Vec<_> = (0..200)
         .map(|_| {
             let r = r.clone();
-            tokio::spawn(async move { r.settled().await })
+            tokio::spawn(async move { r.settled().await.phase })
         })
         .collect();
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -131,9 +135,9 @@ async fn the_probe_ends_when_its_handle_is_dropped() {
         .unwrap();
 }
 
-/// Every proxied request calls `settled` then `mark_ready`, so overlapping requests interleave the
+/// Every proxied request calls `settled` then `connected`, so overlapping requests interleave the
 /// two on different workers. `settled` once held a read lock on the channel while taking it again:
-/// a `mark_ready` queued in between blocked both workers for good, and the agent stopped answering.
+/// a `connected` queued in between blocked both workers for good, and the agent stopped answering.
 ///
 /// Not `#[tokio::test]`: a regression blocks the runtime's own threads, so the time limit is kept by
 /// this (non-runtime) thread, and the runtime is shut down without joining them.
@@ -155,8 +159,9 @@ fn overlapping_requests_never_deadlock_the_runtime() {
             let (r, done) = (r.clone(), done.clone());
             tokio::spawn(async move {
                 for _ in 0..ROUNDS {
-                    assert_eq!(r.settled().await, Phase::Ready);
-                    r.mark_ready();
+                    let seen = r.settled().await;
+                    assert_eq!(seen.phase, Phase::Ready);
+                    r.connected(seen);
                 }
                 done.send(()).unwrap();
             });

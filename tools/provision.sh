@@ -271,7 +271,9 @@ sudo sysctl -q -w net.core.somaxconn=4096 || true
 # udev leaves jkbase's own disks alone (installs the rule and checks that it works).
 sudo "$JKBASE_DIR/tools/install-loop-rules.sh" /var/jkbase
 
-# Create .env file for secrets if it doesn't exist
+# The secrets are files only root reads, and .env names them (docs/server-secret-files.md). .env is
+# root-only too: an older setup may still hold a secret itself.
+sudo install -d -m 0700 -o root -g root /var/jkbase/secrets
 if [ ! -f /var/jkbase/.env ]; then
     {
         echo "# jkbase environment"
@@ -279,18 +281,23 @@ if [ ! -f /var/jkbase/.env ]; then
         echo "#"
         echo "# Wildcard TLS via ACME DNS-01 — pick a provider (default: cloudflare):"
         echo "# ACME_DNS_PROVIDER=cloudflare"
-        echo "# CLOUDFLARE_API_TOKEN="
+        echo "# CLOUDFLARE_API_TOKEN_FILE=/var/jkbase/secrets/cloudflare-api-token"
         echo "# CLOUDFLARE_ZONE_ID="
         echo "#"
         echo "# …or any RFC2136 (dynamic-update) DNS server (BIND/Knot/PowerDNS/etc):"
         echo "# ACME_DNS_PROVIDER=rfc2136"
         echo "# RFC2136_NAMESERVER=ns1.example.com:53"
         echo "# RFC2136_TSIG_NAME=acme-key"
-        echo "# RFC2136_TSIG_SECRET=          # base64, as in a BIND key file"
+        echo "# RFC2136_TSIG_SECRET_FILE=/var/jkbase/secrets/rfc2136-tsig   # holds base64, as in a BIND key file"
         echo "# RFC2136_TSIG_ALGORITHM=hmac-sha256"
         echo "# RFC2136_ZONE=                 # defaults to --domain"
+        echo "#"
+        echo "# Platform-operator admin token (optional):"
+        echo "# JKBASE_ADMIN_TOKEN_FILE=/var/jkbase/secrets/admin-token"
     } | sudo tee /var/jkbase/.env > /dev/null
 fi
+sudo chown root:root /var/jkbase/.env
+sudo chmod 0600 /var/jkbase/.env
 
 # Create systemd service with TLS.
 #   --build-net           : isolated jkbuild0 bridge + JKBUILD firewall (fail-closed).

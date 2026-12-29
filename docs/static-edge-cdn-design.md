@@ -1,7 +1,9 @@
 # Serving static files and large files without the VM
 
-> Status: **proposal, nothing built**. Written 2026-12-17 from `main` at `0074de6`. Production runs
-> `a01cca6`, which serves static files the same way. Decisions still open are in "Decisions for Joe".
+> Status: Part A is built, except compression and content-hash `ETag`s: static files of running and sleeping
+> projects, under limits, with a switch that needs no restart. Which projects it serves is the operator's
+> setting; the way there is in `static-edge-rollout.md`. Part B is a proposal. Written 2026-12-17 from `main` at `0074de6`.
+> Decisions still open are in "Decisions for Joe".
 
 ## Goals
 
@@ -100,6 +102,8 @@ never happened. Instead:
   compressed copies before its name can be claimed again.
 - No entry means no static answer from the proxy. Suspended, deleted and needs-redeploy projects have no
   entry and take today's path.
+- An entry withdrawn for an activation or a needed redeploy leaves its ID in the store, serving nothing. The
+  access map is bound to it (Part B, "When the map changes").
 - Pruning an old version while a file is being sent is safe: the open file stays readable.
 
 ### Opening tenant files on the host
@@ -130,8 +134,7 @@ process with far more access opens it. A raw `POST /deploy` upload can contain s
 - Limit concurrent file reads, in total and per project. Use a separate thread pool, so a slow disk cannot
   hold up API or proxy work. **Built (card 1d):** `jkbase-proxy/src/edge/{limits,pool,read}.rs`.
   - A permit per response body, server-wide and per project, held until the body is dropped. Past a
-    limit, the VM answers while it runs (a correct answer); once the edge serves hibernated projects,
-    those get a 503.
+    limit, the VM answers (a correct answer), after a wake if it sleeps.
   - The edge's own pool takes projects in turn, and each project has at most a few opens and reads
     queued on it, so one tenant's backlog never queues ahead of another's.
   - Host reads are under no VM's `io.max`, so what the disk reads for a project is charged to a
@@ -149,6 +152,12 @@ process with far more access opens it. A raw `POST /deploy` upload can contain s
     past zero is bounded by the 4 pool jobs that can pass that wait at once (about 1 MiB). A project
     over its budget waits, cached reads included; nobody else does. Compare-mode reads go through the
     same limits.
+  - A body has one chunk in memory at a time, held until it is sent. Beyond 16 KiB each, all chunks share
+    128 MiB and one project gets at most 16 MiB of it, less as it fills (`edge/room.rs`).
+  - A visitor who keeps an answer waiting must take 64 KiB a minute, or the connection is closed
+    (`edge/visitor.rs`). So a paused download ends; the browser resumes it with a range.
+  - Downloads of a project that goes over its bandwidth cap end within a minute, those of a deleted project at
+    their next chunk. A deploy lets running downloads finish with the old version: the new one's bytes would spoil the file.
   - `tools/edge-flood.sh` load-tests this on a loop device capped like a hard disk.
 - Large files still come from the hard disks on a cache miss. Part B is what takes that load away.
 
@@ -201,8 +210,10 @@ On the Overboard card's figures, Playweft's engine drops from 37.8 MB to 9.1 MB 
   without warning.
 - A static-only project no longer needs waking at all. Later, it may not need a VM.
 - For a project that also has servers, an HTML page starts the wake in the background while the proxy
-  answers at once, so the page's first API call finds the VM up or nearly up. Images and scripts don't. The
-  existing wake limits apply.
+  answers, since the page's first call to the app follows. Other files don't, nor do error pages; a page still
+  good in the visitor's cache (304) does. The existing wake limits apply, and one such wake runs per project at a
+  time. **Built:** `edge/sleeping.rs`. Having servers means a `[routes]` entry: functions reached only at
+  `/functions/<name>` don't start it, so the first call to one waits for the whole wake.
 - A request the proxy serves keeps a **running** VM awake, as it does today, so a VM doesn't go to sleep under
   someone using the site.
 
@@ -212,6 +223,7 @@ On the Overboard card's figures, Playweft's engine drops from 37.8 MB to 9.1 MB 
    answer. Differences in status, headers or content hash are logged, apart from the headers changed on purpose
    (`ETag`, `Last-Modified`, encoding).
 2. On for Joe's own projects, then for everyone, behind a server flag. Off restores today's path.
+   Switched while the server runs, per project or for all: `static-edge-rollout.md`.
 
 Production carries a hotfix of an older version, and `main` also holds mail work that isn't deployed. So the
 deploy that ships Part A ships that too, and needs Joe's yes.
@@ -221,8 +233,9 @@ deploy that ships Part A ships that too, and needs Joe's yes.
 ### What a tenant writes
 
 Putting files on the CDN takes three steps: put the files in a bucket, mark where they are public, and switch
-the CDN on. Two settings in `jkbase.toml` do the last two. They take effect at the deploy's commit point, never
-earlier, so a refused deploy doesn't change them:
+the CDN on. Two settings in `jkbase.toml` do the last two. What they open opens at the deploy's commit point, never
+earlier, and a refused deploy changes nothing (what a deploy closes, it closes a little sooner: "When the map
+changes"):
 
 ```toml
 # Public files: keys under these prefixes may be read by anyone, unless a deeper prefix says otherwise.
@@ -302,8 +315,9 @@ none keeps a list of its own.
 
 - The map takes a bucket and prefix to **exactly one class**: `public`, `signed`, `site <name>` or `private`. A
   deploy builds it from `[storage.public]`, `[storage.signed]`, `[storage.private]` and the bucket of every
-  bucket-served site (Part D). A prefix named twice, anywhere in these, refuses the deploy. That is the map's
-  only check.
+  bucket-served site (Part D). A prefix named twice, anywhere in these, refuses the deploy. So does a public or
+  signed prefix that overlaps a `[storage.slow]` one in the same bucket, even with a private hole around the slow
+  files: slow files are never read by strangers.
 - A key's class is the class of the **longest** prefix that matches it, as the deeper route wins in Part A. With
   no match it is private. So every key has one class, and nesting is safe: with `releases/` public and
   `releases/beta/` signed, `releases/beta/x` is signed and nothing else. `[storage.private]` makes holes, so
@@ -320,6 +334,10 @@ Each anonymous path serves **one class only**, and answers any other key as a mi
 | The signed address, `<project>.signed.jkbase.app`, and its CDN zone | `signed`, with a valid link |
 | A bucket-served site (Part D) | `site <that name>`. Anything else goes to its `fallback` server |
 
+**Each of them also refuses a file whose own storage class is slow,** whatever the map says. A file already in the
+slow tier stays there after its prefix leaves `[storage.slow]`, so a later deploy may make that prefix public
+while slow files still sit under it. The overlap check at the deploy can't see those.
+
 A tenant domain for an address serves the same class as the address. Switching the CDN on or off changes which
 machine answers an address, never which class it serves, so it can't open or close a key.
 
@@ -328,18 +346,49 @@ Every other path acts with the owner's authority, and the map doesn't limit it: 
 decides only what strangers may read. A new path must be one of the two kinds: it serves exactly one class and
 asks the map on every request, or it needs the owner's authority.
 
-**When the map changes.** It takes effect at the deploy's commit point, never earlier, so a refused deploy never
-changes it. The deploy copy runs before that point, under the map still in force, so it refuses to write any key
+**When the map changes.** A deploy widens it at its commit point, never earlier. It narrows it before the
+switch-over, up to about 80 seconds before the commit point:
+
+- **Staging.** Before anything moves, the new version's map is stored beside the one in force. From then on, a key
+  has a class only if both maps give it, whether the project is still on the old version or already on the new one.
+  If the map can't be stored, the deploy is refused. Narrowing can't wait for the version to move: the files on
+  disk and the version number change one after the other, and a crash between them would leave the old, wider map
+  over the new version.
+- **Commit point.** The new map alone comes into force, in the same write that records the deployment the project
+  now serves. Both are written or neither.
+- So a crash anywhere, or any failed write, leaves the narrower of the two until the next deploy. It can close a
+  file for longer than needed, never leave one open that the new version closes.
+- A refused deploy puts the old map back, last of all: after the old version, and after the old slow set. A file
+  is never slow and public at once. Until then the map may have been narrower, never wider.
+- A schema push brings no map of its own and carries over the one in force, the narrower of the two included.
+
+**The map is bound to the deployment that set it, not only to a version number.** An older server knows nothing of
+the map. It could deploy a version that closes files, then roll back to the one the map was made for, and the
+number alone would look right again. So the map names the never-reused deployment ID (Part A) of its activation,
+and is in force only while that ID is the one stored for the project. An older server's deploy or rollback
+replaces the ID, and one that it doesn't finish removes it. Every key is then private until the project is deployed
+again. An older server that only ran, slept and woke the project changes nothing. This holds for servers that
+know the ID: those from before 2026-12-17 (#191) never touch it. After going back that far, deploy every project
+with public or signed files again.
+
+While an activation is under way, or the project needs a redeploy, the project serves no deployment but its ID stays
+stored as withdrawn, so the map holds. If an older server starts in that state, it deletes the ID, and the map ends.
+
+The map in force is stored on its own, not read from the live version. It is bound to the project, so a project
+that takes a deleted one's name starts with everything private. **It is cleared when the control store is restored
+on a new machine:** the restored copy may hold an older, wider map, and every project must be deployed again there
+anyway, which sets it.
+
+The deploy copy runs before the switch-over, under the map still in force, so it refuses to write any key
 whose class is wider now than under the new map (for example, public now and signed after the deploy). Such a
-deploy fails with a message: deploy the narrower map first, then the files. The map in force is stored on its own (this is the stored public set, now holding every class),
-written at each commit point.
+deploy fails with a message: deploy the narrower map first, then the files.
 
 **A rollback can narrow the map, never widen it.** After a rollback, a key keeps its class only if the map in
 force **right now** and the older version's map both give it that class. Otherwise it becomes private. The
-older map is used only to take classes away. Repeated rollbacks can therefore never bring back a class removed
-in between, and a key can never move from signed to public. So rolling back undoes an accidental publish, but
-rolling back to a version that published a whole bucket doesn't also publish private files uploaded since. To
-widen again, deploy.
+older map is used only to take classes away, and a version without one gives no key a class. Repeated rollbacks
+can therefore never bring back a class removed in between, and a key can never move from signed to public. So
+rolling back undoes an accidental publish, but rolling back to a version that published a whole bucket doesn't
+also publish private files uploaded since. To widen again, deploy.
 
 **A key that changes class** is purged, by prefix, from the CDN zone of its old class, and dropped from the
 memory cache (Parts A and D). Its old address stops answering at once, since each request asks the map. Until
@@ -399,7 +448,7 @@ lists, because a key has one class.
   key that has left the signed class stops working at once.
 - **The signed text must be unambiguous.** If the provider's format joins path and expiry with no separator, a
   visitor could move digits from the end of a path into the expiry, turning a link to `build-12` into a link to
-  `build-1` that never expires. The trial zone confirms the exact format. If it has no separator, a key ending in a
+  `build-1` that never expires. A real zone confirms the exact format. If it has no separator, a key ending in a
   digit can't be signed: the link API refuses it and the signed address answers 404 for it, so the edge never
   caches one. Digits can then move in neither direction. Origin also refuses any expiry more than 7 days ahead.
 - The format is the CDN provider's own (Bunny's token authentication, its HMAC-SHA256 method), so the CDN edge
@@ -435,8 +484,8 @@ Bytes are counted as for public files: by us without the CDN, against the CDN bu
 
 ### Switching the CDN on
 
-- jkbase creates the project's zone, with our files host as its origin. Zone names are random, which
-  makes them hard to guess but not secret: a tenant domain's CNAME shows its zone's name to anyone. It then repoints the project's name
+- jkbase takes a zone for the project from its pool ("Zones and the server's key"), with our files host as its
+  origin. Zone names are random, which makes them hard to guess but not secret: a tenant domain's CNAME shows its zone's name to anyone. It then repoints the project's name
   under `files.jkbase.app` to the zone, a single DNS record in the zone jkbase already manages.
 - **Tenant domains on the CDN must be subdomains,** such as `assets.playweft.com`, with a CNAME record to the
   zone. Bare domains are refused (decided 2026-12-17). They would need CNAME flattening, which hides the
@@ -448,7 +497,7 @@ Bytes are counted as for public files: by us without the CDN, against the CDN bu
   CDN on or off. Otherwise rolling back past the version that added `[cdn]` would delete the zone, and the
   tenant would have to change their CNAME again.
 - **Order on teardown** (switching off, project delete, abuse takedown): first point the DNS name back at jkbase
-  or delete the record; only then delete the zone. A record left pointing at a deleted zone is how subdomains
+  or delete the record; only then take the hostname off the zone and park or delete it. A record left pointing at a deleted zone is how subdomains
   get taken over.
 - **A tenant domain's zone is kept, disabled, while their record still points at it.** We can't delete their
   record, and a deleted zone's name could be registered by someone else, who would then serve pages on the
@@ -461,7 +510,7 @@ Bytes are counted as for public files: by us without the CDN, against the CDN bu
 ### The CDN
 
 - **Opt-in per project.** Only the files address goes through it. Sites, APIs and logins never do.
-- **One CDN zone per project**, created through the provider's API. A shared cache between tenants then
+- **One CDN zone per project**, taken from a pool and never given to a second project. A shared cache between tenants then
   doesn't exist, traffic is reported per project, and one project can be cut off alone.
 - The origin request carries a secret header, one per zone, so origin can tell a CDN fetch from a visitor and
   which project's zone sent it, whatever `Host` says. CDN fetches don't count against the project's bandwidth
@@ -493,7 +542,35 @@ List prices, read on the providers' own pages on 2026-12-17:
 At Bunny's North America and Europe price, a 143 MB first visit costs about $0.0014, so 10,000 first visits
 (1.43 TB) cost about $14. 100 GiB costs about $1, or about $6.44 if every visitor were in the dearest region.
 
-Check on a trial zone before building on it:
+**Zones and the server's key.** The provider account is shared with other projects of the platform's owner (decided
+2026-12-29), and a provider key that may create zones has rights over every zone in the account. So the server doesn't
+create zones:
+
+- An operator script, run off the server, creates empty zones with random names, sets each one's monthly cap, reads
+  it back, and makes a server key limited to exactly those zone ids, without the right to create or delete. A stolen
+  server key can then misuse the pool's zones, but can't reach another project's zones or make new ones.
+- The server acts only on zone ids recorded as its own, never on a zone it found by name. It reads the cap back again
+  before it attaches a hostname. No zone gets traffic before its cap is confirmed.
+- A key can't be changed and must expire, so filling the pool and renewing the key are one job. An alarm says when
+  the pool or the key's life runs low.
+- With the pool empty, switching the CDN on is refused with a message. The files address goes on answering from our
+  host.
+- A zone taken back is parked: hostname off, every request blocked, the cap at its lowest (0 means unlimited),
+  cache purged. It never goes to another project, as its usage this month and its token key are the old project's.
+  The operator deletes parked zones.
+- Bunny has no API call that disables a zone. Wherever this design says "disabled", the zone blocks every request
+  by a rule.
+- To confirm on real zones: that a key limited to zone ids can make every call the server needs, and how many ids
+  one key takes. If it can't, the server needs a key for all zones, and the check on recorded ids is all that stands
+  between a bug of ours and other projects' zones.
+
+An unpaid balance or a suspension stops every zone in the account, other projects' included. The rollout needs a
+balance alarm, run with an operator's key.
+
+There is no separate trial (decided 2026-12-28): the provider code is the permanent one, and each question below is
+settled with it on real zones as its part is built. Until then the code makes the safe assumption.
+
+To settle on real zones:
 
 - Whether the cache key includes the query string. Bunny's own pages disagree.
 - For signed files: whether the signature is left out of the cache key, which signing method Bunny checks (its
@@ -517,7 +594,7 @@ usage. Charging for it is left to whatever billing comes later.
 - **Metering:** poll each zone's usage and record it per project and month, by region if the provider reports
   that, because prices differ about sixfold between regions. Keep the records as long as billing needs them.
 - **The zone's own monthly cap** is the backstop if polling fails or lags. It is set to the budget, and changed
-  when the budget changes. Confirm on the trial zone how the cap counts and when it resets.
+  when the budget changes. Confirm on a real zone how the cap counts and when it resets.
 - **A disabled zone keeps no cache.** Before any zone is enabled again (after a new budget, or a tenant's domain
   returning), its whole cache is purged, as classes may have changed while it was off.
 - **When the budget runs out,** the zone is disabled. The address can be pointed back at jkbase, but only
@@ -588,7 +665,7 @@ fallback = "web"                 # required: the server that answers what the bu
   isn't running, the agent answers 503 rather than falling through to static files.
 - The site's bucket and prefix are an entry in the access map (Part B), with the class `site pages`. So they
   follow its rules: own root only, the prefix ends in `/` (`site/public/` can't also serve
-  `site/public-drafts/`), the class takes effect at the commit point, and a rollback can narrow it, never widen
+  `site/public-drafts/`), the class opens files at the commit point, and a rollback can narrow it, never widen
   it. A deeper entry, such as a signed `site/public/members/`, takes those keys out of the site.
 - Routes still win by depth, as in Part A: `/admin` goes straight to the server without a bucket lookup.
   Methods other than GET and HEAD, and upgrades, always go to the VM.

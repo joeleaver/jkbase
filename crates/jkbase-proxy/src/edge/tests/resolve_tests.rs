@@ -42,6 +42,14 @@ fn serves_a_file_with_the_agents_headers_and_its_own_validators() {
         "a 304 has no length"
     );
     assert!(body(a).is_empty());
+    // Also with a range, which a matching validator wins over; one that doesn't match (the VM's,
+    // from before the edge served this project) leaves the range in force.
+    for (tag, status) in [(etag.as_str(), 304), ("\"vm-etag\"", 206)] {
+        let headers = [("if-none-match", tag), ("range", "bytes=0-3")];
+        let a = answer(run(&h, "app", 3, &request("GET", "/", &headers, None)));
+        assert_eq!(a.status.as_u16(), status, "{tag}");
+        assert_eq!(a.headers["etag"], etag.as_str());
+    }
     // A date after the activation time is a 304; one in the future is ignored (RFC 9110
     // §13.1.3), whatever the tenant's Last-Modified.
     let ims = |date: &str| {

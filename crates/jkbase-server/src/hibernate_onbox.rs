@@ -135,6 +135,7 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
         closing: false,
         sleeps: Default::default(),
         deploying: Default::default(),
+        vm_ends: Default::default(),
         vm_rootfs_hashes: HashMap::new(),
         wake_failures: HashMap::new(),
         store,
