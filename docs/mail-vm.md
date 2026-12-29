@@ -174,8 +174,7 @@ how it goes. Whoever may make the mailbox's passwords may export it. The job is 
 - Limits: an hour, 80 GB, a million letters, events and contacts together, 1000 each of folders, calendars and address
   books, 48 MiB a letter, 30 s without a byte. Over one, the export fails and says so.
 - The mail server has 64 MiB for what is being read, `maxBufferedMemory`, and answers 503 when large letters take it all. The
-  export then asks for the same thing again each second for 2 minutes, and fails after that. A mail program that
-  reads a large letter meanwhile can be told `[UNAVAILABLE]`, and has to try again itself.
+  export then asks for the same thing again each second for 2 minutes, and fails after that.
 - **The object is there only once the archive is whole.** Until then it is an unfinished upload, which counts against
   the project's storage quota like any other. However else the export ends, the upload is dropped.
 - It ends within seconds, and says why, when the mailbox is suspended or deleted, the VM is upgraded, sleeps, starts
@@ -199,6 +198,55 @@ background, in steps that keep to the VM's memory. 400 letters of 1 MiB of ordin
 of nothing but random characters over two minutes. What isn't indexed yet when the VM ends is indexed after its next
 start. A letter has at most 1 MiB in the index: of one with very much text, the words that come
 after that aren't found.
+
+## Large letters at the same time
+
+A letter that a mail program is storing is written to the data disk while it comes in, to a file without a name, so a
+connection takes little memory however large the letter is. It may come in as slowly as it likes: nobody waits for it.
+When the connection or the mail server ends, the file is gone.
+
+- **To be stored, a letter has to be in memory.** The commands of one mailbox take turns, and of those whose turn it is
+  one is stored at a time, or two of up to 1 MiB. So a mailbox waits for one command of each other mailbox at most.
+- **What is coming in counts against its own mailbox's quota**, as if it were stored. Over it the answer is
+  `NO [OVERQUOTA]`. Mail from outside may take that room meanwhile: each file is held against the quota once a minute,
+  and deleted if there is none left, whatever its connection is doing.
+- `NO [UNAVAILABLE]` means that the file couldn't be written: look at the data disk.
+- A command may have 64 KiB beside its letters. For `APPEND` that is some 300 letters in one command; beyond it the
+  answer is `BAD [TOOBIG]`.
+- `BYE Can't tell where this command ends`: an `APPEND` was written wrong, and what follows it may be a letter's text.
+
+Letters that are read wait in the same line:
+
+- A letter is in memory only in a turn. While nobody else waits, the turn goes on as long as the client reads. Once
+  somebody does, it ends after 0.2 s, or after 0.05 s in which the client took nothing, and the connection keeps 32 KiB
+  until its client has read them. Then it lines up again. So a slow client gets every letter whole, only later.
+- **All that waits for clients has 48 MiB together.** Beyond that the mailbox with the most waiting loses the connection
+  with the most.
+- A letter may be deleted by another program while a client reads it. A client that reads on at once mostly gets it
+  whole. If the letter has to line up again after the server has taken it off its lists, soon after the deletion, the
+  connection is closed in the middle of it. What was sent until then is right, and it is never said to be complete.
+  Moving, copying or flagging a letter doesn't do this.
+- Calendars and contacts are made in turns too. Beyond 16 MiB in one answer, the rest of the events or contacts is
+  listed with a 507, to be asked for again. While other mailboxes have answers waiting, an answer is made no larger than
+  this mailbox's share of the 48 MiB. So a slow client whose large answer was cut gets a smaller one when it asks again,
+  and the rest after that.
+- What one of these requests takes in memory is counted, all of it: what it says, what it looks at and its answer. A
+  `PROPFIND` or a `REPORT` may take 96 MiB and is made alone; others may take 48 MiB, two at a time. Beyond that, or for
+  an answer over 24 MiB, the client gets a 507 and the log says `limit.memory-budget`. A body over 1 MiB gets a 413,
+  whatever it asks for.
+- A request may name 1024 properties, and 512 parts of events or contacts. Beyond that it gets a 403 that says so.
+- A large calendar or address book is deleted, copied and moved in steps, and those done when one fails stay done. A
+  move that was interrupted may leave a collection named `<name>.moved-<id>`. By then all of it is at the destination,
+  except what was changed meanwhile, which stays where it was.
+
+What a mailbox sends that isn't stored as it is comes in to a nameless file too, beyond 32 KiB: a letter over submission,
+and the body of a request about calendars or contacts, which may have 1 MiB.
+
+- These files count with the mailbox's others, but up to 32 MiB of them are let through if the quota is used up. Beyond
+  that the answer is `452`, or a 507.
+- To be queued, a letter waits for a turn. So does a letter of more than 1 MiB when it is delivered to mailboxes here, and
+  only one of these at a time is on its way out. Mail from outside has memory of its own to come in, which submissions
+  don't take from.
 
 ## When one fails
 
