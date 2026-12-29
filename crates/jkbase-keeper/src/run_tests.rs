@@ -384,69 +384,107 @@ async fn with_deletion_off_nothing_goes_and_locks_are_still_extended() {
     assert!(!w.there(&old.record) && w.whole(&new));
 }
 
-/// A project's files are only as good as each of them: one altered makes the copy bad, and one that
-/// was gone and is back altered keeps it so, also if the list or the copy's record went with it, or
-/// the notes were lost.
+fn alter(o: &mut crate::fake_s3::Object) {
+    o.body.iter_mut().for_each(|b| *b ^= 0x55);
+}
+
+/// What the run said of this copy: good or not, nothing if it wasn't told of it.
+fn said(done: &Outcome, c: &Sent) -> Option<bool> {
+    let mut all = done.report.verdicts.iter();
+    let v = all.find(|v| v.copy.record == c.record.0);
+    v.map(|v| v.good)
+}
+
+/// A project's files are only as good as each of them: one altered makes the copy bad.
 #[tokio::test]
-async fn a_copy_with_a_lost_or_altered_part_is_never_good() {
-    fn alter(o: &mut crate::fake_s3::Object) {
-        o.body.iter_mut().for_each(|b| *b ^= 0x55);
-    }
-    let said = |done: &Outcome, c: &Sent| {
-        let mut all = done.report.verdicts.iter();
-        let v = all.find(|v| v.copy.record == c.record.0);
-        v.map(|v| v.good)
-    };
+async fn a_copy_with_an_altered_part_is_bad() {
     let w = World::new().await;
     let part = w.file("part", FileRole::Part).await;
     let c = w.files(ItemId::random(), 1, &[part]).await;
     {
         let mut s = w.provider.lock();
-        alter(
-            s.objects
-                .iter_mut()
-                .find(|o| o.key == c.files[2].0)
-                .unwrap(),
-        );
+        let mut all = s.objects.iter_mut();
+        alter(all.find(|o| o.key == c.files[2].0).unwrap());
     }
     assert_eq!(said(&w.go().await.unwrap(), &c), Some(false));
+}
 
-    let part_alone = (false, false, false);
-    for (with_record, with_list, lost_notes) in [
-        part_alone,
-        (false, false, true),
-        (false, true, false),
-        (false, true, true),
-        (true, false, false),
-    ] {
-        let what = format!("record {with_record}, list {with_list}, notes {lost_notes}");
-        let w = World::new().await;
-        let part = w.file("part", FileRole::Part).await;
-        let c = w.files(ItemId::random(), 1, &[part]).await;
-        assert_eq!(said(&w.go().await.unwrap(), &c), Some(true), "{what}");
-        let take = |(key, _): &Name| {
-            let mut s = w.provider.lock();
-            let at = s.objects.iter().position(|o| o.key == *key);
-            s.objects.remove(at.unwrap())
-        };
-        let mut part = take(&c.files[2]);
-        let list = with_list.then(|| take(&c.files[1]));
-        let record = with_record.then(|| take(&c.record));
-        // Nobody can be told of a copy that isn't there.
-        let gone = (!with_record).then_some(false);
-        assert_eq!(said(&w.go().await.unwrap(), &c), gone, "{what}");
-        if lost_notes {
-            std::fs::remove_file(w.setup.state_dir.join("notes")).unwrap();
-        }
-        alter(&mut part);
-        w.provider
-            .lock()
-            .objects
-            .extend(list.into_iter().chain(record).chain([part]));
-        for day in 0..3 {
-            w.tick(DAY);
-            let done = w.go().await.unwrap();
-            assert_eq!(said(&done, &c), Some(false), "{what}, day {day}");
-        }
+/// What went missing along with a copy's part, all of it back later and the part altered.
+#[derive(Default)]
+struct Gone {
+    record: bool,
+    list: bool,
+    notes: bool,
+}
+
+/// A part that was gone and is back altered keeps the copy bad.
+async fn never_good_again(gone: Gone) {
+    let w = World::new().await;
+    let part = w.file("part", FileRole::Part).await;
+    let c = w.files(ItemId::random(), 1, &[part]).await;
+    assert_eq!(said(&w.go().await.unwrap(), &c), Some(true));
+    let take = |(key, _): &Name| {
+        let mut s = w.provider.lock();
+        let at = s.objects.iter().position(|o| o.key == *key);
+        s.objects.remove(at.unwrap())
+    };
+    let mut part = take(&c.files[2]);
+    let list = gone.list.then(|| take(&c.files[1]));
+    let record = gone.record.then(|| take(&c.record));
+    // Nobody can be told of a copy that isn't there.
+    let while_gone = (!gone.record).then_some(false);
+    assert_eq!(said(&w.go().await.unwrap(), &c), while_gone);
+    if gone.notes {
+        std::fs::remove_file(w.setup.state_dir.join("notes")).unwrap();
     }
+    alter(&mut part);
+    let back = list.into_iter().chain(record).chain([part]);
+    w.provider.lock().objects.extend(back);
+    for day in 0..3 {
+        w.tick(DAY);
+        let done = w.go().await.unwrap();
+        assert_eq!(said(&done, &c), Some(false), "day {day}");
+    }
+}
+
+#[tokio::test]
+async fn a_lost_part_back_altered_is_never_good() {
+    never_good_again(Gone::default()).await;
+}
+
+#[tokio::test]
+async fn a_lost_part_back_altered_is_never_good_without_notes() {
+    never_good_again(Gone {
+        notes: true,
+        ..Gone::default()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_part_lost_with_the_list_is_never_good() {
+    never_good_again(Gone {
+        list: true,
+        ..Gone::default()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_part_lost_with_the_list_is_never_good_without_notes() {
+    never_good_again(Gone {
+        list: true,
+        notes: true,
+        ..Gone::default()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_part_lost_with_the_record_is_never_good() {
+    never_good_again(Gone {
+        record: true,
+        ..Gone::default()
+    })
+    .await;
 }

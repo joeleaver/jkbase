@@ -98,7 +98,7 @@ async fn after_a_crash_a_rerun_finishes() {
 }
 
 #[tokio::test]
-async fn a_signal_cleans_up_or_waits() {
+async fn a_signal_before_it_is_placed_cleans_up() {
     let l = lost().await;
     let stop = Interrupt::default();
     let mut said = Vec::new();
@@ -117,24 +117,39 @@ async fn a_signal_cleans_up_or_waits() {
         format!("\nStopped.\n{want}\n")
     );
     assert!(l.stored().is_empty());
+}
 
-    for at in [Step::Noted, Step::Linked, Step::Completed] {
-        let l = lost().await;
-        let stop = Interrupt::default();
-        let placing = |s| {
-            if s == at {
-                assert_eq!(stop.hit(&mut Vec::new(), || 7), None, "{s:?}");
-                assert!(l.staging().exists());
-            }
-            Ok(())
-        };
-        place(&l, &stop, &placing).await.unwrap();
-        l.assert_placed(PROJECT, TENANT, 1);
-        let mut said = Vec::new();
-        assert_eq!(stop.hit(&mut said, || 7), Some(7));
-        let said = String::from_utf8(said).unwrap();
-        assert!(said.contains("is in place and whole"), "{said}");
-    }
+async fn a_signal_waits_at(at: Step) {
+    let l = lost().await;
+    let stop = Interrupt::default();
+    let placing = |s| {
+        if s == at {
+            assert_eq!(stop.hit(&mut Vec::new(), || 7), None, "{s:?}");
+            assert!(l.staging().exists());
+        }
+        Ok(())
+    };
+    place(&l, &stop, &placing).await.unwrap();
+    l.assert_placed(PROJECT, TENANT, 1);
+    let mut said = Vec::new();
+    assert_eq!(stop.hit(&mut said, || 7), Some(7));
+    let said = String::from_utf8(said).unwrap();
+    assert!(said.contains("is in place and whole"), "{said}");
+}
+
+#[tokio::test]
+async fn a_signal_waits_once_noted() {
+    a_signal_waits_at(Step::Noted).await;
+}
+
+#[tokio::test]
+async fn a_signal_waits_once_linked() {
+    a_signal_waits_at(Step::Linked).await;
+}
+
+#[tokio::test]
+async fn a_signal_waits_once_completed() {
+    a_signal_waits_at(Step::Completed).await;
 }
 
 /// A file that is the copy may be the only one left: no failing rerun deletes it, and it can still
