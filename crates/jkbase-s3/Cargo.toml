@@ -4,15 +4,15 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 
+[features]
+# Lets a test wait less between retries (`S3Client::with_first_wait`). Enabled by dev-dependencies ONLY.
+test-support = []
+
 # A small S3 client for the remote providers jkbase stores encrypted copies at (OVH today):
 # exact object versions, Object Lock retention, storage classes and ranged reads — what the
 # backup path, the keeper and the slow tier need and the generic `object_store` backend in
 # jkbase-substrate can't express. Signs with the shared jkbase-sigv4. Never jkbase's own
 # tenant store (see `S3Config::forbid_host`).
-[features]
-# Lets a test wait less between retries (`S3Client::with_first_wait`). Enabled by dev-dependencies ONLY.
-test-support = []
-
 [dependencies]
 jkbase-sigv4 = { workspace = true }
 jkbase-pace = { workspace = true }
