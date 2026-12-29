@@ -254,11 +254,10 @@ pub(crate) async fn sweep_disk_after(
         if let Some(on) = on.filter(|_| d.is_removed()) {
             stay_bound(lock.id(), copies.keep_bound(lock.id(), &on));
         }
-        // Whoever reads this is to know that the VM itself is back.
-        removed.with_context(|| match running {
-            Some(_) => "the VM is back on its own disk, and the copy's devices stay for now",
-            None => "the copy's devices stay for now",
-        })?;
+        // Whoever reads this is to know that only the copy's side is left to do.
+        removed.context(
+            "the disk is off the copy, and what is left of the copy's devices goes later",
+        )?;
         Ok(true)
     })
     .await;
