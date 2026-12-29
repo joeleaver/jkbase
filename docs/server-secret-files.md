@@ -239,5 +239,7 @@ in step 3. If the server is down over a refused file, it starts by itself after 
 
 **Moving again.** Skip step 1: the files are still there, and it refuses to write over them. If you went back because a file
 was refused, it is still as it was. Run step 1's check, and for a wrong mode or owner first
-`sudo chown root:root <file>` and `sudo chmod 600 <file>`, or the next start is refused too. Then steps 2 to 4. Once step 4
+`sudo chown root:root <file>` and `sudo chmod 600 <file>`, or the next start is refused too. A file refused for
+anything else, or whose value was changed in `server.env` since: `sudo rm <file>`, and step 1 makes it again from the running
+server. Then steps 2 to 4. Once step 4
 passes, `sudo rm /var/jkbase/secrets/server.env`.
