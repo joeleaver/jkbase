@@ -24,7 +24,7 @@ pub(super) const LASTS: Duration = Duration::from_secs(10 * 60);
 pub(super) const LINES: u32 = 6;
 /// How often one hang's report is tried.
 pub(super) const REPORT_TRIES: u32 = 3;
-const HOUR: Duration = Duration::from_secs(60 * 60);
+pub(super) const HOUR: Duration = Duration::from_secs(60 * 60);
 
 /// What a line is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -127,6 +127,8 @@ struct Record {
     slow_since: Option<Instant>,
     quiet_since: Option<Instant>,
     is_counted: bool,
+    /// By the host, as far as is known.
+    is_held_up: bool,
 }
 
 /// Since the last daily line.
@@ -189,6 +191,7 @@ impl Records {
                 slow_since: None,
                 quiet_since: None,
                 is_counted: false,
+                is_held_up: false,
             };
             let r = self.vms.entry(id.clone()).or_insert_with(new);
             if r.is_asked {
@@ -257,6 +260,12 @@ impl Records {
             false => now + EVERY - EVERY / 10 + spread(EVERY / 5),
         };
 
+        match o.verdict {
+            Verdict::Host { own: false } => r.is_held_up = true,
+            // Doubt takes nothing back.
+            Verdict::Host { own: true } | Verdict::CantTell(_) => {}
+            _ => r.is_held_up = false,
+        }
         if o.verdict != Verdict::Slow {
             r.slow_since = None;
         }
@@ -340,6 +349,11 @@ impl Records {
         }
     }
 
+    /// How many VMs the host holds up.
+    pub(super) fn held_up(&self) -> usize {
+        self.vms.values().filter(|r| r.is_held_up).count()
+    }
+
     /// The counts so far, once the day is over.
     pub(super) fn day_over(&mut self, unix: u64) -> Option<Day> {
         let today = unix / 86_400;
@@ -368,7 +382,7 @@ fn meaning(v: &Verdict) -> (&'static str, Option<Kind>) {
         Verdict::Well => ("well", None),
         Verdict::Busy => ("busy", None),
         Verdict::Slow => ("slow", Some(Kind::Slow)),
-        // One line for the host, not one for each VM on it.
+        // The host's own alert says it.
         Verdict::Host { own: true } => ("host", None),
         Verdict::Host { own: false } => ("host", Some(Kind::Host)),
         Verdict::Guest => ("guest", Some(Kind::Guest)),

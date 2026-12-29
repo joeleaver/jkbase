@@ -54,6 +54,7 @@ struct Checks {
     /// Each ends with the VM whose report came to nothing.
     reports: JoinSet<Option<(String, u64)>>,
     host: HostAlert,
+    held_up: HeldUp,
     is_off: bool,
 }
 
@@ -66,6 +67,7 @@ impl Checks {
             askers: HashMap::new(),
             reports: JoinSet::new(),
             host: HostAlert::new(Instant::now()),
+            held_up: HeldUp::new(Instant::now()),
             is_off: false,
         }
     }
@@ -93,6 +95,7 @@ impl Checks {
         if self.is_off {
             return;
         }
+        self.held_up.look(self.records.held_up(), Instant::now());
         let Some(running) = self.vms.running().await else {
             return;
         };
@@ -123,6 +126,7 @@ impl Checks {
         } else {
             // What was so before says nothing about the time between.
             self.records.forget_vms();
+            self.held_up = HeldUp::new(Instant::now());
             info!("disk check: turned on again");
         }
     }
@@ -178,7 +182,7 @@ fn tell(id: &str, o: &Outcome, say: &Say) {
     let unsaid = say.unsaid;
     match say.line {
         None => {}
-        Some(None) => info!(vm = %id, ?role, unsaid, "disk check: the VM's disk answers again"),
+        Some(None) => info!(vm = %id, ?role, unsaid, "disk check: the VM is well again"),
         Some(Some(kind @ (Kind::Failed | Kind::Untried))) => {
             let (Verdict::Failed(error) | Verdict::CantTell(Why::Untried(error))) = &o.verdict
             else {
@@ -189,7 +193,20 @@ fn tell(id: &str, o: &Outcome, say: &Say) {
         Some(Some(Kind::Slow)) => {
             warn!(vm = %id, ?role, on_copy, unsaid, "disk check: the VM's disk has been slow for 10 minutes")
         }
-        Some(Some(kind)) => error!(
+        // Of one VM; an alert for the host is [`HeldUp`]'s.
+        Some(Some(kind @ Kind::Host)) => info!(
+            vm = %id, ?role, verdict = kind.word(), on_copy, unsaid,
+            device = device.map(|d| d.number.as_str()), open_requests = device.map(|d| d.open),
+            firecracker_answers = signals.map(|s| s.firecracker_answers),
+            waits_for_disk = signals.map(|s| s.waits_for_disk),
+            "disk check: the host holds up the VM's disk; nothing is done about it"
+        ),
+        // It says nothing about the disk: a guest that keeps all its CPUs busy is silent too.
+        Some(Some(kind @ Kind::Silent)) => warn!(
+            vm = %id, ?role, verdict = kind.word(), on_copy, unsaid,
+            "disk check: the VM's agent doesn't answer; nothing is done about it here"
+        ),
+        Some(Some(kind @ Kind::Guest)) => error!(
             vm = %id, ?role, verdict = kind.word(), on_copy, unsaid,
             device = device.map(|d| d.number.as_str()), open_requests = device.map(|d| d.open),
             firecracker_answers = signals.map(|s| s.firecracker_answers),
@@ -230,6 +247,50 @@ impl HostAlert {
             self.is_said = false;
             info!("disk check: the host's disk answers again");
         }
+    }
+}
+
+/// One alert for all VMs that the host holds up while its own write is well.
+struct HeldUp {
+    /// When `most` was begun.
+    since: Instant,
+    /// The highest number said in this hour.
+    most: usize,
+    is_said: bool,
+}
+
+impl HeldUp {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            most: 0,
+            is_said: false,
+        }
+    }
+
+    /// Said once an hour, and at once when it is twice as many: a guest that looks held up on and off
+    /// can't use up the line of a host that holds up others.
+    fn look(&mut self, vms: usize, now: Instant) {
+        if vms == 0 {
+            if std::mem::take(&mut self.is_said) {
+                info!("disk check: the host holds up no VM's disk any more");
+            }
+            return;
+        }
+        if now.duration_since(self.since) >= records::HOUR {
+            self.most = 0;
+        }
+        if vms < (2 * self.most).max(1) {
+            return;
+        }
+        if self.most == 0 {
+            self.since = now;
+        }
+        (self.most, self.is_said) = (vms, true);
+        error!(
+            vms,
+            "disk check: the host holds up VMs' disks; nothing is done about it"
+        );
     }
 }
 

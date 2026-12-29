@@ -410,6 +410,35 @@ fn one_alert_for_the_host_and_one_when_it_is_over() {
 }
 
 #[test]
+fn one_alert_for_all_vms_that_the_host_holds_up() {
+    let log = Kept::default();
+    let _log = log.capture();
+    let (alert, over) = ("holds up VMs' disks", "no VM's disk any more");
+    let now = Instant::now();
+    let mut held_up = HeldUp::new(now);
+    let mut said = |vms, now| {
+        held_up.look(vms, now);
+        (log.count(alert), log.count(over))
+    };
+    assert_eq!(said(0, now), (0, 0));
+    // As one check after the other finds it.
+    for (vms, alerts) in [(1, 1), (1, 1), (2, 2), (3, 2), (5, 3), (9, 3), (10, 4)] {
+        assert_eq!(said(vms, now), (alerts, 0), "{vms}");
+    }
+    assert_eq!(said(0, now), (4, 1));
+    // On and off it is no news in the same hour, but more VMs than ever are.
+    for _ in 0..50 {
+        assert_eq!(said(1, now), (4, 1));
+        assert_eq!(said(0, now), (4, 1));
+    }
+    assert_eq!(said(20, now), (5, 1));
+    let later = now + records::HOUR;
+    assert_eq!(said(1, later), (6, 1));
+    assert_eq!(said(1, later), (6, 1));
+    assert_eq!(said(0, later), (6, 2));
+}
+
+#[test]
 fn each_kind_has_its_line_and_says_that_nothing_was_done() {
     let say = |line| Say {
         line,
@@ -422,13 +451,23 @@ fn each_kind_has_its_line_and_says_that_nothing_was_done() {
         String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
     };
     assert_eq!(told(Verdict::Guest, Say::default()), "");
-    for (kind, v) in [
-        (Kind::Host, Verdict::Host { own: false }),
-        (Kind::Guest, Verdict::Guest),
-        (Kind::Silent, Verdict::Silent),
+    for (kind, v, level, what) in [
+        (
+            Kind::Host,
+            Verdict::Host { own: false },
+            "INFO",
+            "the host holds up",
+        ),
+        (Kind::Guest, Verdict::Guest, "ERROR", "disk doesn't answer"),
+        (
+            Kind::Silent,
+            Verdict::Silent,
+            "WARN",
+            "agent doesn't answer",
+        ),
     ] {
         let line = told(v, say(Some(Some(kind))));
-        for part in ["ERROR", "shop.db", "Db", kind.word(), "nothing is done"] {
+        for part in [level, what, "shop.db", "Db", kind.word(), "nothing is done"] {
             assert!(line.contains(part), "{part}: {line}");
         }
         assert_eq!(line.lines().count(), 1);
@@ -438,7 +477,7 @@ fn each_kind_has_its_line_and_says_that_nothing_was_done() {
     let untried = Verdict::CantTell(Why::Untried("taken".into()));
     assert!(told(untried, say(Some(Some(Kind::Untried)))).contains("taken"));
     assert!(told(Verdict::Slow, say(Some(Some(Kind::Slow)))).contains("slow"));
-    assert!(told(Verdict::Well, say(Some(None))).contains("answers again"));
+    assert!(told(Verdict::Well, say(Some(None))).contains("is well again"));
     let would = Say {
         would_restart: true,
         ..Say::default()
