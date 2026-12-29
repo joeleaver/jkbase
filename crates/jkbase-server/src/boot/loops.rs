@@ -6,6 +6,7 @@ use crate::cli::Args;
 use crate::db_backup_check;
 use crate::db_backup_loop::{db_backup_nightly_loop, db_backup_retry_loop};
 use crate::db_ops::DbBackupCtx;
+use crate::files_limits;
 use crate::idle::idle_detection_loop;
 use crate::keep_warm::held_awake;
 use crate::log_shipper::log_shipper_loop;
@@ -38,6 +39,12 @@ pub(crate) fn spawn_loops(
     static_edge: Option<StaticEdge>,
     files_address: Option<FilesAddress>,
 ) {
+    // What the operator set for single projects at the files address, told again every few
+    // seconds.
+    if let Some(files) = files_address.clone() {
+        tokio::spawn(files_limits::run(db_backup_ctx.store.clone(), files));
+    }
+
     // Spawn log shipper loop (pulls guest logs into the persistent store)
     tokio::spawn(log_shipper_loop(
         planes.platform.clone(),
