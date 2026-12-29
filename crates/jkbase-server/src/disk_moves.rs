@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
 use std::time::Duration;
+use tracing::info;
 
 /// Where the records say that the VM's disk is: the disk's holder and the handoff record.
 pub(crate) trait Records {
@@ -289,6 +290,30 @@ pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
         Ok(o) => Moved::after(o),
     };
     parts.log(d.id(), "back", &moved);
+    moved
+}
+
+/// One pause with no move in it, for a guest that may have missed a notice of its disk's: the resume gives
+/// it again. `note` comes last before the pause; if it fails there is none, as if it wouldn't
+/// [fit](pace::fits). `pause` is `None` if the VM wasn't touched. Blocks, as the moves do.
+pub(crate) fn pause_and_resume(
+    lock: &VmGuard,
+    api: &Api,
+    note: impl FnOnce() -> Result<()>,
+) -> Moved {
+    let _going = match may_move() {
+        Ok(g) => g,
+        Err(e) => return Moved::not(e),
+    };
+    let ready = pace::fits(api, pause::BUDGET, |_| Ok(())).and_then(|()| note());
+    let paused = ready.and_then(|()| pause::paused(api, pause::BUDGET, |_| Ok(())));
+    let o = match paused {
+        Ok(o) => o,
+        Err(e) => return Moved::not(e),
+    };
+    let moved = Moved::after(o);
+    let (ms, failed) = (moved.pause.map(|p| p.as_millis()), moved.error.is_some());
+    info!(vm = %lock.id(), on = ?moved.on, failed, ms, "paused and resumed a VM");
     moved
 }
 

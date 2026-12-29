@@ -198,11 +198,22 @@ pub(crate) async fn sweep_disk(
     site: &Site,
     id: &str,
 ) -> Result<bool> {
+    sweep_disk_after(platform, site, id, |_| Ok(())).await
+}
+
+/// [`sweep_disk`], after `first`, which is called with the VM's lock and the platform's held and so must
+/// wait for nobody. If it fails nothing else is done.
+pub(crate) async fn sweep_disk_after(
+    platform: &Arc<Mutex<PlatformState>>,
+    site: &Site,
+    id: &str,
+    first: impl FnOnce(&PlatformState) -> Result<()>,
+) -> Result<bool> {
     let (vms, copies) = (platform.clone(), site.copies.clone());
     let (runtime_dir, runtime) = (site.runtime_dir.clone(), Handle::current());
     let went = Arc::new(OnceLock::new());
     let note = went.clone();
-    let done = leased(platform, id, move |lock| {
+    let done = leased(platform, id, first, move |lock| {
         // Under the VM's lock, so that it is still so when it is used.
         let plat = vms.blocking_lock();
         let running = Running::of(&plat, lock.id(), runtime_dir, runtime);
@@ -257,12 +268,15 @@ pub(crate) async fn sweep_disk(
 async fn leased(
     platform: &Arc<Mutex<PlatformState>>,
     id: &str,
+    first: impl FnOnce(&PlatformState) -> Result<()>,
     work: impl FnOnce(&VmGuard) -> Result<bool> + Send + 'static,
 ) -> Result<bool> {
     let (lock, lease, host, held, copies) = {
         let plat = platform.lock().await;
+        let lock = plat.vm_locks.try_lock(id).context("the VM is busy")?;
+        first(&plat)?;
         (
-            plat.vm_locks.try_lock(id).context("the VM is busy")?,
+            lock,
             plat.lease.clone(),
             plat.host_id.clone(),
             plat.disk_tokens.contains_key(id),
@@ -389,7 +403,7 @@ pub(crate) fn waits_for_a_disk(pid: u32) -> bool {
     })
 }
 
-/// After [`On::Lost`], on either way. Resuming is safe at every instant of a move. A VM that can't be is
+/// After [`On::Lost`], on either way or in a pause without a move. Resuming is safe at every instant of a move. A VM that can't be is
 /// killed: its app then boots anew as after any crash, which waits for its loops, so nothing written is
 /// lost.
 pub(crate) fn not_left_paused(id: &str, r: &Running) {
@@ -397,7 +411,7 @@ pub(crate) fn not_left_paused(id: &str, r: &Running) {
     let slow = || begun.elapsed() < SLOW_VM_WAIT && waits_for_a_disk(r.fc.pid);
     let ask = || pause::resume_if_paused(&r.api).map(drop);
     if let Err(e) = resumed_in_the_end(r.drive.is_jailed(), ask, slow) {
-        error!(project = %id, error = %format!("{e:#}"), "a VM doesn't resume after its move off a disk copy: killed");
+        error!(project = %id, error = %format!("{e:#}"), "a VM doesn't resume after a pause of the server's: killed");
         r.fc.kill();
     }
 }
