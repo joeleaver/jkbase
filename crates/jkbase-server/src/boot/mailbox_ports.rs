@@ -137,7 +137,9 @@ pub(crate) fn dav(
     clients: &Clients,
 ) -> Option<MailDavConfig> {
     // Without TLS the passwords would cross the internet as they are.
-    (args.mailbox_ports && certs.is_some()).then(|| MailDavConfig {
+    let certs = certs.filter(|_| args.mailbox_ports)?;
+    Some(MailDavConfig {
+        names: certs.mail_names(),
         backend: planes_backend(planes, store),
         sessions: clients.sessions.clone(),
         standings: clients.standings.clone(),
@@ -209,10 +211,9 @@ struct Backend {
     wake: WakeCallback,
 }
 
-#[async_trait]
-impl MailBackend for Backend {
-    fn find(&self, mbx_id: &str) -> MailLookup {
-        match self.store.mailbox_plane_named(mbx_id) {
+impl Backend {
+    fn at(&self, plane: anyhow::Result<Option<MailboxPlane>>) -> MailLookup {
+        match plane {
             // Somebody lost a way in, and the VM may still let them: nobody gets to it before it
             // has done so. Unreadable counts as that.
             Ok(Some(plane)) if self.store.mail_sign_in_shut(&plane.mbx_id).unwrap_or(true) => {
@@ -227,6 +228,18 @@ impl MailBackend for Backend {
                 MailLookup::TryAgain
             }
         }
+    }
+}
+
+#[async_trait]
+impl MailBackend for Backend {
+    fn find(&self, mbx_id: &str) -> MailLookup {
+        self.at(self.store.mailbox_plane_named(mbx_id))
+    }
+
+    fn find_readable(&self, name: &str) -> MailLookup {
+        let leads = self.store.mailbox_server_name(name);
+        self.at(leads.map(|l| l.map(|l| l.plane)))
     }
 
     async fn wake(&self, vm_id: &str) -> Result<String, WakeError> {

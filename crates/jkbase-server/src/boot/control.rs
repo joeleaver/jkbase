@@ -42,6 +42,7 @@ pub(crate) fn app_state(
         // An explicit request (verify / re-verify) re-arms a backed-off or abandoned
         // wildcard; the reconcile loop honours the backoff.
         let cm_req = cm.clone();
+        state.mail_names = cm.mail_names();
         state.cert_request = Some(Arc::new(move |host: String| cm_req.request_cert(host)));
         let cm_status = cm.clone();
         state.cert_status = Some(Arc::new(move |host: &str| {
