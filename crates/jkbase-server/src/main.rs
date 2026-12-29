@@ -265,7 +265,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         Ok(n) => info!(projects = n, "served-deployment table rebuilt"),
         Err(e) => tracing::error!(error = %e, "served-deployment table not rebuilt; left empty"),
     }
-    let static_edge = boot::proxy::static_edge(&args, &deploy_dir, &served_deployments);
+    let static_edge = boot::proxy::static_edge(&args, &deploy_dir, &served_deployments, &store);
     let domain_map: DomainMap = new_domain_map();
     let activity_tracker: ActivityTracker = Arc::new(RwLock::new(HashMap::new()));
 

@@ -9,7 +9,9 @@
 //! - [`limits`], [`pool`] and [`read`] keep any one tenant to its share: body permits held
 //!   for each response's life, a per-project queue on the edge's own round-robin read pool, and
 //!   a per-project disk budget (the edge's `io.max`), charged by measuring every disk read in
-//!   one place, [`disk`], the only way to a tenant's bytes.
+//!   one place, [`disk`], the only way to a tenant's bytes. [`room`] bounds the memory its
+//!   chunks take, and [`visitor`] closes a connection that doesn't take what it asked for.
+//! - A project over its bandwidth cap gets nothing from the edge ([`StaticEdge::set_over_quota`]).
 //! - [`EdgeMode::Compare`] (the default) leaves every answer to the VM and compares a sample
 //!   off the response path ([`compare`]). [`EdgeMode::Serve`], globally or for listed
 //!   projects, sends the edge's answer itself and counts its bytes ([`meter`]).
@@ -29,12 +31,15 @@ mod pool;
 mod read;
 mod request;
 mod resolve;
+mod room;
 mod tables;
 #[cfg(test)]
 mod tests;
+mod visitor;
 
 pub use limits::ReadLimitsConfig;
 pub use meter::{DeclinedSnapshot, EdgeMeter, EdgeStats, EdgeStatsSnapshot};
+pub use visitor::VisitorStream;
 
 use crate::body::ProxyBody;
 use crate::forward::{bad_gateway, forward_request};
@@ -48,12 +53,13 @@ use request::EdgeRequest;
 use resolve::Resolved;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 use tables::TableCache;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::error;
+use visitor::Visitor;
 
 /// Longest a request waits for its lookup (the project's turn, its disk budget, the disk
 /// itself) before the VM answers instead.
@@ -106,6 +112,8 @@ pub(crate) struct EdgeInner {
     counter: AtomicU64,
     pub(crate) stats: EdgeStats,
     meter: EdgeMeter,
+    /// Projects over their bandwidth cap.
+    over_quota: RwLock<HashSet<String>>,
 }
 
 impl StaticEdge {
@@ -134,6 +142,7 @@ impl StaticEdge {
                 counter: AtomicU64::new(0),
                 stats: EdgeStats::default(),
                 meter: EdgeMeter::default(),
+                over_quota: RwLock::default(),
             }),
         })
     }
@@ -144,6 +153,25 @@ impl StaticEdge {
 
     pub fn stats(&self) -> &EdgeStats {
         &self.inner.stats
+    }
+
+    /// Whether the edge was told `project_id` is over its bandwidth cap.
+    pub fn is_over_quota(&self, project_id: &str) -> bool {
+        self.inner.is_over_quota(project_id)
+    }
+
+    /// Tell the edge whether `project_id` is over its bandwidth cap. While it is, the edge leaves its requests
+    /// to the VM path, which refuses them, and downloads already running end.
+    pub fn set_over_quota(&self, project_id: &str, over: bool) {
+        if self.is_over_quota(project_id) == over {
+            return;
+        }
+        let mut set = (self.inner.over_quota.write()).unwrap_or_else(PoisonError::into_inner);
+        if over {
+            set.insert(project_id.to_string());
+        } else {
+            set.remove(project_id);
+        }
     }
 }
 
@@ -170,10 +198,16 @@ impl EdgeInner {
         }
     }
 
+    fn is_over_quota(&self, project_id: &str) -> bool {
+        (self.over_quota.read())
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(project_id)
+    }
+
     /// Decide cheaply, with no I/O, what this request gets.
     fn plan<B>(&self, project_id: &str, site: Option<&str>, req: &Request<B>) -> Plan {
         let mode = self.mode_for(project_id);
-        if mode == EdgeMode::Off {
+        if mode == EdgeMode::Off || self.is_over_quota(project_id) {
             return Plan::Pass;
         }
         let request = EdgeRequest::from_request(req, site);
@@ -219,6 +253,7 @@ impl EdgeInner {
         served: ServedDeployment,
         request: EdgeRequest,
         request_bytes: u64,
+        visitor: Option<Visitor>,
     ) -> Option<Response<ProxyBody>> {
         // The app's own requests go on to it at once, and take nothing from the static ones.
         if let Some(why) = resolve::declined_by_known(&self.tables, &served, &request) {
@@ -257,7 +292,8 @@ impl EdgeInner {
         };
         let head_bytes = response_head_bytes(&answer);
         let pid: Arc<str> = Arc::from(project_id);
-        let body = body::metered(self, answer.body, &pid, &project, permit);
+        let sending = visitor.map(|v| v.sending());
+        let body = body::metered(self, answer.body, &pid, &project, permit, sending);
         self.meter.add(project_id, request_bytes, head_bytes);
         EdgeStats::bump(&self.stats.served);
         let mut resp = Response::new(body);
@@ -308,7 +344,9 @@ pub(crate) async fn answer_running(
                 .expect("planned by the edge")
                 .inner;
             let request_bytes = request_head_bytes(&req);
-            if let Some(resp) = edge.serve(project_id, served, request, request_bytes).await {
+            let visitor = req.extensions().get::<Visitor>().cloned();
+            let answer = edge.serve(project_id, served, request, request_bytes, visitor);
+            if let Some(resp) = answer.await {
                 return resp;
             }
             None

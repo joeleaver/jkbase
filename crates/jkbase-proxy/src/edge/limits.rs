@@ -5,6 +5,8 @@
 //! - **Bodies.** A permit per response body, server-wide and per project, held for the body's
 //!   whole life (until the last byte is sent or the visitor goes), not just while resolving.
 //!   A request finding none free goes to the VM, which is always a correct answer.
+//!   A visitor that doesn't take what it asked for doesn't keep one for good
+//!   ([`super::visitor`]), and what each holds in memory is bounded ([`super::room`]).
 //! - **Queue depth.** At most [`ReadLimitsConfig::reads_per_project`] of a project's opens and
 //!   reads are queued or running on the edge's own pool ([`super::pool`]) at once, and the pool
 //!   takes projects in turn. One tenant can't fill the pool, and can't make the disk queue it
@@ -20,6 +22,7 @@
 //! The per-project state is kept only while it matters: an entry nothing holds and whose budget
 //! has refilled is the same as a fresh one, so it is dropped.
 
+use super::room::{Memory, Room};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -42,6 +45,14 @@ pub struct ReadLimitsConfig {
     pub project_read_bps: u64,
     /// Per project: reads a second that miss the page cache. 0: unlimited.
     pub project_read_iops: u64,
+    /// Memory for chunks of files past the first 16 KiB of each, all projects together.
+    pub chunk_memory: usize,
+    /// The most of `chunk_memory` one project may hold, which shrinks as that fills.
+    pub chunk_memory_per_project: usize,
+    /// While a visitor keeps an edge answer waiting, it must take `visitor_min_bytes` in every
+    /// `visitor_window`, or its connection is closed.
+    pub visitor_window: Duration,
+    pub visitor_min_bytes: u64,
 }
 
 impl Default for ReadLimitsConfig {
@@ -55,6 +66,11 @@ impl Default for ReadLimitsConfig {
             reads_per_project: 4,
             project_read_bps: 32 * 1024 * 1024,
             project_read_iops: 128,
+            chunk_memory: 128 * 1024 * 1024,
+            chunk_memory_per_project: 16 * 1024 * 1024,
+            // About 1 KiB a second: a tenth of what the slowest mobile connections do.
+            visitor_window: Duration::from_secs(60),
+            visitor_min_bytes: 64 * 1024,
         }
     }
 }
@@ -129,6 +145,9 @@ pub(crate) struct ProjectLimits {
     cfg: Arc<ReadLimitsConfig>,
     bodies: Arc<Semaphore>,
     reads: Arc<Semaphore>,
+    chunks: Memory,
+    /// [`ReadLimits::chunks`].
+    all_chunks: Arc<Memory>,
     budget: Mutex<Budget>,
 }
 
@@ -161,6 +180,7 @@ const PRUNE_AT: usize = 1024;
 pub(crate) struct ReadLimits {
     cfg: Arc<ReadLimitsConfig>,
     bodies: Arc<Semaphore>,
+    chunks: Arc<Memory>,
     projects: Mutex<HashMap<String, Arc<ProjectLimits>>>,
 }
 
@@ -168,9 +188,14 @@ impl ReadLimits {
     pub(crate) fn new(cfg: ReadLimitsConfig) -> Self {
         Self {
             bodies: Arc::new(Semaphore::new(cfg.max_bodies)),
+            chunks: Arc::new(Memory::new(cfg.chunk_memory)),
             projects: Mutex::new(HashMap::new()),
             cfg: Arc::new(cfg),
         }
+    }
+
+    pub(crate) fn config(&self) -> &ReadLimitsConfig {
+        &self.cfg
     }
 
     pub(crate) fn project(&self, project_id: &str) -> Arc<ProjectLimits> {
@@ -196,6 +221,8 @@ impl ReadLimits {
             cfg: self.cfg.clone(),
             bodies: Arc::new(Semaphore::new(self.cfg.bodies_per_project)),
             reads: Arc::new(Semaphore::new(self.cfg.reads_per_project)),
+            chunks: Memory::new(self.cfg.chunk_memory_per_project),
+            all_chunks: self.chunks.clone(),
             budget: Mutex::new(Budget::full(&self.cfg, Instant::now())),
         });
         map.insert(project_id.to_string(), p.clone());
@@ -241,6 +268,11 @@ impl ProjectLimits {
             _permit: permit,
             limits: self.clone(),
         }
+    }
+
+    /// Room for a chunk of at most `want` bytes.
+    pub(crate) fn room(&self, want: usize) -> Room {
+        Room::new(want, &self.chunks, &self.all_chunks)
     }
 
     /// Wait until the project's disk budget is out of debt. Debits nothing, so a caller that
@@ -296,6 +328,7 @@ mod tests {
             reads_per_project: 1,
             project_read_bps: 1000,
             project_read_iops: 10,
+            ..ReadLimitsConfig::default()
         }
     }
 
