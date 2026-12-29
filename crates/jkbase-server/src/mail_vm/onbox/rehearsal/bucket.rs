@@ -1,5 +1,5 @@
 //! What stands in for the provider: the tests' own bucket, behind TLS with a certificate made for the run,
-//! as the shipped programs speak to nothing else. It lives in the pass's process, so it outlives the server.
+//! as the real programs speak to nothing else. It lives in the pass's process, so it outlives the server.
 
 use crate::slow_remote::tests::fake_s3::FakeS3;
 use rustls::ServerConfig;

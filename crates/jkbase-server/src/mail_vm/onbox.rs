@@ -246,7 +246,7 @@ async fn server() {
                 Value::Null
             }
             other => match (other.split_once(' '), &mut edge) {
-                (Some(("backup", what)), _) => backups.as_mut().unwrap().does(what),
+                (Some(("backup", what)), _) => backups.as_mut().unwrap().does(what).await,
                 (Some(("export", what)), _) => exports.as_ref().unwrap().does(what).await,
                 (Some(("edge", what)), Some(edge)) => edge.does(what).await,
                 // Its address, once it is up.

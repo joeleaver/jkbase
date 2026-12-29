@@ -9,8 +9,9 @@
 //!
 //! **What it could decide:** whether backups of mailboxes may be called done.
 //!
-//! Not covered: a provider's own bucket, the keeper as a unit of its own on another machine, a mailbox of
-//! real size, a mail program that had the mail before the loss.
+//! Not covered: `main.rs`, as the server is `onbox.rs`'s own process around the product's code (`restore-disk`, the
+//! keeper and the CLI are the real programs, as debug builds); a provider's own bucket, the keeper as a unit of its
+//! own on another machine, a mailbox of real size, a mail program that had the mail before the loss.
 
 use super::access::{self, JO};
 use super::client::{self, Imap, Mail, User};
@@ -49,7 +50,7 @@ struct Pass<'a> {
     api: u16,
 }
 
-/// Run a shipped program: whether it went well, and all it printed.
+/// Run one of the real programs: whether it went well, and all it printed.
 fn ran(program: &str, args: &[impl AsRef<str>]) -> (bool, String) {
     let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
     let out = Command::new(input("JKB_BIN").join(program))
@@ -63,7 +64,7 @@ fn ran(program: &str, args: &[impl AsRef<str>]) -> (bool, String) {
 }
 
 /// What one printed that must go well.
-fn shipped(program: &str, args: &[impl AsRef<str>]) -> String {
+fn real(program: &str, args: &[impl AsRef<str>]) -> String {
     let (ok, said) = ran(program, args);
     assert!(ok, "{program} failed");
     said
@@ -86,9 +87,19 @@ fn keeper_runs(config: &Path) {
         of(&out.stdout),
         of(&out.stderr)
     );
-    // The first run of all ends with 1: it had no notes, and so deletes nothing.
     let said = of(&out.stderr) + &of(&out.stdout);
     assert_eq!(said.matches(" good=true").count(), 2, "{}", out.status);
+    // The first run of all ends with 1: it had no notes, and so deletes nothing. Nothing else is wrong.
+    assert_eq!(out.status.code(), Some(1));
+    let wrong: Vec<_> = said.lines().filter(|l| l.contains(" ERROR ")).collect();
+    let first = [
+        "the keeper's notes are lost (there are none yet)",
+        "nothing was deleted: every item has been checked again only now",
+    ];
+    assert_eq!(wrong.len(), first.len(), "{wrong:?}");
+    for (said, why) in wrong.iter().zip(first) {
+        assert!(said.contains(why), "{said}");
+    }
 }
 
 /// The shop's owner, who may ask the API.
@@ -125,7 +136,7 @@ fn configs(data: &Path, endpoint: &str) -> PathBuf {
     let key = |kind: &str| {
         let out = data.join(format!("{kind}.key"));
         let out = out.to_str().unwrap();
-        let said = shipped("jkbase-keeper", &["new-key", "--kind", kind, "--out", out]);
+        let said = real("jkbase-keeper", &["new-key", "--kind", kind, "--out", out]);
         said.trim().to_string()
     };
     key("host");
@@ -312,7 +323,7 @@ impl<'a> Pass<'a> {
         ]
         .concat();
         let end = ["--admin-token", ADMIN, "--api", &api];
-        shipped("jkbase", &[&args[..], &end[..]].concat())
+        real("jkbase", &[&args[..], &end[..]].concat())
     }
 
     /// A contact or an event as its owner's phone reads it.
@@ -350,7 +361,7 @@ fn mail_comes_back_from_its_nightly_copy() {
         return world::clean(&data);
     }
     let machine = World::new(&data);
-    // The shipped commands know the store by this name.
+    // The real commands know the store by this name.
     std::os::unix::fs::symlink("jkbase.redb", data.join("control.redb")).unwrap();
     let ca = data.join("ca.pem");
     let copies = Bucket::open(&ca);
@@ -358,7 +369,7 @@ fn mail_comes_back_from_its_nightly_copy() {
     unsafe { std::env::set_var("SSL_CERT_FILE", &ca) };
     shop(&data);
     let owner = owners_token(&data);
-    // SAFETY: as above. The shipped CLI takes it from here too.
+    // SAFETY: as above. The real CLI takes it from here too.
     unsafe { std::env::set_var(TOKEN, owner) };
     let disk = data.join("mail/data-disks/shop.mail.img");
 
@@ -383,6 +394,10 @@ fn mail_comes_back_from_its_nightly_copy() {
         found.concat()
     };
     pass.until("letters arrive", LONG, |p| all(p).len() == 3);
+    // It is revoked later, and refused then: here it is let in.
+    pass.until("the other phone signs in", LONG, |p| {
+        p.signs_in(&old_phone).is_ok()
+    });
     let from = match pass.subjects(&jo, "INBOX").is_empty() {
         true => "\"Junk Mail\"",
         false => "INBOX",
@@ -451,6 +466,12 @@ fn mail_comes_back_from_its_nightly_copy() {
         p.server.ask(&format!("row {LATER}"))["there"] == true
     });
     pass.settled("a new mailbox");
+    let later = pass.way_in(LATER);
+    pass.until("the new mailbox opens", LONG, |p| {
+        p.signs_in(&later).is_ok()
+    });
+    pass.signs_in(&later).unwrap().append(1, 1 << 10).unwrap();
+    assert_eq!(pass.signs_in(&later).unwrap().count(), 1);
     println!("STEP 3 passed: changes after the copy");
 
     // 4. The disk is lost, with the server and the VM.
@@ -477,7 +498,7 @@ fn mail_comes_back_from_its_nightly_copy() {
         let all = [&first[..], &then[..], more].concat();
         all.into_iter().map(String::from).collect()
     };
-    let restore = |more: &[&str]| shipped("jkbase-server", &args(more));
+    let restore = |more: &[&str]| real("jkbase-server", &args(more));
     let refused = |more: &[&str]| {
         let (ok, said) = ran("jkbase-server", &args(more));
         assert!(!ok, "not refused: {said}");
@@ -545,6 +566,11 @@ fn mail_comes_back_from_its_nightly_copy() {
     pass.until("the later one signs in", LONG, |p| {
         p.signs_in(&later).is_ok()
     });
+    // Its letter came after the copy too.
+    let mut imap = pass.signs_in(&later).unwrap();
+    let has = ["INBOX", "\"Junk Mail\""].map(|folder| imap.count_in(folder));
+    assert_eq!(has, [0, 0], "not empty");
+    drop(imap);
     // Its deletion was due to be carried out all through the hold.
     pass.server.does(&format!("undelete {GONE}"));
     pass.settled("a mailbox undeleted");

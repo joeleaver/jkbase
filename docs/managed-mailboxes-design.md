@@ -856,17 +856,25 @@ first check of each four weeks and in any after a bad one.
   upgrade whose version had passed its checks, but not yet in the row, ends there as done: its copy is among the kept disks.
 - **Apps' disks don't wait for mail.** `restore-disk` without `--mail` looks at mailboxes in one place (`restore_disk::mail_left`), after its work and its
   exit code are settled, and that place can't fail. With `--mail`, what is wrong with one project is said of that one, and the others get their disks.
-- **Rehearsed** on 2026-12-28, on a test machine with real microVMs and the shipped programs (`tools/mail-rehearsal.sh`,
-  `mail_vm/onbox/rehearsal.rs`): the disk of a running mail VM copied, checked by the keeper in a VM of its own, lost, put back with
-  `restore-disk`, the steps above gone through, the server killed once among them. Then:
+- **Rehearsed** on 2026-12-28, on a test machine with real microVMs (`tools/mail-rehearsal.sh`, `mail_vm/onbox/rehearsal.rs`).
+  `restore-disk`, the keeper and the CLI were the real programs, as debug builds, the first two with one more feature of `reqwest`.
+  The server was the test's own process around the product's code. The disk of a running mail VM was copied, checked by the keeper
+  in a VM of its own, lost, and put back with `restore-disk`; the steps above were gone through, the server killed once among them. Then:
   - letters, a folder, an event and a contact were there, and an app password from before the copy still worked; one revoked after it didn't;
   - the letter that waited in the copy for the outside was on the owner's list and wasn't sent again, also not after a restart of the server;
-  - until the steps were through both client ports said "later", what came in waited, nothing went out and no copy was made;
-  - a mailbox made after the copy was there again, empty; one that was due to be purged could be undeleted, with its letter;
+  - until the steps were through both client ports said "later", what came in waited, nothing went out. A round of the copy job, run by the test
+    in the hold, found a copy due and left the disk alone for the hold's sake, and no copy's devices were there; once the hold was over
+    the same round went on to freezing the disk, where the test stops it;
+  - a mailbox made after the copy was there again, without the letter it had got; one that was due to be purged could be undeleted, with its letter;
   - mail went in and out, and the next nightly copy was made.
+
+  Two things were made to look older in the store, as nobody waits for them: the last copy's time, a day back, so that the next was due in
+  the hold; and that deletion, 40 days back, so that its purge was overdue.
 
   From the start of `restore-disk` to a sign-in it took 131 s, 100 s of them `restore-disk`, for a nearly empty mailbox.
 - **What that didn't show:**
+  - the server as it is shipped: what `main.rs` starts, in which order and with what, isn't covered, as the test's process starts the copy
+    job, the keeper of the VMs and the ports itself. The checks of senders and the delivery provider were stand-ins;
   - a machine that really restarts. `restore-disk` rightly refused while the dead VM's loop device had the lost disk; the run let it go by hand
     (`losetup -d`), where the runbook asks for a restart. The dead VM's network device, cgroup and rules stayed as well;
   - a provider's own bucket: the copies were in a stand-in on the same machine;

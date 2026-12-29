@@ -7,8 +7,11 @@ cd "$(dirname "$0")/.."
 P="${P:?the directory with the files}"
 export PATH="/usr/sbin:/sbin:$PATH" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 FC="$P/release-v1.15.1-x86_64"
+# The mail VM's kernel, and the check VM's: the one build-keeper-check.sh takes.
+kernels=("$P/vmlinux.bin")
+[ ! -f "$P/vmlinux-6.12.92.bin" ] || kernels+=("$P/vmlinux-6.12.92.bin")
 missing=()
-for f in "$P/vmlinux.bin" "$FC/firecracker-v1.15.1-x86_64" "$FC/jailer-v1.15.1-x86_64" \
+for f in "${kernels[@]}" "$FC/firecracker-v1.15.1-x86_64" "$FC/jailer-v1.15.1-x86_64" \
     "$P/baselayers/platform.json" "$P/stalwart/stalwart" "$P/stalwart/build.json"; do
     [ -s "$f" ] || missing+=("$f")
 done
@@ -36,7 +39,7 @@ for m in map(json.loads, sys.stdin):
 U="jkreh$$"
 D="$(mktemp -d "/var/tmp/$U.XXXXXX")"
 trap 'sudo systemctl stop "$U.socket" "$U@*" 2>/dev/null || true
-    sudo rm -rf /run/systemd/system/"$U"*; sudo systemctl daemon-reload; sudo rm -rf "$D"' EXIT
+    sudo rm -f "/run/systemd/system/$U.socket" "/run/systemd/system/$U@.service"; sudo systemctl daemon-reload; sudo rm -rf "$D"' EXIT
 FC_DIR="$P" MUSL_BIN="$T/$musl/release" OUT="$D/lib" tools/build-keeper-check.sh
 sudo install -d -m 0755 "$D/lib.root"
 sed -e "s|/run/jkbase-keeper-check.sock|$D/check.sock|" -e "s|=jkbase-keeper\$|=$(id -un)|" \

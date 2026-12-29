@@ -3,17 +3,22 @@
 use super::ADMIN;
 use crate::mail_vm::keeper::Keeper;
 use crate::mail_vm::onbox::edge::Edge;
-use crate::offsite::{self, Offsite};
+use crate::offsite::{self, Offsite, one_round};
+use crate::platform::PlatformState;
 use jkbase_control::api::{self, AppState};
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::{CopySchedule, Store, test_support};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Mutex;
 
 pub(in crate::mail_vm::onbox) struct Backups {
     store: Store,
+    platform: Arc<Mutex<PlatformState>>,
+    data: PathBuf,
+    domain: String,
     api: u16,
     /// The job lives as long as this.
     _offsite: Offsite,
@@ -72,18 +77,39 @@ impl Backups {
         let _ = state.mail_restores.set(keeper.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let router = api::router(Arc::new(state), domain);
+        let router = api::router(Arc::new(state), domain.clone());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         Some(Self {
             store: store.clone(),
+            platform: keeper.platform.clone(),
+            data: data.to_path_buf(),
+            domain,
             api: port,
             _offsite: offsite,
         })
     }
 
-    pub(in crate::mail_vm::onbox) fn does(&mut self, command: &str) -> Value {
+    /// What the job makes of the disk now ([`one_round`]).
+    async fn round(&self) -> Value {
+        let config = self.data.join("round.toml");
+        let text = std::fs::read_to_string(self.data.join(super::CONFIG)).unwrap();
+        let own = text.replace("/offsite\"", "/offsite-round\"");
+        assert_ne!(own, text, "no work_dir of its own");
+        super::private(&config, &own);
+        let copier = crate::disk_copier::DiskCopier::of(&self.platform).await;
+        let copier = Arc::new(copier.expect("disks that can be copied"));
+        let (store, domain) = (self.store.clone(), self.domain.clone());
+        let run = move || one_round::run(&config, &domain, &store, copier).unwrap();
+        // A thread without a runtime, as it brings its own.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || tx.send(run()));
+        rx.await.expect("a round")
+    }
+
+    pub(in crate::mail_vm::onbox) async fn does(&mut self, command: &str) -> Value {
         match command {
             "api" => json!(self.api),
+            "round" => self.round().await,
             // A night goes by: the last copy is a day older, so the next one is due. Works once a copy: its key
             // keeps the old time.
             "a day later" => {
