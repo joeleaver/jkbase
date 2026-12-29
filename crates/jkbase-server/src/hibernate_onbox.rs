@@ -131,6 +131,7 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
         vm_incarnations: Incarnations::default(),
         vm_locks: Default::default(),
         mail_steps: Default::default(),
+        own_traffic: Default::default(),
         fc_stopping: HashMap::new(),
         closing: false,
         sleeps: Default::default(),

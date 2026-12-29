@@ -12,6 +12,7 @@ use crate::adoption::proc_alive_at;
 use crate::agent_watchdog::diagnostics::cpu_usage_usec;
 use crate::disk_sweep::waits_for_a_disk;
 use crate::mail_vm::watch::is_down;
+use crate::metering::OwnTraffic;
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_launch::Launcher;
@@ -66,6 +67,7 @@ pub(super) struct Vm {
     api: Api,
     disks: Arc<dyn DataDiskProvider>,
     ip: String,
+    own_traffic: OwnTraffic,
 }
 
 impl Vms {
@@ -166,6 +168,7 @@ impl World for Vms {
                 api: vm.api(),
                 disks: plat.data_disk.clone(),
                 ip: String::new(),
+                own_traffic: plat.own_traffic.clone(),
             }
         };
         vm.ip = match self.address(&vm).await {
@@ -185,7 +188,9 @@ impl World for Vms {
     }
 
     async fn ask(&self, vm: &Vm, number: u64) -> Answer {
-        ask::ask(&vm.ip, number).await
+        let (answer, cost) = ask::ask(&vm.ip, number).await;
+        vm.own_traffic.add(&vm.id, cost);
+        answer
     }
 
     async fn device(&self, vm: &Vm) -> Option<DeviceIo> {

@@ -17,6 +17,7 @@ mod onbox;
 mod own_disk;
 mod records;
 mod report;
+mod traffic;
 mod vms;
 
 use crate::platform::{PlatformState, unix_now};
