@@ -1,6 +1,8 @@
 /// The CLI ⇄ API version contract (`GET /cli`, `jkbase upgrade`).
 pub mod backup;
 pub mod backup_status;
+/// The CDN's budget, prices and what an owner is shown.
+pub mod cdn;
 pub mod cli_version;
 pub mod config;
 /// What passes between the backup keeper and the microVM that opens a copy.
