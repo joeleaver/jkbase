@@ -44,7 +44,7 @@ pub struct L4EgressLimits {
 
 /// Per-project resource limits. Absent override -> [`DEFAULT_QUOTA`].
 ///
-/// A stored override is SPARSE (see [`Store::set_quota`]): a cap equal to the platform default
+/// A stored override is SPARSE (see [`Store::update_quota`]): a cap equal to the platform default
 /// is left out of the row, and a missing field reads back as the default of the running
 /// server. So a project follows the default on every cap nobody moved off it, and a later
 /// change of a default reaches it. A full row froze every cap at the default of the day it
@@ -298,6 +298,17 @@ fn sparse_override<T: Serialize>(limits: &T, defaults: &T) -> Result<serde_json:
     Ok(row)
 }
 
+/// Write the project's override, sparse (see [`QuotaLimits`]).
+fn put_quota_in(
+    txn: &redb::WriteTransaction,
+    project_id: &str,
+    limits: &QuotaLimits,
+) -> Result<()> {
+    let row = serde_json::to_vec(&sparse_override(limits, &DEFAULT_QUOTA)?)?;
+    txn.open_table(QUOTAS)?.insert(project_id, row.as_slice())?;
+    Ok(())
+}
+
 /// The tenant's effective limits, read inside `txn`.
 pub(super) fn tenant_quota_in(
     txn: &impl txn::ReadTxn,
@@ -312,22 +323,52 @@ pub(super) fn tenant_quota_in(
 impl Store {
     // -- Quotas --
 
-    /// Store `limits` as the project's override, SPARSE: every field equal to
-    /// [`DEFAULT_QUOTA`] (a `None` build-VM override included) is left out, so it keeps
-    /// following the default when that changes (see [`QuotaLimits`]). The row still exists,
+    /// Store `limits` as the project's override, whatever it was.
+    ///
+    /// Tests only: limits merged from a row read earlier would undo whatever was written since
+    /// (an operator's grant, by its owner's request). [`Self::update_quota`] can't.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_quota(&self, project_id: &str, limits: &QuotaLimits) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        put_quota_in(&txn, project_id, limits)?;
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Set the project's limits to `change` of its current ones, if there is such a project and
+    /// `may` allows it (else `None`, and nothing is written). All in one transaction: two changes at
+    /// once, each of its own limits, both hold, and none leaves a row behind for a project deleted
+    /// meanwhile, which the next one of that name would get. Returns the new limits.
+    ///
+    /// Stored SPARSE: every field equal to [`DEFAULT_QUOTA`] (a `None` build-VM override
+    /// included) is left out, so it keeps following the default when that changes (see [`QuotaLimits`]). The row still exists,
     /// so `get_quota_override` reports an override even when every cap equals the default.
     /// The trade-off: a value set to exactly today's default can't be pinned. An owner's
     /// limit at the default rises with it, and an operator's grant at the default falls
     /// with it; set a value off the default to fix it in place.
-    pub fn set_quota(&self, project_id: &str, limits: &QuotaLimits) -> Result<()> {
+    pub fn update_quota(
+        &self,
+        project_id: &str,
+        may: impl FnOnce(&Project) -> bool,
+        change: impl FnOnce(&QuotaLimits) -> QuotaLimits,
+    ) -> Result<Option<QuotaLimits>> {
         let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(QUOTAS)?;
-            let data = serde_json::to_vec(&sparse_override(limits, &DEFAULT_QUOTA)?)?;
-            table.insert(project_id, data.as_slice())?;
+        let project: Project = match txn.open_table(PROJECTS)?.get(project_id)? {
+            Some(data) => serde_json::from_slice(data.value())?,
+            None => return Ok(None),
+        };
+        if !may(&project) {
+            return Ok(None);
         }
+        // An unreadable row is an error, not the defaults: they would claw back a grant.
+        let current = match txn.open_table(QUOTAS)?.get(project_id)? {
+            Some(data) => serde_json::from_slice(data.value())?,
+            None => DEFAULT_QUOTA,
+        };
+        let limits = change(&current);
+        put_quota_in(&txn, project_id, &limits)?;
         txn.commit()?;
-        Ok(())
+        Ok(Some(limits))
     }
 
     pub fn get_quota_override(&self, project_id: &str) -> Result<Option<QuotaLimits>> {
@@ -410,7 +451,7 @@ impl Store {
     // -- Per-tenant quotas --
 
     /// Set the tenant's limits to `change` of its current ones, read in the same transaction: two
-    /// changes at once, each of its own limit, both hold. Stored sparse, as [`Self::set_quota`]
+    /// changes at once, each of its own limit, both hold. Stored sparse, as [`Self::update_quota`]
     /// does: a limit left at the default follows it. Returns the new limits.
     pub fn update_tenant_quota(
         &self,

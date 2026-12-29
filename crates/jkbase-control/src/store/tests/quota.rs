@@ -171,3 +171,26 @@ fn quota_override_is_sparse_so_defaults_still_reach_it() {
     assert_eq!(q.build_vcpus, None);
     let _ = std::fs::remove_file(path);
 }
+
+// An owner's write under way while the operator grants something must not put the old row back.
+#[test]
+fn a_quota_change_keeps_what_another_one_set_meanwhile() {
+    let (store, path) = tmp_db();
+    project(&store, "p", "t");
+    let db = &store;
+    std::thread::scope(|s| {
+        let owners = |current: &QuotaLimits| {
+            s.spawn(move || {
+                let grant = |q: &QuotaLimits| QuotaLimits { files_downloads: Some(4096), ..*q };
+                db.update_quota("p", |_| true, grant).unwrap().unwrap();
+            });
+            // Time for it to commit, if it could.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            QuotaLimits { max_buckets: 5, ..*current }
+        };
+        db.update_quota("p", |_| true, owners).unwrap().unwrap();
+    });
+    let q = store.get_quota("p").unwrap();
+    assert_eq!((q.max_buckets, q.files_downloads), (5, Some(4096)));
+    let _ = std::fs::remove_file(path);
+}

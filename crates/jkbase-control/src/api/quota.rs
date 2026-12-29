@@ -515,20 +515,6 @@ pub(super) async fn set_project_quota(
     Json(req): Json<SetQuotaRequest>,
 ) -> impl IntoResponse {
     let is_admin = state.is_admin_request(&headers);
-    // Owner-scoped for tenants; a platform admin may target any project.
-    let permitted = match state.store.get_project(&id) {
-        Ok(Some(p)) => is_admin || p.tenant_id.as_deref() == Some(&tenant.id),
-        _ => false,
-    };
-    if !permitted {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                error: format!("project '{id}' not found"),
-            }),
-        )
-            .into_response();
-    }
     // A request that sets nothing is a no-op that would still write an override row and
     // report success — reject it so a mistyped/empty body surfaces as an error.
     if req.is_empty() {
@@ -540,40 +526,42 @@ pub(super) async fn set_project_quota(
         )
             .into_response();
     }
-    // Merge the partial request onto the project's CURRENT effective limits: an omitted
-    // cap is preserved (NOT zeroed), a present cap is clamped for tenants (see
-    // `resolve_quota`) and
-    // may be raised above it by an admin. Reading `current` here (not on the client) is
-    // what makes a partial admin set safe cross-tenant — the CLI's own GET is owner-scoped
-    // and would 404→0 for a project the admin doesn't own. FAIL CLOSED on a store read
-    // error: never merge onto DEFAULT_QUOTA, which would silently claw back an
-    // above-default admin grant on the caps this request leaves untouched.
-    let current = match state.store.get_quota(&id) {
-        Ok(limits) => limits,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: format!("failed to read current quota: {e}"),
-                }),
-            )
-                .into_response();
-        }
-    };
     if let Err((status, error)) = check_build_limits(&req, is_admin)
         .and_then(|()| check_slow_limits(&req, is_admin))
         .and_then(|()| check_files_limits(&req, is_admin))
     {
         return (status, Json(ErrorResponse { error })).into_response();
     }
-    let limits = resolve_quota(&req, &current, is_admin);
-    // The block follows the new cap at once, not on the next metering tick.
-    let stored = state.store.set_quota(&id, &limits).and_then(|()| {
+    // Merge the partial request onto the project's CURRENT effective limits: an omitted
+    // cap is preserved (NOT zeroed), a present cap is clamped for tenants (see
+    // `resolve_quota`) and may be raised above it by an admin. The store reads them in the
+    // transaction that writes: read before it (here or on the client), they would undo a
+    // grant made in between, on the caps this request leaves untouched.
+    let updated = state.store.update_quota(
+        &id,
+        // Owner-scoped for tenants; a platform admin may target any project.
+        |p| is_admin || p.tenant_id.as_deref() == Some(&tenant.id),
+        |current| resolve_quota(&req, current, is_admin),
+    );
+    let stored = updated.and_then(|limits| {
+        let Some(limits) = limits else {
+            return Ok(None);
+        };
+        // The block follows the new cap at once, not on the next metering tick.
         state.store.update_bandwidth_block(&id, auth::timestamp())?;
-        state.store.get_quota_status(&id)
+        Ok(Some((limits, state.store.get_quota_status(&id)?)))
     });
     match stored {
-        Ok(status) => Json(QuotaResponse::new(&limits, true, status)).into_response(),
+        Ok(Some((limits, status))) => {
+            Json(QuotaResponse::new(&limits, true, status)).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!("project '{id}' not found"),
+            }),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse {
