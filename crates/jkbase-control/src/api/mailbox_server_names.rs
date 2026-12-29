@@ -426,7 +426,7 @@ async fn checked(state: &Arc<AppState>, tenant: &Tenant, id: &str, name: &str) -
     };
     let (row, leads) = match find() {
         Ok(Some(found)) => found,
-        Ok(None) => return no_such_name(&name),
+        Ok(None) => return no_such_name(name),
         Err(e) => return mail_internal(e),
     };
     if let Ok(l) = &leads {
@@ -435,7 +435,7 @@ async fn checked(state: &Arc<AppState>, tenant: &Tenant, id: &str, name: &str) -
         }
         ask(state, l).await;
         if !l.platform
-            && state.mail_names.points(&name) == Points::Here
+            && state.mail_names.points(name) == Points::Here
             && !works(state, l)
             && let Some(request) = &state.cert_request
         {
