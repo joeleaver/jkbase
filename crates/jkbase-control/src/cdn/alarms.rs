@@ -66,7 +66,7 @@ fn standing(store: &Store, configured: bool, now: u64) -> anyhow::Result<Vec<Str
         {
             out.push(
                 "its records were restored on a server without a provider key, so a zone that is \
-                 free by them may be in use"
+                 free or off by them may be in use"
                     .into(),
             );
         }

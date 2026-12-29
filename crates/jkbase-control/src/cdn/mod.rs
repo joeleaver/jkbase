@@ -230,6 +230,9 @@ impl Cdn {
     /// Take a deleted project's zones out of use, as far as it goes now. The project's name must
     /// not be registered again before it is [`Retired::Done`]: a zone still answers to it.
     pub async fn finish_retiring(&self, project_id: &str, now: u64) -> Result<Retired, String> {
+        // One that a server from before the CDN deleted: or the zone would be looked after as if it
+        // were still in service.
+        (self.store.cdn_retire_orphans(now)).map_err(|e| e.to_string())?;
         let held = self.held_line().map_err(|e| e.to_string())?.is_some();
         let mut until = None;
         for (zone, since) in retiring(&self.store, project_id).map_err(|e| e.to_string())? {
@@ -416,7 +419,7 @@ pub fn retiring(store: &Store, project_id: &str) -> anyhow::Result<Vec<(u64, u64
         CdnZoneState::Retiring(t) if t.owner.project_id == project_id => {
             Some((r.zone_id, t.since_unix))
         }
-        // Deleted by a server from before the CDN: the watch takes it out of use.
+        // Deleted by a server from before the CDN ([`Store::cdn_retire_orphans`]).
         CdnZoneState::Assigned(a) if a.owner.project_id == project_id => {
             Some((r.zone_id, a.taken_unix))
         }

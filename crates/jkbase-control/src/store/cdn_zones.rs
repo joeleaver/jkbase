@@ -175,6 +175,9 @@ pub struct CdnRetirement {
     pub hostname: Option<String>,
     #[serde(default)]
     pub dns_clear_unix: Option<u64>,
+    /// The project's CDN was off already ([`CdnPhase::Off`]), so nobody has to watch its cost.
+    #[serde(default)]
+    pub was_off: bool,
 }
 
 /// Why a project gets no zone. For people.
@@ -217,12 +220,13 @@ impl fmt::Display for CdnRefusal {
 }
 
 impl CdnZoneRow {
-    /// Somebody has to watch what it costs. Not once its project's CDN is off: then it is blocked,
-    /// with the lowest cap, which is how a server without a key is meant to find it.
+    /// Somebody has to watch what it costs. Not once its project's CDN is off, also if that is
+    /// deleted then: it is blocked, with the lowest cap, and a server without a key is meant to find
+    /// it so.
     pub fn is_in_use(&self) -> bool {
         match &self.state {
             CdnZoneState::Assigned(a) => a.phase != CdnPhase::Off,
-            CdnZoneState::Retiring(_) => true,
+            CdnZoneState::Retiring(t) => !t.was_off,
             CdnZoneState::Free | CdnZoneState::Parked { .. } => false,
         }
     }
@@ -297,6 +301,7 @@ pub(super) fn retire_in(txn: &redb::WriteTransaction, project_id: &str, now: u64
             token_key: a.token_key,
             hostname: a.hostname,
             dns_clear_unix: None,
+            was_off: a.phase == CdnPhase::Off,
         });
         put_in(txn, &row)?;
     }
