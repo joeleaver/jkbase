@@ -86,7 +86,7 @@ A pure function over the samples, like `decide.rs`, one for all roles:
 
 - **30 s:** single commits stalled for up to 14 s in the copy tests on a slow disk, for 9 s without a copy. Doubt always goes to the milder verdict.
 - A guest that spins is "slow" by this table, and stays so. "Silent" is told by the agent alone, spinning or not.
-- Every answer is used only if the VM's incarnation is the same before and after, as in `mail_vm/watch.rs`.
+- Every answer is used only if the VM's incarnation is the same before and after, as in `mail_vm/watch.rs`. If somebody is at work on a VM in doubt for a moment, 5 s in all at most, the question stays open, and that time doesn't count. If it takes longer, or leaves another VM or the disk on another device, the check starts over.
 
 ### When it is asked
 
@@ -116,9 +116,9 @@ One asks a VM at a time: the five-minute check leaves out one that a move is ask
 - By its construction a frozen view is exact whatever the guest does later. **It is still void:** a copy counts only if its guest was well after it. Turned down: keeping it on that argument.
 - **The way back** happens in any case. A copy that was read and exact before it stays good; a hang after it is the VM's trouble, not the copy's.
 - **After a hang following a move the VM isn't moved again until it boots anew,** nor by a server that was restarted: a mark in `/run`, by Firecracker's process, says so. Its disk is copied when it sleeps. A mark that can't be read counts as one.
-- **It waits until the look after the move there is decided,** however the copy went and however fast the disk was read: its pause and the drive's new path can heal a hang, and then nobody would hear of it. "Well" ends the wait at once, and so does a VM that is gone. A hang is told after about 35 s, and 40 s from the move the way back begins in any case. Meanwhile all is as during the reading: the VM can sleep, boot and be deleted, and a server that stops moves it back without waiting. If the snapshot runs full by then, only its view ends; what was read was found exact before. A look that is cut short undecided is logged with the VM's name, and its copy is void.
+- **It waits until the look after the move there is decided,** however the copy went and however fast the disk was read: its pause and the drive's new path can heal a hang, and then nobody would hear of it. "Well" ends the wait at once, and so does a VM that is gone. A hang is told after about 35 s. The way back begins once the reading ends, and then no later than 40 s after the move. Meanwhile all is as during the reading: the VM can sleep, boot and be deleted, and a server that stops moves it back without waiting. If the snapshot runs full by then, only its view ends; what was read was found exact before. A look that is cut short undecided is logged with the VM's name, and its copy is void.
 - **No step is taken here,** and the way back asks nobody: whatever a look finds, or if there was none, a moved VM comes back.
-- **A brake for all:** hangs after moves at 2 tenants in 24 hours alert the operator; at 3 tenants and a fifth of the tenants moved in that time, running VMs aren't moved until the operator removes the file `disk-copy-moves-held` in the data directory. It outlives a restart of the server; the count doesn't. Sleeping disks go on. It counts by tenant: one with many VMs counts once, and nobody's many moves hide the rest. Tenants aren't persons, so when few were moved one person with three accounts is enough. That is why the operator hears of the second, and why the brake never holds a sleeping disk. A hang of a VM that a server before this one moved marks it but isn't counted, as nobody knows whether it was well before. One that woke on the copy's device counts from its way back.
+- **A brake for all:** hangs after moves at 2 tenants in 24 hours alert the operator; at 3 tenants and a fifth of the tenants moved in that time, running VMs aren't moved until the operator removes the file `disk-copy-moves-held` in the data directory. It outlives a restart of the server; the count doesn't. Sleeping disks go on. It counts tenants, not persons: one with many VMs counts once, and nobody's many moves hide the rest. A hang of a VM that a server before this one moved marks it but isn't counted, as nobody knows whether it was well before. One that woke on the copy's device counts from its way back.
 - **A VM that is marked, or held by the brake, is no failed copy.** Its disk is looked at again every 15 minutes, and copied once the VM sleeps, boots anew or the file is gone.
 
 ## 2. Getting out
@@ -185,7 +185,7 @@ A restart costs clients a reconnect, and mail on its way waits at the edge. Turn
 |---|---|
 | Say "well" while it hangs | Only itself is hurt. If no write ever arrived at the new device after a move, its copy is void whatever it says |
 | Say "hung", or nothing, to void copies | Its own only; the usual growing pauses between tries; then no moves until it boots anew. The operator has an error line, and its copies show as late |
-| Hold up the copies of others by its answers | Before a move 3 s are waited for it, up to 3 s more for the sync of an agent that can't tell, and up to 90 s for a mail VM that hangs. After the move 40 s from it at most, reading included, and the snapshot stays that long. Only its own copy waits, but there is one at a time, so those behind it wait too |
+| Hold up the copies of others by its answers | Before a move 3 s are waited for it, up to 3 s more for the sync of an agent that can't tell, and up to 90 s for a mail VM that hangs. After the move, once the reading ends, no later than 40 s after the move, and the snapshot stays that long. Only its own copy waits, but there is one at a time, so those behind it wait too |
 | Answer late on purpose, or keep something moving | "Slow" for ever: it is left alone |
 | Be restarted without end | The `Tracker`, the daily limits, 4 a round. Each costs what the owner's own restart costs |
 | Stop everybody's copies | The brake counts tenants, and only for running VMs. The operator is alerted at the second, and sleeping disks go on |
@@ -214,7 +214,7 @@ Unit: every row of the verdict and copy tables; an old agent; a VM replaced betw
 |---|---|---|
 | 1 | Agent: the answer | It answers from memory and decides nothing |
 | 2 | Server: signals, verdict, the check every 5 minutes, the count of what the strict rule for databases would have done, **logs and reports only** | It acts on nothing |
-| 3 | Moves: baseline, look after, void, no second move, the brake | It can only lead to fewer copies and fewer moves there. The way back asks nobody, and waits 40 s from the move at most |
+| 3 | Moves: baseline, look after, void, no second move, the brake | It can only lead to fewer copies and fewer moves there. The way back asks nobody. Once the reading ends it waits no later than 40 s after the move |
 | 4 | Steps 1 and 2 | Only after "guest"; both are what a copy does anyway |
 | 5 | Apps: step 3 for a disk hang, one VM only, after the look at the host | The watchdog's limits, and never while the host's disk hangs |
 | 6 | Mail keeper: `DiskHangs`, after the look at the host | The keeper's own pace |

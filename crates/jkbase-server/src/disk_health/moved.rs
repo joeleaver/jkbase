@@ -386,8 +386,8 @@ impl Moves {
     }
 
     /// Weigh the night's hangs. Whether that puts the brake on: then its file is the caller's to write.
-    /// By tenant: one with many VMs that hang counts once, and one with many moves doesn't hide the rest.
-    /// Tenants aren't persons: so the operator is alerted at the one before, and sleeping disks go on.
+    /// It counts tenants, not persons: one with many VMs that hang counts once, and one with many moves
+    /// doesn't hide the rest. The operator is alerted at the one before; sleeping disks go on.
     fn count(&self) -> bool {
         let mut s = self.state();
         let (hung, moved) = s.tenants();
