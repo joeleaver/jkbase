@@ -83,13 +83,15 @@ impl EdgeRequest {
     ///
     /// `vm_confirmed`: the VM answered 304. A validator that matches wins over a `Range` (RFC
     /// 9110 §13.2.2), so the VM never looked at the range, and what it confirmed is the whole
-    /// file.
+    /// file. (A 304 to a request with no validator confirms nothing: its range stays, and the
+    /// answers differ.)
     pub(crate) fn for_comparison(&self, vm_confirmed: bool) -> Self {
         let mut r = self.clone();
+        let asked = r.conds.if_none_match.is_some() || r.conds.if_modified_since.is_some();
         r.conds.if_none_match = None;
         r.conds.if_modified_since = None;
         r.conds.if_range = None;
-        if vm_confirmed {
+        if vm_confirmed && asked {
             r.conds.range = None;
         }
         r

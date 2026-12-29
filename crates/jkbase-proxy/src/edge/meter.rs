@@ -59,8 +59,9 @@ pub struct EdgeStats {
     pub(crate) limited: AtomicU64,
 }
 
-/// [`Declined`], counted. The app's own requests (`server`, `function`) are the VM's by design;
-/// the others are static requests the edge couldn't answer.
+/// [`Declined`], counted. The app's own requests (`server`, `function`) are the VM's by design.
+/// `no_tree` and `tables` come before the routing decision, so they may be either kind; `unsure`
+/// is a static request the edge couldn't answer.
 #[derive(Default)]
 pub(crate) struct DeclineCounters {
     server: AtomicU64,
