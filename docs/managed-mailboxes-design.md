@@ -887,7 +887,8 @@ first check of each four weeks and in any after a bad one.
   - 8: the server was killed during a nightly copy, then the disk's file was deleted. The runbook's look said stop, and the command refused
     both before and after the deletion, and changed nothing.
 
-  Before step 7 the times at which copies were sent were set a day back in the store, or that day's allowance would have been used up.
+  Before the hold and in step 8 the times at which copies were sent were set a day back in the store: the owner's allowance for that day
+  was used up, and step 8's copy would have been refused.
 - **What those runs didn't show:**
   - the server as it is shipped: what `main.rs` starts, in which order and with what, isn't covered, as the test's process starts the copy
     job, the keeper of the VMs and the ports itself. The checks of senders and the delivery provider were stand-ins;
