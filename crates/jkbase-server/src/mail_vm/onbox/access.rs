@@ -87,6 +87,10 @@ impl Accounts {
                     "shut": self.store.mail_sign_in_shut(&plane.mbx_id).unwrap(),
                 })
             }
+            ("undelete", address) => {
+                let back = self.store.restore_mailbox("shop", by(), address, now);
+                json!(back.unwrap().err().map(|e| format!("{e:?}")))
+            }
             ("password", mailbox_id) => {
                 let what = PasswordRequest {
                     project_id: "shop".into(),

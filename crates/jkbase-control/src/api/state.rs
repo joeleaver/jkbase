@@ -343,6 +343,8 @@ pub struct AppState {
     /// activation's commit point and on delete/needs-redeploy. The server rebuilds it from the
     /// store at boot ([`rebuild_served_deployments`]) and shares this handle with the proxy.
     pub served_deployments: ServedDeployments,
+    /// The static edge's switch, shared with the proxy. `None`: this server has no static edge.
+    pub static_edge: Option<StaticEdgeSwitch>,
     /// Refusal checks run against the NEW deployment dir before the `live` swap. `None` ⇒ no
     /// server-side policy (tests without an orchestrator).
     pub deploy_precheck_callback: Option<DeployPrecheckCallback>,
@@ -472,6 +474,7 @@ impl AppState {
             deploy_dir,
             deploy_callback: None,
             served_deployments: ServedDeployments::default(),
+            static_edge: None,
             deploy_precheck_callback: None,
             teardown_callback: None,
             build_callback: None,

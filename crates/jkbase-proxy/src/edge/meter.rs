@@ -20,7 +20,7 @@ pub struct EdgeMeter {
 }
 
 impl EdgeMeter {
-    pub(crate) fn add(&self, project_id: &str, rx: u64, tx: u64) {
+    pub fn add(&self, project_id: &str, rx: u64, tx: u64) {
         if rx == 0 && tx == 0 {
             return;
         }
@@ -57,6 +57,8 @@ pub struct EdgeStats {
     pub(crate) served: AtomicU64,
     /// Serve-mode requests left to the VM because the edge or the project was at a read limit.
     pub(crate) limited: AtomicU64,
+    /// Connections closed: the visitor took an edge answer too slowly.
+    pub(crate) too_slow: AtomicU64,
 }
 
 /// [`Declined`], counted. The app's own requests (`server`, `function`) are the VM's by design.
@@ -121,6 +123,8 @@ pub struct EdgeStatsSnapshot {
     pub busy: u64,
     pub served: u64,
     pub limited: u64,
+    /// Connections closed because the visitor took an edge answer too slowly.
+    pub too_slow: u64,
 }
 
 impl EdgeStatsSnapshot {
@@ -151,6 +155,7 @@ impl EdgeStats {
             busy: f(&self.busy),
             served: f(&self.served),
             limited: f(&self.limited),
+            too_slow: f(&self.too_slow),
         }
     }
 

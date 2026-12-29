@@ -1,7 +1,9 @@
 # Serving static files and large files without the VM
 
-> Status: **proposal, nothing built**. Written 2026-12-17 from `main` at `0074de6`. Production runs
-> `a01cca6`, which serves static files the same way. Decisions still open are in "Decisions for Joe".
+> Status: Part A is built, except compression and content-hash `ETag`s: static files of running and sleeping
+> projects, under limits, with a switch that needs no restart. Which projects it serves is the operator's
+> setting; the way there is in `static-edge-rollout.md`. Part B is a proposal. Written 2026-12-17 from `main` at `0074de6`.
+> Decisions still open are in "Decisions for Joe".
 
 ## Goals
 
@@ -132,8 +134,7 @@ process with far more access opens it. A raw `POST /deploy` upload can contain s
 - Limit concurrent file reads, in total and per project. Use a separate thread pool, so a slow disk cannot
   hold up API or proxy work. **Built (card 1d):** `jkbase-proxy/src/edge/{limits,pool,read}.rs`.
   - A permit per response body, server-wide and per project, held until the body is dropped. Past a
-    limit, the VM answers while it runs (a correct answer); once the edge serves hibernated projects,
-    those get a 503.
+    limit, the VM answers (a correct answer), after a wake if it sleeps.
   - The edge's own pool takes projects in turn, and each project has at most a few opens and reads
     queued on it, so one tenant's backlog never queues ahead of another's.
   - Host reads are under no VM's `io.max`, so what the disk reads for a project is charged to a
@@ -151,6 +152,12 @@ process with far more access opens it. A raw `POST /deploy` upload can contain s
     past zero is bounded by the 4 pool jobs that can pass that wait at once (about 1 MiB). A project
     over its budget waits, cached reads included; nobody else does. Compare-mode reads go through the
     same limits.
+  - A body has one chunk in memory at a time, held until it is sent. Beyond 16 KiB each, all chunks share
+    128 MiB and one project gets at most 16 MiB of it, less as it fills (`edge/room.rs`).
+  - A visitor who keeps an answer waiting must take 64 KiB a minute, or the connection is closed
+    (`edge/visitor.rs`). So a paused download ends; the browser resumes it with a range.
+  - Downloads of a project that goes over its bandwidth cap end within a minute, those of a deleted project at
+    their next chunk. A deploy lets running downloads finish with the old version: the new one's bytes would spoil the file.
   - `tools/edge-flood.sh` load-tests this on a loop device capped like a hard disk.
 - Large files still come from the hard disks on a cache miss. Part B is what takes that load away.
 
@@ -203,8 +210,10 @@ On the Overboard card's figures, Playweft's engine drops from 37.8 MB to 9.1 MB 
   without warning.
 - A static-only project no longer needs waking at all. Later, it may not need a VM.
 - For a project that also has servers, an HTML page starts the wake in the background while the proxy
-  answers at once, so the page's first API call finds the VM up or nearly up. Images and scripts don't. The
-  existing wake limits apply.
+  answers, since the page's first call to the app follows. Other files don't, nor do error pages; a page still
+  good in the visitor's cache (304) does. The existing wake limits apply, and one such wake runs per project at a
+  time. **Built:** `edge/sleeping.rs`. Having servers means a `[routes]` entry: functions reached only at
+  `/functions/<name>` don't start it, so the first call to one waits for the whole wake.
 - A request the proxy serves keeps a **running** VM awake, as it does today, so a VM doesn't go to sleep under
   someone using the site.
 
@@ -214,6 +223,7 @@ On the Overboard card's figures, Playweft's engine drops from 37.8 MB to 9.1 MB 
    answer. Differences in status, headers or content hash are logged, apart from the headers changed on purpose
    (`ETag`, `Last-Modified`, encoding).
 2. On for Joe's own projects, then for everyone, behind a server flag. Off restores today's path.
+   Switched while the server runs, per project or for all: `static-edge-rollout.md`.
 
 Production carries a hotfix of an older version, and `main` also holds mail work that isn't deployed. So the
 deploy that ships Part A ships that too, and needs Joe's yes.

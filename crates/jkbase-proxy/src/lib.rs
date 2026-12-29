@@ -1,3 +1,4 @@
+pub mod accept;
 pub mod db_ingress;
 pub mod db_preamble;
 pub mod db_relay;
@@ -492,7 +493,12 @@ async fn proxy_request(
         return Ok(edge::answer_running(&shared, &ip, &project_id, site, client, req).await);
     }
 
-    // Known but not running — wake the owning project, then forward.
+    // Known but not running. Its static files need no VM.
+    if let Some(resp) = edge::answer_sleeping(&shared, &project_id, site, &req).await {
+        return Ok(resp);
+    }
+
+    // Wake the owning project, then forward.
     let Some(ref cb) = shared.wake_cb else {
         return Ok(not_found(&host_key));
     };

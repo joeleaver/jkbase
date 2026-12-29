@@ -246,6 +246,7 @@ pub(super) async fn delete_project(
     // The tombstone dropped the stored served deployment; drop the table's copy before any
     // cleanup, and so long before the id can be registered again.
     resync_served(&state, &id);
+    state.served_deployments.end(&id);
     info!(project_id = %id, "project tombstoned; reaping its state");
     let error = match finish_project_delete(&state, &id).await {
         Reaped::Wholly => return StatusCode::NO_CONTENT.into_response(),

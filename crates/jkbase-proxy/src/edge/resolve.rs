@@ -158,6 +158,12 @@ pub(crate) fn declined_by_known(
     }
 }
 
+/// Whether the deployment is known to have an app beside its files: a route to a server or a
+/// function. A function reached only at `/functions/<name>` isn't in the tables, so it doesn't count.
+pub(crate) fn has_app(cache: &TableCache, served: &ServedDeployment) -> bool {
+    matches!(cache.get(&served.deployment_id), Some(Some(t)) if !t.routes.is_empty())
+}
+
 fn decide<'t>(tables: &'t Tables, req: &'t EdgeRequest) -> Result<StaticTarget<'t, 't>, Declined> {
     let request = Request {
         caller: Caller::Edge,
