@@ -373,9 +373,21 @@ impl Store {
             | PlaneState::Upgrading
             | PlaneState::Failed => {}
         }
-        plane.go(PlaneState::Revoked);
-        Self::put_plane_in(txn, &plane)?;
-        Self::log_mailbox_change_in(txn, &plane.mbx_id, entry(now, "operator", "revoke"))
+        let e = entry(now, "operator", "revoke");
+        Self::stop_plane_in(txn, &mut plane, PlaneState::Revoked, e)
+    }
+
+    /// Stop the plane, deleting nothing: `to` is `Off` or `Revoked`. Its VM is the keeper's to take
+    /// down.
+    pub(super) fn stop_plane_in(
+        txn: &redb::WriteTransaction,
+        plane: &mut MailboxPlane,
+        to: PlaneState,
+        logged: MailboxChangeEntry,
+    ) -> Result<()> {
+        plane.go(to);
+        Self::put_plane_in(txn, plane)?;
+        Self::log_mailbox_change_in(txn, &plane.mbx_id, logged)
     }
 
     pub(super) fn mail_vm_memory_in(txn: &impl ReadTxn) -> Result<MailVmMemory> {

@@ -12,7 +12,8 @@ assumed, with the PR that must prove it. "Stalwart" is our fork of 1.3.1. "The V
 ## 1. In short
 
 - One small VM per project (512 MiB, 1 vCPU), a third VM role beside the app and `.db`. It has its
-  own data disk and its own layer, and an app deploy never touches it.
+  own data disk and its own layer, and an app deploy never touches it. **Mail lives in the project of its website and
+  domain**, not in one of its own: it can be switched off and deleted by itself ([§8.7](#87-the-ways-back-out)).
 - **The host owns the list of mailboxes; the VM owns their contents.** Recipient checks, quotas and
   the console never need the VM awake, and never believe it.
 - The host terminates TLS on 993, 465 and 587 and passes the plain session on with PROXY v2. The
@@ -409,6 +410,7 @@ The host's own table answers at `RCPT`, with the VM asleep:
    |---|---|
    | `active`, and **the VM has confirmed that this mailbox exists there** | `250`, if there is room |
    | Not confirmed yet; the VM refuses this mailbox; or the VM has been down for over an hour (§5.4) | `451 4.3.0`: the sender tries again |
+   | Any, while the project's mailboxes are switched off (§8.7) | `451`: the sender tries again |
    | Suspended | as `active`: only signing in is stopped [M: it still takes deliveries] |
    | Deleted | `550 5.1.1`. The address stays taken until the purge, 30 days later |
 
@@ -453,7 +455,7 @@ trouble it is**, and a customer's message can't answer that: one bad message or 
 **The VM's: asked with a message of our own.** While anything waits after a failed try (not one that only lacks room), an earlier probe heard nothing, or the project is shut, the host delivers a small probe every 5
 minutes to an internal mailbox made at first boot, and deletes it again. A `250` proves waking and LMTP, not that the letter was filed: the program says it for an account that may take no mail, too [M]. **After an hour with no
 good probe, all the project's mailboxes get `451 4.3.0` at `RCPT`**; the sender's server then holds the mail and in the end tells the
-sender, which we never may. The first good probe opens them. A stopped VM (revoked, upgrading) isn't probed.
+sender, which we never may. The first good probe opens them. A stopped VM (off, revoked, upgrading) isn't probed.
 A `250` for any customer's message counts as a good probe too. **A probe refused (`5xx`) at its `RCPT` or later isn't the VM's trouble**: it
 is up and the internal mailbox is broken, so the host makes that one anew and alerts if it can't. Otherwise one bad message and a broken probe
 mailbox together could shut a healthy project, and the `451` would then keep out the very mail that could open it again. A `5xx` before that, to the greeting, `LHLO` or `MAIL`, turns everybody away
@@ -1014,7 +1016,7 @@ Two tables in the control store, bound to the project's owner like the approval,
 
 - `mailbox_plane`: `mbx_id`, state (`off`, `starting`, `on`, `upgrading`, `revoked`, `failed`), layer, settings version,
   reserved memory, why it failed, whether it may have a VM on the host, and the management secret, which no
-  answer or log shows. The disk's size is computed from the mailboxes.
+  answer or log shows. The disk's size is computed from the mailboxes. `off` is the owner's doing, `revoked` an operator's (§8.7).
   Of the last restore of its disk (§7): its name and time, when the copy was taken, whether it is through, the letters cancelled, the mailboxes made
   again, the last failure of the steps, and who dropped the queue. The disk's own mark outranks it.
 - `mailboxes`: a random id of the host's own, never used twice (§5.4), domain, local part, aliases, quota, last known use, state (`active`, `suspended`, `deleted` + date), the last
@@ -1068,6 +1070,9 @@ All under the project's usual authorisation; "admin" is the project's.
 | API (`/projects/{id}/mail/…`) | CLI (`jkbase mail …`) | Who |
 |---|---|---|
 | `POST plane` · `GET plane` | `mailboxes enable`, `status` | admin of an approved project; until the platform's first mailbox `POST` takes the operator's token too (`--as-operator`) |
+| `POST plane/disable` | `mailboxes disable` | admin: switches off, deletes nothing (§8.7) |
+| `DELETE plane` (`confirm`: the project's name) | `mailboxes delete` | admin, only while off: deletes all mail for good (§8.7) |
+| `DELETE /projects/{id}?delete_mailboxes=true` | `project delete <name> [--delete-mailboxes]` | admin: without the parameter a project that has mailboxes is refused (§8.7) |
 | `GET`, `POST mailboxes` | `mailbox list`, `add <address> [--quota 2G]` | admin |
 | `PATCH`, `DELETE mailboxes/{addr}` · `POST …/restore` | `mailbox set`, `suspend`, `rm`, `undelete` | admin |
 | `GET`, `POST`, `DELETE mailboxes/{addr}/passwords` | `mailbox password add <address> --name <name>`, `list <address>`, `rm <address> <tag>` | admin |
@@ -1097,9 +1102,9 @@ operator's approval, limits and upgrade, because the operator's token is kept ou
 that an upgrade is running.
 
 **Approval** is MB2's row, unchanged. **Revoke** stops everything and deletes nothing: new mail gets `550`, client
-sessions are cut, submissions refused, the VM is stopped cleanly, disk and copies stay. Approving again starts it. A jkbase
-admin can still export for a revoked customer. Deleting the project deletes the disk; its copies follow their own
-clock.
+sessions are cut, submissions refused, the VM is stopped, disk and copies stay. Approving again starts nothing: the project's
+admin switches mailboxes on (`mailboxes enable`), and one that had switched them off finds them off. A jkbase
+admin can still export for a revoked customer. What the project's own admins can do is in §8.7.
 
 ### 8.4 The source offer (AGPL §13)
 
@@ -1161,6 +1166,43 @@ until the mailboxes exist, moving it bounces the customer's mail.
   (`autoconfig`, `autodiscover`, `imap`, `smtp`, `pop`, `pop3`, `bounce`, `source`, `webmail`, `mta-sts`, `openpgpkey`) and what looks official
   (`postmaster`, `abuse`, `admin`, `administrator`, `hostmaster`, `webmaster`, `security`, `root`, `support`, `billing`, `noreply`, `no-reply`,
   `mailer-daemon`). Who has one keeps it, so the operator checks the names in use before giving one a DNS record of its own.
+
+### 8.7 The ways back out
+
+A project keeps its website and its mail side by side, so mail has to be able to go without the website. Two steps, both the
+project admin's (`store/mailbox_off.rs`, `api/mailbox_off.rs`). Neither needs the approval, and both work with the
+server's own switch for mailboxes off: they only take away.
+
+**1. Switch off** (`mailboxes disable`) **deletes nothing.** To the plane it is what a revoke does, through the same code, so there is one way
+to take a mail VM down:
+
+- Client sessions are cut at once and new ones refused. The VM is stopped, and its memory is given back once it is proven dead.
+- New mail to a mailbox gets `451`, so its senders' servers keep it and try again, most of them for some days, and then tell the sender. A
+  short pause loses nothing; that is why it isn't the revoke's `550`. Letters accepted before wait in the host's spool.
+- New submissions are refused. A letter the host had accepted for sending still goes.
+- Nightly copies go on, as for a VM that sleeps. An unfinished upgrade is undone, and an unfinished restore waits (§7). An export that runs ends as failed.
+- Mailboxes, passwords, limits and the change log stay. `mailboxes enable` starts the same VM from the same disk. It reserves the
+  memory anew, so on a full host it can be refused until there is room.
+- Switched off twice is switched off once. A plane that is `revoked` stays `revoked`, and one that is off becomes `revoked` by a revoke. No approval starts either.
+
+**2. Delete the mail** (`mailboxes delete`), only from `off` or `revoked` and with the project's name typed. In one transaction go the
+mailboxes, their passwords, the letters held for them, those of theirs accepted for sending that haven't gone yet, and their log, and the plane is put on record as deleted. The keeper then removes the VM
+and the mail disk, as it does after a project's deletion, and asks again each round until they are gone: a crash in between loses
+nothing, and no disk is deleted that the store doesn't name. Enabled again, the project gets new, empty
+mailboxes under another `mbx_id`, whose VM waits until the old one's files are gone.
+
+What stays: the project, its website, deployments, database and app disk; its mail domains with their keys, app mail and `[mail.inbound]`; the approval; the
+platform's domain, if it was granted (§9); how many mailboxes an operator lets it have; a pause of its sending. The copies made so far follow
+their own clock, about 30 days, as after a project's deletion ([disk-backups-design.md](disk-backups-design.md)).
+
+**Deleting a project that has mailboxes** wants a word about them. Without `delete_mailboxes=true` the API answers `409` with
+`code: "has_mailboxes"` and how many there are, and deletes nothing. A mailbox deleted less than 30 days ago counts, as it can still be brought back, and
+so do rows that can't be read. The question is asked in the transaction that deletes the project, so none made
+meanwhile goes unasked. The CLI then has the project's name typed (`--force` doesn't stand in for that, `--delete-mailboxes` does), and the console asks a second time. A CLI from before
+this prints the refusal, which says what to do.
+
+**Neither takes back a need** (§3.1). `mailboxes` and `platform-mail-domain` stay on the list also when the last mailbox of the platform is gone, so no build
+without them starts on this machine again.
 
 ## 9. The first mailbox: `joe.leaver@jkbase.app`
 

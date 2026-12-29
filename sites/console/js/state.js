@@ -16,6 +16,7 @@ export var state = {
   success: null,
   showNewProjectModal: false,
   deleteConfirm: false,
+  deleteMail: null, // the project to delete has mailboxes: {mailboxes: how many, null if unknown}
   revealedToken: null,
   revealedTokenReplaced: null, // this browser's old one: true ended, false ends at the next use, null not replaced
   // project detail

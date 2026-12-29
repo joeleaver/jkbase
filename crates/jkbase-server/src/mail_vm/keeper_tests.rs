@@ -159,6 +159,37 @@ async fn a_revoked_plane_gives_its_memory_back_once_its_vm_is_gone_and_keeps_its
     assert!(disk.exists());
 }
 
+/// Off and on again boots the same disk; its mail deleted, only the mail VM's files go.
+#[tokio::test]
+async fn off_keeps_the_disk_and_deleting_the_mail_takes_it_but_not_the_apps() {
+    let r = rig();
+    r.on().await;
+    std::fs::write(r.disk(), b"mail").unwrap();
+    let app = jkbase_common::storage::data_disk_image(r.dir.path(), "shop", VmRole::App);
+    std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+    std::fs::write(&app, b"app").unwrap();
+    let off = || r.store.disable_mailboxes("shop", "t1", 2).unwrap();
+    off();
+    r.round(true).await;
+    assert_eq!((r.vm().await, r.plane().reserved_mem_mib), (None, 0));
+    assert_eq!(std::fs::read(r.disk()).unwrap(), b"mail");
+    r.round(true).await;
+    assert_eq!(r.plane().state, PlaneState::Off, "and stays");
+    let old = enable(&r.store).mbx_id;
+    places::check(r.dir.path(), &r.plane()).unwrap();
+    off();
+    // Killed between the store's word and the removal: another keeper finds it on record.
+    r.store.delete_mailboxes("shop", "t1", 3).unwrap();
+    assert!(r.disk().exists());
+    let again = rig_of(r.dir, r.store);
+    again.round(true).await;
+    assert!(!again.disk().exists() && !again.disk().with_extension("mbx").exists());
+    assert!(again.store.mail_vms_to_remove().unwrap().is_empty());
+    assert_eq!(again.store.mail_vm_memory().unwrap().reserved_mib, 0);
+    assert_eq!(std::fs::read(&app).unwrap(), b"app");
+    assert_ne!(enable(&again.store).mbx_id, old);
+}
+
 /// Deleted and enabled again: the new plane never gets what the old one left.
 #[tokio::test]
 async fn a_replaced_plane_is_removed_before_the_new_one_starts() {
