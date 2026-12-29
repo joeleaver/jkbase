@@ -14,8 +14,8 @@ fn told_at_the_ports(p: &Pass, user: &User) -> [String; 2] {
     [imap, smtp].map(|said| said.unwrap_or_else(|| "signed in".into()))
 }
 
-/// What a round of the copy job comes to that finds the disk due, and does `outcome` with it. No copy's devices
-/// are there, or it would say whose are in the way.
+/// What a round of the copy job comes to that finds the disk due, and does `outcome` with it. No copy's snapshot
+/// was there, or it would say whose is in the way.
 fn round_that(outcome: &str) -> Value {
     json!({"done": [[ID, outcome]], "failed": [], "in_the_way": null})
 }

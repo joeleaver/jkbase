@@ -41,7 +41,7 @@ impl Devices for UpToTheFreeze {
     }
 }
 
-/// What the round did, in the words of its report: `in_the_way` is whose copy's devices are there, the running
+/// What the round did, in the words of its report: `in_the_way` is whose copy's snapshot is there, the running
 /// job's too. `config` needs a `work_dir` of its own, as loading one sweeps that. Blocks, and not on a runtime's
 /// thread.
 pub(crate) fn run(

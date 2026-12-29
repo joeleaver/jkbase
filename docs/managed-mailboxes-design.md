@@ -863,7 +863,7 @@ first check of each four weeks and in any after a bad one.
   - letters, a folder, an event and a contact were there, and an app password from before the copy still worked; one revoked after it didn't;
   - the letter that waited in the copy for the outside was on the owner's list and wasn't sent again, also not after a restart of the server;
   - until the steps were through both client ports said "later", what came in waited, nothing went out. A round of the copy job, run by the test
-    in the hold, found a copy due and left the disk alone for the hold's sake, and no copy's devices were there; once the hold was over
+    in the hold, found a copy due and left the disk alone for the hold's sake, and no copy's snapshot was there; once the hold was over
     the same round went on to freezing the disk, where the test stops it;
   - a mailbox made after the copy was there again, without the letter it had got; one that was due to be purged could be undeleted, with its letter;
   - mail went in and out, and the next nightly copy was made.
