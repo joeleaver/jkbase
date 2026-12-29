@@ -197,6 +197,9 @@ jobs:
       - name: mail layer's spam rules
         if: steps.scope.outputs.docs_only != 'true'
         run: python3 tools/stalwart/spam-rules.test.py
+      - name: mail server's source, what may be published
+        if: steps.scope.outputs.docs_only != 'true'
+        run: python3 tools/stalwart/source_check.test.py
       - name: CI scope selection (tools/ci/scope.py)
         if: steps.scope.outputs.docs_only != 'true'
         run: python3 tools/ci/scope.test.py

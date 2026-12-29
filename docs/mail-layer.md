@@ -9,6 +9,7 @@ before touching `images/stalwart/`, `tools/stalwart/` or `crates/jkbase-agent/sr
 tools/stalwart/source-archive.sh <stalwart-checkout> <commit> <dir>
 tools/stalwart/build.sh <dir>/stalwart-source-<commit>.tar.zst .firecracker/assets/stalwart
 ONLY=stalwart tools/build-base-layer.sh
+tools/stalwart/publish-source.sh <dir>/stalwart-source-<commit>.tar.zst .firecracker/assets/stalwart/build.json
 tools/ship-stalwart-layer.sh <host>
 ```
 
@@ -21,7 +22,33 @@ tools/ship-stalwart-layer.sh <host>
 3. **Layer:** `/opt/stalwart` as `stage.sh` lays it out, put in the store as `runtimes.stalwart`.
    The entry also has `engine_version`, `source_commit` and `source_sha256`. A full bake keeps it.
 
-**Keep the archive** for as long as any VM runs its layer: it is the source we have to offer.
+4. **Ship:** refused until anyone can download the source the layer was built from, with the SHA-256 it names.
+
+**Keep the archive**, and never delete its release, for as long as any VM runs its layer: it is the source we have to offer.
+
+## Publish the source
+
+Our mail server is a modified Stalwart, so its users must be offered the source of the version that runs (AGPL §13). It is
+published at `github.com/joeleaver/jkbase-mail-server`: one commit, one tag `v<version>-<first 12 of the commit>` and one
+release for each version. The repository has the source without the libraries; the release has the whole archive. The checkout's own
+history is never pushed: upstream's has files under the enterprise licence alone.
+
+`JKBASE_MAIL_SOURCE_URL` is `https://github.com/joeleaver/jkbase-mail-server/releases`: every version is there, so it is right
+for each VM, whichever layer it runs.
+
+Before each version, by hand:
+
+- **Read what changed since the last one, and compare it with upstream's newest release.** If a change, its comments or its
+  tests show how to attack servers that others run, don't publish and don't write it down in public: ask the operator, who
+  decides about telling upstream.
+- Bring `tools/stalwart/source-readme.md` up to date: it says what we changed.
+
+`publish-source.sh --dry-run` then runs every check without a login; without the flag it publishes. It refuses an archive that
+`build.json` doesn't say was built, code under the enterprise licence alone, a library whose licence isn't on its list, what looks like a secret, and
+any name on the operator's private list (`~/.config/jkbase/private-words`). It never changes a version that is there; run
+again after an interruption, it finishes the same one. At the end it downloads the archive as a stranger would.
+
+The repository was made once: public, with issues, wiki, projects and discussions off.
 
 ## Settings
 

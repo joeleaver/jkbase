@@ -1111,11 +1111,13 @@ Everyone who uses the service over the network is offered the source of the runn
 - **HTTP:** a `Link: <…>; rel="source"` header on DAV answers.
 - The setup page, the automatic-setup answers' documentation link, and the console's Mail pages.
 
-The URL serves an archive by fork commit, which the layer names: our source with every dependency's, and the build
+The URL leads to a public repository with a release for each version (Joe, 2026-12-29;
+[mail-layer.md](mail-layer.md), "Publish the source"). Each has an archive by fork commit, which the layer names: our source with every dependency's, and the build
 instructions. rhypedb is MIT or Apache-2.0, so linking it is fine. **Files under Stalwart's enterprise licence alone (77
 [M]), and the parts of other files marked so, are left out**, and the bake builds *from the archive*, which proves it is complete without them. An old archive stays
-as long as a VM runs its layer. The fork isn't published today and needn't be for the test mailbox, whose only user is the
-operator. It must be before the first other user.
+as long as a VM runs its layer. The licence needs it published before the first user other than the operator; a layer isn't
+shipped to a server before that either (`tools/ship-stalwart-layer.sh`). The fork's own history is never published: upstream's
+has files under the enterprise licence alone.
 
 ### 8.5 Export
 
@@ -1392,7 +1394,7 @@ All as recommended.
 2. **Up to a day of mail can be lost if the server's disk dies**, since copies are nightly. Accepted for the start; customers
    are told up front.
 3. **Publishing our Stalwart changes.** The licence requires offering them to every user, Joe aside. A downloadable archive per
-   version, no public repository, ready before the first customer.
+   version, ready before the first customer. Since 2026-12-29 in a public repository of its own (§8.4).
 4. **No forwarding to outside addresses, and holiday replies only after the first release.** Forwarding would send other people's
    spam under our name.
 5. **Passwords are generated, one per device; nobody picks their own.** Safer, and slightly less familiar.

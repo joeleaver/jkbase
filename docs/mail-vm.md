@@ -18,7 +18,7 @@ platform has its first mailbox only an operator can switch them on.
 | `iptables` with the `mangle` table and conntrack, `ebtables` with `nat`, `ebtables-save` | The fence is made with them, and no VM starts without it |
 | Kernel, rootfs and layers that every user can read and only root can write, on the filesystem of `<data-dir>` | They are hard-linked into the jail. A start names the file that isn't |
 | The mail layer in the store | `tools/ship-stalwart-layer.sh <host>`; `runtimes.stalwart` in `<data-dir>/baselayers/platform.json` |
-| `JKBASE_MAIL_SOURCE_URL` | Where users get the source of the mail server that runs (design §8.4). Plain `https`. Without it no VM starts |
+| `JKBASE_MAIL_SOURCE_URL` | Where users get the source of the mail server that runs: `https://github.com/joeleaver/jkbase-mail-server/releases` ([mail-layer.md](mail-layer.md)). Without it no VM starts |
 | `--smtp-hostname` on the mail edge | Without it the edge takes no mail from outside, for mailboxes either. **The server doesn't check it:** the edge says what its build can do, not how it is set up. Steps 3 and 6 of the [activation runbook](mail-activation-runbook.md) |
 | `JKBASE_MAIL_VM_BUDGET_MIB` | Memory for all of them together, 640 for each. 0, the default, lets no project have mailboxes |
 
