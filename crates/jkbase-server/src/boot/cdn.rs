@@ -2,7 +2,7 @@
 
 use super::supervise::spawn_supervised;
 use crate::cli::Args;
-use crate::key_pair_file::read_secret;
+use crate::secret_file::read_secret;
 use jkbase_cdn::Secret;
 use jkbase_cdn::bunny::Bunny;
 use jkbase_control::cdn::{Cdn, NoFilesAddress, purge_loop};
@@ -36,7 +36,7 @@ pub(crate) fn prepare(args: &Args, store: &Store) -> anyhow::Result<Option<Arc<C
         anyhow::bail!("--cdn-origin-host must be a hostname, without scheme or port");
     }
     let key = read_secret(file, "CDN provider key file")?;
-    let provider = Arc::new(Bunny::new(Secret::new(key.as_str()))?);
+    let provider = Arc::new(Bunny::new(Secret::new(key.expose()))?);
     tracing::info!(%origin, "cdn: configured");
     // Joined up with the files address when that lands (`jkbase_control::cdn::FilesAddress`).
     let files = Arc::new(NoFilesAddress);

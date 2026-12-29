@@ -32,21 +32,23 @@ fn every_activation_gets_a_fresh_id() {
 #[test]
 fn needs_redeploy_drops_the_entry_in_the_same_write() {
     let (store, _path) = tmp_db();
-    let mut p = project(&store, "a");
+    let p = project(&store, "a");
     project(&store, "b");
     store.record_served_deployment(&p, 1).unwrap();
     let b = store.get_project("b").unwrap().unwrap();
     let kept = store.record_served_deployment(&b, 1).unwrap();
 
-    p.state = ProjectState::Hibernated;
-    store.update_project(&p).unwrap();
+    store
+        .set_project_state(&p, ProjectState::Hibernated)
+        .unwrap();
     assert!(
         store.get_served_deployment("a").unwrap().is_some(),
         "hibernated still serves"
     );
 
-    p.state = ProjectState::NeedsRedeploy;
-    store.update_project(&p).unwrap();
+    store
+        .set_project_state(&p, ProjectState::NeedsRedeploy)
+        .unwrap();
     assert_eq!(store.get_served_deployment("a").unwrap(), None);
     assert_eq!(
         store.list_served_deployments().unwrap(),
@@ -82,21 +84,19 @@ fn delete_drops_the_entry_and_a_stale_incarnation_cannot_write_one() {
 #[test]
 fn an_entry_lands_only_for_the_version_the_row_serves() {
     let (store, _path) = tmp_db();
-    let mut p = project(&store, "a");
+    let p = project(&store, "a");
     let e = store.record_served_deployment(&p, 2).unwrap_err();
     assert!(e.downcast_ref::<NotServing>().is_some(), "{e}");
     assert_eq!(store.get_served_deployment("a").unwrap(), None);
 
     // A row that moves `current_version` off the entry drops it in the same write.
     let v1 = store.record_served_deployment(&p, 1).unwrap();
-    p.current_version = Some(2);
-    store.update_project(&p).unwrap();
+    store.activate_version(&p, 2).unwrap();
     assert_eq!(store.get_served_deployment("a").unwrap(), None);
     // And the old entry can't be put back until the row is on its version again.
     let e = store.put_served_deployment(&p, &v1).unwrap_err();
     assert!(e.downcast_ref::<NotServing>().is_some(), "{e}");
-    p.current_version = Some(1);
-    store.update_project(&p).unwrap();
+    store.activate_version(&p, 1).unwrap();
     store.put_served_deployment(&p, &v1).unwrap();
     assert_eq!(store.get_served_deployment("a").unwrap(), Some(v1));
 }

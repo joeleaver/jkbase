@@ -71,7 +71,7 @@ pub(super) async fn deactivate_host(state: &AppState, host: &str) {
 /// any cached `*.x` (or a pending host whose row was since dropped) would come back
 /// "verified" after a rollback.
 pub(super) fn refresh_domain_cache(state: &AppState, project_id: &str) -> anyhow::Result<()> {
-    if let Some(mut project) = state.store.get_project(project_id)? {
+    if let Some(project) = state.store.get_project(project_id)? {
         let mut hosts: Vec<String> = state
             .store
             .list_domains_for_project(project_id)?
@@ -82,8 +82,7 @@ pub(super) fn refresh_domain_cache(state: &AppState, project_id: &str) -> anyhow
             .collect();
         hosts.sort();
         if project.domains != hosts {
-            project.domains = hosts;
-            state.store.update_project(&project)?;
+            state.store.set_project_domains(&project, hosts)?;
         }
     }
     Ok(())

@@ -1,16 +1,12 @@
 //! An S3-style access key pair from a root-only drop-in (never a flag, so it never shows in `ps`
 //! or a unit file). Env-file lines `AWS_ACCESS_KEY_ID=…` and `AWS_SECRET_ACCESS_KEY=…`, each
-//! exactly once; blank lines and `#` comments allowed, anything else refused. The file must be
-//! a regular file (a symlink is refused, never followed), owned by root or this server's user
-//! (no one else could have planted or edited it), and readable by no one else (0600 or tighter), checked on the opened file itself so nothing
-//! can swap it between the check and the read. Errors name the file and the line number,
-//! never a line's content.
-//! Used for SES (managed mail) and the off-host backup bucket; [`read_secret`], with the same rules
-//! for the file, for the CDN provider's key.
+//! exactly once; blank lines and `#` comments allowed, anything else refused. The file itself must
+//! pass [`crate::secret_file`]'s checks. Errors name the file and the line number, never a line's
+//! content.
+//! Used for SES (managed mail) and the off-host backup bucket.
 
+use crate::secret_file::read_private;
 use anyhow::{Context, Result, bail};
-use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -29,61 +25,8 @@ impl std::fmt::Debug for KeyPair {
 
 /// Read the key pair at `path`; `what` names it in errors ("SES", "backup S3").
 pub(crate) fn read_key_pair(path: &Path, what: &str) -> Result<KeyPair> {
-    let what = format!("{what} credentials file");
-    let text = read_private(path, &what)?;
-    parse(&text).with_context(|| format!("{what} {}", path.display()))
-}
-
-/// The one-line secret in the file at `path`, without the newline an editor or `echo` leaves.
-/// `what` names it in errors.
-pub(crate) fn read_secret(path: &Path, what: &str) -> Result<Zeroizing<String>> {
-    let text = read_private(path, what)?;
-    let value = text.trim();
-    if value.is_empty() {
-        bail!("{what} {} is empty", path.display());
-    }
-    if value.chars().any(char::is_control) {
-        bail!("{what} {} must hold one line and nothing else", path.display());
-    }
-    Ok(Zeroizing::new(value.to_string()))
-}
-
-/// The text of the file at `path`, if it is as this module's rules want it.
-fn read_private(path: &Path, what: &str) -> Result<Zeroizing<String>> {
-    let ctx = || format!("reading {what} {}", path.display());
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| format!("{} (a symlink is refused)", ctx()))?;
-    let meta = file.metadata().with_context(ctx)?;
-    if !meta.file_type().is_file() {
-        bail!(
-            "{what} {} is not a regular file",
-            path.display()
-        );
-    }
-    // SAFETY: geteuid has no preconditions and can't fail.
-    if !owner_trusted(meta.uid(), unsafe { libc::geteuid() }) {
-        bail!(
-            "{what} {} must be owned by root or this server's user",
-            path.display()
-        );
-    }
-    if meta.mode() & 0o077 != 0 {
-        bail!(
-            "{what} {} is readable by group or other; chmod 0600 it",
-            path.display()
-        );
-    }
-    let mut text = Zeroizing::new(String::new());
-    file.read_to_string(&mut text).with_context(ctx)?;
-    Ok(text)
-}
-
-/// Only root or the server itself may own the file: anyone else who owns it can rewrite it.
-fn owner_trusted(owner: u32, euid: u32) -> bool {
-    owner == 0 || owner == euid
+    let text = read_private(path, &format!("{what} credentials file"))?;
+    parse(&text).with_context(|| format!("{what} credentials file {}", path.display()))
 }
 
 pub(crate) fn parse(text: &str) -> Result<KeyPair> {
@@ -182,14 +125,5 @@ mod tests {
         std::fs::create_dir(&sub).unwrap();
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(read_key_pair(&sub, "test").is_err());
-    }
-
-    #[test]
-    fn only_root_or_the_server_may_own_it() {
-        assert!(owner_trusted(0, 1000));
-        assert!(owner_trusted(1000, 1000));
-        assert!(owner_trusted(0, 0));
-        assert!(!owner_trusted(1001, 1000));
-        assert!(!owner_trusted(1000, 0));
     }
 }

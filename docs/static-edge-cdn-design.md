@@ -100,6 +100,8 @@ never happened. Instead:
   compressed copies before its name can be claimed again.
 - No entry means no static answer from the proxy. Suspended, deleted and needs-redeploy projects have no
   entry and take today's path.
+- An entry withdrawn for an activation or a needed redeploy leaves its ID in the store, serving nothing. The
+  access map is bound to it (Part B, "When the map changes").
 - Pruning an old version while a file is being sent is safe: the open file stays readable.
 
 ### Opening tenant files on the host
@@ -221,8 +223,9 @@ deploy that ships Part A ships that too, and needs Joe's yes.
 ### What a tenant writes
 
 Putting files on the CDN takes three steps: put the files in a bucket, mark where they are public, and switch
-the CDN on. Two settings in `jkbase.toml` do the last two. They take effect at the deploy's commit point, never
-earlier, so a refused deploy doesn't change them:
+the CDN on. Two settings in `jkbase.toml` do the last two. What they open opens at the deploy's commit point, never
+earlier, and a refused deploy changes nothing (what a deploy closes, it closes a little sooner: "When the map
+changes"):
 
 ```toml
 # Public files: keys under these prefixes may be read by anyone, unless a deeper prefix says otherwise.
@@ -302,8 +305,9 @@ none keeps a list of its own.
 
 - The map takes a bucket and prefix to **exactly one class**: `public`, `signed`, `site <name>` or `private`. A
   deploy builds it from `[storage.public]`, `[storage.signed]`, `[storage.private]` and the bucket of every
-  bucket-served site (Part D). A prefix named twice, anywhere in these, refuses the deploy. That is the map's
-  only check.
+  bucket-served site (Part D). A prefix named twice, anywhere in these, refuses the deploy. So does a public or
+  signed prefix that overlaps a `[storage.slow]` one in the same bucket, even with a private hole around the slow
+  files: slow files are never read by strangers.
 - A key's class is the class of the **longest** prefix that matches it, as the deeper route wins in Part A. With
   no match it is private. So every key has one class, and nesting is safe: with `releases/` public and
   `releases/beta/` signed, `releases/beta/x` is signed and nothing else. `[storage.private]` makes holes, so
@@ -320,6 +324,10 @@ Each anonymous path serves **one class only**, and answers any other key as a mi
 | The signed address, `<project>.signed.jkbase.app`, and its CDN zone | `signed`, with a valid link |
 | A bucket-served site (Part D) | `site <that name>`. Anything else goes to its `fallback` server |
 
+**Each of them also refuses a file whose own storage class is slow,** whatever the map says. A file already in the
+slow tier stays there after its prefix leaves `[storage.slow]`, so a later deploy may make that prefix public
+while slow files still sit under it. The overlap check at the deploy can't see those.
+
 A tenant domain for an address serves the same class as the address. Switching the CDN on or off changes which
 machine answers an address, never which class it serves, so it can't open or close a key.
 
@@ -328,18 +336,49 @@ Every other path acts with the owner's authority, and the map doesn't limit it: 
 decides only what strangers may read. A new path must be one of the two kinds: it serves exactly one class and
 asks the map on every request, or it needs the owner's authority.
 
-**When the map changes.** It takes effect at the deploy's commit point, never earlier, so a refused deploy never
-changes it. The deploy copy runs before that point, under the map still in force, so it refuses to write any key
+**When the map changes.** A deploy widens it at its commit point, never earlier. It narrows it before the
+switch-over, up to about 80 seconds before the commit point:
+
+- **Staging.** Before anything moves, the new version's map is stored beside the one in force. From then on, a key
+  has a class only if both maps give it, whether the project is still on the old version or already on the new one.
+  If the map can't be stored, the deploy is refused. Narrowing can't wait for the version to move: the files on
+  disk and the version number change one after the other, and a crash between them would leave the old, wider map
+  over the new version.
+- **Commit point.** The new map alone comes into force, in the same write that records the deployment the project
+  now serves. Both are written or neither.
+- So a crash anywhere, or any failed write, leaves the narrower of the two until the next deploy. It can close a
+  file for longer than needed, never leave one open that the new version closes.
+- A refused deploy puts the old map back, last of all: after the old version, and after the old slow set. A file
+  is never slow and public at once. Until then the map may have been narrower, never wider.
+- A schema push brings no map of its own and carries over the one in force, the narrower of the two included.
+
+**The map is bound to the deployment that set it, not only to a version number.** An older server knows nothing of
+the map. It could deploy a version that closes files, then roll back to the one the map was made for, and the
+number alone would look right again. So the map names the never-reused deployment ID (Part A) of its activation,
+and is in force only while that ID is the one stored for the project. An older server's deploy or rollback
+replaces the ID, and one that it doesn't finish removes it. Every key is then private until the project is deployed
+again. An older server that only ran, slept and woke the project changes nothing. This holds for servers that
+know the ID: those from before 2026-12-17 (#191) never touch it. After going back that far, deploy every project
+with public or signed files again.
+
+While an activation is under way, or the project needs a redeploy, the project serves no deployment but its ID stays
+stored as withdrawn, so the map holds. If an older server starts in that state, it deletes the ID, and the map ends.
+
+The map in force is stored on its own, not read from the live version. It is bound to the project, so a project
+that takes a deleted one's name starts with everything private. **It is cleared when the control store is restored
+on a new machine:** the restored copy may hold an older, wider map, and every project must be deployed again there
+anyway, which sets it.
+
+The deploy copy runs before the switch-over, under the map still in force, so it refuses to write any key
 whose class is wider now than under the new map (for example, public now and signed after the deploy). Such a
-deploy fails with a message: deploy the narrower map first, then the files. The map in force is stored on its own (this is the stored public set, now holding every class),
-written at each commit point.
+deploy fails with a message: deploy the narrower map first, then the files.
 
 **A rollback can narrow the map, never widen it.** After a rollback, a key keeps its class only if the map in
 force **right now** and the older version's map both give it that class. Otherwise it becomes private. The
-older map is used only to take classes away. Repeated rollbacks can therefore never bring back a class removed
-in between, and a key can never move from signed to public. So rolling back undoes an accidental publish, but
-rolling back to a version that published a whole bucket doesn't also publish private files uploaded since. To
-widen again, deploy.
+older map is used only to take classes away, and a version without one gives no key a class. Repeated rollbacks
+can therefore never bring back a class removed in between, and a key can never move from signed to public. So
+rolling back undoes an accidental publish, but rolling back to a version that published a whole bucket doesn't
+also publish private files uploaded since. To widen again, deploy.
 
 **A key that changes class** is purged, by prefix, from the CDN zone of its old class, and dropped from the
 memory cache (Parts A and D). Its old address stops answering at once, since each request asks the map. Until
@@ -642,7 +681,7 @@ fallback = "web"                 # required: the server that answers what the bu
   isn't running, the agent answers 503 rather than falling through to static files.
 - The site's bucket and prefix are an entry in the access map (Part B), with the class `site pages`. So they
   follow its rules: own root only, the prefix ends in `/` (`site/public/` can't also serve
-  `site/public-drafts/`), the class takes effect at the commit point, and a rollback can narrow it, never widen
+  `site/public-drafts/`), the class opens files at the commit point, and a rollback can narrow it, never widen
   it. A deeper entry, such as a signed `site/public/members/`, takes those keys out of the site.
 - Routes still win by depth, as in Part A: `/admin` goes straight to the server without a bucket lookup.
   Methods other than GET and HEAD, and upgrades, always go to the VM.

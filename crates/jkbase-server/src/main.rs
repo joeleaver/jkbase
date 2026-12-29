@@ -73,6 +73,7 @@ mod project_facts;
 mod rootfs_cas;
 mod routes;
 mod scheduler;
+mod secret_file;
 mod self_fence;
 mod shutdown;
 mod sleeps;
@@ -131,13 +132,15 @@ fn main() -> Result<()> {
     // and thus any worker thread or fork+exec child (jailer/FC/buildpack) — exists. remove_var is
     // racy under threads (edition 2024) and an un-CLOEXEC'd :443 fd would leak into a tenant FC.
     socket_activation::init();
+    // Same prologue, same reason: the secrets leave the environment before a child can inherit them.
+    let env_secrets = secret_file::EnvSecrets::take(cli::SECRET_ENV)?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(async_main())
+        .block_on(async_main(env_secrets))
 }
 
-async fn async_main() -> Result<()> {
+async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("failed to install rustls crypto provider");
@@ -177,7 +180,10 @@ async fn async_main() -> Result<()> {
     log_lines::init();
     tokio::spawn(log_lines::sign_of_life());
 
-    let args = Args::parse();
+    let mut args = Args::parse();
+    args.load_secrets(&env_secrets)?;
+    drop(env_secrets);
+    let args = args;
 
     // HA cluster identity (P0/P2) + [substrate] backend selection. The host id is the
     // configured --host-id, else the system hostname (single-node default); it names

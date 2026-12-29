@@ -1,6 +1,7 @@
 //! Command-line surface of `jkbase-server`: the run-time [`Args`], their up-front validation,
 //! and the host facts resolved from them (host id, guest kernel).
 
+use crate::secret_file::{EnvSecrets, Secret, resolve};
 use anyhow::Result;
 use clap::Parser;
 use std::path::PathBuf;
@@ -10,6 +11,13 @@ use tracing::warn;
 /// (a 2 GiB upload, its unpacked tree) plus the control store and logs, so no setting can
 /// hand build VMs the disk those writes need.
 pub(crate) const MIN_BUILD_DISK_FLOOR_GIB: u64 = 4;
+
+/// The secrets the environment may still carry (`main` takes them out of it before any thread
+/// exists). Kept so an upgrade alone breaks nothing; the `_FILE` form is the one to use.
+pub(crate) const SECRET_ENV: &[&str] = &[CLOUDFLARE_TOKEN, TSIG_SECRET, ADMIN_TOKEN];
+const CLOUDFLARE_TOKEN: &str = "CLOUDFLARE_API_TOKEN";
+const TSIG_SECRET: &str = "RFC2136_TSIG_SECRET";
+const ADMIN_TOKEN: &str = "JKBASE_ADMIN_TOKEN";
 
 #[derive(Parser)]
 #[command(name = "jkbase-server", about = "jkbase platform server")]
@@ -53,8 +61,15 @@ pub(crate) struct Args {
     pub(crate) acme_dns_provider: String,
 
     // --- Cloudflare provider (ACME_DNS_PROVIDER=cloudflare) ---
-    #[arg(long, env = "CLOUDFLARE_API_TOKEN")]
-    pub(crate) cloudflare_token: Option<String>,
+    /// Cloudflare API token, as a value: every local user can read it in `ps`. Hidden, kept for
+    /// setups that have it.
+    #[arg(long, hide = true)]
+    pub(crate) cloudflare_token: Option<Secret>,
+
+    /// File holding the Cloudflare API token, alone on one line: a regular file owned by root
+    /// (or this server's user), mode 0600. Not together with `CLOUDFLARE_API_TOKEN`.
+    #[arg(long, env = "CLOUDFLARE_API_TOKEN_FILE")]
+    pub(crate) cloudflare_token_file: Option<PathBuf>,
 
     #[arg(long, env = "CLOUDFLARE_ZONE_ID")]
     pub(crate) cloudflare_zone_id: Option<String>,
@@ -75,9 +90,14 @@ pub(crate) struct Args {
     #[arg(long, env = "RFC2136_TSIG_NAME")]
     pub(crate) rfc2136_tsig_name: Option<String>,
 
-    /// TSIG shared secret, base64-encoded (as in a BIND key file).
-    #[arg(long, env = "RFC2136_TSIG_SECRET")]
-    pub(crate) rfc2136_tsig_secret: Option<String>,
+    /// TSIG shared secret, as a value: see `cloudflare_token`.
+    #[arg(long, hide = true)]
+    pub(crate) rfc2136_tsig_secret: Option<Secret>,
+
+    /// File holding the TSIG shared secret, base64-encoded (as in a BIND key file). Same rules
+    /// as `--cloudflare-token-file`. Not together with `RFC2136_TSIG_SECRET`.
+    #[arg(long, env = "RFC2136_TSIG_SECRET_FILE")]
+    pub(crate) rfc2136_tsig_secret_file: Option<PathBuf>,
 
     /// TSIG algorithm: hmac-sha256 (default) | hmac-sha384 | hmac-sha512.
     #[arg(long, env = "RFC2136_TSIG_ALGORITHM", default_value = "hmac-sha256")]
@@ -223,13 +243,18 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 10 * 1024 * 1024 * 1024)]
     pub(crate) build_mirror_max_bytes: u64,
 
-    /// Platform-operator admin token. When set, a `POST /projects/{id}/quota`
+    /// The admin token, as a value: see `cloudflare_token`.
+    #[arg(long, hide = true)]
+    pub(crate) admin_token: Option<Secret>,
+
+    /// File holding the platform-operator admin token. When set, a `POST /projects/{id}/quota`
     /// bearing `X-Admin-Token: <this>` may raise per-project limits ABOVE the
     /// platform defaults and target any project. Unset (default) = no admin path:
     /// every tenant stays clamped to defaults. This is an OPERATOR credential,
-    /// not a tenant privilege — keep it out of tenant reach.
-    #[arg(long, env = "JKBASE_ADMIN_TOKEN")]
-    pub(crate) admin_token: Option<String>,
+    /// not a tenant privilege — keep it out of tenant reach. Same rules as
+    /// `--cloudflare-token-file`. Not together with `JKBASE_ADMIN_TOKEN`.
+    #[arg(long, env = "JKBASE_ADMIN_TOKEN_FILE")]
+    pub(crate) admin_token_file: Option<PathBuf>,
 
     // --- Managed mail (docs/managed-mail-design.md) ---
     /// Where jkbase's own mail DNS records live (DKIM keys, bounce domains). Default `m.{domain}`.
@@ -416,6 +441,35 @@ pub(crate) struct Args {
     pub(crate) static_edge_read_iops: u32,
 }
 
+impl Args {
+    /// Settle each secret from its flag, the environment (`env`) or its file, leaving it in the
+    /// value field its users read. Any fault stops the boot.
+    pub(crate) fn load_secrets(&mut self, env: &EnvSecrets) -> Result<()> {
+        for (name, value, file) in [
+            (
+                CLOUDFLARE_TOKEN,
+                &mut self.cloudflare_token,
+                &self.cloudflare_token_file,
+            ),
+            (
+                TSIG_SECRET,
+                &mut self.rfc2136_tsig_secret,
+                &self.rfc2136_tsig_secret_file,
+            ),
+            (ADMIN_TOKEN, &mut self.admin_token, &self.admin_token_file),
+        ] {
+            let flag = value.take();
+            if flag.is_some() {
+                warn!(
+                    "{name} is given as an argument, which every local user can read in `ps`; use {name}_FILE"
+                );
+            }
+            *value = resolve(name, flag.or_else(|| env.get(name)), file.as_deref())?;
+        }
+        Ok(())
+    }
+}
+
 /// `--static-edge`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum StaticEdgeArg {
@@ -513,5 +567,83 @@ mod tests {
             parse_floor(&MIN_BUILD_DISK_FLOOR_GIB.to_string()).unwrap(),
             MIN_BUILD_DISK_FLOOR_GIB
         );
+    }
+
+    const BASE: [&str; 5] = ["jkbase-server", "--fc-dir", "/fc", "--agent-bin", "/agent"];
+
+    fn load(more: &[&str], env: &[(&'static str, &str)]) -> Result<Args> {
+        let mut args = Args::try_parse_from(BASE.iter().chain(more))?;
+        args.load_secrets(&EnvSecrets::of(env))?;
+        Ok(args)
+    }
+
+    fn values(a: &Args) -> [Option<&str>; 3] {
+        [&a.cloudflare_token, &a.rfc2136_tsig_secret, &a.admin_token]
+            .map(|s| s.as_ref().map(Secret::expose))
+    }
+
+    /// Each secret lands in its own field, whichever way it came, and never in two ways at once.
+    #[test]
+    fn each_secret_comes_from_its_env_its_file_or_its_flag() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("{name}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let (cf, tsig, admin) = (file("cf"), file("tsig"), file("admin"));
+        let all = [Some("cf"), Some("tsig"), Some("admin")];
+        let env = [
+            (CLOUDFLARE_TOKEN, "cf"),
+            (TSIG_SECRET, "tsig"),
+            (ADMIN_TOKEN, "admin"),
+        ];
+        let files = [
+            ["--cloudflare-token-file", &cf],
+            ["--rfc2136-tsig-secret-file", &tsig],
+            ["--admin-token-file", &admin],
+        ];
+
+        assert_eq!(values(&load(&[], &[]).unwrap()), [None; 3]);
+        assert_eq!(values(&load(&[], &env).unwrap()), all);
+        assert_eq!(values(&load(&files.concat(), &[]).unwrap()), all);
+        let flags = [
+            "--cloudflare-token=cf",
+            "--rfc2136-tsig-secret=tsig",
+            "--admin-token=admin",
+        ];
+        assert_eq!(values(&load(&flags, &[]).unwrap()), all);
+        // As before: the flag wins over the environment.
+        let a = load(&["--admin-token=flag"], &env).unwrap();
+        assert_eq!(values(&a)[2], Some("flag"));
+
+        for (n, name) in SECRET_ENV.iter().enumerate() {
+            for both in [
+                load(&files[n], &[env[n]]),
+                load(&[files[n][0], files[n][1], flags[n]], &[]),
+            ] {
+                let said = format!("{:#}", both.err().unwrap());
+                assert_eq!(
+                    said,
+                    format!("{name} and {name}_FILE are both set; keep only {name}_FILE")
+                );
+            }
+        }
+        assert!(load(&["--admin-token-file", "/nonexistent/admin"], &[]).is_err());
+    }
+
+    /// clap prints the current value of a setting's env in `--help`: no secret may have one.
+    #[test]
+    fn clap_knows_only_the_paths() {
+        use clap::CommandFactory;
+        let cmd = Args::command();
+        let known: Vec<_> = cmd.get_arguments().filter_map(|a| a.get_env()).collect();
+        for name in SECRET_ENV {
+            assert!(!known.contains(&std::ffi::OsStr::new(name)), "{name}");
+            let file = format!("{name}_FILE");
+            assert!(known.contains(&std::ffi::OsStr::new(&file)), "{file}");
+        }
     }
 }

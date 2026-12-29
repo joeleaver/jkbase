@@ -105,7 +105,9 @@ pub(super) const DB_DEPLOYED_TIER: TableDefinition<&str, &[u8]> = TableDefinitio
 pub(super) const DEPLOY_VERSION_HWM: TableDefinition<&str, u64> = TableDefinition::new("deploy_version_hwm");
 /// The deployment each project SERVES (`project_id` → JSON
 /// [`jkbase_common::served_deployment::ServedDeployment`]): written at an activation's commit
-/// point (deploy or rollback), never before, and absent for a needs-redeploy or deleted project.
+/// point (deploy or rollback), never before, and absent for a deleted project. While an activation
+/// is under way, or the project needs a redeploy, only the entry's id stays: "withdrawn", serving
+/// nothing (`served_deployments`).
 /// The proxy's version table is rebuilt from it at boot. Removed in the same transaction that
 /// tombstones the project, so no entry outlives its incarnation.
 pub(super) const SERVED_DEPLOYMENTS: TableDefinition<&str, &[u8]> =
@@ -359,6 +361,10 @@ pub(super) const PROJECTS_BY_OWNER: TableDefinition<&str, &[u8]> =
 /// rollback never touches it. Kept out of the deployment tree so it doesn't follow `live`.
 /// Absent = nothing slow. Purged on teardown.
 pub(super) const SLOW_SETS: TableDefinition<&str, &[u8]> = TableDefinition::new("slow_sets");
+/// Who may read each project's stored files, `project_id` → `access_map::AccessRow`: the map in
+/// force, and beside it the one an activation staged. In force only while [`SERVED_DEPLOYMENTS`]
+/// holds the id it names. Absent = every key private. Purged on teardown, and cleared on a new host: a restored copy may hold an older, wider map.
+pub(super) const ACCESS_MAPS: TableDefinition<&str, &[u8]> = TableDefinition::new("access_maps");
 /// Early-deletion ledger, `{owner}\0{write_day:010}\0{project_id}` → [`super::LedgerRow`]: slow
 /// bytes deleted before their 30-day minimum, still counted until write time + 30 days. Keyed by
 /// OWNER (the tenant, see [`super::ledger_owner`]) so it outlives the project. Never purged with
@@ -491,6 +497,7 @@ pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     PROJECT_TOMBSTONES,
     PROJECT_DATA_KEYS,
     SLOW_SETS,
+    ACCESS_MAPS,
     SLOW_LEDGER,
     REMOTE_DELETE_QUEUE,
     REMOTE_DELETE_DUE,

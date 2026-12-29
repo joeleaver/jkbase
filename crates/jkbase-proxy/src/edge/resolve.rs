@@ -10,6 +10,7 @@
 use super::beneath::{self, Entry};
 use super::disk::TenantFile;
 use super::request::EdgeRequest;
+use super::tables::TableCache;
 use hyper::StatusCode;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use jkbase_common::served_deployment::ServedDeployment;
@@ -18,14 +19,15 @@ use jkbase_routing::policy::{
 };
 use jkbase_routing::tables::MAX_TABLE_BYTES;
 use jkbase_routing::{
-    Caller, Decision, Found, Request, SitePath, StaticAnswer, StaticRoot, Step, Tables, VmReason,
-    folder_location,
+    Caller, Decision, Found, Request, SitePath, StaticAnswer, StaticRoot, StaticTarget, Step,
+    Tables, VmReason, folder_location,
 };
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 /// Why the edge leaves a request to the VM.
@@ -86,6 +88,7 @@ fn plain_component(id: &str) -> bool {
 /// Resolve `req` for `project_id`, serving `served`, from the hosting root `hosting`.
 pub(crate) fn resolve(
     hosting: BorrowedFd<'_>,
+    cache: &TableCache,
     project_id: &str,
     served: &ServedDeployment,
     req: &EdgeRequest,
@@ -97,21 +100,19 @@ pub(crate) fn resolve(
     let Some(root) = beneath::open_dir(hosting, &tree) else {
         return Resolved::Vm(Declined::NoTree);
     };
-    let Some(tables) = load_tables(root.as_fd()) else {
+    let id = &served.deployment_id;
+    let known = cache.get(id).unwrap_or_else(|| {
+        let (tables, bytes) = load_tables(root.as_fd());
+        let tables = tables.map(Arc::new);
+        cache.put(id, tables.clone(), bytes);
+        tables
+    });
+    let Some(tables) = known else {
         return Resolved::Vm(Declined::Tables);
     };
-    let request = Request {
-        caller: Caller::Edge,
-        method: req.method,
-        path: &req.path,
-        upgrade: req.upgrade,
-        host_site: req.host_site.as_deref(),
-    };
-    let target = match tables.decide(&request) {
-        Decision::Static(target) => target,
-        Decision::Vm(reason) => return Resolved::Vm(Declined::Routing(reason)),
-        // Only `Caller::Vm` gets these; treat one as "not certain".
-        _ => return Resolved::Vm(Declined::Unsure),
+    let target = match decide(&tables, req) {
+        Ok(target) => target,
+        Err(why) => return Resolved::Vm(why),
     };
     let (site_dir, label) = match target.root {
         StaticRoot::Site(site) => {
@@ -144,12 +145,54 @@ pub(crate) fn resolve(
     resolved
 }
 
+/// Why the edge leaves `req` to the VM, when the deployment's tables are at hand and say so: no
+/// I/O, so the app's own requests cost no turn on the read pool.
+pub(crate) fn declined_by_known(
+    cache: &TableCache,
+    served: &ServedDeployment,
+    req: &EdgeRequest,
+) -> Option<Declined> {
+    match cache.get(&served.deployment_id)? {
+        Some(tables) => decide(&tables, req).err(),
+        None => Some(Declined::Tables),
+    }
+}
+
+fn decide<'t>(tables: &'t Tables, req: &'t EdgeRequest) -> Result<StaticTarget<'t, 't>, Declined> {
+    let request = Request {
+        caller: Caller::Edge,
+        method: req.method,
+        path: &req.path,
+        upgrade: req.upgrade,
+        host_site: req.host_site.as_deref(),
+    };
+    match tables.decide(&request) {
+        Decision::Static(target) => Ok(target),
+        Decision::Vm(reason) => Err(Declined::Routing(reason)),
+        // Only `Caller::Vm` gets these; treat one as "not certain".
+        _ => Err(Declined::Unsure),
+    }
+}
+
+/// The tables ([`parse_tables`]) and the bytes read for them.
+fn load_tables(root: BorrowedFd<'_>) -> (Option<Tables>, usize) {
+    let read = |name| beneath::read_small(root, name, MAX_TABLE_BYTES);
+    let (Ok(routes), Ok(sites)) = (read("_routes.json"), read("_sites.json")) else {
+        return (None, 0);
+    };
+    let bytes = [&routes, &sites].map(|t| t.as_ref().map_or(0, Vec::len));
+    let tables = parse_tables(root, routes.as_deref(), sites.as_deref());
+    (tables, bytes.iter().sum())
+}
+
 /// Both routing tables, strictly, minus the sites whose folder the tree doesn't have (as the
 /// agent drops them). `None` when a table is refused or a site folder isn't certain.
-fn load_tables(root: BorrowedFd<'_>) -> Option<Tables> {
-    let routes = beneath::read_small(root, "_routes.json", MAX_TABLE_BYTES).ok()?;
-    let sites = beneath::read_small(root, "_sites.json", MAX_TABLE_BYTES).ok()?;
-    let mut tables = Tables::parse(routes.as_deref(), sites.as_deref()).ok()?;
+fn parse_tables(
+    root: BorrowedFd<'_>,
+    routes: Option<&[u8]>,
+    sites: Option<&[u8]>,
+) -> Option<Tables> {
+    let mut tables = Tables::parse(routes, sites).ok()?;
     tables
         .retain_sites(
             |site| match beneath::lookup(root, [OsStr::new(&site.dir_name())]) {
