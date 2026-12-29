@@ -5,7 +5,7 @@
 //! The per-target artifact cache (`targets/`) follows the same rule: an unchanged rebuild of the
 //! same incarnation is a reuse, the re-registered slug's byte-identical deploy is NOT.
 //!
-//!   cargo test -p jkbase-server --no-run
+//!   cargo test -p jkbase-build --no-run
 //!   sudo env JKB_DATA=… JKB_FC_RELEASE=… <test-bin> --ignored --nocapture \
 //!       rust_cache_lineage_survives_rebuilds_not_slug_reuse
 

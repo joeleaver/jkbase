@@ -12,7 +12,7 @@ use super::*;
 /// hand-rolled one) composes with the shared store layers and serves through the
 /// production runtime path.
 ///
-///   cargo test -p jkbase-server --no-run
+///   cargo test -p jkbase-build --no-run
 ///   sudo env JKB_DATA=/abs/jkbob JKB_FC_RELEASE=/abs/.firecracker/release-v1.15.1-x86_64 \
 ///       JKB_BASELAYERS=/abs/.firecracker/baselayers \
 ///       JKB_AGENT=/abs/target/x86_64-unknown-linux-musl/release/jkbase-agent \
@@ -56,7 +56,7 @@ async fn bun_layered_pipeline_to_http_200() {
 /// 200 proves the dependency was fetched through the proxy AND the app runs with
 /// it. This is the gate before any non-trivial app can be deployed.
 ///
-///   cargo test -p jkbase-server --no-run
+///   cargo test -p jkbase-build --no-run
 ///   sudo tools/setup-build-net.sh   # once: provision jkbuild0 + the firewall
 ///   sudo env JKB_DATA=… JKB_FC_RELEASE=… JKB_BASELAYERS=… JKB_AGENT=… \
 ///       <test-bin> --ignored --nocapture bun_networked_pipeline_to_http_200
@@ -145,7 +145,7 @@ async fn assert_app_layer_pruned(staged: &Path) {
 /// offline (post-seal). Without `node` in the toolchain this build FAILS — this is
 /// the guard against regressing the `nodejs` apk in build-bun.apko.yaml.
 ///
-///   cargo test -p jkbase-server --no-run
+///   cargo test -p jkbase-build --no-run
 ///   sudo tools/setup-build-net.sh   # once: provision jkbuild0 + the firewall
 ///   sudo env JKB_DATA=… JKB_FC_RELEASE=… \
 ///       <test-bin> --ignored --nocapture bun_networked_solid_vite_build

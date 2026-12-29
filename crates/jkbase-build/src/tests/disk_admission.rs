@@ -3,13 +3,11 @@
 //! a VM checked against its slot, and the capture bound handed to the VM.
 
 use super::*;
-use crate::build_disk_budget::{BuildDiskBudget, DiskSample, FixedProbe};
 use crate::admission::{DiskNeed, Drives, admit, disk_need};
-use crate::job_need::{
-    JobNeed, Planned, SOURCE_IMAGE_HEADROOM_MIB, fixed, job_need,
-};
-use crate::workspace::{BLOCK, file_cost, unpack};
+use crate::build_disk_budget::{BuildDiskBudget, DiskSample, FixedProbe};
 use crate::fair_admission::Want;
+use crate::job_need::{JobNeed, Planned, SOURCE_IMAGE_HEADROOM_MIB, fixed, job_need};
+use crate::workspace::{BLOCK, file_cost, unpack};
 
 const GIB: u64 = 1 << 30;
 

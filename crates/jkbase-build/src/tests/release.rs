@@ -3,9 +3,9 @@
 
 use super::*;
 use crate::build_disk_budget::{BuildDiskBudget, DiskSample, FixedProbe};
+use crate::fair_admission::Want;
 use crate::host_writes::{TargetScratch, VmPool};
 use crate::workspace::{BLOCK, JobDisk, TargetWrites, ops};
-use crate::fair_admission::Want;
 
 /// A budget of exactly `bytes`, re-sampled often (its probe never changes).
 fn budget_of(bytes: u64) -> Arc<BuildDiskBudget> {

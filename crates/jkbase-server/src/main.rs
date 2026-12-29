@@ -424,13 +424,8 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     )?;
     // The managed mailboxes' clients, on all their ports.
     let mail_clients = boot::mailbox_ports::Clients::default();
-    proxy_config.mail_dav = boot::mailbox_ports::dav(
-        &args,
-        &planes,
-        &store,
-        cert_manager.as_ref(),
-        &mail_clients,
-    );
+    proxy_config.mail_dav =
+        boot::mailbox_ports::dav(&args, &planes, &store, cert_manager.as_ref(), &mail_clients);
     // Mail programs are told the servers' names only where those answer.
     proxy_config.mail_setup = proxy_config.mail_dav.is_some() && state.mailboxes;
     proxy_config.vm_ends = vm_ends;

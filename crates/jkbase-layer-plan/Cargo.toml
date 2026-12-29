@@ -5,6 +5,11 @@ edition = "2024"
 license.workspace = true
 
 # Which images a VM boots, and the metadata image that says so: docs/server-crates.md.
+[features]
+# A made-up layer store and a shorter call, for dependents' tests. Enabled by their
+# dev-dependencies ONLY.
+test-support = []
+
 [dependencies]
 jkbase-common = { workspace = true }
 jkbase-orch = { workspace = true }

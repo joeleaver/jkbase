@@ -3,7 +3,7 @@
 //! recompiles only the app crate and SERVES the change; an image corrupted at rest is dropped
 //! and the build runs cold and succeeds.
 //!
-//!   cargo test -p jkbase-server --no-run
+//!   cargo test -p jkbase-build --no-run
 //!   sudo env JKB_DATA=… JKB_FC_RELEASE=… JKB_BASELAYERS=… JKB_AGENT=… JKB_ROOTFS=… \
 //!       <test-bin> --ignored --nocapture --test-threads=1 rust_compile_cache_cold_then_warm
 

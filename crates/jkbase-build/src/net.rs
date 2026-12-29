@@ -4,8 +4,8 @@
 //! a lease may carry lives in [`super::dockerfile`].
 
 use super::net_host::{NetHost, SystemNetHost};
-use jkbase_egress::peers::PeerRegistry;
 use anyhow::{Context, Result, bail};
+use jkbase_egress::peers::PeerRegistry;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{info, warn};

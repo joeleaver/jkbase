@@ -70,7 +70,7 @@ async fn assert_image_self_single_layer(staged: &Path) {
 /// a single lowerdir (the image's own python entrypoint, resolved via the image's
 /// PATH) → HTTP 200. End-to-end proof of `builder = "dockerfile"` on B2.
 ///
-///   cargo test -p jkbase-server --no-run
+///   cargo test -p jkbase-build --no-run
 ///   sudo tools/dev net   # jkbuild0 + firewall (3128+3129) + cgroup
 ///   sudo env JKB_DATA=… JKB_FC_RELEASE=… JKB_BASELAYERS=… JKB_AGENT=… \
 ///       <test-bin> --ignored --nocapture dockerfile_pipeline_to_http_200

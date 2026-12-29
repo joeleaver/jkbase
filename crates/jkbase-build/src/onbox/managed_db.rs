@@ -28,7 +28,7 @@ use super::*;
 ///   OUT=.firecracker/base-rootfs-verity.ext4 \
 ///       AGENT_BIN=target/x86_64-unknown-linux-musl/release/jkbase-agent \
 ///       tools/build-runtime-rootfs.sh
-///   cargo test -p jkbase-server --no-run
+///   cargo test -p jkbase-build --no-run
 ///   sudo env JKB_DATA=/abs/.firecracker JKB_FC_RELEASE=/abs/.firecracker/release-v1.15.1-x86_64 \
 ///       JKB_BASELAYERS=/abs/.firecracker/baselayers \
 ///       JKB_AGENT=/abs/target/x86_64-unknown-linux-musl/release/jkbase-agent \

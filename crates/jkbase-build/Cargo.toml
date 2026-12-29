@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 # The on-box build fixture (`onbox`), for the server's own on-box tests. Enabled by dependents'
 # dev-dependencies ONLY.
-test-support = []
+test-support = ["dep:tempfile", "jkbase-layer-plan/test-support"]
 
 [dependencies]
 jkbase-common = { workspace = true }
@@ -31,8 +31,10 @@ toml = { workspace = true }
 tracing = { workspace = true }
 globset = "0.4"
 libc = "0.2"
+tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
+jkbase-layer-plan = { workspace = true, features = ["test-support"] }
 jkbase-control = { workspace = true, features = ["test-support"] }
 jkbase-orch = { workspace = true, features = ["test-support"] }
 jkbase-proxy = { workspace = true }

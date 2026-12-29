@@ -9,7 +9,7 @@ use super::*;
 /// HTTP 200 — with the injected secret readable and egress denied. Complements
 /// `function_build_smoke` (the BUILD half).
 ///
-///   cargo test -p jkbase-server --no-run
+///   cargo test -p jkbase-build --no-run
 ///   sudo env JKB_DATA=/abs/jkbob JKB_FC_RELEASE=/abs/.firecracker/release-v1.15.1-x86_64 \
 ///       JKB_AGENT=/abs/target/x86_64-unknown-linux-musl/release/jkbase-agent \
 ///       <test-bin> --ignored --nocapture function_pipeline_to_http_200
@@ -244,7 +244,7 @@ fn dns_reply(query: &[u8], ip: Option<std::net::Ipv4Addr>) -> Option<Vec<u8>> {
 /// Plain HTTP only (a self-signed TLS upstream wouldn't pass webpki roots; the TLS
 /// construction mirrors default_send_request and is covered structurally).
 ///
-///   cargo test -p jkbase-server --no-run
+///   cargo test -p jkbase-build --no-run
 ///   sudo env JKB_DATA=/abs/jkbob JKB_FC_RELEASE=/abs/.firecracker/release-v1.15.1-x86_64 \
 ///       JKB_AGENT=/abs/target/x86_64-unknown-linux-musl/release/jkbase-agent \
 ///       <test-bin> --ignored --nocapture function_egress_e2e

@@ -82,6 +82,7 @@ toml = { workspace = true }
 
 [dev-dependencies]
 jkbase-build = { workspace = true, features = ["test-support"] }
+jkbase-layer-plan = { workspace = true, features = ["test-support"] }
 jkbase-offsite = { workspace = true, features = ["test-support"] }
 jkbase-test-log = { workspace = true }
 jkbase-pace = { workspace = true, features = ["test-support"] }

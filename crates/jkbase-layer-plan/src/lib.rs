@@ -123,7 +123,7 @@ fn device_node(i: usize) -> String {
 }
 
 /// `sha256-<64hex>.erofs`, no path separators — the filename becomes a dest path.
-pub(crate) fn is_safe_layer_filename(f: &str) -> bool {
+pub fn is_safe_layer_filename(f: &str) -> bool {
     const PRE: &str = "sha256-";
     const SUF: &str = ".erofs";
     f.len() == PRE.len() + 64 + SUF.len()
@@ -433,7 +433,7 @@ pub fn compute_layer_plan_with(
 /// a planted symlink must never aim a root-privileged read (exfil into the image) or write
 /// (cross-tenant/host overwrite) outside the tree. The control plane refuses such trees at
 /// activation; this is the backstop for trees that predate that check.
-pub(super) fn is_real(path: &Path, want_dir: bool) -> bool {
+fn is_real(path: &Path, want_dir: bool) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| {
         let ft = m.file_type();
         !ft.is_symlink() && if want_dir { ft.is_dir() } else { ft.is_file() }
@@ -441,7 +441,7 @@ pub(super) fn is_real(path: &Path, want_dir: bool) -> bool {
 }
 
 /// Read `path` only if it is a regular file — never through a symlink. `Ok(None)` when absent.
-pub(super) fn read_regular(path: &Path) -> Result<Option<Vec<u8>>> {
+fn read_regular(path: &Path) -> Result<Option<Vec<u8>>> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("stat {}", path.display())),
@@ -455,15 +455,15 @@ pub(super) fn read_regular(path: &Path) -> Result<Option<Vec<u8>>> {
 
 mod mail;
 mod metadata;
-#[cfg(test)]
-pub(crate) use mail::tests::store as mail_layer_store;
-pub(crate) use mail::{
+#[cfg(any(test, feature = "test-support"))]
+pub use mail::store::store as mail_layer_store;
+pub use mail::{
     mail_facts_of, newer_mail_layers, sweep_mail_temp, write_mail_image, write_new_mail_image,
     write_newest_mail_image,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub use metadata::build_metadata_image;
-pub(crate) use metadata::try_read_layer_paths;
+pub use metadata::try_read_layer_paths;
 pub use metadata::{build_metadata_image_with, read_layer_paths};
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 //! builds the fetch stage online inside the network window, phase 2 builds the rest offline
 //! after the seal, for as long as the project's build timeout allows.
 //!
-//!   cargo test -p jkbase-server --bins --no-run
+//!   cargo test -p jkbase-build --lib --no-run
 //!   sudo tools/dev net   # jkbuild0 + firewall (3128+3129) + cgroup
 //!   sudo env JKB_DATA=… JKB_FC_RELEASE=… JKB_BASELAYERS=… JKB_ROOTFS=… JKB_AGENT=… \
 //!       <test-bin> --ignored --nocapture --test-threads=1 two_phase::

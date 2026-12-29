@@ -1,5 +1,5 @@
 //! The host commands a build-network lease runs (`ip`, `iptables`, `sysctl`, `conntrack`, `ss`),
-//! and the release of a runtime VM's slot (`crate::slot_release`),
+//! and the release of a runtime VM's slot (the server's `slot_release`),
 //! and the TAP existence check the seal relies on, behind one seam. Production runs the real
 //! tools (stdout discarded: `ss -K` lists what it killed); tests substitute a fake that keeps
 //! the JKBUILD rule set and the link table, so the lease lifecycle — above all, that the
@@ -10,12 +10,12 @@ use std::path::Path;
 use std::pin::Pin;
 
 /// A command's outcome: `true` iff it ran and exited 0 (a spawn failure is `false`).
-pub(crate) type CmdFuture<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+pub type CmdFuture<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 
 /// What a command printed.
-pub(crate) type OutputFuture<'a> = Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>>;
+pub type OutputFuture<'a> = Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>>;
 
-pub(crate) trait NetHost: Send + Sync {
+pub trait NetHost: Send + Sync {
     /// Run `program args` to completion.
     fn run(&self, program: &'static str, args: Vec<String>) -> CmdFuture<'_>;
     /// What `program args` prints, or `None` if it didn't run or exit 0.
@@ -27,7 +27,7 @@ pub(crate) trait NetHost: Send + Sync {
 }
 
 /// The real host.
-pub(crate) struct SystemNetHost;
+pub struct SystemNetHost;
 
 impl NetHost for SystemNetHost {
     fn run(&self, program: &'static str, args: Vec<String>) -> CmdFuture<'_> {
@@ -68,6 +68,6 @@ impl NetHost for SystemNetHost {
 }
 
 /// `&["a", "b"]` → the owned argv [`NetHost::run`] takes.
-pub(crate) fn argv(args: &[&str]) -> Vec<String> {
+pub fn argv(args: &[&str]) -> Vec<String> {
     args.iter().map(|a| a.to_string()).collect()
 }

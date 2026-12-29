@@ -389,8 +389,7 @@ fn a_symlinked_data_dir_still_owns_canonicalized_paths() {
     assert!(staged_site.join("index.html").exists());
     let db = job.staged().join("_database");
     ops::create_dir_all(&mut c, &db).unwrap();
-    crate::manifest::stage_db_file(&mut c, &src, "schema.rhype", &db.join("s"))
-        .unwrap();
+    crate::manifest::stage_db_file(&mut c, &src, "schema.rhype", &db.join("s")).unwrap();
     assert!(db.join("s").exists());
     drop(job);
     let _ = std::fs::remove_dir_all(&dir);

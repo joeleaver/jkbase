@@ -3,7 +3,7 @@
 //! baked toolchain, and the parent build cgroup provisioned. Build unprivileged
 //! then run the test binary under sudo (mirrors the `build_vm_smoke` example):
 //!
-//!   cargo test -p jkbase-server --no-run
+//!   cargo test -p jkbase-build --no-run
 //!   sudo env JKB_DATA=/tmp/jkbob JKB_FC_RELEASE=/abs/.firecracker/release-v1.15.1-x86_64 \
 //!       <test-bin> --ignored --nocapture full_fanout_builds_all_targets
 //!
@@ -18,11 +18,11 @@ use jkbase_control::store::{BuildPhase, BuildRecord, Project, ProjectState, Stor
 #[cfg(test)]
 mod bun;
 #[cfg(test)]
-mod console_flood;
-#[cfg(test)]
 mod cache_lineage;
 #[cfg(test)]
 mod compile_cache;
+#[cfg(test)]
+mod console_flood;
 #[cfg(test)]
 mod df_harness;
 #[cfg(test)]
@@ -345,7 +345,7 @@ pub fn layered_images(
         &Default::default(),
         None,
         None,
-        None /* l4_facts */,
+        None, /* l4_facts */
         &meta_img,
     )
     .expect("build the metadata image");
@@ -387,8 +387,13 @@ pub fn layered_images(
             std::fs::set_permissions(&p, perm).unwrap();
         }
         let rootfs_img = fx.data.join(format!("{tag}-vda.ext4"));
-        jkbase_orch::build_image::build_ro_ext4_from_dir(&rootfs_stage, &rootfs_img, 48, jkbase_orch::host_io::IoClass::unplaced_build())
-            .unwrap();
+        jkbase_orch::build_image::build_ro_ext4_from_dir(
+            &rootfs_stage,
+            &rootfs_img,
+            48,
+            jkbase_orch::host_io::IoClass::unplaced_build(),
+        )
+        .unwrap();
         rootfs_img
     };
     LayeredImages {

@@ -23,6 +23,10 @@
 //! anything else — stays a blind tunnel. The SSRF allowlist+pin gate runs FIRST,
 //! unchanged, and the pinned address is the one the mirror dials (no re-resolve).
 
+pub mod build_ca;
+pub mod mirror;
+pub mod peers;
+
 use anyhow::Result;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -33,8 +37,8 @@ use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 use crate::build_ca::host_is_mirrorable;
-use crate::peers::PeerRegistry;
 use crate::mirror::MirrorTls;
+use crate::peers::PeerRegistry;
 
 /// Max concurrent egress connections. Bounds task/FD use so a hostile build VM
 /// can't slowloris the shared server process to FD exhaustion.

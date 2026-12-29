@@ -211,7 +211,7 @@ impl BuildNet {
 }
 
 /// [`BuildNet::probe_socket_destroy`] of `host`.
-pub(crate) async fn destroys_sockets(host: &dyn NetHost) -> bool {
+pub async fn destroys_sockets(host: &dyn NetHost) -> bool {
     let destroyed = async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
         let lport = listener.local_addr().ok()?.port();
@@ -245,7 +245,7 @@ pub(crate) async fn destroys_sockets(host: &dyn NetHost) -> bool {
 ///   outright. Destroying a socket sends at most an RST, which goes nowhere: the TAP is
 ///   already gone.
 /// - `conntrack -D -s/-d <ip>` drops every tracked flow from or to `ip`.
-pub(crate) fn purge_ip(ip: &str) -> [(&'static str, Vec<String>); 3] {
+pub fn purge_ip(ip: &str) -> [(&'static str, Vec<String>); 3] {
     [
         ("ss", argv(&["-K", "dst", ip])),
         ("conntrack", argv(&["-D", "-s", ip])),

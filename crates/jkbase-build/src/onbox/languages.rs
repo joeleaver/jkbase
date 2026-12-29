@@ -80,7 +80,7 @@ async fn rust_tiny_http_build(build_id: u64) -> Option<BuildFixture> {
 /// pipeline test PLUS the `node.ext4` toolchain + the `node` runtime layer in
 /// the baselayers store, and the provisioned build bridge (express is fetched).
 ///
-///   cargo test -p jkbase-server --no-run
+///   cargo test -p jkbase-build --no-run
 ///   sudo tools/setup-build-net.sh   # once: jkbuild0 + firewall
 ///   sudo env JKB_DATA=… JKB_FC_RELEASE=… JKB_BASELAYERS=… JKB_AGENT=… \
 ///       <test-bin> --ignored --nocapture node_pipeline_to_http_200
@@ -116,7 +116,7 @@ async fn node_pipeline_to_http_200() {
 /// `cargo fetch` through the proxy, the glibc-dynamic binary, and that
 /// app:rust-runtime:base composes + serves.
 ///
-///   cargo test -p jkbase-server --no-run
+///   cargo test -p jkbase-build --no-run
 ///   sudo tools/setup-build-net.sh   # once
 ///   sudo env JKB_DATA=… JKB_FC_RELEASE=… JKB_BASELAYERS=… JKB_AGENT=… \
 ///       <test-bin> --ignored --nocapture rust_pipeline_to_http_200
@@ -225,7 +225,7 @@ async fn go_build(build_id: u64) -> Option<BuildFixture> {
 /// runtime (python runtime layer = CPython, over base = glibc) → HTTP 200. Needs
 /// `python.ext4` + the `python` runtime layer in the baselayers store.
 ///
-///   cargo test -p jkbase-server --no-run
+///   cargo test -p jkbase-build --no-run
 ///   sudo tools/setup-build-net.sh   # once
 ///   sudo env JKB_DATA=… JKB_FC_RELEASE=… JKB_BASELAYERS=… JKB_AGENT=… \
 ///       <test-bin> --ignored --nocapture python_pipeline_to_http_200
@@ -262,7 +262,7 @@ async fn python_pipeline_to_http_200() {
 /// composes + serves. Needs `go.ext4` + the `go` runtime layer in the baselayers
 /// store.
 ///
-///   cargo test -p jkbase-server --no-run
+///   cargo test -p jkbase-build --no-run
 ///   sudo tools/setup-build-net.sh   # once
 ///   sudo env JKB_DATA=… JKB_FC_RELEASE=… JKB_BASELAYERS=… JKB_AGENT=… \
 ///       <test-bin> --ignored --nocapture go_pipeline_to_http_200
@@ -577,7 +577,7 @@ async fn trunk_static_build(build_id: u64) -> Option<BuildFixture> {
 /// (already proven by www/console), since `collect_static_site` lands content in the
 /// identical staged location a committed site is copied into.
 ///
-///   cargo test -p jkbase-server --no-run
+///   cargo test -p jkbase-build --no-run
 ///   sudo tools/setup-build-net.sh   # once
 ///   sudo env JKB_DATA=… JKB_FC_RELEASE=… \
 ///       <test-bin> --ignored --nocapture trunk_static_pipeline_emits_site_tree

@@ -198,7 +198,7 @@ public = "./public"
 /// `bun_build_smoke` example exercises only at the build-VM layer. Offline
 /// (no deps), so no egress proxy / seal.
 ///
-///   cargo test -p jkbase-server --no-run
+///   cargo test -p jkbase-build --no-run
 ///   sudo env JKB_DATA=/abs/jkbob JKB_FC_RELEASE=/abs/.firecracker/release-v1.15.1-x86_64 \
 ///       <test-bin> --ignored --nocapture bun_server_build_through_orchestrator
 ///
@@ -457,7 +457,7 @@ fn write_rust_monorepo(src: &Path, with_context: bool) {
 /// bytes → HTTP 200. This is the exact case that FAILS today (only `server/` is
 /// mounted) — see `monorepo_without_context_fails` for the negative control.
 ///
-///   cargo test -p jkbase-server --no-run
+///   cargo test -p jkbase-build --no-run
 ///   sudo tools/setup-build-net.sh   # once
 ///   sudo env JKB_DATA=… JKB_FC_RELEASE=… JKB_BASELAYERS=… JKB_AGENT=… \
 ///       <test-bin> --ignored --nocapture monorepo_context_resolves_sibling_path_dep
