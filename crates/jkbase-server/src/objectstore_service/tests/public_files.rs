@@ -1,10 +1,11 @@
 //! A stranger's lookup for the public files address: what it finds, and what it doesn't.
 
+use super::super::opener::{AT_ONCE, LONG_AT_ONCE, PER_OWNER};
 use super::slow_tier::{Rig, rig};
 use super::*;
 use futures_util::StreamExt;
 use jkbase_common::config::AccessMap;
-use jkbase_proxy::files::{FilesAddress, FilesConfig, Found, PublicFiles, Still};
+use jkbase_proxy::files::{FilesAddress, FilesConfig, Found, Opening, PublicFiles, Still};
 use std::cell::Cell;
 
 /// `bkt/pub/` is public but for `pub/hole/`, `bkt/sig/` signed.
@@ -209,20 +210,64 @@ async fn a_project_being_deleted_or_without_a_store_has_none() {
     std::fs::remove_dir_all(&root).unwrap();
     drop(drained);
     assert_eq!(look(&r, "proj", "bkt", "pub/a").await, "-");
-    let opened = r.svc.open_in_turn("proj").await;
-    assert!(
-        opened.is_ok() && !root.exists(),
-        "a stranger creates nothing"
-    );
+    let opened = said(r.svc.clone().open_for_strangers("proj")).await;
+    assert!(opened && !root.exists(), "a stranger creates nothing");
     r.svc.control.tombstone_project("proj").unwrap();
     assert_eq!(look(&r, "proj", "bkt", "pub/a").await, "no project");
 }
 
-/// Stores that take for ever to open, more of them than have a turn at once, each with as many
-/// visitors as a project may have lookups: another project's downloads go on, its files are found,
-/// and its own store is opened.
+/// What an opening comes to.
+async fn said(mut opening: Opening) -> bool {
+    let said = opening.wait_for(Option::is_some);
+    let said = tokio::time::timeout(Duration::from_secs(60), said).await;
+    said.expect("no turn").is_ok_and(|said| *said == Some(true))
+}
+
+/// Projects, twenty to an owner, whose stores hang when opened, as if the repair took for ever, until this
+/// is dropped: each has an old bucket to migrate, with a pipe nobody writes to for its CORS rules.
+struct Hanging(Vec<(String, PathBuf)>);
+
+impl Hanging {
+    fn new(r: &Rig, owners: usize) -> Self {
+        let make = |n| {
+            let id = format!("hanging-{n}");
+            mk_project(&r.svc.control, &id, &format!("filler-{}", n / 20));
+            let root = r.dir.join("data/objectstore").join(&id);
+            std::fs::create_dir_all(root.join("bkt")).unwrap();
+            std::fs::create_dir(root.join(".cors")).unwrap();
+            let pipe = root.join(".cors/bkt.json");
+            let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+            // SAFETY: a valid C string, and nothing else is passed.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            (id, root)
+        };
+        Self((0..owners * 20).map(make).collect())
+    }
+
+    /// How many were begun to be opened.
+    fn begun(&self) -> usize {
+        let begun = |(_, root): &&(String, PathBuf)| root.join(".index.redb").exists();
+        self.0.iter().filter(begun).count()
+    }
+}
+
+impl Drop for Hanging {
+    fn drop(&mut self) {
+        for (_, root) in &self.0 {
+            let pipe = root.join(".cors/bkt.json");
+            // For both, which waits for nobody, and lets a reader go on to the end of file.
+            let both = std::fs::File::options().read(true).write(true).open(&pipe);
+            let _ = std::fs::remove_file(&pipe);
+            drop(both);
+        }
+    }
+}
+
+/// Two owners' stores that take for ever to open, enough of them for every place there is, some with
+/// as many visitors as a project may have lookups: another owner's downloads go on, its files are found,
+/// and its own store is opened. Each place comes back in the end.
 #[tokio::test(flavor = "multi_thread")]
-async fn stores_that_take_long_to_open_hold_up_no_other_project() {
+async fn two_owners_stores_that_take_long_to_open_hold_up_nobody_else() {
     let r = full_rig("pf-opening").await;
     let big = "x".repeat(1 << 20);
     assert_eq!(r.put("/bkt/pub/big", &big, None).await.0, StatusCode::OK);
@@ -238,17 +283,17 @@ async fn stores_that_take_long_to_open_hold_up_no_other_project() {
     let mut running = Body::new(get("proj", "pub/big").await.into_body()).into_data_stream();
     let mut got = running.next().await.unwrap().unwrap().len();
 
-    let (mut stuck, mut visitors) = (Vec::new(), tokio::task::JoinSet::new());
-    for n in 0..12 {
-        let id = format!("stuck-{n}");
-        mk_project(&r.svc.control, &id, "tenant-y");
-        open_up_of(&r, &id, 1, &["pub/"]);
-        std::fs::create_dir_all(r.dir.join("data/objectstore").join(&id)).unwrap();
-        stuck.push(r.svc.opening_gate(&id).lock_owned().await);
+    let hanging = Hanging::new(&r, 2);
+    assert!(hanging.0.len() >= AT_ONCE + LONG_AT_ONCE);
+    let mut visitors = tokio::task::JoinSet::new();
+    for (id, _) in &hanging.0[..4] {
+        open_up_of(&r, id, 1, &["pub/"]);
         for _ in 0..4 {
-            visitors.spawn(get(&id, "pub/a"));
+            visitors.spawn(get(id, "pub/a"));
         }
     }
+    let open = |(id, _): &(String, PathBuf)| r.svc.clone().open_for_strangers(id);
+    let openings: Vec<_> = hanging.0.iter().map(open).collect();
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let others = async {
@@ -264,4 +309,42 @@ async fn stores_that_take_long_to_open_hold_up_no_other_project() {
     assert!(others.is_ok(), "held up");
     assert_eq!(got, big.len());
     assert!(visitors.try_join_next().is_none(), "still waiting");
+    assert_eq!(hanging.begun(), 2 * PER_OWNER);
+
+    drop(hanging);
+    for opening in openings {
+        assert!(said(opening).await);
+    }
+}
+
+/// Stores somebody has open for longer than an open waits, more of them than their owner has places:
+/// each is given up, with its place, and tried again soon.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_is_still_being_closed_is_tried_again_soon() {
+    let r = full_rig("pf-closing").await;
+    let ids: Vec<_> = (0..=PER_OWNER).map(|n| format!("closing-{n}")).collect();
+    let hold = |id: &String| {
+        mk_project(&r.svc.control, id, "tenant-y");
+        let root = r.dir.join("data/objectstore").join(id);
+        std::fs::create_dir_all(&root).unwrap();
+        let index = std::fs::File::create(root.join(".index.redb")).unwrap();
+        index.lock().unwrap();
+        index
+    };
+    let held: Vec<_> = ids.iter().map(hold).collect();
+    let open = |id: &String| r.svc.clone().open_for_strangers(id);
+    let openings: Vec<_> = ids.iter().map(open).collect();
+    for opening in openings {
+        assert!(!said(opening).await);
+    }
+    drop(held);
+    let again = async {
+        for id in &ids {
+            while !said(open(id)).await {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    let again = tokio::time::timeout(Duration::from_secs(10), again).await;
+    assert!(again.is_ok(), "left alone for long");
 }

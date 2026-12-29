@@ -36,12 +36,13 @@ use axum::{
 use jkbase_control::api::LayerCaches;
 use jkbase_control::project_gate::{ProjectWriteGates, ProjectWriteGuard};
 use jkbase_control::store::Store;
-use jkbase_objectstore::{ObjectStore, OpenOptions, let_go};
+use jkbase_objectstore::{ObjectError, ObjectStore, OpenOptions, let_go};
 use jkbase_pace::priority::Normal;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::OwnedMutexGuard;
 use tracing::warn;
 
 mod backup_state;
@@ -235,23 +236,48 @@ impl ObjectStoreService {
         if let Some(entry) = self.opened(project_id) {
             return Ok(entry);
         }
-        let gate = self.opening_gate(project_id).lock_owned().await;
+        let opening = self.opening_gate(project_id).lock_owned().await;
+        self.open_entry(project_id, opening).await
+    }
+
+    /// [`project_entry`](Self::project_entry) for whoever has the project's opening gate.
+    async fn open_entry(
+        &self,
+        project_id: &str,
+        opening: OwnedMutexGuard<()>,
+    ) -> std::io::Result<Arc<ProjectEntry>> {
         // Whoever held the gate before us may have opened it already.
         if let Some(entry) = self.opened(project_id) {
             return Ok(entry);
         }
-        let root = self.data_dir.join("objectstore").join(project_id);
-        let opts = self.open_options(project_id);
-        // The open goes on if this caller goes away, and keeps the gate (until the store is closed
-        // again): the next caller waits above, not on another thread of the pool.
-        let open = move || (ObjectStore::open_with(&root, opts), gate);
-        let (store, _opening) = tokio::task::spawn_blocking(open)
-            .await
-            .map_err(std::io::Error::other)?;
-        let store = store.map_err(|e| std::io::Error::other(format!("open object store: {e}")))?;
+        let (store, _opening) = self.open_store_at(project_id, opening).await?;
         let (entry, gone) = self.keep_entry(project_id, store);
         close_off_runtime(gone);
         Ok(entry)
+    }
+
+    /// Open the store, uncached. The open goes on if this caller goes away, and keeps the opening
+    /// gate (until the store is closed again): the next caller waits in async land, not on another
+    /// thread of the pool.
+    async fn open_store_at(
+        &self,
+        project_id: &str,
+        opening: OwnedMutexGuard<()>,
+    ) -> std::io::Result<(ObjectStore, OwnedMutexGuard<()>)> {
+        let root = self.data_dir.join("objectstore").join(project_id);
+        let opts = self.open_options(project_id);
+        let open = move || (ObjectStore::open_with(&root, opts), opening);
+        let (store, opening) = tokio::task::spawn_blocking(open)
+            .await
+            .map_err(std::io::Error::other)?;
+        let store = store.map_err(|e| {
+            let kind = match &e {
+                ObjectError::Io(e) => e.kind(),
+                _ => std::io::ErrorKind::Other,
+            };
+            std::io::Error::new(kind, format!("open object store: {e}"))
+        })?;
+        Ok((store, opening))
     }
 
     /// The cached entry, if it is still good. Never opens a store, and never closes one here: for
@@ -385,18 +411,15 @@ impl ObjectStoreService {
             if !tokio::fs::try_exists(&root).await.unwrap_or(false) {
                 continue;
             }
-            // Opening may migrate a layout-1 store (first boot of the index layout):
-            // blocking filesystem work, kept off the async workers.
-            let opts = self.open_options(&p.id);
-            let opened =
-                tokio::task::spawn_blocking(move || ObjectStore::open_with(&root, opts)).await;
-            let store = match opened {
-                Ok(Ok(store)) => store,
-                Ok(Err(e)) => {
+            // Opening may migrate a layout-1 store (first boot of the index layout). Behind the
+            // opening gate, so that who wants the store meanwhile waits for it there.
+            let opening = self.opening_gate(&p.id).lock_owned().await;
+            let store = match self.open_store_at(&p.id, opening).await {
+                Ok((store, _opening)) => store,
+                Err(e) => {
                     warn!(project = %p.id, error = %e, "object-store: open failed during sweep");
                     continue;
                 }
-                Err(_) => continue,
             };
             match store.sweep_stale_uploads(max_age).await {
                 Ok(n) => total += n,

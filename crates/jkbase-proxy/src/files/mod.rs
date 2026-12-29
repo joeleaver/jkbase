@@ -86,7 +86,8 @@ pub struct PublicFile {
 /// Names an access map in force: another map, or the same one put in force again, has another.
 pub type MapStamp = [u8; 32];
 
-/// What a lookup found. Only a [`Found::File`] is told apart by the visitor.
+/// What a lookup found. The visitor can tell a [`Found::File`] from the rest, and, until the store is
+/// open, a [`Found::NotOpen`]: a 503, which gives away that the prefix is public, not what is there.
 pub enum Found {
     File(PublicFile),
     /// The project is there; this isn't a public file of its.
