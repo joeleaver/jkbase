@@ -30,7 +30,7 @@ def unused(metadata, names):
 def older_sessions(crate):
     """All but the newest of the states rustc keeps in `crate`, a folder of target/debug/incremental.
 
-    It keeps the one before too, but reads only the newest: that would double what every job unpacks.
+    It keeps the one before too, but reads only the newest: up to twice the state for every job to unpack.
     A state is a folder `s-<time in base 36>-<random>-<hash>`.
     """
     sessions = [p for p in crate.glob("s-*-*-*") if p.is_dir() and not p.name.endswith("-working")]
