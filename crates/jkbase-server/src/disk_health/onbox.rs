@@ -246,7 +246,7 @@ async fn copied(platform: &Arc<Mutex<PlatformState>>, vms: &Vms) {
         assert!(!is_on_a_loop());
         f.hold.guest_was_well().await.unwrap();
         if hangs {
-            app_does("fsfreeze -f /data").await;
+            app_does("fsfreeze --freeze /data").await;
         }
         drop((f.image, f.view));
         f.hold.end().await.unwrap();
@@ -261,7 +261,7 @@ async fn copied(platform: &Arc<Mutex<PlatformState>>, vms: &Vms) {
             break;
         }
     }
-    app_does("fsfreeze -u /data").await;
+    app_does("fsfreeze --unfreeze /data").await;
     is_well_again(vms, "the thaw after a copy").await;
     let Err(NotFrozen::Refused(Refused::Hung)) = c.freeze(ID).await else {
         panic!("moved again, or a failure");
