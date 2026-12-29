@@ -10,7 +10,6 @@ use crate::clock::Clock;
 use crate::config::{RunLock, Setup};
 use crate::notes::{self, Notes, Store};
 use crate::rules::{self, Plan};
-use crate::steps::step;
 use crate::tell::{self, Intent, Said};
 use crate::view::{CLOCK_SLACK, Inventory, Side, at, plain};
 use crate::{alerts, checks, due, growth, line, losses, outbox, reread, scan};
@@ -32,15 +31,7 @@ pub struct Outcome {
 /// Run once, `now` being this machine's clock. Without a `checker` nothing is checked, so
 /// nothing new is ever called good, and a person is told; locks are still extended.
 pub async fn run(s: &Setup, checker: Option<&dyn Checker>, now: u64) -> Result<Outcome> {
-    run_by(s, checker, &Clock::from(now)).await
-}
-
-pub(crate) async fn run_by(
-    s: &Setup,
-    checker: Option<&dyn Checker>,
-    timer: &Clock,
-) -> Result<Outcome> {
-    let now = timer.start();
+    let timer = &Clock::from(now);
     let _lock = RunLock::take(&s.state_dir)?;
     let mut problems = Vec::new();
     // Without scratch no part list can be read and no copy checked, but locks can't wait.
@@ -345,7 +336,6 @@ fn file(inv: &Inventory, i: u32) -> String {
 
 /// Scratch for one run, emptied of what a killed run left: it may hold tenants' plaintext.
 fn work_dir(state: &Path) -> Result<tempfile::TempDir> {
-    step("make the scratch directory")?;
     let dir = state.join("work");
     if let Err(e) = std::fs::remove_dir_all(&dir)
         && e.kind() != std::io::ErrorKind::NotFound
@@ -480,3 +470,7 @@ pub fn refuse_root(euid: u32) -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "run_tests.rs"]
+pub(crate) mod tests;

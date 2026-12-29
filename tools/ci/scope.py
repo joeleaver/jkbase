@@ -5,39 +5,65 @@ Prints `key=value` lines for $GITHUB_OUTPUT:
   docs_only  true when every changed path is documentation: the job then passes without
              building. Required checks must PASS on a docs-only PR, never sit skipped or pending,
              so this lives inside each job, never in a workflow-level `paths-ignore`.
-  full       true when the whole workspace must be tested: every push (the landing tier), and any
-             PR touching a path no single crate owns (Cargo.lock, rust-toolchain.toml, workflows,
-             tools/, images/, sites/ ...), because tests read those (release_sig_tests reads
-             sites/www/install.sh) and they change every crate's build.
-  test_args  the `cargo test` package selection: `--workspace`, or `-p` per crate whose files
-             changed plus every workspace crate that depends on one (any dependency kind,
-             transitively: a dependent's tests exercise the change).
-  rust       false when no Rust crate is selected (only sdk/js changed): `cargo test` is skipped,
-             while clippy still builds the whole workspace.
+  tests      the nextest filter of the tests to run: `all()` on every push (the landing tier); on a PR
+             the crates whose files changed, plus ALSO and READ_BY below. The crates that depend on a
+             changed one are left to the landing run (Joe's decision, 2026-12-29: a PR waits only for
+             the tests of what it changes); clippy still compiles the whole workspace on every PR.
+  rust       false when no Rust crate is selected: no test is built, while clippy still runs.
   substrate  true when jkbase-substrate is selected, so its feature-gated backends run too.
+  slow       true on a PR that selects a crate with slow tests (slow-tests.txt): they run too.
+  ops        true when a path outside the crates changed, and on every push: the tests of the host
+             scripts and systemd units run.
 
-Fails closed: anything it can't classify widens the run, never narrows it. A diff it can't
-compute is an error (the job goes red), never an empty "nothing changed".
+A diff it can't compute is an error (the job goes red), and an empty one runs everything: neither is
+ever taken for "nothing changed".
 
 Usage: scope.py push              (landing / release runs: everything)
        scope.py pr <base-rev>     (diff <base-rev>..HEAD)
-       scope.py docs <base-rev>   (only `docs_only`; never runs cargo, for the non-Rust jobs)
+       scope.py draft <base-rev>  (the same without any test)
+       scope.py docs <base-rev>   (only `docs_only`)
 """
 
-import json
 import os
 import re
 import subprocess
 import sys
+import tomllib
+
+import slow
 
 # Documentation, per Joe's docs-only rule. A `.md` that Rust code `include_str!`s is NOT docs: it
 # compiles into a crate and its doctests run (see `included_markdown`).
 DOC_PREFIXES = ("docs/", ".claude/rules/")
 DOC_FILES = ("CLAUDE.md",)
 
-# Paths outside every Rust package that still can't affect the Rust build or its tests, each with
-# its own non-skippable job: the JS SDK (the `js-sdk` job).
-NON_RUST_PREFIXES = ("sdk/js/",)
+# Crates whose tests also run on a PR that changes the one on the left: where a mistake means a
+# forged request or lost data, and only the reader's own tests would show it.
+ALSO = {
+    # The keeper and the restores can open only what this sealed: the backup format's round trips.
+    "jkbase-seal": ("jkbase-backup",),
+    # Requests signed with it, checked by the object store that verifies them.
+    "jkbase-sigv4": ("jkbase-objectstore-client",),
+    # The keeper deletes old copies by what these records say.
+    "jkbase-backup": ("jkbase-keeper",),
+    # The check that a backed-up control store, and a project's files, can be opened again.
+    "jkbase-control": ("jkbase-copycheck",),
+    "jkbase-objectstore": ("jkbase-copycheck",),
+}
+
+# Files outside a crate that its tests read, and what makes the test machinery itself: a change to CI
+# runs one small crate through it, or a broken `tests` job would show only on develop.
+READ_BY = (
+    ("sites/www/", "jkbase-cli"),
+    ("images/stalwart/settings.json", "jkbase-agent"),
+    ("tools/build-runner.sh", "jkbuild-types"),
+    (".github/", "jkbase-routing"),
+    (".config/nextest.toml", "jkbase-routing"),
+    ("tools/ci/", "jkbase-routing"),
+)
+
+# Changed paths that no host script or unit has to do with.
+NOT_OPS = ("crates/", "sdk/", "sites/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
 
 INCLUDE_RE = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]+\.md)"\s*\)')
 
@@ -84,7 +110,7 @@ def named_in_crate(path, root):
     """True when a `.md` inside a crate is named by any of that crate's `.rs` files.
 
     Catches what the include_str! regex can't (raw strings, concat!, a test reading the file at
-    runtime): such a file counts as code. Errs wide: a mere mention only costs a full run.
+    runtime): such a file counts as code. Errs wide: a mere mention only costs that crate's tests.
     """
     crate = crate_dir(path, root)
     if crate is None:
@@ -109,47 +135,27 @@ def is_doc(path, compiled_md, root=None):
     return path.endswith(".md") and not (root and named_in_crate(path, root))
 
 
+def toml(path):
+    with open(path, "rb") as fh:
+        return tomllib.load(fh)
+
+
 def workspace(root):
-    meta = json.loads(
-        subprocess.run(
-            ["cargo", "metadata", "--format-version", "1", "--no-deps", "--offline"],
-            check=True,
-            capture_output=True,
-            text=True,
-            cwd=root,
-        ).stdout
-    )
+    """Each package's name and its directory, repo-relative. Read from the manifests, not by cargo: the
+    jobs that wait for this one then don't wait for a toolchain."""
     pkgs = {}
-    for p in meta["packages"]:
-        pkg_dir = os.path.relpath(os.path.dirname(p["manifest_path"]), root) + "/"
-        # Workspace-internal deps carry a `path`; every kind counts (dev-deps run tests too).
-        deps = {d["name"] for d in p["dependencies"] if d.get("path")}
-        pkgs[p["name"]] = (pkg_dir, deps)
+    for d in toml(os.path.join(root, "Cargo.toml"))["workspace"]["members"]:
+        pkgs[toml(os.path.join(root, d, "Cargo.toml"))["package"]["name"]] = d + "/"
     return pkgs
 
 
 def owner(path, pkgs):
     """The package whose directory holds `path` (deepest wins: sdk/rust is not nested, but be exact)."""
     best = None
-    for name, (pkg_dir, _) in pkgs.items():
-        if path.startswith(pkg_dir) and (best is None or len(pkg_dir) > len(pkgs[best][0])):
+    for name, pkg_dir in pkgs.items():
+        if path.startswith(pkg_dir) and (best is None or len(pkg_dir) > len(pkgs[best])):
             best = name
     return best
-
-
-def with_dependents(selected, pkgs):
-    rdeps = {name: set() for name in pkgs}
-    for name, (_, deps) in pkgs.items():
-        for d in deps:
-            if d in rdeps:
-                rdeps[d].add(name)
-    out, todo = set(selected), list(selected)
-    while todo:
-        for r in rdeps[todo.pop()]:
-            if r not in out:
-                out.add(r)
-                todo.append(r)
-    return out
 
 
 def docs_only(base, root):
@@ -160,54 +166,55 @@ def docs_only(base, root):
 
 def scope(mode, base, root):
     if mode == "push":
-        return {"docs_only": False, "full": True, "packages": None}
+        return {"docs_only": False, "packages": None, "slow": False, "ops": True}
     files = changed_files(base)
     if not files:
         # An empty diff is not "docs only": it is a state this script doesn't expect. Run it all.
-        return {"docs_only": False, "full": True, "packages": None}
+        return {"docs_only": False, "packages": None, "slow": True, "ops": True}
     compiled_md = included_markdown(root)
     code = [f for f in files if not is_doc(f, compiled_md, root)]
     if not code:
-        return {"docs_only": True, "full": False, "packages": set()}
+        return {"docs_only": True, "packages": set(), "slow": False, "ops": False}
     pkgs = workspace(root)
-    selected = set()
-    for f in code:
-        name = owner(f, pkgs)
-        if name is not None:
-            selected.add(name)
-        elif not f.startswith(NON_RUST_PREFIXES):
-            return {"docs_only": False, "full": True, "packages": None}
-    return {"docs_only": False, "full": False, "packages": with_dependents(selected, pkgs)}
+    selected = {owner(f, pkgs) for f in code} - {None}
+    selected |= {name for f in code for prefix, name in READ_BY if f.startswith(prefix)}
+    selected |= {name for changed in set(selected) for name in ALSO.get(changed, ())}
+    return {
+        "docs_only": False,
+        "packages": selected,
+        "slow": any(crate in selected for crate, _ in slow.listed()),
+        "ops": any(not f.startswith(NOT_OPS) for f in code),
+    }
 
 
 def render(s):
-    if s["full"]:
-        test_args, substrate = "--workspace", True
-    else:
-        test_args = " ".join(f"-p {p}" for p in sorted(s["packages"]))
-        substrate = "jkbase-substrate" in s["packages"]
-    rust = s["full"] or bool(s["packages"])
-    return {
-        "docs_only": str(s["docs_only"]).lower(),
-        "rust": str(rust).lower(),
-        "full": str(s["full"]).lower(),
-        "test_args": test_args,
-        "substrate": str(substrate).lower(),
+    pkgs = s["packages"]  # None: all of them
+    out = {
+        "docs_only": s["docs_only"],
+        "rust": pkgs is None or bool(pkgs),
+        "substrate": pkgs is None or "jkbase-substrate" in pkgs,
+        "slow": s["slow"],
+        "ops": s["ops"],
     }
+    tests = "all()" if pkgs is None else " | ".join(f"package(={p})" for p in sorted(pkgs))
+    return {k: str(v).lower() for k, v in out.items()} | {"tests": tests}
 
 
 def main(argv):
     if len(argv) == 2 and argv[1] == "push":
         mode, base = "push", None
-    elif len(argv) == 3 and argv[1] in ("pr", "docs"):
+    elif len(argv) == 3 and argv[1] in ("pr", "draft", "docs"):
         mode, base = argv[1], argv[2]
     else:
-        sys.exit("usage: scope.py push | scope.py pr <base-rev> | scope.py docs <base-rev>")
+        sys.exit("usage: scope.py push | scope.py pr|draft|docs <base-rev>")
     root = git("rev-parse", "--show-toplevel").strip()
     if mode == "docs":
         print(f"docs_only={str(docs_only(base, root)).lower()}")
         return
-    for k, v in render(scope(mode, base, root)).items():
+    out = render(scope(mode, base, root))
+    if mode == "draft":  # clippy and the build checks, no test
+        out |= {"rust": "false", "substrate": "false", "slow": "false"}
+    for k, v in out.items():
         print(f"{k}={v}")
 
 

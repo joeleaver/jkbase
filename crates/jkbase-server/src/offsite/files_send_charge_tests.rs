@@ -95,7 +95,7 @@ async fn no_charge_waits_for_nothing() {
 /// nor does a second pass over nothing.
 #[tokio::test]
 async fn every_version_tried_pays_once_but_one_that_is_gone() {
-    const CHARGE: u64 = 1 << 40;
+    const CHARGE: u64 = 1 << 30;
     let mut r = rig().await;
     let key = r.confirm_key();
     let limit = ReadLimit::bytes_per_sec(u64::MAX);
@@ -212,7 +212,7 @@ async fn a_delete_ends_the_wait_for_a_charge() {
 /// made.
 #[tokio::test]
 async fn a_file_replaced_after_an_upload_pays() {
-    const CHARGE: u64 = 1 << 40;
+    const CHARGE: u64 = 1 << 30;
     let mut r = rig().await;
     let key = r.confirm_key();
     let limit = ReadLimit::bytes_per_sec(u64::MAX);
@@ -236,7 +236,7 @@ async fn a_file_replaced_after_an_upload_pays() {
 /// any other.
 #[tokio::test]
 async fn a_file_tried_again_in_vain_pays_nothing() {
-    const CHARGE: u64 = 1 << 40;
+    const CHARGE: u64 = 1 << 30;
     let mut r = rig().await;
     let key = r.confirm_key();
     let limit = ReadLimit::bytes_per_sec(u64::MAX);

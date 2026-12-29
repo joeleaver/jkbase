@@ -156,8 +156,8 @@ opt-level = 3
 [profile.dev.package.miniz_oxide]
 opt-level = 3
 
-# The keeper's simulations open tens of thousands of age envelopes: minutes at opt-level 0,
-# most of it in the header parser.
+# Backup tests open many age envelopes, slow at opt-level 0:
+# most of the time goes in the header parser.
 [profile.dev.package.age]
 opt-level = 3
 
