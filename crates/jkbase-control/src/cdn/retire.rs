@@ -94,7 +94,7 @@ impl Cdn {
     }
 
     /// The project is gone. Origin feeds the zone no more since that moment
-    /// ([`Cdn::origin_zone`]); the zone refuses what it has cached from the first step on.
+    /// ([`Cdn::origin_zones`]); the zone refuses what it has cached from the first step on.
     pub(super) async fn retire(&self, zone: ZoneId, t: &CdnRetirement, now: u64) -> Step {
         if !t.checked {
             let note = "taken for a project that was deleted before the zone was used";

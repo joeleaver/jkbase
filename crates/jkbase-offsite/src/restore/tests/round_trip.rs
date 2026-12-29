@@ -189,7 +189,7 @@ async fn slow_objects_come_back_by_their_remote_copies_and_missing_ones_are_name
     );
     let opts = OpenOptions {
         remote_reader: Some(Arc::new(reader)),
-        on_remote_retired: None,
+        ..Default::default()
     };
     let store = ObjectStore::open_with(d.live(), opts).unwrap();
     let (m, body) = store.get_object("bkt", "cold").await.unwrap();

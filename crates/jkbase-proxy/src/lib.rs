@@ -26,7 +26,7 @@ mod vm_ends;
 use body::ProxyBody;
 use forward::{bad_gateway, forward_to_api, not_found, not_found_plain};
 pub use headers::ClientInfo;
-use headers::strip_origin_secret;
+use headers::take_origin_secret;
 use host::{extract_subdomain, is_platform_host, request_hostname, resolve_domain};
 use listen::{serve_http, serve_http_redirect, serve_https};
 use visit::App;
@@ -382,7 +382,7 @@ async fn proxy_request(
     mut req: Request<hyper::body::Incoming>,
 ) -> Result<Response<ProxyBody>, hyper::Error> {
     // Here, where every request comes by, upgrades too: nothing behind this expects one.
-    strip_origin_secret(req.headers_mut());
+    let origin_secret = take_origin_secret(req.headers_mut());
     let host = req
         .headers()
         .get("host")
@@ -392,6 +392,14 @@ async fn proxy_request(
     let hostname = request_hostname(host);
     let hostname = hostname.as_str();
     let subdomain = extract_subdomain(hostname, &shared.domain);
+
+    // Where the CDN fetches public files from: an infra host, never a tenant project.
+    if let Some(files) = &shared.files
+        && files.is_cdn_origin(hostname)
+    {
+        let secret = origin_secret.as_ref().and_then(|s| s.to_str().ok());
+        return Ok(files.answer_cdn(secret, &req).await);
+    }
 
     // Route api.{domain} to the control plane (infra, never a tenant project).
     if subdomain.as_deref() == Some("api")

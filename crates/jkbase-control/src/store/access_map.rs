@@ -201,7 +201,7 @@ impl Store {
     }
 
     /// Before a deploy moves `live` to `version`: stage that version's `map`, which narrows the one
-    /// in force from here on. An error must refuse the deploy.
+    /// in force from here on. What it closes is purged from the CDN. An error must refuse the deploy.
     pub fn stage_access(&self, project: &Project, version: u64, map: &AccessMap) -> Result<()> {
         self.stage(project, version, |_| map.clone())
     }
@@ -223,27 +223,35 @@ impl Store {
         version: u64,
         next: impl FnOnce(&AccessMap) -> AccessMap,
     ) -> Result<()> {
-        let txn = self.db.begin_write()?;
-        let stored = project_writes::stored_in(&txn, project)?;
+        let write = self.cdn_write()?;
+        let txn = write.store();
+        let stored = project_writes::stored_in(txn, project)?;
         let generation = (stored.generation.clone())
             .with_context(|| format!("project {} has no generation", project.id))?;
-        let activation = served_deployments::id_in(&txn, &project.id)?;
-        let current = match stored_row(&txn, &project.id)? {
+        let activation = served_deployments::id_in(txn, &project.id)?;
+        // Whether the CDN may hold files that a map other than `current` let out.
+        let mut unknown = false;
+        let current = match stored_row(txn, &project.id)? {
             None => AccessMap::default(),
             Some(bytes) => match AccessRow::decode(&bytes, &project.id) {
-                Ok(row) => row.in_force(&stored, activation.as_deref()),
+                Ok(row) => {
+                    unknown = !row.holds(&stored, activation.as_deref());
+                    row.in_force(&stored, activation.as_deref())
+                }
                 // Nothing was served under it, so private is what it was; and a deploy must be
                 // able to replace it.
                 Err(e) => {
                     tracing::error!(project_id = %project.id, error = format!("{e:#}"),
                         "undecodable access map replaced: all private until the commit point");
+                    unknown = true;
                     AccessMap::default()
                 }
             },
         };
         let map = next(&current);
+        let closes = unknown || current.narrow(&map) != current;
         // The first activation has no id yet, and one an older server removed is not to be reused.
-        let activation = served_deployments::ensure_id_in(&txn, &project.id)?;
+        let activation = served_deployments::ensure_id_in(txn, &project.id)?;
         let row = AccessRow {
             generation,
             activation,
@@ -251,8 +259,22 @@ impl Store {
             current,
             next: Some(Staged { version, map }),
         };
-        put(&txn, &project.id, &row)?;
-        txn.commit()
+        put(txn, &project.id, &row)?;
+        // With the change or not at all: a crash in between would leave closed files in the cache.
+        let zone = (txn
+            .open_table(CDN_ZONE_OF_PROJECT)?
+            .get(project.id.as_str())?)
+        .map(|z| z.value());
+        match zone.filter(|_| closes) {
+            Some(zone) => {
+                cdn_purges::add_in(txn, zone, CdnPurge::Everything)?;
+                write.commit()?;
+                self.cdn_fetches.outdate(&project.id, &CdnPurge::Everything);
+                self.cdn_fetches.purges.notify_one();
+                Ok(())
+            }
+            None => write.commit_uncounted(),
+        }
     }
 
     /// Before an activation without a map of its own moves the project to `version`: carry the map

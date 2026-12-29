@@ -100,6 +100,8 @@ Other names must answer as before: a project's site, `api.`, `storage.`, and `fi
 
 ## Going back
 
+0. With the CDN on, first take that back (`cdn-operations.md`, "Going back"): the server refuses to start with it and
+   without the files address.
 1. Set `JKBASE_FILES_ADDRESS=false` and restart. The names are nobody's again, and nothing renews the
    certificate. Nothing is written anywhere, so there is nothing to undo.
    Limits set for single projects stay in their quotas. A server from before there were such limits ignores them,
@@ -171,6 +173,11 @@ one doesn't end anything: downloads under way finish with the version they start
 - **With the static edge on, a project has both sets of limits.** Together: 64 MiB and 256 reads a second from disk
   (32 and 128 each), 32 MiB of chunks in memory (16 each). For all projects: 256 MiB of chunks (128 each) and 36 threads
   reading (16 each, and 4 for lookups).
+
+## On the CDN
+
+A project can be served through the CDN under the same address (`cdn-operations.md`, "The files address on the CDN"). The rules
+about what is public and the headers are the same. The limits above then hold only for whoever still comes directly.
 
 ## Before a project's launch
 

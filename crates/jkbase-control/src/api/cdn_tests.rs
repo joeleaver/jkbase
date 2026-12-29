@@ -1,7 +1,8 @@
 use super::mail_outbound_tests::{json, tenant};
 use super::*;
-use crate::cdn::{Cdn, NoFilesAddress};
+use crate::cdn::{Cdn, FilesAddress};
 use crate::store::{CdnHold, ProjectState};
+use jkbase_cdn::Certificate;
 use jkbase_cdn::stand_in::StandIn;
 use jkbase_common::cdn::GB;
 use serde_json::{Value, json as js};
@@ -11,6 +12,25 @@ struct Site {
     state: Arc<AppState>,
     bunny: Arc<StandIn>,
     _dir: tempfile::TempDir,
+}
+
+/// None that is ready.
+struct NoFilesAddress;
+
+#[async_trait::async_trait]
+impl FilesAddress for NoFilesAddress {
+    async fn hostname(&self, _: &str) -> Result<String, String> {
+        Err("the files address is not there".into())
+    }
+    async fn certificate(&self, _: &str) -> Result<Certificate, String> {
+        Err("the files address is not there".into())
+    }
+    async fn point_at_zone(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("the files address is not there".into())
+    }
+    async fn point_away(&self, _: &str) -> Result<bool, String> {
+        Err("the files address is not there".into())
+    }
 }
 
 /// Project `a` of tenant `t1`; the admin's token is `op`.

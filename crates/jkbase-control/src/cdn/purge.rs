@@ -12,16 +12,13 @@ impl Cdn {
     /// this returns, and sent soon after. Call it once the change can be read from origin, before
     /// reporting it done: a purge sent sooner would let the old file be cached again.
     pub fn purge(&self, project_id: &str, what: CdnPurge) -> anyhow::Result<()> {
-        if self.store.cdn_add_purge(project_id, what)? {
-            self.purges.notify_one();
-        }
-        Ok(())
+        self.store.cdn_add_purge(project_id, what).map(drop)
     }
 
     /// One round. Returns whether it is worth another at once.
     pub(super) async fn purge_round(&self) -> anyhow::Result<bool> {
         let mut again = false;
-        for (zone_id, what, n) in self.store.cdn_next_purges()? {
+        for (zone_id, what, n) in self.store.cdn_next_purges(crate::auth::timestamp())? {
             let Some(zone) = ZoneId::new(zone_id) else {
                 continue;
             };
@@ -73,6 +70,6 @@ pub async fn purge_loop(cdn: Arc<Cdn>) {
             Ok(false) => {}
             Err(e) => tracing::error!(error = %e, "cdn: can't read what is to be purged"),
         }
-        let _ = tokio::time::timeout(RETRY_EVERY, cdn.purges.notified()).await;
+        let _ = tokio::time::timeout(RETRY_EVERY, cdn.store.cdn_purges_asked().notified()).await;
     }
 }

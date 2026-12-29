@@ -1,7 +1,8 @@
 //! A download: the pinned files of one object version, one after the other, each opened when it is
 //! its turn, read under the project's limits. Before each chunk goes out, the project must still
 //! exist, be within its bandwidth, and have had a file there, and called it public, within the last
-//! few seconds: a deleted file ends, an overwritten one is sent to its end. Anything else breaks the
+//! few seconds: a deleted file ends, an overwritten one is sent to its end (but not to the CDN,
+//! which would keep it: [`super::cdn`]). Anything else breaks the
 //! download off: the visitor has a `Content-Length` and sees that it is short.
 
 use super::slots::Slot;
@@ -127,7 +128,10 @@ impl FileBody {
         if self.slot.is_lost() {
             return Some("the visitor was slow, and others were waiting");
         }
-        (self.subject.lifetime.is_over()).then_some("the project was deleted")
+        if self.subject.lifetime.is_over() {
+            return Some("the project was deleted");
+        }
+        self.subject.cdn.as_ref().and_then(|cdn| cdn.ended())
     }
 
     /// Ask whether the file is still there and public, on the threads and in the turn of the
