@@ -9,6 +9,7 @@ pub mod l4_ingress;
 pub mod l4_plane;
 pub mod mail_dav;
 pub mod mail_ports;
+pub mod storage;
 pub mod tls;
 
 mod body;
@@ -137,14 +138,14 @@ pub struct ProxyConfig {
     pub platform_domain: String,
     pub cert_manager: Option<Arc<tls::CertManager>>,
     pub api_addr: Option<String>,
-    /// Local address of the tenant S3 object-store service. `storage.{domain}` is
-    /// forwarded here (streamed). `None` disables the reserved host.
-    pub storage_addr: Option<String>,
+    /// The tenant S3 object-store service. `storage.{domain}` is forwarded to it (streamed), and
+    /// what it sends counted. `None` disables the reserved host.
+    pub storage: Option<storage::StorageHost>,
     /// Local address of the jkbase-Auth issuer service (P3). `auth.{domain}` is forwarded
-    /// here. `None` disables the reserved host. Same in-process-loopback model as `storage_addr`.
+    /// here. `None` disables the reserved host. Same in-process-loopback model as `storage`.
     pub auth_addr: Option<String>,
     /// Loopback address of the jkbase-mail edge's HTTP listener (a separate, sandboxed process,
-    /// not in-process like `storage_addr`). `mail.{domain}` — the send API and SES's SNS event
+    /// not in-process like `storage`). `mail.{domain}` — the send API and SES's SNS event
     /// posts — is forwarded here, streamed. `None` disables the reserved host.
     pub mail_addr: Option<String>,
     pub domains: Option<DomainMap>,
@@ -205,7 +206,7 @@ struct SharedState {
     routes: RoutingTable,
     domain: Arc<String>,
     api_addr: Arc<Option<String>>,
-    storage_addr: Arc<Option<String>>,
+    storage: Option<storage::StorageHost>,
     auth_addr: Arc<Option<String>>,
     mail_addr: Arc<Option<String>>,
     domains: Option<DomainMap>,
@@ -288,7 +289,7 @@ pub async fn serve(
         routes,
         domain,
         api_addr: Arc::new(config.api_addr),
-        storage_addr: Arc::new(config.storage_addr),
+        storage: config.storage,
         auth_addr: Arc::new(config.auth_addr),
         mail_addr: Arc::new(config.mail_addr),
         domains: config.domains,
@@ -418,10 +419,10 @@ async fn proxy_request(
     // tenant project). Same local-forward pattern as the API; the service verifies
     // SigV4 against its configured public host, so the Host rewrite here is harmless.
     if subdomain.as_deref() == Some("storage")
-        && let Some(ref addr) = *shared.storage_addr
+        && let Some(storage) = &shared.storage
     {
-        return match forward_to_api(&shared, addr, client, req).await {
-            Ok(resp) => Ok(resp),
+        return match forward_to_api(&shared, &storage.addr, client, req).await {
+            Ok(resp) => Ok(storage.downloads.count(client.ip, resp)),
             Err(e) => {
                 error!(error = %e, "object-store forward failed");
                 Ok(bad_gateway())

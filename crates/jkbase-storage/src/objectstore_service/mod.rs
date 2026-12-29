@@ -48,6 +48,7 @@ use tracing::warn;
 mod backup_state;
 mod bucket_cors;
 mod console;
+mod download_owner;
 pub mod host_upload;
 mod opener;
 mod public_files;
@@ -218,6 +219,7 @@ impl ObjectStoreService {
         Router::new()
             .merge(console)
             .fallback(dispatch)
+            .layer(axum::middleware::from_fn(download_owner::name_owner))
             .with_state(self)
     }
 
@@ -353,7 +355,10 @@ impl ObjectStoreService {
     async fn enter_owned(&self, project_id: &str, tenant_id: &str) -> Option<ProjectWriteGuard> {
         let gate = self.gates.enter(project_id).await;
         match self.control.get_project(project_id) {
-            Ok(Some(p)) if p.tenant_id.as_deref() == Some(tenant_id) => Some(gate),
+            Ok(Some(p)) if p.tenant_id.as_deref() == Some(tenant_id) => {
+                download_owner::note(project_id);
+                Some(gate)
+            }
             _ => None,
         }
     }

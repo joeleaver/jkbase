@@ -686,6 +686,13 @@ Per-project quotas apply (defaults: **16 GiB** of storage, **1,000,000** objects
 and stored bytes count toward the project's storage cap and metering alongside deployments and data
 disks. Object-store traffic is served straight off the platform — no extra service to stand up.
 
+Downloads from the `storage.` host are counted per project and shown by `jkbase usage` and in the console,
+on a line of their own beside the bandwidth. The figure is **only shown**: it doesn't count towards the
+monthly bandwidth limit yet, and no download is refused because of it. It has the headers and content
+sent in answer to a `GET` or `HEAD` with a valid key or signed link (listings and errors such as a 404 too, but not
+the platform's own 5xx errors), and of a download that breaks off, the part that was sent. Downloads during your builds are in it. Uploads aren't, nor are
+downloads by an app running on the platform, yours or another's: those are in that app's VM traffic already.
+
 ### SDKs
 
 A zero-dependency SigV4 client (Web Crypto + `fetch`; Node 18+, Deno, browsers) lives in
@@ -1130,7 +1137,7 @@ guest_port   = 9987              # REQUIRED — the loopback port your service b
 | `jkbase rollback [--version N] [--force]` | Roll back to a previous deployment |
 | `jkbase deployments` | Show deployment history |
 | `jkbase logs [-f] [--service X] [-n N] [--json]` | Tail server logs (`-f` to follow) |
-| `jkbase usage` | Month-to-date metered usage (CPU, bandwidth, storage, build-minutes), and your account's projects against its limit |
+| `jkbase usage` | Month-to-date metered usage (CPU, bandwidth, storage downloads, storage, build-minutes), and your account's projects against its limit |
 | `jkbase account` | The account you are signed in to: email, id, and projects against its limit |
 | `jkbase slow-tier` | Slow storage tier: stored (and not yet moved), budget, reads, estimated cost |
 | `jkbase backup [--files [--after V] [--limit N]] [--json]` | Backups off the server: last copies and whether they have every file as it is now, files not sent yet and why, and share of the account's limit used |
@@ -1341,7 +1348,8 @@ A single `jkbase-server` process is the control plane, the reverse proxy, and th
   stays parked until the monthly reset or a raised cap; until then deploys, git pushes (to
   any branch), rollbacks, restarts, and database schema changes, restores, backups and queries are
   refused. The cap counts the traffic of all its VMs
-  plus the mail it sent, the figure `jkbase usage` shows.
+  plus the mail it sent, the bandwidth `jkbase usage` shows; downloads from `storage.` are shown beside
+  it and don't count yet.
 - **Requests when a VM stops** (deploy, restart, rollback, sleep, delete). A `GET` or `HEAD` that has no
   answer yet goes to the next VM, once; any other request the VM was handed gets a `502`, as the app may
   have acted on it already. Requests that arrive while a deploy, restart or rollback swaps the VM wait up to

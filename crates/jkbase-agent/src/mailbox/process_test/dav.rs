@@ -89,7 +89,7 @@ impl Host {
             platform_domain: "platform.example".into(),
             cert_manager: None,
             api_addr: None,
-            storage_addr: None,
+            storage: None,
             auth_addr: None,
             mail_addr: None,
             domains: None,

@@ -96,7 +96,7 @@ async fn setup(size: usize, on: bool, change: impl FnOnce(&mut FilesConfig)) -> 
         platform_domain: "test.local".to_string(),
         cert_manager: None,
         api_addr: None,
-        storage_addr: None,
+        storage: None,
         auth_addr: None,
         mail_addr: None,
         domains: Some(domains),

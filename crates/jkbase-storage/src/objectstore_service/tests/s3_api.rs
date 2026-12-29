@@ -37,6 +37,31 @@ async fn range_and_conditional_get_over_sigv4() {
     assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(hdr(&r, "content-range").as_deref(), Some("bytes 2-5/10"));
     assert_eq!(hdr(&r, "accept-ranges").as_deref(), Some("bytes"));
+    // The proxy counts it for the key's project; not an upload, nor a stranger's refusal.
+    let whose = |r: &Response| hdr(r, jkbase_proxy::storage::DOWNLOAD_PROJECT_HEADER);
+    assert_eq!(whose(&r).as_deref(), Some("proj"));
+    for (method, path, secret, status, owner) in [
+        ("PUT", "/bkt/other", secret.as_str(), StatusCode::OK, None),
+        (
+            "GET",
+            "/bkt/none",
+            secret.as_str(),
+            StatusCode::NOT_FOUND,
+            Some("proj"),
+        ),
+        ("GET", "/bkt/obj", "wrong", StatusCode::FORBIDDEN, None),
+    ] {
+        let r = (app
+            .clone()
+            .oneshot(signed(method, path, &akid, secret, "x"))
+            .await)
+            .unwrap();
+        assert_eq!(
+            (r.status(), whose(&r).as_deref()),
+            (status, owner),
+            "{method} {path}"
+        );
+    }
     assert_eq!(
         hdr(&r, "cache-control").as_deref(),
         Some("public, max-age=60")

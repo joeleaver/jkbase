@@ -10,13 +10,11 @@ use crate::files_limits;
 use crate::idle::idle_detection_loop;
 use crate::keep_warm::held_awake;
 use crate::log_shipper::log_shipper_loop;
-use crate::metering_loop::metering_loop;
+use crate::metering_loop::{SentByProxy, metering_loop};
 use crate::scheduler::scheduler_loop;
 use jkbase_control::api::{AppState, retry_pending_project_deletes};
 use jkbase_proxy::ActivityTracker;
 use jkbase_proxy::db_relay::DbRelayRegistry;
-use jkbase_proxy::edge::StaticEdge;
-use jkbase_proxy::files::FilesAddress;
 use jkbase_proxy::l4_plane::L4Plane;
 use jkbase_proxy::mail_ports::sessions::MailSessions;
 use std::sync::Arc;
@@ -36,12 +34,11 @@ pub(crate) fn spawn_loops(
     activity_tracker: &ActivityTracker,
     db_backup_ctx: &DbBackupCtx,
     live: Connections,
-    static_edge: Option<StaticEdge>,
-    files_address: Option<FilesAddress>,
+    sent: SentByProxy,
 ) {
     // What the operator set for single projects at the files address, told again every few
     // seconds.
-    if let Some(files) = files_address.clone() {
+    if let Some(files) = sent.files_address.clone() {
         tokio::spawn(files_limits::run(db_backup_ctx.store.clone(), files));
     }
 
@@ -105,8 +102,7 @@ pub(crate) fn spawn_loops(
         planes.shipper.clone(),
         Some(live.db_relays),
         Some(live.l4_plane),
-        static_edge,
-        files_address,
+        sent,
         live.mail,
     ));
 }

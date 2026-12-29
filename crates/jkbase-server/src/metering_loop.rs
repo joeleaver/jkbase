@@ -13,8 +13,11 @@ use crate::{metering, vm_identity};
 use jkbase_control::store::{UnsavedUsage, UsageRound, UsageSample};
 use jkbase_pace::blocking::off_the_runtime;
 use jkbase_proxy::db_relay::DbRelayRegistry;
+use jkbase_proxy::edge::StaticEdge;
+use jkbase_proxy::files::FilesAddress;
 use jkbase_proxy::l4_plane::L4Plane;
 use jkbase_proxy::mail_ports::sessions::MailSessions;
+use jkbase_proxy::storage::StorageDownloads;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -30,6 +33,16 @@ const SUSPECT_WAIT: Duration = Duration::from_secs(2 * METERING_TICK.as_secs());
 
 /// Keep ~3 months of hourly buckets; prune older so month-to-date is never lost.
 pub(crate) const USAGE_RETENTION_SECS: u64 = 90 * 86400;
+
+/// Who sends visitors a project's bytes without its VM: they never cross a TAP, so their meters are
+/// drained into the same rollups each tick.
+pub(crate) struct SentByProxy {
+    /// Its compare-mode outcomes are logged per tick, too.
+    pub(crate) static_edge: Option<StaticEdge>,
+    pub(crate) files_address: Option<FilesAddress>,
+    /// Kept as a figure of its own, not part of the bandwidth the cap is held against.
+    pub(crate) storage_downloads: StorageDownloads,
+}
 
 /// The L4 kill switch: stop the VM of `base`, whose traffic looks like a reflection, as the bandwidth
 /// cap stops one, at once if it is free or falling asleep.
@@ -103,7 +116,6 @@ fn rows_held_warm(
 /// them into the current hour bucket, then enforce the monthly bandwidth cap
 /// ([`enforce_bandwidth_caps`]). All `/proc`,`/sys`,fs I/O happens with the platform lock
 /// released (the log_shipper_loop idiom).
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn metering_loop(
     platform: Arc<Mutex<PlatformState>>,
     routing: jkbase_proxy::RoutingTable,
@@ -113,11 +125,7 @@ pub(crate) async fn metering_loop(
     // reflection kill-switch is enforced: a flow flagged reflection-suspected (sustained
     // egress:ingress above `amp_k`, or a destination-entropy spike) force-hibernates its VM.
     l4_plane: Option<Arc<L4Plane>>,
-    // The static edge: bytes it served never cross a TAP, so its meter is drained into the same
-    // rollups here; its compare-mode outcomes are logged per tick.
-    static_edge: Option<jkbase_proxy::edge::StaticEdge>,
-    // The public files address: likewise.
-    files_address: Option<jkbase_proxy::files::FilesAddress>,
+    sent: SentByProxy,
     // Cut when the bandwidth cap puts a mail VM to sleep.
     mail_sessions: Arc<MailSessions>,
 ) {
@@ -243,7 +251,7 @@ pub(crate) async fn metering_loop(
         // Bandwidth deltas from each VM's TAP, less what the host itself asked over it.
         let mut bw = state.tap_deltas(own_traffic.take(), &allocs, metering::read_tap_bytes);
 
-        if let Some(edge) = &static_edge {
+        if let Some(edge) = &sent.static_edge {
             add_edge_bytes(&mut bw, edge.meter().drain());
             let st = edge.stats().drain();
             if !st.is_zero() {
@@ -264,7 +272,7 @@ pub(crate) async fn metering_loop(
             }
         }
 
-        if let Some(files) = &files_address {
+        if let Some(files) = &sent.files_address {
             add_edge_bytes(&mut bw, files.meter().drain());
             let st = files.drain_stats();
             if st != Default::default() {
@@ -276,6 +284,9 @@ pub(crate) async fn metering_loop(
                 );
             }
         }
+
+        // Not into `bw`: see `SentByProxy`.
+        let storage_downloads = sent.storage_downloads.drain();
 
         // A VM beside the app's (a dedicated DB VM, `{id}.db`) has its OWN alloc row but no project
         // row, so the per-project roll below skips it — accrue its usage under the rendered id (decision #3:
@@ -309,6 +320,7 @@ pub(crate) async fn metering_loop(
                     tx_bytes,
                     storage_bytes,
                     warm_seconds: if held_warm.contains(id) { elapsed } else { 0 },
+                    storage_download_bytes: storage_downloads.get(id).copied().unwrap_or(0),
                 }
             };
             let of_projects = projects.iter().map(|p| {
@@ -344,8 +356,8 @@ pub(crate) async fn metering_loop(
             Clients {
                 db_relays: db_registry.as_ref(),
                 mail: &mail_sessions,
-                static_edge: static_edge.as_ref(),
-                files_address: files_address.as_ref(),
+                static_edge: sent.static_edge.as_ref(),
+                files_address: sent.files_address.as_ref(),
             },
             &store,
             &project_ids,

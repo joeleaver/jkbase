@@ -36,7 +36,7 @@ pub const TICKET_TTL_SECS: u64 = 90;
 /// .socket`). An attested socket's local end must be exactly this.
 pub const SUBMISSION_ADDR: (Ipv4Addr, u16) = (Ipv4Addr::new(172, 16, 0, 1), 587);
 /// Where tenant VMs live on the bridge (`tap::slot_identity`): an attested peer must be in it.
-pub const SUBMISSION_PEERS: (Ipv4Addr, u8) = (Ipv4Addr::new(172, 16, 0, 0), 24);
+pub const SUBMISSION_PEERS: (Ipv4Addr, u8) = crate::config::VM_BRIDGE;
 
 /// The attestation socket for the edge socket at `edge`: same directory, `<name>.attest`, so
 /// both ends derive it from the one path they're configured with.

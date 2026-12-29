@@ -102,7 +102,7 @@ async fn lab() -> Lab {
         platform_domain: "test.local".into(),
         cert_manager: None,
         api_addr: None,
-        storage_addr: None,
+        storage: None,
         auth_addr: None,
         mail_addr: None,
         domains: Some(domains),

@@ -310,7 +310,7 @@ async fn wake_on_ws_restamp_e2e() {
         platform_domain: "test.local".to_string(),
         cert_manager: None,
         api_addr: None,
-        storage_addr: None,
+        storage: None,
         auth_addr: None,
         mail_addr: None,
         domains: Some(domains),

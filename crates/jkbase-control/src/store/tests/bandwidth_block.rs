@@ -101,3 +101,35 @@ fn an_unreadable_block_is_an_error() {
     assert!(store.bandwidth_block("p", NOW).is_err());
     assert!(store.update_bandwidth_block("p", NOW).is_err());
 }
+
+/// Bytes sent from the `storage.` host, however many, are on record and block nobody.
+#[test]
+fn storage_downloads_block_nobody() {
+    let (store, _p) = tmp_db();
+    cap(&store, 99);
+    let hour = NOW / 3600 * 3600;
+    // A bucket from before there was such a figure.
+    let old = r#"{"project_id":"p","hour_epoch":HOUR,"cpu_jiffies":0,"rx_bytes":60,"tx_bytes":39,
+        "storage_byte_seconds":0,"storage_bytes_last":0,"sample_count":1}"#
+        .replace("HOUR", &hour.to_string());
+    let txn = store.db.begin_write().unwrap();
+    txn.open_table(USAGE)
+        .unwrap()
+        .insert(Store::usage_key("p", hour).as_str(), old.as_bytes())
+        .unwrap();
+    txn.commit().unwrap();
+    let sent = UsageSample {
+        row: "p".into(),
+        storage_download_bytes: 1 << 50,
+        ..Default::default()
+    };
+    assert!(!sent.is_zero());
+    store.add_sample(&sent, hour, 60);
+    let month = store
+        .project_month_to_date("p", month_start_epoch(NOW))
+        .unwrap();
+    assert_eq!(month.storage_download_bytes, 1 << 50);
+    assert_eq!(month.bandwidth_bytes(), 99);
+    assert!(!store.update_bandwidth_block("p", NOW).unwrap());
+    assert_eq!(store.bandwidth_block("p", NOW).unwrap(), None);
+}

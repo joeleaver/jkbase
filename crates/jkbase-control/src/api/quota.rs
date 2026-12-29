@@ -12,6 +12,8 @@ pub struct UsageResponse {
     /// What the monthly bandwidth cap is held against: the bytes of all the project's VMs, and the
     /// mail it sent ([`crate::store::MonthToDate::bandwidth_bytes`]).
     pub bandwidth_bytes: u64,
+    /// Sent from the `storage.` host. Shown beside the bandwidth, in neither it nor its cap.
+    pub storage_download_bytes: u64,
     /// Latest billed storage sample (data disks by blocks actually in use).
     pub storage_bytes: u64,
     /// What the storage quota CHECKS count right now: as `storage_bytes` but with each data disk
@@ -244,7 +246,12 @@ pub(super) fn check_files_limits(
             1,
             FILES_REQUESTS_PER_SEC_MAX,
         ),
-        ("files_downloads", req.files_downloads, 1, FILES_DOWNLOADS_MAX),
+        (
+            "files_downloads",
+            req.files_downloads,
+            1,
+            FILES_DOWNLOADS_MAX,
+        ),
     ];
     check_operator_overrides(&fields, is_admin)
 }
@@ -429,6 +436,7 @@ pub(super) async fn get_project_usage(
         rx_bytes: mtd.rx_bytes,
         tx_bytes: mtd.tx_bytes,
         bandwidth_bytes: mtd.bandwidth_bytes(),
+        storage_download_bytes: mtd.storage_download_bytes,
         storage_bytes: mtd.storage_bytes,
         storage_reserved_bytes,
         build_seconds: mtd.build_seconds,

@@ -56,6 +56,10 @@ pub struct UsageBucket {
     /// `slow_read_bytes_per_month`.
     #[serde(default)]
     pub slow_read_bytes: u64,
+    /// Bytes sent from the `storage.` host, but for those to the platform's own VMs, which are in
+    /// that VM's `tx_bytes`. A figure to show: [`MonthToDate::bandwidth_bytes`] leaves it out.
+    #[serde(default)]
+    pub storage_download_bytes: u64,
 }
 
 /// Summed month-to-date usage. Storage is the latest gauge, not summed.
@@ -78,6 +82,8 @@ pub struct MonthToDate {
     pub mail_received_bytes: u64,
     #[serde(default)]
     pub slow_read_bytes: u64,
+    #[serde(default)]
+    pub storage_download_bytes: u64,
 }
 
 impl MonthToDate {
@@ -85,6 +91,9 @@ impl MonthToDate {
     /// crossed the TAPs both ways, plus mail handed to the provider (mail design §4(i): mail is
     /// bandwidth, not a separate billing line), so a project can't move bytes past its cap by
     /// mailing them out. Mail is metered at `submitted` by the store.
+    ///
+    /// Not `storage_download_bytes`: that figure is only shown so far, so that nobody is cut off by
+    /// a count they never saw (`docs/static-edge-cdn-design.md`, "Metering, quota and waking").
     pub fn bandwidth_bytes(&self) -> u64 {
         self.rx_bytes
             .saturating_add(self.tx_bytes)
@@ -106,6 +115,7 @@ impl MonthToDate {
             mail_received,
             mail_received_bytes,
             slow_read_bytes,
+            storage_download_bytes,
         } = vm;
         for (sum, more) in [
             (&mut self.cpu_jiffies, cpu_jiffies),
@@ -118,6 +128,7 @@ impl MonthToDate {
             (&mut self.mail_received, mail_received),
             (&mut self.mail_received_bytes, mail_received_bytes),
             (&mut self.slow_read_bytes, slow_read_bytes),
+            (&mut self.storage_download_bytes, storage_download_bytes),
         ] {
             *sum = sum.saturating_add(*more);
         }
@@ -357,6 +368,8 @@ impl Store {
                 mtd.mail_received_bytes =
                     mtd.mail_received_bytes.saturating_add(b.mail_received_bytes);
                 mtd.slow_read_bytes = mtd.slow_read_bytes.saturating_add(b.slow_read_bytes);
+                mtd.storage_download_bytes =
+                    (mtd.storage_download_bytes).saturating_add(b.storage_download_bytes);
             }
             if b.hour_epoch >= newest_hour {
                 newest_hour = b.hour_epoch;
