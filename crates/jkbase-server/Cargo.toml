@@ -23,6 +23,9 @@ jkbase-pace = { workspace = true }
 jkbase-mail-admin = { workspace = true }
 jkbase-storage = { workspace = true }
 jkbase-offsite = { workspace = true }
+jkbase-layer-plan = { workspace = true }
+jkbase-egress = { workspace = true }
+jkbase-build = { workspace = true }
 jkbase-mail-disk = { workspace = true }
 jkbase-supervise = { workspace = true }
 jkbase-secret-file = { workspace = true }
@@ -78,6 +81,7 @@ zeroize = "1"
 toml = { workspace = true }
 
 [dev-dependencies]
+jkbase-build = { workspace = true, features = ["test-support"] }
 jkbase-offsite = { workspace = true, features = ["test-support"] }
 jkbase-test-log = { workspace = true }
 jkbase-pace = { workspace = true, features = ["test-support"] }

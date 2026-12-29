@@ -15,7 +15,7 @@ use super::versions::Reached;
 use crate::data_disk::end_copy_for_good;
 use crate::layer_plan::{self, LayerPlan};
 use crate::platform::unix_now;
-use crate::sparse;
+use jkbase_substrate::sparse;
 use crate::vm_identity::{VmRole, vm_id};
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, ensure};

@@ -21,7 +21,7 @@ pub(crate) struct DiskBudget {
 impl DiskBudget {
     pub(crate) fn of(plat: &PlatformState, project_id: &str) -> Self {
         Self {
-            cap_bytes: disk_cap_bytes(&plat.store, project_id),
+            cap_bytes: plat.store.storage_cap_bytes(project_id),
             caches: plat.layer_caches.clone(),
         }
     }
@@ -156,15 +156,6 @@ async fn size_off_runtime(data_dir: &Path, disk_id: &str, holds_db: bool, cap: u
     tokio::task::spawn_blocking(move || disk_size_for(&dd, &id, holds_db, cap))
         .await
         .unwrap_or(DiskSize::whole(DATA_DISK_MIB))
-}
-
-/// The project's storage quota in bytes, the ceiling for its data disk
-/// ([`disk_size_for`]). A store error falls back to the platform default quota.
-pub(crate) fn disk_cap_bytes(store: &jkbase_control::store::Store, project_id: &str) -> u64 {
-    store
-        .get_quota(project_id)
-        .map(|q| q.storage_bytes_max)
-        .unwrap_or(jkbase_control::store::DEFAULT_QUOTA.storage_bytes_max)
 }
 
 #[cfg(test)]

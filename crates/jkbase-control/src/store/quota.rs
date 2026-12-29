@@ -329,6 +329,14 @@ impl Store {
             .unwrap_or(DEFAULT_QUOTA))
     }
 
+    /// The project's storage quota in bytes, the ceiling for its data disk. A store error falls
+    /// back to the platform default quota.
+    pub fn storage_cap_bytes(&self, project_id: &str) -> u64 {
+        self.get_quota(project_id)
+            .map(|q| q.storage_bytes_max)
+            .unwrap_or(DEFAULT_QUOTA.storage_bytes_max)
+    }
+
     pub fn remove_quota(&self, project_id: &str) -> Result<bool> {
         let txn = self.db.begin_write()?;
         let existed = {

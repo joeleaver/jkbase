@@ -1,0 +1,41 @@
+[package]
+name = "jkbase-build"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+# Builds: one ephemeral VM per target, and what a build may use: docs/server-crates.md.
+[features]
+# The on-box build fixture (`onbox`), for the server's own on-box tests. Enabled by dependents'
+# dev-dependencies ONLY.
+test-support = []
+
+[dependencies]
+jkbase-common = { workspace = true }
+jkbase-control = { workspace = true }
+jkbase-egress = { workspace = true }
+jkbase-layer-plan = { workspace = true }
+jkbase-orch = { workspace = true }
+jkbase-routing = { workspace = true }
+jkbase-substrate = { workspace = true }
+jkbuild-types = { workspace = true }
+anyhow = { workspace = true }
+flate2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+globset = "0.4"
+libc = "0.2"
+
+[dev-dependencies]
+jkbase-control = { workspace = true, features = ["test-support"] }
+jkbase-orch = { workspace = true, features = ["test-support"] }
+jkbase-proxy = { workspace = true }
+reqwest = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
