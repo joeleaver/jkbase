@@ -74,27 +74,104 @@ fn a_running_vms_disk_is_replaced_and_its_neighbour_runs_on() {
     );
     no_harm_done(&log);
 
-    // Its disk is deleted under it: the command names the device, and a copy of that is whole, as the
-    // runbook has it made, with the VM held.
+    // Its disk is deleted under it: the command names the device, and what the runbook then has typed
+    // finds the VM on it, and leaves a whole copy.
     std::fs::remove_file(&disk).unwrap();
     let r = real.rt.block_on(l.run(&replace));
     let names = format!("in use ({})", on.0.display());
     assert!(r.code == 1 && r.err.contains(&names), "{}", r.err);
     let fc = vm.process().unwrap().pid;
-    let copy = l.data().join("saved.img");
-    sh(&format!("kill -STOP {fc}"));
-    std::thread::sleep(Duration::from_millis(200));
-    let held = confirmed(&log);
-    sh(&format!(
-        "dd if={} of={} bs=4M conv=sparse,fsync 2>&1",
-        on.0.display(),
-        copy.display()
-    ));
-    assert_eq!(confirmed(&log), held, "it ran on");
+    let saved = real.s.dir.join("saved");
+    let book = Runbook::of(&id, fc, &on.0, &saved);
+    book.look();
+    let held = book.save(&log);
     sh(&format!("kill -CONT {fc}"));
-    check(&copy, held);
+    check(&saved.join(format!("{id}.img")), held);
     real.rt.block_on(vm.stop()).unwrap();
     next.rt.block_on(next.vm.stop()).unwrap();
+}
+
+/// The commands of `docs/restore-control.md` for a deleted disk, run as they stand there.
+struct Runbook {
+    text: String,
+    dev: String,
+    pid: u32,
+    /// What its placeholders stand for.
+    means: Vec<(&'static str, String)>,
+}
+
+impl Runbook {
+    fn of(id: &str, pid: u32, dev: &Path, saved: &Path) -> Self {
+        let text = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/restore-control.md");
+        let dev = dev.display().to_string();
+        let n = dev.strip_prefix("/dev/loop").unwrap().to_string();
+        let above = saved.parent().unwrap().display().to_string();
+        Self {
+            text: std::fs::read_to_string(text).unwrap(),
+            dev,
+            pid,
+            means: vec![
+                ("<the directory that the new one goes in>", above),
+                ("<another path>", saved.display().to_string()),
+                ("<id>", id.into()),
+                ("<pid>", pid.to_string()),
+                ("<n>", n),
+            ],
+        }
+    }
+
+    /// Run `cmd`, whose lines are the text's; returns all it said.
+    fn typed(&self, cmd: &str) -> String {
+        for line in cmd.lines() {
+            assert!(self.text.contains(line), "not in the runbook: {line}");
+        }
+        let fill = |c: String, (from, to): &(&str, String)| c.replace(from, to);
+        let cmd = self.means.iter().fold(cmd.to_string(), fill);
+        let said = sh(&cmd);
+        eprintln!("[runbook] {cmd}\n{said}");
+        said
+    }
+
+    /// All that it wants seen before anything is copied.
+    fn look(&self) {
+        let deleted = self.typed(r"sudo losetup -a | grep '\.img.*(deleted)'");
+        let ours = format!("/{}.img", self.means[2].1);
+        let ours: Vec<_> = deleted.lines().filter(|l| l.contains(&ours)).collect();
+        assert_eq!(ours.len(), 1, "{deleted}");
+        assert!(ours[0].starts_with(&format!("{}:", self.dev)), "{deleted}");
+
+        let vms = self.typed(r"pgrep -af '/<id>/firecracker\.sock'");
+        assert_eq!(vms.lines().count(), 1, "{vms}");
+        assert!(vms.starts_with(&format!("{} ", self.pid)), "{vms}");
+
+        let open = self.typed("sudo ls -lL /proc/<pid>/fd | grep '^b'");
+        let (n, words) = (&self.means[4].1, open.split_whitespace());
+        let on = words.clone().zip(words.skip(1));
+        assert!(on.clone().any(|(a, b)| a == "7," && b == n), "{open}");
+
+        assert_eq!(self.typed("ls /sys/block/loop<n>/holders"), "");
+    }
+
+    /// Save the disk; returns how much the guest had been told is written once it was held.
+    fn save(&self, log: &Path) -> usize {
+        let size = self.typed("sudo blockdev --getsize64 /dev/loop<n>");
+        let on = self.typed("df -hT <the directory that the new one goes in>");
+        assert!(!on.contains("tmpfs"), "{on}");
+        assert_eq!(self.typed("sudo mkdir -m 700 <another path>"), "");
+        assert_eq!(self.typed("sudo kill -STOP <pid>"), "");
+        std::thread::sleep(Duration::from_millis(200));
+        let held = confirmed(log);
+        let said = self.typed(
+            "sudo dd if=/dev/loop<n> of=<another path>/<id>.img bs=4M conv=sparse,fsync status=progress &&\n    \
+             sudo cmp /dev/loop<n> <another path>/<id>.img && echo same",
+        );
+        assert!(said.lines().any(|l| l == "same"), "{said}");
+        assert_eq!(confirmed(log), held, "it ran on");
+        let copy = format!("{}/{}.img", self.means[1].1, self.means[2].1);
+        let copied = std::fs::metadata(copy).unwrap().len();
+        assert_eq!(size.trim().parse(), Ok(copied));
+        held
+    }
 }
 
 /// Whoever has the disk and is no VM: a mount and another device claim it and are no process's, so only
