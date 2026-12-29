@@ -206,6 +206,14 @@ fn confirm(
         facts.tenants,
         facts.data_keys,
     )?;
+    if facts.unknown_to_maker > 0 {
+        writeln!(
+            c.err,
+            "An older server than the store's newest made it: it copied {} tables whole without \
+             knowing what is in them. This one knows them.",
+            facts.unknown_to_maker
+        )?;
+    }
     if args.replace {
         writeln!(
             c.err,

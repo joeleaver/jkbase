@@ -226,7 +226,7 @@ impl Mail {
     }
 
     pub async fn prepare(&self) -> Result<()> {
-        first_boot::prepare(&self.facts, &self.paths, |m| self.launch(m)).await
+        first_boot::prepare(&self.facts, &self.paths, |m| async move { self.launch(&m) }).await
     }
 
     /// Everything the program has printed.

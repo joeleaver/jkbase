@@ -32,7 +32,8 @@
 //! `upgrade.rs` a third: the mail server's upgrades, forward and back; `letters.rs` letters on their way
 //! meanwhile; `guesses.rs` wrong passwords at the ports; `export.rs` a mailbox read into a bucket,
 //! `export_cut.rs` what cuts that short; `memory.rs` letters full of new words, which the search
-//! index takes in steps; `uploads.rs` large letters at once, a full disk and a VM that dies.
+//! index takes in steps; `uploads.rs` large letters at once, a full disk and a VM that dies;
+//! `rehearsal.rs` the nightly copy of the disk, its check, its loss and the way back.
 //!
 //! Not covered: a client on another machine, space that comes back by
 //! Stalwart's own hourly cleanup, a power cut, a Firecracker upgrade.
@@ -40,7 +41,7 @@
 use super::boot::Platform;
 use super::keeper::Keeper;
 use crate::platform::PlatformState;
-use jkbase_control::store::{By, MailboxPlane, PlaneStep, Store};
+use jkbase_control::store::{MailboxPlane, PlaneStep, Store};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -61,6 +62,7 @@ mod letters;
 mod memory;
 mod ports;
 mod probe;
+mod rehearsal;
 mod upgrade;
 mod uploads;
 pub(crate) mod world;
@@ -120,7 +122,9 @@ async fn server() {
     crate::tap::ensure_runtime_source_guard_chain()
         .await
         .unwrap();
+    crate::disk_recovery::settle(&plat).await;
     super::adopt::adopt_or_reap(&plat, &keeper.routing, &keeper.domains).await;
+    let mut backups = rehearsal::server::Backups::start(&keeper, &store, &data).await;
     tokio::spawn(super::fence_loop::run(plat.clone()));
     tokio::spawn(super::keeper::run(keeper.clone()));
     let mut accounts = access::Accounts::new(&keeper, store.clone());
@@ -217,11 +221,7 @@ async fn server() {
             }
             "grow" => {
                 let free = Default::default();
-                let by = By {
-                    tenant_id: "t1",
-                    platform_domain: "jkbase.app",
-                    operator: false,
-                };
+                let by = jkbase_control::store::test_support::by("t1");
                 let made = store.add_mailbox("shop", by, "big@shop.example", None, free, 5);
                 json!(made.unwrap().err().map(|e| format!("{e:?}")))
             }
@@ -239,7 +239,12 @@ async fn server() {
                 exports = Some(export::Exports::new(store.clone(), &data, accounts).await);
                 Value::Null
             }
+            "die in the steps" => {
+                rehearsal::server::dies_in_the_steps(&store, edge.as_ref().unwrap());
+                Value::Null
+            }
             other => match (other.split_once(' '), &mut edge) {
+                (Some(("backup", what)), _) => backups.as_mut().unwrap().does(what).await,
                 (Some(("export", what)), _) => exports.as_ref().unwrap().does(what).await,
                 (Some(("edge", what)), Some(edge)) => edge.does(what).await,
                 // Its address, once it is up.
@@ -383,7 +388,12 @@ impl Server {
 
 /// The VMM's pid, read from its jail's cgroup.
 fn vmm() -> Option<u32> {
-    let procs = std::fs::read_to_string(format!("{LEAF}/cgroup.procs")).ok()?;
+    vmm_of("shop")
+}
+
+fn vmm_of(project: &str) -> Option<u32> {
+    let leaf = Path::new(LEAF).with_file_name(project);
+    let procs = std::fs::read_to_string(leaf.join("cgroup.procs")).ok()?;
     procs.lines().next()?.parse().ok()
 }
 

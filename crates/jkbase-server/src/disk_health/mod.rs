@@ -1,0 +1,303 @@
+//! A health check for the data disk of every running VM (`docs/hung-guest-design.md`). The host asks the
+//! agent to write a block and looks at its own side of the disk while it waits.
+//!
+//! **It acts on nothing.** What it finds goes to the log, to counts and to report files; nothing in here can
+//! stop, pause, move or start a VM, and no one else reads its verdicts. It shares neither state nor
+//! connections with the agent watchdog and the mail keeper, which probe as if it weren't there.
+//!
+//! While the file `disk-health-off` is in the server's data directory no VM is asked. It is looked for in
+//! every round, so neither turning the check off nor on again takes a restart.
+
+mod aside;
+mod ask;
+mod check;
+mod judge;
+#[cfg(test)]
+mod onbox;
+mod own_disk;
+mod records;
+mod report;
+mod traffic;
+mod vms;
+
+use crate::platform::{PlatformState, unix_now};
+use crate::vm_identity::split_vm_id;
+use check::Outcome;
+use judge::{HANG, Verdict, Why};
+use own_disk::HostDisk;
+use records::{Kind, Limit, Records, Say};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+use tokio::task::{Id, JoinSet};
+use tokio::time::Instant;
+use tracing::{error, info, warn};
+use vms::Vms;
+
+/// How often the VMs that run are gone through.
+const ROUND: Duration = Duration::from_secs(5);
+
+pub(crate) async fn spawn(platform: &Arc<Mutex<PlatformState>>) {
+    let own_disk = HostDisk::new(&platform.lock().await.data_dir);
+    own_disk.clean_up();
+    let vms = Arc::new(Vms::new(platform.clone(), own_disk));
+    tokio::spawn(Checks::new(vms).run());
+}
+
+struct Checks {
+    vms: Arc<Vms>,
+    records: Records,
+    asked: JoinSet<Outcome>,
+    /// Whom each task asks.
+    askers: HashMap<Id, (String, u64)>,
+    /// Each ends with the VM whose report came to nothing.
+    reports: JoinSet<Option<(String, u64)>>,
+    host: HostAlert,
+    held_up: HeldUp,
+    is_off: bool,
+}
+
+impl Checks {
+    fn new(vms: Arc<Vms>) -> Self {
+        Self {
+            vms,
+            records: Records::new(),
+            asked: JoinSet::new(),
+            askers: HashMap::new(),
+            reports: JoinSet::new(),
+            host: HostAlert::new(Instant::now()),
+            held_up: HeldUp::new(Instant::now()),
+            is_off: false,
+        }
+    }
+
+    async fn run(mut self) {
+        loop {
+            self.round().await;
+            tokio::time::sleep(ROUND).await;
+        }
+    }
+
+    /// Waits for no check: one VM that stalls holds up no other's.
+    async fn round(&mut self) {
+        self.collect();
+        self.host.look(self.vms.own_disk.waits(), Instant::now());
+        if let Some(day) = self.records.day_over(unix_now()) {
+            info!(
+                verdicts = ?day.verdicts, slowest_ms = day.slowest.as_millis() as u64,
+                databases_restarted_by_the_strict_rule = day.would_restart,
+                lines_kept_back = day.unsaid,
+                "disk check: the day's counts"
+            );
+        }
+        self.look_for_the_switch().await;
+        if self.is_off {
+            return;
+        }
+        self.held_up.look(self.records.held_up(), Instant::now());
+        let Some(running) = self.vms.running().await else {
+            return;
+        };
+        let incarnations: HashMap<&String, u64> = running.iter().map(|(id, n)| (id, *n)).collect();
+        for (id, before) in self.records.due(&running, Instant::now(), spread) {
+            let incarnation = incarnations[&id];
+            let (vms, vm) = (self.vms.clone(), id.clone());
+            let task = self
+                .asked
+                .spawn(async move { check::check(&*vms, &vm, &before).await });
+            self.askers.insert(task.id(), (id, incarnation));
+        }
+    }
+
+    async fn look_for_the_switch(&mut self) {
+        // With no answer in time, as while the host's disk hangs, it stays as it was.
+        let is_off = self.vms.is_turned_off().await.unwrap_or(self.is_off);
+        // The last questions go on to their end, and only then are there new ones: never two for one VM.
+        if is_off == self.is_off || (self.is_off && !self.askers.is_empty()) {
+            return;
+        }
+        self.is_off = is_off;
+        if is_off {
+            warn!(
+                "disk check: off, as {} is in the data directory or can't be looked for",
+                vms::OFF_FILE
+            );
+        } else {
+            // What was so before says nothing about the time between.
+            self.records.forget_vms();
+            self.held_up = HeldUp::new(Instant::now());
+            info!("disk check: turned on again");
+        }
+    }
+
+    fn collect(&mut self) {
+        self.collect_at(Instant::now());
+    }
+
+    fn collect_at(&mut self, now: Instant) {
+        while let Some(done) = self.reports.try_join_next() {
+            if let Ok(Some((id, incarnation))) = done {
+                self.records.no_report(&id, incarnation);
+            }
+        }
+        while let Some(done) = self.asked.try_join_next_with_id() {
+            let (task, outcome) = match done {
+                Ok((task, o)) => (task, Some(o)),
+                Err(e) => (e.id(), None),
+            };
+            let Some((id, incarnation)) = self.askers.remove(&task) else {
+                continue;
+            };
+            let Some(o) = outcome else {
+                self.records.given_up(&id, now);
+                continue;
+            };
+            let say = self.records.note(&id, &o, now, spread);
+            tell(&id, &o, &say);
+            if say.report {
+                let vms = self.vms.clone();
+                self.reports.spawn(async move {
+                    let is_written = report::write(vms, id.clone(), incarnation, o).await;
+                    (!is_written).then_some((id, incarnation))
+                });
+            }
+        }
+    }
+}
+
+/// A random part of `most`.
+fn spread(most: Duration) -> Duration {
+    let mut byte = [0; 4];
+    // Without chance they are asked together, which is no harm.
+    let _ = getrandom::getrandom(&mut byte);
+    most.mul_f64(f64::from(u32::from_ne_bytes(byte)) / f64::from(u32::MAX))
+}
+
+fn tell(id: &str, o: &Outcome, say: &Say) {
+    let role = split_vm_id(id).1;
+    let signals = o.last_signals();
+    let device = signals.and_then(|s| s.device.as_ref());
+    let on_copy = device.is_some_and(|d| d.on_copy);
+    let unsaid = say.unsaid;
+    match say.line {
+        None => {}
+        Some(None) => info!(vm = %id, ?role, unsaid, "disk check: the VM is well again"),
+        Some(Some(kind @ (Kind::Failed | Kind::Untried))) => {
+            let (Verdict::Failed(error) | Verdict::CantTell(Why::Untried(error))) = &o.verdict
+            else {
+                return;
+            };
+            warn!(vm = %id, ?role, verdict = kind.word(), unsaid, guest_says = %error, "disk check: it ended with an error");
+        }
+        Some(Some(Kind::Slow)) => {
+            warn!(vm = %id, ?role, on_copy, unsaid, "disk check: the VM's disk has been slow for 10 minutes")
+        }
+        // Of one VM; an alert for the host is [`HeldUp`]'s.
+        Some(Some(kind @ Kind::Host)) => info!(
+            vm = %id, ?role, verdict = kind.word(), on_copy, unsaid,
+            device = device.map(|d| d.number.as_str()), open_requests = device.map(|d| d.open),
+            firecracker_answers = signals.map(|s| s.firecracker_answers),
+            waits_for_disk = signals.map(|s| s.waits_for_disk),
+            "disk check: the host holds up the VM's disk; nothing is done about it"
+        ),
+        // It says nothing about the disk: a guest that keeps all its CPUs busy is silent too.
+        Some(Some(kind @ Kind::Silent)) => warn!(
+            vm = %id, ?role, verdict = kind.word(), on_copy, unsaid,
+            "disk check: the VM's agent doesn't answer; nothing is done about it here"
+        ),
+        Some(Some(kind @ Kind::Guest)) => error!(
+            vm = %id, ?role, verdict = kind.word(), on_copy, unsaid,
+            device = device.map(|d| d.number.as_str()), open_requests = device.map(|d| d.open),
+            firecracker_answers = signals.map(|s| s.firecracker_answers),
+            waits_for_disk = signals.map(|s| s.waits_for_disk),
+            "disk check: the VM's disk doesn't answer; nothing is done about it"
+        ),
+    }
+    if say.would_restart {
+        warn!(vm = %id, unsaid, "disk check: the strict rule for databases would have restarted this VM; it was not");
+    }
+}
+
+/// One alert for the host, however many VMs hang with it.
+struct HostAlert {
+    limit: Limit,
+    is_said: bool,
+}
+
+impl HostAlert {
+    fn new(now: Instant) -> Self {
+        Self {
+            limit: Limit::new(now),
+            is_said: false,
+        }
+    }
+
+    /// `waits`: how long the host's own write has.
+    fn look(&mut self, waits: Option<Duration>, now: Instant) {
+        let hangs = waits.is_some_and(|w| w >= HANG);
+        if hangs && !self.is_said {
+            // Kept back, it is said as soon as it may be, if the hang lasts that long.
+            if self.limit.may_say(now).is_some() {
+                self.is_said = true;
+                error!("disk check: the host's disk doesn't answer");
+            }
+        } else if waits.is_none() && self.is_said {
+            // Always, after its alert.
+            self.is_said = false;
+            info!("disk check: the host's disk answers again");
+        }
+    }
+}
+
+/// One alert for all VMs that the host holds up while its own write is well.
+struct HeldUp {
+    /// When `most` was begun.
+    since: Instant,
+    /// The highest number said in this hour.
+    most: usize,
+    /// The last number said, none since the line that it is over.
+    said: usize,
+    limit: Limit,
+}
+
+impl HeldUp {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            most: 0,
+            said: 0,
+            limit: Limit::new(now),
+        }
+    }
+
+    /// Said once an hour, when it begins again and when it is more; the last two within a limit. Twice the
+    /// hour's highest number is said whatever the limit: guests that look held up on and off can use up
+    /// its lines, but not hide that the host holds up many more.
+    fn look(&mut self, vms: usize, now: Instant) {
+        if vms == 0 {
+            if std::mem::take(&mut self.said) > 0 {
+                info!("disk check: the host holds up no VM's disk any more");
+            }
+            return;
+        }
+        if now.duration_since(self.since) >= records::HOUR {
+            self.most = 0;
+        }
+        let is_far_more = vms >= (2 * self.most).max(1);
+        if !is_far_more && (vms <= self.said || self.limit.may_say(now).is_none()) {
+            return;
+        }
+        if self.most == 0 {
+            self.since = now;
+        }
+        (self.most, self.said) = (self.most.max(vms), vms);
+        error!(
+            vms,
+            "disk check: the host holds up VMs' disks; nothing is done about it"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -22,7 +22,7 @@ pub(super) struct User {
 }
 
 /// A connection to `port` that names its client, as each must (PROXY v2).
-fn dial(ip: &str, port: u16, client: [u8; 4]) -> std::io::Result<TcpStream> {
+pub(super) fn dial(ip: &str, port: u16, client: [u8; 4]) -> std::io::Result<TcpStream> {
     let to = format!("{ip}:{port}").parse().unwrap();
     let mut stream = TcpStream::connect_timeout(&to, Duration::from_secs(10))?;
     stream.set_read_timeout(Some(Duration::from_secs(120)))?;
@@ -274,7 +274,7 @@ impl<S: Read + Write> Imap<S> {
     }
 
     /// Everything up to the end of the answer; `Err` unless that is OK.
-    fn say(&mut self, command: &str) -> Result<String, String> {
+    pub(super) fn say(&mut self, command: &str) -> Result<String, String> {
         write!(self.0.get_mut(), "a {command}\r\n").map_err(|e| e.to_string())?;
         let mut said = String::new();
         loop {

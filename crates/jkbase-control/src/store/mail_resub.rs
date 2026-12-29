@@ -25,6 +25,7 @@ use super::mail_marketing::{
 };
 use super::mail_sends::{ReportOutcome, decode, suppression_key};
 use super::mail_unsub::{UnsubState, unsub_key};
+use super::mail_waiting::first_refusal;
 use super::*;
 use crate::mail::policy::{self, day_of};
 use jkbase_common::mail_edge::Stream;
@@ -48,6 +49,9 @@ pub struct QueueEntry {
     /// The confirmation currently out for it (until its lease expires).
     #[serde(default)]
     pub lease: Option<String>,
+    /// When the provider first refused it, while that may pass (`mail_waiting.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_unix: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +201,7 @@ impl Store {
             requested_at: now,
             not_before,
             lease: None,
+            refused_unix: None,
         };
         txn.open_table(MAIL_RESUB_QUEUE)?.insert(
             queue_key(&o.mail_id, not_before, seq).as_str(),
@@ -280,6 +285,17 @@ impl Store {
         Ok(items)
     }
 
+    /// What the provider has for `mail_id`, if it takes its marketing mail now.
+    fn marketing_taken_in(
+        txn: &redb::WriteTransaction,
+        mail_id: &str,
+    ) -> Result<Option<MailProvisioned>> {
+        let row = txn.open_table(MAIL_PROVISIONED)?;
+        let row = row.get(mail_id)?;
+        let row = row.map(|v| decode::<MailProvisioned>(v.value()));
+        Ok(row.transpose()?.filter(|p| p.takes(Stream::Marketing)))
+    }
+
     /// Lease `mk`'s due confirmations into `items` until it holds `limit`. `true` = stopped at
     /// `limit` with more of this project's possibly due.
     fn lease_project_in(
@@ -302,15 +318,8 @@ impl Store {
         }) else {
             return Ok(false);
         };
-        let ready = txn
-            .open_table(MAIL_PROVISIONED)?
-            .get(mk.mail_id.as_str())?
-            .map(|v| decode::<MailProvisioned>(v.value()))
-            .transpose()?
-            .is_some_and(|p| {
-                p.streams.contains(&Stream::Marketing)
-                    && p.confirm_identity.as_deref() == Some(confirm_domain)
-            });
+        let ready = Self::marketing_taken_in(txn, &mk.mail_id)?
+            .is_some_and(|p| p.confirm_identity.as_deref() == Some(confirm_domain));
         if !ready {
             return Ok(false);
         }
@@ -528,7 +537,10 @@ impl Store {
     }
 
     /// The edge couldn't send a leased confirmation. Transient: the entry keeps its place and is
-    /// served again; permanent: the request is dropped. Either way its link never goes live.
+    /// served again; permanent: the request is dropped, unless a pause reached the provider while
+    /// the confirmation was on its way, which looks the same to the edge, or the refusal may pass
+    /// (`mail_waiting.rs`): then it is due again after as long as it has been refused already,
+    /// 30 s to 5 min. Either way its link never goes live.
     pub fn confirm_failed(
         &self,
         conf_id: &str,
@@ -544,6 +556,8 @@ impl Store {
             ConfirmState::Failed { .. } => return Ok(ReportOutcome::AlreadyDone),
             ConfirmState::Submitted { .. } => return Ok(ReportOutcome::Rejected),
         }
+        // Refused by a provider that takes the project's mail.
+        let refused = Self::marketing_taken_in(&txn, &c.mail_id)?.filter(|_| permanent);
         c.state = ConfirmState::Failed { at: now };
         Self::put_confirm_in(&txn, &c)?;
         txn.open_table(MAIL_CONFIRM_TOKENS)?
@@ -556,12 +570,32 @@ impl Store {
                 .map(|v| decode(v.value()))
                 .transpose()?;
             if let Some(mut e) = entry.filter(|e| e.lease.as_deref() == Some(conf_id)) {
-                if permanent {
-                    Self::drop_queue_entry_in(&txn, &mut mk, &c.queue_key, &c.address)?;
-                } else {
-                    e.lease = None;
-                    txn.open_table(MAIL_RESUB_QUEUE)?
-                        .insert(c.queue_key.as_str(), serde_json::to_vec(&e)?.as_slice())?;
+                e.lease = None;
+                let mut queue = txn.open_table(MAIL_RESUB_QUEUE)?;
+                match refused {
+                    None => {
+                        let e = serde_json::to_vec(&e)?;
+                        queue.insert(c.queue_key.as_str(), e.as_slice())?;
+                    }
+                    Some(p) => {
+                        let changed = p.changed.get(&Stream::Marketing).copied();
+                        match first_refusal(changed, e.refused_unix, now) {
+                            None => {
+                                drop(queue);
+                                Self::drop_queue_entry_in(&txn, &mut mk, &c.queue_key, &c.address)?;
+                            }
+                            Some(first) => {
+                                e.refused_unix = Some(first);
+                                e.not_before = now + now.saturating_sub(first).clamp(30, 300);
+                                // The queue is by when each is due.
+                                let seq = c.queue_key.rsplit(':').next();
+                                let seq = seq.and_then(|s| s.parse().ok()).unwrap_or_default();
+                                let key = queue_key(&c.mail_id, e.not_before, seq);
+                                queue.remove(c.queue_key.as_str())?;
+                                queue.insert(key.as_str(), serde_json::to_vec(&e)?.as_slice())?;
+                            }
+                        }
+                    }
                 }
             }
             Self::put_mk_in(&txn, &mk)?;

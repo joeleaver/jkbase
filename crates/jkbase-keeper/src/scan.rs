@@ -195,6 +195,11 @@ async fn check_bucket_lock(side: Side, s3: &S3Client, inv: &mut Inventory) {
     ));
 }
 
+/// Whether one of our programs writes `name`, in either bucket.
+pub fn is_ours(name: &str) -> bool {
+    names::parse_object(name).is_some() || is_head(Side::Nightly, name)
+}
+
 fn sort_in(side: Side, e: VersionEntry, inv: &mut Inventory, heads: &mut Vec<Head>) {
     if e.kind == VersionKind::DeleteMarker {
         inv.markers.push(Marker {
@@ -227,7 +232,7 @@ fn sort_in(side: Side, e: VersionEntry, inv: &mut Inventory, heads: &mut Vec<Hea
             late: true,
         });
     } else {
-        inv.strangers.push(at(&e.key, &listed.version));
+        inv.strangers.push((e.key, listed.version.to_string()));
     }
 }
 

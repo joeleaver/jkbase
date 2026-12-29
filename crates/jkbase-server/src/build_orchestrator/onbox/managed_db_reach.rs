@@ -228,7 +228,7 @@ async fn managed_db_reach_plane_e2e() {
             let acceptor = acceptor.clone();
             let ingress = ingress.clone();
             tokio::spawn(async move {
-                if let Ok(tls) = acceptor.accept(sock).await
+                if let Ok(tls) = acceptor.accept(sock.into()).await
                     && tls.get_ref().1.alpn_protocol() == Some(b"jkbase-db".as_ref())
                 {
                     ingress.handle(tls, peer.ip()).await;

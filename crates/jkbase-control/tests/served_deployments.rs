@@ -448,9 +448,10 @@ async fn after_a_restart_the_table_is_rebuilt_from_the_store() {
     assert_eq!(table.get("app"), Some(served.clone()));
 
     // A project marked needs-redeploy loses its entry with that write, so a rebuild skips it.
-    let mut p = store.get_project("app").unwrap().unwrap();
-    p.state = ProjectState::NeedsRedeploy;
-    store.update_project(&p).unwrap();
+    let p = store.get_project("app").unwrap().unwrap();
+    store
+        .set_project_state(&p, ProjectState::NeedsRedeploy)
+        .unwrap();
     assert_eq!(store.get_served_deployment("app").unwrap(), None);
     assert_eq!(rebuild_served_deployments(&store, &table).unwrap(), 0);
     assert_eq!(table.get("app"), None);

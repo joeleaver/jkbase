@@ -183,6 +183,16 @@ impl Edge {
         self.out = Some((stop, tokio::spawn(serves)));
     }
 
+    /// What went out by now, and what the gate said, for whoever asks from a thread of its own.
+    pub(super) fn outward(&self) -> impl Fn() -> Value + Send + 'static {
+        let (provider, gate) = (self.provider.clone(), self.gate.clone());
+        move || {
+            let sent = provider.captured().into_iter();
+            let sent = sent.map(|c| String::from_utf8_lossy(&c.raw).into_owned());
+            json!({"sent": sent.collect::<Vec<_>>(), "gate": *gate.lock().unwrap()})
+        }
+    }
+
     pub(super) async fn does(&mut self, command: &str) -> Value {
         match command {
             "out on" => {
@@ -197,20 +207,21 @@ impl Edge {
             }
             "state" => {
                 let waiting = self.spool.all().await.unwrap();
-                let sent = self.provider.captured().into_iter();
-                let sent = sent.map(|c| String::from_utf8_lossy(&c.raw).into_owned());
-                json!({
-                    "waiting": waiting.iter().map(|e| e.copies.len()).sum::<usize>(),
-                    "sent": sent.collect::<Vec<_>>(),
-                    "gate": *self.gate.lock().unwrap(),
-                })
+                let mut state = self.outward()();
+                state["waiting"] = json!(waiting.iter().map(|e| e.copies.len()).sum::<usize>());
+                state
             }
-            subject => json!(self.receives(subject).await),
+            letter => {
+                let (subject, to) = letter
+                    .split_once(' ')
+                    .unwrap_or((letter, super::access::JO));
+                json!(self.receives(subject, to).await)
+            }
         }
     }
 
-    /// A letter from outside for jo: the code the sender is told.
-    async fn receives(&self, subject: &str) -> u16 {
+    /// A letter from outside: the code the sender is told.
+    async fn receives(&self, subject: &str, to: &str) -> u16 {
         let info = SessionInfo {
             peer: "192.0.2.7".parse().unwrap(),
             helo: "mail.else.example".into(),
@@ -225,7 +236,6 @@ impl Edge {
             recipients: Vec::new(),
             charge: None,
         };
-        let to = super::access::JO;
         let rcpt = match self.handler.rcpt(&(), &info, &envelope, to).await {
             Ok(rcpt) => rcpt,
             Err(no) => return no.code,

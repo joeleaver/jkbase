@@ -13,6 +13,7 @@ use super::mailbox_vm::VmFacts;
 use super::txn::ReadTxn;
 use super::*;
 use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
+use jkbase_common::needs::MAILBOXES as MAILBOXES_NEED;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -99,6 +100,8 @@ pub enum PlaneEnable {
     Already(MailboxPlane),
     ProjectGone,
     NotApproved,
+    /// The platform has no mailbox yet, and no operator asked: until then only one switches them on.
+    First,
     /// The host has no memory left for another mail VM.
     NoRoom {
         reserved_mib: u64,
@@ -264,10 +267,15 @@ impl Store {
     /// Give `project_id` mailboxes, or start them again after they were off, revoked or failed.
     /// What an earlier incarnation of the project left is dropped first. The VM's memory is
     /// reserved in the same transaction, out of `budget_mib` for the whole host.
-    pub fn enable_mailboxes(
+    ///
+    /// Until the platform's first mailbox (the need `mailboxes`) only by an operator: what is
+    /// switched on takes memory and leaves a row some older builds can't read, for a project that
+    /// can't make a mailbox itself yet.
+    pub fn enable_mailboxes_by(
         &self,
         project_id: &str,
         tenant_id: &str,
+        operator: bool,
         budget_mib: u64,
         now: u64,
     ) -> Result<PlaneEnable> {
@@ -324,6 +332,9 @@ impl Store {
                 }
             }
         };
+        if !operator && !Self::needs_in(&txn, &MAILBOXES_NEED)? {
+            return Ok(PlaneEnable::First);
+        }
         // What it still holds is its own.
         let more = MAIL_VM_SHARE_MIB.saturating_sub(plane.reserved_mem_mib);
         let reserved_mib = Self::mail_vm_memory_in(&txn)?.reserved_mib;
@@ -336,7 +347,8 @@ impl Store {
         plane.reserved_mem_mib += more;
         plane.go(PlaneState::Starting);
         Self::put_plane_in(&txn, &plane)?;
-        Self::log_mailbox_change_in(&txn, &plane.mbx_id, entry(now, tenant_id, "enable"))?;
+        let who = if operator { "operator" } else { tenant_id };
+        Self::log_mailbox_change_in(&txn, &plane.mbx_id, entry(now, who, "enable"))?;
         txn.commit()?;
         Ok(PlaneEnable::Enabled(plane))
     }

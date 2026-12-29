@@ -29,6 +29,7 @@ mod deploy;
 mod deploy_gate;
 mod deploy_slots;
 mod disk_copier;
+mod disk_health;
 mod disk_io_priority;
 mod disk_leave;
 mod disk_moves;
@@ -265,7 +266,8 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         Ok(n) => info!(projects = n, "served-deployment table rebuilt"),
         Err(e) => tracing::error!(error = %e, "served-deployment table not rebuilt; left empty"),
     }
-    let static_edge = boot::proxy::static_edge(&args, &deploy_dir, &served_deployments);
+    let (static_edge, edge_switch) =
+        boot::proxy::static_edge(&args, &deploy_dir, &served_deployments, &store).unzip();
     let domain_map: DomainMap = new_domain_map();
     let activity_tracker: ActivityTracker = Arc::new(RwLock::new(HashMap::new()));
 
@@ -305,6 +307,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     let lease_for_ha = lease.clone();
     let host_id_for_ha = host_id.clone();
 
+    let vm_ends = jkbase_proxy::VmEnds::default();
     let platform = Arc::new(Mutex::new(PlatformState {
         vms: HashMap::new(),
         vm_states: HashMap::new(),
@@ -313,10 +316,12 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         wake_failures: HashMap::new(),
         vm_locks: Default::default(),
         mail_steps: Default::default(),
+        own_traffic: Default::default(),
         fc_stopping: HashMap::new(),
         closing: false,
         sleeps: Default::default(),
         deploying: Default::default(),
+        vm_ends: vm_ends.clone(),
         store: store.clone(),
         firecracker_bin: args
             .fc_dir
@@ -357,7 +362,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         &routing_table,
         &domain_map,
         &tls,
-    );
+    )?;
     let planes = boot::Planes {
         platform: platform.clone(),
         routing: routing_table.clone(),
@@ -366,6 +371,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     };
     boot::control::wire_lifecycle_callbacks(&mut state, &planes);
     state.served_deployments = served_deployments;
+    state.static_edge = edge_switch;
     let mail_boot = boot::mail::prepare(&args)?;
     state.mail = mail_boot.settings.clone();
     state.project_gates = project_gates;
@@ -437,7 +443,8 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         &mail_clients,
     );
     // Mail programs are told the servers' names only where those answer.
-    proxy_config.mail_setup = proxy_config.mail_dav.is_some() && mail_vm::available();
+    proxy_config.mail_setup = proxy_config.mail_dav.is_some() && state.mailboxes;
+    proxy_config.vm_ends = vm_ends;
     let proxy_port = proxy_config.http_port;
     let proxy_routes = routing_table.clone();
 
@@ -490,7 +497,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         &proxy_shutdown,
     );
 
-    // Makes, changes and removes the mail VMs; nothing while mailboxes are off in this build.
+    // Makes, changes and removes the mail VMs; nothing while no project has mailboxes.
     let mail_keeper = mail_vm::keeper::Keeper::new(&planes, mailbox_ports.sessions.clone(), &args);
     let _ = (state.disk_users).set(|image| Ok(jkbase_substrate::loops_using(image)?));
     let _ = (state.disk_on_hold).set(mail_vm::restore_mark::in_between);
@@ -519,6 +526,8 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
 
     // Probe every Running VM's agent; record + restart one that stops answering (2026-12-11).
     agent_watchdog::spawn(planes.platform.clone(), state.clone());
+    // Beside it, and not part of it: this one only looks and tells.
+    disk_health::spawn(&planes.platform).await;
 
     // Managed mail: jkbase's own DNS records under `m.{domain}` and the delivery provider made to
     // match the control store, the send-ledger GC, and the mail edge's policy socket.
@@ -574,6 +583,8 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     // Set by shutdown_signal's upgrade branch so the post-serve code knows to exit(0) (never
     // unwind) rather than fall through to a normal return.
     let upgrade_kind = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Cancelled once the storage indexes are ready for the successor, or time is up for them.
+    let indexes_ready = tokio_util::sync::CancellationToken::new();
     let serve_res = axum::serve(listener, router)
         .with_graceful_shutdown({
             let signal = shutdown_signal(
@@ -584,6 +595,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
                 storage_shutdown.clone(),
                 auth_shutdown.clone(),
                 upgrade_kind.clone(),
+                indexes_ready.clone(),
                 l4_registry.clone(),
             );
             let slow_stop = slow_stop.clone();
@@ -606,6 +618,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
             let _ = storage_join.await; // axum storage graceful drain returns
             let _ = auth_join.await; // axum jkbase-auth graceful drain returns
             boot::slow_tier::stopped(slow_passes).await; // a move in flight discards its rows
+            indexes_ready.cancelled().await; // before DRAIN_GRACE from the SIGTERM ends
         })
         .await;
         // exit(0): survivors live in the jkbase-runtime cgroup, adopted by the successor; the open

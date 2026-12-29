@@ -2,13 +2,14 @@
 
 use super::*;
 use crate::data_disk::DisksByRole;
-use crate::disk_moves::onbox::real_vm::make;
+use crate::disk_moves::onbox::real_vm::{look, make, silence::jailed_firecracker_in};
 use crate::disk_recovery::loop_of;
 use crate::tap::slot_identity;
 use crate::vm_launch::{Launcher, mail_uid};
 use jkbase_control::store::Store;
 use jkbase_orch::vm::{VmConfig, VmInstance, snapshot::files_in};
 use std::cell::Cell;
+use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 pub(super) const LEN: usize = 256 * MB;
@@ -17,9 +18,19 @@ const PARENT: &str = "/sys/fs/cgroup/jkbase-mail";
 
 pub(super) type Platform = Arc<Mutex<PlatformState>>;
 
-fn firecracker() -> PathBuf {
-    let release = std::env::var("JKB_FC_RELEASE").unwrap();
-    PathBuf::from(release).join("firecracker-v1.15.1-x86_64")
+/// A whole disk, with holes for its zeros. Not by `cp`: not every one reads a device to its end.
+fn copy_disk(from: &Path, to: &Path) {
+    let (mut from, to) = (File::open(from).unwrap(), File::create(to).unwrap());
+    let (mut buf, zeros) = (vec![0; MB], vec![0; MB]);
+    let mut at = 0;
+    while let n @ 1.. = from.read(&mut buf).unwrap() {
+        if buf[..n] != zeros[..n] {
+            to.write_all_at(&buf[..n], at as u64).unwrap();
+        }
+        at += n;
+    }
+    assert_eq!(at, LEN, "not a whole disk");
+    to.set_len(LEN as u64).unwrap();
 }
 
 /// A server over `dir`, whose mail disks are under `mail/`, that has settled what is there.
@@ -27,7 +38,7 @@ pub(super) async fn server(dir: &Path) -> Platform {
     let store = Store::open(&dir.join("control.redb")).unwrap();
     let mut plat = PlatformState::for_test(dir, store);
     plat.data_disk = Arc::new(DisksByRole::named(dir, prefix()).unwrap());
-    plat.firecracker_bin = firecracker();
+    plat.firecracker_bin = jailed_firecracker_in(dir);
     let platform = Arc::new(Mutex::new(plat));
     settle(&platform).await;
     platform
@@ -283,7 +294,7 @@ impl Jailed {
             let guard = fence_data_disk(&disks, &lease, &host, &id, (LEN / MB) as u64);
             let guard = guard.await.unwrap();
             let config = VmConfig {
-                firecracker_bin: firecracker(),
+                firecracker_bin: jailed_firecracker_in(&self.dir),
                 kernel_path: self.dir.join("vmlinux"),
                 rootfs_path: self.dir.join("rootfs.ext4"),
                 metadata_image_path: None,
@@ -460,13 +471,64 @@ impl Jailed {
         no_harm_done(&self.log);
     }
 
-    /// End the VM as a crash does: all it confirmed is in its image.
+    /// End the VM as a crash does: all it confirmed is on its loop, and in its image once the loop's pages
+    /// are written. This server holds the loop, so the VM's end writes none. What tells a lost write from one
+    /// not yet written is kept in a directory of its own, which only a failure leaves.
     pub fn end_and_check(&self) {
+        // A dead VM has none open.
+        let on = self.on_loop().expect("on a loop");
         self.rt.block_on(self.launcher.reap(&self.id)).unwrap();
-        let heard = confirmed(&self.log);
-        sh("sync");
-        check(&self.img, heard);
-        no_harm_done(&self.log);
+        let (heard, harm) = (confirmed(&self.log), harm(&self.log));
+        let kept = PathBuf::from(format!("/var/tmp/{}end-{}", prefix(), self.id));
+        std::fs::create_dir(&kept).unwrap();
+        std::fs::copy(&self.log, kept.join("console")).unwrap();
+        let pids = std::fs::read_dir("/proc").unwrap().flatten();
+        let pids = pids.filter_map(|p| p.file_name().to_str()?.parse::<u32>().ok());
+        let by: Vec<_> = pids
+            .filter(|p| has_open(*p, &on).unwrap_or(false))
+            .collect();
+        let state = format!(
+            "{heard} confirmed, the guest's errors: {harm:#?}\n{on:?} is open by {by:?}, this is {}\n{}",
+            std::process::id(),
+            sh("losetup -l; dmsetup table; dmsetup info")
+        );
+        std::fs::write(kept.join("state"), state).unwrap();
+
+        copy_disk(&self.img, &kept.join("before"));
+        // Through the page cache that Firecracker wrote into.
+        copy_disk(&on, &kept.join("device"));
+        // This loop alone: a `sync` waits for every disk of the machine.
+        let written = File::open(&on).unwrap().sync_all();
+        copy_disk(&self.img, &kept.join("after"));
+        let [before, device, after] = ["before", "device", "after"].map(|name| {
+            // A replay changes it.
+            let replayed = kept.join("replayed");
+            copy_disk(&kept.join(name), &replayed);
+            let (said, wrong) = look(&replayed, heard);
+            std::fs::remove_file(&replayed).unwrap();
+            std::fs::write(kept.join(format!("{name}.said")), said).unwrap();
+            eprintln!("[jailed] {name}: {} wrong {wrong:?}", wrong.len());
+            wrong
+        });
+        let verdict = match (before.is_empty(), device.is_empty(), after.is_empty()) {
+            (_, false, _) => "LOST: the loop itself lacks what was confirmed",
+            (_, true, false) => {
+                "LOST BETWEEN LOOP AND IMAGE: only the loop has all, also after its write-out"
+            }
+            (false, true, true) => {
+                "NOTHING LOST, READ TOO EARLY: the image was wrong only before the write-out"
+            }
+            (true, true, true) => {
+                "NOTHING LOST, NOTHING SHOWN: the image lacked nothing even before the write-out"
+            }
+        };
+        eprintln!("[jailed] VERDICT, {heard} confirmed: {verdict}");
+        let dir = kept.display();
+        assert!(harm.is_empty(), "{harm:#?}, see {dir}");
+        assert!(written.is_ok(), "{written:?}, see {dir}");
+        assert!(after.is_empty(), "the image: {after:?}, see {dir}");
+        assert!(device.is_empty(), "the loop: {device:?}, see {dir}");
+        std::fs::remove_dir_all(&kept).unwrap();
         eprintln!("[jailed] the guest confirmed {heard} files, none lost or stale");
     }
 }

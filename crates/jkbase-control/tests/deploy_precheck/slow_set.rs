@@ -90,7 +90,7 @@ async fn a_malformed_slow_sidecar_is_refused_and_the_set_stays() {
     assert_eq!(ok.status().as_u16(), 200, "{}", ok.text().await.unwrap());
 
     let link = artifact_with_links(&[("index.html", "v2")], &[("_slow.json", "/etc/passwd")]);
-    let oversized = format!("{RAW}{}", " ".repeat(1 << 20));
+    let oversized = format!("{RAW}{}", " ".repeat(2 << 20));
     for (what, body, says) in [
         ("symlink", link, "symlink"),
         (
