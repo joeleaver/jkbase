@@ -435,7 +435,7 @@ impl Worker {
         InFlight(&self.in_flight, item)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn nothing_in_flight(&self) -> bool {
         self.in_flight.borrow().is_empty()
     }

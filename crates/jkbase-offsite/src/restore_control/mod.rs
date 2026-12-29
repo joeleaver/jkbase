@@ -26,7 +26,7 @@
 //! in it are checked before they become paths, what it says is escaped before it is printed, and
 //! the operator is told what the copy says and asked before anything outside staging is written.
 
-pub(crate) mod cli;
+pub mod cli;
 mod copies;
 mod disk;
 mod ending;

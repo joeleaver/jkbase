@@ -16,7 +16,7 @@
 
 mod abandon;
 pub(crate) mod by_hand;
-pub(crate) mod cli;
+pub mod cli;
 pub(crate) mod fetch;
 pub(crate) mod install;
 pub(crate) mod interrupt;

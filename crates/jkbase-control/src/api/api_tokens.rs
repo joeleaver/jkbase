@@ -14,8 +14,7 @@ pub(super) async fn replace_token(
     Extension(TokenId(old)): Extension<TokenId>,
 ) -> Response {
     let token = auth::generate_token();
-    let made = auth::hash_token(&token).and_then(|hash| state.store.replace_api_token(&old, hash));
-    match made {
+    match state.store.replace_api_token(&old, &token) {
         Ok(true) => Json(serde_json::json!({ "token": token })).into_response(),
         // Replaced between this request's sign-in and now.
         Ok(false) => {

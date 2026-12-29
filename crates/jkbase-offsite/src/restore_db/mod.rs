@@ -17,7 +17,7 @@
 //! from the same directories.
 
 pub(crate) mod choose;
-pub(crate) mod cli;
+pub mod cli;
 mod place;
 #[cfg(test)]
 mod tests;
