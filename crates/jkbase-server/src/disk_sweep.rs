@@ -226,9 +226,11 @@ pub(crate) async fn sweep_disk(
             id: lock.id(),
         };
         if let Some(r) = &running {
+            // Read before the pause: nothing is to come between it and a resume that is still due.
+            let left_as = incarnation.map(|i| (r.fc, i, owner(&store, lock.id())));
             let left = || {
-                if let Some(incarnation) = incarnation {
-                    let _ = note.set((r.fc, incarnation, owner(&store, lock.id())));
+                if let Some(left_as) = &left_as {
+                    let _ = note.set(left_as.clone());
                 }
             };
             come_back(lock, d, r, &mut jail, &left)?;
