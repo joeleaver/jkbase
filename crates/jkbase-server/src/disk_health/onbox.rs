@@ -11,9 +11,9 @@ use crate::build_orchestrator::onbox::disk_check::{GUEST, TAP, app, app_does, bo
 use crate::disk_copier::DiskCopier;
 use crate::disk_copier::onbox::jailed::slow::Slow;
 use crate::disk_recovery::onbox::record;
+use crate::handoff;
 use crate::offsite::disk_copy::{Devices, NotFrozen};
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
-use crate::{handoff, vm_paths};
 use futures_util::FutureExt;
 use jkbase_control::store::{Store, VmAllocation};
 use jkbase_substrate::disk_copy::loop_open_by;
@@ -140,7 +140,7 @@ where
     // As after a real boot: without it a move takes the VM for one that is being stopped.
     let fc = vm.process().unwrap();
     let rec = record(ID, fc.pid, fc.starttime, &disk.path);
-    handoff::write(&vm_paths::run(&on, ID), ID, &rec).unwrap();
+    handoff::write(&jkbase_common::vm_paths::run(&on, ID), ID, &rec).unwrap();
     plat.disk_tokens.insert(ID.into(), token);
     plat.vms.insert(ID.into(), vm);
     plat.vm_states.insert(ID.into(), VmLifecycle::Running);
