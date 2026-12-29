@@ -689,10 +689,15 @@ jkbase access-key rm JKBA...            # revoke
   writers at once, one succeeds. Any other condition on a write (`If-Match`, an ETag in `If-None-Match`,
   the `x-amz-if-match-*` headers, also in a presigned URL) is refused with `501 NotImplemented`, never ignored.
   A presigned URL can't enforce create-only: whoever has it chooses whether to send the header.
-- **Not supported: server-side copy.** A `PUT` with `x-amz-copy-source` is refused with
-  `501 NotImplemented`; download the object and upload it under the new name.
+- **Server-side copy** — `CopyObject` and `UploadPartCopy` (`PUT` with `x-amz-copy-source`) within the
+  project, up to 5 GiB per copy or part, so `aws s3 mv` and other tools can rename. With the source conditions
+  (`x-amz-copy-source-if-*`), `x-amz-metadata-directive`, and `x-amz-copy-source-range` on a part. The copy counts
+  towards the storage quota like an upload, and copying a `STANDARD_IA` object counts as reading it. The answer
+  comes once the copy is stored, so **success always means the copy is there**; copy large objects in parts, as
+  SDKs do, if your client doesn't wait long. A project runs 4 copies at a time; more wait up to 20 seconds, then get
+  `503 SlowDown`. A copy can't be made with a presigned URL.
 - **Not supported: tags, ACLs, versions and other S3 sub-resources.** `?tagging`, `?acl`, `?versionId=` and
-  the like get `501 NotImplemented`. A write or a delete is refused for any query parameter we don't know,
+  the like get `501 NotImplemented`; only reading an object's tags answers, with none. A write or a delete is refused for any query parameter we don't know,
   also one of your own in a presigned URL.
 - **Presigned URLs** — time-limited GET/PUT links, no SDK on the client.
 - **Listing** — `ListObjects` v1 + v2 with prefix, **delimiter** (folder-style common-prefix

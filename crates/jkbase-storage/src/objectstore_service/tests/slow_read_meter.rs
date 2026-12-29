@@ -288,3 +288,30 @@ async fn a_fetch_cut_off_by_a_delete_is_charged_what_was_sent() {
     assert_eq!(rig.fetched(), SENT as u64, "counted as fetched");
     assert_eq!(rig.charged(), SENT as u64, "charged to the project");
 }
+
+/// Copying a moved object reads it back from the provider: charged as a GET of it is, and past
+/// the cap refused unfetched, with nothing stored.
+#[tokio::test]
+async fn a_copy_of_a_moved_object_is_charged_as_a_read() {
+    let len = 100_000;
+    let rig = rig("meter-copy", 150_000).await;
+    rig.put_slow("a", len).await;
+    rig.move_all().await;
+    let copy = |to: &str| {
+        let from = [(super::copy::FROM, "/bkt/a")];
+        super::copy::copy(to, &from, &[], (rig.akid.as_str(), rig.secret.as_str()))
+    };
+    let (st, xml) = rig.get_req(copy("/bkt/b")).await;
+    assert_eq!(st, StatusCode::OK, "{xml}");
+    let charged = rig.charged();
+    assert!(charged >= len as u64, "{charged}");
+    assert_eq!(charged, rig.fetched());
+    // The copy is a standard object, as in S3, so reading it costs nothing more.
+    assert_eq!(rig.get("b", None).await, (StatusCode::OK, body(len)));
+
+    let (st, xml) = rig.get_req(copy("/bkt/c")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{xml}");
+    assert!(xml.contains("QuotaExceeded"), "{xml}");
+    assert_eq!((rig.charged(), rig.fetched()), (charged, charged));
+    assert_eq!(rig.get("c", None).await.0, StatusCode::NOT_FOUND);
+}

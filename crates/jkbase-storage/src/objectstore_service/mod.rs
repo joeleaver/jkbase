@@ -48,6 +48,7 @@ use tracing::warn;
 mod backup_state;
 mod bucket_cors;
 mod console;
+mod copy;
 mod download_owner;
 pub mod host_upload;
 mod opener;

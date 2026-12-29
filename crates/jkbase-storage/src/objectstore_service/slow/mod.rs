@@ -35,6 +35,8 @@ pub(super) struct SigReq<'a> {
     pub path: &'a str,
     pub query: &'a [(String, String)],
     pub is_presigned: bool,
+    /// The bytes a write stores: what it declares, or a copy's source has.
+    pub len: Option<u64>,
 }
 
 /// A slow-tier refusal, rendered as S3 XML for the SigV4 path or JSON for the console.

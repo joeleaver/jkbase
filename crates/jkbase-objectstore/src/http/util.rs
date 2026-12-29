@@ -281,6 +281,11 @@ pub(super) fn s3_error(e: ObjectError) -> Response {
         ObjectError::InvalidPartOrder => (StatusCode::BAD_REQUEST, "InvalidPartOrder"),
         ObjectError::EntityTooSmall(_) => (StatusCode::BAD_REQUEST, "EntityTooSmall"),
         ObjectError::InvalidStorageClass(_) => (StatusCode::BAD_REQUEST, "InvalidStorageClass"),
+        ObjectError::PreconditionFailed(_) => {
+            (StatusCode::PRECONDITION_FAILED, "PreconditionFailed")
+        }
+        ObjectError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "InvalidRequest"),
+        ObjectError::SlowDown(_) => (StatusCode::SERVICE_UNAVAILABLE, "SlowDown"),
         ObjectError::NotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "NotImplemented"),
         ObjectError::Chunked(e) => match e {
             ChunkedError::Malformed(_) => (StatusCode::BAD_REQUEST, "InvalidRequest"),

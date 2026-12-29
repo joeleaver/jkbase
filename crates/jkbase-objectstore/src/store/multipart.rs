@@ -82,6 +82,26 @@ impl ObjectStore {
         .await
     }
 
+    /// What refuses a part before its body is read.
+    pub(crate) async fn check_part(
+        &self,
+        bucket: &str,
+        upload_id: &str,
+        part_number: u32,
+    ) -> Result<()> {
+        if !(1..=10_000).contains(&part_number) {
+            return Err(ObjectError::InvalidArgument(format!(
+                "part number {part_number}"
+            )));
+        }
+        self.check_names(bucket, None, Some(upload_id)).await?;
+        let (b, u) = (bucket.to_string(), upload_id.to_string());
+        if !self.inner.ix(move |ix| ix.upload_exists(&b, &u)).await? {
+            return Err(ObjectError::NoSuchUpload(upload_id.to_string()));
+        }
+        Ok(())
+    }
+
     /// Like [`upload_part`], but `declared_len` sizes the per-part upload deadline
     /// (see [`upload_deadline`]) for large parts over a slow link.
     pub async fn upload_part_capped<R: AsyncRead + Unpin>(
@@ -93,16 +113,7 @@ impl ObjectStore {
         expected_sha256: Option<&str>,
         declared_len: Option<u64>,
     ) -> Result<String> {
-        if !(1..=10_000).contains(&part_number) {
-            return Err(ObjectError::InvalidArgument(format!(
-                "part number {part_number}"
-            )));
-        }
-        self.check_names(bucket, None, Some(upload_id)).await?;
-        let (b, u) = (bucket.to_string(), upload_id.to_string());
-        if !self.inner.ix(move |ix| ix.upload_exists(&b, &u)).await? {
-            return Err(ObjectError::NoSuchUpload(upload_id.to_string()));
-        }
+        self.check_part(bucket, upload_id, part_number).await?;
         let (pending, written) = self
             .write_segment(&mut reader, expected_sha256, declared_len)
             .await?;

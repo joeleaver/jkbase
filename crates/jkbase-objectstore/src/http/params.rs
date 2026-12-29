@@ -85,6 +85,8 @@ pub fn unsupported_param<'q>(
         // Download managers ask for the first part to learn how many there are, and take an answer
         // without a count as the whole object.
         (Target::Object, "GET" | "HEAD", "partNumber") => value == "1",
+        // Answered with none; the AWS CLI asks before it copies a large object.
+        (Target::Object, "GET", "tagging") => true,
         (Target::Object, "GET" | "HEAD", "uploads") => false,
         (Target::Bucket, "HEAD", "uploads" | "location" | "versioning") => false,
         _ => read && !UNSUPPORTED_READS.contains(&name),

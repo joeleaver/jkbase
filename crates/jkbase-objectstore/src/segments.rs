@@ -22,6 +22,9 @@ use tokio_util::io::ReaderStream;
 /// A streamed body: a segment range, or an object stitched from several.
 pub type ByteStream = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
 
+/// What a client's download holds in memory at a time: there may be very many, and slow ones.
+pub(crate) const READ_CHUNK: usize = 4096;
+
 /// Immutable byte blobs by engine-minted id.
 #[async_trait]
 pub trait SegmentStore: Send + Sync {
@@ -33,7 +36,18 @@ pub trait SegmentStore: Send + Sync {
     /// Stream bytes `[offset, offset + len)` of `id`. Errors (rather than returning a
     /// short stream) if the segment holds fewer bytes than that: the caller has already
     /// promised the client a length.
-    async fn read(&self, id: &str, offset: u64, len: u64) -> io::Result<ByteStream>;
+    async fn read(&self, id: &str, offset: u64, len: u64) -> io::Result<ByteStream> {
+        self.read_in(id, offset, len, READ_CHUNK).await
+    }
+    /// [`read`](Self::read) in chunks of up to `chunk` bytes, each held in memory while it is on
+    /// its way.
+    async fn read_in(
+        &self,
+        id: &str,
+        offset: u64,
+        len: u64,
+        chunk: usize,
+    ) -> io::Result<ByteStream>;
     /// Remove `id`. Idempotent.
     async fn delete(&self, id: &str) -> io::Result<()>;
     /// Whether `id` holds committed bytes. An id the backend can't name holds none.
@@ -155,7 +169,13 @@ impl SegmentStore for LocalSegments {
         }))
     }
 
-    async fn read(&self, id: &str, offset: u64, len: u64) -> io::Result<ByteStream> {
+    async fn read_in(
+        &self,
+        id: &str,
+        offset: u64,
+        len: u64,
+        chunk: usize,
+    ) -> io::Result<ByteStream> {
         let mut f = tokio::fs::File::open(self.path(id)?).await?;
         let have = f.metadata().await?.len();
         if offset.checked_add(len).is_none_or(|end| end > have) {
@@ -164,7 +184,7 @@ impl SegmentStore for LocalSegments {
             )));
         }
         f.seek(io::SeekFrom::Start(offset)).await?;
-        Ok(Box::pin(ReaderStream::new(f.take(len))))
+        Ok(Box::pin(ReaderStream::with_capacity(f.take(len), chunk)))
     }
 
     /// The unlink is fsynced before returning: the index forgets the segment next, and an

@@ -31,7 +31,7 @@ async fn an_unknown_parameter_never_changes_a_file() {
         ("DELETE", "/empty?cors"),
         ("PUT", "/new?versioning"),
         ("PUT", "/new?cors"),
-        ("GET", "/bkt/k?tagging"),
+        ("GET", "/bkt?tagging"),
         ("GET", "/bkt/k?acl"),
         ("GET", "/bkt/k?versionId=v"),
         ("GET", "/bkt/k?uploadId=u"),

@@ -8,6 +8,7 @@
 //! - `pending`: a segment recorded pending whose row is not committed yet.
 //! - `multipart`: the multipart-upload operations (a second `impl ObjectStore`).
 //! - `upload`: the streaming write loop and its time budgets.
+//! - `copy`: how many server-side copies run at once, and the bytes of one.
 //! - `content_hash`: the SHA-256 of an object stored without one.
 //! - `ids`, `validate`: id/time helpers and bucket/key/upload-id validation.
 //! - `restore`: what a hand restore from the off-host backup asks of a staged root.
@@ -19,6 +20,7 @@ mod backup;
 mod backup_types;
 mod body;
 mod content_hash;
+mod copy;
 mod error;
 mod ids;
 mod multipart;
@@ -43,6 +45,7 @@ pub use backup_types::{
     SettlePage, UnnamedSegment, ViewPart, WaitingFile, WaitingFiles, WaitingPage,
 };
 pub use body::{LocalObject, ObjectBody};
+pub(crate) use copy::{CopyTurn, copied};
 pub use error::ObjectError;
 pub(crate) use ids::{new_id, now_secs};
 pub use ready::{Readied, ready_open_indexes};
@@ -145,6 +148,7 @@ impl ObjectStore {
             segments: local,
             pins: Pins::default(),
             list_permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_LISTS),
+            copy_permits: Arc::new(tokio::sync::Semaphore::new(copy::COPIES_PER_STORE)),
             write_permit: Arc::new(tokio::sync::Semaphore::new(1)),
             index_path,
             ident,
@@ -372,6 +376,19 @@ impl ObjectStore {
         self.put_object_with(bucket, key, reader, opts).await
     }
 
+    /// What refuses a PUT before its body is read, to spare the client sending it. For
+    /// `create_only`, what counts is the commit's look.
+    pub(crate) async fn check_put(&self, bucket: &str, key: &str, create_only: bool) -> Result<()> {
+        validate_key(key)?;
+        validate_bucket(bucket)?;
+        self.require_bucket(bucket).await?;
+        if create_only {
+            let (b, k) = (bucket.to_string(), key.to_string());
+            self.inner.ix(move |ix| ix.refuse_existing(&b, &k)).await?;
+        }
+        Ok(())
+    }
+
     /// The general single PUT: [`put_object_capped`](Self::put_object_capped) plus the
     /// storage class, which the S3 router takes from `x-amz-storage-class` and the
     /// embedding server may force (a project's slow prefixes). Bytes always land local;
@@ -383,14 +400,7 @@ impl ObjectStore {
         mut reader: R,
         opts: PutOptions,
     ) -> Result<ObjectMeta> {
-        validate_key(key)?;
-        validate_bucket(bucket)?;
-        self.require_bucket(bucket).await?;
-        if opts.create_only {
-            // Before the body is read, to spare the client sending it. What counts is the commit's.
-            let (b, k) = (bucket.to_string(), key.to_string());
-            self.inner.ix(move |ix| ix.refuse_existing(&b, &k)).await?;
-        }
+        self.check_put(bucket, key, opts.create_only).await?;
         let (pending, written) = self
             .write_segment(
                 &mut reader,
