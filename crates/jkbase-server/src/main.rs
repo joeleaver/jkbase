@@ -328,6 +328,7 @@ async fn async_main() -> Result<()> {
         is_leader: is_leader.clone(),
         layer_caches: Some(layer_caches.clone()),
         served_deployments: served_deployments.clone(),
+        disk_checks: disk_health::Shared::new(&data_dir, std::path::Path::new(disk_moves::MARKS)),
     }));
 
     boot::ha::spawn_cluster_loops(

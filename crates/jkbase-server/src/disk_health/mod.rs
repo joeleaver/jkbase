@@ -1,43 +1,72 @@
 //! A health check for the data disk of every running VM (`docs/hung-guest-design.md`). The host asks the
 //! agent to write a block and looks at its own side of the disk while it waits.
 //!
-//! **It acts on nothing.** What it finds goes to the log, to counts and to report files; nothing in here can
-//! stop, pause, move or start a VM, and no one else reads its verdicts. It shares neither state nor
-//! connections with the agent watchdog and the mail keeper, which probe as if it weren't there.
+//! **It acts on no VM.** What it finds goes to the log, to counts and to report files; nothing in here can
+//! stop, pause, move or start a VM. It shares neither state nor connections with the agent watchdog and the
+//! mail keeper, which probe as if it weren't there. Only the copies of running VMs' disks go by it
+//! ([`mover`]): whether one may begin, and whether it counts.
 
 mod aside;
 mod ask;
 mod check;
 mod judge;
+pub(crate) mod moved;
+pub(crate) mod mover;
 #[cfg(test)]
 mod onbox;
 mod own_disk;
 mod records;
 mod report;
+mod turns;
 mod vms;
 
 use crate::platform::{PlatformState, unix_now};
 use crate::vm_identity::split_vm_id;
 use check::Outcome;
 use judge::{HANG, Verdict, Why};
+use moved::Moves;
 use own_disk::HostDisk;
 use records::{Kind, Limit, Records, Say};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::task::{Id, JoinSet};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
+use turns::Turns;
 use vms::Vms;
 
 /// How often the VMs that run are gone through.
 const ROUND: Duration = Duration::from_secs(5);
 
+/// What everybody who asks VMs about their disks has together. It knows no platform, whose state it is
+/// part of. Cloning shares it.
+#[derive(Clone)]
+pub(crate) struct Shared {
+    aside: aside::Aside,
+    own_disk: HostDisk,
+    turns: Turns,
+    moves: Arc<Moves>,
+}
+
+impl Shared {
+    /// `marks` as in [`Moves::new`].
+    pub(crate) fn new(data_dir: &Path, marks: &Path) -> Self {
+        Self {
+            aside: Default::default(),
+            own_disk: HostDisk::new(data_dir),
+            turns: Turns::default(),
+            moves: Arc::new(Moves::new(data_dir, marks)),
+        }
+    }
+}
+
 pub(crate) async fn spawn(platform: &Arc<Mutex<PlatformState>>) {
-    let own_disk = HostDisk::new(&platform.lock().await.data_dir);
-    own_disk.clean_up();
-    let vms = Arc::new(Vms::new(platform.clone(), own_disk));
+    let shared = platform.lock().await.disk_checks.clone();
+    shared.own_disk.clean_up();
+    let vms = Arc::new(Vms::shared(platform.clone(), &shared));
     tokio::spawn(Checks::new(vms).run());
 }
 
@@ -90,9 +119,13 @@ impl Checks {
         for (id, before) in self.records.due(&running, Instant::now(), spread) {
             let incarnation = incarnations[&id];
             let (vms, vm) = (self.vms.clone(), id.clone());
-            let task = self
-                .asked
-                .spawn(async move { check::check(&*vms, &vm, &before).await });
+            let task = self.asked.spawn(async move {
+                // A copy asks: it has the VM in its hands, or is about to.
+                let Some(_turn) = vms.turns.try_take(&vm) else {
+                    return Outcome::of(Verdict::CantTell(Why::Changes));
+                };
+                check::check(&*vms, &vm, &before).await
+            });
             self.askers.insert(task.id(), (id, incarnation));
         }
     }

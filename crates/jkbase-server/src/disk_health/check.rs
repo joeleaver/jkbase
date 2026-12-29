@@ -17,6 +17,8 @@ const LOOK_AGAIN: Duration = Duration::from_secs(5);
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum NotNow {
     Changes,
+    /// This one runs, but nobody is to ask it: cut off from the network, or without an address.
+    CutOff(u64),
     /// What says where it is can't be read in time.
     Hangs,
 }
@@ -26,6 +28,9 @@ pub(super) trait World {
     /// A VM that runs, as of one moment.
     type Vm;
     async fn vm(&self, id: &str) -> Result<Self::Vm, NotNow>;
+    fn incarnation(&self, vm: &Self::Vm) -> u64;
+    /// Which VM `id` is now, whoever is at work on it. `None` if there is none.
+    async fn current(&self, id: &str) -> Option<u64>;
     /// Whether it still is that VM, running and in nobody's hands.
     async fn is_same(&self, vm: &Self::Vm) -> bool;
     /// [`is_same`](Self::is_same), and what the store says of it is as it was.
@@ -80,7 +85,7 @@ const CHANGES: Verdict = Verdict::CantTell(Why::Changes);
 pub(super) async fn check<W: World>(world: &W, id: &str, before: &Before) -> Outcome {
     let vm = match world.vm(id).await {
         Ok(vm) => vm,
-        Err(NotNow::Changes) => return Outcome::of(CHANGES),
+        Err(NotNow::Changes | NotNow::CutOff(_)) => return Outcome::of(CHANGES),
         Err(NotNow::Hangs) => return is_it_the_host(world).await,
     };
     if let Some(then) = &before.unless_busy
@@ -178,4 +183,4 @@ fn wrote_since(then: &DeviceIo, now: &DeviceIo) -> bool {
 
 #[cfg(test)]
 #[path = "check_tests.rs"]
-mod tests;
+pub(super) mod tests;

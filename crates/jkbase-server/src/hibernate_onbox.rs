@@ -151,6 +151,7 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
         platform_egress: PlatformEgress::default(),
         layer_caches: None,
         served_deployments: Default::default(),
+        disk_checks: crate::disk_health::Shared::new(&data_dir, &data_dir),
     }));
     let routing: jkbase_proxy::RoutingTable = Default::default();
     let domain_map: DomainMap = Default::default();

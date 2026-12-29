@@ -87,6 +87,7 @@ fn platform(env: &Env, store: Store) -> Arc<Mutex<PlatformState>> {
         platform_egress: PlatformEgress::default(),
         layer_caches: None,
         served_deployments: Default::default(),
+        disk_checks: crate::disk_health::Shared::new(&env.data_dir, &env.data_dir),
     }))
 }
 

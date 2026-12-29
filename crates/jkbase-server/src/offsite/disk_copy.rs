@@ -12,8 +12,8 @@
 //!    no snapshot left over, no more in use than can be read in time, and room with a fifth of the disk
 //!    still free, all by what the disk takes up now.
 //! 4. Freeze, read and seal to a temp file ([`super::disk_read`]), ask whether what was read was
-//!    exact, and end the snapshot. **Only then upload**: the snapshot lives for the reading, never
-//!    for the network.
+//!    exact and the VM's guest was well after its move, and end the snapshot. **Only then upload**: the
+//!    snapshot lives for the reading, never for the network.
 //! 5. The provider must hold the file, or it is sent once more; then the record, then its row, with
 //!    what the disk takes up, which it is billed on. **The upload counts against the allowance from its
 //!    start**, whatever comes of it: turning backups off and on would else buy any number of them.
@@ -125,6 +125,10 @@ pub(crate) trait Hold: Send {
     /// Asked once `view` is read and closed, before anything read is used: was it exactly the disk at
     /// that moment? An error if it wasn't, or can't be told.
     fn still_exact(&self) -> BoxFuture<'_, Result<()>>;
+
+    /// Asked after [`Self::still_exact`]: was the VM's guest well after the move that the copy began
+    /// with? An error if it wasn't, or can't be told in time. Whatever is said, the snapshot still ends.
+    fn guest_was_well(&self) -> BoxFuture<'_, Result<()>>;
 
     /// End the snapshot, bring the app back to its plain loop and remove what was made for it. By then
     /// `image` and `view` are closed, but for a read that hangs in the kernel. An error means the
@@ -545,7 +549,14 @@ impl Worker {
         let read = match read {
             Err(e) if !failed_source(&e) => Err(e),
             read => match (hold.still_exact().await, read) {
-                (Ok(()), read) => read,
+                (Ok(()), Ok(read)) => {
+                    let well = hold
+                        .guest_was_well()
+                        .await
+                        .context("the copy doesn't count");
+                    well.context(Stage::Exact).map(|()| read)
+                }
+                (Ok(()), Err(e)) => Err(e),
                 (Err(not), Ok(_)) => Err(not
                     .context("what was read may not be the disk as it was at one moment")
                     .context(Stage::Exact)),

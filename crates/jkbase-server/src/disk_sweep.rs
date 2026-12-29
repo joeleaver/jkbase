@@ -4,6 +4,7 @@
 //! In the background from a server's start on. A try holds only that app's lock, and only briefly, so
 //! no boot waits for it; a boot that is first removes the same by itself (`Copies::attach`).
 
+use crate::disk_health::mover::Mover;
 use crate::disk_moves::held::Pinned;
 use crate::disk_moves::records::DiskRecords;
 use crate::disk_moves::{On, Vm, back, doubt};
@@ -20,7 +21,7 @@ use jkbase_substrate::disk_copy::{CopyDevices, has_open_still};
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
@@ -199,10 +200,13 @@ pub(crate) async fn sweep_disk(
 ) -> Result<bool> {
     let (vms, copies) = (platform.clone(), site.copies.clone());
     let (runtime_dir, runtime) = (site.runtime_dir.clone(), Handle::current());
-    leased(platform, id, move |lock| {
+    let went = Arc::new(OnceLock::new());
+    let note = went.clone();
+    let done = leased(platform, id, move |lock| {
         // Under the VM's lock, so that it is still so when it is used.
         let plat = vms.blocking_lock();
         let running = Running::of(&plat, lock.id(), runtime_dir, runtime);
+        let incarnation = plat.vm_incarnations.current(lock.id());
         let launcher = Launcher::of(&plat);
         drop(plat);
         if copies.is_clear(lock.id())? {
@@ -222,7 +226,12 @@ pub(crate) async fn sweep_disk(
             id: lock.id(),
         };
         if let Some(r) = &running {
-            come_back(lock, d, r, &mut jail)?;
+            let left = || {
+                if let Some(incarnation) = incarnation {
+                    let _ = note.set((r.fc, incarnation));
+                }
+            };
+            come_back(lock, d, r, &mut jail, &left)?;
         }
         let on = put_path_right(&mut jail)?;
         let removed = d.remove_within(LOOK_WAIT);
@@ -232,7 +241,13 @@ pub(crate) async fn sweep_disk(
         removed?;
         Ok(true)
     })
-    .await
+    .await;
+    // Also after an error, and with the VM's lock free again. Nothing here waits for it.
+    if let Some((fc, incarnation)) = went.get() {
+        let mover = Mover::of(platform).await;
+        mover.after_back(id, *fc, *incarnation);
+    }
+    done
 }
 
 /// Do `work` holding the VM's lock and its disk's lease, so that it is no other live server's. Not to
@@ -275,12 +290,19 @@ async fn leased(
     all.await?
 }
 
-/// Move the VM off the live device on to loop B, if it is there.
-fn come_back(lock: &VmGuard, d: &CopyDevices, r: &Running, jail: &mut JailOf) -> Result<()> {
+/// Move the VM off the live device on to loop B, if it is there. `left` is called once it has left it, or
+/// may have.
+fn come_back(
+    lock: &VmGuard,
+    d: &CopyDevices,
+    r: &Running,
+    jail: &mut JailOf,
+    left: &dyn Fn(),
+) -> Result<()> {
     // First, whatever becomes of the VM: its area is in the way of every other disk's copy. If it stays
     // only because a reader has it open, that is in nobody's way. Else `back` refuses.
     let dropped = d.drop_frozen();
-    let went = off_the_live_device(lock, d, r, jail);
+    let went = off_the_live_device(lock, d, r, jail, left);
     also_the_view(went, dropped.map_err(Into::into))
 }
 
@@ -300,6 +322,7 @@ fn off_the_live_device(
     d: &CopyDevices,
     r: &Running,
     jail: &mut JailOf,
+    left: &dyn Fn(),
 ) -> Result<()> {
     let on_it = has_open_still(r.fc.pid, r.fc.starttime, d.node());
     if !on_it.context("whether the VM is on the live device")? {
@@ -318,6 +341,10 @@ fn off_the_live_device(
         at: &|_| {},
     };
     let moved = back(lock, d, &vm);
+    // Whether it went at all is all that counts here: nobody asked the guest first.
+    if moved.on != On::Old {
+        left();
+    }
     if moved.on == On::Lost {
         not_left_paused(lock.id(), r);
     }

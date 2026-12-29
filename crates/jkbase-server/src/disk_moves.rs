@@ -14,6 +14,7 @@ mod pace;
 pub(crate) mod records;
 
 use crate::adoption::proc_alive_at;
+use crate::disk_health::moved::HUNG_MARK;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use held::Held;
@@ -123,13 +124,18 @@ pub(crate) fn doubt(pid: u32, starttime: u64) -> Doubt {
 pub(crate) const MARKS: &str = "/run";
 const MARK: &str = "jkbase-disk-write-lost";
 
-/// Remove the marks in `dir` of Firecrackers that are gone: they say nothing about any other. That of
-/// one that runs stays, whatever left it ([`Doubt`]).
+/// Remove the marks in `dir` of Firecrackers that are gone, of a lost write as of a hang after a move:
+/// they say nothing about any other. That of one that runs stays, whatever left it ([`Doubt`]).
 pub(crate) fn forget_the_gone(dir: &Path) -> std::io::Result<()> {
     for f in std::fs::read_dir(dir)? {
         let f = f?;
         let name = f.file_name();
-        let run = name.to_str().and_then(|n| n.strip_prefix(MARK));
+        let of = |n| {
+            [MARK, HUNG_MARK]
+                .iter()
+                .find_map(|m| str::strip_prefix(n, *m))
+        };
+        let run = name.to_str().and_then(of);
         let run = run.and_then(|r| r.strip_prefix('-')?.split_once('-'));
         let Some((Ok(pid), Ok(starttime))) = run.map(|(p, s)| (p.parse(), s.parse())) else {
             continue;
@@ -339,11 +345,13 @@ mod tests {
         ];
         // Its pid is another's now.
         let gone = mark(&format!("-{me}-{}", began + 1));
-        for f in stay.iter().chain([&gone]) {
+        let hung = |began| dir.path().join(format!("{HUNG_MARK}-{me}-{began}"));
+        let (hangs, hung) = (hung(began), hung(began + 1));
+        for f in stay.iter().chain([&gone, &hangs, &hung]) {
             std::fs::write(f, "").unwrap();
         }
         forget_the_gone(dir.path()).unwrap();
-        assert!(!gone.exists());
+        assert!(!gone.exists() && !hung.exists() && hangs.exists());
         assert!(stay.iter().all(|f| f.exists()));
     }
 }

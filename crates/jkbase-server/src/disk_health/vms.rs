@@ -3,11 +3,13 @@
 //! No VM's lock is taken or queued for, as a sleep would be called off for it, and no lock is held while
 //! anything is waited for. Whatever may touch a disk goes [`Aside`].
 
+use super::Shared;
 use super::aside::Aside;
 use super::ask;
 use super::check::{NotNow, World};
 use super::judge::{Answer, OwnDisk, Signals};
 use super::own_disk::HostDisk;
+use super::turns::Turns;
 use crate::adoption::proc_alive_at;
 use crate::agent_watchdog::diagnostics::cpu_usage_usec;
 use crate::disk_sweep::waits_for_a_disk;
@@ -37,6 +39,7 @@ pub(super) struct Vms {
     platform: Arc<Mutex<PlatformState>>,
     pub(super) aside: Aside,
     pub(super) own_disk: HostDisk,
+    pub(super) turns: Turns,
 }
 
 /// The platform's state, to read: this check can't as much as name a way to change it.
@@ -66,11 +69,23 @@ pub(super) struct Vm {
 }
 
 impl Vms {
+    /// With nothing shared, for a test.
+    #[cfg(test)]
     pub(super) fn new(platform: Arc<Mutex<PlatformState>>, own_disk: HostDisk) -> Self {
         Self {
             platform,
             aside: Aside::default(),
             own_disk,
+            turns: Turns::default(),
+        }
+    }
+
+    pub(super) fn shared(platform: Arc<Mutex<PlatformState>>, with: &Shared) -> Self {
+        Self {
+            platform,
+            aside: with.aside.clone(),
+            own_disk: with.own_disk.clone(),
+            turns: with.turns.clone(),
         }
     }
 
@@ -156,10 +171,21 @@ impl World for Vms {
         };
         vm.ip = match self.address(&vm).await {
             None => return Err(NotNow::Hangs),
-            Some(None) => return Err(NotNow::Changes),
+            Some(None) => return Err(NotNow::CutOff(vm.incarnation)),
             Some(Some(ip)) => ip,
         };
         Ok(vm)
+    }
+
+    fn incarnation(&self, vm: &Vm) -> u64 {
+        vm.incarnation
+    }
+
+    /// Waits for the platform's lock however long: "none" would be taken for the VM's end.
+    async fn current(&self, id: &str) -> Option<u64> {
+        let plat = Seen(self.platform.lock().await);
+        let has_vm = plat.vms.contains_key(id);
+        plat.vm_incarnations.current(id).filter(|_| has_vm)
     }
 
     async fn is_same(&self, vm: &Vm) -> bool {

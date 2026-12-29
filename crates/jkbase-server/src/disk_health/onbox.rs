@@ -2,13 +2,17 @@
 
 use super::check::{Before, Outcome, World, check};
 use super::judge::{OWN_WRITES, OwnDisk, Verdict};
+use super::moved::NoAnswer;
 use super::own_disk::HostDisk;
 use super::report;
 use super::vms::Vms;
 use crate::build_orchestrator::onbox::disk_check::{GUEST, TAP, app, app_does, boot, up};
+use crate::disk_copier::DiskCopier;
 use crate::disk_copier::onbox::jailed::slow::Slow;
+use crate::offsite::disk_copy::{Devices, NotFrozen};
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
 use jkbase_control::store::{Store, VmAllocation};
+use jkbase_substrate::disk_copy::loop_open_by;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -51,6 +55,9 @@ impl Drop for TakesLittle {
 /// signal first: a host's disk that stops gives "host", a slow one never "guest", a guest that hangs on a
 /// host with nothing to do "guest"; the check's own write stays within what is allowed for it. And that
 /// nothing at all happens to the VM.
+///
+/// Last, that a copy goes by it: one of a well guest counts, and one that hangs comes back and isn't moved
+/// again.
 ///
 ///   As `the_agent_tells_of_its_disk`, with dmsetup and losetup; as root:
 ///   tools/onbox-ns.sh <test-bin> --ignored --nocapture a_real_disk_that_hangs_is_told_from_a_slow_one
@@ -126,7 +133,7 @@ async fn a_real_disk_that_hangs_is_told_from_a_slow_one() {
         let _ = std::fs::remove_dir(RUNTIME_CGROUP_PARENT);
     }
     looked.unwrap();
-    assert!(same, "something was done to the VM");
+    assert!(same, "something but a copy was done to the VM");
 }
 
 async fn asked(vms: &Vms, when: &str) -> Outcome {
@@ -219,5 +226,46 @@ async fn look(
     is_well_again(vms, "the host's hang").await;
     is_well_again(&as_served, "the host's hang").await;
     app_does("touch /data/stop").await;
+    is_well_again(vms, "the writer").await;
+    copied(&platform, vms).await;
     println!("{}", app("ls -l /data").await);
+}
+
+/// A copy of a well guest counts. One that hangs while it is on the copy's device still comes back, and
+/// isn't moved again.
+async fn copied(platform: &Arc<Mutex<PlatformState>>, vms: &Vms) {
+    let c = DiskCopier::of(platform).await.unwrap();
+    let (fc, img) = {
+        let plat = platform.lock().await;
+        let disks = plat.data_disk.copies_of(ID).unwrap();
+        (plat.vms[ID].process().unwrap(), disks.img(ID))
+    };
+    let is_on_a_loop = || loop_open_by(fc.pid, &img).unwrap().is_some();
+    for hangs in [false, true] {
+        let f = c.freeze(ID).await.unwrap();
+        assert!(!is_on_a_loop());
+        f.hold.guest_was_well().await.unwrap();
+        if hangs {
+            app_does("fsfreeze -f /data").await;
+        }
+        drop((f.image, f.view));
+        f.hold.end().await.unwrap();
+        assert!(is_on_a_loop(), "it stays in between");
+    }
+    let until = Instant::now() + Duration::from_secs(120);
+    loop {
+        assert!(Instant::now() < until, "nobody saw it hang");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let checks = platform.lock().await.disk_checks.clone();
+        if checks.moves.may_move(&fc).is_err() {
+            break;
+        }
+    }
+    app_does("fsfreeze -u /data").await;
+    is_well_again(vms, "the thaw after a copy").await;
+    let Err(NotFrozen::Failed(e)) = c.freeze(ID).await else {
+        panic!("moved again");
+    };
+    assert!(e.is::<NoAnswer>(), "{e:#}");
+    assert!(is_on_a_loop());
 }

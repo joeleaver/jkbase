@@ -176,6 +176,27 @@ async fn a_mail_vm_at_its_steps_after_a_restore_isnt_asked() {
     assert!(vms.is_same(&vm).await);
 }
 
+/// Which VM it is that can't be asked is told: its disk is copied without.
+#[tokio::test]
+async fn a_vm_without_an_address_is_told_from_none() {
+    let host = Host::new();
+    let vms = vms_of(&host);
+    assert_eq!(vms.vm(APP).await.err(), Some(NotNow::Changes));
+    assert_eq!(vms.current(APP).await, None);
+    let _fc = host.run_vm(APP).await;
+    let _guest = host.guest(APP, &[]).await;
+    let n = host.plat().await.vm_incarnations.current(APP);
+    assert_eq!(vms.current(APP).await, n);
+    host.unallocate(APP).await;
+    assert_eq!(vms.vm(APP).await.err(), n.map(NotNow::CutOff));
+    // In somebody's hands it is the same one still, and gone it is none.
+    let lock = lock_vm(&host.planes.platform, APP, READ_WAIT).await;
+    assert_eq!(vms.current(APP).await, n);
+    drop(lock);
+    host.plat().await.vms.remove(APP);
+    assert_eq!(vms.current(APP).await, None);
+}
+
 #[tokio::test]
 async fn a_mail_vm_is_asked_only_while_its_mailboxes_are_on() {
     let host = Host::new();

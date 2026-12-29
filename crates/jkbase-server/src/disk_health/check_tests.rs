@@ -8,22 +8,24 @@ use std::cell::{Cell, RefCell};
 type Says = Box<dyn Fn(u32) -> Answer>;
 type With = Box<dyn Fn(u32, &mut Signals)>;
 
-struct Fake {
-    says: Says,
-    asked: RefCell<Vec<u64>>,
-    looked: Cell<u32>,
-    signals: With,
-    device: RefCell<Option<DeviceIo>>,
-    own: Box<dyn Fn(Duration) -> OwnDisk>,
-    own_asked: Cell<u32>,
+pub(in crate::disk_health) struct Fake {
+    pub(in crate::disk_health) says: Says,
+    pub(in crate::disk_health) asked: RefCell<Vec<u64>>,
+    pub(in crate::disk_health) looked: Cell<u32>,
+    pub(in crate::disk_health) signals: With,
+    pub(in crate::disk_health) device: RefCell<Option<DeviceIo>>,
+    pub(in crate::disk_health) own: Box<dyn Fn(Duration) -> OwnDisk>,
+    pub(in crate::disk_health) own_asked: Cell<u32>,
     /// The number of looks after which it is another VM.
-    same_for: u32,
-    unchanged: bool,
-    here: Result<(), fn() -> NotNow>,
+    pub(in crate::disk_health) same_for: u32,
+    pub(in crate::disk_health) unchanged: bool,
+    /// Which VM it is once an answer is there; it was 1.
+    pub(in crate::disk_health) now: u64,
+    pub(in crate::disk_health) here: Result<(), fn() -> NotNow>,
 }
 
 impl Fake {
-    fn new(says: impl Fn(u32) -> Answer + 'static) -> Self {
+    pub(in crate::disk_health) fn new(says: impl Fn(u32) -> Answer + 'static) -> Self {
         Self {
             says: Box::new(says),
             asked: Default::default(),
@@ -34,6 +36,7 @@ impl Fake {
             own_asked: Cell::new(0),
             same_for: u32::MAX,
             unchanged: true,
+            now: 1,
             here: Ok(()),
         }
     }
@@ -48,6 +51,12 @@ impl World for Fake {
 
     async fn vm(&self, _: &str) -> Result<(), NotNow> {
         self.here.map_err(|why| why())
+    }
+    fn incarnation(&self, (): &()) -> u64 {
+        1
+    }
+    async fn current(&self, _: &str) -> Option<u64> {
+        self.is_same(&()).await.then_some(self.now)
     }
     async fn is_same(&self, (): &()) -> bool {
         self.asked.borrow().len() as u32 <= self.same_for

@@ -194,6 +194,31 @@ async fn a_vm_that_stalls_holds_up_no_other() {
     assert_eq!(checks.records.sizes().0, 1);
 }
 
+/// Another number would begin the mover's question anew.
+#[tokio::test]
+async fn a_vm_that_a_move_asks_is_left_out() {
+    let host = Host::new();
+    let _fc = host.run_vm(APP).await;
+    let guest = host.guest(APP, &[]).await;
+    let mut checks = Checks::new(Arc::new(vms_of(&host)));
+    let turn = checks.vms.turns.take(APP).await;
+    let round = async |checks: &mut Checks| {
+        checks.round().await;
+        checks.records.hurry();
+        checks.round().await;
+        until("it is done", async || {
+            checks.collect();
+            checks.askers.is_empty()
+        })
+        .await;
+    };
+    round(&mut checks).await;
+    assert!(!guest.was_asked("disk="));
+    drop(turn);
+    round(&mut checks).await;
+    assert!(guest.was_asked("disk="));
+}
+
 #[tokio::test]
 async fn a_check_that_panics_ends_only_itself() {
     let host = Host::new();

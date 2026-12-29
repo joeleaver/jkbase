@@ -58,6 +58,7 @@ use super::disk_copy::{Devices, Outcome, Shared, Skip, Stage, Turn};
 use super::disk_read::Ended;
 use super::files_copy::NIGHTLY_EVERY_SECS;
 use super::worker::{Worker, now_unix};
+use crate::disk_health::moved::NoAnswer;
 use crate::vm_identity::{VmRole, vm_id};
 use anyhow::{Context, Result};
 use jkbase_backup::ItemId;
@@ -89,6 +90,9 @@ fn retry_after(nth: u32) -> Duration {
 
 /// What the owner is told of a copy that failed with `e`.
 fn why(e: &anyhow::Error) -> DiskCopyFailure {
+    if e.is::<NoAnswer>() {
+        return DiskCopyFailure::NoAnswer;
+    }
     let seal = e.downcast_ref::<jkbase_backup::Error>();
     match (e.downcast_ref::<Ended>(), e.downcast_ref::<Stage>()) {
         (Some(Ended::TooBig), _) => DiskCopyFailure::TooBig,

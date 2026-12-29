@@ -484,7 +484,7 @@ fn last_try(r: &Rig, item: &ItemId) -> Option<Option<DiskCopyFailure>> {
 /// What went wrong is told in the fixed words, and a later copy clears it.
 #[tokio::test]
 async fn the_owner_is_told_how_the_last_try_ended() {
-    use DiskCopyFailure::{InUse, Other, Unreadable, Unsent};
+    use DiskCopyFailure::{InUse, NoAnswer, Other, Unreadable, Unsent};
     let r = rig().await;
     let (_, item) = r.project("a1", "a");
     let mut state = state();
@@ -502,6 +502,11 @@ async fn the_owner_is_told_how_the_last_try_ended() {
     waited(&mut state);
     round(&r, &mut state).await;
     assert_eq!(last_try(&r, &item), Some(Some(Other)));
+    r.devices.said().hangs = true;
+    waited(&mut state);
+    round(&r, &mut state).await;
+    assert_eq!(last_try(&r, &item), Some(Some(NoAnswer)));
+    r.devices.said().hangs = false;
     // The frozen view ends under its reader: by itself, or as the snapshot was given up.
     let view = r.devices.dir.join("a1.view");
     let cut = move |_: &str| {
