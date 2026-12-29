@@ -24,6 +24,7 @@ use forward::{
     bad_gateway, forward_request, forward_to_api, not_found, not_found_plain, payment_required,
 };
 pub use headers::ClientInfo;
+use headers::strip_origin_secret;
 use host::{extract_subdomain, is_platform_host, request_hostname, resolve_domain};
 use listen::{serve_http, serve_http_redirect, serve_https};
 
@@ -358,8 +359,10 @@ pub async fn serve(
 async fn proxy_request(
     shared: Arc<SharedState>,
     client: ClientInfo,
-    req: Request<hyper::body::Incoming>,
+    mut req: Request<hyper::body::Incoming>,
 ) -> Result<Response<ProxyBody>, hyper::Error> {
+    // Here, where every request comes by, upgrades too: nothing behind this expects one.
+    strip_origin_secret(req.headers_mut());
     let host = req
         .headers()
         .get("host")
