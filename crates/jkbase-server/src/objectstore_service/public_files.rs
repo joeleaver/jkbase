@@ -24,7 +24,7 @@ async fn class_of(
             return Ok(None);
         }
         let map = control.project_access_map(&project)?;
-        Ok(Some(map.class(&bucket, &key)))
+        anyhow::Ok(Some(map.class(&bucket, &key)))
     };
     (tokio::task::spawn_blocking(read).await?).context("reading the access map")
 }
