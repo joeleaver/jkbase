@@ -108,6 +108,10 @@ impl Body for FileBody {
 
 /// What a response holds until it is sent: its body and each chunk has a share, as the server
 /// drops a body once it has the last chunk, long before a slow visitor has taken that.
+///
+/// Dropped in this order. Whoever takes the permit's place away cuts the visitor's connection
+/// ([`super::visitor::Visitor::cut`]), and the end of `_sending` takes a cut back that came too
+/// late. With the permit still there after that, a cut would stay and hit the next answer.
 struct Hold {
     _permit: Box<dyn Send + Sync>,
     _sending: Option<Sending>,
