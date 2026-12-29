@@ -62,9 +62,7 @@ impl ObjectStore {
 
     /// Upload one part (number 1..=10000), streamed; returns its hex-MD5 etag.
     ///
-    /// `expected_sha256`: same semantics as `put_object`.
-    ///
-    /// Note: `aws-chunked` bodies are stored raw / not de-framed.
+    /// `expected_sha256` and the bytes stored: same semantics as `put_object`.
     pub async fn upload_part<R: AsyncRead + Unpin>(
         &self,
         bucket: &str,

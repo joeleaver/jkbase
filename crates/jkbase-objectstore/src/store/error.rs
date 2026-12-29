@@ -50,6 +50,9 @@ pub enum ObjectError {
     /// A header or a query parameter that asks for what jkbase doesn't do, where ignoring it would do harm.
     #[error("{0} is not supported on this request")]
     NotImplemented(String),
+    /// An `aws-chunked` upload that is malformed, incomplete or not what it says.
+    #[error(transparent)]
+    Chunked(#[from] crate::aws_chunked::ChunkedError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

@@ -15,7 +15,7 @@ use super::bucket_cors::apply_actual_cors;
 use super::request::{
     is_bucket_create, is_complete_multipart, is_create_multipart, is_object_write, is_upload_part,
     limit_body, lower_headers, now_secs, object_key, parse_query, path_has_key, pct_decode,
-    repeated_dispatch_param, set_canonical_path, write_len,
+    repeated_dispatch_param, seed_chunk_signer, set_canonical_path, wire_cap, write_len,
 };
 use super::slow::SigReq;
 use super::slow::read_meter::{ReadScope, in_scope};
@@ -203,7 +203,8 @@ impl ObjectStoreService {
         // object and only its size DELTA in bytes, so the common "re-PUT same key"
         // pattern can't false-trip the cap. `reservation` = (reserved_bytes, +object?)
         // for credit-back; `body_cap` always caps the stream at the FULL declared length
-        // (the unsigned Content-Length) regardless of the net reservation. ---
+        // (the unsigned Content-Length) regardless of the net reservation, and a framed one at
+        // what that length may take on the wire. ---
         let mut reservation: Option<(u64, bool)> = None;
         let mut body_cap: Option<u64> = None;
         if is_object_write(&method, &path) {
@@ -217,7 +218,11 @@ impl ObjectStoreService {
                     );
                 }
             };
-            body_cap = Some(len);
+            body_cap = Some(wire_cap(&req, len));
+            // (With a presigned URL a header would be there unverified.)
+            if let Some(a) = header_auth.as_deref().filter(|_| !is_presigned) {
+                seed_chunk_signer(&mut req, a, &key.secret_key);
+            }
             if is_upload_part(&query) {
                 // A part adds bytes but is not (yet) a new object.
                 if let Some(resp) = self

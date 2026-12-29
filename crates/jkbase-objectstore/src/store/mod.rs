@@ -321,8 +321,8 @@ impl ObjectStore {
     /// the streamed bytes is verified and `ContentSha256Mismatch` returned on
     /// mismatch. Pass `None` for UNSIGNED-PAYLOAD or STREAMING-* bodies (no check).
     ///
-    /// Note: `aws-chunked` (STREAMING-AWS4-HMAC-SHA256-PAYLOAD) bodies are stored
-    /// raw / not de-framed; our JS SDK uses UNSIGNED-PAYLOAD plain bodies.
+    /// The bytes are stored as read: `aws-chunked` framing is taken off before, by the
+    /// HTTP surface (`http::framed`).
     pub async fn put_object<R: AsyncRead + Unpin>(
         &self,
         bucket: &str,

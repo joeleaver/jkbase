@@ -38,6 +38,7 @@ pub(super) fn between(s: &str, start: &str, end: &str) -> String {
 }
 
 mod create_only;
+mod framed;
 mod listing;
 mod multipart;
 mod objects;
