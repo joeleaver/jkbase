@@ -1,8 +1,8 @@
 //! The mail server (Stalwart) of a `.mail` VM as a supervised process: made ready by
 //! [`crate::mailbox::first_boot`], then run like every other layered server.
 
-use super::spawn::spawn_server_layered;
-use super::{ContainerSupervisor, ManagedServer, restart_backoff};
+use super::start::{Spec, off_runtime};
+use super::{ContainerSupervisor, ServerManifest, restart_backoff};
 use crate::mailbox::{Paths, Run, first_boot, manifest};
 use anyhow::{Context, Result, bail};
 use jkbase_common::mailbox::MailboxFacts;
@@ -52,25 +52,24 @@ impl ContainerSupervisor {
     async fn start_mail_server(&self, facts: &MailboxFacts, lowerdirs: &[PathBuf]) -> Result<()> {
         // Spawning degrades to a server without its volume: here that would be an empty, unlocked
         // mail server in memory.
-        if !is_mount_point(Path::new("/mnt/data")) {
+        if !off_runtime(|| is_mount_point(Path::new("/mnt/data"))).await? {
             bail!("no data disk mounted");
         }
         let layer = lowerdirs.first().context("the mail server has no layers")?;
         let paths = Paths::in_vm(layer);
-        let spawn = |m: &_| spawn_server_layered(MAIL_SERVER_NAME, m, lowerdirs, &self.logs);
-        first_boot::prepare(facts, &paths, spawn).await?;
+        let spec = |manifest: ServerManifest| Spec {
+            name: MAIL_SERVER_NAME.to_string(),
+            manifest,
+            rootfs_dir: PathBuf::from("/"),
+            layers: Some(lowerdirs.to_vec()),
+        };
+        first_boot::prepare(facts, &paths, |m| self.spawn(spec(m))).await?;
 
         // The one the supervisor starts again after a crash.
-        let serve = manifest(&Run::Serve, facts, &paths);
-        info!(port = serve.port, "starting mail server");
-        let process = spawn(&serve)?;
-        self.servers.write().await.push(ManagedServer::new(
-            MAIL_SERVER_NAME.to_string(),
-            serve,
-            PathBuf::from("/"),
-            Some(lowerdirs.to_vec()),
-            process,
-        ));
+        let serve = spec(manifest(&Run::Serve, facts, &paths));
+        info!(port = serve.manifest.port, "starting mail server");
+        let process = self.spawn(serve.clone()).await?;
+        self.supervise(serve, process);
         Ok(())
     }
 }

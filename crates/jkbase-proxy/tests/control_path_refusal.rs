@@ -159,6 +159,7 @@ async fn control_namespace_is_refused_on_every_tenant_host_without_waking() {
         "/_jkbase/logs?since=18446744073709551615",
         "/_jkbase/logs",
         "/_jkbase/health",
+        "/_jkbase/health?disk=7",
         "/_jkbase/sync",
         "/_jkbase/resync-clock",
         "/_jkbase/db/status",
