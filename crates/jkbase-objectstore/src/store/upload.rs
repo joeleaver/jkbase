@@ -74,7 +74,8 @@ pub(super) async fn write_stream<R: AsyncRead + Unpin>(
         }
         let n = match tokio::time::timeout(IDLE_TIMEOUT, reader.read(&mut buf)).await {
             Ok(Ok(n)) => n,
-            Ok(Err(e)) => return Err(e.into()),
+            // A reader that refuses the body says why inside its error.
+            Ok(Err(e)) => return Err(e.downcast().unwrap_or_else(ObjectError::Io)),
             Err(_) => return Err(ObjectError::Timeout("idle read timeout".into())),
         };
         if n == 0 {

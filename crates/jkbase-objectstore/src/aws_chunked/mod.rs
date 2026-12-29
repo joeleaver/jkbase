@@ -324,8 +324,8 @@ pub struct Closing {
 pub fn closing(tail: &[u8]) -> Option<Closing> {
     // The closing chunk follows a line end, or is the whole file (an empty upload).
     let after_line_end = tail.windows(2).enumerate().filter(|(_, w)| *w == b"\r\n");
-    let starts = std::iter::once(0).chain(after_line_end.map(|(i, _)| i + 2));
-    starts.into_iter().find_map(|at| closing_at(tail, at))
+    let mut starts = std::iter::once(0).chain(after_line_end.map(|(i, _)| i + 2));
+    starts.find_map(|at| closing_at(tail, at))
 }
 
 fn closing_at(tail: &[u8], at: usize) -> Option<Closing> {
