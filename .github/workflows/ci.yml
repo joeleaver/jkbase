@@ -172,6 +172,28 @@ jobs:
         with:
           cache: tests
       - uses: ./.github/actions/nextest
+      - name: Sizes
+        shell: python3 {0}
+        run: |
+          import os, re, collections, json, subprocess, time
+          m = json.loads(subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"], capture_output=True, text=True, check=True).stdout)
+          kind = {}
+          for p in m["packages"]:
+              for t in p["targets"]:
+                  kind.setdefault(t["name"].replace("-", "_"), t["kind"][0])
+          c = collections.Counter(); n = collections.Counter(); prog = []
+          for top in ("deps", "incremental", "build", "examples", "."):
+              for root, dirs, files in os.walk("target/debug/" + top):
+                  if top == ".": dirs.clear()
+                  for f in files:
+                      path = os.path.join(root, f); st = os.lstat(path); size = st.st_blocks * 512
+                      stem, ext = os.path.splitext(f); name = stem.rsplit("-", 1)[0]; name = name[3:] if name.startswith("lib") else name
+                      ours = kind.get(name)
+                      k = (top, ("ours:" + ours) if ours else "others", ext or "program")
+                      c[k] += size; n[k] += 1
+                      if not ext and ours: prog.append((size >> 20, f))
+          for k, v in c.most_common(25): print(f"{v >> 20:6} MB {n[k]:6} {k}")
+          print(sorted(prog, reverse=True)[:25])
       - name: Which test programs
         env:
           PACKAGES: ${{ needs.scope.outputs.packages }}
