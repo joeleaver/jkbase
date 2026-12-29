@@ -6,10 +6,13 @@ That is the programs of the integration tests (`tests/*.rs`) and the examples: e
 copy of what it links, together about a quarter of the kept build, which each job of each PR fetches and unpacks. A PR
 builds them only for the crates it changes, so anew in any case. Cargo builds one that is missing again, from
 the libraries that are kept: that is some linking in the next landing run, which nobody waits for.
+
+`aside` also deletes all but the newest of the states the compiler keeps for its next run.
 """
 
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 
@@ -22,6 +25,16 @@ def unused(metadata, names):
             kinds.setdefault(target["name"].replace("-", "_"), set()).add(target["kind"][0])
     only = {name for name, kind in kinds.items() if kind <= {"test", "example", "bench"}}
     return [n for n in names if "." not in n and n.rpartition("-")[0] in only]
+
+
+def older_sessions(crate):
+    """All but the newest of the states rustc keeps in `crate`, a folder of target/debug/incremental.
+
+    It keeps the one before too, but reads only the newest: that would double what every job unpacks.
+    A state is a folder `s-<time in base 36>-<random>-<hash>`.
+    """
+    sessions = [p for p in crate.glob("s-*-*-*") if p.is_dir() and not p.name.endswith("-working")]
+    return sorted(sessions, key=lambda p: int(p.name.split("-")[1], 36))[:-1]
 
 
 def main(direction):
@@ -46,6 +59,11 @@ def main(direction):
         to = aside / p.relative_to(target)
         to.parent.mkdir(parents=True, exist_ok=True)
         p.rename(to)
+    old = [s for crate in debug.glob("incremental/*") for s in older_sessions(crate)]
+    for s in old:
+        shutil.rmtree(s)
+        s.with_name(s.name.rpartition("-")[0] + ".lock").unlink(missing_ok=True)
+    print(f"{len(old)} older compiler states deleted")
     print(f"{len(gone)} programs of integration tests and examples kept out, {size >> 20} MB")
 
 
