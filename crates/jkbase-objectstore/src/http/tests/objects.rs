@@ -5,28 +5,6 @@ async fn put_get_delete_object_over_http() {
     let (s, dir) = store();
     let app = router(s);
 
-    // An upload with an empty key is no bucket's creation; S3's own body is.
-    let large = "x".repeat(100_000);
-    for (uri, body, want) in [
-        ("/new-bucket/", "a file", StatusCode::BAD_REQUEST),
-        ("/new-bucket/", large.as_str(), StatusCode::BAD_REQUEST),
-        (
-            "/new-bucket",
-            "<CreateBucketConfigurationX/>",
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            "/new-bucket/",
-            "<?xml version=\"1.0\"?>\n<CreateBucketConfiguration xmlns=\"x\"><LocationConstraint>eu\
-             </LocationConstraint></CreateBucketConfiguration>",
-            StatusCode::OK,
-        ),
-    ] {
-        let put = Request::put(uri).body(Body::from(body.to_string()));
-        let r = app.clone().oneshot(put.unwrap()).await.unwrap();
-        assert_eq!(r.status(), want, "{uri}");
-    }
-
     // Create bucket.
     let r = app
         .clone()

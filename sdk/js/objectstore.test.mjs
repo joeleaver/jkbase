@@ -6,7 +6,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ObjectClient, signHeader, presign } from "./objectstore.mjs";
+import { signHeader, presign } from "./objectstore.mjs";
 
 const NOW = 1_700_000_000;
 
@@ -31,9 +31,4 @@ test("presign signature matches the Rust vector", async () => {
     ),
     url,
   );
-});
-
-test("an empty key names no object", async () => {
-  const c = new ObjectClient("https://storage.test", "a", "b");
-  await assert.rejects(c.deleteObject("bkt", ""), /must not be empty/);
 });

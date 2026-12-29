@@ -2,46 +2,15 @@
 //! folding) and ListMultipartUploads.
 
 use super::*;
-use std::time::Duration;
 
-/// The most a CreateBucket body may take, and how long; a real one has a few hundred bytes.
-const MAX_CONFIG: usize = 64 * 1024;
-const CONFIG_WAIT: Duration = Duration::from_secs(30);
-
-/// Any other body than S3's is refused: an upload whose key is empty asks for `/{bucket}/` too,
-/// and a 200 would tell its client that the content is stored.
 pub(super) async fn create_bucket(
     State(store): State<Arc<ObjectStore>>,
     Path(bucket): Path<String>,
-    body: Body,
 ) -> Response {
-    let body = tokio::time::timeout(CONFIG_WAIT, axum::body::to_bytes(body, MAX_CONFIG)).await;
-    if !matches!(body, Ok(Ok(b)) if b.is_empty() || is_bucket_config(&b)) {
-        return s3_error(ObjectError::NotABucketConfig);
-    }
     match store.create_bucket(&bucket).await {
         Ok(()) => StatusCode::OK.into_response(),
         Err(e) => s3_error(e),
     }
-}
-
-/// Whether `body` is a `CreateBucketConfiguration`. Its region and the rest have no effect here.
-fn is_bucket_config(body: &[u8]) -> bool {
-    const NAME: &str = "CreateBucketConfiguration";
-    let Ok(xml) = std::str::from_utf8(body) else {
-        return false;
-    };
-    let mut xml = xml.trim_start_matches('\u{feff}').trim();
-    if xml.starts_with("<?xml") {
-        xml = xml
-            .split_once("?>")
-            .map_or("", |(_, rest)| rest.trim_start());
-    }
-    let Some(rest) = xml.strip_prefix('<').and_then(|x| x.strip_prefix(NAME)) else {
-        return false;
-    };
-    rest.starts_with(|c: char| c == '>' || c == '/' || c.is_ascii_whitespace())
-        && (rest.ends_with(&format!("</{NAME}>")) || rest.find('>') == Some(rest.len() - 1))
 }
 
 pub(super) async fn delete_bucket(

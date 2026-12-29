@@ -278,7 +278,6 @@ pub(super) fn s3_error(e: ObjectError) -> Response {
         ObjectError::ContentSha256Mismatch => {
             (StatusCode::BAD_REQUEST, "XAmzContentSHA256Mismatch")
         }
-        ObjectError::NotABucketConfig => (StatusCode::BAD_REQUEST, "MalformedXML"),
         ObjectError::InvalidPartOrder => (StatusCode::BAD_REQUEST, "InvalidPartOrder"),
         ObjectError::EntityTooSmall(_) => (StatusCode::BAD_REQUEST, "EntityTooSmall"),
         ObjectError::InvalidStorageClass(_) => (StatusCode::BAD_REQUEST, "InvalidStorageClass"),
