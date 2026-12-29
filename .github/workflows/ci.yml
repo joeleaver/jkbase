@@ -179,10 +179,8 @@ jobs:
           targets="$(python3 tools/ci/targets.py $PACKAGES)"
           echo "TARGETS=$targets" | tee -a "$GITHUB_ENV"
       - name: Build the tests
+        id: build
         run: cargo nextest run --workspace $TARGETS --no-run --timings
-      - uses: ./.github/actions/rust-save
-        with:
-          cache: tests
       - name: Fast tests
         run: |
           cargo nextest run --workspace $TARGETS --profile ci \
@@ -203,6 +201,11 @@ jobs:
         run: python3 tools/ci/slow.py limit target/nextest/ci/junit.xml
       - name: Doctests
         run: cargo test --workspace --doc
+      # Last, because it takes out programs the steps above run; also after a failed test, for the build is good.
+      - uses: ./.github/actions/rust-save
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          cache: tests
 
   # The tests that are not quick yet (tools/ci/slow-tests.txt), beside the quick ones: on a PR those of the
   # crates it changes, after a merge all of them, because some guard restores and logins against a change in a

@@ -13,6 +13,7 @@ runs:
       # would double the cache and saves nothing.
       run: |
         python3 tools/ci/mtimes.py save
+        [ ! -d target/debug/deps ] || python3 tools/ci/prune.py
         find target/debug/incremental -mindepth 1 -maxdepth 1 \
           ! -name 'jkbase_server-*' ! -name 'jkbase_control-*' ! -name 'jkbase_agent-*' -exec rm -rf {} +
         du -sh target/debug/*
