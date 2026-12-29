@@ -2,7 +2,7 @@
 //! policy gate → spool → worker → capture, and events back (through the in-memory queue; the
 //! poller's own outcomes are in `events.rs`). CI never needs AWS.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

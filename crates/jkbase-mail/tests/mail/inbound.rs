@@ -2,7 +2,7 @@
 //! the RCPT gate, ledger and signing in `jkbase_control` (its `inbound_router` on a Unix socket)
 //! → the spool → the dispatcher → a stub app host that checks the signature.
 
-mod common;
+use crate::common;
 
 use std::collections::VecDeque;
 use std::net::IpAddr;

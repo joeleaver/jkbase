@@ -1,7 +1,7 @@
 //! SMTP submission's per-tenant caps, over real sockets against the real server side: what one
 //! tenant's sessions (or VMs that can't send) can hold, and a session whose address changes owner.
 
-mod common;
+use crate::common;
 
 use std::collections::HashSet;
 use std::net::IpAddr;

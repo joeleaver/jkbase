@@ -2,7 +2,7 @@
 //! project's from being received and applied, and a whole outage still holds everything without
 //! spending a receive.
 
-mod common;
+use crate::common;
 
 use common::events::*;
 use common::*;

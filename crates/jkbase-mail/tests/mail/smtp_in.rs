@@ -1,7 +1,7 @@
 //! The SMTP core over a real socket: the state machine, framing (smuggling, line limits), size
 //! limits while streaming, admission, timeouts, the drain and STARTTLS.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;
