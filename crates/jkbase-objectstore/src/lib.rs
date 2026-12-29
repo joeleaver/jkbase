@@ -15,6 +15,7 @@
 //! a sidecar. A name never contains `/` or starts with `.`, so traversal (`..`,
 //! absolute paths) is structurally impossible.
 
+pub mod aws_chunked;
 pub mod cors;
 mod http;
 /// SigV4 lives in the `jkbase-sigv4` leaf crate (re-exported via `jkbase-common`) so the
