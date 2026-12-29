@@ -57,7 +57,7 @@ impl std::fmt::Display for SlowAnswer {
 impl std::error::Error for SlowAnswer {}
 
 /// Why a running VM isn't moved for now. Nothing failed, and asleep its disk is copied all the same.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Refused {
     /// Until it boots anew.
     Hung,

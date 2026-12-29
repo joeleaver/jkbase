@@ -101,6 +101,14 @@ more than one gateway host, step 2 has to carry them across hosts (or fall back 
   the server keeps thousands open).
 - Index writes queue per project in async land (one at a time — redb has one writer anyway), so a
   write flood from one tenant parks requests, not blocking-pool threads that other tenants need.
+- **Repair after an unclean end.** redb reads the whole file at the next open unless it was closed or
+  its last commit saved the page allocation too (`set_quick_repair`): about 2 minutes for 135 MB on
+  a hard disk. Saving it always would make writes 2 to 10 times slower. So only a planned restart
+  does: from its begin every index write saves it, and each open index gets one empty write that
+  does (`ready_open_indexes`, 4 at once, none begun after 4.5 s). What isn't reached, and every
+  index after a crash or a stop that runs out of time, is repaired when next opened: one log line
+  each, with the project, the file's size and how long it took. The file format is the same either
+  way, so an older server opens it too.
 - **HA later:** the index must follow the project between hosts. Candidates, decided in the HA arc,
   not now: (a) lease-fenced owner + index snapshot/log shipped to the blob tier; (b) an LSM that
   lives *in* the blob tier with writer-epoch fencing (SlateDB-style), so durability of the index =

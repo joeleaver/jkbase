@@ -205,7 +205,7 @@ Fencing stays as it is: `adopt_writer` still demands that Firecracker has exactl
 | Hold up other owners' copies | A disk copy uses its owner's turn in the existing rota ([copy turns](cold-storage-tier-design.md#the-life-of-a-copy)), one disk a turn, and an owner that overruns sits out turns. Reading ends after 15 minutes at the latest. [Small disks don't wait for big ones' uploads](#two-lanes) |
 | Pick an id that clashes with another's devices | [Names](#names) can't collide, and tables are checked |
 | Attack the host through the disk's contents | The host treats it as bytes: never mounts it, never runs `fsck` or `debugfs` on it. Only the keeper's throwaway microVM opens it |
-| Fill the bucket | Two uploads a day per disk, and per owner two for each disk whose backups are on now. **An upload counts from its start**, whatever comes of it, so turning backups off and on buys none ([below](#unfinished-uploads)) |
+| Fill the bucket | Two uploads a day per disk, and per owner two for each disk whose backups are on now. **An upload counts from its start**, whatever comes of it, so turning backups off and on buys none ([below](#unfinished-uploads)). Apps' and mail servers' disks are counted apart. Copies of disks whose backups were turned off and of deleted projects count too: after that their owner's other disks of the kind may wait up to a day for their next copy, which the log says once a day for each disk and reason, and again after a restart of the server. Whatever it waits for, a disk without a new copy for two days is reported as late |
 
 The reading step can't be split between turns, as the frozen view would have to stay. So `L` in that document's delay bounds becomes at least 4.5 minutes when somebody has 8 GB in use.
 

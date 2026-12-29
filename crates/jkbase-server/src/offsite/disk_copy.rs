@@ -248,7 +248,7 @@ pub(crate) enum Outcome {
     Skipped(Skip),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Skip {
     /// Backups were turned off, or the project deleted.
     Off,
