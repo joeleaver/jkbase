@@ -2,10 +2,8 @@
 //! whether together ([`super::send_group`]) or, here, one alone, and what is left of each that
 //! couldn't be named.
 
-use super::files_ledger::{Held, hand_over_sent, let_go};
-use super::files_send::{
-    FilesCtx, FilesState, Incarnation, MAX_FAILURES_IN_A_ROW, SendReport, version,
-};
+use super::files_ledger::{Held, Incarnation, hand_over_sent, let_go};
+use super::files_send::{FilesCtx, FilesState, MAX_FAILURES_IN_A_ROW, SendReport, version};
 use super::send_version::{Retries, Sent, Unread, sealed_bytes, send_version, unreadable};
 use crate::objectstore_service::ObjectStoreService;
 use anyhow::{Context, Result};

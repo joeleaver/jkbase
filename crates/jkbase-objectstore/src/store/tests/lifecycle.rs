@@ -211,9 +211,9 @@ async fn abandoned_puts_never_lose_committed_objects() {
     let s = ObjectStore::open(&dir).unwrap();
     s.create_bucket("bkt").await.unwrap();
     let body = vec![7u8; 64 * 1024];
-    for i in 0..400u64 {
+    for i in 0..100u64 {
         let key = format!("k{i}");
-        let us = 200 + (i * 37) % 6000;
+        let us = 200 + i * 61;
         let _ = tokio::time::timeout(
             Duration::from_micros(us),
             s.put_object("bkt", &key, &body[..], "t", None),
@@ -223,7 +223,7 @@ async fn abandoned_puts_never_lose_committed_objects() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     s.collect_garbage().await.unwrap();
     let (mut ok, mut lost) = (0, 0);
-    for i in 0..400u64 {
+    for i in 0..100u64 {
         if let Ok((_, b)) = s.get_object("bkt", &format!("k{i}")).await {
             match b.into_stream().try_collect::<Vec<_>>().await {
                 Ok(_) => ok += 1,

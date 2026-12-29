@@ -11,18 +11,18 @@ import json
 import os
 import sys
 
-JOBS = {"scope", "lint", "substrate", "tests-build", "tests"}
+JOBS = {"scope", "lint", "substrate", "tests"}
 
 
 def wanted(scope):
     """The jobs this run needs, from scope's outputs. Only an explicit true/false narrows it."""
-    if any(scope.get(k) not in ("true", "false") for k in ("docs_only", "rust", "substrate")):
+    if any(scope.get(k) not in ("true", "false") for k in ("docs_only", "rust", "substrate", "slow")):
         raise ValueError(f"scope's outputs are incomplete: {scope}")
     if scope["docs_only"] == "true":
         return {"scope"}
     jobs = {"scope", "lint"}
     if scope["rust"] == "true":
-        jobs |= {"tests-build", "tests"}
+        jobs.add("tests")
     if scope["substrate"] == "true":
         jobs.add("substrate")
     return jobs

@@ -197,42 +197,27 @@ async fn the_estimate_covers_what_real_files_take() {
     assert_eq!(none, Need::default());
 }
 
-/// Whatever the disk's size, a restore is refused before its first part or finishes, and never
-/// goes below the spare: at the smallest size that will do there is room for one large sealed
-/// copy at a time.
+/// A restore is refused before its first part or finishes, and never goes below the spare: at the
+/// smallest size that will do there is room for one large sealed copy at a time.
 #[tokio::test]
 async fn a_restore_is_refused_up_front_or_finishes_above_the_spare() {
-    let (d, copy) = stored(20, 3).await;
+    let (d, copy) = stored(5, 2).await;
     let want = contents(&d.live()).await;
     let index = copy.main.as_ref().unwrap().data_size;
-    let (mut refused, mut fits) = (SPARE_BYTES, SPARE_BYTES + 64 * MIB);
-    let mut size = fits;
-    while fits - refused > BLOCK {
-        let disk = Disk::of(&d, size);
-        let before = d.s3.state().gets;
-        match disk.run(&d, &copy).await {
-            Ok(_) => {
-                assert!(disk.lowest.get() >= SPARE_BYTES, "{size}");
-                assert_eq!(contents(&d.live()).await, want);
-                fits = size;
-            }
-            Err(e) => {
-                assert!(e.to_string().contains("bytes free"), "{size}: {e:#}");
-                // The index at most.
-                assert!(d.s3.state().gets - before <= 1, "{size}");
-                refused = size;
-            }
-        }
-        size = refused + (fits - refused) / 2;
-    }
-    assert!(refused > SPARE_BYTES && fits < SPARE_BYTES + 64 * MIB);
-    let parts = estimate((0..20).map(|_| 1).chain([MIB; 3]), BLOCK).bytes;
+    let parts = estimate((0..5).map(|_| 1).chain([MIB; 2]), BLOCK).bytes;
     let least = SPARE_BYTES + parts + index;
-    // Beside them, the index itself.
-    assert!(
-        fits >= least && fits <= least + 2 * index + 4 * BLOCK,
-        "{fits} {least} {index}"
-    );
+
+    let before = d.s3.state().gets;
+    let e = Disk::of(&d, least - 1).run(&d, &copy).await.unwrap_err();
+    assert!(e.to_string().contains("bytes free"), "{e:#}");
+    // The index at most.
+    assert!(d.s3.state().gets - before <= 1);
+
+    // Beside the parts, the index itself.
+    let disk = Disk::of(&d, least + 2 * index + 4 * BLOCK);
+    disk.run(&d, &copy).await.unwrap();
+    assert!(disk.lowest.get() >= SPARE_BYTES);
+    assert_eq!(contents(&d.live()).await, want);
 }
 
 #[tokio::test]

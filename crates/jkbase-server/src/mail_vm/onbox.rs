@@ -32,9 +32,9 @@
 //! `upgrade.rs` a third: the mail server's upgrades, forward and back; `letters.rs` letters on their way
 //! meanwhile; `guesses.rs` wrong passwords at the ports; `export.rs` a mailbox read into a bucket,
 //! `export_cut.rs` what cuts that short; `memory.rs` letters full of new words, which the search
-//! index takes in steps; `uploads.rs` large letters at once, a full disk and a VM that dies; `first.rs`
-//! the first mailbox of a platform; `rehearsal.rs` the nightly copy of the disk, its check, its loss and
-//! the way back.
+//! index takes in steps; `uploads.rs` large letters at once, a full disk and a VM that dies; `off.rs`
+//! mailboxes switched off and on again; `first.rs` the first mailbox of a platform; `rehearsal.rs` the
+//! nightly copy of the disk, its check, its loss and the way back.
 //!
 //! Not covered: a client on another machine, space that comes back by
 //! Stalwart's own hourly cleanup, a power cut, a Firecracker upgrade.
@@ -62,6 +62,7 @@ mod first;
 mod guesses;
 mod letters;
 mod memory;
+mod off;
 mod ports;
 mod probe;
 mod rehearsal;
@@ -125,6 +126,9 @@ async fn server() {
         .await
         .unwrap();
     crate::disk_recovery::settle(&plat).await;
+    // The website of `off.rs` runs in a VM of its own.
+    let (routing, domains) = (&keeper.routing, &keeper.domains);
+    crate::adoption::adopt_or_reap_runtime_vms(&plat, routing, domains).await;
     super::adopt::adopt_or_reap(&plat, &keeper.routing, &keeper.domains).await;
     let mut backups = rehearsal::server::Backups::start(&keeper, &store, &data).await;
     tokio::spawn(super::fence_loop::run(plat.clone()));
@@ -149,13 +153,16 @@ async fn server() {
                     Some(slot) => super::may_snapshot(ID, &slot.ip).await,
                     None => false,
                 };
+                let to_it = |to: &&String| slot.as_ref().is_some_and(|s| to.starts_with(&s.ip));
+                let routes = keeper.routing.read().await.values().filter(to_it).count();
                 json!({
                     "ready": ready, "asleep": store.get_snapshot_meta(ID).unwrap().is_some(),
                     "plane": plane().map(|p| p.state), "failure": plane().and_then(|p| p.failure),
                     "upgrade": plane().and_then(|p| p.upgrade),
-                    "vm": format!("{running:?}"), "ip": slot.map(|s| s.ip),
+                    "vm": format!("{running:?}"), "ip": slot.as_ref().map(|s| &s.ip),
                     "left": store.mail_vms_to_remove().unwrap().len(),
-                    "routes": keeper.routing.read().await.len(),
+                    "routes": routes,
+                    "reserved": plane().map(|p| p.reserved_mem_mib),
                 })
             }
             // Of the record alone: `state` asks the VM too, and waits for one that is stopped.
@@ -231,6 +238,18 @@ async fn server() {
                 store.delete_mailbox_plane("shop", 9).unwrap();
                 Value::Null
             }
+            "off" => {
+                let off = store.disable_mailboxes("shop", "t1", 9).unwrap();
+                let off = matches!(off, jkbase_control::store::PlaneDisable::Disabled(_));
+                json!((!off).then_some("not switched off"))
+            }
+            "on again" => {
+                let room = u64::from(jkbase_common::mailbox::MAIL_VM_SHARE_MIB);
+                let on = store.enable_mailboxes("shop", "t1", room, 9).unwrap();
+                let on = matches!(on, jkbase_control::store::PlaneEnable::Enabled(_));
+                json!((!on).then_some("not enabled"))
+            }
+            "site's address" => json!(store.get_vm_allocation("shop").unwrap().map(|s| s.ip)),
             "edge on" => {
                 let (store, accounts) = (store.clone(), accounts.reconciler().clone());
                 edge = Some(edge::Edge::new(&keeper, store, &data, accounts).await);
@@ -247,6 +266,7 @@ async fn server() {
                 Value::Null
             }
             other => match (other.split_once(' '), &mut edge) {
+                (Some(("site", text)), _) => off::deploys_site(&keeper, &data, text).await,
                 (Some(("backup", what)), _) => backups.as_mut().unwrap().does(what).await,
                 (Some(("export", what)), _) => exports.as_ref().unwrap().does(what).await,
                 (Some(("edge", what)), Some(edge)) => edge.does(what).await,

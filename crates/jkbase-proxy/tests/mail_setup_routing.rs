@@ -92,6 +92,7 @@ async fn proxy(mail_setup: bool) -> Proxy {
         db_max_per_project: 64,
         static_edge: None,
         mail_setup,
+        files: None,
         vm_ends: Default::default(),
         mail_dav: None,
     };

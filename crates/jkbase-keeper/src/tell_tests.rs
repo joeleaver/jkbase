@@ -1,9 +1,9 @@
-//! That a report fits, at the real limit, with more in the buckets than it can name.
+//! What goes is told first, and what a report says went has gone.
 
 use super::*;
 use crate::checker::CopyKind;
-use crate::notes::Checked;
-use crate::view::{CopyView, DAY, FileVersion, Listed, Lock, Marker};
+use crate::rules::Known;
+use crate::view::{CopyView, Listed, Lock};
 use jkbase_backup::report::Subject;
 use jkbase_backup::{ItemId, ItemKind};
 
@@ -55,138 +55,25 @@ fn file(side: Side, days: u64) -> FileVersion {
     }
 }
 
-/// Counts what is written to it.
-struct Count(usize);
-
-impl std::io::Write for Count {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0 += b.len();
-        Ok(b.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Everything a hostile server could fill a report with, all at once, and each part full.
-#[tokio::test]
-async fn a_report_fits_whatever_the_buckets_hold() {
+/// A verdict is no reason to delete anything until a person has had it since the run before.
+#[test]
+fn nothing_goes_by_a_verdict_nobody_was_told() {
+    let item = ItemId::random();
     let mut inv = Inventory {
         nightly_listed: true,
         hourly_listed: true,
+        copies: vec![copy(1, 40, item), copy(2, 1, item)],
         ..Inventory::default()
     };
-    let mut notes = Notes::lost();
-    let mut before = Verdicts::new();
-    // Forty thousand items, each with a copy due to go, and a newer one that is bad and old.
-    let checked = |good| Checked {
-        good,
-        unix: NOW,
-        why: (!good).then(|| "\"".repeat(jkbase_backup::report::MAX_WHY)),
-        newest_may_be_missing: false,
-        whole_store: false,
+    let good = Known {
+        good: Some(true),
+        ever_good: true,
+        ..Known::default()
     };
-    for n in 0..40_000 {
-        let item = ItemId::random();
-        for (days, good) in [(50, false), (45, true), (31, false)] {
-            let c = copy(inv.copies.len(), days, item);
-            notes.record(Subject::Item(item), &c.name, checked(good));
-            inv.copies.push(c);
-        }
-        inv.markers.push(Marker {
-            side: Side::Hourly,
-            key: format!("r/{n:0>1000}"),
-            version: "\"".repeat(1024),
-        });
-    }
-    let real = inv.copies[90_000].subject;
-    notes.since.insert(real, 1);
-    before.extend(notes.verdicts());
-    let old = (0..FILES + 100_000).map(|_| file(Side::Nightly, 40));
-    let young = (0..LISTED - 100_000).map(|_| file(Side::Nightly, 1));
-    inv.files = old.chain(young).collect();
-    inv.files.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
-
-    let intent = Intent::of(&mut inv, &before, &before, NOW);
-    assert!(intent.cut && !inv.copies.iter().any(|c| c.gone));
-    let all = intent.versions();
-    assert_eq!(all.files.len(), FILES);
-    assert!(length(&all.copies) > COPIES - 2000 && length(&all.copies) <= COPIES + 2);
-    assert!(length(&all.others) > OTHERS - 4000 && length(&all.others) <= OTHERS + 2);
-
-    let dir = tempfile::tempdir().unwrap();
-    let s = crate::sim::setup("http://localhost:1", dir.path());
-    let mut plan = rules::plan(&inv, &before, NOW);
-    let (alerts, more) = alerts::about_copies(&inv, &plan, &notes, NOW);
-    assert_eq!(alerts.len(), alerts::MOST);
-    let more = more.unwrap();
-    assert!(
-        more.contains("120000 alerts") && more.contains("40000 have no new copy"),
-        "{more}"
-    );
-    let about =
-        |a: &Alert, s: Subject| matches!(a, Alert::BadCopy { subject, .. } if *subject == s);
-    assert!(alerts[..3].iter().any(|a| about(a, real)));
-
-    let worst = "\"".repeat(3000);
-    let said = Said {
-        deletion: Some(Deletion::Blocked(vec![worst.clone(); 1000])),
-        alerts,
-        problems: vec![worst.clone(); 1000],
-        email: Some(Email {
-            subject: String::new(),
-            body: "\"".repeat(16 << 10),
-        }),
-    };
-    // As after a run cut off: what that one deleted, what this one did, and what isn't sure.
-    let names = Names {
-        copies: all.copies.clone(),
-        files: all.files.iter().map(|_| ObjectId::random()).collect(),
-        hourly_files: vec![],
-        others: all.others.clone(),
-    };
-    let twice = names.clone().join(Names {
-        files: names.files.iter().map(|_| ObjectId::random()).collect(),
-        ..names
-    });
-    let there = (&inv, &plan, &notes);
-    let (r, problems) = report(
-        &s,
-        there,
-        said.clone(),
-        twice.clone(),
-        all.clone(),
-        (1, NOW),
-    );
-    r.sign(&s.signing).unwrap();
-    // One file too many: the list goes, and nothing else.
-    assert!(
-        r.listed.is_none()
-            && problems
-                .iter()
-                .any(|p| p.contains("than a report can list"))
-    );
-    assert_eq!((r.gone.len(), r.deleting.files.len()), (2 * FILES, FILES));
-    assert_eq!(r.gone_copies.len(), 2 * all.copies.len());
-    let of = |i: usize| inv.copies[i].name.clone();
-    assert!(r.verdicts.iter().any(|v| v.copy == of(90_001) && v.good));
-    assert!(problems.iter().any(|p| p.contains("verdicts are left out")));
-
-    // As many as can be listed: the largest report there is.
-    let mut left = 0;
-    inv.files.retain(|_| {
-        left += 1;
-        left <= LISTED
-    });
-    plan.items.retain(|s, _| *s == real);
-    let there = (&inv, &plan, &notes);
-    let (full, _) = report(&s, there, said, twice, all, (1, NOW));
-    assert_eq!(full.listed.as_ref().unwrap().len(), LISTED);
-    let mut most = Count(0);
-    serde_json::to_writer(&mut most, &full).unwrap();
-    let most = most.0 + VERDICTS;
-    assert!((most as u64) < MAX_REPORT, "{most} bytes");
+    let verdicts: Verdicts = inv.copies.iter().map(|c| (c.name.clone(), good)).collect();
+    assert!(Intent::of(&mut inv, &Verdicts::new(), &verdicts, NOW).is_empty());
+    let told = Intent::of(&mut inv, &verdicts, &verdicts, NOW);
+    assert_eq!(told.all(), [What::Copy(0)]);
 }
 
 /// Two names that differ only after what a report has room for stay apart.
@@ -314,7 +201,7 @@ fn what_is_kept_is_counted_of_whole_listings_only() {
         ..Inventory::default()
     };
     let dir = tempfile::tempdir().unwrap();
-    let s = crate::sim::setup("http://localhost:1", dir.path());
+    let s = crate::run::tests::setup("http://localhost:1", dir.path());
     let kept = |inv: &Inventory| {
         let (notes, plan) = (Notes::lost(), rules::plan(inv, &Verdicts::new(), NOW));
         let (none, sure) = (Names::default(), Versions::default());

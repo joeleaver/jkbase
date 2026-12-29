@@ -150,7 +150,8 @@ fn refused(id: &str, r: ExportRefusal) -> Response {
                 PlaneState::Upgrading =>
                     "the project's mail server is being upgraded; try again in some minutes",
                 PlaneState::Starting => "the project's mail server is starting; try again soon",
-                PlaneState::Off | PlaneState::On | PlaneState::Failed | PlaneState::Unknown =>
+                PlaneState::Off => "the project's mailboxes are switched off",
+                PlaneState::On | PlaneState::Failed | PlaneState::Unknown =>
                     "the project's mail server isn't running",
             }
         )),

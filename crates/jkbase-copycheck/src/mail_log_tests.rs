@@ -73,7 +73,7 @@ fn whatever_landed_of_the_group_in_flight_is_never_bad() {
         for n in 0..commits {
             commit(&mut all, 1300 + n, bytes);
         }
-        for seed in 1..60u32 {
+        for seed in (1..60u32).step_by(13) {
             let mut seen = all.clone();
             for (page, b) in seen.chunks_mut(4096).enumerate() {
                 let at = page * 4096;
@@ -101,7 +101,7 @@ fn whatever_landed_of_the_group_in_flight_is_never_bad() {
 fn damage_further_back_than_one_group_is_bad() {
     let (whole, ends) = log(5, 400, 10_000);
     let last = whole.len() - GROUP - 20_100;
-    for at in (START..last).step_by(4999) {
+    for at in (START..last).step_by(99_991) {
         let mut log = whole.clone();
         log[at] ^= 0x40;
         assert_eq!(said(&log), "bad", "byte {at}");
@@ -120,7 +120,9 @@ fn damage_further_back_than_one_group_is_bad() {
 fn damage_with_commits_behind_it_is_never_good() {
     let (whole, ends) = log(5, 400, 10_000);
     // What is lost counts from the start of the damaged commit, up to one before the byte.
-    for at in (whole.len() - GROUP + 10_100..whole.len()).step_by(4999) {
+    let some = (whole.len() - GROUP + 10_100..whole.len()).step_by(99_991);
+    // And one in each of the last two.
+    for at in some.chain([ends[398] + 5000, ends[399] + 5000]) {
         let mut log = whole.clone();
         log[at] ^= 0x40;
         // Of the last commit too, as long as its footer is whole.

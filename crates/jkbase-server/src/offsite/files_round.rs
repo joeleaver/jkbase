@@ -47,7 +47,8 @@
 //! [`Turns::charge`]: super::copy_turns::Turns::charge
 //! [`Turns::owe_whole`]: super::copy_turns::Turns::owe_whole
 
-use super::files_send::{FilesCtx, FilesState, Incarnation, SendReport, send_project};
+use super::files_ledger::Incarnation;
+use super::files_send::{FilesCtx, FilesState, SendReport, send_project};
 use crate::objectstore_service::ObjectStoreService;
 use crate::slow_remote::keys::{self, MoverKeys};
 use anyhow::Result;
