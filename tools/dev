@@ -582,30 +582,40 @@ cmd_doctor() {
 # ─────────────────────────────────────────────────────────────────────────────
 cmd_test() {
     banner "test (on-box acceptance)"
-    # Compile the test binary AS THE USER (cargo under sudo would resolve root's
-    # rustup + pollute target/ ownership), then run just the binary under sudo.
-    say "Compiling the test binary (as $USER)…"
-    local testbin
-    testbin="$(cargo test -p jkbase-server --no-run --message-format=json 2>/dev/null \
-        | python3 -c 'import json,sys
+    # Compile the test binaries AS THE USER (cargo under sudo would resolve root's
+    # rustup + pollute target/ ownership), then run just the binaries under sudo.
+    say "Compiling the test binaries (as $USER)…"
+    local testbins=() testbin crate target
+    # Crate and target: the builds' on-box tests are jkbase-build's, the server's VMs' its own.
+    for crate in jkbase-build:jkbase_build jkbase-server:jkbase-server; do
+        target="${crate#*:}"; crate="${crate%%:*}"
+        testbin="$(cargo test -p "$crate" --no-run --message-format=json 2>/dev/null \
+            | python3 -c 'import json,sys
 for l in sys.stdin:
     try: m=json.loads(l)
     except Exception: continue
-    if m.get("reason")=="compiler-artifact" and m.get("target",{}).get("name")=="jkbase-server" and m.get("profile",{}).get("test") and m.get("executable"):
-        print(m["executable"])' | tail -1)"
-    [ -n "$testbin" ] && [ -x "$testbin" ] || die "could not locate the jkbase-server test binary"
+    if m.get("reason")=="compiler-artifact" and m.get("target",{}).get("name")==sys.argv[1] and m.get("profile",{}).get("test") and m.get("executable"):
+        print(m["executable"])' "$target" | tail -1)"
+        [ -n "$testbin" ] && [ -x "$testbin" ] || die "could not locate the $crate test binary"
+        testbins+=("$testbin")
+    done
     local filter="${1:-}"
     # The layered-boot tests need the verity-capable rootfs carrying the agent under test.
     cmd_rootfs
     say "Running on-box acceptance tests under sudo (needs \`tools/dev net\` for networked variants)…"
     sudo_warmup
-    sudo env \
-        JKB_DATA="${JKB_DATA:-$FC_DIR}" \
-        JKB_FC_RELEASE="$RELEASE_DIR" \
-        JKB_BASELAYERS="$BASELAYERS_DIR" \
-        JKB_AGENT="$AGENT_BIN" \
-        JKB_ROOTFS="$RUNTIME_ROOTFS" \
-        "$testbin" --ignored --nocapture --test-threads=1 $filter
+    # All of them run, whichever fails; a filter that fits none of one's tests runs nothing there.
+    local failed=0
+    for testbin in "${testbins[@]}"; do
+        sudo env \
+            JKB_DATA="${JKB_DATA:-$FC_DIR}" \
+            JKB_FC_RELEASE="$RELEASE_DIR" \
+            JKB_BASELAYERS="$BASELAYERS_DIR" \
+            JKB_AGENT="$AGENT_BIN" \
+            JKB_ROOTFS="$RUNTIME_ROOTFS" \
+            "$testbin" --ignored --nocapture --test-threads=1 $filter || failed=1
+    done
+    [ "$failed" = 0 ] || die "on-box tests failed"
     RAN[test]=OK
 }
 
