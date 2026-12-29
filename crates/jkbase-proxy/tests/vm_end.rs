@@ -125,6 +125,7 @@ async fn lab() -> Lab {
         db_max_per_project: 64,
         static_edge: None,
         mail_setup: false,
+        files: None,
         vm_ends: ends.clone(),
         mail_dav: None,
     };

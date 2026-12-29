@@ -145,6 +145,8 @@ async fn moved_objects_read_through_the_remote_reader() {
     let s2 = ObjectStore::open_with(&dir, opts).unwrap();
     // One store per root: the reader reaches the earlier handle too.
     let (meta, body) = s.get_object("bkt", "k").await.unwrap();
+    assert!(body.local().is_none(), "its bytes are not on this host");
+    let (_, body) = s.get_object("bkt", "k").await.unwrap();
     assert_eq!(meta.size, 16);
     assert_eq!(read_all(body).await, b"hello slow world");
     let (_, body) = s2.get_object("bkt", "k").await.unwrap();

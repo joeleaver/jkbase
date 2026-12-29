@@ -83,4 +83,4 @@ impl CertManager {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
