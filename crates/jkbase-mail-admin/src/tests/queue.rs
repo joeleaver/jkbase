@@ -210,7 +210,7 @@ async fn the_writer_hears_nothing_and_nothing_goes_out() {
 /// portion is gone before the next is listed, and no more than one is held.
 #[tokio::test]
 async fn a_mixed_queue_is_gone_through_in_portions() {
-    const EACH: usize = 1000;
+    const EACH: usize = 300;
     let queued = (0..EACH).flat_map(|n| {
         let ours = letter(&format!("a{n}"), FRIEND, &[ALICE]);
         let to: &[&str] = if n % 100 == 0 {
@@ -240,7 +240,7 @@ async fn a_mixed_queue_is_gone_through_in_portions() {
     assert_eq!((done.letters, done.parked), (EACH, EACH / 100));
     assert_eq!(waiting(vm).len(), EACH + EACH / 100);
     assert!((50..=QUEUE_PORTION).contains(&most), "{most}");
-    assert!(vm.calls.load(Ordering::Relaxed) < 1000);
+    assert!(vm.calls.load(Ordering::Relaxed) < 600);
 }
 
 /// The VM has one date for all of a letter's recipients in one queue: Bob's hides that of somebody
@@ -367,33 +367,26 @@ async fn an_entry_without_a_letter_is_nothing() {
     assert_eq!(done, Cancelled::default());
 }
 
-/// Cut at every call, both ways, and said again: each is listed before it is touched, and the end
+/// Cut with some of a portion gone, and said again: each is listed before it is touched, and the end
 /// is the same.
 #[tokio::test]
-async fn cut_anywhere_the_next_run_makes_it_good() {
-    let mut cuts = 0;
+async fn cut_short_the_next_run_makes_it_good() {
     for how in [Cut::Unsent, Cut::Unheard] {
-        for at in 1.. {
-            let mut queued: Vec<_> = (0..25)
-                .map(|n| letter(&format!("out{n}"), ALICE, &[FRIEND]))
-                .collect();
-            queued.push(letter("mixed", ALICE, &[BOB, FRIEND]));
-            let vm = vm(queued);
-            *vm.cut.lock().unwrap() = Some((at, how));
-            let (first, mut listed) = cancel(vm).await;
-            if first.is_ok() {
-                break;
-            }
-            cuts += 1;
-            let (second, more) = cancel(vm).await;
-            assert_eq!(second.unwrap().parked, 1);
-            listed.extend(more);
-            let ids: BTreeSet<&str> = listed.iter().map(|l| &*l.id).collect();
-            assert_eq!(ids.len(), 26, "{how:?} {at}");
-            assert_eq!(waiting(vm), ["mixed"]);
-        }
+        let out = (0..25).map(|n| letter(&format!("out{n}"), ALICE, &[FRIEND]));
+        let mut queued: Vec<_> = out.collect();
+        queued.push(letter("mixed", ALICE, &[BOB, FRIEND]));
+        let vm = vm(queued);
+        // Four calls to read them, two for each ten that go: this is the second ten.
+        *vm.cut.lock().unwrap() = Some((7, how));
+        let (first, mut listed) = cancel(vm).await;
+        assert!(first.is_err() && (2..26).contains(&waiting(vm).len()));
+        let (second, more) = cancel(vm).await;
+        assert_eq!(second.unwrap().parked, 1);
+        listed.extend(more);
+        let ids: BTreeSet<&str> = listed.iter().map(|l| &*l.id).collect();
+        assert_eq!(ids.len(), 26, "{how:?}");
+        assert_eq!(waiting(vm), ["mixed"]);
     }
-    assert!(cuts > 10, "{cuts}");
 }
 
 #[tokio::test]

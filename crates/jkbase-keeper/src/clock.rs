@@ -6,7 +6,7 @@ use std::time::Instant;
 
 pub struct Clock {
     start: u64,
-    now: Box<dyn Fn() -> u64 + Send + Sync>,
+    began: Instant,
 }
 
 impl Clock {
@@ -14,13 +14,7 @@ impl Clock {
     /// machine's time during a run changes nothing.
     pub fn from(start: u64) -> Self {
         let began = Instant::now();
-        Self::reading(start, move || start + began.elapsed().as_secs())
-    }
-
-    /// One that reads `now` afresh each time.
-    pub(crate) fn reading(start: u64, now: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
-        let now = Box::new(now);
-        Self { start, now }
+        Self { start, began }
     }
 
     /// When the run started.
@@ -30,6 +24,6 @@ impl Clock {
 
     /// The time now, never before the start.
     pub fn now(&self) -> u64 {
-        (self.now)().max(self.start)
+        self.start + self.began.elapsed().as_secs()
     }
 }

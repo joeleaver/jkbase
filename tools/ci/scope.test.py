@@ -4,12 +4,14 @@
 import importlib.util
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("scope", os.path.join(HERE, "scope.py"))
 scope = importlib.util.module_from_spec(spec)
+sys.path.insert(0, HERE)  # its `import slow`
 spec.loader.exec_module(scope)
 
 PKGS = {
@@ -87,13 +89,13 @@ class Selection(unittest.TestCase):
         out = run(["crates/jkbase-control/src/lib.rs"])
         self.assertEqual(out["tests"], "package(=jkbase-control) | package(=jkbase-copycheck)")
 
-    def test_slow_tests_run_where_the_backups_change(self):
-        for f, slow in (
-            ("crates/jkbase-server/src/offsite/worker.rs", "true"),
-            ("crates/jkbase-server/src/db_restore.rs", "true"),
-            ("crates/jkbase-server/src/l4_ports.rs", "false"),
-        ):
-            self.assertEqual(run([f])["slow"], slow, f)
+    def test_slow_tests_run_with_their_own_crate_only(self):
+        orig, scope.slow.listed = scope.slow.listed, lambda: [("jkbase-server", "a::b")]
+        try:
+            self.assertEqual(run(["crates/jkbase-server/src/main.rs"])["slow"], "true")
+            self.assertEqual(run(["crates/jkbase-cli/src/main.rs"])["slow"], "false")
+        finally:
+            scope.slow.listed = orig
         self.assertEqual(run(["tools/start-check.sh"])["ops"], "true")
 
     def test_substrate_flag(self):

@@ -11,7 +11,7 @@ Prints `key=value` lines for $GITHUB_OUTPUT:
              the tests of what it changes); clippy still compiles the whole workspace on every PR.
   rust       false when no Rust crate is selected: no test is built, while clippy still runs.
   substrate  true when jkbase-substrate is selected, so its feature-gated backends run too.
-  slow       true on a PR that changes the backups' code: those crates' slow tests (slow.py) run too.
+  slow       true on a PR that selects a crate with slow tests (slow-tests.txt): they run too, apart.
   ops        true when a path outside the crates changed, and on every push: the tests of the host
              scripts and systemd units run.
 
@@ -28,6 +28,8 @@ import re
 import subprocess
 import sys
 import tomllib
+
+import slow
 
 # Documentation, per Joe's docs-only rule. A `.md` that Rust code `include_str!`s is NOT docs: it
 # compiles into a crate and its doctests run (see `included_markdown`).
@@ -59,8 +61,6 @@ READ_BY = (
     ("tools/ci/", "jkbase-routing"),
 )
 
-# The backups, the keeper and restores: what the slow tests are mostly about.
-SLOW_RE = re.compile(r"^crates/(jkbase-(keeper|copycheck|backup|seal)/|.*/(offsite|\w*restore))")
 # Changed paths that no host script or unit has to do with.
 NOT_OPS = ("crates/", "sdk/", "sites/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
 
@@ -181,7 +181,7 @@ def scope(mode, base, root):
     return {
         "docs_only": False,
         "packages": selected,
-        "slow": bool(selected) and any(SLOW_RE.search(f) for f in code),
+        "slow": any(crate in selected for crate, _ in slow.listed()),
         "ops": any(not f.startswith(NOT_OPS) for f in code),
     }
 

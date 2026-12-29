@@ -13,8 +13,8 @@ use jkbase_objectstore::StorageClass::Standard;
 use jkbase_seal::sealed_len;
 use std::collections::BTreeSet;
 
-/// Only for a provider that never answers: any other, however busy this machine, has to be in time.
-const SOON: Duration = Duration::from_secs(2);
+/// Only while the provider never answers: any other, however busy this machine, has to be in time.
+const SOON: Duration = Duration::from_millis(100);
 
 fn asking(look: LookUps) -> SendLimits {
     SendLimits {
@@ -79,12 +79,17 @@ pub(super) async fn pending(r: &Rig) -> usize {
 /// provider tells, it is named, not sent again.
 #[tokio::test]
 async fn no_clear_answer_records_nothing() {
-    for how in [
-        Unclear::Hangs,
-        Unclear::Refused,
-        Unclear::Unread,
-        Unclear::CutShort,
-    ] {
+    asked_in_vain(&[Unclear::Hangs, Unclear::Refused, Unclear::Unread]).await;
+}
+
+/// By itself, as the client asks again for it, with waits between.
+#[tokio::test]
+async fn an_answer_cut_short_records_nothing() {
+    asked_in_vain(&[Unclear::CutShort]).await;
+}
+
+async fn asked_in_vain(hows: &[Unclear]) {
+    for &how in hows {
         let look = match how {
             Unclear::Hangs | Unclear::Unread => soon(),
             Unclear::Refused | Unclear::CutShort => LookUps::default(), // an error, not a wait
@@ -116,7 +121,7 @@ async fn no_clear_answer_records_nothing() {
             assert_eq!(counted, (1, 1, 0), "{how:?}");
         }
         r.s3.state().unclear.clear();
-        let sent = pass(&mut r, &key, look).await;
+        let sent = pass(&mut r, &key, LookUps::default()).await;
         assert_eq!((sent.resolved.finished, sent.named, sent.files), (1, 1, 0));
         assert_eq!((r.versions(), r.usage().tail.files), (2, 1), "{how:?}");
         r.assert_settled().await;

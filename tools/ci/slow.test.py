@@ -22,6 +22,7 @@ class Slow(unittest.TestCase):
     def test_the_list_is_sorted_with_nothing_twice(self):
         names = slow.listed()
         self.assertEqual(names, sorted(set(names)))
+        self.assertTrue(all(len(n) == 2 for n in names), "crate, test")
 
 
 if __name__ == "__main__":

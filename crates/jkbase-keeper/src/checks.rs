@@ -23,7 +23,6 @@ use crate::notes::{Checked, Notes, PartLog, Store};
 use crate::reread;
 use crate::rules;
 use crate::scan::ref_id;
-use crate::steps::step;
 use crate::view::{CopyView, Inventory};
 use anyhow::Result;
 use futures_util::StreamExt;
@@ -618,9 +617,7 @@ impl Job<'_> {
     }
 
     fn scratch(&self) -> Go<tempfile::TempDir> {
-        step("make room for a copy")
-            .and_then(|()| tempfile::TempDir::new_in(self.work))
-            .map_err(|e| Step::CouldNotTell(e.to_string()))
+        tempfile::TempDir::new_in(self.work).map_err(|e| Step::CouldNotTell(e.to_string()))
     }
 
     /// Bytes the state directory's disk can spare: customers' data may be on the same one.

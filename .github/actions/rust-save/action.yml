@@ -9,7 +9,13 @@ runs:
   steps:
     - shell: bash
       if: always()
-      run: python3 tools/ci/mtimes.py save
+      # Compiler state is kept only for the crates that take long: that of a hundred small test programs
+      # would double the cache and saves nothing.
+      run: |
+        python3 tools/ci/mtimes.py save
+        find target/debug/incremental -mindepth 1 -maxdepth 1 \
+          ! -name 'jkbase_server-*' ! -name 'jkbase_control-*' ! -name 'jkbase_agent-*' -exec rm -rf {} +
+        du -sh target/debug/*
     - uses: actions/cache/save@v5
       if: always()
       continue-on-error: true

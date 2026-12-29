@@ -1,7 +1,6 @@
 //! Reports as files the server picks up: `<seq>.report`, appearing whole, the newest
 //! [`KEPT`] kept for a server that was down.
 
-use crate::steps::step;
 use anyhow::{Context, Result};
 use jkbase_backup::report::{KeeperReport, ReportKey};
 use std::path::{Path, PathBuf};
@@ -14,7 +13,6 @@ fn name(seq: u64) -> String {
 
 /// Every report in `dir`, oldest first.
 fn reports(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
-    step("list the reports")?;
     let mut all = Vec::new();
     for e in std::fs::read_dir(dir).with_context(|| dir.display().to_string())? {
         let path = e?.path();
@@ -43,7 +41,6 @@ pub fn last(dir: &Path, key: &ReportKey) -> Result<Option<KeeperReport>> {
         return Ok(None);
     };
     let read = || {
-        step("read the last report")?;
         let bytes = std::fs::read(&newest)?;
         anyhow::Ok(Some(KeeperReport::verify(&key.verifier(), &bytes)?))
     };
@@ -62,7 +59,6 @@ pub fn prune(dir: &Path) -> Result<()> {
         }
     }
     for path in drop {
-        step("remove an old report")?;
         std::fs::remove_file(&path).with_context(|| path.display().to_string())?;
     }
     Ok(())
@@ -71,14 +67,12 @@ pub fn prune(dir: &Path) -> Result<()> {
 /// Sign and put down `r`: when this returns, the server will find it, whatever happens to this
 /// machine. Readable by the directory's group.
 pub fn put(dir: &Path, key: &ReportKey, r: &KeeperReport) -> Result<()> {
-    step("sign a report")?;
     let bytes = r.sign(key)?;
     crate::notes::replace(&dir.join(name(r.seq)), 0o640, &bytes).context("writing the report")
 }
 
 /// Take away report `seq`, if it is there, a later one having said all it did.
 pub fn replaced(dir: &Path, seq: u64) -> Result<()> {
-    step("remove the first report")?;
     match std::fs::remove_file(dir.join(name(seq))) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),

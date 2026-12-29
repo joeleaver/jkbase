@@ -22,8 +22,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Backtraces keep their file and line; the rest of the debug info only costs build time and size.
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # No debug info: it costs build time and most of the cache. A panic still names its file and line.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   # What this run covers; every job of the Rust half reads it. Push (landing): everything. PR: the
@@ -186,7 +186,7 @@ jobs:
       - name: Doctests
         run: cargo test --workspace --doc
 
-  # The slow ones of the same crates, only on a PR that changes the backups' code; otherwise nightly.yml.
+  # The slow ones of the same crates (tools/ci/slow-tests.txt: not made quick yet). On PRs only.
   slow-tests:
     needs: scope
     if: needs.scope.outputs.slow == 'true'

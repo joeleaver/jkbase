@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The slow tests: which they are, and the limit that keeps the others fast (docs/ci-tiers.md).
+"""The slow tests not made quick yet, and the limit that keeps the others fast (docs/ci-tiers.md).
 
 Usage: slow.py filter            nextest's filter expression for the tests in slow-tests.txt
        slow.py limit <junit.xml>  fails, naming them, if tests outside that list took over LIMIT
@@ -18,8 +18,9 @@ LIST = pathlib.Path(__file__).with_name("slow-tests.txt")
 
 
 def listed():
-    lines = (line.split("#")[0].strip() for line in LIST.read_text(encoding="utf-8").splitlines())
-    return [line for line in lines if line]
+    """[(crate, test)]"""
+    lines = LIST.read_text(encoding="utf-8").splitlines()
+    return [tuple(line.split()) for line in lines if line and not line.startswith("#")]
 
 
 def times(junit):
@@ -56,15 +57,15 @@ def limit(junit, measure=alone):
         slow = over(measure(slow, junit))
     for (binary, test), s in sorted(slow.items()):
         print(
-            f"::error::{binary} {test} takes {s:.1f} s, over the {LIMIT:.0f} s limit: make it faster, "
-            "or if what it guards is worth a nightly run, list it in tools/ci/slow-tests.txt"
+            f"::error::{binary} {test} takes {s:.1f} s, over the {LIMIT:.0f} s limit: make it quick "
+            "(a paused clock, a smaller amount), or drop it if it validates a design (docs/ci-tiers.md)"
         )
     return not slow
 
 
 def main(argv):
     if argv[1:] == ["filter"]:
-        print(" | ".join(f"test(={t})" for t in listed()))
+        print(" | ".join(f"(package(={c}) & test(={t}))" for c, t in listed()) or "none()")
     elif len(argv) == 3 and argv[1] == "limit":
         sys.exit(0 if limit(argv[2]) else 1)
     else:

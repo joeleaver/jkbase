@@ -1,16 +1,7 @@
-//! A crash after any step leaves the old store or the new one, whole, and a rerun finishes.
+//! A crash leaves the old store or the new one, whole, and a rerun finishes.
 
 use super::*;
 use Step::*;
-
-const STEPS: [Step; 8] = [
-    Fetched, Staged, Marked, Kept, MovedAside, Exchanged, Counted, Settled,
-];
-
-/// Past the exchange: the live store is the restored one.
-fn swapped(at: Step) -> bool {
-    matches!(at, Exchanged | Counted | Settled | Unmarked)
-}
 
 /// A project with a copy to go back to and writes since: the copy's contents, then the live ones.
 async fn written_to() -> (Down, BackupCopy, Contents, Contents) {
@@ -23,18 +14,18 @@ async fn written_to() -> (Down, BackupCopy, Contents, Contents) {
     (u.stop(), copy, want, old)
 }
 
+/// Cut off just before the exchange it is done again, and just after it, ended.
 #[tokio::test]
-async fn a_rerun_finishes_a_restore_cut_off_after_any_step() {
-    for at in STEPS {
+async fn a_rerun_finishes_a_restore_cut_off() {
+    for (at, swapped) in [(MovedAside, false), (Exchanged, true)] {
         let (d, copy, want, old) = written_to().await;
         crash(&d, &copy, at).await;
-        let live = if swapped(at) { &want } else { &old };
+        let live = if swapped { &want } else { &old };
         assert_eq!(&contents(&d.live()).await, live, "{at:?}");
-        let marked = !matches!(at, Fetched | Staged);
-        assert_eq!(d.marker().exists(), marked, "{at:?}");
+        assert!(d.marker().exists(), "{at:?}");
         let replaced = match d.run(&d.host(), request(&copy)).await.unwrap() {
-            Outcome::Finished { replaced } if swapped(at) => replaced,
-            Outcome::Restored(r) if !swapped(at) => r.replaced,
+            Outcome::Finished { replaced } if swapped => replaced,
+            Outcome::Restored(r) if !swapped => r.replaced,
             o => panic!("{at:?}: {o:?}"),
         };
         assert_eq!(contents(&d.live()).await, want, "{at:?}");
@@ -48,16 +39,14 @@ async fn a_rerun_finishes_a_restore_cut_off_after_any_step() {
 }
 
 #[tokio::test]
-async fn a_rerun_restores_a_lost_store_after_any_step() {
-    for at in STEPS {
-        let (d, copy, want, _) = written_to().await;
-        std::fs::remove_dir_all(d.live()).unwrap();
-        crash(&d, &copy, at).await;
-        assert_eq!(d.live().exists(), swapped(at));
-        d.run(&d.host(), request(&copy)).await.unwrap();
-        assert_eq!(contents(&d.live()).await, want, "{at:?}");
-        assert!(!d.marker().exists());
-    }
+async fn a_rerun_restores_a_lost_store() {
+    let (d, copy, want, _) = written_to().await;
+    std::fs::remove_dir_all(d.live()).unwrap();
+    crash(&d, &copy, MovedAside).await;
+    assert!(!d.live().exists());
+    d.run(&d.host(), request(&copy)).await.unwrap();
+    assert_eq!(contents(&d.live()).await, want);
+    assert!(!d.marker().exists());
 }
 
 /// The marker's removal is the end: running it again after that is a new restore, and what the

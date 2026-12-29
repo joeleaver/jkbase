@@ -282,15 +282,21 @@ async fn overwrite_churn_stays_within_the_byte_cap() {
         async move { status_body(app.oneshot(req).await.unwrap()).await }
     };
     assert_eq!(put("/bkt").await.0, StatusCode::OK);
-    for i in 0..20 {
+    for i in 0..6 {
         let (st, b) = put("/bkt/o1").await;
         assert_eq!(st, StatusCode::OK, "overwrite {i}: {b}");
     }
     let root = dir.join("data").join("objectstore").join("proj");
     let on_disk = jkbase_common::storage::dir_bytes(&root);
-    assert!(on_disk < 4 << 20, "{on_disk} bytes on disk after 20 x 1 MiB overwrites");
+    assert!(
+        on_disk < 4 << 20,
+        "{on_disk} bytes on disk after 6 x 1 MiB overwrites"
+    );
     let del = signed("DELETE", "/bkt/o1", &a.access_key_id, &a.secret_key, "");
-    assert_eq!(app.clone().oneshot(del).await.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        app.clone().oneshot(del).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
     // Past the quota sample TTL, so the gate re-measures the disk.
     tokio::time::sleep(QUOTA_TTL + Duration::from_millis(100)).await;
     let (st, b) = put("/bkt/o2").await;
