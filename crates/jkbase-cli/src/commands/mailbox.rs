@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use super::mailbox_access::{PasswordCommand, run_invite, run_password, run_settings};
 use super::mailbox_export::run_export;
 use super::mailbox_held::{HeldCommand, run_held};
+use super::mailbox_off::{run_delete, run_disable};
 use super::mailbox_disks::{give_up_disk, restore_lines};
 use super::mailbox_restored::{plane_state, run_admin_restored, run_drop_queue, run_restored};
 use super::mailbox_upgrade::{Which, last_upgrade, run_upgrade};
@@ -25,8 +26,21 @@ pub struct At {
 
 impl At {
     pub(super) fn url(self, path: &str) -> anyhow::Result<String> {
-        let id = resolve_project_id(self.project)?;
-        Ok(format!("{}/projects/{id}/mail/{path}", self.api))
+        let (api, id) = self.of()?;
+        Ok(format!("{api}/projects/{id}/mail/{path}"))
+    }
+
+    /// The server, and the project's id.
+    pub(super) fn of(self) -> anyhow::Result<(String, String)> {
+        Ok((self.api, resolve_project_id(self.project)?))
+    }
+
+    #[cfg(test)]
+    pub(super) fn new(api: &str, project: &str) -> Self {
+        At {
+            project: Some(project.into()),
+            api: api.into(),
+        }
     }
 }
 
@@ -60,6 +74,21 @@ pub enum MailboxesCommand {
     Enable {
         #[command(flatten)]
         operator: AsOperator,
+        #[command(flatten)]
+        at: At,
+    },
+    /// Switch this project's mailboxes off. Deletes nothing: enable brings everything back. Until
+    /// then nobody can read or send mail, and mail that arrives is put off
+    Disable {
+        #[command(flatten)]
+        at: At,
+    },
+    /// Delete ALL mail of this project for good: its mailboxes, their letters and their passwords.
+    /// Only once they are switched off. The project, its website and its mail domains stay
+    Delete {
+        /// The project's name, instead of typing it when asked
+        #[arg(long, value_name = "PROJECT")]
+        confirm: Option<String>,
         #[command(flatten)]
         at: At,
     },
@@ -324,6 +353,10 @@ pub(super) async fn run_mailboxes(cmd: MailboxesCommand) -> anyhow::Result<()> {
     let req = match cmd {
         MailboxesCommand::Enable { operator, at } => operator.on(client.post(at.url("plane")?)),
         MailboxesCommand::Status { at } => client.get(at.url("plane")?),
+        MailboxesCommand::Disable { at } => return run_disable(&client, at).await,
+        MailboxesCommand::Delete { confirm, at } => {
+            return run_delete(&client, at, confirm, &mut std::io::stdin().lock()).await;
+        }
         MailboxesCommand::Restored { at } => return run_restored(at).await,
     };
     print_plane(&api_json(req.send().await?).await?);
