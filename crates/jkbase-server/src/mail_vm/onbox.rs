@@ -572,6 +572,8 @@ fn a_mail_vms_whole_life() {
         server = Server::start(source);
         server.until("a plane to wake", |s| s["plane"] == "on");
         server.does("wake");
+        // From cold, if there was no snapshot to go on from: awake before its mail server is.
+        server.on("woken after a hibernate cut short", None);
         kept("a hibernate cut short");
         assert_eq!(world.loops(&disk), 1);
     }
