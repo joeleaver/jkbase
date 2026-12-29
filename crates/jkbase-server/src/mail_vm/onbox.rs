@@ -6,7 +6,7 @@
 //! end, also after a failure. After a SIGKILL of the test itself: the same command with
 //! `JKB_ONBOX_CLEAN=1`, which works only on a directory a run of this test made.
 //!
-//! In: root, /dev/kvm, bash, iproute2, iptables, ebtables, e2fsprogs, util-linux, and
+//! In: root, /dev/kvm, bash, curl, iproute2, iptables, ebtables, e2fsprogs, util-linux, and
 //! - `JKB_FC`: Firecracker 1.15.1, with `jailer-v1.15.1-x86_64` beside it (tools/fetch-firecracker.sh)
 //! - `JKB_KERNEL`: the guest kernel; `JKB_ROOTFS`: the rootfs with the agent of THIS commit
 //! - `JKB_BASELAYERS`: a layer store with the mail layer (docs/mail-layer.md, "Bake")
@@ -32,8 +32,9 @@
 //! `upgrade.rs` a third: the mail server's upgrades, forward and back; `letters.rs` letters on their way
 //! meanwhile; `guesses.rs` wrong passwords at the ports; `export.rs` a mailbox read into a bucket,
 //! `export_cut.rs` what cuts that short; `memory.rs` letters full of new words, which the search
-//! index takes in steps; `uploads.rs` large letters at once, a full disk and a VM that dies;
-//! `rehearsal.rs` the nightly copy of the disk, its check, its loss and the way back.
+//! index takes in steps; `uploads.rs` large letters at once, a full disk and a VM that dies; `first.rs`
+//! the first mailbox of a platform; `rehearsal.rs` the nightly copy of the disk, its check, its loss and
+//! the way back.
 //!
 //! Not covered: a client on another machine, space that comes back by
 //! Stalwart's own hourly cleanup, a power cut, a Firecracker upgrade.
@@ -57,6 +58,7 @@ mod edge;
 mod escaped;
 mod export;
 mod export_cut;
+mod first;
 mod guesses;
 mod letters;
 mod memory;
@@ -234,6 +236,7 @@ async fn server() {
                 edge = Some(edge::Edge::new(&keeper, store, &data, accounts).await);
                 Value::Null
             }
+            "first on" => json!(first::serve(&keeper, &accounts, &store, &data).await),
             "exports on" => {
                 let accounts = accounts.reconciler().clone();
                 exports = Some(export::Exports::new(store.clone(), &data, accounts).await);
@@ -569,6 +572,8 @@ fn a_mail_vms_whole_life() {
         server = Server::start(source);
         server.until("a plane to wake", |s| s["plane"] == "on");
         server.does("wake");
+        // From cold, if there was no snapshot to go on from: awake before its mail server is.
+        server.on("woken after a hibernate cut short", None);
         kept("a hibernate cut short");
         assert_eq!(world.loops(&disk), 1);
     }

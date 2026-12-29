@@ -1,0 +1,16 @@
+name: cargo-nextest
+description: Installs the pinned cargo-nextest release, checked against its checksum.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: 0.9.152
+        SHA256: d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
+      run: |
+        f="cargo-nextest-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+        curl -sSfL --retry 5 -o "$RUNNER_TEMP/$f" \
+          "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$VERSION/$f"
+        echo "$SHA256  $RUNNER_TEMP/$f" | sha256sum -c -
+        mkdir -p "$HOME/.cargo/bin"
+        tar -xzf "$RUNNER_TEMP/$f" -C "$HOME/.cargo/bin" cargo-nextest
