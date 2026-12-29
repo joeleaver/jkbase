@@ -4,7 +4,6 @@ use super::super::fetch::{Staging, still_needed};
 use super::super::room::{Estimate, Need, PER_FILE, Room, SPARE_BYTES, SPARE_FILES, on_disk};
 use super::*;
 use std::cell::Cell;
-use std::time::Duration;
 
 const BLOCK: u64 = 4096;
 const MIB: u64 = 1 << 20;
@@ -265,7 +264,7 @@ async fn a_disk_others_fill_while_parts_are_in_flight_stops_the_restore() {
         disk: &disk,
         ..request(&copy)
     };
-    let (host, long) = (d.host(), Duration::from_secs(30));
+    let (host, long) = (d.host(), std::time::Duration::from_secs(30));
     let e = tokio::time::timeout(long, d.refused(&host, req)).await;
     let e = e.expect("still waiting for the parts");
     assert!(e.contains("before the disk is full"), "{e}");
@@ -283,24 +282,7 @@ async fn parts_wait_for_room_beside_those_in_flight() {
     let disk = Disk::of(&d, size);
     // Well into the watch, when all that will start have.
     disk.full_from.set(10);
-    let run = disk.run(&d, &copy);
-    let hurry = async {
-        while d.s3.state().gets - gets < 1 + 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        // A third part would begin by now. Then only the watch goes on, so its looks can come at once.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        // By hand: a paused clock stands still while a part is being opened on a blocking thread.
-        tokio::time::pause();
-        for _ in 0..30 {
-            tokio::time::advance(Duration::from_secs(1)).await;
-        }
-        std::future::pending::<()>().await
-    };
-    let e = tokio::select! {
-        done = run => done.unwrap_err(),
-        () = hurry => unreachable!(),
-    };
+    let e = disk.run(&d, &copy).await.unwrap_err();
     assert!(e.to_string().contains("before the disk is full"), "{e:#}");
     assert_eq!(d.s3.state().gets - gets, 1 + 2);
 }
