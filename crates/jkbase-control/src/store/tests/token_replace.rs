@@ -28,12 +28,12 @@ fn store() -> (Store, tempfile::TempDir) {
 }
 
 fn replace(s: &Store, old_id: &str, new: &str) -> bool {
-    s.replace_api_token(old_id, auth::hash_token(new).unwrap())
-        .unwrap()
+    s.replace_api_token(old_id, new).unwrap()
 }
 
 fn works(s: &Store, raw: &str) -> bool {
-    s.authenticate(raw).unwrap().is_some_and(|t| t.id == "t")
+    let found = s.authenticate_old_token(raw).unwrap();
+    found.is_some_and(|(t, _)| t.id == "t")
 }
 
 fn rows(s: &Store) -> usize {
@@ -95,12 +95,15 @@ fn a_first_use_goes_by_what_the_token_is_by_then() {
     assert!(replace(&s, "laptop", "lost"));
     let lost = waiting();
     assert!(replace(&s, "laptop", "new"));
-    assert_eq!(s.admit(lost).unwrap(), None);
+    assert_eq!(
+        s.first_use(&lost.token.id, None).unwrap().map(|t| t.id),
+        None
+    );
     assert!(works(&s, "laptop"));
 
     let (first, second) = (waiting(), waiting());
-    assert!(s.admit(first).unwrap().is_some());
-    assert!(s.admit(second).unwrap().is_some());
+    assert!(s.first_use(&first.token.id, None).unwrap().is_some());
+    assert!(s.first_use(&second.token.id, None).unwrap().is_some());
     assert!(works(&s, "new") && works(&s, "ci") && !works(&s, "laptop"));
 }
 
@@ -108,9 +111,9 @@ fn a_first_use_goes_by_what_the_token_is_by_then() {
 fn a_replacement_takes_the_name_and_can_be_replaced() {
     let (s, _dir) = store();
     assert!(replace(&s, "laptop", "second"));
-    let (_, second) = s.authenticate_token("second").unwrap().unwrap();
+    let (_, second) = s.find_api_token("second").unwrap().unwrap();
     assert!(replace(&s, &second, "third"));
-    let (_, third) = s.authenticate_token("third").unwrap().unwrap();
+    let (_, third) = s.find_api_token("third").unwrap().unwrap();
     assert!(!works(&s, "laptop") && !works(&s, "second"));
 
     let txn = s.db.begin_read().unwrap();

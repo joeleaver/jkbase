@@ -1,7 +1,7 @@
 //! The control-plane HTTP API: [`router`] wires every endpoint; handlers live in one
 //! submodule per responsibility, sharing [`AppState`] and the error helpers.
 
-use crate::auth::{self, ApiToken, Tenant};
+use crate::auth::{self, Tenant};
 use crate::domain_name::derive_host_key;
 use crate::logstore::LogStore;
 use crate::store::{
@@ -123,6 +123,7 @@ pub use state::*;
 use storage_sidecars::*;
 pub use tenant_bucket::TenantBucket;
 pub use tenant_quota::*;
+pub(crate) use mailbox_setup::caller;
 
 pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
     let cors = CorsLayer::new()
