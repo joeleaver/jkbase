@@ -6,14 +6,15 @@
 //! mix of before and after a write) into a fresh redb file.
 //!
 //! **Nothing is silently left out** (P0-SNAP-1). Every table is copied typed, from the lists in
-//! `tables`; a store holding a table those lists don't know, or any multimap table, refuses to
-//! snapshot. A backup that quietly lacks a table (wrapped data keys, the catalogue) is worse
+//! `tables`. One those lists don't know, as after going back from a newer server, is copied too,
+//! whole, if it is of one of the two shapes all of ours have: a copy needs no more than that, and
+//! without it an older server would make no backups. Any other shape, or a multimap table, refuses
+//! the snapshot. A backup that quietly lacks a table (wrapped data keys, the catalogue) is worse
 //! than a failed one: the failure is logged and retried, the gap is found only at restore.
 
 use super::*;
 use jkbase_pace::scratch::{self, ScratchDb};
 use redb::{MultimapTableHandle, ReadableTableMetadata, TableError, TableHandle};
-use std::collections::HashSet;
 
 /// The copy's page cache: redb's default is 1 GiB, and a copy is written once, front to back.
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -46,6 +47,37 @@ pub(super) fn same_rows(table: &str, copied: u64, source: u64) -> Result<()> {
     Ok(())
 }
 
+fn known(name: &str) -> bool {
+    BYTES_TABLES.iter().any(|d| d.name() == name) || U64_TABLES.iter().any(|d| d.name() == name)
+}
+
+fn is_other_type(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<TableError>(),
+        Some(TableError::TableTypeMismatch { .. })
+    )
+}
+
+/// Copy a table of `&str → V`, if the store has it.
+fn copy_table<V: redb::Value + 'static>(
+    src: &redb::ReadTransaction,
+    txn: &redb::WriteTransaction,
+    name: &str,
+) -> Result<()> {
+    let def = TableDefinition::<&str, V>::new(name);
+    let table = match src.open_table(def) {
+        Ok(t) => t,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut copy = txn.open_table(def)?;
+    for entry in table.iter()? {
+        let (k, v) = entry?;
+        copy.insert(k.value(), v.value())?;
+    }
+    same_rows(name, copy.len()?, table.len()?)
+}
+
 impl Store {
     /// Copy the whole store, as of one read transaction, into a new redb file at `dst` (mode
     /// 0600: it holds every secret the store does). Never overwrites: an existing `dst` is an
@@ -53,19 +85,8 @@ impl Store {
     /// throws away ([`jkbase_pace::scratch`]).
     pub fn snapshot_to(&self, dst: &Path) -> Result<()> {
         let src = self.db.begin_read()?;
-        let known: HashSet<&str> = BYTES_TABLES
-            .iter()
-            .map(|d| d.name())
-            .chain(U64_TABLES.iter().map(|d| d.name()))
-            .collect();
-        for t in src.list_tables()? {
-            if !known.contains(t.name()) {
-                anyhow::bail!(
-                    "control store has table {:?} that snapshot_to doesn't copy; add it to tables.rs",
-                    t.name()
-                );
-            }
-        }
+        let names = src.list_tables()?.map(|t| t.name().to_string());
+        let names: Vec<String> = names.collect();
         if let Some(t) = src.list_multimap_tables()?.next() {
             anyhow::bail!(
                 "control store has multimap table {:?} that snapshot_to doesn't copy",
@@ -82,30 +103,24 @@ impl Store {
             .context("initializing snapshot database")?;
         let txn = out.begin_write()?;
         for def in BYTES_TABLES {
-            let table = match src.open_table(*def) {
-                Ok(t) => t,
-                Err(TableError::TableDoesNotExist(_)) => continue,
-                Err(e) => return Err(e.into()),
-            };
-            let mut copy = txn.open_table(*def)?;
-            for entry in table.iter()? {
-                let (k, v) = entry?;
-                copy.insert(k.value(), v.value())?;
-            }
-            same_rows(def.name(), copy.len()?, table.len()?)?;
+            copy_table::<&[u8]>(&src, &txn, def.name())?;
         }
         for def in U64_TABLES {
-            let table = match src.open_table(*def) {
-                Ok(t) => t,
-                Err(TableError::TableDoesNotExist(_)) => continue,
-                Err(e) => return Err(e.into()),
+            copy_table::<u64>(&src, &txn, def.name())?;
+        }
+        for name in names.iter().filter(|n| !known(n)) {
+            // The type is redb's to check: opening one as what it isn't is an error.
+            let copied = match copy_table::<&[u8]>(&src, &txn, name) {
+                Err(e) if is_other_type(&e) => copy_table::<u64>(&src, &txn, name),
+                r => r,
             };
-            let mut copy = txn.open_table(*def)?;
-            for entry in table.iter()? {
-                let (k, v) = entry?;
-                copy.insert(k.value(), v.value())?;
-            }
-            same_rows(def.name(), copy.len()?, table.len()?)?;
+            copied.with_context(|| {
+                format!("control store has table {name:?} that snapshot_to can't copy")
+            })?;
+            tracing::warn!(
+                table = name,
+                "snapshot: copied a table this server doesn't know"
+            );
         }
         txn.commit()?;
         drop(out);

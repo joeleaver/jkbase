@@ -195,20 +195,33 @@ fn every_defined_table_is_in_a_snapshot_list() {
     );
 }
 
+/// After going back from a newer server the store has its tables: they are copied whole. One of a
+/// shape this server can't read fails the snapshot, and leaves no file.
 #[test]
-fn a_table_the_snapshot_does_not_know_fails_it_and_leaves_no_file() {
+fn a_table_the_snapshot_does_not_know_is_copied_or_fails_it() {
     let dir = tempfile::tempdir().unwrap();
     let store = populated(dir.path());
+    let bytes: TableDefinition<&str, &[u8]> = TableDefinition::new("added_later");
+    let number: TableDefinition<&str, u64> = TableDefinition::new("counted_later");
     let txn = store.db.begin_write().unwrap();
-    let unknown: TableDefinition<&str, &[u8]> = TableDefinition::new("added_later");
-    txn.open_table(unknown)
-        .unwrap()
-        .insert("k", &b"v"[..])
-        .unwrap();
+    let mut t = txn.open_table(bytes).unwrap();
+    t.insert("k", &b"v"[..]).unwrap();
+    drop(t);
+    txn.open_table(number).unwrap().insert("n", 7).unwrap();
+    txn.commit().unwrap();
+    let dst = dir.path().join("newer.redb");
+    store.snapshot_to(&dst).unwrap();
+    let copy = Database::open(&dst).unwrap();
+    assert_eq!(bytes_rows(&copy, bytes), [("k".into(), b"v".to_vec())]);
+    assert_eq!(u64_rows(&copy, number), [("n".into(), 7)]);
+
+    let other: TableDefinition<u64, u64> = TableDefinition::new("other_shape");
+    let txn = store.db.begin_write().unwrap();
+    txn.open_table(other).unwrap().insert(1, 1).unwrap();
     txn.commit().unwrap();
     let dst = dir.path().join("snap.redb");
     let err = store.snapshot_to(&dst).unwrap_err();
-    assert!(format!("{err:#}").contains("added_later"), "{err:#}");
+    assert!(format!("{err:#}").contains("other_shape"), "{err:#}");
     assert!(!dst.exists());
 }
 
