@@ -3,6 +3,7 @@
 
   cdn-zones.py make  --count N --origin-host HOST   create empty zones
   cdn-zones.py key   --out FILE                     make the server's key, for the recorded zones
+  cdn-zones.py forget --zone ID                     take a zone deleted at Bunny off the record
   cdn-zones.py check                                pool low? key running out? balance low?
 
 It needs the account's own key, which can do everything to every project of the account, so:
@@ -284,6 +285,9 @@ def make_key(args, api, base):
         print(f"dry run: would create a key with\n  POST /apikey/scoped {json.dumps(want)}")
         print(f"and write it to {args.out}; add --apply to do it")
         return 0
+    for z in zones:
+        if api.call("GET", f"/pullzone/{z}")[0] == 404:
+            raise Stop(f"Bunny has no zone {z} any more. If you deleted it, run: forget --zone {z}")
     others = [z["Id"] for z in all_zones(api) if z["Id"] not in zones]
     if not others:
         raise Stop("the account has no zone outside the pool, so it can't be shown that the key "
@@ -368,6 +372,47 @@ def until(text):
     return dt.datetime.fromisoformat(m[0]).replace(tzinfo=dt.timezone.utc) if m else None
 
 
+# --- forget ---------------------------------------------------------------------------------------
+
+
+def forget(args, api):
+    """Take zones off the record that Bunny says are gone. Only those: a zone that exists and isn't
+    on record is one nobody knows to be ours."""
+    rec = load(args.record)
+    gone = set(args.zone)
+    unknown = gone - set(ids(rec))
+    if unknown:
+        raise Stop(f"not on record: {', '.join(map(str, sorted(unknown)))}")
+    if not same_account(api, rec, gone):
+        raise Stop("no other zone on record and no server key is in this account: is it the right "
+                   "one? In another, every zone looks deleted")
+    names = {z["id"]: z["name"] for z in rec["zones"] if z.get("id")}
+    for i in sorted(gone):
+        status, _ = api.call("GET", f"/pullzone/{i}")
+        # Asked twice, in two ways: this can't be undone by asking again.
+        if status != 404 or lookup(api, names[i]) is not None:
+            raise Stop(f"zone {i} isn't gone (HTTP {status}); nothing was forgotten. Delete it in "
+                       "Bunny's dashboard first, and only if `jkbase cdn zones` says parked")
+    if not args.apply:
+        print(f"dry run: would forget {len(gone)} zones; add --apply to do it")
+        return 0
+    rec["gone"] = rec.get("gone", []) + [z for z in rec["zones"] if z.get("id") in gone]
+    rec["zones"] = [z for z in rec["zones"] if z.get("id") not in gone]
+    save(args.record, rec)
+    print(f"forgotten: {', '.join(map(str, sorted(gone)))}. {len(ids(rec))} zones are left on record")
+    return 0
+
+
+def same_account(api, rec, but):
+    """Something else on record is in the account the key is for."""
+    key = rec.get("key")
+    if key:
+        status, found = api.call("GET", f"/apikey/scoped/{urllib.parse.quote(key['id'], safe='')}")
+        if status == 200 and isinstance(found, dict):
+            return True
+    return any(api.call("GET", f"/pullzone/{i}")[0] == 200 for i in ids(rec) if i not in but)
+
+
 # --- check ----------------------------------------------------------------------------------------
 
 
@@ -402,7 +447,8 @@ def check(args, api):
             bad.append("the server key never expires")
         elif left < args.key_days_min:
             bad.append(f"the server key runs out in {left} days: make a new one")
-        if sorted(key["zones"]) != sorted(zones):
+        # It may name some that are forgotten since: they open nothing.
+        if set(zones) - set(key["zones"]):
             bad.append("zones were made after the server key: make a new one")
     bill = api.ok("GET", "/billing") or {}
     balance = bill.get("Balance")
@@ -434,6 +480,9 @@ def parser():
     k.add_argument("--days", type=int, default=365)
     k.add_argument("--server-ip", action="append", help="only from this address; may be repeated")
     k.add_argument("--apply", action="store_true")
+    f = sub.add_parser("forget", help="take zones deleted at Bunny off the record")
+    f.add_argument("--zone", type=int, action="append", required=True, help="its id; may be repeated")
+    f.add_argument("--apply", action="store_true")
     c = sub.add_parser("check", help="exit 1 if something needs the operator")
     c.add_argument("--free-min", type=int, default=3)
     c.add_argument("--key-days-min", type=int, default=30)
@@ -449,6 +498,8 @@ def main(argv, base=API):
             return make(args, api)
         if args.what == "key":
             return make_key(args, api, base)
+        if args.what == "forget":
+            return forget(args, api)
         return check(args, api)
     except Stop as e:
         print(f"cdn-zones: {e}", file=sys.stderr)
