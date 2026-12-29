@@ -69,6 +69,7 @@ fn add_edge_bytes(bw: &mut HashMap<String, (u64, u64)>, edge: HashMap<String, (u
 /// them into the current hour bucket, then enforce the monthly bandwidth cap
 /// ([`enforce_bandwidth_caps`]). All `/proc`,`/sys`,fs I/O happens with the platform lock
 /// released (the log_shipper_loop idiom).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn metering_loop(
     platform: Arc<Mutex<PlatformState>>,
     routing: jkbase_proxy::RoutingTable,
