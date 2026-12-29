@@ -88,4 +88,16 @@ pub const EGRESS_STREAM: &str = "egress";
 pub struct LogsResponse {
     pub boot_id: String,
     pub lines: Vec<LogLine>,
+    /// The agent can wait for a line: asked with `&boot=<its boot_id>&wait=<seconds>` as well, it
+    /// answers when it has one newer than `since`, or empty when the time is up. An agent from before
+    /// that says nothing here and answers at once whatever it is asked, so the host asks it plainly.
+    #[serde(default)]
+    pub waits: bool,
 }
+
+/// The longest an agent waits for a line, and what the host asks for.
+pub const LOGS_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How much of one answer the host takes. It keeps the whole lines of a longer one and asks again from
+/// there. The longest line an agent keeps (64 KiB, six times that if all of it is escaped) fits.
+pub const LOGS_ANSWER_MAX: usize = 1024 * 1024;

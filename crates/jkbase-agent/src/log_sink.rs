@@ -15,10 +15,11 @@
 //! collide the shipper cursor and the egress audit trail would fail **open**
 //! (unobserved egress while the operator believes it is observed).
 
-use jkbase_common::logs::{EGRESS_STREAM, EgressEvent, LogLine, Verdict};
+use jkbase_common::logs::{EGRESS_STREAM, EgressEvent, LOGS_ANSWER_MAX, LogLine, Verdict};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::Mutex;
+use std::time::Duration;
+use tokio::sync::{Mutex, Notify};
 
 /// Ring-buffer cap. Bounds the agent's resident log memory; the host shipper
 /// pulls continuously so eviction only loses lines the host never polled.
@@ -73,7 +74,14 @@ pub struct LogSink {
     /// versa) sharing the ONE `seq` source below so the host's `(boot_id, seq)` cursor stays
     /// a single ordered space across both (P0-OBS-UNIFIED-SINK).
     egress: Mutex<EgressBuf>,
+    ///
+    /// Taken only under the lock of the buffer the line goes into: a reader holds both locks, so
+    /// every line below the newest it sees is there too. The host never asks again for one below.
     seq: AtomicU64,
+    /// Rung for each new `seq`, and by a question that begins to wait.
+    news: Notify,
+    /// The number of the newest question that waits. Only that one does: any before it ends.
+    waiting: AtomicU64,
     /// Identifies this agent process incarnation. Stable across snapshot restore
     /// (the in-memory buffer survives the freeze), regenerated on cold boot — which
     /// is how the host shipper detects that the `seq` counter has reset.
@@ -89,6 +97,8 @@ impl LogSink {
             buffer: Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             egress: Mutex::new(EgressBuf::default()),
             seq: AtomicU64::new(0),
+            news: Notify::new(),
+            waiting: AtomicU64::new(0),
             boot_id: generate_boot_id(),
             wrong_passwords: Default::default(),
         }
@@ -101,8 +111,8 @@ impl LogSink {
     /// Append a line, assigning it the next `seq`. Evicts the oldest line once the
     /// ring is full.
     pub async fn push(&self, server: &str, stream: &str, line: String) {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let mut buf = self.buffer.lock().await;
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         if buf.len() >= MAX_LOG_LINES {
             buf.pop_front();
         }
@@ -113,6 +123,8 @@ impl LogSink {
             timestamp: now_secs(),
             seq,
         });
+        drop(buf);
+        self.news.notify_waiters();
     }
 
     /// Record a function egress decision into the reserved `stream == "egress"` channel.
@@ -171,6 +183,8 @@ impl LogSink {
             timestamp: now_secs(),
             event,
         });
+        drop(eb);
+        self.news.notify_waiters();
     }
 
     /// Collect the egress ring as `LogLine`s, plus the dropped-marker row if any rows were
@@ -229,7 +243,8 @@ impl LogSink {
     }
 
     /// Return all buffered lines (app output + egress events) with `seq` strictly greater
-    /// than `since`, in `seq` order — the host shipper's incremental cursor.
+    /// than `since`, in `seq` order — the host shipper's incremental cursor. No more than the host
+    /// takes at once ([`LOGS_ANSWER_MAX`]) and a line, the oldest first.
     pub async fn get_logs_since(&self, since: u64) -> Vec<LogLine> {
         let mut merged: Vec<LogLine> = {
             let buf = self.buffer.lock().await;
@@ -245,7 +260,39 @@ impl LogSink {
                 .collect()
         };
         merged.sort_by_key(|l| l.seq);
+        let mut size = 0;
+        let fits = merged.iter().take_while(|l| {
+            let before = size;
+            size += l.line.len();
+            before <= LOGS_ANSWER_MAX
+        });
+        let fits = fits.count();
+        merged.truncate(fits);
         merged
+    }
+
+    /// [`Self::get_logs_since`], once there is a line. Empty after `wait`, or as soon as another
+    /// question begins to wait: the host has one at a time, so this one's asker is gone (its
+    /// connection may be from before a snapshot, and never end by itself).
+    pub async fn wait_for_logs(&self, since: u64, wait: Duration) -> Vec<LogLine> {
+        let mine = self.waiting.fetch_add(1, Ordering::SeqCst) + 1;
+        self.news.notify_waiters();
+        let up = tokio::time::sleep(wait);
+        tokio::pin!(up);
+        loop {
+            // Before the look, so that no line falls between the two.
+            let news = self.news.notified();
+            tokio::pin!(news);
+            news.as_mut().enable();
+            let lines = self.get_logs_since(since).await;
+            if !lines.is_empty() || self.waiting.load(Ordering::SeqCst) != mine {
+                return lines;
+            }
+            tokio::select! {
+                () = news => {}
+                () = &mut up => return Vec::new(),
+            }
+        }
     }
 }
 
