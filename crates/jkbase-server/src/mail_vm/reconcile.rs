@@ -12,6 +12,7 @@
 //! nobody else may wake it. How a VM behaves here is no reason to end it: that is
 //! [`super::keeper`]'s to judge, which this never waits for or holds up.
 
+use super::deliver::Patient;
 use super::pace::doubled;
 use super::{available, watch};
 use crate::boot::Planes;
@@ -314,7 +315,8 @@ impl Reconciler {
                 continue;
             }
             let busy = Busy(self.clone(), plane);
-            runs.spawn(async move { busy.0.wake_shut(&busy.1).await });
+            let connect = connect.clone();
+            runs.spawn(async move { busy.0.wake_shut(&busy.1, &connect).await });
         }
         for (plane, incarnation) in up {
             // Rows that can't be read are told of by the run.
@@ -423,7 +425,8 @@ impl Reconciler {
             Ok(secret) => secret,
             Err(e) => return Outcome::nothing(&rows, e),
         };
-        let door = Door {
+        // Who else woke it may not have waited for its mail server.
+        let door = Patient(Door {
             platform: &self.platform,
             store,
             plane,
@@ -432,7 +435,7 @@ impl Reconciler {
             until: Instant::now() + RUN_MOST,
             port: HTTP_PORT,
             connect,
-        };
+        });
         let client = Client::new(door, secret.expose());
         let mut wanted: Vec<Wanted> = rows.iter().map(|m| wanted(plane, m, now)).collect();
         // Made in a turn of their own, so none is on its way now.

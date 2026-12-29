@@ -11,6 +11,9 @@ use jkbase_proxy::mail_ports::{MailBackend, MailLookup};
 
 const JO: &str = "jo@shop.example";
 const ID: &str = "shop.mail";
+/// The connection a password is made over, from 1: before it come a look whether anyone listens, and
+/// the question whose the account is.
+const MAKES: usize = 3;
 
 /// Only the shop's VM runs, with an account for jo.
 async fn with_jo() -> Rig {
@@ -139,6 +142,55 @@ async fn one_is_made_listed_and_told_and_the_host_keeps_no_secret() {
     assert_eq!(r.woken(), 1);
 }
 
+/// Awake, and its mail server listens only later: longer than one call may take.
+#[tokio::test(start_paused = true)]
+async fn a_vm_that_starts_from_cold_is_waited_for() {
+    let r = with_jo().await;
+    let slow = || {
+        let (shop, up) = (r.shop, Instant::now() + Duration::from_secs(20));
+        At(move |_| async move {
+            if Instant::now() < up {
+                return Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into());
+            }
+            (&shop).dial().await
+        })
+    };
+    r.sleeps().await;
+    let before = calls(r.shop);
+    let made = r.make_over(&slow()).await;
+    let made = made.unwrap_or_else(|e| panic!("{}", told(&e)));
+    assert!(r.lets_in(&made) && r.tags() == [made.tag.as_str()]);
+    assert_eq!(calls(r.shop) - before, MAKES, "each call once");
+
+    // To take it away again, one round wakes the VM and the next is through.
+    r.round(&r.vms()).await;
+    r.revoke(&made.tag);
+    r.sleeps().await;
+    let slow = slow();
+    assert_eq!(r.round(&slow).await, 1);
+    assert_eq!(r.round(&slow).await, 1);
+    assert!(r.open() && !r.lets_in(&made));
+
+    // One that never listens.
+    let nobody = At(|_| async {
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        Err::<DuplexStream, _>(anyhow::Error::from(refused))
+    });
+    let begun = Instant::now();
+    let none = r.make_over(&nobody).await.err().unwrap();
+    assert_eq!(told(&none), "unavailable");
+    assert!(begun.elapsed() <= crate::mail_vm::passwords::LISTENS_MOST + Duration::from_secs(1));
+}
+
+/// Whether it was done isn't known then. Asked again, the VM would have answered.
+#[tokio::test(start_paused = true)]
+async fn a_password_whose_answer_is_lost_isnt_asked_for_again() {
+    let r = with_jo().await;
+    *r.shop.cut.lock().unwrap() = Some((calls(r.shop) + MAKES, Cut::Unheard));
+    assert!(r.make_over(&r.vms()).await.is_err());
+    assert!(r.tags().is_empty() && r.listed().is_empty());
+}
+
 #[tokio::test]
 async fn a_mailbox_the_vm_doesnt_have_yet_gets_none() {
     let r = rig().await;
@@ -196,7 +248,7 @@ async fn cut_short_anywhere_it_leaves_none_the_store_doesnt_list() {
 async fn one_that_couldnt_be_undone_goes_at_the_next_round() {
     let r = with_jo().await;
     let mut lost = false;
-    for at in 1..=3 {
+    for at in 2..=4 {
         // From the nth connection on nothing gets through.
         let (shop, n) = (r.shop, Arc::new(AtomicU64::new(0)));
         let breaks = At(move |_| {
@@ -206,7 +258,7 @@ async fn one_that_couldnt_be_undone_goes_at_the_next_round() {
                 (&shop).dial().await
             }
         });
-        *r.shop.cut.lock().unwrap() = Some((calls(r.shop) + 2, Cut::Unheard));
+        *r.shop.cut.lock().unwrap() = Some((calls(r.shop) + MAKES, Cut::Unheard));
         assert!(r.make_over(&breaks).await.is_err());
         lost |= !r.tags().is_empty();
         assert!(r.listed().is_empty());
