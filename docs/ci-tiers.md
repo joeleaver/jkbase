@@ -31,7 +31,7 @@ says why and how the pieces fit.
 
 | Tier | When | What runs | Required where |
 |---|---|---|---|
-| **Per PR** | every `pull_request` | `build-test-lint`: workspace clippy (`-D warnings`), `cargo check -p jkbase-server` without test-support, the I-2/I-3 invariant gates, and `cargo test` for the crates the PR changes **plus every workspace crate depending on them** (feature-gated substrate backends only when `jkbase-substrate` is selected). `js-sdk`: SigV4 cross-validation. `tools`: rhypedb cover guard, scope-selection tests, bridge egress netns test, the backup watcher under real systemd (`backup-watch-systemd-255`, not required: the same on Ubuntu 24.04). | `develop`: `build-test-lint`, `js-sdk`, `tools` |
+| **Per PR** | every `pull_request` | `build-test-lint`: workspace clippy (`-D warnings`), `cargo check -p jkbase-server` without test-support, the I-2/I-3 invariant gates, and the tests of the crates the PR changes, **not of the crates depending on them** (feature-gated substrate backends only when `jkbase-substrate` is selected). `js-sdk`: SigV4 cross-validation. `tools`: rhypedb cover guard, scope-selection tests, bridge egress netns test, the backup watcher under real systemd (`backup-watch-systemd-255`, not required: the same on Ubuntu 24.04). | `develop`: `build-test-lint`, `js-sdk`, `tools` |
 | **Per landing** | every push to `develop` | All of the above with `cargo test --workspace` and every substrate backend, then `landing-gate` (needs all four green, `build-test-lint` standing for its parts) posts the `landing` status. Superseded runs are cancelled (`concurrency`), so one run covers a burst of merges. | `main`: Promote requires the run's `landing-gate` success; the ruleset requires the `landing` status |
 | **Per release** | by hand, before a CLI release | `Release CLI` (`.github/workflows/release.yml`) on `main` via `workflow_dispatch`: all five targets including macOS, plus the installer tests. PRs touching the CLI run its Linux/Windows subset (path-filtered, so it is never a required check). | before tagging `cli-v*` |
 
@@ -43,7 +43,7 @@ none of them is required by name, so they may be split or renamed without touchi
   (nextest runs none).
 - `substrate`, when selected: the feature-gated backends, and the trybuild test, which needs cargo.
 - `tests-build` compiles the selected tests once into a `cargo nextest` archive; `tools/ci/parts.py`
-  picks 1 to 5 parts by the number of tests.
+  picks 1 to 5 parts, one per 100 tests.
 - `tests (k)` runs every n-th test of that archive. nextest is pinned with its checksum in
   `.github/actions/nextest`.
 - `build-test-lint` runs `tools/ci/gate.py` with `if: always()`: green only if each job above
@@ -70,12 +70,26 @@ Measured 2026-12-29 on the same code, whole workspace (5,471 tests):
 | All tests' own durations added up | 119 min | 50 to 54 min, from the optimised crates |
 
 **Test selection** (`tools/ci/scope.py`, tests in `tools/ci/scope.test.py`) maps the PR's changed
-files to workspace crates and adds their reverse dependencies. It fails closed: any changed path no
-crate owns (`Cargo.lock`, `rust-toolchain.toml`, workflows, `tools/`, `images/`, `sites/` …) runs the
-whole workspace, and so does an empty or uncomputable diff. Only `sdk/js/` is known not to touch Rust.
-What per-PR selection can miss the landing run catches: feature unification across crates, or a test
-reading another crate's file (jkbase-server's on-box tests read jkbase-agent's
-`tests/fixtures/echo-component.wasm`, so a change there alone does not select jkbase-server).
+files to workspace crates and tests only those. The crates depending on them wait for the landing run,
+and so does everything else a PR can break from outside: `Cargo.lock`, the toolchain, `images/`, `tools/`
+and most of `sites/` select no test. That is Joe's decision of 2026-12-29: far more time was going into tests than into
+development, and the last 85 finished landing runs had all passed. Clippy still compiles the whole
+workspace, tests included, on every PR, so a changed signature is caught there; changed behavior that
+only another crate's tests notice turns `develop` red, and is reverted (below).
+
+- **Five crates bring one reader's tests with them** (`ALSO`), because a mistake there means a forged
+  request or lost data: `jkbase-seal` → `jkbase-backup`, `jkbase-sigv4` → `jkbase-objectstore-client`,
+  `jkbase-backup` → `jkbase-keeper` (which deletes old copies), `jkbase-control` and
+  `jkbase-objectstore` → `jkbase-copycheck`. Keep it at a handful.
+- **Files outside a crate that its tests read** select that crate (`READ_BY`): `sites/www/`,
+  `images/stalwart/settings.json`, `tools/build-runner.sh`. A change to CI itself runs the small
+  `jkbase-routing`, so the test jobs are tried before they land.
+- An empty diff runs everything, and one that can't be computed fails the check.
+
+**Time limit: a PR run should take under 8 minutes.** `build-test-lint` prints each run's duration and
+its ten slowest tests on the run's page, with a warning over 8 minutes (15 for a landing run); it never
+fails for it. Over the limit: speed up or drop the slowest tests, don't add machines.
+
 Retargeting a PR (`gh pr edit --base`) does not rerun its checks; close and reopen it so they run
 against the new base.
 

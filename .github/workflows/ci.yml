@@ -2,7 +2,7 @@ name: CI
 
 # Two tiers from one workflow (docs/ci-tiers.md):
 # - per PR: clippy + build checks over the whole workspace, but `cargo test` only for the crates the
-#   PR changes and their dependents (tools/ci/scope.py). A docs-only PR passes every required job
+#   PR changes, not those depending on them (tools/ci/scope.py). A docs-only PR passes every required job
 #   without building: the check runs and succeeds, it is never skipped or path-filtered, because
 #   a path-filtered required check stays pending forever.
 # - per landing: every push to `develop` runs everything, then `landing-gate` posts the `landing`
@@ -228,6 +228,24 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: python3 tools/ci/gate.py
+      # For the reader, on the run's page: never a reason for this check to fail.
+      - uses: actions/download-artifact@v8
+        if: ${{ !cancelled() && needs.tests-build.result == 'success' }}
+        continue-on-error: true
+        with:
+          pattern: test-times-*
+          path: ${{ runner.temp }}/times
+      - name: Duration and slowest tests
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LIMIT: ${{ github.event_name == 'pull_request' && '8' || '15' }}
+        run: |
+          start="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at)"
+          mkdir -p "$RUNNER_TEMP/times"
+          python3 tools/ci/times.py "$RUNNER_TEMP/times" "$start" "$LIMIT" > "$RUNNER_TEMP/times.md"
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/times.md"
 
   # The object-store JS SDK: cross-validates its SigV4 signatures against the Rust
   # server's vectors (so JS-signed requests verify server-side).

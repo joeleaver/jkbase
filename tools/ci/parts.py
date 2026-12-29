@@ -10,9 +10,9 @@ Usage: parts.py <list.json>
 import json
 import sys
 
-# Five machines bring a full run's tests to about 3 minutes; the account runs 20 jobs at a time, and
-# several PRs share those.
-TESTS_PER_PART = 1000
+# Five machines bring a full run's tests to about 4 minutes; the account runs 20 jobs at a time, and
+# several PRs share those. The slowest crate, the keeper, has 190 tests of 6 seconds: two parts.
+TESTS_PER_PART = 100
 MAX_PARTS = 5
 
 # The one test program that runs elsewhere (ci.yml, `substrate`): it needs cargo at run time.

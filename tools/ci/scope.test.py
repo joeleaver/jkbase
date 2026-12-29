@@ -12,14 +12,13 @@ spec = importlib.util.spec_from_file_location("scope", os.path.join(HERE, "scope
 scope = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scope)
 
-# common <- control <- server ; common <- cli ; substrate standalone; sdk/rust client.
 PKGS = {
-    "jkbase-common": ("crates/jkbase-common/", set()),
-    "jkbase-control": ("crates/jkbase-control/", {"jkbase-common"}),
-    "jkbase-server": ("crates/jkbase-server/", {"jkbase-control", "jkbase-substrate"}),
-    "jkbase-cli": ("crates/jkbase-cli/", {"jkbase-common"}),
-    "jkbase-substrate": ("crates/jkbase-substrate/", set()),
-    "jkbase-objectstore-client": ("sdk/rust/", set()),
+    "jkbase-common": "crates/jkbase-common/",
+    "jkbase-control": "crates/jkbase-control/",
+    "jkbase-server": "crates/jkbase-server/",
+    "jkbase-cli": "crates/jkbase-cli/",
+    "jkbase-substrate": "crates/jkbase-substrate/",
+    "jkbase-objectstore-client": "sdk/rust/",
 }
 
 
@@ -81,20 +80,37 @@ class Selection(unittest.TestCase):
         self.assertEqual((out["full"], out["test_args"]), ("false", "-p jkbase-cli"))
         self.assertEqual(out["substrate"], "false")
 
-    def test_dependents_follow_transitively(self):
-        out = run(["crates/jkbase-common/src/lib.rs"])
-        self.assertEqual(
-            out["test_args"], "-p jkbase-cli -p jkbase-common -p jkbase-control -p jkbase-server"
-        )
+    def test_dependents_are_left_to_the_landing_run(self):
+        self.assertEqual(run(["crates/jkbase-common/src/lib.rs"])["test_args"], "-p jkbase-common")
+
+    def test_the_few_that_run_their_readers_too(self):
+        out = run(["crates/jkbase-control/src/lib.rs"])
+        self.assertEqual(out["test_args"], "-p jkbase-control -p jkbase-copycheck")
 
     def test_substrate_flag(self):
         self.assertEqual(run(["crates/jkbase-substrate/src/lib.rs"])["substrate"], "true")
 
-    def test_unowned_path_runs_everything(self):
-        for f in ("Cargo.lock", "rust-toolchain.toml", "sites/www/install.sh", "tools/dev", "images/x"):
+    def test_a_path_of_no_crate_adds_only_the_crate_whose_tests_read_it(self):
+        for f, also in (
+            ("Cargo.lock", ""),
+            ("rust-toolchain.toml", ""),
+            ("tools/dev", ""),
+            ("images/x", ""),
+            (".github/workflows/ci.yml", " -p jkbase-routing"),
+        ):
             out = run(["crates/jkbase-cli/src/main.rs", f])
-            self.assertEqual((out["full"], out["test_args"]), ("true", "--workspace"), f)
-            self.assertEqual(out["substrate"], "true", f)
+            self.assertEqual((out["full"], out["test_args"]), ("false", "-p jkbase-cli" + also), f)
+            self.assertEqual(run([f])["rust"], str(bool(also)).lower(), f)
+            self.assertEqual(run([f])["docs_only"], "false", f)
+        self.assertEqual(run(["sites/www/install.sh"])["test_args"], "-p jkbase-cli")
+
+    def test_every_crate_named_here_exists(self):
+        root = os.path.join(HERE, "../..")
+        named = set(scope.ALSO) | {n for v in scope.ALSO.values() for n in v} | {n for _, n in scope.READ_BY}
+        for name in named - {"jkbase-objectstore-client"}:  # sdk/rust
+            self.assertTrue(os.path.exists(f"{root}/crates/{name}/Cargo.toml"), name)
+        for path, _ in scope.READ_BY:
+            self.assertTrue(os.path.exists(f"{root}/{path}"), path)
 
     def test_js_sdk_only_skips_rust_tests(self):
         out = run(["sdk/js/objectstore.mjs"])
