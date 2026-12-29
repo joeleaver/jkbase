@@ -70,6 +70,10 @@ Joe chose the pace on 2026-12-28: Joe's own projects, then everyone after three 
 | 2 | The rest of Joe's: static-only ones, then those with an app, the console and landing page last | three clean hours, counted from the last switch |
 | 3 | `everyone: edge` | watched closely for an hour, then hourly for a day |
 
+A project with no recorded deployment stays on its VM in every step: one not deployed or rolled back
+since production first ran a server with #191 (2026-12-17). Its answers are right, no counter shows it,
+and its next deploy records it (a restart does not). An answer from the VM there is no reason to go back.
+
 By hand, right after each switch: a page, a script, a missing file and part of a large file are right, and
 `served` goes up. A project that sleeps answers without starting its VM; if it has an app, a page starts it.
 
