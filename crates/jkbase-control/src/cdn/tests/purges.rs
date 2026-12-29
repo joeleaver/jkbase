@@ -48,7 +48,11 @@ async fn a_failed_purge_stays_and_a_later_one_isnt_lost() {
     w.restart();
     assert!(w.store.cdn_purges_waiting("a").unwrap());
     // The file changes again while its purge is on the way.
-    let (zone, what, n) = w.store.cdn_next_purges().unwrap().remove(0);
+    let (zone, what, n) = w
+        .store
+        .cdn_next_purges(crate::auth::timestamp())
+        .unwrap()
+        .remove(0);
     assert_eq!((zone, what), (11, file("/1")));
     w.cdn.purge("a", file("/1")).unwrap();
     w.store.cdn_purge_done(zone, n).unwrap();
@@ -86,5 +90,10 @@ async fn a_deleted_projects_purges_go_with_it() {
         .finish_retiring("a", NOW + DNS_WAIT_SECS)
         .await
         .unwrap();
-    assert!(w.store.cdn_next_purges().unwrap().is_empty());
+    assert!(
+        w.store
+            .cdn_next_purges(crate::auth::timestamp())
+            .unwrap()
+            .is_empty()
+    );
 }

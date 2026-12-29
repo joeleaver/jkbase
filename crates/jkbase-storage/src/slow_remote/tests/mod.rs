@@ -115,7 +115,7 @@ pub(super) async fn rig_metered(
     );
     let opts = OpenOptions {
         remote_reader: Some(Arc::new(reader)),
-        on_remote_retired: None,
+        ..Default::default()
     };
     let store = ObjectStore::open_with(dir.join("objectstore").join(PROJECT), opts).unwrap();
     store.create_bucket("bkt").await.unwrap();

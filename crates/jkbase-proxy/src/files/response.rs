@@ -36,7 +36,7 @@ fn guard(h: &mut HeaderMap) {
     }
 }
 
-fn no_store(h: &mut HeaderMap) {
+pub(super) fn no_store(h: &mut HeaderMap) {
     let v = HeaderValue::from_static("private, no-store");
     h.insert(header::CACHE_CONTROL, v);
 }

@@ -10,6 +10,7 @@ mod build_onbox;
 mod build_reaper;
 #[cfg(test)]
 mod cache_shed_tests;
+mod cdn_files;
 mod cli;
 mod data_disk;
 mod db_admin;
@@ -365,7 +366,8 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     state.static_edge = edge_switch;
     let mail_boot = boot::mail::prepare(&args)?;
     state.mail = mail_boot.settings.clone();
-    state.cdn = boot::cdn::prepare(&args, &store)?;
+    let cdn = boot::cdn::prepare(&args, &store, cert_manager.as_ref())?;
+    state.cdn = cdn.as_ref().map(|c| c.cdn.clone());
     state.project_gates = project_gates;
     state.objectstore = Some(objectstore_svc.clone());
 
@@ -431,13 +433,17 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         boot::mailbox_ports::dav(&args, &planes, &store, cert_manager.as_ref(), &mail_clients);
     // Mail programs are told the servers' names only where those answer.
     proxy_config.mail_setup = proxy_config.mail_dav.is_some() && state.mailboxes;
-    let files_address = boot::proxy::files_address(
+    let mut files_address = boot::proxy::files_address(
         &args,
         &store,
         &objectstore_svc,
         &served_deployments,
         cert_manager.as_ref(),
     );
+    if let Some(cdn) = &cdn {
+        let (files, served) = (objectstore_svc.clone(), served_deployments.clone());
+        files_address = Some(boot::cdn::join(cdn, files_address, files, served)?);
+    }
     proxy_config.files = files_address.clone();
     proxy_config.vm_ends = vm_ends;
     let proxy_port = proxy_config.http_port;
@@ -537,8 +543,8 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         mail_deliveries,
     );
 
-    if let Some(cdn) = &state.cdn {
-        boot::cdn::spawn(cdn, args.cdn_poll_secs);
+    if let (Some(cdn), Some(files)) = (&cdn, &files_address) {
+        boot::cdn::spawn(cdn, files.clone(), store.clone(), args.cdn_poll_secs);
     }
 
     // Retry the cleanup of every project whose delete didn't finish (failed step or crash): the
