@@ -101,6 +101,12 @@ async fn turned_off_it_begins_no_step() {
     hear(&mut checks, APP, n, Verdict::Guest).await;
     assert_eq!(log.count("the check was turned off"), 1);
     assert!(!guest.was_asked("disk="));
+    // No step is taken without the hang's report, which is written meanwhile.
+    until("the report is written", async || {
+        checks.collect();
+        checks.reports.is_empty()
+    })
+    .await;
     // As it would have.
     checks.vms.turn(false);
     hear(&mut checks, APP, n, Verdict::Guest).await;
