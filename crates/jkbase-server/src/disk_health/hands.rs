@@ -1,4 +1,5 @@
-//! The real [`Hands`]: the only code of the check that takes a VM's lock and does something to the VM.
+//! The real [`Hands`]: the only code of the check that takes a VM's lock and does something to the VM. For a
+//! restart, which isn't the check's, it only gets the lock.
 //!
 //! **No VM stays paused.** The pause is a move's (`jkbase_orch::pause`): a thread of its own resumes the VM
 //! when the time is up, whatever the work does. It is on a blocking thread that owns the lock, so a caller
@@ -16,6 +17,7 @@ use crate::disk_moves::{On, pause_and_resume};
 use crate::disk_recovery::Site;
 use crate::disk_sweep::{Running, not_left_paused, sweep_disk_after};
 use crate::platform::{PlatformState, unix_now};
+use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,6 +44,21 @@ fn is_still(plat: &PlatformState, vm: &Vm) -> Result<()> {
     Ok(())
 }
 
+/// The lock of `vm` for its restart, which is the caller's to do. Waits for nobody's.
+pub(super) async fn undisturbed_lock(
+    platform: &Mutex<PlatformState>,
+    vm: &Vm,
+) -> Result<VmGuard, &'static str> {
+    let plat = platform.lock().await;
+    let lock = plat.vm_locks.try_lock(&vm.id).ok_or("the VM is busy")?;
+    is_still(&plat, vm).map_err(|_| "the VM is changing")?;
+    let copies = plat.data_disk.copies_of(&vm.id);
+    if copies.is_some_and(|c| c.is_at_work(&vm.id)) {
+        return Err("a copy of its disk goes on");
+    }
+    Ok(lock)
+}
+
 impl VmHands {
     async fn paused(&self, vm: &Vm) -> Result<Did> {
         let site = Site::of(&self.platform, &vm.id).await;
@@ -55,11 +72,11 @@ impl VmHands {
         };
         let (ledger, id, fc) = (self.ledger.clone(), vm.id.clone(), vm.fc);
         let work = move || {
-            let mut is_noted = false;
+            let mut is_noted = None;
             let note = || {
-                ledger.begin(&id, &fc, unix_now())?;
-                is_noted = true;
-                Ok(())
+                let noted = ledger.begin(&id, &fc, unix_now());
+                is_noted = Some(noted.is_ok());
+                noted
             };
             let moved = pause_and_resume(&lock, &running.api, note);
             if moved.on == On::Lost {
@@ -67,11 +84,12 @@ impl VmHands {
             }
             drop(lock);
             let wrong = moved.error.map(|e| format!("{e:#}"));
-            if is_noted && moved.pause.is_none() {
+            if is_noted == Some(true) && moved.pause.is_none() {
                 // Not taken back: what fails like this may do so at every try.
                 warn!(vm = %id, error = wrong.as_deref(), "disk check: the VM wasn't paused after all, and this hang gets no other step");
             }
             match moved.pause {
+                None if is_noted == Some(false) => Did::Never(wrong.unwrap_or_default()),
                 None => Did::Not(wrong.unwrap_or_default()),
                 Some(_) => Did::Made(wrong),
             }

@@ -16,6 +16,7 @@ const NAME: &str = "jkbase-disk-steps-";
 /// Hangs in a day that get steps, for one VM.
 const A_DAY: usize = 3;
 const DAY: u64 = 86_400;
+pub(super) const HAD_THEM: &str = "this hang had its steps";
 /// The last line, once the VM was well after its steps.
 const OVER: &str = "over";
 
@@ -77,7 +78,7 @@ impl Page {
     fn refuses(&self, fc: &FcProcess, now: u64) -> Option<&'static str> {
         let same = |h: &Hang| (h.pid, h.starttime) == (fc.pid, fc.starttime);
         if !self.is_over && self.hangs.last().is_some_and(same) {
-            return Some("this hang had its steps");
+            return Some(HAD_THEM);
         }
         let today = self.hangs.iter().filter(|h| h.is_today(now)).count();
         (today >= A_DAY).then_some("the VM had its steps for today")

@@ -40,6 +40,8 @@ impl Step {
 pub(super) enum Did {
     /// The VM wasn't touched.
     Not(String),
+    /// Nor was it now, nor will it be while things are as they are: the step can't be noted.
+    Never(String),
     /// It was, and this went wrong with it.
     Made(Option<String>),
 }
@@ -70,6 +72,8 @@ pub(super) struct Went {
     pub healed_by: Option<Step>,
     /// What the last check after a step found.
     pub last: Option<Outcome>,
+    /// Why no step can be taken, now or later.
+    pub never: Option<&'static str>,
 }
 
 /// `found`: the verdict that leads here. For whoever has the VM's turn, so that nobody else asks.
@@ -108,6 +112,10 @@ pub(super) async fn run<H: Hands>(h: &H, id: &str, incarnation: u64, found: &Out
         };
         let wrong = match did {
             Did::Not(why) => return ended(went, h, id, &why).await,
+            Did::Never(why) => {
+                went.never = Some("a step can't be noted");
+                return ended(went, h, id, &why).await;
+            }
             Did::Made(wrong) => wrong,
         };
         went.steps.push(step);
@@ -146,9 +154,8 @@ pub(super) async fn run<H: Hands>(h: &H, id: &str, incarnation: u64, found: &Out
             _ => return ended(went, h, id, "it isn't told that the guest hangs").await,
         }
     }
-    error!(vm = %id, steps = went.steps.len(), "disk check: the VM's disk still doesn't answer after its steps; nothing more is done about it");
-    h.report("no step helped, and nothing more was done".into())
-        .await;
+    error!(vm = %id, steps = went.steps.len(), "disk check: the VM's disk still doesn't answer after its steps");
+    h.report("no step helped".into()).await;
     went
 }
 
@@ -163,10 +170,10 @@ async fn ended<H: Hands>(went: Went, h: &H, id: &str, why: &str) -> Went {
     went
 }
 
-/// One more look: the guest answers but not for its disk, and from the first of `seen`, the check's that led
+/// One more look, before a step or a restart: the guest answers but not for its disk, and from the first of `seen`, the check's that led
 /// here, until now nothing moved, the VM had CPU to spare and nothing was wrong with the host. Whether the
 /// disk is on a copy's device.
-async fn still_hangs<W: World>(
+pub(super) async fn still_hangs<W: World>(
     world: &W,
     vm: &W::Vm,
     seen: &[Signals],
