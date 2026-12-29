@@ -3287,6 +3287,7 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3431,6 +3432,7 @@ dependencies = [
  "cron",
  "flate2",
  "futures-util",
+ "getrandom 0.2.17",
  "globset",
  "hickory-proto 0.24.4",
  "http-body-util",

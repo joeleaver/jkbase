@@ -45,6 +45,11 @@ ephemeral) are deliberately not activated.
 ## The reconciled upgrade-shutdown sequence (Phase-1-safe)
 
 On SIGTERM with a fresh `.upgrading` flag, `shutdown_signal`:
+0. starts making the open storage indexes ready for the successor (`ready_indexes`), on threads of
+   its own beside everything below: `exit(0)` closes none of them, and one left as it is, is read
+   from end to end by its next open
+   ([storage design](storage-scale-out-design.md#why-redb-per-project)). It begins no index after
+   4.5 s from the SIGTERM.
 1. `proxy_shutdown.cancel()` + `storage_shutdown.cancel()` — stop accepting; begin per-connection
    graceful drain. systemd-owned `:80`/`:443` stay open, so new connections queue for the SUCCESSOR.
 2. set `upgrade_kind` and **spawn a watchdog**: `DRAIN_GRACE` after the SIGTERM → `process::exit(0)`,
@@ -55,7 +60,8 @@ On SIGTERM with a fresh `.upgrading` flag, `shutdown_signal`:
 3. end the disk copies (`disk_leave.rs`), which takes no time without one.
 4. `return` (NOT `process::exit` inline) so axum's own graceful shutdown drains the control API.
 
-After `axum::serve(...).await` returns, on the upgrade branch: await the proxy/storage join handles
+After `axum::serve(...).await` returns, on the upgrade branch: await the proxy/storage join handles,
+then the storage indexes,
 under `timeout(DRAIN_GRACE)` (fast path) then `process::exit(0)` **regardless of Ok/Err** — never let
 `main` unwind on the upgrade path (adversarial **HIGH-2**: a `?` would drop `PlatformState` → `vms` →
 `VmInstance::Drop` SIGKILLs every `Owned` survivor). The watchdog from step 2 is the backstop if the
@@ -68,7 +74,8 @@ from `PlatformState.vms`. Draining = stop accepting + finish in-flight + drop co
 never removes a `VmInstance`. The upgrade branch `return`s before the hibernate loop, holds `platform`
 (an `Arc`) alive across the wait, and never `return Ok(())` before `process::exit(0)`.
 
-`DRAIN_GRACE = 5s` (≪ `TimeoutStopSec=120`): event-driven (an idle/short-request box exits ~instantly),
+`DRAIN_GRACE = 5s` (≪ `TimeoutStopSec=120`): event-driven (an idle/short-request box exits as soon as its
+open storage indexes are ready, a few disk syncs each),
 small enough that a long in-flight request can't widen the successor-start delay much, large enough to
 finish virtually all non-bulk exchanges. Bulk transfers exceeding it are cut at exit — exactly as today.
 

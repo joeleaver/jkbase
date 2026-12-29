@@ -43,8 +43,8 @@ pub use store::{
     Altered, BackupJob, BackupStanding, BackupView, GroupSent, GroupUpload, ListPage, ListV2Page,
     MAX_NOT_BACKED_UP_LISTED, MarkOutcome, MoveJob, MultipartUpload, NamedObject, NotBackedUp,
     ObjectBody, ObjectError, ObjectMeta, ObjectStore, OpenOptions, OverdueFiles, PendingSend,
-    PutOptions, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord,
+    PutOptions, Readied, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord,
     RemoteRetiredHook, RemoteState, RestoreOutcome, SentSegment, SettlePage, StorageClass,
     SwapOutcome, TierUsage, UnnamedSegment, ViewPart, WaitingFile, WaitingFiles, WaitingPage,
-    new_segment_id,
+    new_segment_id, ready_open_indexes,
 };

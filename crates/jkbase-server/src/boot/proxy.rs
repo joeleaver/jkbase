@@ -211,6 +211,7 @@ pub(crate) fn proxy_config(
         db_max_per_project: 64,
         static_edge,
         mail_setup: false,
+        vm_ends: Default::default(), // the platform's, set by `main`
         mail_dav: None, // `mailbox_ports::dav`
     })
 }

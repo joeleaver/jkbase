@@ -42,9 +42,9 @@ pub use meter::{DeclinedSnapshot, EdgeMeter, EdgeStats, EdgeStatsSnapshot};
 pub(crate) use sleeping::answer_sleeping;
 pub use visitor::VisitorStream;
 
+use crate::SharedState;
 use crate::body::ProxyBody;
-use crate::forward::{bad_gateway, forward_request};
-use crate::{ClientInfo, SharedState};
+use crate::visit::{self, App, Backend};
 use disk::{Charge, HostingRoot};
 use hyper::{Request, Response};
 use jkbase_common::served_deployment::{ServedDeployment, ServedDeployments};
@@ -60,7 +60,6 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 use tables::TableCache;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tracing::error;
 use visitor::Visitor;
 
 /// Longest a request waits for its lookup (the project's turn, its disk budget, the disk
@@ -368,16 +367,15 @@ fn headers_bytes(h: &hyper::HeaderMap) -> u64 {
         .sum()
 }
 
-/// A request for a project whose VM is running at `backend_ip`: the edge's answer in serve
+/// A request for a project whose VM is running, `backend`: the edge's answer in serve
 /// mode, else the VM's — compared in the background when sampled.
 pub(crate) async fn answer_running(
     shared: &SharedState,
-    backend_ip: &str,
-    project_id: &str,
-    site: Option<&str>,
-    client: ClientInfo,
+    app: &App<'_>,
+    backend: Backend,
     req: Request<hyper::body::Incoming>,
 ) -> Response<ProxyBody> {
+    let (project_id, site) = (app.project_id, app.site);
     let plan = match &shared.static_edge {
         Some(edge) => edge.inner.plan(project_id, site, &req),
         None => Plan::Pass,
@@ -407,14 +405,12 @@ pub(crate) async fn answer_running(
             None
         }
     };
-    match forward_request(shared, backend_ip, project_id, site, client, req).await {
-        Ok(resp) => match (sampled, &shared.static_edge) {
-            (Some(sampled), Some(edge)) => compare::observe(edge.inner.clone(), sampled, resp),
-            _ => resp,
-        },
-        Err(e) => {
-            error!(project = %project_id, error = %e, "backend request failed");
-            bad_gateway()
+    // A later VM may run another deployment than the one sampled.
+    let (resp, by_backend) = visit::answer(shared, app, backend, req).await;
+    match (sampled, &shared.static_edge) {
+        (Some(sampled), Some(edge)) if by_backend => {
+            compare::observe(edge.inner.clone(), sampled, resp)
         }
+        _ => resp,
     }
 }

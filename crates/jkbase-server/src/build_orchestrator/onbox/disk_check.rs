@@ -9,7 +9,8 @@ use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const HOST: &str = "172.23.1.1";
-const GUEST: &str = "172.23.1.2";
+pub(crate) const GUEST: &str = "172.23.1.2";
+pub(crate) const TAP: &str = "jkdisk0";
 /// What the host allows any health answer.
 const AT_ONCE: Duration = Duration::from_secs(1);
 
@@ -69,7 +70,7 @@ async fn done(number: u64) -> jkbase_common::disk_check::Finished {
     }
 }
 
-async fn app(command: &str) -> String {
+pub(crate) async fn app(command: &str) -> String {
     let line = format!("{command}\n");
     let said = tokio::time::timeout(Duration::from_secs(20), ask(9000, &line)).await;
     let said = said.expect("the app hangs").unwrap();
@@ -77,7 +78,7 @@ async fn app(command: &str) -> String {
     said
 }
 
-async fn app_does(command: &str) {
+pub(crate) async fn app_does(command: &str) {
     let said = app(command).await;
     assert!(said.trim_end().ends_with("exit 0"), "{command}: {said}");
 }
@@ -117,16 +118,35 @@ async fn running() -> Vec<String> {
 #[tokio::test]
 #[ignore = "on-box: needs KVM + root + a static busybox + the musl agent + a netns"]
 async fn the_agent_tells_of_its_disk() {
-    use jkbase_orch::vm::{VmConfig, VmInstance};
-    use std::os::unix::fs::PermissionsExt;
-
-    let var = |name: &str| PathBuf::from(std::env::var(name).expect(name));
-    let (data, release, agent) = (var("JKB_DATA"), var("JKB_FC_RELEASE"), var("JKB_AGENT"));
     let dir = tempfile::Builder::new()
         .prefix("jkdisk-")
         .tempdir()
         .unwrap();
     let dir = dir.path();
+    let disk = dir.join("data.img");
+    let image = std::fs::File::create(&disk).unwrap();
+    image.set_len(256 << 20).unwrap();
+    let quiet = ["-q", "-F", disk.to_str().unwrap()];
+    sh("mkfs.ext4", &quiet).await.unwrap();
+    let mut vm = boot(dir, "jkdisk", disk, None).await;
+    // Its own task, so that the VM is stopped whatever fails.
+    let looked = tokio::spawn(look()).await;
+    vm.stop().await.unwrap();
+    looked.unwrap();
+}
+
+/// A VM on `disk` with the test's app. Its files are in `dir`.
+pub(crate) async fn boot(
+    dir: &Path,
+    id: &str,
+    disk: PathBuf,
+    cgroup: Option<PathBuf>,
+) -> jkbase_orch::vm::VmInstance {
+    use jkbase_orch::vm::{VmConfig, VmInstance};
+    use std::os::unix::fs::PermissionsExt;
+
+    let var = |name: &str| PathBuf::from(std::env::var(name).expect(name));
+    let (data, release, agent) = (var("JKB_DATA"), var("JKB_FC_RELEASE"), var("JKB_AGENT"));
     let program = |from: &Path, to: PathBuf| {
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
         std::fs::copy(from, &to).unwrap();
@@ -156,7 +176,9 @@ async fn the_agent_tells_of_its_disk() {
     let app_layer = format!("sha256-{digest}.erofs");
     std::fs::create_dir(staged.join("_layers")).unwrap();
     std::fs::rename(&blob, staged.join("_layers").join(&app_layer)).unwrap();
-    let mounts = "$B mount -t proc proc /proc; $B mount -t tmpfs tmp /tmp;";
+    // A shell opens `/dev/null` for what it starts in the background; a flat server's root has none.
+    let mounts =
+        "$B mount -t proc proc /proc; $B mount -t tmpfs tmp /tmp; $B mount -t devtmpfs dev /dev;";
     for (name, port, first) in [("app", 9000, mounts), (ENDS, 9001, "")] {
         let start = format!(
             "B=/bin/busybox; {first} echo $$ >> /data/{name}.pids; \
@@ -203,13 +225,8 @@ async fn the_agent_tells_of_its_disk() {
     let rootfs = dir.join("vda.ext4");
     let io = jkbase_orch::host_io::IoClass::unplaced_build();
     jkbase_orch::build_image::build_ro_ext4_from_dir(&stage, &rootfs, 48, io).unwrap();
-    let disk = dir.join("data.img");
-    let image = std::fs::File::create(&disk).unwrap();
-    image.set_len(256 << 20).unwrap();
-    let quiet = ["-q", "-F", disk.to_str().unwrap()];
-    sh("mkfs.ext4", &quiet).await.unwrap();
 
-    let tap = "jkdisk0";
+    let tap = TAP;
     sh("ip", &["tuntap", "add", "dev", tap, "mode", "tap"])
         .await
         .unwrap();
@@ -231,18 +248,15 @@ async fn the_agent_tells_of_its_disk() {
         guest_ip: Some(GUEST.into()),
         gateway_ip: Some(HOST.into()),
         vsock_cid: None,
-        runtime_cgroup_parent: None,
+        runtime_cgroup_parent: cgroup,
     };
-    let mut vm = VmInstance::start("jkdisk", &config, &dir.join("run"))
+    VmInstance::start(id, &config, &dir.join("run"))
         .await
-        .unwrap();
-    // Its own task, so that the VM is stopped whatever fails.
-    let looked = tokio::spawn(look()).await;
-    vm.stop().await.unwrap();
-    looked.unwrap();
+        .unwrap()
 }
 
-async fn look() {
+/// Until the app answers.
+pub(crate) async fn up() {
     let until = Instant::now() + Duration::from_secs(45);
     for port in [9000, 9001] {
         while ask(port, "true\n").await.is_err() {
@@ -250,7 +264,10 @@ async fn look() {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
+}
 
+async fn look() {
+    up().await;
     // Unasked nothing is made; asked, the block is on the disk. Its root is mounted once more to see.
     app_does("mkdir /tmp/root; set -- $(grep 'vdd$' /proc/partitions); mknod /tmp/vdd b $1 $2")
         .await;

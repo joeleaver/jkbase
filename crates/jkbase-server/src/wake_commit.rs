@@ -70,10 +70,11 @@ pub(crate) async fn abort_wake(
     disk_guard: Option<DiskLeaseGuard>,
     runtime_dir: &Path,
 ) {
-    let disk = plat.data_disk.clone();
+    let (disk, vm_ends) = (plat.data_disk.clone(), plat.vm_ends.clone());
     let platform = tokio::sync::MutexGuard::mutex(&plat);
     drop(plat);
     let stopped = vm.stop().await; // synchronous-to-death before detaching the disk it maps
+    vm_ends.over(project_id);
     if let Some(g) = disk_guard {
         let dead = frees_disk(project_id, &stopped);
         if dead && close_pin(&disk, project_id).await.is_ok() {

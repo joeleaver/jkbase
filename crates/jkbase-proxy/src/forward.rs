@@ -1,15 +1,19 @@
 //! Forwarding to a backend — an infra loopback service (api/storage/auth/mail) or a tenant VM —
 //! the 101 relay for upgrades, and the proxy's own error responses.
 
-use crate::body::{ActivityBody, ProxyBody, activity_stamp, full_body};
+use crate::body::{ActivityBody, ProxyBody, UntilOver, activity_stamp, full_body};
 use crate::headers::{ClientInfo, build_forward_headers};
+use crate::visit::{App, Backend, Failed, Outgoing};
+use crate::vm_ends::Life;
 use crate::{SITE_HEADER, SharedState};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use http_body_util::BodyExt;
 use hyper::body::Bytes;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use std::future::Future;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 use tracing::error;
 
 pub(crate) fn payment_required(reason: &str) -> Response<ProxyBody> {
@@ -76,13 +80,14 @@ pub(crate) fn spawn_backend_conn<B>(
 ///
 /// `client_upgrade` is the `OnUpgrade` captured from the inbound request BEFORE its
 /// body was moved into the backend request. A backend `101` with no client upgrade
-/// becomes `502`; a relay refused by the cap becomes `503`.
+/// becomes `502`; a relay refused by the cap becomes `503`. `cancel` ends the relay.
 pub(crate) fn relay_upgrade(
     client_upgrade: Option<hyper::upgrade::OnUpgrade>,
     mut backend_resp: Response<hyper::body::Incoming>,
     shared: &SharedState,
     strip_hsts: bool,
     on_activity: Option<Arc<dyn Fn() + Send + Sync>>,
+    cancel: Option<CancellationToken>,
 ) -> Response<ProxyBody> {
     use jkbase_wsproxy::UpgradeOutcome;
     match jkbase_wsproxy::spawn_upgrade_relay(
@@ -91,6 +96,7 @@ pub(crate) fn relay_upgrade(
         shared.relay_idle_timeout,
         &shared.relay_permits,
         on_activity,
+        cancel,
     ) {
         UpgradeOutcome::Relayed => {}
         UpgradeOutcome::Unsolicited => {
@@ -156,7 +162,14 @@ pub(crate) async fn forward_to_api(
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
         // Infra hosts (api/storage/auth): keep their HSTS (`strip_hsts = false`) and never
         // re-stamp — they are in-process loopback services, not hibernatable tenant VMs.
-        return Ok(relay_upgrade(client_upgrade, resp, shared, false, None));
+        return Ok(relay_upgrade(
+            client_upgrade,
+            resp,
+            shared,
+            false,
+            None,
+            None,
+        ));
     }
     let status = resp.status();
     let mut headers = resp.headers().clone();
@@ -175,56 +188,84 @@ pub(crate) async fn forward_to_api(
     Ok(builder.body(body).unwrap())
 }
 
+/// The connection to the VM of `life`. Its own result comes first: one that was made counts as made,
+/// whenever the VM ended. One from around then may be to either VM, so it isn't used.
+async fn reached<T>(
+    connect: impl Future<Output = std::io::Result<T>>,
+    life: &Life,
+) -> Result<T, Failed> {
+    use std::io::ErrorKind::{ConnectionRefused, HostUnreachable};
+    let connected = tokio::select! {
+        biased;
+        r = connect => r,
+        () = life.stopped() => return Err(Failed::Unreached(anyhow!("the VM was stopped"))),
+    };
+    match connected {
+        Ok(_) if life.has_stopped() => Err(Failed::Stopped),
+        Ok(stream) => Ok(stream),
+        // The next VM has no network yet, or its agent doesn't listen yet.
+        Err(e)
+            if life.has_stopped()
+                || life.in_gap() && matches!(e.kind(), ConnectionRefused | HostUnreachable) =>
+        {
+            Err(Failed::Unreached(e.into()))
+        }
+        Err(e) => Err(Failed::Other(e.into())),
+    }
+}
+
+/// Hand `out` to the tenant VM `backend`. Nothing bounds how long the app may take, only the end of
+/// its VM ([`crate::vm_ends`]).
 pub(crate) async fn forward_request(
     shared: &SharedState,
-    backend_ip: &str,
-    project_id: &str,
-    site: Option<&str>,
-    client: ClientInfo,
-    mut req: Request<hyper::body::Incoming>,
-) -> Result<Response<ProxyBody>> {
+    backend: &Backend,
+    app: &App<'_>,
+    out: &mut Outgoing,
+) -> Result<Response<ProxyBody>, Failed> {
+    let (backend_ip, life) = (&backend.ip, &backend.life);
     let port = shared.backend_port;
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
+    let path_and_query = (out.head.uri.path_and_query()).map_or("/", |pq| pq.as_str());
     let uri = format!("http://{backend_ip}:{port}{path_and_query}");
 
-    // Capture the client-side upgrade future before the body is consumed below.
-    let upgrade = jkbase_wsproxy::is_upgrade_request(req.headers());
-    let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
-
-    let stream = tokio::net::TcpStream::connect(format!("{backend_ip}:{port}")).await?;
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-    spawn_backend_conn(conn, upgrade);
+    let connect = tokio::net::TcpStream::connect(format!("{backend_ip}:{port}"));
+    let stream = reached(connect, life).await?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    spawn_backend_conn(conn, out.client_upgrade.is_some());
 
     // Drops any inbound site header (a client must not pick the served site) and any inbound
     // client-identity headers, then stamps the verified client IP + scheme. The proxy is the sole
     // authority for all of them.
-    let mut builder = Request::builder().method(req.method()).uri(&uri);
-    for (key, value) in &build_forward_headers(req.headers(), client, false) {
+    let mut builder = Request::builder().method(out.head.method.clone()).uri(&uri);
+    for (key, value) in &build_forward_headers(&out.head.headers, app.client, false) {
         builder = builder.header(key, value);
     }
-    if let Some(site) = site {
+    if let Some(site) = app.site {
         builder = builder.header(SITE_HEADER, site);
     }
-    let proxy_req = builder.body(req.into_body()).unwrap();
+    let proxy_req = builder.body(out.send_body()).unwrap();
 
-    let resp = sender.send_request(proxy_req).await?;
+    // An answer that is there already counts, whatever became of the VM since.
+    let resp = tokio::select! {
+        biased;
+        r = sender.send_request(proxy_req) => match r {
+            Err(_) if life.has_stopped() => return Err(Failed::Stopped),
+            r => r?,
+        },
+        () = life.stopped() => return Err(Failed::Stopped),
+    };
     // Re-stamp activity on frame flow so a long-lived WS splice or streamed response keeps its
     // VM warm — the connection never re-enters `proxy_request` after this (wake-on-WS).
-    let on_activity = activity_stamp(&shared.activity, project_id);
+    let on_activity = activity_stamp(&shared.activity, app.project_id);
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
         // Tenant backend (untrusted): strip HSTS too — the platform owns transport
         // policy for `*.{domain}`.
         return Ok(relay_upgrade(
-            client_upgrade,
+            out.client_upgrade.take(),
             resp,
             shared,
             true,
             on_activity,
+            Some(life.over()),
         ));
     }
     let status = resp.status();
@@ -232,7 +273,8 @@ pub(crate) async fn forward_request(
     jkbase_wsproxy::sanitize_response_headers(&mut headers, &shared.domain, true, false);
     // Stream the backend body through instead of buffering it in proxy RAM — an
     // object download (or any large tenant response) must not sit wholly in memory.
-    let raw = resp.into_body().map_err(std::io::Error::other).boxed();
+    let raw = resp.into_body().map_err(std::io::Error::other);
+    let raw = UntilOver::new(raw, life.over()).boxed();
     // Wrap streamed bodies so an SSE/chunked stream re-stamps activity per frame (throttled);
     // a short response completes before the throttle re-fires, so this is a no-op for it.
     let body = match on_activity {
@@ -245,4 +287,34 @@ pub(crate) async fn forward_request(
         builder = builder.header(key, value);
     }
     Ok(builder.body(body).unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VmEnds;
+    use std::future::{pending, ready};
+
+    /// Whether any request may still go to another VM hangs on this alone.
+    #[tokio::test]
+    async fn a_connection_that_was_made_counts_though_its_vm_ended() {
+        let refused = || ready(Err::<(), _>(std::io::ErrorKind::ConnectionRefused.into()));
+        let ends = VmEnds::default();
+        let up = ends.life("a");
+        assert!(reached(ready(Ok(())), &up).await.is_ok());
+        assert!(matches!(
+            reached(refused(), &up).await,
+            Err(Failed::Other(_))
+        ));
+        let gap = ends.gap("a");
+        let between = ends.life("a");
+        drop(gap);
+        let r = reached(refused(), &between).await;
+        assert!(matches!(r, Err(Failed::Unreached(_))));
+        ends.over("a");
+        let made = reached(ready(Ok(())), &up).await;
+        assert!(matches!(made, Err(Failed::Stopped)));
+        let r = reached(pending::<std::io::Result<()>>(), &up).await;
+        assert!(matches!(r, Err(Failed::Unreached(_))));
+    }
 }

@@ -61,6 +61,8 @@ socket2 = { version = "0.6", features = ["all"] }
 futures-util = { workspace = true }
 # SO_PEERCRED on the Firecracker api-sock at VM re-adoption time (binds the socket probe to fc_pid).
 libc = "0.2"
+# The numbers of the disk health check, which no guest may guess.
+getrandom = "0.2"
 # Managed mail provisioning (design §4(e), D12): SES v2 with a static key pair from a drop-in, so
 # aws-config's provider chain (SSO, STS, IMDS) isn't linked. Same pins as jkbase-mail.
 aws-sdk-sesv2 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }

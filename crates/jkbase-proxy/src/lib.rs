@@ -19,18 +19,20 @@ mod listen;
 mod mail_setup;
 #[cfg(test)]
 mod tests;
+mod visit;
+mod vm_ends;
 
-use body::{ProxyBody, full_body};
-use forward::{
-    bad_gateway, forward_request, forward_to_api, not_found, not_found_plain, payment_required,
-};
+use body::ProxyBody;
+use forward::{bad_gateway, forward_to_api, not_found, not_found_plain};
 pub use headers::ClientInfo;
 use headers::strip_origin_secret;
 use host::{extract_subdomain, is_platform_host, request_hostname, resolve_domain};
 use listen::{serve_http, serve_http_redirect, serve_https};
+use visit::App;
+pub use vm_ends::{Gap, Life, VmEnds};
 
 use anyhow::Result;
-use hyper::{Request, Response, StatusCode};
+use hyper::{Request, Response};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -192,6 +194,8 @@ pub struct ProxyConfig {
     /// Mail programs may ask `autoconfig.` and `autodiscover.{domain}` how to set themselves up; the
     /// API at `api_addr` answers. `false`: these are names like any other.
     pub mail_setup: bool,
+    /// Told by whoever ends the VMs the visits go to.
+    pub vm_ends: VmEnds,
 }
 
 struct SharedState {
@@ -213,6 +217,7 @@ struct SharedState {
     static_edge: Option<edge::StaticEdge>,
     mail_dav: Option<mail_dav::MailDav>,
     mail_setup: bool,
+    vm_ends: VmEnds,
 }
 
 impl SharedState {
@@ -284,6 +289,7 @@ pub async fn serve(
         static_edge: config.static_edge,
         mail_dav,
         mail_setup: config.mail_setup,
+        vm_ends: config.vm_ends,
     });
 
     // [R-drain] A raw DB relay never EOFs on its own, so on shutdown force-close every live
@@ -474,82 +480,26 @@ async fn proxy_request(
     let Some((host_key, target)) = resolved else {
         return Ok(not_found(&host_key));
     };
-    let project_id = target.project_id;
-    let site = target.site.as_deref();
-
-    // Fast path: VM running. Routes are keyed by host-key too. Activity is recorded per project (the
-    // VM), not per host, and before the table is unlocked: a hibernation has to lock it to take the
-    // route away, so whoever finds a route has stamped it before the VM goes to sleep.
-    let backend_ip = {
-        let table = shared.routes.read().await;
-        let ip = table.get(&host_key).cloned();
-        if ip.is_some() {
-            shared.record_activity(&project_id).await;
-        }
-        ip
+    let app = App {
+        project_id: &target.project_id,
+        host_key: &host_key,
+        site: target.site.as_deref(),
+        client,
     };
 
-    if let Some(ip) = backend_ip {
-        return Ok(edge::answer_running(&shared, &ip, &project_id, site, client, req).await);
+    // Fast path: VM running. Routes are keyed by host-key too.
+    if let Some(backend) = visit::routed(&shared, &app).await {
+        return Ok(edge::answer_running(&shared, &app, backend, req).await);
     }
 
     // Known but not running. Its static files need no VM.
-    if let Some(resp) = edge::answer_sleeping(&shared, &project_id, site, &req).await {
+    if let Some(resp) = edge::answer_sleeping(&shared, app.project_id, app.site, &req).await {
         return Ok(resp);
     }
 
     // Wake the owning project, then forward.
-    let Some(ref cb) = shared.wake_cb else {
-        return Ok(not_found(&host_key));
-    };
-
-    info!(project = %project_id, host = %host_key, "waking hibernated project");
-    match (cb)(project_id.clone()).await {
-        Ok(ip) => {
-            shared.record_activity(&project_id).await;
-            match forward_request(&shared, &ip, &project_id, site, client, req).await {
-                Ok(resp) => Ok(resp),
-                Err(e) => {
-                    error!(project = %project_id, error = %e, "backend failed after wake");
-                    Ok(bad_gateway())
-                }
-            }
-        }
-        Err(WakeError::OverQuota(reason)) => {
-            info!(project = %project_id, %reason, "refusing wake: over quota");
-            Ok(payment_required(&reason))
-        }
-        Err(WakeError::Unavailable(e)) => {
-            error!(project = %project_id, error = %e, "failed to wake project");
-            Ok(Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .header("Content-Type", "text/plain")
-                .header("Retry-After", "5")
-                .body(full_body("project is starting up, please retry"))
-                .unwrap())
-        }
-        Err(WakeError::RateLimited(reason)) => {
-            // Throttled (per-project backoff / plane rate cap) — same client-facing shape as a
-            // transient failure: retry shortly.
-            info!(project = %project_id, %reason, "refusing wake: rate limited");
-            Ok(Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .header("Content-Type", "text/plain")
-                .header("Retry-After", "5")
-                .body(full_body("project is starting up, please retry"))
-                .unwrap())
-        }
-        Err(WakeError::Gone(reason)) => {
-            // No deployable content — don't pretend it's "starting up" (it never will
-            // be) and don't send a short Retry-After that makes clients hammer.
-            info!(project = %project_id, %reason, "refusing wake: project has no deployment");
-            Ok(Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .header("Content-Type", "text/plain")
-                .body(full_body(
-                    "This project has no active deployment. Redeploy it to bring it back online.",
-                ))
-                .unwrap())
-        }
-    }
+    Ok(match visit::woken(&shared, &app).await {
+        Ok(backend) => visit::answer(&shared, &app, backend, req).await.0,
+        Err(refusal) => refusal,
+    })
 }

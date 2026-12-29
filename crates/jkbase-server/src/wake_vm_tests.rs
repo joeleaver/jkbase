@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::vm_ops::TEARDOWN_WAIT;
-use crate::vm_test_host::{AGENT, Guest, Host, until};
+use crate::vm_test_host::{AGENT, ATTACH, Guest, Host, until};
 use crate::wake::wake_db_reach;
 use jkbase_control::store::{DomainKind, DomainRecord, DomainStatus};
 use jkbase_proxy::WakeError;
@@ -400,4 +400,33 @@ async fn a_delete_outwaits_a_boot_that_is_stuck() {
     a.h.assert_gone(a.id).await;
     let plat = a.h.plat().await;
     assert!(plat.store.get_vm_allocation(a.id).unwrap().is_none());
+}
+
+/// Who already waits for the VM a deploy boots is served by it: its start ends no visits.
+#[tokio::test]
+async fn a_deploy_keeps_the_visits_that_wait_for_its_vm() {
+    let (h, id) = (Host::new(), "wvt-waits");
+    let (_guest, disk) = h.sleeping(id, &[ATTACH]).await;
+    h.unallocate(id).await;
+    let ends = h.plat().await.vm_ends.clone();
+    let before = ends.life(id);
+    let deploy = tokio::spawn(h.wake(id));
+    until("attach", async || disk.attaching.load(SeqCst)).await;
+    assert!(before.has_stopped());
+    let waiting = ends.life(id);
+    disk.go.add_permits(1000);
+    deploy.await.unwrap().unwrap();
+    assert!(!waiting.has_stopped() && !waiting.over().is_cancelled());
+}
+
+/// A VM that boots without its snapshot doesn't know the connections the sleep left open.
+#[tokio::test]
+async fn a_cold_boot_ends_what_the_sleep_left_open() {
+    let (h, id) = (Host::new(), "wvt-frozen");
+    let _stand_ins = h.sleeping(id, &[]).await;
+    let ends = h.plat().await.vm_ends.clone();
+    let frozen = ends.life(id);
+    ends.asleep(id);
+    h.wake(id).await.unwrap();
+    assert!(frozen.over().is_cancelled());
 }
