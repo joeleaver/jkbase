@@ -329,6 +329,7 @@ fn json_response(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::container_supervisor::test_support::free_port;
     use tokio::net::TcpListener;
 
     /// A fake engine on an ephemeral port: records each request's method, path, authorization
@@ -431,9 +432,7 @@ mod tests {
     /// The first request after a boot comes before rhypedb listens.
     #[tokio::test]
     async fn engine_request_waits_for_an_engine_that_is_starting() {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        drop(l);
+        let addr = SocketAddr::from(([127, 0, 0, 1], free_port().await));
         let early = tokio::spawn(engine_request(
             addr,
             "GET",
@@ -463,9 +462,7 @@ mod tests {
     /// wait for one that is starting has an end, and passes at once.
     #[tokio::test(start_paused = true)]
     async fn engine_request_engine_down_is_bad_gateway() {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead = l.local_addr().unwrap();
-        drop(l);
+        let dead = SocketAddr::from(([127, 0, 0, 1], free_port().await));
         let err = engine_request(
             dead,
             "POST",
@@ -577,9 +574,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn rewrite_covers_engine_down_releases_the_claim() {
         static RUNNING: AtomicBool = AtomicBool::new(false);
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead = l.local_addr().unwrap();
-        drop(l);
+        let dead = SocketAddr::from(([127, 0, 0, 1], free_port().await));
         let resp = run_rewrite_covers(dead, "t".into(), &RUNNING).await;
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
         wait_released(&RUNNING).await;

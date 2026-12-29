@@ -316,7 +316,9 @@ Check:
   `dig +short MX unsub.<SUFFIX> @9.9.9.9`, run from another machine (prod reaches
   no outside resolver over UDP), returns `10 mx.jkbase.app.`
 Undo: `sudo rm /etc/systemd/system/jkbase.service.d/50-mail.conf`, `daemon-reload`, then restart
-`jkbase` (step 0.3 first). The records already published stay in the zone, harmless, until you
+`jkbase` (step 0.3 first). Before a second try, leave the server running without the settings for at least 6 minutes, or
+the first pass asks SES for an identity under the default suffix (`unsub.m.jkbase.app`; SES only, never DNS). Once a
+project is approved, use step 11's "server side" instead. The records already published stay in the zone, harmless, until you
 delete the `unsub.`/`dkim`/`bounce` records under `SUFFIX` by hand. The `mx.` cert stays in
 `certs/`.
 
@@ -486,7 +488,7 @@ Check:
 
 ## 10. DLQ alarm (new AWS resources)
 
-Nothing here exists yet. There are three new resources, all in `ca-central-1`: an SNS topic for ops
+Done on 2026-12-29, except Joe's confirmation click and the test alarm. There are three new resources, all in `ca-central-1`: an SNS topic for ops
 alarms, an e-mail subscription to it (Joe clicks the confirmation link AWS sends), and the alarm. A
 second alarm (10.3) is also required. Cost: about $0.10/month per alarm. E-mail notifications are within the
 SNS free tier.
@@ -548,16 +550,34 @@ back to `OK`. Undo: `DeleteAlarms`, `Unsubscribe`, `DeleteTopic`.
 
 | What | Command | Effect |
 |---|---|---|
-| All outbound, now | `JKBASE_ADMIN_TOKEN=$(cat ~/.jkbase/admin-token) jkbase mail outbound global-pause on --note "<why>"` | Every send is refused or held. Spooled mail waits (it expires at 24 h). `off` resumes. |
+| All outbound, now | `JKBASE_ADMIN_TOKEN=$(cat ~/.jkbase/admin-token) jkbase mail outbound global-pause on --note "<why>"` | Every send is refused or held. Spooled mail waits (it expires at 24 h). `off` resumes, but until the fix is released, **mail sent in the first half minute or so is lost**: see below. |
 | One project | `… jkbase mail outbound pause <project> [--stream marketing]` | Just that project. |
 | One project, all mail | `… jkbase mail approval revoke <project> --note "<why>"` | Its records leave DNS, its SES tenant is torn down, sends and new inbound are refused, accepted inbound is held (unless the app no longer takes it). Nothing is deleted; `approve` restores it. |
 | Inbound, from outside | `sudo ufw delete allow in on eno1 to any port 25 proto tcp` | New :25 connections from the internet are dropped. Senders retry for days, so nothing is lost; mailto unsubscribes wait with them. If :25 stays shut for long, drop `JKBASE_MAIL_INBOUND_MX` (restart) so new marketing mail stops naming the mailto address. |
 | The whole edge | `sudo systemctl stop jkbase-mail-smtp.socket jkbase-mail-submission.socket jkbase-mail.service` | Stop the **sockets too**. A socket left running starts the service again on the next connection. The spool stays in `/var/lib/jkbase-mail/spool`. |
 | Keep it off across reboots | `sudo systemctl disable jkbase-mail.service jkbase-mail-smtp.socket jkbase-mail-submission.socket` | |
-| Server side | remove `50-mail.conf`, `daemon-reload`, restart `jkbase` (step 0.3 first) | No edge socket, no publishing. |
+| Server side | in `/var/jkbase/mail.env`, take out `JKBASE_MAIL_SOCKET`, `_EDGE_UID`, `_EDGE_ADDR`, `_DNS_ZONE_ID` and `_DNS_TOKEN_FILE`; restart `jkbase` (step 0.3 first) | No edge socket, no publishing. SES set-up stays in step with the store, and jkbase's own mail identity keeps its key. |
+| Server side, SES too | also take out the two `JKBASE_MAIL_SES_CONTROL…`/`_EVENTS…` lines, but **keep `JKBASE_MAIL_DNS_SUFFIX`** | Until SES is back, change no approval, pause or mail domain: see below. |
 | DNS token | roll or delete it in Cloudflare | The reconciler retries with backoff; nothing breaks. |
 
-Turn it back on in the reverse order: enable and start the sockets, then the service, then ufw.
+Turn it back on in the reverse order: the server's settings, then enable and start the sockets, then the service, then ufw.
+
+**After lifting a pause, wait a minute before sending.** The server accepts mail at once, but tells SES up to about 30 s
+later (one provisioning pass per 30 s). Until then SES answers `MessageRejected`, which the edge takes as final: the
+mail log says `failed`, and nothing is retried. Seen on production on 2026-12-29 with two test messages. **Fixed in the
+code, but production (`9f597abb`) keeps the fault until a release with the fix**, server included: a new edge alone doesn't
+cure it. From then on such mail waits for SES and goes out by itself, within a minute or two if it hasn't waited long.
+Mail that was held longer is asked about less often, every 5 min at most, so it can go up to 5 min after SES is ready.
+Meanwhile `jkbase mail log` says `waiting:` and why. The pass has run when `jkbase`'s log shows `mail provisioning pass`
+with `pause_changes` above 0.
+
+**Why not simply remove `50-mail.conf`?** Two side effects, read from the code (2026-12-29), to be fixed there:
+- Without the suffix the server falls back to `m.<domain>` and replaces its one stored mail identity
+  (`ensure_platform_identity`). Switching on again makes a new DKIM key. SES gets it within about 5 minutes and DNS is
+  updated in its own loop, and resolvers may hold the old key for its TTL (300 s). In between, jkbase's own letters from
+  `unsub.<SUFFIX>` (re-subscribe confirmations, notices about held mail) can fail DKIM. Apps' mail has its own keys and isn't affected.
+- Without the SES settings a stand-in provider records every set-up step as done without calling SES. A domain
+  added then is never created at SES; a project revoked then leaves its tenant there; a pause set then holds in jkbase but not at SES.
 
 ## After activation
 
@@ -575,13 +595,13 @@ Turn it back on in the reverse order: enable and start the sockets, then the ser
   cd ~/jkbase && git pull --ff-only && source ~/.cargo/env && source tools/join-ops-cgroup.sh
   cargo build --release -p jkbase-mail 2>&1 | tail -3
   sudo install -m 0755 -o root -g root target/release/jkbase-mail /usr/local/bin/jkbase-mail
+  sudo jkbase-start-check judge edge    # must pass before the restart
   sudo systemctl restart jkbase-mail && systemctl is-active jkbase-mail
   ```
   Then run `./tools/deploy-server.sh ubuntu@54.39.17.150` from Joe's machine. Its `git pull` is
   then a no-op, so the server is built from the same commit as the edge. Never run the deploy alone
   on a commit that changes the edge/server protocol.
-- Update §9's M6 row and the Overboard epic, and keep the DLQ alarm's runbook link true.
-- Write the journal entry (it's a first: mail live on jkbase).
+- Keep the DLQ alarm's runbook link true.
 
 ## Record
 
@@ -598,6 +618,24 @@ All times UTC, 2026-12-29.
 | 3.5 | Events queue retention (04:50) | 1209600, read back. The queue and its DLQ were empty. |
 | 5 | A record for `mx.jkbase.app` | In place. |
 | 7.1 | Project `mail-smoke`, `SMOKE_TOKEN`, DNS records (A, ownership, DMARC), domain verified (about 04:43) | Domain active. App not deployed. |
-| Rehearsal | Steps 3.4 and 6.1 on a test machine (systemd 259) | Units verified; the sockets opened; the edge didn't start (key file mode, above). Step 4 wasn't reached. To be repeated with the fix. |
+| Rehearsal 1 | Steps 3.4 and 6.1 on a test machine (systemd 259) | Units verified; the sockets opened; the edge didn't start (key file mode, fixed in PR 347). |
+| Rehearsal 2 | Step 4 in the release lab, with dummy keys and no way out | The server started with the settings, refused a loose token file, went back, on again, and off again. About 7,850 visits, none failed. |
+| Rehearsal 3 | Step 6.1 and the whole edge's switch-off, against that server (05:46) | The edge started, answered on :25 through the server, outlived a restart of the server, restarted, and stopped cleanly. Not covered: AWS, a VM on :587, systemd 255. |
+| 10 | SNS topic and both alarms | Created and read back; both `OK` after the tests. The e-mail subscription waits for Joe's click. |
 
-Not run yet: 1, 3.4, 4, 6 (ufw and the edge), the rest of 7, 8 to 11.
+| 4 | Settings written 07:09:51, restart 07:11:26 | DNS provider ready, 4 records created, 0 failed. Certificate for `mx.jkbase.app` arrived (to 2027-03-29). SES identity for `unsub.m.jkhost.app` created 07:16:37. |
+| 1 | Edge built from `9f597abb`, in a checkout of its own (`~/jkbase-mail-src`), not `~/jkbase` | 3 min 56 s. The server went to the same commit at 07:24:01. |
+| 3.4 | Units installed (07:30:13) | Verified; the drop-in differs from the unit only by the submission flags. |
+| 6.1 | Edge started and enabled (07:30:24) | All three units active, right addresses, STARTTLS certificate installed, no errors, `jkbase` untouched. |
+| 6.2 | ufw opened for port 25 (about 07:32) | 4 of 6 outside places connected; 2 timed out. A foreign recipient gets `550 relay not permitted`. |
+| 7.1 to 7.4 | App deployed, mail approved, domain added and verified, outbound approved (07:32 to 07:34) | SES tenants and identity created, 3 records published, 0 failed. Read at SES afterwards: verified, DKIM `SUCCESS`, MAIL FROM `SUCCESS`. |
+| 7.5 | Simulator sends (07:36 and 07:37) | `delivery` and `bounce` in the mail log; the bounce address is suppressed. After all the tests, the events queue and its DLQ were both empty. |
+| 7.6 | Marketing to the simulator (07:39) | Delivered. The `List-Unsubscribe` headers weren't read. |
+| 7.7, 8 | The app to its own address, by the API and by :587 (07:37) | Both arrived signed (`sig ok`), with SPF, DKIM (`d=mailtest.joeleaver.com`) and DMARC passing. An address not in `recipients` gets `550`. SES also mails a bounce notice to the `from` address, so the app gets those too. |
+| 9 | :587 from the app's VM (07:37) | `250 2.0.0 queued`, delivered. From the host itself: nothing. Not tried: an unapproved project's VM. |
+| 11 | Global pause on and off (07:38) | On: sends get 401. Off: the first two messages were rejected by SES for good (see step 11). Fine from 07:39 on. |
+| 11 | Whole edge stopped and started (07:38) | All ports closed, `mail.jkbase.app` answered 502, clean stop; back in seconds, same `jkbase` process. |
+
+Not run: the test alarm (it waits for Joe's click), a message to a real inbox or from Gmail (optional, Joe's), and on
+production the other rows of step 11: per-project pause, revoke, closing ufw, disabling the units, the server side
+(rehearsed in the lab only) and the DNS token.

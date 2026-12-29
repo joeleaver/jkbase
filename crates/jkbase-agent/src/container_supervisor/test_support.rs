@@ -1,16 +1,17 @@
 //! Test fixtures for code that routes to a server process or waits on its readiness.
 
-use super::{ContainerSupervisor, ManagedServer, ServerManifest};
+use super::start::Spec;
+use super::{ContainerSupervisor, ServerManifest};
 use crate::log_sink::LogSink;
+use anyhow::Result;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
-use tokio::sync::RwLock;
 
 /// A port nothing is listening on, and that nothing else in the test run will be handed. A port
 /// picked with `bind(:0)` and released is back in the kernel's pool: a parallel test's own
@@ -61,7 +62,9 @@ pub(crate) fn alive_child() -> Child {
 
 /// A supervisor of `servers` (name, port), in that order, each with a stand-in process.
 pub(crate) fn supervising(servers: &[(&str, u16)]) -> ContainerSupervisor {
-    let server = |&(name, port): &(&str, u16)| {
+    let containers =
+        ContainerSupervisor::new(PathBuf::new(), HashMap::new(), Arc::new(LogSink::new()));
+    for &(name, port) in servers {
         let manifest = ServerManifest {
             port,
             cmd: Vec::new(),
@@ -70,10 +73,98 @@ pub(crate) fn supervising(servers: &[(&str, u16)]) -> ContainerSupervisor {
             health_check: None,
             volumes: Vec::new(),
         };
-        ManagedServer::new(name.into(), manifest, PathBuf::new(), None, alive_child())
-    };
-    ContainerSupervisor {
-        servers: RwLock::new(servers.iter().map(server).collect()),
-        ..ContainerSupervisor::new(PathBuf::new(), HashMap::new(), Arc::new(LogSink::new()))
+        let spec = Spec {
+            name: name.into(),
+            manifest,
+            rootfs_dir: PathBuf::new(),
+            layers: None,
+        };
+        containers.supervise(spec, alive_child());
+    }
+    containers
+}
+
+impl ContainerSupervisor {
+    /// Starts servers by `spawn` from now on.
+    pub(super) fn starting_by(
+        mut self,
+        spawn: impl Fn(&Spec) -> Result<Child> + Send + Sync + 'static,
+    ) -> Self {
+        self.spawn = Arc::new(spawn);
+        self
+    }
+
+    /// Of a server's process, while it has one that isn't reaped.
+    pub(super) fn pid(&self, name: &str) -> Option<i32> {
+        let servers = self.servers();
+        let server = servers.iter().find(|s| s.name == name).unwrap();
+        Some(server.process.as_ref()?.id()? as i32)
+    }
+
+    /// End `name`'s process, and wait until it has. Nobody reaps it before the next health pass.
+    pub(crate) fn end(&self, name: &str) {
+        let pid = self.pid(name).unwrap();
+        kill_now(pid);
+        // SAFETY: an all-zero `siginfo_t` is valid, and lives until the call returns.
+        let ended = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let id = pid as libc::id_t;
+            libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT)
+        };
+        assert_eq!(ended, 0);
+    }
+}
+
+/// Whether `pid` still exists, unreaped included.
+pub(super) fn exists(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+pub(super) fn kill_now(pid: i32) {
+    // SAFETY: a child of this test, not reaped yet.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+}
+
+pub(crate) async fn until(what: &str, mut is: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !is() {
+        assert!(Instant::now() < deadline, "not in time: {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A disk that hangs, for the starts of one server: each waits until the test lets one through.
+/// Dropped, they fail.
+pub(crate) struct Hanging {
+    let_through: mpsc::Sender<()>,
+    begun: Arc<AtomicUsize>,
+}
+
+impl Hanging {
+    /// `containers`, whose starts of `name` hang.
+    pub(crate) fn start_of(
+        name: &'static str,
+        containers: ContainerSupervisor,
+    ) -> (ContainerSupervisor, Self) {
+        let (let_through, wait) = mpsc::channel();
+        let (wait, begun) = (Mutex::new(wait), Arc::new(AtomicUsize::new(0)));
+        let count = begun.clone();
+        let containers = containers.starting_by(move |spec| {
+            if spec.name == name {
+                count.fetch_add(1, Ordering::SeqCst);
+                wait.lock().unwrap().recv()?;
+            }
+            Ok(alive_child())
+        });
+        (containers, Self { let_through, begun })
+    }
+
+    pub(crate) fn begun(&self) -> usize {
+        self.begun.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn let_one_through(&self) {
+        self.let_through.send(()).unwrap();
     }
 }

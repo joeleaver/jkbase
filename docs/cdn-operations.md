@@ -224,12 +224,10 @@ gives it a budget. So **before the server runs with the key again**:
 - One project: `jkbase cdn off`. Files come from jkbase again and count against its bandwidth. The zone stays the project's.
 - Everything: switch each project off, wait until `jkbase cdn` says off for all, then remove both settings and restart.
   Don't remove them first: nobody would then watch the zones, and only their caps would hold.
-- An older server version ignores the CDN's records, and so has the same effect as removing the settings. **It also makes no
-  backups of the control store:** its snapshots refuse tables they don't know, and the CDN's stay in the store once this
-  version has run. That can't be changed in versions already released. So go back only for as long as it takes, and copy the
-  store by hand with the server stopped. From this version on, a snapshot copies unknown tables whole, so after going back to it from
-  a later one, copies are still made. But the keeper's check, if built from the older version, answers "could not tell" about them, and
-  `restore-control` refuses them until it is run with a server at least as new as the newest that ever ran on the store.
+- An older server version ignores the CDN's records, and so has the same effect as removing the settings. The CDN's tables stay in the
+  store once this version has run. **A server from before joeleaver/jkbase#361 then makes no backups of the control store:** go back to one
+  only for as long as it takes, and copy the store by hand with the server stopped. A later one copies the tables whole; how its
+  copies are checked and restored: [keeper.md](keeper.md#after-going-back-to-an-older-server).
 - Emergency, a zone must stop now: `jkbase cdn budget --project NAME --set 0`. It blocks the zone and sets the cap to 1 byte,
   each tried even if the other fails; either stops the zone. If one failed, the command says what holds. If neither
   did, or the server is down, do it in the provider's dashboard. **A server that runs opens a zone blocked by hand again** while its

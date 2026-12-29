@@ -5,6 +5,7 @@ mod console;
 mod db_engine;
 mod db_reach;
 mod db_restore;
+mod disk_check;
 use db_reach::{DB_LEG_MAX_CONNS, RHYPEDB_HTTP_PORT, RHYPEDB_TCP_PORT, db_leg_loopback_proxy};
 mod container_supervisor;
 mod dmverity;
@@ -42,6 +43,8 @@ use tracing::{error, info, warn};
 struct AgentState {
     serve_dir: PathBuf,
     functions_dir: PathBuf,
+    /// At boot, which is when it is loaded: the health answer looks at no disk.
+    functions_dir_exists: bool,
     functions: FunctionRuntime,
     containers: Arc<ContainerSupervisor>,
     /// The one process-wide log sink (server output + function egress events),
@@ -50,6 +53,8 @@ struct AgentState {
     log_sink: Arc<LogSink>,
     /// This deployment's routes and static sites; `jkbase_routing` decides with them.
     tables: jkbase_routing::Tables,
+    /// Whether this VM's data disk still takes a write, for a host that asks.
+    disk: disk_check::DiskCheck,
     /// Host→agent managed-DB reach-plane splice secret ([R3]), read from the host-authored
     /// `_db_reach.json`. `Some` only for a project with a managed DB; the `/_jkbase/db`
     /// handler verifies it before splicing (a `None`/mismatch fails closed).
@@ -110,6 +115,7 @@ async fn main() -> Result<()> {
     let servers_dir = serve_dir.join("_servers");
 
     let mut mounted = MountedLayers::default();
+    let mut data_disk = None;
     if is_pid1() {
         mount_content_drive(serve_dir.to_str().unwrap_or("/srv/www"));
         // The metadata image carries _layers.json describing this boot's device
@@ -120,7 +126,7 @@ async fn main() -> Result<()> {
                 // (the fixed /dev/vdc slot is now a layer, not a data disk), then
                 // compose the erofs layer stack.
                 if let Some(dev) = rl.data_device.as_deref() {
-                    mount_data_disk(Some(dev));
+                    data_disk = mount_data_disk(Some(dev));
                 }
                 // Fail-closed on a newer-than-known contract: an image whose schema
                 // exceeds what this agent understands may carry integrity semantics
@@ -140,7 +146,7 @@ async fn main() -> Result<()> {
             }
             None => {
                 // Legacy flat content image: data disk at the fixed /dev/vdc slot.
-                mount_data_disk(None);
+                data_disk = mount_data_disk(None);
             }
         }
     }
@@ -224,7 +230,7 @@ async fn main() -> Result<()> {
         layer_map,
         log_sink.clone(),
     ));
-    if let Err(e) = containers.start_all().await {
+    if let Err(e) = containers.start_all() {
         error!(error = %e, "failed to start server containers");
     }
 
@@ -273,16 +279,13 @@ async fn main() -> Result<()> {
                 // host-authored like the admin token — never a tenant source file. Baked only when
                 // the project opts into `[database].rules`; absent ⇒ rules-off.
                 let jwks = db_reach.jwks.as_deref().map(str::as_bytes);
-                if let Err(e) = containers
-                    .start_database(
-                        db_admin_token.as_deref(),
-                        &schema,
-                        rules.as_deref(),
-                        jwks,
-                        lowerdirs,
-                    )
-                    .await
-                {
+                if let Err(e) = containers.start_database(
+                    db_admin_token.as_deref(),
+                    &schema,
+                    rules.as_deref(),
+                    jwks,
+                    lowerdirs,
+                ) {
                     error!(error = %e, "failed to start managed database");
                 }
             }
@@ -340,7 +343,7 @@ async fn main() -> Result<()> {
         );
     }
 
-    if has_mail || containers.is_supervising().await {
+    if has_mail || containers.is_supervising() {
         let containers_for_health = containers.clone();
         tokio::spawn(async move {
             loop {
@@ -375,11 +378,13 @@ async fn main() -> Result<()> {
 
     let state = Arc::new(AgentState {
         serve_dir,
+        functions_dir_exists: functions_dir.exists(),
         functions_dir,
         functions,
         containers,
         log_sink,
         tables,
+        disk: disk_check::DiskCheck::new(data_disk),
         db_splice_secret,
         db_admin_token,
     });

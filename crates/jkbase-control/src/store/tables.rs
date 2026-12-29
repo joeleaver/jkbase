@@ -416,8 +416,8 @@ pub(super) const CDN_USAGE: TableDefinition<&str, &[u8]> = TableDefinition::new(
 pub(super) const CDN_PURGES: TableDefinition<&str, &[u8]> = TableDefinition::new("cdn_purges");
 
 /// Every `&str → &[u8]` table. [`super::Store::open`] creates them all and
-/// [`super::Store::snapshot_to`] copies them all: a table missing here is neither, and a snapshot
-/// of a store holding one it doesn't know fails rather than leave it out of a backup.
+/// [`super::Store::snapshot_to`] copies them all: a table missing here is neither made nor
+/// known, so a copy that holds one is marked and no restore takes it.
 pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     PROJECTS,
     VM_ALLOCATIONS,

@@ -226,6 +226,9 @@ pub struct LogEntry {
     pub created_unix: u64,
     #[serde(flatten)]
     pub state: crate::store::SendState,
+    /// Why it hasn't gone yet, and since when.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<crate::store::Waiting>,
     /// Provider outcomes seen, `kind:recipient`.
     pub outcomes: Vec<String>,
 }
@@ -245,6 +248,7 @@ impl From<SendRecord> for LogEntry {
             size: r.size,
             created_unix: r.created_unix,
             state: r.state,
+            waiting: r.waiting,
             outcomes: crate::store::provider_outcomes(r.outcomes),
         }
     }
