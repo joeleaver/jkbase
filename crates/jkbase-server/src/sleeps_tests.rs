@@ -5,7 +5,7 @@ use crate::mail_vm::unproven_tests::Disk;
 use crate::self_fence::{Fenced, self_fence_project};
 use crate::vm_lock::lock_vm;
 use crate::vm_ops::{deploy, drop_dedicated_db, teardown};
-use crate::vm_test_host::make_unbootable;
+use crate::vm_test_host::{make_unbootable, skip, until};
 use jkbase_control::api::{DbDropOutcome, DeployCommit};
 use stand_in::{Makes, USED, Vm};
 use std::cell::Cell;
@@ -18,6 +18,8 @@ mod stand_in;
 mod copied_disk;
 
 const SOON: Duration = Duration::from_secs(8);
+/// To [`skip`] once somebody waits. The kill that follows is a real one, by the real clock.
+const MOST_GRACE: Duration = GRACE.saturating_sub(Duration::from_millis(100));
 
 /// Whose snapshot is being written, by [`Writing`].
 async fn writing(vm: &Vm) -> (Writing, Vec<String>) {
@@ -85,6 +87,10 @@ async fn a_firecracker_that_is_given_up_counts_as_a_writer_until_it_is_dead() {
         }
         assert_eq!(all.now(), [id]);
         vm.platform.lock().await.sleeps.call_off(id);
+        if makes == Makes::ResumeHangs {
+            until("told to go on", async || vm.resumed()).await;
+        }
+        skip(MOST_GRACE).await;
         while vm.alive() {
             // Asked first: it may die in between.
             let now = all.now();
@@ -160,6 +166,9 @@ async fn a_mail_vm_sleeps_once_its_disk_is_written_out() {
         }
         let free = timeout(Duration::from_millis(1500), vm.state()).await;
         assert_eq!(free.expect("locked"), Some(VmLifecycle::Hibernating));
+        // The end of the stuck one tries again, which needn't take as long.
+        disk.pages.store(0, SeqCst);
+        skip(Duration::from_millis(2900)).await;
         assert!(sleep.await.unwrap(), "{id}: not begun");
         let plat = vm.platform.lock().await;
         let asleep = plat.store.get_snapshot_meta(id).unwrap().is_some();
@@ -266,6 +275,7 @@ async fn an_idle_vm_that_must_stop_by_now_doesnt_copy_on() {
     let sleep = vm.sleep(false);
     vm.copying().await;
     assert!(vm.sleep(true).await.unwrap());
+    skip(MOST_GRACE).await;
     assert!(timeout(GRACE * 3, sleep).await.expect("soon").unwrap());
     vm.assert_stopped().await;
     assert!(!vm.resumed());
@@ -412,7 +422,7 @@ async fn nobody_waits_long_for_a_firecracker_that_doesnt_answer() {
         ("sleeps-busy-dv", Makes::Hangs, false, false),
         ("sleeps-busy-dq", Makes::Hangs, false, true),
     ];
-    let all = cases.map(|(id, makes, room, must_stop)| async move {
+    let waited_for = cases.map(|(id, makes, room, must_stop)| async move {
         let vm = Vm::running(id, makes).await;
         vm.platform.lock().await.sleeps.room_in_test = Some(room);
         let sleep = vm.sleep(false);
@@ -429,6 +439,11 @@ async fn nobody_waits_long_for_a_firecracker_that_doesnt_answer() {
         } else {
             vm.platform.lock().await.sleeps.call_off(id);
         }
+        (id, vm, sleep)
+    });
+    let waited_for = futures_util::future::join_all(waited_for).await;
+    skip(MOST_GRACE).await;
+    let all = waited_for.into_iter().map(|(id, vm, sleep)| async move {
         let ended = timeout(SOON, sleep).await;
         assert!(ended.unwrap_or_else(|_| panic!("{id}: no end")).unwrap());
         vm.assert_stopped().await;
@@ -450,6 +465,7 @@ async fn a_resume_that_isnt_answered_holds_nobody_up() {
     let lock = timeout(GRACE / 2, vm.platform.lock()).await;
     drop(lock.expect("the platform is free"));
     assert!(!sleep.is_finished());
+    skip(MOST_GRACE).await;
     assert!(timeout(SOON, sleep).await.expect("an end").unwrap());
     vm.assert_stopped().await;
 }
@@ -473,7 +489,11 @@ async fn a_sleep_lets_go_of_the_lock_at_any_stage() {
         ("sleeps-lock-copy", Makes::Endless, ""),
         ("sleeps-lock-up", Makes::ResumeHangs, ""),
     ];
+    // Time skipped for one is skipped for all: only once those that get up have done so.
+    let only_hung = tokio::sync::Barrier::new(stages.len());
+    let only_hung = &only_hung;
     let all = stages.map(|(id, makes, stage)| async move {
+        let hangs = matches!(makes, Makes::Hangs | Makes::ResumeHangs);
         let vm = Vm::running(id, makes).await;
         let sleep = vm.sleep(false);
         match stage {
@@ -483,14 +503,20 @@ async fn a_sleep_lets_go_of_the_lock_at_any_stage() {
         let answered = async {
             tokio::time::sleep(Duration::from_millis(200)).await;
             vm.let_pause();
+            if hangs && only_hung.wait().await.is_leader() {
+                skip(GRACE - Duration::from_millis(500)).await;
+            }
         };
         let (lock, ()) = tokio::join!(lock_vm(&vm.platform, id, SOON), answered);
         lock.unwrap_or_else(|| panic!("{id}: still locked"));
         assert!(sleep.await.unwrap());
-        if matches!(makes, Makes::Hangs | Makes::ResumeHangs) {
+        if hangs {
             vm.assert_stopped().await;
         } else {
             vm.assert_goes_on().await;
+            if only_hung.wait().await.is_leader() {
+                skip(GRACE - Duration::from_millis(500)).await;
+            }
         }
     });
     futures_util::future::join_all(all).await;

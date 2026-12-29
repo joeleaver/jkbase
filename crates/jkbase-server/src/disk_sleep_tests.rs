@@ -115,6 +115,7 @@ async fn a_switch_that_hangs_ends_the_vm_once_somebody_waits() {
     let sleep = vm.sleep(false);
     vm.asked_for("PATCH /drives/data").await;
     vm.platform.lock().await.sleeps.call_off(vm.id);
+    skip(MOST_GRACE).await;
     assert!(timeout(GRACE * 3, sleep).await.expect("soon").unwrap());
     vm.assert_stopped().await;
     assert_eq!(vm.steps(), [&TO_SNAPSHOT[..4], &["VM dead"]].concat());
