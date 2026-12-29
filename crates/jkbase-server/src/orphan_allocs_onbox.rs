@@ -67,6 +67,7 @@ fn platform(env: &Env, store: Store) -> Arc<Mutex<PlatformState>> {
         vm_incarnations: Incarnations::default(),
         vm_locks: Default::default(),
         mail_steps: Default::default(),
+        own_traffic: Default::default(),
         fc_stopping: HashMap::new(),
         closing: false,
         sleeps: Default::default(),

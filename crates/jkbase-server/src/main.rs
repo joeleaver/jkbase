@@ -29,6 +29,7 @@ mod deploy;
 mod deploy_gate;
 mod deploy_slots;
 mod disk_copier;
+mod disk_health;
 mod disk_io_priority;
 mod disk_leave;
 mod disk_moves;
@@ -315,6 +316,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         wake_failures: HashMap::new(),
         vm_locks: Default::default(),
         mail_steps: Default::default(),
+        own_traffic: Default::default(),
         fc_stopping: HashMap::new(),
         closing: false,
         sleeps: Default::default(),
@@ -532,6 +534,8 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
 
     // Probe every Running VM's agent; record + restart one that stops answering (2026-12-11).
     agent_watchdog::spawn(planes.platform.clone(), state.clone());
+    // Beside it, and not part of it: this one only looks and tells.
+    disk_health::spawn(&planes.platform).await;
 
     // Managed mail: jkbase's own DNS records under `m.{domain}` and the delivery provider made to
     // match the control store, the send-ledger GC, and the mail edge's policy socket.
@@ -588,6 +592,8 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     // Set by shutdown_signal's upgrade branch so the post-serve code knows to exit(0) (never
     // unwind) rather than fall through to a normal return.
     let upgrade_kind = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Cancelled once the storage indexes are ready for the successor, or time is up for them.
+    let indexes_ready = tokio_util::sync::CancellationToken::new();
     let serve_res = axum::serve(listener, router)
         .with_graceful_shutdown({
             let signal = shutdown_signal(
@@ -598,6 +604,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
                 storage_shutdown.clone(),
                 auth_shutdown.clone(),
                 upgrade_kind.clone(),
+                indexes_ready.clone(),
                 l4_registry.clone(),
             );
             let slow_stop = slow_stop.clone();
@@ -620,6 +627,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
             let _ = storage_join.await; // axum storage graceful drain returns
             let _ = auth_join.await; // axum jkbase-auth graceful drain returns
             boot::slow_tier::stopped(slow_passes).await; // a move in flight discards its rows
+            indexes_ready.cancelled().await; // before DRAIN_GRACE from the SIGTERM ends
         })
         .await;
         // exit(0): survivors live in the jkbase-runtime cgroup, adopted by the successor; the open

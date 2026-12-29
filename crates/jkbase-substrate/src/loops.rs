@@ -273,7 +273,7 @@ impl Loops {
 const ENODEV: i32 = 19;
 
 /// Whether `file`, the kernel's name for a loop's file, is `img` (`want`: its identity).
-fn names(file: &Path, img: &Path, want: Option<(u64, u64)>) -> bool {
+pub(crate) fn names(file: &Path, img: &Path, want: Option<(u64, u64)>) -> bool {
     match identity(file) {
         Ok(is) => Some(is) == want,
         // A path that leads nowhere from here (a deleted file's ends in " (deleted)", so it isn't

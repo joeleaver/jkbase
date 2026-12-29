@@ -160,7 +160,7 @@ pub(crate) async fn metering_loop(
 
         // Snapshot everything we need under one platform lock, then release it
         // before any /proc, /sys, or filesystem I/O.
-        let (running_pids, allocs, projects, data_dir, store) = {
+        let (running_pids, allocs, projects, data_dir, store, own_traffic) = {
             let plat = platform.lock().await;
             let running_pids: Vec<(String, u32)> = plat
                 .vm_states
@@ -193,6 +193,7 @@ pub(crate) async fn metering_loop(
                 projects,
                 plat.data_dir.clone(),
                 plat.store.clone(),
+                plat.own_traffic.clone(),
             )
         };
 
@@ -203,13 +204,8 @@ pub(crate) async fn metering_loop(
                 cpu.insert(id.clone(), state.cpu_delta(id, *pid, cur));
             }
         }
-        // Bandwidth deltas from each project's TAP.
-        let mut bw: HashMap<String, (u64, u64)> = HashMap::new();
-        for (id, tap) in &allocs {
-            if let Some((rx, tx)) = metering::read_tap_bytes(tap) {
-                bw.insert(id.clone(), state.tap_delta(id, tap, rx, tx));
-            }
-        }
+        // Bandwidth deltas from each VM's TAP, less what the host itself asked over it.
+        let mut bw = state.tap_deltas(own_traffic.take(), &allocs, metering::read_tap_bytes);
 
         if let Some(edge) = &static_edge {
             add_edge_bytes(&mut bw, edge.meter().drain());

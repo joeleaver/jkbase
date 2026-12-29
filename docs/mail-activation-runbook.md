@@ -550,7 +550,7 @@ back to `OK`. Undo: `DeleteAlarms`, `Unsubscribe`, `DeleteTopic`.
 
 | What | Command | Effect |
 |---|---|---|
-| All outbound, now | `JKBASE_ADMIN_TOKEN=$(cat ~/.jkbase/admin-token) jkbase mail outbound global-pause on --note "<why>"` | Every send is refused or held. Spooled mail waits (it expires at 24 h). `off` resumes, but until the fix is released, **mail sent in the first half minute or so is lost**: see below. |
+| All outbound, now | `JKBASE_ADMIN_TOKEN=$(cat ~/.jkbase/admin-token) jkbase mail outbound global-pause on --note "<why>"` | Every send is refused or held. Spooled mail waits (it expires at 24 h). `off` resumes; mail goes once SES knows, see below. |
 | One project | `… jkbase mail outbound pause <project> [--stream marketing]` | Just that project. |
 | One project, all mail | `… jkbase mail approval revoke <project> --note "<why>"` | Its records leave DNS, its SES tenant is torn down, sends and new inbound are refused, accepted inbound is held (unless the app no longer takes it). Nothing is deleted; `approve` restores it. |
 | Inbound, from outside | `sudo ufw delete allow in on eno1 to any port 25 proto tcp` | New :25 connections from the internet are dropped. Senders retry for days, so nothing is lost; mailto unsubscribes wait with them. If :25 stays shut for long, drop `JKBASE_MAIL_INBOUND_MX` (restart) so new marketing mail stops naming the mailto address. |
@@ -562,14 +562,14 @@ back to `OK`. Undo: `DeleteAlarms`, `Unsubscribe`, `DeleteTopic`.
 
 Turn it back on in the reverse order: the server's settings, then enable and start the sockets, then the service, then ufw.
 
-**After lifting a pause, wait a minute before sending.** The server accepts mail at once, but tells SES up to about 30 s
-later (one provisioning pass per 30 s). Until then SES answers `MessageRejected`, which the edge takes as final: the
-mail log says `failed`, and nothing is retried. Seen on production on 2026-12-29 with two test messages. **Fixed in the
-code, but production (`9f597abb`) keeps the fault until a release with the fix**, server included: a new edge alone doesn't
-cure it. From then on such mail waits for SES and goes out by itself, within a minute or two if it hasn't waited long.
-Mail that was held longer is asked about less often, every 5 min at most, so it can go up to 5 min after SES is ready.
-Meanwhile `jkbase mail log` says `waiting:` and why. The pass has run when `jkbase`'s log shows `mail provisioning pass`
-with `pause_changes` above 0.
+**After lifting a pause** mail is accepted at once, but goes only when SES knows too: the server tells it up to about 30 s
+later (one provisioning pass per 30 s). Until then the mail waits, usually for less than a minute. Mail that was held longer
+is asked about less often, every 5 min at most, so it can go up to 5 min after SES is ready. `jkbase mail log` says
+`waiting:` and why (with a CLI from before the fix: only `authorized`); that reason is as old as the last time the edge asked,
+so it can still say `paused` for up to 5 min after the lift. The pass has run when `jkbase`'s log shows
+`mail provisioning pass` with `pause_changes` above 0. **Needs edge and server at `3ec61d18` or later** (production since
+2026-12-29, 12:23 UTC). Going back before it brings the fault back: mail sent in that first half minute fails for good with
+`MessageRejected`, so wait a minute before sending.
 
 **Why not simply remove `50-mail.conf`?** Two side effects, read from the code (2026-12-29), to be fixed there:
 - Without the suffix the server falls back to `m.<domain>` and replaces its one stored mail identity
@@ -635,7 +635,8 @@ All times UTC, 2026-12-29.
 | 9 | :587 from the app's VM (07:37) | `250 2.0.0 queued`, delivered. From the host itself: nothing. Not tried: an unapproved project's VM. |
 | 11 | Global pause on and off (07:38) | On: sends get 401. Off: the first two messages were rejected by SES for good (see step 11). Fine from 07:39 on. |
 | 11 | Whole edge stopped and started (07:38) | All ports closed, `mail.jkbase.app` answered 502, clean stop; back in seconds, same `jkbase` process. |
+| 11 | Project pause with the fix, edge and server on `3ec61d18` (12:29 to 12:40), real SES, `mail-smoke` only | While paused: sends get 401. Two messages sent within 5 s of the lift: delivered, the app's own 2 s after it was sent. Two more, caught by a second pause while they waited: held, with the reason in the log's API; the app's own arrived 42 s after the lift. Each went out once. |
 
 Not run: the test alarm (it waits for Joe's click), a message to a real inbox or from Gmail (optional, Joe's), and on
-production the other rows of step 11: per-project pause, revoke, closing ufw, disabling the units, the server side
+production the other rows of step 11: revoke, closing ufw, disabling the units, the server side
 (rehearsed in the lab only) and the DNS token.
