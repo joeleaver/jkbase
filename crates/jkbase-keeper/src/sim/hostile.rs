@@ -245,6 +245,30 @@ async fn a_record_not_understood_stops_deletion_and_is_named() {
     assert!(!w.there(&old));
 }
 
+/// An object the operator knows of isn't a problem until its day; one beside it is.
+#[tokio::test]
+async fn an_expected_name_is_not_reported_until_its_day() {
+    let mut w = World::new().await;
+    w.database(ItemId::random(), "good").await;
+    for name in ["setup-test/hello", "unknown"] {
+        let mut s = w.provider.lock();
+        s.put("nightly", name, b"x".to_vec(), false);
+    }
+    let until = (START / DAY + 2) * DAY;
+    w.setup.expected.insert("setup-test/hello".into(), until);
+    let told = |o: Outcome| {
+        let mut lines = o.problems.into_iter();
+        lines.find(|p| p.contains("no program of ours")).unwrap()
+    };
+    let line = told(w.keep().await);
+    assert!(
+        line.starts_with("1 names") && line.contains("is unknown@"),
+        "{line}"
+    );
+    let line = told(w.quiet(2).await);
+    assert!(line.starts_with("2 names"), "{line}");
+}
+
 /// Junk by the hundred: deletion stops, and the report stays short.
 #[tokio::test]
 async fn much_junk_gives_a_short_report() {

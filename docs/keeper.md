@@ -101,6 +101,17 @@ seen to name.
 **Junk can stop deletion.** The server's key can upload anything, so a broken or broken-into server can write records nobody
 can open. That costs money, as old copies stay, but loses nothing. The alert names each object (the first 20, and how many).
 
+**Objects you know of.** An object under a name none of our programs writes is left alone, never deleted, and fails every
+run. For one you put there yourself (a locked test object), name it in the config, at the end of the file:
+
+```toml
+[[expected_names]]
+name = "setup-test/hello"   # the exact name, in either bucket
+until = "2027-01-23"        # a UTC day, required: from then on it is reported again
+```
+
+Until that day the log only says it is there. Any other unknown name is reported as before.
+
 A copy that can't be checked (below) no longer counts as unchecked, and isn't tried again. The control store's copies can
 be named too: `control-store@version`.
 
