@@ -125,7 +125,9 @@ restart (they build often).
 ## 1. Build and install the `jkbase-mail` binary
 
 `deploy-server.sh` doesn't build or install `jkbase-mail`, so do it by hand, in `~/jkbase`, **on the commit the
-server runs**: after a release, not before it. This first time no edge is running, so the order between server and
+server runs**: after a release, not before it. That commit must contain [PR 347](https://github.com/joeleaver/jkbase/pull/347)
+(`git merge-base --is-ancestor <its merge commit> HEAD && echo yes`), or the edge won't start; 3.4 installs the units from
+the same checkout. This first time no edge is running, so the order between server and
 edge doesn't matter. On every later upgrade it does (see "After activation").
 ```bash
 cd ~/jkbase && source ~/.cargo/env && source tools/join-ops-cgroup.sh
@@ -272,7 +274,7 @@ JKBASE_MAIL_DNS_ZONE_ID=<ZONE_ID>
 JKBASE_MAIL_DNS_TOKEN_FILE=/var/jkbase/secrets/mail-dns-token
 EOF
 sudo sed -i "s/^JKBASE_MAIL_EDGE_UID=UID_HERE$/JKBASE_MAIL_EDGE_UID=$(id -u jkbase-mail)/" /var/jkbase/mail.env
-if sudo grep -nE 'UID_HERE|<|=$' /var/jkbase/mail.env; then echo 'FIX THE LINES ABOVE: nothing was switched on'; else
+if ! sudo test -s /var/jkbase/mail.env || sudo grep -nE 'UID_HERE|<|=$' /var/jkbase/mail.env; then echo 'FIX mail.env (lines above, or no file): nothing was switched on'; else
   printf '[Service]\nEnvironmentFile=/var/jkbase/mail.env\n' | sudo tee /etc/systemd/system/jkbase.service.d/50-mail.conf >/dev/null
   sudo systemctl daemon-reload; echo 'settings are in'
 fi
@@ -285,8 +287,8 @@ marketing mail until `:25` answers again (or leave this line out and add it, wit
 does): with the flag on and the MX down, mailto unsubscribes wait in senders' queues.
 
 4.2 **Restart.** If a release is due, its restart will do; then the server is newer than the edge from step 1, so repeat
-step 1 before step 6. Otherwise run step 0.3 again, then follow the `deploy-server.sh` pattern: take the restart lock,
-write the upgrade marker so VMs are re-adopted and orphaned build VMs reaped the usual way, then restart:
+step 1 before step 6. Otherwise run step 0.3 again, then follow the `deploy-server.sh` pattern: take the restart lock
+(it can wait up to 35 minutes, silently, for a backup switch-off to finish), write the upgrade marker so VMs are re-adopted and orphaned build VMs reaped the usual way, then restart:
 ```bash
 cd ~/jkbase && source tools/restart-lock.sh
 if jkbase_restart_lock; then
@@ -591,7 +593,8 @@ All times UTC, 2026-12-29.
 | 3.2 | User `jkbase-mail` (uid 995), the two SES key files | Both `600 root`, 2 `AWS_` lines each. |
 | 3.3 | The resolver under the edge's sandbox | Gmail's MX came back. |
 | 6.2 | Port 25 from outside, before anything was opened (about 04:35) | Three places timed out and no packet arrived: the OVH rule was not in effect. |
-| 7.1 | Project `mail-smoke`, domain added, `SMOKE_TOKEN` set | The domain waits for its DNS records. Not deployed. |
+| 5 | A record for `mx.jkbase.app` | In place. |
+| 7.1 | Project `mail-smoke`, `SMOKE_TOKEN`, DNS records (A, ownership, DMARC), domain verified (04:55) | Domain active. App not deployed. |
 | Rehearsal | Steps 3.4 and 6.1 on a test machine (systemd 259) | Units verified; the sockets opened; the edge didn't start (key file mode, above). Step 4 wasn't reached. To be repeated with the fix. |
 
-Not run yet: 1, 3.4, 3.5, 4, 5, 6, the rest of 7, 8 to 11.
+Not run yet: 1, 3.4, 3.5, 4, 6, the rest of 7, 8 to 11.
