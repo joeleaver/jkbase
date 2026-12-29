@@ -386,7 +386,11 @@ impl Keeper {
         if !may {
             return Ok(());
         }
-        // It takes seconds, so before it gets one of the few places.
+        // It takes seconds, so before it gets one of the few places; and it is the only one until the next
+        // check, so not if there is none to get.
+        if differs.disk_hangs && slots.available_permits() == 0 {
+            return Ok(());
+        }
         let hung = match differs.disk_hangs {
             true => match last_look(&self.platform, &id).await {
                 Ok(hung) => Some(hung),
@@ -506,13 +510,16 @@ impl Keeper {
         }
         self.pace(|p| p.died(&plane.mbx_id));
         error!(
-            %project, no_steps = hung.no_steps, report = %hung.report.display(),
+            %project, no_steps = hung.no_steps, report = %hung.report.path.display(),
             "mail VM's disk doesn't answer, and the disk check has no step left for it; starting it again from cold"
         );
         self.sessions.cut_vm(hung.vm.id());
-        hung.note("the mail keeper starts the VM again from cold")
-            .await;
-        stop::stop_held(&self.platform, hung.vm).await?; // or else the boot sees to it
+        // At once: others wait for this place.
+        let (_, stopped) = tokio::join!(
+            (hung.report).note("the mail keeper starts the VM again from cold"),
+            stop::stop_held(&self.platform, hung.vm)
+        );
+        stopped?; // or else the boot sees to it
         Ok(())
     }
 

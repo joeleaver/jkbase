@@ -73,7 +73,7 @@ async fn the_last_look_before_a_restart_can_end_it() {
     let why = async || last_look(platform, APP).await.err().unwrap();
     let checks = host.plat().await.disk_checks.clone();
     let n = host.plat().await.vm_incarnations.current(APP).unwrap();
-    assert_eq!(why().await, "it isn't said to hang");
+    assert_eq!(why().await, "it isn't said to hang, or had its look");
     checks.leave_hung(APP, n + 1);
     assert_eq!(why().await, "the VM is changing");
     let off = host.dir.path().join(OFF_FILE);
@@ -85,6 +85,10 @@ async fn the_last_look_before_a_restart_can_end_it() {
     checks.leave_hung(APP, n);
     assert_eq!(why().await, "the disk isn't said to hang any more");
     assert!(guest.was_asked("disk="));
-    assert_eq!(why().await, "it isn't said to hang", "one look each");
+    assert_eq!(
+        why().await,
+        "it isn't said to hang, or had its look",
+        "one look each"
+    );
     assert!(!host.plat().await.vm_locks.is_taken(APP));
 }

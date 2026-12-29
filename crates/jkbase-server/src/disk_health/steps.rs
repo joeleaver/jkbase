@@ -170,9 +170,9 @@ async fn ended<H: Hands>(went: Went, h: &H, id: &str, why: &str) -> Went {
     went
 }
 
-/// One more look, before a step or a restart: the guest answers but not for its disk, and from the first of `seen`, the check's that led
-/// here, until now nothing moved, the VM had CPU to spare and nothing was wrong with the host. Whether the
-/// disk is on a copy's device.
+/// One more look, before a step or a restart: the guest answers but not for its disk, and from the first of
+/// `seen`, the check's that led here, until now nothing moved, the VM had CPU to spare and nothing was wrong
+/// with the host. Whether the disk is on a copy's device.
 pub(super) async fn still_hangs<W: World>(
     world: &W,
     vm: &W::Vm,

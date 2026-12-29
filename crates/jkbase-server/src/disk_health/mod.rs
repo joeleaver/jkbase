@@ -293,18 +293,21 @@ impl Checks {
     /// After a "guest" that no step follows. Not without a report, as with the steps: the restart takes
     /// the evidence away. If that is still to be written the next check comes here again.
     fn leave(&self, id: &str, incarnation: u64, o: &Outcome, why: &'static str) {
+        if o.verdict != Verdict::Guest || self.vms.is_off() {
+            return;
+        }
         let Some(report) = self.records.report_of(id) else {
+            info!(vm = %id, "disk check: the VM hangs with no step left, and isn't started again before its report is written");
             return;
         };
-        if o.verdict == Verdict::Guest && !self.vms.is_off() {
-            let hang = Hang {
-                incarnation,
-                seen: o.signals().cloned().collect(),
-                report,
-                why,
-            };
-            self.vms.left.put(id, hang);
-        }
+        let hang = Hang {
+            incarnation,
+            seen: o.signals().cloned().collect(),
+            report,
+            why,
+            looked: false,
+        };
+        self.vms.left.put(id, hang);
     }
 }
 

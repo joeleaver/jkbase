@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use tokio::sync::Mutex;
+use tracing::info;
 
 /// Why no step follows a "guest".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +34,7 @@ impl NoSteps {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Hang {
     pub incarnation: u64,
     /// What the verdict was reached by.
@@ -40,6 +42,9 @@ pub(super) struct Hang {
     pub report: PathBuf,
     /// Why it gets no step.
     pub why: &'static str,
+    /// It had its [`last_look`], which found a reason to wait. It stands in here all the same, as nobody has
+    /// found the VM well.
+    pub looked: bool,
 }
 
 #[derive(Clone, Default)]
@@ -56,6 +61,14 @@ impl Left {
 
     pub(super) fn take(&self, id: &str) -> Option<Hang> {
         self.all().remove(id)
+    }
+
+    /// The hang, for the one look it gets.
+    fn to_look_at(&self, id: &str) -> Option<Hang> {
+        let mut all = self.all();
+        let hang = all.get_mut(id).filter(|h| !h.looked)?;
+        hang.looked = true;
+        Some(hang.clone())
     }
 
     pub(super) fn keep_only(&self, stays: impl Fn(&str) -> bool) {
@@ -81,6 +94,7 @@ impl Shared {
             seen: vec![],
             report: "/nonexistent".into(),
             why: "a test",
+            looked: false,
         };
         self.left.put(id, hang);
     }
@@ -89,17 +103,21 @@ impl Shared {
 /// A VM that hangs still. As long as this is held nobody else is at work on it.
 pub(crate) struct StillHung {
     pub vm: VmGuard,
-    pub report: PathBuf,
+    pub report: Report,
     /// Why the check has no step for it.
     pub no_steps: &'static str,
+}
+
+/// The hang's.
+pub(crate) struct Report {
+    pub path: PathBuf,
+    id: String,
     aside: Aside,
 }
 
-impl StillHung {
-    /// A line for the hang's report.
+impl Report {
     pub(crate) async fn note(&self, line: &str) {
-        let path = self.report.clone();
-        report::add(&self.aside, self.vm.id(), path, line.into()).await;
+        report::add(&self.aside, &self.id, self.path.clone(), line.into()).await;
     }
 }
 
@@ -115,7 +133,22 @@ pub(crate) async fn last_look(
     let shared = platform.lock().await.disk_checks.clone();
     let vms = Vms::shared(platform.clone(), &shared);
     let _turn = vms.turns.try_take(id).ok_or("somebody asks it")?;
-    let hang = shared.left.take(id).ok_or("it isn't said to hang")?;
+    let hang = (shared.left.to_look_at(id)).ok_or("it isn't said to hang, or had its look")?;
+    let looked = look(platform, &shared, &vms, id, hang).await;
+    if let Err(why) = &looked {
+        // Once for each verdict.
+        info!(vm = %id, why, "disk check: the VM hangs on its disk, and isn't to be started again for it now");
+    }
+    looked
+}
+
+async fn look(
+    platform: &Arc<Mutex<PlatformState>>,
+    shared: &Shared,
+    vms: &Vms,
+    id: &str,
+    hang: Hang,
+) -> Result<StillHung, &'static str> {
     // The rounds may not have seen the switch yet.
     if vms.is_turned_off().await != Some(false) {
         return Err("the check is turned off, or nobody can say");
@@ -124,7 +157,7 @@ pub(crate) async fn last_look(
         Ok(vm) if vm.incarnation == hang.incarnation => vm,
         _ => return Err("the VM is changing"),
     };
-    still_hangs(&vms, &vm, &hang.seen).await?;
+    still_hangs(vms, &vm, &hang.seen).await?;
     let lock = undisturbed_lock(platform, &vm).await?;
     // Only now can't its fence cut it off any more.
     if !vms.is_where_it_was(&vm).await {
@@ -132,8 +165,11 @@ pub(crate) async fn last_look(
     }
     Ok(StillHung {
         vm: lock,
-        report: hang.report,
+        report: Report {
+            path: hang.report,
+            id: id.into(),
+            aside: shared.aside.clone(),
+        },
         no_steps: hang.why,
-        aside: shared.aside,
     })
 }
