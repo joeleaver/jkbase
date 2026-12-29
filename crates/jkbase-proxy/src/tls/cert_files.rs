@@ -33,16 +33,18 @@ pub(super) fn cert_cache_dir(cert_dir: &Path, host: &str) -> Option<PathBuf> {
 }
 
 pub(super) fn needs_renewal(cert_path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(cert_path) else {
-        return true;
-    };
-    let Ok(modified) = meta.modified() else {
-        return true;
-    };
-    modified
-        .elapsed()
-        .map(|age| age > RENEW_AFTER)
-        .unwrap_or(true)
+    older_than(cert_path, RENEW_AFTER)
+}
+
+pub(super) fn is_expired(cert_path: &Path) -> bool {
+    older_than(cert_path, ASSUMED_CERT_LIFETIME)
+}
+
+/// Also when there is none.
+fn older_than(cert_path: &Path, limit: Duration) -> bool {
+    let modified = std::fs::metadata(cert_path).and_then(|meta| meta.modified());
+    let age = modified.ok().and_then(|at| at.elapsed().ok());
+    age.is_none_or(|age| age > limit)
 }
 
 pub(super) fn read_certified_key(cert_path: &Path, key_path: &Path) -> Result<CertifiedKey> {

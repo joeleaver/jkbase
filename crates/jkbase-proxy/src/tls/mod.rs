@@ -34,8 +34,8 @@ mod resolver;
 mod rfc2136;
 mod tenant;
 
-pub(crate) use files::FILES_LABEL;
 pub use dns_provider::{CloudflareProvider, DnsProvider};
+pub(crate) use files::FILES_LABEL;
 pub use precheck::DnsLookup;
 pub use rfc2136::Rfc2136Provider;
 
@@ -188,7 +188,10 @@ impl CertManager {
             signed_enabled: std::sync::atomic::AtomicBool::new(false),
         });
 
-        mgr.ensure_wildcard().await?;
+        // An order may take minutes, so the start waits for one only if nothing valid is cached.
+        if !mgr.starts_with_cached_wildcard() {
+            mgr.ensure_wildcard().await?;
+        }
         // Best-effort: the platform (web hosting) must boot even if the DB-ingress cert
         // can't issue; reconcile retries. Failure leaves the db_wildcard slot None.
         mgr.ensure_db_wildcard().await;
