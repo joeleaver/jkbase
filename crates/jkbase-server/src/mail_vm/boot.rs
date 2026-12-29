@@ -151,6 +151,17 @@ async fn prepare(
         let steps = plat.mail_steps.of(&plane.project_id);
         (plat.store.clone(), plat.data_dir.clone(), steps)
     };
+    let recorded = store.record_mail_vm(plane)?;
+    places::claim(&data_dir, &recorded.plane, recorded.first)?;
+    places::check_for(&data_dir, &recorded.plane, steps)?;
+    // One that is there boots at the size it has if need be ([`super::disk_mib`]).
+    let room = match places::disk_mib(&data_dir, &plane.project_id)? {
+        Some(_) => None,
+        None => {
+            let mib = store.mail_disk_mib(&plane.project_id)?;
+            Some(k.room.reserve(&data_dir, &plane.project_id, mib)?)
+        }
+    };
     let image = vm_paths::metadata_image(&data_dir, vm.id());
     let (source, layers, has) = (
         k.about.source.clone(),
@@ -164,17 +175,6 @@ async fn prepare(
     };
     let (vm, plan, kept) = tokio::task::spawn_blocking(read).await??;
     let facts = k.about.facts(&store, plane, &plan, kept.as_ref())?;
-    let recorded = store.record_mail_vm(plane)?;
-    places::claim(&data_dir, &recorded.plane, recorded.first)?;
-    places::check_for(&data_dir, &recorded.plane, steps)?;
-    // One that is there boots at the size it has if need be ([`super::disk_mib`]).
-    let room = match places::disk_mib(&data_dir, &plane.project_id)? {
-        Some(_) => None,
-        None => {
-            let mib = store.mail_disk_mib(&plane.project_id)?;
-            Some(k.room.reserve(&data_dir, &plane.project_id, mib)?)
-        }
-    };
     let vm = tokio::task::spawn_blocking(move || {
         layer_plan::write_mail_image(&plan, &facts, &image).map(|()| vm)
     })
