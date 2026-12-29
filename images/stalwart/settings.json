@@ -1,5 +1,5 @@
 {
-  "version": 5,
+  "version": 6,
   "steps": [
     {
       "why": "Home of the host's own two accounts. Its DKIM and DNS are nobody's job.",
