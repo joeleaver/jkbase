@@ -1,5 +1,5 @@
-# Tests that take a second or more and are not made quick yet. They run only on a PR that changes their
-# own crate (docs/ci-tiers.md), never in a landing run. One a line, sorted: the crate, then the name as
+# Tests that take a second or more and are not made quick yet. They run on a PR that changes their
+# own crate, and all in every landing run (docs/ci-tiers.md). One a line, sorted: the crate, then the name as
 # nextest prints it. This list should only get shorter.
 jkbase-agent backends::tests::an_app_that_never_binds_gets_503_after_the_window
 jkbase-agent db_restore::tests::the_backup_restored_last_is_restored_again

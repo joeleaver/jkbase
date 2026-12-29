@@ -3206,6 +3206,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]
@@ -3343,6 +3344,7 @@ dependencies = [
  "jkbase-backup",
  "jkbase-common",
  "jkbase-control",
+ "jkbase-layer-plan",
  "jkbase-mail-disk",
  "jkbase-objectstore",
  "jkbase-pace",

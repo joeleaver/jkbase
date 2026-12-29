@@ -32,6 +32,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use jkbase_common::vm_paths;
 use jkbase_common::vm_role::VmRole;
 use jkbase_control::store::Store;
+use jkbase_layer_plan::SourceOffer;
 use jkbase_mail_disk::FileIs;
 use jkbase_s3::S3Client;
 use jkbase_storage::objectstore_service::is_valid_project_id;
@@ -214,6 +215,8 @@ pub(super) struct Placer<'a> {
     pub(super) disk: &'a dyn Fn(&Path) -> Result<Free>,
     pub(super) loops: LoopsOn<'a>,
     pub(super) holders: &'a dyn Holders,
+    /// Which layers a mail VM may run.
+    pub(super) source: SourceOffer,
     /// Which file it is, by its birth: of a mail disk's.
     pub(super) born: &'a dyn Fn(&Metadata) -> Option<FileIs>,
     /// Called after each step: tests crash there.

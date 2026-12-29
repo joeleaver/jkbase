@@ -454,13 +454,15 @@ fn read_regular(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 mod mail;
+mod mail_source;
 mod metadata;
 #[cfg(any(test, feature = "test-support"))]
-pub use mail::store::store as mail_layer_store;
+pub use mail::store::{store as mail_layer_store, write as mail_image_from_store};
 pub use mail::{
-    mail_facts_of, newer_mail_layers, sweep_mail_temp, write_mail_image, write_new_mail_image,
-    write_newest_mail_image,
+    mail_facts_of, mail_plan, newer_mail_layers, plan_of_image as mail_plan_of, sweep_mail_temp,
+    write_mail_image, write_new_mail_image,
 };
+pub use mail_source::SourceOffer;
 #[cfg(any(test, feature = "test-support"))]
 pub use metadata::build_metadata_image;
 pub use metadata::try_read_layer_paths;

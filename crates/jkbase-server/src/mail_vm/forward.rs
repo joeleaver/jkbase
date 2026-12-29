@@ -187,7 +187,7 @@ impl Driver<'_> {
         vm.reached(Reached::CopyWhole).await;
         self.step(UpgradeMove::Try { copy_ino })?;
         vm.reached(Reached::TryOnRecord).await;
-        let facts = k.about.facts(&self.store, &self.plane())?;
+        let facts = k.about.facts(&self.store, &self.plane(), &new, None)?;
         let files = kept.clone();
         spawn_blocking(move || {
             std::fs::hard_link(&files.image, &files.old_image).context("keep the mail image")?;
@@ -219,7 +219,13 @@ impl Driver<'_> {
     async fn new_layers(&self, kept: &Arc<Kept>) -> Result<LayerPlan> {
         let (layers, kept) = (self.dir.join("baselayers"), kept.clone());
         let new = spawn_blocking(move || layer_plan::newer_mail_layers(&layers, &kept.image));
-        new.await??.context("it has the newest version already")
+        let new = new.await??.context("it has the newest version already")?;
+        // Asked while the old one still serves.
+        self.k
+            .about
+            .source
+            .address(&new, &self.plane().project_id)?;
+        Ok(new)
     }
 
     /// Delete the copy an earlier upgrade kept, which the operator gave up: no record names it any

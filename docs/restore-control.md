@@ -447,6 +447,8 @@ without one, so somebody changed the directory, or the disk is failing. It may b
 `--replace` it ends the mail server's VM and leaves the app's running, and the other way round without `--mail`. What differs:
 
 - **The copy goes only to the very mailboxes it is of.** One of mailboxes that were deleted, and enabled again since, is refused.
+- **`--replace` is refused if the mail server couldn't start on the copy,** because the project may run no mail layer that is here
+  (`docs/mail-vm.md`, "The address of the source"). Then give the command the server's `JKBASE_MAIL_SOURCE_TEMPLATE` and `JKBASE_MAIL_UNPUBLISHED_SOURCE`.
 - **Its mail server doesn't start afterwards,** by anything, until the steps after a restore are done: letters that the copy still holds may
   have been sent long ago and would go out again (`docs/managed-mailboxes-design.md` §7). The server does them by itself once it runs, and
   no option skips them. Mail that arrives waits. See "After a mail disk was put back" below. Deleting the mailboxes works as ever.

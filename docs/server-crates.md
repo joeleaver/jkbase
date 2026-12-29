@@ -11,9 +11,10 @@ them together at boot.
 | Crate | What it is | Knows |
 |---|---|---|
 | `jkbase-server` | boot, the VMs of projects and databases, deploys, metering, shutdown | all below |
-| `jkbase-offsite` | off-host backups, the four `restore-*` commands, the local store of database backups | `storage`, `mail-disk` |
+| `jkbase-offsite` | off-host backups, the four `restore-*` commands, the local store of database backups | `storage`, `mail-disk`, `layer-plan` |
 | `jkbase-storage` | the object-store service, the slow tier's remote side, the ledger of files sent off-host | leaves |
 | `jkbase-mail-disk` | whose a mail disk is, and how its restore stands (P0-MBX-HOST, P0-MBX-RESTORE) | leaves |
+| `jkbase-layer-plan` | which images a VM boots, the metadata image that says so, and which layers a mail VM may run | leaves |
 | `jkbase-supervise` | background loops that are restarted when they die | nothing |
 | `jkbase-secret-file` | reading secrets and key pairs from root-only files | nothing |
 | `jkbase-test-log` | for tests only: what was logged, caught | nothing |

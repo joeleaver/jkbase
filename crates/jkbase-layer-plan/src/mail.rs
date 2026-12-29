@@ -2,8 +2,8 @@
 //! layer list, and nothing of the project's.
 //!
 //! **An image keeps its layers.** They are taken from the store's `platform.json` once, for the
-//! first image; a later one with other facts carries them over as they are. So a new layer in the
-//! store changes no VM that exists: only an upgrade does ([`newer_mail_layers`]).
+//! first image; a later one with other facts carries them over as they are ([`mail_plan`]). So a new
+//! layer in the store changes no VM that exists: only an upgrade does ([`newer_mail_layers`]).
 
 use super::metadata::{BUILD_SEQ, LAYER_PATHS_FILE, TempCleanup, write_fresh};
 use super::*;
@@ -113,7 +113,7 @@ fn plan_from_store(store_dir: &Path) -> Result<LayerPlan> {
 }
 
 /// The layers `image` names. `None`: there is no image.
-fn plan_of_image(image: &Path) -> Result<Option<LayerPlan>> {
+pub fn plan_of_image(image: &Path) -> Result<Option<LayerPlan>> {
     if !image.exists() {
         return Ok(None);
     }
@@ -139,33 +139,27 @@ pub fn mail_facts_of(image: &Path) -> Result<Option<MailboxFacts>> {
         .map_err(|e| anyhow::anyhow!("the mail image: {e}"))
 }
 
-/// Make `image` say `facts`; nothing if it does. Only while its VM is down.
-pub fn write_mail_image(store_dir: &Path, facts: &MailboxFacts, image: &Path) -> Result<()> {
-    facts
-        .validate()
-        .map_err(|e| anyhow::anyhow!("facts for the mail VM: {e}"))?;
-    if mail_facts_of(image)?.as_ref() == Some(facts) {
-        plan_of_image(image)?;
-        return Ok(());
+/// The layers a VM with `image` is to boot: those it has; without an image, the store's.
+///
+/// `newest`: the store's whatever it had, also if that can't be read any more. For a restored disk: an
+/// upgrade needs a plane that serves, so none could give it another version while an old one keeps it
+/// from serving.
+pub fn mail_plan(store_dir: &Path, image: &Path, newest: bool) -> Result<LayerPlan> {
+    if !newest && let Some(plan) = plan_of_image(image)? {
+        return Ok(plan);
     }
-    let plan = match plan_of_image(image)? {
-        Some(plan) => plan,
-        None => plan_from_store(store_dir)?,
-    };
-    write_new_mail_image(&plan, facts, image)
+    plan_from_store(store_dir)
 }
 
-/// Make `image` say `facts` and have the store's layers, whatever it had, also if that can't be read any
-/// more; nothing if it is so. For a restored disk: an upgrade needs a plane that serves, so none could give
-/// it another version while an old one keeps it from serving. Only while its VM is down.
-pub fn write_newest_mail_image(store_dir: &Path, facts: &MailboxFacts, image: &Path) -> Result<()> {
-    let new = plan_from_store(store_dir)?;
+/// Make `image` say `facts` and have the layers of `plan`; nothing if it is so. Only while its VM is
+/// down.
+pub fn write_mail_image(plan: &LayerPlan, facts: &MailboxFacts, image: &Path) -> Result<()> {
     let has = plan_of_image(image).ok().flatten();
     let says = mail_facts_of(image).ok().flatten();
-    if has.is_some_and(|has| has.layer_paths == new.layer_paths) && says.as_ref() == Some(facts) {
+    if has.is_some_and(|has| has.layer_paths == plan.layer_paths) && says.as_ref() == Some(facts) {
         return Ok(());
     }
-    write_new_mail_image(&new, facts, image)
+    write_new_mail_image(plan, facts, image)
 }
 
 /// The store's layers, if they aren't those of `image`, which an upgrade is to give it.
