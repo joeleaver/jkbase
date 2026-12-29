@@ -196,6 +196,7 @@ async fn run(a: Args) {
             hosting_dir: a.dir.clone(),
             mode: EdgeMode::Serve,
             serve_projects: Default::default(),
+            switch: Default::default(),
             sample_one_in: 0,
             max_compares: 1,
             limits,

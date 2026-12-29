@@ -149,6 +149,11 @@ process with far more access opens it. A raw `POST /deploy` upload can contain s
     past zero is bounded by the 4 pool jobs that can pass that wait at once (about 1 MiB). A project
     over its budget waits, cached reads included; nobody else does. Compare-mode reads go through the
     same limits.
+  - A body has one chunk in memory at a time, held until it is sent. Beyond 16 KiB each, all chunks share
+    128 MiB and one project gets at most 16 MiB of it, less as it fills (`edge/room.rs`).
+  - A visitor who keeps an answer waiting must take 64 KiB a minute, or the connection is closed
+    (`edge/visitor.rs`). So a paused download ends; the browser resumes it with a range.
+  - Downloads of a project that goes over its bandwidth cap end within a minute.
   - `tools/edge-flood.sh` load-tests this on a loop device capped like a hard disk.
 - Large files still come from the hard disks on a cache miss. Part B is what takes that load away.
 
@@ -214,6 +219,7 @@ On the Overboard card's figures, Playweft's engine drops from 37.8 MB to 9.1 MB 
    answer. Differences in status, headers or content hash are logged, apart from the headers changed on purpose
    (`ETag`, `Last-Modified`, encoding).
 2. On for Joe's own projects, then for everyone, behind a server flag. Off restores today's path.
+   Switched while the server runs, per project or for all: `static-edge-rollout.md`.
 
 Production carries a hotfix of an older version, and `main` also holds mail work that isn't deployed. So the
 deploy that ships Part A ships that too, and needs Joe's yes.

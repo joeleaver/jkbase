@@ -161,7 +161,8 @@ pub(super) const MAIL_OUTBOUND: TableDefinition<&str, &[u8]> = TableDefinition::
 /// admin's per-project yes to any mail at all, which outbound approval and mailboxes need first.
 pub(super) const MAIL_APPROVALS: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_approvals");
 /// Platform-wide singletons: the outbound kill switch (`outbound` → [`super::GlobalOutbound`]), the
-/// platform DKIM key, and one-time migration markers (`approval_backfill_v1`).
+/// platform DKIM key, and one-time migration markers (`approval_backfill_v1`). Not only mail's: the
+/// static edge's switch is here too (`static_edge:…`, `store::static_edge`).
 pub(super) const MAIL_GLOBAL: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_global");
 /// What exists at the delivery provider per `mail_id` → [`super::MailProvisioned`]. Outlives the
 /// project row, so teardown knows what to delete at the provider.

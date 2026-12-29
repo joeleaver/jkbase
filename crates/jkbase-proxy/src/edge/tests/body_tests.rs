@@ -22,6 +22,7 @@ async fn a_chunk_is_read_once_the_one_before_is_sent() {
         hosting_dir: h.dir.clone(),
         mode: EdgeMode::Serve,
         serve_projects: Default::default(),
+        switch: Default::default(),
         sample_one_in: 0,
         max_compares: 1,
         limits,

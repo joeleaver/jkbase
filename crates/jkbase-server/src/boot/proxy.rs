@@ -7,6 +7,7 @@ use crate::socket_activation;
 use crate::wake::{app_wake_callback, db_reach_wake_callback};
 use anyhow::Result;
 use jkbase_common::served_deployment::ServedDeployments;
+use jkbase_common::static_edge_switch::StaticEdgeSwitch;
 use jkbase_control::store::Store;
 use jkbase_proxy::db_relay::DbRelayRegistry;
 use jkbase_proxy::edge::{EdgeConfig, EdgeMode, ReadLimitsConfig, StaticEdge};
@@ -26,16 +27,25 @@ pub(crate) fn static_edge(
     deploy_dir: &Path,
     served: &ServedDeployments,
     store: &Store,
-) -> Option<StaticEdge> {
+) -> Option<(StaticEdge, StaticEdgeSwitch)> {
     let mode = match args.static_edge {
         StaticEdgeArg::Off => return None,
         StaticEdgeArg::Compare => EdgeMode::Compare,
         StaticEdgeArg::Serve => EdgeMode::Serve,
     };
+    let switch = StaticEdgeSwitch::default();
+    let settings = match switch.sync(|| store.static_edge_settings()) {
+        Ok(settings) => settings,
+        Err(e) => {
+            tracing::error!(error = %e, "static edge off: its switch is not readable");
+            return None;
+        }
+    };
     let config = EdgeConfig {
         hosting_dir: deploy_dir.to_path_buf(),
         mode,
         serve_projects: args.static_edge_serve.iter().cloned().collect(),
+        switch: switch.clone(),
         sample_one_in: args.static_edge_sample,
         max_compares: EDGE_MAX_COMPARES,
         limits: ReadLimitsConfig {
@@ -51,8 +61,9 @@ pub(crate) fn static_edge(
                 return None;
             }
             tracing::info!(?mode, serve = ?args.static_edge_serve, sample = args.static_edge_sample,
+                switch = ?settings,
                 "static edge on");
-            Some(edge)
+            Some((edge, switch))
         }
         Err(e) => {
             tracing::error!(error = %e, "static edge off: hosting root not openable");

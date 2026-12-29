@@ -382,6 +382,7 @@ mod tests {
             hosting_dir: h.dir.path().to_path_buf(),
             mode: EdgeMode::Serve,
             serve_projects: Default::default(),
+            switch: Default::default(),
             sample_one_in: 0,
             max_compares: 1,
             limits: ReadLimitsConfig::default(),
