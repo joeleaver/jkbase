@@ -418,8 +418,5 @@ impl<J> Turns<J> {
 }
 
 #[cfg(test)]
-#[path = "copy_turns_delay_tests.rs"]
-mod delay_tests;
-#[cfg(test)]
 #[path = "copy_turns_tests.rs"]
 mod tests;

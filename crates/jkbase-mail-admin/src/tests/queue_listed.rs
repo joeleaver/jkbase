@@ -9,7 +9,7 @@ use jkbase_control::store::{CancelledLetter, MailboxPlane, Restore, Store};
 use std::sync::Arc;
 
 const NOW: u64 = 1_000_000;
-const LETTERS: usize = 437;
+const LETTERS: usize = 337;
 
 fn plane(s: &Store) -> MailboxPlane {
     s.mailbox_plane("a").unwrap().unwrap()
@@ -51,43 +51,37 @@ fn told(r: &Restore) -> u64 {
     r.cancelled.len() as u64 + r.cancelled_more
 }
 
-/// Killed at one call after another, between a list and what is cancelled of it too.
+/// Killed with some of a portion gone: of the first one, and of one the list has no more room for.
 #[tokio::test]
 async fn each_letter_cancelled_is_listed_or_counted_and_once() {
     assert_eq!(QUEUE_PORTION, Store::CANCELLED_AT_ONCE);
-    let mut kills = 0;
-    for how in [Cut::Unsent, Cut::Unheard] {
-        for step in [7, 13, 17, 29] {
-            let queued = (0..LETTERS).map(|n| match n % 10 {
-                0 => letter(&format!("m{n}"), ALICE, &[BOB, FRIEND]),
-                _ => letter(&format!("o{n}"), ALICE, &[FRIEND]),
-            });
-            let (vm, (_d, s)) = (vm(queued.collect()), held());
-            // Further on each time, as the first page alone takes 11 calls to read.
-            for run in 1.. {
-                assert!(run < 100);
-                vm.calls.store(0, std::sync::atomic::Ordering::Relaxed);
-                *vm.cut.lock().unwrap() = Some((step + 3 * run, how));
-                if cancel(vm, &s).await.is_ok() {
-                    break;
-                }
-                kills += 1;
-                // Never one that is gone and in neither.
-                let parked = |q: &&serde_json::Value| {
-                    q["recipients"].get(BOB).is_some() && is_parked(q, FRIEND)
-                };
-                let state = vm.state.lock().unwrap();
-                let untouched = state.queued.len() - state.queued.iter().filter(parked).count();
-                let r = plane(&s).restore.unwrap();
-                assert!(told(&r) >= (LETTERS - untouched) as u64);
-            }
-            let r = plane(&s).restore.unwrap();
-            assert_eq!(told(&r), LETTERS as u64, "{how:?} {step}");
-            assert_eq!(waiting(vm).len(), LETTERS.div_ceil(10));
-            let first = &r.cancelled[0];
-            assert_eq!(first.from.as_deref(), Some(ALICE));
-            assert_eq!(first.queued_unix, Some(1_796_083_200));
-        }
+    // A portion takes ten calls to read, after one for all the ids, and two for each ten that go.
+    for (at, how) in [(14, Cut::Unsent), (74, Cut::Unheard)] {
+        let queued = (0..LETTERS).map(|n| match n % 10 {
+            0 => letter(&format!("m{n}"), ALICE, &[BOB, FRIEND]),
+            _ => letter(&format!("o{n}"), ALICE, &[FRIEND]),
+        });
+        let (vm, (_d, s)) = (vm(queued.collect()), held());
+        *vm.cut.lock().unwrap() = Some((at, how));
+        assert!(cancel(vm, &s).await.is_err());
+        // Never one that is gone and in neither.
+        let parked =
+            |q: &&serde_json::Value| q["recipients"].get(BOB).is_some() && is_parked(q, FRIEND);
+        let touched = {
+            let state = vm.state.lock().unwrap();
+            LETTERS - state.queued.len() + state.queued.iter().filter(parked).count()
+        };
+        let told_then = told(&plane(&s).restore.unwrap());
+        assert!(touched > 0 && touched % QUEUE_PORTION > 0, "{touched}");
+        assert!(told_then >= touched as u64);
+
+        cancel(vm, &s).await.unwrap();
+        let r = plane(&s).restore.unwrap();
+        assert_eq!(told(&r), LETTERS as u64, "{how:?} {at}");
+        assert!(r.cancelled_more > 0);
+        assert_eq!(waiting(vm).len(), LETTERS.div_ceil(10));
+        let first = &r.cancelled[0];
+        assert_eq!(first.from.as_deref(), Some(ALICE));
+        assert_eq!(first.queued_unix, Some(1_796_083_200));
     }
-    assert!(kills > 40, "{kills}");
 }

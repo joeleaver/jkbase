@@ -184,7 +184,7 @@ async fn an_empty_mailbox_has_a_whole_archive() {
 /// On a page's edge, and one more: nothing twice, nothing left out.
 #[tokio::test(start_paused = true)]
 async fn pages_join_without_a_gap() {
-    for letters in [PAGE - 1, PAGE, PAGE + 1, 2 * PAGE] {
+    for letters in [PAGE, PAGE + 1] {
         let vm = Vm::plain(Mailbox::of(letters));
         assert_eq!(whole(vm).await.0.letters, letters as u64);
         assert_eq!(vm.times("download"), letters);

@@ -109,7 +109,7 @@ async fn a_large_database_holds_up_nothing_else() {
 /// The config's charge reaches the round: once, as the files go together.
 #[tokio::test]
 async fn a_round_of_files_counts_the_configs_charge() {
-    const CHARGE: u64 = 1 << 40;
+    const CHARGE: u64 = 1 << 30;
     let mut c = copy_rig(true).await;
     c.r.confirm_key();
     for k in ["a", "b"] {

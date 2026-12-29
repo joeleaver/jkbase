@@ -268,7 +268,7 @@ async fn without_birth_times_nothing_is_begun() {
         "{}",
         r.err
     );
-    m.assert_between(true, Step::Fetched, "no births");
+    m.assert_between(Step::Fetched, "no births");
     assert!(m.l.remembers(VM) && !m.l.staging().exists());
 }
 
@@ -356,7 +356,7 @@ async fn no_room_a_signal_and_a_vm_that_came_meanwhile_leave_it_as_it_was() {
     FREE.set(Some(1));
     m.l.refused(&REPLACE).await;
     FREE.set(None);
-    m.assert_between(true, Step::Fetched, "no room");
+    m.assert_between(Step::Fetched, "no room");
 
     // Someone took the disk while the copy was fetched.
     let came = Box::new(|s: Step| {
@@ -368,7 +368,7 @@ async fn no_room_a_signal_and_a_vm_that_came_meanwhile_leave_it_as_it_was() {
     let r = m.l.run_after(&REPLACE, &Interrupt::default(), came).await;
     LOOPS.set(Vec::new());
     assert!(r.code == 1 && r.err.contains("/dev/loop9"), "{}", r.err);
-    m.assert_between(true, Step::Fetched, "in use");
+    m.assert_between(Step::Fetched, "in use");
     assert!(m.l.remembers(VM), "its memory goes only after that");
 
     let stop = Rc::new(Interrupt::default());
@@ -382,7 +382,7 @@ async fn no_room_a_signal_and_a_vm_that_came_meanwhile_leave_it_as_it_was() {
     let said = String::from_utf8(said.take()).unwrap();
     assert!(said.contains("No mail disk was placed"), "{said}");
     assert!(!m.l.staging().exists());
-    m.assert_between(true, Step::Fetched, "a signal");
+    m.assert_between(Step::Fetched, "a signal");
 }
 
 #[tokio::test]
@@ -391,7 +391,7 @@ async fn a_copy_of_several_files_is_refused() {
     edit_backup_copy(&m.l.control(), &m.item, "r/mail", |c| c.index_seq = Some(1));
     let e = m.l.refused(&REPLACE).await;
     assert!(e.contains("several files"), "{e}");
-    m.assert_between(true, Step::Fetched, "several");
+    m.assert_between(Step::Fetched, "several");
 }
 
 #[tokio::test]

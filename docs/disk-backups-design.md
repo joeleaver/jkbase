@@ -496,7 +496,7 @@ A project that didn't opt in gets an empty disk and is listed.
 ## What the first version needs now
 
 **Nothing in the format.** `ItemKind::Disk` exists, `CopyRecord::validate` accepts a disk as exactly one `Main` file, uploads above the single-file limit go in parts, and the keeper's report names records, not kinds. An 8 GB image fits all of it. The keeper holds
-to two rules that this rests on (tests: `crates/jkbase-keeper/src/sim/disks.rs`):
+to two rules that this rests on (tests: `crates/jkbase-keeper/src/run_tests.rs`):
 
 1. **A disk copy it can't check is `CouldNotTell`**, not good and not bad.
 2. **A record it can't read or doesn't understand stops all deletion.** Otherwise a later record format, met by an older keeper, would leave its files looking unnamed, and they would be deleted once their locks ran out.

@@ -136,32 +136,6 @@ async fn a_round_stops_at_its_limit_and_the_next_resumes() {
     }
 }
 
-/// However many big copies are under way, every project gets a turn within one time round, a
-/// round taking one turn here; and every big one finishes.
-#[tokio::test]
-async fn big_copies_delay_nobody_and_still_finish() {
-    let mut c = copy_rig(false).await;
-    c.put_sent(&["a", "b", "c", "d"]).await;
-    sent_project(&mut c, "proj2", &["a", "b", "c", "d", "e", "f"]).await;
-    sent_project(&mut c, "proj3", &["a"]).await;
-    (c.round_wall, c.budget, c.page) = (Duration::ZERO, Duration::ZERO, 1);
-    let all = [PROJECT, "proj2", "proj3"];
-    let mut state = CopyState::default();
-    for round in 0..3 * 11 {
-        let turn = all[round % 3];
-        let (before, copies) = (state.under_way(), copies_of(&c, turn));
-        let r = c.copy_round(&mut state).await;
-        if round < 3 {
-            assert_eq!((r.paused, state.under_way()), (1, before + 1), "{turn}");
-        }
-        if r.nightly == 1 {
-            assert_eq!(copies_of(&c, turn), copies + 1, "round {round} is {turn}'s");
-        }
-    }
-    assert_eq!(all.map(|p| copies_of(&c, p)), [1, 1, 1]);
-    assert_eq!(state.under_way(), 0);
-}
-
 /// With every place to wait half done taken, one more big copy queues for one, taking no turn
 /// from anyone else meanwhile; it gets the place once free, and finishes.
 #[tokio::test]

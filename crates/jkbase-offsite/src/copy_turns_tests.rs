@@ -3,7 +3,7 @@
 use super::*;
 use jkbase_control::store::ProjectState;
 
-pub(super) fn project(id: &str, tenant: Option<&str>) -> Project {
+fn project(id: &str, tenant: Option<&str>) -> Project {
     Project {
         id: id.into(),
         name: id.into(),
@@ -17,11 +17,11 @@ pub(super) fn project(id: &str, tenant: Option<&str>) -> Project {
 }
 
 /// Projects `ids` of tenant `t`.
-pub(super) fn of(t: &str, ids: &[&str]) -> Vec<Project> {
+fn of(t: &str, ids: &[&str]) -> Vec<Project> {
     ids.iter().map(|id| project(id, Some(t))).collect()
 }
 
-pub(super) fn t(id: &str) -> Owner {
+fn t(id: &str) -> Owner {
     Owner::Tenant(id.into())
 }
 
