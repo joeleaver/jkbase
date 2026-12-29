@@ -15,8 +15,10 @@
 //!   read.
 //! - Each hold begins a new line. So a second restore shows as well, of an older copy, a newer one,
 //!   or the database that was there before the first.
-//! - A file that can't be written would stay behind and hide a restore. It is removed then, and
-//!   nothing new is given out until it is written again ([`CdnHold::Unwritten`]).
+//! - The file is written in place, always at the same length: that needs no room, so a full disk
+//!   doesn't stop it. One that can't be written even so would stay behind and hide a restore. It is
+//!   removed then, and nothing new is given out until it is written again ([`CdnHold::Unwritten`]).
+//!   A restart before that holds the CDN: what it was behind by can't be told any more.
 //! - `restore-control` puts the hold into the database itself. No table is new for this, so an
 //!   older server copies the mark along; it writes nothing of the CDN's, so going back and forward
 //!   again is no restore.
@@ -30,6 +32,7 @@
 
 use super::needs::write_bytes;
 use super::*;
+use std::io::Write;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -71,7 +74,7 @@ impl Default for Mark {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -79,7 +82,7 @@ impl Mark {
     /// Make the file say what the database does.
     fn write(&self, file: &Option<PathBuf>, (line, writes): (u64, u64)) {
         let Some(file) = file else { return };
-        let done = write_bytes(file, format!("{line:016x} {writes}\n").as_bytes());
+        let done = put(file, format!("{line:016x} {writes:020}\n").as_bytes());
         if let Err(e) = &done {
             tracing::error!("cdn: ALARM: the mark that shows a restore can't be written: {e:#}");
             // Absent it holds the CDN at the next start; behind, it might not.
@@ -87,6 +90,19 @@ impl Mark {
         }
         *lock(&self.trouble) = done.err().map(|e| format!("{e:#}"));
     }
+}
+
+/// Whatever breaks off in the middle leaves the old text, or one that can't be read, which holds
+/// the CDN.
+fn put(file: &Path, text: &[u8]) -> Result<()> {
+    let mut f = match std::fs::OpenOptions::new().write(true).open(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return write_bytes(file, text),
+        f => f?,
+    };
+    f.write_all(text)?;
+    // Longer only if it was damaged.
+    f.set_len(text.len() as u64)?;
+    Ok(f.sync_all()?)
 }
 
 /// What the file says; `None` without one.
