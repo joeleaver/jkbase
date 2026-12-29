@@ -5,6 +5,7 @@ use super::judge::{OWN_WRITES, OwnDisk, Verdict};
 use super::moved::Refused;
 use super::own_disk::HostDisk;
 use super::report;
+use super::steps::{self, Step, Went};
 use super::vms::Vms;
 use crate::build_orchestrator::onbox::disk_check::{GUEST, TAP, app, app_does, boot, up};
 use crate::disk_copier::DiskCopier;
@@ -54,7 +55,7 @@ impl Drop for TakesLittle {
 /// Decides whether the steps that a verdict may lead to can be built on it, or the rules need another
 /// signal first: a host's disk that stops gives "host", a slow one never "guest", a guest that hangs on a
 /// host with nothing to do "guest"; the check's own write stays within what is allowed for it. And that
-/// nothing at all happens to the VM.
+/// a frozen disk gets the steps and no restart.
 ///
 /// Last, that a copy goes by it: one of a well guest counts, and one that hangs comes back and isn't moved
 /// again.
@@ -133,7 +134,10 @@ async fn a_real_disk_that_hangs_is_told_from_a_slow_one() {
         let _ = std::fs::remove_dir(RUNTIME_CGROUP_PARENT);
     }
     looked.unwrap();
-    assert!(same, "something but a copy was done to the VM");
+    assert!(
+        same,
+        "something but the steps and a copy was done to the VM"
+    );
 }
 
 async fn asked(vms: &Vms, when: &str) -> Outcome {
@@ -185,12 +189,14 @@ async fn look(
     assert_eq!(o.verdict, Verdict::Guest);
     assert!(o.is_quiet);
     let incarnation = platform.lock().await.vm_incarnations.current(ID).unwrap();
-    report::write(by_signals.clone(), ID.into(), incarnation, o).await;
-    let mut reports = std::fs::read_dir(on.join("diagnostics").join(ID)).unwrap();
-    let report = std::fs::read_to_string(reports.next().unwrap().unwrap().path()).unwrap();
-    println!("{}", &report[..report.len().min(4000)]);
+    // Frozen, it isn't healed by a pause and resume, and there is no second step for it.
+    let went = steps_after(&by_signals, incarnation, o).await;
+    assert_eq!(went.steps, [Step::PauseAndResume]);
+    let again = by_signals.no_steps(ID, incarnation).await;
+    assert_eq!(again, Some("this hang had its steps"));
     app_does("fsfreeze --unfreeze /data").await;
     is_well_again(vms, "the thaw").await;
+    vms.hang_is_over(ID).await;
 
     // Slow, under a steady writer.
     let _little = TakesLittle::of(&disk);
@@ -227,19 +233,35 @@ async fn look(
     is_well_again(&as_served, "the host's hang").await;
     app_does("touch /data/stop").await;
     is_well_again(vms, "the writer").await;
-    copied(&platform, vms).await;
+    copied(&platform, &by_signals).await;
     println!("{}", app("ls -l /data").await);
 }
 
-/// A copy of a well guest counts. One that hangs while it is on the copy's device still comes back, and
-/// isn't moved again.
-async fn copied(platform: &Arc<Mutex<PlatformState>>, vms: &Vms) {
+/// The steps after `o`, a "guest", none of which heals a frozen disk.
+async fn steps_after(vms: &Arc<Vms>, incarnation: u64, o: Outcome) -> Went {
+    let path = report::write(vms.clone(), ID.into(), incarnation, o.clone()).await;
+    let path = path.expect("a report");
+    let hands = vms.clone().hands(ID, path.clone());
+    let went = steps::run(&hands, ID, incarnation, &o).await;
+    println!("[check] steps: {:?}", went.steps);
+    assert_eq!(went.healed_by, None);
+    assert_eq!(went.last.as_ref().unwrap().verdict, Verdict::Guest);
+    let report = std::fs::read_to_string(path).unwrap();
+    println!("{report}");
+    assert!(report.contains("no step helped"));
+    went
+}
+
+/// A copy of a well guest counts. One that hangs while it is on the copy's device is brought back by the
+/// second step, which ends the copy, and isn't moved again.
+async fn copied(platform: &Arc<Mutex<PlatformState>>, vms: &Arc<Vms>) {
     let c = DiskCopier::of(platform).await.unwrap();
     let (fc, img) = {
         let plat = platform.lock().await;
         let disks = plat.data_disk.copies_of(ID).unwrap();
         (plat.vms[ID].process().unwrap(), disks.img(ID))
     };
+    let incarnation = platform.lock().await.vm_incarnations.current(ID).unwrap();
     let is_on_a_loop = || loop_open_by(fc.pid, &img).unwrap().is_some();
     for hangs in [false, true] {
         let f = c.freeze(ID).await.unwrap();
@@ -247,6 +269,13 @@ async fn copied(platform: &Arc<Mutex<PlatformState>>, vms: &Vms) {
         f.hold.guest_was_well().await.unwrap();
         if hangs {
             app_does("fsfreeze --freeze /data").await;
+            let o = asked(vms, "frozen on the copy's device").await;
+            assert_eq!(o.verdict, Verdict::Guest);
+            // Its reader is still at it.
+            let went = steps_after(vms, incarnation, o).await;
+            assert_eq!(went.steps, [Step::PauseAndResume, Step::OffTheCopy]);
+            assert!(is_on_a_loop());
+            assert!(f.hold.still_exact().await.is_err(), "its copy counts");
         }
         drop((f.image, f.view));
         f.hold.end().await.unwrap();
