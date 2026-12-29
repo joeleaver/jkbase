@@ -1,6 +1,6 @@
 # A health check for disks
 
-Status: approved, built in the [steps below](#7-tests-and-order-of-work): first the agent's answer, then the server's question (`jkbase-server/src/disk_health/`), which **acts on nothing**: it logs, counts and writes reports. What follows from it comes in the later steps. It adds a question about the data disk to the health checks there are, and says what may follow from the answer.
+Status: approved, built in the [steps below](#7-tests-and-order-of-work): first the agent's answer, then the server's question (`jkbase-server/src/disk_health/`), which **acts on no VM**: it logs, counts and writes reports. Then what the moves for [disk copies](disk-backups-design.md) make of it (`mover.rs`, `moved.rs`): it decides which copies begin and which count. What else follows from it comes in the later steps. It adds a question about the data disk to the health checks there are, and says what may follow from the answer.
 It covers every VM with a data disk: an app's, a dedicated database's, a mail server's. **[FC]** marks what was read in Firecracker 1.15.1's source or documents.
 
 ## In short
@@ -64,7 +64,7 @@ The file is one block that is overwritten in place, so the disk's size on the ho
 | The VM's CPU time (cgroup) | It works at something | At what |
 | **The host's own disk:** a small synced write in the data directory, once a round and only if some VM is in doubt | Whether storage answers at all | |
 
-`cachestat` needs the device opened, which can hold up a loop's release: only the mover, who has it open, may ask (PR 3). The five-minute check does without. It looks at the host's signals only once a question is open for 2 s, and every 5 s from then on.
+`cachestat` needs the device opened, which can hold up a loop's release: only the mover, who has it open, may ask, and for it the writes that the new device was given count as well as those that wait for it. The five-minute check does without. It looks at the host's signals only once a question is open for 2 s, and every 5 s from then on.
 It reads everything that may wait for a disk on threads of its own, one of each kind per VM at most, and waits for none without a limit.
 
 Neither side is enough: the host can't see a completion that never reached the guest, and the guest may lie. **The agent's answer decides "well", the host's signals decide between "slow", "host" and "guest".**
@@ -90,9 +90,11 @@ A pure function over the samples, like `decide.rs`, one for all roles:
 
 ### When it is asked
 
-1. **Before each move: the baseline.** It takes the place of the sync before a copy, with the same 3 s; a sleep keeps its sync.
-2. **After each move, both ways,** at once and then each second, without holding the VM's lock.
+1. **Before each move there: the baseline.** It takes the place of the sync before a copy, with the same 3 s; an agent that can't tell is asked for the sync as before, and a sleep keeps its own. It is asked without the VM's lock, and counts only if the same VM still runs once the lock is taken. A mail VM is asked until a hang is told from a slow disk, as it is copied then too.
+2. **After each move, both ways,** at once and then each second, without holding the VM's lock. The way back has no baseline and waits for no answer: what was known before the move there holds for it. After it the guest is looked at for 10 minutes at most.
 3. **Every 5 minutes** per running VM with a data disk, spread out; not if its device completed writes since, but at least hourly. The first round comes 1 to 6 minutes after the VM's or the server's start. After any verdict but "well" and "can't tell" it is asked again 30 s later. It is a loop of its own beside the watchdog, with its own connections, so that nothing about a disk can add to or delay the watchdog's and the keeper's probes. Turned down: with every probe (a synced write each 30 s per VM); after every wake.
+
+One asks a VM at a time: the five-minute check leaves out one that a move is asking.
 
 **A question is no activity.** It goes to the VM's address, never through the proxy, whose requests count as use. It is asked only of a VM that runs, wakes none, and puts off no sleep. The check's own write is among those its device completed, and is to be left out when asking whether the guest wrote.
 **Its traffic and CPU time count as the project's,** like those of the watchdog's questions: about 25 MB per VM and month (a check every 5 minutes makes 8,640 in 30 days, most of them two questions of about 1.5 KB each, packet headers included), and the CPU time of answering them.
@@ -100,17 +102,22 @@ A pure function over the samples, like `decide.rs`, one for all roles:
 | Baseline | After the move there | The copy | The VM |
 |---|---|---|---|
 | Well | Well | Counts | – |
-| Well | Slow | Waits for "well" until the reading ends; else void | – |
+| Well | An error, or no word of the disk any more | Void: the new device may be the cause. The next try begins with what it says then | – |
+| Well | Slow | Waits for "well" until the reading ends, and at least 20 s from the move; else void | – |
 | Well | Guest, silent | **Void** | Steps |
 | Well | Host | Void | Left alone, moved back when that works |
 | Slow | not moved | Later, as any move a slow disk refuses | – |
 | Hung before | – | An app's: none, the watchdog has it. **A mail VM's: made all the same**, as the copy design says: it may be the last there is | Its move isn't blamed |
-| Can't tell | not moved | None while it runs; asleep it is copied. Late after two days, as any | A new boot brings the new agent |
+| An error | The same, or well | Counts: a full disk is copied like any other | – |
+| Can't tell: an old agent, `untried`, nonsense | The same, or an answer about the disk | Counts, as before there was a question. **Silent or hung after the move: void** | – |
+| Can't be asked: cut off from the network | – | Counts, as before | – |
+| Host | not moved | Later | – |
 
 - By its construction a frozen view is exact whatever the guest does later. **It is still void:** a copy counts only if its guest was well after it. Turned down: keeping it on that argument.
 - **The way back** happens in any case. A copy that was read and exact before it stays good; a hang after it is the VM's trouble, not the copy's.
-- **After a hang following a move the VM isn't moved again until it boots anew.** Its disk is copied when it sleeps.
-- **A brake for all:** hangs after moves at 2 tenants in one night alert the operator; at 3 tenants and a fifth of that night's moves, running VMs aren't moved until the operator says so. Sleeping disks go on. By tenant, so that nobody stops others' backups alone.
+- **After a hang following a move the VM isn't moved again until it boots anew,** nor by a server that was restarted: a mark in `/run`, by Firecracker's process, says so. Its disk is copied when it sleeps. A mark that can't be read counts as one.
+- **No step is taken here,** and none of this is asked before the way back: whatever a look finds, or if there was none, a moved VM comes back as it did.
+- **A brake for all:** hangs after moves at 2 tenants in 24 hours alert the operator; at 3 tenants and a fifth of the tenants moved in that time, running VMs aren't moved until the operator removes the file `disk-copy-moves-held` in the data directory. It outlives a restart of the server; the count doesn't. Sleeping disks go on. By tenant, so that nobody stops others' backups alone, and nobody's many moves hide the rest. A hang found after a server's restart marks its VM but isn't counted, as nobody knows whether it was well before.
 
 ## 2. Getting out
 
@@ -175,7 +182,8 @@ A restart costs clients a reconnect, and mail on its way waits at the edge. Turn
 | It tries to | What stops it |
 |---|---|
 | Say "well" while it hangs | Only itself is hurt. If no write ever arrived at the new device after a move, its copy is void whatever it says |
-| Say "hung", or nothing, to void copies | Its own only; the usual growing pauses between tries; then no moves until it boots anew |
+| Say "hung", or nothing, to void copies | Its own only; the usual growing pauses between tries; then no moves until it boots anew. The operator has an error line, and its copies show as late |
+| Hold up the copies of others by its answers | Before a move 3 s are waited for it, after one 20 s at most and only by its own copy, of which there is one at a time as before |
 | Answer late on purpose, or keep something moving | "Slow" for ever: it is left alone |
 | Be restarted without end | The `Tracker`, the daily limits, 4 a round. Each costs what the owner's own restart costs |
 | Stop everybody's copies | The brake counts tenants, and only for running VMs. The operator is alerted at the second, and sleeping disks go on |
@@ -204,7 +212,7 @@ Unit: every row of the verdict and copy tables; an old agent; a VM replaced betw
 |---|---|---|
 | 1 | Agent: the answer | It answers from memory and decides nothing |
 | 2 | Server: signals, verdict, the check every 5 minutes, the count of what the strict rule for databases would have done, **logs and reports only** | It acts on nothing |
-| 3 | Moves: baseline, look after, void, no second move, the brake | It can only lead to fewer copies |
+| 3 | Moves: baseline, look after, void, no second move, the brake | It can only lead to fewer copies and fewer moves there. The way back asks nobody |
 | 4 | Steps 1 and 2 | Only after "guest"; both are what a copy does anyway |
 | 5 | Apps: step 3 for a disk hang, one VM only, after the look at the host | The watchdog's limits, and never while the host's disk hangs |
 | 6 | Mail keeper: `DiskHangs`, after the look at the host | The keeper's own pace |
@@ -215,5 +223,5 @@ Unit: every row of the verdict and copy tables; an old agent; a VM replaced betw
 1. **An app is restarted** if its disk hangs, within the watchdog's limits.
 2. **A dedicated database VM is only reported at first;** the strict rule follows after a month without a false verdict.
 3. **Owners are told of each restart and hang in the app's log,** by e-mail only for a database.
-4. **Without an answer about the disk a running VM isn't moved;** its disk is copied when it sleeps, and told as late like any other.
+4. **An agent that can't tell of its disk stops no copy.** "Can't tell" is not a hang: its VM is moved as before, and only silence or a hang after the move voids the copy. First it was to be copied only asleep, which would have ended the copies of every VM that boots seldom until it does. A VM whose answer is slow, or whose host's disk hangs, isn't moved then.
 5. **A void copy means a night without one.**
