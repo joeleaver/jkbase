@@ -28,12 +28,12 @@ class Gate(unittest.TestCase):
                 self.assertTrue(gate.problems(needs(**{job.replace("-", "_"): r})), (job, r))
 
     def test_docs_only_passes_with_nothing_built(self):
-        off = dict.fromkeys(("lint", "substrate", "tests", "slow_tests"), "skipped")
+        off = dict.fromkeys(("lint", "substrate", "tests"), "skipped")
         self.assertEqual(gate.problems(needs(("true", "false", "false", "false"), **off)), [])
         self.assertTrue(gate.problems(needs(("false", "false", "false", "false"), **off)), "no lint")
 
     def test_jobs_scope_leaves_out(self):
-        off = {"substrate": "skipped", "slow_tests": "skipped"}
+        off = {"substrate": "skipped"}
         self.assertEqual(gate.problems(needs(("false", "true", "false", "false"), **off)), [])
         off |= {"tests": "skipped"}
         self.assertEqual(gate.problems(needs(("false", "false", "false", "false"), **off)), [])
@@ -51,6 +51,7 @@ class Gate(unittest.TestCase):
         listed = re.search(r"needs: \[(.*)\]", job).group(1)
         self.assertEqual(set(listed.split(", ")), gate.JOBS)
         self.assertIn("if: always()", job)
+        self.assertIn("name: ${{ github.event.pull_request.draft && 'draft-lint' || 'build-test-lint' }}", job)
 
 
 if __name__ == "__main__":

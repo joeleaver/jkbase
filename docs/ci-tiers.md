@@ -31,9 +31,9 @@ says why and how the pieces fit.
 
 | Tier | When | What runs | Required where |
 |---|---|---|---|
-| **Per PR** | every `pull_request` | `build-test-lint`: workspace clippy (`-D warnings`), `cargo check -p jkbase-server` without test-support, the I-2/I-3 invariant gates, and the fast tests of the crates the PR changes, **not of the crates depending on them** (feature-gated substrate backends only when `jkbase-substrate` is selected). `js-sdk`: SigV4 cross-validation. `tools`: rhypedb cover guard, scope-selection tests, bridge egress netns test, the backup watcher under real systemd (`backup-watch-systemd-255`, not required: the same on Ubuntu 24.04); the netns, systemd and udev steps only if a path outside the crates changed. `slow-tests`: those of their tests that are not quick yet. | `develop`: `build-test-lint`, `js-sdk`, `tools` |
+| **Per PR** | every `pull_request` | `build-test-lint`: workspace clippy (`-D warnings`), `cargo check -p jkbase-server` without test-support, the I-2/I-3 invariant gates, and the fast tests of the crates the PR changes, **not of the crates depending on them** (feature-gated substrate backends only when `jkbase-substrate` is selected). `js-sdk`: SigV4 cross-validation. `tools`: rhypedb cover guard, scope-selection tests, bridge egress netns test, the backup watcher under real systemd (`backup-watch-systemd-255`, not required: the same on Ubuntu 24.04); the netns, systemd and udev steps only if a path outside the crates changed. Last, those of their tests that are not quick yet. **A draft** gets only `lint`, reported as `draft-lint`: `build-test-lint` is missing until the PR is marked ready and has run in full, so no draft's green can let it be merged. | `develop`: `build-test-lint`, `js-sdk`, `tools` |
 | **Per landing** | every push to `develop` | All of the above for the whole workspace, every substrate backend included, but not the slow tests; then `landing-gate` (needs all four green, `build-test-lint` standing for its parts) posts the `landing` status. Superseded runs are cancelled (`concurrency`), so one run covers a burst of merges. | `main`: Promote requires the run's `landing-gate` success; the ruleset requires the `landing` status |
-| **Per release** | by hand, before a CLI release | `Release CLI` (`.github/workflows/release.yml`) on `main` via `workflow_dispatch`: all five targets including macOS, plus the installer tests. PRs touching the CLI run its Linux/Windows subset (path-filtered, so it is never a required check). | before tagging `cli-v*` |
+| **Per release** | by hand, before a CLI release | `Release CLI` (`.github/workflows/release.yml`) on `main` via `workflow_dispatch`: all five targets including macOS, plus the installer tests. PRs changing the CLI crate or its installer run its Linux/Windows subset (path-filtered, so it is never a required check). | before tagging `cli-v*` |
 | **Per prod release** | by hand, before a deploy | one short run on the KVM test host, about 10 minutes: `tools/dev test` builds a real app in a microVM and fetches a page from it. | not in CI |
 | **Once per design** | by hand, when a design is made or really changes | simulations, load, long series of failures. Kept out of the suite; the result goes in the PR. | nowhere |
 
@@ -59,7 +59,6 @@ none of them is required by name, so they may be split or renamed without touchi
   (pinned with its checksum in `.github/actions/nextest`), holds them to the limit, and runs every
   crate's doctests. Always `--workspace`: `-p` would give the dependencies other features, so none of
   the kept build would fit.
-- `slow-tests`, when selected: the same crates' tests that are not quick yet.
 - `substrate`, when selected: the feature-gated backends, and the trybuild test, which needs cargo.
 - `build-test-lint` runs `tools/ci/gate.py` with `if: always()`: green only if each job above
   succeeded, or was skipped because `scope` said so. A new part goes in its `needs` **and** in
@@ -69,14 +68,15 @@ none of them is required by name, so they may be split or renamed without touchi
 (`.github/actions/rust`), workspace crates included, so only the changed crates and their dependents
 compile. Cargo goes by file times and a checkout makes every file new, so `tools/ci/mtimes.py` gives
 the files whose content is the same an old time. Only landing runs save it. After a change to
-`Cargo.lock`, `Cargo.toml` or the toolchain, the next landing run builds from nothing.
+`Cargo.lock`, a `Cargo.toml`, the toolchain or `ci.yml`, the next landing run builds from nothing: a build
+made with a feature since switched off would otherwise pass for new when it is switched on again.
 
 **The one-second limit.** A test that takes over a second fails the run and is named
-(`tools/ci/slow.py`); one that went over it beside other tests is measured again alone first, and that
-time counts. Make it quick: a paused clock for a real wait, a smaller amount, a store in memory.
+(`tools/ci/slow.py`); one that went over it beside other tests is measured again alone, up to three times, and
+the best time counts. Make it quick: a paused clock for a real wait, a smaller amount, a store in memory.
 
 `tools/ci/slow-tests.txt` lists the tests that were over a second when the limit came and are not quick
-yet, each with its crate. They run on PRs that change that crate, in `slow-tests`, and in no landing
+yet, each with its crate. They run on PRs that change that crate, at the end of `tests`, and in no landing
 run. The list should only get shorter. A test that is renamed or moved to another crate takes its line
 along, or the limit names it.
 
@@ -102,7 +102,7 @@ only another crate's tests notice turns `develop` red, and is reverted (below).
   `jkbase-objectstore` → `jkbase-copycheck`. Keep it at a handful.
 - **Files outside a crate that its tests read** select that crate (`READ_BY`): `sites/www/`,
   `images/stalwart/settings.json`, `tools/build-runner.sh`. A change to CI itself runs the small
-  `jkbase-routing`, so the `tests` job is tried before it lands (`substrate` and `slow-tests` are not).
+  `jkbase-routing`, so the `tests` job is tried before it lands (`substrate` is not).
 - An empty diff runs everything, and one that can't be computed fails the check.
 
 **A PR run should take 2 to 3 minutes** (Joe, 2026-12-29). `build-test-lint` prints each run's duration

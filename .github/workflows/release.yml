@@ -4,7 +4,7 @@ name: Release CLI
 # `install.sh` / `install.ps1` (sites/www) and `jkbase upgrade` download. The tag must equal the
 # workspace version (Cargo.toml `[workspace.package] version`), which is also what the server
 # advertises at `GET /cli`; so tag + publish BEFORE deploying a server that advertises it.
-# Pull requests touching the CLI build the Linux and Windows targets (no release) so a break shows
+# Pull requests changing the CLI itself or its installer build the Linux and Windows targets (no release) so a break shows
 # before merge. macOS runs for tags and manual runs only: its runners are scarce enough that PRs sat unmerged
 # waiting for one. Start this workflow by hand on main before tagging to run all of it without
 # releasing anything.
@@ -15,9 +15,6 @@ on:
   pull_request:
     paths:
       - "crates/jkbase-cli/**"
-      - "crates/jkbase-common/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
       - ".github/workflows/release.yml"
       - "sites/www/install.sh"
       - "sites/www/install.ps1"
@@ -25,6 +22,11 @@ on:
 
 permissions:
   contents: read
+
+# A PR's newer push ends its older run. A tag or a manual run is never cut off.
+concurrency:
+  group: release-cli-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always

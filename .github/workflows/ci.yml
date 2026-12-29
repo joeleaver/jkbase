@@ -5,6 +5,7 @@ name: CI
 #   the PR changes, not of those depending on them (tools/ci/scope.py, slow.py). A docs-only PR passes every required job
 #   without building: the check runs and succeeds, it is never skipped or path-filtered, because
 #   a path-filtered required check stays pending forever.
+#   A draft gets clippy and the build checks alone; marked ready, it runs everything.
 # - per landing: every push to `develop` runs every fast test, then `landing-gate` posts the `landing`
 #   status. Only the Promote workflow (promote.yml) can move `main`, and only to a `develop`
 #   commit whose develop push run here had a successful `landing-gate`.
@@ -13,6 +14,7 @@ on:
   push:
     branches: [develop]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 # Supersede in-flight runs on the same ref: on `develop`, a quick run of merges makes one landing run
 # cover several (an older commit just never gets promoted).
@@ -44,11 +46,13 @@ jobs:
           fetch-depth: 2 # a PR checks out its merge commit: HEAD^1 is the base it merges into
       - name: Scope
         id: scope
+        env:
+          MODE: ${{ github.event.pull_request.draft && 'draft' || 'pr' }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             [ "$(git rev-list --parents -n1 HEAD | wc -w)" = 3 ] \
               || { echo "::error::expected a PR merge commit at HEAD"; exit 1; }
-            out="$(python3 tools/ci/scope.py pr HEAD^1)"
+            out="$(python3 tools/ci/scope.py "$MODE" HEAD^1)"
           else
             out="$(python3 tools/ci/scope.py push)"
           fi
@@ -155,7 +159,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       WHICH: ${{ needs.scope.outputs.tests }}
     steps:
@@ -165,6 +169,7 @@ jobs:
           cache: tests
       - uses: ./.github/actions/nextest
       - name: Build the tests
+        id: build
         run: cargo nextest run --workspace --no-run --timings
       - uses: ./.github/actions/rust-save
         with:
@@ -185,31 +190,21 @@ jobs:
         run: python3 tools/ci/slow.py limit target/nextest/ci/junit.xml
       - name: Doctests
         run: cargo test --workspace --doc
-
-  # The slow ones of the same crates (tools/ci/slow-tests.txt: not made quick yet). On PRs only.
-  slow-tests:
-    needs: scope
-    if: needs.scope.outputs.slow == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      WHICH: ${{ needs.scope.outputs.tests }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ./.github/actions/rust
-        with:
-          cache: tests
-      - uses: ./.github/actions/nextest
-      # It prints every test's time: one that has become quick can leave the list.
+      # Those of the same crates that are not quick yet (tools/ci/slow-tests.txt), on PRs only. It prints
+      # every test's time: one that has become quick can leave the list.
       - name: Slow tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.scope.outputs.slow != 'false' }}
         run: |
           cargo nextest run --workspace --profile ci --no-tests warn --final-status-level pass \
             -E "($WHICH) & ($(python3 tools/ci/slow.py filter))"
 
   # The required check for all of the above. It runs whatever happened to them (a skipped required
   # check would count as passed) and is green only if each one ended as `scope` says it should.
+  # A draft's goes by another name: it ran no tests, and its green would let the PR be merged between
+  # its being marked ready and the full run.
   build-test-lint:
-    needs: [scope, lint, substrate, tests, slow-tests]
+    name: ${{ github.event.pull_request.draft && 'draft-lint' || 'build-test-lint' }}
+    needs: [scope, lint, substrate, tests]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -351,16 +346,14 @@ jobs:
   # The same step as in `tools`, on an older systemd: sandbox settings and journalctl differ by version.
   backup-watch-systemd-255:
     needs: scope
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.scope.outputs.ops != 'false' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
       - name: backup watcher, armed (systemd)
-        if: needs.scope.outputs.ops != 'false'
         run: sudo tools/install-backup-watch.test.sh --systemd
       - name: the keeper's check VM may set its own seccomp filters (systemd)
-        if: needs.scope.outputs.ops != 'false'
         run: sudo tools/keeper-check-seccomp.test.sh
 
   # Per landing: marks the commit as promotable. Runs only for a push to `develop`, and only when

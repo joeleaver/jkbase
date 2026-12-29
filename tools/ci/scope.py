@@ -11,7 +11,7 @@ Prints `key=value` lines for $GITHUB_OUTPUT:
              the tests of what it changes); clippy still compiles the whole workspace on every PR.
   rust       false when no Rust crate is selected: no test is built, while clippy still runs.
   substrate  true when jkbase-substrate is selected, so its feature-gated backends run too.
-  slow       true on a PR that selects a crate with slow tests (slow-tests.txt): they run too, apart.
+  slow       true on a PR that selects a crate with slow tests (slow-tests.txt): they run too.
   ops        true when a path outside the crates changed, and on every push: the tests of the host
              scripts and systemd units run.
 
@@ -20,6 +20,7 @@ ever taken for "nothing changed".
 
 Usage: scope.py push              (landing / release runs: everything)
        scope.py pr <base-rev>     (diff <base-rev>..HEAD)
+       scope.py draft <base-rev>  (the same without any test)
        scope.py docs <base-rev>   (only `docs_only`)
 """
 
@@ -202,15 +203,18 @@ def render(s):
 def main(argv):
     if len(argv) == 2 and argv[1] == "push":
         mode, base = "push", None
-    elif len(argv) == 3 and argv[1] in ("pr", "docs"):
+    elif len(argv) == 3 and argv[1] in ("pr", "draft", "docs"):
         mode, base = argv[1], argv[2]
     else:
-        sys.exit("usage: scope.py push | scope.py pr <base-rev> | scope.py docs <base-rev>")
+        sys.exit("usage: scope.py push | scope.py pr|draft|docs <base-rev>")
     root = git("rev-parse", "--show-toplevel").strip()
     if mode == "docs":
         print(f"docs_only={str(docs_only(base, root)).lower()}")
         return
-    for k, v in render(scope(mode, base, root)).items():
+    out = render(scope(mode, base, root))
+    if mode == "draft":  # clippy and the build checks, no test
+        out |= {"rust": "false", "substrate": "false", "slow": "false"}
+    for k, v in out.items():
         print(f"{k}={v}")
 
 
