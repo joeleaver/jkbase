@@ -9,6 +9,7 @@ use super::disk::{self, Charge};
 use super::limits::{ReadLimits, ReadLimitsConfig};
 use super::request::EdgeRequest;
 use super::resolve::{AnswerBody, Declined, EdgeAnswer, Resolved, resolve};
+use super::tables::TableCache;
 use jkbase_common::served_deployment::ServedDeployment;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -79,7 +80,9 @@ pub(super) fn request(
 }
 
 pub(super) fn run(h: &Hosting, project: &str, version: u64, req: &EdgeRequest) -> Resolved {
-    resolve(h.fd.as_fd(), project, &served(version), req)
+    // A cache of its own: the trees here change under one deployment id, as real ones never do.
+    let cache = TableCache::default();
+    resolve(h.fd.as_fd(), &cache, project, &served(version), req)
 }
 
 /// The answer, panicking on a decline.
