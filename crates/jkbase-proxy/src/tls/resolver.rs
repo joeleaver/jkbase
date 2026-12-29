@@ -1,6 +1,7 @@
 //! The SNI cert resolver: exact per-host cert, then the platform wildcards, then the one
 //! tenant wildcard covering a single label.
 
+use super::files::{FILES_LABEL, SIGNED_LABEL};
 use jkbase_common::routing::{normalize_host, wildcard_key};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -21,6 +22,10 @@ pub(super) struct Resolver {
     /// The `*.mail.{domain}` wildcard of the managed mailboxes, a slot of its own for the same
     /// reason. `None` until provisioned, which only happens once the mail ports are on.
     pub(super) mail_wildcard: RwLock<Option<Arc<CertifiedKey>>>,
+    /// The `*.files.{domain}` and `*.signed.{domain}` wildcards of the files addresses. `None`
+    /// until provisioned, which only happens once the address is on.
+    pub(super) files_wildcard: RwLock<Option<Arc<CertifiedKey>>>,
+    pub(super) signed_wildcard: RwLock<Option<Arc<CertifiedKey>>>,
     pub(super) hosts: RwLock<HashMap<String, Arc<CertifiedKey>>>,
 }
 
@@ -51,10 +56,14 @@ impl Resolver {
         if let Some(ck) = hosts.get(sni).cloned() {
             return Some(ck);
         }
+        let apex = || self.wildcard.read().unwrap().clone();
         match classify_wildcard(sni, &self.platform_domain) {
             WildcardKind::Db => self.db_wildcard.read().unwrap().clone(),
             WildcardKind::Mail => self.mail_wildcard.read().unwrap().clone(),
-            WildcardKind::Apex => self.wildcard.read().unwrap().clone(),
+            // Without one, what these names always got: a certificate that doesn't cover them.
+            WildcardKind::Files => self.files_wildcard.read().unwrap().clone().or_else(apex),
+            WildcardKind::Signed => self.signed_wildcard.read().unwrap().clone().or_else(apex),
+            WildcardKind::Apex => apex(),
             // A tenant wildcard, else a known-but-not-yet-issued custom domain (or an
             // unknown SNI): fail cleanly.
             WildcardKind::None => wildcard_key(sni).and_then(|k| hosts.get(&k).cloned()),
@@ -62,7 +71,7 @@ impl Resolver {
     }
 }
 
-/// Which platform wildcard (if any) covers `sni`. The `.db.{domain}` and `.mail.{domain}` zones
+/// Which platform wildcard (if any) covers `sni`. The zones below `{domain}` (`.db.{domain}`, …)
 /// are checked FIRST (longest-zone-first): `<proj>.db.{domain}` ends with both `.db.{domain}` and
 /// `.{domain}`, but only the dedicated `*.db.{domain}` cert validates its two labels.
 #[derive(Debug, PartialEq, Eq)]
@@ -70,6 +79,8 @@ pub(super) enum WildcardKind {
     Apex,
     Db,
     Mail,
+    Files,
+    Signed,
     None,
 }
 
@@ -78,6 +89,10 @@ pub(super) fn classify_wildcard(sni: &str, platform_domain: &str) -> WildcardKin
         WildcardKind::Db
     } else if sni.ends_with(&format!(".mail.{platform_domain}")) {
         WildcardKind::Mail
+    } else if sni.ends_with(&format!(".{FILES_LABEL}.{platform_domain}")) {
+        WildcardKind::Files
+    } else if sni.ends_with(&format!(".{SIGNED_LABEL}.{platform_domain}")) {
+        WildcardKind::Signed
     } else if sni == platform_domain || sni.ends_with(&format!(".{platform_domain}")) {
         WildcardKind::Apex
     } else {
@@ -117,6 +132,12 @@ mod tests {
         );
         assert_eq!(classify_wildcard("mail.jkbase.app", d), WildcardKind::Apex);
         assert_eq!(classify_wildcard("xmail.jkbase.app", d), WildcardKind::Apex);
+        // The files addresses likewise; `files.{domain}` itself is a name like any other.
+        let kind = |sni| classify_wildcard(sni, d);
+        assert_eq!(kind("myapp.files.jkbase.app"), WildcardKind::Files);
+        assert_eq!(kind("myapp.signed.jkbase.app"), WildcardKind::Signed);
+        assert_eq!(kind("files.jkbase.app"), WildcardKind::Apex);
+        assert_eq!(kind("myfiles.jkbase.app"), WildcardKind::Apex);
         // Off-platform SNI → no platform cert.
         assert_eq!(classify_wildcard("evil.com", d), WildcardKind::None);
     }
@@ -142,6 +163,8 @@ mod tests {
             wildcard: RwLock::new(Some(apex.clone())),
             db_wildcard: RwLock::new(Some(db)),
             mail_wildcard: RwLock::new(None),
+            files_wildcard: RwLock::new(None),
+            signed_wildcard: RwLock::new(None),
             hosts: RwLock::new(HashMap::new()),
         };
         (r, apex)

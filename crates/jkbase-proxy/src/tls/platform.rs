@@ -157,6 +157,10 @@ impl CertManager {
                     mgr.ensure_mx_cert().await;
                 }
 
+                // The files addresses' wildcards, once those are on. In their own tasks: an order
+                // that fails or hangs holds up no other certificate.
+                mgr.renew_file_certs();
+
                 let (wildcards, custom_hosts): (Vec<String>, Vec<String>) = {
                     let map = mgr.domains.read().await;
                     map.keys()
