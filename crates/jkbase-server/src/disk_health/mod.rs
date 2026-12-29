@@ -4,6 +4,9 @@
 //! **It acts on nothing.** What it finds goes to the log, to counts and to report files; nothing in here can
 //! stop, pause, move or start a VM, and no one else reads its verdicts. It shares neither state nor
 //! connections with the agent watchdog and the mail keeper, which probe as if it weren't there.
+//!
+//! While the file `disk-health-off` is in the server's data directory no VM is asked. It is looked for in
+//! every round, so neither turning the check off nor on again takes a restart.
 
 mod aside;
 mod ask;
@@ -50,6 +53,7 @@ struct Checks {
     /// Each ends with the VM whose report came to nothing.
     reports: JoinSet<Option<(String, u64)>>,
     host: HostAlert,
+    is_off: bool,
 }
 
 impl Checks {
@@ -61,6 +65,7 @@ impl Checks {
             askers: HashMap::new(),
             reports: JoinSet::new(),
             host: HostAlert::new(Instant::now()),
+            is_off: false,
         }
     }
 
@@ -83,6 +88,10 @@ impl Checks {
                 "disk check: the day's counts"
             );
         }
+        self.look_for_the_switch().await;
+        if self.is_off {
+            return;
+        }
         let Some(running) = self.vms.running().await else {
             return;
         };
@@ -94,6 +103,23 @@ impl Checks {
                 .asked
                 .spawn(async move { check::check(&*vms, &vm, &before).await });
             self.askers.insert(task.id(), (id, incarnation));
+        }
+    }
+
+    async fn look_for_the_switch(&mut self) {
+        // Where nobody can say, as while the host's disk hangs, it stays as it was.
+        let is_off = self.vms.is_turned_off().await.unwrap_or(self.is_off);
+        if is_off == self.is_off {
+            return;
+        }
+        self.is_off = is_off;
+        if is_off {
+            self.asked.abort_all();
+            warn!("disk check: turned off by the file {}", vms::OFF_FILE);
+        } else {
+            // What was so before says nothing about the time between.
+            self.records = Records::new();
+            info!("disk check: turned on again");
         }
     }
 

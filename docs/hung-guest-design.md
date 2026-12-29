@@ -201,6 +201,8 @@ A restart costs clients a reconnect, and mail on its way waits at the edge. Turn
 - **Limits:** a line per change of verdict, 6 an hour for each VM; what was kept back is counted in the next one. Ten report files a project. A "guest" verdict gets a report, and so does "silent"; an app's silence has the watchdog's. One hang gets one report from this check, also if it goes from one of the two verdicts to the other. One that can't be written is logged and tried again at the next check, three times in all.
 - **Not logged:** each good answer, and "can't tell" unless the agent gave an error. An error has a line of its own. A daily line has the counts and the slowest answer, to check the 30 s against.
 
+- **Turning it off:** create an empty file `disk-health-off` in the server's data directory. From the next round, a few seconds later, no VM is asked, and questions on their way end. Remove it to go on; every VM is then asked again within six minutes. Both are logged, and neither takes a restart. If the server can't read the directory, as while the host's disk hangs, the check stays as it was.
+
 ## 7. Tests and order of work
 
 Unit: every row of the verdict and copy tables; an old agent; a VM replaced between question and answer; the limits; that no verdict but "guest" or "silent" reaches a step. On the KVM test host, one pass each:

@@ -194,6 +194,36 @@ async fn a_vm_that_stalls_holds_up_no_other() {
     assert_eq!(checks.records.sizes().0, 1);
 }
 
+/// While the file is there no VM is asked, and a question on its way ends; without it they are again.
+#[tokio::test]
+async fn a_file_turns_it_off_and_on_again() {
+    let host = Host::new();
+    let _fcs = (host.run_vm(APP).await, host.run_vm(OTHER).await);
+    let stalls = host.guest(APP, &["disk="]).await;
+    let other = host.guest(OTHER, &[]).await;
+    let mut checks = Checks::new(Arc::new(vms_of(&host)));
+    checks.round().await;
+    let file = host.dir.path().join(vms::OFF_FILE);
+    std::fs::write(&file, "").unwrap();
+    checks.records.hurry();
+    checks.round().await;
+    assert!(checks.asked.is_empty() && !other.was_asked("disk="));
+    std::fs::remove_file(&file).unwrap();
+    checks.round().await;
+    checks.records.hurry();
+    checks.round().await;
+    until("they are asked", async || {
+        stalls.was_asked("disk=") && other.was_asked("disk=")
+    })
+    .await;
+    std::fs::write(&file, "").unwrap();
+    until("the one that stalls ends", async || {
+        checks.round().await;
+        checks.asked.is_empty() && checks.askers.is_empty()
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_check_that_panics_ends_only_itself() {
     let host = Host::new();
