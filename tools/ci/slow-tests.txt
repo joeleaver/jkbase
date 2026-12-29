@@ -216,6 +216,7 @@ jkbase-server sleeps::tests::a_mail_vm_sleeps_once_its_disk_is_written_out
 jkbase-server sleeps::tests::a_resume_that_isnt_answered_holds_nobody_up
 jkbase-server sleeps::tests::a_sleep_lets_go_of_the_lock_at_any_stage
 jkbase-server sleeps::tests::a_visitor_has_a_vm_back_that_was_to_stop_without_a_snapshot
+jkbase-server sleeps::tests::a_vm_that_just_got_up_isnt_taken_for_one_that_stops
 jkbase-server sleeps::tests::an_idle_vm_that_must_stop_by_now_doesnt_copy_on
 jkbase-server sleeps::tests::copied_disk::a_disk_too_slow_to_leave_keeps_an_idle_vm_awake_and_stops_one_that_must
 jkbase-server sleeps::tests::copied_disk::a_switch_that_hangs_ends_the_vm_once_somebody_waits

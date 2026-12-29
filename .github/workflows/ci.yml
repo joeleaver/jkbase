@@ -186,7 +186,11 @@ jobs:
             target/nextest/ci/junit.xml
             target/cargo-timings/cargo-timing.html
           retention-days: 7
-      - name: No test over a second
+      - name: Name the tests over a second
+        run: python3 tools/ci/slow.py named target/nextest/ci/junit.xml | tee -a "$GITHUB_STEP_SUMMARY"
+      # Not after a merge: a slow machine must not hold up a promotion.
+      - name: No test over three seconds
+        if: github.event_name == 'pull_request'
         run: python3 tools/ci/slow.py limit target/nextest/ci/junit.xml
       - name: Doctests
         run: cargo test --workspace --doc

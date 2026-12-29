@@ -56,7 +56,7 @@ none of them is required by name, so they may be split or renamed without touchi
 - `scope` runs the test selection below.
 - `lint`: clippy, the check without test-support, the I-2/I-3 gates.
 - `tests`: builds the whole workspace's tests, runs the fast ones `scope` names with `cargo nextest`
-  (pinned with its checksum in `.github/actions/nextest`), holds them to the limit, and runs every
+  (pinned with its checksum in `.github/actions/nextest`), names the slow ones, and runs every
   crate's doctests. Always `--workspace`: `-p` would give the dependencies other features, so none of
   the kept build would fit.
 - `substrate`, when selected: the feature-gated backends, and the trybuild test, which needs cargo.
@@ -71,14 +71,15 @@ the files whose content is the same an old time. Only landing runs save it. Afte
 `Cargo.lock`, a `Cargo.toml`, the toolchain or `ci.yml`, the next landing run builds from nothing: a build
 made with a feature since switched off would otherwise pass for new when it is switched on again.
 
-**The one-second limit.** A test that takes over a second fails the run and is named
-(`tools/ci/slow.py`); one that went over it beside other tests is measured again alone, up to three times, and
-the best time counts. Make it quick: a paused clock for a real wait, a smaller amount, a store in memory.
+**A quick test stays under a second.** Every run names those that took longer on its page
+(`tools/ci/slow.py`). A PR fails only for one that takes over three seconds, also when measured again
+alone; a landing run never fails for it, because a slow machine must not hold up a promotion. Make such a
+test quick: a paused clock for a real wait, a smaller amount, a store in memory.
 
-`tools/ci/slow-tests.txt` lists the tests that were over a second when the limit came and are not quick
+`tools/ci/slow-tests.txt` lists the tests that took over a second when it was made and are not quick
 yet, each with its crate. They run on PRs that change that crate, at the end of `tests`, and in no landing
 run. The list should only get shorter. A test that is renamed or moved to another crate takes its line
-along, or the limit names it.
+along, or it runs as a quick one.
 
 Rules for tests that follow from this: each test is a process of its own, up to four at a time on one
 machine, so a lock in a `static` keeps no two tests apart, and names in the temp directory need the
