@@ -439,7 +439,7 @@ mod said {
         let log = h.dir.path().join("log");
         let to = Arc::new(std::fs::File::create(&log).unwrap());
         let sub = tracing_subscriber::fmt().with_ansi(false).with_writer(to);
-        let _logging = crate::test_log::capture(sub.finish());
+        let _logging = jkbase_test_log::capture(sub.finish());
         let mut said = |done| {
             sweeper.note(ID.into(), done);
             std::fs::read_to_string(&log).unwrap()

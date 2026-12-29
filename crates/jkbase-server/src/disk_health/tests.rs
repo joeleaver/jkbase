@@ -30,7 +30,7 @@ impl Kept {
     fn capture(&self) -> tracing::subscriber::DefaultGuard {
         let to = self.clone();
         let sub = tracing_subscriber::fmt().with_ansi(false);
-        crate::test_log::capture(sub.with_writer(move || to.clone()).finish())
+        jkbase_test_log::capture(sub.with_writer(move || to.clone()).finish())
     }
 
     fn count(&self, what: &str) -> usize {

@@ -200,7 +200,7 @@ async fn a_probe_mailbox_that_cant_be_mended_is_said_once() {
         .with_max_level(tracing::Level::ERROR)
         .with_writer(move || to.clone())
         .finish();
-    let _on = crate::test_log::capture(sub);
+    let _on = jkbase_test_log::capture(sub);
     let m = mail().await;
     m.waits();
     let p = m.prober(REFUSED, plain);

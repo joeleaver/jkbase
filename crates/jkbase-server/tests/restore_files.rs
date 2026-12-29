@@ -1,5 +1,5 @@
 //! `jkbase-server restore-files` as a process: that `main` hands over to it, and its exit codes.
-//! What it does is tested beside the code (`offsite/restore/tests`).
+//! What it does is tested beside the code (`jkbase-offsite`'s `restore/tests`).
 
 use std::process::{Command, Output, Stdio};
 

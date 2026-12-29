@@ -5,13 +5,9 @@ mod auth_service;
 mod bandwidth_cap;
 mod boot;
 mod boot_reconcile;
-mod build_ca;
-mod build_cache;
-mod build_disk_budget;
-mod build_mem_budget;
-mod build_orchestrator;
+#[cfg(test)]
+mod build_onbox;
 mod build_reaper;
-mod build_sizing;
 #[cfg(test)]
 mod cache_shed_tests;
 mod cdn_files;
@@ -21,12 +17,9 @@ mod db_admin;
 mod db_backup_check;
 mod db_backup_loop;
 mod db_backup_prune;
-mod db_backup_store;
-mod db_backup_tar;
 mod db_gateway;
 mod db_ops;
 mod db_restore;
-mod db_retention;
 mod db_vm;
 mod deploy;
 mod deploy_gate;
@@ -41,9 +34,6 @@ mod disk_sleep;
 mod disk_sweep;
 mod disk_sweep_jail;
 mod dns_forwarder;
-mod egress;
-mod egress_peers;
-mod fair_admission;
 mod files_limits;
 mod ha_lease;
 mod ha_placement;
@@ -53,7 +43,6 @@ mod idle;
 mod keep_warm;
 mod l4_ports;
 mod l4_runtime;
-mod layer_plan;
 mod log_lines;
 mod log_shipper;
 mod mail_dns_cloudflare;
@@ -68,11 +57,10 @@ mod mail_ses;
 mod mail_vm;
 mod metering;
 mod metering_loop;
-mod mirror;
-mod offsite;
 mod orphan_allocs;
 mod platform;
 mod project_facts;
+mod restore_disk;
 mod rootfs_cas;
 mod routes;
 mod scheduler;
@@ -82,11 +70,8 @@ mod sleeps;
 mod slot_release;
 mod snapshot_single_use;
 mod socket_activation;
-mod sparse;
 mod tap;
 mod teardown;
-#[cfg(test)]
-mod test_log;
 mod vm_identity;
 mod vm_launch;
 mod vm_lock;
@@ -112,9 +97,13 @@ use crate::shutdown::{DRAIN_GRACE, shutdown_signal, upgrade_flag_path};
 use crate::tap::{ensure_runtime_source_guard_chain, runtime_ebtables_lock};
 use anyhow::{Context, Result};
 use clap::Parser;
+use jkbase_build::{self as build_orchestrator, build_disk_budget, build_mem_budget, build_sizing};
 use jkbase_control::api;
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::{CDN_MARK_FILE, Store};
+use jkbase_egress::{self as egress, build_ca, mirror, peers as egress_peers};
+use jkbase_layer_plan as layer_plan;
+use jkbase_offsite::{self as offsite, db_backup_store, db_retention};
 use jkbase_proxy::{self, ActivityTracker, DomainMap, new_domain_map, new_routing_table};
 use jkbase_secret_file::{self as secret_file, key_pair as key_pair_file};
 use jkbase_storage::{objectstore_service, slow_remote};
@@ -167,7 +156,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
 
     // `jkbase-server restore-disk …`: apps' data disks, from their off-host copies.
     if std::env::args().nth(1).as_deref() == Some("restore-disk") {
-        std::process::exit(offsite::restore_disk::cli::run().await);
+        std::process::exit(restore_disk::run().await);
     }
 
     // `jkbase-server restore-control …`: the control store itself, onto a new machine.
@@ -440,13 +429,8 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     )?;
     // The managed mailboxes' clients, on all their ports.
     let mail_clients = boot::mailbox_ports::Clients::default();
-    proxy_config.mail_dav = boot::mailbox_ports::dav(
-        &args,
-        &planes,
-        &store,
-        cert_manager.as_ref(),
-        &mail_clients,
-    );
+    proxy_config.mail_dav =
+        boot::mailbox_ports::dav(&args, &planes, &store, cert_manager.as_ref(), &mail_clients);
     // Mail programs are told the servers' names only where those answer.
     proxy_config.mail_setup = proxy_config.mail_dav.is_some() && state.mailboxes;
     let mut files_address = boot::proxy::files_address(
@@ -517,7 +501,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     // Makes, changes and removes the mail VMs; nothing while no project has mailboxes.
     let mail_keeper = mail_vm::keeper::Keeper::new(&planes, mailbox_ports.sessions.clone(), &args);
     let _ = (state.disk_users).set(|image| Ok(jkbase_substrate::loops_using(image)?));
-    let _ = (state.disk_on_hold).set(mail_vm::restore_mark::in_between);
+    let _ = (state.disk_on_hold).set(jkbase_mail_disk::restore_mark::in_between);
     let _ = state.mail_versions.set(mail_keeper.clone()); // set nowhere else
     let _ = state.mail_restores.set(mail_keeper.clone()); // set nowhere else
     tokio::spawn(mail_vm::keeper::run(mail_keeper));

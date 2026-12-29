@@ -5,10 +5,10 @@
 
 use super::{
     HEALTH_NAME, holds_queue, keeper::Keeper, mail_server_up, may_run, places, room::Reserved,
-    source::SourceOffer, stop, watch,
+    stop, watch,
 };
 use crate::agent_client::agent_health;
-use crate::layer_plan::{self, LayerPlan};
+use crate::layer_plan::{self, LayerPlan, SourceOffer};
 use crate::platform::PlatformState;
 use crate::vm_identity::{VmRole, vm_id};
 use crate::vm_lock::VmGuard;
