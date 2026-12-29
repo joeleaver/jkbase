@@ -268,11 +268,7 @@ pub(in crate::objectstore_service) fn metered(
     months: Arc<SlowReadMonths>,
     project_id: &str,
 ) -> Response {
-    let settle = Settle {
-        scope: scope.clone(),
-        months,
-        project_id: project_id.to_string(),
-    };
+    let settle = settle(scope.clone(), months, project_id);
     resp.map(|body| {
         Body::from_stream(Metered {
             inner: Box::pin(body.into_data_stream()),
@@ -299,8 +295,21 @@ impl Stream for Metered {
     }
 }
 
+/// What records the difference of `scope`, its length being charged, once dropped.
+pub(in crate::objectstore_service) fn settle(
+    scope: Arc<ReadScope>,
+    months: Arc<SlowReadMonths>,
+    project_id: &str,
+) -> Settle {
+    Settle {
+        scope,
+        months,
+        project_id: project_id.to_string(),
+    }
+}
+
 /// Records the scope's difference when the body goes.
-struct Settle {
+pub(in crate::objectstore_service) struct Settle {
     scope: Arc<ReadScope>,
     months: Arc<SlowReadMonths>,
     project_id: String,

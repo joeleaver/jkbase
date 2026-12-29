@@ -7,11 +7,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use jkbase_control::store::DEFAULT_QUOTA;
-use jkbase_objectstore::{sigv4, unsupported_write_header};
+use jkbase_objectstore::{is_copy, sigv4, unsupported_write_header};
 use tower::ServiceExt; // oneshot
 use tracing::warn;
 
 use super::bucket_cors::apply_actual_cors;
+use super::copy::refuse_unsigned;
 use super::request::{
     is_bucket_create, is_complete_multipart, is_create_multipart, is_object_write, is_upload_part,
     limit_body, lower_headers, now_secs, object_key, parse_query, path_has_key, pct_decode,
@@ -98,6 +99,14 @@ impl ObjectStoreService {
             );
         }
 
+        let copies = is_copy(req.method(), has_key, req.headers());
+        if copies {
+            let auth = header_auth.as_deref().filter(|_| !is_presigned);
+            if let Some(refusal) = refuse_unsigned(req.headers(), auth) {
+                return refusal;
+            }
+        }
+
         // --- 2. Resolve the owning project from the key (authoritative tenancy). ---
         let key = match self.control.lookup_access_key(&access_key_id) {
             Ok(Some(k)) => k,
@@ -137,15 +146,28 @@ impl ObjectStoreService {
 
         let quota = self.control.get_quota(&project_id).unwrap_or(DEFAULT_QUOTA);
 
+        // --- 2c. A server-side copy: its source is opened first, which tells what it will write.
+        // Dropped on any refusal below, it leaves nothing. ---
+        let (mut req, copy) = if copies {
+            let opened = self.open_copy(&entry, &project_id, &gate, &path, &query, req);
+            match opened.await {
+                Ok((req, copy)) => (req, Some(copy)),
+                Err(refusal) => return refusal,
+            }
+        } else {
+            (req, None)
+        };
+        let len = copy.as_ref().map(|c| c.size()).or_else(|| write_len(&req));
+
         // --- 3-. Slow tier: decide the write's class and charge a slow one against its owner's
         // budget BEFORE any storage reservation (a refusal here has nothing to credit back). The
         // hold lives to the end of the request, past the engine's commit. ---
-        let mut req = req;
         let sig = SigReq {
             method: &method,
             path: &path,
             query: &query,
             is_presigned,
+            len,
         };
         let _slow_hold = match self
             .slow_write_gate(&entry, &project_id, &key.tenant_id, sig, &quota, &mut req)
@@ -196,7 +218,7 @@ impl ObjectStoreService {
         let mut reservation: Option<(u64, bool)> = None;
         let mut body_cap: Option<u64> = None;
         if is_object_write(&method, &path) {
-            let len = match write_len(&req) {
+            let len = match len {
                 Some(l) => l,
                 None => {
                     return s3_error(
@@ -262,26 +284,30 @@ impl ObjectStoreService {
             Some(len) => limit_body(req, len),
             None => req,
         };
-        let app = jkbase_objectstore::router(entry.store.clone());
-        // A moved object's provider fetches report to this request (`slow::read_meter`), held
-        // to what is left of the month's read cap until the gate below charges the read.
-        let scope = ReadScope::new(quota.slow_read_bytes_per_month);
-        // A delete draining the project aborts the request exactly as a client disconnect
-        // would (the engine is cancel-safe: an unfinished write never commits).
-        let resp = tokio::select! {
-            r = in_scope(scope.clone(), app.oneshot(req)) => match r {
-                Ok(resp) => resp,
-                Err(e) => match e {}, // Router error is Infallible
-            },
-            () = gate.draining() => s3_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "ServiceUnavailable",
-                "the project is being deleted",
-            ),
+        let resp = if let Some(copy) = copy {
+            self.run_copy(&project_id, &quota, &gate, copy).await
+        } else {
+            let app = jkbase_objectstore::router(entry.store.clone());
+            // A moved object's provider fetches report to this request (`slow::read_meter`), held
+            // to what is left of the month's read cap until the gate below charges the read.
+            let scope = ReadScope::new(quota.slow_read_bytes_per_month);
+            // A delete draining the project aborts the request exactly as a client disconnect
+            // would (the engine is cancel-safe: an unfinished write never commits).
+            let resp = tokio::select! {
+                r = in_scope(scope.clone(), app.oneshot(req)) => match r {
+                    Ok(resp) => resp,
+                    Err(e) => match e {}, // Router error is Infallible
+                },
+                () = gate.draining() => s3_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "ServiceUnavailable",
+                    "the project is being deleted",
+                ),
+            };
+            // A slow object's GET is capped and metered, its signed link's life checked, before a
+            // byte of its body is read.
+            self.gate_slow_read(&project_id, &quota, sig, resp, &scope)
         };
-        // A slow object's GET is capped and metered, its signed link's life checked, before a
-        // byte of its body is read.
-        let resp = self.gate_slow_read(&project_id, &quota, sig, resp, &scope);
 
         // --- 5. Reconcile the reservation against the outcome. ---
         if let Some((len, had_object)) = reservation

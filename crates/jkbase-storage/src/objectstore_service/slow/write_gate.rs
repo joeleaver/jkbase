@@ -17,7 +17,6 @@ use super::{SigReq, SlowRefusal};
 use crate::objectstore_service::request::now_secs;
 use crate::objectstore_service::request::{
     is_complete_multipart, is_create_multipart, is_object_write, is_upload_part, object_key,
-    write_len,
 };
 use crate::objectstore_service::{ObjectStoreService, ProjectEntry};
 
@@ -37,6 +36,7 @@ impl ObjectStoreService {
             path,
             query,
             is_presigned,
+            len,
         } = sig;
         let Some((bucket, key)) = object_key(path) else {
             return Ok(None);
@@ -46,7 +46,7 @@ impl ObjectStoreService {
             0
         } else if is_object_write(method, path) && !is_upload_part(query) {
             // A missing length is refused by the storage gate next; charge nothing here.
-            write_len(req).unwrap_or(0)
+            len.unwrap_or(0)
         } else if is_complete_multipart(method, query) {
             return self
                 .slow_complete_gate(entry, project_id, tenant, bucket, sig, quota, req)
