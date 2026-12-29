@@ -41,7 +41,7 @@
 //!
 //! Tenant-facing errors are neutral: they name this VM's own need, never the host's free space.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
