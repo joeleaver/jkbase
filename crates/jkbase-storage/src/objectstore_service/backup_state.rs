@@ -1,5 +1,5 @@
 //! What a project's owner is told of files that wait to go off-host: the engine's own figures,
-//! and why they wait, which only the sender knows (`jkbase-server`'s `offsite::files_send`), but for the
+//! and why they wait, which only the sender knows (`jkbase-offsite`'s `files_send`), but for the
 //! unreadable ones, which it marks in the engine. It says so here as each of its passes ends, in
 //! memory: after a restart they are merely queued until the first pass finds out more.
 

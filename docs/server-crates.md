@@ -36,6 +36,8 @@ To come: the mail VMs (`mail_vm`).
 - A part never depends on `jkbase-server` or on a part above it. If it needs something from there, it
   states a small trait for it, or the thing moves to the crate whose subject it is.
 - No crate for leftovers ("common", "util"). A crate has one subject, which its first line says.
+- A crate's name starts with `jkbase-`: `tools/backup-watch/watch.py` reads only log lines whose target
+  starts with `jkbase_`, and would never report the errors of any other.
 - `pub` only for what another crate uses; everything else stays `pub(crate)` or less.
 - Test rigs that another crate's tests need are behind the feature `test-support`, which only
   `[dev-dependencies]` turn on. On-box tests that need the server's VMs stay in `jkbase-server`; the builds' own are in
