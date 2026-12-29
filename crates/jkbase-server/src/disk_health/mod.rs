@@ -3,9 +3,9 @@
 //!
 //! What it finds goes to the log, to counts and to report files. **Only a guest that hangs on its disk while
 //! the host is well gets more** ([`steps`]): one pause and resume, and the end of a copy that is on. Nothing
-//! in here stops or starts a VM. It shares neither state nor connections with the agent watchdog and the mail
-//! keeper, which probe as if it weren't there. The copies of running VMs' disks go by it too ([`mover`]):
-//! whether one may begin, and whether it counts.
+//! in here stops or starts a VM. It shares no connections with the agent watchdog and the mail keeper, which
+//! probe as if it weren't there; the keeper is told which VMs still hang ([`left`]). The copies of running
+//! VMs' disks go by it too ([`mover`]): whether one may begin, and whether it counts.
 //!
 //! While the file `disk-health-off` is in the server's data directory the rounds ask no VM. It is looked for
 //! in every one, so neither turning the check off nor on again takes a restart. A move of a disk asks all the
@@ -17,6 +17,7 @@ mod check;
 mod hands;
 mod judge;
 pub(crate) mod ledger;
+pub(crate) mod left;
 pub(crate) mod moved;
 pub(crate) mod mover;
 #[cfg(test)]
@@ -34,6 +35,7 @@ use crate::vm_identity::split_vm_id;
 use check::Outcome;
 use judge::{HANG, Verdict, Why};
 use ledger::Ledger;
+use left::{Hang, Left, NoSteps};
 use moved::Moves;
 use own_disk::HostDisk;
 use records::{Kind, Limit, Records, Say};
@@ -61,6 +63,7 @@ pub(crate) struct Shared {
     turns: Turns,
     moves: Arc<Moves>,
     ledger: Arc<Ledger>,
+    left: Left,
 }
 
 impl Shared {
@@ -72,6 +75,7 @@ impl Shared {
             turns: Turns::default(),
             moves: Arc::new(Moves::new(data_dir, marks)),
             ledger: Arc::new(Ledger::new(marks)),
+            left: Left::default(),
         }
     }
 }
@@ -86,9 +90,11 @@ pub(crate) async fn spawn(platform: &Arc<Mutex<PlatformState>>) {
 /// What came of a task about one VM.
 enum Heard {
     /// And why no steps may follow it, if none may.
-    Check(Outcome, Option<&'static str>),
+    Check(Outcome, Option<NoSteps>),
     /// `report`: where the one is that was to be written first, if one was.
     Steps {
+        /// The "guest" that led to them.
+        found: Outcome,
         went: Went,
         report: Option<Option<PathBuf>>,
     },
@@ -151,6 +157,7 @@ impl Checks {
             return;
         };
         let incarnations: HashMap<&String, u64> = running.iter().map(|(id, n)| (id, *n)).collect();
+        (self.vms.left).keep_only(|id| running.iter().any(|(runs, _)| runs == id));
         for (id, before) in self.records.due(&running, Instant::now(), spread) {
             let incarnation = incarnations[&id];
             let (vms, vm) = (self.vms.clone(), id.clone());
@@ -197,6 +204,7 @@ impl Checks {
         self.is_wait_said = false;
         self.vms.turn(is_off);
         if is_off {
+            self.vms.left.keep_only(|_| false);
             warn!(
                 "disk check: off, as {} is in the data directory or can't be looked for",
                 vms::OFF_FILE
@@ -227,26 +235,41 @@ impl Checks {
             let Some((id, incarnation)) = self.askers.remove(&task) else {
                 continue;
             };
+            // Whatever is heard now says it anew, or doesn't.
+            self.vms.left.take(&id);
             let (o, no_steps) = match heard {
                 None => {
                     self.records.given_up(&id, now);
                     continue;
                 }
                 Some(Heard::Check(o, no_steps)) => (o, no_steps),
-                Some(Heard::Steps { went, report }) => {
+                Some(Heard::Steps {
+                    found,
+                    went,
+                    report,
+                }) => {
                     if let Some(path) = report {
                         self.records.reported(&id, incarnation, path);
                     }
                     self.records.stepped(&id, &went, now);
                     let Some(last) = went.last else {
+                        if let Some(why) = went.never {
+                            self.leave(&id, incarnation, &found, why);
+                        }
                         continue;
                     };
-                    (last, Some("this hang had its steps"))
+                    (last, Some(NoSteps::Ever(ledger::HAD_THEM)))
                 }
             };
-            let no_steps = no_steps.or(self.vms.is_off().then_some(steps::TURNED_OFF));
+            let no_steps = match self.vms.is_off() {
+                true => Some(NoSteps::Now(steps::TURNED_OFF)),
+                false => no_steps,
+            };
             let say = self.records.note(&id, &o, now, spread);
-            tell(&id, &o, &say, no_steps);
+            tell(&id, &o, &say, no_steps.map(NoSteps::why));
+            if let Some(NoSteps::Ever(why)) = no_steps {
+                self.leave(&id, incarnation, &o, why);
+            }
             let vms = self.vms.clone();
             let written = self.records.report_of(&id).filter(|_| !say.report);
             // Never without a report: the first step may take the evidence away.
@@ -265,6 +288,26 @@ impl Checks {
                 });
             }
         }
+    }
+
+    /// After a "guest" that no step follows. Not without a report, as with the steps: the restart takes
+    /// the evidence away. If that is still to be written the next check comes here again.
+    fn leave(&self, id: &str, incarnation: u64, o: &Outcome, why: &'static str) {
+        if o.verdict != Verdict::Guest || self.vms.is_off() {
+            return;
+        }
+        let Some(report) = self.records.report_of(id) else {
+            info!(vm = %id, "disk check: the VM hangs with no step left, and isn't started again before its report is written");
+            return;
+        };
+        let hang = Hang {
+            incarnation,
+            seen: o.signals().cloned().collect(),
+            report,
+            why,
+            looked: false,
+        };
+        self.vms.left.put(id, hang);
     }
 }
 
@@ -293,7 +336,11 @@ async fn take_steps(
             vms.hang_is_over(&id).await;
         }
     }
-    Heard::Steps { went, report }
+    Heard::Steps {
+        found: o,
+        went,
+        report,
+    }
 }
 
 /// A random part of `most`.

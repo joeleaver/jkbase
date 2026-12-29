@@ -10,6 +10,7 @@ use super::check::{NotNow, World};
 use super::hands::VmHands;
 use super::judge::{Answer, CpuTime, OwnDisk, Signals};
 use super::ledger::Ledger;
+use super::left::{Left, NoSteps};
 use super::moved::Moves;
 use super::own_disk::HostDisk;
 use super::turns::Turns;
@@ -50,6 +51,7 @@ pub(super) struct Vms {
     pub(super) turns: Turns,
     pub(super) moves: Arc<Moves>,
     ledger: Arc<Ledger>,
+    pub(super) left: Left,
     off: AtomicBool,
 }
 
@@ -91,6 +93,7 @@ impl Vms {
             aside: Aside::default(),
             own_disk,
             turns: Turns::default(),
+            left: Left::default(),
             off: AtomicBool::new(false),
         }
     }
@@ -103,6 +106,7 @@ impl Vms {
             turns: with.turns.clone(),
             moves: with.moves.clone(),
             ledger: with.ledger.clone(),
+            left: with.left.clone(),
             off: AtomicBool::new(false),
         }
     }
@@ -309,15 +313,18 @@ impl Vms {
     }
 
     /// Why no step may follow a "guest" about this VM, if none may.
-    pub(super) async fn no_steps(&self, id: &str, incarnation: u64) -> Option<&'static str> {
+    pub(super) async fn no_steps(&self, id: &str, incarnation: u64) -> Option<NoSteps> {
         let fc = match self.vm(id).await {
             Ok(vm) if vm.incarnation == incarnation => vm.fc,
-            _ => return Some("the VM is changing"),
+            _ => return Some(NoSteps::Now("the VM is changing")),
         };
         let (ledger, vm) = (self.ledger.clone(), id.to_string());
         let ask = move || ledger.refuses(&vm, &fc, unix_now());
         let asked = (self.aside).run(format!("steps {id}"), READ_WAIT, ask);
-        asked.await.unwrap_or(Some("its steps can't be looked up"))
+        match asked.await {
+            Some(why) => why.map(NoSteps::Ever),
+            None => Some(NoSteps::Now("its steps can't be looked up")),
+        }
     }
 
     /// Its disk answers.
@@ -327,6 +334,11 @@ impl Vms {
         (self.aside)
             .run(format!("steps {id}"), READ_WAIT, note)
             .await;
+    }
+
+    /// Whether it can still be asked where it was, for who has its lock: not cut off, nor switched off.
+    pub(super) async fn is_where_it_was(&self, vm: &Vm) -> bool {
+        self.address(vm).await.flatten().as_ref() == Some(&vm.ip)
     }
 
     /// `None`: it can't be read in time.

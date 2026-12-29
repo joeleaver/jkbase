@@ -1,7 +1,8 @@
 //! What is done after a "guest", against a real microVM: a frozen disk gets the steps and no restart.
 
-use super::super::Shared;
+use super::super::left::NoSteps;
 use super::super::steps::{self, Step, Went};
+use super::super::{Shared, ledger};
 use super::*;
 
 /// That the steps are taken, that none is taken twice for one hang, that the second ends a copy under its
@@ -38,7 +39,7 @@ impl Run {
         let went = self.steps_after("frozen", o).await;
         assert_eq!(went.steps, [Step::PauseAndResume]);
         let again = self.by_signals.no_steps(ID, self.incarnation).await;
-        assert_eq!(again, Some("this hang had its steps"));
+        assert_eq!(again, Some(NoSteps::Ever(ledger::HAD_THEM)));
     }
 
     /// Frozen on the copy's device: both steps.

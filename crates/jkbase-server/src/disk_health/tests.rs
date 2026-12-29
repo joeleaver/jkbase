@@ -76,8 +76,18 @@ async fn hear(checks: &mut Checks, id: &str, incarnation: u64, verdict: Verdict)
 }
 
 async fn hear_at(checks: &mut Checks, id: &str, incarnation: u64, verdict: Verdict, now: Instant) {
+    hear_of(checks, (id, incarnation), verdict, None, now).await;
+}
+
+async fn hear_of(
+    checks: &mut Checks,
+    (id, incarnation): (&str, u64),
+    verdict: Verdict,
+    no_steps: Option<NoSteps>,
+    now: Instant,
+) {
     let o = found(verdict);
-    let task = checks.asked.spawn(async move { Heard::Check(o, None) });
+    let task = checks.asked.spawn(async move { Heard::Check(o, no_steps) });
     checks.askers.insert(task.id(), (id.into(), incarnation));
     until("it ends", async || {
         checks.collect_at(now);
@@ -162,6 +172,41 @@ async fn no_verdict_but_guest_comes_near_a_step_and_none_restarts() {
         assert_eq!(host.starts(), 0);
         let _ = std::fs::remove_dir_all(dir);
         assert!(!fc.killed_within(Duration::from_millis(100)), "{id}");
+    }
+}
+
+/// What the mail keeper restarts a VM by: the last verdict is "guest", no step is left, and the hang has its
+/// report.
+#[tokio::test]
+async fn only_a_guest_that_no_step_is_left_for_is_left_hung() {
+    let host = Host::new();
+    let _fc = host.run_vm(APP).await;
+    let _guest = host.guest(APP, &[]).await;
+    let n = host.plat().await.vm_incarnations.current(APP).unwrap();
+    let (ever, soon) = (NoSteps::Ever("had them"), NoSteps::Now("changes"));
+    for verdict in every_verdict() {
+        let mut checks = Checks::new(Arc::new(vms_of(&host)));
+        let hear = async |checks: &mut Checks, verdict, no_steps| {
+            hear_of(checks, (APP, n), verdict, Some(no_steps), Instant::now()).await;
+            until("the report's end", async || {
+                checks.collect();
+                checks.reports.is_empty()
+            })
+            .await;
+            checks.vms.left.has(APP, n)
+        };
+        checks.round().await;
+        assert!(!hear(&mut checks, Verdict::Guest, ever).await, "no report");
+        assert!(hear(&mut checks, Verdict::Guest, ever).await);
+        assert!(!checks.vms.left.has(APP, n + 1), "another VM");
+        assert!(!hear(&mut checks, Verdict::Guest, soon).await);
+        assert!(hear(&mut checks, Verdict::Guest, ever).await);
+        let is_guest = verdict == Verdict::Guest;
+        let said = format!("{verdict:?}");
+        assert_eq!(hear(&mut checks, verdict, ever).await, is_guest, "{said}");
+        checks.vms.turn(true);
+        assert!(!hear(&mut checks, Verdict::Guest, ever).await, "off");
+        let _ = std::fs::remove_dir_all(host.dir.path().join("diagnostics"));
     }
 }
 

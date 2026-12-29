@@ -2,7 +2,8 @@
 //! and nothing else would notice: an app's next request does, but mail only stays away.
 //!
 //! The answer is the guest's, so it decides about nothing but this VM: it lives on, or is started
-//! again from cold.
+//! again from cold. Whether it hangs on its disk is told by the disk health check, which asks for
+//! that and has milder steps to try first.
 
 use crate::agent_client::agent_health;
 use crate::platform::{PlatformState, VmLifecycle};
@@ -16,6 +17,8 @@ pub(super) enum Seen {
     Rests,
     Answers,
     Silent,
+    /// It answers, but not for its disk, and the disk check has no step left for it.
+    DiskHangs,
     /// Its process is gone.
     Dead,
 }
@@ -73,8 +76,11 @@ async fn look_with(
     let plat = platform.lock().await;
     match running(&plat) && plat.vm_incarnations.current(id) == incarnation {
         false => Seen::Rests,
-        true if answered => Seen::Answers,
-        true => Seen::Silent,
+        true if !answered => Seen::Silent,
+        true if incarnation.is_some_and(|n| plat.disk_checks.is_left_hung(id, n)) => {
+            Seen::DiskHangs
+        }
+        true => Seen::Answers,
     }
 }
 
@@ -135,6 +141,25 @@ mod tests {
             look_with(&plat, ID, |_| false, async |_| false).await,
             Seen::Silent
         );
+    }
+
+    /// The disk check says it, of this very VM. Its silence is taken as silence all the same.
+    #[tokio::test]
+    async fn one_that_answers_may_hang_on_its_disk() {
+        let (_d, plat) = platform();
+        let n = {
+            let mut p = plat.lock().await;
+            p.vm_states.insert(ID.into(), VmLifecycle::Running);
+            p.vm_incarnations.commit(ID);
+            let n = p.vm_incarnations.current(ID).unwrap();
+            p.disk_checks.leave_hung(ID, n);
+            n
+        };
+        let look = async |answers| look_with(&plat, ID, |_| false, async |_: &str| answers).await;
+        assert_eq!(look(true).await, Seen::DiskHangs);
+        assert_eq!(look(false).await, Seen::Silent);
+        plat.lock().await.disk_checks.leave_hung(ID, n + 1);
+        assert_eq!(look(true).await, Seen::Answers);
     }
 
     /// Put to sleep, or replaced, while it was asked.

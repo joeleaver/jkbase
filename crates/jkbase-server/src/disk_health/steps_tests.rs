@@ -20,6 +20,7 @@ struct Test {
     now: Rc<Now>,
     did: RefCell<Vec<Step>>,
     refuses: bool,
+    cant_note: bool,
     is_copied_hung: bool,
     /// Turned off after so many steps.
     off_after: Option<u32>,
@@ -39,6 +40,7 @@ impl Test {
             now,
             did: Default::default(),
             refuses: false,
+            cant_note: false,
             is_copied_hung: false,
             off_after: None,
             told: Default::default(),
@@ -48,6 +50,9 @@ impl Test {
     fn does(&self, step: Step) -> Did {
         if self.refuses {
             return Did::Not("busy".into());
+        }
+        if self.cant_note {
+            return Did::Never("full".into());
         }
         self.did.borrow_mut().push(step);
         self.now.steps.set(self.now.steps.get() + 1);
@@ -125,6 +130,18 @@ async fn only_guest_leads_to_a_step() {
         let t = Test::new(true, |_| Answer::Open);
         assert!(t.after(verdict, 6).await.last.is_none());
         assert!(t.did.borrow().is_empty() && t.world.asked.borrow().is_empty());
+    }
+}
+
+/// Then no step is left. One that somebody is at work on may get it at the next check.
+#[tokio::test(start_paused = true)]
+async fn a_step_that_cant_be_noted_never_comes() {
+    for cant_note in [true, false] {
+        let mut t = Test::new(false, |_| Answer::Open);
+        (t.cant_note, t.refuses) = (cant_note, !cant_note);
+        let went = t.after_guest().await;
+        assert!(went.steps.is_empty() && went.last.is_none());
+        assert_eq!(went.never.is_some(), cant_note);
     }
 }
 
