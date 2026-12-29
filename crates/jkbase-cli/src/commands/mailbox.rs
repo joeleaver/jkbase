@@ -10,6 +10,7 @@ use super::mailbox_held::{HeldCommand, run_held};
 use super::mailbox_disks::{give_up_disk, restore_lines};
 use super::mailbox_off::{run_delete, run_disable};
 use super::mailbox_restored::{plane_state, run_admin_restored, run_drop_queue, run_restored};
+use super::mailbox_server_name::{ServerNameCommand, run_server_name};
 use super::mailbox_upgrade::{Which, last_upgrade, run_upgrade};
 use super::mail_outbound::{admin_post, project_segment};
 use super::usage::fmt_bytes;
@@ -102,6 +103,11 @@ pub enum MailboxesCommand {
     Restored {
         #[command(flatten)]
         at: At,
+    },
+    /// A readable name for the mail servers, such as mail.example.com
+    ServerName {
+        #[command(subcommand)]
+        command: ServerNameCommand,
     },
 }
 
@@ -358,6 +364,7 @@ pub(super) async fn run_mailboxes(cmd: MailboxesCommand) -> anyhow::Result<()> {
             return run_delete(&client, at, confirm, &mut std::io::stdin().lock()).await;
         }
         MailboxesCommand::Restored { at } => return run_restored(at).await,
+        MailboxesCommand::ServerName { command } => return run_server_name(command).await,
     };
     print_plane(&api_json(req.send().await?).await?);
     Ok(())
