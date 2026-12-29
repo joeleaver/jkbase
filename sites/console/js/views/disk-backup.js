@@ -22,6 +22,7 @@ var WHY = {
   "in-use": "the disk was in use",
   "unreadable": "the disk couldn't be read",
   "unsent": "the copy couldn't be sent",
+  "no-answer": "the app didn't answer after its disk was moved",
 };
 
 export function attemptRow(last) {

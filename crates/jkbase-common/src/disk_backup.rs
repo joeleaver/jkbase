@@ -111,6 +111,8 @@ pub enum DiskCopyFailure {
     InUse,
     Unreadable,
     Unsent,
+    /// Its guest hung after the move that a copy begins with.
+    NoAnswer,
     #[serde(other)]
     Other,
 }
@@ -125,6 +127,7 @@ impl DiskCopyFailure {
             Self::InUse => "the disk was in use",
             Self::Unreadable => "the disk couldn't be read",
             Self::Unsent => "the copy couldn't be sent",
+            Self::NoAnswer => "the app didn't answer after its disk was moved",
             Self::Other => "the server couldn't make the copy",
         }
     }
