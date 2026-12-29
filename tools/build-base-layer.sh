@@ -41,6 +41,7 @@
 set -euo pipefail
 ONLY="${ONLY:-}"
 ROOTLESS="${ROOTLESS:-}"
+[ "$ROOTLESS" != 0 ] || ROOTLESS=
 if [ -n "$ROOTLESS" ] && [ -z "$ONLY" ]; then
     echo "ROOTLESS needs ONLY: the base has files that only root can read" >&2
     exit 1
@@ -128,11 +129,12 @@ pack_layer() {
     # -zlz4hc matches crates/jkbuild/src/export.rs::pack_layer_erofs; --all-root
     # normalizes ownership; -T 0 + --mkfs-time pins the image BUILD time only (file mtimes
     # still come from the stage — see pin_stage_mtimes) + -U (UUID pinned) for a
-    # reproducible, content-stable blob. Run as root: the trusted base preserves Wolfi's
+    # reproducible, content-stable blob. Run as root, unless ROOTLESS: the trusted base preserves Wolfi's
     # intended perms (some dirs are non-readable to a non-owner), which root can still read.
     local mkfs=(mkfs.erofs -zlz4hc --all-root -T 0 --mkfs-time -U "$uuid" "$tmp" "$stage")
     if [ -n "$ROOTLESS" ]; then
-        "${mkfs[@]}" >/dev/null
+        # As sudo does: with it set, the hash would be another.
+        env -u SOURCE_DATE_EPOCH "${mkfs[@]}" >/dev/null
     else
         sudo "${mkfs[@]}" >/dev/null
         sudo chown "$(id -u):$(id -g)" "$tmp"
