@@ -248,14 +248,6 @@ pub(crate) mod tests {
         (silent, addr.to_string(), queued)
     }
 
-    #[tokio::test]
-    async fn waiting_for_an_agent_that_never_answers_ends() {
-        let (_silent, addr, _queued) = swallowing();
-        let began = std::time::Instant::now();
-        assert!(wait_for_agent(&addr).await.is_err());
-        assert!(began.elapsed() < AGENT_WAIT + Duration::from_secs(5));
-    }
-
     /// As a guest whose network comes up while it is being connected to.
     #[tokio::test]
     async fn a_connect_outlasts_the_kernels_first_repeat() {

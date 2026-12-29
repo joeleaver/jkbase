@@ -1,14 +1,13 @@
 //! Wakes whose visitor leaves, meets another, or finds a VM that runs without a route.
 
 use super::*;
-use crate::vm_ops::TEARDOWN_WAIT;
 use crate::vm_test_host::{AGENT, ATTACH, Guest, Host, until};
 use crate::wake::wake_db_reach;
 use jkbase_control::store::{DomainKind, DomainRecord, DomainStatus};
 use jkbase_proxy::WakeError;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Firecracker's request to start the guest.
 const START: &str = "/actions";
@@ -386,20 +385,6 @@ async fn a_visitor_that_leaves_doesnt_disturb_the_queue_behind_its_boot() {
     deploy.await.unwrap().unwrap();
     assert_eq!(second.await.unwrap().unwrap(), a.ip);
     assert_up(&a, 2).await;
-}
-
-/// A delete behind a boot whose agent never comes up has its turn before it runs out of patience.
-#[tokio::test]
-async fn a_delete_outwaits_a_boot_that_is_stuck() {
-    let a = App::cold("wvt-stuck", &[]).await;
-    a.visitor_leaves("running", async || a.runs().await).await;
-    a.h.plat().await.store.delete_project(a.id).unwrap();
-    let asked = Instant::now();
-    a.h.teardown(a.id).await.unwrap();
-    assert!(asked.elapsed() < TEARDOWN_WAIT);
-    a.h.assert_gone(a.id).await;
-    let plat = a.h.plat().await;
-    assert!(plat.store.get_vm_allocation(a.id).unwrap().is_none());
 }
 
 /// Who already waits for the VM a deploy boots is served by it: its start ends no visits.

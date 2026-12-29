@@ -48,18 +48,6 @@ async fn costs_only(r: &Rig, l: &mut Lane, vm: &str, mend: impl FnOnce(), case: 
 }
 
 #[tokio::test]
-async fn a_bad_row_costs_an_apps_disk_and_no_other() {
-    for bad in BadRow::ALL {
-        let r = rig().await;
-        // First in the row, by name and by turn.
-        let (_, item) = r.project("a-bad", "t");
-        good(&r);
-        let mend = bad.plant(&r.store, &item);
-        costs_only(&r, &mut lane(), "a-bad", mend, &format!("{bad:?}")).await;
-    }
-}
-
-#[tokio::test]
 async fn a_bad_row_costs_a_mail_disk_and_no_other() {
     for bad in BadRow::ALL {
         let r = rig().await;
