@@ -66,6 +66,10 @@ pub struct QuotaResponse {
     pub build_timeout_secs: Option<u32>,
     /// Build-VM vCPU override; `null` = the host's default.
     pub build_vcpus: Option<u32>,
+    /// Public files address: requests a second; `null` = the default.
+    pub files_requests_per_sec: Option<u32>,
+    /// Public files address: downloads at once; `null` = the default.
+    pub files_downloads: Option<u32>,
     /// Managed mail: daily send ceiling (recipients); warm-up climbs to it.
     pub mail_sent_per_day: u64,
     /// Managed mail: bytes that may sit in the edge's spool for this project at once.
@@ -110,6 +114,8 @@ impl QuotaResponse {
             build_mem_mib: limits.build_mem_mib,
             build_timeout_secs: limits.build_timeout_secs,
             build_vcpus: limits.build_vcpus,
+            files_requests_per_sec: limits.files_requests_per_sec,
+            files_downloads: limits.files_downloads,
             mail_sent_per_day: limits.mail_sent_per_day,
             mail_queued_bytes_max: limits.mail_queued_bytes_max,
             mail_received_per_day: limits.mail_received_per_day,
@@ -163,6 +169,14 @@ pub struct SetQuotaRequest {
     /// Slow-tier provider read bytes per month; platform-admin only.
     #[serde(default)]
     pub slow_read_bytes_per_month: Option<u64>,
+    /// Public files address: requests a second; admin-only (see [`check_files_limits`]), `0`
+    /// clears, else `1..=FILES_REQUESTS_PER_SEC_MAX`.
+    #[serde(default)]
+    pub files_requests_per_sec: Option<u32>,
+    /// Public files address: downloads at once; admin-only, `0` clears, else
+    /// `1..=FILES_DOWNLOADS_MAX`.
+    #[serde(default)]
+    pub files_downloads: Option<u32>,
 }
 
 impl SetQuotaRequest {
@@ -183,6 +197,8 @@ impl SetQuotaRequest {
             && self.mail_received_per_day.is_none()
             && self.slow_storage_bytes_max.is_none()
             && self.slow_read_bytes_per_month.is_none()
+            && self.files_requests_per_sec.is_none()
+            && self.files_downloads.is_none()
     }
 }
 
@@ -211,7 +227,34 @@ pub(super) fn check_build_limits(
         ),
         ("build_vcpus", req.build_vcpus, BUILD_VCPUS_MIN, BUILD_VCPUS_MAX),
     ];
-    for (name, value, min, max) in fields {
+    check_operator_overrides(&fields, is_admin)
+}
+
+/// Gate the admin-only public-files limits, as the build-VM ones: a project's requests and
+/// downloads cost the threads, memory and disk that every project's visitors share.
+pub(super) fn check_files_limits(
+    req: &SetQuotaRequest,
+    is_admin: bool,
+) -> Result<(), (StatusCode, String)> {
+    use crate::store::{FILES_DOWNLOADS_MAX, FILES_REQUESTS_PER_SEC_MAX};
+    let fields = [
+        (
+            "files_requests_per_sec",
+            req.files_requests_per_sec,
+            1,
+            FILES_REQUESTS_PER_SEC_MAX,
+        ),
+        ("files_downloads", req.files_downloads, 1, FILES_DOWNLOADS_MAX),
+    ];
+    check_operator_overrides(&fields, is_admin)
+}
+
+/// `(name, value, min, max)`: overrides only the operator may send, `0` or within the range.
+fn check_operator_overrides(
+    fields: &[(&str, Option<u32>, u32, u32)],
+    is_admin: bool,
+) -> Result<(), (StatusCode, String)> {
+    for &(name, value, min, max) in fields {
         match value {
             None => {}
             Some(_) if !is_admin => {
@@ -317,10 +360,16 @@ pub(super) fn resolve_quota(
         slow_read_bytes_per_month: req
             .slow_read_bytes_per_month
             .unwrap_or(current.slow_read_bytes_per_month),
+        // Admin-gated by `check_files_limits`; `0` clears, as for the build overrides.
+        files_requests_per_sec: build_override(
+            req.files_requests_per_sec,
+            current.files_requests_per_sec,
+        ),
+        files_downloads: build_override(req.files_downloads, current.files_downloads),
     }
 }
 
-/// Merge one admin-only build-VM override: omitted keeps `current`, `0` clears to the host
+/// Merge one admin-only override: omitted keeps `current`, `0` clears to the host
 /// default, anything else (already range-checked) replaces it.
 fn build_override(requested: Option<u32>, current: Option<u32>) -> Option<u32> {
     match requested {
@@ -511,8 +560,9 @@ pub(super) async fn set_project_quota(
                 .into_response();
         }
     };
-    if let Err((status, error)) =
-        check_build_limits(&req, is_admin).and_then(|()| check_slow_limits(&req, is_admin))
+    if let Err((status, error)) = check_build_limits(&req, is_admin)
+        .and_then(|()| check_slow_limits(&req, is_admin))
+        .and_then(|()| check_files_limits(&req, is_admin))
     {
         return (status, Json(ErrorResponse { error })).into_response();
     }

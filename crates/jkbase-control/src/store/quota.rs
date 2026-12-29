@@ -113,7 +113,22 @@ pub struct QuotaLimits {
     /// default) = none. Admin-only, like `slow_storage_bytes_max`.
     #[serde(default)]
     pub slow_read_bytes_per_month: u64,
+    /// Public files address: requests a second, with ten times as many at once after a quiet
+    /// spell. `None` = the address's default. Admin-only (it spends what every project shares on
+    /// this host), bounded by `1..=`[`FILES_REQUESTS_PER_SEC_MAX`] at the API.
+    #[serde(default)]
+    pub files_requests_per_sec: Option<u32>,
+    /// Public files address: downloads at once. `None` = the address's default. Admin-only,
+    /// bounded by `1..=`[`FILES_DOWNLOADS_MAX`] at the API.
+    #[serde(default)]
+    pub files_downloads: Option<u32>,
 }
+
+/// Most requests a second an override may set — a sanity ceiling against a typo.
+pub const FILES_REQUESTS_PER_SEC_MAX: u32 = 50_000;
+/// Most downloads at once an override may set: all the host has. A project still holds only the
+/// same part of its limit as is free of the host's total, so at most half of it.
+pub const FILES_DOWNLOADS_MAX: u32 = 8192;
 
 /// Smallest build-VM RAM an override may set: below this the build kernel + jkbuild +
 /// any real toolchain can't run, so a lower value is a typo, not a choice.
@@ -200,6 +215,8 @@ pub const DEFAULT_QUOTA: QuotaLimits = QuotaLimits {
     mail_received_per_day: DEFAULT_MAIL_RECEIVED_PER_DAY,
     slow_storage_bytes_max: 0,
     slow_read_bytes_per_month: 0,
+    files_requests_per_sec: None,
+    files_downloads: None,
 };
 
 /// Enforcement state for a project. Source of truth for the wake gate, so a
@@ -327,6 +344,19 @@ impl Store {
         Ok(self
             .get_quota_override(project_id)?
             .unwrap_or(DEFAULT_QUOTA))
+    }
+
+    /// Every project's override, by project id.
+    pub fn list_quota_overrides(&self) -> Result<Vec<(String, QuotaLimits)>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(QUOTAS)?;
+        let mut all = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            let limits = serde_json::from_slice(value.value())?;
+            all.push((key.value().to_string(), limits));
+        }
+        Ok(all)
     }
 
     pub fn remove_quota(&self, project_id: &str) -> Result<bool> {

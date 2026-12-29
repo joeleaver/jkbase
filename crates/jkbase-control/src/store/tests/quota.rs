@@ -86,6 +86,8 @@ fn quota_default_override_and_status() {
                 mail_received_per_day: 2000,
                 slow_storage_bytes_max: 5 << 30,
                 slow_read_bytes_per_month: 0,
+                files_requests_per_sec: None,
+                files_downloads: None,
             },
         )
         .unwrap();
