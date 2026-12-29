@@ -303,6 +303,8 @@ const FATES: &[(&str, Fate)] = {
         ("mailboxes", Kept),
         ("mailbox_log", Kept),
         ("mailbox_purged", Kept),
+        // The mail moves with its passwords, so what they may be sent to stays held for it.
+        ("mailbox_server_names", Kept),
         // The provider still has the zones, and still bills them.
         ("cdn_zones", Kept),
         ("cdn_zone_of_project", Kept),
