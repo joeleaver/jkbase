@@ -10,8 +10,9 @@
 use super::Shared;
 use super::check::{Before, NotNow, World, check};
 use super::judge::{HANG, LONGEST, Verdict, Why};
-use super::moved::{Known, Moves, NoAnswer, SlowAnswer, Way};
+use super::moved::{Known, Moves, Way};
 use super::vms::Vms;
+use crate::offsite::disk_answers::{NoAnswer, SlowAnswer};
 use crate::platform::PlatformState;
 use crate::vm_identity::{VmRole, split_vm_id};
 use anyhow::{Result, bail};

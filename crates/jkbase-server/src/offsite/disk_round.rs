@@ -56,11 +56,11 @@
 //! [`Store::mail_disks`]: jkbase_control::store::Store::mail_disks
 
 use super::copy_turns::{Owner, Turns};
+use super::disk_answers::{NoAnswer, Refused, SlowAnswer};
 use super::disk_copy::{Devices, Outcome, Shared, Skip, Stage, Turn};
 use super::disk_read::Ended;
 use super::files_copy::NIGHTLY_EVERY_SECS;
 use super::worker::{Worker, now_unix};
-use crate::disk_health::moved::{NoAnswer, Refused, SlowAnswer};
 use crate::vm_identity::{VmRole, vm_id};
 use anyhow::{Context, Result};
 use jkbase_backup::ItemId;

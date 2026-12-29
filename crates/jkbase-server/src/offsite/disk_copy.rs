@@ -36,11 +36,11 @@
 //!   that, and the next copy waits for it.
 
 use super::copy_job::catalogue_file;
+use super::disk_answers::Refused;
 use super::disk_limits::{DiskLimits, check_room};
 use super::disk_read::{DiskReader, Ended};
 use super::part_lists::file_ref;
 use super::worker::{Worker, now_unix};
-use crate::disk_health::moved::Refused;
 use crate::vm_identity::{VmRole, vm_id};
 use anyhow::{Context, Result, bail};
 use futures_util::future::BoxFuture;
