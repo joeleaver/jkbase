@@ -439,6 +439,20 @@ pub(crate) struct Args {
     /// Per project: disk reads a second (page-cache misses) for the static edge. 0 lifts it.
     #[arg(long, env = "JKBASE_STATIC_EDGE_READ_IOPS", default_value_t = 128)]
     pub(crate) static_edge_read_iops: u32,
+
+    // --- Public files address (docs/files-address.md) ---
+    /// Serve the objects a project declares public at `https://<project>.files.<domain>/<bucket>/
+    /// <key>`, and keep a certificate for these names. Their DNS records come first. Off: these are
+    /// names nobody has.
+    #[arg(long, env = "JKBASE_FILES_ADDRESS")]
+    pub(crate) files_address: bool,
+    /// Per project: MiB a second the files address may read from disk for it (page-cache misses
+    /// only). 0 lifts it.
+    #[arg(long, env = "JKBASE_FILES_READ_MIBPS", default_value_t = 32)]
+    pub(crate) files_read_mibps: u32,
+    /// Per project: disk reads a second (page-cache misses) for the files address. 0 lifts it.
+    #[arg(long, env = "JKBASE_FILES_READ_IOPS", default_value_t = 128)]
+    pub(crate) files_read_iops: u32,
 }
 
 impl Args {

@@ -29,6 +29,7 @@
 use super::EdgeInner;
 use super::disk::{self, Charge, TenantFile};
 use super::limits::ProjectLimits;
+use super::pool::ReadPool;
 use hyper::body::Bytes;
 use std::io;
 use std::sync::Arc;
@@ -55,10 +56,22 @@ pub(crate) fn try_cached(
     Ok(read.map(|chunk| room.hold(chunk)))
 }
 
-/// The slow path: a project pool slot, then a read on the edge's pool once the budget is out
-/// of debt, paid for by measurement.
+/// [`read_in_pool`] on the edge's own pool.
 pub(crate) async fn read_from_disk(
     edge: Arc<EdgeInner>,
+    project_id: Arc<str>,
+    project: Arc<ProjectLimits>,
+    file: Arc<TenantFile>,
+    offset: u64,
+    want: usize,
+) -> io::Result<Bytes> {
+    read_in_pool(edge.pool.clone(), project_id, project, file, offset, want).await
+}
+
+/// The slow path: a project pool slot, then a read on `pool` once the budget is out of debt,
+/// paid for by measurement.
+pub(crate) async fn read_in_pool(
+    pool: Arc<ReadPool>,
     project_id: Arc<str>,
     project: Arc<ProjectLimits>,
     file: Arc<TenantFile>,
@@ -77,8 +90,7 @@ pub(crate) async fn read_from_disk(
         buf.truncate(filled);
         Ok(room.hold(Bytes::from(buf)))
     };
-    edge.pool
-        .run(&project_id, slot, Charge::Data, job)
+    pool.run(&project_id, slot, Charge::Data, job)
         .await
         .unwrap_or_else(|| Err(io::Error::other("edge read panicked")))
 }

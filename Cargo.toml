@@ -117,6 +117,39 @@ opt-level = 3
 [profile.dev.package.rsa]
 opt-level = 3
 
+# Where the tests' time went (profiled 2026-12-29): the control store's free-page bitmaps and page
+# checksums, password hashes, content hashes, the envelopes' ciphers and JSON, each many times slower
+# at opt-level 0. Only the optimisation changes: overflow checks and debug assertions stay on.
+[profile.dev.package.redb]
+opt-level = 3
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.md-5]
+opt-level = 3
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.poly1305]
+opt-level = 3
+
+[profile.dev.package.serde_json]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
 # The keeper's simulations open tens of thousands of age envelopes: minutes at opt-level 0,
 # most of it in the header parser.
 [profile.dev.package.age]

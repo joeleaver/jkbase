@@ -9,5 +9,6 @@ pub mod jose;
 pub mod logstore;
 pub mod mail;
 pub mod project_gate;
+pub mod sign_in;
 pub mod store;
 pub mod webhook;

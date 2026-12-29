@@ -64,6 +64,7 @@ use crate::store::{
     ListV2Page, MoveJob, MultipartUpload, ObjectError, ObjectMeta, RemoteCopy, RemoteGarbage,
     RemotePlacement, StorageClass, TierUsage, UploadInfo,
 };
+use jkbase_pace::blocking::off_the_runtime;
 use jkbase_pace::priority::{AtNormal, DropAtNormal, Normal};
 use jkbase_pace::scratch::ScratchDb;
 use md5::{Digest, Md5};
@@ -348,7 +349,7 @@ fn new_scratch(file: std::fs::File) -> Result<Database> {
 
 /// Run `open` until the file's last user is done with it. The redb file lock outlives the last
 /// handle by the moment its `Drop` takes to flush, so a reopen racing a close can briefly see
-/// "already open": wait it out, up to 2 s.
+/// "already open": wait it out, up to 2 s. Then the error is a `ResourceBusy`: try again soon.
 fn once_closed(
     open: impl Fn() -> std::result::Result<Database, redb::DatabaseError>,
 ) -> Result<Database> {
@@ -358,6 +359,10 @@ fn once_closed(
             Err(redb::DatabaseError::DatabaseAlreadyOpen) if tries < 100 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e @ redb::DatabaseError::DatabaseAlreadyOpen) => {
+                let busy = std::io::ErrorKind::ResourceBusy;
+                return Err(std::io::Error::new(busy, format!("index: {e}")).into());
             }
             r => return Ok(r?),
         }
@@ -414,8 +419,13 @@ impl Index {
     }
 
     /// The one way to write to an open index. At normal priority, whoever calls: the tenant's own
-    /// writes wait for the writer lock ([`jkbase_pace::priority`]).
+    /// writes wait for the writer lock ([`jkbase_pace::priority`]). And off the runtime, as it waits
+    /// for that lock and for the disk ([`jkbase_pace::blocking`]).
     fn write<T>(&self, f: impl FnOnce(&WriteTransaction) -> Result<T>) -> Result<T> {
+        off_the_runtime(|| self.write_here(f))
+    }
+
+    fn write_here<T>(&self, f: impl FnOnce(&WriteTransaction) -> Result<T>) -> Result<T> {
         let mut ready = false;
         let w = AtNormal::make(Normal::enter(), || -> Result<_> {
             let (w, leaves_ready) = ready::begin_write(&self.db)?;

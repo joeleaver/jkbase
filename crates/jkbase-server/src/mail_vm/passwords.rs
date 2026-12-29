@@ -12,6 +12,7 @@
 //! The guest is hostile: all that waits for one has a deadline, and holds only its own plane's turn.
 
 use super::available;
+use super::deliver::Patient;
 use super::keeper::blocked;
 use super::pace::doubled;
 use super::reconcile::{Connect, Door, Reconciler, Tcp, incarnation, is_on};
@@ -23,13 +24,15 @@ use jkbase_control::api::{MadePassword, MailAccess, PasswordError, PasswordReque
 use jkbase_control::store::{
     By, Mailbox, MailboxPlane, MailboxRefusal, NewAppPassword, PlaneState, Store,
 };
-use jkbase_mail_admin::{Client, add_password, remove_password};
+use jkbase_mail_admin::{Client, Dial, add_password, remove_password};
 use std::time::Duration;
 use tokio::time::{Instant, timeout};
 use tracing::{info, warn};
 
 /// For its VM to be awake.
 const WAKE_MOST: Duration = Duration::from_secs(60);
+/// For its mail server to listen, which after a cold start comes later than the VM is awake.
+pub(super) const LISTENS_MOST: Duration = Duration::from_secs(60);
 /// For whoever else is at the plane's accounts. A run may take longer: then try again later.
 const TURN_MOST: Duration = Duration::from_secs(20);
 /// No call begins later than this into making one, or into undoing it.
@@ -157,6 +160,8 @@ impl Reconciler {
             let woken = woken.context("its VM takes too long to wake")?;
             woken.map_err(|e| anyhow!("its VM didn't wake: {e:?}"))?;
         }
+        // Before the turn, which others need meanwhile.
+        self.listens(&plane, connect).await?;
 
         let turn = self.turns.of(&plane.mbx_id);
         let turn = timeout(TURN_MOST, turn.lock()).await;
@@ -204,6 +209,25 @@ impl Reconciler {
         }
     }
 
+    /// Wait until the mail server of the VM that is up takes connections. Nothing is sent, so this
+    /// may try again and again, as a call that makes something may not.
+    async fn listens(&self, plane: &MailboxPlane, connect: &impl Connect) -> Result<()> {
+        let incarnation = self.marker(&plane.project_id).await;
+        let door = Patient(Door {
+            platform: &self.platform,
+            store: &self.store,
+            plane,
+            while_it_is: PlaneState::On,
+            incarnation: incarnation.context("its VM is down")?,
+            until: Instant::now() + LISTENS_MOST,
+            port: HTTP_PORT,
+            connect,
+        });
+        let dialed = timeout(LISTENS_MOST, door.dial()).await;
+        dialed.context("its mail server takes too long to listen")??;
+        Ok(())
+    }
+
     pub(super) async fn marker(&self, project: &str) -> Option<u64> {
         let plat = self.platform.lock().await;
         incarnation(&plat, &vm_id(project, VmRole::Mail))
@@ -232,12 +256,17 @@ impl Reconciler {
         true
     }
 
-    /// The next round finds it up, and sees to its accounts.
-    pub(super) async fn wake_shut(&self, plane: &MailboxPlane) {
+    /// The next round finds it up and listening, and sees to its accounts.
+    pub(super) async fn wake_shut(&self, plane: &MailboxPlane, connect: &impl Connect) {
         let project = &plane.project_id;
         info!(%project, "waking the mail VM: it has to hear of what was taken away");
         if let Err(e) = (self.wake)(vm_id(project, VmRole::Mail)).await {
             warn!(%project, error = ?e, "mail VM not woken; its client ports stay shut");
+            return;
+        }
+        // Or that round's run fails, and the ports stay shut for a pause more.
+        if let Err(e) = self.listens(plane, connect).await {
+            warn!(%project, error = format!("{e:#}"), "mail VM woken, but its mail server doesn't answer");
         }
     }
 }

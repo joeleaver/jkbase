@@ -38,6 +38,11 @@ pub trait SegmentStore: Send + Sync {
     async fn delete(&self, id: &str) -> io::Result<()>;
     /// Whether `id` holds committed bytes. An id the backend can't name holds none.
     async fn contains(&self, id: &str) -> io::Result<bool>;
+    /// The file `id`'s bytes are in, for a reader with disk limits of its own; `None` for a
+    /// backend that has no such file. It says nothing of whether the segment is there.
+    fn local_file(&self, _id: &str) -> Option<PathBuf> {
+        None
+    }
     /// Adopt an existing local file as segment `id` (legacy-layout migration). The
     /// default streams it through [`create`](Self::create); a local backend links it.
     async fn import_file(&self, id: &str, src: &Path) -> io::Result<()> {
@@ -129,6 +134,10 @@ pub(crate) fn local_path(dir: &Path, id: &str) -> io::Result<PathBuf> {
 impl SegmentStore for LocalSegments {
     fn backend_name(&self) -> &str {
         "local"
+    }
+
+    fn local_file(&self, id: &str) -> Option<PathBuf> {
+        self.path(id).ok()
     }
 
     async fn create(&self, id: &str) -> io::Result<Box<dyn SegmentWriter>> {
