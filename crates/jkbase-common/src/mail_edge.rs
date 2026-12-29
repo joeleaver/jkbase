@@ -273,6 +273,10 @@ pub struct ReleaseRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckRequest {
     pub send_id: String,
+    /// The provider just refused a copy: is that final (`Proceed`), or may it pass (`Hold`)? An
+    /// older server doesn't see the question, and answers whether the send may go.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
 }
 
 /// The server's answer to [`CheckRequest`].
@@ -282,7 +286,7 @@ pub enum CheckResponse {
     /// Submit the next copy now, to one of these recipients (canonical, never empty): the send's
     /// own, minus those already settled and any suppressed since it was authorized.
     Proceed { recipients: Vec<String> },
-    /// Paused: keep it spooled and ask again later (it still expires at the retry horizon).
+    /// Paused, or not ready to go: keep it spooled and ask again later (it still expires at the retry horizon).
     Hold { reason: String },
     /// Never send it (the project or its approval is gone, or the send was already settled):
     /// delete the body and report `failed`.

@@ -1,4 +1,6 @@
 use super::*;
+use crate::store::snapshot::{Known, UNKNOWN_TABLES};
+use jkbase_seal::{HostKey, Identity};
 use redb::{ReadableTable, TableHandle};
 use std::collections::BTreeSet;
 
@@ -195,21 +197,158 @@ fn every_defined_table_is_in_a_snapshot_list() {
     );
 }
 
+const LATER_BYTES: TableDefinition<&str, &[u8]> = TableDefinition::new("added_later");
+const LATER_NUMBERS: TableDefinition<&str, u64> = TableDefinition::new("counted_later");
+const LATER_EMPTY: TableDefinition<&str, &[u8]> = TableDefinition::new("empty_later");
+
+fn unknown_to_maker(copy: &std::path::Path) -> Option<u64> {
+    let db = Database::open(copy).unwrap();
+    let txn = db.begin_read().unwrap();
+    let state = txn.open_table(BACKUP_STATE).unwrap();
+    state.get(UNKNOWN_TABLES).unwrap().map(|v| v.value())
+}
+
+/// After going back from a newer server the store has its tables: they are copied whole, and the
+/// copy says so. This server restores none of it, and says why.
 #[test]
-fn a_table_the_snapshot_does_not_know_fails_it_and_leaves_no_file() {
+fn tables_of_a_newer_server_are_copied_marked_and_not_restored() {
     let dir = tempfile::tempdir().unwrap();
     let store = populated(dir.path());
+    let at = |n: &str| dir.path().join(n);
+    store.snapshot_to(&at("before")).unwrap();
+    assert_eq!(unknown_to_maker(&at("before")), None);
+
     let txn = store.db.begin_write().unwrap();
-    let unknown: TableDefinition<&str, &[u8]> = TableDefinition::new("added_later");
-    txn.open_table(unknown)
+    let mut t = txn.open_table(LATER_BYTES).unwrap();
+    t.insert("k", &b"v"[..]).unwrap();
+    t.insert("none", &b""[..]).unwrap();
+    drop(t);
+    let mut t = txn.open_table(LATER_NUMBERS).unwrap();
+    t.insert("n", 7).unwrap();
+    drop(t);
+    txn.open_table(LATER_EMPTY).unwrap();
+    txn.commit().unwrap();
+    store.snapshot_to(&at("one")).unwrap();
+    // And a copy of the copy.
+    let copied = Store::open(&at("one")).unwrap();
+    copied.snapshot_to(&at("two")).unwrap();
+    drop(copied);
+    for copy in [at("one"), at("two")] {
+        assert_eq!(unknown_to_maker(&copy), Some(3));
+        let refused = format!("{:#}", inspect_snapshot(&copy).unwrap_err());
+        assert!(refused.contains("\"added_later\""), "{refused}");
+        assert!(refused.contains("use a newer one"), "{refused}");
+        let db = Database::open(&copy).unwrap();
+        assert_eq!(table_names(&db), table_names(store.db.raw()));
+        assert_eq!(
+            bytes_rows(&db, LATER_BYTES),
+            bytes_rows(store.db.raw(), LATER_BYTES)
+        );
+        assert_eq!(u64_rows(&db, LATER_NUMBERS), [("n".into(), 7)]);
+        assert!(bytes_rows(&db, LATER_EMPTY).is_empty());
+    }
+    // Not even by a caller that never looked.
+    let copied = Store::open(&at("one")).unwrap();
+    let moved = copied.move_to_new_host(&Identity::generate(), || Ok(HostKey::generate()));
+    let refused = format!("{:#}", moved.unwrap_err());
+    assert!(refused.contains("use a newer one"), "{refused}");
+    assert_eq!(bytes_rows(copied.db.raw(), LATER_BYTES).len(), 2);
+}
+
+/// The other way round: this server is the newer one, and an older one made the copy.
+#[test]
+fn a_copy_by_an_older_server_is_restored_whole_by_one_that_knows_its_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = populated(dir.path());
+    let new = ["mail_body_counts", "mail_resub_queue", "slow_ledger_seen"];
+    let txn = store.db.begin_write().unwrap();
+    let mut t = txn.open_table(MAIL_BODY_COUNTS).unwrap();
+    t.insert("k", &b"v"[..]).unwrap();
+    drop(t);
+    txn.open_table(SLOW_LEDGER_SEEN)
         .unwrap()
-        .insert("k", &b"v"[..])
+        .insert("n", 7)
         .unwrap();
     txn.commit().unwrap();
-    let dst = dir.path().join("snap.redb");
-    let err = store.snapshot_to(&dst).unwrap_err();
-    assert!(format!("{err:#}").contains("added_later"), "{err:#}");
-    assert!(!dst.exists());
+    let bytes = BYTES_TABLES.iter().copied();
+    let bytes: Vec<_> = bytes.filter(|d| !new.contains(&d.name())).collect();
+    let numbers = U64_TABLES.iter().copied();
+    let numbers: Vec<_> = numbers.filter(|d| !new.contains(&d.name())).collect();
+    let older = Known {
+        bytes: &bytes,
+        numbers: &numbers,
+    };
+    let copy = dir.path().join("copy");
+    store.snapshot_by(&older, &copy).unwrap();
+    stamp_snapshot(&copy, 1).unwrap();
+
+    assert_eq!(inspect_snapshot(&copy).unwrap().unknown_to_maker, 3);
+    let judged = dir.path().join("judged");
+    std::fs::copy(&copy, &judged).unwrap();
+    assert_eq!(judge_control_copy(Database::open(&judged).unwrap()), Ok(()));
+    let restored = Store::open(&copy).unwrap();
+    restored
+        .move_to_new_host(&Identity::generate(), || Ok(HostKey::generate()))
+        .unwrap();
+    let (was, is) = (store.db.raw(), restored.db.raw());
+    assert_eq!(table_names(is), table_names(was));
+    assert_eq!(
+        bytes_rows(is, MAIL_BODY_COUNTS),
+        [("k".into(), b"v".to_vec())]
+    );
+    assert!(bytes_rows(is, MAIL_RESUB_QUEUE).is_empty());
+    assert_eq!(u64_rows(is, SLOW_LEDGER_SEEN), [("n".into(), 7)]);
+    for t in [SECRETS, TENANTS, BACKUP_COPIES] {
+        assert_eq!(bytes_rows(is, t), bytes_rows(was, t), "{}", t.name());
+    }
+    // The mark was the copy's alone.
+    drop(restored);
+    assert_eq!(unknown_to_maker(&copy), None);
+}
+
+#[test]
+fn a_table_that_cannot_be_copied_fails_the_snapshot_and_leaves_no_file() {
+    use redb::MultimapTableDefinition;
+    type Change = fn(&redb::WriteTransaction);
+    let cases: [(&str, Change); 4] = [
+        ("other_key", |w| {
+            let t = TableDefinition::<u64, u64>::new("other_key");
+            w.open_table(t).unwrap().insert(1, 1).unwrap();
+        }),
+        ("other_value", |w| {
+            w.open_table(TableDefinition::<&str, &str>::new("other_value"))
+                .unwrap();
+        }),
+        ("many", |w| {
+            w.open_multimap_table(MultimapTableDefinition::<&str, &[u8]>::new("many"))
+                .unwrap();
+        }),
+        // One we know, holding something else.
+        ("usage", |w| {
+            w.delete_table(USAGE).unwrap();
+            w.open_table(TableDefinition::<&str, u64>::new("usage"))
+                .unwrap();
+        }),
+    ];
+    for (name, change) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let store = populated(dir.path());
+        let txn = store.db.begin_write().unwrap();
+        change(&txn);
+        txn.commit().unwrap();
+        let dst = dir.path().join("snap.redb");
+        let err = format!("{:#}", store.snapshot_to(&dst).unwrap_err());
+        assert!(err.contains(&format!("{name:?}")), "{err}");
+        assert!(!dst.exists());
+        // Such a store itself is a newer server's, too.
+        drop(store);
+        let src = dir.path().join("src.redb");
+        let err = format!("{:#}", inspect_snapshot(&src).unwrap_err());
+        assert!(err.contains(&format!("{name:?}")), "{err}");
+        assert!(err.contains("use a newer one"), "{err}");
+        let judged = judge_control_copy(Database::open(&src).unwrap());
+        assert!(matches!(judged, Err(CopyFault::Unknown(_))), "{judged:?}");
+    }
 }
 
 #[test]

@@ -159,7 +159,7 @@ impl ErrorLog {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn ip(s: &str) -> IpAddr {
@@ -168,7 +168,7 @@ mod tests {
 
     /// Every IPv4 address on this test host's interfaces except loopback: stand-ins for the VM's
     /// eth0 address.
-    fn own_non_loopback_v4() -> Vec<IpAddr> {
+    pub(crate) fn own_non_loopback_v4() -> Vec<IpAddr> {
         let mut out = Vec::new();
         let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
         // SAFETY: getifaddrs fills `head` with a list we only read, then free exactly once.

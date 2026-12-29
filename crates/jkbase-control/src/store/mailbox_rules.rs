@@ -37,6 +37,9 @@ pub struct By<'a> {
     pub platform_domain: &'a str,
     /// The request came with the operator's token too.
     pub operator: bool,
+    /// This may be the first mailbox of all: an operator asks for it, and the edge that runs can do
+    /// mailboxes. The file its need is mirrored in ([`Store::add_need`]).
+    pub first: Option<&'a std::path::Path>,
 }
 
 fn domain_of(address: &str) -> &str {
@@ -82,6 +85,8 @@ pub enum MailboxRefusal {
     },
     /// A name on the platform's own domain that only an operator gives.
     OperatorOnly(String),
+    /// The store doesn't need mailboxes yet, and [`By::first`] doesn't say that it may.
+    First,
     /// The address must reach somebody while the domain has other addresses: move it first.
     RoleNeeded(String),
     /// Nobody can get into a suspended one.

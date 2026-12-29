@@ -184,6 +184,7 @@ Generalize the managed-RhypeDB backups to every data disk: periodic consistent s
 the workload allows, a log stream) shipped to the substrate blob tier, encrypted per project. Gives
 cross-host restore = cold boot from the latest disk image, the RTO the HA arc assumes.
 Design: [disk-backups-design.md](disk-backups-design.md).
+A health check for the disks themselves: [hung-guest-design.md](hung-guest-design.md).
 
 ### Step 4 — own the byte tier (when volume justifies it)
 

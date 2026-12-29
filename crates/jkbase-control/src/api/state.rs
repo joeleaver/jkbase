@@ -343,6 +343,8 @@ pub struct AppState {
     /// activation's commit point and on delete/needs-redeploy. The server rebuilds it from the
     /// store at boot ([`rebuild_served_deployments`]) and shares this handle with the proxy.
     pub served_deployments: ServedDeployments,
+    /// The static edge's switch, shared with the proxy. `None`: this server has no static edge.
+    pub static_edge: Option<StaticEdgeSwitch>,
     /// Refusal checks run against the NEW deployment dir before the `live` swap. `None` ⇒ no
     /// server-side policy (tests without an orchestrator).
     pub deploy_precheck_callback: Option<DeployPrecheckCallback>,
@@ -412,7 +414,8 @@ pub struct AppState {
     /// starts only once the VMs of the server before are adopted, hence set in place.
     pub disk_backups_offered: AtomicBool,
     /// Managed mailboxes are on: this build can take mail for them (its `mailboxes` capability,
-    /// docs/start-check.md). `false` ⇒ nobody can enable or add any.
+    /// docs/start-check.md), and the operator has given them memory or somebody has them already.
+    /// `false` ⇒ nobody can enable or add any.
     pub mailboxes: bool,
     /// The mail servers' side of who gets into a mailbox; set once they are reachable. Not set ⇒ no
     /// app password can be made (503). Taking one away works even so: the store does that.
@@ -437,6 +440,9 @@ pub struct AppState {
     /// The plain file with the store's list of needs (docs/start-check.md), for a request that adds
     /// one. `None` (tests) ⇒ nothing that needs it can be granted.
     pub needs_file: Option<PathBuf>,
+    /// The mail edge's loopback listener, where the one that runs is asked what it can do. `None` ⇒
+    /// there is none to ask, and no first mailbox.
+    pub mail_edge_addr: Option<String>,
     /// Platform apex (e.g. `jkbase.app`), for classifying subdomains vs custom domains.
     pub platform_domain: String,
     /// Optional platform-operator admin token (jkbase-server `--admin-token`).
@@ -470,6 +476,7 @@ impl AppState {
             deploy_dir,
             deploy_callback: None,
             served_deployments: ServedDeployments::default(),
+            static_edge: None,
             deploy_precheck_callback: None,
             teardown_callback: None,
             build_callback: None,
@@ -506,6 +513,7 @@ impl AppState {
             mailboxes: false,
             mail_vm_budget_mib: 0,
             needs_file: None,
+            mail_edge_addr: None,
             platform_domain: "jkbase.app".to_string(),
             admin_token: None,
             mail: crate::mail::reconcile::MailSettings::new("m.jkbase.app", "ca-central-1")
@@ -577,9 +585,20 @@ impl DeployLockGuard {
         id: &str,
         owner: &str,
     ) -> Result<Self, LockRefused> {
+        Self::try_acquire_project(state, id, owner).map(|(guard, _)| guard)
+    }
+
+    /// [`Self::try_acquire`], with the row as read under the lock. An activation must start from
+    /// this one: undoing a refusal goes back to its version, and a copy from before the lock may
+    /// name one that another deploy has since replaced.
+    pub(super) fn try_acquire_project(
+        state: &Arc<AppState>,
+        id: &str,
+        owner: &str,
+    ) -> Result<(Self, Project), LockRefused> {
         let guard = Self::lock(state, id).ok_or(LockRefused::Busy)?;
         match state.store.get_project(id) {
-            Ok(Some(p)) if p.tenant_id.as_deref() == Some(owner) => Ok(guard),
+            Ok(Some(p)) if p.tenant_id.as_deref() == Some(owner) => Ok((guard, p)),
             Ok(_) => Err(LockRefused::Gone), // guard drops ⇒ lock released
             Err(e) => Err(LockRefused::Store(e.to_string())),
         }

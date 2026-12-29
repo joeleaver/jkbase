@@ -49,10 +49,10 @@ pub(crate) fn may_wake(plat: &PlatformState, id: &str) -> std::result::Result<()
     // transient "starting up" path. The boot reconcile marks these too; this also
     // catches a project whose artifacts go missing while the server is up.
     if vm_identity::runs_deployment(role) && !project_can_wake(&plat.data_dir, &plat.store, base) {
-        if let Ok(Some(mut proj)) = plat.store.get_project(base)
+        if let Ok(Some(proj)) = plat.store.get_project(base)
             && proj.state != ProjectState::NeedsRedeploy
         {
-            plat.mark_needs_redeploy(&mut proj);
+            plat.mark_needs_redeploy(&proj);
             let _ = plat.store.remove_snapshot_meta(base);
         }
         return Err(WakeError::Gone(

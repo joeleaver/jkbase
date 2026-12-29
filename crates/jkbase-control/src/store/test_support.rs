@@ -9,13 +9,38 @@ use super::backup_catalogue::read_item;
 use super::*;
 use crate::mail::dkim::{DkimKey, Selector};
 
-/// `tenant_id` changing its mailboxes, without the operator's token.
+/// A needs file for this thread's test, gone with it.
+struct NeedsDir(&'static Path);
+
+impl NeedsDir {
+    fn new() -> Self {
+        static NTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let nth = NTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("jkbase-test-needs-{}-{nth}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(Box::leak(dir.join(NEEDS_FILE).into_boxed_path()))
+    }
+}
+
+impl Drop for NeedsDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+    }
+}
+
+/// `tenant_id` changing its mailboxes, without the operator's token. It may make the first one.
 pub fn by(tenant_id: &str) -> By<'_> {
     By {
         tenant_id,
         platform_domain: "jkbase.app",
         operator: false,
+        first: Some(NEEDS_DIR.with(|d| d.0)),
     }
+}
+
+thread_local! {
+    static NEEDS_DIR: NeedsDir = NeedsDir::new();
 }
 
 /// Project `p` of tenant `t` with a verified mail domain `host` and a mail key; approved and
@@ -79,12 +104,14 @@ pub fn mail_sender(store: &Store, p: &str, t: &str, host: &str, approve: bool, n
         prov.mail_id = o.mail_id.clone();
         prov.project_id = p.into();
         prov.streams = vec![Stream::Transactional];
+        prov.provider_paused.insert(Stream::Transactional, false);
         prov.identities.insert(
             host.into(),
             ProvisionedIdentity {
                 dom_id: md.dom_id.clone(),
                 selector: Selector::Jk1,
                 public_spki_b64: "pub".into(),
+                changed_unix: None,
             },
         );
         store.put_mail_provisioned(&prov).unwrap();
@@ -107,6 +134,16 @@ pub fn put_raw_mail_rows(store: &Store, domain: &str, dom_id: &str, bytes: &[u8]
         .unwrap()
         .insert(dom_id, bytes)
         .unwrap();
+    txn.commit().unwrap();
+}
+
+/// Make a table only a newer server knows, with a row in it.
+pub fn put_unknown_table(store: &Store, name: &str) {
+    let txn = store.db.begin_write().unwrap();
+    let def = TableDefinition::<&str, &[u8]>::new(name);
+    let mut t = txn.open_table(def).unwrap();
+    t.insert("k", &b"v"[..]).unwrap();
+    drop(t);
     txn.commit().unwrap();
 }
 
@@ -314,6 +351,17 @@ pub fn drop_mail_secret(store: &Store, project_id: &str) {
 }
 
 impl Store {
+    /// [`Self::enable_mailboxes_by`] an operator, as before the platform's first mailbox.
+    pub fn enable_mailboxes(
+        &self,
+        project_id: &str,
+        tenant_id: &str,
+        budget_mib: u64,
+        now: u64,
+    ) -> Result<PlaneEnable> {
+        self.enable_mailboxes_by(project_id, tenant_id, true, budget_mib, now)
+    }
+
     /// Mark `item` as only noted, or not: a copy of one that is can't be recorded, which is how a
     /// test fails that write alone.
     pub fn set_backup_item_noted(&self, item: &ItemId, noted: bool) -> Result<()> {
@@ -344,6 +392,7 @@ pub fn mailbox(store: &Store, p: &str, t: &str, address: &str, now: u64) {
     let id = store.get_mail_outbound(p).unwrap().unwrap().mail_id;
     let mut prov = store.get_mail_provisioned(&id).unwrap().unwrap();
     prov.streams = Stream::ALL.to_vec();
+    prov.provider_paused = Stream::ALL.map(|s| (s, false)).into();
     for domain in prov.identities.keys().cloned().collect::<Vec<_>>() {
         prov.set_personal_ready(&domain, now);
     }

@@ -7,8 +7,12 @@
 //! between the two leaves one need too many in the file, which refuses a build it needn't until
 //! the next start writes the file again.
 
+use super::txn::ReadTxn;
 use super::*;
-use jkbase_common::needs::{NEEDS_HEADER, Need, needs_text, valid_name};
+use jkbase_common::needs::{
+    MAILBOXES as MAILBOXES_NEED, NEEDS_HEADER, Need, needs_text, valid_name,
+};
+use redb::ReadableTableMetadata;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -160,6 +164,21 @@ impl NeedsSwap {
 impl Store {
     pub fn needs(&self) -> Result<Vec<StoreNeed>> {
         read_in(&self.db.begin_read()?.open_table(NEEDS)?)
+    }
+
+    pub(super) fn needs_in(txn: &impl ReadTxn, need: &Need) -> Result<bool> {
+        Ok(txn.read_table(NEEDS)?.get(need.name)?.is_some())
+    }
+
+    pub fn has_need(&self, need: &Need) -> Result<bool> {
+        Self::needs_in(&self.db.begin_read()?, need)
+    }
+
+    /// Whether any project has mailboxes, by any row, a deleted project's or an unreadable one
+    /// too; or any ever had one that could get mail.
+    pub fn knows_mailboxes(&self) -> Result<bool> {
+        let txn = self.db.begin_read()?;
+        Ok(Self::needs_in(&txn, &MAILBOXES_NEED)? || !txn.open_table(MAILBOX_PLANE)?.is_empty()?)
     }
 
     /// Record that this store now needs `need`: call it before writing the first row that depends

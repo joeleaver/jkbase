@@ -58,9 +58,8 @@ fn provider(args: &Args, settings: &MailSettings) -> anyhow::Result<Option<Arc<d
         (Some(z), Some(f)) => (z.clone(), f.clone()),
         _ => anyhow::bail!("--mail-dns-zone-id and --mail-dns-token-file must be set together"),
     };
-    let token = std::fs::read_to_string(&token_file)
-        .map_err(|e| anyhow::anyhow!("reading mail DNS token file {}: {e}", token_file.display()))?
-        .trim()
+    let token = crate::secret_file::read_secret(&token_file, "mail DNS token file")?
+        .expose()
         .to_string();
     // The zone itself is checked by the reconciler (`DnsProvider::preflight`), retried with
     // backoff: a Cloudflare outage or a revoked token must never keep the server from booting.
