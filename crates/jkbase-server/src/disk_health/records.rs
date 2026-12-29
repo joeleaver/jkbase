@@ -4,7 +4,7 @@
 use super::check::{Before, Outcome};
 use super::judge::{Verdict, Why};
 use crate::platform::unix_now;
-use crate::vm_identity::{VmRole, split_vm_id};
+use crate::vm_identity::{VmRole, restarted_by_watchdog, split_vm_id};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -22,6 +22,8 @@ pub(super) const BOOT_GRACE: Duration = MIN;
 pub(super) const LASTS: Duration = Duration::from_secs(10 * 60);
 /// Lines in an hour, for one VM.
 pub(super) const LINES: u32 = 6;
+/// How often one hang's report is tried.
+pub(super) const REPORT_TRIES: u32 = 3;
 const HOUR: Duration = Duration::from_secs(60 * 60);
 
 /// What a line is about.
@@ -95,6 +97,22 @@ impl Limit {
     }
 }
 
+/// The report of the hang that was last said, until something else is said.
+#[derive(Default)]
+struct Report {
+    tries: u32,
+    /// The last try came to nothing.
+    failed: bool,
+}
+
+impl Report {
+    fn try_it(&mut self) -> bool {
+        self.failed = false;
+        self.tries += 1;
+        true
+    }
+}
+
 struct Record {
     incarnation: u64,
     due: Instant,
@@ -103,6 +121,7 @@ struct Record {
     asked: Option<Instant>,
     before: Before,
     said: Option<Kind>,
+    report: Report,
     slow_since: Option<Instant>,
     quiet_since: Option<Instant>,
     is_counted: bool,
@@ -158,6 +177,7 @@ impl Records {
                 asked: None,
                 before: Before::default(),
                 said: None,
+                report: Report::default(),
                 slow_since: None,
                 quiet_since: None,
                 is_counted: false,
@@ -244,7 +264,18 @@ impl Records {
             None => None,
         };
 
-        let is_db = match split_vm_id(id).1 {
+        let role = split_vm_id(id).1;
+        let has_report = match o.verdict {
+            Verdict::Guest => true,
+            // The watchdog writes its own about those it restarts. Nobody does about the others.
+            Verdict::Silent => !restarted_by_watchdog(role),
+            _ => false,
+        };
+        if has_report && r.report.failed && r.report.tries < REPORT_TRIES {
+            say.report = r.report.try_it();
+        }
+
+        let is_db = match role {
             VmRole::Db => true,
             VmRole::App | VmRole::Mail => false,
         };
@@ -269,20 +300,32 @@ impl Records {
         let Some(unsaid) = limit.may_say(now) else {
             self.day.unsaid += 1;
             // As it isn't said, the next check has it still to say.
-            return Say::default();
+            return Say {
+                report: say.report,
+                ..Say::default()
+            };
         };
         if let Some(what) = news {
             r.said = what;
+            if !matches!(what, Some(Kind::Guest | Kind::Silent)) {
+                r.report = Report::default();
+            }
+            // One hang, one report, though it goes from one of the two to the other.
+            if has_report && r.report.tries == 0 {
+                say.report = r.report.try_it();
+            }
         }
         say.line = news;
         say.unsaid = unsaid;
-        // One hang, one report, whoever writes it.
-        say.report = match news.flatten() {
-            Some(Kind::Guest) => true,
-            Some(Kind::Silent) => is_db,
-            _ => false,
-        };
         say
+    }
+
+    /// The report that [`Self::note`] asked for came to nothing.
+    pub(super) fn no_report(&mut self, id: &str, incarnation: u64) {
+        let r = self.vms.get_mut(id);
+        if let Some(r) = r.filter(|r| r.incarnation == incarnation) {
+            r.report.failed = r.report.tries > 0;
+        }
     }
 
     /// The counts so far, once the day is over.

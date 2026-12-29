@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// A question open for this long puts the VM in doubt: only then is anything looked at beside the answer.
-const DOUBT: Duration = Duration::from_secs(2);
+pub(super) const DOUBT: Duration = Duration::from_secs(2);
 /// Between two asks, the first ones sooner.
 const ASK_AGAIN: Duration = Duration::from_secs(2);
 const SOON: Duration = Duration::from_millis(100);

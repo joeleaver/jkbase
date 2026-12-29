@@ -47,6 +47,8 @@ struct Checks {
     asked: JoinSet<Outcome>,
     /// Whom each task asks.
     askers: HashMap<Id, (String, u64)>,
+    /// Each ends with the VM whose report came to nothing.
+    reports: JoinSet<Option<(String, u64)>>,
     host: HostAlert,
 }
 
@@ -57,6 +59,7 @@ impl Checks {
             records: Records::new(),
             asked: JoinSet::new(),
             askers: HashMap::new(),
+            reports: JoinSet::new(),
             host: HostAlert::new(Instant::now()),
         }
     }
@@ -95,6 +98,11 @@ impl Checks {
     }
 
     fn collect(&mut self) {
+        while let Some(done) = self.reports.try_join_next() {
+            if let Ok(Some((id, incarnation))) = done {
+                self.records.no_report(&id, incarnation);
+            }
+        }
         while let Some(done) = self.asked.try_join_next_with_id() {
             let (task, outcome) = match done {
                 Ok((task, o)) => (task, Some(o)),
@@ -110,7 +118,11 @@ impl Checks {
             let say = self.records.note(&id, &o, Instant::now(), spread);
             tell(&id, &o, &say);
             if say.report {
-                tokio::spawn(report::write(self.vms.clone(), id, incarnation, o));
+                let vms = self.vms.clone();
+                self.reports.spawn(async move {
+                    let is_written = report::write(vms, id.clone(), incarnation, o).await;
+                    (!is_written).then_some((id, incarnation))
+                });
             }
         }
     }

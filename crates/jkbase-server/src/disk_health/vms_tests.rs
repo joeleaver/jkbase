@@ -1,8 +1,10 @@
+use super::super::check::{Before, check};
+use super::super::judge::{Verdict, Why};
 use super::*;
 use crate::vm_lock::lock_vm;
 use crate::vm_test_host::Host;
 use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
-use jkbase_control::store::{PlaneEnable, PlaneStep};
+use jkbase_control::store::{MailboxPlane, PlaneEnable, PlaneStep};
 
 const APP: &str = "vmops-a";
 
@@ -114,24 +116,75 @@ async fn a_platform_that_is_held_is_waited_for_a_while() {
     assert_eq!(vms.vm(APP).await.err(), Some(NotNow::Changes));
 }
 
+/// Cut off on purpose it can't answer, which is no silence.
+#[tokio::test]
+async fn a_vm_whose_tap_is_down_isnt_asked() {
+    let host = Host::new();
+    let _fc = host.run_vm(APP).await;
+    let guest = host.guest(APP, &[]).await;
+    let vms = vms_of(&host);
+    // Stands in for a device of the kernel's, whose directory it is looked for in.
+    let tap = host.dir.path().join("tap");
+    std::fs::create_dir(&tap).unwrap();
+    let flags = |f: &str| std::fs::write(tap.join("flags"), f).unwrap();
+    flags("0x1003\n");
+    let store = host.plat().await.store.clone();
+    let mut slot = store.get_vm_allocation(APP).unwrap().unwrap();
+    slot.tap_device = format!("../../..{}", tap.display());
+    store.save_vm_allocation(&slot).unwrap();
+    let vm = vms.vm(APP).await.expect("its TAP is up");
+    assert!(vms.is_unchanged(&vm).await);
+    flags("0x1002\n");
+    assert!(!vms.is_unchanged(&vm).await, "a silence from before counts");
+    let o = check(&vms, APP, &Before::default()).await;
+    assert_eq!(o.verdict, Verdict::CantTell(Why::Changes));
+    assert!(!guest.was_asked("disk="));
+}
+
+/// The row of `shop`'s mailboxes, which are `starting`.
+async fn mailboxes(host: &Host) -> MailboxPlane {
+    let store = host.plat().await.store.clone();
+    let mut shop = crate::vm_test_host::project("shop");
+    shop.tenant_id = Some("t1".into());
+    store.create_project(&shop).unwrap();
+    store.approve_mail("shop", "", 1).unwrap();
+    let share = u64::from(MAIL_VM_SHARE_MIB);
+    match store.enable_mailboxes("shop", "t1", share, 1).unwrap() {
+        PlaneEnable::Enabled(plane) => store.record_mail_vm(&plane).unwrap().plane,
+        _ => panic!("not enabled"),
+    }
+}
+
+#[tokio::test]
+async fn a_mail_vm_at_its_steps_after_a_restore_isnt_asked() {
+    let host = Host::new();
+    let id = "shop.mail";
+    let plane = mailboxes(&host).await;
+    let _fc = host.run_vm(id).await;
+    let _guest = host.guest(id, &[]).await;
+    let (store, steps) = {
+        let plat = host.plat().await;
+        (plat.store.clone(), plat.mail_steps.clone())
+    };
+    store.step_mailbox_plane(&plane, PlaneStep::On).unwrap();
+    let vms = vms_of(&host);
+    let vm = vms.vm(id).await.expect("at rest");
+    let at_steps = steps.hold("shop");
+    assert_eq!(vms.vm(id).await.err(), Some(NotNow::Changes));
+    assert!(!vms.is_same(&vm).await, "a silence from before counts");
+    drop(at_steps);
+    assert!(vms.is_same(&vm).await);
+}
+
 #[tokio::test]
 async fn a_mail_vm_is_asked_only_while_its_mailboxes_are_on() {
     let host = Host::new();
     let id = "shop.mail";
     let store = host.plat().await.store.clone();
-    let mut shop = crate::vm_test_host::project("shop");
-    shop.tenant_id = Some("t1".into());
-    store.create_project(&shop).unwrap();
     let _guest = host.guest(id, &[]).await;
     assert_eq!(address(&store, id), None, "no mailboxes");
-    store.approve_mail("shop", "", 1).unwrap();
-    let share = u64::from(MAIL_VM_SHARE_MIB);
-    let PlaneEnable::Enabled(plane) = store.enable_mailboxes("shop", "t1", share, 1).unwrap()
-    else {
-        panic!("not enabled")
-    };
+    let plane = mailboxes(&host).await;
     assert_eq!(address(&store, id), None, "starting");
-    let plane = store.record_mail_vm(&plane).unwrap().plane;
     store.step_mailbox_plane(&plane, PlaneStep::On).unwrap();
     assert!(address(&store, id).is_some());
     store.revoke_mail("shop", "", 2).unwrap();

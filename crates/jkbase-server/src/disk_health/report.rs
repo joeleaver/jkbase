@@ -1,7 +1,8 @@
 //! The file an operator reads after a hang, beside the agent watchdog's: what each look saw, the state of
 //! Firecracker's threads, and the end of the console, which the guest wrote.
 
-use super::check::{Outcome, World};
+use super::aside::NotDone;
+use super::check::{DOUBT, Outcome, World};
 use super::vms::{Vm, Vms};
 use crate::agent_watchdog::diagnostics::{CONSOLE_TAIL, console_tail, process_report, prune};
 use crate::vm_identity::split_vm_id;
@@ -10,32 +11,56 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::timeout;
 use tracing::{info, warn};
 
 const KIND: &str = "disk-hang-";
+/// After this the log says that it takes long.
 const WRITE_WAIT: Duration = Duration::from_secs(30);
 
-/// Write one, if `id` still is the VM that was looked at. One at a time for each project.
-pub(super) async fn write(vms: Arc<Vms>, id: String, incarnation: u64, o: Outcome) {
-    // It would hang as well.
-    if vms.own_disk.waits().is_some() {
-        return;
+/// One VM's never waits for another's, of the same project either.
+pub(super) fn slot(id: &str) -> String {
+    format!("report {id}")
+}
+
+/// Write one, if `id` still is the VM that was looked at. `false`: there is none, and the log says why.
+pub(super) async fn write(vms: Arc<Vms>, id: String, incarnation: u64, o: Outcome) -> bool {
+    // It would hang as well. One that was just begun, for another VM's sake, says nothing yet.
+    if let Some(waits) = vms.own_disk.waits().filter(|w| *w >= DOUBT) {
+        warn!(vm = %id, ?waits, "disk check: no report now, the host's own write waits");
+        return false;
     }
     let vm = match vms.vm(&id).await {
         Ok(vm) if vm.incarnation == incarnation => vm,
-        _ => return,
+        _ => {
+            info!(vm = %id, "disk check: no report now, the VM is changing or can't be looked up");
+            return false;
+        }
     };
-    let project = split_vm_id(&id).0.to_string();
-    let work = move || save(&vm, &o);
-    match vms
-        .aside
-        .run(format!("report {project}"), WRITE_WAIT, work)
-        .await
-    {
-        Some(Ok(path)) => info!(vm = %id, report = %path.display(), "disk check: report written"),
-        Some(Err(e)) => warn!(vm = %id, error = %e, "disk check: no report"),
-        None => warn!(vm = %id, "disk check: the report isn't written in time"),
+    // Waited for to its end: whoever tries again while it goes on would have two of one hang.
+    let work = (vms.aside).try_run(slot(&id), Duration::MAX, move || save(&vm, &o));
+    let mut work = std::pin::pin!(work);
+    let done = match timeout(WRITE_WAIT, &mut work).await {
+        Ok(done) => done,
+        Err(_) => {
+            warn!(vm = %id, "disk check: the report isn't written yet, its write goes on");
+            work.await
+        }
+    };
+    match done {
+        Ok(Ok(path)) => {
+            info!(vm = %id, report = %path.display(), "disk check: report written");
+            return true;
+        }
+        Ok(Err(e)) => warn!(vm = %id, error = %e, "disk check: no report, its write failed"),
+        Err(NotDone::Taken) => {
+            warn!(vm = %id, "disk check: no report now, an earlier one of this VM is still being written")
+        }
+        Err(NotDone::Late | NotDone::Lost) => {
+            warn!(vm = %id, "disk check: no report, its writer is gone")
+        }
     }
+    false
 }
 
 fn save(vm: &Vm, o: &Outcome) -> std::io::Result<PathBuf> {

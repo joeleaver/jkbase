@@ -70,6 +70,18 @@ fn every_verdict() -> [Verdict; 11] {
     ]
 }
 
+/// A check of `id` ends with `verdict`, and is heard of.
+async fn hear(checks: &mut Checks, id: &str, incarnation: u64, verdict: Verdict) {
+    let o = found(verdict);
+    let task = checks.asked.spawn(async move { o });
+    checks.askers.insert(task.id(), (id.into(), incarnation));
+    until("it ends", async || {
+        checks.collect();
+        checks.askers.is_empty()
+    })
+    .await;
+}
+
 /// Nobody but Firecracker's `GET /` hears of a verdict: the VM, its process, its lock, its disk and the
 /// platform's account of it are as before.
 #[tokio::test]
@@ -84,14 +96,7 @@ async fn no_verdict_does_anything_to_a_vm() {
         for verdict in every_verdict() {
             // Long enough for each rule that waits ten minutes: said again and again.
             for _ in 0..5 {
-                let o = found(verdict.clone());
-                let task = checks.asked.spawn(async move { o });
-                checks.askers.insert(task.id(), (id.into(), before));
-                until("it ends", async || {
-                    checks.collect();
-                    checks.askers.is_empty()
-                })
-                .await;
+                hear(&mut checks, id, before, verdict.clone()).await;
             }
         }
         let dir = host.dir.path().join("diagnostics/vmops-a");
@@ -193,7 +198,8 @@ async fn a_check_that_panics_ends_only_itself() {
     assert_eq!(due(&mut checks).len(), 1);
 }
 
-/// The host's own write hangs: no round, no check and no lock waits for it, and no report is begun.
+/// The host's own write hangs: no round, no check and no lock waits for it, and no report is begun once it
+/// has for a while.
 #[tokio::test]
 async fn a_host_whose_disk_hangs_hangs_nothing_else() {
     let host = Host::new();
@@ -215,9 +221,20 @@ async fn a_host_whose_disk_hangs_hangs_nothing_else() {
     checks.round().await;
     drop(host.plat().await);
     let n = host.plat().await.vm_incarnations.current(APP).unwrap();
-    report::write(vms.clone(), APP.into(), n, found(Verdict::Guest)).await;
+    let dir = host.dir.path().join("diagnostics/vmops-a");
+    let write = || report::write(vms.clone(), APP.into(), n, found(Verdict::Guest));
+    // Under way is not hanging.
+    assert!(write().await);
+    assert_eq!(reports(&dir), 1);
     assert!(began.elapsed() < Duration::from_secs(1));
-    assert_eq!(reports(&host.dir.path().join("diagnostics/vmops-a")), 0);
+    until("the host is in doubt", async || {
+        vms.own_disk.waits().unwrap() >= check::DOUBT
+    })
+    .await;
+    let log = Kept::default();
+    let _log = log.capture();
+    assert!(!write().await);
+    assert_eq!((reports(&dir), log.count("no report now")), (1, 1));
     assert!(matches!(
         vms.own_disk.ask(Instant::now()),
         OwnDisk::Waits(_)
@@ -233,9 +250,9 @@ async fn a_report_is_of_the_vm_that_was_looked_at() {
     let vms = Arc::new(vms_of(&host));
     let n = host.plat().await.vm_incarnations.current(APP).unwrap();
     let dir = host.dir.path().join("diagnostics/vmops-a");
-    report::write(vms.clone(), APP.into(), n + 1, found(Verdict::Guest)).await;
+    assert!(!report::write(vms.clone(), APP.into(), n + 1, found(Verdict::Guest)).await);
     assert_eq!(reports(&dir), 0);
-    report::write(vms, APP.into(), n, found(Verdict::Guest)).await;
+    assert!(report::write(vms, APP.into(), n, found(Verdict::Guest)).await);
     let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
     let text = std::fs::read_to_string(file.path()).unwrap();
     for part in [
@@ -247,6 +264,59 @@ async fn a_report_is_of_the_vm_that_was_looked_at() {
         "console.log",
     ] {
         assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+/// An app and its database hang at once.
+#[tokio::test]
+async fn each_vm_of_a_project_has_its_own_report() {
+    let host = Host::new();
+    let db = "vmops-a.db";
+    let _fcs = (host.run_vm(APP).await, host.run_vm(db).await);
+    let _guests = (host.guest(APP, &[]).await, host.guest(db, &[]).await);
+    let vms = Arc::new(vms_of(&host));
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let hangs = move || wait.recv();
+    let short = Duration::from_millis(10);
+    let late = vms.aside.try_run(report::slot(APP), short, hangs).await;
+    assert_eq!(late, Err(aside::NotDone::Late));
+    let log = Kept::default();
+    let _log = log.capture();
+    let write = async |id: &str| {
+        let n = host.plat().await.vm_incarnations.current(id).unwrap();
+        report::write(vms.clone(), id.into(), n, found(Verdict::Guest)).await
+    };
+    assert!(write(db).await, "it waits for the app's");
+    assert!(!write(APP).await);
+    assert_eq!(log.count("an earlier one of this VM"), 1);
+    drop(go);
+    until("the app's", async || write(APP).await).await;
+    assert_eq!(reports(&host.dir.path().join("diagnostics/vmops-a")), 2);
+}
+
+#[tokio::test]
+async fn a_report_that_failed_is_written_at_the_next_check() {
+    let host = Host::new();
+    let _fc = host.run_vm(APP).await;
+    let _guest = host.guest(APP, &[]).await;
+    let mut checks = Checks::new(Arc::new(vms_of(&host)));
+    checks.round().await;
+    let n = host.plat().await.vm_incarnations.current(APP).unwrap();
+    let all = host.dir.path().join("diagnostics");
+    let _ = std::fs::remove_dir_all(&all);
+    std::fs::write(&all, "in the way").unwrap();
+    for _ in 0..3 {
+        hear(&mut checks, APP, n, Verdict::Guest).await;
+        until("the report's end", async || {
+            checks.collect();
+            checks.reports.is_empty()
+        })
+        .await;
+        if all.is_file() {
+            std::fs::remove_file(&all).unwrap();
+        } else {
+            assert_eq!(reports(&all.join(APP)), 1);
+        }
     }
 }
 

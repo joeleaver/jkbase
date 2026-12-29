@@ -9,6 +9,17 @@ use std::time::Duration;
 #[derive(Clone, Default)]
 pub(super) struct Aside(Arc<Mutex<HashSet<String>>>);
 
+/// Why there is no result.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NotDone {
+    /// An earlier one of this name still goes on, so this one wasn't begun.
+    Taken,
+    /// It goes on.
+    Late,
+    /// It panicked, or got no thread.
+    Lost,
+}
+
 struct Busy {
     all: Aside,
     name: String,
@@ -25,15 +36,24 @@ impl Aside {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `None` if it isn't done within `wait`, panicked, or an earlier one of this name still hangs.
+    /// [`try_run`](Self::try_run), for whom it's all the same why there is no result.
     pub(super) async fn run<T: Send + 'static>(
         &self,
         name: String,
         wait: Duration,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
+        self.try_run(name, wait, work).await.ok()
+    }
+
+    pub(super) async fn try_run<T: Send + 'static>(
+        &self,
+        name: String,
+        wait: Duration,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, NotDone> {
         if !self.names().insert(name.clone()) {
-            return None;
+            return Err(NotDone::Taken);
         }
         let busy = Busy {
             all: self.clone(),
@@ -50,8 +70,11 @@ impl Aside {
                 drop(busy);
                 let _ = tell.send(done);
             });
-        spawned.ok()?;
-        tokio::time::timeout(wait, told).await.ok()?.ok()
+        spawned.map_err(|_| NotDone::Lost)?;
+        match tokio::time::timeout(wait, told).await {
+            Ok(done) => done.map_err(|_| NotDone::Lost),
+            Err(_) => Err(NotDone::Late),
+        }
     }
 }
 

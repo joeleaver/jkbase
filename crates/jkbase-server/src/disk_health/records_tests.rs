@@ -228,7 +228,8 @@ fn six_lines_an_hour_and_the_rest_is_counted() {
     }
     said.retain(|s| *s != Say::default());
     assert_eq!(said.len(), LINES as usize);
-    assert_eq!(said.iter().filter(|s| s.report).count(), 3);
+    // It never was well in between: one hang.
+    assert_eq!(said.iter().filter(|s| s.report).count(), 1);
     // A restart buys no more, nor does a while of being gone.
     d.running = vec![];
     d.due();
@@ -250,7 +251,7 @@ fn what_was_kept_back_is_said_when_it_may_be() {
     }
     let said = d.for_(HOUR * 2, &found(Verdict::Guest));
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].report);
+    assert_eq!(said[0].line, Some(Some(Kind::Guest)));
 }
 
 #[test]
@@ -285,11 +286,45 @@ fn the_strict_rule_is_counted_for_databases_alone() {
     assert_eq!(d.r.day.would_restart, 1);
 }
 
+/// The watchdog writes one about an app's.
 #[test]
-fn a_databases_silence_has_a_report() {
+fn a_silence_has_a_report_unless_the_watchdog_writes_it() {
     let first = |id| Days::with(id).next(&found(Verdict::Silent)).report;
-    assert!(first("shop.db"));
-    assert!(!first("shop") && !first("shop.mail"));
+    assert!(first("shop.db") && first("shop.mail"));
+    assert!(!first("shop"));
+}
+
+#[test]
+fn one_hang_has_one_report_and_the_next_its_own() {
+    let mut d = Days::with("shop.mail");
+    let (guest, silent) = (found(Verdict::Guest), found(Verdict::Silent));
+    let mut reports = |all: &[&Outcome]| all.iter().filter(|o| d.next(o).report).count();
+    assert_eq!(reports(&[&silent, &guest, &silent, &silent]), 1);
+    assert_eq!(reports(&[&found(Verdict::Well), &guest, &guest]), 1);
+}
+
+#[test]
+fn a_report_that_failed_is_tried_again_but_not_for_ever() {
+    let mut d = Days::with("shop");
+    let guest = found(Verdict::Guest);
+    let mut tries = 0;
+    for _ in 0..20 {
+        let say = d.next(&guest);
+        assert_eq!(say.line.is_some(), tries == 0, "the hang is said once");
+        if say.report {
+            tries += 1;
+            // Another VM's by this name.
+            d.r.no_report("shop", 2);
+            assert!(!d.next(&guest).report);
+            d.r.no_report("shop", 1);
+        }
+    }
+    assert_eq!(tries, REPORT_TRIES);
+    // Its failure comes when the hang is over: the next one's report is no second try.
+    d.next(&found(Verdict::Well));
+    d.r.no_report("shop", 1);
+    assert!(d.next(&guest).report);
+    assert!(!d.next(&guest).report);
 }
 
 #[test]

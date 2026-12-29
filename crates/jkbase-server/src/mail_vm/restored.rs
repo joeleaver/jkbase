@@ -28,6 +28,12 @@ impl AtSteps {
         self.0.lock().unwrap().get(project).copied()
     }
 
+    /// As if the steps went on, until it is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold(&self, project: &str) -> impl Drop + use<> {
+        self.begin(project, 1).unwrap()
+    }
+
     fn begin(&self, project: &str, restored_at: u64) -> Result<Steps> {
         let mut at = self.0.lock().unwrap();
         ensure!(

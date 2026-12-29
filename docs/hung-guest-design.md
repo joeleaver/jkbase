@@ -95,6 +95,7 @@ A pure function over the samples, like `decide.rs`, one for all roles:
 3. **Every 5 minutes** per running VM with a data disk, spread out; not if its device completed writes since, but at least hourly. The first round comes 1 to 6 minutes after the VM's or the server's start. After any verdict but "well" and "can't tell" it is asked again 30 s later. It is a loop of its own beside the watchdog, with its own connections, so that nothing about a disk can add to or delay the watchdog's and the keeper's probes. Turned down: with every probe (a synced write each 30 s per VM); after every wake.
 
 **A question is no activity.** It goes to the VM's address, never through the proxy, whose requests count as use. It is asked only of a VM that runs, wakes none, and puts off no sleep. The check's own write is among those its device completed, and is to be left out when asking whether the guest wrote.
+**Its traffic and CPU time count as the project's,** like those of the watchdog's questions: about 25 MB per VM and month (a check every 5 minutes makes 8,640 in 30 days, most of them two questions of about 1.5 KB each, packet headers included), and the CPU time of answering them.
 
 | Baseline | After the move there | The copy | The VM |
 |---|---|---|---|
@@ -143,7 +144,7 @@ Three things are asked apart, and only the first two can ever lead to a restart:
 | On a busy host disk | Disk late, requests complete | Nothing |
 | On a hung host disk | "Host" | The host's alert |
 | Engine stuck, all else well | Agent and disk answer, the engine doesn't, nothing moves | Report. **Never restarted by us:** it can't be told from a long wait inside the engine. The owner can |
-| Hung | **All of these, at every look for 10 minutes:** the disk's number not done or the agent silent, no request completed, under 1% CPU, Firecracker answers, the host's own disk answers, and step 1 didn't help | Report, or step 3 |
+| Hung | **All of these, at every look for 10 minutes:** the disk's number not done or the agent silent, no more requests completed, counted from the end of the check before, than the check's own write costs (8 at most), under 1% CPU, Firecracker answers, the host's own disk answers, and step 1 didn't help | Report, or step 3 |
 
 A recovery, compaction or query can't pass the last row: each uses the CPU or the disk, and none keeps a 4 KiB write waiting for 10 minutes with nothing going on. An idle database passes the disk question.
 
@@ -187,7 +188,7 @@ A restart costs clients a reconnect, and mail on its way waits at the edge. Turn
 
 - **Operator:** an error line per hang with VM, role, verdict, whether and which way it was moved, steps and which one healed it; the report file; one alert "the host's disk doesn't answer" rather than one per VM; the brake; the count of restarts that would have been. For mail also in `GET /admin/mail/planes`.
 - **Owner:** in the app's own log, in fixed words: "the VM's disk stopped answering; it was restarted", with the time. For a database "doesn't answer, not restarted; `jkbase restart` does", and that this also restarts the app. For a copy one new reason, "the app didn't answer after its disk was moved" (`DiskAttempt`). Never a device, path or other VM.
-- **Limits:** a line per change of verdict, 6 an hour for each VM; what was kept back is counted in the next one. Ten report files a project. Reports are for "guest" and "silent", and one hang gets one report.
+- **Limits:** a line per change of verdict, 6 an hour for each VM; what was kept back is counted in the next one. Ten report files a project. A "guest" verdict gets a report, and so does "silent"; an app's silence has the watchdog's. One hang gets one report from this check, also if it goes from one of the two verdicts to the other. One that can't be written is logged and tried again at the next check, three times in all.
 - **Not logged:** each good answer, and "can't tell" unless the agent gave an error. An error has a line of its own. A daily line has the counts and the slowest answer, to check the 30 s against.
 
 ## 7. Tests and order of work
