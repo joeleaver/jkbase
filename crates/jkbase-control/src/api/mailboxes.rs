@@ -148,7 +148,7 @@ pub struct ChangesQuery {
     pub limit: Option<usize>,
 }
 
-fn plane_status(p: &MailboxPlane, available: bool) -> PlaneStatus {
+pub(super) fn plane_status(p: &MailboxPlane, available: bool) -> PlaneStatus {
     PlaneStatus {
         state: p.state,
         available,
@@ -290,6 +290,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .merge(super::mailbox_access::routes())
         .merge(super::mailbox_export::routes())
         .merge(super::mailbox_held::routes())
+        .merge(super::mailbox_off::routes())
         .merge(super::mailbox_upgrade::routes())
         .merge(super::mailbox_disks::routes())
         .merge(super::mailbox_restored::routes())

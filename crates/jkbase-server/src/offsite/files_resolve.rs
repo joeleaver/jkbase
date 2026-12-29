@@ -53,8 +53,8 @@
 //! The size alone never finishes a send: any bytes of that length would pass, and a record
 //! naming them would restore whatever they are.
 
-use super::files_ledger::{count_files, take_back};
-use super::files_send::{Incarnation, sent_segment};
+use super::files_ledger::{Incarnation, count_files, take_back};
+use super::files_send::sent_segment;
 use super::now_unix;
 use super::send_version::unread;
 use anyhow::{Context, Result};

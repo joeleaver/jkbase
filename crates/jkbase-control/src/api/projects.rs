@@ -221,11 +221,13 @@ pub(super) async fn get_project(
 /// id can't be re-registered — by anyone — until every piece of its state is gone; then the
 /// cleanup runs (see `project_delete`). 204 = fully reaped; 202 = the project is deleted but
 /// part of its cleanup failed and will be retried, or has to wait (the id stays reserved
-/// meanwhile). What it says is for its owner.
+/// meanwhile). What it says is for its owner. A project with mailboxes answers 409 and stays as it
+/// is, unless asked with `?delete_mailboxes=true`.
 pub(super) async fn delete_project(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
     Path(id): Path<String>,
+    Query(query): Query<mailbox_off::DeleteProjectQuery>,
 ) -> impl IntoResponse {
     // Serialize against an in-flight deploy/build/rollback so teardown can't race a deployment
     // that is mid-activation. Ownership is checked under the lock.
@@ -238,10 +240,8 @@ pub(super) async fn delete_project(
             );
         }
     };
-    match state.store.tombstone_project(&id) {
-        Ok(Some(_)) => {}
-        Ok(None) => return project_not_found(&id),
-        Err(e) => return internal_error(e),
+    if let Err(no) = mailbox_off::tombstone(&state, &id, query.delete_mailboxes) {
+        return *no;
     }
     // The tombstone dropped the stored served deployment; drop the table's copy before any
     // cleanup, and so long before the id can be registered again.

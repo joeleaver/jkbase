@@ -8,6 +8,7 @@
 //! tombstone in ONE transaction, [`Store::create_project`] refuses a tombstoned id in the
 //! same transaction that inserts, and the tombstone is cleared only after cleanup succeeds.
 
+use super::cdn_mark::CdnWrite;
 use super::*;
 
 /// A deleted project whose cleanup has not (yet) fully succeeded.
@@ -39,15 +40,22 @@ impl Store {
     /// Atomically remove `id`'s project row (and its served deployment) and leave a tombstone in
     /// its place. `None` (and
     /// nothing written) if the project doesn't exist. A tombstone already present (an earlier
-    /// delete's cleanup still pending) is kept as is.
+    /// delete's cleanup still pending) is kept as is. Asks nothing about mail: a customer's request
+    /// goes by [`Store::tombstone_project_with`].
     pub fn tombstone_project(&self, id: &str) -> Result<Option<Project>> {
-        let txn = self.cdn_write()?;
+        Self::tombstone_in(self.cdn_write()?, id)
+    }
+
+    /// Does what [`Self::tombstone_project`] says, and commits. For a caller with something to ask
+    /// first, in the same transaction; it takes that whole, so that none can leave out the CDN zone
+    /// or that this counts as a write to the CDN's records.
+    pub(super) fn tombstone_in(txn: CdnWrite<'_>, id: &str) -> Result<Option<Project>> {
         let project = {
             let mut projects = txn.open_table(PROJECTS)?;
             let removed = projects.remove(id)?;
             match removed {
                 Some(data) => serde_json::from_slice::<Project>(data.value())?,
-                None => return Ok(None), // txn dropped ⇒ aborted, nothing written
+                None => return Ok(None), // nothing written
             }
         };
         // In the transaction that removes the row, so no backup item outlives it un-retired

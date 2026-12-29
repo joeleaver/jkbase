@@ -8,8 +8,7 @@
 //! the delete queue that no index names are queued again by the provider check, which runs once
 //! the marker is gone.
 
-use super::super::files_ledger::drained_total;
-use super::super::files_send::Incarnation;
+use super::super::files_ledger::{Incarnation, drained_total};
 use super::install::{self, Named, Places, contained};
 use crate::objectstore_service::is_valid_project_id;
 use anyhow::{Context, Result, ensure};

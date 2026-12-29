@@ -8,7 +8,7 @@ use super::disk_limits::{DiskLimits, FsRoom};
 use super::keys::BackupKeys;
 use super::worker::Worker;
 use crate::mail_vm::restore_mark;
-use crate::slow_remote::tests::fake_s3::{FakeS3, FakeState};
+use crate::slow_remote::fake_s3::{FakeS3, FakeState};
 use anyhow::{Result, anyhow};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;

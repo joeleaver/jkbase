@@ -38,6 +38,7 @@ export function openProject(project) {
   state.showAddDomain = false;
   state.deleteSecretConfirm = null;
   state.deleteConfirm = false;
+  state.deleteMail = null;
   state.dropdownOpen = false;
   state.sidebarOpen = false;
   // Reset the object browser to the bucket list for the newly-opened project.
